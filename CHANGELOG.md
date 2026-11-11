@@ -22,6 +22,10 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
   - **A request to an ngrok or Cloudflare quick tunnel** (`*.ngrok-free.app`, `*.ngrok.app`, `*.ngrok.io`, `*.trycloudflare.com`), so you can reach your own. At Off it has no opinion, as before; secret-shaped data sent to one and the other tunnel services on the list stay denied. [docs/tiers.md](docs/tiers.md#exfiltration-tripwire)
   - **`git gc --prune`.** `git prune` and `git reflog expire` stay denied. [docs/tiers.md](docs/tiers.md#git-and-gh-guard)
 
+### Fixed
+
+- **The approve and trust hints work in a plugin-only install.** When the engine runs from a Claude Code plugin install, the SessionStart report, the gates' denials and `verify check`, `add` and `install` name the plugin's shim by its full path, single-quoted (`/`-separated on Windows, for Git Bash); npm, cargo and `install.sh` installs keep `safe-ai-skill`. Claude Code puts a plugin's `bin/` on the Bash tool's `PATH` only, so `safe-ai-skill verify approve <pack>` was `command not found` in the user's terminal.
+
 ## [1.3.5] — unreleased
 
 ### Changed
