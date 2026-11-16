@@ -75,6 +75,7 @@ Per Claude Code's hooks documentation, the reason of a `deny` is shown to the mo
 | | [Writes to `~/.ssh`](docs/tiers.md#writes-to-ssh): `authorized_keys`, `rc`, an existing key | Denied at every tier, and so is a program set in `config`; from Medium every write but to `known_hosts` is denied |
 | | [Container volumes](docs/tiers.md#container-volume-cleanup): the named ones of every project (`docker volume prune --all`) | Denied (not in CI at Off and Relaxed); one project's `compose down -v` asks only at Medium (denied at High) |
 | | [Download-and-run](docs/tiers.md#download-and-run): `curl \| sh`; from Medium, a one-shot `npx` or `uvx` of an undeclared package | Asks (denied at High) |
+| | [Package publish](docs/tiers.md#package-publish): `npm publish`, `cargo publish`, `twine upload`, … | Asks (denied from Medium); a dry run passes |
 | | [Encoded commands](docs/tiers.md#encoded-commands): `base64 -d \| sh`, hex `printf`, `$'…'` | Decoded and judged like the plain command; one that can't be decoded asks |
 | | [Privileged containers](docs/tiers.md#container-privilege-guard) and host mounts | Asks (denied at High) |
 | **The firewall itself** | [Tamper](docs/tiers.md#tamper-settings-hooks-and-config-content): settings that turn it off (`disableAllHooks`, `bypassPermissions`, …), shell startup files, managed settings | Denied. Git hooks, `.mcp.json` servers, `package.json` lifecycle scripts and a new hook or plugin in a settings file ask |
