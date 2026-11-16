@@ -16,7 +16,7 @@ use crate::datadir::DataDir;
 use crate::gate::Verdict;
 use crate::gates::{
     bash, containers, creddump, encoded, envread, envwrite, exfil, fetchexec, gitguard, history,
-    keyfiles, publish, secrets, sshdir, tamper, volumes, wallet, wipe,
+    keyfiles, kill, publish, secrets, sshdir, tamper, volumes, wallet, wipe,
 };
 use crate::headless;
 use crate::io::Decision;
@@ -269,6 +269,7 @@ fn verdicts(
         containers::decide(command, cwd, policy, tier),
         keyfiles::decide_bash(command, cwd, tier),
         volumes::decide(command, cwd, policy, tier),
+        kill::decide(command, cwd, policy, tier),
     ]);
     if origin != Origin::Script {
         all.extend([

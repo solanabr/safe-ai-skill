@@ -18,6 +18,7 @@ pub mod fetchexec;
 pub mod gitguard;
 pub mod history;
 pub mod keyfiles;
+pub mod kill;
 pub mod mcp;
 pub mod mcpexec;
 pub mod permreq;
