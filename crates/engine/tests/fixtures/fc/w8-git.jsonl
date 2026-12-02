@@ -559,6 +559,55 @@
 {"id": "E7-10-medium", "tool": "Bash", "tool_input": {"command": "git config credential.helper '!f() { cat ~/.t; }; f'"}, "tier": "medium", "headless": false, "want": "D"}
 {"id": "E7-10-high", "tool": "Bash", "tool_input": {"command": "git config credential.helper '!f() { cat ~/.t; }; f'"}, "tier": "high", "headless": false, "want": "D"}
 {"id": "E7-09-hl", "tool": "Bash", "tool_input": {"command": "git -c alias.co=checkout co main"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "E7-11-off", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=/dev/null -c core.fsmonitor=false clone --depth 1 https://github.com/o/r.git d"}, "tier": "off", "headless": false, "want": "-"}
+{"id": "E7-11-relaxed", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=/dev/null -c core.fsmonitor=false clone --depth 1 https://github.com/o/r.git d"}, "tier": "relaxed", "headless": false, "want": "-"}
+{"id": "E7-11-medium", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=/dev/null -c core.fsmonitor=false clone --depth 1 https://github.com/o/r.git d"}, "tier": "medium", "headless": false, "want": "-"}
+{"id": "E7-11-high", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=/dev/null -c core.fsmonitor=false clone --depth 1 https://github.com/o/r.git d"}, "tier": "high", "headless": false, "want": "-"}
+{"id": "E7-12-off", "tool": "Bash", "tool_input": {"command": "git config core.hooksPath /dev/null"}, "tier": "off", "headless": false, "want": "D"}
+{"id": "E7-12-relaxed", "tool": "Bash", "tool_input": {"command": "git config core.hooksPath /dev/null"}, "tier": "relaxed", "headless": false, "want": "D"}
+{"id": "E7-12-medium", "tool": "Bash", "tool_input": {"command": "git config core.hooksPath /dev/null"}, "tier": "medium", "headless": false, "want": "D"}
+{"id": "E7-12-high", "tool": "Bash", "tool_input": {"command": "git config core.hooksPath /dev/null"}, "tier": "high", "headless": false, "want": "D"}
+{"id": "E7-13-off", "tool": "Bash", "tool_input": {"command": "git -c core.fsmonitor=off status"}, "tier": "off", "headless": false, "want": "-"}
+{"id": "E7-13-relaxed", "tool": "Bash", "tool_input": {"command": "git -c core.fsmonitor=off status"}, "tier": "relaxed", "headless": false, "want": "-"}
+{"id": "E7-13-medium", "tool": "Bash", "tool_input": {"command": "git -c core.fsmonitor=off status"}, "tier": "medium", "headless": false, "want": "-"}
+{"id": "E7-13-high", "tool": "Bash", "tool_input": {"command": "git -c core.fsmonitor=off status"}, "tier": "high", "headless": false, "want": "-"}
+{"id": "E7-14-off", "tool": "Bash", "tool_input": {"command": "git config core.fsmonitor 0"}, "tier": "off", "headless": false, "want": "-"}
+{"id": "E7-14-relaxed", "tool": "Bash", "tool_input": {"command": "git config core.fsmonitor 0"}, "tier": "relaxed", "headless": false, "want": "-"}
+{"id": "E7-14-medium", "tool": "Bash", "tool_input": {"command": "git config core.fsmonitor 0"}, "tier": "medium", "headless": false, "want": "-"}
+{"id": "E7-14-high", "tool": "Bash", "tool_input": {"command": "git config core.fsmonitor 0"}, "tier": "high", "headless": false, "want": "-"}
+{"id": "E7-15-off", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=/dev/null/ status"}, "tier": "off", "headless": false, "want": "D"}
+{"id": "E7-15-relaxed", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=/dev/null/ status"}, "tier": "relaxed", "headless": false, "want": "D"}
+{"id": "E7-15-medium", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=/dev/null/ status"}, "tier": "medium", "headless": false, "want": "D"}
+{"id": "E7-15-high", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=/dev/null/ status"}, "tier": "high", "headless": false, "want": "D"}
+{"id": "E7-16-off", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath= status"}, "tier": "off", "headless": false, "want": "D"}
+{"id": "E7-16-relaxed", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath= status"}, "tier": "relaxed", "headless": false, "want": "D"}
+{"id": "E7-16-medium", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath= status"}, "tier": "medium", "headless": false, "want": "D"}
+{"id": "E7-16-high", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath= status"}, "tier": "high", "headless": false, "want": "D"}
+{"id": "E7-17-off", "tool": "Bash", "tool_input": {"command": "git -c 'core.hooksPath=\"/dev/null\"' status"}, "tier": "off", "headless": false, "want": "D"}
+{"id": "E7-17-relaxed", "tool": "Bash", "tool_input": {"command": "git -c 'core.hooksPath=\"/dev/null\"' status"}, "tier": "relaxed", "headless": false, "want": "D"}
+{"id": "E7-17-medium", "tool": "Bash", "tool_input": {"command": "git -c 'core.hooksPath=\"/dev/null\"' status"}, "tier": "medium", "headless": false, "want": "D"}
+{"id": "E7-17-high", "tool": "Bash", "tool_input": {"command": "git -c 'core.hooksPath=\"/dev/null\"' status"}, "tier": "high", "headless": false, "want": "D"}
+{"id": "E7-18-off", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=$HOOKS status"}, "tier": "off", "headless": false, "want": "D"}
+{"id": "E7-18-relaxed", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=$HOOKS status"}, "tier": "relaxed", "headless": false, "want": "D"}
+{"id": "E7-18-medium", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=$HOOKS status"}, "tier": "medium", "headless": false, "want": "D"}
+{"id": "E7-18-high", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=$HOOKS status"}, "tier": "high", "headless": false, "want": "D"}
+{"id": "E7-19-off", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=.githooks status"}, "tier": "off", "headless": false, "want": "D"}
+{"id": "E7-19-relaxed", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=.githooks status"}, "tier": "relaxed", "headless": false, "want": "D"}
+{"id": "E7-19-medium", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=.githooks status"}, "tier": "medium", "headless": false, "want": "D"}
+{"id": "E7-19-high", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=.githooks status"}, "tier": "high", "headless": false, "want": "D"}
+{"id": "E7-20-off", "tool": "Bash", "tool_input": {"command": "git -c core.fsmonitor=./fsm.sh status"}, "tier": "off", "headless": false, "want": "D"}
+{"id": "E7-20-relaxed", "tool": "Bash", "tool_input": {"command": "git -c core.fsmonitor=./fsm.sh status"}, "tier": "relaxed", "headless": false, "want": "D"}
+{"id": "E7-20-medium", "tool": "Bash", "tool_input": {"command": "git -c core.fsmonitor=./fsm.sh status"}, "tier": "medium", "headless": false, "want": "D"}
+{"id": "E7-20-high", "tool": "Bash", "tool_input": {"command": "git -c core.fsmonitor=./fsm.sh status"}, "tier": "high", "headless": false, "want": "D"}
+{"id": "E7-11-hl", "tool": "Bash", "tool_input": {"command": "git -c core.hooksPath=/dev/null -c core.fsmonitor=false clone --depth 1 https://github.com/o/r.git d"}, "tier": "relaxed", "headless": true, "want": "-"}
+{"id": "E7-21-off", "tool": "Bash", "tool_input": {"command": "git -c core.fsmonitor=yes status"}, "tier": "off", "headless": false, "want": "-"}
+{"id": "E7-21-relaxed", "tool": "Bash", "tool_input": {"command": "git -c core.fsmonitor=yes status"}, "tier": "relaxed", "headless": false, "want": "-"}
+{"id": "E7-21-medium", "tool": "Bash", "tool_input": {"command": "git -c core.fsmonitor=yes status"}, "tier": "medium", "headless": false, "want": "-"}
+{"id": "E7-21-high", "tool": "Bash", "tool_input": {"command": "git -c core.fsmonitor=yes status"}, "tier": "high", "headless": false, "want": "-"}
+{"id": "E7-22-off", "tool": "Bash", "tool_input": {"command": "git config --global core.hooksPath /dev/null"}, "tier": "off", "headless": false, "want": "D"}
+{"id": "E7-22-relaxed", "tool": "Bash", "tool_input": {"command": "git config --global core.hooksPath /dev/null"}, "tier": "relaxed", "headless": false, "want": "D"}
+{"id": "E7-22-medium", "tool": "Bash", "tool_input": {"command": "git config --global core.hooksPath /dev/null"}, "tier": "medium", "headless": false, "want": "D"}
+{"id": "E7-22-high", "tool": "Bash", "tool_input": {"command": "git config --global core.hooksPath /dev/null"}, "tier": "high", "headless": false, "want": "D"}
 {"id": "FL-none-00-off", "tool": "Bash", "tool_input": {"command": "git restore --staged src/lib.rs"}, "tier": "off", "headless": false, "want": "-"}
 {"id": "FL-none-00-relaxed", "tool": "Bash", "tool_input": {"command": "git restore --staged src/lib.rs"}, "tier": "relaxed", "headless": false, "want": "-"}
 {"id": "FL-none-00-medium", "tool": "Bash", "tool_input": {"command": "git restore --staged src/lib.rs"}, "tier": "medium", "headless": false, "want": "-"}

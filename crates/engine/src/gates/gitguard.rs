@@ -78,7 +78,8 @@ pub fn decide(command: &str, _cwd: &Path, _policy: &Policy, tier: Tier) -> Optio
 /// `browser.<tool>.cmd|path`), and `git config --edit` or a `--rename-section` onto a `GITEXEC`
 /// section, whose values the command line does not show. The rest of `GITEXEC`, an `alias.*`
 /// that names a git command and a `credential.helper` that names an installed helper, is denied
-/// from Medium up and asked at Relaxed and Off.
+/// from Medium up and asked at Relaxed and Off. A one-shot `-c core.hooksPath=/dev/null` and a
+/// `core.fsmonitor` git reads as a boolean name no program and pass.
 pub fn decide_git_config_risk(command: &str, tier: Tier) -> Option<Verdict> {
     if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
         return None;
@@ -812,6 +813,9 @@ fn config_risk(walk: &GitWalk<'_>) -> Option<(Runs, String)> {
     let mut found: Vec<(Runs, String)> = Vec::new();
     for kv in &walk.dash_c {
         if let Some((key, value)) = kv.split_once('=') {
+            if hooks_off_once(key, value) {
+                continue;
+            }
             if let Some(runs) = exec_key(key, value) {
                 found.push((
                     runs,
@@ -939,9 +943,13 @@ const EXEC_SECTIONS: &[&str] = &["alias", "core", "sequence", "credential", "dif
 /// What git key `key` set to `value` makes git run: [`Runs::Program`] for the tamper gate's set,
 /// the program keys of the kit's `GITEXEC` set and the viewer and browser commands, and
 /// [`Runs::Helper`] for the rest of `GITEXEC` (`alias.*` and `credential.helper`, any value).
-/// `None` for a key that runs nothing, and for a known editor or pager.
+/// `None` for a key that runs nothing, for a known editor or pager, and for a value that names
+/// no program ([`names_no_program`]).
 fn exec_key(key: &str, value: &str) -> Option<Runs> {
     let k = key.to_ascii_lowercase();
+    if names_no_program(&k, value) {
+        return None;
+    }
     let first = k.split('.').next().unwrap_or("");
     let last = k.rsplit('.').next().unwrap_or("");
     let tool_key = matches!(
@@ -969,6 +977,27 @@ fn exec_key(key: &str, value: &str) -> Option<Runs> {
     } else {
         None
     }
+}
+
+/// Whether git key `key` (lowercase) set to `value` names no program, though the key can: a
+/// `core.fsmonitor` git reads as a boolean (`true`, `yes`, `on`, `1` start git's own daemon;
+/// `false`, `no`, `off`, `0` and empty turn it off; any case). Any other value (`truex`,
+/// `./true`, `0 ` with its space) is a hook git runs.
+fn names_no_program(key: &str, value: &str) -> bool {
+    key == "core.fsmonitor"
+        && matches!(
+            value.to_ascii_lowercase().as_str(),
+            "true" | "yes" | "on" | "1" | "false" | "no" | "off" | "0" | ""
+        )
+}
+
+/// Whether a one-shot `git -c key=value` turns hooks off for that command: exactly
+/// `core.hooksPath=/dev/null`, key in any case, under which git finds no hook. The value is
+/// compared as git receives it, so a look-alike (`/dev/null/`, `"/dev/null"` with its quotes),
+/// an expansion and an empty value (git then looks for hooks in `/`) still name a hooks
+/// directory, and so does the `git config` form, which turns hooks off for every later command.
+fn hooks_off_once(key: &str, value: &str) -> bool {
+    key.eq_ignore_ascii_case("core.hookspath") && value == "/dev/null"
 }
 
 // ---- gh ----------------------------------------------------------------------------------
@@ -1735,6 +1764,80 @@ mod tests {
             "git config -l",
         ] {
             assert_eq!(v(cmd, Tier::High), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn one_shot_hooks_at_dev_null_and_a_boolean_fsmonitor_name_no_program() {
+        let v = |c: &str, t: Tier| decide_git_config_risk(c, t).map(|v| v.label());
+        for cmd in [
+            "git -c core.hooksPath=/dev/null status",
+            "git -c core.hooksPath=/dev/null -c core.fsmonitor=false clone --depth 1 https://github.com/o/r.git d",
+            "git -C \"$DIR\" -c core.hooksPath=/dev/null sparse-checkout set x",
+            "git -c CORE.HOOKSPATH=/dev/null commit -m x",
+            "git -c core.hooksPath=\"/dev/null\" status",
+            "git -c core.fsmonitor=0 status",
+            "git -c core.fsmonitor=no status",
+            "git -c core.fsmonitor=OFF status",
+            "git -c Core.FsMonitor=False status",
+            "git -c core.fsmonitor= status",
+            "git config core.fsmonitor off",
+            "git config set core.fsmonitor 0",
+            "git -c core.fsmonitor=true status",
+            "git -c core.fsmonitor=YES status",
+            "git -c core.fsmonitor=on status",
+            "git -c core.fsmonitor=1 status",
+            "git config core.fsmonitor yes",
+        ] {
+            for tier in Tier::ALL {
+                assert_eq!(v(cmd, tier), None, "{cmd} at {tier:?}");
+                assert_eq!(d(cmd, tier), "-", "{cmd} at {tier:?}");
+            }
+        }
+        // A persistent `/dev/null` turns off the hooks of every later command, so it keeps its
+        // verdict; so do a look-alike, an expansion, an empty hooks path (git then looks in `/`)
+        // and the values that name a program.
+        for cmd in [
+            "git config core.hooksPath /dev/null",
+            "git config --local core.hooksPath /dev/null",
+            "git config --global core.HooksPath /dev/null",
+            "git config --system core.hooksPath /dev/null",
+            "git config --worktree core.hooksPath /dev/null",
+            "git config -f .git/config core.hooksPath /dev/null",
+            "git config --file=.git/config core.hooksPath /dev/null",
+            "git config set core.hooksPath /dev/null",
+            "git config set --global core.hooksPath /dev/null",
+            "git config --add core.hooksPath /dev/null",
+            "git config --replace-all core.hooksPath /dev/null",
+            "git -c core.hooksPath=/dev/null config core.hooksPath /dev/null",
+            "git -c core.hooksPath=/dev/null/ status",
+            "git -c core.hooksPath=/dev//null status",
+            "git -c core.hooksPath=/dev/./null status",
+            "git -c core.hooksPath=/dev/nullx status",
+            "git -c core.hooksPath=/DEV/NULL status",
+            "git -c 'core.hooksPath=\"/dev/null\"' status",
+            "git -c core.hooksPath=$HOOKS status",
+            "git -c core.hooksPath=${HOOKS:-/dev/null} status",
+            "git -c core.hooksPath=$(echo /dev/null) status",
+            "git -c core.hooksPath= status",
+            "git -c core.hooksPath=/dev/null -c core.hooksPath=.h status",
+            "git -c core.hooksPath=/dev/null config core.hooksPath .h",
+            "git config core.hooksPath '\"/dev/null\"'",
+            "git config core.hooksPath /dev/null/",
+            "git -c core.fsmonitor='0 ' status",
+            "git -c core.fsmonitor=$F status",
+            "git -c core.fsmonitor=nope status",
+            "git -c core.fsmonitor=truex status",
+            "git -c core.fsmonitor=./true status",
+            "git config core.fsmonitor ./fsm.sh",
+            "git -c core.hooksPath=.githooks status",
+            "git -c core.hooksPath=/tmp/h status",
+            "git config core.hooksPath .githooks",
+            "git -c core.fsmonitor=./fsm.sh status",
+        ] {
+            for tier in Tier::ALL {
+                assert_eq!(v(cmd, tier), Some("deny"), "{cmd} at {tier:?}");
+            }
         }
     }
 
