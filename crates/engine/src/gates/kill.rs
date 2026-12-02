@@ -7,14 +7,15 @@
 //! | What | Off | Relaxed | Medium | High |
 //! |---|---|---|---|---|
 //! | `kill` of PID -1 (`kill -9 -1`, `kill -KILL -1`, `kill -- -1`), `killall5` | deny | deny | deny | deny |
-//! | `pkill` or `killall` of a coding agent (`claude`, `codex`, `opencode`, `orca`, any case), or `kill` of the PIDs `pgrep`/`pidof` find for one | deny | deny | deny | deny |
+//! | `pkill` or `killall` of a coding agent (`claude`, `codex`, `opencode`, `orca` or an install name, any case, as a word or path part: [`named_agent`]), or `kill` of the PIDs `pgrep`/`pidof` find for one | deny | deny | deny | deny |
 //! | `pkill` or `killall` that selects every process: a pattern that matches any name (`.`, `.*`, `''`), `pkill -v` (all but the match), or a user, group, session or terminal with no pattern (`pkill -u "$USER"`, `killall -u me`) | deny | deny | deny | deny |
 //!
 //! Signal 0, which only checks that a process exists, and the list options (`kill -l`) are not a
 //! kill. Positions come from [`shell::parse`], so a commit message naming `pkill claude` is data.
 //!
 //! Known misses: a PID or pattern held in a variable or read from a file, a PID piped in
-//! (`pgrep claude | xargs kill`), and a kill from a script file.
+//! (`pgrep claude | xargs kill`), a kill from a script file, and a `pkill -f` regular
+//! expression that reaches an agent without spelling its name as a word (`[c]laude`).
 
 use std::path::Path;
 
@@ -24,8 +25,26 @@ use crate::gates::bash::MAX_PARSE_BYTES;
 use crate::policy::tier::Tier;
 use crate::policy::Policy;
 
-/// Coding agents whose processes a name pattern may not target (a substring, any case).
-const AGENTS: &[&str] = &["claude", "codex", "opencode", "orca"];
+/// Coding agents whose processes a name pattern may not target, and the package names their
+/// installs run under (`node_modules/@anthropic-ai/claude-code/cli.js`, the Agent SDKs,
+/// `node_modules/opencode-ai/bin/opencode`). Matched as whole words ([`named_agent`]).
+const AGENTS: &[&str] = &[
+    "claude",
+    "claude-code",
+    "claude-agent-sdk",
+    "codex",
+    "codex-sdk",
+    "opencode",
+    "opencode-ai",
+    "orca",
+];
+
+/// The platform words of an agent's per-platform binary or package name
+/// (`codex-aarch64-apple-darwin`, `opencode-linux-x64-baseline`).
+const PLATFORM_WORDS: &[&str] = &[
+    "darwin", "linux", "windows", "win32", "apple", "pc", "unknown", "gnu", "musl", "msvc",
+    "x86_64", "x64", "aarch64", "arm64", "baseline",
+];
 
 /// `pkill` options that take a value (procps and BSD), short and long.
 const PKILL_VALUE: &[&str] = &[
@@ -372,10 +391,7 @@ fn killall_why(args: &[Word]) -> Option<String> {
 /// pattern that matches every name, or a whole user, group, session or terminal with no
 /// pattern.
 fn broad_pattern(program: &str, patterns: &[&str], broad_selector: bool) -> Option<String> {
-    if let Some(agent) = patterns.iter().find_map(|p| {
-        let lower = p.to_ascii_lowercase();
-        AGENTS.iter().find(|a| lower.contains(*a))
-    }) {
+    if let Some(agent) = patterns.iter().find_map(|p| named_agent(p)) {
         return Some(format!(
             "runs {program} on {agent}, a coding agent's own processes"
         ));
@@ -399,14 +415,99 @@ fn matches_everything(pattern: &str) -> bool {
 
 /// Whether a `killall` name (an exact program name) is a coding agent's.
 fn names_agent(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    AGENTS.iter().any(|a| lower.contains(a))
+    named_agent(name).is_some()
 }
 
 /// Whether a dynamic `kill` argument finds a coding agent's PIDs (`$(pgrep -f claude)`).
 fn finds_agent(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    (lower.contains("pgrep") || lower.contains("pidof")) && AGENTS.iter().any(|a| lower.contains(a))
+    (lower.contains("pgrep") || lower.contains("pidof")) && named_agent(text).is_some()
+}
+
+/// The coding agent a process name or pattern names, if any: one of its words, split at `/`,
+/// `.` (not one inside a version number), white space and regular-expression symbols and
+/// compared in any case, is in [`AGENTS`], alone or with a dotted version or platform suffix
+/// (`claude-code-2.1.300-darwin-arm64`, `codex-aarch64-apple-darwin`). A word that only
+/// contains an agent's name (`myclaudeproj`, `orca-whirlpools-keeper`, `orca_keeper`,
+/// `claude-501`) is not one. A backslash escape is read as the regular expression reads it:
+/// `\b`, `\s`, `\<` and the other class and boundary escapes split words, any other escaped
+/// character is itself. The words are also read with each `?`- or `*`-quantified character
+/// left out, as when it matches nothing (`claudes?`, `clau.*de`).
+fn named_agent(pattern: &str) -> Option<&'static str> {
+    let mut text: Vec<char> = Vec::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('b' | 'B' | 's' | 'S' | 'w' | 'W' | 'd' | 'D' | '<' | '>' | '`' | '\'') => {
+                    text.push(' ')
+                }
+                Some(e) => text.push(e.to_ascii_lowercase()),
+                None => {}
+            },
+            _ => text.push(c.to_ascii_lowercase()),
+        }
+    }
+    let mut shortest: Vec<char> = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(&c) = text.get(i) {
+        if matches!(text.get(i + 1), Some('?' | '*')) {
+            i += 2;
+        } else {
+            shortest.push(c);
+            i += 1;
+        }
+    }
+    [text, shortest]
+        .iter()
+        .find_map(|t| words(t).iter().find_map(|w| agent_word(w)))
+}
+
+/// The words of `text`: runs of letters, digits, `-` and `_`, and a `.` between two digits,
+/// with leading and trailing `-` and `_` taken off.
+fn words(text: &[char]) -> Vec<String> {
+    let digit_at = |i: Option<usize>| {
+        i.and_then(|i| text.get(i))
+            .is_some_and(|c: &char| c.is_ascii_digit())
+    };
+    let spaced: String = text
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let version_dot = c == '.' && digit_at(i.checked_sub(1)) && digit_at(Some(i + 1));
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || version_dot {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    spaced
+        .split_whitespace()
+        .map(|w| w.trim_matches(['-', '_']).to_string())
+        .collect()
+}
+
+/// The [`AGENTS`] entry `word` is, alone or followed by `-` and dotted version numbers or
+/// platform words.
+fn agent_word(word: &str) -> Option<&'static str> {
+    let version = |part: &str| {
+        part.contains('.')
+            && part
+                .split('.')
+                .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    };
+    AGENTS.iter().copied().find(|agent| {
+        word == *agent
+            || word
+                .strip_prefix(agent)
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(|suffix| {
+                    suffix
+                        .split('-')
+                        .all(|part| PLATFORM_WORDS.contains(&part) || version(part))
+                })
+    })
 }
 
 /// Whether `spec` (an option without its dash) names a signal: a number, or an upper-case name
@@ -575,6 +676,63 @@ mod tests {
             "skill check",
         ] {
             assert_eq!(v(cmd), "-", "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_word_or_path_that_only_contains_an_agent_name_is_silent() {
+        for cmd in [
+            "pkill -f orca-whirlpools-keeper",
+            "killall orca-whirlpools-keeper",
+            "pkill -f orca-so/whirlpools",
+            "pkill -f orca_keeper",
+            "pkill -f 'orca\\-keeper'",
+            "killall OrcaSlicer",
+            "pkill -f claude-code-router",
+            "pkill -f /private/tmp/claude-501/proj/scratchpad/server.js",
+            "pkill -f /Users/me/dev/myclaudeproj/.anchor/test-ledger",
+            "pkill -9 -f 'solana-test-validator --ledger /Users/me/dev/myclaudeproj/.anchor/test-ledger'",
+            "kill $(pgrep -f orca-whirlpools-keeper)",
+            "kill -9 $(pgrep -f /Users/me/dev/myclaudeproj/.anchor/test-ledger)",
+        ] {
+            assert_eq!(v(cmd), "-", "{cmd}");
+        }
+    }
+
+    #[test]
+    fn an_agent_named_by_a_word_a_path_part_or_an_install_name_is_denied() {
+        for cmd in [
+            "pkill claude",
+            "pkill -f claude",
+            "killall codex",
+            "pkill opencode",
+            "pkill -f 'node .*claude'",
+            "pkill -f ~/.local/bin/claude",
+            "pkill -f /Users/me/.local/share/claude/versions/2.1.300",
+            "pkill -f /opt/homebrew/Caskroom/claude-code/2.1.330/claude",
+            "pkill -f claude-code",
+            "pkill -f @anthropic-ai/claude-code/cli.js",
+            "pkill -f /opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+            "pkill -f anthropic.claude-code-2.1.300-darwin-arm64",
+            "pkill -f claude-agent-sdk/cli.js",
+            "pkill -f codex-aarch64-apple-darwin",
+            "pkill -f @openai/codex-sdk",
+            "pkill -f opencode-ai",
+            "pkill -f opencode-linux-x64-baseline",
+            "pkill -f /Users/me/dev/myclaudeproj/orca",
+            "pkill -f '\\bclaude\\b'",
+            "pkill -f '\\<codex\\>'",
+            "pkill -f 'node\\sclaude'",
+            "pkill -f 'cl\\aude'",
+            "pkill -f 'claude|codex'",
+            "pkill -f 'claudes?'",
+            "pkill -f 'clau.*de'",
+            "pkill -f '^opencode$'",
+            "pkill -f 'Claude Helper'",
+            "kill $(pgrep -f claude-code)",
+            "kill -9 $(pgrep -f /Users/me/.local/bin/claude)",
+        ] {
+            assert_eq!(v(cmd), "D", "{cmd}");
         }
     }
 
