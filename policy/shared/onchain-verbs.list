@@ -7,9 +7,9 @@
 #   argv:    tokens after wrapper normalisation. Literal tokens and * (exactly one token)
 #            match in order from the program name; [--flag] = that flag present anywhere
 #            after the verb. A row matches a command that starts with its tokens.
-# irreversible net: deny on mainnet or any cluster not positively identified as
-# localnet/devnet (testnet and Unknown included), ask on identified localnet/devnet; never
-# relaxed by grant, tier, repo or env. A consumer without a cluster resolver denies.
+# irreversible net: deny on mainnet or any cluster not positively identified as localnet,
+# devnet or testnet (Unknown included), ask on an identified localnet, devnet or testnet;
+# never relaxed by grant, tier, repo or env. A consumer without a cluster resolver denies.
 # irreversible any: default-wallet destruction (solana-keygen new|recover with --force and
 # no -o, or -o naming the default wallet / CLI keypair_path): deny on every cluster.
 # recoverable net: plugin semantics (caps, grants, mainnet/Unknown ask, High deny).

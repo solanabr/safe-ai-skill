@@ -10,7 +10,7 @@ solana-ai-kit ([ai-kit#264](https://github.com/solanabr/ai-kit/issues/264)) and 
 |---|---|
 | solana-ai-kit | The OS sandbox (filesystem denies, `deniedDomains` at the syscall), permission rules, tier selection and regeneration (`/firewall`, `.claude/security.json`), and its own hooks for git, publish, fetch-and-execute and `gh`. This plugin now carries hook-level counterparts for the git and `gh`, fetch-and-execute and MCP tool-name rules (below), kept as defence in depth; the publish gate is not covered here |
 | safe-ai-skill | Solana-semantic gates (cluster, amounts, irreversible and authority actions, mainnet, grants); secrets for plugin-only users (key material and home stores hard-denied; project `.env` reads and writes by tier, as the kit does; the `env` CLI, varlock and redaction); supply chain (scan, pins, Skill/slash deny, no moves); the tier as an **input**; a best-effort exfil tripwire ([#19](https://github.com/solanabr/safe-ai-skill/issues/19)) and the git and `gh`, tamper, download-and-run, env-dump, encoded-command and MCP tool-name gates (see [Tripwire gates by tier](#tripwire-gates-by-tier)); a settings manager that writes the sandbox and permission block ([`firewall`](#settings-manager)) |
-| Shared | Versioned list files in `policy/shared/` (`credentials.list`, `exfil-hosts.list`, `onchain-verbs.list`), a conformance corpus and one headless rule |
+| Shared | Versioned list files in `policy/shared/` (`credentials.list`, `exfil-hosts.list`, `onchain-verbs.list`) and a conformance corpus. Only this plugin reads them today: the kit keeps its own copies and has no corpus runner. The two layers' headless rules differ (see [Headless](#headless)) |
 
 Defence in depth is kept only where the mechanisms differ (a hook against a syscall, a Rust parser against an awk one). The plugin does not reimplement sandbox semantics and does not promise what only a sandbox can do.
 
@@ -572,13 +572,15 @@ safe-ai-skill firewall check
 
 ## Headless
 
-One rule, shared with the kit.
+This plugin's rule. solana-ai-kit's guards use a different one today (the last paragraph of this section).
 
-1. Headless is on when any of these holds: `SAFE_AI_SKILL_HEADLESS` or `KIT_FIREWALL_HEADLESS` is `1` or `true`; any of `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `JENKINS_URL` is set and not `0` or `false`. Any signal turns it on; **nothing turns it off**, because a repo's settings `env` can set these signals. (The shared rule also names an unreadable `/dev/tty`; the engine does not use that signal, because hook processes never have a terminal, so a plain `claude -p` run without one of these variables is not detected as headless by this plugin.)
+1. Headless is on when any of these holds: `SAFE_AI_SKILL_HEADLESS` or `KIT_FIREWALL_HEADLESS` is `1` or `true`; any of `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `JENKINS_URL` is set and not `0` or `false`. Any signal turns it on; **nothing turns it off**, because a repo's settings `env` can set these signals. (An unreadable `/dev/tty` is a signal the engine does not use, because hook processes never have a terminal, so a plain `claude -p` run without one of these variables is not detected as headless by this plugin.)
 2. When headless, **every `ask` becomes a `deny`** (irreversible actions on a devnet, value-moving actions on mainnet, hard-guard asks, opaque commands, MCP asks), with the reason "approve interactively, or run it yourself".
 3. The only thing that passes is a grant you confirmed interactively beforehand, for grantable Class C scopes, below High.
 4. Env escapes (`CONFIRM_MAINNET`, `CONFIRM_*`, anything repo-settable) are ignored. No `defer`, ever. Nothing can be confirmed in a headless session.
 5. A Relaxed localnet deploy passes headless (it has no opinion), and so does an inline JSON-RPC POST to a known Solana RPC host below High. Any other inline `curl`/`wget` POST asks, so such a call is denied under CI.
+
+**The kit's rule differs.** solana-ai-kit's guards also take `CLAUDE_CODE_SESSION_ATTENDED=0`, an `sdk-*` `CLAUDE_CODE_ENTRYPOINT` and more CI variables as headless, let `KIT_FIREWALL_HEADLESS=0` force an interactive session, make most asks silent when headless instead of denying them, and let `CONFIRM_MAINNET=1` and `CONFIRM_PUBLISH=1` through. This plugin reads none of these escapes, and nothing turns its headless rule off.
 
 ## Known holes
 
@@ -613,7 +615,7 @@ Three line-oriented files at the root of this repository in `policy/shared/`, pl
 - **Provenance:** seeded once from the kit's `firewall.sh` at ai-kit `42755ab` (rule set 7) plus this plugin's lists. From then on `policy/shared/` is the source. Contract 1.1.0 added the cloud and infrastructure CLI token stores to `credentials.list`. The plugin's exfil tripwire reads `exfil-hosts.list` (#19). The kit does not vendor these files yet: its `firewall.sh` and hooks still carry their own copies, which nothing keeps in step with this directory.
 - **Integrity:** `MANIFEST` carries the contract version and a count and sha256 per file. The engine embeds the lists at build (`include_str!`) from its own copy in `crates/engine/policy/shared/`, so the published crate builds on its own. `policy/shared/` stays the source: `scripts/check-shared-lists.sh` (CI) fails unless the copy is byte-identical, and a test pins the embedded bytes to `policy/shared/*`. A list that fails to parse at runtime makes the gates that depend on it hard-guard `ask` (fail closed).
 - **Extension:** you can union entries in (`secrets.key_material_extra_globs`, and `secrets.exfil_hosts_extra` for the exfil tripwire (ignored at Off), in user or repo policy); nothing removes an entry.
-- **Versioning:** MAJOR when an entry is removed or semantics loosen, MINOR when entries are added, PATCH for comments. The plan is for the kit to vendor the files at a pinned commit (the same commit as its plugin pin) and diff them in CI; it doesn't yet. SessionStart prints `contract <version> <manifest sha[:12]>` and, when a vendored `PIN` is present, reports a mismatch (informational, never a policy input).
+- **Versioning:** MAJOR when an entry is removed or semantics loosen, MINOR when entries are added, PATCH for comments (contract 1.2.1 corrected the list headers that said the kit vendors them). The plan is for the kit to vendor the files at a pinned commit (the same commit as its plugin pin) and diff them in CI; it doesn't yet. SessionStart prints `contract <version> <manifest sha[:12]>`; nothing reads a vendored `PIN` yet.
 - **Corpus:** `policy/shared/corpus/*.jsonl` holds the conformance cases both parsers run; changing an expectation needs both owners.
 
 ## See also

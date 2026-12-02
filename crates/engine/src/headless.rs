@@ -1,4 +1,7 @@
-//! The headless rule, identical on the kit's side.
+//! The headless rule. solana-ai-kit's guards use a different one today (docs/tiers.md,
+//! Headless): they also read `CLAUDE_CODE_SESSION_ATTENDED` and `CLAUDE_CODE_ENTRYPOINT`, let
+//! `KIT_FIREWALL_HEADLESS=0` force an interactive session, make most asks silent rather than
+//! denied, and honour `CONFIRM_MAINNET` and `CONFIRM_PUBLISH`.
 //!
 //! Headless = any of: `SAFE_AI_SKILL_HEADLESS` or `KIT_FIREWALL_HEADLESS` = `1|true`; any of
 //! `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `JENKINS_URL` set (non-empty) and not

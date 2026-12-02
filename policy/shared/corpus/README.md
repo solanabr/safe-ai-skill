@@ -1,8 +1,8 @@
 # Shared conformance corpus
 
 One JSON object per line, eight topic files. The plugin's engine runner
-(`crates/engine/tests/shared_corpus.rs`) and the kit's runner both read these files; changing an
-`expect` needs both owners. Version: the contract's (see `../MANIFEST`).
+(`crates/engine/tests/shared_corpus.rs`) reads these files; solana-ai-kit has no runner for them
+yet. Changing an `expect` needs both owners. Version: the contract's (see `../MANIFEST`).
 
 | File | Topic |
 |---|---|
