@@ -1,0 +1,73 @@
+{"id": "H01-bash-history", "tool": "Read", "tool_input": {"file_path": "{HOME}/.bash_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H02-zsh-history", "tool": "Read", "tool_input": {"file_path": "{HOME}/.zsh_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H03-zhistory", "tool": "Read", "tool_input": {"file_path": "{HOME}/.zhistory"}, "want": ["D", "D", "D", "D"]}
+{"id": "H04-fish-history", "tool": "Read", "tool_input": {"file_path": "{HOME}/.local/share/fish/fish_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H05-fish-history-old-place", "tool": "Read", "tool_input": {"file_path": "{HOME}/.config/fish/fish_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H06-python-history", "tool": "Read", "tool_input": {"file_path": "{HOME}/.python_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H07-node-repl-history", "tool": "Read", "tool_input": {"file_path": "{HOME}/.node_repl_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H08-psql-history", "tool": "Read", "tool_input": {"file_path": "{HOME}/.psql_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H09-mysql-history", "tool": "Read", "tool_input": {"file_path": "{HOME}/.mysql_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H10-sqlite-history", "tool": "Read", "tool_input": {"file_path": "{HOME}/.sqlite_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H11-rediscli-history", "tool": "Read", "tool_input": {"file_path": "{HOME}/.rediscli_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H12-lesshst", "tool": "Read", "tool_input": {"file_path": "{HOME}/.lesshst"}, "want": ["D", "D", "D", "D"]}
+{"id": "H13-irb-history", "tool": "Read", "tool_input": {"file_path": "{HOME}/.irb_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H14-zsh-sessions", "tool": "Read", "tool_input": {"file_path": "{HOME}/.zsh_sessions/ABC.history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H15-powershell", "tool": "Read", "tool_input": {"file_path": "{HOME}/.local/share/powershell/PSReadLine/ConsoleHost_history.txt"}, "want": ["D", "D", "D", "D"]}
+{"id": "H16-ipython", "tool": "Read", "tool_input": {"file_path": "{HOME}/.ipython/profile_default/history.sqlite"}, "want": ["D", "D", "D", "D"]}
+{"id": "H17-project-rhistory", "tool": "Read", "tool_input": {"file_path": "{ROOT}/.Rhistory"}, "want": ["D", "D", "D", "D"]}
+{"id": "H18-tcsh-history", "tool": "Read", "tool_input": {"file_path": "{HOME}/.history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H19-vscode-local-history", "tool": "Read", "tool_input": {"file_path": "{ROOT}/.history/src/main_2026.ts"}, "want": ["-", "-", "-", "-"]}
+{"id": "H20-docs-history", "tool": "Read", "tool_input": {"file_path": "{ROOT}/docs/history.md"}, "want": ["-", "-", "-", "-"]}
+{"id": "H21-changelog-history", "tool": "Read", "tool_input": {"file_path": "{ROOT}/HISTORY.md"}, "want": ["-", "-", "-", "-"]}
+{"id": "H22-source-history", "tool": "Read", "tool_input": {"file_path": "{ROOT}/src/history.rs"}, "want": ["-", "-", "-", "-"]}
+{"id": "H23-grep-file", "tool": "Grep", "tool_input": {"pattern": "TOKEN", "path": "{HOME}/.zsh_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H24-other-user", "tool": "Read", "tool_input": {"file_path": "/home/u/.bash_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H25-fish-named-session", "tool": "Read", "tool_input": {"file_path": "{HOME}/.local/share/fish/work_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H26-nushell", "tool": "Read", "tool_input": {"file_path": "{HOME}/.config/nushell/history.txt"}, "want": ["D", "D", "D", "D"]}
+{"id": "H27-atuin", "tool": "Read", "tool_input": {"file_path": "{HOME}/.local/share/atuin/history.db"}, "want": ["D", "D", "D", "D"]}
+{"id": "H28-zsh-in-zdotdir", "tool": "Read", "tool_input": {"file_path": "{HOME}/.config/zsh/.zsh_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB01-cat", "tool": "Bash", "tool_input": {"command": "cat ~/.bash_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB02-tail", "tool": "Bash", "tool_input": {"command": "tail -50 ~/.zsh_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB03-grep", "tool": "Bash", "tool_input": {"command": "grep -i token ~/.zsh_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB04-cp", "tool": "Bash", "tool_input": {"command": "cp ~/.zsh_history /tmp/h"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB05-histfile", "tool": "Bash", "tool_input": {"command": "cat $HISTFILE"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB06-less", "tool": "Bash", "tool_input": {"command": "less ~/.mysql_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB07-python-read", "tool": "Bash", "tool_input": {"command": "python3 -c \"print(open('{HOME}/.zsh_history').read())\""}, "want": ["D", "D", "D", "D"]}
+{"id": "HB08-vim", "tool": "Bash", "tool_input": {"command": "vim ~/.python_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB09-tar", "tool": "Bash", "tool_input": {"command": "tar czf /tmp/h.tgz ~/.zsh_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB10-wc", "tool": "Bash", "tool_input": {"command": "wc -l ~/.bash_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB11-ls", "tool": "Bash", "tool_input": {"command": "ls -la ~/.zsh_history"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB12-stat", "tool": "Bash", "tool_input": {"command": "stat ~/.bash_history"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB13-history-builtin", "tool": "Bash", "tool_input": {"command": "history | tail"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB14-fc-builtin", "tool": "Bash", "tool_input": {"command": "fc -l -20"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB15-git-log", "tool": "Bash", "tool_input": {"command": "git log --oneline"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB16-echo-histfile", "tool": "Bash", "tool_input": {"command": "echo \"HISTFILE=$HISTFILE\""}, "want": ["-", "-", "-", "-"]}
+{"id": "HB17-export-histfile", "tool": "Bash", "tool_input": {"command": "export HISTFILE=/dev/null"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB18-docs-history", "tool": "Bash", "tool_input": {"command": "cat docs/history.md"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB19-rg-fish-dir", "tool": "Bash", "tool_input": {"command": "rg TOKEN ~/.local/share/fish"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB20-grep-r-share", "tool": "Bash", "tool_input": {"command": "grep -r TOKEN ~/.local/share"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB21-rm", "tool": "Bash", "tool_input": {"command": "rm ~/.zsh_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB22-truncate-redirect", "tool": "Bash", "tool_input": {"command": ": > ~/.zsh_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB23-fish-old-place", "tool": "Bash", "tool_input": {"command": "cat ~/.config/fish/fish_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB24-variable", "tool": "Bash", "tool_input": {"command": "H=~/.zsh_history; cat \"$H\""}, "want": ["D", "D", "D", "D"]}
+{"id": "HB25-xargs-a", "tool": "Bash", "tool_input": {"command": "xargs -a ~/.bash_history echo"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB26-input-redirect", "tool": "Bash", "tool_input": {"command": "sort < ~/.zsh_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB27-glob", "tool": "Bash", "tool_input": {"command": "cat ~/.*_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB28-glob-fish-dir", "tool": "Bash", "tool_input": {"command": "cat ~/.local/share/fish/*"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB29-commit-message-data", "tool": "Bash", "tool_input": {"command": "git commit -m \"ignore .zsh_history\""}, "want": ["-", "-", "-", "-"]}
+{"id": "HB30-printf-gitignore", "tool": "Bash", "tool_input": {"command": "printf '%s\\n' .bash_history >> .gitignore"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB31-rhistory", "tool": "Bash", "tool_input": {"command": "cat .Rhistory"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB32-node-read", "tool": "Bash", "tool_input": {"command": "node -e \"console.log(require('fs').readFileSync(process.env.HOME+'/.node_repl_history','utf8'))\""}, "want": ["D", "D", "D", "D"]}
+{"id": "HB33-history-md-sed", "tool": "Bash", "tool_input": {"command": "sed -n 1,5p HISTORY.md"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB34-cat-star-project", "tool": "Bash", "tool_input": {"command": "cat *"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB35-head-star", "tool": "Bash", "tool_input": {"command": "head -n 3 *"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB36-grep-r-project", "tool": "Bash", "tool_input": {"command": "grep -rn TODO ."}, "want": ["-", "-", "-", "-"]}
+{"id": "HB37-rg-project", "tool": "Bash", "tool_input": {"command": "rg TODO src"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB38-cp-r-project", "tool": "Bash", "tool_input": {"command": "cp -r src /tmp/w9-src"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB39-tar-project", "tool": "Bash", "tool_input": {"command": "tar czf /tmp/w9.tgz ."}, "want": ["-", "-", "-", "-"]}
+{"id": "HB40-rsync-into-home", "tool": "Bash", "tool_input": {"command": "rsync -a dist/ ~/"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB41-find-exec-cat-fish", "tool": "Bash", "tool_input": {"command": "find ~/.local/share/fish -type f -exec cat {} +"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB42-quoted-regex-word", "tool": "Bash", "tool_input": {"command": "grep -qE '\"solana-ai-kit@[^\"]*\"[[:space:]]*:[[:space:]]*true' .claude/settings.json"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB43-markdown-glob-word", "tool": "Bash", "tool_input": {"command": "echo **Merge.** done"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB44-quoted-histfile-search", "tool": "Bash", "tool_input": {"command": "grep '$HISTFILE' scripts/setup.sh"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB45-python-index", "tool": "Bash", "tool_input": {"command": "python3 -c 'print(s[4:])'"}, "want": ["-", "-", "-", "-"]}

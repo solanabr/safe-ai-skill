@@ -998,6 +998,7 @@ fn file_write_decision(
         wallet::decide_file(tool_input, cwd, effective, tier),
         envwrite::decide_file(tool_input, cwd, effective, tier),
         tamper::decide_file_content(tool_input, cwd, effective, tier),
+        safe_ai_skill::gates::sshdir::decide_file(tool_input, cwd, effective, tier),
     ]);
     join_tier(tier_verdict, decision, GateMeta::new(Scope::Other, true)).0
 }
@@ -1058,6 +1059,7 @@ fn strictest_verdict_of(
         wallet::decide_file(Some(file), cwd, effective, tier),
         envwrite::decide_file(Some(file), cwd, effective, tier),
         tamper::decide_file_content(Some(file), cwd, effective, tier),
+        safe_ai_skill::gates::sshdir::decide_file(Some(file), cwd, effective, tier),
     ])
 }
 

@@ -64,12 +64,17 @@ Per Claude Code's hooks documentation, the reason of a `deny` is shown to the mo
 | | Transfers, swaps, deploys and authority changes (`solana`, `spl-token`, `anchor`) | Asks (denied at High on mainnet), with spend caps and time-boxed grants for transfers, swaps and deploys |
 | | [MCP tools that move value](docs/tiers.md#mcp-calls) (`transfer`, `swap`, `stake`, `mint`, …) | Asks on any connected MCP (denied at High) |
 | **Secrets** | [Keys and credential stores](docs/tiers.md#key-material-and-home-credential-stores): `~/.ssh`, `~/.aws`, keychains, wallets, Solana keypairs, Claude Code transcripts | Read denied at every tier |
+| | [Shell and REPL history](docs/tiers.md#shell-and-repl-history): `~/.zsh_history`, `~/.bash_history`, fish, `.python_history`, `.psql_history`, … | Read denied at every tier |
 | | [Project `.env` files](docs/tiers.md#project-env-files) | Follow the tier (denied at High); `.env.production` is denied from Relaxed. `safe-ai-skill env` lets the agent work with keys, never values |
 | | Tool output and prompts | Keys, seed phrases, PEM blocks and tokens are redacted from successful Bash, Read, Grep and MCP results. A prompt that pastes a private key or seed phrase is blocked |
 | | [Environment dumps](docs/tiers.md#environment-dumps): `/proc/*/environ`, `echo $SECRET` | Denied; `printenv` runs with secret values blanked |
 | | [Key files git would commit](docs/tiers.md#key-file-hygiene) | Listed at session start; `git add` of one asks (denied from Medium) |
 | | [Exfiltration](docs/tiers.md#exfiltration-tripwire) | Request-bin, tunnel and paste hosts are denied from Relaxed; a key or env file sent by path is denied; an inline `curl` or `wget` POST to another host asks |
 | **Repo and machine** | [Destructive git](docs/tiers.md#git-and-gh-guard): `reset --hard`, `clean`, `push --mirror`, `reflog expire` | Denied at every tier. Force push and `gh pr merge` ask from Medium (denied at High) |
+| | [Catastrophic deletes](docs/tiers.md#catastrophic-deletes): `rm -rf` of `/`, `~`, a folder in your home, the project or `.git`; `find ~ -delete` | Denied at every tier; `node_modules`, build folders and caches are not gated |
+| | [Writes to `~/.ssh`](docs/tiers.md#writes-to-ssh): `authorized_keys`, `config`, `rc`, keys | Denied at every tier; `known_hosts` stays writable |
+| | [Publishing](docs/tiers.md#publish): `npm publish`, `cargo publish`, `twine upload`, `gem push`, … | Asks (denied from Medium); a dry run is not gated |
+| | [Container volumes](docs/tiers.md#container-volume-cleanup): `docker system prune --volumes`, `docker volume prune` | Asks (denied from Medium); one project's `compose down -v` asks only at Medium (denied at High) |
 | | [Download-and-run](docs/tiers.md#download-and-run): `curl \| sh`, a one-shot `npx` or `uvx` of an undeclared package | Asks (denied at High) |
 | | [Encoded commands](docs/tiers.md#encoded-commands): `base64 -d \| sh`, hex `printf`, `$'…'` | Decoded and judged like the plain command; one that can't be decoded asks |
 | | [Privileged containers](docs/tiers.md#container-privilege-guard) and host mounts | Asks (denied at High) |

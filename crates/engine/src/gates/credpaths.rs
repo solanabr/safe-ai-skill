@@ -857,6 +857,7 @@ pub fn grep_exclusions_as(dir: &Path, given: &Path) -> Vec<String> {
     if !foreign && !touches_home(dir) {
         return globs;
     }
+    globs.extend(crate::gates::history::grep_globs());
     for entry in all.iter().filter(|e| !e.exception) {
         for glob in exclusion_globs(entry) {
             push(glob, &mut globs);

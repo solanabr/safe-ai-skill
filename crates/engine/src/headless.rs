@@ -361,6 +361,34 @@ pub fn tty_probe() -> Option<bool> {
     Some(std::fs::File::open(path).is_ok())
 }
 
+/// A confirmation a headless run might carry for one kind of ask, under the variable
+/// solana-ai-kit's guards read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Escape {
+    /// `CONFIRM_PUBLISH`: a publish to a package registry.
+    Publish,
+    /// `CONFIRM_MAINNET`: a mainnet write.
+    Mainnet,
+}
+
+impl Escape {
+    /// The variable that would carry it.
+    pub fn var(self) -> &'static str {
+        match self {
+            Escape::Publish => "CONFIRM_PUBLISH",
+            Escape::Mainnet => "CONFIRM_MAINNET",
+        }
+    }
+}
+
+/// Whether a headless session's `escape` lets its ask through instead of the deny [`apply`]
+/// makes of it. Always `false`: no env escape is read (module docs). It is the one place a
+/// gate asks, so turning an escape on is a change here alone.
+pub fn escape_granted(escape: Escape) -> bool {
+    let _ = escape.var();
+    false
+}
+
 /// The headless post-processor: an `ask` becomes a `deny` (same reason plus
 /// [`HEADLESS_SUFFIX`]); everything else passes unchanged.
 pub fn apply(decision: Decision, headless: bool) -> Decision {

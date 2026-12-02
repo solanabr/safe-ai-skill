@@ -138,6 +138,9 @@ pub fn classify(
             found.tier(wallet::decide_file(tool_input, cwd, policy, tier));
             found.tier(envwrite::decide_file(tool_input, cwd, policy, tier));
             found.tier(tamper::decide_file_content(tool_input, cwd, policy, tier));
+            found.tier(crate::gates::sshdir::decide_file(
+                tool_input, cwd, policy, tier,
+            ));
         }
     }
     found.class()

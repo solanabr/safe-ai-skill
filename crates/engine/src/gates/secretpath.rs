@@ -78,6 +78,9 @@ pub fn classify_with_homes(path: &str, homes: &[String]) -> Class {
     if crate::gates::credpaths::is_credential(Path::new(&full)) {
         return Class::HardDeny("credential store");
     }
+    if crate::gates::history::is_history(&full, homes) {
+        return Class::HardDeny(crate::gates::history::CLASS);
+    }
     if let Some(class) = tree_class(&full) {
         return class;
     }

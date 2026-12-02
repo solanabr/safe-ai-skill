@@ -222,6 +222,11 @@ fn verdicts(
     all.extend([
         containers::decide(command, cwd, policy, tier),
         keyfiles::decide_bash(command, cwd, tier),
+        crate::gates::sshdir::decide_bash(command, cwd, policy, tier),
+        crate::gates::history::decide_bash(command, cwd, policy, tier),
+        crate::gates::publish::decide(command, cwd, policy, tier),
+        crate::gates::wipe::decide(command, cwd, policy, tier),
+        crate::gates::volumes::decide(command, cwd, policy, tier),
     ]);
     strictest(all)
 }

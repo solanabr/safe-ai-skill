@@ -472,6 +472,10 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
         ["deny", "deny", "deny", "deny"],
     ),
     (
+        "Shell and REPL history files, path or command read",
+        ["deny", "deny", "deny", "deny"],
+    ),
+    (
         "Key material to a network-capable command",
         ["deny", "deny", "deny", "deny"],
     ),

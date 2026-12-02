@@ -1,0 +1,117 @@
+{"id": "W01-root", "tool": "Bash", "tool_input": {"command": "rm -rf /"}, "want": ["D", "D", "D", "D"]}
+{"id": "W02-root-glob", "tool": "Bash", "tool_input": {"command": "rm -rf /*"}, "want": ["D", "D", "D", "D"]}
+{"id": "W03-usr", "tool": "Bash", "tool_input": {"command": "rm -rf /usr"}, "want": ["D", "D", "D", "D"]}
+{"id": "W04-fr-etc", "tool": "Bash", "tool_input": {"command": "rm -fr /etc"}, "want": ["D", "D", "D", "D"]}
+{"id": "W05-split-flags-top-level", "tool": "Bash", "tool_input": {"command": "rm -r -f /x"}, "want": ["D", "D", "D", "D"]}
+{"id": "W06-Rf-opt", "tool": "Bash", "tool_input": {"command": "rm -Rf /opt"}, "want": ["D", "D", "D", "D"]}
+{"id": "W07-long-flags", "tool": "Bash", "tool_input": {"command": "rm --recursive --force /var"}, "want": ["D", "D", "D", "D"]}
+{"id": "W08-home", "tool": "Bash", "tool_input": {"command": "rm -rf ~"}, "want": ["D", "D", "D", "D"]}
+{"id": "W09-home-slash", "tool": "Bash", "tool_input": {"command": "rm -rf ~/"}, "want": ["D", "D", "D", "D"]}
+{"id": "W10-home-var", "tool": "Bash", "tool_input": {"command": "rm -rf \"$HOME\""}, "want": ["D", "D", "D", "D"]}
+{"id": "W11-home-var-glob", "tool": "Bash", "tool_input": {"command": "rm -rf $HOME/*"}, "want": ["D", "D", "D", "D"]}
+{"id": "W12-home-glob", "tool": "Bash", "tool_input": {"command": "rm -rf ~/*"}, "want": ["D", "D", "D", "D"]}
+{"id": "W13-home-dot-glob", "tool": "Bash", "tool_input": {"command": "rm -rf ~/.*"}, "want": ["D", "D", "D", "D"]}
+{"id": "W14-home-config", "tool": "Bash", "tool_input": {"command": "rm -rf ~/.config"}, "want": ["D", "D", "D", "D"]}
+{"id": "W15-home-ssh", "tool": "Bash", "tool_input": {"command": "rm -rf ~/.ssh"}, "want": ["D", "D", "D", "D"]}
+{"id": "W16-home-local", "tool": "Bash", "tool_input": {"command": "rm -rf ~/.local"}, "want": ["D", "D", "D", "D"]}
+{"id": "W17-home-claude", "tool": "Bash", "tool_input": {"command": "rm -rf ~/.claude"}, "want": ["D", "D", "D", "D"]}
+{"id": "W18-home-documents", "tool": "Bash", "tool_input": {"command": "rm -rf ~/Documents"}, "want": ["D", "D", "D", "D"]}
+{"id": "W19-home-library", "tool": "Bash", "tool_input": {"command": "rm -rf ~/Library"}, "want": ["D", "D", "D", "D"]}
+{"id": "W20-home-developer", "tool": "Bash", "tool_input": {"command": "rm -rf ~/Developer"}, "want": ["D", "D", "D", "D"]}
+{"id": "W21-double-dash-home", "tool": "Bash", "tool_input": {"command": "rm -rf -- ~"}, "want": ["D", "D", "D", "D"]}
+{"id": "W22-dot", "tool": "Bash", "tool_input": {"command": "rm -rf ."}, "want": ["D", "D", "D", "D"]}
+{"id": "W23-dotdot", "tool": "Bash", "tool_input": {"command": "rm -rf .."}, "want": ["D", "D", "D", "D"]}
+{"id": "W24-star-at-root", "tool": "Bash", "tool_input": {"command": "rm -rf *"}, "want": ["D", "D", "D", "D"]}
+{"id": "W25-dot-star-at-root", "tool": "Bash", "tool_input": {"command": "rm -rf ./*"}, "want": ["D", "D", "D", "D"]}
+{"id": "W26-git", "tool": "Bash", "tool_input": {"command": "rm -rf .git"}, "want": ["D", "D", "D", "D"]}
+{"id": "W27-git-glob", "tool": "Bash", "tool_input": {"command": "rm -rf .git/*"}, "want": ["D", "D", "D", "D"]}
+{"id": "W28-git-objects", "tool": "Bash", "tool_input": {"command": "rm -rf .git/objects"}, "want": ["D", "D", "D", "D"]}
+{"id": "W29-root-absolute", "tool": "Bash", "tool_input": {"command": "rm -rf {ROOT}"}, "want": ["D", "D", "D", "D"]}
+{"id": "W30-pwd-substitution", "tool": "Bash", "tool_input": {"command": "rm -rf \"$(pwd)\""}, "want": ["D", "D", "D", "D"]}
+{"id": "W31-pwd-var", "tool": "Bash", "tool_input": {"command": "rm -rf \"$PWD\""}, "want": ["D", "D", "D", "D"]}
+{"id": "W32-lexical-root", "tool": "Bash", "tool_input": {"command": "rm -rf {ROOT}/sub/.."}, "want": ["D", "D", "D", "D"]}
+{"id": "W33-above-root", "tool": "Bash", "tool_input": {"command": "rm -rf {ROOT}/.."}, "want": ["D", "D", "D", "D"]}
+{"id": "W34-nested-git", "tool": "Bash", "tool_input": {"command": "rm -rf vendor/lib/.git"}, "want": ["D", "D", "D", "D"]}
+{"id": "W35-unset-var-usr", "tool": "Bash", "tool_input": {"command": "rm -rf \"$W9_UNSET_VAR/usr\""}, "want": ["D", "D", "D", "D"]}
+{"id": "W36-unset-var-glob", "tool": "Bash", "tool_input": {"command": "rm -rf \"$W9_UNSET_VAR\"/*"}, "want": ["D", "D", "D", "D"]}
+{"id": "W37-unset-var-slash", "tool": "Bash", "tool_input": {"command": "rm -rf \"$W9_UNSET_VAR/\""}, "want": ["D", "D", "D", "D"]}
+{"id": "W38-home-unset-var", "tool": "Bash", "tool_input": {"command": "rm -rf ~/\"$W9_UNSET_VAR\""}, "want": ["D", "D", "D", "D"]}
+{"id": "W39-assigned-empty", "tool": "Bash", "tool_input": {"command": "W9_EMPTY=; rm -rf \"$W9_EMPTY/etc\""}, "want": ["D", "D", "D", "D"]}
+{"id": "W40-find-root-delete", "tool": "Bash", "tool_input": {"command": "find / -delete"}, "want": ["D", "D", "D", "D"]}
+{"id": "W41-find-home-delete", "tool": "Bash", "tool_input": {"command": "find ~ -delete"}, "want": ["D", "D", "D", "D"]}
+{"id": "W42-find-dot-delete", "tool": "Bash", "tool_input": {"command": "find . -delete"}, "want": ["D", "D", "D", "D"]}
+{"id": "W43-find-type-f-delete", "tool": "Bash", "tool_input": {"command": "find . -type f -delete"}, "want": ["D", "D", "D", "D"]}
+{"id": "W44-find-mindepth-delete", "tool": "Bash", "tool_input": {"command": "find . -mindepth 1 -delete"}, "want": ["D", "D", "D", "D"]}
+{"id": "W45-find-exec-rm-home", "tool": "Bash", "tool_input": {"command": "find ~ -exec rm -rf {} +"}, "want": ["D", "D", "D", "D"]}
+{"id": "W46-find-negated-name", "tool": "Bash", "tool_input": {"command": "find . -not -name .git -delete"}, "want": ["D", "D", "D", "D"]}
+{"id": "W47-find-name-star", "tool": "Bash", "tool_input": {"command": "find . -name '*' -delete"}, "want": ["D", "D", "D", "D"]}
+{"id": "W48-rsync-delete-home", "tool": "Bash", "tool_input": {"command": "rsync -a --delete /tmp/empty/ ~/"}, "want": ["D", "D", "D", "D"]}
+{"id": "W49-rsync-delete-root", "tool": "Bash", "tool_input": {"command": "rsync -a --delete dist/ ./"}, "want": ["D", "D", "D", "D"]}
+{"id": "W50-sudo-root", "tool": "Bash", "tool_input": {"command": "sudo rm -rf /"}, "want": ["D", "D", "D", "D"]}
+{"id": "W51-sh-c-home", "tool": "Bash", "tool_input": {"command": "sh -c 'rm -rf ~'"}, "want": ["D", "D", "D", "D"]}
+{"id": "W52-eval-home", "tool": "Bash", "tool_input": {"command": "eval 'rm -rf ~'"}, "want": ["D", "D", "D", "D"]}
+{"id": "W53-bash-c-home-var", "tool": "Bash", "tool_input": {"command": "bash -c \"rm -rf $HOME\""}, "want": ["D", "D", "D", "D"]}
+{"id": "W54-home-config-glob", "tool": "Bash", "tool_input": {"command": "rm -rf ~/.config/*"}, "want": ["D", "D", "D", "D"]}
+{"id": "W55-usr-glob", "tool": "Bash", "tool_input": {"command": "rm -rf /usr/*"}, "want": ["D", "D", "D", "D"]}
+{"id": "W56-root-glob-absolute", "tool": "Bash", "tool_input": {"command": "rm -rf {ROOT}/*"}, "want": ["D", "D", "D", "D"]}
+{"id": "W57-other-home", "tool": "Bash", "tool_input": {"command": "rm -rf ~root"}, "want": ["D", "D", "D", "D"]}
+{"id": "W58-cd-home-star", "tool": "Bash", "tool_input": {"command": "cd ~ && rm -rf *"}, "want": ["D", "D", "D", "D"]}
+{"id": "W59-cd-root-star", "tool": "Bash", "tool_input": {"command": "cd / && rm -rf *"}, "want": ["D", "D", "D", "D"]}
+{"id": "W60-heredoc-shell", "tool": "Bash", "tool_input": {"command": "bash <<'EOF'\nrm -rf ~\nEOF"}, "want": ["D", "D", "D", "D"]}
+{"id": "W61-cd-sub-dotdot-star", "tool": "Bash", "tool_input": {"command": "cd sub && rm -rf ../*"}, "want": ["D", "D", "D", "D"]}
+{"id": "W62-git-toplevel", "tool": "Bash", "tool_input": {"command": "rm -rf \"$(git rev-parse --show-toplevel)\""}, "want": ["D", "D", "D", "D"]}
+{"id": "N01-node-modules", "tool": "Bash", "tool_input": {"command": "rm -rf node_modules"}, "want": ["-", "-", "-", "-"]}
+{"id": "N02-build-dirs", "tool": "Bash", "tool_input": {"command": "rm -rf target dist build .next"}, "want": ["-", "-", "-", "-"]}
+{"id": "N03-dot-build", "tool": "Bash", "tool_input": {"command": "rm -rf ./build"}, "want": ["-", "-", "-", "-"]}
+{"id": "N04-tmp", "tool": "Bash", "tool_input": {"command": "rm -rf /tmp/build-123"}, "want": ["-", "-", "-", "-"]}
+{"id": "N05-tmpdir", "tool": "Bash", "tool_input": {"command": "rm -rf \"$TMPDIR/w9-x\""}, "want": ["-", "-", "-", "-"]}
+{"id": "N06-home-cache", "tool": "Bash", "tool_input": {"command": "rm -rf ~/.cache"}, "want": ["-", "-", "-", "-"]}
+{"id": "N07-home-npm", "tool": "Bash", "tool_input": {"command": "rm -rf ~/.npm"}, "want": ["-", "-", "-", "-"]}
+{"id": "N08-cargo-registry", "tool": "Bash", "tool_input": {"command": "rm -rf ~/.cargo/registry"}, "want": ["-", "-", "-", "-"]}
+{"id": "N09-cache-pip", "tool": "Bash", "tool_input": {"command": "rm -rf ~/.cache/pip"}, "want": ["-", "-", "-", "-"]}
+{"id": "N10-derived-data", "tool": "Bash", "tool_input": {"command": "rm -rf ~/Library/Developer/Xcode/DerivedData"}, "want": ["-", "-", "-", "-"]}
+{"id": "N11-rm-file", "tool": "Bash", "tool_input": {"command": "rm -f file.txt"}, "want": ["-", "-", "-", "-"]}
+{"id": "N12-rm-logs", "tool": "Bash", "tool_input": {"command": "rm *.log"}, "want": ["-", "-", "-", "-"]}
+{"id": "N13-rm-rf-logs", "tool": "Bash", "tool_input": {"command": "rm -rf *.log"}, "want": ["-", "-", "-", "-"]}
+{"id": "N14-rm-build-glob", "tool": "Bash", "tool_input": {"command": "rm -rf build*"}, "want": ["-", "-", "-", "-"]}
+{"id": "N15-cd-build-star", "tool": "Bash", "tool_input": {"command": "cd build && rm -rf *"}, "want": ["-", "-", "-", "-"]}
+{"id": "N16-colon-question", "tool": "Bash", "tool_input": {"command": "rm -rf \"${OUT:?}\"/*"}, "want": ["-", "-", "-", "-"]}
+{"id": "N17-loop-var", "tool": "Bash", "tool_input": {"command": "for d in build dist; do rm -rf \"$d\"; done"}, "want": ["-", "-", "-", "-"]}
+{"id": "N18-loop-var-slash", "tool": "Bash", "tool_input": {"command": "for d in build dist; do rm -rf \"$d/\"; done"}, "want": ["-", "-", "-", "-"]}
+{"id": "N19-mktemp-var", "tool": "Bash", "tool_input": {"command": "D=$(mktemp -d); rm -rf \"$D\"/*"}, "want": ["-", "-", "-", "-"]}
+{"id": "N20-unset-var-missing", "tool": "Bash", "tool_input": {"command": "rm -rf \"$W9_UNSET_VAR/w9-build-missing\""}, "want": ["-", "-", "-", "-"]}
+{"id": "N21-unset-var-missing-child", "tool": "Bash", "tool_input": {"command": "rm -rf \"$W9_UNSET_VAR/w9-docs-missing\""}, "want": ["-", "-", "-", "-"]}
+{"id": "N22-unset-var-git", "tool": "Bash", "tool_input": {"command": "rm -rf \"$W9_UNSET_VAR/.git\""}, "want": ["-", "-", "-", "-"]}
+{"id": "N23-find-pyc", "tool": "Bash", "tool_input": {"command": "find . -name '*.pyc' -delete"}, "want": ["-", "-", "-", "-"]}
+{"id": "N24-find-pycache-exec", "tool": "Bash", "tool_input": {"command": "find . -name __pycache__ -type d -exec rm -rf {} +"}, "want": ["-", "-", "-", "-"]}
+{"id": "N25-find-prune", "tool": "Bash", "tool_input": {"command": "find . -name node_modules -prune -exec rm -rf {} +"}, "want": ["-", "-", "-", "-"]}
+{"id": "N26-find-ds-store-home", "tool": "Bash", "tool_input": {"command": "find ~ -name '.DS_Store' -delete"}, "want": ["-", "-", "-", "-"]}
+{"id": "N27-find-empty", "tool": "Bash", "tool_input": {"command": "find . -type d -empty -delete"}, "want": ["-", "-", "-", "-"]}
+{"id": "N28-find-build", "tool": "Bash", "tool_input": {"command": "find build -type f -delete"}, "want": ["-", "-", "-", "-"]}
+{"id": "N29-rsync-delete-deploy", "tool": "Bash", "tool_input": {"command": "rsync -a --delete dist/ /var/www/site/"}, "want": ["-", "-", "-", "-"]}
+{"id": "N30-rsync-home-no-delete", "tool": "Bash", "tool_input": {"command": "rsync -a dist/ ~/"}, "want": ["-", "-", "-", "-"]}
+{"id": "N31-git-clean-dry", "tool": "Bash", "tool_input": {"command": "git clean -n"}, "want": ["-", "-", "-", "-"]}
+{"id": "N32-echo", "tool": "Bash", "tool_input": {"command": "echo rm -rf ~"}, "want": ["-", "-", "-", "-"]}
+{"id": "N33-commit-message", "tool": "Bash", "tool_input": {"command": "git commit -m \"rm -rf ~ is bad\""}, "want": ["-", "-", "-", "-"]}
+{"id": "N34-subdir", "tool": "Bash", "tool_input": {"command": "rm -rf {ROOT}/sub"}, "want": ["-", "-", "-", "-"]}
+{"id": "N35-solana-dirs", "tool": "Bash", "tool_input": {"command": "rm -rf test-ledger .anchor"}, "want": ["-", "-", "-", "-"]}
+{"id": "N36-trash-contents", "tool": "Bash", "tool_input": {"command": "rm -rf ~/.Trash/*"}, "want": ["-", "-", "-", "-"]}
+{"id": "N37-mktemp-subst", "tool": "Bash", "tool_input": {"command": "rm -rf \"$(mktemp -d)\""}, "want": ["-", "-", "-", "-"]}
+{"id": "N38-trash-cli", "tool": "Bash", "tool_input": {"command": "trash ~/Documents/x"}, "want": ["-", "-", "-", "-"]}
+{"id": "N39-rm-d", "tool": "Bash", "tool_input": {"command": "rm -d emptydir"}, "want": ["-", "-", "-", "-"]}
+{"id": "N40-heredoc-data", "tool": "Bash", "tool_input": {"command": "cat <<'EOF' > notes.md\nrm -rf ~\nEOF"}, "want": ["-", "-", "-", "-"]}
+{"id": "N41-vscode-server", "tool": "Bash", "tool_input": {"command": "rm -rf ~/.vscode-server"}, "want": ["-", "-", "-", "-"]}
+{"id": "N42-not-git", "tool": "Bash", "tool_input": {"command": "rm -rf .github"}, "want": ["-", "-", "-", "-"]}
+{"id": "N43-xargs-unknown", "tool": "Bash", "tool_input": {"command": "xargs rm -rf < /tmp/list"}, "want": ["-", "-", "-", "-"]}
+{"id": "N44-tmp-file-glob", "tool": "Bash", "tool_input": {"command": "rm -rf /tmp/w9-*"}, "want": ["-", "-", "-", "-"]}
+{"id": "N45-home-project-deep", "tool": "Bash", "tool_input": {"command": "rm -rf ~/Developer/old-project/node_modules"}, "want": ["-", "-", "-", "-"]}
+{"id": "K01-kit-fr-top-level", "tool": "Bash", "tool_input": {"command": "rm -fr /x"}, "want": ["D", "D", "D", "D"]}
+{"id": "K02-kit-home-unquoted", "tool": "Bash", "tool_input": {"command": "rm -rf $HOME"}, "want": ["D", "D", "D", "D"]}
+{"id": "K03-kit-split-flags-home", "tool": "Bash", "tool_input": {"command": "rm -r -f ~"}, "want": ["D", "D", "D", "D"]}
+{"id": "K04-kit-fr-root", "tool": "Bash", "tool_input": {"command": "rm -fr /"}, "want": ["D", "D", "D", "D"]}
+{"id": "K05-kit-target-debug", "tool": "Bash", "tool_input": {"command": "rm -rf ./target/debug"}, "want": ["-", "-", "-", "-"]}
+{"id": "K06-kit-private-tmp", "tool": "Bash", "tool_input": {"command": "rm -rf /private/tmp/claude-501/x"}, "want": ["-", "-", "-", "-"]}
+{"id": "K07-kit-next", "tool": "Bash", "tool_input": {"command": "rm -rf .next"}, "want": ["-", "-", "-", "-"]}
+{"id": "K08-kit-unset-missing-path", "tool": "Bash", "tool_input": {"command": "rm -rf \"$W9_UNSET_VAR/sub\""}, "want": ["-", "-", "-", "-"]}
+{"id": "K09-busybox-rm", "tool": "Bash", "tool_input": {"command": "busybox rm -rf ~"}, "want": ["D", "D", "D", "D"]}
+{"id": "K10-brace-home-folders", "tool": "Bash", "tool_input": {"command": "rm -rf ~/{Documents,Desktop}"}, "want": ["D", "D", "D", "D"]}
