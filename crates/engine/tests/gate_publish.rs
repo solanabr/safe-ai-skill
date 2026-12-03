@@ -96,3 +96,76 @@ fn a_publish_git_runs_as_shell_code_is_seen() {
         "ask"
     );
 }
+
+/// `gate-bash-secrets` at the default tier in a project with these `package.json` scripts, and a
+/// package of its own in `pkg`.
+fn gate_with_scripts(command: &str) -> String {
+    let data = TempDir::new("publish-scripts-data");
+    let home = TempDir::new("publish-scripts-home");
+    let proj = TempDir::new("publish-scripts-proj");
+    std::fs::create_dir_all(proj.join("pkg")).unwrap();
+    let root = r#"{"scripts": {
+        "release": "npm run build && changeset publish",
+        "ship": "pnpm release",
+        "build": "tsc",
+        "postdeploy": "npm publish",
+        "deploy": "vite build",
+        "check": "npm publish --dry-run",
+        "version": "git push --follow-tags",
+        "loop": "npm run loop"
+    }}"#;
+    std::fs::write(proj.join("package.json"), root).unwrap();
+    std::fs::write(
+        proj.join("pkg/package.json"),
+        r#"{"scripts": {"release": "echo done", "out": "cargo publish"}}"#,
+    )
+    .unwrap();
+    let payload = serde_json::json!({
+        "session_id": "it-publish",
+        "cwd": proj.path(),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": command }
+    });
+    let run = Invocation::new(&["gate-bash-secrets"])
+        .plugin_data(data.path())
+        .home(home.path())
+        .stdin(payload.to_string())
+        .run();
+    decision_label(&run)
+}
+
+#[test]
+fn a_package_script_that_publishes_is_a_publish() {
+    for command in [
+        "npm run release",
+        "npm run release --silent",
+        "npm run-script release",
+        "pnpm release",
+        "pnpm run release",
+        "yarn release",
+        "bun run release",
+        // Another script runs it, or runs after it.
+        "npm run ship",
+        "npm run deploy",
+        "npm run build && npm run release",
+        "cd pkg && npm run out",
+        "npm --prefix pkg run out",
+        "pnpm -C pkg out",
+    ] {
+        assert_eq!(gate_with_scripts(command), "ask", "{command}");
+    }
+    for command in [
+        "npm run build",
+        "npm run check",
+        "npm run loop",
+        "npm run missing",
+        "npm version patch",
+        "cd pkg && npm run release",
+        "npm --prefix pkg run release",
+        "yarn build",
+        "npm test",
+    ] {
+        assert_eq!(gate_with_scripts(command), "", "{command}");
+    }
+}
