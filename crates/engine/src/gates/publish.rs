@@ -6,20 +6,23 @@
 //!
 //! | What | Off / Relaxed | Medium | High |
 //! |---|---|---|---|
-//! | A publish (`PUBLISHERS`): `npm`, `pnpm`, `yarn` and `bun publish`, `yarn npm publish`, `cargo publish`, `twine upload`, `gem push`, … | ask | deny | deny |
+//! | A publish (`PUBLISHERS`): `npm`, `pnpm`, `yarn` and `bun publish`, `yarn npm publish`, `npm unpublish`, `cargo publish`, `twine upload`, `gem push`, … | ask | deny | deny |
 //!
 //! `Off` acts as `Relaxed`; headless turns the ask into a deny upstream. A dry run (`--dry-run`,
-//! and `cargo publish -n`) is not a publish, for the tools that have one.
+//! and `cargo publish -n`) is not a publish, for the tools that have one. Nor is an upload to a
+//! registry on this machine (`--registry http://localhost:4873`).
 //!
 //! Positions come from [`shell::parse`], so a commit message or a changelog line naming
 //! `npm publish` is data. A publisher is also found behind a wrapper the parser does not strip
 //! (`flock`, `taskset`, …), a package runner (`npx`, `pnpm dlx`, `uvx`, …), `python -m twine`,
-//! and a `yarn`, `pnpm` or `bun` that runs a publisher's own binary (`yarn lerna publish`).
+//! and a `yarn`, `pnpm` or `bun` that runs a publisher's own binary (`yarn lerna publish`). A
+//! `package.json` script that publishes is a publish too, with its `pre` and `post` scripts
+//! (`npm run release`, `pnpm release`).
 //!
-//! Known misses: a publish inside a package script (`npm run release`), a Makefile target or a
-//! script file, a program or subcommand held in a variable, and an upload by `curl`.
+//! Known misses: a publish inside a Makefile target or a script file, a program or subcommand held
+//! in a variable, and an upload by `curl`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::context::shell::{self, base_name, Word};
 use crate::gate::Verdict;
@@ -27,12 +30,16 @@ use crate::gates::bash::MAX_PARSE_BYTES;
 use crate::policy::tier::Tier;
 use crate::policy::Policy;
 
-/// Deepest chain of runners followed (`flock f npx lerna publish`).
+/// Deepest chain of runners followed (`flock f npx lerna publish`), and of package scripts.
 const MAX_DEPTH: usize = 4;
+
+/// Largest `package.json` read.
+const MAX_PACKAGE_BYTES: u64 = 512 * 1024;
 
 /// Publishers: the program, the subcommand words that make it upload, and its dry-run flags.
 const PUBLISHERS: &[(&str, &[&str], &[&str])] = &[
     ("npm", &["publish"], &["--dry-run"]),
+    ("npm", &["unpublish"], &["--dry-run"]),
     ("pnpm", &["publish"], &["--dry-run"]),
     ("yarn", &["publish"], &[]),
     ("yarn", &["npm", "publish"], &["--dry-run"]),
@@ -44,12 +51,16 @@ const PUBLISHERS: &[(&str, &[&str], &[&str])] = &[
     ("cargo", &["publish"], &["--dry-run", "-n"]),
     ("cargo", &["workspaces", "publish"], &["--dry-run"]),
     ("cargo", &["ws", "publish"], &["--dry-run"]),
+    ("cargo", &["release"], &["--no-publish"]),
     ("twine", &["upload"], &[]),
     ("poetry", &["publish"], &["--dry-run"]),
     ("uv", &["publish"], &["--dry-run"]),
     ("flit", &["publish"], &[]),
     ("hatch", &["publish"], &[]),
     ("pdm", &["publish"], &["--dry-run"]),
+    ("rye", &["publish"], &[]),
+    ("maturin", &["publish"], &[]),
+    ("maturin", &["upload"], &[]),
     ("gem", &["push"], &[]),
     ("dotnet", &["nuget", "push"], &[]),
     ("nuget", &["push"], &[]),
@@ -59,6 +70,10 @@ const PUBLISHERS: &[(&str, &[&str], &[&str])] = &[
     ("pod", &["trunk", "push"], &[]),
     ("vsce", &["publish"], &[]),
     ("ovsx", &["publish"], &[]),
+    // Release tools that publish when they run.
+    ("semantic-release", &[], &["--dry-run", "-d"]),
+    ("release-it", &[], &["--dry-run"]),
+    ("np", &[], &["--preview"]),
 ];
 
 /// Prefix programs that run the rest of their argv as a command (the parser strips the common
@@ -147,17 +162,13 @@ const RUNNER_VALUE_OPTIONS: &[&str] = &[
     "--env",
 ];
 
-/// Decide a Bash `command` against the publish gate (see the module docs). `None` when it
-/// publishes nothing. `cwd` and `policy` are unused and kept for the gate signature.
-pub fn decide(command: &str, _cwd: &Path, _policy: &Policy, tier: Tier) -> Option<Verdict> {
+/// Decide a Bash `command` that runs in `cwd` against the publish gate (see the module docs).
+/// `None` when it publishes nothing. `policy` is unused and kept for the gate signature.
+pub fn decide(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> Option<Verdict> {
     if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
         return None;
     }
-    let parsed = shell::parse(command);
-    let found = parsed
-        .commands
-        .iter()
-        .find_map(|cmd| publish(&cmd.words, 0))?;
+    let found = publish_in(command, cwd, 0)?;
     // `Off` keeps the Relaxed ask.
     let tier = tier.max(Tier::Relaxed);
     Some(if tier >= Tier::Medium {
@@ -176,14 +187,113 @@ pub fn decide(command: &str, _cwd: &Path, _policy: &Policy, tier: Tier) -> Optio
     })
 }
 
-/// The byte prefilter: `publish`, `upload` or `push` in any case, with quotes and backslashes
-/// inside the word skipped (`pub"l"ish`, `p\ush`), or ANSI-C quoting. Allocation-free.
+/// The publish `command` runs in `cwd`, itself or through a package script.
+fn publish_in(command: &str, cwd: &Path, depth: usize) -> Option<String> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let parsed = shell::parse(command);
+    if parsed.assigned_values.iter().any(|v| is_local_url(v)) {
+        // `npm_config_registry=http://localhost:4873 npm publish`
+        return None;
+    }
+    let mut dir = cwd.to_path_buf();
+    for cmd in &parsed.commands {
+        if let [cd, to] = cmd.words.as_slice() {
+            if cd.text == "cd" && !to.dynamic {
+                dir.push(&to.text);
+                continue;
+            }
+        }
+        if let Some(found) = publish(&cmd.words, 0) {
+            return Some(found);
+        }
+        if let Some(found) = script_publish(&cmd.words, &dir, depth) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Whether `text` holds the URL of a registry on this machine.
+fn is_local_url(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["://localhost", "://127.0.0.1", "://[::1]", "://0.0.0.0"]
+        .iter()
+        .any(|host| {
+            lower
+                .split(host)
+                .nth(1)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/', '"', '\'']))
+        })
+}
+
+/// The publish a `package.json` script runs, when `words` runs one (`npm run NAME`, `pnpm NAME`)
+/// in `dir`, with its `pre` and `post` scripts.
+fn script_publish(words: &[Word], dir: &Path, depth: usize) -> Option<String> {
+    const DIR_OPTIONS: &[&str] = &["--prefix", "-C", "--dir", "--cwd"];
+    const VALUE_OPTIONS: &[&str] = &["-w", "--workspace", "--filter", "-F"];
+    let program = base_name(&words.first()?.text);
+    if !matches!(program.as_str(), "npm" | "pnpm" | "yarn" | "bun") {
+        return None;
+    }
+    let mut dir: PathBuf = dir.to_path_buf();
+    let mut operands: Vec<&str> = Vec::new();
+    let mut words = words.iter().skip(1).map(|w| w.text.as_str());
+    while let Some(word) = words.next() {
+        let (option, value) = word
+            .split_once('=')
+            .map_or((word, None), |(o, v)| (o, Some(v)));
+        if DIR_OPTIONS.contains(&option) {
+            dir.push(value.or_else(|| words.next())?);
+        } else if VALUE_OPTIONS.contains(&option) && value.is_none() {
+            words.next();
+        } else if word == "--" {
+            break;
+        } else if !word.starts_with('-') {
+            operands.push(word);
+        }
+    }
+    let name = match (program.as_str(), operands.as_slice()) {
+        (_, ["run" | "run-script", name, ..]) => name,
+        // `npm release` is no script; the others run one by its name.
+        ("pnpm" | "yarn" | "bun", [name, ..]) => name,
+        _ => return None,
+    };
+    let scripts = package_scripts(&dir)?;
+    [
+        format!("pre{name}"),
+        name.to_string(),
+        format!("post{name}"),
+    ]
+    .iter()
+    .find_map(|script| publish_in(scripts.get(script)?.as_str()?, &dir, depth + 1))
+    .map(|found| format!("{found}` in the `{name}` script of `package.json"))
+}
+
+/// The `scripts` of the `package.json` in `dir`.
+fn package_scripts(dir: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let path = dir.join("package.json");
+    let meta = crate::localfs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_PACKAGE_BYTES {
+        return None;
+    }
+    let package: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    Some(package.get("scripts")?.as_object()?.clone())
+}
+
+/// The byte prefilter: a word of a publish (`publish`, `upload`, `push`, `release`, `np`) or a
+/// package manager that may run a script, in any case, with quotes and backslashes inside the word
+/// skipped (`pub"l"ish`, `p\ush`), or ANSI-C quoting. Allocation-free.
 pub fn may_concern(command: &str) -> bool {
     let b = command.as_bytes();
     if b.windows(2).any(|w| w == b"$'") {
         return true;
     }
-    const NEEDLES: [&[u8]; 3] = [b"publish", b"upload", b"push"];
+    const NEEDLES: [&[u8]; 9] = [
+        b"publish", b"upload", b"push", b"release", b"npm", b"yarn", b"bun", b"npx", b"np",
+    ];
     let skip = |c: u8| matches!(c, b'\\' | b'\'' | b'"');
     for i in 0..b.len() {
         let first = b[i].to_ascii_lowercase();
@@ -220,10 +330,13 @@ fn publish(words: &[Word], depth: usize) -> Option<String> {
         }
         if runs_subcommand(words, sub) {
             // A dry-run flag counts anywhere after the program (`npm --dry-run publish`).
-            if dry_run_of(&words[1..], dry_run) {
+            let dry = dry_run_of(&words[1..], dry_run);
+            // `cargo release` only shows its plan without this.
+            let plan = *sub == ["release"] && !dry_run_of(words, &["--execute", "-x"]);
+            if dry || plan || words.iter().any(|w| is_local_url(&w.text)) {
                 return None;
             }
-            return Some(format!("{name} {}", sub.join(" ")));
+            return Some([&[*name], *sub].concat().join(" "));
         }
     }
     // `yarn workspace <name> <command>` and `yarn workspaces foreach [options] <command>` run
@@ -271,6 +384,9 @@ fn yarn_workspace_command(words: &[Word]) -> Option<usize> {
 /// before it (`npm --registry R publish`, `cargo +nightly publish`), and an expansion there may
 /// be one.
 fn runs_subcommand(words: &[Word], sub: &[&str]) -> bool {
+    if sub.is_empty() {
+        return true;
+    }
     let mut matched = 0;
     let mut after_option = false;
     for (i, w) in words.iter().enumerate().skip(1) {
@@ -436,6 +552,17 @@ mod tests {
             "yarn workspaces foreach --include '@a/*' npm publish",
             "yarn workspace @a/b npm publish",
             "yarn workspace a publish",
+            "npm unpublish pkg@1.2.3",
+            "npm unpublish pkg --force",
+            "maturin publish",
+            "maturin upload dist/*",
+            "rye publish",
+            "cargo release patch --execute",
+            "cargo release -x minor",
+            "npx semantic-release",
+            "npx release-it --ci",
+            "npx np 1.2.3",
+            "npm publish --registry https://registry.example.com",
         ] {
             row(cmd, ["A", "A", "D", "D"]);
         }
@@ -485,6 +612,7 @@ mod tests {
             "npm pack",
             "npm view my-pkg",
             "npm install publish",
+            // No `package.json` here holds such a script.
             "npm run publish",
             "npm run release",
             "cargo build --release",
@@ -499,6 +627,16 @@ mod tests {
             "docker push img",
             "yarn add publish",
             "python3 -m build",
+            "cargo release patch",
+            "cargo release patch --execute --no-publish",
+            "npx semantic-release --dry-run",
+            "npx semantic-release -d",
+            "npx np --preview",
+            // A registry on this machine keeps nothing.
+            "npm publish --registry http://localhost:4873",
+            "pnpm publish --registry=http://127.0.0.1:4873",
+            "npm_config_registry=http://localhost:4873 npm publish",
+            "grep -rn 'np' docs",
         ] {
             row(cmd, ["-", "-", "-", "-"]);
         }
@@ -541,7 +679,8 @@ mod tests {
         assert!(may_concern("npm publish"));
         assert!(may_concern("npm pub\"l\"ish"));
         assert!(may_concern("git push"));
-        assert!(!may_concern("cargo build --release"));
-        assert!(!may_concern("npm install"));
+        assert!(may_concern("pnpm ship"));
+        assert!(!may_concern("cargo build"));
+        assert!(!may_concern("git status"));
     }
 }

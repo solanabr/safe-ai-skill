@@ -340,11 +340,13 @@ The first three bullets follow `supply_chain.exec_install_scripts`: `deny` denie
 
 | What | Off / Relaxed | Medium | High |
 |---|---|---|---|
-| A publish: `npm publish`, `pnpm publish`, `yarn publish`, `yarn npm publish`, `bun publish`, `deno publish`, `jsr publish`, `lerna publish`, `changeset publish`, `cargo publish`, `cargo workspaces publish`, `twine upload`, `poetry publish`, `uv publish`, `flit publish`, `hatch publish`, `pdm publish`, `gem push`, `dotnet nuget push`, `nuget push`, `dart pub publish`, `flutter pub publish`, `mix hex.publish`, `pod trunk push`, `vsce publish`, `ovsx publish` | ask | deny | deny |
+| A publish: `npm publish`, `npm unpublish`, `pnpm publish`, `yarn publish`, `yarn npm publish`, `bun publish`, `deno publish`, `jsr publish`, `lerna publish`, `changeset publish`, `semantic-release`, `release-it`, `np`, `cargo publish`, `cargo workspaces publish`, `cargo release --execute`, `twine upload`, `poetry publish`, `uv publish`, `flit publish`, `hatch publish`, `pdm publish`, `rye publish`, `maturin publish`, `maturin upload`, `gem push`, `dotnet nuget push`, `nuget push`, `dart pub publish`, `flutter pub publish`, `mix hex.publish`, `pod trunk push`, `vsce publish`, `ovsx publish` | ask | deny | deny |
 
 Headless turns the ask into a deny. A dry run passes where the tool has one: `--dry-run` for npm, pnpm, `yarn npm`, bun, deno, jsr, cargo, `cargo workspaces`, poetry, uv, pdm, dart, flutter and mix, and `-n` for cargo, dart and flutter. Positions come from the shell parser, so a commit message or a changelog line naming `npm publish` is data. The publisher is found behind options before its subcommand (`npm --registry R publish`, `cargo +nightly publish`, `pnpm --filter ./pkg publish`), behind wrappers (`flock`, `taskset`, `env`, `sudo`, …), package runners (`npx`, `pnpm dlx`, `yarn dlx`, `bunx`, `uvx`, `npm exec`, …) and `python -m twine`, in a `yarn` or `pnpm` that runs a publisher's binary (`yarn lerna publish`), in `yarn workspace NAME …` and `yarn workspaces foreach …`, and in the strings git runs as shell code.
 
-**Not seen:** a publish inside a package script (`npm run release`), a Makefile target or a script file, a program or subcommand held in a variable, and an upload by `curl`.
+A `package.json` script that publishes is a publish too: `npm run NAME`, `pnpm NAME`, `yarn NAME` and `bun run NAME` are followed into the script, its `pre` and `post` scripts and the scripts it runs. An upload to a registry on this machine (`--registry http://localhost:4873`, or `npm_config_registry` on the line) passes.
+
+**Not seen:** a publish inside a Makefile target or a script file, a program or subcommand held in a variable, and an upload by `curl`.
 
 ## Git and gh guard
 
