@@ -113,6 +113,7 @@ safe-ai-skill verify                          # session sweep: grade and pin the
 safe-ai-skill verify session                  # same as bare verify
 safe-ai-skill verify check <dir>              # grade one directory as the sweep would at your tier, listing every finding (INFO included); pins nothing
 safe-ai-skill verify approve <name|dir>       # re-pin a drifted pack after you reviewed it (needs your confirmation)
+safe-ai-skill verify approve --drifted        # one request for every pack the last sweep found drifted with no high-severity finding, with each pack's commits (needs your confirmation)
 safe-ai-skill verify trust <dir>              # trust a pack dir; follows the content to other worktrees (needs your confirmation)
 
 safe-ai-skill add skill|mcp|repo <source> [--yes] [--force] [--offline]
@@ -212,10 +213,10 @@ The plugin registers these hooks (`plugins/safe-ai-skill/hooks/hooks.json`). Eac
 | SessionEnd | all | `session-end` | continue |
 | ConfigChange | user, project and local settings | `gate-config` | continue |
 | UserPromptSubmit | all | `prompt-guard`, `gate-prompt-expansion` | continue |
-| UserPromptExpansion | all | `gate-prompt-expansion` | continue |
-| SessionStart | startup, resume, clear, compact | `verify session` | continue |
+| UserPromptExpansion | all | `gate-prompt-expansion expansion` | continue |
+| SessionStart | startup, resume, clear, compact, fork | `verify session` | continue |
 
-`onFailure` is only part of the failure behaviour. An engine crash blocks `gate-bash`, `gate-mcp` and `gate-skill` (exit 2) whatever their `onFailure` says, and a binary that cannot run on the platform fails open with a notice while Solana CLI commands still ask. The rules are in [SECURITY.md](../SECURITY.md#design-guarantees).
+`onFailure` is only part of the failure behaviour. An engine crash blocks `gate-bash`, `gate-mcp` and `gate-skill` (exit 2) whatever their `onFailure` says. The other PreToolUse gates keep the `ask` or deny the engine wrote before it died (a panic writes one before the abort); when it wrote none, the shim answers `ask` itself, or `deny` when a headless marker is set, so a crash never lets a tool call through. At `gate-prompt-expansion expansion` (`UserPromptExpansion`) a crash, or a check still running at the 8 s deadline, blocks the command being expanded with that event's `decision: block`, so a slash command never expands unchecked; the `UserPromptSubmit` entries continue. A binary that cannot run on the platform fails open with a notice while Solana CLI commands still ask. The rules are in [SECURITY.md](../SECURITY.md#design-guarantees).
 
 Other hooks' jobs: `prompt-guard` blocks a prompt that holds a pasted keypair byte array, base58 secret key or checksummed BIP-39 phrase (the blocked text still reaches the session transcript); `gate-prompt-expansion` blocks a typed `/name` slash command whose skill pack is blocked; `pending-notice` shows you the confirmation code; `failure-notice` warns when a failed tool call's raw output held a secret; `session-end` writes the [session report](tiers.md#session-report).
 
@@ -232,9 +233,10 @@ Other hooks' jobs: `prompt-guard` blocks a prompt that holds a pasted keypair by
 | `SAFE_AI_SKILL_VERSION` | Release `install.sh` downloads (default: the version it ships with) |
 | `SAFE_AI_SKILL_PLUGIN` | `0`: `install.sh` installs the CLI only, without the Claude Code plugin that runs the hooks |
 | `SAFE_AI_SKILL_HOME` | Install root for `install --from`, like `--home` |
-| `SAFE_AI_SKILL_HEADLESS`, `KIT_FIREWALL_HEADLESS` | `1` or `true` makes the run headless: every `ask` becomes a `deny` (CI variables do the same; see below) |
-| `SAFE_AI_SKILL_DEADLINE_MS` | Shortens the 8 s per-gate deadline after which a gate answers `ask` (`gate-permission`: its hard-guard answer); it cannot lengthen it, and the floor is 2 s |
+| `SAFE_AI_SKILL_HEADLESS`, `KIT_FIREWALL_HEADLESS` | `1`, `true` or `yes` makes the run headless; `0`, `false` or `no` makes it interactive (see below) |
+| `CONFIRM_MAINNET` | `1`, `true` or `yes` lets a headless run make a mainnet move below High, SOL within the spend caps, outside a nested session; ignored when the project's own settings set it (see below) |
+| `SAFE_AI_SKILL_DEADLINE_MS` | Shortens the 8 s per-gate deadline after which a gate answers `ask` (`gate-permission`: its hard-guard answer; `gate-prompt-expansion expansion`: a block); it cannot lengthen it, and the floor is 2 s |
 | `SAFE_AI_SKILL_ENGINE` | Engine path for the opencode plugin |
 | `CLAUDE_PLUGIN_DATA`, `CLAUDE_CONFIG_DIR`, `CLAUDE_PROJECT_DIR` | Set by Claude Code; the CLI reads them to find the same state and project |
 
-The headless rule (which variables turn it on, and that nothing turns it off) is in [docs/tiers.md](tiers.md#headless). `claude -p` on its own does not turn headless on, though no confirmation code is shown or accepted there.
+The headless rule (which variables decide, in what order, and what a headless run does with each kind of `ask`) is in [docs/tiers.md](tiers.md#headless). A plain `claude -p` run is headless, and no confirmation code is shown or accepted there.
