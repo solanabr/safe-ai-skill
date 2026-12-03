@@ -238,12 +238,17 @@ fn hooks_json_wires_the_shared_contract_hooks() {
     let runs = |event: &str, matcher: &str, sub: &str| wired(event, matcher, sub, "continue");
     // The Skill gate fails closed: failing open would run a blocked pack's !`cmd`.
     assert!(wired("PreToolUse", "Skill", "gate-skill", "block"));
-    assert!(runs("UserPromptExpansion", "", "gate-prompt-expansion"));
+    // The `expansion` argument makes the shim block the command when the engine crashes.
+    assert!(runs(
+        "UserPromptExpansion",
+        "",
+        "gate-prompt-expansion expansion"
+    ));
     // A typed `/name` is also checked at UserPromptSubmit, for versions without the event.
     assert!(runs("UserPromptSubmit", "", "gate-prompt-expansion"));
     assert!(runs(
         "SessionStart",
-        "startup|resume|clear|compact",
+        "startup|resume|clear|compact|fork",
         "verify session"
     ));
 }
@@ -302,10 +307,14 @@ fn hooks_json_final_shape() {
         "failure-notice"
     ));
     assert!(has("PreToolUse", "Skill", "gate-skill"));
-    assert!(has("UserPromptExpansion", "", "gate-prompt-expansion"));
+    assert!(has(
+        "UserPromptExpansion",
+        "",
+        "gate-prompt-expansion expansion"
+    ));
     assert!(has(
         "SessionStart",
-        "startup|resume|clear|compact",
+        "startup|resume|clear|compact|fork",
         "verify session"
     ));
 }

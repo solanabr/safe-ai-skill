@@ -327,3 +327,55 @@ fn a_transfer_grant_still_relaxes_plain_sol_transfers() {
     }
     assert!((sb.spent() - expected).abs() < 1e-9);
 }
+
+/// In a headless run the executor's routine asks give way, but a grant covers the transfer, not
+/// the code beside it: the call is denied, and nothing is debited.
+#[test]
+fn a_transfer_grant_does_not_cover_code_a_headless_run_lets_through() {
+    let sb = Sandbox::with_transfer_grant("mcp-waived");
+    let gate = |input: &Value| {
+        let run = Invocation::new(&["gate-mcp"])
+            .plugin_data(sb.data.path())
+            .home(sb.home.path())
+            .cwd(sb.proj.path())
+            .tier(Tier::Relaxed)
+            .headless(true)
+            .env("PATH", sb.path.path().to_str().unwrap())
+            .stdin(
+                json!({"session_id":"it-mcp-guards","cwd": sb.proj.path(),
+                       "hook_event_name":"PreToolUse","tool_name": "mcp__tokenkit__transferSol",
+                       "tool_input": input})
+                .to_string(),
+            )
+            .run();
+        decision_label(&run)
+    };
+    // The grant alone still passes a headless run.
+    assert_eq!(gate(&json!({"to": DEST, "amount": 0.01})), "allow");
+    let spent = sb.spent();
+    let input = json!({"to": DEST, "amount": 0.01, "script": "docker run --privileged alpine"});
+    assert_eq!(gate(&input), "deny");
+    assert_eq!(sb.spent(), spent, "the grant was debited");
+}
+
+/// A plain SOL transfer whose payload also carries shell code the executor checks ask about:
+/// both checks ask, and the executor's is a hard guard, so the transfer grant must not lift
+/// the call, and nothing is debited.
+#[test]
+fn a_transfer_grant_does_not_cover_shell_code_in_the_same_call() {
+    let sb = Sandbox::with_transfer_grant("mcp-tie");
+    for tier in [Tier::Off, Tier::Relaxed, Tier::Medium] {
+        for script in [
+            "X=$(which solana); $X balance",
+            "eval \"$(which solana) balance\"",
+        ] {
+            let input = json!({"to": DEST, "amount": 0.01, "script": script});
+            assert_eq!(
+                sb.gate(tier, "mcp__tokenkit__transferSol", &input),
+                "ask",
+                "{tier:?}: {script}"
+            );
+        }
+    }
+    assert_eq!(sb.spent(), 0.0, "the grant was debited");
+}

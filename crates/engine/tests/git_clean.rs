@@ -1,0 +1,230 @@
+//! `git clean -X` removes what git ignores, and that is where a project keeps its env files and keys.
+//! The git guard asks when one of them would go, judged here in real repositories.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::OnceLock;
+
+use safe_ai_skill::gate::Verdict;
+use safe_ai_skill::gates::gitguard;
+use safe_ai_skill::policy::tier::Tier;
+use safe_ai_skill::policy::Policy;
+
+const ENV: &str = "API_URL=http://localhost:3000\n";
+/// What each tier says, from Off to High.
+const ASKS: [&str; 4] = ["ask", "ask", "deny", "deny"];
+const SILENT: [&str; 4] = [""; 4];
+
+struct Repo(PathBuf);
+
+impl Repo {
+    /// A repository with a tracked file, the usual ignore rules, and what tools leave behind. The home is
+    /// an empty one, so that the user's own ignore rules change nothing.
+    fn new(tag: &str) -> Repo {
+        static HOME: OnceLock<()> = OnceLock::new();
+        let base = std::env::temp_dir().join(format!("sas-clean-{}", std::process::id()));
+        HOME.get_or_init(|| {
+            std::env::set_var("HOME", base.join("home"));
+            std::env::set_var("XDG_CONFIG_HOME", base.join("home/.config"));
+        });
+        let dir = base.join(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = Repo(dir.canonicalize().unwrap());
+        repo.git(&["init", "-q"]);
+        repo.write(
+            ".gitignore",
+            ".env\n.env.local\n*.pem\n*.log\n/keys/\ntarget/\ntest-ledger/\ndist/\nref/\n",
+        );
+        repo.write("src/lib.rs", "");
+        repo.git(&["add", "."]);
+        repo.write("debug.log", "x\n");
+        repo.write("target/deploy/app-keypair.json", "[]");
+        repo.write("test-ledger/validator-keypair.json", "[]");
+        repo.write("dist/.env", ENV);
+        repo
+    }
+
+    fn git(&self, args: &[&str]) {
+        let run = Command::new("git").args(args).current_dir(&self.0).output();
+        let run = run.unwrap();
+        assert!(run.status.success(), "git {args:?}: {run:?}");
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let path = self.0.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn verdict(&self, command: &str, tier: Tier) -> (&'static str, String) {
+        match gitguard::decide(command, &self.0, &Policy::default(), tier) {
+            Some(Verdict::Ask(reason)) => ("ask", reason),
+            Some(Verdict::Deny(reason)) => ("deny", reason),
+            _ => ("", String::new()),
+        }
+    }
+
+    fn expect(&self, want: [&str; 4], commands: &[&str]) {
+        for command in commands {
+            let got = Tier::ALL.map(|tier| self.verdict(command, tier).0);
+            assert_eq!(got, want, "{command}");
+        }
+    }
+}
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn what_tools_make_again_may_go() {
+    let repo = Repo::new("routine");
+    // Env files without a value in them, or for everybody.
+    repo.write(".env", "API_KEY=\n");
+    repo.write(".env.example", ENV);
+    // A certificate.
+    repo.write("ca.pem", "-----BEGIN CERTIFICATE-----\nQUJD\n");
+    repo.expect(
+        SILENT,
+        &[
+            "git clean -fdX",
+            "git clean -fX",
+            "git clean -ffdX",
+            "git clean -fdX .",
+            "git clean -fdX target dist",
+            "git clean -fdx target",
+        ],
+    );
+    // One that git holds stays.
+    repo.write(".env", ENV);
+    repo.git(&["add", "-f", ".env"]);
+    repo.expect(SILENT, &["git clean -fdX"]);
+}
+
+#[test]
+fn an_ignored_env_file_counts_when_the_command_removes_it() {
+    let repo = Repo::new("env");
+    repo.write(".env", ENV);
+    repo.expect(
+        ASKS,
+        &[
+            "git clean -fdX",
+            "git clean -fX",
+            "git clean -d --force -X .",
+            "git clean -fX .env",
+            "git clean -fdX -- '.env*'",
+            "git clean -fdX \"$DIR\"",
+            "git -C . clean -fdX",
+            "sh -c 'git clean -fdX'",
+            "cargo clean && git clean -fdX && cargo build",
+            "cd src && git clean -fdX ..",
+            "cd src && git clean -fdX :/",
+            // Other files are left out, or more are taken.
+            "git clean -fdX -e '!.env.local'",
+            "git clean -fdX -e .env",
+            "git clean -fdX ':!src'",
+        ],
+    );
+    repo.expect(
+        SILENT,
+        &[
+            "git clean -ndX",
+            "git clean -fdX --dry-run",
+            // It starts where it runs.
+            "git clean -fdX src",
+            "cd src && git clean -fdX",
+            "git -C src clean -fdX",
+            "git clean -fdX '*.log'",
+            // The file is left out.
+            "git clean -fdX -e '!.env'",
+            "git clean -fdXe '!.env*'",
+            "git clean -fdX --exclude='!/.env'",
+            "git clean -fdX --exclude '!.env' -e '!.env.local'",
+            "git clean -fdX ':!.env'",
+            "git clean -fdX . ':(exclude).env*'",
+        ],
+    );
+}
+
+/// A folder that git ignores goes as a whole: a pathspec for something in it does not keep it.
+#[test]
+fn a_key_in_an_ignored_folder_goes_with_the_folder() {
+    let repo = Repo::new("folder");
+    repo.write("keys/app-keypair.json", "[]");
+    repo.expect(
+        ASKS,
+        &[
+            "git clean -fdX",
+            "git clean -fX keys",
+            "git clean -fdX ':!keys'",
+            "git clean -fdX -e '!app-keypair.json'",
+        ],
+    );
+    repo.expect(
+        SILENT,
+        &[
+            // Without `-d` folders stay.
+            "git clean -fX",
+            "git clean -fdX -e '!keys'",
+            "git clean -fdX -e '!/keys/'",
+            "git clean -fdX src",
+        ],
+    );
+}
+
+/// Git looks at each file in an ignored folder that also holds tracked ones, with or without `-d`.
+#[test]
+fn an_ignored_folder_with_tracked_files_does_not_go_whole() {
+    let repo = Repo::new("mixed");
+    repo.write("keys/README.md", "");
+    repo.git(&["add", "-f", "keys/README.md"]);
+    repo.write("keys/app-keypair.json", "[]");
+    repo.expect(ASKS, &["git clean -fdX", "git clean -fX"]);
+    let kept = [
+        "git clean -fdX ':!keys/app-keypair.json'",
+        "git clean -fX -e '!/keys'",
+    ];
+    repo.expect(SILENT, &kept);
+}
+
+#[test]
+fn a_repository_in_the_tree_stays_unless_forced_twice() {
+    let repo = Repo::new("nested");
+    repo.write("ref/lib/.env", ENV);
+    repo.expect(ASKS, &["git clean -fdX"]);
+    repo.write("ref/lib/.git/HEAD", "ref: refs/heads/main\n");
+    repo.expect(SILENT, &["git clean -fdX"]);
+    repo.expect(ASKS, &["git clean -ffdX", "git clean -f -f -d -X"]);
+}
+
+/// The reason names a file and the options that keep them all, never what they hold.
+#[test]
+fn the_reason_tells_how_to_keep_the_files() {
+    let repo = Repo::new("reason");
+    repo.write(".env", ENV);
+    repo.write("keys/app-keypair.json", "[]");
+    // Ignored with its folder and by its own name.
+    repo.write("keys/server.pem", &pem());
+    for tier in Tier::ALL {
+        let (_, reason) = repo.verdict("git clean -fdX", tier);
+        assert!(
+            reason.contains(".env (env file with values) and 2 more"),
+            "{reason}"
+        );
+        assert!(!reason.contains("localhost"), "{reason}");
+        let keep = reason.split("(add ").nth(1).unwrap();
+        let keep = keep.split(" to keep them)").next().unwrap();
+        repo.expect(SILENT, &[&format!("git clean -fdX {keep}")]);
+    }
+}
+
+fn pem() -> String {
+    let body = "QUJD".repeat(16);
+    format!(
+        "-----BEGIN {0} KEY-----\n{body}\n-----END {0} KEY-----\n",
+        "PRIVATE"
+    )
+}

@@ -4,14 +4,12 @@
 //! A *token* is a maximal run of ASCII letters; a *list word* is a token in the BIP-39 English
 //! list ([`crate::bip39`]), in any case. Tokens join into a run when the bytes between them
 //! are a *joiner*: whitespace, `,` `"` `'` `[` `]`, and numbering (`12.` `3)` `4:`), at most
-//! [`MAX_GAP`] bytes. Four kinds of run are tracked at once:
+//! [`MAX_GAP`] bytes. Three kinds of run are tracked at once:
 //!
 //! - **line run**: list words joined by joiners without a newline;
 //! - **list run**: list words joined by joiners, newlines included;
 //! - **phrase-shaped run**: tokens of 3 to 8 letters (list words, or lowercase non-list words),
-//!   joined by joiners;
-//! - **old-shape run** (the 1.0 rule): lowercase tokens of 3 to 8 letters separated by exactly
-//!   one space.
+//!   joined by joiners.
 //!
 //! A span is a seed phrase when:
 //!
@@ -21,12 +19,12 @@
 //!   [`WINDOW_SLACK`] extra words on each side, the window having at least [`MIN_DISTINCT`]
 //!   distinct words. Each line is judged on its own, however long the list run around it.
 //! - **keyword**: a keyword ([`KEYWORDS`], whole word, optional plural, camelCase and `_` parts
-//!   count) appears in the same string outside the run, and the run is a list run of 12 to
-//!   [`MAX_RUN`] words, or a phrase-shaped run of 12 to [`MAX_RUN`] tokens with at most one in
-//!   six off the list (typos), or an old-shape run of 12 or more words (whole up to
-//!   [`MAX_RUN`]; past that its first 24 words, unless every word is a list word). For list and
-//!   phrase-shaped runs, a keyword among the first or last 3 tokens is cut off the run and
-//!   counts as outside it (`seed phrase session twin …`).
+//!   count) lies outside the run, at most [`KEYWORD_DISTANCE`] bytes before or after it, and the
+//!   run is a list run of 12 to [`MAX_RUN`] words, or a phrase-shaped run of 12 to [`MAX_RUN`]
+//!   tokens with at most one in six off the list (typos). A keyword among the first or last 3
+//!   tokens of a run is cut off the run and counts as outside it (`seed phrase session twin …`).
+//!   Words off the English list (another language's list, made-up words) never make a phrase,
+//!   so prose of short lowercase words beside `seeds` or `secret` stays.
 //!
 //! The keyword rules are for output redaction; the prompt guard uses [`find_checksummed`]. A
 //! list run or line longer than [`MAX_RUN`] is a wordlist dump. Work is linear in the text
@@ -52,6 +50,9 @@ pub const MAX_EXACT_TESTS: usize = crate::redact::MAX_SCAN_BYTES / 24;
 pub const MAX_WINDOW_TESTS: usize = crate::redact::MAX_SCAN_BYTES / 4;
 /// Words that make a nearby run a phrase without a checksum.
 pub const KEYWORDS: [&str; 5] = ["mnemonic", "seed", "phrase", "recovery", "secret"];
+/// Farthest a keyword may sit from a run, in bytes between them, for the keyword rules: enough
+/// for `seed phrase: …`, `"mnemonic": "…"` and `solana-keygen`'s line before the phrase.
+pub const KEYWORD_DISTANCE: usize = 64;
 
 /// Every seed phrase in `text`, as sorted, non-overlapping `[start, end)` byte ranges.
 pub fn find(text: &str) -> Vec<(usize, usize)> {
@@ -61,11 +62,11 @@ pub fn find(text: &str) -> Vec<(usize, usize)> {
 /// The checksum-validated phrases of [`find`] only (no keyword rules), for the prompt guard:
 /// blocking a prompt costs far more than redacting a few words of output.
 pub fn find_checksummed(text: &str) -> Vec<(usize, usize)> {
-    find_with(text, Some(None))
+    find_with(text, Some(Vec::new()))
 }
 
-/// [`find`], with the keyword bounds given (`Some(None)`: no keyword anywhere) or computed.
-fn find_with(text: &str, keywords: Option<Option<(usize, usize)>>) -> Vec<(usize, usize)> {
+/// [`find`], with the keyword spans given (`Some(vec![])`: no keyword anywhere) or computed.
+fn find_with(text: &str, keywords: Option<Vec<(usize, usize)>>) -> Vec<(usize, usize)> {
     let mut scan = Scan {
         text: text.as_bytes(),
         spans: Vec::new(),
@@ -76,7 +77,6 @@ fn find_with(text: &str, keywords: Option<Option<(usize, usize)>>) -> Vec<(usize
     let mut line = Run::default();
     let mut list = Run::default();
     let mut shaped = Run::default();
-    let mut old = Run::default();
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -105,11 +105,6 @@ fn find_with(text: &str, keywords: Option<Option<(usize, usize)>>) -> Vec<(usize
                 .and_then(|end| bytes.get(end..start))
                 .is_some_and(|gap| is_joiner(gap) && !gap.contains(&b'\n'))
         };
-        let single_space = |run: &Run| {
-            run.last_end
-                .and_then(|end| bytes.get(end..start))
-                .is_some_and(|gap| gap == b" ")
-        };
 
         let ok = tok.idx.is_some();
         let join = same_line(&line);
@@ -119,13 +114,10 @@ fn find_with(text: &str, keywords: Option<Option<(usize, usize)>>) -> Vec<(usize
         let ok = tok.idx.is_some() || lower_shape;
         let join = joiner_ok(&shaped);
         scan.feed(&mut shaped, tok, ok, join, Kind::Shaped);
-        let join = single_space(&old);
-        scan.feed(&mut old, tok, lower_shape, join, Kind::Old);
     }
     scan.flush(&mut line, Kind::Line);
     scan.flush(&mut list, Kind::List);
     scan.flush(&mut shaped, Kind::Shaped);
-    scan.flush(&mut old, Kind::Old);
     merge(scan.spans)
 }
 
@@ -160,16 +152,14 @@ enum Kind {
     Line,
     List,
     Shaped,
-    Old,
 }
 
 /// One run being built. Only the first `MAX_RUN + 1` tokens are kept; past that the run is
-/// too long for every rule except the old-shape prefix, which needs the first 24.
+/// too long for every rule.
 #[derive(Default)]
 struct Run {
     toks: Vec<Tok>,
     count: usize,
-    non_list: usize,
     end: usize,
     last_end: Option<usize>,
     /// Whether a joiner inside the run holds a newline.
@@ -185,15 +175,8 @@ impl Run {
             self.toks.push(tok);
         }
         self.count += 1;
-        if tok.idx.is_none() {
-            self.non_list += 1;
-        }
         self.end = tok.end;
         self.last_end = Some(tok.end);
-    }
-
-    fn start(&self) -> usize {
-        self.toks.first().map_or(0, |t| t.start)
     }
 }
 
@@ -202,8 +185,8 @@ struct Scan<'a> {
     spans: Vec<(usize, usize)>,
     exact_budget: usize,
     window_budget: usize,
-    /// First and last start of a keyword in the text, computed on first use.
-    keywords: Option<Option<(usize, usize)>>,
+    /// Every keyword's `[start, end)` in the text, in order, computed on first use.
+    keywords: Option<Vec<(usize, usize)>>,
 }
 
 impl Scan<'_> {
@@ -226,7 +209,6 @@ impl Scan<'_> {
     }
 
     fn judge(&mut self, run: &Run, kind: Kind) {
-        let (start, end) = (run.start(), run.end);
         match kind {
             Kind::Line => {
                 if run.count <= MAX_RUN {
@@ -240,7 +222,7 @@ impl Scan<'_> {
                 let toks = self.trim_keywords(&run.toks);
                 let keyed = toks.len() >= 12 && {
                     let (a, b) = span_of(toks);
-                    self.keyword_outside(a, b)
+                    self.keyword_near(a, b)
                 };
                 if keyed {
                     self.spans.push(span_of(toks));
@@ -256,20 +238,8 @@ impl Scan<'_> {
                 let non_list = toks.iter().filter(|t| t.idx.is_none()).count();
                 if toks.len() >= 12 && non_list * 6 <= toks.len() {
                     let (a, b) = span_of(toks);
-                    if self.keyword_outside(a, b) {
+                    if self.keyword_near(a, b) {
                         self.spans.push((a, b));
-                    }
-                }
-            }
-            Kind::Old => {
-                if !self.keyword_outside(start, end) {
-                    return;
-                }
-                if run.count <= MAX_RUN {
-                    self.spans.push((start, end));
-                } else if run.non_list > 0 {
-                    if let Some(t) = run.toks.get(23) {
-                        self.spans.push((start, t.end));
                     }
                 }
             }
@@ -282,7 +252,7 @@ impl Scan<'_> {
         let is_kw = |t: &Tok| {
             self.text
                 .get(t.start..t.end)
-                .is_some_and(|w| keyword_bounds(w).is_some())
+                .is_some_and(|w| !keyword_spans(w).is_empty())
         };
         let n = toks.len();
         let from = toks.iter().take(3).rposition(is_kw).map_or(0, |i| i + 1);
@@ -348,10 +318,21 @@ impl Scan<'_> {
         bip39::checksum_ok(indices)
     }
 
-    fn keyword_outside(&mut self, start: usize, end: usize) -> bool {
+    /// Whether a keyword lies outside `[start, end)`, at most [`KEYWORD_DISTANCE`] bytes before
+    /// or after it.
+    fn keyword_near(&mut self, start: usize, end: usize) -> bool {
         let text = self.text;
-        let found = *self.keywords.get_or_insert_with(|| keyword_bounds(text));
-        found.is_some_and(|(first, last)| first < start || last >= end)
+        let spans = self.keywords.get_or_insert_with(|| keyword_spans(text));
+        let before = spans.partition_point(|&(_, ke)| ke <= start);
+        let after = spans.partition_point(|&(ks, _)| ks < end);
+        let near_before = before
+            .checked_sub(1)
+            .and_then(|i| spans.get(i))
+            .is_some_and(|&(_, ke)| start - ke <= KEYWORD_DISTANCE);
+        let near_after = spans
+            .get(after)
+            .is_some_and(|&(ks, _)| ks - end <= KEYWORD_DISTANCE);
+        near_before || near_after
     }
 }
 
@@ -369,13 +350,10 @@ fn distinct(indices: &[u16]) -> usize {
     seen.len()
 }
 
-/// First and last start offset of a keyword in `text`: a whole token, or a camelCase part of
-/// one, equal to a keyword or its plural, in any case.
-fn keyword_bounds(text: &[u8]) -> Option<(usize, usize)> {
-    let mut bounds: Option<(usize, usize)> = None;
-    let mut note = |at: usize| {
-        bounds = Some(bounds.map_or((at, at), |(first, _)| (first, at)));
-    };
+/// The `[start, end)` of every keyword in `text`, in order: a whole token, or a camelCase part
+/// of one, equal to a keyword or its plural, in any case.
+fn keyword_spans(text: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
     let mut i = 0usize;
     while i < text.len() {
         if !text[i].is_ascii_alphabetic() {
@@ -393,13 +371,13 @@ fn keyword_bounds(text: &[u8]) -> Option<(usize, usize)> {
                 j == i || (text[j - 1].is_ascii_lowercase() && text[j].is_ascii_uppercase());
             if split {
                 if is_keyword(&text[part..j]) {
-                    note(part);
+                    spans.push((part, j));
                 }
                 part = j;
             }
         }
     }
-    bounds
+    spans
 }
 
 fn is_keyword(word: &[u8]) -> bool {
@@ -441,7 +419,7 @@ mod tests {
     }
 
     fn bare(text: &str) -> Vec<&str> {
-        find_with(text, Some(None))
+        find_with(text, Some(Vec::new()))
             .into_iter()
             .map(|(a, b)| &text[a..b])
             .collect()
@@ -564,11 +542,8 @@ mod tests {
     }
 
     #[test]
-    fn keyword_catches_typos_numbering_commas_json_and_non_list_words() {
+    fn keyword_catches_typos_numbering_commas_and_json() {
         let typo = P12.replace("upset", "upsett");
-        let gibberish = "gizmo wizard foobar quux frob blorp zapp wibble wobble flurb snarf grault";
-        let italian = "abaco abbaglio abbinato abete abisso abolire abrasivo abrogato accadere \
-                       accenno accusato acetone";
         let typo_words: Vec<&str> = typo.split(' ').collect();
         let numbered: Vec<String> = typo_words
             .iter()
@@ -577,8 +552,6 @@ mod tests {
             .collect();
         for (phrase, keyed) in [
             (typo.clone(), format!("seed phrase: {typo}")),
-            (gibberish.to_string(), format!("mnemonic: {gibberish}")),
-            (italian.to_string(), format!("secret: {italian}")),
             (
                 typo_words.join(", "),
                 format!("Recovery phrase: {}", typo_words.join(", ")),
@@ -628,6 +601,77 @@ mod tests {
     }
 
     #[test]
+    fn prose_near_a_keyword_is_not_a_phrase() {
+        // Short lowercase words next to `seeds`, `secret` or `phrase`: an Anchor doc comment
+        // above a `seeds` constraint, a changelog line, a code comment.
+        for text in [
+            "/// the vault will hold your tokens until the lock time has ended then you can take \
+             them back\n#[account(seeds = [b\"vault\", user.key().as_ref()], bump)]",
+            "seeds: the mainnet gate and the egress denylist rather than config that declares them",
+            "secret: rotate the token once the old one has leaked into the build logs again",
+            "Recovery: rerun the update again once the network comes back and the lock file goes away",
+        ] {
+            assert_eq!(found(text), Vec::<&str>::new(), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_keyword_must_be_near_the_run() {
+        let typo = P12.replace("wave", "wvae");
+        for (gap, hit) in [
+            (1, true),
+            (KEYWORD_DISTANCE - 1, true),
+            (KEYWORD_DISTANCE + 8, false),
+        ] {
+            let dots = ".".repeat(gap);
+            let before = format!("seed phrase{dots}{typo}");
+            let after = format!("{typo}{dots}seed phrase");
+            for text in [before, after] {
+                assert_eq!(found(&text).len(), usize::from(hit), "{gap}: {text}");
+            }
+        }
+        // `solana-keygen new` with a passphrase: the keyword sits 56 bytes before the phrase.
+        let keygen = format!(
+            "Save this seed phrase and your BIP39 passphrase to recover your new keypair:\n{typo}\n"
+        );
+        assert_eq!(found(&keygen), [typo.as_str()]);
+    }
+
+    #[test]
+    fn keyword_rules_keep_their_controls() {
+        // 12 list words, checksum failing, after a keyword.
+        let bad = P12.replace("wave", "zoo");
+        assert_eq!(bare(&bad), Vec::<&str>::new());
+        assert_eq!(found(&format!("seed phrase: {bad}")), [bad.as_str()]);
+        // 24 list words, checksum failing, as a quoted value.
+        let bad24 = P24.replace("firm", "zoo");
+        assert_eq!(bare(&bad24), Vec::<&str>::new());
+        assert_eq!(found(&format!("mnemonic = \"{bad24}\"")), [bad24.as_str()]);
+        // One typo in twelve.
+        let typo = P12.replace("upset", "upsett");
+        assert_eq!(found(&format!("recovery phrase: {typo}")), [typo.as_str()]);
+        // A checksum-valid phrase needs no keyword.
+        assert_eq!(found(P12), [P12]);
+        assert_eq!(found(&format!("notes\n{}\n{P24}", "x".repeat(300))), [P24]);
+    }
+
+    #[test]
+    fn keyword_rules_need_list_words() {
+        // A run with more than one word in six off the English list is not a phrase, keyword or
+        // not: another language's list, made-up words, three typos in twelve.
+        let gibberish = "gizmo wizard foobar quux frob blorp zapp wibble wobble flurb snarf grault";
+        let italian = "abaco abbaglio abbinato abete abisso abolire abrasivo abrogato accadere \
+                       accenno accusato acetone";
+        let typos = P12
+            .replace("upset", "upsett")
+            .replace("wave", "wvae")
+            .replace("stem", "stemm");
+        for words in [gibberish, italian, typos.as_str()] {
+            assert_eq!(found(&format!("seed phrase: {words}")), Vec::<&str>::new());
+        }
+    }
+
+    #[test]
     fn wordlists_are_not_phrases() {
         let list = bip39::ENGLISH_TXT;
         assert_eq!(found(list), Vec::<&str>::new());
@@ -639,12 +683,11 @@ mod tests {
         assert_eq!(found(&format!("seed words: {spaced}")), Vec::<&str>::new());
         let csv = list.split('\n').collect::<Vec<_>>().join(", ");
         assert_eq!(found(&format!("mnemonic list: {csv}")), Vec::<&str>::new());
-        // 49 list words with a keyword: a dump; the old rule still takes a long run's first
-        // 24 words when it has non-list words.
+        // 49 list words with a keyword: a dump, also with a non-list word after it.
         let dump = ["zoo"; 49].join(" ");
         assert_eq!(found(&format!("seed: {dump}")), Vec::<&str>::new());
         let long = format!("seed: {} quux", ["zoo"; 60].join(" "));
-        assert_eq!(found(&long), [["zoo"; 24].join(" ").as_str()]);
+        assert_eq!(found(&long), Vec::<&str>::new());
     }
 
     #[test]
@@ -702,10 +745,7 @@ mod tests {
                 .map(|&(a, b)| &padded[a..b]),
             Some(P12)
         );
-        let keyed = format!(
-            "seed:\n{}",
-            format!("{} quux\n", ["zoo"; 12].join(" ")).repeat(20_000)
-        );
+        let keyed = format!("seed: {} quux\n", ["zoo"; 12].join(" ")).repeat(20_000);
         assert_eq!(find(&keyed).len(), 20_000);
         assert_eq!(find(""), Vec::new());
         assert_eq!(find("\u{e9}t\u{e9} zoo \u{1F600} 12. 3) [,]"), Vec::new());

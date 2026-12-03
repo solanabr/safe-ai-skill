@@ -14,6 +14,10 @@
 //! The snapshot is written when a change is let through and by [`record_baseline`] at
 //! session start, never on a block (or the next change would carry the blocked switch in).
 //!
+//! A block leaves the text in its file, and Claude Code reads every settings file again with the next
+//! change it accepts. A switch that another settings file holds and its snapshot does not therefore
+//! blocks the change too ([`held_elsewhere`]).
+//!
 //! Limits: the payload has no previous text, so a change that removes the `safe-ai-skill@…`
 //! entry or a guard hook (rather than setting a switch) is not seen. A switch that was in no
 //! baseline and that the guard never let through keeps blocking changes to its file until it
@@ -34,6 +38,9 @@ const MAX_SETTINGS_READ: u64 = 1024 * 1024;
 
 /// State file: settings path → the disabling switches it held when last let through.
 const SNAPSHOT_FILE: &str = "configchange.json";
+
+/// The settings files a change can be blocked in, as `ConfigChange` sources.
+const SOURCES: &[&str] = &["user_settings", "project_settings", "local_settings"];
 
 /// Most settings paths the snapshot keeps.
 const MAX_SNAPSHOTS: usize = 64;
@@ -68,18 +75,25 @@ pub fn decide_in(input: &Value, homes: &ConfigHomes) -> Option<Verdict> {
 pub fn decide_with(input: &Value, homes: &ConfigHomes, dir: &DataDir) -> Option<Verdict> {
     let source = input.get("source").and_then(Value::as_str)?;
     let path = settings_path(input, source, homes)?;
-    let text = crate::policy::tier::read_bounded(&path, MAX_SETTINGS_READ).unwrap_or_default();
-    let now = reasons(&text, source);
+    let now = reasons(&read(&path), source);
     let key = snapshot_key(&path);
     let mut snapshots = load_snapshots(dir);
     let seen = snapshots.get(&key);
     let new = now.iter().find(|w| seen.is_none_or(|s| !s.contains(*w)));
+    let instead = "turn safe-ai-skill down with the `safe-ai-skill` CLI and its confirmation code \
+                   instead.";
     if let Some(what) = new {
         let shown: String = key.chars().take(160).collect();
         return Some(Verdict::Deny(format!(
             "safe-ai-skill: blocked a settings change to `{shown}` that {what}, which turns off \
-             protection; turn safe-ai-skill down with the `safe-ai-skill` CLI and its \
-             confirmation code instead."
+             protection; {instead}"
+        )));
+    }
+    if let Some((file, what)) = held_elsewhere(input, homes, &key, &snapshots) {
+        let shown: String = file.chars().take(160).collect();
+        return Some(Verdict::Deny(format!(
+            "safe-ai-skill: blocked a settings change while `{shown}` {what}, which turns off \
+             protection and would come in with it; take it out of that file, and {instead}"
         )));
     }
     if dir.trusted && seen != Some(&now) {
@@ -90,6 +104,33 @@ pub fn decide_with(input: &Value, homes: &ConfigHomes, dir: &DataDir) -> Option<
         let _ = statefile::store(dir, SNAPSHOT_FILE, &snapshots);
     }
     None
+}
+
+/// A switch that a settings file other than `changed` holds and its snapshot does not, with the file.
+/// A file without a snapshot is left out: nobody knows what it held before.
+fn held_elsewhere(
+    input: &Value,
+    homes: &ConfigHomes,
+    changed: &str,
+    snapshots: &Snapshots,
+) -> Option<(String, String)> {
+    let in_dir = |cwd: Value| {
+        SOURCES.iter().find_map(|source| {
+            let path = settings_path(&serde_json::json!({ "cwd": cwd }), source, homes)?;
+            let key = snapshot_key(&path);
+            let seen = snapshots.get(&key).filter(|_| key != changed)?;
+            let mut held = reasons(&read(&path), source).into_iter();
+            Some((key, held.find(|w| !seen.contains(w))?))
+        })
+    };
+    // The session may have left the folder it started in.
+    let moved = input.get("cwd").cloned().unwrap_or_default();
+    in_dir(moved).or_else(|| in_dir(Value::Null))
+}
+
+/// The text of a settings file, empty when it can't be read.
+fn read(path: &std::path::Path) -> String {
+    crate::policy::tier::read_bounded(path, MAX_SETTINGS_READ).unwrap_or_default()
 }
 
 /// Record the disabling switches the user, project and local settings files hold at session
@@ -103,16 +144,15 @@ pub fn record_baseline(cwd: Option<&std::path::Path>, homes: &ConfigHomes, dir: 
     let mut snapshots = load_snapshots(dir);
     let before = snapshots.clone();
     let input = serde_json::json!({ "cwd": cwd.map(|c| c.to_string_lossy().into_owned()) });
-    for source in ["user_settings", "project_settings", "local_settings"] {
+    for source in SOURCES {
         let Some(path) = settings_path(&input, source, homes) else {
             continue;
         };
-        let text = crate::policy::tier::read_bounded(&path, MAX_SETTINGS_READ).unwrap_or_default();
         let key = snapshot_key(&path);
         if snapshots.len() >= MAX_SNAPSHOTS && !snapshots.contains_key(&key) {
             snapshots.pop_first();
         }
-        snapshots.insert(key, reasons(&text, source));
+        snapshots.insert(key, reasons(&read(&path), source));
     }
     if snapshots != before {
         let _ = statefile::store(dir, SNAPSHOT_FILE, &snapshots);
@@ -154,10 +194,7 @@ fn load_snapshots(dir: &DataDir) -> Snapshots {
 /// The settings file a change from `source` wrote: the payload's `file_path`, else the
 /// source's standard location. `None` for `skills`, `policy_settings` and unknown sources.
 fn settings_path(input: &Value, source: &str, homes: &ConfigHomes) -> Option<PathBuf> {
-    if !matches!(
-        source,
-        "user_settings" | "project_settings" | "local_settings"
-    ) {
+    if !SOURCES.contains(&source) {
         return None;
     }
     if let Some(p) = input.get("file_path").and_then(Value::as_str) {
@@ -247,6 +284,72 @@ mod tests {
             assert_eq!(snapshot_key(mixed), r"C:\Users\me\.claude\settings.json");
             assert_eq!(snapshot_key(verbatim), snapshot_key(mixed));
         }
+    }
+
+    /// A block leaves the text in its file, and Claude Code reads every settings file again with the
+    /// next change it accepts.
+    #[test]
+    fn a_blocked_switch_keeps_changes_to_the_other_files_out_too() {
+        let root = std::env::temp_dir().join(format!(
+            "sas-configchange-other-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data = DataDir {
+            path: root.join("data"),
+            trusted: true,
+        };
+        let project = root.join("p");
+        let homes = ConfigHomes {
+            home: Some(root.join("home")),
+            project_dir: Some(project.clone()),
+            ..ConfigHomes::default()
+        };
+        let user = root.join("home/.claude/settings.json");
+        let shared = project.join(".claude/settings.json");
+        let local = project.join(".claude/settings.local.json");
+        for file in [&user, &shared, &local] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        std::fs::write(
+            &user,
+            r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+        )
+        .unwrap();
+        record_baseline(Some(&project), &homes, &data);
+        // The session may have moved into a folder of the project since.
+        let change = |source: &str, file: &PathBuf, body: &str, cwd: &PathBuf| {
+            std::fs::write(file, body).unwrap();
+            let input = json!({
+                "hook_event_name": "ConfigChange",
+                "source": source,
+                "file_path": file.to_string_lossy(),
+                "cwd": cwd.to_string_lossy(),
+            });
+            decide_with(&input, &homes, &data)
+        };
+        let calm = r#"{"model":"opus"}"#;
+        assert_eq!(change("project_settings", &shared, calm, &project), None);
+        let off = r#"{"disableAllHooks":true}"#;
+        assert!(change("local_settings", &local, off, &project).is_some());
+        for cwd in [&project, &project.join("app")] {
+            let blocked = change("project_settings", &shared, r#"{"model":"haiku"}"#, cwd);
+            let Some(Verdict::Deny(reason)) = blocked else {
+                panic!("let through in {cwd:?}");
+            };
+            assert!(reason.contains("settings.local.json"), "{reason}");
+        }
+        // Taken out again, it blocks nothing more.
+        assert_eq!(change("local_settings", &local, "{}", &project), None);
+        assert_eq!(change("project_settings", &shared, calm, &project), None);
+        // A new session takes the files as they are.
+        std::fs::write(&local, off).unwrap();
+        record_baseline(Some(&project), &homes, &data);
+        assert_eq!(change("project_settings", &shared, "{}", &project), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

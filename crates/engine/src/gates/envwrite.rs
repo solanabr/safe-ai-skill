@@ -5,6 +5,7 @@
 //! | project `.env` / `.env.*` ([`envread::is_project_env`]) | n/o | n/o | deny | n/o  |
 //! | other env files (`.envrc`, `*.env`, `.dev.vars`, outside the project) | n/o | n/o | deny | deny |
 //! | a redaction marker written into any env file       | deny | deny   | deny   | deny |
+//! | a redaction marker in place of a value, in any other file but docs ([`decide_marker_write`]) | deny | deny | deny | deny |
 //!
 //! A write is Write/Edit/MultiEdit/NotebookEdit to the file ([`decide_file`]), an agent's
 //! `safe-ai-skill env set|unset` ([`decide_cli`]), and a Bash command that moves, removes,
@@ -31,6 +32,7 @@ use crate::gates::envread;
 use crate::gates::secretpath::{self, Class};
 use crate::policy::tier::Tier;
 use crate::policy::Policy;
+use crate::redact;
 
 /// How deep `sh -c` / `eval` nesting is followed.
 const MAX_NESTING: usize = 4;
@@ -136,7 +138,7 @@ pub fn decide_file(
         ));
     }
     if !is_env_target(file, cwd) {
-        return None;
+        return decide_marker_write(input, file, cwd);
     }
     if let Some(reason) = envread::key_material_reason(file, cwd) {
         return Some(Verdict::Deny(reason));
@@ -206,12 +208,223 @@ pub fn bash_write(label: &str, project: bool, tier: Tier) -> Option<Verdict> {
     )))
 }
 
+/// Longest file [`decide_marker_write`] compares; larger code and config is generated.
+const MARKER_SCAN_BYTES: u64 = 1024 * 1024;
+
+/// Line pairs [`marker_over_value`] compares at most; past it the write has no opinion.
+const MARKER_PAIRS: usize = 1_000_000;
+
+/// The first words of a `.txt` file that is documentation (`README.txt`, `LICENSE-MIT.txt`).
+const DOC_NAMES: &[&str] = &[
+    "authors",
+    "changelog",
+    "changes",
+    "contributing",
+    "contributors",
+    "copying",
+    "credits",
+    "licence",
+    "license",
+    "news",
+    "notes",
+    "notice",
+    "readme",
+    "release",
+];
+
+/// The verdict on a write to a file that is not an env file: a deny, at every tier, when it puts
+/// a redaction marker where the file has a value ([`marker_over_value`]). The agent saw the value
+/// redacted in a tool result and copied the marker back (`wallet = "«redacted:ANCHOR_WALLET»"`,
+/// `declare_id!("«redacted:PROGRAM_ID»")`), which would destroy it. A new file, a newly added
+/// line, a line that already held a marker and docs ([`is_doc`]) have no opinion, so tests and
+/// tools that work with markers can be written.
+fn decide_marker_write(
+    input: &serde_json::Map<String, Value>,
+    file: &str,
+    cwd: &Path,
+) -> Option<Verdict> {
+    if is_doc(file) || !writes_redaction_marker(input) {
+        return None;
+    }
+    let path = expand(file, cwd);
+    if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let before = crate::policy::tier::read_bounded(&path, MARKER_SCAN_BYTES)?;
+    let marker = marker_over_value(&before, &written(input, &before)?, cwd)?;
+    let label = Path::new(file)
+        .file_name()
+        .map_or_else(|| file.to_string(), |n| n.to_string_lossy().into_owned());
+    Some(Verdict::Deny(format!(
+        "safe-ai-skill: this write would replace a value in {label} with the redaction marker `{marker}`. A marker is what redaction showed you, not the value, so writing it back would destroy the value. Re-read the file and use the real value, or leave that line out of your edit if it is still redacted; write a placeholder only to drop the value on purpose."
+    )))
+}
+
+/// Whether `file` is prose that may quote a marker: `.md`, `.rst`, `.adoc`, or a `.txt` with a
+/// documentation name ([`DOC_NAMES`]). Any other `.txt` is data or config (`requirements.txt`,
+/// `CMakeLists.txt`, `seed.txt`).
+fn is_doc(file: &str) -> bool {
+    let name = file
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(file)
+        .to_ascii_lowercase();
+    match name.rsplit_once('.') {
+        Some((_, "md" | "rst" | "adoc")) => true,
+        Some((stem, "txt")) => stem
+            .split(['-', '_', '.', ' '])
+            .next()
+            .is_some_and(|word| DOC_NAMES.contains(&word)),
+        _ => false,
+    }
+}
+
+/// What a Write, Edit or MultiEdit leaves of a file that now reads `before`; `None` when an edit
+/// does not apply, so nothing is written.
+fn written(input: &serde_json::Map<String, Value>, before: &str) -> Option<String> {
+    if let Some(content) = input.get("content").and_then(Value::as_str) {
+        return Some(content.to_string());
+    }
+    let edits: Vec<_> = match input.get("edits").and_then(Value::as_array) {
+        Some(edits) => edits.iter().filter_map(Value::as_object).collect(),
+        None => vec![input],
+    };
+    let mut text = before.to_string();
+    for edit in edits {
+        let old = edit.get("old_string")?.as_str()?;
+        let new = edit.get("new_string")?.as_str()?;
+        if old.is_empty() || !text.contains(old) {
+            return None;
+        }
+        text = if edit.get("replace_all").and_then(Value::as_bool) == Some(true) {
+            text.replace(old, new)
+        } else {
+            text.replacen(old, new, 1)
+        };
+    }
+    Some(text)
+}
+
+/// The redaction marker that takes the place of a value when a file that reads `before` comes to
+/// read `after`. A line that holds a marker is new, and either:
+/// - the same line with some other text in the marker's place, and no marker, is gone; or
+/// - it is how redaction shows `before` ([`redact::scrub_response`], the Read tool's view), and
+///   `after` shows it no more often, so the value behind it is gone. This covers a value that
+///   fills its line or spans several (a recovery phrase, a key array, a PEM block).
+///
+/// Lines are compared as [`tidy_lines`] reads them.
+fn marker_over_value(before: &str, after: &str, cwd: &Path) -> Option<String> {
+    let (old, new) = (tidy_lines(before), tidy_lines(after));
+    let marked = |line: &str| !redact::markers(line).is_empty();
+    let mut added = surplus(&new, &old);
+    added.retain(|line| marked(line));
+    let mut gone = surplus(&old, &new);
+    gone.retain(|line| !marked(line));
+    if added.is_empty() || gone.is_empty() {
+        return None;
+    }
+    let replaced = added
+        .iter()
+        .take(MARKER_PAIRS / gone.len() + 1)
+        .find(|line| gone.iter().any(|value| reads_as(line, value)));
+    let line = replaced.copied().or_else(|| {
+        let values = crate::env::values::load(cwd);
+        let shown = |text: &str| {
+            let text = Value::String(text.to_string());
+            let view = redact::scrub_response(&text, &values).unwrap_or(text);
+            tidy_lines(view.as_str().unwrap_or_default())
+        };
+        let (shown_before, shown_after) = (shown(before), shown(after));
+        let (times_before, times_after) = (counts(&shown_before), counts(&shown_after));
+        added.iter().copied().find(|line| {
+            times_before
+                .get(line)
+                .is_some_and(|n| times_after.get(line).is_none_or(|m| m <= n))
+        })
+    })?;
+    redact::markers(line)
+        .into_iter()
+        .next()
+        .map(|r| line[r].to_string())
+}
+
+/// The lines of `text` that hold more than blanks, without indentation, repeated blanks or a
+/// trailing comma or semicolon.
+fn tidy_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|line| {
+            let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            line.trim_end_matches([',', ';']).to_string()
+        })
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// How often each line occurs.
+fn counts(lines: &[String]) -> std::collections::HashMap<&str, usize> {
+    let mut counts = std::collections::HashMap::new();
+    for line in lines {
+        *counts.entry(line.as_str()).or_default() += 1;
+    }
+    counts
+}
+
+/// The lines of `lines` beyond those `other` holds too, counting repeats.
+fn surplus<'a>(lines: &'a [String], other: &[String]) -> Vec<&'a str> {
+    let mut left = counts(other);
+    lines
+        .iter()
+        .map(String::as_str)
+        .filter(|line| match left.get_mut(line) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                false
+            }
+            _ => true,
+        })
+        .collect()
+}
+
+/// Whether `value` is `line` with some text in the place of each of its markers. A line that is
+/// only markers says nothing about what stood there.
+fn reads_as(line: &str, value: &str) -> bool {
+    let mut texts = Vec::new();
+    let mut from = 0usize;
+    for marker in redact::markers(line) {
+        texts.push(&line[from..marker.start]);
+        from = marker.end;
+    }
+    let last = &line[from..];
+    if last.trim().is_empty() && texts.iter().all(|t| t.trim().is_empty()) {
+        return false;
+    }
+    let Some((first, middle)) = texts.split_first() else {
+        return false;
+    };
+    let Some(mut rest) = value
+        .strip_prefix(first)
+        .and_then(|rest| rest.strip_suffix(last))
+    else {
+        return false;
+    };
+    for text in middle {
+        let Some((skip, _)) = rest.char_indices().nth(1) else {
+            return false;
+        };
+        let Some(at) = rest[skip..].find(text) else {
+            return false;
+        };
+        rest = &rest[skip + at + text.len()..];
+    }
+    !rest.is_empty()
+}
+
 /// Whether the new text of a Write (`content`), Edit (`new_string`), MultiEdit
 /// (`edits[].new_string`) or NotebookEdit (`new_source`) holds a redaction marker.
 fn writes_redaction_marker(input: &serde_json::Map<String, Value>) -> bool {
     let marked = |v: Option<&Value>| {
         v.and_then(Value::as_str)
-            .is_some_and(crate::redact::contains_marker)
+            .is_some_and(redact::contains_marker)
     };
     marked(input.get("content"))
         || marked(input.get("new_string"))
@@ -631,6 +844,101 @@ mod tests {
             ("sed -i s/a/b/ .env", None),
         ] {
             assert_eq!(action(cmd), want, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_marker_stands_where_a_value_was() {
+        let over = |before: &str, after: &str| {
+            marker_over_value(before, after, Path::new("/nonexistent-project"))
+        };
+        let pem = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAABAgMEBQYHCAkKCwwNDg8Q\n\
+                   ERITFBUWFxgZGhscHR4f\n-----END PRIVATE KEY-----";
+        for (before, after, marker) in [
+            // The same line but for the value: indented, with a comma, moved, one of two values.
+            ("key = \"abc\"", "key = \"«redacted:K»\"", "«redacted:K»"),
+            (
+                "  key = \"abc\";",
+                "key  =  \"«redacted:K»\"",
+                "«redacted:K»",
+            ),
+            (
+                "{\n\"a\": \"x\"\n}",
+                "{\n\"a\": \"«redacted:A»\",\n\"b\": 1\n}",
+                "«redacted:A»",
+            ),
+            (
+                "a = 1\nkey = abc\n",
+                "key = «redacted:K»\na = 1\n",
+                "«redacted:K»",
+            ),
+            (
+                "url = postgres://app:pw@db/x",
+                "url = postgres://«redacted:U»:***REDACTED:env***@db/x",
+                "«redacted:U»",
+            ),
+            // A value that spans lines, as redaction shows it.
+            (
+                &format!("tls:\n{pem}\nport: 1\n"),
+                "tls:\n***REDACTED:private_key***\nport: 2\n",
+                "***REDACTED:private_key***",
+            ),
+        ] {
+            assert_eq!(
+                over(before, after).as_deref(),
+                Some(marker),
+                "{before} -> {after}"
+            );
+        }
+        for (before, after) in [
+            // A new line, and one whose old line stays.
+            ("a = 1\n", "a = 1\nkey = «redacted:K»\n"),
+            ("key = abc\n", "key = abc\nkey = «redacted:K»\n"),
+            ("", "key = «redacted:K»\n"),
+            // A line that held a marker, or that says something else.
+            ("key = «redacted:K»\n", "key = «redacted:K2»\n"),
+            ("key = «redacted:K»\na = 1\n", "a = 2\nkey = «redacted:K»\n"),
+            ("name = abc\n", "key = «redacted:K»\n"),
+            ("key = \"\"\n", "key = \"«redacted:K»\"\n"),
+            // A marker alone on its line, beside text that redaction leaves alone.
+            ("one\n", "two\n***REDACTED:seed_phrase***\n"),
+            // A mention, not a marker.
+            ("key = abc\n", "key = «redacted:…»\n"),
+        ] {
+            assert_eq!(over(before, after), None, "{before} -> {after}");
+        }
+    }
+
+    #[test]
+    fn docs_are_told_from_data_by_name() {
+        for name in [
+            "README.md",
+            "docs/guide.rst",
+            "a/b.ADOC",
+            "README.txt",
+            "readme.pt-BR.txt",
+            "CHANGELOG.txt",
+            "release-notes.txt",
+            "NOTES.txt",
+            "LICENSE-MIT.txt",
+            "third_party/NOTICE.txt",
+        ] {
+            assert!(is_doc(name), "{name}");
+        }
+        for name in [
+            "requirements.txt",
+            "requirements-dev.txt",
+            "CMakeLists.txt",
+            "seed.txt",
+            "robots.txt",
+            "license_keys/prod.txt",
+            "README",
+            "page.mdx",
+            "notes.json",
+            "lib.rs",
+            "md",
+        ] {
+            assert!(!is_doc(name), "{name}");
         }
     }
 

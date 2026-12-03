@@ -6,19 +6,22 @@
 //! out of the model.
 //!
 //! The detectors are shared with [`crate::redact`] (the keypair-array, 64-byte base58
-//! secret-key, and seed-phrase scanners). The published BIP-39 test vectors
-//! ([`crate::bip39::TEST_VECTORS`]) are not blocked: they are public test data.
+//! secret-key, and seed-phrase scanners). The published mnemonics, the BIP-39 test vectors
+//! and the dev-chain defaults ([`crate::bip39::is_published_mnemonic`]), are not blocked: they
+//! are public test data.
 
 use crate::{bip39, redact};
 
 /// Inspect a user prompt for raw secrets.
 ///
-/// Returns `Some(reason)` to block the prompt when it contains a Solana keypair byte
-/// array, a base58 key ([`redact::has_base58_key`]: a keypair, or a 64-byte value after a key
-/// name), or a BIP-39 seed phrase. Returns `None` for a clean prompt. The reason names the
-/// detected class but never echoes the secret.
+/// Returns `Some(reason)` to block the prompt when it contains a key byte array
+/// ([`redact::has_prompt_key_array`]: a keypair, or 32 bytes after a seed or secret-key name), a
+/// base58 keypair ([`redact::has_base58_keypair`]), or a BIP-39 seed phrase. A 64-byte value
+/// that is not a keypair (a transaction signature) never blocks, whatever word precedes it.
+/// Returns `None` for a clean prompt. The reason names the detected class but never echoes the
+/// secret.
 pub fn check(prompt: &str) -> Option<String> {
-    if redact::find_keypair_array(prompt).is_some() {
+    if redact::has_prompt_key_array(prompt) {
         return Some(
             "Prompt blocked: it contains a raw Solana keypair byte array. The secret was \
              kept out of the model context — paste a public key or file path instead."
@@ -33,7 +36,7 @@ pub fn check(prompt: &str) -> Option<String> {
         .any(|(start, end)| {
             prompt
                 .get(start..end)
-                .is_some_and(|p| !bip39::is_test_vector(p))
+                .is_some_and(|p| !bip39::is_published_mnemonic(p))
         });
     if phrase {
         return Some(
@@ -43,10 +46,9 @@ pub fn check(prompt: &str) -> Option<String> {
         );
     }
 
-    // A base58 keypair, or a 64-byte value after a key name. Ordinary 32-byte pubkeys are too
-    // short, and a transaction signature (64 bytes, but not seed ‖ public key) is what
-    // `/debug-user-tx` takes.
-    if redact::has_base58_key(prompt) {
+    // A base58 keypair. Ordinary 32-byte pubkeys are too short, and a transaction signature (64
+    // bytes, but not seed ‖ public key) is what `/debug-user-tx` takes, also after "my wallet".
+    if redact::has_base58_keypair(prompt) {
         return Some(
             "Prompt blocked: it contains a raw 64-byte base58 private key. The secret \
              was kept out of the model context — paste a public key or file path instead."
@@ -116,9 +118,34 @@ mod tests {
 
     #[test]
     fn keypair_array_blocks() {
+        // 64 bytes that are not a keypair do not block, whatever word precedes them.
         let arr: Vec<String> = (0..64).map(|i| (i % 256).to_string()).collect();
         let prompt = format!("load this wallet [{}]", arr.join(","));
+        assert!(check(&prompt).is_none());
+        let keypair = redact::test_keypair_array([9u8; 32]);
+        assert!(check(&format!("why does {keypair} fail to load?")).is_some());
+        let seed: Vec<String> = (0..32).map(|i| (i * 5 + 1).to_string()).collect();
+        let prompt = format!("{{\"secret_key\": [{}]}}", seed.join(", "));
         assert!(check(&prompt).is_some());
+        let prompt = format!("{{ seed: Uint8Array(32) [{}] }}", seed.join(", "));
+        assert!(check(&prompt).is_some());
+    }
+
+    #[test]
+    fn public_byte_arrays_do_not_block() {
+        // A Pinocchio program id, an IDL const seed and a hash are 32 bytes under a public
+        // name; 64 bytes that are not a keypair, unnamed, are a signature or a hash pair.
+        let id: Vec<String> = (0..32).map(|i| ((i * 7 + 3) % 256).to_string()).collect();
+        let id = format!("[{}]", id.join(", "));
+        let pair: Vec<String> = (0..64).map(|i| ((i * 11 + 2) % 256).to_string()).collect();
+        let pair = format!("[{}]", pair.join(", "));
+        for prompt in [
+            format!("why does `pub const ID: [u8; 32] = {id};` not match declare_id?"),
+            format!("the IDL has {{\"kind\": \"const\", \"value\": {id}}} as a seed"),
+            format!("these signature bytes {pair} fail to verify"),
+        ] {
+            assert_eq!(check(&prompt), None, "{prompt}");
+        }
     }
 
     #[test]
@@ -133,6 +160,25 @@ mod tests {
         let signature = redact::test_signature_b58([9u8; 32]);
         assert_eq!(check(&format!("/debug-user-tx {signature}")), None);
         assert_eq!(check(&format!("why did {signature} fail?")), None);
+    }
+
+    #[test]
+    fn a_key_word_before_a_signature_does_not_block() {
+        let signature = redact::test_signature_b58([9u8; 32]);
+        let random64 = bs58::encode([7u8; 64]).into_string();
+        for prompt in [
+            format!("why did my wallet {signature} fail?"),
+            format!("secretKey: {signature}"),
+            format!("PRIVATE_KEY={random64} is what the test prints"),
+            format!("my keypair signed {signature}"),
+        ] {
+            assert_eq!(check(&prompt), None, "{prompt}");
+        }
+        // A real keypair still blocks, named or not.
+        let keypair = redact::test_keypair_b58([9u8; 32]);
+        for prompt in [format!("my wallet {keypair}"), format!("import {keypair}")] {
+            assert!(check(&prompt).is_some(), "{prompt}");
+        }
     }
 
     #[test]

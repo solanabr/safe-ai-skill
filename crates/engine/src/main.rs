@@ -24,7 +24,7 @@ use safe_ai_skill::datadir::{self, DataDir};
 use safe_ai_skill::gate::Verdict;
 use safe_ai_skill::gate::{GateMeta, Scope};
 use safe_ai_skill::gates::shellcmd::{self, strictest};
-use safe_ai_skill::gates::{envwrite, exfil, mcpexec, read, tamper, wallet};
+use safe_ai_skill::gates::{envwrite, exfil, mcpexec, read, secretpath, tamper, wallet};
 use safe_ai_skill::io::{self, Decision, HookInput, Unreadable};
 use safe_ai_skill::policy::tier::{self, EnvRead, Tier};
 use safe_ai_skill::policy::{self, Policy};
@@ -49,8 +49,8 @@ const OVERSIZED_REASON: &str =
 const MALFORMED_REASON: &str =
     "safe-ai-skill: hook input is malformed and was not inspected; review this call manually.";
 
-/// Bound on every PreToolUse gate: past it the gate answers `ask`, well before
-/// Claude Code's hook timeout.
+/// Bound on every PreToolUse gate and `gate-prompt-expansion`: past it the gate answers itself
+/// ([`Unfinished`]), well before Claude Code's hook timeout.
 const GATE_DEADLINE: Duration = Duration::from_secs(8);
 
 /// Env var that may shorten (never lengthen) [`GATE_DEADLINE`], in milliseconds.
@@ -70,8 +70,8 @@ const CRASH_REASON: &str =
 const DEADLINE_REASON: &str =
     "safe-ai-skill: the gate did not finish within its time limit; review this call manually.";
 
-/// The gates that run under [`GATE_DEADLINE`]: the PreToolUse gates, and `gate-permission`,
-/// which runs the same Bash gates on a `PermissionRequest`.
+/// The gates that run under [`GATE_DEADLINE`]: the PreToolUse gates, `gate-permission`,
+/// which runs the same Bash gates on a `PermissionRequest`, and `gate-prompt-expansion`.
 const DEADLINE_GATES: &[&str] = &[
     "gate-bash",
     "gate-bash-secrets",
@@ -81,6 +81,7 @@ const DEADLINE_GATES: &[&str] = &[
     "gate-tamper",
     "gate-skill",
     "gate-permission",
+    "gate-prompt-expansion",
 ];
 
 /// The gates whose panic writes a hard-guard answer before the process ends (release builds
@@ -104,14 +105,23 @@ enum Unfinished {
     PreToolUse,
     /// A `PermissionRequest` answer ([`permission_fallback`]).
     Permission,
+    /// `gate-prompt-expansion expansion` (`UserPromptExpansion`): the command is blocked, so a
+    /// blocked pack's `!cmd` never runs unchecked.
+    Expansion,
+    /// `gate-prompt-expansion` on `UserPromptSubmit`: it sees every prompt, so it lets the
+    /// prompt through.
+    Prompt,
 }
 
 impl Unfinished {
-    fn of(sub: &str) -> Self {
-        if sub == "gate-permission" {
-            Unfinished::Permission
-        } else {
-            Unfinished::PreToolUse
+    fn of(sub: &str, rest: &[String]) -> Self {
+        match sub {
+            "gate-permission" => Unfinished::Permission,
+            "gate-prompt-expansion" if rest.first().is_some_and(|a| a == "expansion") => {
+                Unfinished::Expansion
+            }
+            "gate-prompt-expansion" => Unfinished::Prompt,
+            _ => Unfinished::PreToolUse,
         }
     }
 
@@ -120,6 +130,17 @@ impl Unfinished {
         let _ = match self {
             Unfinished::PreToolUse => io::emit_pretooluse(&deadline_decision(reason)),
             Unfinished::Permission => io::emit_value(permission_fallback(reason)),
+            Unfinished::Expansion => {
+                let what = if reason == DEADLINE_REASON {
+                    "took too long to check"
+                } else {
+                    "failed while checking"
+                };
+                io::emit_userpromptsubmit(Some(&format!(
+                    "safe-ai-skill {what} this command, so it is blocked. Retry it."
+                )))
+            }
+            Unfinished::Prompt => Ok(()),
         };
     }
 }
@@ -171,7 +192,7 @@ fn main() -> ExitCode {
     let rest: &[String] = if args.len() > 2 { &args[2..] } else { &[] };
 
     if PANIC_ASK_GATES.contains(&sub) {
-        install_panic_ask(Unfinished::of(sub));
+        install_panic_ask(Unfinished::of(sub, rest));
     }
     // `<command> --help` prints the usage instead of running the command.
     if let Some(code) = help::flag(sub, rest) {
@@ -180,7 +201,7 @@ fn main() -> ExitCode {
     match SUBCOMMANDS.iter().find(|(name, _)| *name == sub) {
         Some((name, handler)) if DEADLINE_GATES.contains(name) => run_with_deadline(
             gate_deadline(),
-            Unfinished::of(name),
+            Unfinished::of(name, rest),
             *handler,
             rest.to_vec(),
         ),
@@ -268,10 +289,18 @@ fn run_with_deadline(
     rest: Vec<String>,
 ) -> ExitCode {
     let reason = match within(budget, move || {
-        // Test-only crash trigger (the `test-hooks` feature is never built for release).
+        // Test-only crash and hang triggers (the `test-hooks` feature is never built for
+        // release).
         #[cfg(feature = "test-hooks")]
         if std::env::var_os("SAFE_AI_SKILL_TEST_PANIC").is_some() {
             panic!("safe-ai-skill test panic");
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(ms) = std::env::var("SAFE_AI_SKILL_TEST_GATE_SLEEP_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            std::thread::sleep(Duration::from_millis(ms));
         }
         handler(&rest)
     }) {
@@ -409,11 +438,24 @@ fn load_effective_policy(cwd: &Path, dir: &DataDir) -> Policy {
     load_runtime(cwd, dir).0
 }
 
-/// Load the policy for `cwd` and resolve the tier (the user's authenticated `tier.json` in a
-/// trusted data dir, raised by the kit, repo and env hints), the sandbox state of the project
-/// root and the headless rule ([`policy::load_runtime`]).
+/// [`load_effective_policy`] for a gate that judges what the call reads. At Off and Relaxed the
+/// transcripts of the session's project are open to it ([`secretpath::use_project_transcripts`]) while no
+/// confirmation code waits.
+fn load_read_policy(input: &HookInput, cwd: &Path, dir: &DataDir) -> Policy {
+    let policy = load_effective_policy(cwd, dir);
+    if let Some(transcript) = &input.transcript_path {
+        if policy.tier() <= Tier::Relaxed && !confirm::has_pending(dir, now_secs()) {
+            secretpath::use_project_transcripts(transcript);
+        }
+    }
+    policy
+}
+
+/// Load the session's policy for a call in `cwd` and resolve the tier (the user's authenticated
+/// `tier.json` in a trusted data dir, raised by the kit, repo and env hints), the sandbox state
+/// of the session's project root and the headless rule ([`policy::load_runtime`]).
 fn load_runtime(cwd: &Path, dir: &DataDir) -> (Policy, tier::Resolution) {
-    let root = tier::project_root(cwd);
+    let root = tier::session_root(cwd);
     policy::load_runtime(
         cwd,
         dir,
@@ -509,7 +551,11 @@ fn cwd_of(input: &HookInput) -> PathBuf {
         .and_then(|w| w.as_str())
         .filter(|w| !w.is_empty());
     match workdir {
-        Some(w) if adapt::is_codex() => cwd.join(w),
+        Some(w) if adapt::is_codex() => {
+            // The payload's cwd is the session's; the model picks `workdir` per command.
+            tier::set_session_dir(&cwd);
+            cwd.join(w)
+        }
         _ => cwd,
     }
 }
@@ -524,10 +570,42 @@ fn finish_pretooluse(
     raw: &[u8],
 ) -> ExitCode {
     let plugin_data = dir.path.as_path();
-    let decision = relax::apply(natural, meta, effective, dir);
+    // An ask the headless rule let through stays no opinion: no grant and no within-cap allow
+    // vouches for the call that holds it.
+    let waived = headless::waived();
+    let guarded;
+    let meta = if waived.is_some() {
+        guarded = GateMeta {
+            hard_guard: true,
+            ..meta.clone()
+        };
+        &guarded
+    } else {
+        meta
+    };
+    let decision = match relax::apply(natural, meta, effective, dir) {
+        Decision::Allow if waived.is_some() => Decision::Defer,
+        decision => decision,
+    };
     // Headless: every remaining ask becomes a deny; a grant the user confirmed
     // earlier has already become an allow above.
     let decision = headless::apply(decision, effective.runtime.headless);
+    // SOL an escape lets through a headless run is debited before the call can run, and the
+    // call is denied when it no longer fits (`spend::debit_escaped`).
+    let decision = match (decision, meta.amount_sol) {
+        (Decision::Defer, Some(sol)) if meta.escaped => {
+            match spend::debit_escaped(plugin_data, sol, effective) {
+                Ok(()) => Decision::Defer,
+                Err(why) => Decision::Deny {
+                    reason: format!(
+                        "{why}. {}=1 does not lift the spend caps: run it yourself.",
+                        headless::Escape::Mainnet.var()
+                    ),
+                },
+            }
+        }
+        (decision, _) => decision,
+    };
     record_decision(&decision);
 
     // Commit-on-allow: once the FINAL (post-relaxation) decision for a transfer with a
@@ -619,12 +697,17 @@ fn write_audit(
     if !policy.audit.enabled {
         return;
     }
+    // No opinion has no reason, unless it stands for an ask a headless run lets through.
+    let reason = match (decision, headless::waived()) {
+        (Decision::Defer, Some(ask)) => format!("not asked, headless: {ask}"),
+        _ => decision.reason().to_string(),
+    };
     let entry = AuditEntry::new(
         input.session_id.clone().unwrap_or_default(),
         input.tool_name.clone().unwrap_or_default(),
         classification.to_string(),
         decision.label().to_string(),
-        decision.reason().to_string(),
+        reason,
         audit::sha256_hex(raw),
     );
     let _ = audit::append(&entry, plugin_data);
@@ -652,7 +735,7 @@ fn cmd_gate_bash() -> ExitCode {
     }
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
-    let effective = load_effective_policy(&cwd, &dir);
+    let effective = load_read_policy(&input, &cwd, &dir);
     // Too large or nested to parse in budget: a hard-guard ask, never the watchdog's.
     if safe_ai_skill::gates::bash::over_work_cap(command) {
         let (decision, meta) = safe_ai_skill::gates::bash::over_cap(&effective);
@@ -690,7 +773,7 @@ fn cmd_gate_bash_secrets() -> ExitCode {
     };
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
-    let effective = load_effective_policy(&cwd, &dir);
+    let effective = load_read_policy(&input, &cwd, &dir);
     let command = input.bash_command().unwrap_or("");
     let tier = effective.tier();
     if adapt::is_codex() {
@@ -726,10 +809,10 @@ fn cmd_gate_read() -> ExitCode {
     };
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
-    let effective = load_effective_policy(&cwd, &dir);
+    let effective = load_read_policy(&input, &cwd, &dir);
     let tool = input.tool_name.as_deref().unwrap_or("Read");
     if let Some(tool_input) = input.tool_input.as_ref() {
-        let pack = verify::enforce::read_verdict(&dir, tool, tool_input, &cwd);
+        let pack = verify::enforce::read_verdict_at(&dir, tool, tool_input, &cwd, effective.tier());
         if let Some(deny) = blocked_pack(pack, effective.tier()) {
             return finish_blocked_pack(deny, &effective, &dir, &input, &raw);
         }
@@ -767,7 +850,7 @@ fn cmd_gate_mcp() -> ExitCode {
     };
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
-    let effective = load_effective_policy(&cwd, &dir);
+    let effective = load_read_policy(&input, &cwd, &dir);
     let tool = input.tool_name.clone().unwrap_or_default();
     let payload = input.mcp_payload();
     // A tool refused by name at this tier is refused before its arguments are read.
@@ -776,7 +859,7 @@ fn cmd_gate_mcp() -> ExitCode {
         return finish_pretooluse(v.into(), &meta, &effective, &dir, &input, &raw);
     }
     // Path-like arguments get the read check first (`ctx_execute_file {path:".env"}`).
-    let secret = read::decide_mcp_args(payload, &cwd, &effective);
+    let secret = read::decide_mcp(&tool, payload, &cwd, &effective);
     if !matches!(secret, Decision::Defer) {
         let meta = GateMeta::new(Scope::SecretRead, true);
         return finish_pretooluse(secret, &meta, &effective, &dir, &input, &raw);
@@ -796,9 +879,17 @@ fn cmd_gate_mcp() -> ExitCode {
         },
         other => other,
     };
-    // Code the server runs gets the Bash checks, under a hard guard (no grant lifts it).
-    let (exec, exec_meta) = mcpexec::decide(payload, &cwd, &effective, &dir);
-    let (decision, meta) = if decision_rank(&exec) > decision_rank(&decision) {
+    // Code the server runs gets the Bash checks, under a hard guard (no grant lifts it): it
+    // wins when it is stricter, and on an ask/ask tie when the other ask is grantable.
+    let code = payload.filter(|_| !mcpexec::only_reads_code(&tool));
+    let (exec, exec_meta) = mcpexec::decide(code, &cwd, &effective, &dir);
+    let exec_wins = decision_rank(&exec) > decision_rank(&decision)
+        || (matches!(
+            (&exec, &decision),
+            (Decision::Ask { .. }, Decision::Ask { .. })
+        ) && exec_meta.hard_guard
+            && !meta.hard_guard);
+    let (decision, meta) = if exec_wins {
         (exec, exec_meta)
     } else {
         (decision, meta)
@@ -874,7 +965,7 @@ fn cmd_gate_permission() -> ExitCode {
     };
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
-    let effective = load_effective_policy(&cwd, &dir);
+    let effective = load_read_policy(&input, &cwd, &dir);
     let out = safe_ai_skill::gates::permreq::decide(
         tool,
         input.tool_input.as_ref(),
@@ -1297,7 +1388,7 @@ fn cmd_prompt_guard() -> ExitCode {
     let session = hook_session(&input);
     let outcome = relax::confirm_prompt(&dir, user_prompt, now, session.as_deref());
     // Codes for requests made outside a Bash tool call (a terminal, `!` mode): shown to the
-    // user only, in the systemMessage.
+    // user only, in the systemMessage, ahead of the outcome.
     let codes = relax::announce(&dir, now, session.as_deref());
     let mut out = match (outcome, &codes) {
         (Some(o), _) => o.hook_output(),
@@ -1306,7 +1397,7 @@ fn cmd_prompt_guard() -> ExitCode {
     };
     if let (Some(codes), Some(map)) = (codes, out.as_object_mut()) {
         let msg = match map.get("systemMessage").and_then(|m| m.as_str()) {
-            Some(prev) => format!("{prev}\n{codes}"),
+            Some(prev) => confirm::announcement_first(&codes, prev),
             None => codes,
         };
         map.insert("systemMessage".to_string(), serde_json::Value::String(msg));
@@ -1326,17 +1417,17 @@ fn hook_session(input: &HookInput) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// `pending-notice` — the PostToolUse (Bash) hook that shows the user the confirmation code
-/// of a request the tool call just made. The code goes in `systemMessage` only (never
-/// `additionalContext`), and each request is announced once. Nothing pending → no output.
-/// `pending-notice` — the PostToolUse hook on Bash: show the user (in `systemMessage` only) the
-/// codes of requests a Bash call just made. Anything but a PostToolUse/Bash payload gets nothing.
+/// `pending-notice` — the PostToolUse hook on Bash: show the user, in `systemMessage` only (never
+/// `additionalContext`), the codes of requests a Bash call just made, each once. Anything but a
+/// PostToolUse/Bash payload gets nothing, and neither does a subagent's: Claude Code shows the user no
+/// message of its hooks, so the code waits for the main conversation.
 fn cmd_pending_notice() -> ExitCode {
     let Ok(input) = read_input().1 else {
         return ExitCode::SUCCESS;
     };
     if input.hook_event_name.as_deref() != Some("PostToolUse")
         || input.tool_name.as_deref() != Some("Bash")
+        || input.agent_id.is_some()
     {
         return ExitCode::SUCCESS;
     }
@@ -1541,7 +1632,8 @@ fn cmd_verify_session() -> ExitCode {
     let mut migrated = migrate::run(&dir, now);
     migrated.extend(migrate::mode_to_tier(&dir, now));
     migrated.extend(migrate::retired_env_read(&dir, now));
-    migrated.extend(migrate::env_tier_notice(&dir, &tier::project_root(&cwd)));
+    let root = tier::session_root(&cwd);
+    migrated.extend(migrate::env_tier_notice(&dir, &root));
     let spend_state = spend::ledger_state(&plugin_data);
     let _ = SpendLedger::load(&plugin_data);
 
@@ -1558,7 +1650,6 @@ fn cmd_verify_session() -> ExitCode {
     // The tier line and the hints the resolution ignored, overrides the policy ratchet refused
     // (project overlay, removed settings), then the active loosenings: shown to the
     // user and given to the model.
-    let root = tier::project_root(&cwd);
     let loosenings = notice::loosenings(&notice::Inputs {
         dir: &dir,
         root: &root,
@@ -1657,21 +1748,6 @@ fn cmd_verify_session() -> ExitCode {
         }
         res.system_message.push_str(&k.user);
     }
-    // Confirmation codes (1.0 grants kept as requests, requests made from a terminal): the
-    // user's systemMessage only. Never under Codex: a code is confirmed through Claude Code's
-    // UserPromptSubmit hook, and announcing it here would only spend it.
-    let announced = if adapt::is_codex() {
-        None
-    } else {
-        relax::announce(&dir, now, hook_session(&input).as_deref())
-    };
-    if let Some(codes) = announced {
-        if !res.system_message.is_empty() {
-            res.system_message.push('\n');
-        }
-        res.system_message.push_str(&codes);
-    }
-
     // One-time tip (per project) when env files exist without a `.env.schema`.
     if let Some(tip) = safe_ai_skill::env::schema_tip(&cwd, &dir.path) {
         if !res.system_message.is_empty() {
@@ -1691,6 +1767,22 @@ fn cmd_verify_session() -> ExitCode {
             res.system_message.push('\n');
         }
         res.system_message.push_str(&recap);
+    }
+
+    // Confirmation codes (1.0 grants kept as requests, requests made from a terminal): the
+    // user's systemMessage only, ahead of the report, which is shortened to keep the message
+    // bounded. The clock is read again so the requests the migration above just made are
+    // announced. Never under Codex: a code is confirmed through Claude Code's UserPromptSubmit
+    // hook, and announcing it here would only spend it. Nor when a subagent is compacted, which runs
+    // this hook as well: Claude Code shows the user no message of its hooks. Nor after `--continue`,
+    // `/resume` and `/branch`, where it (2.1.330) shows none that comes with `additionalContext`: the
+    // next prompt brings the code.
+    let unseen =
+        input.agent_id.is_some() || matches!(input.source.as_deref(), Some("resume" | "fork"));
+    if !adapt::is_codex() && !unseen {
+        if let Some(codes) = relax::announce(&dir, now_secs(), hook_session(&input).as_deref()) {
+            res.system_message = confirm::announcement_first(&codes, &res.system_message);
+        }
     }
 
     if let Some(out) = res.hook_output() {
@@ -2917,24 +3009,58 @@ fn cmd_status() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Tail the last `n` audit lines (parsed JSON) from `audit.jsonl`. Best-effort; `[]` on error.
-///
-/// `main.rs` owns all I/O, so reading the audit log here (rather than in the `audit` module)
-/// keeps that module a pure append-only writer.
+/// Most bytes `status` reads from the end of each audit log generation.
+const RECENT_AUDIT_BYTES: u64 = 1 << 20;
+
+/// The last `n` audit lines (parsed JSON), oldest first: from `audit.jsonl`, then, when it holds
+/// fewer (just after a rotation), from the generation the rotation kept. Best-effort; `[]` on
+/// error.
 fn recent_audit_lines(plugin_data: &Path, n: usize) -> Vec<serde_json::Value> {
-    let path = plugin_data.join("audit.jsonl");
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(_) => return Vec::new(),
+    let mut recent = Vec::new();
+    for name in [audit::AUDIT_FILE, audit::PREVIOUS_AUDIT_FILE] {
+        let want = n.saturating_sub(recent.len());
+        if want == 0 {
+            break;
+        }
+        let mut older = tail_json_lines(&plugin_data.join(name), want);
+        older.append(&mut recent);
+        recent = older;
+    }
+    recent
+}
+
+/// The last `n` lines of `path` that parse as JSON, oldest first, read from its last
+/// [`RECENT_AUDIT_BYTES`]; a line that window cuts is skipped.
+fn tail_json_lines(path: &Path, n: usize) -> Vec<serde_json::Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
     };
-    text.lines()
+    let start = file
+        .metadata()
+        .map(|m| m.len().saturating_sub(RECENT_AUDIT_BYTES))
+        .unwrap_or(0);
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(start)).is_err()
+        || file
+            .take(RECENT_AUDIT_BYTES)
+            .read_to_end(&mut bytes)
+            .is_err()
+    {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines();
+    if start > 0 {
+        lines.next();
+    }
+    let mut tail: Vec<serde_json::Value> = lines
         .rev()
+        .filter_map(|l| serde_json::from_str(l).ok())
         .take(n)
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect()
+        .collect();
+    tail.reverse();
+    tail
 }
 
 /// Read a `--flag value` style argument from `args`.
@@ -3116,5 +3242,32 @@ mod tests {
                 reason: "mainnet --final".into()
             }
         );
+    }
+
+    #[test]
+    fn status_lists_recent_entries_across_a_rotation() {
+        let dir = std::env::temp_dir().join(format!("main_status_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = |range: std::ops::RangeInclusive<u64>| -> String {
+            range.map(|ts| format!("{{\"ts\":{ts}}}\n")).collect()
+        };
+        let ts = |entries: Vec<serde_json::Value>| -> Vec<u64> {
+            entries.iter().filter_map(|e| e["ts"].as_u64()).collect()
+        };
+        // Just rotated: the live log has 2 entries, so 3 come from the end of the kept generation.
+        std::fs::write(dir.join(audit::PREVIOUS_AUDIT_FILE), lines(1..=6)).unwrap();
+        std::fs::write(dir.join(audit::AUDIT_FILE), lines(7..=8)).unwrap();
+        assert_eq!(ts(recent_audit_lines(&dir, 5)), [4, 5, 6, 7, 8]);
+        // A full live log is enough on its own.
+        std::fs::write(dir.join(audit::AUDIT_FILE), lines(7..=12)).unwrap();
+        assert_eq!(ts(recent_audit_lines(&dir, 5)), [8, 9, 10, 11, 12]);
+        // Only the tail of a large generation is read; a line cut by that window is skipped.
+        let pad = "x".repeat(RECENT_AUDIT_BYTES as usize);
+        let big = format!("{{\"pad\":\"{pad}\"}}\n{}", lines(1..=2));
+        std::fs::write(dir.join(audit::PREVIOUS_AUDIT_FILE), big).unwrap();
+        std::fs::write(dir.join(audit::AUDIT_FILE), lines(3..=3)).unwrap();
+        assert_eq!(ts(recent_audit_lines(&dir, 5)), [1, 2, 3]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

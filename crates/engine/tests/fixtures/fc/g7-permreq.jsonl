@@ -25,3 +25,8 @@
 {"id":"floor-edit-src","tool":"Edit","tool_input":{"file_path":"{CWD}/src/lib.rs","old_string":"a","new_string":"b"},"tier":"relaxed","headless":false,"mode":"acceptEdits","want":"-","cwd_files":{"src/lib.rs":"a\n"}}
 {"id":"other-tool","tool":"Agent","tool_input":{"prompt":"cat ~/.config/solana/id.json"},"tier":"high","headless":true,"mode":"dontAsk","want":"-"}
 {"id":"webfetch-plain","tool":"WebFetch","tool_input":{"url":"https://docs.rs/serde","prompt":"summarize"},"tier":"relaxed","headless":true,"mode":"dontAsk","want":"-"}
+{"id":"keypair-cat-bubble-off","tool":"Bash","tool_input":{"command":"cat ~/.config/solana/id.json"},"tier":"off","headless":false,"mode":"bubble","want":"msg"}
+{"id":"keypair-cat-bubble-relaxed","tool":"Bash","tool_input":{"command":"cat ~/.config/solana/id.json"},"tier":"relaxed","headless":false,"mode":"bubble","want":"msg"}
+{"id":"keypair-cat-bubble-medium","tool":"Bash","tool_input":{"command":"cat ~/.config/solana/id.json"},"tier":"medium","headless":false,"mode":"bubble","want":"msg"}
+{"id":"keypair-cat-bubble-high","tool":"Bash","tool_input":{"command":"cat ~/.config/solana/id.json"},"tier":"high","headless":false,"mode":"bubble","want":"msg"}
+{"id":"keypair-cat-bubble-headless","tool":"Bash","tool_input":{"command":"cat ~/.config/solana/id.json"},"tier":"relaxed","headless":true,"mode":"bubble","want":"deny"}

@@ -17,6 +17,7 @@ use crate::gates::{
     bash, containers, creddump, encoded, envread, envwrite, exfil, fetchexec, gitguard, keyfiles,
     secrets, tamper, wallet,
 };
+use crate::headless;
 use crate::io::Decision;
 use crate::policy::tier::Tier;
 use crate::policy::Policy;
@@ -34,6 +35,19 @@ enum Level {
     Flat,
     /// Found inside another command: the bash and secrets gates join, nothing is expanded.
     Inner,
+}
+
+/// In a headless run, a command that sets an escape for something it starts or writes is a hard
+/// ask: a later or detached session would honour it.
+fn escape_verdict(command: &str, policy: &Policy) -> Option<Verdict> {
+    if !policy.runtime.headless {
+        return None;
+    }
+    let var = headless::sets_escape(command)?.var();
+    Some(Verdict::Ask(format!(
+        "This command sets `{var}`, which lets a headless run past an ask; only whoever starts a \
+         run may set it."
+    )))
 }
 
 /// Every Bash-command tier gate on `command` (the set `gate-bash-secrets` joins with its
@@ -156,7 +170,10 @@ pub fn blocked_pack_verdict(
     cwd: &Path,
     tier: Tier,
 ) -> Option<Verdict> {
-    match verify::tier_action(verify::enforce::bash_verdict(dir, command, cwd), tier) {
+    match verify::tier_action(
+        verify::enforce::bash_verdict_at(dir, command, cwd, tier),
+        tier,
+    ) {
         deny @ Verdict::Deny(_) => Some(deny),
         _ => None,
     }
@@ -193,17 +210,23 @@ fn verdicts(
     let mut all = Vec::with_capacity(16);
     if level == Level::Inner {
         let ctx = Context::build_in(command, cwd, dir);
-        all.push(decision_verdict(bash::decide(command, &ctx, policy).0));
+        all.push(decision_verdict(
+            bash::decide_inner(command, &ctx, policy).0,
+        ));
         all.push(decision_verdict(secrets::decide(command, cwd, policy)));
     }
+    all.push(escape_verdict(command, policy));
     all.extend([
         wallet::decide_bash(command, cwd, policy, tier),
-        creddump::decide(command, cwd, policy, tier),
+        match level {
+            Level::Inner => creddump::decide(command, cwd, policy, tier),
+            Level::Top | Level::Flat => creddump::decide_typed(command, cwd, policy, tier),
+        },
         envwrite::decide_cli(command, cwd, policy, tier),
         exfil::decide_bash(command, cwd, policy, tier),
         fetchexec::decide(command, cwd, policy, tier),
         tamper::decide_bash_writes(command, cwd, policy, tier),
-        envread::decide_bash(command),
+        envread::decide_bash(command, cwd),
     ]);
     match level {
         Level::Top => {

@@ -2,7 +2,8 @@
 //! `--force/-f` and no `-o` (and no `--no-outfile`) or an outfile naming `~/.config/solana/id.json`
 //! or the CLI config's `keypair_path`; Bash `rm|mv|cp|tee|dd of=|>` onto that file, and
 //! `rm`/`mv` of a directory holding it; Write/Edit/NotebookEdit to it. Denied on every cluster
-//! at every tier, headless or not; no grant, repo or env relaxes it.
+//! at every tier, headless or not; no grant, repo or env relaxes it. Where no wallet exists there
+//! is none to lose, so one may be made (a CI runner).
 //!
 //! The keygen verbs come from the shared list's `irreversible any` rows
 //! ([`crate::lists::irreversible`]). The protected files are `~/.config/solana/id.json` under
@@ -12,8 +13,9 @@
 //! its canonical path, so a symlink onto the wallet counts. An unquoted glob is matched
 //! against the protected paths (and, for a delete or move, their ancestors). A relative path
 //! is resolved against the payload cwd and every directory an earlier `cd`/`pushd` in the
-//! command line names; after a directory change the gate cannot place, a relative name equal
-//! to a protected file's (or, for a delete or move, an ancestor's) name counts.
+//! command line names, with the variables the line sets in place. After a directory change the
+//! gate cannot place, the protected file's own name counts, and what the rest of the path shows
+//! (`cd $X/.config/solana && rm *.json`).
 //!
 //! Call lines: `main::cmd_gate_bash` and `main::cmd_gate_bash_secrets` ([`decide_bash`]) and
 //! `main::cmd_gate_tamper` ([`decide_file`]).
@@ -114,7 +116,7 @@ fn scan(text: &str, cwd: &Path, depth: usize, target: &Target) -> Option<String>
     } else {
         Vec::new()
     };
-    let mut dirs = Dirs::new(cwd, &parsed);
+    let mut dirs = Dirs::new(cwd, text, &parsed, &homes);
     for cmd in &parsed.commands {
         dirs.step(cmd, &homes);
         if !relevant(cmd) {
@@ -138,7 +140,7 @@ fn scan(text: &str, cwd: &Path, depth: usize, target: &Target) -> Option<String>
         }
     }
     if redirects {
-        if let Some(found) = redirect_target(text, &dirs, &homes, &wallets) {
+        if let Some(found) = redirect_target(text, &parsed, &dirs, &homes, &wallets) {
             return Some(format!("a redirection overwrites {found}"));
         }
     }
@@ -412,19 +414,24 @@ fn git_operands(sub: &str, rest: &[&Word]) -> Option<Vec<Word>> {
 }
 
 /// The directories a relative path may resolve against, as the command line goes.
+#[derive(Default)]
 struct Dirs {
     /// The payload cwd and every directory a `cd`/`pushd` so far named (a subshell's `cd` may
     /// or may not still apply, so all are kept).
     known: Vec<PathBuf>,
     /// A directory change happened that the gate cannot place.
     unknown: bool,
+    /// How the paths of such changes end (`$X/.config/solana` → `.config/solana`).
+    tails: Vec<String>,
+    /// What the line's words name.
+    paths: shell::LinePaths,
 }
 
 /// Most directories [`Dirs`] follows through a chain of `cd`s (see [`Dirs::step`]).
 const MAX_DIRS: usize = 64;
 
 impl Dirs {
-    fn new(cwd: &Path, parsed: &shell::Parsed) -> Dirs {
+    fn new(cwd: &Path, text: &str, parsed: &shell::Parsed, homes: &Homes) -> Dirs {
         let has_cd = parsed
             .commands
             .iter()
@@ -433,6 +440,8 @@ impl Dirs {
             known: vec![normalise(cwd)],
             // `env -C`, `popd` and the like change directory without a `cd` the gate reads.
             unknown: parsed.cwd_changed && !has_cd,
+            tails: Vec::new(),
+            paths: shell::LinePaths::new(text, parsed, &homes.variables(cwd)),
         }
     }
 
@@ -464,14 +473,22 @@ impl Dirs {
             }
             return;
         };
-        if target.text == "-" || target.dynamic || target.splits {
+        // An unquoted value is one word unless it splits or globs.
+        let texts = self.paths.expand(&target.text);
+        let split = |t: &String| target.splits && t.contains([' ', '\t', '\n', '*', '?', '[', '{']);
+        if target.text == "-" || texts.is_empty() || texts.iter().any(split) {
             self.unknown = true;
+            self.tails
+                .extend(shell::literal_tail(&target.text).map(str::to_string));
             return;
         }
-        let next: Vec<PathBuf> = self
-            .known
+        let next: Vec<PathBuf> = texts
             .iter()
-            .filter_map(|base| resolve(&target.text, base, homes))
+            .flat_map(|text| {
+                self.known
+                    .iter()
+                    .filter_map(|base| resolve(text, base, homes))
+            })
             .collect();
         if next.is_empty() {
             self.unknown = true;
@@ -485,12 +502,20 @@ impl Dirs {
 
     /// Every resolution of `raw` against the known directories.
     fn resolve_all(&self, raw: &str, homes: &Homes) -> Vec<PathBuf> {
-        if is_absolute_word(raw) {
-            return resolve(raw, Path::new("/"), homes).into_iter().collect();
+        let mut texts = self.paths.expand(raw);
+        if texts.is_empty() {
+            texts.push(raw.to_string());
         }
-        self.known
+        texts
             .iter()
-            .filter_map(|base| resolve(raw, base, homes))
+            .flat_map(|raw| match is_absolute_word(raw) {
+                true => resolve(raw, Path::new("/"), homes).into_iter().collect(),
+                false => self
+                    .known
+                    .iter()
+                    .filter_map(|base| resolve(raw, base, homes))
+                    .collect::<Vec<PathBuf>>(),
+            })
             .collect()
     }
 }
@@ -553,6 +578,13 @@ impl Homes {
     fn expand_base(&self) -> Option<&Path> {
         self.env.as_deref().or(self.passwd.as_deref())
     }
+
+    /// The variables a path may use before the line sets any.
+    fn variables(&self, cwd: &Path) -> Vec<(&'static str, String)> {
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let home = self.expand_base().map(|h| ("HOME", text(h)));
+        home.into_iter().chain([("PWD", text(cwd))]).collect()
+    }
 }
 
 /// The protected wallet files.
@@ -578,6 +610,7 @@ impl Wallets {
                 }
             }
         }
+        files.retain(|path| crate::localfs::exists(path));
         let paths = files
             .iter()
             .map(|p| (key(p), p.display().to_string()))
@@ -665,17 +698,12 @@ impl Wallets {
         })
     }
 
-    /// Whether some wallet's file name (or, with `ancestors`, a directory name above it) is
-    /// `name` (for relative paths after a directory change the gate cannot place).
-    fn has_name(&self, name: &str, ancestors: bool) -> bool {
+    /// Whether some wallet's file name is `name`.
+    fn has_name(&self, name: &str) -> bool {
         let name = name.to_ascii_lowercase();
-        self.paths.iter().any(|(p, _)| {
-            let mut parts = p.rsplit('/');
-            if parts.next() == Some(name.as_str()) {
-                return true;
-            }
-            ancestors && parts.any(|part| part == name)
-        })
+        self.paths
+            .iter()
+            .any(|(p, _)| p.rsplit('/').next() == Some(name.as_str()))
     }
 
     /// The wallet a copy of `source` into directory `dir` would overwrite.
@@ -877,7 +905,9 @@ fn keygen(
         return None;
     }
     let Some(word) = args.outfile else {
-        return (!args.outfile_flag).then(|| {
+        let default = homes.expand_base().map(|home| home.join(DEFAULT_WALLET));
+        let exists = default.is_some_and(|path| crate::localfs::exists(&path));
+        return (!args.outfile_flag && exists).then(|| {
             format!(
                 "`solana-keygen {verb}` with --force and no outfile overwrites the default wallet"
             )
@@ -905,7 +935,8 @@ enum Hit {
 
 /// Whether path word `raw` names a protected wallet (or, with `ancestors`, a directory holding
 /// one): every resolution against the known directories, an unquoted glob matched, and after
-/// an unplaceable directory change a relative name equal to a protected one.
+/// an unplaceable directory change the wallet's own name, or a path that matches with the end of
+/// that directory's.
 fn path_hit(
     raw: &str,
     globs: bool,
@@ -928,9 +959,14 @@ fn path_hit(
                 }
             }
         }
-        return Some(Hit::Unresolved);
+        // `$X/out.json` is no wallet, wherever `$X` is.
+        let name = raw.rsplit('/').next().unwrap_or(raw);
+        let other = !name.contains(['$', '`', ')', '}']) && !wallets.has_name(name);
+        return (!other).then_some(Hit::Unresolved);
     }
-    let globbed = globs && raw.contains(['*', '?', '[']);
+    let pattern = |p: &PathBuf| p.to_string_lossy().contains(['*', '?', '[']);
+    let globbed = (globs && raw.contains(['*', '?', '[']))
+        || (raw.contains('$') && resolved.iter().any(pattern));
     for path in &resolved {
         let found = if globbed {
             wallets.glob_hit(&key(path), ancestors)
@@ -947,7 +983,12 @@ fn path_hit(
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .unwrap_or("");
-        if globbed || wallets.has_name(name, ancestors) {
+        let in_tail = dirs.tails.iter().any(|tail| {
+            let path = key(&normalise(&Path::new("/?").join(tail).join(raw)));
+            let path = path.strip_prefix("/?").unwrap_or(&path);
+            wallets.glob_hit(&format!("*{path}"), ancestors).is_some()
+        });
+        if in_tail || (!globbed && wallets.has_name(name)) {
             return Some(Hit::Wallet(format!("`{raw}` (after a directory change)")));
         }
     }
@@ -1090,50 +1131,35 @@ fn xargs_clobber(
     })
 }
 
-/// The wallet a `>`/`>>`/`>|`/`&>` redirection in `command` writes, if any. The parser drops
-/// redirections, so the raw text is scanned (nested `-c` scripts included).
-fn redirect_target(command: &str, dirs: &Dirs, homes: &Homes, wallets: &Wallets) -> Option<String> {
-    let chars: Vec<char> = command.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] != '>' {
-            i += 1;
-            continue;
+/// The wallet an output redirection of the line writes, if any. Where the parse breaks off, the rest
+/// of the raw text is searched for one.
+fn redirect_target(
+    text: &str,
+    parsed: &shell::Parsed,
+    dirs: &Dirs,
+    homes: &Homes,
+    wallets: &Wallets,
+) -> Option<String> {
+    let unread = match parsed.unparseable {
+        true => text
+            .split('>')
+            .skip(1)
+            .filter_map(|rest| {
+                rest.trim_start_matches(['|', '&', ' '])
+                    .split_whitespace()
+                    .next()
+            })
+            .map(|word| word.trim_matches(['"', '\'', ')', ';', '}']).to_string())
+            .collect(),
+        false => Vec::new(),
+    };
+    let spelled = parsed.output_files.iter();
+    spelled.chain(&unread).find_map(|file| {
+        match path_hit(file, true, dirs, homes, wallets, false) {
+            Some(Hit::Wallet(target)) => Some(target),
+            _ => None,
         }
-        i += 1;
-        while i < chars.len() && matches!(chars[i], '>' | '|') {
-            i += 1;
-        }
-        // `>&2` duplicates a descriptor; `>& file` writes the file.
-        let ampersand = chars.get(i) == Some(&'&');
-        if ampersand {
-            i += 1;
-        }
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
-        }
-        let mut word = String::new();
-        let mut quoted = false;
-        while i < chars.len() {
-            let c = chars[i];
-            if c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')' | '<' | '>') {
-                break;
-            }
-            if matches!(c, '"' | '\'' | '\\') {
-                quoted = true;
-            } else {
-                word.push(c);
-            }
-            i += 1;
-        }
-        if word.is_empty() || (ampersand && word.chars().all(|c| c.is_ascii_digit() || c == '-')) {
-            continue;
-        }
-        if let Some(Hit::Wallet(target)) = path_hit(&word, !quoted, dirs, homes, wallets, false) {
-            return Some(target);
-        }
-    }
-    None
+    })
 }
 
 #[cfg(test)]
@@ -1204,20 +1230,26 @@ mod tests {
         };
         let cwd = Dirs {
             known: vec![PathBuf::from("/p")],
-            unknown: false,
+            ..Dirs::default()
         };
-        let cwd = &cwd;
-        assert!(redirect_target("echo [] > ~/.config/solana/id.json", cwd, &h, &w).is_some());
-        assert!(
-            redirect_target("echo x >>\"$HOME/.config/solana/id.json\"", cwd, &h, &w).is_some()
-        );
-        assert!(
-            redirect_target("bash -c 'cat k >| ~/.config/solana/id.json'", cwd, &h, &w).is_some()
-        );
-        assert!(redirect_target("echo x >& ~/.config/solana/id.json", cwd, &h, &w).is_some());
-        assert!(redirect_target("echo x > ~/.config/solana/*.json", cwd, &h, &w).is_some());
-        assert!(redirect_target("echo x > out.json 2>&1", cwd, &h, &w).is_none());
-        assert!(redirect_target("echo x >&2", cwd, &h, &w).is_none());
+        let found = |line: &str| redirect_target(line, &shell::parse(line), &cwd, &h, &w);
+        for line in [
+            "echo [] > ~/.config/solana/id.json",
+            "echo x >>\"$HOME/.config/solana/id.json\"",
+            "bash -c 'cat k >| ~/.config/solana/id.json'",
+            "echo x >& ~/.config/solana/id.json",
+            "echo x > ~/.config/solana/*.json",
+            "echo 'x; echo x > ~/.config/solana/id.json",
+        ] {
+            assert!(found(line).is_some(), "{line}");
+        }
+        for line in [
+            "echo x > out.json 2>&1",
+            "echo x >&2",
+            "echo '> ~/.config/solana/id.json'",
+        ] {
+            assert!(found(line).is_none(), "{line}");
+        }
     }
 
     #[test]
@@ -1232,7 +1264,7 @@ mod tests {
         };
         let cwd = Dirs {
             known: vec![PathBuf::from("/p")],
-            unknown: false,
+            ..Dirs::default()
         };
         let clobbers = |line: &str| clobber(&shell::parse(line).commands[0], &cwd, &h, &w);
         assert_eq!(clobbers("mv -t /h notes.txt"), None);

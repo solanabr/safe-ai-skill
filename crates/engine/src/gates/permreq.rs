@@ -57,10 +57,26 @@ pub enum Class {
 }
 
 /// Permission modes in which a prompt waits for the user (`manual` is `default`'s alias).
-const USER_MODES: &[&str] = &["default", "manual", "plan"];
+/// `bubble` is a fork subagent's mode under a Manual parent: its prompt goes to the parent's
+/// dialog.
+const USER_MODES: &[&str] = &["default", "manual", "plan", "bubble"];
 
 /// Modes that show a hook-forced prompt but approve other calls without one.
 const AUTO_MODES: &[&str] = &["auto", "acceptEdits", "bypassPermissions"];
+
+/// Modes that refuse a call that would prompt, without showing it.
+const NO_PROMPT_MODES: &[&str] = &["dontAsk"];
+
+/// Where an unrecognised permission mode is reported.
+const REPORT_URL: &str = "https://github.com/solanabr/safe-ai-skill/issues";
+
+/// Whether `mode` is one this module classifies. Any other mode is denied: a new mode might
+/// approve calls on its own.
+fn recognised(mode: &str) -> bool {
+    [USER_MODES, AUTO_MODES, NO_PROMPT_MODES]
+        .iter()
+        .any(|modes| modes.contains(&mode))
+}
 
 /// Tool names this event is wired for; anything else is [`Class::Ordinary`] before any parse.
 fn gated_tool(tool: &str) -> bool {
@@ -101,7 +117,11 @@ pub fn classify(
         "Bash" => bash_call(field("command"), cwd, policy, dir, 1, false, &mut found),
         "Read" | "Grep" | "Glob" => {
             if let Some(input) = tool_input {
-                found.verdict(verify::enforce::read_verdict(dir, tool, input, cwd));
+                // As PreToolUse has it act: a pack only High denies is no hard guard below.
+                found.verdict(verify::tier_action(
+                    verify::enforce::read_verdict(dir, tool, input, cwd),
+                    tier,
+                ));
             }
             if let read::ReadVerdict::Decide(d) = read::decide_tool(tool, tool_input, cwd, policy) {
                 found.hard(d);
@@ -119,7 +139,7 @@ pub fn classify(
             if let Some(v) = mcp::decide_name(t, tier) {
                 found.verdict(v);
             }
-            found.hard(read::decide_mcp_args(tool_input, cwd, policy));
+            found.hard(read::decide_mcp(t, tool_input, cwd, policy));
             found.tier(exfil::decide_mcp(t, tool_input, cwd, policy, tier));
             let (d, meta) = mcp::decide(t, tool_input, &Context::build_in("", cwd, dir), policy);
             // `gate-mcp` denies a value-moving MCP ask at High (no cluster is named).
@@ -129,7 +149,8 @@ pub fn classify(
                 }
                 d => found.meta(d, &meta),
             }
-            let (d, meta) = mcpexec::decide(tool_input, cwd, policy, dir);
+            let code = tool_input.filter(|_| !mcpexec::only_reads_code(t));
+            let (d, meta) = mcpexec::decide(code, cwd, policy, dir);
             found.meta(d, &meta);
         }
         _ => {
@@ -157,7 +178,10 @@ fn bash_call(
     if command.is_empty() {
         return;
     }
-    found.verdict(verify::enforce::bash_verdict(dir, command, cwd));
+    found.verdict(verify::tier_action(
+        verify::enforce::bash_verdict(dir, command, cwd),
+        policy.tier(),
+    ));
     found.hard(tamper::decide_nested_claude(command));
     // Every Bash-command tier gate, from the list `gate-bash-secrets` uses; nested commands
     // are walked below with the rest of this function.
@@ -266,7 +290,10 @@ pub fn unattended(permission_mode: Option<&str>, headless: bool, denied: bool) -
         None => None,
         Some(m) if USER_MODES.contains(&m) => None,
         Some(m) if AUTO_MODES.contains(&m) && !denied => None,
-        Some(m) => Some(format!("the session runs in `{m}` mode")),
+        Some(m) if recognised(m) => Some(format!("the session runs in `{m}` mode")),
+        Some(m) => Some(format!(
+            "the session runs in `{m}`, a permission mode safe-ai-skill does not recognise"
+        )),
     }
 }
 
@@ -277,19 +304,27 @@ pub fn render(class: &Class, permission_mode: Option<&str>, headless: bool) -> O
     };
     let reason = reason.trim_end().trim_end_matches('.');
     match unattended(permission_mode, headless, *denied) {
-        Some(why) => Some(json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PermissionRequest",
-                "decision": {
-                    "behavior": "deny",
-                    "message": format!(
-                        "{reason} (safe-ai-skill hard guard: {why}, so it is not left to an \
-                         automatic approval); run it yourself or approve it in an interactive \
-                         Manual-mode session."
-                    ),
+        Some(why) => {
+            let report = match permission_mode {
+                Some(m) if !headless && !recognised(m) => {
+                    format!(" If Claude Code added this mode, report it at {REPORT_URL}.")
                 }
-            }
-        })),
+                _ => String::new(),
+            };
+            Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": {
+                        "behavior": "deny",
+                        "message": format!(
+                            "{reason} (safe-ai-skill hard guard: {why}, so it is not left to an \
+                             automatic approval); run it yourself or approve it in an \
+                             interactive Manual-mode session.{report}"
+                        ),
+                    }
+                }
+            }))
+        }
         None => Some(json!({
             "systemMessage": format!(
                 "safe-ai-skill hard guard: {reason}; approve only if you meant this call."

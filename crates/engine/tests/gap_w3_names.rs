@@ -5,7 +5,7 @@ use safe_ai_skill::gates::envread;
 use safe_ai_skill::redact::{is_secret_env_name, scrub_env_lines};
 
 fn kind(command: &str) -> &'static str {
-    match envread::decide_bash(command) {
+    match envread::decide_bash(command, std::path::Path::new("/")) {
         None | Some(Verdict::NoOpinion) => "",
         Some(Verdict::Allow(_)) => "allow",
         Some(Verdict::Ask(_)) => "ask",
@@ -26,6 +26,12 @@ fn locator_and_public_names_are_not_secret() {
         "OLDPWD",
         "SESSION_ID",
         "BYPASS_CACHE",
+        "SOLANA_PRIVATE_KEY_PATH",
+        "SOLANA_RPC_URL",
+        "PASS",
+        "SESSION",
+        "key",
+        "token",
     ] {
         assert!(!is_secret_env_name(name), "{name}");
     }
@@ -41,23 +47,24 @@ fn credential_names_are_secret() {
         "GH_PAT",
         "STRIPE_SK",
         "JWT",
-        "SESSION",
-        "PASS",
+        "DB_PASS",
         "DB_PWD",
         "KEYPAIR",
-        "SOLANA_PRIVATE_KEY_PATH",
     ] {
         assert!(is_secret_env_name(name), "{name}");
     }
 }
 
 #[test]
-fn path_values_stay_visible_unless_the_name_is_strongly_secret() {
-    let out = scrub_env_lines("API_KEY=/home/u/key.json\nAPI_TOKEN=abc123\n").unwrap();
-    assert!(out.contains("API_KEY=/home/u/key.json"), "{out}");
-    assert!(!out.contains("abc123"), "{out}");
-    let out = scrub_env_lines("PRIVATE_KEY=/home/u/key.json\n").unwrap();
-    assert!(!out.contains("/home/u/key.json"), "{out}");
+fn path_values_stay_visible() {
+    let out = scrub_env_lines(
+        "API_KEY=/home/u/key.json\nPRIVATE_KEY=/home/u/key.json\nAPI_TOKEN=abc123\n",
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        "API_KEY=/home/u/key.json\nPRIVATE_KEY=/home/u/key.json\nAPI_TOKEN=***REDACTED:env***\n"
+    );
 }
 
 #[test]

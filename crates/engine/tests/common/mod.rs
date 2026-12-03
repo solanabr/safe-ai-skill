@@ -21,9 +21,9 @@ pub use safe_ai_skill::policy::tier::{EnvRead, Tier};
 /// which honours the trusted-data-dir and sandbox overrides [`Invocation`] sets.
 pub const TEST_HOOKS: bool = cfg!(feature = "test-hooks");
 
-/// Env vars that make a session headless: cleared from every run unless
-/// [`Invocation::headless`] asks for it.
-const HEADLESS_VARS: [&str; 7] = [
+/// Env vars that decide headlessness, and its escapes: cleared from every run unless
+/// [`Invocation::headless`] or the test sets one.
+const HEADLESS_VARS: [&str; 16] = [
     "SAFE_AI_SKILL_HEADLESS",
     "KIT_FIREWALL_HEADLESS",
     "CI",
@@ -31,6 +31,15 @@ const HEADLESS_VARS: [&str; 7] = [
     "GITLAB_CI",
     "BUILDKITE",
     "JENKINS_URL",
+    "TEAMCITY_VERSION",
+    "CIRCLECI",
+    "BITBUCKET_BUILD_NUMBER",
+    "DRONE",
+    "CODEBUILD_BUILD_ID",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CONFIRM_MAINNET",
+    "CONFIRM_PUBLISH",
 ];
 
 /// The declared Claude Code sandbox for [`Invocation::sandbox`].
@@ -491,4 +500,62 @@ pub fn decision_label(run: &Run) -> String {
     }
     permission_decision(&run.json())
         .unwrap_or_else(|| panic!("no permissionDecision in {}", run.stdout))
+}
+
+/// A home, a project (a git repository) and a data folder to judge Bash commands in.
+pub struct BashWorld {
+    pub home: TempDir,
+    pub proj: TempDir,
+    data: TempDir,
+}
+
+impl BashWorld {
+    pub fn new(tag: &str) -> Self {
+        let world = BashWorld {
+            home: TempDir::new(&format!("{tag}-home")),
+            proj: TempDir::new(&format!("{tag}-proj")),
+            data: TempDir::new(&format!("{tag}-data")),
+        };
+        std::fs::create_dir_all(world.proj.join(".git")).expect("create the repository");
+        world
+    }
+
+    /// The stricter decision of the two Bash hooks on `command`: `deny`, `ask`, `allow` or empty.
+    pub fn verdict(&self, tier: Tier, command: &str) -> String {
+        let input = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": self.proj.path(),
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+        });
+        let hook = |sub: &str| {
+            decision_label(
+                &Invocation::new(&[sub])
+                    .plugin_data(self.data.path())
+                    .home(self.home.path())
+                    .tier(tier)
+                    .stdin(input.to_string())
+                    .run(),
+            )
+        };
+        let decisions = [hook("gate-bash"), hook("gate-bash-secrets")];
+        ["deny", "ask", "allow"]
+            .into_iter()
+            .find(|d| decisions.iter().any(|got| got == d))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// Fails with every command whose decision at `tier` is not `want`.
+    pub fn expect<S: AsRef<str>>(&self, tier: Tier, want: &str, commands: &[S]) {
+        let wrong: Vec<String> = commands
+            .iter()
+            .map(AsRef::as_ref)
+            .filter_map(|command| {
+                let got = self.verdict(tier, command);
+                (got != want).then(|| format!("want {want:?}, got {got:?}: {command}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
 }

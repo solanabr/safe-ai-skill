@@ -45,7 +45,14 @@ const SHELL_LANGUAGES: &[&str] = &["shell", "bash", "sh", "zsh"];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Code<'a> {
     Shell(&'a str),
-    Other(&'a str),
+    /// Its language, and the code.
+    Other(&'a str, &'a str),
+}
+
+/// Whether `tool` looks at the program it is given and runs none of it: the checker for Solana programs of
+/// the `solana-dev` server.
+pub fn only_reads_code(tool: &str) -> bool {
+    tool.ends_with("__program_autofixer")
 }
 
 /// The verdict for the code in an MCP payload, with a hard-guard meta; `Defer` when there is
@@ -69,7 +76,9 @@ pub fn decide(
                 checked += 1;
                 shell_verdict(command, cwd, policy, dir)
             }
-            Code::Other(text) => other_verdict(text, cwd, policy, dir, &mut checked),
+            Code::Other(language, text) => {
+                other_verdict(language, text, cwd, policy, dir, &mut checked)
+            }
         };
         best = stricter(best, verdict);
         if matches!(best.0, Decision::Deny { .. }) {
@@ -106,7 +115,7 @@ fn shell_verdict(
     }
     if bash::may_concern(command) {
         let ctx = Context::build_in(command, cwd, dir);
-        best = stricter(best, bash::decide(command, &ctx, policy));
+        best = stricter(best, bash::decide_inner(command, &ctx, policy));
     }
     let tier_verdict = shellcmd::strictest([
         shellcmd::blocked_pack_verdict(dir, command, cwd, tier),
@@ -129,22 +138,25 @@ fn shell_verdict(
     stricter(best, secret)
 }
 
-/// Code in another language: an opaque Solana-family mention, then each string literal.
+/// Code in another language: whether it runs a value-moving solana-family command, then each string
+/// literal.
 fn other_verdict(
+    language: &str,
     text: &str,
     cwd: &Path,
     policy: &Policy,
     dir: &DataDir,
     checked: &mut usize,
 ) -> (Decision, GateMeta) {
-    if shell::mentions_family(text) {
+    if shell::code_moves_value(language, text) {
         let decision = at_tier(
-            "safe-ai-skill: this MCP code names a Solana CLI in a language the gate cannot follow",
+            "safe-ai-skill: this MCP code runs a Solana command that may move value",
             policy.tier(),
         );
         return (decision, GateMeta::unreadable());
     }
     let mut best = (Decision::Defer, GateMeta::unknown());
+    let starts = shell::starts_program_as(language, text);
     for literal in string_literals(text) {
         *checked += 1;
         if *checked > MAX_CODE_STRINGS {
@@ -173,7 +185,7 @@ fn other_verdict(
             }
         }
         best = stricter(best, (path, GateMeta::new(Scope::SecretRead, true)));
-        if literal.contains(char::is_whitespace) {
+        if literal.contains(char::is_whitespace) && starts {
             best = stricter(best, shell_verdict(literal, cwd, policy, dir));
         }
         if matches!(best.0, Decision::Deny { .. }) {
@@ -204,10 +216,14 @@ fn collect<'a>(value: &'a Value, depth: usize, out: &mut Vec<Code<'a>>) -> bool 
     match value {
         Value::Object(map) => {
             if let Some(code) = map.get("code").and_then(Value::as_str) {
+                let language = map
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 out.push(if is_shell_language(map) {
                     Code::Shell(code)
                 } else {
-                    Code::Other(code)
+                    Code::Other(language, code)
                 });
             }
             let mut complete = true;

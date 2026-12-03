@@ -5,7 +5,7 @@
 //! `SAFE_AI_SKILL_DISABLE=1` stays the only no-guards switch. The old profile names are input
 //! aliases (`strict`/`autopilot` → relaxed, `paranoid` → high).
 //!
-//! ## Resolution ([`resolve`]), per hook, for the project root of the payload cwd
+//! ## Resolution ([`resolve`]), per hook, for the session's project root ([`session_root`])
 //!
 //! 1. `base`: the plugin default policy's `tier` (`relaxed`).
 //! 2. `user`: the authenticated `tier.json` in a trusted data dir ([`crate::tierstate`]):
@@ -15,9 +15,14 @@
 //!    `enforced.tier`), the repo `.safe-ai-skill/policy.yaml` `tier` (or legacy
 //!    `active_profile`), and the env `SAFE_AI_SKILL_TIER` / `SAFE_AI_SKILL_PROFILE`.
 //!    `effective = max(user, hints…)`; a hint below the user value is ignored with a note.
+//! 4. Where the call stands may only raise the result ([`OtherProject`]): when its cwd is in
+//!    another project (a nested repository, say), that project's own resolution (its `projects`
+//!    entry, else `global`, else `base`; its kit hint), and the hints of another overlay the cwd
+//!    would use. A call never gets less than its own directory would give it.
 //!
 //! `env_read` resolves the same way: the user value from `tier.json` (loosened back to `tier`
-//! only through a confirmation), else the base policy's; a repo value may only tighten it.
+//! only through a confirmation), else the base policy's; a repo value, or the other project's
+//! own value, may only tighten it.
 //!
 //! Notes reach the model at SessionStart, so they echo only known words, never file text.
 
@@ -26,6 +31,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::datadir::DataDir;
+use crate::gates::keyfiles;
 use crate::sandbox::SandboxState;
 use crate::tierstate::{self, UserStatus};
 
@@ -216,6 +222,13 @@ pub struct TierContext {
     pub sandbox: SandboxState,
     /// Whether the session is headless.
     pub headless: bool,
+    /// Whether a CI marker says that this runs in CI ([`crate::headless::in_ci`]).
+    pub ci: bool,
+    /// The env escapes the hook's own environment sets ([`crate::headless::Escapes`]).
+    pub escapes: crate::headless::Escapes,
+    /// Let no ask through when headless: the run is headless only by markers the project may
+    /// have set ([`crate::headless::unproven`]), or the text is not a command of its own.
+    pub strict: bool,
 }
 
 /// The outcome of [`resolve`].
@@ -245,6 +258,53 @@ pub fn project_root(cwd: &Path) -> PathBuf {
         .unwrap_or(base)
 }
 
+static SESSION_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Fix the session's project dir for a client whose hook `cwd` is a command's working dir
+/// (opencode's `workdir`, [`crate::adapt_opencode`]): it stands in for `CLAUDE_PROJECT_DIR` in
+/// [`session_root`]. The first call wins.
+pub fn set_session_dir(dir: &Path) {
+    let _ = SESSION_DIR.set(dir.to_path_buf());
+}
+
+/// The session's project dir: the one [`set_session_dir`] fixed, else `CLAUDE_PROJECT_DIR` (the
+/// directory a Claude Code session started in) when it names a directory, else the hook `cwd`.
+pub fn session_dir(cwd: &Path) -> PathBuf {
+    let fixed = SESSION_DIR
+        .get()
+        .cloned()
+        .or_else(|| std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from));
+    session_dir_in(cwd, fixed)
+}
+
+/// [`session_dir`] with the fixed dir given (`None` when there is none).
+pub fn session_dir_in(cwd: &Path, fixed: Option<PathBuf>) -> PathBuf {
+    fixed
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .unwrap_or_else(|| cwd.to_path_buf())
+}
+
+/// The session's project root: the [`project_root`] of its [`session_dir`]. Fixed for the
+/// session: a `cd` never makes another project.
+pub fn session_root(cwd: &Path) -> PathBuf {
+    project_root(&session_dir(cwd))
+}
+
+/// Whether the checkout at `dir` is a linked worktree (`git worktree add`) of the repository
+/// `root` is a checkout of: its `.git` is a file naming a git directory right under
+/// `<common dir>/worktrees/`, with `root`'s common dir (`git rev-parse --git-common-dir`). Read
+/// from the files; no git is run. A nested repository, a submodule and a worktree of another
+/// repository are not.
+pub fn is_worktree_of(dir: &Path, root: &Path) -> bool {
+    let real = |path: PathBuf| crate::localfs::canonicalize(path).ok();
+    std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_file())
+        && keyfiles::git_dir(dir).and_then(real).is_some_and(|git| {
+            keyfiles::common_dir(root)
+                .and_then(real)
+                .is_some_and(|common| git.parent() == Some(common.join("worktrees").as_path()))
+        })
+}
+
 /// The inputs of [`resolve_from`], gathered from files and the environment by [`resolve`].
 #[derive(Debug, Clone)]
 pub struct Inputs {
@@ -262,17 +322,68 @@ pub struct Inputs {
     pub repo_env_read: Option<EnvRead>,
     /// The env hints.
     pub env: Vec<RawHint>,
+    /// What applies where the call stands, when that differs from the session.
+    pub other: OtherProject,
 }
 
-/// Resolve the effective tier and `env_read` for the project at `root`.
+/// What applies where a call stands when that differs from the session: the project of its
+/// cwd, when it is another one (a nested repository, say), and the overlay it would use, when
+/// that is another file. It may only raise the tier and tighten `env_read`: it never lowers the
+/// session's.
+#[derive(Debug, Clone, Default)]
+pub struct OtherProject {
+    /// The user-scope choice for the other project (`projects[root]`, else `global`); `None`
+    /// when the call is in the session's project.
+    pub user: Option<tierstate::UserChoice>,
+    /// The other project's kit `security.json` hints (none when the file could not be used).
+    pub kit: Vec<RawHint>,
+    /// The other overlay's hints.
+    pub repo: Vec<RawHint>,
+    /// The other overlay's `secrets.env_read`, when it sets a known word.
+    pub repo_env_read: Option<EnvRead>,
+}
+
+impl OtherProject {
+    /// Read what applies to the project at `root` (`None`: the session's own) and the tier
+    /// inputs of the overlay in `overlay` (`None`: the session's own). A checkout of the
+    /// `session`'s repository is the same project: only a choice made for that checkout counts,
+    /// not the user's global one.
+    pub fn read(
+        dir: &DataDir,
+        session: &Path,
+        root: Option<&Path>,
+        overlay: Option<&Path>,
+    ) -> OtherProject {
+        let (repo, repo_env_read) = overlay
+            .map(super::project_overlay_tier_inputs)
+            .unwrap_or_default();
+        let user = |root: &Path| {
+            let choice = tierstate::user_choice(dir, root);
+            let same = is_worktree_of(root, session) || is_worktree_of(session, root);
+            let own = !matches!(choice.tier, None | Some((_, TierSource::UserGlobal)));
+            (!same || own).then_some(choice)
+        };
+        OtherProject {
+            user: root.and_then(user),
+            kit: root.and_then(|r| kit_hints(r).ok()).unwrap_or_default(),
+            repo,
+            repo_env_read,
+        }
+    }
+}
+
+/// Resolve the effective tier and `env_read` for the session's project at `root`
+/// ([`session_root`]); what applies where the call stands may only raise the result
+/// ([`OtherProject`]).
 ///
 /// `base`, `base_env_read`, the repo hints and the repo `env_read` come from the loaded
-/// policy (`policy`); `env` looks up an environment variable.
+/// policy (`policy`, the session's); `env` looks up an environment variable.
 pub fn resolve(
     root: &Path,
     dir: &DataDir,
     policy: &crate::policy::Policy,
     env: &dyn Fn(&str) -> Option<String>,
+    other: OtherProject,
 ) -> Resolution {
     resolve_from(Inputs {
         base: policy.base_tier,
@@ -282,6 +393,7 @@ pub fn resolve(
         repo: policy.repo_tier_hints.clone(),
         repo_env_read: policy.repo_env_read,
         env: env_hints(env),
+        other,
     })
 }
 
@@ -295,6 +407,7 @@ impl Default for Inputs {
             repo: Vec::new(),
             repo_env_read: None,
             env: Vec::new(),
+            other: OtherProject::default(),
         }
     }
 }
@@ -343,8 +456,25 @@ pub fn resolve_from(inputs: Inputs) -> Resolution {
     collect(TierSource::RepoPolicy, &inputs.repo, &mut notes);
     collect(TierSource::Env, &inputs.env, &mut notes);
 
+    // What applies to the other project raises like a hint, without notes: it is not the
+    // session's. Without a choice of its own, its tier is the base.
+    let other = &inputs.other;
+    let other_user =
+        (other.user.as_ref()).map(|c| c.tier.unwrap_or((inputs.base, TierSource::Base)));
+    let other_hints = other_user
+        .map(|(t, source)| (source, Some(t)))
+        .into_iter()
+        .chain(
+            other
+                .kit
+                .iter()
+                .map(|h| (TierSource::KitSecurityJson, h.tier)),
+        )
+        .chain(other.repo.iter().map(|h| (TierSource::RepoPolicy, h.tier)))
+        .filter_map(|(source, t)| Some((source, t?)));
     let (mut tier, mut source) = (user, user_source);
-    for &(hint_source, _, t) in &hints {
+    let raises = hints.iter().map(|&(s, _, t)| (s, t)).chain(other_hints);
+    for (hint_source, t) in raises {
         if t > tier {
             tier = t;
             source = hint_source;
@@ -373,8 +503,13 @@ pub fn resolve_from(inputs: Inputs) -> Resolution {
     }
 
     let mut env_read = inputs.user.env_read.unwrap_or(inputs.base_env_read);
-    if let Some(repo) = inputs.repo_env_read {
-        env_read = env_read.min(repo);
+    let tighter = [
+        inputs.repo_env_read,
+        (other.user.as_ref()).map(|c| c.env_read.unwrap_or(inputs.base_env_read)),
+        other.repo_env_read,
+    ];
+    for value in tighter.into_iter().flatten() {
+        env_read = env_read.min(value);
     }
 
     Resolution {
@@ -484,8 +619,12 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
         ["deny", "deny", "deny", "deny"],
     ),
     (
-        "Other env files raw read (.envrc, *.env, .dev.vars, Solana CLI config, env files outside the project)",
+        "Other env files raw read (.envrc, *.env, .dev.vars, env files outside the project)",
         ["deny", "deny", "deny", "deny"],
+    ),
+    (
+        "The Solana CLI's config read by a Bash command (any other kind of read: the row above)",
+        ["n/o", "n/o", "deny", "deny"],
     ),
     (
         "varlock value printers",
@@ -503,6 +642,10 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
         "Write/Edit/MultiEdit or Bash write to other env files",
         ["n/o", "n/o", "deny", "deny"],
     ),
+    (
+        "Write/Edit/MultiEdit that replaces a value in an existing file with a redaction marker",
+        ["deny", "deny", "deny", "deny"],
+    ),
     ("env keys", ["n/o", "n/o", "n/o", "n/o"]),
     ("Pattern redaction", ["on", "on", "on", "on"]),
     (
@@ -514,7 +657,11 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
         ["deny", "deny", "deny", "deny"],
     ),
     (
-        "Class U, positively identified localnet/devnet/testnet",
+        "Class U, positively identified localnet/devnet/testnet: spl-token rows; localnet: also --final, finalize",
+        ["n/o", "n/o", "ask", "ask"],
+    ),
+    (
+        "Class U, positively identified localnet/devnet/testnet: any other row",
         ["ask", "ask", "ask", "ask"],
     ),
     (
@@ -538,8 +685,8 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
         ["allow", "allow", "allow", "n/o"],
     ),
     (
-        "Class C on identified test cluster: authority change",
-        ["ask", "ask", "ask", "ask"],
+        "Class C on identified test cluster: authority change, spl-token gc, program close --buffers",
+        ["n/o", "n/o", "ask", "ask"],
     ),
     (
         "Unparseable/opaque/dynamic Solana-family command",
@@ -554,15 +701,28 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
         ["ask", "ask", "ask", "deny"],
     ),
     (
-        "Env data flowing into a network sink (pipe, redirect, substitution, loader, code)",
+        "The text of an env file flowing into a network sink (pipe, redirect, substitution, loader, code)",
         ["deny", "deny", "deny", "deny"],
+    ),
+    (
+        "A curl/wget request with loaded env variables or one picked key, host off the exfil list",
+        [
+            "as without the file",
+            "as without the file",
+            "ask when the values are only in headers or credentials, else deny",
+            "deny",
+        ],
     ),
     (
         "Inline curl/wget POST body to a known Solana RPC host",
         ["n/o", "n/o", "n/o", "ask"],
     ),
     (
-        "Inline curl/wget POST body to any other non-localhost host; any file-body upload",
+        "curl/wget POST or upload to any other non-localhost host, carrying no secret material",
+        ["n/o", "n/o", "ask", "ask"],
+    ),
+    (
+        "... carrying secret material (body variable, key path, env dump, env value, ...)",
         ["ask", "ask", "ask", "ask"],
     ),
     (
@@ -738,6 +898,152 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::create_dir_all(base.join(".git")).unwrap();
         assert_eq!(project_root(&sub), std::fs::canonicalize(&base).unwrap());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn chosen(tier: Tier, source: TierSource, env_read: Option<EnvRead>) -> UserChoice {
+        UserChoice {
+            tier: Some((tier, source)),
+            env_read,
+            status: UserStatus::Valid,
+        }
+    }
+
+    #[test]
+    fn another_projects_settings_only_raise() {
+        let mut i = inputs();
+        i.user = chosen(Tier::High, TierSource::UserProject, None);
+        i.other = OtherProject {
+            user: Some(chosen(Tier::Off, TierSource::UserProject, None)),
+            kit: vec![hint("tier", Some(Tier::Relaxed))],
+            repo: vec![hint("tier", Some(Tier::Medium))],
+            repo_env_read: None,
+        };
+        let r = resolve_from(i);
+        assert_eq!((r.tier, r.source), (Tier::High, TierSource::UserProject));
+        assert!(r.notes.is_empty(), "{:?}", r.notes);
+
+        let mut i = inputs();
+        i.other.kit = vec![hint("tier", Some(Tier::High))];
+        i.other.user = Some(chosen(Tier::Medium, TierSource::UserProject, None));
+        let r = resolve_from(i);
+        assert_eq!(
+            (r.tier, r.source),
+            (Tier::High, TierSource::KitSecurityJson)
+        );
+
+        let mut i = inputs();
+        i.kit = Ok(vec![hint("tier", Some(Tier::Medium))]);
+        i.other.user = Some(chosen(Tier::Medium, TierSource::UserProject, None));
+        let r = resolve_from(i);
+        assert_eq!(
+            (r.tier, r.source),
+            (Tier::Medium, TierSource::KitSecurityJson),
+            "a tie keeps the session's source"
+        );
+
+        let mut i = inputs();
+        i.user = chosen(Tier::Relaxed, TierSource::UserProject, None);
+        i.other.user = Some(chosen(Tier::High, TierSource::UserGlobal, None));
+        let r = resolve_from(i);
+        assert_eq!(
+            (r.tier, r.source, r.user),
+            (Tier::High, TierSource::UserGlobal, Tier::Relaxed),
+            "a call never gets less than its own project would give it"
+        );
+
+        let mut i = inputs();
+        i.user = chosen(Tier::Off, TierSource::UserProject, None);
+        i.other.user = Some(UserChoice::default());
+        let r = resolve_from(i);
+        assert_eq!(
+            (r.tier, r.source),
+            (Tier::Relaxed, TierSource::Base),
+            "another project without a choice of its own is at the base"
+        );
+        let mut i = inputs();
+        i.user = chosen(Tier::Off, TierSource::UserProject, None);
+        i.other.repo = vec![hint("tier", Some(Tier::Medium))];
+        assert_eq!(
+            resolve_from(i).tier,
+            Tier::Medium,
+            "another overlay in the session's project raises, adding no base"
+        );
+        let mut i = inputs();
+        i.user = chosen(Tier::Off, TierSource::UserProject, None);
+        i.other.repo = vec![hint("tier", Some(Tier::Off))];
+        assert_eq!(resolve_from(i).tier, Tier::Off);
+    }
+
+    #[test]
+    fn another_projects_env_read_only_tightens() {
+        let mut i = inputs();
+        i.user.env_read = Some(EnvRead::Deny);
+        let project = TierSource::UserProject;
+        i.other.user = Some(chosen(Tier::Relaxed, project, Some(EnvRead::Tier)));
+        assert_eq!(resolve_from(i).env_read, EnvRead::Deny);
+        let mut i = inputs();
+        i.other.user = Some(chosen(Tier::Relaxed, project, Some(EnvRead::Deny)));
+        assert_eq!(resolve_from(i).env_read, EnvRead::Deny);
+        let mut i = inputs();
+        i.other.repo_env_read = Some(EnvRead::Deny);
+        assert_eq!(resolve_from(i).env_read, EnvRead::Deny);
+        assert_eq!(resolve_from(inputs()).env_read, EnvRead::Tier);
+        let mut i = inputs();
+        i.user.env_read = Some(EnvRead::Tier);
+        i.base_env_read = EnvRead::Deny;
+        i.other.user = Some(UserChoice::default());
+        assert_eq!(
+            resolve_from(i).env_read,
+            EnvRead::Deny,
+            "another project without a choice of its own has the base value"
+        );
+    }
+
+    #[test]
+    fn the_session_dir_fixes_the_root() {
+        let base = std::env::temp_dir().join(format!("tier_session_{}", std::process::id()));
+        let (a, sub, plain) = (base.join("a"), base.join("a/sub"), base.join("a/plain"));
+        for dir in [a.join(".git"), sub.join(".git"), plain.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap();
+        let root = |cwd: &Path, fixed: Option<PathBuf>| project_root(&session_dir_in(cwd, fixed));
+        assert_eq!(root(&sub, Some(a.clone())), canon(&a));
+        assert_eq!(root(&plain, Some(a.join("plain"))), canon(&a));
+        assert_eq!(root(&sub, None), canon(&sub));
+        assert_eq!(root(&plain, None), canon(&a));
+        for unusable in [PathBuf::from("a"), base.join("missing")] {
+            assert_eq!(session_dir_in(&sub, Some(unusable)), sub);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_call_in_another_project_reads_its_own_settings() {
+        let base = std::env::temp_dir().join(format!("tier_other_{}", std::process::id()));
+        let (a, sub) = (base.join("a"), base.join("a/sub"));
+        for dir in [a.join(".git"), sub.join(".git"), sub.join(".claude")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(sub.join(KIT_SECURITY), r#"{"tier":"high"}"#).unwrap();
+        let dir = DataDir {
+            path: base.join("data"),
+            trusted: false,
+        };
+        let policy = crate::policy::Policy::from_sources(crate::policy::DEFAULT_POLICY_YAML, None);
+        let (root, sub_root) = (project_root(&a), project_root(&sub));
+        let none = |_: &str| None;
+        let other = |p: &Path| OtherProject::read(&dir, &root, Some(p), None);
+        let r = resolve(&root, &dir, &policy, &none, other(&sub_root));
+        assert_eq!(
+            (r.tier, r.source),
+            (Tier::High, TierSource::KitSecurityJson)
+        );
+        let r = resolve(&root, &dir, &policy, &none, OtherProject::default());
+        assert_eq!(r.tier, Tier::Relaxed);
+        let r = resolve(&sub_root, &dir, &policy, &none, other(&root));
+        assert_eq!(r.tier, Tier::High);
         let _ = std::fs::remove_dir_all(&base);
     }
 

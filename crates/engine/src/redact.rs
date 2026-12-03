@@ -2,7 +2,7 @@
 //!
 //! Scans tool output for high-signal secrets and replaces each match with a
 //! `***REDACTED:<kind>***` marker. This module also hosts the shared secret
-//! *detectors* (`find_keypair_array`, `is_base58_secret_key`, `find_seed_phrases`, the last
+//! *detectors* (`has_prompt_key_array`, `has_base58_keypair`, `find_seed_phrases`, the last
 //! backed by [`crate::seedphrase`]) reused by [`crate::promptguard`].
 //!
 //! Everything is pure in-memory byte/char scanning with no compiled-regex dependency,
@@ -14,7 +14,10 @@
 //! the string leaves in place and keeps every other field, so the output has the tool's exact
 //! shape: Claude Code silently ignores a mismatched `updatedToolOutput` and the original, with
 //! the secret, reaches the model. Two passes run on each string: exact project env values
-//! ([`scrub_values`], `«redacted:KEY»`), then the pattern detectors ([`scrub`]).
+//! ([`scrub_values`], `«redacted:KEY»`), then the pattern detectors ([`scrub`]). Bash output,
+//! and a Read, Grep or MCP call on tool output Claude Code saved to disk, also get the env-line
+//! pass ([`scrub_env_lines`]); outside env dumps it blanks the secret itself and keeps the code and
+//! the words around it ([`EnvLines`]).
 //!
 //! The hook fails open: a `tool_response` larger than [`MAX_SCAN_BYTES`] (stdin payload) is not
 //! parsed and passes unchanged. Claude Code already truncates Bash output and pages Read output
@@ -24,6 +27,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::context::shell;
 use crate::env::values::KnownValue;
 use crate::gates::exfil;
 use crate::gates::read::{self, ReadVerdict};
@@ -32,19 +36,71 @@ use crate::io::{Decision, HookInput};
 use crate::policy::Policy;
 use crate::seedphrase;
 
+mod code;
+mod literal;
+mod names;
+mod pairs;
+mod pem;
+mod tokens;
+mod urls;
+
+use literal::is_placeholder_value;
+pub(crate) use literal::{is_plain_path, is_secret_value, looks_like_secret, Source};
+pub use names::is_secret_env_name;
+pub(crate) use names::{names_no_account, names_secret_value, names_wallet_key};
+pub(crate) use urls::holds_credential;
+
 /// Largest PostToolUse payload the redact hook parses (8 MiB). Larger payloads pass unscanned.
 pub const MAX_SCAN_BYTES: usize = 8 * 1024 * 1024;
 
 /// Scrub one `tool_response` value: every string leaf goes through [`scrub_values`] and then
 /// [`scrub`]; keys, numbers, booleans and structure are kept. `None` when nothing changed.
 pub fn scrub_response(response: &Value, values: &[KnownValue]) -> Option<Value> {
-    scrub_value(response, values, false)
+    scrub_value(response, values, EnvLines::Off)
+}
+
+/// Which values the env-line pass ([`scrub_env_lines`]) blanks in a tool result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvLines {
+    /// No env-line pass: Read, Grep and MCP results, and Bash output that only prints env
+    /// templates ([`reads_only_templates`]).
+    Off,
+    /// Every secret-named value: the output of an env dump, an env-file read or a command that
+    /// cannot be read ([`bash_prints_environment`]), and tool output Claude Code saved to disk,
+    /// read by Read or Grep ([`is_saved_tool_output`]) or by an MCP call that names it.
+    Dump,
+    /// The secrets themselves, not the code, the settings and the words around them
+    /// ([`Source::Output`]): other Bash output, where `cat`, `sed`, `grep` and `git diff` print
+    /// constants, seeds and assignments.
+    Output,
 }
 
 /// Whether `text` carries a redaction marker this module writes (`***REDACTED:` or
 /// `«redacted:`).
 pub fn contains_marker(text: &str) -> bool {
     text.contains("***REDACTED:") || text.contains("«redacted:")
+}
+
+/// The redaction markers in `text` as this module writes them, in order: `«redacted:NAME»` and
+/// `***REDACTED:kind***`, with a name of 1 to 128 letters, digits, `_`, `-` or `.`. A mention
+/// that is not one (`«redacted:…»`, a format string `«redacted:{}»`) does not count.
+pub fn markers(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut found = Vec::new();
+    for (open, close) in [("«redacted:", "»"), ("***REDACTED:", "***")] {
+        for (at, _) in text.match_indices(open) {
+            let name = at + open.len();
+            let len = text[name..]
+                .bytes()
+                .take(129)
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                .count();
+            if (1..=128).contains(&len) && text[name + len..].starts_with(close) {
+                found.push(at..name + len + close.len());
+            }
+        }
+    }
+    found.sort_unstable_by_key(|r| r.start);
+    found
 }
 
 /// The PostToolUse redact decision for one hook payload: [`scrub_response`], except that the
@@ -60,7 +116,10 @@ pub fn contains_marker(text: &str) -> bool {
 /// bypassed on a read it would deny, the response is scrubbed. Bash output (`cat .env`) is
 /// always value-scrubbed: only the Read tool's response feeds an Edit. Bash output also gets
 /// [`scrub_env_lines`], so an allowed env dump (`printenv`, `env`, `set`, `export -p`,
-/// `declare -p`) reaches the model with its secret-named values blanked.
+/// `declare -p`) reaches the model with its secret-named values blanked; in other Bash output the
+/// secret itself is blanked, not the code around it ([`EnvLines::Output`]). A Read, Grep or MCP call on tool
+/// output Claude Code saved to disk gets the env dump's pass, since the file holds a tool's raw
+/// output, and so do a Read of the Solana CLI's config and a Grep in it.
 pub fn scrub_tool_response(
     input: &HookInput,
     response: &Value,
@@ -71,8 +130,533 @@ pub fn scrub_tool_response(
     if is_permitted_env_read(input, response, cwd, policy) {
         return scrub_response(response, &[]);
     }
-    let bash = input.tool_name.as_deref() == Some("Bash");
-    scrub_value(response, values, bash)
+    scrub_value(response, values, env_lines_for(input, response, cwd))
+}
+
+/// The env-line pass a tool result gets ([`EnvLines`]).
+fn env_lines_for(input: &HookInput, response: &Value, cwd: &Path) -> EnvLines {
+    let field = |key: &str| {
+        input
+            .tool_input
+            .as_ref()
+            .and_then(|i| i.get(key))
+            .and_then(Value::as_str)
+    };
+    match input.tool_name.as_deref() {
+        Some("Bash") => match input.bash_command() {
+            Some(command) if reads_only_templates(command, cwd) => EnvLines::Off,
+            Some(command) if !bash_prints_environment(command) => EnvLines::Output,
+            _ => EnvLines::Dump,
+        },
+        Some("Read") => {
+            let served = response
+                .get("file")
+                .and_then(|f| f.get("filePath"))
+                .and_then(Value::as_str);
+            let saved = [field("file_path"), served]
+                .into_iter()
+                .flatten()
+                .any(|p| is_saved_tool_output(p, cwd, false) || is_cli_config(p, cwd));
+            if saved {
+                EnvLines::Dump
+            } else {
+                EnvLines::Off
+            }
+        }
+        Some("Grep") => {
+            let root = field("path").map_or_else(|| cwd.to_string_lossy(), Into::into);
+            if is_saved_tool_output(&root, cwd, true) || is_cli_config(&root, cwd) {
+                EnvLines::Dump
+            } else {
+                EnvLines::Off
+            }
+        }
+        // An MCP tool can read a saved tool output by a path or `file://` argument.
+        Some(tool) if tool.starts_with("mcp__") => {
+            let mut budget = MAX_ARGUMENT_STRINGS;
+            match input.tool_input.as_ref() {
+                Some(args) if any_string(args, &mut budget, 0, &mentions_tool_results) => {
+                    EnvLines::Dump
+                }
+                _ => EnvLines::Off,
+            }
+        }
+        _ => EnvLines::Off,
+    }
+}
+
+/// Most string arguments [`env_lines_for`] reads in an MCP call; past it the call counts as
+/// naming saved tool output.
+const MAX_ARGUMENT_STRINGS: usize = 4096;
+
+/// Whether a string in `value` (nested up to 16 levels) satisfies `test`. A budget or depth
+/// overrun counts as a match, so a huge argument is scrubbed in full rather than skipped.
+fn any_string(
+    value: &Value,
+    budget: &mut usize,
+    depth: usize,
+    test: &dyn Fn(&str) -> bool,
+) -> bool {
+    if depth > 16 {
+        return true;
+    }
+    match value {
+        Value::String(s) => {
+            if *budget == 0 {
+                return true;
+            }
+            *budget -= 1;
+            test(s)
+        }
+        Value::Array(items) => items.iter().any(|v| any_string(v, budget, depth + 1, test)),
+        Value::Object(map) => map.values().any(|v| any_string(v, budget, depth + 1, test)),
+        _ => false,
+    }
+}
+
+/// Whether `text` holds `tool-results`, in any case: the directory Claude Code saves tool
+/// output too large to show into.
+fn mentions_tool_results(text: &str) -> bool {
+    const DIR: &[u8] = b"tool-results";
+    text.as_bytes()
+        .windows(DIR.len())
+        .any(|w| w.eq_ignore_ascii_case(DIR))
+}
+
+/// Words that print the shell's variables: bare dumps (`env`, `printenv`, `set`, `export -p`,
+/// `declare -p`), also as a remote or container command (`docker exec web env`).
+const ENV_DUMP_WORDS: &[&str] = &[
+    "env", "printenv", "set", "export", "declare", "typeset", "readonly", "local",
+];
+
+/// Programs that print another process's or a platform's environment or secrets, each with the words of
+/// the commands that do (`docker inspect`, `heroku config:get`, `vercel env ls`); `*` for all. Their other
+/// commands print logs, plans and lists.
+const ENV_PRINTERS: &[(&str, &str)] = &[
+    ("age", "-d --decrypt"),
+    ("ansible-vault", "view decrypt"),
+    ("aws", "secretsmanager ssm sts create-access-key configure get-function-configuration describe-task-definition"),
+    ("az", "keyvault appsettings keys credential connection-string"),
+    ("chamber", "*"),
+    ("direnv", "*"),
+    ("docker", "inspect config history"),
+    ("docker-compose", "config"),
+    ("dokku", "config"),
+    ("doppler", "*"),
+    ("dotenv", "*"),
+    ("dotenvx", "*"),
+    ("firebase", "functions"),
+    ("fly", "secrets config"),
+    ("flyctl", "secrets config"),
+    ("gcloud", "secrets describe auth"),
+    ("gpg", "-d --decrypt"),
+    ("helm", "get"),
+    ("heroku", "config"),
+    ("infisical", "*"),
+    ("kamal", "config secrets env envify"),
+    ("kubectl", "secret secrets configmap configmaps cm describe config"),
+    ("launchctl", "getenv print export"),
+    ("netlify", "env"),
+    ("nomad", "inspect var"),
+    ("oc", "secret secrets configmap configmaps cm describe config"),
+    ("pm2", "env show describe jlist prettylist"),
+    ("podman", "inspect config history"),
+    ("ps", "*"),
+    ("pulumi", "config output"),
+    ("railway", "variables vars"),
+    ("sops", "*"),
+    ("systemctl", "show show-environment cat"),
+    ("terraform", "output show state"),
+    ("tmux", "show-environment showenv"),
+    ("varlock", "*"),
+    ("vault", "*"),
+    ("vercel", "env"),
+    ("wrangler", "secret"),
+];
+
+/// Programs that run the command line they are given as one word, on another machine or in another shell.
+const REMOTE_SHELLS: &[&str] = &["ssh", "su", "tmux", "vagrant", "watch", "wsl"];
+
+/// Interpreter environment reads: a command line holding one may print the environment
+/// (`node -e 'console.log(process.env)'`, `python3 -c 'print(os.environ)'`, awk `ENVIRON`,
+/// jq `$ENV`, PHP `$_SERVER`). `environ` matches in any case.
+const ENV_CODE_MARKERS: &[&str] = &[
+    "process.env",
+    "getenv",
+    "Deno.env",
+    "Bun.env",
+    "import.meta.env",
+    "ENV[",
+    "ENV.",
+    "ENV{",
+    "%ENV",
+    "env::var",
+    "GetEnvironmentVariable",
+    "$ENV",
+    "$_ENV",
+    "$_SERVER",
+];
+
+/// Whether the output of the Bash `command` may hold an environment, and so gets every
+/// secret-named value blanked ([`EnvLines::Dump`]): an empty command, one the parser cannot
+/// read (unbalanced, too deep, code it cannot see), an env dump word ([`ENV_DUMP_WORDS`]) as a
+/// program or argument, also in a remote command (`ssh host 'printenv | sort'`), a command of
+/// [`ENV_PRINTERS`], interpreter env access ([`ENV_CODE_MARKERS`]), a word, input redirect or
+/// `xargs -a` file naming an env file, or a path under a saved tool-output directory. Erring towards a
+/// dump only keeps plain words blanked under the name of a secret.
+fn bash_prints_environment(command: &str) -> bool {
+    prints_environment(command, 0)
+}
+
+fn prints_environment(command: &str, depth: usize) -> bool {
+    if depth > 4
+        || command.trim().is_empty()
+        || mentions_tool_results(command)
+        || command.to_ascii_lowercase().contains("environ")
+        || ENV_CODE_MARKERS.iter().any(|m| command.contains(m))
+    {
+        return true;
+    }
+    let parsed = shell::parse(command);
+    // The parser reads no remote command line.
+    let remote = |c: &shell::SimpleCommand| REMOTE_SHELLS.contains(&c.program().as_str());
+    if parsed.unparseable
+        || (parsed.opaque && !parsed.commands.iter().any(remote))
+        || parsed.substituted_code
+        || parsed
+            .opaque_shell_scripts
+            .iter()
+            .any(|script| prints_environment(script, depth + 1))
+    {
+        return true;
+    }
+    // By base name: `/usr/bin/env`, `sudo /usr/bin/printenv`.
+    let names = |word: &str| {
+        ENV_DUMP_WORDS.contains(&shell::base_name(word).as_str()) || names_env_file(word)
+    };
+    parsed.commands.iter().any(|c| {
+        let words: Vec<&str> = c.words.iter().skip(1).map(|w| w.text.as_str()).collect();
+        let line = |word: &&str| word.contains(' ') && prints_environment(word, depth + 1);
+        names(&c.program())
+            || words.iter().any(|w| names(w))
+            || prints_secrets(&c.program(), &words)
+            || (remote(c) && words.iter().any(line))
+    }) || parsed
+        .input_files
+        .iter()
+        .chain(&parsed.arg_files)
+        .any(|f| names_env_file(f))
+        // The parser drops `env` as a wrapper, so a bare `env` (or `sudo env`) leaves no
+        // command: read the raw words too.
+        || shell_words(command).iter().any(|w| names(w))
+}
+
+/// Whether `program` with `args` is a command of [`ENV_PRINTERS`]. A word counts by its first part
+/// (`config:get`, `functions:config:get`).
+fn prints_secrets(program: &str, args: &[&str]) -> bool {
+    let found = ENV_PRINTERS.iter().find(|(name, _)| *name == program);
+    found.is_some_and(|(_, words)| {
+        *words == "*"
+            || args.iter().any(|arg| {
+                let first = arg.split([':', '=']).next().unwrap_or(arg);
+                words.split(' ').any(|word| word == first)
+            })
+    })
+}
+
+/// Whether the Bash `command` only prints env templates ([`secretpath::TEMPLATES`]), so its
+/// output gets no env-line pass: templates hold placeholders, not values. The command is one of
+/// the forms [`template_read`] knows, and every file it names is a template on disk, not a link to
+/// another file. The value and pattern passes still run.
+fn reads_only_templates(command: &str, cwd: &Path) -> bool {
+    let Some(read) = template_read(command) else {
+        return false;
+    };
+    // The hook's `cwd` can be the directory before the `cd` or after it.
+    let dirs = [cwd.to_path_buf(), cwd.join(read.dir.unwrap_or_default())];
+    read.files.iter().all(|file| {
+        let found: Vec<_> = dirs
+            .iter()
+            .filter_map(|dir| crate::localfs::canonicalize(dir.join(file)).ok())
+            .collect();
+        !found.is_empty() && found.iter().all(|f| is_template_name(&f.to_string_lossy()))
+    })
+}
+
+/// A command that only prints env templates: the directory it changes to first, if any, and the
+/// files it names.
+#[derive(Debug, PartialEq, Eq)]
+struct TemplateRead {
+    dir: Option<String>,
+    files: Vec<String>,
+}
+
+/// Parse `command` as a read of env templates. An allowlist: it knows these forms and nothing
+/// else, so any other command keeps the env-line pass.
+///
+/// - `cat FILE…`, with `-n`
+/// - `head FILE…` or `tail FILE…`, with `-n N`, `-c N` or `-N`
+/// - `grep PATTERN FILE…` (or `egrep`, `fgrep`), with flags among `-n -i -v -c -o -w -x -E -F -H
+///   -h -s`, with `-A N`, `-B N`, `-C N` or `-m N`, and with `-e PATTERN`, once or more, in place
+///   of `PATTERN`
+/// - `cut FILE…`, with `-d X`, `-f LIST` or `-c LIST`
+/// - `wc FILE…`, with flags among `-l -w -c -m`
+///
+/// `N` is digits, with a leading `+` after `-n` and the like (`tail -n +3`); `LIST` is digits,
+/// commas and dashes; `X` is one character. Flags may be joined (`-in`) and a value may be joined
+/// to its option (`-A2`), except after `-e`. Options and files may come in any order. A form may
+/// follow `cd DIR &&`, be piped into more of them that name no FILE, and hold `2>/dev/null` or
+/// `2>&1`. FILE ends in a template name. A word is written as [`command_words`] reads it: no
+/// expansion, glob, escape, other redirect or operator.
+fn template_read(command: &str) -> Option<TemplateRead> {
+    let stages = command_words(command)?;
+    let (dir, stages) = match stages.split_first()? {
+        ((words, Link::And), rest) => match words.as_slice() {
+            [cd, dir] if cd == "cd" && !dir.starts_with('-') => (Some(dir.clone()), rest),
+            _ => return None,
+        },
+        _ => (None, stages.as_slice()),
+    };
+    let ((first, _), filters) = stages.split_first()?;
+    let files = stage_files(first)?;
+    let whole = !files.is_empty()
+        && files.iter().all(|f| is_template_name(f))
+        && stages.iter().all(|(_, link)| *link != Link::And)
+        && filters
+            .iter()
+            .all(|(words, _)| stage_files(words).is_some_and(|files| files.is_empty()));
+    whole.then(|| TemplateRead {
+        dir,
+        files: files.into_iter().map(str::to_string).collect(),
+    })
+}
+
+/// What follows a command in [`command_words`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Link {
+    End,
+    Pipe,
+    And,
+}
+
+/// The words of each command of a line, with what follows it, for [`template_read`]. A word is a
+/// run of letters, digits and `. _ / @ % + = : , -`, or one quoted string with no expansion
+/// (`$`, a backtick) and no escape of one. `2>/dev/null` and `2>&1` are dropped. Anything else
+/// (another operator or redirect, a glob, `~`, a newline, quotes inside a word) is `None`.
+fn command_words(command: &str) -> Option<Vec<(Vec<String>, Link)>> {
+    let mut commands = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut rest = command.trim();
+    while let Some(c) = rest.chars().next() {
+        if matches!(c, ' ' | '\t') {
+            rest = &rest[1..];
+            continue;
+        }
+        if matches!(c, '|' | '&') {
+            let (link, len) = if rest.starts_with("&&") {
+                (Link::And, 2)
+            } else if c == '|' && !rest.starts_with("||") && !rest.starts_with("|&") {
+                (Link::Pipe, 1)
+            } else {
+                return None;
+            };
+            commands.push((std::mem::take(&mut words), link));
+            rest = &rest[len..];
+            continue;
+        }
+        let redirect = ["2>/dev/null", "2>&1"]
+            .iter()
+            .find(|r| rest.starts_with(**r));
+        let len = match (redirect, c) {
+            (Some(redirect), _) => redirect.len(),
+            (None, '\'') => rest[1..].find('\'')? + 2,
+            (None, '"') => {
+                let body = &rest[1..1 + rest[1..].find('"')?];
+                let expands =
+                    body.contains(['$', '`']) || body.contains("\\\\") || body.ends_with('\\');
+                if expands {
+                    return None;
+                }
+                body.len() + 2
+            }
+            _ => rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || b"._/@%+=:,-".contains(b))
+                .count(),
+        };
+        let (word, after) = rest.split_at(len);
+        if len == 0 || !(after.is_empty() || after.starts_with([' ', '\t', '|', '&'])) {
+            return None;
+        }
+        if redirect.is_none() {
+            words.push(
+                word.trim_matches(|q| q == c && matches!(c, '\'' | '"'))
+                    .to_string(),
+            );
+        }
+        rest = after;
+    }
+    commands.push((words, Link::End));
+    Some(commands)
+}
+
+/// The file operands of one command of a [`template_read`], or `None` when its program or an
+/// option of it is not one that form allows.
+fn stage_files(words: &[String]) -> Option<Vec<&str>> {
+    let (program, args) = words.split_first()?;
+    let grep = matches!(program.as_str(), "grep" | "egrep" | "fgrep");
+    // Flags, options with a number, options with a list of numbers, options with one character.
+    let (flags, numbers, lists, chars) = match program.as_str() {
+        "cat" => ("n", "", "", ""),
+        "head" | "tail" => ("", "nc", "", ""),
+        "wc" => ("lwcm", "", "", ""),
+        "cut" => ("", "", "fc", "d"),
+        _ if grep => ("nivcowxEFHhs", "ABCm", "", ""),
+        _ => return None,
+    };
+    let number = |v: &str| {
+        let digits = v.strip_prefix('+').unwrap_or(v);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    let list =
+        |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b",-".contains(&b));
+    // With `-e`, every operand is a file.
+    let mut pattern = grep && !args.iter().any(|a| a == "-e");
+    let mut files = Vec::new();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let Some(option) = arg.strip_prefix('-') else {
+            if !std::mem::take(&mut pattern) {
+                files.push(arg);
+            }
+            continue;
+        };
+        let letter = option.chars().next()?;
+        if option.chars().all(|c| flags.contains(c)) {
+            continue;
+        }
+        if grep && option == "e" {
+            args.next()?;
+            continue;
+        }
+        let digits = option.bytes().all(|b| b.is_ascii_digit());
+        if digits && matches!(program.as_str(), "head" | "tail") {
+            continue;
+        }
+        let attached = &option[letter.len_utf8()..];
+        let value = if attached.is_empty() {
+            args.next()?
+        } else {
+            attached
+        };
+        let known = (numbers.contains(letter) && number(value))
+            || (lists.contains(letter) && list(value))
+            || (chars.contains(letter) && value.chars().count() == 1);
+        if !known {
+            return None;
+        }
+    }
+    (!pattern).then_some(files)
+}
+
+/// Whether a word names an env template ([`secretpath::TEMPLATES`]) by its base name.
+fn is_template_name(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    let base = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    secretpath::TEMPLATES.contains(&base)
+}
+
+/// Whether a command word names an env-class file (`.env`, `.env.local`, `x.env`, `.envrc`,
+/// `.dev.vars`, `.varlock-frozen-env`, the Solana CLI config) or a template or schema, also as a
+/// glob (`.env*`, `--include=*.env`).
+fn names_env_file(word: &str) -> bool {
+    let word = word.to_ascii_lowercase().replace('\\', "/");
+    let base = word.rsplit('/').next().unwrap_or(&word);
+    base.contains(".env")
+        || base.starts_with(".dev.vars")
+        || base == ".varlock-frozen-env"
+        || word.ends_with("solana/cli/config.yml")
+}
+
+/// The words of `command` with quotes and backslashes removed, split at unquoted blanks and
+/// shell operators. Rough (no expansion): only for finding dump words the parser drops.
+fn shell_words(command: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('"') if c == '\\' => word.extend(chars.next()),
+            Some(_) => word.push(c),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '\\' => word.extend(chars.next()),
+            None if c.is_whitespace() || ";|&()<>`".contains(c) => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            None => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+/// Whether `path` (absolute, `~`-relative or relative to `cwd`) is tool output Claude Code saved
+/// to disk because it was too large to show: a file under
+/// `<config>/projects/<project>/<session>/tool-results/`, where `<config>` is a `.claude`
+/// directory or `$CLAUDE_CONFIG_DIR`, as given or symlink-resolved. With `dir`, a directory
+/// that can hold such files (`projects/`, a project's or a session's directory, `tool-results/`
+/// itself) counts too: the root of a Grep.
+fn is_saved_tool_output(path: &str, cwd: &Path, dir: bool) -> bool {
+    const TREE: &str = "/.claude/projects/";
+    let homes = secretpath::homes_resolved();
+    let home = homes.first().map(String::as_str);
+    let expanded = secretpath::expand_config_dir_var(path.trim());
+    let expanded = match (expanded.strip_prefix('~'), home) {
+        (Some(rest), Some(h)) if rest.is_empty() || rest.starts_with('/') => {
+            format!("{}{rest}", h.trim_end_matches('/'))
+        }
+        _ => expanded,
+    };
+    let full = cwd.join(&expanded);
+    let mut forms = vec![secretpath::normalize(&full.to_string_lossy(), home)];
+    if let Ok(real) = crate::localfs::canonicalize(&full) {
+        forms.push(secretpath::normalize(&real.to_string_lossy(), None));
+    }
+    let roots: Vec<String> = secretpath::config_dirs()
+        .iter()
+        .map(|c| format!("{}/projects/", c.trim_end_matches('/')))
+        .collect();
+    forms.iter().any(|form| {
+        let form = format!("{}/", form.trim_end_matches('/'));
+        let under_root = roots.iter().filter_map(|r| form.strip_prefix(r.as_str()));
+        let under_tree = form.find(TREE).map(|i| &form[i + TREE.len()..]);
+        under_root
+            .chain(under_tree)
+            .any(|rest| is_saved_output_rest(rest, dir))
+    })
+}
+
+/// [`is_saved_tool_output`] for the part of a path after `projects/`.
+fn is_saved_output_rest(rest: &str, dir: bool) -> bool {
+    let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    let transcript = || segments.last().is_some_and(|s| s.ends_with(".jsonl"));
+    match segments.get(2) {
+        Some(&"tool-results") => dir || segments.len() > 3,
+        // A transcript keeps the output of every call.
+        Some(&"subagents") => dir || transcript(),
+        Some(_) => false,
+        None => match segments.get(1) {
+            Some(&"memory") => false,
+            Some(_) => dir || transcript(),
+            None => dir,
+        },
+    }
 }
 
 fn is_permitted_env_read(input: &HookInput, response: &Value, cwd: &Path, policy: &Policy) -> bool {
@@ -93,13 +677,19 @@ fn is_permitted_env_read(input: &HookInput, response: &Value, cwd: &Path, policy
     let (Some(requested), Some(served)) = (requested, served) else {
         return false;
     };
-    if !is_env_file(requested, cwd) || !is_env_file(served, cwd) {
+    // The Solana CLI's config is open for its cluster and its wallet, not for a key in its URL.
+    if is_cli_config(requested, cwd) || !is_env_file(requested, cwd) || !is_env_file(served, cwd) {
         return false;
     }
     matches!(
         read::decide_tool("Read", input.tool_input.as_ref(), cwd, policy),
         ReadVerdict::Decide(Decision::Defer | Decision::Ask { .. })
     )
+}
+
+/// Whether `path` (absolute or relative to `cwd`) is the Solana CLI's config.
+fn is_cli_config(path: &str, cwd: &Path) -> bool {
+    secretpath::is_cli_config(path) || secretpath::is_cli_config(&cwd.join(path).to_string_lossy())
 }
 
 /// Whether `file` (absolute or relative to `cwd`) is env class by name or resolved target.
@@ -109,8 +699,8 @@ fn is_env_file(file: &str, cwd: &Path) -> bool {
         || std::fs::canonicalize(cwd.join(file)).is_ok_and(|r| is_env(&r.to_string_lossy()))
 }
 
-/// [`scrub_response`]; `env_lines` adds the [`scrub_env_lines`] pass (Bash output).
-fn scrub_value(response: &Value, values: &[KnownValue], env_lines: bool) -> Option<Value> {
+/// [`scrub_response`], plus the [`scrub_env_lines`] pass that `env_lines` selects.
+fn scrub_value(response: &Value, values: &[KnownValue], env_lines: EnvLines) -> Option<Value> {
     if is_binary_payload(response) {
         return None;
     }
@@ -120,11 +710,15 @@ fn scrub_value(response: &Value, values: &[KnownValue], env_lines: bool) -> Opti
             let after_values = scrub_values(text, values);
             let base = after_values.as_deref().unwrap_or(text);
             let after_patterns = scrub(base).or(after_values);
-            if !env_lines {
-                return after_patterns.map(Value::String);
-            }
+            let source = match env_lines {
+                EnvLines::Off => return after_patterns.map(Value::String),
+                EnvLines::Dump => Source::Environment,
+                EnvLines::Output => Source::Output,
+            };
             let base = after_patterns.as_deref().unwrap_or(text);
-            scrub_env_lines(base).or(after_patterns).map(Value::String)
+            env_line_pass(base, source)
+                .or(after_patterns)
+                .map(Value::String)
         }
         Value::Array(items) => {
             let scrubbed: Vec<Option<Value>> = items
@@ -238,536 +832,40 @@ fn replace_tokens(text: &str, value: &str, key: &str) -> Option<String> {
     Some(out)
 }
 
-/// Key names that announce a secret (`*_KEY`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, …), for the
-/// value scrub. The one key-name table: every name [`names_secret_value`] accepts is accepted
-/// here too, plus whole-segment secret words.
-pub(crate) fn is_secret_key_name(key: &str) -> bool {
-    // Whole `_`/`-`/`.`-delimited segments: `KEY` hits `API_KEY`, not `MONKEY`/`KEYBOARD`;
-    // `AUTH` hits `GITHUB_AUTH`, not `AUTHOR`.
-    const WORDS: &[&str] = &[
-        "KEY",
-        "KEYS",
-        "APIKEY",
-        "SECRET",
-        "SECRETS",
-        "TOKEN",
-        "TOKENS",
-        "PASSWORD",
-        "PASSWD",
-        "PASS",
-        "PASSPHRASE",
-        "PWD",
-        "PRIVATE",
-        "PRIVKEY",
-        "CREDENTIAL",
-        "CREDENTIALS",
-        "CREDS",
-        "AUTH",
-        "SEED",
-        "MNEMONIC",
-        "JWT",
-        "SIGNATURE",
-        "COOKIE",
-        "SESSION",
-        "DSN",
-        "WEBHOOK",
-    ];
-    let upper = key.to_ascii_uppercase();
-    names_secret_value(&upper) || upper.split(['_', '-', '.']).any(|seg| WORDS.contains(&seg))
-}
-
-/// The narrow key-name set whose literal value is key material on its own (the `.env.schema`
-/// content guard, [`contains_key_material`]): `*_API_KEY`, `*_SECRET`, `*_TOKEN`,
-/// `*PASSWORD*`, `*PRIVATE_KEY`, and `*_KEY` naming a secret, private, auth or access key.
-/// Words such as `SESSION` or `AUTH` alone don't count: a schema default like
-/// `SESSION_TIMEOUT=3600` must not deny the whole file.
-pub(crate) fn names_secret_value(key: &str) -> bool {
-    let key = key.trim().to_ascii_uppercase();
-    key.ends_with("_API_KEY")
-        || key == "API_KEY"
-        || key.ends_with("_SECRET")
-        || key == "SECRET"
-        || key.ends_with("_TOKEN")
-        || key == "TOKEN"
-        || key.contains("PASSWORD")
-        || key.contains("_SECRET_")
-        || key.ends_with("PRIVATE_KEY")
-        || (key.ends_with("_KEY")
-            && ["SECRET", "PRIVATE", "AUTH", "ACCESS"]
-                .iter()
-                .any(|w| key.contains(w)))
-}
-
-/// Words that mark an environment variable name as secret when they appear anywhere in it,
-/// case-insensitively: `HELIUS_API_KEY`, `GITHUB_TOKEN`, `DB_PASSWD`, `OAUTH_X`.
-const SECRET_ENV_WORDS: &[&str] = &[
-    "KEY",
-    "TOKEN",
-    "SECRET",
-    "PASSWORD",
-    "PASSWD",
-    "MNEMONIC",
-    "SEED",
-    "PRIVATE",
-    "CREDENTIAL",
-    "AUTH",
-];
-
-/// Public or non-secret name parts that contain a [`SECRET_ENV_WORDS`] word, removed before
-/// the test: Solana public keys and authorities (`*_PUBKEY`, `*_PUBLIC_KEY`, `*_AUTHORITY`),
-/// `GIT_AUTHOR_*`, `SSH_AUTH_SOCK` (a socket path), `TOKENIZERS_PARALLELISM`,
-/// `PYTHONHASHSEED`, `KEYBOARD`, `MONKEY`. A name keeps its secret status when another secret
-/// word remains (`UPGRADE_AUTHORITY_KEYPAIR`, `PUBKEY_SECRET`).
-const NON_SECRET_ENV_PARTS: &[&str] = &[
-    "PUBKEY",
-    "PUBLIC_KEY",
-    "PUBLICKEY",
-    "AUTHORITY",
-    "AUTHORITIES",
-    "GIT_AUTHOR",
-    "SSH_AUTH_SOCK",
-    "TOKENIZERS",
-    "HASHSEED",
-    "KEYBOARD",
-    "MONKEY",
-];
-
-/// Words that make a name secret whatever its suffix: `SOLANA_PRIVATE_KEY_PATH` is still
-/// treated as holding key material.
-const STRONG_SECRET_ENV_WORDS: &[&str] = &[
-    "PRIVATE",
-    "SECRET",
-    "MNEMONIC",
-    "PASSWORD",
-    "PASSWD",
-    "CREDENTIAL",
-    "SEED_PHRASE",
-];
-
-/// Name suffixes that hold a locator or a public value rather than a secret: a keypair
-/// *path*, a token *mint*, an *address*, an *id*, a *url*. Overridden by
-/// [`STRONG_SECRET_ENV_WORDS`] and by [`SECRET_URL_NAMES`].
-const NON_SECRET_ENV_SUFFIXES: &[&str] = &[
-    "_PATH", "_FILE", "_DIR", "_MINT", "_ADDRESS", "_ID", "_URL", "_URI",
-];
-
-/// URL-valued names whose value carries a credential: database DSNs (`user:pass@`) and RPC
-/// URLs with an `api-key` query.
-const SECRET_URL_NAMES: &[&str] = &["DATABASE_URL", "DB_URL", "REDIS_URL", "RPC_URL", "MONGO"];
-
-/// Secret words that must be a whole `_`-separated segment, so `PATH`, `SKIP`, `PASSTHROUGH`
-/// and the shell's own `PWD`/`OLDPWD` stay public.
-const SECRET_ENV_SEGMENTS: &[&str] = &[
-    "PAT", "SK", "PASS", "JWT", "COOKIE", "SESSION", "DSN", "PWD",
-];
-
-/// Whether an environment variable name is secret-named. A
-/// [`STRONG_SECRET_ENV_WORDS`] word always is; otherwise a [`NON_SECRET_ENV_SUFFIXES`] suffix
-/// is not (unless the name is a [`SECRET_URL_NAMES`] URL); otherwise the name holds a
-/// [`SECRET_ENV_WORDS`] word outside every [`NON_SECRET_ENV_PARTS`] occurrence, or a
-/// [`SECRET_ENV_SEGMENTS`] segment. The env-dump redaction ([`scrub_env_lines`]) and the
-/// echo/printenv deny ([`crate::gates::envread::decide_bash`]) share it.
-pub fn is_secret_env_name(name: &str) -> bool {
-    let upper = name.trim().to_ascii_uppercase();
-    if is_strong_secret_env_name(&upper) {
-        return true;
-    }
-    if SECRET_URL_NAMES.iter().any(|n| upper.contains(n)) {
-        return true;
-    }
-    if NON_SECRET_ENV_SUFFIXES.iter().any(|s| upper.ends_with(s)) {
-        return false;
-    }
-    if upper == "PWD" || upper == "OLDPWD" {
-        return false;
-    }
-    let bytes = upper.as_bytes();
-    SECRET_ENV_WORDS.iter().any(|word| {
-        positions(bytes, word.as_bytes())
-            .any(|at| !inside_non_secret_part(bytes, at, at + word.len()))
-    }) || upper
-        .split('_')
-        .any(|seg| SECRET_ENV_SEGMENTS.contains(&seg))
-}
-
-/// Whether an upper-cased name holds a [`STRONG_SECRET_ENV_WORDS`] word.
-fn is_strong_secret_env_name(upper: &str) -> bool {
-    STRONG_SECRET_ENV_WORDS.iter().any(|w| upper.contains(w))
-}
-
-/// Whether a value is a plain filesystem path, public whatever its name (a keypair *file*
-/// location, not the key). Only a [`STRONG_SECRET_ENV_WORDS`] name blanks it. Base58 values are
-/// not exempt: an API key can look like an address.
-fn is_public_env_value(value: &str) -> bool {
-    let v = value.trim().trim_matches(|c| c == '"' || c == '\'');
-    (v.starts_with('/') || v.starts_with("./") || v.starts_with("~/"))
-        && !v.contains(char::is_whitespace)
-}
-
-/// Whether the value of `name` at `text[vs..ve]` is blanked by the env-dump redaction.
-fn blanks_env_value(text: &str, name: &str, vs: usize, ve: usize) -> bool {
-    if !is_secret_env_name(name) || value_already_blank(text, vs, ve) {
-        return false;
-    }
-    is_strong_secret_env_name(&name.trim().to_ascii_uppercase())
-        || !is_public_env_value(&text[vs..ve])
-}
-
-/// The start of every occurrence of `needle` in `hay` (short names: a window scan).
-fn positions<'a>(hay: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
-    hay.windows(needle.len())
-        .enumerate()
-        .filter(move |(_, w)| *w == needle)
-        .map(|(at, _)| at)
-}
-
-/// Whether `name[start..end]` lies inside a [`NON_SECRET_ENV_PARTS`] occurrence, or inside an
-/// `AUTHOR` not followed by `I` (`AUTHOR` is a name, `AUTHORIZATION` a credential).
-fn inside_non_secret_part(name: &[u8], start: usize, end: usize) -> bool {
-    let covers = |part: &str, after_ok: &dyn Fn(usize) -> bool| {
-        positions(name, part.as_bytes())
-            .any(|at| at <= start && end <= at + part.len() && after_ok(at + part.len()))
-    };
-    NON_SECRET_ENV_PARTS.iter().any(|p| covers(p, &|_| true))
-        || covers("AUTHOR", &|after| name.get(after) != Some(&b'I'))
-}
-
-/// Longest quoted env value [`scrub_env_lines`] follows across lines (64 KiB); an unclosed
-/// quote blanks to the end of its line.
-const MAX_ENV_VALUE_BYTES: usize = 64 * 1024;
-
 /// The marker that replaces a blanked env value.
 const ENV_MARKER: &str = "***REDACTED:env***";
 
-/// Blank the values of secret-named variables ([`is_secret_env_name`]) in env-dump-shaped
-/// text, for Bash output (bare `printenv`, `env`, `set`, `export -p`,
-/// `declare -p` are allowed and their secrets blanked here). Two shapes:
-///
-/// - a line (`\n`- or NUL-separated, so `env -0` counts) `NAME=value`, optionally after
-///   `export `, `declare -x `, `typeset -x ` or other `declare`/`typeset`/`local`/`readonly`
-///   flags; a quoted value (`'…'`, `"…"`, `$'…'`) is followed to its closing quote across
-///   lines (bash `set` output);
-/// - a key/value pair whose key is an upper-case env name, bare or quoted, then `:` or `=>`
-///   and a quoted value: `'HELIUS_API_KEY': 'abc'` (Python `print(os.environ)`),
-///   `HELIUS_API_KEY: 'abc'` (Node `console.log(process.env)`), `"K": "v"` (JSON).
-///
-/// The value is replaced by `***REDACTED:env***`, quotes kept; an empty value or one already
-/// redacted is left alone. `None` when nothing changed.
+/// Blank the secrets in a printed environment or env file ([`pairs::collect`]): the values of secret names
+/// and the credentials in URLs and connection strings, replaced by `***REDACTED:env***`, quotes kept. An
+/// empty value or one already redacted is left alone. `None` when nothing changed.
 pub fn scrub_env_lines(text: &str) -> Option<String> {
+    env_line_pass(text, Source::Environment)
+}
+
+/// [`scrub_env_lines`] for `source`: with [`Source::Output`], the secrets themselves, not the code, the
+/// settings and the words around them.
+fn env_line_pass(text: &str, source: Source) -> Option<String> {
     if !text.contains('=') && !text.contains(':') {
         return None;
     }
     let mut spans: Vec<(usize, usize)> = Vec::new();
-    collect_env_assignment_lines(text, &mut spans);
-    collect_env_pairs(text, &mut spans);
-    collect_url_secrets(text, &mut spans);
-    if spans.is_empty() {
-        return None;
-    }
+    pairs::collect(text, source, &mut spans);
+    urls::collect_userinfo(text, source == Source::Output, &mut spans);
+    urls::collect_parameters(text, urls::URL, &mut spans);
+    spans.retain(|(start, end)| !contains_marker(&text[*start..*end]));
     spans.sort_unstable();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     for (start, end) in spans {
-        if start < cursor {
-            continue;
+        // Two that overlap are one.
+        if start >= cursor {
+            out.push_str(&text[cursor..start]);
+            out.push_str(ENV_MARKER);
         }
-        out.push_str(&text[cursor..start]);
-        out.push_str(ENV_MARKER);
-        cursor = end;
+        cursor = cursor.max(end);
     }
     out.push_str(&text[cursor..]);
-    Some(out)
-}
-
-fn is_env_name_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
-}
-
-fn is_env_name_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-/// Whether the value at `start` is empty or already carries a redaction marker.
-fn value_already_blank(text: &str, start: usize, end: usize) -> bool {
-    end <= start || contains_marker(&text[start..end])
-}
-
-/// `NAME=value` lines ([`scrub_env_lines`]).
-fn collect_env_assignment_lines(text: &str, spans: &mut Vec<(usize, usize)>) {
-    let bytes = text.as_bytes();
-    let mut line_start = 0usize;
-    while line_start < bytes.len() {
-        let mut next = line_start;
-        if let Some((name_end, value_start)) = env_assignment_at(text, line_start) {
-            let name = &text[skip_decl_prefix(text, line_start)..name_end];
-            let (vs, ve, resume) = env_value_span(bytes, value_start);
-            if blanks_env_value(text, name, vs, ve) {
-                spans.push((vs, ve));
-            }
-            next = resume;
-        }
-        // Advance to the next line (newline or NUL separated).
-        match bytes[next..].iter().position(|&b| b == b'\n' || b == 0) {
-            Some(rel) => line_start = next + rel + 1,
-            None => break,
-        }
-    }
-}
-
-/// The start of the variable name on the line at `at`, after leading blanks and an
-/// `export`/`declare`/`typeset`/`local`/`readonly` keyword with its `-x`-style flags.
-fn skip_decl_prefix(text: &str, at: usize) -> usize {
-    let bytes = text.as_bytes();
-    let mut i = at;
-    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-        i += 1;
-    }
-    // `set -x` trace lines: `+ NAME=…`, `++ NAME=…`.
-    let plus = bytes[i..].iter().take_while(|&&b| b == b'+').count();
-    if plus > 0 && bytes.get(i + plus) == Some(&b' ') {
-        i += plus + 1;
-    }
-    // `grep` output: `path:NAME=…` or `path:12:NAME=…`.
-    let line_end = bytes[i..]
-        .iter()
-        .position(|&b| b == b'\n' || b == 0)
-        .map_or(bytes.len(), |p| i + p);
-    let mut j = i;
-    while let Some(colon) = bytes[j..line_end]
-        .iter()
-        .position(|&b| b == b':')
-        .map(|p| j + p)
-    {
-        let segment = &bytes[j..colon];
-        if segment.is_empty() || segment.iter().any(|&b| b == b' ' || b == b'=') {
-            break;
-        }
-        j = colon + 1;
-        if bytes.get(j).is_some_and(|&b| is_env_name_start(b)) {
-            i = j;
-        }
-    }
-    for kw in ["export ", "declare ", "typeset ", "local ", "readonly "] {
-        if text[i..].starts_with(kw) {
-            i += kw.len();
-            loop {
-                while i < bytes.len() && bytes[i] == b' ' {
-                    i += 1;
-                }
-                if i < bytes.len() && bytes[i] == b'-' {
-                    while i < bytes.len() && bytes[i] != b' ' && bytes[i] != b'\n' {
-                        i += 1;
-                    }
-                } else {
-                    break;
-                }
-            }
-            break;
-        }
-    }
-    i
-}
-
-/// `(name_end, value_start)` when the line at `at` is `[prefix ]NAME=…`.
-fn env_assignment_at(text: &str, at: usize) -> Option<(usize, usize)> {
-    let bytes = text.as_bytes();
-    let start = skip_decl_prefix(text, at);
-    if start >= bytes.len() || !is_env_name_start(bytes[start]) {
-        return None;
-    }
-    let mut end = start;
-    while end < bytes.len() && is_env_name_char(bytes[end]) {
-        end += 1;
-    }
-    let mut eq = end;
-    while eq < bytes.len() && (bytes[eq] == b' ' || bytes[eq] == b'\t') {
-        eq += 1;
-    }
-    if eq >= bytes.len() || bytes[eq] != b'=' || bytes.get(eq + 1) == Some(&b'=') {
-        return None;
-    }
-    let mut vs = eq + 1;
-    if eq > end {
-        while vs < bytes.len() && (bytes[vs] == b' ' || bytes[vs] == b'\t') {
-            vs += 1;
-        }
-    }
-    Some((end, vs))
-}
-
-/// The value span starting at `vs` and where scanning resumes: a quoted value
-/// (`'…'` with bash's `'\''` joins, `"…"` and `$'…'` with backslash escapes) runs to its
-/// closing quote, up to [`MAX_ENV_VALUE_BYTES`]; an unquoted one to the end of the line.
-fn env_value_span(bytes: &[u8], vs: usize) -> (usize, usize, usize) {
-    let line_end = |from: usize| {
-        bytes[from..]
-            .iter()
-            .position(|&b| b == b'\n' || b == 0)
-            .map_or(bytes.len(), |p| from + p)
-    };
-    let (open, body) = match bytes.get(vs) {
-        Some(b'$') if bytes.get(vs + 1) == Some(&b'\'') => (b'\'', vs + 2),
-        Some(&q @ (b'\'' | b'"')) => (q, vs + 1),
-        _ => {
-            let end = line_end(vs);
-            return (vs, end, end);
-        }
-    };
-    let escapes = open == b'"' || body == vs + 2;
-    let limit = bytes.len().min(body.saturating_add(MAX_ENV_VALUE_BYTES));
-    let mut i = body;
-    while i < limit {
-        let b = bytes[i];
-        if escapes && b == b'\\' {
-            i += 2;
-            continue;
-        }
-        if b == open {
-            // bash `set` joins single-quoted runs with `'\''`.
-            if open == b'\'' && !escapes && bytes[i..].starts_with(b"'\\''") {
-                i += 4;
-                continue;
-            }
-            return (body, i, i);
-        }
-        i += 1;
-    }
-    let end = line_end(body);
-    (body, end, end)
-}
-
-/// Quoted or bare upper-case env-name keys followed by `:`/`=>` and a quoted value
-/// ([`scrub_env_lines`]).
-/// Query parameters whose value is an API credential (`?api-key=…`, Helius RPC URLs).
-const SECRET_QUERY_KEYS: &[&str] = &["api-key=", "api_key=", "apikey=", "access_token=", "token="];
-
-/// The password of a `scheme://user:password@host` URL and the value of a
-/// [`SECRET_QUERY_KEYS`] parameter, whatever the surrounding variable is called.
-fn collect_url_secrets(text: &str, spans: &mut Vec<(usize, usize)>) {
-    let url_end = |from: usize| {
-        text[from..]
-            .find(|c: char| c.is_whitespace() || "'\"<>`".contains(c))
-            .map_or(text.len(), |p| from + p)
-    };
-    for (at, _) in text.match_indices("://") {
-        let auth_start = at + 3;
-        let end = url_end(auth_start);
-        let authority_end = text[auth_start..end]
-            .find('/')
-            .map_or(end, |p| auth_start + p);
-        let authority = &text[auth_start..authority_end];
-        if let (Some(colon), Some(at_sign)) = (authority.find(':'), authority.rfind('@')) {
-            if colon < at_sign {
-                let (vs, ve) = (auth_start + colon + 1, auth_start + at_sign);
-                if ve > vs && !value_already_blank(text, vs, ve) {
-                    spans.push((vs, ve));
-                }
-            }
-        }
-        let lower = text[authority_end..end].to_ascii_lowercase();
-        for key in SECRET_QUERY_KEYS {
-            for (k, _) in lower.match_indices(key) {
-                let boundary = k == 0 || matches!(lower.as_bytes()[k - 1], b'?' | b'&' | b';');
-                if !boundary {
-                    continue;
-                }
-                let vs = authority_end + k + key.len();
-                let ve = text[vs..end].find('&').map_or(end, |p| vs + p);
-                if ve > vs && !value_already_blank(text, vs, ve) {
-                    spans.push((vs, ve));
-                }
-            }
-        }
-    }
-}
-
-fn collect_env_pairs(text: &str, spans: &mut Vec<(usize, usize)>) {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if !is_env_name_start(b) || (i > 0 && is_env_name_char(bytes[i - 1])) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let mut end = i;
-        while end < bytes.len() && is_env_name_char(bytes[end]) {
-            end += 1;
-        }
-        i = end;
-        let name = &text[start..end];
-        let quoted_key = start > 0 && matches!(bytes[start - 1], b'\'' | b'"');
-        let env_shaped = name.bytes().any(|c| c.is_ascii_uppercase())
-            && !name.bytes().any(|c| c.is_ascii_lowercase());
-        // A quoted all-lowercase snake_case key (`"api_key"`) counts too; camelCase JSON
-        // fields (`"tokenProgram"`) do not.
-        let snake = quoted_key && !name.bytes().any(|c| c.is_ascii_uppercase());
-        if !env_shaped && !snake {
-            continue;
-        }
-        let mut j = end;
-        if start > 0 && matches!(bytes[start - 1], b'\'' | b'"') {
-            if bytes.get(j) != Some(&bytes[start - 1]) {
-                continue;
-            }
-            j += 1;
-        }
-        while j < bytes.len() && bytes[j] == b' ' {
-            j += 1;
-        }
-        if bytes.get(j) == Some(&b':') {
-            j += 1;
-        } else if bytes[j..].starts_with(b"=>") {
-            j += 2;
-        } else {
-            continue;
-        }
-        while j < bytes.len() && bytes[j] == b' ' {
-            j += 1;
-        }
-        let Some(&quote @ (b'\'' | b'"')) = bytes.get(j) else {
-            // An unquoted value (a YAML scalar, a JSON number) runs to the line end or the
-            // next `,`/`}`.
-            if bytes
-                .get(j)
-                .is_some_and(|&b| b != b'\n' && b != b'{' && b != b'[')
-                && is_secret_env_name(name)
-            {
-                let ve = bytes[j..]
-                    .iter()
-                    .position(|&b| matches!(b, b'\n' | b',' | b'}' | 0))
-                    .map_or(bytes.len(), |p| j + p);
-                let ve = j + text[j..ve].trim_end().len();
-                if ve > j && !value_already_blank(text, j, ve) {
-                    spans.push((j, ve));
-                }
-            }
-            continue;
-        };
-        let vs = j + 1;
-        let mut k = vs;
-        let limit = bytes.len().min(vs.saturating_add(MAX_ENV_VALUE_BYTES));
-        while k < limit && bytes[k] != quote && bytes[k] != b'\n' {
-            if bytes[k] == b'\\' {
-                k += 1;
-            }
-            k += 1;
-        }
-        // Unclosed within the bound: blank to the end of the line (an ASCII boundary).
-        let ve = if k >= limit {
-            bytes[vs..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(bytes.len(), |p| vs + p)
-        } else {
-            k
-        };
-        if blanks_env_value(text, name, vs, ve) {
-            spans.push((vs, ve));
-        }
-        i = ve;
-    }
+    (cursor > 0).then_some(out)
 }
 
 /// A single redaction span: `[start, end)` byte range and the marker kind.
@@ -781,15 +879,18 @@ struct Span {
 ///
 /// Returns `Some(scrubbed)` only when at least one redaction was made; `None` means the
 /// text is unchanged (no `updatedToolOutput` is emitted). Detected classes:
-/// - Solana keypair JSON byte arrays (`[12,34,...]` of 32 or 64 ints in `0..=255`).
+/// - Key byte arrays (`[12,34,...]` of ints in `0..=255`, [`is_key_array`]): a keypair, 64
+///   ints after a key name, or 32 after a seed or secret-key name.
 /// - Base58 Solana keypairs, and any 64-byte base58 value after a key name
 ///   ([`is_keypair_or_named_key`]; a transaction signature, also 64 bytes, is left alone), plus
-///   `"secretKey"`/`"privateKey"` JSON field values.
+///   `"secretKey"`/`"privateKey"` JSON field values that hold key material
+///   ([`is_secret_field_value`]).
 /// - BIP-39 seed phrases ([`crate::seedphrase`]: checksum-valid runs of wordlist words, and
-///   phrase-shaped runs when a mnemonic/seed/phrase/recovery/secret keyword is in the string).
-/// - Common API-key shapes (`*_API_KEY=`, `PRIVATE_KEY=`, `sk-…`, `eyJ…` JWTs).
+///   list-word runs when a mnemonic/seed/phrase/recovery/secret keyword is near them).
+/// - `*_API_KEY=` and `PRIVATE_KEY=` values that are not placeholders or references, and `eyJ…` JWTs.
 /// - PEM / OpenSSH private-key blocks (`-----BEGIN … PRIVATE KEY-----` through its `END` line).
-/// - Vendor tokens ([`API_TOKEN_PREFIXES`]: GitHub, AWS, Slack, Google, Stripe, OpenAI).
+/// - Tokens known by their shape ([`tokens`]: GitHub, GitLab, AWS, Slack, Google, Stripe, OpenAI, age and
+///   others).
 ///
 /// Ordinary 32-byte base58 public keys are deliberately NOT redacted to avoid mangling
 /// normal output (addresses appear constantly in legitimate Solana tool output).
@@ -801,7 +902,13 @@ pub fn scrub(text: &str) -> Option<String> {
     collect_base58_secret_keys(text, &mut spans, is_keypair_or_named_key);
     collect_json_secret_fields(text, &mut spans);
     collect_api_keys(text, &mut spans);
-    collect_pem_blocks(text, &mut spans);
+    let mut keys = Vec::new();
+    pem::collect(text, &mut keys);
+    spans.extend(keys.into_iter().map(|(start, end)| Span {
+        start,
+        end,
+        kind: "private_key",
+    }));
     collect_vendor_tokens(text, &mut spans);
     collect_dotenv_private_keys(text, &mut spans);
 
@@ -843,9 +950,11 @@ pub fn scrub(text: &str) -> Option<String> {
 // Shared detectors (also used by promptguard)
 // ---------------------------------------------------------------------------
 
-/// Find the first keypair-style JSON byte array in `text` and return its `[start, end)`
+/// Find the first keypair-shaped JSON byte array in `text` and return its `[start, end)`
 /// byte range. A match is a `[` … `]` containing exactly 32 or 64 comma-separated
 /// integers, each in `0..=255` (the `id.json` keypair format). Returns `None` otherwise.
+/// The wide shape, for the deny paths behind [`contains_key_material`]; the output scrub and
+/// the prompt guard take only key arrays ([`is_key_array`], [`has_prompt_key_array`]).
 pub(crate) fn find_keypair_array(text: &str) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -878,18 +987,205 @@ fn is_keypair_or_named_key(run: &str, head: &str) -> bool {
         }
         // A key name is short. In a list of signatures the word before each one is the
         // previous signature, whose 88 random characters can hold `seed` or end in `key`.
+        // After `wallet` it is a signature: a wallet's key is a keypair. `key` alone says nothing.
         let name = exfil::name_before(head);
-        name.len() <= MAX_KEY_NAME && exfil::names_key(&name)
+        let says_nothing = name.ends_with("wallet") || ["key", "keys"].contains(&name.as_str());
+        name.len() <= MAX_KEY_NAME && exfil::names_key(&name) && !says_nothing
     })
 }
 
 /// The longest word [`is_keypair_or_named_key`] reads as a key name.
 const MAX_KEY_NAME: usize = 64;
 
-/// Whether `text` holds a base58 key that [`scrub`] would redact ([`is_keypair_or_named_key`]).
-pub(crate) fn has_base58_key(text: &str) -> bool {
+/// Whether the int array `values`, preceded by `head`, is a key for the output scrub and the
+/// prompt guard, by the rule [`is_keypair_or_named_key`] applies to base58: 64 bytes that are a
+/// Solana keypair or follow a key name ([`exfil::names_key`]: `secretKey`, `wallet`,
+/// `keypair`), or 32 bytes after a secret name ([`names_secret_bytes`]: a seed or private key).
+/// A program id, PDA seed, hash or IDL constant (32 bytes under any other name, `pubkey` and
+/// `*_key` included), a signature (64 bytes, unnamed or under a `signature` name) and bytes that count
+/// or repeat (`[0, 1, 2, …]`) pass.
+fn is_key_array(values: &[u8], head: &str) -> bool {
+    if values.len() == 64 && is_keypair_bytes(values) {
+        return true;
+    }
+    let name = array_name(head);
+    if name.len() > MAX_KEY_NAME || literal::counts_or_repeats(values) {
+        return false;
+    }
+    match values.len() {
+        64 => exfil::names_key(&name),
+        32 => names_secret_bytes(&name),
+        _ => false,
+    }
+}
+
+/// The prompt guard's byte-array rule: a 64-int array blocks only as a Solana keypair, since a
+/// signature has the same size whatever word precedes it; a 32-int array after a seed or
+/// secret-key name ([`names_secret_bytes`]) blocks too.
+pub(crate) fn has_prompt_key_array(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some((end, values)) = int_array_at(bytes, i) {
+                let key = if values.len() == 64 {
+                    is_keypair_bytes(&values)
+                } else {
+                    is_key_array(&values, &text[..i])
+                };
+                if key {
+                    return true;
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// How far back before an int array [`array_name`] looks for its name, in bytes.
+const ARRAY_NAME_WINDOW: usize = 256;
+
+/// Calls and types an array is wrapped in or annotated with, skipped when looking for its name
+/// ([`array_name`]): `new Uint8Array([…])`, `Uint8Array.from([…])`, Node's
+/// `Uint8Array(32) […]`, `bytes([…])`, `np.array([…])`, `vec![…]`, `Zeroizing::new([…])`,
+/// `SigningKey::from_bytes(&[…])`, `: Vec<u8> =`, `: number[] =`.
+const ARRAY_WRAPPERS: &[&str] = &[
+    "new",
+    "from",
+    "try_from",
+    "from_bytes",
+    "to_vec",
+    "vec",
+    "Vec",
+    "Box",
+    "Some",
+    "Zeroizing",
+    "Array",
+    "array",
+    "np",
+    "numpy",
+    "Uint8Array",
+    "Buffer",
+    "bytes",
+    "bytearray",
+    "number",
+    "u8",
+];
+
+/// The name the int array after `head` is given or passed to, lowercased, with the type or
+/// object it is a member of (`keypair::new_from_array`, `config.seed`): the identifier before
+/// it past quotes, `=`, `:`, `(`, `[`, `&`, `!`, a type annotation (`: [u8; 32]`,
+/// `: Vec<u8>`) and [`ARRAY_WRAPPERS`]. `""` when none: a bare array, or one after a `,`.
+/// Only the last [`ARRAY_NAME_WINDOW`] bytes of `head` are read.
+fn array_name(head: &str) -> String {
+    let from = head.len().saturating_sub(ARRAY_NAME_WINDOW);
+    let from = (from..=head.len())
+        .find(|&i| head.is_char_boundary(i))
+        .unwrap_or(head.len());
+    let mut rest = &head[from..];
+    for _ in 0..8 {
+        rest = rest.trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ':' | '=' | '(' | '[' | '&' | '!')
+        });
+        if let Some(before) = without_bracket_group(rest).or_else(|| without_buffer_json(rest)) {
+            rest = before;
+            continue;
+        }
+        let ident_len = rest
+            .bytes()
+            .rev()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        let (before, ident) = rest.split_at(rest.len() - ident_len);
+        if ident.is_empty() {
+            return String::new();
+        }
+        if ARRAY_WRAPPERS.contains(&ident) {
+            rest = before.trim_end_matches(['.', ':']);
+            continue;
+        }
+        let owner = before
+            .strip_suffix("::")
+            .or_else(|| before.strip_suffix('.'))
+            .map(|b| {
+                let len = b
+                    .bytes()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                    .count();
+                &b[b.len() - len..]
+            })
+            .unwrap_or_default();
+        let name = if owner.is_empty() {
+            ident.to_string()
+        } else {
+            format!("{owner}.{ident}")
+        };
+        return name.to_ascii_lowercase();
+    }
+    String::new()
+}
+
+/// `text` without a trailing bracket group (`[u8; 32]`, `[]`, `<u8>`, Node's `(32)`), when it
+/// ends with one.
+fn without_bracket_group(text: &str) -> Option<&str> {
+    let (open, close) = match text.as_bytes().last()? {
+        b']' => (b'[', b']'),
+        b'>' => (b'<', b'>'),
+        b')' => (b'(', b')'),
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    for (i, &b) in text.as_bytes().iter().enumerate().rev() {
+        if b == close {
+            depth = depth.saturating_add(1);
+        } else if b == open {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(&text[..i]);
+            }
+        }
+    }
+    None
+}
+
+/// `text` without a trailing `{"type":"Buffer","data":` (a Node `Buffer` as JSON), so the
+/// name of the object holding it is read.
+fn without_buffer_json(text: &str) -> Option<&str> {
+    let open = text.rfind('{')?;
+    let tail: String = text[open..]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    (tail == "{\"type\":\"Buffer\",\"data").then(|| &text[..open])
+}
+
+/// Whether an array name announces 32 secret bytes: an Ed25519 seed or private key, or a key
+/// that is not public (`seed`, `secretKey`, `private_key`, `keypair`, `mnemonic`,
+/// `signing_key`, `encryption_key`, `alice_sk`). `pubkey`, `public_key`, `verifying_key`
+/// and `wallet` do not: 32 bytes under them are a public key or an address.
+fn names_secret_bytes(name: &str) -> bool {
+    let keyed = (name.ends_with("key") || name.ends_with("keys"))
+        && !["pub", "verifying"].iter().any(|w| name.contains(w));
+    keyed
+        || ["secret", "priv", "seed", "mnemonic", "keypair", "signing"]
+            .iter()
+            .any(|w| name.contains(w))
+        || name.trim_start_matches('-') == "sk"
+        || name.ends_with("_sk")
+}
+
+/// Whether `text` holds a base58 Solana keypair: 64 bytes, a seed and the public key it
+/// derives. The prompt guard's rule; a 64-byte value that is not one (a transaction signature)
+/// passes whatever word precedes it.
+pub(crate) fn has_base58_keypair(text: &str) -> bool {
     let mut spans = Vec::new();
-    collect_base58_secret_keys(text, &mut spans, is_keypair_or_named_key);
+    collect_base58_secret_keys(text, &mut spans, |run, _| {
+        decode_base58_64(run).is_some_and(|b| is_keypair_bytes(&b))
+    });
     !spans.is_empty()
 }
 
@@ -918,12 +1214,32 @@ pub(crate) fn test_keypair_b58(seed: [u8; 32]) -> String {
     bs58::encode([seed.as_slice(), public.as_bytes()].concat()).into_string()
 }
 
+/// A keypair byte array built from `seed`, as `solana-keygen` writes `id.json`.
+#[cfg(test)]
+pub(crate) fn test_keypair_array(seed: [u8; 32]) -> String {
+    let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
+    let bytes: Vec<String> = seed
+        .iter()
+        .chain(public.as_bytes())
+        .map(|b| b.to_string())
+        .collect();
+    format!("[{}]", bytes.join(","))
+}
+
 /// A base58 transaction-style signature made with the keypair built from `seed`.
 #[cfg(test)]
 pub(crate) fn test_signature_b58(seed: [u8; 32]) -> String {
     use ed25519_dalek::Signer;
     let signature = ed25519_dalek::SigningKey::from_bytes(&seed).sign(b"a transaction message");
     bs58::encode(signature.to_bytes()).into_string()
+}
+
+/// Whether `s` is a Solana public key in base58: a token that decodes to exactly 32 bytes
+/// (an address, program id or mint). The pattern pass never redacts one.
+pub(crate) fn is_base58_pubkey(s: &str) -> bool {
+    (32..=44).contains(&s.len())
+        && s.bytes().all(is_base58_char)
+        && bs58::decode(s).into_vec().is_ok_and(|v| v.len() == 32)
 }
 
 /// The 64 bytes `s` decodes to, when it is a base58 token of that size.
@@ -941,8 +1257,8 @@ pub(crate) fn find_seed_phrases(text: &str) -> Vec<(usize, usize)> {
 }
 
 /// Whether `text` holds key material: a keypair-style byte array, a base58-encoded 64-byte
-/// secret key, a PEM/OpenSSH private-key header, a JWT, a vendor-prefixed API token
-/// ([`API_TOKEN_PREFIXES`]), or a literal value on an assignment whose key
+/// secret key, a PEM/OpenSSH private-key header, a JWT, an API token known by its shape
+/// ([`tokens`]), or a literal value on an assignment whose key
 /// [`names_secret_value`] (`*_API_KEY`, `*_SECRET`, `*_TOKEN`, `*PASSWORD*`, `*PRIVATE_KEY`).
 ///
 /// High-confidence only. Unlike [`scrub`], an assignment whose value is empty, a placeholder
@@ -956,51 +1272,13 @@ pub(crate) fn contains_key_material(text: &str) -> bool {
     let mut spans = Vec::new();
     collect_base58_secret_keys(text, &mut spans, |run, _| is_base58_secret_key(run));
     collect_jwts(text, &mut spans);
-    if !spans.is_empty() || has_secret_token(text) {
+    if !spans.is_empty() || tokens::any(text) {
         return true;
     }
     if text.contains("-----BEGIN") && text.contains("PRIVATE KEY-----") {
         return true;
     }
     text.lines().any(has_literal_secret_assignment)
-}
-
-/// Vendor-prefixed API tokens long enough to be real, with their minimum length.
-const API_TOKEN_PREFIXES: &[(&str, usize)] = &[
-    ("sk_live_", 20),
-    ("rk_live_", 20),
-    ("sk_test_", 20),
-    ("sk-", 24),
-    ("ghp_", 30),
-    ("gho_", 30),
-    ("ghs_", 30),
-    ("github_pat_", 30),
-    ("xoxb-", 20),
-    ("xoxp-", 20),
-    ("AKIA", 20),
-    ("AIza", 35),
-];
-
-/// A vendor-prefixed token ([`API_TOKEN_PREFIXES`], or `sk-`/`sk_live_`/`sk_test_` of at least
-/// 20 chars) that starts a word, so prose such as `desk-lamp-description-text` is not a hit.
-fn has_secret_token(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let short = [("sk-", 20), ("sk_live_", 20), ("sk_test_", 20)];
-    for (prefix, min) in API_TOKEN_PREFIXES.iter().chain(short.iter()) {
-        let mut from = 0usize;
-        while let Some(rel) = text[from..].find(prefix) {
-            let start = from + rel;
-            let mut end = start + prefix.len();
-            while end < bytes.len() && is_token_char(bytes[end]) {
-                end += 1;
-            }
-            if (start == 0 || !is_token_char(bytes[start - 1])) && end - start >= *min {
-                return true;
-            }
-            from = end;
-        }
-    }
-    false
 }
 
 /// A `KEY=value` line where `KEY` is secret-named and `value` is a non-empty literal.
@@ -1070,17 +1348,20 @@ fn is_non_literal_value(value: &str) -> bool {
 // Collectors (scrub-only)
 // ---------------------------------------------------------------------------
 
+/// Key arrays ([`is_key_array`]).
 fn collect_keypair_arrays(text: &str, spans: &mut Vec<Span>) {
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'[' {
-            if let Some(end) = parse_int_array(bytes, i) {
-                spans.push(Span {
-                    start: i,
-                    end,
-                    kind: "keypair",
-                });
+            if let Some((end, values)) = int_array_at(bytes, i) {
+                if is_key_array(&values, &text[..i]) {
+                    spans.push(Span {
+                        start: i,
+                        end,
+                        kind: "keypair",
+                    });
+                }
                 i = end;
                 continue;
             }
@@ -1089,8 +1370,17 @@ fn collect_keypair_arrays(text: &str, spans: &mut Vec<Span>) {
     }
 }
 
+/// Seed phrases ([`find_seed_phrases`]), except a published mnemonic that is the whole match
+/// ([`crate::bip39::is_published_mnemonic`]: a BIP-39 test vector or a dev-chain default such as
+/// Hardhat's `test … junk`): public test data, as the prompt guard treats it.
 fn collect_seed_phrases(text: &str, spans: &mut Vec<Span>) {
     for (start, end) in find_seed_phrases(text) {
+        if text
+            .get(start..end)
+            .is_some_and(crate::bip39::is_published_mnemonic)
+        {
+            continue;
+        }
         spans.push(Span {
             start,
             end,
@@ -1126,8 +1416,9 @@ fn collect_base58_secret_keys(text: &str, spans: &mut Vec<Span>, is_key: fn(&str
     }
 }
 
+/// The string values of `"secretKey"`, `"privateKey"`, `"secret_key"` and `"private_key"` JSON
+/// fields that hold a key ([`is_secret_field_value`]).
 fn collect_json_secret_fields(text: &str, spans: &mut Vec<Span>) {
-    // Match `"secretKey"`/`"privateKey"` : "<value>" and redact the string value.
     for key in ["secretKey", "privateKey", "secret_key", "private_key"] {
         let needle = format!("\"{key}\"");
         let mut from = 0usize;
@@ -1136,11 +1427,13 @@ fn collect_json_secret_fields(text: &str, spans: &mut Vec<Span>) {
             // Find the colon then the opening quote of the value.
             let after = key_pos + needle.len();
             if let Some((vstart, vend)) = json_string_value_after(text, after) {
-                spans.push(Span {
-                    start: vstart,
-                    end: vend,
-                    kind: "secret_key",
-                });
+                if is_secret_field_value(&text[vstart..vend]) {
+                    spans.push(Span {
+                        start: vstart,
+                        end: vend,
+                        kind: "secret_key",
+                    });
+                }
                 from = vend;
             } else {
                 from = after;
@@ -1149,72 +1442,46 @@ fn collect_json_secret_fields(text: &str, spans: &mut Vec<Span>) {
     }
 }
 
+/// Whether a secret-key field's value is key material: base58 of 32 or 64 bytes, 64 or 128 hex
+/// digits (`0x` allowed), base64 of 32 or 64 bytes, or anything else that looks like secret
+/// material ([`looks_like_secret`]). An empty value, a path (`~/.config/solana/id.json`) or a
+/// placeholder ([`is_placeholder_value`]) is not.
+fn is_secret_field_value(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let hex = value.strip_prefix("0x").unwrap_or(value);
+    let base58 = (32..=90).contains(&value.len())
+        && value.bytes().all(is_base58_char)
+        && bs58::decode(value)
+            .into_vec()
+            .is_ok_and(|b| matches!(b.len(), 32 | 64));
+    let hex = matches!(hex.len(), 64 | 128) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    let base64 = matches!(value.len(), 43 | 44 | 86 | 88)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='));
+    if base58 || hex || base64 {
+        return true;
+    }
+    // An absolute path reads as words, which `looks_like_secret` keeps; a value only starting
+    // with `/` may be base64.
+    let path = ["~/", "./", "../", "file://"]
+        .iter()
+        .any(|p| value.starts_with(p))
+        || value
+            .as_bytes()
+            .get(1..3)
+            .is_some_and(|d| d == b":\\" || d == b":/");
+    !path && !is_placeholder_value(value) && looks_like_secret(value)
+}
+
 fn collect_api_keys(text: &str, spans: &mut Vec<Span>) {
     // `*_API_KEY=value` and `PRIVATE_KEY=value` env-style assignments.
     collect_kv_assignments(text, spans);
-    // `sk-...` OpenAI-style and `eyJ...` JWT bearer tokens.
-    collect_prefixed_tokens(text, "sk-", 20, spans, "api_key");
     collect_jwts(text, spans);
 }
 
-/// Longest PEM block searched for its `END` line.
-const MAX_PEM_BYTES: usize = 64 * 1024;
-
-/// Collect `-----BEGIN … PRIVATE KEY-----` blocks through the matching `-----END …-----`. An
-/// unterminated block runs over the base64 body that follows (base64 characters, whitespace
-/// and `\n` escapes), so a truncated key is still covered.
-fn collect_pem_blocks(text: &str, spans: &mut Vec<Span>) {
-    const BEGIN: &str = "-----BEGIN ";
-    const DASHES: &str = "-----";
-    let bytes = text.as_bytes();
-    let mut from = 0usize;
-    while let Some(rel) = text[from..].find(BEGIN) {
-        let start = from + rel;
-        let label_from = start + BEGIN.len();
-        let Some(label_len) = text[label_from..].find(DASHES) else {
-            break;
-        };
-        let label = &text[label_from..label_from + label_len];
-        let header_end = label_from + label_len + DASHES.len();
-        let is_private = label.ends_with("PRIVATE KEY")
-            && label.len() <= 40
-            && label.bytes().all(|b| b.is_ascii_uppercase() || b == b' ');
-        if !is_private {
-            from = header_end;
-            continue;
-        }
-        let window_end = (header_end + MAX_PEM_BYTES).min(text.len());
-        let window = text.get(header_end..window_end).unwrap_or("");
-        let end = match window.find("-----END ") {
-            Some(rel_end) => {
-                let after = header_end + rel_end + "-----END ".len();
-                text[after..]
-                    .find(DASHES)
-                    .map_or(text.len(), |d| after + d + DASHES.len())
-            }
-            None => {
-                let mut end = header_end;
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric()
-                        || matches!(bytes[end], b'+' | b'/' | b'=' | b'\\')
-                        || bytes[end].is_ascii_whitespace())
-                {
-                    end += 1;
-                }
-                end
-            }
-        };
-        spans.push(Span {
-            start,
-            end,
-            kind: "private_key",
-        });
-        from = end.max(start + 1);
-    }
-}
-
-/// Collect vendor-prefixed tokens ([`API_TOKEN_PREFIXES`]) that start a word and reach the
-/// prefix's minimum length.
 /// The hex value of each dotenvx `DOTENV_PRIVATE_KEY[_SUFFIX]=<hex>` assignment (32 or more hex
 /// digits, optionally quoted); the key name stays.
 fn collect_dotenv_private_keys(text: &str, spans: &mut Vec<Span>) {
@@ -1250,25 +1517,12 @@ fn collect_dotenv_private_keys(text: &str, spans: &mut Vec<Span>) {
     }
 }
 
+/// Tokens known by their shape ([`tokens`]).
 fn collect_vendor_tokens(text: &str, spans: &mut Vec<Span>) {
-    let bytes = text.as_bytes();
-    for (prefix, min) in API_TOKEN_PREFIXES {
-        let mut from = 0usize;
-        while let Some(rel) = text[from..].find(prefix) {
-            let start = from + rel;
-            let mut end = start + prefix.len();
-            while end < bytes.len() && is_token_char(bytes[end]) {
-                end += 1;
-            }
-            if (start == 0 || !is_token_char(bytes[start - 1])) && end - start >= *min {
-                spans.push(Span {
-                    start,
-                    end,
-                    kind: "api_key",
-                });
-            }
-            from = end.max(start + 1);
-        }
+    for (start, end) in tokens::find(text) {
+        let key = text[start..end].starts_with("AGE-SECRET-KEY-");
+        let kind = if key { "private_key" } else { "api_key" };
+        spans.push(Span { start, end, kind });
     }
 }
 
@@ -1280,9 +1534,15 @@ fn collect_vendor_tokens(text: &str, spans: &mut Vec<Span>) {
 /// index just past the closing `]` if it holds exactly 32 or 64 integers all in `0..=255`,
 /// else `None`. Tolerates whitespace.
 fn parse_int_array(bytes: &[u8], start: usize) -> Option<usize> {
+    int_array_at(bytes, start).map(|(end, _)| end)
+}
+
+/// [`parse_int_array`], with the array's bytes.
+fn int_array_at(bytes: &[u8], start: usize) -> Option<(usize, Vec<u8>)> {
     debug_assert_eq!(bytes[start], b'[');
     let mut i = start + 1;
     let mut count = 0usize;
+    let mut values = [0u8; 64];
     loop {
         // Skip whitespace.
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -1310,13 +1570,9 @@ fn parse_int_array(bytes: &[u8], start: usize) -> Option<usize> {
         for &d in &bytes[num_start..i] {
             val = val.checked_mul(10)?.checked_add((d - b'0') as u32)?;
         }
-        if val > 255 {
-            return None;
-        }
+        let byte = u8::try_from(val).ok()?;
+        *values.get_mut(count)? = byte;
         count += 1;
-        if count > 64 {
-            return None;
-        }
         // Skip whitespace, then expect ',' or ']'.
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -1332,114 +1588,60 @@ fn parse_int_array(bytes: &[u8], start: usize) -> Option<usize> {
     }
     // i is at ']'.
     if count == 32 || count == 64 {
-        Some(i + 1)
+        Some((i + 1, values[..count].to_vec()))
     } else {
         None
     }
 }
 
-/// Given the byte index just after a JSON key token, locate the string value
-/// (`: "value"`) and return its inner `[start, end)` byte range (excluding quotes).
+/// Given the byte index just after a JSON key token, locate the string value (`: "value"`) on its line
+/// and return its inner `[start, end)` byte range (excluding quotes).
 fn json_string_value_after(text: &str, after: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut i = after;
-    while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b':') {
+    while matches!(bytes.get(i), Some(b' ' | b'\t' | b':')) {
         i += 1;
     }
-    if i >= bytes.len() || bytes[i] != b'"' {
-        return None;
-    }
-    i += 1; // past opening quote
-    let vstart = i;
-    while i < bytes.len() && bytes[i] != b'"' {
-        // Skip escaped chars so an escaped quote does not end the value early.
-        if bytes[i] == b'\\' {
-            i += 1;
-        }
-        i += 1;
-    }
-    if i > bytes.len() {
-        return None;
-    }
-    Some((vstart, i.min(bytes.len())))
+    (bytes.get(i) == Some(&b'"'))
+        .then(|| pairs::string_at(text, i))
+        .flatten()
 }
 
-/// Collect `KEY=value` assignments where `KEY` ends in `_API_KEY` / is `PRIVATE_KEY` /
-/// `HELIUS_API_KEY`. The redacted span is the value run (to whitespace/quote).
+/// The literal value of each `*_API_KEY=`, `API_KEY=` or `PRIVATE_KEY=` assignment, in any case: a
+/// string, a word, or the default of an expansion (`${API_KEY:-…}`), on the line of its name. A
+/// placeholder, a test value and source code (`api_key=api_key`, `api_key=os.getenv(…)`) are none.
 fn collect_kv_assignments(text: &str, spans: &mut Vec<Span>) {
     let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'=' {
-            // Walk backward to the start of the key token.
-            let mut ks = i;
-            while ks > 0 && is_key_char(bytes[ks - 1]) {
-                ks -= 1;
-            }
-            let key = &text[ks..i];
-            let ku = key.to_ascii_uppercase();
-            if ku.ends_with("_API_KEY") || ku == "PRIVATE_KEY" || ku == "API_KEY" {
-                let mut vs = i + 1;
-                // Optional opening quote.
-                let mut quote = 0u8;
-                if vs < bytes.len() && (bytes[vs] == b'"' || bytes[vs] == b'\'') {
-                    quote = bytes[vs];
-                    vs += 1;
-                }
-                // Already replaced by the exact-value pass: keep its key-naming marker.
-                if text[vs..].starts_with("«redacted:") {
-                    i = vs;
-                    continue;
-                }
-                let mut ve = vs;
-                while ve < bytes.len() {
-                    let b = bytes[ve];
-                    if quote != 0 {
-                        if b == quote {
-                            break;
-                        }
-                    } else if b.is_ascii_whitespace() {
-                        break;
-                    }
-                    ve += 1;
-                }
-                if ve > vs {
-                    spans.push(Span {
-                        start: vs,
-                        end: ve,
-                        kind: "api_key",
-                    });
-                }
-                i = ve;
-                continue;
-            }
+    for (eq, _) in text.match_indices('=') {
+        let name = bytes[..eq].iter().rev().take_while(|b| is_key_char(**b));
+        let name = &text[eq - name.count()..eq];
+        let upper = name.to_ascii_uppercase();
+        if !upper.ends_with("_API_KEY") && upper != "PRIVATE_KEY" && upper != "API_KEY" {
+            continue;
         }
-        i += 1;
-    }
-}
-
-/// Collect tokens beginning with `prefix` whose total length is at least `min_len`.
-fn collect_prefixed_tokens(
-    text: &str,
-    prefix: &str,
-    min_len: usize,
-    spans: &mut Vec<Span>,
-    kind: &'static str,
-) {
-    let mut from = 0usize;
-    while let Some(rel) = text[from..].find(prefix) {
-        let start = from + rel;
-        let bytes = text.as_bytes();
-        let mut end = start + prefix.len();
-        while end < bytes.len() && is_token_char(bytes[end]) {
-            end += 1;
+        let at = eq + 1;
+        let string = matches!(bytes.get(at), Some(b'"' | b'\'' | b'`'));
+        let (start, end) = match string {
+            true => match pairs::string_at(text, at) {
+                Some(string) => string,
+                None => continue,
+            },
+            false => (at, pairs::bare_end(text, at)),
+        };
+        let default = pairs::default_at(text, start);
+        let (start, end) = default.unwrap_or((start, end));
+        let value = &text[start..end];
+        // Characters of code and of patterns, which no key has.
+        let code =
+            !string && default.is_none() && value.contains(['(', '[', '{', '*', '$', '\\', '^']);
+        let key = string || looks_like_secret(value) || !(code || code::is_member(name, value));
+        if key && !contains_marker(value) && is_secret_value(name, value, Source::Output) {
+            spans.push(Span {
+                start,
+                end,
+                kind: "api_key",
+            });
         }
-        // A token starts a word: `desk-lamp-…` is prose, not an `sk-` key.
-        let word_start = start == 0 || !is_token_char(bytes[start - 1]);
-        if word_start && end - start >= min_len {
-            spans.push(Span { start, end, kind });
-        }
-        from = end.max(start + 1);
     }
 }
 
@@ -1562,8 +1764,7 @@ mod tests {
 
     #[test]
     fn bash_image_result_still_scrubs_stderr() {
-        let arr: Vec<String> = (0..64).map(|i| i.to_string()).collect();
-        let keypair = format!("[{}]", arr.join(","));
+        let keypair = test_keypair_array([3u8; 32]);
         let v = json!({ "stdout": keypair, "stderr": format!("k {keypair}"), "isImage": true });
         assert_eq!(
             scrub_response(&v, &[]),
@@ -1571,30 +1772,6 @@ mod tests {
                 json!({ "stdout": keypair, "stderr": "k ***REDACTED:keypair***", "isImage": true })
             )
         );
-    }
-
-    #[test]
-    fn secret_key_names_by_segment() {
-        for k in [
-            "API_KEY",
-            "helius_api_key",
-            "DB_PASSWORD",
-            "GITHUB_AUTH",
-            "JWT",
-            "x.token",
-        ] {
-            assert!(is_secret_key_name(k), "{k}");
-        }
-        for k in [
-            "MONKEY",
-            "KEYBOARD_LAYOUT",
-            "AUTHOR",
-            "PASSPORT_ID",
-            "HOST",
-            "RPC_URL",
-        ] {
-            assert!(!is_secret_key_name(k), "{k}");
-        }
     }
 
     #[test]
@@ -1623,8 +1800,7 @@ mod tests {
 
     #[test]
     fn scrub_response_applies_patterns_after_values() {
-        let arr: Vec<String> = (0..64).map(|i| i.to_string()).collect();
-        let text = format!("[{}] secret-value-1", arr.join(","));
+        let text = format!("{} secret-value-1", test_keypair_array([4u8; 32]));
         let out = scrub_response(&json!(text), &[known("K", "secret-value-1")]).unwrap();
         let out = out.as_str().unwrap();
         assert!(
@@ -1690,20 +1866,98 @@ mod tests {
 
     #[test]
     fn keypair_byte_array_redacted() {
-        // 64 ints in 0..=255.
-        let arr: Vec<String> = (0..64).map(|i| (i % 256).to_string()).collect();
-        let text = format!("keypair = [{}]", arr.join(","));
-        let out = scrub(&text).expect("should redact keypair array");
-        assert!(out.contains("***REDACTED:keypair***"));
-        assert!(!out.contains("[0,1,2"));
+        let bytes = int_array((0..64u8).map(|i| i.wrapping_mul(7).wrapping_add(3)));
+        let out = scrub(&format!("keypair = {bytes}")).expect("should redact keypair array");
+        assert_eq!(out, "keypair = ***REDACTED:keypair***");
+    }
+
+    /// `[b, b, …]` of `bytes`, as JSON and Rust print a byte array.
+    fn int_array(bytes: impl IntoIterator<Item = u8>) -> String {
+        let items: Vec<String> = bytes.into_iter().map(|b| b.to_string()).collect();
+        format!("[{}]", items.join(", "))
     }
 
     #[test]
-    fn keypair_32_array_redacted() {
-        let arr: Vec<String> = (0..32).map(|i| (i % 256).to_string()).collect();
-        let text = format!("[{}]", arr.join(", "));
-        let out = scrub(&text).expect("32-int array should redact");
-        assert!(out.contains("***REDACTED:keypair***"));
+    fn public_byte_arrays_are_not_redacted() {
+        // Program ids, IDL seeds, hashes and signatures: 32 bytes under any name that is not a
+        // secret one, 64 bytes that are not a keypair, unnamed or under a signature name.
+        let id = int_array((0..32u8).map(|i| i.wrapping_mul(7).wrapping_add(3)));
+        let signature = {
+            use ed25519_dalek::Signer;
+            let key = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
+            int_array(key.sign(b"a transaction message").to_bytes())
+        };
+        for text in [
+            format!("pub const ID: [u8; 32] = {id};"),
+            format!("pub const ID: Pubkey = Pubkey::new_from_array({id});"),
+            format!("{{\"kind\": \"const\", \"value\": {id}}}"),
+            format!("hash: {id}"),
+            format!("owner = {id}"),
+            format!("\"pubkey\": {id}"),
+            format!("{{ publicKey: Uint8Array(32) {id} }}"),
+            format!("verifying_key: {id}"),
+            format!("wallet: {id}"),
+            format!("let address = Pubkey::from({id});"),
+            id.clone(),
+            format!("signature: {signature}"),
+            signature.clone(),
+        ] {
+            assert_eq!(scrub(&text), None, "{text}");
+            assert!(!has_prompt_key_array(&text), "{text}");
+        }
+        // Bytes that count or repeat, as in a test vector.
+        for text in [
+            format!("const SECRET: &[u8; 32] = &{};", int_array(0..32)),
+            format!(
+                "const SECRET: &[u8; 32] = &{};",
+                int_array((0..32).map(|i| if i == 9 { 35 } else { i }))
+            ),
+            format!("keypair = {}", int_array(0..64)),
+            format!(
+                "let seed = {};",
+                int_array((0..32u8).map(|i| if i % 4 == 0 { i } else { 0 }))
+            ),
+        ] {
+            assert_eq!(scrub(&text), None, "{text}");
+        }
+        // The deny paths behind `contains_key_material` keep the wider shape.
+        assert!(contains_key_material(&id) && contains_key_material(&signature));
+    }
+
+    #[test]
+    fn key_byte_arrays_are_redacted() {
+        let keypair = test_keypair_array([7u8; 32]);
+        let random64 = int_array((0..64u8).map(|i| i.wrapping_mul(7).wrapping_add(3)));
+        let seed32 = int_array((0..32u8).map(|i| i.wrapping_mul(5).wrapping_add(1)));
+        for text in [
+            keypair.clone(),
+            format!("loaded {keypair} from disk"),
+            format!("[\n  {}\n]", keypair.trim_matches(['[', ']'])),
+            format!("secretKey: {random64}"),
+            format!("let wallet = {random64};"),
+            format!("{{\"secret_key\": {seed32}}}"),
+            format!("const SIGNER_SEED: [u8; 32] = {seed32};"),
+            format!("let seed: Vec<u8> = vec!{seed32};"),
+            format!("const secretKey: number[] = {seed32};"),
+            format!("Keypair.fromSeed(new Uint8Array({seed32}))"),
+            format!("Keypair.fromSecretKey(Uint8Array.from({random64}))"),
+            format!("Keypair::from_seed(&{seed32})"),
+            format!("Keypair::new_from_array({seed32})"),
+            format!("SigningKey::from_bytes(&{seed32})"),
+            format!("seed = bytes({seed32})"),
+            format!("\"keys\": [{random64}]"),
+            format!("{{\n  seed: Uint8Array(32) {seed32}\n}}"),
+            format!("{{ secretKey: Uint8Array(64) {random64} }}"),
+            format!("{{\"seed\":{{\"type\":\"Buffer\",\"data\":{seed32}}}}}"),
+            format!("seed = np.array({seed32})"),
+            format!("let seed = Zeroizing::new({seed32});"),
+            format!("encryption_key = {seed32}"),
+            format!("alice_sk = {seed32}"),
+            format!("{}={keypair}", "a".repeat(80)),
+        ] {
+            let out = scrub(&text).expect(&text);
+            assert!(out.contains("***REDACTED:keypair***"), "{out}");
+        }
     }
 
     #[test]
@@ -1736,7 +1990,7 @@ mod tests {
             format!("{{\"signatures\": [\"{signature}\"]}}"),
         ] {
             assert_eq!(scrub(&text), None, "{text}");
-            assert!(!has_base58_key(&text), "{text}");
+            assert!(!has_base58_keypair(&text), "{text}");
         }
         // The deny paths behind `contains_key_material` keep the wider 64-byte shape.
         assert!(is_base58_secret_key(&signature));
@@ -1769,10 +2023,11 @@ mod tests {
             assert!(!out.contains(&value), "{out}");
         }
         assert_eq!(scrub(&format!("b58 {value}")), None);
-        assert!(has_base58_key(&format!(
+        assert!(has_base58_keypair(&format!(
             "b58 {}",
             test_keypair_b58([7u8; 32])
         )));
+        assert!(!has_base58_keypair(&format!("PRIVATE_KEY={value}")));
     }
 
     #[test]
@@ -1846,10 +2101,71 @@ mod tests {
     }
 
     #[test]
+    fn api_key_placeholders_and_templates_stay() {
+        for text in [
+            "HELIUS_API_KEY=your_helius_key_here",
+            "HELIUS_API_KEY=your-key-here",
+            "API_KEY=<paste-your-key>",
+            "API_KEY=xxxxxxxxxxxx",
+            "API_KEY=changeme",
+            "API_KEY=REPLACE_ME",
+            "API_KEY=${HELIUS_API_KEY}",
+            "API_KEY=$HELIUS_API_KEY",
+            "API_KEY=\"${HELIUS_API_KEY:-}\"",
+            "      - run: HELIUS_API_KEY=${{ secrets.HELIUS_API_KEY }} npm test",
+            "PRIVATE_KEY=$(cat key.txt)",
+        ] {
+            assert_eq!(scrub(text), None, "{text}");
+        }
+        // Inside a JSON string the value ends at the closing quote.
+        assert_eq!(
+            scrub("\"Env\": [\"HELIUS_API_KEY=abc123def\", \"PATH=/usr/bin\"]").as_deref(),
+            Some("\"Env\": [\"HELIUS_API_KEY=***REDACTED:api_key***\", \"PATH=/usr/bin\"]")
+        );
+        for (text, secret) in [
+            (
+                "HELIUS_API_KEY=3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f",
+                "3f2a9c1e",
+            ),
+            (
+                "export OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwx",
+                "abcdefghij",
+            ),
+            ("PRIVATE_KEY=abc123def456;", "abc123def456"),
+            ("API_KEY=hunter2", "hunter2"),
+        ] {
+            let out = scrub(text).expect(text);
+            assert!(!out.contains(secret), "{out}");
+        }
+    }
+
+    #[test]
     fn api_key_assignment_redacted() {
         let out = scrub("HELIUS_API_KEY=abcdef123456 next").expect("api key should redact");
         assert!(out.contains("***REDACTED:api_key***"));
         assert!(!out.contains("abcdef123456"));
+    }
+
+    #[test]
+    fn published_test_vectors_stay_in_output() {
+        for vector in crate::bip39::TEST_VECTORS {
+            for text in [
+                vector.to_string(),
+                format!("const MNEMONIC = \"{vector}\";"),
+                format!("mnemonic: {vector}"),
+            ] {
+                assert_eq!(scrub(&text), None, "{text}");
+            }
+        }
+        // A real phrase, and a vector with a word changed next to a keyword, are still redacted.
+        for text in [
+            "session twin stem shop glass chat dune switch upset such noble wave",
+            "mnemonic: abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+             abandon abandon zoo",
+        ] {
+            let out = scrub(text).expect(text);
+            assert!(out.contains("***REDACTED:seed_phrase***"), "{out}");
+        }
     }
 
     #[test]
@@ -1866,10 +2182,309 @@ mod tests {
     }
 
     #[test]
+    fn env_dump_commands_are_recognised() {
+        for command in [
+            "env",
+            "env -0",
+            "sudo env",
+            "printenv HOME",
+            "env | grep -i key",
+            "export -p",
+            "declare -px",
+            "set",
+            "cat .env",
+            "cat apps/web/.env.local",
+            "grep -r KEY --include='*.env' .",
+            "cat < .env",
+            "xargs -a .env.local echo",
+            "cat ~/.config/solana/cli/config.yml",
+            "docker inspect web",
+            "docker compose config",
+            "kubectl exec pod -- env",
+            "kubectl get secret app -o yaml",
+            "ssh host 'cat app/.env'",
+            "ssh host 'printenv | sort'",
+            "ssh host 'sudo docker inspect web'",
+            "heroku config:get DATABASE_URL",
+            "terraform output -json",
+            "aws secretsmanager get-secret-value --secret-id app",
+            "node -e 'console.log(process.env)'",
+            "python3 -c 'import os; print(os.environ)'",
+            "bash -c printenv",
+            "cat ~/.claude/projects/p/s/tool-results/t.txt",
+            "cat \"unterminated",
+            "",
+            "  ",
+        ] {
+            assert!(bash_prints_environment(command), "{command}");
+        }
+        for command in [
+            "cat src/env.ts",
+            "git diff",
+            "sed -n 1,9p src/lib.rs",
+            "rg -n 'export const' src",
+            "grep -rn SEED programs",
+            "anchor build",
+            "cargo test --locked",
+            "docker logs api",
+            "docker run --rm app npm test",
+            "kubectl get pods",
+            "terraform plan",
+            "ssh host 'cat /srv/app/version.json'",
+            "aws s3 ls",
+        ] {
+            assert!(!bash_prints_environment(command), "{command}");
+        }
+    }
+
+    /// Every form [`template_read`] knows, with the files it names.
+    #[test]
+    fn template_reads_are_an_allowlist() {
+        for (command, dir, files) in [
+            ("cat .env.example", None, vec![".env.example"]),
+            ("cat -n .env.example", None, vec![".env.example"]),
+            (
+                "cat .env.example apps/web/.env.sample",
+                None,
+                vec![".env.example", "apps/web/.env.sample"],
+            ),
+            ("cat '.env.template'", None, vec![".env.template"]),
+            (
+                "cat \"/srv/my app/.env.dist\"",
+                None,
+                vec!["/srv/my app/.env.dist"],
+            ),
+            ("cat .env.example 2>/dev/null", None, vec![".env.example"]),
+            ("cat .env.example 2>&1 | head", None, vec![".env.example"]),
+            ("head .env.example", None, vec![".env.example"]),
+            ("head -20 .env.example", None, vec![".env.example"]),
+            ("head -n 20 .env.example", None, vec![".env.example"]),
+            ("tail -n +3 .env.example", None, vec![".env.example"]),
+            ("tail -c200 .env.example", None, vec![".env.example"]),
+            ("grep KEY .env.example", None, vec![".env.example"]),
+            (
+                "grep -in 'KEY\\|TOKEN' .env.example",
+                None,
+                vec![".env.example"],
+            ),
+            (
+                "grep -E \"^(KEY|TOKEN)=\" .env.example",
+                None,
+                vec![".env.example"],
+            ),
+            ("grep -n -A 2 KEY .env.example", None, vec![".env.example"]),
+            ("grep -A2 KEY .env.example", None, vec![".env.example"]),
+            (
+                "grep -e KEY -e TOKEN .env.example",
+                None,
+                vec![".env.example"],
+            ),
+            ("egrep -v '^#' .env.example", None, vec![".env.example"]),
+            ("fgrep KEY .env.example", None, vec![".env.example"]),
+            ("cut -d= -f1 .env.example", None, vec![".env.example"]),
+            ("cut -d '=' -f 1,2 .env.example", None, vec![".env.example"]),
+            ("cut -c1-40 .env.example", None, vec![".env.example"]),
+            ("wc -l .env.example", None, vec![".env.example"]),
+            (
+                "cd apps/web && cat .env.example",
+                Some("apps/web"),
+                vec![".env.example"],
+            ),
+            (
+                "cat .env.example | grep -v '^#' | cut -d= -f1 | head -5",
+                None,
+                vec![".env.example"],
+            ),
+            ("cat .env.example|wc -l", None, vec![".env.example"]),
+        ] {
+            let read = TemplateRead {
+                dir: dir.map(str::to_string),
+                files: files.into_iter().map(str::to_string).collect(),
+            };
+            assert_eq!(template_read(command), Some(read), "{command}");
+        }
+    }
+
+    /// Anything else keeps the env-line pass: another file, program, option, operator, redirect,
+    /// expansion, glob, escape or line.
+    #[test]
+    fn other_commands_are_not_template_reads() {
+        for command in [
+            "",
+            "cat",
+            "cat -",
+            "cat .env",
+            "cat .env.example .env",
+            "cat .env.example.local",
+            "cat .env.example notes.txt",
+            "cat -A .env.example",
+            "cat -- .env.example",
+            "cat < .env.example",
+            "cat .env.example > out",
+            "cat .env.ex*",
+            "cat .env.{example,local}",
+            "cat ~/app/.env.example",
+            "cat $DIR/.env.example",
+            "cat \"$DIR/.env.example\"",
+            "cat $(echo .env.example)",
+            "cat `echo .env.example`",
+            "cat .env\\.example",
+            "cat .env.'example'",
+            "cat .env.example; env",
+            "cat .env.example && env",
+            "cat .env.example || grep -r KEY",
+            "cat .env.example & grep -r KEY",
+            "cat .env.example\nprintenv",
+            "cat .env.example |& cat",
+            "cat .env.example | cat .env",
+            "cat .env.example | grep KEY .env",
+            "cat .env.example | xargs cat",
+            "echo .env | xargs cat .env.example",
+            "sudo cat .env.example",
+            "env cat .env.example",
+            "LESSOPEN=x cat .env.example",
+            "cd apps && cd web && cat .env.example",
+            "cd - && cat .env.example",
+            "cd apps/web; cat .env.example",
+            "printenv && cat .env.example",
+            "tail -f .env.example",
+            "head -n .env .env.example",
+            "head -+5 .env.example",
+            "head -n -5 .env.example",
+            "sed -n 1,5p .env.example",
+            "awk 1 .env.example",
+            "rg KEY .env.example",
+            "grep .env.example",
+            "grep -h -e. ../other-api/.env .env.example",
+            "grep -e KEY ../other-api/.env .env.example",
+            "grep ../other-api/.env -e KEY .env.example",
+            "grep -f.env .env.example",
+            "grep -f .env .env.example",
+            "grep --regexp=. ../other-api/.env .env.example",
+            "grep -r KEY .env.example",
+            "grep -nr KEY .env.example",
+            "grep -R KEY .env.example",
+            "grep -A .env .env.example",
+            "grep -rh -e PASS -e SECRET < .env.example",
+            "grep KEY",
+            "cut -d= -f1 .env",
+            "cut --output-delimiter=x -f1 .env.example",
+            "wc --files0-from=.env .env.example",
+            "bash -c 'cat .env.example'",
+            "cat \"unterminated .env.example",
+        ] {
+            assert_eq!(template_read(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn shell_words_respect_quotes() {
+        assert_eq!(
+            shell_words("rg -n 'export const' src"),
+            ["rg", "-n", "export const", "src"]
+        );
+        assert_eq!(shell_words("sudo env|grep K"), ["sudo", "env", "grep", "K"]);
+        assert_eq!(
+            shell_words(r#"echo "a \"b\"" c\ d"#),
+            ["echo", "a \"b\"", "c d"]
+        );
+    }
+
+    /// `key` is what any table calls its first column; a keypair under it is told by its bytes.
+    #[test]
+    fn a_signature_under_a_bare_key_stays() {
+        let signature =
+            "2VncNhemH5VU7hMvqZh1byrAxMgjQnES2L2cVhTbpgVeLWBcvodBgbq86njAsqn7oKwXzepTPYmsb8cMkTdupY3S";
+        for head in ["key: ", "{\"key\":\"", "keys: "] {
+            assert!(!is_keypair_or_named_key(signature, head), "{head}");
+        }
+        for head in ["secret_key: ", "{\"privateKey\":\"", "KEYPAIR="] {
+            assert!(is_keypair_or_named_key(signature, head), "{head}");
+        }
+    }
+
+    #[test]
+    fn saved_tool_output_paths() {
+        assert!(is_saved_output_rest("p/s/tool-results/t.txt/", false));
+        assert!(!is_saved_output_rest("p/s/tool-results/", false));
+        // A transcript, a subagent's too, keeps the output of every call.
+        assert!(is_saved_output_rest("p/s.jsonl/", false));
+        assert!(is_saved_output_rest("p/s/subagents/a.jsonl/", false));
+        assert!(!is_saved_output_rest("p/s/subagents/a.meta.json/", false));
+        assert!(!is_saved_output_rest("p/memory/MEMORY.md/", false));
+        for dir in ["", "p/", "p/s/", "p/s/tool-results/", "p/s/subagents/"] {
+            assert!(is_saved_output_rest(dir, true), "{dir}");
+        }
+        assert!(!is_saved_output_rest("p/memory/", true));
+    }
+
+    /// Text that was scrubbed before keeps its markers as they are.
+    #[test]
+    fn a_marker_is_not_scrubbed_again() {
+        for text in [
+            "HELIUS_API_KEY=***REDACTED:env***\n",
+            "HELIUS_API_KEY=«redacted:HELIUS_API_KEY»\n",
+            "password: ***REDACTED:env***\n\"token\": \"«redacted:TOKEN»\"\n",
+            "API_KEYS=«redacted:A»,«redacted:B»\n",
+            // Two markers that share their asterisks.
+            "KEY-x: ***REDACTED:a***REDACTED:env******REDACTED: «redacted:}\n",
+        ] {
+            let value = Value::String(text.to_string());
+            for mode in [EnvLines::Off, EnvLines::Dump, EnvLines::Output] {
+                assert_eq!(scrub_value(&value, &[], mode), None, "{mode:?} {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn markers_are_told_from_mentions() {
+        let text =
+            "a ***REDACTED:key_array*** b «redacted:API_KEY» c «redacted:…» d «redacted:{}» \
+                    e ***REDACTED:…*** f «redacted:» g ***REDACTED:{kind}***";
+        let found: Vec<&str> = markers(text).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(found, ["***REDACTED:key_array***", "«redacted:API_KEY»"]);
+        assert!(markers(&format!("«redacted:{}»", "A".repeat(129))).is_empty());
+        assert_eq!(markers(&format!("«redacted:{}»", "A".repeat(128))).len(), 1);
+    }
+
+    #[test]
     fn json_secret_key_field_redacted() {
-        let text = r#"{"secretKey":"verysecretvalue123","pubkey":"abc"}"#;
-        let out = scrub(text).expect("secretKey field should redact");
+        let key = "0x9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        let text = format!(r#"{{"secretKey":"{key}","pubkey":"abc"}}"#);
+        let out = scrub(&text).expect("secretKey field should redact");
         assert!(out.contains("***REDACTED:secret_key***"));
-        assert!(!out.contains("verysecretvalue123"));
+        assert!(!out.contains(key));
+    }
+
+    #[test]
+    fn json_secret_fields_need_key_material() {
+        let seed = bs58::encode(
+            (0..32u8)
+                .map(|i| i.wrapping_mul(29).wrapping_add(5))
+                .collect::<Vec<u8>>(),
+        )
+        .into_string();
+        let hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        for value in [
+            seed.clone(),
+            format!("0x{hex}"),
+            "n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=".to_string(),
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+        ] {
+            let text = format!(r#"{{"secret_key": "{value}"}}"#);
+            let out = scrub(&text).expect(&text);
+            assert!(!out.contains(&value), "{out}");
+        }
+        for text in [
+            r#"{"secretKey": ""}"#,
+            r#"{"privateKey": "~/.config/solana/id.json"}"#,
+            r#"{"private_key": "./keys/deployer-keypair.json"}"#,
+            r#"{"private_key": "/home/u/.config/solana/id.json"}"#,
+            r#"{"secret_key": "<your secret key>"}"#,
+            r#"{"secretKey": "changeme"}"#,
+            r#"{"secretKey": "verysecretvalue123"}"#,
+        ] {
+            assert_eq!(scrub(text), None, "{text}");
+        }
     }
 }

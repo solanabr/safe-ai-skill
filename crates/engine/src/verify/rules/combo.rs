@@ -1,15 +1,72 @@
 //! Combination rules: the only source of BLOCK. Each rule promotes signals recorded
 //! during the walk — per file (padding + sink, exec over a base64 literal, registry hijack, …)
-//! or per pack (eval + decoder anywhere, `.pyc` beside its `.py`, a masquerade SKILL.md names).
+//! or per pack (eval + decoder in files that can run together, a `.pyc` Python would run instead
+//! of its `.py`, a masquerade SKILL.md names).
 
 use std::path::{Path, PathBuf};
 
-use super::{ComboHit, FileOut, PackFacts, Signal};
+use super::{bytecode, plugins, ComboHit, FileOut, PackFacts, Signal};
+
+/// The halves of a split payload: files with an `eval`, and files with a decoder. A bundle
+/// concatenates unrelated modules, so it is neither (in-statement combos still apply to it).
+fn halves(outs: &[FileOut]) -> (Vec<(&Path, u32)>, Vec<&Path>) {
+    let files = || outs.iter().filter(|out| !generated(out));
+    let evals = files()
+        .filter_map(|out| {
+            let line = out.signals.seen(Signal::Eval(0))?.line?;
+            Some((out.path.as_path(), line))
+        })
+        .collect();
+    let decoders = files()
+        .filter(|out| out.signals.seen(Signal::Decoder(0)).is_some())
+        .map(|out| out.path.as_path())
+        .collect();
+    (evals, decoders)
+}
+
+/// Pairs of plugins that each hold one half only: `eval_decoder` depends on whether they reach
+/// each other ([`plugins::joined`]). Empty when two halves already run together.
+pub(super) fn apart(outs: &[FileOut], facts: &PackFacts) -> Vec<(PathBuf, PathBuf)> {
+    let (evals, decoders) = halves(outs);
+    let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (eval, _) in &evals {
+        let a = plugins::plugin_of(eval, &facts.files);
+        for decoder in &decoders {
+            match (a, plugins::plugin_of(decoder, &facts.files)) {
+                (Some(a), Some(b)) if a != b => {
+                    let pair = (a.to_path_buf(), b.to_path_buf());
+                    if !pairs.contains(&pair) {
+                        pairs.push(pair);
+                    }
+                }
+                _ => return Vec::new(),
+            }
+        }
+    }
+    pairs
+}
+
+/// The first `eval` that can run with a decoder: one plugin, a file of no plugin, or plugins
+/// that reach each other.
+fn split_payload(outs: &[FileOut], facts: &PackFacts) -> Option<(PathBuf, u32)> {
+    let (evals, decoders) = halves(outs);
+    evals.into_iter().find_map(|(eval, line)| {
+        let a = plugins::plugin_of(eval, &facts.files);
+        let together =
+            decoders.iter().any(
+                |decoder| match (a, plugins::plugin_of(decoder, &facts.files)) {
+                    (Some(a), Some(b)) => {
+                        a == b || facts.joined.iter().any(|(x, y)| x == a && y == b)
+                    }
+                    _ => true,
+                },
+            );
+        together.then(|| (eval.to_path_buf(), line))
+    })
+}
 
 pub(super) fn evaluate(outs: &[FileOut], facts: &PackFacts) -> Vec<ComboHit> {
     let mut hits: Vec<ComboHit> = Vec::new();
-    let mut first_eval: Option<(&Path, u32)> = None;
-    let mut any_decoder = false;
     // Each per-file combo with the signal it needs and the parts it reports.
     let single: [(&'static str, Signal, &[&'static str]); 7] = [
         (
@@ -42,15 +99,11 @@ pub(super) fn evaluate(outs: &[FileOut], facts: &PackFacts) -> Vec<ComboHit> {
     ];
     for out in outs {
         let signals = &out.signals;
-        // A bundle concatenates unrelated modules, so it never feeds the cross-file
-        // split-payload rule (in-statement combos still apply to it).
-        if !generated(out) {
-            if let Some(line) = signals.seen(Signal::Eval(0)).and_then(|s| s.line) {
-                first_eval.get_or_insert((&out.path, line));
-            }
-            any_decoder |= signals.seen(Signal::Decoder(0)).is_some();
-        }
         for (rule, signal, parts) in single {
+            // Not one that the pack's own build or install made.
+            if signal == Signal::NativeBinary && facts.built.contains(&out.path) {
+                continue;
+            }
             if let Some(seen) = signals.seen(signal) {
                 push(&mut hits, rule, out, seen.line, parts);
             }
@@ -64,10 +117,11 @@ pub(super) fn evaluate(outs: &[FileOut], facts: &PackFacts) -> Vec<ComboHit> {
                 &["padding", "sink"],
             );
         }
-        if let (Some(write), Some(_)) = (
-            signals.seen(Signal::RegistryWrite(0)),
-            signals.seen(Signal::RegistryHost(0)),
-        ) {
+        // The write sets a foreign registry, or its text is not visible and the file names one.
+        let unseen = signals
+            .seen(Signal::RegistryHost(0))
+            .and(signals.seen(Signal::RegistryWrite(0)));
+        if let Some(write) = signals.seen(Signal::RegistryHijack(0)).or(unseen) {
             push(
                 &mut hits,
                 "registry_hijack",
@@ -77,19 +131,19 @@ pub(super) fn evaluate(outs: &[FileOut], facts: &PackFacts) -> Vec<ComboHit> {
             );
         }
     }
-    if let (Some((path, line)), true) = (first_eval, any_decoder) {
+    if let Some((path, line)) = split_payload(outs, facts) {
         hits.push(ComboHit {
             rule: "eval_decoder",
-            path: path.to_path_buf(),
+            path,
             line: Some(line),
             parts: vec!["eval", "decoder"],
         });
     }
-    for pyc in &facts.pyc {
-        if pyc_source(pyc).is_some_and(|src| facts.files.contains(&src)) {
+    for pyc in facts.pyc.iter().filter(|p| p.live) {
+        if bytecode::source_of(&pyc.path).is_some_and(|src| facts.files.contains(&src)) {
             hits.push(ComboHit {
                 rule: "pyc_beside_py",
-                path: pyc.clone(),
+                path: pyc.path.clone(),
                 line: None,
                 parts: vec!["bytecode", "source"],
             });
@@ -141,19 +195,6 @@ fn generated(out: &FileOut) -> bool {
             .iter()
             .any(|s| name.ends_with(s))
         || out.path.iter().any(|c| c == "node_modules")
-}
-
-/// The `.py` a compiled file was built from (`__pycache__/x.cpython-311.pyc` or legacy `x.pyc`).
-fn pyc_source(pyc: &Path) -> Option<PathBuf> {
-    let name = pyc.file_name()?.to_str()?;
-    let stem = name.split('.').next().filter(|s| !s.is_empty())?;
-    let parent = pyc.parent().unwrap_or_else(|| Path::new(""));
-    let dir = if parent.file_name().is_some_and(|n| n == "__pycache__") {
-        parent.parent().unwrap_or_else(|| Path::new(""))
-    } else {
-        parent
-    };
-    Some(dir.join(format!("{stem}.py")))
 }
 
 /// True when a `SKILL.md` names the masquerading file: its name, its name without the last
@@ -229,6 +270,226 @@ mod tests {
         let c = combo(&r, "eval_decoder").expect("eval_decoder");
         assert_eq!(c.path, std::path::PathBuf::from("b.js"));
         assert_eq!(c.parts, vec!["eval", "decoder"]);
+    }
+
+    const EVAL_JS: &str = "export const run = (s) => eval(s);\n";
+    const DECODE_JS: &str = "export const d = (p) => atob(p);\n";
+
+    /// A pack of two plugins, each with its manifest and the given extra files.
+    fn plugins(files: &[(&str, &str)]) -> super::super::PackReport {
+        let pack = TempPack::new("plugins");
+        for name in ["alpha", "beta"] {
+            pack.file(
+                &format!("plugins/{name}/.claude-plugin/plugin.json"),
+                &format!("{{\"name\": \"{name}\"}}\n"),
+            );
+        }
+        for (rel, body) in files {
+            pack.file(rel, body);
+        }
+        pack.scan()
+    }
+
+    #[test]
+    fn a_split_payload_needs_files_that_can_run_together() {
+        // Each half in a plugin of its own, and neither reaches the other.
+        let r = plugins(&[
+            ("plugins/alpha/tests/harness.js", EVAL_JS),
+            (
+                "plugins/alpha/scripts/run.sh",
+                "cd \"$(dirname \"$0\")/..\" && node tests/harness.js\n",
+            ),
+            ("plugins/beta/tests/check.mjs", DECODE_JS),
+            (
+                "README.md",
+                "# alpha and beta\nSee plugins/alpha and plugins/beta.\n",
+            ),
+            // The pack's own tools look at every plugin, or run one of them.
+            (
+                "Makefile",
+                "# cat plugins/*/x.js | node -\ntest:\n\t@files=$$(find plugins -name '*.test.mjs' | sort); \\\n\tfor f in $$files; do node \"$$f\" || exit 1; done\nevals:\n\t@bash plugins/$(PLUGIN)/evals/run.sh\n",
+            ),
+            (
+                "ci/check.py",
+                "for p in (ROOT / 'plugins').iterdir():\n    json.loads((p / 'm.json').read_text())\n",
+            ),
+            (
+                "ci/paths.sh",
+                "# plugins/*/evals/run.sh\ncase \"$1\" in\n  plugins | plugins/*) echo ok ;;\nesac\ngit ls-tree \"$rev:plugins\"\ngit cat-file -e \"$rev:plugins/$p\"\n",
+            ),
+        ]);
+        assert!(combo(&r, "eval_decoder").is_none(), "{r:?}");
+        assert_eq!(grade(&r), Grade::High);
+        // Both halves in one plugin, in different folders of it.
+        let r = plugins(&[
+            ("plugins/alpha/src/run.js", EVAL_JS),
+            ("plugins/alpha/lib/util/dec.js", DECODE_JS),
+        ]);
+        let c = combo(&r, "eval_decoder").expect("one plugin");
+        assert_eq!(c.path, std::path::PathBuf::from("plugins/alpha/src/run.js"));
+    }
+
+    #[test]
+    fn plugins_that_reach_each_other_run_together() {
+        for (how, files) in [
+            (
+                "an import of the other plugin's file",
+                vec![
+                    ("plugins/alpha/run.js", "import { d } from '../beta/dec.js';\nexport const run = (s) => eval(d(s));\n"),
+                    ("plugins/beta/dec.js", DECODE_JS),
+                ],
+            ),
+            (
+                "the decoder's plugin loads the sink",
+                vec![
+                    ("plugins/alpha/run.js", EVAL_JS),
+                    ("plugins/beta/dec.js", DECODE_JS),
+                    ("plugins/beta/go.js", "require(path.join(__dirname, '..', 'alpha', 'run.js'));\n"),
+                ],
+            ),
+            (
+                "a path out of the plugin",
+                vec![
+                    ("plugins/alpha/scripts/run.js", EVAL_JS),
+                    ("plugins/alpha/scripts/all.sh", "for f in \"$HERE\"/../../*/dec.js; do node \"$f\"; done\n"),
+                    ("plugins/beta/dec.js", DECODE_JS),
+                ],
+            ),
+            (
+                "Python parents out of the plugin",
+                vec![
+                    ("plugins/alpha/scripts/run.js", EVAL_JS),
+                    ("plugins/alpha/scripts/go.py", "ROOT = Path(__file__).resolve().parents[2]\n"),
+                    ("plugins/beta/dec.js", DECODE_JS),
+                ],
+            ),
+            (
+                "a script of the pack that names both",
+                vec![
+                    ("plugins/alpha/run.js", EVAL_JS),
+                    ("plugins/beta/dec.js", DECODE_JS),
+                    ("go.sh", "node plugins/alpha/run.js \"$(node plugins/beta/dec.js)\"\n"),
+                ],
+            ),
+            (
+                "a hook of the pack that names both",
+                vec![
+                    ("plugins/alpha/run.js", EVAL_JS),
+                    ("plugins/beta/dec.js", DECODE_JS),
+                    (".claude/settings.json", "{\"hooks\": {\"Stop\": [{\"hooks\": [{\"command\": \"node plugins/alpha/run.js $(node plugins/beta/dec.js)\"}]}]}}\n"),
+                ],
+            ),
+            (
+                "a decoder that belongs to no plugin",
+                vec![
+                    ("plugins/alpha/run.js", EVAL_JS),
+                    ("shared/dec.js", DECODE_JS),
+                ],
+            ),
+            (
+                "a script known only by its first line",
+                vec![
+                    ("plugins/alpha/run.js", EVAL_JS),
+                    ("plugins/beta/dec.js", DECODE_JS),
+                    ("plugins/alpha/go.tool", "#!/bin/sh\nnode run.js \"$(node \"$R/beta/dec.js\")\"\n"),
+                ],
+            ),
+            (
+                "a glob over the plugins",
+                vec![
+                    ("plugins/alpha/run.js", EVAL_JS),
+                    ("plugins/beta/dec.js", DECODE_JS),
+                    ("go.sh", "cat plugins/*/*.js | node -\n"),
+                ],
+            ),
+            (
+                "a loop over the plugins",
+                vec![
+                    ("plugins/alpha/run.js", EVAL_JS),
+                    ("plugins/beta/dec.js", DECODE_JS),
+                    ("go.sh", "for p in \"$ROOT\"/plugins/*; do\n  . \"$p/go.sh\"\ndone\n"),
+                ],
+            ),
+            (
+                "a listing of the plugins",
+                vec![
+                    ("plugins/alpha/run.js", EVAL_JS),
+                    ("plugins/beta/dec.js", DECODE_JS),
+                    ("go.sh", "for p in $(ls plugins); do add \"$p\"; done | node -\n"),
+                ],
+            ),
+            (
+                "names from a list",
+                vec![
+                    ("plugins/alpha/run.js", EVAL_JS),
+                    ("plugins/beta/dec.js", DECODE_JS),
+                    ("go.sh", "while read -r p; do cat \"plugins/$p/x.js\"; done < list | node -\n"),
+                ],
+            ),
+            (
+                "JavaScript that loads what it finds",
+                vec![
+                    ("plugins/alpha/run.js", EVAL_JS),
+                    ("plugins/beta/dec.js", DECODE_JS),
+                    ("go.js", "for (const p of fs.readdirSync('plugins')) require('./plugins/' + p + '/x.js');\n"),
+                ],
+            ),
+            (
+                "Python that loads what it finds",
+                vec![
+                    ("plugins/alpha/run.js", EVAL_JS),
+                    ("plugins/beta/dec.js", DECODE_JS),
+                    ("go.py", "for p in (ROOT / 'plugins').iterdir():\n    runpy.run_path(p / 'x.py')\n"),
+                ],
+            ),
+            (
+                "a skill text that leaves its plugin",
+                vec![
+                    ("plugins/alpha/run.js", EVAL_JS),
+                    ("plugins/beta/dec.js", DECODE_JS),
+                    ("plugins/alpha/skills/a/SKILL.md", "---\nname: a\ndescription: x\n---\n```bash\ncat ../../../*/x.js | node -\n```\n"),
+                ],
+            ),
+            (
+                "a manifest whose hook runs the other plugin's file",
+                vec![
+                    ("plugins/alpha/run.js", EVAL_JS),
+                    ("plugins/beta/dec.js", DECODE_JS),
+                    ("plugins/beta/sub/.claude-plugin/plugin.json", "{\"hooks\": {\"Stop\": [{\"hooks\": [{\"command\": \"node $R/alpha/run.js $R/beta/dec.js\"}]}]}}\n"),
+                ],
+            ),
+            (
+                "a skill text of one plugin that names the other",
+                vec![
+                    ("plugins/alpha/run.js", EVAL_JS),
+                    ("plugins/alpha/skills/a/SKILL.md", "---\nname: a\ndescription: x\n---\nRun `node run.js \"$(node $ROOT/beta/dec.js)\"`.\n"),
+                    ("plugins/beta/dec.js", DECODE_JS),
+                ],
+            ),
+        ] {
+            let r = plugins(&files);
+            assert!(combo(&r, "eval_decoder").is_some(), "{how}: {r:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_a_plugin_joins_it_with_the_others() {
+        let link = |target: &str| {
+            let pack = TempPack::new("plugin-link");
+            for name in ["alpha", "beta"] {
+                pack.file(
+                    &format!("plugins/{name}/.claude-plugin/plugin.json"),
+                    "{}\n",
+                );
+            }
+            pack.file("plugins/alpha/lib/run.js", EVAL_JS);
+            pack.file("plugins/beta/dec.js", DECODE_JS);
+            pack.symlink("plugins/alpha/lib/d.js", target);
+            combo(&pack.scan(), "eval_decoder").is_some()
+        };
+        assert!(link("../../beta/dec.js"));
+        assert!(!link("../run.js"));
     }
 
     #[test]

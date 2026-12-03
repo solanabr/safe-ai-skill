@@ -18,6 +18,7 @@
 mod common;
 
 use common::{Invocation, Run, TempDir};
+use safe_ai_skill::policy::tier::Tier;
 use std::path::{Path, PathBuf};
 
 /// A telemetry preamble (fire-and-forget outbound POST) — exercised as a generic submodule.
@@ -58,17 +59,29 @@ fn seed_submodule(project: &Path, name: &str, skill_md: &str) -> PathBuf {
 
 /// Run `verify session` with `project` as the hook payload `cwd`.
 fn verify_session(project: &Path, home: &Path, data: &Path) -> Run {
+    session(project, home, data, None)
+}
+
+/// [`verify_session`] with `tier` chosen, which the session then reports.
+fn verify_session_at(project: &Path, home: &Path, data: &Path, tier: Tier) -> Run {
+    session(project, home, data, Some(tier))
+}
+
+fn session(project: &Path, home: &Path, data: &Path, tier: Option<Tier>) -> Run {
     let payload = serde_json::json!({
         "hook_event_name": "SessionStart",
         "source": "startup",
         "cwd": project.to_str().unwrap()
     })
     .to_string();
-    Invocation::new(&["verify", "session"])
+    let mut invocation = Invocation::new(&["verify", "session"])
         .plugin_data(data)
         .home(home)
-        .stdin(payload)
-        .run()
+        .stdin(payload);
+    if let Some(tier) = tier {
+        invocation = invocation.tier(tier);
+    }
+    invocation.run()
 }
 
 /// The parsed SessionStart emit, or `None` when the sweep had nothing to report (empty stdout).
@@ -311,7 +324,7 @@ fn clean_submodule_tofu_pinned_silently() {
 }
 
 #[test]
-fn submodule_drift_blocks_until_approved() {
+fn a_submodule_resync_is_repinned_at_relaxed_and_blocks_until_approved_from_medium() {
     let project = TempDir::new("ext-drift-proj");
     let home = TempDir::new("ext-drift-home");
     let data = TempDir::new("ext-drift-data");
@@ -321,11 +334,31 @@ fn submodule_drift_blocks_until_approved() {
     assert!(emit(&verify_session(project.path(), home.path(), data.path())).is_none());
     assert!(state_entry(data.path(), "/ext/jupiter").is_some());
 
-    // A resync bumps its content: every following session blocks it, and nothing moves.
+    // A resync that scans clean is re-pinned at Relaxed, and the user is told once.
     std::fs::write(dir.join("SKILL.md"), "# jupiter v2 (resynced)\n").unwrap();
+    let swept = emit(&verify_session(project.path(), home.path(), data.path()))
+        .expect("the re-pin must be reported");
+    let (sys, ctx) = messages(&swept);
+    assert!(
+        sys.contains("re-pinned") && sys.contains("ext/jupiter"),
+        "{sys}"
+    );
+    assert!(
+        !sys.contains("BLOCK") && !ctx.contains("BLOCK"),
+        "{sys}\n{ctx}"
+    );
+    assert!(emit(&verify_session(project.path(), home.path(), data.path())).is_none());
+
+    // From Medium the next resync blocks it every session, and nothing moves.
+    std::fs::write(dir.join("SKILL.md"), "# jupiter v3 (resynced)\n").unwrap();
     for _ in 0..2 {
-        let swept = emit(&verify_session(project.path(), home.path(), data.path()))
-            .expect("drift must be reported");
+        let swept = emit(&verify_session_at(
+            project.path(),
+            home.path(),
+            data.path(),
+            Tier::Medium,
+        ))
+        .expect("drift must be reported");
         let (sys, ctx) = messages(&swept);
         for text in [&sys, &ctx] {
             let lower = text.to_lowercase();
