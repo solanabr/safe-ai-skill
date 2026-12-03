@@ -54,10 +54,10 @@
       { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-prompt-expansion", "timeout": 10, "onFailure": "continue" } ] }
     ],
     "UserPromptExpansion": [
-      { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-prompt-expansion", "timeout": 10, "onFailure": "continue" } ] }
+      { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-prompt-expansion expansion", "timeout": 10, "onFailure": "continue" } ] }
     ],
     "SessionStart": [
-      { "matcher": "startup|resume|clear|compact", "hooks": [
+      { "matcher": "startup|resume|clear|compact|fork", "hooks": [
         { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill verify session", "timeout": 60, "onFailure": "continue" }
       ]}
     ]
