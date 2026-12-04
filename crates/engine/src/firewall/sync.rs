@@ -6,10 +6,10 @@
 //!
 //! - **No block yet.** With the user's `sandbox` plugin option at `on` every project gets one, unless
 //!   all that names a tier is a kit file that says Off; at `off` none does. At `ask`, the default, a kit
-//!   project (one with `.claude/security.json`) gets one at its tier, unless that is Off, a settings
-//!   file turns the sandbox off, or git tracks the file the block goes into. Elsewhere nothing is
-//!   written, and the user is told once how to turn it on ([`offer`]). A block that is in the file but
-//!   in no record is taken over on the same terms ([`record::recognised`]).
+//!   project (one with `.claude/security.json`) gets one at its tier, unless that is Off or a settings
+//!   file turns the sandbox off. Elsewhere, and where git tracks the file the block goes into, nothing
+//!   is written, and the user is told once how to turn it on ([`offer`]). A block that is in the file
+//!   but in no record is taken over on the same terms ([`record::recognised`]).
 //! - **A block.** It is raised at once when a higher tier is asked for ([`aim`]), rewritten when the
 //!   rules or the packs changed, and completed when entries went missing: restoring what was
 //!   applied is never a lowering. Whatever the option says, an applied block is kept up, since the
@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::asked::Asked;
-use super::guard::Loss;
+use super::guard::{self, Loss};
 use super::json::Json;
 use super::record::{self, Record};
 use super::rules::Block;
@@ -183,11 +183,9 @@ pub fn run(input: &Input<'_>) -> Outcome {
     };
     let mut start = first_tier(input, &t);
     if super::prior(ctx.dir, &t) == Prior::None {
-        // Git would show the user's own folders as a change to commit. Who wants the sandbox in every
-        // project gets it all the same, or a repository could leave itself out.
-        let tracked = input.option != SandboxOption::On
-            && start.is_some()
-            && target::tracked_by_git(&t) == Some(true);
+        // Git would show the user's own folders as a change to commit, and a stash or a rebase would
+        // stumble over them.
+        let tracked = start.is_some() && target::tracked_by_git(&t) == Some(true);
         start = start.filter(|_| !tracked);
         if start.is_none() {
             if may_start_in(&t.dir, ctx.home) {
@@ -259,10 +257,10 @@ fn may_start_in(dir: &Path, home: Option<&Path>) -> bool {
             .is_none_or(|home| !home.starts_with(&dir) && !dir.starts_with(home.join(".claude")))
 }
 
-/// What to tell the user of a new session about a sandbox the hooks leave alone: where the kit asks for
-/// one but git tracks the settings file (`tracked`) or a settings file turns it off, where the user
-/// wants one everywhere and the kit says Off, and in a project nobody decided about. Each once per
-/// project: a line that comes back at every session is noise.
+/// What to tell the user of a new session about a sandbox the hooks leave alone: where one is asked for
+/// but git tracks the settings file (`tracked`), where the kit asks for one and a settings file turns it
+/// off, where the user wants one everywhere and the kit says Off, and in a project nobody decided about.
+/// Each once per project: a line that comes back at every session is noise.
 fn offer(input: &Input<'_>, t: &Target, tracked: bool) -> Option<String> {
     let ask = input.option == SandboxOption::Ask;
     let off_by_kit = input.option == SandboxOption::On && input.ctx.effective == Tier::Off;
@@ -382,9 +380,12 @@ fn begin(
             let file = t.settings.display();
             let tier = tier.label();
             let enabled = p.merged.doc.at("sandbox.enabled") == Some(&Json::Bool(true));
-            // What is in the way otherwise was there before; the drift line below names it.
+            let let_out = super::opened(&input.ctx, t)
+                .iter()
+                .any(|(_, what)| guard::lets_out(what));
+            // What is in the way otherwise was there before; a line below names it.
             let what = match p.ignored(t) {
-                None if enabled => format!(
+                None if enabled && !let_out => format!(
                     "turned on Claude Code's sandbox for this project at tier {tier}, in {file}. \
                      {EFFECT}"
                 ),
@@ -396,12 +397,18 @@ fn begin(
                  apply off --project` takes it back"
             )));
             out.notes.extend(p.warnings.iter().map(|w| said(w)));
+            out.notes
+                .extend(p.no_exclude.and_then(|why| once(input, t, said(&why))));
         }
         Ok(_) => {}
         Err(e) => out.notes.extend(once(input, t, said(&e))),
     }
     out.notes.extend(once(input, t, data.notes.join("\n")));
-    out.notes.extend(super::session_note(&input.ctx));
+    let report = super::check(&input.ctx);
+    out.notes
+        .extend(super::drift_line(&report, &[super::OPENED]));
+    out.notes
+        .extend(once(input, t, super::opened_line(&report)));
 }
 
 /// The tier a block that is at `rec` goes to. Up to what the user chose, which is never below what
@@ -510,12 +517,10 @@ fn maintain(
                 out.notes.push(said(&format!("{what}{effect}")));
                 out.notes.extend(p.warnings.iter().map(|w| said(w)));
             }
-            Ok(p) => out.notes.extend(
-                p.warnings
-                    .iter()
-                    .filter(|_| rec.exclude_due)
-                    .map(|w| said(w)),
-            ),
+            // All there was to do is the line that keeps the file out of commits, and it still fails.
+            Ok(p) => out
+                .notes
+                .extend(p.no_exclude.and_then(|why| once(input, t, said(&why)))),
             Err(e) => out.notes.push(said(&e)),
         }
     }
@@ -528,9 +533,9 @@ fn maintain(
     }
     out.notes.extend(once(input, t, data.notes.join("\n")));
     let wanted = asked.tier();
-    let mut settled: &[&str] = &[];
+    let mut settled: &[&str] = &[super::OPENED];
     if wanted < tier && asked.kit.is_some() && !t.linked_worktree {
-        settled = &["tier"];
+        settled = &[super::OPENED, "tier"];
         let how = if (input.interactive)() {
             let mut payload = super::request(ctx, t, wanted);
             payload[confirm::MADE_BY] = confirm::A_HOOK.into();
@@ -549,8 +554,10 @@ fn maintain(
             tier.label()
         )));
     }
+    let report = super::check(ctx);
+    out.notes.extend(super::drift_line(&report, settled));
     out.notes
-        .extend(super::drift_line(&super::check(ctx), settled));
+        .extend(once(input, t, super::opened_line(&report)));
 }
 
 /// Bring the pending requests for this project in line with what [`maintain`] found: one in this

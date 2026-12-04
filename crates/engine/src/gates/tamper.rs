@@ -124,7 +124,7 @@ use crate::firewall::client;
 use crate::firewall::guard::{self, Managed, Session};
 use crate::gate::Verdict;
 use crate::io::Decision;
-use crate::policy::tier::{session_dir_in, Tier};
+use crate::policy::tier::{is_worktree_of, project_root, session_dir_in, Tier};
 use crate::policy::Policy;
 
 /// Work units one Bash command may cost the tripwire and the secrets scan together. A unit is
@@ -2873,13 +2873,17 @@ impl ConfigHomes {
             .or_else(|| Some(self.home.as_ref()?.join(".claude")));
         Session {
             dir,
-            start,
             home: match self.state {
                 StateDir::Env => crate::datadir::passwd_home(),
                 StateDir::None | StateDir::At(_) => self.home.clone(),
             },
             user: user.map(|d| d.join("settings.json")),
             noted: crate::gates::configchange::noted_local(dir, id),
+            moved_to: cwd.and_then(|cwd| {
+                let (here, there) = (project_root(cwd), project_root(&start));
+                (here != there && is_worktree_of(&here, &there)).then_some(here)
+            }),
+            start,
         }
     }
 

@@ -3,8 +3,7 @@
 #
 # Read off `claude doctor` of 2.1.330, which names every value it rejects, for the settings in the
 # published schema (https://json.schemastore.org/claude-code-settings.json) and in the client's own.
-# Left out: settings whose wrong values are skipped on their own, rules about more than one setting,
-# and `hooks` (src/firewall/client/hooks.rs).
+# Left out: rules about more than one setting, and `hooks` (src/firewall/client/hooks.rs).
 #
 # `[type]` sections, then setting names; `a[]` is each entry of the list `a`, `a.*` each value in the
 # object `a`.
@@ -12,10 +11,12 @@
 # - `a|b`: either; `a?`: or null; `=a|b`: one of these words; `~a|b`: if it is a word, one of these.
 # - `strings`, `objects`: a list of them; `{a}`: an object with such values; `object+a+b`: one with
 #   these settings in it, and `objects+a+b` a list of such.
-# - `text`: a string that is not empty; `variable`: the name of one in the environment; `time`:
-#   `HH:MM`, of 24 hours; `source`: where a marketplace comes from.
+# - `text`: a string that is not empty; `word`: one of letters, digits, `-` and `_`; `variable`: the
+#   name of one in the environment; `time`: `HH:MM`, of 24 hours; `service`: a name or the start of
+#   one with `*` after it; `source`: where a marketplace comes from.
 # - `integer`: a whole number, `whole` one from 0, `positive` one from 1; `rate` and `fraction`: a
 #   number from 0 and above 0, up to 1.
+# - `any`: a wrong value is skipped, and the rest of the file counts.
 
 [boolean]
 agentPushNotifEnabled allowAllClaudeAiMcps allowClaudeInChromeWithManagedMcp
@@ -32,7 +33,7 @@ workflowKeywordTriggerEnabled wslInheritsWindowsSettings attribution.sessionUrl
 autoMode.classifyAllShell breakReminder.enabled quietHours.enabled remoteTools.allowUnattendedServing
 permissions.blockFileToolReadsOutsideWorkingDirectories
 permissions.blockReadsOutsideWorkingDirectories permissions.blockWritesOutsideWorkingDirectories
-sandbox.allowAppleEvents sandbox.allowNestedUserNamespaces sandbox.allowUnsandboxedCommands
+permissions.denyInsteadOfPrompting sandbox.allowAppleEvents sandbox.allowNestedUserNamespaces sandbox.allowUnsandboxedCommands
 sandbox.autoAllowBashIfSandboxed
 sandbox.enableWeakerNestedSandbox sandbox.enableWeakerNetworkIsolation sandbox.enabled
 sandbox.failIfUnavailable statusLine.hideVimModeIndicator voice.autoSubmit voice.enabled
@@ -43,11 +44,13 @@ sandbox.network.allowManagedDomainsOnly sandbox.network.strictAllowlist
 [boolean?]
 allowManagedHooksOnly allowManagedMcpServersOnly allowManagedPermissionRulesOnly
 autoContinueAtUsageLimit autoUploadSessions channelsEnabled disableAgentView disableArtifact
-disableBundledSkills disableClaudeAiConnectors disableCommandPluginSources disableRemoteControl
+disableBundledSkills disableClaudeAiConnectors disableCommandPluginSources disableDirectMcpSkills
+disableRemoteControl
 disableSideloadFlags disableSkillShellExecution disableWindowsBashCommandSplit disableWorkflows
 enableAllProjectMcpServers enableArtifact enableWorkflows enforceAvailableModels
 fastModePerSessionOptIn isolatePeerMachines remoteControlAtStartup responseComparisonEnabled
-skipDangerousModePermissionPrompt skipWebFetchPreflight skipWorkflowUsageWarning
+skipAutoPermissionPrompt skipDangerousModePermissionPrompt skipWebFetchPreflight
+skipWorkflowUsageWarning
 syncClaudeAiPlugins syncClaudeAiSkills useAutoModeDuringPlan
 
 [string]
@@ -74,11 +77,17 @@ httpHookAllowedEnvVars pluginSuggestionMarketplaces autoMode.allow autoMode.envi
 autoMode.hard_deny autoMode.soft_deny permissions.additionalDirectories sandbox.excludedCommands
 spinnerVerbs.verbs worktree.sparsePaths worktree.symlinkDirectories sandbox.filesystem.allowRead
 sandbox.filesystem.allowWrite sandbox.filesystem.denyRead sandbox.filesystem.denyWrite
-sandbox.network.allowMachLookup sandbox.network.allowUnixSockets sandbox.network.allowedDomains
+sandbox.network.allowUnixSockets sandbox.network.allowedDomains
 sandbox.network.deniedDomains sandbox.ripgrep.args
 
 [string|strings]
-disabledMcpjsonServers enabledMcpjsonServers forceLoginOrgUUID
+forceLoginOrgUUID
+
+[word|strings]
+disabledMcpjsonServers enabledMcpjsonServers
+
+[services]
+sandbox.network.allowMachLookup
 
 [number]
 statusLine.padding sandbox.network.httpProxyPort sandbox.network.socksProxyPort
@@ -167,6 +176,9 @@ sandbox.ignoreViolations
 [string|number|boolean|strings]
 pluginConfigs.*.mcpServers.*.* pluginConfigs.*.options.*
 
+[=chat|transcript]
+defaultView
+
 [=latest|stable|rc]
 autoUpdatesChannel
 
@@ -221,3 +233,17 @@ sandbox.credentials.envVars[].mode sandbox.credentials.files[].mode
 [=deny|passthrough]
 sandbox.credentials.sigv4.presigned sandbox.credentials.sigv4.sigv4a
 sandbox.credentials.sigv4.streaming
+
+[any]
+additionalDirectoryConfigRoots allowedMcpServers allowedProviders appendPlugins
+askUserQuestionTimeout attributionProjectPolicy autoCompactOfferAnswer autoCompactRaisedForLoad
+autoCompactWindow availableModelsMatch bashOutputMaxChars crossSessionInbound deniedMcpServers
+deniedModels desktopMcpServersListScope dialogExpiry editorMode effortLevel footerLinksRegexes
+forceLoginGatewayUrl forceLoginMethod gatewayInternalNetworks keybindingFlavor managedMcpServers
+maxEffortLevel maxProseWidth modelPicker modelPricing modelProposedGoals modelSettings policyHelper
+policyHelpers precomputeArmTokens preferredNotifChannel prependPlugins promptCacheTtl remoteControl
+remoteMessageReceipts spellcheck spinnerTipsOverride sshHostCommands strictPluginOnlyCustomization
+subagentPromptCacheTtl subagentStatusLine taskOutputMaxChars teammateMode theme ultracode viewMode
+vimInsertModeRemaps xaaIdp autoMode.deny permissions.blockReadsExemptPaths
+permissions.workingDirectoriesAsGiven permissions.workingDirectoriesExclude sandbox.bwrapPath
+sandbox.socatPath statusLine.refreshInterval worktree.bgIsolation worktree.location

@@ -31,6 +31,7 @@
 //! [`rules::RULE_SET_VERSION`]; the next session start re-applies an older record.
 
 pub mod asked;
+mod carveout;
 pub mod client;
 pub mod domain;
 pub mod gitlink;
@@ -51,10 +52,12 @@ use sha2::{Digest, Sha256};
 
 use crate::confirm::{self, PendingKind};
 use crate::datadir::DataDir;
+use crate::gates::tamper::ConfigHomes;
 use crate::policy::tier::{self as ptier, Tier};
 use crate::sandbox::Missing;
 use crate::statefile::FileLock;
 use crate::tierstate;
+use crate::told;
 
 use self::asked::Asked;
 use self::domain::SandboxData;
@@ -270,6 +273,10 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
         .iter()
         .any(|c| tierstate::plan(ctx.dir, c) == tierstate::Plan::NeedsConfirm);
     let needs_confirm = lowering_block || lowering_tier;
+    let opened = match tier {
+        Tier::Off => Vec::new(),
+        _ => opened(ctx, &t).iter().map(opening_line).collect(),
+    };
 
     if dry_run || needs_confirm {
         let preview = match compute(&t, tier, &prior, &data, &[]) {
@@ -280,7 +287,7 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
             Err(e) => return Outcome::Error(e),
         };
         if dry_run {
-            let mut v = preview.to_json(&t, tier, "dry-run");
+            let mut v = preview.to_json(&t, tier, "dry-run", opened);
             v["needs_confirmation"] = Value::Bool(needs_confirm);
             return Outcome::Ok(v);
         }
@@ -334,7 +341,7 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
     match write(&held, ctx.dir, &t, &apply, &prior, ctx.now) {
         Ok(p) => {
             let status = if p.changed() { "applied" } else { "unchanged" };
-            Outcome::Ok(p.to_json(&t, tier, status))
+            Outcome::Ok(p.to_json(&t, tier, status, opened))
         }
         Err(e) => Outcome::Error(e),
     }
@@ -416,6 +423,7 @@ pub fn apply_confirmed(
     }
     // Another session may hold a request for this block too, now answered.
     confirm::discard(dir, &|kind, p| is_request_for(kind, p, &t.key()));
+    told::turned_down(dir, &t.settings, now);
     let everywhere = if changes.iter().any(|c| c.project.is_none()) {
         ", and it is your tier for all projects"
     } else {
@@ -457,6 +465,8 @@ struct Preview {
     merged: merge::Merged,
     block: Block,
     warnings: Vec<String>,
+    /// Why the file could not be kept out of commits.
+    no_exclude: Option<String>,
 }
 
 impl Preview {
@@ -471,8 +481,11 @@ impl Preview {
         Some(ignored(t, &why))
     }
 
-    fn to_json(&self, t: &Target, tier: Tier, status: &str) -> Value {
+    /// `opened`: what other settings open, beside the block's own warnings.
+    fn to_json(&self, t: &Target, tier: Tier, status: &str, opened: Vec<String>) -> Value {
         let rules: usize = self.merged.rule_ids.values().map(Vec::len).sum();
+        let mut warnings = [self.warnings.clone(), opened].concat();
+        warnings.extend(self.no_exclude.clone());
         j!({
             "command": "firewall",
             "action": "apply",
@@ -484,7 +497,7 @@ impl Preview {
             "scalars_owned": self.merged.scalars,
             "changes": self.merged.changes,
             "left_as_is": self.merged.user_held,
-            "warnings": self.warnings,
+            "warnings": warnings,
             "created": self.original.is_none() && self.changed(),
             "message": format!("{}.", self.ignored(t).as_deref().unwrap_or(EFFECT)),
         })
@@ -607,6 +620,7 @@ fn compute(
         merged,
         block,
         warnings: Vec::new(),
+        no_exclude: None,
     })
 }
 
@@ -652,7 +666,8 @@ fn warnings(t: &Target, tier: Tier, missing: Option<&Missing>) -> Vec<String> {
     if tracked == Some(true) {
         out.push(
             "git tracks this file, so these settings, which name folders of yours, show up as a \
-             change to commit; untrack it with git rm --cached."
+             change to commit, and git stash and git rebase stumble over them; untrack it with git rm \
+             --cached."
                 .to_string(),
         );
     }
@@ -732,7 +747,7 @@ fn write(
             if preview.text.is_some() && !tracked || before.exclude_due {
                 if let Err(e) = target::keep_out_of_git(t) {
                     done.exclude_due = true;
-                    preview.warnings.push(e);
+                    preview.no_exclude = Some(e);
                 }
             }
             if let Some(text) = &preview.text {
@@ -889,10 +904,52 @@ fn gap(live: Option<&Json>, rec: &Record, block: Option<&Block>) -> Gap {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Drift {
     /// A stable id: `not-applied`, `tier`, `absent`, `overridden`, `rule-set`, `record`,
-    /// `duplicate-key`, `ignored`.
+    /// `duplicate-key`, `ignored`, [`OPENED`].
     pub kind: &'static str,
     /// One sentence ending with the remedy.
     pub message: String,
+}
+
+/// A setting beside the block undoes part of it.
+const OPENED: &str = "opened";
+
+/// What the settings a session here reads open again of what the block closes: each file, with how
+/// [`guard::switches`] puts it. Claude Code merges the lists of all of them.
+fn opened(ctx: &Ctx<'_>, t: &Target) -> Vec<(PathBuf, String)> {
+    let session = ConfigHomes::from_env().session(ctx.dir, None, Some(ctx.cwd));
+    let shared = t.config_dir.join("settings.json");
+    let project = session.project_files().into_iter().chain([shared]);
+    let project = project.chain(session.moved_file());
+    let mut files = vec![(t.settings.clone(), false)];
+    for (file, user) in project
+        .map(|f| (f, false))
+        .chain(session.user.clone().map(|f| (f, true)))
+    {
+        if !files.iter().any(|(f, _)| guard::same_file(f, &file)) {
+            files.push((file, user));
+        }
+    }
+    let mut out = Vec::new();
+    for (file, user) in files {
+        let client::Text::Read(text) = client::read(&file) else {
+            continue;
+        };
+        if client::settings(&text).is_ok() {
+            let found = guard::switches(&file, &text, user).into_iter();
+            // `sandbox.enabled` is the block's own file's to say.
+            let found = found.filter(|s| s != guard::ENABLED_FALSE);
+            out.extend(found.map(|what| (file.clone(), what)));
+        }
+    }
+    out
+}
+
+/// One of [`opened`], for the user.
+fn opening_line((file, what): &(PathBuf, String)) -> String {
+    format!(
+        "{} {what}; the sandbox block can't take that back, so change it there if you don't want it",
+        file.display()
+    )
 }
 
 /// The state of a target.
@@ -928,8 +985,8 @@ impl Report {
     }
 }
 
-/// Compare declared and enforced for the project at `ctx.cwd`. Reads one settings file
-/// and the record; writes nothing.
+/// Compare declared and enforced for the project at `ctx.cwd`. Reads the settings files a session
+/// there has and the record; writes nothing.
 pub fn check(ctx: &Ctx<'_>) -> Report {
     let t = target::locate(ctx.cwd, ctx.home);
     let p = prior(ctx.dir, &t);
@@ -1058,6 +1115,13 @@ pub fn check(ctx: &Ctx<'_>) -> Report {
                     ),
                 });
             }
+            // Nothing of the block holds in a file that is ignored.
+            if r.tier != Tier::Off && ignored.is_none() {
+                drift.extend(opened(ctx, &t).iter().map(|opening| Drift {
+                    kind: OPENED,
+                    message: opening_line(opening),
+                }));
+            }
         }
     }
     Report {
@@ -1087,12 +1151,20 @@ pub fn show(ctx: &Ctx<'_>) -> Value {
 }
 
 /// The SessionStart drift line, or `None` when nothing was ever applied here or nothing
-/// drifted. One short sentence per finding, joined; never file content.
+/// drifted. One short sentence per finding, joined; never file content. What a setting beside the
+/// block opens is not in it: that may well be meant, and is said once ([`opened_line`]).
 pub fn session_note(ctx: &Ctx<'_>) -> Option<String> {
-    drift_line(&check(ctx), &[])
+    drift_line(&check(ctx), &[OPENED])
 }
 
-/// [`session_note`] for a report, without the findings of the kinds in `except`.
+/// The findings that a setting beside the block opens something, as one line.
+fn opened_line(report: &Report) -> String {
+    let all = report.drift.iter().map(|d| d.kind);
+    let others: Vec<&str> = all.filter(|kind| *kind != OPENED).collect();
+    drift_line(report, &others).unwrap_or_default()
+}
+
+/// The findings of `report` as one line, without those of the kinds in `except`.
 fn drift_line(report: &Report, except: &[&str]) -> Option<String> {
     if report.enforced.is_none() && !report.drift.iter().any(|d| d.kind == "record") {
         // Never applied here: the user has not opted in, so nothing to nag about.

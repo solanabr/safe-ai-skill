@@ -61,6 +61,12 @@ const SOURCES: Variants = &[
     ("settings", &[("name", "string"), ("plugins", "list")], &[]),
 ];
 
+/// Second names of settings, which are skipped beside the first.
+const ALIASES: &[(&str, &str)] = &[
+    ("allowedMarketplaces", "strictKnownMarketplaces"),
+    ("additionalMarketplaces", "extraKnownMarketplaces"),
+];
+
 /// The settings [`TYPES`] has no more of than their shape, or not every rule for.
 const DEEP: &[&str] = &[
     "additionalMarketplaces",
@@ -112,6 +118,9 @@ pub fn decode(bytes: &[u8]) -> String {
 
 /// The settings in `text`, or why Claude Code ignores the file, as what the file does.
 pub fn settings(text: &str) -> Result<Json, String> {
+    if text.len() as u64 > MAX_BYTES {
+        return Err("is larger than 2 MiB".to_string());
+    }
     if text.trim_start_matches('\u{feff}').trim().is_empty() {
         return Ok(Json::Obj(Vec::new()));
     }
@@ -129,7 +138,12 @@ pub fn rejected(doc: &Json) -> Option<String> {
     if !matches!(doc, Json::Obj(_)) {
         return Some("does not hold a JSON object".to_string());
     }
-    let wrong = types().find(|(kind, name)| values(doc, name).iter().any(|v| !fits(kind, v)));
+    let is_skipped = |name: &str| {
+        let alias = ALIASES.iter().find(|(alias, _)| name.starts_with(alias));
+        alias.is_some_and(|(_, first)| doc.get(first).is_some_and(|v| *v != Json::Null))
+    };
+    let wrong = types()
+        .find(|(kind, name)| values(doc, name).iter().any(|v| !fits(kind, v)) && !is_skipped(name));
     let name = wrong
         .map(|(_, name)| name)
         .or_else(|| hooks::unloadable(doc).then_some("hooks"))?;
@@ -227,6 +241,8 @@ fn fits(kind: &str, v: &Json) -> bool {
         "boolean" => matches!(v, Json::Bool(_)),
         "string" => matches!(v, Json::Str(_)),
         "text" => matches!(v, Json::Str(s) if !s.is_empty()),
+        "word" => matches!(v, Json::Str(s) if is_word(s)),
+        "service" => matches!(v, Json::Str(s) if !s.strip_suffix('*').unwrap_or(s).contains('*')),
         "variable" => matches!(v, Json::Str(s) if is_variable(s)),
         "time" => matches!(v, Json::Str(s) if is_time(s)),
         "url" => matches!(v, Json::Str(s) if s.contains(':') && !s.starts_with(':')),
@@ -242,6 +258,7 @@ fn fits(kind: &str, v: &Json) -> bool {
         "object" => matches!(v, Json::Obj(_)),
         "list" => matches!(v, Json::Arr(_)),
         "strings" => all("string"),
+        "services" => all("service"),
         "objects" => all("object"),
         _ => true,
     })
@@ -256,6 +273,13 @@ fn is_time(s: &str) -> bool {
     };
     s.split_once(':')
         .is_some_and(|(hour, minute)| below(hour, 1..=2, 24) && below(minute, 2..=2, 60))
+}
+
+/// Letters, digits, `-` and `_`.
+fn is_word(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// The name of an environment variable.
@@ -278,8 +302,7 @@ fn is_one_of(variants: Variants, tag: &str, v: &Json) -> bool {
 }
 
 /// The setting that going from `before` to `after` sets to something [`rejected`] cannot vouch for: one
-/// it doesn't know every rule of, or a list or an object where it knows no setting. Something that is
-/// only taken out is none.
+/// it doesn't know, or not every rule of. Something that is only taken out is none.
 pub fn unclear(before: &Json, after: &Json) -> Option<String> {
     unclear_at("", Some(before), after)
 }
@@ -303,7 +326,7 @@ fn unclear_at(path: &str, before: Option<&Json>, after: &Json) -> Option<String>
         });
     }
     let nested = matches!(after, Json::Obj(_) | Json::Arr(_));
-    let unknown = DEEP.contains(&path) || kind.is_none() && nested;
+    let unknown = DEEP.contains(&path) || kind.is_none_or(|kind| kind == "any" && nested);
     (unknown && !before.is_some_and(|b| is_within(after, b))).then(|| path.to_string())
 }
 
@@ -345,6 +368,9 @@ mod tests {
             "object",
             "source",
             "pluginDirectory",
+            "word",
+            "services",
+            "any",
         ];
         let mut seen = std::collections::BTreeSet::new();
         for (kind, name) in types() {
@@ -379,6 +405,10 @@ mod tests {
         ] {
             assert_eq!(why(text).as_deref(), Some(what), "{text}");
         }
+        let sized = |n: u64| format!("{{\"x\":\"{}\"}}", "y".repeat(n as usize - 8));
+        assert_eq!(why(&sized(MAX_BYTES)), None);
+        let too_large = why(&sized(MAX_BYTES + 1)).unwrap();
+        assert!(too_large.contains("larger"), "{too_large}");
         for (text, name) in [
             (r#"{"verbose":"yes"}"#, "verbose"),
             (r#"{"verbose":null}"#, "verbose"),
@@ -461,11 +491,14 @@ mod tests {
                     r#"{"credentials":{"files":[{"path":"~/.x","mode":"deny"}]}}"#,
                     r#"{"ripgrep":{"command":"rg"}}"#,
                     r#"{"network":{"httpProxyPort":1.5}}"#,
+                    r#"{"network":{"allowMachLookup":["*","com.x.*","com.x"]}}"#,
                 ],
                 &[
                     r#"{"credentials":{"files":[{"path":"~/.x"}]}}"#,
                     r#"{"ripgrep":{}}"#,
                     r#"{"network":{"httpProxyPort":1e999}}"#,
+                    r#"{"network":{"allowMachLookup":["com.*.x"]}}"#,
+                    r#"{"network":{"allowMachLookup":["com.x.**"]}}"#,
                     r#"{"allowNestedUserNamespaces":"x"}"#,
                 ],
             ),
@@ -476,8 +509,35 @@ mod tests {
             ),
             (
                 "permissions",
-                &[r#"{"defaultMode":"manual"}"#],
-                &[r#"{"defaultMode":"Manual"}"#],
+                &[
+                    r#"{"defaultMode":"manual"}"#,
+                    r#"{"denyInsteadOfPrompting":true}"#,
+                ],
+                &[
+                    r#"{"defaultMode":"Manual"}"#,
+                    r#"{"denyInsteadOfPrompting":"yes"}"#,
+                    r#"{"denyInsteadOfPrompting":null}"#,
+                ],
+            ),
+            (
+                "defaultView",
+                &["\"chat\"", "\"transcript\""],
+                &["\"verbose\"", "null", "5"],
+            ),
+            (
+                "skipAutoPermissionPrompt",
+                &["null", "true"],
+                &["\"yes\"", "1"],
+            ),
+            (
+                "disableDirectMcpSkills",
+                &["null", "false"],
+                &["\"no\"", "0"],
+            ),
+            (
+                "enabledMcpjsonServers",
+                &["\"my-server_1\"", r#"["my server","a.b",""]"#, "[]"],
+                &["\"my server\"", "\"a.b\"", "\"\"", "[5]"],
             ),
             (
                 "sshConfigs",
@@ -511,6 +571,11 @@ mod tests {
                 "extraKnownMarketplaces",
                 &["5", r#"{"m":{"source":{"source":"github"}}}"#],
                 &[r#"{"m":{"source":{"source":"zz"}}}"#],
+            ),
+            (
+                "allowedMarketplaces",
+                &["null", r#"{},"strictKnownMarketplaces":[]"#],
+                &["{}", r#"[{}],"strictKnownMarketplaces":null"#],
             ),
         ] {
             for value in takes {
@@ -552,13 +617,20 @@ mod tests {
             (one, files, Some("sandbox.credentials")),
             ("{}", r#"{"hooks":{"Stop":[]}}"#, Some("hooks")),
             ("{}", r#"{"new":{"a":1}}"#, Some("new")),
+            ("{}", r#"{"new":"x"}"#, Some("new")),
+            (r#"{"new":1}"#, r#"{"new":2}"#, Some("new")),
             ("{}", r#"{"sandbox":{"new":[1]}}"#, Some("sandbox.new")),
+            ("{}", r#"{"sandbox":{"new":true}}"#, Some("sandbox.new")),
+            ("{}", r#"{"modelPicker":{"a":1}}"#, Some("modelPicker")),
             // What was there, or less of it.
             (files, files, None),
             (files, one, None),
             (files, "{}", None),
-            // Known settings, and words and numbers.
-            ("{}", r#"{"new":1,"model":"x","env":{"A":{"b":[]}}}"#, None),
+            // Known settings, with words and numbers where a wrong one is skipped.
+            ("{}", r#"{"model":"x","env":{"A":{"b":[]}}}"#, None),
+            ("{}", r#"{"theme":"dark","effortLevel":5}"#, None),
+            ("{}", r#"{"worktree":{"location":"../wt"}}"#, None),
+            (r#"{"new":1}"#, r#"{"new":1,"theme":"dark"}"#, None),
             (
                 "{}",
                 r#"{"permissions":{"allow":["Bash(x)"]},"sandbox":{"excludedCommands":["x"]}}"#,

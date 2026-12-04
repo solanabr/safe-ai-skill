@@ -1025,7 +1025,7 @@ fn hooks_at_the_same_time_make_one_block_and_one_request() {
 #[test]
 fn a_settings_file_git_tracks_is_written_only_when_the_user_says_so() {
     for tier in ON {
-        for below in [false, true] {
+        for (option, below) in [("ask", false), ("ask", true), ("on", false)] {
             let w = World::new("tracked");
             let root = w.dir("repo");
             repo(&root);
@@ -1038,8 +1038,8 @@ fn a_settings_file_git_tracks_is_written_only_when_the_user_says_so() {
                 root.clone()
             };
             std::fs::create_dir_all(&dir).unwrap();
-            let start = || w.session(&dir).start();
-            let what = format!("{tier:?}, below: {below}");
+            let start = || w.session(&dir).env(sync::OPTION_ENV, option).start();
+            let what = format!("{tier:?}, {option}, below: {below}");
             let out = start();
             assert_eq!(text(&local(&root)), "{}\n", "{what}");
             assert!(message(&out).contains("git rm --cached"), "{what}: {out}");
@@ -1073,22 +1073,56 @@ fn a_settings_file_git_tracks_is_written_only_when_the_user_says_so() {
         put(&local(&p), "{}");
         w.session(&p).start();
         assert!(has(&p, DENY_READ, "~/.ssh"), "{tier:?}");
-        // Who wants the sandbox in every project has it here too: no repository is left out of that
-        // by committing the file.
-        for with_kit in [false, true] {
-            let w = World::new("trackedon");
-            let p = w.dir("repo");
-            repo(&p);
-            if with_kit {
-                kit(&p, tier);
-            }
-            put(&local(&p), "{}\n");
-            git(&p, &["add", "-f", ".claude/settings.local.json"]);
-            let out = w.session(&p).env(sync::OPTION_ENV, "on").start();
-            assert!(has(&p, DENY_READ, "~/.ssh"), "{tier:?}: {out}");
-            assert!(message(&out).contains("git tracks"), "{tier:?}: {out}");
-        }
+        // Nor in a project without the kit, where the user wants the sandbox everywhere: a block in a
+        // file git tracks gets in the way of their stash and rebase.
+        let w = World::new("trackedon");
+        let p = w.dir("repo");
+        repo(&p);
+        put(&local(&p), "{}\n");
+        git(&p, &["add", "-f", ".claude/settings.local.json"]);
+        let start = |id: &str| w.session(&p).id(id).env(sync::OPTION_ENV, "on").start();
+        let out = start("one");
+        assert_eq!(text(&local(&p)), "{}\n", "{tier:?}");
+        assert!(message(&out).contains("git rm --cached"), "{tier:?}: {out}");
+        assert!(!message(&start("two")).contains("git"), "{tier:?}: once");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_exclude_file_that_cannot_take_a_line_is_mentioned_once() {
+    let line = "/.claude/settings.local.json";
+    // A list in the user's own encoding takes one.
+    let w = World::new("latin1");
+    let p = w.dir("proj");
+    repo(&p);
+    let exclude = p.join(".git/info/exclude");
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::fs::write(&exclude, b"# caf\xe9\n*.log").unwrap();
+    kit(&p, Tier::Relaxed);
+    let out = w.session(&p).start();
+    assert!(!message(&out).contains("exclude"), "{out}");
+    let now = std::fs::read(&exclude).unwrap();
+    assert!(now.starts_with(b"# caf\xe9\n*.log\n"));
+    assert!(now.ends_with(format!("{line}\n").as_bytes()));
+    // One that is a link is another file's, for other repositories too.
+    let w = World::new("exlink");
+    let p = w.dir("proj");
+    repo(&p);
+    let exclude = p.join(".git/info/exclude");
+    put(&w.base.join("ignored-everywhere"), "*.log\n");
+    let _ = std::fs::remove_file(&exclude);
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(w.base.join("ignored-everywhere"), &exclude).unwrap();
+    kit(&p, Tier::Relaxed);
+    let out = w.session(&p).start();
+    assert!(message(&out).contains("turned on"), "{out}");
+    assert!(message(&out).contains(line), "{out}");
+    for id in ["two", "three"] {
+        let out = w.session(&p).id(id).start();
+        assert!(!message(&out).contains("exclude"), "{id}: {out}");
+    }
+    assert_eq!(text(&w.base.join("ignored-everywhere")), "*.log\n");
 }
 
 // The block is read by every session in the repository, so the settings beside it count, and those of
@@ -1555,6 +1589,68 @@ fn a_block_claude_code_ignores_is_not_said_to_take_effect() {
     assert!(!message(&out).contains("ignores"), "{out}");
 }
 
+/// Claude Code merges the lists of all settings files, so another one can undo what the block does.
+#[test]
+fn what_another_file_opens_is_said_once_and_listed_always() {
+    for (body, what, on) in [
+        (
+            j!({"excludedCommands": ["*"]}),
+            "runs `*` outside the sandbox",
+            false,
+        ),
+        (
+            j!({"filesystem": {"allowRead": ["~/.ssh"]}}),
+            "opens `~/.ssh` to sandboxed reads",
+            true,
+        ),
+    ] {
+        for file in ["project", "user"] {
+            let w = World::new("opened");
+            let p = w.dir("proj");
+            kit(&p, Tier::Relaxed);
+            let user = w.home.join(".claude/settings.json");
+            let file = if file == "user" { user } else { shared(&p) };
+            put(&file, &j!({ "sandbox": body }).to_string());
+            let shown = file.file_name().unwrap().to_string_lossy();
+            let out = w.session(&p).start();
+            assert!(message(&out).contains(what), "{out}");
+            assert!(message(&out).contains(&*shown), "{out}");
+            assert_eq!(message(&out).contains("turned on"), on, "{out}");
+            let again = w.session(&p).id("two").start();
+            assert!(!message(&again).contains(what), "once: {again}");
+            let report = w.cli(&p, &["check"]);
+            assert_eq!(report["status"], "drift", "{report}");
+            assert_eq!(report["drift"][0]["kind"], "opened", "{report}");
+            let doctor = w.invocation(&["doctor"], &p).cwd(&p).run().stdout;
+            assert!(doctor.contains(what), "{doctor}");
+            for args in [&["apply"][..], &["apply", "--dry-run"]] {
+                let applied = w.cli(&p, args)["warnings"].to_string();
+                assert!(applied.contains(what), "{args:?}: {applied}");
+            }
+            put(&file, "{}");
+            assert_eq!(w.cli(&p, &["check"])["status"], "ok");
+        }
+    }
+    // The same in the block's own file, where the user chose it in `/sandbox`.
+    let w = World::new("openedhere");
+    let p = w.managed("proj", Tier::Relaxed);
+    let chosen = changed_text(&p, |d| push(d, "/sandbox/excludedCommands", "npx *"));
+    put(&local(&p), &chosen);
+    let out = w.session(&p).id("two").start();
+    assert!(message(&out).contains("runs `npx *` outside"), "{out}");
+    assert_eq!(text(&local(&p)), chosen);
+    let out = w.session(&p).id("three").start();
+    assert!(!message(&out).contains("npx"), "{out}");
+    // What Claude Code doesn't read opens nothing.
+    let w = World::new("openednot");
+    let p = w.managed("proj", Tier::Relaxed);
+    put(
+        &shared(&p),
+        r#"{"verbose":"yes","sandbox":{"excludedCommands":["*"]}}"#,
+    );
+    assert_eq!(w.cli(&p, &["check"])["status"], "ok");
+}
+
 // ---------------------------------------------------------------------------------------------
 // The guard reads a change as Claude Code does.
 // ---------------------------------------------------------------------------------------------
@@ -1582,13 +1678,18 @@ fn rejected() -> Vec<(&'static str, Value)> {
         ("/sandbox/network/allowedDomains", j!("x.com")),
         ("/sandbox/failIfUnavailable", Value::Null),
         ("/sandbox/filesystem/denyRead", j!(["~/.ssh", 5])),
+        ("/defaultView", j!("verbose")),
+        ("/skipAutoPermissionPrompt", j!("yes")),
+        ("/enabledMcpjsonServers", j!("my server")),
+        ("/permissions", j!({"denyInsteadOfPrompting": "yes"})),
+        ("/sandbox/network/allowMachLookup", j!(["com.*.x"])),
     ]
 }
 
 /// Values it takes, or ignores on their own.
 fn accepted() -> Vec<(&'static str, Value)> {
     vec![
-        ("/zzz", j!(1)),
+        ("/theme", j!("dark")),
         ("/verbose", j!(true)),
         ("/model", j!("opus")),
         ("/cleanupPeriodDays", j!(1)),
@@ -1876,8 +1977,30 @@ fn what_became_of_a_settings_change_is_told_once_in_each_session_it_concerns() {
                 .find(part)
                 .unwrap_or_else(|| panic!("{told}"))
         };
-        assert!(at("applied") < at("undid"), "{told}");
+        assert!(at("applied") > 0, "{told}");
+        // What was undone before has its answer with that.
+        assert!(!message(&told).contains("undid"), "{told}");
         assert_eq!(w.enforced(&p), "off");
+        assert_eq!(one.prompt("and now"), Value::Null, "{tier:?}");
+    }
+}
+
+/// The status line stands right above the one that says what was turned on.
+#[test]
+fn the_first_start_names_the_sandbox_as_it_leaves_it() {
+    let w = World::new("status");
+    for tier in [Tier::Medium, Tier::High] {
+        let p = w.dir(tier.label());
+        kit(&p, tier);
+        let status = |start: Value| {
+            let mut lines = message(&start).lines();
+            let line = lines.find(|line| line.contains("; sandbox: "));
+            line.unwrap_or_else(|| panic!("{start}")).to_string()
+        };
+        let first = w.session(&p).start();
+        assert!(message(&first).contains("turned on"), "{first}");
+        let next = w.session(&p).id("two").start();
+        assert_eq!(status(first), status(next));
     }
 }
 
@@ -1885,42 +2008,222 @@ fn what_became_of_a_settings_change_is_told_once_in_each_session_it_concerns() {
 fn a_message_waits_until_it_can_be_seen() {
     let w = World::new("seen");
     let p = w.managed("proj", Tier::Relaxed);
-    let whole = text(&local(&p));
     let s = w.session(&p);
+    // An edit that a hook undoes.
     let undo = |s: &Session<'_>| {
-        put(
-            &local(&p),
-            &whole.replacen("\"enabled\": true", "\"enabled\": false", 1),
-        );
-        assert!(s.blocks("local_settings", &local(&p)));
+        let file = local(&s.dir);
+        let off = text(&file).replacen("\"enabled\": true", "\"enabled\": false", 1);
+        put(&file, &off);
+        assert!(s.blocks("local_settings", &file));
     };
     // Claude Code shows no message of a subagent's hooks, nor the code in one.
     undo(&s);
     w.cli(&p, &["apply", "off", "--project"]);
     assert_eq!(s.after_bash_of(Some("a1")), Value::Null);
+    let compacted = s.run(
+        &["verify", "session"],
+        j!({"hook_event_name": "SessionStart", "source": "compact", "agent_id": "a1",
+            "agent_type": "general-purpose"}),
+    );
+    assert!(!message(&compacted).contains("undid"), "{compacted}");
+    assert!(code(message(&compacted)).is_none(), "{compacted}");
     let shown = s.after_bash();
     assert!(message(&shown).contains("undid"), "{shown}");
     assert!(code(message(&shown)).is_some(), "{shown}");
 
-    // After `/clear` and `/resume` the same process goes on with another session.
-    for (reason, source) in [("clear", "clear"), ("resume", "resume")] {
+    // After `/clear`, `/resume` and `/branch` the same process goes on with another session.
+    for (reason, source) in [("clear", "clear"), ("resume", "resume"), ("resume", "fork")] {
         let s = w.session(&p).id("before");
         s.source("resume");
         undo(&s);
         s.end(reason);
         let next = w.session(&p).id(source);
         let out = next.source(source);
-        assert!(message(&out).contains("undid"), "{reason}: {out}");
-        assert_eq!(next.after_bash(), Value::Null, "{reason}: once");
-        assert_eq!(next.prompt("next"), Value::Null, "{reason}: once");
+        // Claude Code shows no message that comes with something for the model after `/resume` and
+        // `/branch`, nor after `claude --continue`: there the next prompt brings it.
+        let shown = match source {
+            "clear" => out,
+            _ => {
+                assert!(!message(&out).contains("undid"), "{source}: {out}");
+                next.prompt("next")
+            }
+        };
+        assert!(message(&shown).contains("undid"), "{source}: {shown}");
+        assert_eq!(next.after_bash(), Value::Null, "{source}: once");
+        assert_eq!(next.prompt("next"), Value::Null, "{source}: once");
     }
-    // One that is over for good leaves nothing to the next.
-    let s = w.session(&p).id("last");
-    s.source("resume");
+    // Over for good before the user could see it: the next one to begin there says it, and no other.
+    let w = World::new("seenlater");
+    let p = w.managed("proj", Tier::Relaxed);
+    let elsewhere = w.managed("elsewhere", Tier::Relaxed);
+    let s = w.session(&p);
     undo(&s);
-    s.end("logout");
-    let out = w.session(&p).id("fresh").start();
+    s.end("prompt_input_exit");
+    let out = w.session(&elsewhere).id("elsewhere").start();
     assert!(!message(&out).contains("undid"), "{out}");
+    let out = w.session(&p).id("fresh").start();
+    assert!(message(&out).contains("undid"), "{out}");
+    let out = w.session(&p).id("fresher").start();
+    assert!(!message(&out).contains("undid"), "{out}");
+    // The same for `claude --continue`.
+    undo(&s);
+    s.end("prompt_input_exit");
+    let out = s.source("resume");
+    assert!(!message(&out).contains("undid"), "{out}");
+    assert!(message(&s.prompt("next")).contains("undid"));
+    // What the hooks did at such a start is for the next prompt as well, and for the model at once.
+    let p2 = w.dir("continued");
+    kit(&p2, Tier::Medium);
+    let s = w.session(&p2);
+    let out = s.source("resume");
+    assert!(!message(&out).contains("turned on"), "{out}");
+    let context = out["hookSpecificOutput"]["additionalContext"].as_str();
+    assert!(context.unwrap().contains("turned on"), "{out}");
+    let told = s.prompt("next");
+    assert!(message(&told).contains("turned on"), "{told}");
+    assert_eq!(s.prompt("and now"), Value::Null);
+    // What was only kept out is in with the next start, so there is nothing to say.
+    let s = w.session(&p).id("fresher");
+    put(
+        &local(&p),
+        &changed_text(&p, |d| d["disableAllHooks"] = j!(true)),
+    );
+    assert!(s.blocks("local_settings", &local(&p)));
+    s.end("prompt_input_exit");
+    let out = w.session(&p).id("last").start();
+    assert!(!message(&out).contains("kept"), "{out}");
+}
+
+/// Claude Code's own menus write a settings file, and run no hook in the session they are used in.
+#[test]
+fn what_the_user_chose_in_a_menu_is_left_alone() {
+    for (what, choose) in [
+        (
+            "/sandbox exclude",
+            (|d| push(d, "/sandbox/excludedCommands", "npx *")) as fn(&mut Value),
+        ),
+        ("/sandbox off", |d| d["sandbox"]["enabled"] = j!(false)),
+    ] {
+        let w = World::new("menu");
+        let p = w.managed("proj", Tier::Relaxed);
+        let s = w.session(&p);
+        let whole = text(&local(&p));
+        let chosen = changed_text(&p, choose);
+        put(&local(&p), &chosen);
+        let user = w.home.join(".claude/settings.json");
+        for (n, model) in ["opus", "haiku"].iter().enumerate() {
+            put(&user, &j!({ "model": model }).to_string());
+            assert!(!s.blocks("user_settings", &user), "{what}: {n}");
+            assert_eq!(text(&local(&p)), chosen, "{what}: {n}");
+            assert_eq!(s.after_bash(), Value::Null, "{what}: {n}");
+        }
+        // Another open session hears of it as of any change. It says so once, not at every change.
+        let two = w.session(&p).id("two");
+        put(&local(&p), &whole);
+        two.start();
+        put(&local(&p), &chosen);
+        assert!(two.blocks("local_settings", &local(&p)), "{what}");
+        assert!(!message(&two.prompt("next")).is_empty(), "{what}");
+        if what == "/sandbox exclude" {
+            put(&user, r#"{"model":"opus"}"#);
+            assert!(two.blocks("user_settings", &user));
+            assert_eq!(two.prompt("next"), Value::Null);
+            assert!(!s.blocks("user_settings", &user));
+        }
+    }
+}
+
+/// `EnterWorktree` takes the project's settings along to a worktree, whose shared file may be another.
+#[test]
+fn a_worktree_the_session_moves_to_opens_nothing_unseen() {
+    let w = World::new("moves");
+    let root = w.dir("repo");
+    repo(&root);
+    kit(&root, Tier::Relaxed);
+    git(
+        &root,
+        &["worktree", "add", "-q", ".claude/worktrees/feature"],
+    );
+    let wt = root.join(".claude/worktrees/feature");
+    let s = w.session(&root);
+    s.start();
+    // The same session, after the move: the hooks run there and still name where it started.
+    let moved = w
+        .session(&wt)
+        .env("CLAUDE_PROJECT_DIR", &root.to_string_lossy());
+    let user = w.home.join(".claude/settings.json");
+    let open = r#"{"sandbox":{"excludedCommands":["*"]}}"#;
+    // An agent can't write that there with its tools.
+    assert_eq!(moved.write(&shared(&wt), open), "deny");
+    assert_eq!(s.write(&shared(&wt), open), "deny");
+    // A command can commit it, and the worktree then has it. The user hears of it at the next prompt,
+    // and no other settings change brings it in.
+    put(&shared(&wt), open);
+    let told = moved.prompt("go on");
+    for part in ["worktree", "runs `*` outside the sandbox"] {
+        assert!(message(&told).contains(part), "{part}: {told}");
+    }
+    assert_eq!(moved.prompt("and on"), Value::Null, "once");
+    put(&user, r#"{"model":"opus"}"#);
+    assert!(moved.blocks("user_settings", &user));
+    // Back where it started, it counts for nothing.
+    assert!(!s.blocks("user_settings", &user));
+    // Without a prompt in between.
+    let two = w.session(&root).id("two");
+    two.start();
+    let moved = w
+        .session(&wt)
+        .id("two")
+        .env("CLAUDE_PROJECT_DIR", &root.to_string_lossy());
+    assert!(moved.blocks("user_settings", &user));
+    let told = moved.prompt("go on");
+    assert!(message(&told).contains("worktrees/feature"), "{told}");
+    // What the shared file had where the session started is no news in the worktree.
+    put(&shared(&root), open);
+    let three = w.session(&root).id("three");
+    three.start();
+    let moved = w
+        .session(&wt)
+        .id("three")
+        .env("CLAUDE_PROJECT_DIR", &root.to_string_lossy());
+    assert_eq!(moved.prompt("go on"), Value::Null);
+    assert!(!moved.blocks("user_settings", &user));
+}
+
+/// Something that holds the locks must not let a change in by making the hook take too long.
+#[cfg(all(unix, feature = "test-hooks"))]
+#[test]
+fn a_change_that_cannot_be_checked_in_time_is_kept_out() {
+    use std::os::fd::AsRawFd;
+    let w = World::new("late");
+    let p = w.managed("proj", Tier::Relaxed);
+    let s = w.session(&p).env("SAFE_AI_SKILL_DEADLINE_MS", "2000");
+    let locks: Vec<std::fs::File> = std::fs::read_dir(&w.data)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|f| f.extension().is_some_and(|x| x == "lock"))
+        .map(|f| std::fs::File::open(f).unwrap())
+        .collect();
+    assert!(locks.len() > 1, "{}", locks.len());
+    let hold = |how: i32| {
+        for lock in &locks {
+            // SAFETY: the descriptor is open as long as `lock` is.
+            assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), how) }, 0);
+        }
+    };
+    hold(libc::LOCK_EX);
+    let began = std::time::Instant::now();
+    put(&shared(&p), r#"{"sandbox":{"excludedCommands":["*"]}}"#);
+    assert!(s.blocks("project_settings", &shared(&p)));
+    assert!(began.elapsed().as_secs() < 8, "{:?}", began.elapsed());
+    hold(libc::LOCK_UN);
+    // Nor does it come in with the next one, though no hook could note it.
+    let user = w.home.join(".claude/settings.json");
+    put(&user, r#"{"model":"opus"}"#);
+    assert!(s.blocks("user_settings", &user));
+    put(&shared(&p), "{}");
+    assert!(!s.blocks("project_settings", &shared(&p)));
+    assert!(!s.blocks("user_settings", &user));
 }
 
 #[test]
@@ -2030,21 +2333,18 @@ fn a_choice_made_before_the_session_stays_the_users() {
 
 #[test]
 fn a_refused_switch_stays_refused_until_the_session_is_started_anew() {
-    for source in ["clear", "compact", "resume"] {
+    for source in ["clear", "compact", "resume", "fork"] {
         let w = World::new("refused");
         let p = w.managed("proj", Tier::Relaxed);
         let user = w.home.join(".claude/settings.json");
-        let s = w.session(&p);
         for switch in [
             r#"{"disableAllHooks":true}"#,
             r#"{"sandbox":{"filesystem":{"disabled":true}}}"#,
         ] {
+            let s = w.session(&p).id("one");
+            s.start();
             put(&user, switch);
             assert!(s.blocks("user_settings", &user), "{source}: {switch}");
-            // The same process goes on, under another session id after `/clear`.
-            let next = w.session(&p).id("two");
-            next.source(source);
-            assert!(next.blocks("user_settings", &user), "{source}: {switch}");
             // A session in another project starts with the switch on: that one has it, this one
             // still does not.
             let other = w.dir("other");
@@ -2052,8 +2352,21 @@ fn a_refused_switch_stays_refused_until_the_session_is_started_anew() {
             there.start();
             assert!(!there.blocks("user_settings", &user), "{source}: {switch}");
             assert!(s.blocks("user_settings", &user), "{source}: {switch}");
+            // The same process goes on, under another session id but after a compaction.
+            let next = match source {
+                "compact" => s,
+                _ => {
+                    s.end(if source == "clear" { "clear" } else { "resume" });
+                    w.session(&p).id("two")
+                }
+            };
+            next.source(source);
+            assert!(next.blocks("user_settings", &user), "{source}: {switch}");
+            // Started again, `claude --continue` has what is in the files.
+            next.end("prompt_input_exit");
+            next.source("resume");
+            assert!(!next.blocks("user_settings", &user), "{source}: {switch}");
             put(&user, "{}");
-            assert!(!s.blocks("user_settings", &user));
             assert!(!next.blocks("user_settings", &user));
         }
         // What was on when the session started never counts, and a compaction keeps that.
@@ -2287,7 +2600,9 @@ fn settings_that_undo_the_block_count_like_switches() {
             j!({"excludedCommands": ["bash *"]}),
             j!({"excludedCommands": ["sh -c *"]}),
             j!({"excludedCommands": ["env *"]}),
+            j!({"excludedCommands": ["bash:*"]}),
             j!({"filesystem": {"allowRead": [home_key]}}),
+            j!({"filesystem": {"allowRead": ["~/x/../.SSH"]}}),
             j!({"filesystem": {"allowRead": ["~/.ssh/**"]}}),
             j!({"filesystem": {"allowRead": ["~/"]}}),
             j!({"filesystem": {"allowRead": ["/"]}}),

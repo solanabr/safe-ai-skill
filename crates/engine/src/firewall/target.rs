@@ -88,26 +88,38 @@ pub fn keep_out_of_git(t: &Target) -> Result<(), String> {
     };
     let info = git.join("info");
     let exclude = info.join("exclude");
-    let cannot = |why: String| format!("could not add a line to {}: {why}", exclude.display());
+    let cannot = |why: &str| {
+        format!(
+            "{} {why}, so add {EXCLUDE_LINE} to what git ignores yourself, or the settings file shows up \
+             as one to commit",
+            exclude.display()
+        )
+    };
     if std::fs::symlink_metadata(&info).is_ok_and(|m| !m.is_dir()) {
-        return Err(cannot(format!("{} is not a directory", info.display())));
+        return Err(cannot("is in no directory"));
     }
-    let before = read_settings(&exclude)?.unwrap_or_default();
-    if before.lines().any(|l| l.trim() == EXCLUDE_LINE) {
+    let mut after = match std::fs::symlink_metadata(&exclude) {
+        // Another repository may use the same list.
+        Ok(m) if !m.is_file() => return Err(cannot("is a link")),
+        Ok(m) if m.len() > MAX_SETTINGS_BYTES => return Err(cannot("is too large")),
+        Ok(_) => std::fs::read(&exclude).map_err(|e| cannot(&format!("can't be read ({e})")))?,
+        Err(_) => Vec::new(),
+    };
+    let mut lines = after.split(|b| *b == b'\n');
+    if lines.any(|line| line.trim_ascii() == EXCLUDE_LINE.as_bytes()) {
         return Ok(());
     }
-    let gap = if before.is_empty() || before.ends_with('\n') {
-        ""
-    } else {
-        "\n"
-    };
-    let after = format!("{before}{gap}{EXCLUDE_LINE}\n");
+    if !after.is_empty() && !after.ends_with(b"\n") {
+        after.push(b'\n');
+    }
+    after.extend_from_slice(EXCLUDE_LINE.as_bytes());
+    after.push(b'\n');
     let written = match mode_of(&exclude) {
-        Some(mode) => crate::env::write::atomic_replace(&exclude, after.as_bytes(), mode),
+        Some(mode) => crate::env::write::atomic_replace(&exclude, &after, mode),
         None => std::fs::create_dir_all(&info)
-            .and_then(|()| crate::env::write::create_new_atomic(&exclude, after.as_bytes(), 0o644)),
+            .and_then(|()| crate::env::write::create_new_atomic(&exclude, &after, 0o644)),
     };
-    written.map_err(|e| cannot(e.to_string()))
+    written.map_err(|e| cannot(&format!("can't be written ({e})")))
 }
 
 /// Locate the target for a session started in `cwd`. `home` is the user's home (passwd

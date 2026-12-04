@@ -22,6 +22,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use super::carveout::CarveOut;
 use super::client::{self, Text};
 use super::json::{self, Json};
 use super::record;
@@ -29,6 +30,7 @@ use super::target::{self, Target};
 use super::{domain, rules, Prior, Record};
 use crate::datadir::DataDir;
 use crate::localfs;
+use crate::policy::tier;
 
 /// The block safe-ai-skill owns in a settings file, as far as it restricts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +70,9 @@ pub struct Session<'a> {
     /// The local settings file it reads, as noted at its start
     /// ([`crate::gates::configchange::record_baseline`]).
     pub noted: Option<PathBuf>,
+    /// The worktree of the same repository it is in now, when it did not start there: Claude Code's
+    /// `EnterWorktree` takes the project's shared settings along.
+    pub moved_to: Option<PathBuf>,
 }
 
 impl Session<'_> {
@@ -80,6 +85,19 @@ impl Session<'_> {
     pub fn project_files(&self) -> [PathBuf; 2] {
         let dir = self.start.join(".claude");
         [dir.join("settings.json"), dir.join("settings.local.json")]
+    }
+
+    /// The shared settings of the worktree the session moved to.
+    pub fn moved_file(&self) -> Option<PathBuf> {
+        Some(self.moved_to.as_ref()?.join(".claude/settings.json"))
+    }
+
+    /// Whether `path` is the shared settings file of a worktree the session could move to.
+    fn is_worktrees(&self, path: &Path) -> bool {
+        let name = path.file_name().and_then(|n| n.to_str());
+        let root = path.parent().and_then(Path::parent);
+        name.is_some_and(|n| n.eq_ignore_ascii_case("settings.json"))
+            && root.is_some_and(|root| tier::is_worktree_of(root, &tier::project_root(&self.start)))
     }
 
     /// The setting that such a write gives a value which may make Claude Code ignore the file, when a
@@ -114,10 +132,12 @@ impl Session<'_> {
             return block.weakens(before, after);
         }
         let user = self.is_user_file(path);
-        let switch = new_switch(before, after, user)?;
+        let switch = new_switch(path, before, after, user)?;
         // It matters in a file that is read together with a block: this session's, or the shared
         // one beside another project's.
-        let read_here = user || self.project_files().iter().any(|f| same_file(f, path));
+        let read_here = user
+            || self.project_files().iter().any(|f| same_file(f, path))
+            || self.is_worktrees(path);
         let beside = path.with_file_name("settings.local.json");
         ((read_here && Managed::of(self).is_some()) || Managed::at(self.dir, &beside).is_some())
             .then_some(switch)
@@ -214,7 +234,7 @@ impl Managed {
             // It was ignored already: nothing in it held.
             (Err(_), _) => return None,
         }
-        new_switch(before, after, false).filter(|s| s != ENABLED_FALSE)
+        new_switch(self.settings(), before, after, false).filter(|s| s != ENABLED_FALSE)
     }
 
     /// What the block's own file, as `text`, lacks of it, one reason each.
@@ -356,20 +376,36 @@ fn every_restriction(t: &Target) -> Vec<Setting> {
 pub const ENABLED_FALSE: &str = "sets `sandbox.enabled` to false";
 const FILESYSTEM_DISABLED: &str = "sets `sandbox.filesystem.disabled`";
 
-/// The first of [`switches`] that `after` has and `before` has not.
-fn new_switch(before: &str, after: &str, user: bool) -> Option<String> {
-    let had = switches(before, user);
-    switches(after, user).into_iter().find(|s| !had.contains(s))
+/// Whether the one of [`switches`] lets any command out of the sandbox.
+pub fn lets_out(switch: &str) -> bool {
+    switch.starts_with(LETS_OUT)
 }
 
-/// The settings in `text` that switch a block off without being in its way. `user`: whether it is
-/// the user's own settings file, the only one of theirs and the project's whose
+const LETS_OUT: &str = "runs `";
+
+/// The first of [`switches`] that `after` has and `before` has not.
+fn new_switch(file: &Path, before: &str, after: &str, user: bool) -> Option<String> {
+    let had = switches(file, before, user);
+    switches(file, after, user)
+        .into_iter()
+        .find(|s| !had.contains(s))
+}
+
+/// The settings in `text`, of the settings file `file`, that switch a block off without being in its way.
+/// `user`: whether it is the user's own, the only one of theirs and the project's whose
 /// `sandbox.filesystem.disabled` Claude Code honours (docs: sandboxing.md; checked on 2.1.330).
-pub fn switches(text: &str, user: bool) -> BTreeSet<String> {
+pub fn switches(file: &Path, text: &str, user: bool) -> BTreeSet<String> {
+    // Of the project's files the directory they are for, of the user's the one it is in.
+    let dir = file.parent().unwrap_or(file);
+    let base = if user {
+        dir
+    } else {
+        dir.parent().unwrap_or(dir)
+    };
     let mut out = BTreeSet::new();
     let (disabled, unfenced) = match json::parse_lossy(text) {
         Ok(doc) => {
-            out.extend(openings(&doc));
+            out.extend(openings(&doc, base));
             (
                 doc.at("sandbox.enabled") == Some(&Json::Bool(false)),
                 doc.at("sandbox.filesystem.disabled") == Some(&Json::Bool(true)),
@@ -397,8 +433,8 @@ pub fn switches(text: &str, user: bool) -> BTreeSet<String> {
     out
 }
 
-/// The lists in `doc` that open what the block closes.
-fn openings(doc: &Json) -> Vec<String> {
+/// The lists in `doc` that open what the block closes. `base`: where its relative paths go from.
+fn openings(doc: &Json, base: &Path) -> Vec<String> {
     let list = |path: &str| doc.at(path).map(Json::strings).unwrap_or_default();
     let shown = |entry: &str| -> String {
         entry
@@ -410,62 +446,20 @@ fn openings(doc: &Json) -> Vec<String> {
     let mut out = Vec::new();
     for pattern in list("sandbox.excludedCommands") {
         if domain::fits_any_command(pattern) {
-            out.push(format!("runs `{}` outside the sandbox", shown(pattern)));
+            out.push(format!("{LETS_OUT}{}` outside the sandbox", shown(pattern)));
         }
     }
     for path in list("sandbox.filesystem.allowRead") {
-        if opens_credentials(path) {
+        if CarveOut::read(path, base).opens_credentials() {
             out.push(format!("opens `{}` to sandboxed reads", shown(path)));
         }
     }
     for path in list("sandbox.filesystem.allowWrite") {
-        if opens_home(path) {
+        if CarveOut::read(path, base).opens_home() {
             out.push(format!("opens `{}` to sandboxed writes", shown(path)));
         }
     }
     out
-}
-
-/// `path` as a sandbox rule names it, without a trailing glob and with the user's home as `~`.
-fn plain(path: &str) -> String {
-    let mut p = path.trim();
-    while let Some(rest) = p.strip_suffix(['*', '/']).filter(|r| !r.is_empty()) {
-        p = rest;
-    }
-    let home = crate::datadir::passwd_home().map(|h| h.to_string_lossy().into_owned());
-    match home.and_then(|h| p.strip_prefix(&h).map(|rest| format!("~{rest}"))) {
-        Some(p) if p == "~" || p.starts_with("~/") => p,
-        _ => p.to_string(),
-    }
-}
-
-/// Whether a carve-out for `path` takes in the whole home directory, or more.
-fn opens_home(path: &str) -> bool {
-    let p = plain(path);
-    let above = |p: &str| {
-        p.starts_with('/') && crate::datadir::passwd_home().is_some_and(|h| h.starts_with(p))
-    };
-    p == "~" || above(&p)
-}
-
-/// Whether a read carve-out for `path` takes in a credential store the block closes, or something
-/// in one that is not public anyway.
-fn opens_credentials(path: &str) -> bool {
-    let p = plain(path);
-    let harmless = |name: &str| {
-        matches!(name, "config" | "known_hosts" | "known_hosts.old") || name.ends_with(".pub")
-    };
-    !p.is_empty()
-        && (opens_home(path)
-            || rules::protected_reads().any(|store| {
-                let within = |outer: &str, inner: &str| {
-                    inner
-                        .strip_prefix(outer)
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                };
-                within(&p, store)
-                    || (within(store, &p) && !harmless(p.rsplit('/').next().unwrap_or_default()))
-            }))
 }
 
 /// Whether two paths name one file: the same resolved path (letter case aside), or one inode.
@@ -503,11 +497,15 @@ mod tests {
 
     #[test]
     fn switches_are_read_as_claude_code_reads_the_file() {
-        let found = |text: &str| switches(text, true).into_iter().collect::<Vec<_>>();
+        let file = Path::new("/home/u/.claude/settings.json");
+        let found = |text: &str| switches(file, text, true).into_iter().collect::<Vec<_>>();
         assert_eq!(found(r#"{"sandbox":{"enabled":false}}"#), [ENABLED_FALSE]);
         let unfenced = r#"{"sandbox":{"filesystem":{"disabled":true}}}"#;
         assert_eq!(found(unfenced), [FILESYSTEM_DISABLED]);
-        assert!(switches(unfenced, false).is_empty(), "the user's file only");
+        assert!(
+            switches(file, unfenced, false).is_empty(),
+            "the user's file only"
+        );
         // The last of a repeated key wins, and JSON escapes spell the same key.
         assert_eq!(
             found(r#"{"sandbox":{"enabled":true},"sandbox":{"enabled":false}}"#),
@@ -525,46 +523,6 @@ mod tests {
             r#""enabled": false"#,
         ] {
             assert!(found(text).is_empty(), "{text}");
-        }
-    }
-
-    #[test]
-    fn what_opens_credentials_or_the_home_directory() {
-        for path in [
-            "~/.ssh",
-            "~/.ssh/",
-            "~/.ssh/**",
-            "~",
-            "~/",
-            "/",
-            "~/.ssh/id_ed25519",
-            "~/*",
-        ] {
-            assert!(opens_credentials(path), "{path}");
-        }
-        for path in [
-            "~/.ssh/known_hosts",
-            "~/.ssh/id_ed25519.pub",
-            "~/.cargo/registry/**",
-            "~/.config/mytool",
-            "~/.sshx",
-            ".",
-            "/tmp",
-            "",
-        ] {
-            assert!(!opens_credentials(path), "{path}");
-        }
-        for path in ["~", "~/", "/", "~/**"] {
-            assert!(opens_home(path), "{path}");
-        }
-        for path in ["~/.cargo", ".", "/tmp", "/private/tmp", "./out", ""] {
-            assert!(!opens_home(path), "{path}");
-        }
-        if let Some(home) = crate::datadir::passwd_home() {
-            let home = home.to_string_lossy();
-            assert!(opens_home(&home) && opens_home(&format!("{home}/")));
-            assert!(opens_credentials(&format!("{home}/.aws")));
-            assert!(!opens_home(&format!("{home}/dev")));
         }
     }
 }

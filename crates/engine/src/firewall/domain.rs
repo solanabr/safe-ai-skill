@@ -337,11 +337,26 @@ fn check_command(pattern: &str) -> Result<(), &'static str> {
 }
 
 /// Whether an excluded-command pattern lets any command out of the sandbox: it names no program, or
-/// one of [`FORBIDDEN_PROGRAMS`] with whatever follows (`bash *`, `sh -c *`).
+/// one of [`FORBIDDEN_PROGRAMS`] with whatever follows (`bash *`, `bash:*`, `sh -c *`). The pattern is a
+/// Bash permission rule, which fits a command that is spelled as oddly.
 pub fn fits_any_command(pattern: &str) -> bool {
-    let mut words = pattern.split_whitespace();
-    let program = words.next().unwrap_or("").to_ascii_lowercase();
+    let pattern = match pattern.trim().strip_suffix(":*") {
+        Some(start) => format!("{start} *"),
+        None => pattern.to_string(),
+    };
+    let sets_variable = |word: &&str| {
+        let name = word.split('=').next().unwrap_or_default();
+        name.len() < word.len() && !name.contains(['*', '/', '-'])
+    };
+    let mut words = pattern.split_whitespace().skip_while(sets_variable);
+    let program: String = words.next().unwrap_or("").to_ascii_lowercase();
+    let program = program.replace(['\\', '\'', '"', '(', '{'], "");
     let name = program.rsplit('/').next().unwrap_or_default();
+    // `python3.12`.
+    let name = match name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.') {
+        "" => name,
+        plain => plain,
+    };
     let runs_others = match name.split_once('*') {
         // Nothing of a name, or the start of one.
         Some((start, _)) => FORBIDDEN_PROGRAMS.iter().any(|p| p.starts_with(start)),
@@ -790,6 +805,16 @@ mod tests {
             "npx *",
             "b*",
             "ba* *",
+            "bash:*",
+            "/bin/bash:*",
+            "sh -c:*",
+            " * ",
+            "python3.12 *",
+            "FOO=1 *",
+            "A=1 B=2 bash *",
+            "'bash' *",
+            "\\\\bash *",
+            "(bash *",
         ] {
             assert!(fits_any_command(wide), "{wide}");
         }
@@ -804,6 +829,11 @@ mod tests {
             "bash scripts/deploy.sh *",
             "python3 tools/x.py",
             "npm*",
+            "npm run test:*",
+            "docker:*",
+            "CI=1 npm test",
+            "FOO=1 docker *",
+            "bash tools/x.sh:*",
         ] {
             assert!(!fits_any_command(narrow), "{narrow}");
         }
