@@ -670,7 +670,8 @@ order and indentation.
 - **Relaxed alone** (`rules.rs`). `plan` opens there what fails inside on an ordinary machine: commands
   that need a login, a daemon, a browser, other processes or a file the sandbox protects
   (`excluded_at_relaxed`, and `[exclude-commands-at-relaxed]` of the domain data), the hosts an install and
-  a build load from (`OPEN_HOSTS`, GitHub's among them), and on macOS the trust service. Solana's RPC hosts are
+  a build load from (`OPEN_HOSTS`, GitHub's among them), and on macOS the trust service and Claude Code's temp
+  folder for Unix sockets (`MachineInputs::claude_temp`, from `CLAUDE_CODE_TMPDIR` as Claude Code hands it to hooks). Solana's RPC hosts are
   closed at every tier (`[deny-domains]`), so that a script fails before it sends instead of sending from inside,
   where no gate reads it and web3.js 1 can report a landed transaction as failed. Two settings stand at every tier: Node's use of the proxy
   (`env.NODE_USE_ENV_PROXY`, the one scalar that is a text), and on macOS the service that tells of file

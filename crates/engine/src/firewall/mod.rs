@@ -569,7 +569,20 @@ fn machine(t: &Target, domain: SandboxData) -> MachineInputs {
         domain,
         sandbox_os: crate::sandbox::os_has_sandbox(),
         macos: cfg!(target_os = "macos"),
+        claude_temp: claude_temp(),
     }
+}
+
+/// Claude Code's temp folder, as it hands it to its sandbox and to hooks (`CLAUDE_CODE_TMPDIR`), else where it is
+/// when nobody moved it.
+fn claude_temp() -> Option<String> {
+    let given = std::env::var("CLAUDE_CODE_TMPDIR").ok();
+    #[cfg(unix)]
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let usual = Some(format!("/tmp/claude-{}", unsafe { libc::geteuid() }));
+    #[cfg(not(unix))]
+    let usual = None;
+    given.filter(|dir| dir.starts_with('/')).or(usual)
 }
 
 /// The block this engine generates for `t` at `tier`.

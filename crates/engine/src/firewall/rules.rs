@@ -455,6 +455,7 @@ pub const LISTS: &[&str] = &[
     "sandbox.excludedCommands",
     "sandbox.network.allowedDomains",
     "sandbox.network.allowMachLookup",
+    "sandbox.network.allowUnixSockets",
     "sandbox.network.deniedDomains",
     "sandbox.filesystem.denyRead",
     "sandbox.filesystem.allowRead",
@@ -552,6 +553,9 @@ pub struct MachineInputs {
     pub sandbox_os: bool,
     /// Whether this is a Mac.
     pub macos: bool,
+    /// Claude Code's temp folder ([`super::claude_temp`]). On a Mac it is open to Unix sockets at Relaxed: `tsx`
+    /// puts the one it talks to itself over there, also behind `npm run dev`.
+    pub claude_temp: Option<String>,
 }
 
 /// The paths no tier lets a sandboxed command write: credentials, host tokens, browser stores,
@@ -633,6 +637,10 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
     if machine.macos {
         let j = idx("sandbox.network.allowMachLookup");
         push_all(&mut lists[j].1, &[FILE_WATCHER]);
+    }
+    if machine.macos && relaxed {
+        let j = idx("sandbox.network.allowUnixSockets");
+        push_all(&mut lists[j].1, machine.claude_temp.as_slice());
     }
     push_all(&mut lists[i].1, &domain.exclude_commands_at(tier));
     if relaxed {
@@ -1153,6 +1161,25 @@ mod tests {
             };
             assert_eq!(services(true), [FILE_WATCHER], "{tier:?}");
             assert!(services(false).is_empty(), "{tier:?}");
+        }
+    }
+
+    /// `tsx` talks to itself over a socket in the temp folder, which the sandbox closes on a Mac.
+    #[test]
+    fn a_mac_opens_claude_codes_temp_folder_to_sockets_at_relaxed() {
+        const SOCKETS: &str = "sandbox.network.allowUnixSockets";
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let sockets = |macos| {
+                let m = MachineInputs {
+                    macos,
+                    claude_temp: Some("/tmp/claude-501".into()),
+                    ..MachineInputs::default()
+                };
+                plan(tier, D, &m).list(SOCKETS).to_vec()
+            };
+            let open = sockets(true) == ["/tmp/claude-501"];
+            assert_eq!(open, tier == Tier::Relaxed, "{tier:?}");
+            assert!(sockets(false).is_empty(), "{tier:?}");
         }
     }
 

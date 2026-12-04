@@ -153,6 +153,12 @@ OTHERS = [
     ("git stash -u", SHARED, COMMITTED, STASH_ALL, False),
     ("a local server and a request to it", {}, None, SERVER, False),
 ]
+if not LINUX:
+    # It talks to itself over a socket in the temp folder that Claude Code hands the sandbox.
+    OTHERS.append(("tsx runs a script",
+                   {"package.json": '{"name":"x","private":true,"devDependencies":{"tsx":"4.19.2"}}',
+                    "a.ts": "const n: number = 5\nconsole.log(n)\n"},
+                   "npm install --no-audit --no-fund", "node_modules/.bin/tsx a.ts | grep -qx 5", False))
 
 
 class Check:
@@ -288,7 +294,8 @@ class Check:
             "enableWeakerNetworkIsolation": box.get("enableWeakerNetworkIsolation", False),
             "network": {"allowedDomains": net.get("allowedDomains", []), "deniedDomains": net.get("deniedDomains", []),
                         "allowLocalBinding": net.get("allowLocalBinding", False),
-                        "allowMachLookup": net.get("allowMachLookup", [])},
+                        "allowMachLookup": net.get("allowMachLookup", []),
+                        "allowUnixSockets": net.get("allowUnixSockets", [])},
             "filesystem": {"denyRead": fs.get("denyRead", []), "allowRead": fs.get("allowRead", []),
                            "denyWrite": fs.get("denyWrite", []) + own, "allowWrite": fs.get("allowWrite", [])},
         }), encoding="utf-8")
