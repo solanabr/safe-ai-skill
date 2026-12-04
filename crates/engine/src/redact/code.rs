@@ -78,9 +78,9 @@ pub(super) fn is_expression(name: &str, value: &str, assignment: bool) -> bool {
     let value = value.trim();
     let first = value.split_whitespace().next().unwrap_or_default();
     let member = first.trim_end_matches([',', ';', ')', '!', '?', '}', ']']);
-    let called = value
-        .split_once('(')
-        .is_some_and(|(name, _)| !name.is_empty() && leading_identifier(name) == name);
+    let called = value.split_once('(').is_some_and(|(name, _)| {
+        !name.is_empty() && (leading_identifier(name) == name || is_spec_name(name))
+    });
     let pointer = value.strip_prefix('*').is_some_and(|to| {
         let name = to.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_');
         to.starts_with("mut ") || to.starts_with("const ") || name
@@ -392,13 +392,23 @@ fn path(v: &str) -> (usize, usize) {
     }
 }
 
+/// The name of a function as a specification writes it: `HKDF-Expand`, `ML-KEM-768.Decaps`, `SHA-512/256`.
+fn is_spec_name(name: &str) -> bool {
+    let word = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric());
+    name.starts_with(|c: char| c.is_ascii_alphabetic()) && name.split(['-', '.', '/']).all(word)
+}
+
 /// An identifier path ([`path`]) right before a call `(`, a macro `!(`, `![` or `!{`, an index `[` or
 /// the arguments of a type `::<`, whose brackets close and are followed by more of them, the end, a
 /// blank, a quote, `;`, `,`, `.`, `:`, `?` or a closing bracket, or open at the end of the line (a call
 /// continued below): `substr(arg, 1)`, `os.environ["KEY"]`, `include_str!("x");`, `Token![<](span)`,
-/// `format!(`. A value such as `Summer2024(prod)!` is not code.
+/// `format!(`. The same for the call of a function in a specification ([`is_spec_name`]). A value such as
+/// `Summer2024(prod)!` is not code.
 fn is_call_or_index(v: &str) -> bool {
-    let (end, next) = path(v);
+    let (end, next) = match v.find('(').filter(|at| is_spec_name(&v[..*at])) {
+        Some(at) => (at, at),
+        None => path(v),
+    };
     let arguments = v[next..].starts_with('<') && next > end;
     let mut rest = match arguments {
         true => &v[next..],
@@ -490,6 +500,10 @@ mod tests {
             "[PREFIX, user.key().as_ref()],",
             "{",
             "(a, b)",
+            "ML-KEM-768.Decaps(dk, c)",
+            "SHA-512/256(seed)",
+            "HKDF-Expand(PRK, info, 32),",
+            "SLH-DSA-SHA2-128s.KeyGen()",
             "<your-key>",
             "True",
             "None,",
@@ -514,6 +528,10 @@ mod tests {
             "p@ss(word",
             "Pass(word",
             "Summer2024(prod)!",
+            "Summer-2024(prod)!",
+            "my-pass(word",
+            "-pass(word)",
+            "my--pass(word)",
             "True.North-2024!",
             "Host = db; Password = hunter2XyzQ9",
             "${POSTGRES_PASSWORD:-Pr0dDbPass2024x}",
@@ -543,6 +561,8 @@ mod tests {
             "not x and y in z",
             "input or default",
             "PBKDF2(passphrase,",
+            "HKDF-Expand(PRK,",
+            "ML-KEM-768.Encaps(",
             "derive(",
             "Token![<](span),",
             "Token![...](sp)` is a token",
@@ -573,6 +593,7 @@ mod tests {
             "Blue.Moon42",
             "SG.q8Zr4XyT2pLmN7vB3cKd9W.fHs6JgA1Eeq8Zr4XyT2pLmN7vB3cKd9WfHs6JgA1Ee",
             "Xk(9vLq2w",
+            "Xk-9v(Lq2w",
             "Xk<9vLq2w",
             "a[0]b!9Kq",
             "*Xk2#p9!",
