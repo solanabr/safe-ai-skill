@@ -138,8 +138,11 @@ MORE_GIT = """git add a.txt && git commit -qm one && echo b >> a.txt && git stas
 git stash pop -q && git switch -qc feature && git commit -qam two && git switch -q main && echo c > c.txt &&
 git add c.txt && git commit -qm three && git rebase -q feature && [ "$(git log --oneline | wc -l | tr -d ' ')" = 3 ]"""
 ADD_ALL = """git add -A && git commit -qm all && git ls-files | grep -qx a.txt && [ -z "$(git status --short)" ]"""
-SHARED = {"a.txt": "a\n", ".claude/settings.json": "{}\n"}
-COMMITTED = "git init -q -b main && git add -A && git commit -qm zero"
+# A project with the block: its local settings file is there, and kept out of commits.
+OWN = {"a.txt": "a\n", ".claude/settings.local.json": "{}\n"}
+SHARED = {**OWN, ".claude/settings.json": "{}\n"}
+REPOSITORY = "git init -q -b main && mkdir -p .git/info && echo .claude/settings.local.json >> .git/info/exclude"
+COMMITTED = f"{REPOSITORY} && git add -A && git commit -qm zero"
 CLEAN = """echo x > junk && mkdir d && echo y > d/z && git clean -fdq
 [ ! -e junk ] && [ ! -e d ] && [ -f a.txt ]"""
 STASH_ALL = """echo b >> a.txt && echo n > new.txt && git stash -qu && [ ! -e new.txt ] && git stash pop -q &&
@@ -153,9 +156,8 @@ OTHERS = [
       "a.ts": "export const a: string = 'before'\n"}, "npm install --no-audit --no-fund", WATCH, False),
     ("git: add, commit, branch, merge", {"a.txt": "a\n"}, "git init -q -b main", GIT, False),
     ("git: stash, rebase", {"a.txt": "a\n"}, "git init -q -b main", MORE_GIT, False),
-    ("git add -A", SHARED, "git init -q -b main", ADD_ALL, False),
-    ("git add -A, without shared settings", {"a.txt": "a\n", ".claude/settings.local.json": "{}\n"},
-     "git init -q -b main", ADD_ALL, False),
+    ("git add -A", SHARED, REPOSITORY, ADD_ALL, False),
+    ("git add -A, without shared settings", OWN, REPOSITORY, ADD_ALL, False),
     ("git clean -d removes what is new", SHARED, COMMITTED, CLEAN, False),
     ("git stash -u", SHARED, COMMITTED, STASH_ALL, False),
     ("a local server and a request to it", {}, None, SERVER, False),
