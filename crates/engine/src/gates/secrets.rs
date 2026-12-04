@@ -4836,6 +4836,11 @@ pub(crate) fn packed_into(words: &[&str]) -> Option<String> {
     archive.map(|word| word.to_string())
 }
 
+/// The operands of `tar`, each after the directory it is in (`-C`): what it packs, or what it takes out.
+pub(crate) fn tar_operands(words: &[&str]) -> Vec<(String, String)> {
+    tar_packs(words).map_or(Vec::new(), |packed| packed.files)
+}
+
 /// [`packed`] for tar, whose options can start without a `-` (`czf out.tgz dir`).
 fn tar_packs(words: &[&str]) -> Option<Packed> {
     /// Options with a value that names nothing it packs.

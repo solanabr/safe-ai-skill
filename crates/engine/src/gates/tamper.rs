@@ -5304,6 +5304,7 @@ fn decide_line_writes(
     };
     let mut touches: Vec<Touch> = Vec::new();
     let mut copies: Vec<folders::Copied> = Vec::new();
+    let dots = folders::dotglob(&parsed.commands);
     let unseen = writes_unseen_text(parsed, command.contains("<<"));
     let texts = match named {
         true => LineTexts::read(command, parsed, &places.vars),
@@ -5327,9 +5328,24 @@ fn decide_line_writes(
         }
         let cmd = with_braces_expanded(cmd, &mut budget);
         let resolve = |word: &str| places.resolve(word, homes);
-        copies.extend(folders::copied(&cmd, &resolve, &holds));
+        copies.extend(folders::copied(&cmd, dots, &resolve, &holds));
         if !named {
             continue;
+        }
+        for raw in folders::unpacked(&cmd) {
+            let guards = |path: &PathBuf| {
+                folders::counts(path) || surfaces.iter().any(|s| path.starts_with(s))
+            };
+            let mut paths = places.resolve(&raw, homes);
+            paths.retain(guards);
+            touches.push(Touch {
+                glob: false,
+                paths,
+                raw,
+                op: Op::Write(Content::Unknown),
+                inferred: false,
+                unseen,
+            });
         }
         for (word, op) in command_touches(&cmd, texts.stdin.get(at).and_then(Stdin::text)) {
             let paths = places.resolve(&word.text, homes);

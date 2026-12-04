@@ -21,7 +21,7 @@ fn world() -> BashWorld {
         ".config/solana",
         ".local/bin",
         "Downloads",
-        ".claude/projects",
+        ".claude/projects/-code-app",
     ] {
         std::fs::create_dir_all(w.home.join(dir)).unwrap();
     }
@@ -62,6 +62,16 @@ fn ordinary_work_in_the_home_folder_has_no_opinion() {
         "rsync -a dotfiles/ ~/",
         "rsync -av --exclude .git dotfiles/ \"$HOME\"",
         "cp -r dotfiles/. ~/",
+        "cp -rT dotfiles ~",
+        "shopt -s dotglob && cp -r dotfiles/* ~/",
+        "for d in dotfiles/.config/*; do cp -r \"$d\" ~/.config/; done",
+        "for f in .vimrc .tmux.conf; do cp \"dotfiles/$f\" ~/; done",
+        "rsync -a --delete dotfiles/.config/nvim/ ~/.config/nvim/",
+        "rsync -a --delete src/ ~/sites/app/",
+        "rclone sync remote:x ~/Documents",
+        "tar -xf x.tar -C ~ .vimrc .config/nvim",
+        "unzip -o fonts.zip ttf/a.ttf -d ~/Library/Fonts",
+        "tar -xzf pkg.tgz package/package.json",
         "cp -R dotfiles/.config/nvim ~/.config/",
         "cp -r dotfiles/.config/* ~/.config/",
         "cp -t ~/.config a.toml b.toml",
@@ -124,6 +134,23 @@ fn what_the_home_folder_holds_stays_closed() {
         "ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N ''",
         "cp ~/.ssh/id_ed25519 ~/.ssh/id_ed25519.bak",
         "cp dotfiles/key ~/.ssh/id_ed25519",
+        // What is in the target and not in the source goes.
+        "rsync -a --delete dotfiles/ ~/",
+        "rsync -av --delete-after src/ \"$HOME\"/",
+        "rsync -a --del src/ ~",
+        "rsync -a --delete src/ ~/.config/",
+        "rclone sync remote:x ~",
+        "tar -xf x.tar -C ~ --recursive-unlink",
+        "tar -xzf x.tgz -C ~/.claude/projects",
+        "tar xzf x.tgz -C ~/.claude/projects/-code-app",
+        "tar -xzf x.tgz --directory=$HOME/.claude/projects/-code-app",
+        "tar xfC x.tar ~/.claude/projects/-code-app",
+        // The line names what comes out of the archive.
+        "tar -xf x.tar -C ~ .zshrc",
+        "tar -C ~/.config -xf x.tar nvim git/config",
+        "cd ~ && tar xf x.tar .zshrc",
+        "tar -xf x.tar -C ~ .ssh/authorized_keys",
+        "unzip -o x.zip .zshrc -d ~",
     ] {
         for tier in tiers() {
             let got = w.verdict(tier, command);
@@ -146,6 +173,8 @@ fn a_copied_folder_is_judged_by_what_it_brings() {
         ("full/.ssh/authorized_keys", "x\n"),
         ("full/.claude/settings.json", hook),
         ("git/.config/git/config", "x\n"),
+        ("git/.vimrc", "x\n"),
+        ("shell/.zshrc", "x\n"),
         (
             "template/package.json",
             r#"{"scripts": {"prepare": "husky"}}"#,
@@ -172,6 +201,19 @@ fn a_copied_folder_is_judged_by_what_it_brings() {
         ("mkdir -p x && echo '{\"disableAllHooks\":true}' > x/settings.json && cp x/*.json .claude/", "deny"),
         ("mkdir -p x && echo '{\"disableAllHooks\":true}' > x/settings.json && rsync -a x/ ~/.claude/", "deny"),
         ("cp full/* ~/", ""),
+        ("cp -rT full ~", "deny"),
+        ("cp -r --no-target-directory full ~", "deny"),
+        ("cp -r shell/* ~/", ""),
+        ("shopt -s dotglob && cp -r shell/* ~/", "deny"),
+        ("setopt GLOB_DOTS; mv shell/* ~/", "deny"),
+        ("for d in git/.config/*; do cp -r \"$d\" ~/.config/; done", "deny"),
+        ("for f in .vimrc .zshrc; do cp \"full/$f\" ~/; done", "deny"),
+        ("rsync -a git/ ~/", "deny"),
+        ("rsync -a --exclude .config/git git/ ~/", ""),
+        ("rsync -a --exclude=.zshrc shell/ ~/", ""),
+        ("rsync -a --exclude '.z*' shell/ ~/", ""),
+        ("rsync -a --exclude .vimrc git/ ~/", "deny"),
+        ("rsync -a --include .zshrc --exclude '.z*' shell/ ~/", "deny"),
         // Into a folder of its own.
         ("cp -r full ~/", ""),
         ("rsync -a full ~/backup/", ""),
@@ -202,6 +244,8 @@ fn a_copied_folder_is_judged_by_what_it_brings() {
 #[test]
 fn a_copy_of_many_patterns_is_answered_at_once() {
     let w = world();
+    // macOS scans a new binary at its first start.
+    w.verdict(Tier::Relaxed, "ls");
     let start = std::time::Instant::now();
     let got = w.verdict(Tier::Relaxed, "mv src/{a,b,c,d}{1,2,3,4}{w,x,y,z}/* ~/out/");
     assert_eq!(got, "");

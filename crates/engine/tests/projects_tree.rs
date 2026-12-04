@@ -687,6 +687,15 @@ fn a_projects_transcripts_are_readable_at_off_and_relaxed() {
         format!("rm {own}"),
         format!("sed -i '' '1d' {earlier}"),
         format!("cp notes.md {own}"),
+        format!("cp -r logs/. {folder}/"),
+        format!("rsync -a logs/ {folder}/"),
+        format!("rsync -a --delete logs/ {folder}/"),
+        format!("tar -xzf logs.tgz -C {folder}"),
+        format!("tar xfC logs.tar {folder}"),
+        format!("tar -xf logs.tar --directory={folder}"),
+        format!("unzip -o logs.zip -d {folder}"),
+        format!("ditto logs {folder}"),
+        format!("scp -r host:logs/. {folder}/"),
         format!("mv {own} /tmp/"),
     ];
     for tier in tiers() {
