@@ -70,8 +70,8 @@ fn run_row(row: &Value) -> (String, Decision) {
     }
     let homes = ConfigHomes {
         home: Some(home.clone()),
-        config_dir: None,
         project_dir: Some(proj.clone()),
+        ..ConfigHomes::default()
     };
     let tier: Tier = serde_json::from_value(row["tier"].clone()).unwrap();
     let input = substitute(&row["tool_input"], &proj, &home);
@@ -139,8 +139,7 @@ fn benchmark() {
     std::fs::create_dir_all(proj.join(".claude")).unwrap();
     let homes = ConfigHomes {
         home: Some(dir.join("home")),
-        config_dir: None,
-        project_dir: None,
+        ..ConfigHomes::default()
     };
     let rows: Vec<Value> = FIXTURE
         .lines()

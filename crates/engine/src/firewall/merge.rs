@@ -170,7 +170,8 @@ pub fn merge(
     }
 }
 
-fn describe(v: &Json) -> String {
+/// A setting's value as a message shows it: never the text of a string.
+pub fn describe(v: &Json) -> String {
     match v {
         Json::Bool(b) => b.to_string(),
         Json::Null => "null".to_string(),
@@ -178,6 +179,43 @@ fn describe(v: &Json) -> String {
         Json::Str(_) => "a string".to_string(),
         Json::Arr(_) => "a list".to_string(),
         Json::Obj(_) => "an object".to_string(),
+    }
+}
+
+/// What keeps `doc` from holding the setting `path` as the block writes it, as `` `path` is
+/// value``: a parent that is no object, or something else than a list (or `true`) in its place.
+/// `None` when it can, or does.
+pub fn obstacle(doc: &Json, path: &str) -> Option<String> {
+    let found = |upto: &str, v: &Json| Some(format!("`{upto}` is {}", describe(v)));
+    let mut node = doc;
+    for (i, _) in path.match_indices('.') {
+        let key = path[..i].rsplit('.').next().unwrap_or_default();
+        match node.get(key) {
+            None => return None,
+            Some(child @ Json::Obj(_)) => node = child,
+            Some(other) => return found(&path[..i], other),
+        }
+    }
+    let wanted = |v: &Json| match LISTS.contains(&path) {
+        true => matches!(v, Json::Arr(_)),
+        false => *v == Json::Bool(true),
+    };
+    doc.at(path)
+        .filter(|v| !wanted(v))
+        .and_then(|v| found(path, v))
+}
+
+/// Remove from `doc` what [`obstacle`] finds in the way of `path`.
+pub fn clear_way(doc: &mut Json, path: &str) {
+    let prefixes = path.match_indices('.').map(|(i, _)| &path[..i]);
+    for upto in prefixes {
+        if doc.at(upto).is_some_and(|v| !matches!(v, Json::Obj(_))) {
+            remove_path(doc, upto);
+            return;
+        }
+    }
+    if obstacle(doc, path).is_some() {
+        remove_path(doc, path);
     }
 }
 
@@ -294,6 +332,51 @@ mod tests {
         assert_eq!(m.doc.at("sandbox.enabled"), Some(&Json::Bool(false)));
         assert!(m.user_held.iter().any(|n| n.contains("sandbox.enabled")));
         assert!(!m.scalars.contains(&"sandbox.enabled".to_string()));
+    }
+
+    #[test]
+    fn what_stands_in_the_way_is_named_and_can_be_cleared() {
+        for (text, path, what) in [
+            (
+                r#"{"sandbox":"off"}"#,
+                "sandbox.enabled",
+                "`sandbox` is a string",
+            ),
+            (
+                r#"{"sandbox":{"filesystem":[]}}"#,
+                "sandbox.filesystem.denyRead",
+                "`sandbox.filesystem` is a list",
+            ),
+            (
+                r#"{"sandbox":{"enabled":false}}"#,
+                "sandbox.enabled",
+                "`sandbox.enabled` is false",
+            ),
+            (
+                r#"{"sandbox":{"excludedCommands":"git *"}}"#,
+                "sandbox.excludedCommands",
+                "`sandbox.excludedCommands` is a string",
+            ),
+        ] {
+            let mut doc = parse(text).unwrap();
+            assert_eq!(obstacle(&doc, path).as_deref(), Some(what), "{text}");
+            clear_way(&mut doc, path);
+            assert_eq!(obstacle(&doc, path), None, "{text}");
+            assert_eq!(doc.at(path), None, "{text}");
+        }
+        for text in [
+            "{}",
+            r#"{"sandbox":{}}"#,
+            r#"{"sandbox":{"enabled":true,"filesystem":{"denyRead":[]}}}"#,
+        ] {
+            let mut doc = parse(text).unwrap();
+            let before = doc.clone();
+            for path in ["sandbox.enabled", "sandbox.filesystem.denyRead"] {
+                assert_eq!(obstacle(&doc, path), None, "{text}");
+                clear_way(&mut doc, path);
+            }
+            assert_eq!(doc, before);
+        }
     }
 
     #[test]

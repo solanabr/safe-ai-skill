@@ -59,4 +59,5 @@ pub mod spend;
 pub mod squads;
 pub mod statefile;
 pub mod tierstate;
+pub mod told;
 pub mod verify;

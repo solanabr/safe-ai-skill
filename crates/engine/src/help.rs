@@ -20,7 +20,7 @@ commands:
   revoke     drop every grant
   status     show the tier, grants, pending requests, spend and recent audit entries
   session    show session state, or create a session keypair
-  firewall   write, show or check safe-ai-skill's block in .claude/settings.local.json
+  firewall   turn on, show or check Claude Code's sandbox for this project
   env        list, set and unset keys of .env files without printing values
   verify     grade and pin the installed skill packs, or check one directory
   add        check a skill, MCP or repo source before you install it
@@ -104,12 +104,14 @@ const FIREWALL: &str = "usage:
   safe-ai-skill firewall show
   safe-ai-skill firewall check
 
-`apply` writes a safe-ai-skill-owned block of sandbox restrictions into the project's
-.claude/settings.local.json (--dry-run: report, write nothing). Naming a tier also sets your
-tier, as `tier <name>` does (--project: this repository only; it needs a tier name). Raising
-applies at once; lowering records a pending request that you confirm. `show` prints what
+`apply` turns Claude Code's sandbox on for the project: it writes a safe-ai-skill-owned block of
+sandbox restrictions into .claude/settings.local.json (--dry-run: report, write nothing), which
+a running session picks up within seconds. `apply off --project` takes it back. Naming a tier also
+sets your tier, as `tier <name>` does: for all projects, or with --project (which needs a tier
+name) for this repository. Raising applies at once; lowering records a pending request that you
+confirm. `show` prints what
 safe-ai-skill owns in the file; `check` compares it with the declared tier and exits non-zero
-on drift.
+on drift. The plugin's hooks keep the block up and in line with the tier.
 ";
 
 const VERIFY: &str = "usage:
@@ -199,6 +201,7 @@ const HOOKS: &[&str] = &[
     "gate-mcp",
     "gate-webfetch",
     "gate-config",
+    "firewall-sync",
     "gate-permission",
     "session-end",
     "gate-tamper",

@@ -1,0 +1,39 @@
+# sandbox.list — the sandbox carve-outs of the embedded builtin-solana pack (pack format 1.0).
+#
+# `firewall apply` and the session sync write these into the project's
+# `.claude/settings.local.json` beside the generic block (`src/firewall/rules.rs`). This file
+# is the baseline: it applies when no project pack under `.safe-ai-skill/packs/<id>/` carries
+# a `sandbox.list`, and an external pack's carve-outs apply only where this file already has
+# them (`src/firewall/domain.rs`).
+#
+# Sections (records sorted, LC_ALL=C):
+#   [allow-read]        <path>: High's read-fence roots, written plain and as `/**`
+#   [allow-write]       <tier> <path>: `sandbox.filesystem.allowWrite` from that tier up
+#   [deny-read]         <tier> <path>: extra `sandbox.filesystem.denyRead`
+#   [deny-write]        <tier> <path>: extra `sandbox.filesystem.denyWrite`
+#   [exclude-commands]  <tier> <pattern…>: `sandbox.excludedCommands` from that tier up
+#
+# The default wallet stays readable inside the sandbox, so sandboxed `solana` and `anchor` can
+# sign: it is in [deny-write] only. `surfpool` panics inside the sandbox on macOS and takes
+# `anchor test`'s default path with it, so both run outside it.
+
+[allow-read]
+~/.anchor
+~/.avm
+~/.cache/solana
+~/.config/solana/cli
+~/.local/share/solana
+
+[allow-write]
+relaxed ~/.anchor
+relaxed ~/.avm
+relaxed ~/.cache/solana
+relaxed ~/.config/solana
+relaxed ~/.local/share/solana
+
+[deny-write]
+relaxed ~/.config/solana/id.json
+
+[exclude-commands]
+relaxed anchor test*
+relaxed surfpool *

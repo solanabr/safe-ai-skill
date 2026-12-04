@@ -112,7 +112,7 @@ case $sub in
   # (no argument) sees every prompt, so it continues like the hooks below.
   gate-prompt-expansion) if [ "${2:-}" = expansion ]; then kind=expansion; else kind=other; fi ;;
   # Hooks on events other than PreToolUse, where `ask` means nothing.
-  redact | failure-notice | prompt-guard | pending-notice | session-end) kind=other ;;
+  redact | failure-notice | prompt-guard | pending-notice | session-end | firewall-sync) kind=other ;;
   gate-*) kind=broad ;;
   verify) if [ "${2:-}" = session ]; then kind=session sub='verify session'; else kind=cli; fi ;;
   # Hooks of other clients, by client and entry.

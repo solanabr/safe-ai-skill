@@ -1,16 +1,19 @@
 //! Which settings file the firewall owns a block in, and whether it may be written.
 //!
 //! Claude Code reads `.claude/settings.local.json` at the git repository root, and in a linked
-//! worktree at the main checkout's root; outside a git repository, when the repository root is
-//! the home directory, or on Windows it stays next to `.claude/settings.json` in the starting
-//! directory (docs: settings.md, "Where Claude Code keeps the local file in a git repository").
-//! Relative sandbox paths in that file anchor at the session's primary working directory, not
-//! at the directory holding the file (settings.md, same section), so `"."` means wherever the
-//! session starts; the repository root (`dir`) and its `.git` ([`Target::git_dir`]) are written
+//! worktree at the main checkout's root. Outside a git repository, when the repository root is the
+//! home directory or not the user's own, or on Windows, it stays next to `.claude/settings.json` in
+//! the starting directory (docs: settings.md, "Where Claude Code keeps the local file in a git
+//! repository"); in a worktree of a bare repository that is not called `.git` it does too (checked
+//! live on Claude Code 2.1.330). Relative sandbox paths in that file anchor at the session's primary
+//! working directory, not at the directory holding the file (settings.md, same section), so `"."`
+//! means wherever the session starts; the repository root (`dir`) and the git directory are written
 //! as absolute paths beside it.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+use super::gitlink::{self, Link};
 
 /// Largest settings file read.
 pub const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
@@ -24,14 +27,18 @@ pub struct Target {
     pub config_dir: PathBuf,
     /// The repository (or starting) directory holding `.claude`.
     pub dir: PathBuf,
-    /// Whether `dir` is a git work tree root.
+    /// The root of the checkout the session runs in, else the starting directory.
+    pub checkout: PathBuf,
+    /// Whether the session runs in a git work tree.
     pub in_git: bool,
-    /// The git common dir's real path when it lies outside the session's project root.
-    pub git_common_outside: Option<PathBuf>,
-    /// The repository's `.git` directory (absolute), when `dir` is the git work tree root and
-    /// `.git` there is a directory (a linked worktree's `.git` file is covered by
-    /// `git_common_outside` instead).
+    /// The git directory a commit in this checkout writes: `<dir>/.git`, the main checkout's for a
+    /// linked worktree, a submodule's own. Only one that names the checkout ([`gitlink`]).
     pub git_dir: Option<PathBuf>,
+    /// Whether the checkout is a linked worktree: `dir` is then the main one's, whose settings file
+    /// every worktree shares.
+    pub linked_worktree: bool,
+    /// Whether that main checkout has no files of its own (a bare repository called `.git`).
+    pub bare: bool,
 }
 
 impl Target {
@@ -39,69 +46,135 @@ impl Target {
     pub fn key(&self) -> String {
         self.settings.to_string_lossy().into_owned()
     }
+
+    /// `dir` outside any repository.
+    fn plain(dir: PathBuf) -> Target {
+        let config_dir = dir.join(".claude");
+        Target {
+            settings: config_dir.join("settings.local.json"),
+            config_dir,
+            checkout: dir.clone(),
+            dir,
+            in_git: false,
+            git_dir: None,
+            linked_worktree: false,
+            bare: false,
+        }
+    }
+}
+
+/// The target whose settings file `path` is, as its name says; `None` for any other name.
+pub fn holding(path: &Path) -> Option<Target> {
+    let config = path.parent()?;
+    let dir = config.parent()?;
+    let named = |p: &Path, want: &str| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(want))
+    };
+    (named(path, "settings.local.json") && named(config, ".claude"))
+        .then(|| Target::plain(real(dir)))
+}
+
+/// The `info/exclude` line that keeps the settings file out of commits.
+const EXCLUDE_LINE: &str = "/.claude/settings.local.json";
+
+/// Keep a settings file safe-ai-skill created out of commits, with one line in the repository's
+/// `info/exclude` (git reads it beside `.gitignore` and never shares it). Claude Code adds the
+/// file to the user's global excludes only when it writes the file itself (docs: settings.md,
+/// "Keep personal settings out of a repository"). Does nothing outside a git repository.
+pub fn keep_out_of_git(t: &Target) -> Result<(), String> {
+    let Some(git) = &t.git_dir else {
+        return Ok(());
+    };
+    let info = git.join("info");
+    let exclude = info.join("exclude");
+    let cannot = |why: String| format!("could not add a line to {}: {why}", exclude.display());
+    if std::fs::symlink_metadata(&info).is_ok_and(|m| !m.is_dir()) {
+        return Err(cannot(format!("{} is not a directory", info.display())));
+    }
+    let before = read_settings(&exclude)?.unwrap_or_default();
+    if before.lines().any(|l| l.trim() == EXCLUDE_LINE) {
+        return Ok(());
+    }
+    let gap = if before.is_empty() || before.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let after = format!("{before}{gap}{EXCLUDE_LINE}\n");
+    let written = match mode_of(&exclude) {
+        Some(mode) => crate::env::write::atomic_replace(&exclude, after.as_bytes(), mode),
+        None => std::fs::create_dir_all(&info)
+            .and_then(|()| crate::env::write::create_new_atomic(&exclude, after.as_bytes(), 0o644)),
+    };
+    written.map_err(|e| cannot(e.to_string()))
 }
 
 /// Locate the target for a session started in `cwd`. `home` is the user's home (passwd
 /// entry), used for the repository-root-is-home rule. No git process is run.
 pub fn locate(cwd: &Path, home: Option<&Path>) -> Target {
     let start = real(cwd);
-    let toplevel = start
+    let top = start
         .ancestors()
         .find(|d| std::fs::symlink_metadata(d.join(".git")).is_ok())
         .map(Path::to_path_buf);
-    let home = home.map(real);
-    let mut git_common_outside = None;
-    let mut git_dir = None;
-    let dir = match &toplevel {
-        Some(top) if !cfg!(windows) && home.as_deref() != Some(top.as_path()) => {
-            let dotgit = top.join(".git");
-            if std::fs::symlink_metadata(&dotgit).is_ok_and(|m| m.is_dir()) {
-                git_dir = Some(dotgit);
-            }
-            let common = common_dir(top);
-            if let Some(c) = &common {
-                if !c.starts_with(top) {
-                    git_common_outside = Some(c.clone());
-                }
-            }
-            // A linked worktree: the local file lives at the main checkout's root.
-            match &git_common_outside {
-                Some(c) if c.file_name().is_some_and(|n| n == ".git") => {
-                    c.parent().map_or_else(|| top.clone(), Path::to_path_buf)
-                }
-                _ => top.clone(),
-            }
-        }
-        _ => start.clone(),
+    let mut t = Target::plain(start);
+    let Some(top) = top else {
+        return t;
     };
-    let in_git = toplevel.is_some();
-    let config_dir = dir.join(".claude");
+    t.in_git = true;
+    if cfg!(windows) {
+        return t;
+    }
+    let home = home.map(real);
+    let is_root = |dir: &Path| {
+        home.as_deref() != Some(dir)
+            && [dir.to_path_buf(), dir.join(".git"), dir.join(".claude")]
+                .iter()
+                .all(|p| owned_by_user(p))
+    };
+    let link = gitlink::of(&top);
+    let (root, git_dir) = match &link {
+        Link::Worktree(common) if common.file_name().is_some_and(|n| n == ".git") => {
+            (common.parent().map(Path::to_path_buf), Some(common))
+        }
+        Link::Worktree(common) => (None, Some(common)),
+        Link::Own(git) | Link::Submodule(git) => (Some(top.clone()), Some(git)),
+        Link::None => (Some(top.clone()), None),
+    };
+    if home.as_deref() != Some(top.as_path()) {
+        t.checkout = top;
+        t.git_dir = git_dir.cloned();
+    }
+    let Some(root) = root.filter(|r| is_root(r)) else {
+        return t;
+    };
+    if root != t.checkout {
+        t.linked_worktree = true;
+        // A repository with files of its own has an index.
+        t.bare = git_dir.is_some_and(|g| std::fs::symlink_metadata(g.join("index")).is_err());
+    }
+    let at_root = Target::plain(root);
     Target {
-        settings: config_dir.join("settings.local.json"),
-        config_dir,
-        dir,
-        in_git,
-        git_common_outside,
-        git_dir,
+        settings: at_root.settings,
+        config_dir: at_root.config_dir,
+        dir: at_root.dir,
+        ..t
     }
 }
 
-/// The git common dir of the work tree at `top`: `.git` itself, or for a `.git` file
-/// (`gitdir: <path>`) the `commondir` named inside that gitdir, else the gitdir.
-fn common_dir(top: &Path) -> Option<PathBuf> {
-    let dotgit = top.join(".git");
-    let meta = std::fs::symlink_metadata(&dotgit).ok()?;
-    if meta.is_dir() {
-        return std::fs::canonicalize(&dotgit).ok().map(simplified);
-    }
-    let text = read_small(&dotgit, 4096)?;
-    let gitdir = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
-    let gitdir = top.join(gitdir);
-    let common = match read_small(&gitdir.join("commondir"), 4096) {
-        Some(rel) => gitdir.join(rel.trim()),
-        None => gitdir,
-    };
-    std::fs::canonicalize(common).ok().map(simplified)
+/// Whether the user owns `path`, or nothing is there.
+#[cfg(unix)]
+fn owned_by_user(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    std::fs::symlink_metadata(path).map_or(true, |m| m.uid() == me)
+}
+
+#[cfg(not(unix))]
+fn owned_by_user(_path: &Path) -> bool {
+    true
 }
 
 /// `p`'s real path in its plain spelling, else `p` as given.
@@ -190,13 +263,6 @@ fn reserved(component: &str) -> bool {
     }
 }
 
-fn read_small(path: &Path, cap: u64) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut text = String::new();
-    file.take(cap).read_to_string(&mut text).ok()?;
-    Some(text)
-}
-
 /// Refuse a target that would write through a link: a symlinked `.claude` dir or settings
 /// file means the bytes belong to something outside this project (kit `firewall.sh` l.84–93).
 pub fn check_writable(t: &Target) -> Result<(), String> {
@@ -205,19 +271,27 @@ pub fn check_writable(t: &Target) -> Result<(), String> {
             Ok(m) if m.file_type().is_symlink() => {
                 return Err(format!(
                     "{} is a symlink, so writing it would rewrite a file outside this project; \
-                     replace the link with a real file and run the command again",
+                     replace the link with the real thing and run safe-ai-skill firewall apply",
                     p.display()
                 ))
             }
             Ok(m) if p == &t.settings && !m.is_file() => {
                 return Err(format!(
-                    "{} is not a regular file; replace it with one and run the command again",
+                    "{} is not a regular file; replace it with one and run safe-ai-skill firewall \
+                     apply",
+                    p.display()
+                ))
+            }
+            Ok(m) if p == &t.settings && m.permissions().readonly() => {
+                return Err(format!(
+                    "{} is read-only, so it is left as it is; make it writable and run \
+                     safe-ai-skill firewall apply",
                     p.display()
                 ))
             }
             Ok(m) if p == &t.config_dir && !m.is_dir() => {
                 return Err(format!(
-                    "{} is not a directory; remove it and run the command again",
+                    "{} is not a directory; remove it and run safe-ai-skill firewall apply",
                     p.display()
                 ))
             }
@@ -237,7 +311,8 @@ pub fn read_settings(path: &Path) -> Result<Option<String>, String> {
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = match opts.open(path) {
-        Ok(f) => f,
+        Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => f,
+        Ok(_) => return Err(format!("{} is not a regular file", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
@@ -268,27 +343,27 @@ pub fn mode_of(path: &Path) -> Option<u32> {
     }
 }
 
-/// Whether git tracks the settings file (runs `git ls-files`; CLI only, never on a hook path).
-/// `None` when git cannot tell.
+/// Whether git tracks the settings file, by the index of the checkout it is in (git is not run).
+/// `None` when the index cannot tell.
 pub fn tracked_by_git(t: &Target) -> Option<bool> {
-    if !t.in_git {
+    let top = t
+        .dir
+        .ancestors()
+        .find(|d| std::fs::symlink_metadata(d.join(".git")).is_ok());
+    let Some(top) = top else {
         return Some(false);
-    }
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&t.dir)
-        .args([
-            "ls-files",
-            "--error-unmatch",
-            "--",
-            ".claude/settings.local.json",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .ok()?;
-    Some(out.success())
+    };
+    let name: Vec<_> = t
+        .settings
+        .strip_prefix(top)
+        .ok()?
+        .iter()
+        .map(|part| part.to_string_lossy())
+        .collect();
+    let name = name.join("/");
+    let found =
+        crate::verify::gittracked::index_files(top, |path| path.eq_ignore_ascii_case(&name))?;
+    Some(!found.is_empty())
 }
 
 #[cfg(test)]
@@ -325,7 +400,7 @@ mod tests {
         std::fs::create_dir_all(d.join("a/b")).unwrap();
         let t = locate(&d.join("a/b"), None);
         assert!(t.in_git);
-        assert!(t.git_common_outside.is_none());
+        assert!(!t.linked_worktree);
         if cfg!(windows) {
             // On Windows Claude Code keeps the local file in the starting directory.
             assert_eq!(t.dir, d.join("a/b"));
@@ -341,24 +416,32 @@ mod tests {
     fn linked_worktree_uses_main_checkout() {
         let d = tmp("wt");
         let main = d.join("main");
-        std::fs::create_dir_all(main.join(".git/worktrees/w")).unwrap();
-        std::fs::write(main.join(".git/worktrees/w/commondir"), "../..\n").unwrap();
+        let entry = main.join(".git/worktrees/w");
         let wt = d.join("w");
+        std::fs::create_dir_all(&entry).unwrap();
         std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(main.join(".git/index"), "").unwrap();
+        std::fs::write(entry.join("commondir"), "../..\n").unwrap();
         std::fs::write(
-            wt.join(".git"),
-            format!("gitdir: {}\n", main.join(".git/worktrees/w").display()),
+            entry.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
         )
         .unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", entry.display())).unwrap();
         let t = locate(&wt, None);
-        assert_eq!(t.git_dir, None);
+        assert_eq!((t.linked_worktree, t.bare), (!cfg!(windows), false));
         if cfg!(windows) {
             assert_eq!(t.dir, wt);
-            assert_eq!(t.git_common_outside, None);
+            assert_eq!(t.git_dir, None);
         } else {
             assert_eq!(t.dir, main);
-            assert_eq!(t.git_common_outside, Some(main.join(".git")));
+            assert_eq!(t.checkout, wt);
+            assert_eq!(t.git_dir, Some(main.join(".git")));
         }
+        // The entry no longer names this checkout: it is one of its own, and nothing outside is.
+        std::fs::write(entry.join("gitdir"), "/elsewhere/.git\n").unwrap();
+        let t = locate(&wt, None);
+        assert_eq!((t.dir, t.git_dir, t.linked_worktree), (wt, None, false));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -369,7 +452,19 @@ mod tests {
         std::fs::create_dir_all(d.join("p")).unwrap();
         let t = locate(&d.join("p"), Some(&d));
         assert_eq!(t.dir, d.join("p"));
+        assert_eq!(t.checkout, d.join("p"));
         assert_eq!(t.git_dir, None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_target_is_found_by_its_settings_file() {
+        let d = tmp("holding");
+        let t = holding(&d.join(".claude/settings.local.json")).unwrap();
+        assert_eq!(t.key(), locate(&d, None).key());
+        for other in [".claude/settings.json", "x/settings.local.json", "a"] {
+            assert_eq!(holding(&d.join(other)), None, "{other}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

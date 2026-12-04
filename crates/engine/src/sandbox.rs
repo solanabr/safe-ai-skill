@@ -5,18 +5,46 @@
 //! then the user's `settings.json` (`$CLAUDE_CONFIG_DIR`, else the OS user-database home's
 //! `.claude`, never env `HOME`, which a repo's settings `env` can set) — the first file that
 //! sets it wins. [`SandboxState::On`] additionally needs a supported platform: macOS, or Linux
-//! with `bwrap` at a fixed system path; never native Windows.
+//! and WSL2 with `bwrap` and `socat` installed; never native Windows or WSL1.
 //!
-//! This is **declared configuration, not a runtime proof**. Its only effects: the tier label
-//! reads `(hooks only)` when it is not `On`, and the `doctor` snippet.
+//! This is **declared configuration, not a runtime proof**. Its effects: the tier label reads
+//! `(hooks only)` when it is not `On`, the `doctor` snippet, and what the settings manager says
+//! when it writes the sandbox block ([`missing_dependencies`]).
 
 use std::path::{Path, PathBuf};
+
+use crate::firewall::client;
+use crate::firewall::json::Json;
 
 /// Largest settings file read.
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 
-/// Fixed paths where a system `bwrap` counts (Linux).
-const BWRAP_PATHS: [&str; 2] = ["/usr/bin/bwrap", "/bin/bwrap"];
+/// Administrator-managed settings files.
+pub(crate) const MANAGED_SETTINGS: [&str; 2] = [
+    "/Library/Application Support/ClaudeCode/managed-settings.json",
+    "/etc/claude-code/managed-settings.json",
+];
+
+/// What Claude Code's sandbox runs on Linux and WSL2, as `(program, package)`: `bwrap` isolates
+/// the command, `socat` carries its network traffic to the proxy.
+const LINUX_PROGRAMS: [(&str, &str); 2] = [("bwrap", "bubblewrap"), ("socat", "socat")];
+
+/// Where a system program is looked for besides `PATH`.
+const PROGRAM_DIRS: [&str; 4] = [
+    "/usr/bin",
+    "/bin",
+    "/usr/local/bin",
+    "/run/current-system/sw/bin",
+];
+
+/// Package managers and how each installs, in the order tried.
+const PACKAGE_MANAGERS: [(&str, &str); 5] = [
+    ("apt-get", "apt-get install"),
+    ("dnf", "dnf install"),
+    ("pacman", "pacman -S"),
+    ("zypper", "zypper install"),
+    ("apk", "apk add"),
+];
 
 /// Test-only override of [`state`] (`on|off|unknown`), read only in `test-hooks` builds.
 pub const TEST_OVERRIDE_ENV: &str = "SAFE_AI_SKILL_TEST_SANDBOX";
@@ -28,8 +56,8 @@ pub enum SandboxState {
     On,
     /// Declared disabled, or not declared (Claude Code's default is off).
     Off,
-    /// Declared enabled where it cannot be honoured or checked (Windows, Linux without a
-    /// system `bwrap`, another OS), or not determined.
+    /// Declared enabled where it cannot be honoured or checked (Windows, Linux without `bwrap`
+    /// or `socat`, another OS), or not determined.
     #[default]
     Unknown,
 }
@@ -62,7 +90,9 @@ pub fn state(root: &Path) -> SandboxState {
     if let Some(forced) = test_override() {
         return forced;
     }
-    from_declared(declared(root), platform_supported())
+    // Every hook asks: look for the programs only where the sandbox is declared on.
+    let declared = declared(root);
+    from_declared(declared, declared == Declared::On && platform_supported())
 }
 
 #[cfg(feature = "test-hooks")]
@@ -89,6 +119,16 @@ pub fn declared(root: &Path) -> Declared {
     declared_in(&settings_files(root))
 }
 
+/// What the settings files declare for sessions started in any of `dirs`, which read one local file:
+/// off when one says so.
+pub fn declared_in_any(dirs: &[&Path]) -> Declared {
+    let all: Vec<Declared> = dirs.iter().map(|dir| declared(dir)).collect();
+    [Declared::ExplicitlyOff, Declared::On]
+        .into_iter()
+        .find(|one| all.contains(one))
+        .unwrap_or(Declared::Unset)
+}
+
 /// The first of `files` that sets `sandbox.enabled` decides.
 pub fn declared_in(files: &[PathBuf]) -> Declared {
     match files.iter().find_map(|f| setting(f)) {
@@ -113,37 +153,113 @@ pub fn settings_files_with(
     config_dir: Option<PathBuf>,
     passwd_home: Option<PathBuf>,
 ) -> Vec<PathBuf> {
-    let mut files = vec![
-        PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json"),
-        PathBuf::from("/etc/claude-code/managed-settings.json"),
-        root.join(".claude").join("settings.local.json"),
-        root.join(".claude").join("settings.json"),
-    ];
+    let mut files: Vec<PathBuf> = MANAGED_SETTINGS.iter().map(PathBuf::from).collect();
+    // In a linked worktree the local file is the main checkout's; one beside the project's own
+    // settings is read after it.
+    let local = crate::firewall::target::locate(root, passwd_home.as_deref()).settings;
+    let beside = root.join(".claude").join("settings.local.json");
+    files.extend((local != beside).then_some(local));
+    files.push(beside);
+    files.push(root.join(".claude").join("settings.json"));
     if let Some(dir) = config_dir.or_else(|| passwd_home.map(|h| h.join(".claude"))) {
         files.push(dir.join("settings.json"));
     }
     files
 }
 
-/// Whether this platform can run the Claude Code sandbox.
-pub fn platform_supported() -> bool {
-    if cfg!(target_os = "macos") {
-        true
-    } else if cfg!(target_os = "linux") {
-        BWRAP_PATHS.iter().any(|p| Path::new(p).is_file())
+/// Whether Claude Code has a sandbox for this OS, whatever is installed: macOS, Linux and WSL2,
+/// never native Windows or WSL1 (docs: sandboxing.md, "Set up Linux and WSL2").
+pub fn os_has_sandbox() -> bool {
+    if cfg!(target_os = "linux") {
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        !is_wsl1(&release)
     } else {
-        false
+        cfg!(target_os = "macos")
     }
 }
 
-/// `sandbox.enabled` from one settings file, when it is a regular file that sets it.
-fn setting(path: &Path) -> Option<bool> {
-    if !std::fs::metadata(path).ok()?.is_file() {
+/// Whether a kernel release is WSL1's (`4.4.0-19041-Microsoft`); WSL2's names
+/// `microsoft-standard` instead.
+fn is_wsl1(release: &str) -> bool {
+    release.trim_end().ends_with("-Microsoft")
+}
+
+/// The Linux packages Claude Code's sandbox needs whose programs `has` does not find.
+pub fn missing_packages(has: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
+    LINUX_PROGRAMS
+        .iter()
+        .filter(|(program, _)| !has(program))
+        .map(|(_, package)| *package)
+        .collect()
+}
+
+/// The command that installs `packages` with the first package manager `has` finds.
+pub fn install_command(packages: &[&str], has: &dyn Fn(&str) -> bool) -> String {
+    match PACKAGE_MANAGERS.iter().find(|(manager, _)| has(manager)) {
+        Some((_, install)) => format!("sudo {install} {}", packages.join(" ")),
+        None => format!("{} from your package manager", packages.join(" and ")),
+    }
+}
+
+/// What a machine lacks for Claude Code's sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Missing {
+    /// The packages.
+    pub packages: Vec<&'static str>,
+    /// How to install them ([`install_command`]).
+    pub install: String,
+}
+
+/// What this machine lacks; `None` when that is nothing, or no package would help
+/// ([`os_has_sandbox`]).
+pub fn missing_dependencies() -> Option<Missing> {
+    if !cfg!(target_os = "linux") || !os_has_sandbox() {
         return None;
     }
-    let text = crate::policy::tier::read_bounded(path, MAX_SETTINGS_BYTES)?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    v.get("sandbox")?.get("enabled")?.as_bool()
+    let packages = missing_packages(&|program| has_program(program) || managed_binary(program));
+    (!packages.is_empty()).then(|| Missing {
+        install: install_command(&packages, &has_program),
+        packages,
+    })
+}
+
+/// Whether managed settings name `program`'s binary (`sandbox.bwrapPath`, `sandbox.socatPath`):
+/// Claude Code then runs that one, wherever it is.
+fn managed_binary(program: &str) -> bool {
+    let key = format!("{program}Path");
+    MANAGED_SETTINGS.iter().any(|file| {
+        crate::policy::tier::read_bounded(Path::new(file), MAX_SETTINGS_BYTES)
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .is_some_and(|v| v["sandbox"][&key].is_string())
+    })
+}
+
+/// Whether `name` is a file in a system directory or on `PATH`, where Claude Code looks for the
+/// sandbox's programs.
+fn has_program(name: &str) -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    PROGRAM_DIRS
+        .iter()
+        .map(PathBuf::from)
+        .chain(std::env::split_paths(&path).filter(|dir| dir.is_absolute()))
+        .any(|dir| dir.join(name).is_file())
+}
+
+/// Whether this machine can run the Claude Code sandbox: macOS, or Linux and WSL2 with the
+/// programs it needs.
+pub fn platform_supported() -> bool {
+    os_has_sandbox() && missing_dependencies().is_none()
+}
+
+/// `sandbox.enabled` from one settings file, when Claude Code takes the file and it sets that.
+fn setting(path: &Path) -> Option<bool> {
+    let client::Text::Read(text) = client::read(path) else {
+        return None;
+    };
+    match client::settings(&text).ok()?.at("sandbox.enabled") {
+        Some(Json::Bool(on)) => Some(*on),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -187,6 +303,20 @@ mod tests {
         }
         if cfg!(target_os = "macos") {
             assert!(platform_supported());
+            assert_eq!(missing_dependencies(), None);
+        }
+    }
+
+    #[test]
+    fn wsl1_is_told_from_wsl2_by_its_kernel_release() {
+        assert!(is_wsl1("4.4.0-19041-Microsoft\n"));
+        for release in [
+            "5.15.153.1-microsoft-standard-WSL2",
+            "4.19.104-microsoft-standard",
+            "6.8.0-45-generic",
+            "",
+        ] {
+            assert!(!is_wsl1(release), "{release}");
         }
     }
 

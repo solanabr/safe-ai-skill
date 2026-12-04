@@ -59,6 +59,8 @@ pub struct HookInput {
     pub source: Option<String>,
     /// What went wrong (PostToolUseFailure); for Bash, `Exit code N` and the output.
     pub error: Option<String>,
+    /// Why the session ended (SessionEnd): `clear`, `resume`, `logout`, ...
+    pub reason: Option<String>,
     /// The subagent whose hook this is, `None` in the main conversation.
     pub agent_id: Option<String>,
 }

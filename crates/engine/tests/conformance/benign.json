@@ -590,6 +590,23 @@
       }
     },
     {
+      "name": "firewall-sync: a file another plugin watches",
+      "args": [
+        "firewall-sync"
+      ],
+      "stdin": {
+        "hook_event_name": "FileChanged",
+        "session_id": "conf",
+        "cwd": "{cwd}",
+        "event": "change",
+        "file_path": "/elsewhere/.envrc"
+      },
+      "expect": {
+        "exit": 0,
+        "stdout": ""
+      }
+    },
+    {
       "name": "gate-permission: ordinary read",
       "args": [
         "gate-permission"

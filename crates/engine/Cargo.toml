@@ -18,6 +18,8 @@ include = [
     "/LICENSE",
     "/src/**/*.rs",
     "/src/bip39_english.txt",
+    "/policy/builtin-solana/sandbox.list",
+    "/policy/settings-types.list",
     "/policy/shared/credentials.list",
     "/policy/shared/exfil-hosts.list",
     "/policy/shared/onchain-verbs.list",

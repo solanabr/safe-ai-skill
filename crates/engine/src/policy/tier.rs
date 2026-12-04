@@ -557,16 +557,62 @@ pub fn kit_hints(root: &Path) -> Result<Vec<RawHint>, String> {
     kit_hints_from(&text).ok_or_else(unusable)
 }
 
+/// What the kit's `.claude/security.json` declares for a project.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KitDeclared {
+    /// The declared tier (`tier`, else `declared.tier`); `None` when the file cannot be used or
+    /// names no known tier.
+    pub tier: Option<Tier>,
+}
+
+/// The kit's declaration for the project at `root`; `None` when it has no such file, so is not
+/// a kit project.
+pub fn kit_declared(root: &Path) -> Option<KitDeclared> {
+    std::fs::symlink_metadata(root.join(KIT_SECURITY)).ok()?;
+    let hints = kit_hints(root).unwrap_or_default();
+    let field = |name: &str| hints.iter().find(|h| h.field == name).and_then(|h| h.tier);
+    Some(KitDeclared {
+        tier: field("tier").or_else(|| field("declared.tier")),
+    })
+}
+
+/// A tier word as the kit's `security.json` spells it: a tier name, or `maintainer`, the kit
+/// maintainers' own tier before it became `relaxed` with `"maintainer": true`.
+fn kit_word(word: &str) -> Option<Tier> {
+    if word.trim().eq_ignore_ascii_case("maintainer") {
+        return Some(Tier::Relaxed);
+    }
+    Tier::parse(word)
+}
+
 /// The UTF-8 text of `path` when it is at most `max` bytes, read with a bound (the file may
 /// grow after a size check); `None` otherwise.
 pub(crate) fn read_bounded(path: &Path, max: u64) -> Option<String> {
     use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
+    let file = open_regular(path).ok()?;
     let mut text = String::new();
     file.take(max.saturating_add(1))
         .read_to_string(&mut text)
         .ok()?;
     (u64::try_from(text.len()).ok()? <= max).then_some(text)
+}
+
+/// Open the regular file `path`, links followed, for reading. Anything else there is an error, a
+/// named pipe included: a plain open would wait for a writer, and the hook with it.
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(std::io::ErrorKind::InvalidInput.into())
+    }
 }
 
 /// The hints in a kit `security.json` body; `None` when it is not a JSON object.
@@ -591,7 +637,7 @@ pub fn kit_hints_from(text: &str) -> Option<Vec<RawHint>> {
                 let v = v.filter(|v| !v.is_null())?;
                 Some(RawHint {
                     field,
-                    tier: v.as_str().and_then(Tier::parse),
+                    tier: v.as_str().and_then(kit_word),
                 })
             })
             .collect(),

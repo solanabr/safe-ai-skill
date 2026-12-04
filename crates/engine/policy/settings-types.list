@@ -1,0 +1,223 @@
+# The types Claude Code takes for its settings, for the guard of the sandbox block: one value of
+# another type makes it ignore the whole file, the block included (src/firewall/client.rs).
+#
+# Read off `claude doctor` of 2.1.330, which names every value it rejects, for the settings in the
+# published schema (https://json.schemastore.org/claude-code-settings.json) and in the client's own.
+# Left out: settings whose wrong values are skipped on their own, rules about more than one setting,
+# and `hooks` (src/firewall/client/hooks.rs).
+#
+# `[type]` sections, then setting names; `a[]` is each entry of the list `a`, `a.*` each value in the
+# object `a`.
+#
+# - `a|b`: either; `a?`: or null; `=a|b`: one of these words; `~a|b`: if it is a word, one of these.
+# - `strings`, `objects`: a list of them; `{a}`: an object with such values; `object+a+b`: one with
+#   these settings in it, and `objects+a+b` a list of such.
+# - `text`: a string that is not empty; `variable`: the name of one in the environment; `time`:
+#   `HH:MM`, of 24 hours; `source`: where a marketplace comes from.
+# - `integer`: a whole number, `whole` one from 0, `positive` one from 1; `rate` and `fraction`: a
+#   number from 0 and above 0, up to 1.
+
+[boolean]
+agentPushNotifEnabled allowAllClaudeAiMcps allowClaudeInChromeWithManagedMcp
+allowNestedModelAccessUnderForceLogin alwaysThinkingEnabled autoCompactEnabled autoDreamEnabled
+autoMemoryEnabled autoScrollEnabled awaySummaryEnabled axScreenReader bashEditDiffEnabled
+clawdFileProgressEnabled disableAllHooks disableReplyCheck doneMeansMerged emojiCompletionEnabled
+fastMode fileCheckpointingEnabled forceRemoteSettingsRefresh idleCompaction includeCoAuthoredBy
+includeGitInstructions inputNeededNotifEnabled precomputeCompactionEnabled prefersReducedMotion
+promptSuggestionEnabled respectGitignore respondToBashCommands showClearContextOnPlanAccept
+showMessageTimestamps showThinkingSummaries showTurnDuration spinnerTipsEnabled switchModelsOnFlag
+syntaxHighlightingDisabled terminalProgressBarEnabled terminalTitleFromRename todoFeatureEnabled
+totalTokensReminderAfterUserTurn verbose voiceEnabled wheelScrollAccelerationEnabled
+workflowKeywordTriggerEnabled wslInheritsWindowsSettings attribution.sessionUrl
+autoMode.classifyAllShell breakReminder.enabled quietHours.enabled remoteTools.allowUnattendedServing
+permissions.blockFileToolReadsOutsideWorkingDirectories
+permissions.blockReadsOutsideWorkingDirectories permissions.blockWritesOutsideWorkingDirectories
+sandbox.allowAppleEvents sandbox.allowNestedUserNamespaces sandbox.allowUnsandboxedCommands
+sandbox.autoAllowBashIfSandboxed
+sandbox.enableWeakerNestedSandbox sandbox.enableWeakerNetworkIsolation sandbox.enabled
+sandbox.failIfUnavailable statusLine.hideVimModeIndicator voice.autoSubmit voice.enabled
+sandbox.credentials.allowPlaintextInject sandbox.filesystem.allowManagedReadPathsOnly
+sandbox.filesystem.disabled sandbox.network.allowAllUnixSockets sandbox.network.allowLocalBinding
+sandbox.network.allowManagedDomainsOnly sandbox.network.strictAllowlist
+
+[boolean?]
+allowManagedHooksOnly allowManagedMcpServersOnly allowManagedPermissionRulesOnly
+autoContinueAtUsageLimit autoUploadSessions channelsEnabled disableAgentView disableArtifact
+disableBundledSkills disableClaudeAiConnectors disableCommandPluginSources disableRemoteControl
+disableSideloadFlags disableSkillShellExecution disableWindowsBashCommandSplit disableWorkflows
+enableAllProjectMcpServers enableArtifact enableWorkflows enforceAvailableModels
+fastModePerSessionOptIn isolatePeerMachines remoteControlAtStartup responseComparisonEnabled
+skipDangerousModePermissionPrompt skipWebFetchPreflight skipWorkflowUsageWarning
+syncClaudeAiPlugins syncClaudeAiSkills useAutoModeDuringPlan
+
+[string]
+$schema advisorModel agent apiKeyHelper attributionProject autoMemoryDirectory awsAuthRefresh
+awsCredentialExport claudeMd gcpAuthRefresh language minimumVersion model otelHeadersHelper
+outputStyle plansDirectory pluginTrustMessage proxyAuthHelper prUrlTemplate processWrapper
+requiredMaximumVersion requiredMinimumVersion timeFormat timeZone attribution.commit attribution.pr
+breakReminder.message fileSuggestion.command remote.defaultEnvironmentId statusLine.command
+sandbox.ripgrep.command allowedChannelPlugins[].marketplace allowedChannelPlugins[].plugin
+sshConfigs[].id sshConfigs[].name sshConfigs[].sshHost sshConfigs[].sshIdentityFile
+sshConfigs[].startDirectory
+
+[text]
+sandbox.credentials.files[].path sandbox.network.tlsTerminate.caCertPath
+sandbox.network.tlsTerminate.caKeyPath
+
+[variable]
+sandbox.credentials.awsPairs[].accessKeyIdVar sandbox.credentials.awsPairs[].secretAccessKeyVar
+sandbox.credentials.awsPairs[].sessionTokenVar sandbox.credentials.envVars[].name
+
+[strings]
+allowedHttpHookUrls availableModels claudeMdExcludes companyAnnouncements fallbackModel
+httpHookAllowedEnvVars pluginSuggestionMarketplaces autoMode.allow autoMode.environment
+autoMode.hard_deny autoMode.soft_deny permissions.additionalDirectories sandbox.excludedCommands
+spinnerVerbs.verbs worktree.sparsePaths worktree.symlinkDirectories sandbox.filesystem.allowRead
+sandbox.filesystem.allowWrite sandbox.filesystem.denyRead sandbox.filesystem.denyWrite
+sandbox.network.allowMachLookup sandbox.network.allowUnixSockets sandbox.network.allowedDomains
+sandbox.network.deniedDomains sandbox.ripgrep.args
+
+[string|strings]
+disabledMcpjsonServers enabledMcpjsonServers forceLoginOrgUUID
+
+[number]
+statusLine.padding sandbox.network.httpProxyPort sandbox.network.socksProxyPort
+
+[integer]
+sshConfigs[].sshPort
+
+[whole]
+desktopSessionCleanupPeriodDays
+
+[positive]
+cleanupPeriodDays skillListingMaxDescChars totalTokensReminderBudget
+breakReminder.breakThresholdMinutes breakReminder.intervalMinutes
+
+[rate]
+feedbackSurveyRate
+
+[fraction]
+skillListingBudgetFraction
+
+[time]
+quietHours.end quietHours.start
+
+[list]
+permissions.allow permissions.ask permissions.deny
+
+[objects+marketplace+plugin]
+allowedChannelPlugins
+
+[objects+id+name+sshHost]
+sshConfigs
+
+[objects+accessKeyIdVar+secretAccessKeyVar]
+sandbox.credentials.awsPairs
+
+[objects+name+mode]
+sandbox.credentials.envVars
+
+[objects+path+mode]
+sandbox.credentials.files
+
+[objects?]
+allowedMarketplaces blockedMarketplaces strictKnownMarketplaces
+
+[source]
+allowedMarketplaces[] strictKnownMarketplaces[]
+
+[source|pluginDirectory]
+blockedMarketplaces[]
+
+[~url|github|git|npm|file|directory|skills-dir|hostPattern|pathPattern|settings]
+additionalMarketplaces.*.source.source extraKnownMarketplaces.*.source.source
+
+[object]
+autoMode breakReminder env permissions quietHours remote remoteTools sandbox voice worktree
+pluginConfigs.*.options sandbox.credentials sandbox.filesystem sandbox.network sandbox.windows
+sandbox.credentials.sigv4 sandbox.network.tlsTerminate
+
+[object+type+command]
+fileSuggestion statusLine
+
+[object+mode+verbs]
+spinnerVerbs
+
+[object+command]
+sandbox.ripgrep
+
+[boolean|object]
+attribution
+
+[{string}]
+modelOverrides
+
+[{boolean|strings}]
+enabledPlugins
+
+[{=on|name-only|user-invocable-only|off}]
+skillOverrides
+
+[{object}]
+pluginConfigs pluginConfigs.*.mcpServers
+
+[{strings}]
+sandbox.ignoreViolations
+
+[string|number|boolean|strings]
+pluginConfigs.*.mcpServers.*.* pluginConfigs.*.options.*
+
+[=latest|stable|rc]
+autoUpdatesChannel
+
+[=first-wins|merge]
+managedSourcesBehavior parentSettingsBehavior
+
+[=transient|ask]
+daemonColdStart
+
+[=notify|quiet|off?]
+feedbackDrafts
+
+[=off|infinite|fixed|countdown|padded-countdown]
+totalTokensReminder
+
+[=bash|powershell]
+defaultShell
+
+[=disable?]
+disableAutoMode disableDeepLinkRegistration
+
+[=default|fullscreen]
+tui
+
+[=unrestricted|small|medium|large]
+workflowSizeGuideline
+
+[=acceptEdits|auto|bypassPermissions|default|dontAsk|manual|plan]
+permissions.defaultMode
+
+[=disable]
+permissions.disableAutoMode permissions.disableBypassPermissionsMode
+
+[=command]
+fileSuggestion.type statusLine.type
+
+[=append|replace]
+spinnerVerbs.mode
+
+[=fresh|head]
+worktree.baseRef
+
+[=hold|tap]
+voice.mode
+
+[=sandboxuser|mxc]
+sandbox.windows.backend
+
+[=deny|mask]
+sandbox.credentials.envVars[].mode sandbox.credentials.files[].mode
+
+[=deny|passthrough]
+sandbox.credentials.sigv4.presigned sandbox.credentials.sigv4.sigv4a
+sandbox.credentials.sigv4.streaming

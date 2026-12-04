@@ -21,6 +21,7 @@ use safe_ai_skill::audit::{self, AuditEntry};
 use safe_ai_skill::confirm::{self, PendingKind};
 use safe_ai_skill::context::Context;
 use safe_ai_skill::datadir::{self, DataDir};
+use safe_ai_skill::firewall::{self, guard::Loss, sync};
 use safe_ai_skill::gate::Verdict;
 use safe_ai_skill::gate::{GateMeta, Scope};
 use safe_ai_skill::gates::shellcmd::{self, strictest};
@@ -33,7 +34,7 @@ use safe_ai_skill::statefile::Loaded;
 use safe_ai_skill::tierstate::{self, Plan};
 use safe_ai_skill::{
     adapt, adapt_opencode, grants, headless, migrate, notice, platform, promptguard, redact,
-    registry, relax, sandbox, session, verify,
+    registry, relax, sandbox, session, told, verify,
 };
 
 mod help;
@@ -157,6 +158,7 @@ const SUBCOMMANDS: &[(&str, Handler)] = &[
     ("gate-mcp", |_| cmd_gate_mcp()),
     ("gate-webfetch", |_| cmd_gate_webfetch()),
     ("gate-config", |_| cmd_gate_config()),
+    ("firewall-sync", |_| cmd_firewall_sync()),
     ("gate-permission", |_| cmd_gate_permission()),
     ("session-end", |_| cmd_session_end()),
     ("gate-tamper", |_| cmd_gate_tamper()),
@@ -357,10 +359,13 @@ fn cmd_version() -> ExitCode {
 }
 
 /// The plugin data dir for a CLI command run from the user's terminal: the hooks' dir
-/// ([`datadir::data_dir_with_cwd`]). When it can't be found, prints the guidance (JSON on
-/// stdout, a line on stderr) and returns `None`; state is never put anywhere else.
+/// ([`datadir::data_dir_with_cwd`]). When it can't be found, or Claude Code's sandbox keeps the command
+/// from it, prints the guidance (JSON on stdout, a line on stderr) and returns `None`; state is never
+/// put anywhere else.
 fn cli_state_dir(command: &str, cwd: &Path) -> Option<DataDir> {
-    match datadir::data_dir_with_cwd(Some(cwd)) {
+    let dir = datadir::data_dir_with_cwd(Some(cwd))
+        .and_then(|dir| safe_ai_skill::statefile::check_readable(&dir.path).map(|()| dir));
+    match dir {
         Ok(dir) => Some(dir),
         Err(e) => {
             let e = format!("safe-ai-skill: {e}");
@@ -937,17 +942,119 @@ fn cmd_gate_webfetch() -> ExitCode {
 
 /// `ConfigChange`: block a settings change that turns protection off. The answer is a
 /// top-level `decision: "block"`; Claude Code ignores a block on `policy_settings`.
+///
+/// A block only keeps the change out of the running session: what the change took out of
+/// safe-ai-skill's sandbox block is put back in the file. Claude Code shows nobody any of this, so
+/// the next hook that is shown tells the user ([`told`]), in every session that reads the file.
 fn cmd_gate_config() -> ExitCode {
-    let (raw, _) = read_input();
+    use safe_ai_skill::gates::configchange::{decide, sessions_with};
+    let (raw, parsed) = read_input();
     let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&raw) else {
         return ExitCode::SUCCESS;
     };
-    if let Some(Verdict::Deny(reason)) = safe_ai_skill::gates::configchange::decide(&payload) {
-        let _ = io::emit_value(Some(
-            serde_json::json!({ "decision": "block", "reason": reason }),
-        ));
+    let Some(blocked) = decide(&payload) else {
+        return ExitCode::SUCCESS;
+    };
+    let input = parsed.unwrap_or_default();
+    let cwd = cwd_of(&input);
+    let dir = state_dir(&cwd);
+    let session = input.session_id.as_deref();
+    let mut left = Some(blocked.kept_out());
+    if let Some(loss) = &blocked.loss {
+        let event = sync::Event::SettingsChanged;
+        let healed = firewall_sync(&cwd, &dir, event, None, Some(loss)).unwrap_or_default();
+        let text = match healed.applied {
+            Some(_) => blocked.undone(),
+            None => healed.notes.join("\n"),
+        };
+        let sessions = sessions_with(&dir, session, Some(&loss.settings));
+        told::leave(&dir, &sessions, &text, now_secs());
+        left = decide(&payload).map(|b| b.kept_out());
+    }
+    if let Some(text) = left {
+        let sessions = sessions_with(&dir, session, None);
+        told::leave(&dir, &sessions, &text, now_secs());
+    }
+    let _ = io::emit_value(Some(serde_json::json!({
+        "decision": "block",
+        "reason": blocked.reason,
+    })));
+    ExitCode::SUCCESS
+}
+
+/// `firewall-sync`: the `FileChanged` hook. The kit's tier file or a pack changed, so bring the
+/// project's sandbox block in line with it ([`sync`]). Claude Code shows the message as a brief
+/// notification, so it never carries a confirmation code: the user's next prompt shows that.
+fn cmd_firewall_sync() -> ExitCode {
+    let (raw, parsed) = read_input();
+    let Ok(input) = parsed else {
+        return ExitCode::SUCCESS;
+    };
+    let file = serde_json::from_slice::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| Some(PathBuf::from(v.get("file_path")?.as_str()?)));
+    let cwd = cwd_of(&input);
+    let watched = file.is_some_and(|f| {
+        let home = datadir::passwd_home();
+        sync::is_watched(&tier::session_dir(&cwd), home.as_deref(), &f)
+    });
+    if input.hook_event_name.as_deref() != Some("FileChanged") || !watched {
+        return ExitCode::SUCCESS;
+    }
+    let session = hook_session(&input);
+    let out = firewall_sync(
+        &cwd,
+        &state_dir(&cwd),
+        sync::Event::FileChanged,
+        session.as_deref(),
+        None,
+    );
+    if let Some(out) = out.filter(|o| !o.notes.is_empty()) {
+        print_json(&serde_json::json!({ "systemMessage": out.notes.join("\n") }));
     }
     ExitCode::SUCCESS
+}
+
+/// Run the sandbox sync for a hook in `cwd` ([`sync::run`]), with what a settings change took out of
+/// the block when that is why. `None` under another client, which has a sandbox of its own.
+fn firewall_sync(
+    cwd: &Path,
+    dir: &DataDir,
+    event: sync::Event,
+    session: Option<&str>,
+    loss: Option<&Loss>,
+) -> Option<sync::Outcome> {
+    if adapt::is_foreign() {
+        return None;
+    }
+    let start = tier::session_dir(cwd);
+    let root = tier::project_root(&start);
+    let home = datadir::passwd_home();
+    let holder = firewall::target::locate(&start, home.as_deref()).dir;
+    let asked = firewall::asked_at(dir, &start, home.as_deref());
+    let out = sync::run(&sync::Input {
+        ctx: firewall::Ctx {
+            dir,
+            cwd: &start,
+            effective: asked.tier(),
+            home: home.as_deref(),
+            now: now_secs(),
+        },
+        asked,
+        option: sync::SandboxOption::parse(std::env::var(sync::OPTION_ENV).ok().as_deref()),
+        event,
+        session,
+        sandbox_os: sandbox::os_has_sandbox(),
+        missing: sandbox::missing_dependencies(),
+        declared: sandbox::declared_in_any(&[&start, &root, &holder]),
+        interactive: &|| headless::session_check() == headless::SessionCheck::Interactive,
+        loss,
+    });
+    if let Some(tier) = out.applied {
+        let summary = format!("firewall {} (hook)", tier.label());
+        audit_event(&dir.path, "tier_set", "firewall", &summary);
+    }
+    Some(out)
 }
 
 /// `PermissionRequest`: deny a hard-guarded call nobody would approve ([`permreq`]); never
@@ -1000,10 +1107,21 @@ fn cmd_gate_permission() -> ExitCode {
 /// Code discards SessionEnd output, so nothing is printed and it always exits 0.
 fn cmd_session_end() -> ExitCode {
     let (raw, parsed) = read_input();
-    let cwd = cwd_of(&parsed.unwrap_or_default());
+    let input = parsed.unwrap_or_default();
+    let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
     let _ = safe_ai_skill::report::session_end(&dir, &raw, now_secs());
+    // After these the same process goes on with another session.
+    if matches!(input.reason.as_deref(), Some("clear" | "resume")) {
+        let ended = safe_ai_skill::gates::configchange::session_key(input.session_id.as_deref());
+        told::hand_over(&dir, &ended, &next_in(&cwd), now_secs());
+    }
     ExitCode::SUCCESS
+}
+
+/// What waits for the user in [`told`] while one session has ended and the next has not begun.
+fn next_in(cwd: &Path) -> String {
+    format!("next in {}", tier::session_dir(cwd).display())
 }
 
 fn cmd_gate_skill() -> ExitCode {
@@ -1387,23 +1505,37 @@ fn cmd_prompt_guard() -> ExitCode {
     let now = now_secs();
     let session = hook_session(&input);
     let outcome = relax::confirm_prompt(&dir, user_prompt, now, session.as_deref());
-    // Codes for requests made outside a Bash tool call (a terminal, `!` mode): shown to the
-    // user only, in the systemMessage, ahead of the outcome.
-    let codes = relax::announce(&dir, now, session.as_deref());
-    let mut out = match (outcome, &codes) {
-        (Some(o), _) => o.hook_output(),
-        (None, Some(_)) => serde_json::json!({}),
-        (None, None) => return ExitCode::SUCCESS,
-    };
-    if let (Some(codes), Some(map)) = (codes, out.as_object_mut()) {
-        let msg = match map.get("systemMessage").and_then(|m| m.as_str()) {
-            Some(prev) => confirm::announcement_first(&codes, prev),
-            None => codes,
-        };
-        map.insert("systemMessage".to_string(), serde_json::Value::String(msg));
+    let mut out = outcome.map_or_else(|| serde_json::json!({}), |o| o.hook_output());
+    let answer = out["systemMessage"].as_str().map(str::to_string);
+    if let Some(message) = for_the_user(&dir, now, session.as_deref(), answer) {
+        out["systemMessage"] = serde_json::Value::String(message);
     }
-    print_json(&out);
+    if out.as_object().is_some_and(|fields| !fields.is_empty()) {
+        print_json(&out);
+    }
     ExitCode::SUCCESS
+}
+
+/// The `systemMessage` of a hook Claude Code shows the user of `session`, and only them: the codes of
+/// requests made since the last one (from a terminal, in `!` mode, by a hook), then its own
+/// `message`, then what a hook nobody sees left for them ([`told`]).
+fn for_the_user(
+    dir: &DataDir,
+    now: u64,
+    session: Option<&str>,
+    message: Option<String>,
+) -> Option<String> {
+    let codes = relax::announce(dir, now, session);
+    let key = safe_ai_skill::gates::configchange::session_key(session);
+    let rest: Vec<String> = message
+        .into_iter()
+        .chain(told::take(dir, &key, now))
+        .collect();
+    let rest = rest.join("\n");
+    match codes {
+        Some(codes) => Some(confirm::announcement_first(&codes, &rest)),
+        None => (!rest.is_empty()).then_some(rest),
+    }
 }
 
 /// The Claude Code session a hook runs in: the payload's `session_id`, else
@@ -1418,9 +1550,9 @@ fn hook_session(input: &HookInput) -> Option<String> {
 }
 
 /// `pending-notice` — the PostToolUse hook on Bash: show the user, in `systemMessage` only (never
-/// `additionalContext`), the codes of requests a Bash call just made, each once. Anything but a
-/// PostToolUse/Bash payload gets nothing, and neither does a subagent's: Claude Code shows the user no
-/// message of its hooks, so the code waits for the main conversation.
+/// `additionalContext`), the codes of requests a Bash call just made and what a hook nobody sees left
+/// for them, each once. Anything but a PostToolUse/Bash payload gets nothing, and neither does a
+/// subagent's: Claude Code shows the user no message of its hooks.
 fn cmd_pending_notice() -> ExitCode {
     let Ok(input) = read_input().1 else {
         return ExitCode::SUCCESS;
@@ -1432,8 +1564,9 @@ fn cmd_pending_notice() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let dir = state_dir(&cwd_of(&input));
-    if let Some(codes) = relax::announce(&dir, now_secs(), hook_session(&input).as_deref()) {
-        print_json(&serde_json::json!({ "systemMessage": codes }));
+    let session = hook_session(&input);
+    if let Some(message) = for_the_user(&dir, now_secs(), session.as_deref(), None) {
+        print_json(&serde_json::json!({ "systemMessage": message }));
     }
     ExitCode::SUCCESS
 }
@@ -1619,14 +1752,6 @@ fn cmd_verify_session() -> ExitCode {
     let dir = state_dir(&cwd);
     let plugin_data = dir.path.clone();
     let now = now_secs();
-    // The disabling switches the settings files already hold, before the agent acts, so one
-    // the user set does not make `gate-config` block every later edit of its file.
-    safe_ai_skill::gates::configchange::record_baseline(
-        Some(&cwd),
-        &safe_ai_skill::gates::tamper::ConfigHomes::from_env(),
-        &dir,
-    );
-
     // 1.0 state is migrated once, before anything creates the state key; then the spend
     // ledger is started (or repaired), which creates the key on a first run.
     let mut migrated = migrate::run(&dir, now);
@@ -1708,22 +1833,14 @@ fn cmd_verify_session() -> ExitCode {
             };
         }
     }
-    // The firewall block: re-applied when this engine ships a newer rule set or the declared
-    // tier rose (never lowered), then any drift between declared and enforced.
-    if !adapt::is_foreign() {
-        let home = datadir::passwd_home();
-        let fw = safe_ai_skill::firewall::Ctx {
-            dir: &dir,
-            cwd: &cwd,
-            effective: resolution.tier,
-            home: home.as_deref(),
-            now,
-        };
-        let fw_notes = [
-            safe_ai_skill::firewall::session_resync(&fw),
-            safe_ai_skill::firewall::session_note(&fw),
-        ];
-        for text in fw_notes.into_iter().flatten() {
+    // The sandbox block: turned on in a kit project, kept in line with the project's tier and
+    // completed when entries went missing, else offered; then any drift that is left.
+    let event = match input.source.as_deref() {
+        Some("startup") => sync::Event::Startup,
+        _ => sync::Event::Resumed,
+    };
+    if let Some(fw) = firewall_sync(&cwd, &dir, event, hook_session(&input).as_deref(), None) {
+        for text in fw.notes {
             for field in [&mut res.system_message, &mut res.additional_context] {
                 if !field.is_empty() {
                     field.push('\n');
@@ -1731,7 +1848,24 @@ fn cmd_verify_session() -> ExitCode {
                 field.push_str(&text);
             }
         }
+        // The offer is the user's to take up, so only they see it.
+        if let Some(offer) = fw.offer {
+            if !res.system_message.is_empty() {
+                res.system_message.push('\n');
+            }
+            res.system_message.push_str(&offer);
+        }
+        res.watch_paths = fw.watch;
     }
+    // The disabling switches the settings files hold, before the agent acts and as the sync leaves
+    // them, so one the user set does not make `gate-config` block every later change.
+    safe_ai_skill::gates::configchange::record_baseline(
+        input.session_id.as_deref(),
+        input.source.as_deref().unwrap_or("startup"),
+        Some(&cwd),
+        &tamper::ConfigHomes::from_env(),
+        &dir,
+    );
     // Then install and platform notices (duplicate install, old Claude Code, Windows scope).
     for text in notices {
         for field in [&mut res.system_message, &mut res.additional_context] {
@@ -1739,6 +1873,17 @@ fn cmd_verify_session() -> ExitCode {
                 field.push('\n');
             }
             field.push_str(&text);
+        }
+    }
+    // What waited for this session, or for the one whose place it took.
+    if event != sync::Event::Startup {
+        let own = safe_ai_skill::gates::configchange::session_key(input.session_id.as_deref());
+        let waited = [own, next_in(&cwd)].map(|key| told::take(&dir, &key, now));
+        for text in waited.into_iter().flatten() {
+            if !res.system_message.is_empty() {
+                res.system_message.push('\n');
+            }
+            res.system_message.push_str(&text);
         }
     }
     // Key hygiene: the remedy (untrack, chmod) is the user's to run, so only they see it.
@@ -1771,12 +1916,12 @@ fn cmd_verify_session() -> ExitCode {
 
     // Confirmation codes (1.0 grants kept as requests, requests made from a terminal): the
     // user's systemMessage only, ahead of the report, which is shortened to keep the message
-    // bounded. The clock is read again so the requests the migration above just made are
-    // announced. Never under Codex: a code is confirmed through Claude Code's UserPromptSubmit
-    // hook, and announcing it here would only spend it. Nor when a subagent is compacted, which runs
-    // this hook as well: Claude Code shows the user no message of its hooks. Nor after `--continue`,
-    // `/resume` and `/branch`, where it (2.1.330) shows none that comes with `additionalContext`: the
-    // next prompt brings the code.
+    // bounded. The clock is read again so the requests the migration and the sandbox sync above
+    // just made are announced. Never under Codex: a code is confirmed through Claude Code's
+    // UserPromptSubmit hook, and announcing it here would only spend it. Nor when a subagent is
+    // compacted, which runs this hook as well: Claude Code shows the user no message of its hooks. Nor
+    // after `--continue`, `/resume` and `/branch`, where it (2.1.330) shows none that comes with
+    // `additionalContext`: the next prompt brings the code.
     let unseen =
         input.agent_id.is_some() || matches!(input.source.as_deref(), Some("resume" | "fork"));
     if !adapt::is_codex() && !unseen {
@@ -2616,12 +2761,18 @@ fn cmd_session(rest: &[String]) -> ExitCode {
                 .and_then(|i| rest.get(i + 1))
                 .and_then(|v| v.parse::<f64>().ok())
                 .unwrap_or(0.0);
-            session::init(cap, &dir).unwrap_or_default()
+            session::init(cap, &dir)
         }
-        _ => session::status(&dir).unwrap_or_default(),
+        _ => session::status(&dir),
     };
-    print_json(&serde_json::json!({ "command": "session", "action": action, "result": result }));
-    ExitCode::SUCCESS
+    match result {
+        Ok(result) => {
+            let out = serde_json::json!({"command": "session", "action": action, "result": result});
+            print_json(&out);
+            ExitCode::SUCCESS
+        }
+        Err(e) => cli_error("session", &e.to_string()),
+    }
 }
 
 /// A CLI argument error: JSON on stdout, exit 1.
@@ -2837,7 +2988,7 @@ fn cmd_tier(rest: &[String]) -> ExitCode {
 /// permission block safe-ai-skill owns in `.claude/settings.local.json`. Raising applies at
 /// once; lowering is parked for the user's whole-prompt confirmation, like `tier`.
 fn cmd_firewall(rest: &[String]) -> ExitCode {
-    let cmd = match safe_ai_skill::firewall::parse_args(rest) {
+    let cmd = match firewall::parse_args(rest) {
         Ok(c) => c,
         Err(e) => return cli_error("firewall", &e),
     };
@@ -2845,17 +2996,16 @@ fn cmd_firewall(rest: &[String]) -> ExitCode {
     let Some(dir) = cli_state_dir("firewall", &cwd) else {
         return ExitCode::FAILURE;
     };
-    let (_, resolution) = load_runtime(&cwd, &dir);
     let home = datadir::passwd_home();
-    let ctx = safe_ai_skill::firewall::Ctx {
+    let ctx = firewall::Ctx {
         dir: &dir,
         cwd: &cwd,
-        effective: resolution.tier,
+        effective: firewall::asked_at(&dir, &cwd, home.as_deref()).tier(),
         home: home.as_deref(),
         now: now_secs(),
     };
-    match safe_ai_skill::firewall::run(&cmd, &ctx) {
-        safe_ai_skill::firewall::Outcome::Ok(v) => {
+    match firewall::run(&cmd, &ctx) {
+        firewall::Outcome::Ok(v) => {
             if v["status"] == "applied" {
                 let summary = format!("firewall {}", v["tier"].as_str().unwrap_or("?"));
                 audit_event(&dir.path, "tier_set", "firewall", &summary);
@@ -2863,14 +3013,14 @@ fn cmd_firewall(rest: &[String]) -> ExitCode {
             print_json(&v);
             ExitCode::SUCCESS
         }
-        safe_ai_skill::firewall::Outcome::Drift(v) => {
+        firewall::Outcome::Drift(v) => {
             print_json(&v);
             ExitCode::FAILURE
         }
-        safe_ai_skill::firewall::Outcome::Park { summary, payload } => {
+        firewall::Outcome::Park { summary, payload } => {
             park_pending("firewall", &dir, PendingKind::Firewall, &summary, payload)
         }
-        safe_ai_skill::firewall::Outcome::Error(e) => cli_error("firewall", &e),
+        firewall::Outcome::Error(e) => cli_error("firewall", &e),
     }
 }
 

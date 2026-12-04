@@ -13,8 +13,10 @@ use std::sync::LazyLock;
 
 use serde_json::Value;
 
+use crate::firewall;
 use crate::gates::credpaths;
 use crate::lists::SbTier;
+use crate::policy::tier::Tier;
 
 /// Globs recommended for `sandbox.filesystem.denyRead` beyond the credential stores: the
 /// hard-deny and env classes. `~/.config/solana/*.json` (not `**`) keeps `cli/config.yml`
@@ -65,12 +67,8 @@ pub static MEDIUM_DENY_READ: LazyLock<Vec<String>> = LazyLock::new(|| {
 
 /// Settings files read, in Claude Code's precedence order (lowest first).
 fn settings_files(home: Option<&Path>, cwd: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    if let Some(home) = home {
-        files.push(home.join(".claude/settings.json"));
-    }
-    files.push(cwd.join(".claude/settings.json"));
-    files.push(cwd.join(".claude/settings.local.json"));
+    let mut files = crate::sandbox::settings_files_with(cwd, None, home.map(Path::to_path_buf));
+    files.reverse();
     files
 }
 
@@ -95,19 +93,59 @@ fn read_state(files: &[PathBuf]) -> SandboxState {
         if let Some(on) = sandbox["enabled"].as_bool() {
             state.enabled = Some((file.clone(), on));
         }
-        if let Some(list) = sandbox["filesystem"]["denyRead"].as_array() {
-            state
-                .deny_read
-                .extend(list.iter().filter_map(Value::as_str).map(str::to_string));
+        let list = sandbox["filesystem"]["denyRead"].as_array();
+        for glob in list.into_iter().flatten().filter_map(Value::as_str) {
+            // Two of the files may be one under two names.
+            if !state.deny_read.iter().any(|d| d == glob) {
+                state.deny_read.push(glob.to_string());
+            }
         }
     }
     state
 }
 
+/// The sandbox block safe-ai-skill keeps up in the project at `cwd`: its tier, and what is in the way of
+/// it. `Err` when that cannot be read here.
+fn kept_up(cwd: &Path) -> Result<Option<(Tier, Vec<String>)>, String> {
+    let Ok(dir) = crate::datadir::data_dir_with_cwd(Some(cwd)) else {
+        return Ok(None);
+    };
+    crate::statefile::check_readable(&dir.path).map_err(|e| e.to_string())?;
+    let home = crate::datadir::passwd_home();
+    let report = firewall::check(&firewall::Ctx {
+        dir: &dir,
+        cwd,
+        effective: firewall::asked_at(&dir, cwd, home.as_deref()).tier(),
+        home: home.as_deref(),
+        now: 0,
+    });
+    let tier = report.enforced.map_or(Tier::Off, |record| record.tier);
+    let wrong = report.drift.into_iter().map(|d| d.message).collect();
+    Ok((tier != Tier::Off).then_some((tier, wrong)))
+}
+
 /// The doctor report text for `home` / `cwd`.
 pub fn report(home: Option<&Path>, cwd: &Path) -> String {
     let state = read_state(&settings_files(home, cwd));
+    let enabled = matches!(state.enabled, Some((_, true)));
     let mut out = String::from("safe-ai-skill doctor\n\nsecrets:\n");
+    let kept_up = kept_up(cwd);
+    let about: Vec<String> = match &kept_up {
+        Ok(None) => Vec::new(),
+        Ok(Some((tier, wrong))) => {
+            let kept = format!("kept up by safe-ai-skill at tier {}", tier.label());
+            match wrong.is_empty() {
+                true => vec![format!("{kept}, see `safe-ai-skill firewall show`")],
+                false => wrong.iter().map(|w| format!("{kept}, but {w}")).collect(),
+            }
+        }
+        Err(e) => vec![e.clone()],
+    };
+    for line in about {
+        out.push_str(&format!("  sandbox: {line}\n"));
+    }
+    // One that is kept up has the rules of its tier.
+    let by_hand = matches!(kept_up, Ok(None));
     match &state.enabled {
         Some((file, true)) => {
             out.push_str(&format!("  sandbox: enabled ({})\n", file.display()));
@@ -117,26 +155,32 @@ pub fn report(home: Option<&Path>, cwd: &Path) -> String {
             file.display()
         )),
         None => out.push_str(
-            "  sandbox: not enabled. The hooks stop a careless or prompt-injected model; only the sandbox stops a command that reads secrets some other way.\n",
+            "  sandbox: not enabled. The hooks stop a careless or prompt-injected model; only the sandbox stops a command that reads secrets some other way. `safe-ai-skill firewall apply` turns it on for this project.\n",
         ),
+    }
+    if let Some(missing) = crate::sandbox::missing_dependencies() {
+        out.push_str(&format!(
+            "  sandbox: it cannot run on this machine without {} (install: {})\n",
+            missing.packages.join(" and "),
+            missing.install
+        ));
     }
     let missing: Vec<&str> = RECOMMENDED_DENY_READ
         .iter()
         .map(String::as_str)
-        .filter(|g| !state.deny_read.iter().any(|d| d == g))
+        .filter(|g| by_hand && !state.deny_read.iter().any(|d| d == g))
         .collect();
-    if missing.is_empty() {
-        out.push_str("  sandbox.filesystem.denyRead: all recommended globs present\n");
-    } else {
+    if !missing.is_empty() {
         out.push_str(&format!(
             "  sandbox.filesystem.denyRead: {} of {} recommended globs missing: {}\n",
             missing.len(),
             RECOMMENDED_DENY_READ.len(),
             missing.join(", ")
         ));
+    } else if by_hand {
+        out.push_str("  sandbox.filesystem.denyRead: all recommended globs present\n");
     }
-    let enabled = matches!(state.enabled, Some((_, true)));
-    if !enabled || !missing.is_empty() {
+    if by_hand && (!enabled || !missing.is_empty()) {
         // A relocated `$CLAUDE_CONFIG_DIR` keeps its login file under that path.
         let mut deny_read: Vec<String> = RECOMMENDED_DENY_READ.clone();
         deny_read.extend(credpaths::config_dir_deny_read(SbTier::Relaxed));
@@ -155,7 +199,7 @@ pub fn report(home: Option<&Path>, cwd: &Path) -> String {
     out.push_str(
         "\nenv files: project `.env`/`.env.*` follow the tier (raw reads open at off, relaxed and medium and denied at high; writes denied at medium); `safe-ai-skill tier --env-read deny` denies the raw reads at every tier. Other env files (`.envrc`, `*.env`, `.dev.vars`, env files outside the project) stay read-denied. `safe-ai-skill env keys|set|unset` work at every tier.\n",
     );
-    if !MEDIUM_DENY_READ.is_empty() {
+    if by_hand && !MEDIUM_DENY_READ.is_empty() {
         out.push_str(&format!(
             "\nadd for a Medium or High sandbox (host tokens: denying them also stops subprocess `gh`, `npm install` from a private registry, `git push` over a credential file, `docker pull`, and cargo/pypi/gem publish from reading their own login): {}\n",
             MEDIUM_DENY_READ.join(", ")
