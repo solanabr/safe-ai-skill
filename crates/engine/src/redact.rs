@@ -66,9 +66,12 @@ enum EnvLines {
     /// templates ([`reads_only_templates`]).
     Off,
     /// Every secret-named value: the output of an env dump, an env-file read or a command that
-    /// cannot be read ([`bash_prints_environment`]), and tool output Claude Code saved to disk,
-    /// read by Read or Grep ([`is_saved_tool_output`]) or by an MCP call that names it.
+    /// cannot be read ([`bash_prints_environment`]), and the Solana CLI's config.
     Dump,
+    /// Tool output Claude Code saved to disk, read by Read or Grep ([`is_saved_tool_output`]), by a command
+    /// or by an MCP call that names it: the first for names in upper case, as an environment has them, and
+    /// the next for all others.
+    Saved,
     /// The secrets themselves, not the code, the settings and the words around them
     /// ([`Source::Output`]): other Bash output, where `cat`, `sed`, `grep` and `git diff` print
     /// constants, seeds and assignments.
@@ -118,8 +121,8 @@ pub fn markers(text: &str) -> Vec<std::ops::Range<usize>> {
 /// [`scrub_env_lines`], so an allowed env dump (`printenv`, `env`, `set`, `export -p`,
 /// `declare -p`) reaches the model with its secret-named values blanked; in other Bash output the
 /// secret itself is blanked, not the code around it ([`EnvLines::Output`]). A Read, Grep or MCP call on tool
-/// output Claude Code saved to disk gets the env dump's pass, since the file holds a tool's raw
-/// output, and so do a Read of the Solana CLI's config and a Grep in it.
+/// output Claude Code saved to disk gets a pass between the two ([`EnvLines::Saved`]), since the file holds a
+/// tool's raw output, which can be a dump. A Read of the Solana CLI's config and a Grep in it get the dump's.
 pub fn scrub_tool_response(
     input: &HookInput,
     response: &Value,
@@ -145,28 +148,31 @@ fn env_lines_for(input: &HookInput, response: &Value, cwd: &Path) -> EnvLines {
     match input.tool_name.as_deref() {
         Some("Bash") => match input.bash_command() {
             Some(command) if reads_only_templates(command, cwd) => EnvLines::Off,
-            Some(command) if !bash_prints_environment(command) => EnvLines::Output,
-            _ => EnvLines::Dump,
+            Some(command) if bash_prints_environment(command) => EnvLines::Dump,
+            Some(command) if mentions_tool_results(command) => EnvLines::Saved,
+            Some(_) => EnvLines::Output,
+            None => EnvLines::Dump,
         },
         Some("Read") => {
             let served = response
                 .get("file")
                 .and_then(|f| f.get("filePath"))
                 .and_then(Value::as_str);
-            let saved = [field("file_path"), served]
-                .into_iter()
-                .flatten()
-                .any(|p| is_saved_tool_output(p, cwd, false) || is_cli_config(p, cwd));
-            if saved {
+            let mut paths = [field("file_path"), served].into_iter().flatten();
+            if paths.clone().any(|p| is_cli_config(p, cwd)) {
                 EnvLines::Dump
+            } else if paths.any(|p| is_saved_tool_output(p, cwd, false)) {
+                EnvLines::Saved
             } else {
                 EnvLines::Off
             }
         }
         Some("Grep") => {
             let root = field("path").map_or_else(|| cwd.to_string_lossy(), Into::into);
-            if is_saved_tool_output(&root, cwd, true) || is_cli_config(&root, cwd) {
+            if is_cli_config(&root, cwd) {
                 EnvLines::Dump
+            } else if is_saved_tool_output(&root, cwd, true) {
+                EnvLines::Saved
             } else {
                 EnvLines::Off
             }
@@ -176,7 +182,7 @@ fn env_lines_for(input: &HookInput, response: &Value, cwd: &Path) -> EnvLines {
             let mut budget = MAX_ARGUMENT_STRINGS;
             match input.tool_input.as_ref() {
                 Some(args) if any_string(args, &mut budget, 0, &mentions_tool_results) => {
-                    EnvLines::Dump
+                    EnvLines::Saved
                 }
                 _ => EnvLines::Off,
             }
@@ -301,9 +307,9 @@ const ENV_CODE_MARKERS: &[&str] = &[
 /// secret-named value blanked ([`EnvLines::Dump`]): an empty command, one the parser cannot
 /// read (unbalanced, too deep, code it cannot see), an env dump word ([`ENV_DUMP_WORDS`]) as a
 /// program or argument, also in a remote command (`ssh host 'printenv | sort'`), a command of
-/// [`ENV_PRINTERS`], interpreter env access ([`ENV_CODE_MARKERS`]), a word, input redirect or
-/// `xargs -a` file naming an env file, or a path under a saved tool-output directory. Erring towards a
-/// dump only keeps plain words blanked under the name of a secret.
+/// [`ENV_PRINTERS`], interpreter env access ([`ENV_CODE_MARKERS`]), or a word, input redirect or
+/// `xargs -a` file naming an env file. Erring towards a dump only keeps plain words blanked under the
+/// name of a secret.
 fn bash_prints_environment(command: &str) -> bool {
     prints_environment(command, 0)
 }
@@ -311,7 +317,6 @@ fn bash_prints_environment(command: &str) -> bool {
 fn prints_environment(command: &str, depth: usize) -> bool {
     if depth > 4
         || command.trim().is_empty()
-        || mentions_tool_results(command)
         || command.to_ascii_lowercase().contains("environ")
         || ENV_CODE_MARKERS.iter().any(|m| command.contains(m))
     {
@@ -712,8 +717,9 @@ fn scrub_value(response: &Value, values: &[KnownValue], env_lines: EnvLines) -> 
             let after_patterns = scrub(base).or(after_values);
             let source = match env_lines {
                 EnvLines::Off => return after_patterns.map(Value::String),
-                EnvLines::Dump => Source::Environment,
-                EnvLines::Output => Source::Output,
+                EnvLines::Dump => Some(Source::Environment),
+                EnvLines::Saved => None,
+                EnvLines::Output => Some(Source::Output),
             };
             let base = after_patterns.as_deref().unwrap_or(text);
             env_line_pass(base, source)
@@ -839,18 +845,18 @@ const ENV_MARKER: &str = "***REDACTED:env***";
 /// and the credentials in URLs and connection strings, replaced by `***REDACTED:env***`, quotes kept. An
 /// empty value or one already redacted is left alone. `None` when nothing changed.
 pub fn scrub_env_lines(text: &str) -> Option<String> {
-    env_line_pass(text, Source::Environment)
+    env_line_pass(text, Some(Source::Environment))
 }
 
 /// [`scrub_env_lines`] for `source`: with [`Source::Output`], the secrets themselves, not the code, the
-/// settings and the words around them.
-fn env_line_pass(text: &str, source: Source) -> Option<String> {
+/// settings and the words around them. Without one it can be either ([`pairs::collect`]).
+fn env_line_pass(text: &str, source: Option<Source>) -> Option<String> {
     if !text.contains('=') && !text.contains(':') {
         return None;
     }
     let mut spans: Vec<(usize, usize)> = Vec::new();
     pairs::collect(text, source, &mut spans);
-    urls::collect_userinfo(text, source == Source::Output, &mut spans);
+    urls::collect_userinfo(text, source == Some(Source::Output), &mut spans);
     urls::collect_parameters(text, urls::URL, &mut spans);
     spans.retain(|(start, end)| !contains_marker(&text[*start..*end]));
     spans.sort_unstable();
@@ -2211,7 +2217,6 @@ mod tests {
             "node -e 'console.log(process.env)'",
             "python3 -c 'import os; print(os.environ)'",
             "bash -c printenv",
-            "cat ~/.claude/projects/p/s/tool-results/t.txt",
             "cat \"unterminated",
             "",
             "  ",
@@ -2430,7 +2435,12 @@ mod tests {
             "KEY-x: ***REDACTED:a***REDACTED:env******REDACTED: «redacted:}\n",
         ] {
             let value = Value::String(text.to_string());
-            for mode in [EnvLines::Off, EnvLines::Dump, EnvLines::Output] {
+            for mode in [
+                EnvLines::Off,
+                EnvLines::Dump,
+                EnvLines::Saved,
+                EnvLines::Output,
+            ] {
                 assert_eq!(scrub_value(&value, &[], mode), None, "{mode:?} {text}");
             }
         }

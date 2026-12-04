@@ -357,11 +357,13 @@ fn name_start(text: &str, line: usize) -> usize {
     at
 }
 
-/// Add the values in `text` that are secrets by their name and their looks ([`is_secret_value`]).
-pub(super) fn collect(text: &str, source: Source, spans: &mut Vec<(usize, usize)>) {
+/// Add the values in `text` that are secrets by their name and their looks ([`is_secret_value`]). Without a
+/// `source` the text can be an environment or other output. An environment has its names in upper case.
+pub(super) fn collect(text: &str, source: Option<Source>, spans: &mut Vec<(usize, usize)>) {
     let mut scan = Scan {
         text,
-        source,
+        source: source.unwrap_or(Source::Environment),
+        either: source.is_none(),
         spans,
         line: 0,
         first: None,
@@ -384,7 +386,10 @@ pub(super) fn collect(text: &str, source: Source, spans: &mut Vec<(usize, usize)
 
 struct Scan<'a> {
     text: &'a str,
+    /// Where the pair stands that is read.
     source: Source,
+    /// Whether each pair's name tells that.
+    either: bool,
     spans: &'a mut Vec<(usize, usize)>,
     /// Where the line starts.
     line: usize,
@@ -414,6 +419,12 @@ impl<'a> Scan<'a> {
         let url = || names_keyed_url(name) && urls::starts_url(self.text, pair.value);
         if pair.value >= self.text.len() || (naming(name) < bar && !url()) {
             return at;
+        }
+        if self.either {
+            self.source = match lower {
+                true => Source::Output,
+                false => Source::Environment,
+            };
         }
         // A lower-case name inside a line is a word of a text or code.
         let variable = !lower || pair.quoted || (starts && pair.tight);
@@ -475,6 +486,8 @@ impl<'a> Scan<'a> {
             _ if string.is_some() => string?,
             b'\n' | 0 => return None,
             b'{' | b'[' if !pair.assigned => return None,
+            // "Set `NAME=` there": the end of the code in a text.
+            b'`' if before == Some(b'`') => return None,
             b'\'' | b'"' | b'$' if starts => quoted_value(text, from).unwrap_or((from, line)),
             b'\'' | b'"' | b'`' => string_from(text, from).unwrap_or((from + 1, line)),
             _ if starts => (from, line),

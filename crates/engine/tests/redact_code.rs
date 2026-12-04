@@ -495,6 +495,51 @@ fn saved_tool_output_gets_the_env_dump_pass() {
         Some("DB_PASSWORD=***REDACTED:env***\n")
     );
 
+    // What isn't an environment is judged by its value, as in other output: an API answer, a config, a
+    // page. A name in upper case is an environment's.
+    let text_of = |content: &str| {
+        let file = file.to_string_lossy().into_owned();
+        let response = json!({
+            "type": "text",
+            "file": { "filePath": file, "content": content, "numLines": 1, "startLine": 1, "totalLines": 1 }
+        });
+        let payload = w.payload("Read", json!({ "file_path": file }), response);
+        w.redact(payload, Some(&config)).map(|v| {
+            v["file"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+    };
+    let kept = [
+        "{\"token\": \"SOL\", \"amount\": \"0.01\"}",
+        "{\\\"token\\\": \\\"USDC\\\"}",
+        "[{\"token\": \"jitoSOL\", \"secret\": \"none\"}]",
+        "token: BONK",
+        "token = \"Bonk\"",
+        "Set `API_KEY=` and `API_SECRET=` in the dashboard.",
+        "The binding stands above `HELIUS_API_KEY=` as `# @proxy(domain=[\"*.helius.xyz\"])`.",
+    ];
+    for content in kept {
+        assert_eq!(text_of(content), None, "{content}");
+        assert_eq!(w.bash(Some(&cat), content), None, "{content}");
+    }
+    for (content, secret) in [
+        ("POSTGRES_PASSWORD: hunter2", "hunter2"),
+        ("  \"POSTGRES_PASSWORD=hunter2\",", "hunter2"),
+        ("export API_TOKEN=plainword", "plainword"),
+        ("{\"DB_PASSWORD\": \"hunter2\"}", "hunter2"),
+        ("{\"password\": \"hunter2x\"}", "hunter2x"),
+        (
+            "{\"token\": \"q8Zr4XyT2pLmN7vB3cKd9WfHs6JgA1Ee\"}",
+            "q8Zr4XyT2p",
+        ),
+        ("`API_KEY=q8Zr4XyT2pLmN7vB3cKd9WfHs6JgA1Ee`", "q8Zr4XyT2p"),
+    ] {
+        let out = text_of(content).expect(content);
+        assert!(!out.contains(secret), "{out}");
+    }
+
     // An ordinary file, or another file of the projects tree, gets no env-line pass.
     assert_eq!(read(&w.proj().join("notes/app.ini"), None), None);
     let memory = w
