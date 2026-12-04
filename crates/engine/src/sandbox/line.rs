@@ -51,6 +51,8 @@ pub struct Place {
     pub settings: Settings,
     /// The environment.
     pub env: fn(&str) -> Option<OsString>,
+    /// The session's working folder.
+    pub cwd: PathBuf,
 }
 
 impl Place {
@@ -63,6 +65,7 @@ impl Place {
             home: crate::datadir::passwd_home(),
             settings,
             env: |name| std::env::var_os(name),
+            cwd: cwd.to_path_buf(),
         })
     }
 }
@@ -80,7 +83,10 @@ pub(super) struct Cannot {
 pub fn cannot_work(command: &str, place: &Place) -> Vec<(String, Kind)> {
     let mut found: Vec<(String, Kind)> = Vec::new();
     if let Some(line) = Line::read(command, place).filter(|line| !line.leaves_by_itself()) {
-        for Cannot { name, kind } in line.commands().filter_map(|cmd| line.cannot(cmd)) {
+        let commands = line.commands();
+        let cannot =
+            commands.flat_map(|cmd| line.cannot(cmd).into_iter().chain(line.switching(cmd)));
+        for Cannot { name, kind } in cannot {
             if !found.iter().any(|(known, _)| *known == name) {
                 found.push((name, kind));
             }
@@ -135,6 +141,19 @@ impl Line<'_> {
             .map(|(_, cmd)| cmd)
     }
 
+    /// The folder `cmd` runs in: the session's, after the `cd`s before it in the line that name a folder.
+    pub(super) fn folder_of(&self, cmd: &SimpleCommand) -> PathBuf {
+        let before = self.parsed.commands.iter();
+        let before = before.take_while(|other| !std::ptr::eq(*other, cmd));
+        let named = before.filter_map(|other| match other.words.as_slice() {
+            [cd, folder] if cd.text == "cd" && !folder.dynamic && !folder.text.starts_with('~') => {
+                Some(folder.text.as_str())
+            }
+            _ => None,
+        });
+        named.fold(self.place.cwd.clone(), |at, folder| at.join(folder))
+    }
+
     /// Whether Claude Code takes the line out by the settings alone.
     fn leaves_by_itself(&self) -> bool {
         let parsed = &self.parsed;
@@ -185,6 +204,7 @@ mod tests {
                 ..Settings::default()
             },
             env: |name| matches!(name, "HOME" | "PATH" | "USER").then(|| "x".into()),
+            cwd: "/".into(),
         }
     }
 

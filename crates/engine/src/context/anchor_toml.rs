@@ -35,6 +35,17 @@ pub fn anchor_localnet(cwd: &Path) -> Network {
         .map_or(Network::Unknown, |strings| localnet(&strings))
 }
 
+/// The `solana_version` under `[toolchain]` of the nearest `Anchor.toml`: `None` without such a file,
+/// `Some(None)` when it names none or can't be read.
+pub fn toolchain_solana_version(cwd: &Path) -> Option<Option<String>> {
+    let strings = read_small_file(&nearest(cwd)?).and_then(|text| Reader::strings(&text));
+    let version = |strings: Strings| {
+        let named = at(&strings, &["toolchain", "solana_version"]).last()?;
+        Some(named.to_string())
+    };
+    Some(strings.and_then(version))
+}
+
 fn nearest(cwd: &Path) -> Option<PathBuf> {
     let listed = |entries: std::fs::ReadDir| {
         let mut names = entries.filter_map(|entry| Some(entry.ok()?.file_name()));

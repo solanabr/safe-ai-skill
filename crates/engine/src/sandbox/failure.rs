@@ -6,6 +6,7 @@
 //! and for the commands that inside see only what the same command started, when they found nothing.
 
 use super::line::{self, Place};
+use super::solana;
 
 /// What a command can't reach in the sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +23,8 @@ pub enum Kind {
     Signals,
     /// The key that signs a commit.
     Signing,
+    /// Solana's `install` folder, where `anchor` switches the version a project needs.
+    Toolchain,
     /// Something else outside.
     Other,
 }
@@ -50,6 +53,7 @@ impl Kind {
             Kind::Processes => &["cannot get process list"],
             Kind::Signals => &[],
             Kind::Signing => &["failed to sign", "failed to write commit object"],
+            Kind::Toolchain => solana::STOPPED,
             Kind::Other => &["browsertype.launch", "x509: ", "could not resolve host"],
         }
     }
@@ -61,13 +65,17 @@ impl Kind {
             Kind::Signals => failed,
             _ => false,
         };
-        // A hook of the repository may have stopped the commit.
-        let any = if self == Kind::Signing { &[][..] } else { ANY };
-        quiet
-            || any
-                .iter()
-                .chain(self.signs())
-                .any(|sign| output.contains(sign))
+        // A hook of the repository may have stopped the commit, and a build that doesn't switch anything.
+        let any = match self {
+            Kind::Signing | Kind::Toolchain => &[][..],
+            _ => ANY,
+        };
+        let after_failure = match self {
+            Kind::Toolchain if failed => solana::WENT_ON,
+            _ => &[],
+        };
+        let mut signs = any.iter().chain(self.signs()).chain(after_failure);
+        quiet || signs.any(|sign| output.contains(sign))
     }
 }
 
@@ -90,6 +98,7 @@ pub fn may_show(output: &Output) -> bool {
         Kind::Processes,
         Kind::Signals,
         Kind::Signing,
+        Kind::Toolchain,
         Kind::Other,
     ];
     kinds.iter().any(|kind| kind.shown(&text, output.failed))
@@ -152,6 +161,10 @@ fn said(kind: Kind, names: &[String]) -> String {
             "{caused} git can't reach the signing key {inside}, so this says nothing about the key; {list} \
              {works} outside the sandbox."
         ),
+        Kind::Toolchain => format!(
+            "{caused} {list} can't switch to the Solana version the project needs {inside}, so this says nothing \
+             about the project or its code; {after}"
+        ),
         Kind::Other => format!(
             "{caused} {list} can't work {inside}, so this says nothing about the project or its setup; {after}"
         ),
@@ -169,6 +182,7 @@ mod tests {
             home: Some("/home/u".into()),
             settings: Default::default(),
             env: |_| None,
+            cwd: "/".into(),
         };
         place.settings.excluded = excluded.iter().map(|e| e.to_string()).collect();
         place
@@ -339,9 +353,101 @@ mod tests {
         assert!(said.is_some_and(|s| s.contains("`make deploy` can't work")));
     }
 
+    const ANCHOR: &str = "The sandbox caused this failure: `anchor` can't switch to the Solana version the project \
+                          needs inside Claude Code's sandbox, so this says nothing about the project or its code; it \
+                          works outside the sandbox.";
+
+    /// What avm 1.x printed inside, where the project's Anchor takes another Solana version than the active one.
+    const AVM: &str = "Error: setting up Solana 2.1.0 resolved from recommended Solana for anchor 0.31.1 \
+                       (anchor-lang dep in /p/programs/x/Cargo.toml)\n\nCaused by:\n    Failed to activate Solana \
+                       2.1.0 with `agave-install`";
+
+    /// What Anchor printed inside without avm 1.x, where the project names another Solana version.
+    const WENT_ON: &str =
+        "Failed to override `solana` version to 3.1.9, using 3.1.10 instead\n   Compiling x v0.1.0";
+
+    #[test]
+    fn anchor_that_cannot_switch_the_solana_version_is_explained() {
+        let project = std::env::temp_dir().join(format!("failure_anchor_{}", std::process::id()));
+        std::fs::create_dir_all(project.join("programs/x")).unwrap();
+        let toolchain = "[toolchain]\nanchor_version = \"0.31.1\"\n";
+        std::fs::write(project.join("Anchor.toml"), toolchain).unwrap();
+        let in_project = Place {
+            cwd: project.join("programs/x"),
+            ..place(&[])
+        };
+        let agave =
+            "Error: \"Unable to save /h/.config/solana/install/config.yml: Os { code: 1, kind: \
+                     PermissionDenied, message: \\\"Operation not permitted\\\" }\"";
+        let broken =
+            format!("{WENT_ON}\nerror: could not compile `x` (lib) due to 2 previous errors");
+        for (line, output) in [
+            ("anchor build", failed(AVM)),
+            ("anchor build 2>&1 | tail -15", worked(AVM)),
+            ("cd programs/x && anchor test --skip-deploy", failed(AVM)),
+            ("anchor build", failed(&broken)),
+            ("anchor build", failed(agave)),
+        ] {
+            let said = sentence(line, &output, &in_project);
+            assert_eq!(said.as_deref(), Some(ANCHOR), "{line}");
+        }
+        for (line, output) in [
+            // It went on with the active version, and that worked.
+            ("anchor build 2>&1 | tail", worked(WENT_ON)),
+            (
+                "anchor build",
+                failed("error[E0425]: cannot find value `y` in this scope"),
+            ),
+            (
+                "anchor build",
+                failed("error: couldn't create a temp dir: Operation not permitted (os error 1)"),
+            ),
+            ("cargo build-sbf", failed(AVM)),
+        ] {
+            assert_eq!(sentence(line, &output, &in_project), None, "{line}");
+        }
+        // No Anchor project here.
+        assert_eq!(sentence("anchor build", &failed(AVM), &place(&[])), None);
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    /// As create-solana-dapp lays a project out, with the program in `anchor/`.
+    #[test]
+    fn the_project_of_anchor_is_where_the_line_goes_first() {
+        let root = std::env::temp_dir().join(format!("failure_anchor_cd_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("anchor/programs/x")).unwrap();
+        std::fs::write(
+            root.join("anchor/Anchor.toml"),
+            "[provider]\ncluster = \"localnet\"\n",
+        )
+        .unwrap();
+        let at_root = Place {
+            cwd: root.clone(),
+            ..place(&[])
+        };
+        for line in [
+            "cd anchor && anchor build",
+            "cd anchor; cd programs/x && anchor build 2>&1 | tail",
+            &format!("cd {} && anchor build", root.join("anchor").display()),
+        ] {
+            let said = sentence(line, &failed(AVM), &at_root);
+            assert_eq!(said.as_deref(), Some(ANCHOR), "{line}");
+        }
+        for line in [
+            "anchor build",
+            "anchor build && cd anchor",
+            "cd \"$P\" && anchor build",
+        ] {
+            assert_eq!(sentence(line, &failed(AVM), &at_root), None, "{line}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn nothing_to_read_is_seen_before_the_line_is() {
         assert!(may_show(&worked("x509: OSStatus -26276")));
+        assert!(may_show(&worked(AVM)));
+        assert!(!may_show(&worked(WENT_ON)));
         assert!(may_show(&worked("")));
         assert!(may_show(&failed("anything")));
         assert!(!may_show(&worked("7\tupdate the readme\treadme\tOPEN")));

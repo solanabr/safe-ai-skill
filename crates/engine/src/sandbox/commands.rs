@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use super::failure::Kind;
 use super::line::{spelled, Cannot, Line, Os};
-use super::Settings;
+use super::{solana, Settings};
 use crate::context::shell::{SimpleCommand, Word};
 use crate::firewall::{domain, rules};
 use crate::gates::gitguard;
@@ -109,6 +109,16 @@ impl Line<'_> {
             (None, None) => return None,
         };
         Some(Cannot { name, kind })
+    }
+
+    /// `cmd`, when it is `anchor` in a project where it may have to switch the Solana version, which it can't do
+    /// inside ([`solana`]). The project is the one in the folder the line has gone to.
+    pub(super) fn switching(&self, cmd: &SimpleCommand) -> Option<Cannot> {
+        let anchor = plain_program(cmd)? == "anchor";
+        (anchor && solana::may_switch(self.place, &self.folder_of(cmd))).then(|| Cannot {
+            name: "anchor".to_string(),
+            kind: Kind::Toolchain,
+        })
     }
 
     /// Whether the entry of a list that names this command as `name` holds for it, on this system.

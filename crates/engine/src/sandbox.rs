@@ -21,6 +21,7 @@ use crate::firewall::json::Json;
 mod commands;
 pub mod failure;
 pub mod line;
+mod solana;
 
 /// Largest settings file read.
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;

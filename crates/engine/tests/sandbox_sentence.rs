@@ -24,6 +24,16 @@ const NO_SOCKET: &str = "Cannot connect to the Docker daemon at unix:///var/run/
 const DOCKER: &str = "The sandbox caused this failure: `docker` can't reach the Docker daemon inside Claude \
                       Code's sandbox, so this says nothing about whether Docker runs; it works outside the sandbox.";
 
+/// What avm 1.x prints inside where the project names another Solana version than the active one.
+const AVM: &str =
+    "Error: setting up Solana 3.1.9 resolved from [toolchain] solana_version in /p/Anchor.toml\n\n\
+                   Caused by:\n    Failed to activate Solana 3.1.9 with `agave-install`";
+
+/// What the model is told after that.
+const ANCHOR: &str = "The sandbox caused this failure: `anchor` can't switch to the Solana version the project needs \
+                      inside Claude Code's sandbox, so this says nothing about the project or its code; it works \
+                      outside the sandbox.";
+
 struct World {
     home: TempDir,
     proj: TempDir,
@@ -143,6 +153,31 @@ fn after_a_failure_inside_the_model_hears_why_at_every_tier() {
             assert_eq!(piped, told("PostToolUse", DOCKER), "{tier:?} {mode}");
         }
     }
+}
+
+#[test]
+fn a_build_that_needs_another_solana_version_is_explained() {
+    let w = World::new("sentence-anchor");
+    let release = w.home.join(".local/share/solana/install/active_release");
+    std::fs::create_dir_all(&release).unwrap();
+    std::fs::write(release.join("version.yml"), "channel: v3.1.10\n").unwrap();
+    let pin = |version: &str| {
+        let text = format!("[toolchain]\nsolana_version = \"{version}\"\n");
+        std::fs::write(w.proj.join("Anchor.toml"), text).unwrap();
+    };
+    pin("3.1.9");
+    let piped = json!({ "command": "anchor build 2>&1 | tail -15" });
+    for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+        let session = Session { tier, ..RELAXED };
+        let after = w.after(session, piped.clone(), AVM, false);
+        assert_eq!(after, told("PostToolUse", ANCHOR), "{tier:?}");
+        let alone = json!({ "command": "anchor build" });
+        let after = w.after(session, alone, AVM, true);
+        assert_eq!(after, told("PostToolUseFailure", ANCHOR), "{tier:?}");
+    }
+    // It wants the active version, so something else stopped it.
+    pin("3.1.10");
+    assert_eq!(w.after(RELAXED, piped, AVM, false), Value::Null);
 }
 
 #[test]
