@@ -437,11 +437,15 @@ pub fn without_windows_notice(stdout: &str) -> String {
             && text.contains(" (default); sandbox: ")
             && !text.contains('\n')
     };
-    // On unix the tier line leads whenever there is anything to say, to the user or to the model.
-    let said = |text: &serde_json::Value| text.as_str().map(strip).unwrap_or_default();
-    let quiet = |text: &str| text.is_empty() || plain_default(text);
-    let drop_tier = quiet(&said(&v["hookSpecificOutput"]["additionalContext"]))
-        && quiet(&said(&v["systemMessage"]));
+    // On unix the tier line leads what the sweep reports to the user or the model, which is before the notice;
+    // a tip comes after it, and alone.
+    let reported = |text: &serde_json::Value| {
+        let text = text.as_str().unwrap_or_default();
+        let report = text.split(WINDOWS_NOTICE).next().unwrap_or_default();
+        !plain_default(report.trim_end())
+    };
+    let drop_tier =
+        !reported(&v["hookSpecificOutput"]["additionalContext"]) && !reported(&v["systemMessage"]);
     let fields: [&[&str]; 2] = [
         &["hookSpecificOutput", "additionalContext"],
         &["systemMessage"],

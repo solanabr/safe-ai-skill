@@ -6601,11 +6601,10 @@ mod tests {
             let dir = std::env::temp_dir()
                 .join(format!("sas-secrets-{tag}-{}-{nanos}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
-            // `/var` is a link on macOS. On Windows the result would be a `\\?\C:\…`, which no hook gives.
-            Self(match cfg!(windows) {
-                true => dir,
-                false => std::fs::canonicalize(&dir).unwrap(),
-            })
+            // `/var` is a link on macOS, and `%TEMP%` can be a short name on Windows.
+            let real = std::fs::canonicalize(&dir).unwrap();
+            let real = crate::localfs::without_verbatim(real.to_str().unwrap());
+            Self(std::path::PathBuf::from(real.into_owned()))
         }
 
         fn decide(&self, command: &str, policy: &Policy) -> Decision {

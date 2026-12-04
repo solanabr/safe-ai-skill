@@ -592,9 +592,9 @@ fn canonical(path: &str) -> Option<String> {
     cache
         .entry(path.to_string())
         .or_insert_with(|| {
-            crate::localfs::canonicalize(path)
-                .ok()
-                .and_then(|p| p.to_str().map(str::to_string))
+            let real = crate::localfs::canonicalize(path).ok()?;
+            // The `?` of `\\?\C:\…` is no wildcard.
+            Some(crate::localfs::without_verbatim(real.to_str()?).into_owned())
         })
         .clone()
 }

@@ -66,6 +66,7 @@ impl World {
                 .to_string(),
             )
             .run();
+        println!("{}", run.stdout);
         decision_label(&run)
     }
 

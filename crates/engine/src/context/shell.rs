@@ -4380,6 +4380,13 @@ fn shell_word(word: &Word) -> bool {
     SHELLS.contains(&base_name(&word.text).as_str())
 }
 
+/// Most text that [`same_line_assignments`] puts in place of long values: `A=$A$A` doubles one each
+/// time.
+const MAX_PUT_IN_PLACE: usize = 1024 * 1024;
+
+/// A value up to this long is no such one: a path or a name, which the line can always use.
+const SHORT_VALUE: usize = 4096;
+
 /// Variables a command line assigns as statements of their own (`f=x;`, `export D=x &&`,
 /// `local p="$f/y"`), in source order, with quotes removed and references to variables assigned
 /// earlier on the line (`$f`, `${f}`) expanded. A later entry for a name overrides an earlier
@@ -4389,10 +4396,11 @@ fn shell_word(word: &Word) -> bool {
 pub fn same_line_assignments(command: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut known: Vec<(String, String)> = Vec::new();
+    let mut left = MAX_PUT_IN_PLACE;
     // Statements are read one at a time so a value can use the ones before it.
     let mut rest = command;
     while !rest.is_empty() {
-        let (words, next) = statement_words(rest, &known);
+        let (words, next) = statement_words(rest, &known, &mut left);
         rest = next;
         let mut iter = words.iter().peekable();
         let leads = matches!(
@@ -4436,10 +4444,12 @@ pub fn same_line_assignments(command: &str) -> Vec<(String, String)> {
 
 /// The words of the first statement of `text` (up to an unquoted `;`, `&`, `|`, newline or
 /// parenthesis), each with quotes removed, known variables expanded, and whether its value is
-/// unknown; and the text after the statement.
+/// unknown, also because no more than `left` of long values may be put in place; and the text after
+/// the statement.
 fn statement_words<'a>(
     text: &'a str,
     known: &[(String, String)],
+    left: &mut usize,
 ) -> (Vec<(String, bool)>, &'a str) {
     let mut words: Vec<(String, bool)> = Vec::new();
     let mut word = String::new();
@@ -4447,12 +4457,12 @@ fn statement_words<'a>(
     let mut in_word = false;
     let mut quote: Option<char> = None;
     let mut chars = text.char_indices().peekable();
-    let lookup = |name: &str| {
-        known
-            .iter()
-            .rev()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.clone())
+    let mut lookup = |name: &str| {
+        let (_, value) = known.iter().rev().find(|(n, _)| n == name)?;
+        if value.len() > SHORT_VALUE {
+            *left = left.checked_sub(value.len())?;
+        }
+        Some(value.as_str())
     };
     while let Some((i, c)) = chars.next() {
         match (quote, c) {
@@ -4487,7 +4497,7 @@ fn statement_words<'a>(
                             name.push(n);
                         }
                         match lookup(&name) {
-                            Some(v) => word.push_str(&v),
+                            Some(v) => word.push_str(v),
                             None => dynamic = true,
                         }
                     }
@@ -4501,7 +4511,7 @@ fn statement_words<'a>(
                             chars.next();
                         }
                         match lookup(&name) {
-                            Some(v) => word.push_str(&v),
+                            Some(v) => word.push_str(v),
                             None => dynamic = true,
                         }
                     }
@@ -5673,6 +5683,17 @@ mod tests {
             ["open(1)\n"]
         );
         assert!(parse("cat <<< 'open(1)'").stdin_code.is_empty());
+    }
+
+    #[test]
+    fn a_variable_that_doubles_is_followed_to_a_limit() {
+        let doubled = |times: usize| format!("A=xxxxxxxxxx; {}B=b", "A=$A$A; ".repeat(times));
+        let got = same_line_assignments(&doubled(4));
+        assert_eq!(got[0].1.len(), 160);
+        // Past the limit the line does not say what it holds. The others are followed as before.
+        let got = same_line_assignments(&format!("{}; C=$B/c", doubled(60)));
+        let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+        assert_eq!(got, [pair("B", "b"), pair("C", "b/c")]);
     }
 
     #[test]
