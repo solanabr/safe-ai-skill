@@ -185,12 +185,15 @@ impl Session<'_> {
     fn run(&self, args: &[&str], mut payload: Value) -> Value {
         payload["session_id"] = j!(self.id);
         payload["cwd"] = j!(self.dir);
+        // Claude Code gives every hook of an interactive session these two (2.1.330), and a test may say otherwise.
         let mut inv = self
             .w
             .invocation(args, &self.dir)
             .cwd(&self.dir)
             .env("CLAUDE_PROJECT_DIR", &self.dir.to_string_lossy())
             .env("CLAUDE_CODE_SESSION_ID", &self.id)
+            .env("CLAUDE_CODE_SESSION_ATTENDED", "1")
+            .env("CLAUDE_CODE_ENTRYPOINT", "cli")
             .stdin(payload.to_string());
         for (k, v) in &self.env {
             inv = inv.env(k, v);
@@ -666,6 +669,16 @@ fn a_pipe_in_the_way_never_hangs_a_hook() {
         w.session(&p).start();
         w.session(&p).config("project_settings", &shared(&p));
     });
+    std::fs::remove_file(shared(&p)).unwrap();
+    for name in [".mcp.json", ".claude/settings.local.json"] {
+        let other = w.managed(&format!("pipe-{}", name.len()), Tier::Relaxed);
+        let pipe = other.join(name);
+        let _ = std::fs::remove_file(&pipe);
+        fifo(&pipe);
+        quick(&pipe, &|| {
+            w.session(&other).start();
+        });
+    }
 
     let main = w.dir("main");
     repo(&main);

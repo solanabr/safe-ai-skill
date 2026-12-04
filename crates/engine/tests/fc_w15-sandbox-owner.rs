@@ -1640,6 +1640,9 @@ mod hooks {
                 // The session counts as interactive whatever started the test run.
                 .env("SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF", "1")
                 .env("CLAUDE_CODE_SESSION_ID", "w15")
+                // As Claude Code gives them to every hook of an interactive session (2.1.330).
+                .env("CLAUDE_CODE_SESSION_ATTENDED", "1")
+                .env("CLAUDE_CODE_ENTRYPOINT", "cli")
                 .env("PATH", &path)
                 .stdin(payload.to_string());
             for (k, v) in env {

@@ -2295,7 +2295,12 @@ fn sweep_within(
     // other pending codes, in the user's message only.
     let batch = drift::request_batch(dir, &drifted);
 
-    let mcp: Vec<UnpinnedMcp> = std::fs::read_to_string(project_dir.join(".mcp.json"))
+    let mcp_file = project_dir.join(".mcp.json");
+    // Never a pipe in its place, which would hold the hook.
+    let is_file = std::fs::metadata(&mcp_file).is_ok_and(|m| m.is_file());
+    let mcp: Vec<UnpinnedMcp> = is_file
+        .then(|| std::fs::read_to_string(&mcp_file).ok())
+        .flatten()
         .map(|body| unpinned_mcp_servers(&body))
         .unwrap_or_default()
         .into_iter()

@@ -50,7 +50,7 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 - **`firewall apply` keeps the file's line endings and byte order mark,** never loses a change made at the same time, and puts its record back when the write fails. Each project has a state file of its own; the one of earlier versions is still read.
 - **`safe-ai-skill doctor` knows a sandbox the plugin keeps up,** says what is in its way, and no longer lists rules to add by hand for it. It reads the local settings file where Claude Code does, also from a worktree or a subdirectory.
 - **A command the sandbox keeps from the plugin's state says so,** and `safe-ai-skill session init` reports an error when it could not make the key.
-- **A hook no longer waits on a named pipe** in the place of a settings file, `.git` or a key file.
+- **A hook no longer waits on a named pipe** in the place of a settings file, `.mcp.json`, `.git` or a key file.
 - **The kit's older tier name `maintainer` reads as `relaxed`,** without a note that it is not a tier.
 
 ## [1.3.5] — unreleased
