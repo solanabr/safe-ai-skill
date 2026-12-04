@@ -5826,6 +5826,20 @@ fn brace_split(text: &str) -> Option<Vec<String>> {
 /// read item by item.
 const MAX_MARKS: usize = 8;
 
+/// Whether the `:` at `i` ends the scheme of a web address: a host follows, which is no path.
+fn ends_web_scheme(word: &str, i: usize) -> bool {
+    let host = word[i + 1..].strip_prefix("//");
+    let scheme = word[..i]
+        .rsplit(|c: char| !c.is_ascii_alphanumeric())
+        .next();
+    host.is_some_and(|host| !host.starts_with('/'))
+        && scheme.is_some_and(|s| {
+            ["http", "https", "ws", "wss"]
+                .iter()
+                .any(|web| s.eq_ignore_ascii_case(web))
+        })
+}
+
 /// The path pieces of a word: the whole word and what follows `=` or `:` in it, or the items
 /// between them in a long list (`/a/bin:/b/bin:…`, the text of a program).
 fn pieces(word: &str) -> Vec<&str> {
@@ -5833,7 +5847,7 @@ fn pieces(word: &str) -> Vec<&str> {
     let marks = |mark: char| {
         word.match_indices(mark)
             .map(|(i, _)| i)
-            .filter(move |&i| !(mark == ':' && i == 1))
+            .filter(move |&i| !(mark == ':' && (i == 1 || ends_web_scheme(word, i))))
     };
     let mut out = vec![word];
     if marks('=').chain(marks(':')).take(MAX_MARKS + 1).count() > MAX_MARKS {
@@ -7077,6 +7091,12 @@ mod tests {
         assert_eq!(pieces("HEAD:.env"), ["HEAD:.env", ".env"]);
         assert_eq!(pieces("a=b:c="), ["a=b:c=", "b:c=", "c="]);
         assert_eq!(pieces("C:\\x"), ["C:\\x"]);
+        // What follows the scheme of a web address is a host, which Windows would take for a network share.
+        let url = "https://example.com/?n=C:/x";
+        assert_eq!(pieces(url), [url, "C:/x", "/x"]);
+        assert_eq!(pieces("u=http://x/y"), ["u=http://x/y", "http://x/y"]);
+        assert_eq!(pieces("file:///x"), ["file:///x", "///x"]);
+        assert_eq!(pieces("https:///x"), ["https:///x", "///x"]);
         let list: Vec<String> = (0..500).map(|i| format!("/opt/{i}/bin")).collect();
         let items = pieces(&list.join(":")).len();
         assert_eq!(items, 501);

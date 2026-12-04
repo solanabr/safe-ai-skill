@@ -450,6 +450,12 @@ fn climbs(
 /// How many folders code goes up from a path between `before` and `after`: `dirname(dirname(` before it,
 /// `.parent.parent`, `.parents[1]`, `/ ".."`, `+ "/../x"` and `, ".."` after it.
 fn steps(before: &str, after: &str) -> usize {
+    // `dirname('C:/x')`: the path is known without its drive.
+    let drive = before.strip_suffix(':').and_then(|text| {
+        let rest = text.strip_suffix(|c: char| c.is_ascii_alphabetic())?;
+        (!rest.ends_with(in_name)).then_some(rest)
+    });
+    let before = drive.unwrap_or(before);
     let call = |c: char| !(in_name(c) || ".(\"'`".contains(c));
     let calls = before.rsplit(call).next().unwrap_or_default();
     let mut up = calls.matches("dirname(").count();
@@ -640,6 +646,11 @@ mod tests {
                 "/m/a",
             ),
             ("const p = '/m/a'; fs.readdirSync(path.dirname(p))", "/m/a"),
+            ("fs.readdirSync(path.dirname('C:/m/a'))", "/m/a"),
+            (
+                "os.listdir(os.path.dirname(os.path.dirname(r\"D:/m/a/x\")))",
+                "/m/a/x",
+            ),
             ("print(Path(sys.argv[1]).parent)", "/m/a"),
         ] {
             assert!(climbs(code, path), "{code}");
