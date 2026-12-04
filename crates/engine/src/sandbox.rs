@@ -131,11 +131,16 @@ pub fn declared_in_any(dirs: &[&Path]) -> Declared {
 
 /// The first of `files` that sets `sandbox.enabled` decides.
 pub fn declared_in(files: &[PathBuf]) -> Declared {
-    match files.iter().find_map(|f| setting(f)) {
-        Some(true) => Declared::On,
-        Some(false) => Declared::ExplicitlyOff,
+    match deciding(files) {
+        Some((_, true)) => Declared::On,
+        Some((_, false)) => Declared::ExplicitlyOff,
         None => Declared::Unset,
     }
+}
+
+/// The first of `files` that sets `sandbox.enabled`, and what it sets.
+pub fn deciding(files: &[PathBuf]) -> Option<(PathBuf, bool)> {
+    files.iter().find_map(|f| Some((f.clone(), setting(f)?)))
 }
 
 /// The settings files, highest precedence first.

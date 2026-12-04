@@ -767,8 +767,9 @@ fn settings_the_user_already_had_are_guarded_and_restored_and_stay_theirs() {
     }
 }
 
+/// No Sandbox in `/sandbox` is the way down: the plugin leaves it alone and says nothing more of it.
 #[test]
-fn the_users_own_switch_is_kept_and_reported_every_time() {
+fn the_users_own_switch_is_kept_and_not_talked_about() {
     for tier in ON {
         let e = Env::applied("held", tier);
         let off = e.text().replace("\"enabled\": true", "\"enabled\": false");
@@ -777,9 +778,7 @@ fn the_users_own_switch_is_kept_and_reported_every_time() {
             let out = e.sync(Event::Startup);
             assert_eq!(out.applied, None, "{tier:?}");
             assert_eq!(e.text(), off, "{tier:?}: the user's value is theirs");
-            let note = out.notes.join("\n");
-            assert!(note.contains("`sandbox.enabled`"), "{note}");
-            assert!(!note.contains("restored"), "{note}");
+            assert!(out.notes.is_empty(), "{tier:?}: {:?}", out.notes);
         }
     }
 }

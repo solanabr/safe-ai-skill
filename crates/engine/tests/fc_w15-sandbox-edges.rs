@@ -1605,28 +1605,85 @@ fn doctor_knows_a_sandbox_that_is_kept_up() {
 // Which tier, and what is said about it.
 // ---------------------------------------------------------------------------------------------
 
+/// The way down that the first message names needs no code. `apply off` takes the block back and leaves the plugin's own
+/// checks at their tier, so only a request that sets the user's tier for all projects says that.
 #[test]
-fn the_advice_is_for_this_project_and_a_wider_request_says_so() {
-    for tier in ON {
+fn the_way_down_is_for_this_project_and_a_wider_request_says_so() {
+    for (tier, args) in ON.into_iter().flat_map(|t| {
+        [
+            (t, &["apply", "off", "--project"][..]),
+            (t, &["apply", "off"]),
+        ]
+    }) {
         let w = World::new("advice");
         let p = w.dir("proj");
         kit(&p, tier);
         let out = w.session(&p).start();
         assert!(
-            message(&out).contains("firewall apply off --project"),
+            message(&out).contains("No Sandbox in /sandbox"),
             "{tier:?}: {out}"
         );
-        w.cli(&p, &["apply", "off", "--project"]);
-        let shown = w.session(&p).prompt("next");
-        assert!(message(&shown).contains("this project"), "{shown}");
-        assert!(!message(&shown).contains("all projects"), "{shown}");
-        w.cli(&p, &["apply", "off"]);
+        if tier > Tier::Relaxed {
+            w.cli(&p, &["apply", "relaxed"]);
+            let shown = w.session(&p).prompt("next");
+            assert!(message(&shown).contains("all projects"), "{shown}");
+        }
+        w.cli(&p, args);
         let s = w.session(&p);
         let shown = s.prompt("next");
-        assert!(message(&shown).contains("all projects"), "{shown}");
+        assert!(
+            message(&shown).contains("this project"),
+            "{args:?}: {shown}"
+        );
+        assert!(
+            !message(&shown).contains("all projects"),
+            "{args:?}: {shown}"
+        );
         let line = format!("safe-ai-skill confirm {}", code(message(&shown)).unwrap());
         let done = s.prompt(&line);
-        assert!(message(&done).contains("all projects"), "{done}");
+        assert!(
+            message(&done).contains("own checks keep their tier"),
+            "{done}"
+        );
+        assert!(!message(&done).contains("all projects"), "{done}");
+        let v = w.cli(&p, &["check"]);
+        let tiers = (v["declared"].as_str(), v["enforced"].as_str());
+        assert_eq!(tiers, (Some(tier.label()), Some("off")), "{v}");
+        assert_eq!(v["status"], "ok", "{v}");
+        // It stays off, and nothing more is said of it.
+        let next = w.session(&p).start();
+        assert_eq!(w.enforced(&p), "off", "{tier:?}");
+        assert!(!message(&next).contains("hard boundary"), "{next}");
+    }
+}
+
+/// What still keeps the sandbox on after the block is gone is named, and so is what a running session keeps.
+#[test]
+fn taking_the_block_back_names_what_stays() {
+    for (tier, kits_own) in [(Tier::Relaxed, true), (Tier::High, false)] {
+        let w = World::new("stays");
+        let p = w.dir("proj");
+        kit(&p, tier);
+        if kits_own {
+            put(
+                &p.join(".claude/settings.json"),
+                r#"{"sandbox":{"enabled":true}}"#,
+            );
+        }
+        w.session(&p).start();
+        w.cli(&p, &["apply", "off", "--project"]);
+        let s = w.session(&p);
+        let shown = s.prompt("next");
+        let line = format!("safe-ai-skill confirm {}", code(message(&shown)).unwrap());
+        let done = message(&s.prompt(&line)).to_string();
+        let names =
+            done.contains(".claude/settings.json turns it on") && done.contains("No Sandbox");
+        assert_eq!(names, kits_own, "{done}");
+        assert_eq!(
+            done.contains("until you restart"),
+            tier == Tier::High,
+            "{done}"
+        );
     }
 }
 
@@ -2253,7 +2310,7 @@ fn what_became_of_a_settings_change_is_told_once_in_each_session_it_concerns() {
                 "settings.local.json",
                 "undid",
                 "sandbox.enabled",
-                "! safe-ai-skill firewall apply off --project",
+                "No Sandbox in /sandbox",
             ] {
                 assert!(message(&told).contains(part), "{tier:?}: {part}: {told}");
             }
@@ -2628,10 +2685,13 @@ fn a_choice_made_before_the_session_stays_the_users() {
         let off = text(&local(&p)).replacen("\"enabled\": true", "\"enabled\": false", 1);
         put(&local(&p), &off);
         let s = w.session(&p).id("later");
-        let out = s.start();
-        assert_eq!(text(&local(&p)), off, "{tier:?}: reported, not undone");
-        for part in ["`sandbox.enabled` is false", "firewall apply off --project"] {
-            assert!(message(&out).contains(part), "{tier:?}: {part}: {out}");
+        // No Sandbox in `/sandbox` writes it: left alone, and not talked about at any later start.
+        for _ in 0..2 {
+            let out = s.start();
+            assert_eq!(text(&local(&p)), off, "{tier:?}: not undone");
+            for part in ["sandbox.enabled", "hard boundary", "firewall apply"] {
+                assert!(!message(&out).contains(part), "{tier:?}: {part}: {out}");
+            }
         }
         let with_model = off.replacen('{', "{\n  \"model\": \"opus\",", 1);
         put(&local(&p), &with_model);

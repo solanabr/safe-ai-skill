@@ -106,9 +106,10 @@ const FIREWALL: &str = "usage:
 
 `apply` turns Claude Code's sandbox on for the project: it writes a safe-ai-skill-owned block of
 sandbox restrictions into .claude/settings.local.json (--dry-run: report, write nothing), which
-a running session picks up within seconds. `apply off --project` takes it back. Naming a tier also
-sets your tier, as `tier <name>` does: for all projects, or with --project (which needs a tier
-name) for this repository. Raising applies at once; lowering records a pending request that you
+a running session picks up within seconds. `apply off` takes it back and leaves your tier as it is
+(No Sandbox in /sandbox turns the sandbox off without the code). Naming another tier also sets your
+tier, as `tier <name>` does: for all projects, or with --project (which needs a tier name) for
+this repository. Raising applies at once; lowering records a pending request that you
 confirm. `show` prints what
 safe-ai-skill owns in the file; `check` compares it with the declared tier and exits non-zero
 on drift. The plugin's hooks keep the block up and in line with the tier.

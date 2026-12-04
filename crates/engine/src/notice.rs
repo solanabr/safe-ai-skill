@@ -40,6 +40,9 @@ pub struct Inputs<'a> {
     pub migrated: &'a [String],
     /// What the settings files declare about the sandbox.
     pub sandbox: Declared,
+    /// Whether the user turned it off where safe-ai-skill keeps it up ([`crate::firewall::off_by_user`]),
+    /// which is said no more.
+    pub sandbox_off_by_user: bool,
     /// Epoch seconds.
     pub now: u64,
 }
@@ -133,6 +136,7 @@ pub fn loosenings(inputs: &Inputs<'_>) -> Option<String> {
     lines.extend(inputs.migrated.iter().cloned());
 
     let sandbox_off = match inputs.sandbox {
+        _ if inputs.sandbox_off_by_user => false,
         Declared::On => false,
         Declared::ExplicitlyOff => true,
         Declared::Unset => !lines.is_empty(),
@@ -171,6 +175,7 @@ mod tests {
             spend: LedgerState::Valid,
             migrated,
             sandbox: Declared::Unset,
+            sandbox_off_by_user: false,
             now: 100,
         }
     }

@@ -385,7 +385,7 @@ fn begin(
                 .any(|(_, what)| guard::lets_out(what));
             // What is in the way otherwise was there before; a line below names it.
             let what = match p.ignored(t) {
-                None if enabled && !let_out => format!(
+                None if enabled && !let_out && input.declared != Declared::On => format!(
                     "turned on Claude Code's sandbox for this project at tier {tier}, in {file}. \
                      {EFFECT}"
                 ),
@@ -393,8 +393,8 @@ fn begin(
                 Some(_) => format!("wrote the sandbox settings of tier {tier} into {file}"),
             };
             out.notes.push(said(&format!(
-                "{what}; `safe-ai-skill firewall show` describes it and `safe-ai-skill firewall \
-                 apply off --project` takes it back"
+                "{what}. Commands in the sandbox write only in the project and your tools' folders, \
+                 and a host it doesn't know asks first. To have it off here, pick No Sandbox in /sandbox"
             )));
             out.notes.extend(p.warnings.iter().map(|w| said(w)));
             out.notes
@@ -420,7 +420,11 @@ fn aim(asked: &Asked, rec: &Record) -> Tier {
     let rose = |ask: &Tier| rec.kit.is_some_and(|then| *ask > then);
     let kit = asked.kit.filter(|ask| rose(ask) || !declined(ask));
     let files = asked.files.filter(|ask| !declined(ask));
-    [asked.user, kit, files]
+    // Taking the block back to Off leaves the user's own tier where it is: only a higher one counts.
+    let user = asked
+        .user
+        .filter(|ask| rec.tier != Tier::Off || !declined(ask));
+    [user, kit, files]
         .into_iter()
         .flatten()
         .fold(rec.tier, Tier::max)

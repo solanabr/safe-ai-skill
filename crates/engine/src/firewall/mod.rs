@@ -227,8 +227,12 @@ fn live_doc(t: &Target) -> Option<Json> {
 
 /// The change of the user's own tier that naming one in a `firewall apply` makes. With `project`,
 /// for the checkout `ctx.cwd` is in, and for the one that holds the settings file; otherwise for all
-/// projects, and for this one when a higher choice for it alone would bring the block back up.
+/// projects, and for this one when a higher choice for it alone would bring the block back up. Off
+/// changes none: it takes the sandbox back and leaves the plugin's own checks at their tier.
 fn tier_changes(ctx: &Ctx<'_>, t: &Target, tier: Tier, project: bool) -> Vec<tierstate::Change> {
+    if tier == Tier::Off {
+        return Vec::new();
+    }
     let mut roots = vec![ptier::project_root(ctx.cwd), ptier::project_root(&t.dir)];
     roots.dedup();
     let stands_above = |root: &PathBuf| {
@@ -313,9 +317,9 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
             .iter()
             .map(|c| c.project.clone())
             .collect::<Vec<_>>());
-        let scope = match (named.is_some(), project) {
-            (true, false) => ", and as your tier for all projects",
-            _ => FOR_THIS_PROJECT,
+        let scope = match changes.iter().any(|c| c.project.is_none()) {
+            true => ", and as your tier for all projects",
+            false => FOR_THIS_PROJECT,
         };
         return Outcome::Park {
             summary: summary(&t, tier, scope),
@@ -414,11 +418,13 @@ pub fn apply_confirmed(
     let asked = Asked::read(dir, &cwd, &t);
     let apply = Apply {
         tier,
-        // What the project's files ask for now, or had raised the block to.
+        // What the project's files ask for now, or had raised the block to. Off leaves the user's own
+        // tier where it is, and that doesn't bring the block back either.
         accepted: asked
             .kit
             .max(asked.files)
             .max(prior.floor())
+            .max(asked.user.filter(|_| tier == Tier::Off))
             .filter(|a| *a > tier),
         kit: asked.kit,
         data: &domain_of(&t).data,
@@ -438,12 +444,42 @@ pub fn apply_confirmed(
     } else {
         ""
     };
-    Ok(format!(
-        "firewall {} applied to {}{everywhere}; {}",
+    let effect = written.ignored(&t).unwrap_or_else(|| EFFECT.to_string());
+    let mut said = format!(
+        "firewall {} applied to {}{everywhere}; {effect}",
         tier.label(),
-        t.settings.display(),
-        written.ignored(&t).unwrap_or_else(|| EFFECT.to_string())
-    ))
+        t.settings.display()
+    );
+    let reads = "permissions.blockReadsOutsideWorkingDirectories";
+    let had = |scalars: &[String]| scalars.iter().any(|s| s == reads);
+    if prior.record().is_some_and(|r| had(&r.scalars)) && !written.block.scalars.contains(&reads) {
+        // Claude Code keeps that one in a running session.
+        said.push_str(
+            ", but the file tools keep refusing reads outside the project until you restart it",
+        );
+    }
+    if tier == Tier::Off {
+        said.push_str(". safe-ai-skill's own checks keep their tier");
+        let files = crate::sandbox::settings_files(&ptier::project_root(&cwd));
+        if let Some((file, true)) = crate::sandbox::deciding(&files) {
+            said.push_str(&format!(
+                ". The sandbox stays on, since {} turns it on: to have it off here, pick No Sandbox in \
+                 /sandbox",
+                file.display()
+            ));
+        }
+    }
+    Ok(said)
+}
+
+/// Whether the user has the sandbox off where safe-ai-skill keeps it up: the settings file that decides is
+/// the block's own and sets `sandbox.enabled` to false. That is what No Sandbox in `/sandbox` writes, and
+/// no agent may write it there. Nothing more is said about it then.
+pub fn off_by_user(dir: &DataDir, root: &Path, home: Option<&Path>) -> bool {
+    let t = target::locate(root, home);
+    let files = crate::sandbox::settings_files(root);
+    matches!(prior(dir, &t), Prior::Applied(_))
+        && crate::sandbox::deciding(&files) == Some((t.settings.clone(), false))
 }
 
 /// Whether a pending entry asks to lower the block in the settings file `key`.
@@ -898,9 +934,11 @@ fn gap(live: Option<&Json>, rec: &Record, block: Option<&Block>) -> Gap {
         if !block.map_or(recorded, |b| b.scalars.contains(path)) {
             continue;
         }
+        let off = Some(&Json::Bool(false));
         match live.and_then(|d| merge::obstacle(d, path)) {
-            // Anything else there is the user's to choose.
+            // Anything else there is the user's to choose, and so is the sandbox off (No Sandbox in `/sandbox`).
             Some(_) if rules::OPENING_SCALARS.contains(path) => {}
+            Some(_) if *path == "sandbox.enabled" && live.and_then(|d| d.at(path)) == off => {}
             Some(found) => in_the_way(found),
             None if live.is_some_and(|d| d.at(path).is_some()) => {}
             None => absent.push(rules::shown_scalar(path)),
@@ -1103,22 +1141,11 @@ pub fn check(ctx: &Ctx<'_>) -> Report {
             }
             // A value Claude Code rejects is named already.
             if !gap_found.overridden.is_empty() && ignored.is_none() {
-                // Whoever wants the sandbox off has a way to say so for good.
-                let off = live
-                    .as_ref()
-                    .is_some_and(|d| d.at("sandbox.enabled") == Some(&Json::Bool(false)));
-                let for_good = match off {
-                    true => {
-                        ", or run safe-ai-skill firewall apply off --project to have the sandbox off \
-                         here for good"
-                    }
-                    false => "",
-                };
                 drift.push(Drift {
                     kind: "overridden",
                     message: format!(
                         "{} in {}, not what the block at tier {} has there; safe-ai-skill leaves a \
-                         value set by hand alone, so delete it to get the block's back{for_good}",
+                         value set by hand alone, so delete it to get the block's back",
                         gap_found.overridden.join(" and "),
                         t.settings.display(),
                         r.tier.label()

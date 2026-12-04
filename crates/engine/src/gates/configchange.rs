@@ -159,8 +159,9 @@ impl Blocked {
     pub fn undone(&self) -> String {
         format!(
             "safe-ai-skill undid a change of `{}`: it {}, and safe-ai-skill keeps the sandbox up here. \
-             If it was you who wanted it, run `! safe-ai-skill firewall apply off --project` (or name a \
-             lower tier) and type the code you are shown.",
+             If it was you who wanted the sandbox off, pick No Sandbox in /sandbox: that choice stays \
+             yours. A lower tier is `! safe-ai-skill firewall apply <tier> --project` and the code you \
+             are shown.",
             shown(&self.file),
             self.lost
         )

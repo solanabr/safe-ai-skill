@@ -1865,6 +1865,7 @@ fn cmd_verify_session() -> ExitCode {
         } else {
             sandbox::declared(&root)
         },
+        sandbox_off_by_user: firewall::off_by_user(&dir, &root, datadir::passwd_home().as_deref()),
         now,
     });
     // The platform notices are about Claude Code's install and tools.
