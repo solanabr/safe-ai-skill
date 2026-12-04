@@ -36,6 +36,7 @@ pub mod client;
 pub mod domain;
 pub mod gitlink;
 pub mod guard;
+pub mod homedirs;
 pub mod json;
 pub mod merge;
 pub mod record;
@@ -184,6 +185,14 @@ pub fn run(cmd: &Command, ctx: &Ctx<'_>) -> Outcome {
 /// What asks for a tier in the project at `cwd`.
 pub fn asked_at(dir: &DataDir, cwd: &Path, home: Option<&Path>) -> Asked {
     Asked::read(dir, cwd, &target::locate(cwd, home))
+}
+
+/// The tier of the block for a session started in `cwd`, as its last write recorded it.
+pub fn in_force(dir: &DataDir, cwd: &Path, home: Option<&Path>) -> Option<Tier> {
+    match prior(dir, &target::locate(cwd, home)) {
+        Prior::Applied(record) => Some(record.tier).filter(|tier| *tier != Tier::Off),
+        _ => None,
+    }
 }
 
 /// The domain carve-outs for `t`, from the packs of the checkout that holds the settings file:

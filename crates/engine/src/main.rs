@@ -1084,7 +1084,21 @@ fn firewall_sync(
         let summary = format!("firewall {} (hook)", tier.label());
         audit_event(&dir.path, "tier_set", "firewall", &summary);
     }
+    make_home_dirs(dir, &start);
     Some(out)
+}
+
+/// Where the project at `start` has a sandbox block, make the folders in the home that its tools can't make
+/// inside ([`firewall::homedirs`]). `~` in the block is `HOME` for Claude Code, as for the commands it runs.
+fn make_home_dirs(dir: &DataDir, start: &Path) {
+    let has_block = || firewall::in_force(dir, start, datadir::passwd_home().as_deref()).is_some();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(home) = home.filter(|home| home.is_absolute()) {
+        if sandbox::os_has_sandbox() && has_block() {
+            let macos = cfg!(target_os = "macos");
+            firewall::homedirs::make(&home, macos, &sandbox::on_path);
+        }
+    }
 }
 
 /// `PermissionRequest`: deny a hard-guarded call nobody would approve ([`permreq`]); never
@@ -1544,6 +1558,10 @@ fn cmd_prompt_guard() -> ExitCode {
         told::leave(&dir, &own, about, &found.moved_into(), now);
     }
     let outcome = relax::confirm_prompt(&dir, user_prompt, now, session.as_deref());
+    if outcome.is_some() {
+        // It may have been for a sandbox block.
+        make_home_dirs(&dir, &tier::session_dir(&cwd));
+    }
     let mut out = outcome.map_or_else(|| serde_json::json!({}), |o| o.hook_output());
     let answer = out["systemMessage"].as_str().map(str::to_string);
     if let Some(message) = for_the_user(&dir, now, session.as_deref(), answer) {
@@ -3066,6 +3084,9 @@ fn cmd_firewall(rest: &[String]) -> ExitCode {
             if v["status"] == "applied" {
                 let summary = format!("firewall {}", v["tier"].as_str().unwrap_or("?"));
                 audit_event(&dir.path, "tier_set", "firewall", &summary);
+            }
+            if v["status"] == "applied" || v["status"] == "unchanged" {
+                make_home_dirs(&dir, &cwd);
             }
             print_json(&v);
             ExitCode::SUCCESS

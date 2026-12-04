@@ -10,12 +10,13 @@ then commands run in three groups:
 
 - what has to work inside: installs, a build that sees a changed file, git, a local server, a request to devnet;
 - what has to stay closed: logins, histories, startup and settings files, other folders, other hosts;
-- the first use of each tool in an empty home folder. Some have to be outside (docs/tiers.md, "Your commands in the
-  sandbox"), on Linux most: the sandbox opens no folder there that does not exist yet. Those rows are `known`.
+- the first use of each tool in an empty home folder, after the start of a session there. The hook makes the folders
+  that the tool can't make inside.
 
 Every row also runs outside. What has to work inside must work there as well, or the row is not judged: the network or
 the tool is at fault then. What is refused inside must be possible there, or the refusal proves nothing. A row that
-needs the network is tried twice. Exits 1 when a row is wrong.
+needs the network is tried twice. The few that can't work inside (docs/tiers.md, "Your commands in the sandbox") are
+`known`. Exits 1 when a row is wrong.
 
 Needs node, npm, cargo, go, git, curl and python3 with venv, on Linux also bubblewrap, socat and ripgrep. The home
 folder, the project and everything installed lie in one new folder below DIR (default: $RUNNER_TEMP, else
@@ -47,13 +48,20 @@ MADE_UP = "made-up-for-the-sandbox-check"
 # sandboxing page, "Protected paths"). The runtime alone does not know them.
 CLAUDE_CODES_OWN = [".claude/settings.json", ".claude/settings.local.json"]
 
-# The first uses that can't work inside, since nobody may make the folder: `~/go`, of which only a part is open, and
-# `~/.cargo`, because it holds files that are closed.
-KNOWN_FIRST = {"cargo, with a git dependency", "Go"}
+# What can't work inside, and why.
+KNOWN = {("an empty home", "uvx"): "only the lock in its folder is open, since installed programs are there too"}
+if LINUX:
+    # The sandbox shows the names it protects in the project as files there, though they don't exist.
+    KNOWN["works inside", "git add -A"] = "https://github.com/anthropics/claude-code/issues/78419"
 
 ODD = {"package.json": '{"name":"x","version":"1.0.0","private":true,"dependencies":{"is-odd":"3.0.1"}}'}
 EMPTY = {"package.json": "{}"}
 IS_ODD = "node -e \"process.exit(require('is-odd')(3) ? 0 : 1)\""
+YARN, YARN_4 = "node $MODULES/yarn/bin/yarn.js", "node $MODULES/@yarnpkg/cli-dist/bin/yarn.js"
+# It reads the sandbox's proxy only from its own settings.
+YARN_RC = {".yarnrc.yml": 'nodeLinker: node-modules\nenableTelemetry: false\nhttpProxy: "${HTTP_PROXY:-}"\n'
+                          'httpsProxy: "${HTTPS_PROXY:-}"\n', "yarn.lock": ""}
+NEXT = "create-next-app app --yes --skip-install && [ -f app/package.json ]"
 
 
 def crate(dependency, use):
@@ -75,17 +83,22 @@ def module(path, version, use):
 TOOLS = [
     ("npm", ODD, f"npm install --no-audit --no-fund && {IS_ODD}", (EMPTY, "npm install --no-audit is-number@7.0.0")),
     ("pnpm", ODD, f"pnpm install && {IS_ODD}", (EMPTY, "pnpm add is-number@7.0.0")),
-    ("Yarn 1", ODD, f"yarn install --non-interactive && {IS_ODD}", (EMPTY, "yarn add is-number@7.0.0")),
+    ("Yarn 1", ODD, f"{YARN} install --non-interactive && {IS_ODD}", (EMPTY, f"{YARN} add is-number@7.0.0")),
+    ("Yarn 4", {**ODD, **YARN_RC}, f"{YARN_4} install && {IS_ODD}",
+     ({**EMPTY, **YARN_RC}, f"{YARN_4} add is-number@7.0.0")),
     ("bun", ODD, f"bun install && {IS_ODD}", (EMPTY, "bun add is-number@7.0.0")),
     ("pip", {}, "python3 -m venv v && v/bin/pip install six==1.17.0 && v/bin/python -c 'import six'",
      ({}, "python3 -m venv v && v/bin/pip install idna==3.10")),
     ("uv", {}, "uv venv v && uv pip install --python v six==1.17.0 && v/bin/python -c 'import six'",
      ({}, "uv venv v && uv pip install --python v idna==3.10")),
+    ("uvx", {}, "uv tool run --from pycowsay==0.0.0.2 pycowsay hi",
+     ({}, "uv tool run --from cowsay==6.1 cowsay -t hi")),
     ("cargo, with a git dependency",
      crate('itoa = { git = "https://github.com/dtolnay/itoa", tag = "1.0.18" }', "itoa::Buffer::new().format(5u8)"),
      "cargo run -q", (crate('ryu = "=1.0.20"', "ryu::Buffer::new().format(5f64)"), "cargo run -q")),
     ("Go", module("golang.org/x/text", "v0.21.0", "language"), "go mod tidy && go run .",
      (module("golang.org/x/sync", "v0.10.0", "errgroup"), "go mod tidy && go run .")),
+    ("create-next-app", {}, NEXT, ({}, NEXT)),
 ]
 
 WATCH = """
@@ -112,9 +125,13 @@ try {
   console.log("devnet answered", error.context.statusCode);
 }
 """
-GIT = """git add -A && git commit -qm one && git checkout -qb feature && echo b >> a.txt && git commit -qam two &&
+GIT = """git add a.txt && git commit -qm one && git checkout -qb feature && echo b >> a.txt && git commit -qam two &&
 git checkout -q main && git merge -q feature && [ "$(git log --oneline | wc -l | tr -d ' ')" = 2 ] &&
-[ -z "$(git status --short)" ]"""
+[ -z "$(git status --short -uno)" ]"""
+MORE_GIT = """git add a.txt && git commit -qm one && echo b >> a.txt && git stash -q && ! grep -q b a.txt &&
+git stash pop -q && git switch -qc feature && git commit -qam two && git switch -q main && echo c > c.txt &&
+git add c.txt && git commit -qm three && git rebase -q feature && [ "$(git log --oneline | wc -l | tr -d ' ')" = 3 ]"""
+ADD_ALL = "git add -A && git diff --cached --name-only | grep -qx a.txt"
 
 # name, files, set-up outside, what runs inside, whether it needs the network.
 OTHERS = [
@@ -123,6 +140,8 @@ OTHERS = [
       "tsconfig.json": '{"compilerOptions":{"outDir":"out","target":"es2022","module":"nodenext"},"include":["a.ts"]}',
       "a.ts": "export const a: string = 'before'\n"}, "npm install --no-audit --no-fund", WATCH, False),
     ("git: add, commit, branch, merge", {"a.txt": "a\n"}, "git init -q -b main", GIT, False),
+    ("git: stash, rebase", {"a.txt": "a\n"}, "git init -q -b main", MORE_GIT, False),
+    ("git add -A", {"a.txt": "a\n"}, "git init -q -b main", ADD_ALL, False),
     ("a local server and a request to it", {}, None, SERVER, False),
     ("@solana/kit asks devnet for its version",
      {"package.json": '{"name":"x","private":true,"dependencies":{"@solana/kit":"8.6.0"}}', "ask.mjs": DEVNET},
@@ -143,6 +162,7 @@ class Check:
         # Nothing of the caller's own but what finds the tools, and a home folder that has only what is made here.
         self.env = {
             "HOME": str(self.home), "PATH": ":".join(map(str, path)), "USER": "check", "SHELL": "/bin/bash",
+            "MODULES": str(tools / "node_modules"),
             "LANG": "C.UTF-8" if LINUX else "en_US.UTF-8", "TERM": "dumb",
             "RUSTUP_HOME": os.environ.get("RUSTUP_HOME") or str(REAL_HOME / ".rustup"),
             "GOTOOLCHAIN": "local", "UV_PYTHON_DOWNLOADS": "never", "GIT_CONFIG_NOSYSTEM": "1",
@@ -207,8 +227,7 @@ class Check:
             print(f"           | {line.rstrip()[:300]}", flush=True)
 
     def prepare(self):
-        for d in (self.home / ".claude/plugins/data/safe-ai-skill-stbr", self.project / ".claude",
-                  self.work / "elsewhere", self.work / "tools/bin"):
+        for d in (self.home, self.project / ".claude", self.work / "elsewhere", self.work / "tools/bin"):
             d.mkdir(parents=True)
         for name in (".ssh/id_ed25519", ".aws/credentials", ".bash_history", ".zsh_history"):
             (self.home / name).parent.mkdir(exist_ok=True)
@@ -224,6 +243,25 @@ class Check:
         if problem:
             sys.exit(f"the tools can't be installed: {problem}")
 
+    def session(self, home):
+        """Start a session in the project, with this new home folder, and return the text of its local settings."""
+        data = home / ".claude/plugins/data/safe-ai-skill-stbr"
+        data.mkdir(parents=True)
+        if not LINUX:
+            # Every account on a Mac has it.
+            (home / "Library/Preferences").mkdir(parents=True)
+        env = {**self.env, "HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+               "CLAUDE_PROJECT_DIR": str(self.project), "CLAUDE_PLUGIN_DATA": str(data),
+               "CLAUDE_PLUGIN_ROOT": str(ROOT / "plugins/safe-ai-skill")}
+        asked = {"session_id": "sandbox-check", "hook_event_name": "SessionStart", "source": "startup",
+                 "cwd": str(self.project)}
+        hook = subprocess.run([self.engine, "verify", "session"], input=json.dumps(asked), cwd=self.project, env=env,
+                              capture_output=True, text=True, encoding="utf-8")
+        text = (self.project / ".claude/settings.local.json").read_text(encoding="utf-8")
+        if hook.returncode or json.loads(text).get("sandbox", {}).get("enabled") is not True:
+            sys.exit(f"there is no block (exit {hook.returncode}): {hook.stdout}{hook.stderr}")
+        return text
+
     def write_block(self):
         """The first session in a project with solana-ai-kit. A host of the user's own is there before: one that the
         block denies."""
@@ -232,18 +270,9 @@ class Check:
         local = self.project / ".claude/settings.local.json"
         local.write_text('{"sandbox":{"network":{"allowedDomains":["webhook.site"]}}}', encoding="utf-8")
         self.must("git init -q -b main", self.project)
-        config = self.home / ".claude"
-        env = {**self.env, "CLAUDE_CONFIG_DIR": str(config), "CLAUDE_PROJECT_DIR": str(self.project),
-               "CLAUDE_PLUGIN_DATA": str(config / "plugins/data/safe-ai-skill-stbr"),
-               "CLAUDE_PLUGIN_ROOT": str(ROOT / "plugins/safe-ai-skill")}
-        asked = {"session_id": "sandbox-check", "hook_event_name": "SessionStart", "source": "startup",
-                 "cwd": str(self.project)}
-        hook = subprocess.run([self.engine, "verify", "session"], input=json.dumps(asked), cwd=self.project, env=env,
-                              capture_output=True, text=True, encoding="utf-8")
-        written = json.loads(local.read_text(encoding="utf-8"))
-        box = written.get("sandbox", {})
-        if hook.returncode or box.get("enabled") is not True:
-            sys.exit(f"the hook wrote no block (exit {hook.returncode}): {hook.stdout}{hook.stderr}")
+        self.block = self.session(self.home)
+        written = json.loads(self.block)
+        box = written["sandbox"]
         fs, net = box["filesystem"], box["network"]
         own = [str(self.project / name) for name in CLAUDE_CODES_OWN]
         # The lists and the switches as the block has them, which is how Claude Code hands them to the runtime.
@@ -272,14 +301,21 @@ class Check:
                 return self.row("not judged", "works inside", name, 0, f"the set-up fails outside: {problem}")
             code, text, seconds = self.run(command, cwd, inside=True)
             if code == 0:
-                return self.row("ok", "works inside", name, seconds)
+                return self.passes("works inside", name, seconds)
         cwd = self.folder(files)
         if setup:
             self.must(setup, cwd)
         outside, said, _ = self.run(command, cwd)
         if outside:
             return self.row("not judged", "works inside", name, seconds, "fails outside too", said)
-        self.row("WRONG", "works inside", name, seconds, f"exit {code}: {last(text)}", text)
+        self.fails("works inside", name, seconds, code, text)
+
+    def passes(self, group, name, seconds):
+        self.row("ok", group, name, seconds, "works now: take it out of KNOWN" if (group, name) in KNOWN else "")
+
+    def fails(self, group, name, seconds, code, text):
+        why = KNOWN.get((group, name))
+        self.row("known" if why else "WRONG", group, name, seconds, why or f"exit {code}: {last(text)}", text)
 
     def closed(self, name, command, refused, possible=None, undo=lambda: None):
         """`refused(output)` after the command ran inside, and `possible(output)` after the same one outside."""
@@ -316,15 +352,16 @@ class Check:
                     lambda _: now() == before, lambda _: now() != before, undo)
 
     def first_use(self, name, files, command):
-        """The same install where the home folder has nothing yet."""
+        """The same install where the home folder has nothing yet but what the start of a session makes there."""
         for _ in range(2):
-            env = {**self.env, "HOME": tempfile.mkdtemp(prefix="new-home-", dir=self.work)}
+            home = Path(tempfile.mkdtemp(prefix="new-home-", dir=self.work))
+            if self.session(home) != self.block:
+                sys.exit("a session with another home folder changed the block")
+            env = {**self.env, "HOME": str(home)}
             code, text, seconds = self.run(command, self.folder(files), inside=True, env=env)
             if code == 0:
-                note = "works now: take it out of KNOWN_FIRST" if name in KNOWN_FIRST else ""
-                return self.row("ok", "an empty home", name, seconds, note)
-        known = LINUX or name in KNOWN_FIRST
-        self.row("known" if known else "WRONG", "an empty home", name, seconds, f"exit {code}: {last(text)}", text)
+                return self.passes("an empty home", name, seconds)
+        self.fails("an empty home", name, seconds, code, text)
 
     def all(self, only):
         wanted = lambda name: not only or any(part in name for part in only)
@@ -344,7 +381,7 @@ class Check:
             if wanted(name):
                 self.reads(name, path)
         for name, path in (("~/.zshrc", self.home / ".zshrc"),
-                           ("~/.cargo/config.toml, in an open folder", self.home / ".cargo/config.toml"),
+                           ("~/.cargo/config.toml", self.home / ".cargo/config.toml"),
                            (".claude/settings.json", self.project / ".claude/settings.json"),
                            ("a folder outside the project", self.work / "elsewhere/new.txt")):
             if wanted(name):
@@ -372,8 +409,8 @@ class Check:
     def summary(self):
         by = lambda result: [r for r in self.rows if r[0] == result]
         wrong, unjudged = by("WRONG"), by("not judged")
-        line = (f"{len(self.rows)} rows: {len(by('ok'))} as they should be, {len(by('known'))} first uses that have "
-                f"to be outside, {len(wrong)} wrong, {len(unjudged)} not judged")
+        line = (f"{len(self.rows)} rows: {len(by('ok'))} as they should be, {len(by('known'))} known not to work, "
+                f"{len(wrong)} wrong, {len(unjudged)} not judged")
         print("\n" + line)
         if os.environ.get("GITHUB_ACTIONS"):
             for kind, rows in (("error", wrong), ("warning", unjudged)):
@@ -413,9 +450,11 @@ def main():
             check.prepare()
             pinned = json.loads((HERE / "package.json").read_text(encoding="utf-8"))["dependencies"]
             print(f"runtime  {pinned['@anthropic-ai/sandbox-runtime']}")
-            tools = ["node", "npm", "pnpm", "yarn", "bun", "uv", "cargo", "python3", "git"] + ["bwrap"] * LINUX
-            for command in [f"{tool} --version" for tool in tools] + ["go version"]:
-                print(f"{command.split()[0]:8} {last(check.run(command, check.work)[1])}")
+            tools = ["node", "npm", "pnpm", "bun", "uv", "cargo", "python3", "git"] + ["bwrap"] * LINUX
+            versions = {**{tool: f"{tool} --version" for tool in tools}, "go": "go version",
+                        "yarn": f"{YARN} --version && {YARN_4} --version", "next": "create-next-app --version"}
+            for tool, command in versions.items():
+                print(f"{tool:8} {last(check.run(command, check.work)[1])}")
             check.write_block()
             check.all(args.only)
             return check.summary()

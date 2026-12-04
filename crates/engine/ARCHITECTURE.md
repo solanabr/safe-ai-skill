@@ -23,9 +23,10 @@ All four must be green before a commit (`cargo clippy --all-targets -- -D warnin
 
 `python3 -I scripts/sandbox-check/check.py --engine crates/engine/target/debug/safe-ai-skill` runs commands in
 the sandbox Claude Code uses, with the block the engine writes at Relaxed. Installs, a build that watches its
-files, git and a request to devnet have to work inside; logins, histories, startup files, other folders and
-other hosts have to stay closed. It needs the network but no account. The `Sandbox` workflow runs it on Ubuntu
-and macOS when something it tests changes, and once a week. It is not a required check.
+files, git and a request to devnet have to work inside, the installs in an empty home folder too; logins,
+histories, startup files, other folders and other hosts have to stay closed. It needs the network but no
+account. The `Sandbox` workflow runs it on Ubuntu and macOS when something it tests changes, and once a week.
+It is not a required check.
 
 Dependencies (`Cargo.toml`): `serde 1`, `serde_json 1` (`float_roundtrip`), `serde_yaml 0.9`,
 `sha2 0.10`, `glob 0.3`, `walkdir 2`, `bs58 0.5`, `ed25519-dalek 2` (`rand_core`), `rand_core
@@ -593,6 +594,7 @@ pub fn firewall::sync::run(input: &Input) -> sync::Outcome;          // what the
 pub fn firewall::guard::Session::weakens(&self, path: &Path, before: &str, after: &str) -> Option<String>; // how a settings write weakens a block
 pub fn firewall::client::settings(text: &str) -> Result<Json, String>; // the settings in a file, or why Claude Code ignores it
 pub fn firewall::domain::load(root: &Path) -> Loaded;                // the domain exceptions in force, from the embedded baseline and the project's packs
+pub fn firewall::homedirs::make(home: &Path, macos: bool, is_installed: &dyn Fn(&str) -> bool); // the folders that tools can't make inside
 ```
 The module writes the sandbox block and permission denies a plugin cannot ship into the project's
 `.claude/settings.local.json`. `rules.rs` holds the generic per-tier tables (`RULE_SET_VERSION`)
@@ -632,6 +634,13 @@ order and indentation.
   a new ask). A lowering the kit's tier file asks for becomes a `PendingKind::Firewall` request, one
   per interactive session, which waits a day for the user (a `FileChanged` message is only a brief
   notification). A hook stores no tier and runs no process.
+- **Folders in the home** (`homedirs.rs`). The block opens what package managers keep there, but a tool
+  can't make such a folder inside: Linux opens only what exists when a command starts, and a Mac keeps a
+  folder from being made when it isn't open itself or holds a closed file. So after a sync, an `apply` and a
+  confirmed request `main.rs` makes the missing ones, for the programs on `PATH` (`sandbox::on_path`), below
+  `HOME`, which is what `~` in the settings is for Claude Code. The library takes the home from its caller,
+  since tests run it in their own process. A test keeps the list to folders the block opens, with nothing
+  closed in or around them but cargo's files on a Mac.
 - **The guard** (`guard.rs`, `client.rs`). Records are looked up by the file that is written, not only
   by where the session started, since Claude Code settles at its start which file it reads. A change
   weakens a block when the file then lacks one of its restrictions, when Claude Code ignores the file

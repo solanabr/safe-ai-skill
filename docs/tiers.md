@@ -631,7 +631,7 @@ safe-ai-skill firewall check
 
 The option is "Manage Claude Code's sandbox" in `/config`. `on` turns it on in every project, also when the project's shared settings or your own say `sandbox.enabled: false`: at your tier, or at the kit's when that is higher. Only a kit tier of `off` is taken at its word while you have chosen no tier yourself, and the session says so. `off` stops the offer and the first write everywhere, kit projects included; a sandbox that is already managed is still kept up. `firewall apply` turns it on in any project you run it in.
 
-The hooks start nothing in your home directory, from an untrusted data dir, under another client, or where Claude Code has no sandbox for the OS (native Windows, WSL1). Nor do they write into a settings file git tracks, since the block names folders of yours: untrack it, or run `firewall apply`. The offer, and why there is no block, are said once per project, at the start of a session you are in. A first write that fails is also said in every `claude -p` and CI run.
+The hooks turn no sandbox on for a session in your home directory, from an untrusted data dir, under another client, or where Claude Code has no sandbox for the OS (native Windows, WSL1). Nor do they write into a settings file git tracks, since the block names folders of yours: untrack it, or run `firewall apply`. The offer, and why there is no block, are said once per project, at the start of a session you are in. A first write that fails is also said in every `claude -p` and CI run.
 
 **What is written.** A block of deny rules and sandbox restrictions for the tier, where Claude Code reads the local settings file: at the repository root, for a linked worktree at the main checkout's root, and elsewhere in the directory the session started in:
 
@@ -641,6 +641,13 @@ The hooks start nothing in your home directory, from an untrusted data dir, unde
 - **High** adds a `Bash(bash -c *)` permission deny (ai-kit writes it from Medium), a `~/` read fence with allow entries for the project, temp dirs and toolchain caches, `permissions.blockReadsOutsideWorkingDirectories`, and `sandbox.failIfUnavailable`: Claude Code does not start without a working sandbox. No lower tier sets that one, and neither does High where Claude Code has no sandbox for the OS, since it could then never start.
 
 Below High the default wallet `~/.config/solana/id.json` is not in `denyRead`, so sandboxed `solana` and `anchor` can sign; the hooks still deny the agent's own reads of it, and writes to it are denied in the sandbox at every tier. At High the `~/` fence covers it, as in ai-kit: the fence re-opens only `~/.config/solana/cli/`, so a sandboxed command can't read the wallet and signing has to run outside the sandbox.
+
+**Folders in your home.** A tool that was never used can't make the folder it needs there from inside the sandbox: the first `go get` would fail, and on Linux the first `npm install`. So the hooks, at every session start, and `firewall apply` make the ones that are missing, for the tools on your `PATH`:
+
+- on a Mac `~/.cargo`, `~/go/pkg`, `~/.yarn/berry`, `~/.bun/install/cache` and `~/Library/pnpm`;
+- on Linux and WSL2 `~/.cargo/registry` and `~/.cargo/git`, `~/go/pkg`, `~/.yarn/berry`, `~/.bun/install/cache`, `~/.local/share/pnpm/store`, `~/.npm`, `~/.cache`, `~/.rustup` and `~/.config/create-next-app-nodejs`.
+
+They are empty, and stay when the block goes. What has the name already is left alone, and no file is made.
 
 **What it never does.** It never writes `sandbox.enabled: false` (at Off it removes what it added instead), and it leaves every rule and key you wrote where it is. It owns only the entries it recorded writing; the record is a MAC'd state file in the data dir, one per project, not a key in your settings file. The write is atomic, keeps line endings and a byte order mark, merges with a change another program makes at the same moment, and refuses a symlinked `.claude` dir and a settings file that is a symlink or read-only. In a git repository the file is kept out of your commits with a line in `.git/info/exclude`, unless git tracks it.
 
@@ -671,7 +678,7 @@ Below High the default wallet `~/.config/solana/id.json` is not in `denyRead`, s
 
 ### Your commands in the sandbox
 
-At Relaxed, the tier every install starts with, the sandbox is meant to stay out of the way of daily commands, also in a headless run, where nobody can answer a question. Tried on macOS with Claude Code 2.1.330, in new projects and with tools and projects that were used outside the sandbox before. What has a \* was not tried and goes by the official docs.
+At Relaxed, the tier every install starts with, the sandbox is meant to stay out of the way of daily commands, also in a headless run, where nobody can answer a question. Tried on macOS with Claude Code 2.1.330, in new projects and with tools and projects that were used outside the sandbox before. What has a \* was not tried and goes by the official docs. CI repeats most of it on macOS and Ubuntu: the installs, with used tools and in an empty home folder, a watcher, git, a local server and a request to devnet.
 
 | At Relaxed | |
 |---|---|
@@ -696,7 +703,11 @@ The command fails there, and Claude usually runs it again outside. That goes thr
 | A script that calls a command of the second row (`make up`, `npm run e2e` with a browser) | Let Claude run the script outside, or put it into `sandbox.excludedCommands` |
 | Node before 22.21, and 24 before 24.5 | It can't use the sandbox's network, so it reaches no host (24.0 to 24.4 only with `fetch`). Update it |
 | Yarn 4 | It reads the sandbox's proxy only from its own settings. These lines in the project's `.yarnrc.yml` pass it on, and change nothing outside: `httpProxy: "${HTTP_PROXY:-}"` and `httpsProxy: "${HTTPS_PROXY:-}"` |
-| The first use of pnpm, Yarn 4, `uvx`, Go or cargo | They can use what they keep in your home, but not make it. pnpm puts its store into the project, as `.pnpm-store`, and the others fail. Run them once outside. On Linux and WSL2 that goes for every tool, since no folder is opened there that doesn't exist yet: `npm` needs a `~/.npm`, and most others a `~/.cache` |
+| The first use of `uvx` | In its folder only the lock is open, since the programs you installed with uv are there too. Run it once outside |
+| A tool whose folder a variable moves (`CARGO_HOME`, `GOPATH`, `XDG_CACHE_HOME`), as in the container images for Rust and Go | Only the usual places are open. Add the folder to `sandbox.filesystem.allowWrite` in `~/.claude/settings.json` |
+| On Linux and WSL2 `git add .` and `git add -A` in the folder Claude Code was started in | While a command runs, the sandbox shows the names it protects there as files, though they don't exist: `.bashrc`, `.gitmodules`, `.vscode` and others. Git stops at the first one, and `git status` lists them. That is [a known bug of Claude Code](https://github.com/anthropics/claude-code/issues/78419). Files added by name work, and a line in the project's `CLAUDE.md` can ask for that |
+| On Linux and WSL2 `cargo install`, `cargo audit` and `cargo deny` | They write beside the downloads in `~/.cargo`, and only those are open there. Let Claude run them outside |
+| On Linux and WSL2 every `cargo` command, where another settings file opens the whole of `~/.cargo` (solana-ai-kit's does) and there is no `config.toml` in it | The sandbox puts something unreadable in the place of that closed file. An empty `~/.cargo/config.toml` is enough |
 | Global installs (`npm install -g`, `pnpm add -g`, `uv tool install`), files in `~/.config`, the default Solana wallet, `solana config set` without a `~/.config/solana` | Your programs and your configuration stay closed. Claude has to run these outside |
 | `psql`\* and `mysql`\* without a host | They use a Unix socket, which is closed. With `-h 127.0.0.1` they use the network, which works |
 | The upstream of a new branch (`git switch -c x origin/x`), the hooks folder of husky | Both stand in `.git/config`, which stays closed. The branch is there all the same, and `git push -u` sets its upstream. Run `npx husky` once yourself |

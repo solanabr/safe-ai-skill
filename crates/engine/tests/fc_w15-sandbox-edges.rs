@@ -847,6 +847,149 @@ fn the_file_watcher_is_open_at_every_tier_on_a_mac() {
     assert_eq!(list(&p, SERVICES), want);
 }
 
+/// A `PATH` with what the sandbox needs and stand-ins for `tools`, and nothing of the test machine's.
+fn path_with(w: &World, tools: &[&str]) -> String {
+    let dir = w.dir("tools");
+    for tool in tools {
+        put(&dir.join(tool), "");
+    }
+    format!("{}:{}", w.base.join("bin").display(), dir.display())
+}
+
+/// Claude Code's sandbox doesn't let a tool make the folder it needs, so the first `go get` of a new home would fail.
+#[test]
+fn a_start_makes_the_folders_that_installed_tools_need() {
+    for tier in ON {
+        let w = World::new(&format!("dirs-{}", tier.label()));
+        let path = path_with(&w, &["go", "bun"]);
+        let p = w.dir("p");
+        kit(&p, tier);
+        let first = w.session(&p).env("PATH", &path).start();
+        assert_eq!(w.enforced(&p), tier.label());
+        for folder in ["go/pkg", ".bun/install/cache"] {
+            assert!(w.home.join(folder).is_dir(), "{folder} at {tier:?}");
+        }
+        for other in [".yarn", ".cargo", ".npm", "Library", ".local"] {
+            assert!(!w.home.join(other).exists(), "{other} at {tier:?}");
+        }
+        assert!(!first.to_string().contains("go/pkg"), "{first}");
+
+        // A new home with the block as it is: a container that was built again.
+        let start = || {
+            let s = w.session(&p).id("later").env("PATH", &path);
+            message(&s.source("resume")).to_string()
+        };
+        let (usual, settings) = (start(), text(&local(&p)));
+        std::fs::remove_dir_all(w.home.join("go")).unwrap();
+        assert_eq!(start(), usual, "{tier:?}");
+        assert!(w.home.join("go/pkg").is_dir(), "{tier:?}");
+        assert_eq!(text(&local(&p)), settings, "{tier:?}");
+    }
+}
+
+#[test]
+fn every_change_of_the_block_makes_them_and_nothing_else_does() {
+    let w = World::new("dirs-ways");
+    let path = path_with(&w, &["go"]);
+    let p = w.dir("p");
+    let go = w.home.join("go");
+    let s = w.session(&p).env("PATH", &path);
+    let cli = |args: &[&str]| {
+        let all = [&["firewall"], args].concat();
+        let run = w.invocation(&all, &p).cwd(&p).env("PATH", &path).run();
+        run.json()
+    };
+    let made = |what: &str| {
+        assert!(go.join("pkg").is_dir(), "{what}");
+        std::fs::remove_dir_all(&go).unwrap();
+    };
+
+    s.start();
+    cli(&["show"]);
+    cli(&["check"]);
+    cli(&["apply", "relaxed", "--project", "--dry-run"]);
+    assert!(!go.exists(), "there is no block");
+
+    assert_eq!(cli(&["apply", "relaxed", "--project"])["status"], "applied");
+    made("apply");
+    assert_eq!(
+        cli(&["apply", "relaxed", "--project"])["status"],
+        "unchanged"
+    );
+    made("apply again");
+
+    kit(&p, Tier::High);
+    s.changed(&p.join(tier::KIT_SECURITY));
+    assert_eq!(w.enforced(&p), "high");
+    made("a raise in the running session");
+
+    let confirmed = |to: &str| {
+        assert_eq!(cli(&["apply", to, "--project"])["status"], "pending");
+        assert!(!go.exists(), "{to} is only asked for");
+        let shown = code(message(&s.prompt("next"))).expect("a code");
+        s.prompt(&format!("safe-ai-skill confirm {shown}"));
+        assert_eq!(w.enforced(&p), to);
+    };
+    confirmed("relaxed");
+    made("a confirmed lowering");
+
+    confirmed("off");
+    s.start();
+    assert!(!go.exists(), "the block was taken back");
+}
+
+/// `~` in the settings is `HOME` for Claude Code and for what it runs.
+#[test]
+fn no_folder_is_made_below_a_home_that_is_no_absolute_path() {
+    let w = World::new("dirs-home");
+    let path = path_with(&w, &["go"]);
+    let p = w.dir("p");
+    kit(&p, Tier::Relaxed);
+    std::fs::create_dir(p.join("x")).unwrap();
+    for home in ["x", ""] {
+        let s = w.session(&p).env("PATH", &path).env("HOME", home);
+        s.start();
+        assert_eq!(w.enforced(&p), "relaxed");
+        assert!(!p.join("x/go").exists() && !p.join("go").exists());
+    }
+    assert!(!w.home.join("go").exists());
+}
+
+/// Up to rule set 2 the block had the whole of cargo's folder, which keeps cargo from starting on Linux.
+#[test]
+fn an_older_block_lets_go_of_cargos_folder_except_on_a_mac() {
+    fn older(list: &mut Vec<String>) {
+        list.retain(|e| !e.starts_with("~/.cargo"));
+        list.push("~/.cargo".into());
+    }
+    for with_record in [true, false] {
+        let w = World::new("cargo");
+        let p = w.managed("p", Tier::Relaxed);
+        let mut writes = list(&p, ALLOW_WRITE);
+        older(&mut writes);
+        let text = changed_text(&p, |v| {
+            v["sandbox"]["filesystem"]["allowWrite"] = j!(writes)
+        });
+        put(&local(&p), &text);
+        if with_record {
+            w.edit_records(|r| {
+                r.rule_set_version = 2;
+                r.sha256 = String::new();
+                older(r.rule_ids.get_mut(ALLOW_WRITE).unwrap());
+            });
+        } else {
+            std::fs::remove_dir_all(&w.data).unwrap();
+            std::fs::create_dir(&w.data).unwrap();
+        }
+        w.session(&p).id("later").start();
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(has(&p, ALLOW_WRITE, "~/.cargo"), mac, "{with_record}");
+        for part in ["~/.cargo/registry", "~/.cargo/git"] {
+            assert_eq!(has(&p, ALLOW_WRITE, part), !mac, "{part}, {with_record}");
+        }
+    }
+}
+
 #[test]
 fn the_user_can_close_again_what_relaxed_opens() {
     let w = World::new("closeagain");

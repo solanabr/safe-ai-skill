@@ -237,12 +237,24 @@ fn managed_binary(program: &str) -> bool {
 /// Whether `name` is a file in a system directory or on `PATH`, where Claude Code looks for the
 /// sandbox's programs.
 fn has_program(name: &str) -> bool {
+    let is_in = |dir: &str| Path::new(dir).join(name).is_file();
+    PROGRAM_DIRS.into_iter().any(is_in) || on_path(name)
+}
+
+/// Whether `name` is a file on `PATH`. The folders of Windows, which WSL2 adds, don't count: a
+/// program there keeps what it downloads on that side, and looking there is slow.
+pub fn on_path(name: &str) -> bool {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    PROGRAM_DIRS
-        .iter()
-        .map(PathBuf::from)
-        .chain(std::env::split_paths(&path).filter(|dir| dir.is_absolute()))
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute() && !is_windows_drive(dir))
         .any(|dir| dir.join(name).is_file())
+}
+
+/// Whether `dir` is on a drive of Windows as WSL2 mounts it (`/mnt/c`).
+fn is_windows_drive(dir: &Path) -> bool {
+    let below = dir.strip_prefix("/mnt").ok();
+    let name = below.and_then(|b| b.iter().next()?.to_str());
+    name.is_some_and(|n| n.len() == 1 && n.starts_with(|c: char| c.is_ascii_alphabetic()))
 }
 
 /// Whether this machine can run the Claude Code sandbox: macOS, or Linux and WSL2 with the
@@ -317,6 +329,22 @@ mod tests {
             "",
         ] {
             assert!(!is_wsl1(release), "{release}");
+        }
+    }
+
+    #[test]
+    fn a_drive_of_windows_is_told_from_a_folder_of_linux() {
+        for drive in ["/mnt/c", "/mnt/c/Program Files/nodejs", "/mnt/d/tools"] {
+            assert!(is_windows_drive(Path::new(drive)), "{drive}");
+        }
+        for folder in [
+            "/mnt",
+            "/mnt/data/bin",
+            "/usr/bin",
+            "/c/Windows",
+            "/mnt/1/x",
+        ] {
+            assert!(!is_windows_drive(Path::new(folder)), "{folder}");
         }
     }
 
