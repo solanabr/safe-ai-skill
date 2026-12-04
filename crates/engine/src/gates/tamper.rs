@@ -105,6 +105,7 @@
 //!   names, `%USERPROFILE%`.
 
 mod computed;
+pub(crate) mod folders;
 mod mentions;
 
 use std::borrow::Cow;
@@ -1545,6 +1546,8 @@ fn check_text(
     let subst_ends = subst_ends(&toks);
     // A word over MAX_WORD is not inspected: the command is too complex unless a deny turns up.
     let mut too_long = false;
+    // Whether the line only lists names and sizes, once a glob asks.
+    let mut lists = None;
     let names_for = |word: &str| {
         if is_absolute(word) {
             Names::Live
@@ -1648,6 +1651,12 @@ fn check_text(
                             return Ok(Some(path_reason(candidate, Kind::Plugin)));
                         }
                     }
+                    // `du -sh ~/.*` lists the home folder.
+                    Some(Kind::HomeDataDir)
+                        if spells_no_name(candidate)
+                            && *lists.get_or_insert_with(|| {
+                                super::creddump::only_lists(&shell::parse(text))
+                            }) => {}
                     Some(kind) => return Ok(Some(path_reason(candidate, kind))),
                     None => {}
                 }
@@ -2412,6 +2421,15 @@ fn is_data_dir_name(c: &str, protected: &Protected, any_marketplace: bool) -> bo
                         .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
                     && !is_build_suffix(marketplace)
             })
+}
+
+/// Whether a glob in `path` is wide: `~/.s*`, but not `~/.[s]afe-ai-skill`.
+fn spells_no_name(path: &str) -> bool {
+    let mut globs = path
+        .split('/')
+        .filter(|comp| comp.contains(GLOB))
+        .peekable();
+    globs.peek().is_some() && !globs.any(|comp| skeleton(comp).contains("ai-skill"))
 }
 
 /// `~/.safe-ai-skill` (also `~user/`, `$HOME/` and the absolute home), including globs a shell
@@ -5184,29 +5202,53 @@ pub fn decide_bash_writes_at(
     let names = |needle: &str| lower.contains(needle);
     let git_cmd = names("git") && (names("config") || names("core."));
     let env_cmd = names("launchctl") || names("set-environment");
-    if !git_cmd && !env_cmd && !BASH_NEEDLES.iter().any(|n| names(n)) {
+    let named = git_cmd || env_cmd || BASH_NEEDLES.iter().any(|n| names(n));
+    // A folder can bring a guarded file that the line doesn't name.
+    let copies = ["cp", "ditto", "mv", "rsync"].iter().any(|n| names(n));
+    if !named && !copies {
         return None;
     }
-    let verdict = decide_line_writes(command, &shell::parse(command), cwd, homes, tier);
+    let parsed = shell::parse(command);
+    if !named && !folders::on_line(&parsed) {
+        return None;
+    }
+    let decide = |text: &str, parsed: &shell::Parsed| {
+        decide_line_writes(text, parsed, named, cwd, homes, tier)
+    };
+    let verdict = decide(command, &parsed);
     if matches!(verdict, Some(Verdict::Deny(_))) {
         return verdict;
     }
-    let reread = reread(command);
-    match reread.and_then(|(text, parsed)| decide_line_writes(&text, &parsed, cwd, homes, tier)) {
+    match reread(command).and_then(|(text, parsed)| decide(&text, &parsed)) {
         Some(v) => stricter(verdict, v),
         None => verdict,
     }
 }
 
-/// [`decide_bash_writes_at`] on a line that names something it guards, parsed as `parsed`.
+/// `path` as a person writes it: `~/.zshrc`.
+fn shown_path(path: &Path, homes: &ConfigHomes) -> String {
+    let below = homes
+        .home
+        .as_deref()
+        .and_then(|h| path.strip_prefix(h).ok());
+    match below {
+        Some(below) => format!("~/{}", below.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// [`decide_bash_writes_at`] on a line parsed as `parsed`, which names something it guards or, when not
+/// `named`, copies a folder.
 fn decide_line_writes(
     command: &str,
     parsed: &shell::Parsed,
+    named: bool,
     cwd: &Path,
     homes: &ConfigHomes,
     tier: Tier,
 ) -> Option<Verdict> {
     let guarded = guarded_paths(cwd, homes);
+    let surfaces = surface_paths(cwd, homes);
     let claude_files = || computed::claude_files(&guarded);
     let mut strictest: Option<Verdict> = exported_switch(command).map(Verdict::Ask);
     let mut places = Places {
@@ -5216,8 +5258,14 @@ fn decide_line_writes(
         lists: shell::lists(parsed),
     };
     let mut touches: Vec<Touch> = Vec::new();
+    let mut copies: Vec<folders::Copied> = Vec::new();
     let unseen = writes_unseen_text(parsed, command.contains("<<"));
-    let texts = LineTexts::read(command, parsed, &places.vars);
+    let texts = match named {
+        true => LineTexts::read(command, parsed, &places.vars),
+        false => LineTexts::default(),
+    };
+    let claude = || guarded.iter().filter(|path| folders::counts(path));
+    let holds = |to: &Path| claude().chain(&surfaces).any(|path| path.starts_with(to));
     let mut budget = MAX_LINE_EXPANSIONS;
     for (at, cmd) in parsed.commands.iter().enumerate() {
         let program = cmd.program();
@@ -5233,6 +5281,11 @@ fn decide_line_writes(
             strictest = stricter(strictest, Verdict::Ask(reason));
         }
         let cmd = with_braces_expanded(cmd, &mut budget);
+        let resolve = |word: &str| places.resolve(word, homes);
+        copies.extend(folders::copied(&cmd, &resolve, &holds));
+        if !named {
+            continue;
+        }
         for (word, op) in command_touches(&cmd, texts.stdin.get(at).and_then(Stdin::text)) {
             let paths = places.resolve(&word.text, homes);
             let listed = |p: &PathBuf| p.to_string_lossy().contains(['*', '?', '[']);
@@ -5260,7 +5313,8 @@ fn decide_line_writes(
             });
         }
     }
-    for (program, code) in interpreter_code(parsed) {
+    let code = named.then(|| interpreter_code(parsed));
+    for (program, code) in code.into_iter().flatten() {
         let lower = code.to_ascii_lowercase();
         let writes = crate::gates::envwrite::code_writes(&code)
             || lower.contains("writefilesync")
@@ -5319,7 +5373,7 @@ fn decide_line_writes(
             ),
         );
     }
-    if touches.is_empty() {
+    if touches.is_empty() && copies.is_empty() {
         return strictest;
     }
     // What the line writes to each path, for a `cp` or `mv` of that file: its one text, or `None`
@@ -5338,6 +5392,24 @@ fn decide_line_writes(
                 .or_insert_with(|| text.cloned());
         }
     }
+    let there = |path: &Path| {
+        crate::localfs::symlink_metadata(path).is_ok()
+            || written.contains_key(&normalize_path(&path.to_string_lossy()))
+    };
+    for copy in &copies {
+        for path in claude().chain(&surfaces) {
+            if let Some(file) = copy.brings(path, &there) {
+                touches.push(Touch {
+                    glob: false,
+                    raw: shown_path(path, homes),
+                    paths: vec![path.clone()],
+                    op: Op::Write(Content::From(file)),
+                    inferred: false,
+                    unseen,
+                });
+            }
+        }
+    }
     for touch in &mut touches {
         touch.paths.retain(|path| {
             !computed::is_throwaway(path, cwd, homes)
@@ -5345,7 +5417,6 @@ fn decide_line_writes(
         });
     }
     touches.retain(|touch| !touch.paths.is_empty());
-    let surfaces = surface_paths(cwd, homes);
     for touch in &touches {
         for s in surface_targets(touch, &surfaces, cwd, homes) {
             if let Some(v) = surface_verdict(s, touch, tier) {
