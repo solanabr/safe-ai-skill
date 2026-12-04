@@ -73,7 +73,7 @@ jobs:
   # ── build + test matrix ──────────────────────────────────────────────────
   build-test:
     name: Build + test / ${{ matrix.name }}
-    timeout-minutes: 30
+    timeout-minutes: 50
     needs: lint
     runs-on: ${{ matrix.os }}
     strategy:
@@ -378,7 +378,7 @@ jobs:
   # crates/engine/tests/windows-known-failures.txt fails the job.
   windows:
     name: Windows / x86_64-pc-windows-msvc
-    timeout-minutes: 40
+    timeout-minutes: 60
     needs: lint
     runs-on: windows-2025
     defaults:

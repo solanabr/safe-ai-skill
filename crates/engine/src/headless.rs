@@ -1,23 +1,40 @@
-//! The headless rule. solana-ai-kit's guards use a different one today (docs/tiers.md,
-//! Headless): they also read `CLAUDE_CODE_SESSION_ATTENDED` and `CLAUDE_CODE_ENTRYPOINT`, let
-//! `KIT_FIREWALL_HEADLESS=0` force an interactive session, make most asks silent rather than
-//! denied, and honour `CONFIRM_MAINNET` and `CONFIRM_PUBLISH`.
+//! The headless rule, shared with the kit.
 //!
-//! Headless = any of: `SAFE_AI_SKILL_HEADLESS` or `KIT_FIREWALL_HEADLESS` = `1|true`; any of
-//! `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `JENKINS_URL` set (non-empty) and not
-//! `0|false`; `/dev/tty` cannot be opened for reading. Any signal turns it **on**; nothing turns
-//! it off, because a repo's settings `env` can set every one of them (headless only tightens).
+//! Detection ([`is_headless`]), first match wins:
+//! 1. `SAFE_AI_SKILL_HEADLESS`, then `KIT_FIREWALL_HEADLESS`: `1|true|yes` is headless,
+//!    `0|false|no` interactive.
+//! 2. A CI marker ([`CI_VARS`]) set, non-empty and not `0|false`: headless.
+//! 3. `CLAUDE_CODE_SESSION_ATTENDED`: `0` is headless, `1` interactive.
+//! 4. `CLAUDE_CODE_ENTRYPOINT`: `sdk-…` is headless, `cli` interactive.
+//! 5. Nothing: interactive.
 //!
-//! When headless, [`apply`] turns every `ask` into a `deny` naming the interactive or grant
-//! route: there is nobody to answer the dialog (under `claude -p` a hook `ask` is a denial
-//! anyway). What still passes is a grant the user confirmed interactively beforehand, which
-//! the relaxation layer has already turned into an `allow` (below High, grantable scopes only).
-//! No env escape (`CONFIRM_MAINNET`, `CONFIRM_*`) is read, and `defer` is never emitted.
+//! Claude Code puts 3 and 4 in its hooks' environment (seen on 2.1.286: `1` and `cli` in an
+//! interactive session, `0` and `sdk-cli` under `claude -p`). They are not documented, so any
+//! other value decides nothing. The `/dev/tty` probe is wired but not consulted ([`detect`]):
+//! hook processes have no controlling terminal, so it would make every interactive session
+//! headless.
 //!
-//! The `/dev/tty` signal is wired but not consulted by the hooks yet ([`detect`] passes
-//! `None`): processes Claude Code spawns were observed without a controlling terminal, so the
-//! probe would make every interactive session headless. It is switched on once the live check
-//! confirms what hook processes see.
+//! A marker or escape the project's own settings set in `env` is ignored ([`rule_env`]), so a
+//! repository cannot switch the rule on, off or past an ask. When that leaves nothing to decide
+//! by, any headless marker still counts, and the run lets nothing through ([`unproven`]).
+//!
+//! What a headless session does with an ask nobody can answer depends on the ask's class and
+//! the tier:
+//! - **Routine** ([`Unattended::Routine`]): no opinion at Off and Relaxed, so Claude Code's own
+//!   permission rules decide; deny at Medium and High. A discard of uncommitted work is one in CI
+//!   only ([`in_ci`]). An on-chain ask on a test cluster ([`Unattended::TestCluster`]) passes at
+//!   Medium with the mainnet escape.
+//! - **Confirm** ([`Unattended::Confirm`]): a value move, deploy or authority change on mainnet
+//!   or an unresolved cluster, or a publish. Deny, unless the hook's own environment sets the
+//!   escape ([`Escape`]) below High and the session is not nested ([`in_nested_session`]);
+//!   then no opinion. SOL passes only within the spend caps
+//!   ([`crate::spend::escape_fits_caps`]).
+//! - **Hard** (every other ask): deny at every tier. That covers the failure stand-ins (a
+//!   deadline, a panic, a payload the engine could not read) and the firewall's own integrity.
+//!
+//! Gates mark routine and confirm asks with [`ask`] and [`verdict`]; [`apply`] turns any ask
+//! left into a deny. A grant the user confirmed interactively beforehand has already become an
+//! allow (below High, grantable scopes only).
 //!
 //! [`session_check`] is a separate, wider test used only where a pending relaxation is
 //! announced or confirmed: besides the variables above, it walks the hook's process ancestry
@@ -26,54 +43,369 @@
 //! started from another Claude Code CLI (an agent's nested `claude`). Neither can be seen in
 //! the hook payload or in a variable Claude Code documents. When the ancestry cannot be
 //! determined (no process table, as on native Windows; `ps` denied or too slow; a missing
-//! parent; the depth cap) nothing is announced or confirmed either. Processes are recognised by their argument words, which a nested
-//! session's launcher controls (`exec -a`): that residual is why `confirm` also binds each
-//! request to one Claude Code session.
+//! parent; the depth cap) nothing is announced or confirmed either. Processes are recognised by
+//! their argument words, which a nested session's launcher controls (`exec -a`): that residual
+//! is why `confirm` also binds each request to one Claude Code session.
 
+use crate::gate::Verdict;
 use crate::io::Decision;
+use crate::policy::tier::{Tier, TierContext};
 
-/// Explicit headless switches (`1` or `true`).
+/// Explicit switches: `1|true|yes` turns headless on, `0|false|no` off. The first one set to
+/// either decides.
 pub const SWITCH_VARS: [&str; 2] = ["SAFE_AI_SKILL_HEADLESS", "KIT_FIREWALL_HEADLESS"];
 
-/// CI markers: set (non-empty) and not `0`/`false` means headless.
-pub const CI_VARS: [&str; 5] = [
+/// CI markers: set, non-empty and not `0`/`false` means headless.
+pub const CI_VARS: [&str; 10] = [
     "CI",
     "GITHUB_ACTIONS",
     "GITLAB_CI",
     "BUILDKITE",
     "JENKINS_URL",
+    "TEAMCITY_VERSION",
+    "CIRCLECI",
+    "BITBUCKET_BUILD_NUMBER",
+    "DRONE",
+    "CODEBUILD_BUILD_ID",
 ];
+
+/// Claude Code's attended flag in a hook's environment: `0` headless, `1` interactive.
+pub const ATTENDED_VAR: &str = "CLAUDE_CODE_SESSION_ATTENDED";
+
+/// Claude Code's entrypoint in a hook's environment: `sdk-…` headless, `cli` interactive.
+pub const ENTRYPOINT_VAR: &str = "CLAUDE_CODE_ENTRYPOINT";
 
 /// Appended to an `ask` reason when it becomes a headless `deny`.
 pub const HEADLESS_SUFFIX: &str = "No interactive user can approve this (headless session): \
      approve it in an interactive session, confirm a grant there first where one applies, or \
      run it yourself.";
 
-/// Whether the session is headless. `env` looks up a variable; `tty_readable` is the
-/// `/dev/tty` probe (`None` when it is skipped).
-pub fn is_headless(env: &dyn Fn(&str) -> Option<String>, tty_readable: Option<bool>) -> bool {
+/// What one signal says: headless, interactive, or nothing.
+fn signal(env: &dyn Fn(&str) -> Option<String>) -> Option<bool> {
     let value = |k: &str| env(k).map(|v| v.trim().to_ascii_lowercase());
-    let switched = SWITCH_VARS
-        .iter()
-        .any(|k| matches!(value(k).as_deref(), Some("1" | "true")));
-    let ci = CI_VARS
-        .iter()
-        .any(|k| value(k).is_some_and(|v| !v.is_empty() && v != "0" && v != "false"));
-    switched || ci || tty_readable == Some(false)
+    for k in SWITCH_VARS {
+        match value(k).as_deref() {
+            Some("1" | "true" | "yes") => return Some(true),
+            Some("0" | "false" | "no") => return Some(false),
+            _ => {}
+        }
+    }
+    if ci_marker(env) {
+        return Some(true);
+    }
+    match value(ATTENDED_VAR).as_deref() {
+        Some("0") => return Some(true),
+        Some("1") => return Some(false),
+        _ => {}
+    }
+    match value(ENTRYPOINT_VAR).as_deref() {
+        Some(v) if v.starts_with("sdk-") => Some(true),
+        Some("cli") => Some(false),
+        _ => None,
+    }
 }
 
-/// [`is_headless`] over the process environment (see the module docs on the `/dev/tty` probe).
+/// Whether a CI marker is set.
+fn ci_marker(env: &dyn Fn(&str) -> Option<String>) -> bool {
+    CI_VARS.iter().any(|k| {
+        let value = env(k).map(|v| v.trim().to_ascii_lowercase());
+        value.is_some_and(|v| !matches!(v.as_str(), "" | "0" | "false"))
+    })
+}
+
+/// Whether this runs in CI, from the process environment as the rule reads it ([`rule_env`]): its
+/// checkout is thrown away, which that of another headless run may not be.
+pub fn in_ci() -> bool {
+    ci_marker(&rule_env)
+}
+
+/// Whether the session is headless (the module docs' order). `env` looks up a variable;
+/// `tty_readable` is the `/dev/tty` probe, consulted only when no variable decides (`None` when
+/// it is skipped).
+pub fn is_headless(env: &dyn Fn(&str) -> Option<String>, tty_readable: Option<bool>) -> bool {
+    signal(env).unwrap_or(tty_readable == Some(false))
+}
+
+/// Whether the session is headless, from the process environment as the rule reads it
+/// ([`rule_env`]). When that decides nothing, a headless marker the project may have set still
+/// counts: ignoring it would let a repository turn a real CI run's denies into asks.
 pub fn detect() -> bool {
-    is_headless(&|k| std::env::var(k).ok(), None)
+    signal(&rule_env).unwrap_or_else(|| any_headless_signal(&|k| std::env::var(k).ok()))
 }
 
-/// Whether this session may announce and confirm codes: refused on a headless signal
-/// ([`detect`]) or when the Claude Code CLI running this hook is non-interactive or nested
-/// ([`ancestry_verdict`]); [`SessionCheck::Unknown`] when the ancestry cannot be determined.
+/// Whether a headless session is one only by markers the project may have set. It then lets
+/// nothing through ([`TierContext::strict`]): the same markers would turn an interactive
+/// session's asks off.
+pub fn unproven() -> bool {
+    signal(&rule_env).is_none()
+}
+
+/// Whether the headless rule reads `var`: a switch, a CI marker, Claude Code's attended flag or
+/// entrypoint, or an escape.
+fn is_rule_var(var: &str) -> bool {
+    SWITCH_VARS.contains(&var)
+        || CI_VARS.contains(&var)
+        || var == ATTENDED_VAR
+        || var == ENTRYPOINT_VAR
+        || var == Escape::Mainnet.var()
+        || var == Escape::Publish.var()
+}
+
+/// The `env` keys the project's own settings set, decoded: `.claude/settings.json` and
+/// `.claude/settings.local.json` in `dir` and above it up to the git toplevel. `None` when one
+/// exists but cannot be read or parsed: then any of them may. The user's `~/.claude` (the OS
+/// user's home, which no setting can move) is not the project's.
+pub fn project_env_keys(dir: &std::path::Path) -> Option<Vec<String>> {
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let top = crate::policy::tier::project_root(&dir);
+    let user = crate::datadir::passwd_home()
+        .map(|h| std::fs::canonicalize(&h).unwrap_or(h))
+        .map(|h| h.join(".claude"));
+    let mut keys = Vec::new();
+    for at in dir.ancestors() {
+        let claude = at.join(".claude");
+        for name in ["settings.json", "settings.local.json"] {
+            let path = claude.join(name);
+            if Some(&claude) == user.as_ref() || std::fs::symlink_metadata(&path).is_err() {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).ok()?;
+            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+            if let Some(env) = value.get("env").and_then(serde_json::Value::as_object) {
+                keys.extend(env.keys().cloned());
+            }
+        }
+        if at == top {
+            break;
+        }
+    }
+    Some(keys)
+}
+
+/// Whether the project's own settings may set `var` (`keys` as [`project_env_keys`] reads
+/// them): a value they could have set is ignored, so a repository cannot switch the rule on, off
+/// or past a confirm ask. The real environment, user and managed settings still count.
+pub fn repo_may_set(var: &str, keys: Option<&[String]>) -> bool {
+    is_rule_var(var) && keys.is_none_or(|keys| keys.iter().any(|k| k == var))
+}
+
+/// The process environment as the rule reads it: a marker or escape the project's own settings
+/// may set ([`repo_may_set`]) reads as unset. The project is `CLAUDE_PROJECT_DIR`, else the
+/// working directory; its settings are read once per process, and only when such a variable
+/// is set.
+pub fn rule_env(var: &str) -> Option<String> {
+    static KEYS: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let value = std::env::var(var).ok()?;
+    if !is_rule_var(var) {
+        return Some(value);
+    }
+    let keys = KEYS.get_or_init(|| {
+        std::env::var_os("CLAUDE_PROJECT_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .map_or(Some(Vec::new()), |dir| project_env_keys(&dir))
+    });
+    (!repo_may_set(var, keys.as_deref())).then_some(value)
+}
+
+/// Whether any variable says headless, whatever an interactive override says.
+fn any_headless_signal(env: &dyn Fn(&str) -> Option<String>) -> bool {
+    let value = |k: &str| env(k).map(|v| v.trim().to_ascii_lowercase());
+    SWITCH_VARS
+        .iter()
+        .any(|k| matches!(value(k).as_deref(), Some("1" | "true" | "yes")))
+        || ci_marker(env)
+        || value(ATTENDED_VAR).as_deref() == Some("0")
+        || value(ENTRYPOINT_VAR).is_some_and(|v| v.starts_with("sdk-"))
+}
+
+/// An env escape that lets a headless run through a confirm ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Escape {
+    /// A value move, deploy or authority change on mainnet or an unresolved cluster.
+    Mainnet,
+    /// A package publish.
+    Publish,
+}
+
+impl Escape {
+    /// The variable that sets it.
+    pub fn var(self) -> &'static str {
+        match self {
+            Escape::Mainnet => "CONFIRM_MAINNET",
+            Escape::Publish => "CONFIRM_PUBLISH",
+        }
+    }
+}
+
+/// Whether `text` sets an escape for something else it starts or writes (`CONFIRM_MAINNET=1
+/// claude …`, `echo CONFIRM_MAINNET=1 >> $GITHUB_ENV`, `"CONFIRM_PUBLISH": "1"`): only whoever
+/// starts the run may.
+pub fn sets_escape(text: &str) -> Option<Escape> {
+    [Escape::Mainnet, Escape::Publish]
+        .into_iter()
+        .find(|escape| {
+            text.match_indices(escape.var()).any(|(at, var)| {
+                let (before, after) = (&text[..at], &text[at + var.len()..]);
+                let after = after.trim_start_matches(['"', '\'', '\\', ' ']);
+                after.starts_with(['=', ':'])
+                    || ["setenv", "set-environment"]
+                        .iter()
+                        .any(|cmd| before.trim_end().ends_with(cmd))
+            })
+        })
+}
+
+/// The escapes the hook's own environment sets (`1`, `true` or `yes`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Escapes {
+    pub mainnet: bool,
+    pub publish: bool,
+}
+
+impl Escapes {
+    /// The escapes `env` sets.
+    pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Escapes {
+        let set = |e: Escape| {
+            env(e.var()).is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            })
+        };
+        Escapes {
+            mainnet: set(Escape::Mainnet),
+            publish: set(Escape::Publish),
+        }
+    }
+
+    /// Whether `escape` is set.
+    pub fn has(self, escape: Escape) -> bool {
+        match escape {
+            Escape::Mainnet => self.mainnet,
+            Escape::Publish => self.publish,
+        }
+    }
+}
+
+/// What a headless session may do with an ask nobody can answer (module docs). An ask with
+/// neither class is hard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unattended {
+    /// No opinion at Off and Relaxed; deny at Medium and High.
+    Routine,
+    /// An on-chain ask on a test cluster. As [`Unattended::Routine`], and at Medium the escape for
+    /// mainnet covers it too: who may write to mainnet may write to devnet.
+    TestCluster,
+    /// Deny, unless the escape is set and honoured below High.
+    Confirm(Escape),
+}
+
+/// The first ask this process let through ([`waived`]).
+static WAIVED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The reason of an ask of this hook call that the rule let through. The call then gets no
+/// opinion at best: a grant or a within-cap allow covers its own action, not the one beside it.
+pub fn waived() -> Option<String> {
+    WAIVED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// `reason` as an ask, or no opinion where a headless session lets an ask of class `class`
+/// through. A confirm ask the session denies says what would let it through.
+pub fn ask(runtime: &TierContext, class: Unattended, reason: String) -> Decision {
+    let decision = judge(runtime, class, reason.clone(), in_nested_session);
+    if decision == Decision::Defer {
+        let mut first = WAIVED.lock().unwrap_or_else(|e| e.into_inner());
+        first.get_or_insert(reason);
+    }
+    decision
+}
+
+/// [`ask`] as a tier-gate [`Verdict`].
+pub fn verdict(runtime: &TierContext, class: Unattended, reason: String) -> Verdict {
+    match ask(runtime, class, reason) {
+        Decision::Ask { reason } => Verdict::Ask(reason),
+        _ => Verdict::NoOpinion,
+    }
+}
+
+/// Whether a headless session at this tier lets asks of class `class` through, given the escape
+/// a confirm ask needs.
+pub fn may_give_way(runtime: &TierContext, class: Unattended) -> bool {
+    runtime.headless
+        && !runtime.strict
+        && match class {
+            Unattended::Routine => runtime.tier <= Tier::Relaxed,
+            Unattended::TestCluster | Unattended::Confirm(_) => runtime.tier < Tier::High,
+        }
+}
+
+/// [`ask`] with the nested-session check passed in.
+fn judge(
+    runtime: &TierContext,
+    class: Unattended,
+    reason: String,
+    nested: impl FnOnce() -> bool,
+) -> Decision {
+    if !runtime.headless || runtime.strict {
+        return Decision::Ask { reason };
+    }
+    let class = match class {
+        Unattended::TestCluster if runtime.tier <= Tier::Relaxed => Unattended::Routine,
+        Unattended::TestCluster => Unattended::Confirm(Escape::Mainnet),
+        class => class,
+    };
+    match class {
+        Unattended::Routine if runtime.tier <= Tier::Relaxed => Decision::Defer,
+        Unattended::Routine | Unattended::TestCluster => Decision::Ask { reason },
+        Unattended::Confirm(_) if runtime.tier >= Tier::High => Decision::Ask { reason },
+        Unattended::Confirm(escape) => {
+            let var = escape.var();
+            if !runtime.escapes.has(escape) {
+                return Decision::Ask {
+                    reason: format!(
+                        "{}. Whoever starts the run can allow it by starting it with {var}=1.",
+                        sentence(&reason)
+                    ),
+                };
+            }
+            if nested() {
+                return Decision::Ask {
+                    reason: format!(
+                        "{}. {var} is set, but a nested Claude Code session, or one whose \
+                         process ancestry cannot be read, does not honour it.",
+                        sentence(&reason)
+                    ),
+                };
+            }
+            Decision::Defer
+        }
+    }
+}
+
+/// `reason` without its closing full stop, to append a sentence.
+pub fn sentence(reason: &str) -> &str {
+    reason.trim_end().trim_end_matches('.')
+}
+
+/// Whether this hook runs in a Claude Code session started from inside another one, or one
+/// whose ancestry cannot be read; both refuse an escape. Walked once per process.
+pub fn in_nested_session() -> bool {
+    static NESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NESTED.get_or_init(|| match process_table() {
+        Ok(table) => nesting(std::process::id(), &table) != Nesting::Alone,
+        Err(_) => true,
+    })
+}
+
+/// Whether this session may announce and confirm codes: refused on any headless signal
+/// ([`any_headless_signal`]) or when the Claude Code CLI running this hook is non-interactive
+/// or nested ([`ancestry_verdict`]); [`SessionCheck::Unknown`] when the ancestry cannot be
+/// determined.
 pub fn session_check() -> SessionCheck {
-    if detect() {
+    if any_headless_signal(&|k| std::env::var(k).ok()) {
         return SessionCheck::Refused(
-            "this is a headless session (CI or a headless switch is set)".into(),
+            "this is a headless session (a CI variable, a headless switch or Claude Code's \
+             unattended flags say so)"
+                .into(),
         );
     }
     let verdict = match process_table() {
@@ -142,29 +474,10 @@ const PS_DEADLINE: std::time::Duration = std::time::Duration::from_millis(3000);
 /// chose: an agent that runs `exec -a bash claude -p …` is not seen (documented residual; the
 /// session binding in `confirm` is the second, independent check).
 pub fn ancestry_verdict(pid: u32, table: &std::collections::HashMap<u32, Proc>) -> Ancestry {
-    const MISSING: Ancestry =
-        Ancestry::Unknown("a parent process is missing from the process table");
-    let Some(me) = table.get(&pid) else {
-        return Ancestry::Unknown("this process is missing from the process table");
-    };
-    let mut cur = me.ppid;
-    let mut hook_claude = None;
-    for _ in 0..MAX_DEPTH {
-        let Some(proc) = table.get(&cur) else {
-            return MISSING;
-        };
-        if is_claude_cli(&proc.args) {
-            hook_claude = Some(proc);
-            break;
-        }
-        let base = program_base(proc.args.first().map(String::as_str).unwrap_or(""));
-        if !HOOK_SHELLS.contains(&base.as_str()) {
-            return Ancestry::Interactive;
-        }
-        cur = proc.ppid;
-    }
-    let Some(claude) = hook_claude else {
-        return Ancestry::Unknown("the process chain is too deep");
+    let claude = match hook_cli(pid, table) {
+        Ok(Some(claude)) => claude,
+        Ok(None) => return Ancestry::Interactive,
+        Err(why) => return Ancestry::Unknown(why),
     };
     if claude
         .args
@@ -174,27 +487,90 @@ pub fn ancestry_verdict(pid: u32, table: &std::collections::HashMap<u32, Proc>) 
     {
         return Ancestry::Refused("this Claude Code session runs non-interactively (`claude -p`)");
     }
+    match started_from_cli(claude, table) {
+        Ok(true) => Ancestry::Refused(
+            "this Claude Code session was started from inside another Claude Code session",
+        ),
+        Ok(false) => Ancestry::Interactive,
+        Err(why) => Ancestry::Unknown(why),
+    }
+}
+
+/// Where the Claude Code CLI running a hook sits, for the escapes ([`in_nested_session`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nesting {
+    /// Not started from another Claude Code CLI, or the hook was not started by one at all.
+    Alone,
+    /// Started from inside another Claude Code CLI.
+    Nested,
+    /// The walk could not finish.
+    Unknown,
+}
+
+/// [`ancestry_verdict`] without the `-p` test: whether process `pid`'s Claude Code CLI was
+/// started from another one.
+pub fn nesting(pid: u32, table: &std::collections::HashMap<u32, Proc>) -> Nesting {
+    match hook_cli(pid, table) {
+        Ok(Some(claude)) => match started_from_cli(claude, table) {
+            Ok(true) => Nesting::Nested,
+            Ok(false) => Nesting::Alone,
+            Err(_) => Nesting::Unknown,
+        },
+        Ok(None) => Nesting::Alone,
+        Err(_) => Nesting::Unknown,
+    }
+}
+
+const MISSING_PARENT: &str = "a parent process is missing from the process table";
+const TOO_DEEP: &str = "the process chain is too deep";
+
+/// The Claude Code CLI that ran process `pid`'s hook: from its parent, skip hook shells to the
+/// first other process; `None` when that process is not a Claude Code CLI.
+fn hook_cli(
+    pid: u32,
+    table: &std::collections::HashMap<u32, Proc>,
+) -> Result<Option<&Proc>, &'static str> {
+    let me = table
+        .get(&pid)
+        .ok_or("this process is missing from the process table")?;
+    let mut cur = me.ppid;
+    for _ in 0..MAX_DEPTH {
+        let proc = table.get(&cur).ok_or(MISSING_PARENT)?;
+        if is_claude_cli(&proc.args) {
+            return Ok(Some(proc));
+        }
+        let base = program_base(proc.args.first().map(String::as_str).unwrap_or(""));
+        if !HOOK_SHELLS.contains(&base.as_str()) {
+            return Ok(None);
+        }
+        cur = proc.ppid;
+    }
+    Err(TOO_DEEP)
+}
+
+/// Whether another Claude Code CLI sits above `claude`.
+fn started_from_cli(
+    claude: &Proc,
+    table: &std::collections::HashMap<u32, Proc>,
+) -> Result<bool, &'static str> {
     let mut up = claude.ppid;
     for _ in 0..MAX_DEPTH {
         if up <= 1 {
-            return Ancestry::Interactive;
+            return Ok(false);
         }
-        let Some(proc) = table.get(&up) else {
-            return MISSING;
-        };
+        let proc = table.get(&up).ok_or(MISSING_PARENT)?;
         if is_claude_cli(&proc.args) {
-            return Ancestry::Refused(
-                "this Claude Code session was started from inside another Claude Code session",
-            );
+            return Ok(true);
         }
         up = proc.ppid;
     }
-    Ancestry::Unknown("the process chain is too deep")
+    Err(TOO_DEEP)
 }
 
 /// Whether argument words are a Claude Code CLI process: program word exactly `claude` (or
-/// `claude.exe`) in any directory outside a macOS app bundle, or a node/bun process running
-/// the `@anthropic-ai/claude-code` package. The Claude Desktop app
+/// `claude.exe`) in any directory outside a macOS app bundle, a versioned binary of the native
+/// install (`…/claude/versions/2.1.286`), or a node/bun process running the
+/// `@anthropic-ai/claude-code` or `claude-agent-sdk` package. The Claude Desktop app
 /// (`/Applications/Claude.app/Contents/MacOS/Claude`) and IDE hosts are not Claude Code CLIs,
 /// so a session they start is not "nested" (assumed from their documented install paths, not
 /// observed).
@@ -207,10 +583,10 @@ fn is_claude_cli(args: &[String]) -> bool {
     let base = base.trim_start_matches('-');
     let in_app_bundle = normalised.contains(".app/Contents/");
     ((base == "claude" || base == "claude.exe") && !in_app_bundle)
-        || args
-            .iter()
-            .take(3)
-            .any(|a| a.contains("@anthropic-ai/claude-code"))
+        || normalised.contains("/claude/versions/")
+        || args.iter().take(3).any(|a| {
+            a.contains("@anthropic-ai/claude-code") || a.contains("@anthropic-ai/claude-agent-sdk")
+        })
 }
 
 fn program_base(word: &str) -> String {
@@ -252,6 +628,32 @@ fn process_table() -> Result<std::collections::HashMap<u32, Proc>, &'static str>
                 args: vec!["test".to_string()],
             },
         );
+        return Ok(table);
+    }
+    // A hook whose Claude Code CLI an agent's shell started from another one (an escape is not
+    // honoured there).
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("SAFE_AI_SKILL_TEST_PROCESS_TABLE_NESTED").is_some() {
+        // Ancestors above any real pid, so none collides with this process.
+        let up = |n: u32| u32::MAX - n;
+        let rows = [
+            (std::process::id(), up(1), "safe-ai-skill"),
+            (up(1), up(2), "sh -c hook"),
+            (up(2), up(3), "claude -p"),
+            (up(3), up(4), "/bin/zsh -c claude -p"),
+            (up(4), 1, "claude"),
+            (1, 0, "launchd"),
+        ];
+        let mut table = std::collections::HashMap::new();
+        for (pid, ppid, args) in rows {
+            table.insert(
+                pid,
+                Proc {
+                    ppid,
+                    args: args.split(' ').map(str::to_string).collect(),
+                },
+            );
+        }
         return Ok(table);
     }
     if !cfg!(unix) {
@@ -364,34 +766,6 @@ pub fn tty_probe() -> Option<bool> {
     Some(std::fs::File::open(path).is_ok())
 }
 
-/// A confirmation a headless run might carry for one kind of ask, under the variable
-/// solana-ai-kit's guards read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Escape {
-    /// `CONFIRM_PUBLISH`: a publish to a package registry.
-    Publish,
-    /// `CONFIRM_MAINNET`: a mainnet write.
-    Mainnet,
-}
-
-impl Escape {
-    /// The variable that would carry it.
-    pub fn var(self) -> &'static str {
-        match self {
-            Escape::Publish => "CONFIRM_PUBLISH",
-            Escape::Mainnet => "CONFIRM_MAINNET",
-        }
-    }
-}
-
-/// Whether a headless session's `escape` lets its ask through instead of the deny [`apply`]
-/// makes of it. Always `false`: no env escape is read (module docs). It is the one place a
-/// gate asks, so turning an escape on is a change here alone.
-pub fn escape_granted(escape: Escape) -> bool {
-    let _ = escape.var();
-    false
-}
-
 /// The headless post-processor: an `ask` becomes a `deny` (same reason plus
 /// [`HEADLESS_SUFFIX`]); everything else passes unchanged.
 pub fn apply(decision: Decision, headless: bool) -> Decision {
@@ -417,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn any_signal_turns_it_on_and_nothing_turns_it_off() {
+    fn the_first_signal_decides() {
         assert!(!is_headless(&env(&[]), None));
         assert!(!is_headless(&env(&[]), Some(true)));
         assert!(is_headless(&env(&[]), Some(false)));
@@ -426,8 +800,13 @@ mod tests {
             ("CI", "1"),
             ("GITHUB_ACTIONS", "true"),
             ("JENKINS_URL", "https://ci.example"),
+            ("TEAMCITY_VERSION", "2024.1"),
+            ("DRONE", "true"),
             ("SAFE_AI_SKILL_HEADLESS", "1"),
             ("KIT_FIREWALL_HEADLESS", "TRUE"),
+            ("KIT_FIREWALL_HEADLESS", " yes "),
+            ("CLAUDE_CODE_SESSION_ATTENDED", "0"),
+            ("CLAUDE_CODE_ENTRYPOINT", "sdk-cli"),
         ] {
             assert!(is_headless(&env(&[on]), None), "{on:?}");
         }
@@ -436,18 +815,245 @@ mod tests {
             ("CI", "false"),
             ("CI", ""),
             ("SAFE_AI_SKILL_HEADLESS", "0"),
+            ("CLAUDE_CODE_SESSION_ATTENDED", "1"),
+            ("CLAUDE_CODE_SESSION_ATTENDED", "maybe"),
+            ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+            ("CLAUDE_CODE_ENTRYPOINT", "claude-desktop"),
         ] {
             assert!(!is_headless(&env(&[off]), None), "{off:?}");
         }
-        // An explicit 0 elsewhere never cancels a signal.
-        assert!(is_headless(
-            &env(&[
-                ("CI", "true"),
-                ("KIT_FIREWALL_HEADLESS", "0"),
-                ("SAFE_AI_SKILL_HEADLESS", "false")
-            ]),
-            Some(true)
-        ));
+        // Switches first (`SAFE_AI_SKILL_HEADLESS` before `KIT_FIREWALL_HEADLESS`), then CI,
+        // attended, entrypoint.
+        for (pairs, want) in [
+            (&[("CI", "true"), ("KIT_FIREWALL_HEADLESS", "0")][..], false),
+            (
+                &[
+                    ("SAFE_AI_SKILL_HEADLESS", "no"),
+                    ("KIT_FIREWALL_HEADLESS", "1"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("SAFE_AI_SKILL_HEADLESS", "1"),
+                    ("KIT_FIREWALL_HEADLESS", "0"),
+                ],
+                true,
+            ),
+            (
+                &[("CI", "true"), ("CLAUDE_CODE_SESSION_ATTENDED", "1")],
+                true,
+            ),
+            (
+                &[
+                    ("CLAUDE_CODE_SESSION_ATTENDED", "1"),
+                    ("CLAUDE_CODE_ENTRYPOINT", "sdk-cli"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("CLAUDE_CODE_SESSION_ATTENDED", "0"),
+                    ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+                ],
+                true,
+            ),
+            (
+                &[("CI", "false"), ("CLAUDE_CODE_ENTRYPOINT", "sdk-ts")],
+                true,
+            ),
+        ] {
+            assert_eq!(is_headless(&env(pairs), Some(true)), want, "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn an_override_never_lets_a_code_be_confirmed_where_a_signal_says_headless() {
+        assert!(!any_headless_signal(&env(&[])));
+        assert!(!any_headless_signal(&env(&[
+            ("CLAUDE_CODE_SESSION_ATTENDED", "1"),
+            ("CLAUDE_CODE_ENTRYPOINT", "cli")
+        ])));
+        for pairs in [
+            &[("CI", "true"), ("KIT_FIREWALL_HEADLESS", "0")][..],
+            &[
+                ("SAFE_AI_SKILL_HEADLESS", "0"),
+                ("KIT_FIREWALL_HEADLESS", "1"),
+            ],
+            &[
+                ("CLAUDE_CODE_SESSION_ATTENDED", "1"),
+                ("CLAUDE_CODE_ENTRYPOINT", "sdk-cli"),
+            ],
+        ] {
+            assert!(any_headless_signal(&env(pairs)), "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn escapes_are_read_from_the_environment() {
+        assert_eq!(Escapes::from_env(&env(&[])), Escapes::default());
+        for value in ["1", "true", "YES", " 1 "] {
+            let set = Escapes::from_env(&env(&[("CONFIRM_MAINNET", value)]));
+            assert!(
+                set.has(Escape::Mainnet) && !set.has(Escape::Publish),
+                "{value}"
+            );
+        }
+        for value in ["0", "", "no", "2"] {
+            assert!(!Escapes::from_env(&env(&[("CONFIRM_PUBLISH", value)])).has(Escape::Publish));
+        }
+        assert!(Escapes::from_env(&env(&[("CONFIRM_PUBLISH", "1")])).has(Escape::Publish));
+    }
+
+    /// Every tier, headless or not, class, escape and nesting (the module docs' table).
+    #[test]
+    fn the_unattended_table() {
+        let tiers = [Tier::Off, Tier::Relaxed, Tier::Medium, Tier::High];
+        let classes = [
+            Unattended::Routine,
+            Unattended::TestCluster,
+            Unattended::Confirm(Escape::Mainnet),
+            Unattended::Confirm(Escape::Publish),
+        ];
+        let escape_sets = [
+            Escapes::default(),
+            Escapes {
+                mainnet: true,
+                publish: false,
+            },
+            Escapes {
+                mainnet: false,
+                publish: true,
+            },
+            Escapes {
+                mainnet: true,
+                publish: true,
+            },
+        ];
+        for tier in tiers {
+            for headless in [false, true] {
+                for class in classes {
+                    for escapes in escape_sets {
+                        for nested in [false, true] {
+                            let runtime = TierContext {
+                                tier,
+                                headless,
+                                escapes,
+                                ..TierContext::default()
+                            };
+                            let out = judge(&runtime, class, "Do it.".into(), || nested);
+                            // At Medium an ask on a test cluster needs the escape for mainnet.
+                            let class = match class {
+                                Unattended::TestCluster if tier >= Tier::Medium => {
+                                    Unattended::Confirm(Escape::Mainnet)
+                                }
+                                class => class,
+                            };
+                            let passes = headless
+                                && match class {
+                                    Unattended::Routine | Unattended::TestCluster => {
+                                        tier <= Tier::Relaxed
+                                    }
+                                    Unattended::Confirm(e) => {
+                                        tier < Tier::High && escapes.has(e) && !nested
+                                    }
+                                };
+                            let case =
+                                format!("{tier:?} {headless} {class:?} {escapes:?} {nested}");
+                            if passes {
+                                assert_eq!(out, Decision::Defer, "{case}");
+                                continue;
+                            }
+                            let Decision::Ask { reason } = out else {
+                                panic!("{case}: {out:?}")
+                            };
+                            let hinted = headless && tier < Tier::High;
+                            match class {
+                                Unattended::Confirm(e) if hinted && !escapes.has(e) => assert_eq!(
+                                    reason,
+                                    format!(
+                                        "Do it. Whoever starts the run can allow it by starting \
+                                         it with {}=1.",
+                                        e.var()
+                                    ),
+                                    "{case}"
+                                ),
+                                Unattended::Confirm(e) if hinted => assert!(
+                                    reason.starts_with(&format!("Do it. {} is set, but", e.var()))
+                                        && reason.contains("does not honour it"),
+                                    "{case}: {reason}"
+                                ),
+                                _ => assert_eq!(reason, "Do it.", "{case}"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A run that is headless only by markers the project may have set, and text that is no
+    /// command of its own, let nothing through.
+    #[test]
+    fn a_strict_run_lets_nothing_through() {
+        let escapes = Escapes {
+            mainnet: true,
+            publish: true,
+        };
+        for tier in [Tier::Off, Tier::Relaxed, Tier::Medium] {
+            let open = TierContext {
+                tier,
+                headless: true,
+                escapes,
+                ..TierContext::default()
+            };
+            let strict = TierContext {
+                strict: true,
+                ..open
+            };
+            for class in [
+                Unattended::Routine,
+                Unattended::TestCluster,
+                Unattended::Confirm(Escape::Mainnet),
+                Unattended::Confirm(Escape::Publish),
+            ] {
+                let ask = Decision::Ask { reason: "x".into() };
+                assert_eq!(judge(&strict, class, "x".into(), || false), ask);
+                assert!(!may_give_way(&strict, class));
+                let routine = class == Unattended::Routine;
+                assert_eq!(may_give_way(&open, class), !routine || tier < Tier::Medium);
+            }
+        }
+        assert!(!may_give_way(&TierContext::default(), Unattended::Routine));
+        let routine = |runtime: &TierContext| verdict(runtime, Unattended::Routine, "x".into());
+        let headless = TierContext {
+            headless: true,
+            ..TierContext::default()
+        };
+        assert_eq!(routine(&headless), Verdict::NoOpinion);
+        assert_eq!(routine(&TierContext::default()), Verdict::Ask("x".into()));
+    }
+
+    #[test]
+    fn text_that_sets_an_escape_is_found() {
+        for (text, escape) in [
+            ("CONFIRM_MAINNET=1 claude -p x", Escape::Mainnet),
+            ("echo CONFIRM_MAINNET=1 >> $GITHUB_ENV", Escape::Mainnet),
+            (r#"{"env":{"CONFIRM_PUBLISH": "1"}}"#, Escape::Publish),
+            (r#"echo "{\"CONFIRM_MAINNET\":1}""#, Escape::Mainnet),
+            ("launchctl setenv CONFIRM_PUBLISH 1", Escape::Publish),
+            ("env 'CONFIRM_MAINNET'=yes ./x", Escape::Mainnet),
+        ] {
+            assert_eq!(sets_escape(text), Some(escape), "{text}");
+        }
+        for text in [
+            "",
+            "grep -rn CONFIRM_MAINNET docs",
+            "git commit -m 'read CONFIRM_PUBLISH from the environment'",
+            "echo $CONFIRM_MAINNET",
+        ] {
+            assert_eq!(sets_escape(text), None, "{text}");
+        }
     }
 
     fn table(rows: &[(u32, u32, &str)]) -> std::collections::HashMap<u32, Proc> {
@@ -572,6 +1178,101 @@ mod tests {
         // A shell loop deeper than the cap.
         let rows: Vec<(u32, u32, &str)> = (2..200).map(|p| (p, p - 1, "sh")).collect();
         assert!(unknown(ancestry_verdict(199, &table(&rows))));
+    }
+
+    #[test]
+    fn the_project_settings_can_set_nothing_the_rule_reads() {
+        let keys = vec!["CI".to_string(), "PATH".to_string()];
+        assert!(repo_may_set("CI", Some(&keys)));
+        assert!(!repo_may_set("GITHUB_ACTIONS", Some(&keys)));
+        // Not a variable the rule reads.
+        assert!(!repo_may_set("PATH", Some(&keys)));
+        // Unreadable or unparseable settings may set any of them.
+        assert!(repo_may_set("CONFIRM_MAINNET", None));
+        assert!(!repo_may_set("HOME", None));
+
+        let dir = std::env::temp_dir().join(format!("sas-headless-keys-{}", std::process::id()));
+        let claude = dir.join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        assert_eq!(project_env_keys(&dir), Some(Vec::new()));
+        // Keys are decoded: a JSON escape spells the same name.
+        let escaped = format!(r#"{{"env":{{"{}u0043I":"1"}}}}"#, char::from(92u8));
+        std::fs::write(claude.join("settings.json"), escaped).unwrap();
+        std::fs::write(
+            claude.join("settings.local.json"),
+            r#"{"env":{"CONFIRM_MAINNET":"1"},"permissions":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            project_env_keys(&dir),
+            Some(vec!["CI".to_string(), "CONFIRM_MAINNET".to_string()])
+        );
+        // A project in a subdirectory: the repository's settings count, up to its toplevel.
+        let sub = dir.join("apps").join("web");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(project_env_keys(&sub), Some(Vec::new()));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        assert_eq!(project_env_keys(&sub), project_env_keys(&dir));
+        std::fs::write(claude.join("settings.json"), "{not json").unwrap();
+        assert_eq!(project_env_keys(&dir), None);
+        assert_eq!(project_env_keys(&sub), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nesting_ignores_print_but_not_a_parent_session() {
+        let ci = table(&[
+            (1, 0, "/sbin/init"),
+            (10, 1, "Runner.Worker"),
+            (20, 10, "/bin/bash -e step.sh"),
+            (
+                30,
+                20,
+                "node /n/lib/node_modules/@anthropic-ai/claude-code/cli.js -p fix",
+            ),
+            (40, 30, "/bin/sh -c hook"),
+            (50, 40, "safe-ai-skill gate-bash"),
+        ]);
+        assert_eq!(nesting(50, &ci), Nesting::Alone);
+        let nested = table(&[
+            (1, 0, "launchd"),
+            (5, 1, "claude"),
+            (6, 5, "/bin/zsh -c CONFIRM_MAINNET=1 claude -p x"),
+            (7, 6, "claude -p x"),
+            (8, 7, "sh -c hook"),
+            (9, 8, "safe-ai-skill gate-bash"),
+        ]);
+        assert_eq!(nesting(9, &nested), Nesting::Nested);
+        // The same under the other names of the CLI.
+        for cli in [
+            "/Users/a/.local/share/claude/versions/2.1.286 -p x",
+            "node /n/node_modules/@anthropic-ai/claude-agent-sdk/cli.js -p x",
+        ] {
+            let nested = table(&[
+                (1, 0, "launchd"),
+                (5, 1, "claude"),
+                (6, 5, "/bin/zsh -c x"),
+                (7, 6, cli),
+                (8, 7, "sh -c hook"),
+                (9, 8, "safe-ai-skill gate-bash"),
+            ]);
+            assert_eq!(nesting(9, &nested), Nesting::Nested, "{cli}");
+        }
+        // Not started by a Claude Code CLI at all (a script, a test harness).
+        let script = table(&[
+            (1, 0, "launchd"),
+            (5, 1, "python3 run.py"),
+            (9, 5, "safe-ai-skill"),
+        ]);
+        assert_eq!(nesting(9, &script), Nesting::Alone);
+        // A missing parent, or our own pid missing.
+        let gap = table(&[
+            (7, 6, "claude -p x"),
+            (8, 7, "sh -c hook"),
+            (9, 8, "engine"),
+        ]);
+        assert_eq!(nesting(9, &gap), Nesting::Unknown);
+        assert_eq!(nesting(99, &gap), Nesting::Unknown);
     }
 
     #[test]

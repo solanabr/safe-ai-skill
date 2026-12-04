@@ -5,17 +5,22 @@
 //! session's project root ([`session_root`]: the git toplevel of `CLAUDE_PROJECT_DIR` or the
 //! hook cwd, else that directory, never `/` or a home), by its name and by the file it resolves
 //! to, and not inside a nested git repository. One whose content holds key material is denied
-//! at every tier ([`key_material_in`]).
+//! at every tier ([`key_material_in`]). A linked worktree of the session's repository
+//! (`<root>/.claude/worktrees/<name>`) is the same project, and never runs below the tier of the
+//! checkout the session is rooted in ([`tier::session_root`]).
 //!
 //! | Raw read                                              | Off  | Relaxed | Medium | High |
 //! |-------------------------------------------------------|------|---------|--------|------|
 //! | project env file (`env_read: tier`, the default)      | n/o  | n/o     | n/o    | deny |
 //! | project env file, the user's `env_read: deny`         | deny | deny    | deny   | deny |
 //! | production project env file (`.env.production`, `.env.prod*`, [`production_verdict`]) | n/o | deny | deny | deny |
-//! | other env files (`.envrc`, `*.env`, `.dev.vars`, the Solana CLI config, any env file outside the project) | deny | deny | deny | deny |
-//! | env data flowing into a network sink (`creddump::env_to_network`) | deny | deny | deny | deny |
-//! | Bash: `/proc/*/environ`, `ps e`, printing a secret-named variable ([`decide_bash`]) | deny | deny | deny | deny |
+//! | other env files (`.envrc`, `*.env`, `.dev.vars`, any env file outside the project) | deny | deny | deny | deny |
+//! | the Solana CLI config, read in Bash ([`opens_cli_config`]); other reads of it are in the row above | n/o | n/o | deny | deny |
+//! | the text of an env file, whole or several lines, flowing into a network sink (`creddump::env_to_network`) | deny | deny | deny | deny |
+//! | variables loaded from a project env file, or one key picked out of it, in a curl/wget request to a host off the exfil list (`creddump::env_to_network`) | as without the file | as without the file | ask in the headers, else deny | deny |
+//! | Bash: `/proc/*/environ`, `ps e`, printing a secret-named variable ([`decide_bash`], [`printed`]) | deny | deny | deny | deny |
 //! | Bash: bare `printenv`/`env`/`export -p`/`set`/`declare -p` (values blanked by `redact`) | n/o | n/o | n/o | n/o |
+//! | Bash: such a dump written to a file, or piped into anything that can hide its names ([`decide_bash`]) | ask | ask | ask | ask |
 //!
 //! At the tiers that open them the model sees the values: the guarantee is that a value does not
 //! additionally reach a third party, not that the model never sees it (SECURITY.md). Only the
@@ -27,10 +32,21 @@
 //! args, Bash readers through `secrets` and `creddump`) and the varlock value printers in
 //! `secrets::decide_varlock`.
 
+pub(crate) mod calls;
+mod printed;
+
+pub(crate) use printed::secret_in;
+
 use std::path::{Path, PathBuf};
 
+use crate::context::shell::{self, Parsed, Redirection, SimpleCommand};
 use crate::gate::Verdict;
+use crate::gates::creddump::records;
+use crate::gates::creddump::{
+    picked_key, raw_words, relocation_destinations, split_statements, substitutions, unquoted,
+};
 use crate::gates::secretpath::{self, Class};
+use crate::gates::tamper;
 use crate::io::Decision;
 use crate::policy::tier::{self, EnvRead, Tier};
 use crate::policy::Policy;
@@ -88,18 +104,24 @@ const NETWORK_CODE_MARKERS: &[&str] = &[
 /// another machine: code whose every URL is this machine's (`fetch('http://localhost:3000')`)
 /// does not count; code with a client and no URL (a socket to a host name) does.
 pub fn code_reaches_network(code: &str) -> bool {
-    let lower = code.to_ascii_lowercase();
+    // A field of the Solana CLI's config.
+    let lower = code.to_ascii_lowercase().replace("websocket_url", "");
     NETWORK_CODE_MARKERS.iter().any(|m| lower.contains(m)) && !only_local_urls(&lower)
 }
 
+/// Where the scheme of the URL starts whose `://` is at byte `at`.
+pub(crate) fn scheme_start(text: &str, at: usize) -> usize {
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    let before = text.get(..at).unwrap_or_default();
+    before.trim_end_matches(part).len()
+}
+
 /// Whether `code` holds at least one `scheme://` URL and every one names this machine.
-fn only_local_urls(code: &str) -> bool {
+pub(crate) fn only_local_urls(code: &str) -> bool {
     let urls: Vec<&str> = code
         .match_indices("://")
         .filter_map(|(i, _)| {
-            let start = code[..i]
-                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.'))
-                .map_or(0, |p| p.saturating_add(1));
+            let start = scheme_start(code, i);
             let end = code[i..]
                 .find(|c: char| c.is_whitespace() || "'\"`),;<>{}[]".contains(c))
                 .map_or(code.len(), |e| i.saturating_add(e));
@@ -124,7 +146,7 @@ pub fn is_socket_path(target: &str) -> bool {
 ///   their words (`dynamic`: data can ride in a looked-up name); `rsync` only with a remote
 ///   (`host:path`, `rsync://`);
 /// - every other [`NETWORK_PROGRAMS`] entry always, unless all its destinations are this
-///   machine (`localhost`, `127.0.0.1`, `::1`, [`all_local`]).
+///   machine ([`all_local`]).
 pub fn is_network_sink(words: &[&str], dynamic: bool) -> bool {
     let Some((first, rest)) = words.split_first() else {
         return false;
@@ -161,9 +183,50 @@ pub fn is_network_sink(words: &[&str], dynamic: bool) -> bool {
     ok && !all_local(rest)
 }
 
-/// Whether every destination among `args` is this machine: at least one word names
-/// `localhost`, `127.0.0.1` or `::1` (bare, `host:port`, or in a URL) and no word holds a URL
-/// or a dotted host name for anything else.
+/// Names of this machine. `host.docker.internal` is the host of a container that runs here, and
+/// connecting to `0.0.0.0` reaches this machine.
+pub(crate) const THIS_MACHINE: &[&str] = &[
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "0.0.0.0",
+    "host.docker.internal",
+];
+
+/// Whether `host` (lowercase, without a port or brackets) is this machine: [`THIS_MACHINE`], or a
+/// name under `localhost`.
+pub(crate) fn is_this_machine(host: &str) -> bool {
+    THIS_MACHINE.contains(&host) || host.ends_with(".localhost")
+}
+
+/// Stands for an expansion in a host or a port.
+const EXPANDED: &str = "\u{e000}";
+
+/// The host a word names, lowercase, as `host`, `host:port` or a URL: the port is digits or an
+/// expansion (`localhost:$PORT`, `127.0.0.1:${PORT:-3000}`). The whole word when it is neither.
+fn host_of(word: &str) -> String {
+    let word = crate::gates::secrets::outside_expansions(word, EXPANDED);
+    let rest = word.split_once("://").map_or(word.as_str(), |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let is_port = |port: &str| {
+        port.chars()
+            .all(|c| c.is_ascii_digit() || EXPANDED.contains(c))
+    };
+    let host = match host.strip_prefix('[').and_then(|h| h.split_once(']')) {
+        Some((v6, port)) if port.is_empty() || port.strip_prefix(':').is_some_and(is_port) => v6,
+        Some(_) => host,
+        None => host
+            .rsplit_once(':')
+            .filter(|(_, port)| is_port(port))
+            .map_or(host, |(host, _)| host),
+    };
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Whether every destination among `args` is this machine: at least one word names it
+/// ([`is_this_machine`]; bare, `host:port`, or in a URL) and no word holds a URL or a dotted host
+/// name for anything else.
 pub fn all_local(args: &[&str]) -> bool {
     let mut local = false;
     for arg in args {
@@ -171,20 +234,10 @@ pub fn all_local(args: &[&str]) -> bool {
         if a.starts_with('-') && !a.contains("://") {
             continue;
         }
-        let rest = a.split_once("://").map_or(a, |(_, r)| r);
-        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
-        let host = if host.starts_with('[') {
-            host.split(']').next().unwrap_or("").trim_start_matches('[')
-        } else {
-            host.rsplit_once(':')
-                .filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit()))
-                .map_or(host, |(h, _)| h)
-        };
-        let lower = host.to_ascii_lowercase();
-        if matches!(lower.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        let host = host_of(a);
+        if is_this_machine(&host) {
             local = true;
-        } else if a.contains("://") || looks_like_host(&lower) {
+        } else if a.contains("://") || looks_like_host(&host) {
             return false;
         }
     }
@@ -234,27 +287,13 @@ pub fn is_project_env_name(name: &str) -> bool {
         && secretpath::classify(&lower) == Class::Env
 }
 
-static SESSION_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
-/// Fix the session's project dir for a client whose hook `cwd` is a command's working dir
-/// (opencode's `workdir`, [`crate::adapt_opencode`]): it stands in for `CLAUDE_PROJECT_DIR` in
-/// [`session_root`]. The first call wins.
-pub fn set_session_dir(dir: &Path) {
-    let _ = SESSION_DIR.set(dir.to_path_buf());
-}
-
-/// The session's project root: the git toplevel of `CLAUDE_PROJECT_DIR` (when it names a
-/// directory), else of the hook `cwd`; without a git toplevel, that directory itself. Fixed for
-/// the session: a `cd` never makes another project. `None` when the root is `/`, a home
-/// directory or above one: then no file is a project env file (the 1.1.0 rule applies).
+/// The session's project root ([`tier::session_root`]: the git toplevel of
+/// `CLAUDE_PROJECT_DIR` when it names a directory, else of the hook `cwd`; without a git
+/// toplevel, that directory itself). Fixed for the session: a `cd` never makes another project.
+/// `None` when the root is `/`, a home directory or above one: then no file is a project env
+/// file (the 1.1.0 rule applies).
 pub fn session_root(cwd: &Path) -> Option<PathBuf> {
-    let base = SESSION_DIR
-        .get()
-        .cloned()
-        .or_else(|| std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from))
-        .filter(|p| p.is_absolute() && p.is_dir())
-        .unwrap_or_else(|| cwd.to_path_buf());
-    let root = tier::project_root(&base);
+    let root = tier::session_root(cwd);
     let too_broad = root.parent().is_none()
         || secretpath::homes_resolved()
             .iter()
@@ -273,7 +312,8 @@ pub fn is_project_env(file: &str, cwd: &Path) -> bool {
 /// `root`: the path resolves (symlinks followed; a missing tail is joined to its nearest
 /// existing ancestor) inside `root` and not inside a nested git repository below it, the
 /// resolved name is a project env name, and so is the name as given when it is env class. A
-/// path that cannot be resolved is not one.
+/// linked worktree of the session's repository ([`tier::is_worktree_of`]) is no nested
+/// repository. A path that cannot be resolved is not a project env file.
 pub fn is_project_env_in(file: &str, dir: &Path, root: &Path) -> bool {
     let raw = absolute(file, dir);
     let Some(real) = resolve(&raw) else {
@@ -286,7 +326,9 @@ pub fn is_project_env_in(file: &str, dir: &Path, root: &Path) -> bool {
         .ancestors()
         .skip(1)
         .take_while(|a| *a != root)
-        .any(|a| std::fs::symlink_metadata(a.join(".git")).is_ok());
+        .any(|a| {
+            std::fs::symlink_metadata(a.join(".git")).is_ok() && !tier::is_worktree_of(a, root)
+        });
     if nested {
         return false;
     }
@@ -423,6 +465,14 @@ pub fn production_verdict(
     verdict(tier, env_read, project, reason)
 }
 
+/// Whether `file` is the Solana CLI's config, which says which cluster and wallet the CLI uses, at a
+/// tier that opens it to a command, a Read and a Grep: Off and Relaxed, unless `env_read` denies. A
+/// credential in its RPC URL is blanked in their output.
+pub(crate) fn opens_cli_config(policy: &Policy, file: &str) -> bool {
+    let rt = &policy.runtime;
+    rt.tier <= Tier::Relaxed && rt.env_read == EnvRead::Tier && secretpath::is_cli_config(file)
+}
+
 /// [`production_verdict`] for the policy's runtime tier context, as a [`Decision`]: the
 /// call-line form for `read::env_verdict`, which knows the file.
 pub fn decision_for(policy: &Policy, file: &str, project: bool, reason: String) -> Decision {
@@ -435,6 +485,13 @@ pub fn decision_for(policy: &Policy, file: &str, project: bool, reason: String) 
 pub fn to_network(file: &str) -> Verdict {
     Verdict::Deny(format!(
         "safe-ai-skill: values from the env file {file} can flow into a network command or network code here (a pipe, redirect, substitution, loaded variables or a loader's child); sending env values off the machine is denied at every tier. Keep secret values out of the request, or ask the user to run it (`safe-ai-skill env keys {file}` lists the keys)."
+    ))
+}
+
+/// The ask for an environment dump that goes into the words of a network command.
+pub(crate) fn dump_to_network(dump: &str) -> Verdict {
+    Verdict::Ask(format!(
+        "safe-ai-skill: what `{dump}` prints goes into a network command here (its URL, a header or another argument), every secret in the environment with it; send only the variable that is needed — approve only if the whole environment should leave this machine"
     ))
 }
 
@@ -460,31 +517,8 @@ fn with_env_commands(reason: String) -> String {
 /// Bytes that must appear in a command for [`decide_bash`] to parse it: an expansion, a
 /// `/proc` path, a printer of named variables, or interpreter env access.
 const ENV_DUMP_PREFILTER: &[&str] = &[
-    "$", "/proc", "environ", "printenv", "declare", "typeset", "getenv", "ENV", "env.", "env::",
-    "ps ",
-];
-
-/// Programs that print their arguments.
-const ECHOERS: &[&str] = &["echo", "printf", "print"];
-
-/// Interpreter print calls, for code that reads a secret-named variable inside one.
-const CODE_PRINTERS: &[&str] = &[
-    "print", "console.", "puts", "stdout", "stderr", "warn", "say", "echo", "dump(", "pp ",
-];
-
-/// Interpreter env reads followed by the variable name: `os.environ['K']`, `os.getenv("K")`,
-/// `process.env.K`, `ENV["K"]`, `$ENV{K}`, `Deno.env.get("K")`, `env::var("K")`.
-const CODE_ENV_READS: &[&str] = &[
-    "environ[",
-    "environ.get(",
-    "getenv(",
-    "process.env.",
-    "process.env[",
-    "ENV[",
-    "ENV.fetch(",
-    "$ENV{",
-    "env.get(",
-    "env::var(",
+    "$", "/proc", "environ", "printenv", "declare", "typeset", "getenv", "ENV", "env.", "env[",
+    "env::", "ps ",
 ];
 
 /// The verdict for a Bash `command` that prints environment values, at every
@@ -500,73 +534,284 @@ const CODE_ENV_READS: &[&str] = &[
 ///   `$(…)` and after `source .env &&`), any `${!x}`/`${(P)x}` indirection in them,
 ///   `printenv NAME`, `declare -p NAME`/`typeset -p NAME`, a here-string `<<< "$X"`, and
 ///   interpreter code printing an env read of one (`print(os.environ['X'])`,
-///   `console.log(process.env.X)`). `${#X}` (length) and `${X:+set}` print no value.
+///   `console.log(process.env.X)`, `node -p process.env.X`). `${#X}` (length) and `${X:+set}`
+///   print no value, nor does code that asks whether it is set. Not a variable that the line sets
+///   itself to something that is no secret, nor a value that only reaches a program that shows
+///   none of it or the headers of a request ([`printed`]). An `echo` or `printf` whose output goes
+///   only into a project env file has no opinion here ([`prints_into_project_env`]); the env-file
+///   write rule judges that write.
+/// - **Ask** on a dump that is written to a file, or piped into anything that can take the names
+///   off its values ([`dump_leaves_redaction`]).
 /// - **No opinion** on bare dumps (`printenv`, `env`, `export -p`, `set`, `declare -p`, and
 ///   their `| grep x` filters): the PostToolUse hook blanks the secret-named values in their
 ///   output ([`crate::redact::scrub_env_lines`]).
 ///
 /// A cheap byte prefilter ([`ENV_DUMP_PREFILTER`]) runs before parsing. Residual: a value
 /// copied to an innocently named variable first (`k=$HELIUS_API_KEY; echo $k`), `eval`
-/// with built names, and a script file that prints it.
-pub fn decide_bash(command: &str) -> Option<Verdict> {
-    if (command.contains('|') || command.contains('>')) && dump_leaves_redaction(command) {
-        return Some(Verdict::Ask(
+/// with built names, a script file that prints it, and a value printed into a project env file
+/// and read back from it later where the tier opens that read. `cwd` is the hook cwd.
+pub fn decide_bash(command: &str, cwd: &Path) -> Option<Verdict> {
+    let transformed = || {
+        Some(Verdict::Ask(
             "safe-ai-skill: this env dump is transformed or written to a file before it is shown, which hides its secret values from redaction; run the bare `printenv` / `env` (secret values are blanked) or filter it with `grep` — approve to proceed".to_string(),
-        ));
+        ))
+    };
+    if (command.contains('|') || command.contains('>')) && dump_leaves_redaction(command) {
+        return transformed();
     }
     if !ENV_DUMP_PREFILTER.iter().any(|p| command.contains(p)) {
         return None;
     }
-    if names_proc_environ(command) {
+    let parsed = shell::parse(command);
+    let reads_proc = || {
+        // Not in a message, a pattern or a document that nothing runs.
+        let read = tamper::without_patterns(command);
+        names_proc_environ(&without_documents(&read)) || proc_environ_in(&shell::parse(&read))
+    };
+    if parsed.commands.iter().any(ps_prints_env) || (command.contains("/proc") && reads_proc()) {
         return Some(Verdict::Deny(proc_environ_reason()));
     }
-    let parsed = crate::context::shell::parse(command);
-    if proc_environ_in(&parsed) {
-        return Some(Verdict::Deny(proc_environ_reason()));
-    }
-    if let Some(name) = herestring_secret(command) {
+    let into_env =
+        |line: &str, parsed: &Parsed, at: usize| prints_into_project_env(line, parsed, at, cwd);
+    let sends = |line: &str, files: &[String]| records::sends_one_of(line, files, cwd);
+    let around = printed::Around {
+        elsewhere: &into_env,
+        sends: &sends,
+    };
+    if let Some(name) = printed::printed_name(command, &parsed, &around) {
         return Some(Verdict::Deny(print_reason(&name)));
     }
-    for cmd in &parsed.commands {
-        if let Some(name) = printed_secret(cmd) {
-            return Some(Verdict::Deny(print_reason(&name)));
-        }
-    }
     let mut code: Vec<&str> = parsed.stdin_code.iter().map(String::as_str).collect();
+    let mut expressions = Vec::new();
     for cmd in &parsed.commands {
-        if let Some(at) = crate::context::shell::interpreter_at(&cmd.words) {
-            code.extend(cmd.words.iter().skip(at + 1).map(|w| w.text.as_str()));
+        let Some(at) = shell::interpreter_at(&cmd.words) else {
+            continue;
+        };
+        let words = cmd.words.iter().skip(at).map(|w| w.text.as_str());
+        let words: Vec<&str> = words.collect();
+        if words
+            .first()
+            .is_some_and(|w| RESULT_PRINTERS.contains(&base(w).as_str()))
+        {
+            let given = words
+                .windows(2)
+                .filter(|w| matches!(w[0], "-p" | "-pe" | "--print"));
+            expressions.extend(given.map(|w| w[1]));
         }
+        code.extend(words.into_iter().skip(1));
     }
-    code.iter()
-        .find_map(|c| code_prints_secret(c))
-        .map(|name| Verdict::Deny(print_reason(&name)))
+    let printed = code
+        .iter()
+        .find_map(|code| printed::code_prints_secret(code))
+        .or_else(|| {
+            expressions
+                .iter()
+                .find_map(|e| printed::expression_is_secret(e))
+        });
+    // `echo "$(env | base64)"` shows what `env | base64` does.
+    let shows_dump = || {
+        let echoes = parsed.commands.iter();
+        let echoes = echoes.filter(|cmd| printed::ECHOERS.contains(&cmd.program().as_str()));
+        let mut words = echoes.flat_map(|cmd| &cmd.words);
+        words.any(|w| {
+            w.dynamic
+                && w.text.contains('|')
+                && substitutions(&w.text)
+                    .iter()
+                    .any(|s| dump_leaves_redaction(s))
+        })
+    };
+    match printed {
+        Some(name) => Some(Verdict::Deny(print_reason(&name))),
+        None if shows_dump() => transformed(),
+        None => None,
+    }
 }
 
-/// Commands an env dump may be piped into and keep its output redactable: filters that pass
-/// `NAME=value` lines through unchanged.
+/// Interpreters whose `-p` option prints the result of the expression it is given.
+const RESULT_PRINTERS: &[&str] = &["node", "nodejs", "bun", "deno", "tsx", "ts-node"];
+
+/// Filters that pass `NAME=value` lines on as they are, or count them.
 const DUMP_SAFE_FILTERS: &[&str] = &[
     "grep", "egrep", "fgrep", "rg", "sort", "uniq", "head", "tail", "less", "more", "wc", "cat",
 ];
 
+/// Programs that keep or print a here-document they are given, or read it as code or data of
+/// their own.
+const DOCUMENT_READERS: &[&str] = &[
+    "cat", "tee", "git", "gh", "python", "python3", "node", "jq", "psql", "sqlite3",
+];
+
 /// Whether a bare env dump (`env`, `printenv`, `export -p`, `set`, `declare -p`/`-x`,
-/// `typeset -p`/`-x`) is piped into anything but a [`DUMP_SAFE_FILTERS`] filter (or a
-/// keys-only `cut -d= -f1`), or written to a file: the PostToolUse redaction then cannot see
-/// its `NAME=value` lines (the bare dump is allowed because of that redaction).
+/// `typeset -p`/`-x`) is written to a file, or piped into a filter that can take the names off its
+/// values ([`is_safe_filter`]): the PostToolUse redaction then cannot see its `NAME=value` lines
+/// (the bare dump is allowed because of that redaction). Not once only a variable that is no
+/// secret is left of it (`env | grep ^PATH= | tr : '\n'`). A here-document counts when a shell can
+/// run it.
 fn dump_leaves_redaction(command: &str) -> bool {
-    split_unquoted(command, &[";", "&&", "||", "\n"])
-        .iter()
-        .any(|pipeline| {
-            let stages = split_unquoted(pipeline, &["|"]);
-            let Some(first) = stages.first() else {
-                return false;
-            };
-            let (dump, rest) = split_redirect(first);
-            if !is_env_dump(&dump) {
-                return false;
-            }
-            rest.contains('>') || stages.iter().skip(1).any(|stage| !is_safe_filter(stage))
-        })
+    let statements = split_statements(command);
+    let runs = runs_documents(command, &statements);
+    statements.iter().any(|stages| {
+        let mut documents = stages.iter().filter_map(|stage| stage.split_once('\n'));
+        pipeline_leaves_redaction(stages)
+            || (documents.any(|(_, text)| dump_leaves_redaction(text)) && runs(stages))
+    })
+}
+
+/// Which pipelines of the line `command` have here-documents that can run: not those of which each
+/// stage is one of [`DOCUMENT_READERS`], unless a shell runs a script, which the line may have written,
+/// or something else the file they write ([`runs_file`]).
+fn runs_documents<'a>(
+    command: &'a str,
+    statements: &'a [Vec<String>],
+) -> impl Fn(&[String]) -> bool + 'a {
+    fn program(stage: &str) -> &str {
+        stage.split_whitespace().next().unwrap_or_default()
+    }
+    let runs_script = statements.iter().flatten().any(|stage| {
+        let program = program(stage);
+        program.starts_with("./")
+            || matches!(program, "source" | ".")
+            || TRACING_SHELLS.contains(&base(program).as_str())
+    });
+    let line = std::cell::OnceCell::new();
+    move |stages| {
+        let reads = |stage: &String| DOCUMENT_READERS.contains(&base(program(stage)).as_str());
+        let line = || line.get_or_init(|| shell::parse(command));
+        let runs = |file: &String| runs_file(line(), file);
+        runs_script || !stages.iter().all(reads) || written(stages, line()).iter().any(runs)
+    }
+}
+
+/// The files that the pipeline `stages` of a `line` writes, also under the names that the line copies
+/// them to.
+fn written(stages: &[String], line: &Parsed) -> Vec<String> {
+    let mut files = Vec::new();
+    for stage in stages {
+        let parsed = shell::parse(stage.lines().next().unwrap_or_default());
+        let tees = parsed.commands.iter().filter(|cmd| cmd.program() == "tee");
+        let tees = tees.flat_map(|cmd| cmd.words.iter().skip(1));
+        files.extend(
+            tees.map(|word| word.text.clone())
+                .filter(|word| !word.starts_with('-')),
+        );
+        files.extend(parsed.output_files.iter().cloned());
+    }
+    files.retain(|file| !file.starts_with("/dev/"));
+    for cmd in &line.commands {
+        if !matches!(cmd.program().as_str(), "cp" | "mv" | "install" | "ln") {
+            continue;
+        }
+        let words: Vec<&str> = cmd.words.iter().map(|word| word.text.as_str()).collect();
+        if words
+            .iter()
+            .skip(1)
+            .any(|word| files.iter().any(|file| file == word))
+        {
+            let to = relocation_destinations(&words).into_iter();
+            files.extend(
+                to.filter_map(|at| words.get(at))
+                    .map(|word| word.to_string()),
+            );
+        }
+    }
+    files
+}
+
+/// Programs that run the files of a project by their usual names, when they are told of no file: the
+/// tests, the targets of a makefile, the scripts of a package.
+const RUN_BY_NAME: &[(&[&str], &[&str])] = &[
+    (&["pytest", "py.test"], &["test", "conftest"]),
+    (
+        &["ava", "jest", "mocha", "ts-mocha", "vitest"],
+        &["test", "spec"],
+    ),
+    (&["gmake", "make"], &["makefile"]),
+    (&["just"], &["justfile"]),
+    (
+        &["bun", "npm", "pnpm", "yarn"],
+        &["package.json", "test", "spec"],
+    ),
+];
+
+/// Whether the line runs the file `path` as a program or as code: by its name, as the script of an
+/// interpreter or a module of its code, or through a program that looks for it ([`RUN_BY_NAME`]). A file
+/// that a script is only given is none.
+pub(crate) fn runs_file(line: &Parsed, path: &str) -> bool {
+    let last = |text: &str| text.rsplit('/').next().unwrap_or(text).to_ascii_lowercase();
+    let name = last(path);
+    let stem = name.split('.').next().unwrap_or_default().to_string();
+    // `node x` runs `x.js`, `python3 -m x` runs `x.py`.
+    let named = |word: &str| word == path || last(word) == name || last(word) == stem;
+    line.commands.iter().any(|cmd| {
+        let words: Vec<&str> = cmd.words.iter().map(|word| word.text.as_str()).collect();
+        let program = cmd.program();
+        if words.first().is_some_and(|word| *word == path) || program == name {
+            return true;
+        }
+        let operands = || words.iter().skip(1).filter(|word| !word.starts_with('-'));
+        let runner = RUN_BY_NAME.iter().find(|(programs, _)| {
+            programs.contains(&program.as_str()) || operands().any(|word| programs.contains(word))
+        });
+        if let Some((_, names)) = runner {
+            return operands().any(|word| named(word)) || names.iter().any(|n| name.contains(n));
+        }
+        let Some(at) = shell::interpreter_at(&cmd.words) else {
+            return false;
+        };
+        let given = words.get(at + 1..).unwrap_or_default();
+        let script = given.iter().find(|word| !word.starts_with('-'));
+        let imports = ["import", "from", "require", "open"].iter().any(|word| {
+            let code = given.iter().filter(|text| text.contains(word));
+            let mut parts =
+                code.flat_map(|text| text.split(|c: char| !c.is_alphanumeric() && c != '_'));
+            parts.any(|part| part.eq_ignore_ascii_case(&stem))
+        });
+        script.is_some_and(|word| named(word)) || imports
+    })
+}
+
+/// `command` without the text of the here-documents that no shell runs.
+fn without_documents(command: &str) -> String {
+    let opens = |line: &str| line.replace("<<<", "").contains("<<");
+    if !opens(command) {
+        return command.to_string();
+    }
+    let statements = split_statements(command);
+    let runs = runs_documents(command, &statements);
+    let mut lines = Vec::new();
+    for stages in &statements {
+        for stage in stages {
+            let line = stage.split_once('\n').map(|(line, _)| line);
+            let line = line.filter(|line| !runs(stages) && opens(line));
+            lines.push(line.unwrap_or(stage));
+        }
+    }
+    lines.join("\n")
+}
+
+fn pipeline_leaves_redaction(stages: &[String]) -> bool {
+    let Some(first) = stages.first() else {
+        return false;
+    };
+    let (dump, rest) = split_redirect(first);
+    if !is_env_dump(&dump) {
+        return false;
+    }
+    if rest.contains('>') {
+        return true;
+    }
+    for (at, stage) in stages.iter().enumerate().skip(1) {
+        let so_far = stages.get(..=at).unwrap_or_default().join("|");
+        let picked = picked_key(&so_far, &|_| false);
+        if picked.is_some_and(|(name, _)| !crate::redact::is_secret_env_name(&name)) {
+            return false;
+        }
+        if !is_safe_filter(stage) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The words of a stage before its first unquoted `>`, and the remainder.
@@ -593,51 +838,149 @@ fn is_env_dump(words: &[String]) -> bool {
     }
 }
 
+/// Whether a filter shows no value of the `NAME=value` lines it reads that the redaction of the
+/// output would miss: it passes them on as they are, a start of each, or with the value masked, or
+/// keeps only the names or a count.
 fn is_safe_filter(stage: &str) -> bool {
-    let words: Vec<&str> = stage.split_whitespace().collect();
-    match words.split_first() {
-        // Keys only (`cut -d= -f1`), or a column range that keeps each line's `NAME=` prefix.
-        Some((&"cut", args)) => {
-            args.iter().any(|a| a.starts_with("-c1"))
-                || (args.contains(&"-f1")
-                    && !args.iter().any(|a| a.starts_with("-f") && *a != "-f1"))
+    let quiet = [
+        "2>&1",
+        "2>/dev/null",
+        "2> /dev/null",
+        "&>/dev/null",
+        ">/dev/null",
+        "> /dev/null",
+    ];
+    let stage = quiet
+        .iter()
+        .fold(stage.to_string(), |s, r| s.replace(r, " "));
+    let words = raw_words(&stage);
+    let mut words = words.iter().map(|w| unquoted(w)).peekable();
+    while words
+        .next_if(|w| matches!(*w, "command" | "builtin"))
+        .is_some()
+    {}
+    let Some(program) = words.next().map(|w| w.trim_start_matches('\\')) else {
+        return false;
+    };
+    let args: Vec<&str> = words.collect();
+    let installed =
+        !program.contains('/') || program.starts_with("/usr/") || program.starts_with("/bin/");
+    if !installed || args.iter().any(|w| matches!(*w, ">" | "<" | "&")) {
+        return false;
+    }
+    match base(program).as_str() {
+        "cut" => cuts_a_start(&args),
+        "sed" | "gsed" => {
+            let (options, scripts): (Vec<&str>, Vec<&str>) =
+                args.iter().partition(|w| w.starts_with('-'));
+            let plain = |o: &&str| matches!(*o, "-E" | "-r" | "-u" | "-e" | "-n" | "-En" | "-nE");
+            let prints = !options.iter().any(|o| o.contains('n'));
+            options.iter().all(plain)
+                && !scripts.is_empty()
+                && scripts
+                    .iter()
+                    .all(|s| (prints && masks_value(s)) || selects_lines(s))
         }
-        Some((cmd, _)) => DUMP_SAFE_FILTERS.contains(cmd) && !stage.contains('>'),
-        None => false,
+        "awk" | "gawk" | "mawk" => {
+            let mut operands = args.iter().enumerate().filter(|(at, word)| {
+                !word.starts_with('-') && !(*at > 0 && args.get(at - 1) == Some(&"-F"))
+            });
+            let program = operands.next().map(|(_, word)| *word);
+            operands.next().is_none() && program.is_some_and(prints_names)
+        }
+        program => DUMP_SAFE_FILTERS.contains(&program),
     }
 }
 
-/// `text` split on any of `seps` outside single and double quotes.
-fn split_unquoted(text: &str, seps: &[&str]) -> Vec<String> {
-    let (mut out, mut cur) = (Vec::new(), String::new());
-    let (mut single, mut double) = (false, false);
-    let mut chars = text.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if c == '\'' && !double {
-            single = !single;
-        } else if c == '"' && !single {
-            double = !double;
-        } else if !single && !double {
-            let rest = &text[i..];
-            // A lone `|` must not be half of `||`.
-            let sep = seps
-                .iter()
-                .find(|s| rest.starts_with(**s) && !(**s == "|" && rest.starts_with("||")));
-            if let Some(sep) = sep {
-                out.push(std::mem::take(&mut cur));
-                for _ in 1..sep.chars().count() {
-                    chars.next();
-                }
-                continue;
-            }
+/// Whether `cut` keeps the start of each line: `-f1`, `-c1-80`.
+fn cuts_a_start(args: &[&str]) -> bool {
+    let value = |flag: &str| {
+        let at = args.iter().position(|w| w.starts_with(flag))?;
+        match args.get(at)?.strip_prefix(flag)? {
+            "" => args.get(at + 1).copied(),
+            attached => Some(attached),
         }
-        cur.push(c);
+    };
+    let from_one = |range: &str| {
+        let end = range.strip_prefix('1').unwrap_or(range);
+        end.is_empty()
+            || end
+                .strip_prefix('-')
+                .is_some_and(|end| end.chars().all(|c| c.is_ascii_digit()))
+    };
+    let selected = value("-f")
+        .map(|field| field == "1")
+        .or_else(|| value("-c").or_else(|| value("-b")).map(from_one));
+    selected == Some(true) && !args.contains(&"--complement")
+}
+
+/// Whether a `sed` command can only take the value out of a `NAME=value` line: what it matches
+/// ends in `=.*`, and what it puts there is text, or also the name (`s/\(KEY\)=.*/\1=x/`).
+fn masks_value(script: &str) -> bool {
+    let Some(rest) = script.trim().strip_prefix('s') else {
+        return false;
+    };
+    let Some(delimiter) = rest.chars().next().filter(|c| !c.is_alphanumeric()) else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split(delimiter).collect();
+    let [_, pattern, put, flags] = parts.as_slice() else {
+        return false;
+    };
+    let pattern = pattern.trim_end_matches('$');
+    let any = [".*", ".+", ".\\+"];
+    let Some(name) = any.iter().find_map(|any| pattern.strip_suffix(any)) else {
+        return false;
+    };
+    let name = name.strip_suffix(')').unwrap_or(name);
+    let name = name.strip_suffix('\\').unwrap_or(name);
+    let keeps_name = put.contains('\\');
+    name.ends_with('=')
+        && !put.contains('&')
+        && !(keeps_name && name.contains('.'))
+        && flags
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, 'g' | 'i' | 'I'))
+}
+
+/// Whether a `sed` command only selects lines: `/KEY/p`, `/KEY/d`, `1,20p`, `20q`.
+fn selects_lines(script: &str) -> bool {
+    let script = script.trim();
+    let Some(lines) = script.strip_suffix(['p', 'd', 'q']) else {
+        return false;
+    };
+    let numbers = !lines.is_empty()
+        && lines
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ',' | '$'));
+    let pattern = lines
+        .strip_prefix('/')
+        .and_then(|rest| rest.strip_suffix('/'));
+    numbers || pattern.is_some_and(|pattern| !pattern.contains('/'))
+}
+
+/// Whether an awk program prints nothing of a line but its first field, the length of one, and
+/// text, or whole lines it selects (`/KEY/`).
+fn prints_names(program: &str) -> bool {
+    let text: String = program.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Some(pattern) = text
+        .strip_prefix('/')
+        .and_then(|rest| rest.strip_suffix('/'))
+    {
+        return !pattern.contains(['/', '{', '}']);
     }
-    out.push(cur);
-    out.into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+    let text = text.replace("length($2)", "").replace("length($0)", "");
+    let mut fields = text.match_indices('$');
+    let first_only = fields.all(|(at, _)| {
+        let mut after = text[at + 1..].chars();
+        after.next() == Some('1') && !after.next().is_some_and(|c| c.is_ascii_digit())
+    });
+    let mut prints = text
+        .match_indices("print")
+        .map(|(at, word)| &text[at + word.len()..]);
+    let whole = prints.any(|rest| rest.is_empty() || rest.starts_with(['}', ';', '>', '|']));
+    let runs = ["getline", "system(", "ENVIRON", ">", "|"];
+    text.contains("{print") && first_only && !whole && !runs.iter().any(|r| text.contains(r))
 }
 
 fn proc_environ_reason() -> String {
@@ -650,27 +993,86 @@ fn print_reason(name: &str) -> String {
     )
 }
 
-/// Whether `text` names a `/proc/…/environ` path: a `/proc/` run (up to whitespace, a quote
-/// or shell punctuation) whose last segment is, or is a glob that matches, `environ`.
+/// Whether `text` names a `/proc/…/environ` path: a `/proc/` run (up to whitespace, a quote or shell
+/// punctuation) that [`is_environ`].
 fn names_proc_environ(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.match_indices("/proc/").any(|(at, _)| {
-        let run = &lower[at..];
+        let run = &lower[at + "/proc/".len()..];
         let end = run
             .find(|c: char| c.is_whitespace() || "'\"`;|&<>(),".contains(c))
             .unwrap_or(run.len());
-        let path = run[..end].trim_end_matches('/');
-        path.rsplit('/')
-            .next()
-            .is_some_and(|seg| glob_matches(seg, "environ"))
+        is_environ(&run[..end])
     })
 }
 
-/// Whether the parse reaches `/proc/…/environ` beyond a literal path: any word or redirect
-/// naming one (quotes removed), or a `/proc` directory or variable value on the line and a
-/// later word whose last segment matches `environ` (`cd /proc/self && cat environ`,
-/// `p=/proc/self; cat $p/environ`).
-fn proc_environ_in(parsed: &crate::context::shell::Parsed) -> bool {
+/// Whether the path `below` `/proc` is, or is a pattern that matches, the environment of a process: the
+/// file `environ` right in its folder or in that of one of its threads (`/proc/self/task/1/environ`).
+/// Not the folders themselves, and not what is in others (`/proc/sys/fs/inotify/*`, `/proc/1/fd/*`).
+fn is_environ(below: &str) -> bool {
+    // A substitution is one part: `$(cat /run/app.pid)/environ`.
+    let below = match below.rfind([')', '`']) {
+        Some(end) => format!("${}", below.get(end + 1..).unwrap_or_default()),
+        None => below.to_string(),
+    };
+    let parts: Vec<&str> = below.trim_end_matches('/').split('/').collect();
+    match parts.as_slice() {
+        [_, .., "environ"] => true,
+        [process, last] | [.., "task" | "*", process, last] => {
+            is_process(process) && glob_matches(last, "environ")
+        }
+        _ => false,
+    }
+}
+
+/// Whether a part of a path below `/proc` can be a process or a thread.
+fn is_process(part: &str) -> bool {
+    matches!(part, "self" | "thread-self")
+        || part.contains(['$', '`', '*', '?', '['])
+        || (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The pattern right below `/proc` that `text` is (`/proc/*`, `/proc/[0-9]*`): the folders of all
+/// processes, which a program that reads folders reads with what is in them.
+fn is_proc_folders(text: &str) -> bool {
+    let below = text.strip_prefix("/proc/").unwrap_or_default();
+    let below = below.trim_end_matches('/');
+    below.contains(['*', '?', '[']) && !below.contains('/')
+}
+
+/// Whether `text` is `/proc` or the folder of a process or a thread in it (`/proc/self`, `/proc/$$`,
+/// `/proc/12/task/12`), and no file there (`/proc/cpuinfo`, `/proc/1/status`).
+fn is_process_folder(text: &str) -> bool {
+    let text = text.trim_end_matches('/');
+    let below = text.strip_prefix("/proc/").unwrap_or_default();
+    let parts: Vec<&str> = below.split('/').collect();
+    let process = match parts.as_slice() {
+        [part] | [_, "task", part] => is_process(part),
+        [_, "task"] => true,
+        _ => false,
+    };
+    text == "/proc" || (process && !is_proc_folders(text))
+}
+
+/// Whether the word at `at` of a command only says which paths are left out: `find … -not -path X`, `find
+/// … -path X -prune`, `--exclude X`.
+fn is_left_out(words: &[shell::Word], at: usize) -> bool {
+    let text = |at: Option<usize>| {
+        let word = at.and_then(|at| words.get(at));
+        word.map_or("", |word| word.text.as_str())
+    };
+    let before = text(at.checked_sub(1));
+    let tests = ["-path", "-ipath", "-wholename", "-iwholename"].contains(&before);
+    let negated = ["!", "-not"].contains(&text(at.checked_sub(2)));
+    before.starts_with("--exclude") || (tests && (negated || text(at.checked_add(1)) == "-prune"))
+}
+
+/// Whether the parse reaches `/proc/…/environ` beyond a literal path: any word or
+/// redirect naming one (quotes removed), the folders of all processes given to a program that can
+/// read what is in them, or a `/proc` directory or variable value on the line and a later word whose
+/// last segment matches `environ` (`cd /proc/self && cat environ`, `p=/proc/self; cat $p/environ`,
+/// `for p in /proc/[0-9]*; do cat $p/environ; done`).
+fn proc_environ_in(parsed: &Parsed) -> bool {
     let words = || parsed.commands.iter().flat_map(|c| c.words.iter());
     let extra = || {
         parsed
@@ -680,28 +1082,52 @@ fn proc_environ_in(parsed: &crate::context::shell::Parsed) -> bool {
             .chain(&parsed.assigned_values)
             .chain(&parsed.stdin_code)
     };
-    if words().any(|w| names_proc_environ(&w.text)) || extra().any(|f| names_proc_environ(f)) {
+    // Also `/proc/$(pgrep node)/environ`, whose folder the text above is cut at.
+    let named = |t: &str| {
+        let below = t.strip_prefix("/proc/").map(str::to_ascii_lowercase);
+        names_proc_environ(t) || below.is_some_and(|below| is_environ(&below))
+    };
+    if words().any(|w| named(&w.text)) || extra().any(|f| named(f)) {
         return true;
     }
-    let proc_dir = words()
-        .map(|w| w.text.as_str())
-        .chain(extra().map(String::as_str))
-        .any(|t| {
-            let t = t.trim_end_matches('/');
-            t == "/proc" || t.starts_with("/proc/")
-        });
-    if proc_dir {
-        let segment = |t: &str| {
-            t.trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .is_some_and(|seg| glob_matches(&seg.to_ascii_lowercase(), "environ"))
-        };
-        if words().skip(1).any(|w| segment(&w.text)) || extra().any(|f| segment(f)) {
-            return true;
-        }
+    let reads_folders = |cmd: &SimpleCommand| {
+        let names_only = matches!(
+            cmd.program().as_str(),
+            "ls" | "du" | "stat" | "echo" | "printf" | "for"
+        );
+        let mut words = cmd.words.iter().enumerate().skip(1);
+        !names_only && words.any(|(at, w)| is_proc_folders(&w.text) && !is_left_out(&cmd.words, at))
+    };
+    if parsed.commands.iter().any(reads_folders) {
+        return true;
     }
-    parsed.commands.iter().any(ps_prints_env)
+    let segment = |t: &str| {
+        let last = t.trim_end_matches('/').rsplit('/').next();
+        !t.starts_with("/proc/")
+            && last.is_some_and(|seg| glob_matches(&seg.to_ascii_lowercase(), "environ"))
+    };
+    let mut texts = words()
+        .map(|w| w.text.as_str())
+        .chain(extra().map(String::as_str));
+    if texts.any(is_process_folder)
+        && (words().skip(1).any(|w| segment(&w.text)) || extra().any(|f| segment(f)))
+    {
+        return true;
+    }
+    // `$p/environ` in a loop over the folders.
+    let loops = parsed
+        .commands
+        .iter()
+        .filter(|cmd| cmd.program() == "for" && cmd.words.iter().any(|w| is_proc_folders(&w.text)));
+    let mut variables = loops.filter_map(|cmd| cmd.words.get(1));
+    let in_loop = variables.any(|variable| {
+        let below = |t: &str| {
+            let name = t.trim_start_matches(['$', '{']);
+            t.starts_with('$') && name.starts_with(&variable.text) && t.contains('/') && segment(t)
+        };
+        words().any(|w| below(&w.text)) || extra().any(|f| below(f))
+    });
+    in_loop
 }
 
 /// `ps` with a BSD `e` option word (`ps eww`, `ps auxe`) or `-E`: it prints each process's
@@ -724,7 +1150,7 @@ fn ps_prints_env(cmd: &crate::context::shell::SimpleCommand) -> bool {
 
 /// A shell glob match (`*`, `?`, `[…]` taken as any one character) of `pattern` against
 /// `name`, byte-wise.
-fn glob_matches(pattern: &str, name: &str) -> bool {
+pub(crate) fn glob_matches(pattern: &str, name: &str) -> bool {
     fn go(p: &[u8], n: &[u8], depth: usize) -> bool {
         if depth > 64 {
             return false;
@@ -743,141 +1169,247 @@ fn glob_matches(pattern: &str, name: &str) -> bool {
     go(pattern.as_bytes(), name.as_bytes(), 0)
 }
 
-/// The secret-named variable a simple command prints, if any ([`decide_bash`]).
-fn printed_secret(cmd: &crate::context::shell::SimpleCommand) -> Option<String> {
-    let program = cmd.program();
-    let args = cmd.words.get(1..).unwrap_or_default();
-    match program.as_str() {
-        p if ECHOERS.contains(&p) => {
-            if p == "printf" && args.first().is_some_and(|w| w.text == "-v") {
-                return None;
-            }
-            args.iter()
-                .filter(|w| w.dynamic)
-                .find_map(|w| secret_reference(&w.text))
-        }
-        "printenv" => args
-            .iter()
-            .filter(|w| !w.text.starts_with('-'))
-            .find(|w| crate::redact::is_secret_env_name(&w.text) || w.dynamic)
-            .and_then(|w| {
-                if w.dynamic {
-                    secret_reference(&w.text)
-                } else {
-                    Some(w.text.clone())
-                }
-            }),
-        "declare" | "typeset"
-            if args
-                .iter()
-                .any(|w| w.text.starts_with('-') && w.text.contains('p')) =>
-        {
-            args.iter()
-                .filter(|w| !w.text.starts_with('-'))
-                .find(|w| crate::redact::is_secret_env_name(&w.text))
-                .map(|w| w.text.clone())
-        }
-        _ => None,
+/// Whether the `echo` or `printf` at `parsed.commands[at]` writes what it prints only into a
+/// project env file of the session ([`env_print_target`]), so nothing reaches the transcript
+/// and the env-file write rule judges the write. Also:
+///
+/// - the target is among the output files the parser lists, which that rule reads;
+/// - it is missing, or a regular file with one link, also through a symlink ([`plain_file`]);
+/// - the line names it nowhere else: its file name appears once in `command` ([`mentions`]),
+///   in this redirection, so no other word, redirection, here-document, code or substitution
+///   can create, move, link, remove, read or write it (`ln -s /tmp/x .env; printf … > .env`,
+///   `printf … > .env; cat .env`);
+/// - every other command touches no file ([`touches_no_file`]) or is a print into another
+///   project env file (not this one under another spelling); a command the parser cannot read
+///   counts as anything;
+/// - the line changes no directory and turns on no shell tracing, which prints the expanded
+///   command to standard error;
+/// - a `printf` format is a literal with only `%s`, `%b`, `%q`, `%c` and `%%` conversions: a
+///   number conversion prints a non-number argument in its error message.
+fn prints_into_project_env(command: &str, parsed: &Parsed, at: usize, cwd: &Path) -> bool {
+    let Some(cmd) = parsed.commands.get(at) else {
+        return false;
+    };
+    if cmd.program() == "printf" && !printf_format_is_plain(cmd) {
+        return false;
     }
-}
-
-/// The first secret-named variable `text` expands (`$X`, `${X}`, `${X:-d}`, `${X:0:4}`), or
-/// `${!x}`/`${(P)x}` indirection (its target is unknown). `${#X}`, `${X:+…}`/`${X+…}`, and
-/// `${!prefix*}`/`${!arr[@]}` (names, not values) print no value.
-fn secret_reference(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] != b'$' {
-            i += 1;
-            continue;
-        }
-        i += 1;
-        if bytes.get(i) == Some(&b'{') {
-            let close = text[i..].find('}').map_or(text.len(), |c| i + c);
-            let inner = &text[i + 1..close];
-            i = close;
-            if let Some(target) = inner.strip_prefix('!') {
-                if !(target.ends_with('*')
-                    || target.ends_with('@')
-                    || target.ends_with("[@]")
-                    || target.ends_with("[*]"))
-                {
-                    return Some(format!("${{!{target}}} (indirection)"));
-                }
-                continue;
-            }
-            if inner.starts_with('(') && inner.split(')').next().is_some_and(|f| f.contains('P')) {
-                return Some(format!("${{{inner}}} (indirection)"));
-            }
-            if inner.starts_with('#') {
-                continue;
-            }
-            let name_end = inner
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(inner.len());
-            let (name, rest) = inner.split_at(name_end);
-            if rest.starts_with(":+") || rest.starts_with('+') {
-                continue;
-            }
-            if crate::redact::is_secret_env_name(name) {
-                return Some(name.to_string());
-            }
-        } else {
-            let end = text[i..]
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .map_or(text.len(), |e| i + e);
-            let name = &text[i..end];
-            if name.bytes().next().is_some_and(|b| !b.is_ascii_digit())
-                && crate::redact::is_secret_env_name(name)
-            {
-                return Some(name.to_string());
-            }
-            i = end;
-        }
+    let Some(target) = env_print_target(parsed, at, cwd) else {
+        return false;
+    };
+    let name = Path::new(&target)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if parsed.commands.len() > MAX_EXEMPT_COMMANDS
+        || parsed.cwd_changed
+        || parsed.opaque
+        || parsed.unparseable
+        || parsed.too_deep
+        || turns_on_tracing(parsed)
+        || !parsed.output_files.contains(&target)
+        || mentions(command, &name) != 1
+        || !plain_file(&absolute(&target, cwd))
+    {
+        return false;
     }
-    None
-}
-
-/// A secret-named variable expanded in a here-string (`cat <<< "$X"`): the parser drops
-/// here-string words fed to programs other than shells, so the raw text is read.
-fn herestring_secret(command: &str) -> Option<String> {
-    command.match_indices("<<<").find_map(|(at, _)| {
-        let rest = command[at + 3..].trim_start();
-        let end = rest
-            .find(|c: char| c.is_whitespace() || ";|&)".contains(c))
-            .unwrap_or(rest.len());
-        let word = rest[..end].trim_matches(|c| c == '"');
-        (!rest.starts_with('\''))
-            .then(|| secret_reference(word))
-            .flatten()
+    let file = file_key(&target, cwd);
+    (0..parsed.commands.len()).filter(|&i| i != at).all(|i| {
+        touches_no_file(parsed, i)
+            || env_print_target(parsed, i, cwd).is_some_and(|other| file_key(&other, cwd) != file)
     })
 }
 
-/// A secret-named variable that interpreter `code` reads ([`CODE_ENV_READS`]) inside a print
-/// call ([`CODE_PRINTERS`]) in the same statement (back to the last `;` or newline).
-fn code_prints_secret(code: &str) -> Option<String> {
-    for read in CODE_ENV_READS {
-        for (at, _) in code.match_indices(read) {
-            let after = &code[at + read.len()..];
-            let after = after.trim_start_matches(['\'', '"', ' ', '`']);
-            let end = after
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(after.len());
-            let name = &after[..end];
-            if !crate::redact::is_secret_env_name(name) {
-                continue;
-            }
-            let statement_start = code[..at].rfind([';', '\n']).map_or(0, |p| p + 1);
-            let statement = code[statement_start..at].to_ascii_lowercase();
-            // Ruby's `p ENV["K"]` prints too.
-            let ruby_p = statement.trim_start().starts_with("p ");
-            if ruby_p || CODE_PRINTERS.iter().any(|p| statement.contains(p)) {
-                return Some(name.to_string());
-            }
+/// How many times `name` (a file name) appears in `text` as a whole name, ignoring case (a
+/// case-insensitive file system makes `.ENV` the same file): not inside a longer name, so
+/// `.env` is not counted in `.env.local` or `x.env`.
+fn mentions(text: &str, name: &str) -> usize {
+    if name.is_empty() {
+        return 0;
+    }
+    let text = text.to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
+    let is_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    text.match_indices(&name)
+        .filter(|&(at, _)| {
+            let before = text[..at].chars().next_back();
+            let after = text[at + name.len()..].chars().next();
+            !before.is_some_and(is_name) && !after.is_some_and(is_name)
+        })
+        .count()
+}
+
+/// The file a redirect onto `target` writes, for comparing two targets: its resolved path
+/// (symlinks followed, a missing tail joined to its nearest existing ancestor), lowercased.
+fn file_key(target: &str, cwd: &Path) -> String {
+    let path = absolute(target, cwd);
+    resolve(&path)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .to_ascii_lowercase()
+}
+
+/// The project env file ([`is_project_env`], resolved against the hook `cwd`) the `echo` or
+/// `printf` at `parsed.commands[at]`, spelled bare, writes its standard output into, when it
+/// writes it only there: redirected exactly once, with `>`, `>>`, `>|`, `&>`, `&>>` or `>&`,
+/// onto a literal file name, feeding no pipe, and with no other redirection that writes a file.
+/// A second redirection of the output, even `>&1`, is refused: zsh (`MULTIOS`) writes to every
+/// target, and into a pipe too.
+fn env_print_target(parsed: &Parsed, at: usize, cwd: &Path) -> Option<String> {
+    let cmd = parsed.commands.get(at)?;
+    let first = cmd.words.first()?;
+    if first.dynamic
+        || first.text.contains('/')
+        || !matches!(cmd.program().as_str(), "echo" | "printf")
+    {
+        return None;
+    }
+    let streams = parsed.streams_of(at)?;
+    if streams.pipes_out {
+        return None;
+    }
+    let (onto_stdout, others): (Vec<&Redirection>, Vec<&Redirection>) = streams
+        .redirections
+        .iter()
+        .partition(|r| redirects_stdout(r));
+    let [only] = onto_stdout.as_slice() else {
+        return None;
+    };
+    if others.iter().any(|r| writes_a_file(r)) {
+        return None;
+    }
+    let target = only.target.as_ref().filter(|t| !t.dynamic && !t.splits)?;
+    let file_write = matches!(only.op.as_str(), ">" | ">>" | ">|" | "&>" | "&>>")
+        || (only.op == ">&" && !is_descriptor(&target.text));
+    (file_write && is_project_env(&target.text, cwd)).then(|| target.text.clone())
+}
+
+/// Most simple commands a line may hold for a print in it to go into a project env file without
+/// the print rule's deny; a longer line keeps it (each print is checked against every command).
+const MAX_EXEMPT_COMMANDS: usize = 16;
+
+/// Programs that create, move, link, remove or write no file and run no other program, whatever
+/// their arguments (`echo` and `printf` print to their standard output): they may share a
+/// command line with a print into a project env file.
+const TOUCHES_NO_FILE: &[&str] = &["true", "false", ":", "test", "[", "[[", "echo", "printf"];
+
+/// Whether the command at `parsed.commands[at]` is one of [`TOUCHES_NO_FILE`], spelled bare,
+/// with no redirection that writes a file.
+fn touches_no_file(parsed: &Parsed, at: usize) -> bool {
+    let (Some(cmd), Some(streams)) = (parsed.commands.get(at), parsed.streams_of(at)) else {
+        return false;
+    };
+    cmd.words
+        .first()
+        .is_some_and(|w| !w.dynamic && !w.text.contains('/'))
+        && TOUCHES_NO_FILE.contains(&cmd.program().as_str())
+        && !streams.redirections.iter().any(writes_a_file)
+}
+
+/// Whether redirection `r` writes a file other than `/dev/null`: `>`, `>>`, `>|`, `&>`, `&>>`,
+/// `<>`, `>&` onto a name, or output into a process substitution.
+fn writes_a_file(r: &Redirection) -> bool {
+    let target = r.target.as_ref().map(|t| t.text.as_str());
+    if target == Some("/dev/null") {
+        return false;
+    }
+    match r.op.as_str() {
+        ">" | ">>" | ">|" | "&>" | "&>>" | "<>" | ">(" => true,
+        ">&" => !target.is_some_and(is_descriptor),
+        _ => false,
+    }
+}
+
+/// Whether a redirection target names a descriptor (`2`) or closes one (`-`).
+fn is_descriptor(target: &str) -> bool {
+    target == "-" || (!target.is_empty() && target.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Whether a redirect onto `path` writes a regular file that only this name reaches: `path` is
+/// missing (the redirect creates one), or a regular file with one link, also through a symlink.
+/// A FIFO, device, socket or directory hands the value to whatever reads it; a second hard link
+/// or a link to a missing file puts it under another name.
+fn plain_file(path: &Path) -> bool {
+    let link = match crate::localfs::symlink_metadata(path) {
+        Ok(link) => link,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let meta = if link.is_symlink() {
+        match crate::localfs::metadata(path) {
+            Ok(meta) => meta,
+            Err(_) => return false,
+        }
+    } else {
+        link
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return false;
         }
     }
-    None
+    meta.is_file()
+}
+
+/// Whether redirection `r` changes where standard output (descriptor 1) goes.
+fn redirects_stdout(r: &Redirection) -> bool {
+    match (r.op.as_str(), &r.fd) {
+        ("&>" | "&>>", _) => true,
+        (_, Some(fd)) => fd.parse::<u32>() == Ok(1),
+        (op, None) => matches!(op, ">" | ">>" | ">|" | ">&" | ">("),
+    }
+}
+
+/// Whether a `printf`'s format is a literal whose conversions print their arguments only to
+/// standard output: `%s`, `%b`, `%q`, `%c` and `%%`, with flags, width and precision in digits.
+fn printf_format_is_plain(cmd: &SimpleCommand) -> bool {
+    let args = cmd.words.get(1..).unwrap_or_default();
+    let format = match args.first() {
+        Some(w) if w.text == "--" => args.get(1),
+        first => first,
+    };
+    let Some(format) = format.filter(|w| !w.dynamic && !w.splits) else {
+        return false;
+    };
+    let mut chars = format.text.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        let mut conversion = chars.next();
+        while matches!(conversion, Some('-' | '+' | ' ' | '#' | '.' | '0'..='9')) {
+            conversion = chars.next();
+        }
+        if !matches!(conversion, Some('s' | 'b' | 'q' | 'c' | '%')) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Shells whose `-x` option traces the commands they run.
+const TRACING_SHELLS: &[&str] = &[
+    "sh", "bash", "rbash", "zsh", "dash", "ksh", "mksh", "ash", "yash", "busybox",
+];
+
+/// Whether the command line may turn on shell tracing (each command printed, expanded, to
+/// standard error): a `set` or shell option word holding `x` (`set -x`, `set -eux`, `bash -x`),
+/// or `xtrace` in any word or assignment (`set -o xtrace`, `setopt xtrace`,
+/// `SHELLOPTS=xtrace`).
+fn turns_on_tracing(parsed: &Parsed) -> bool {
+    let names_xtrace = |text: &str| text.to_ascii_lowercase().contains("xtrace");
+    parsed.assigned_values.iter().any(|v| names_xtrace(v))
+        || parsed.commands.iter().any(|cmd| {
+            let program = cmd.program();
+            let takes_x = program == "set" || TRACING_SHELLS.contains(&program.as_str());
+            cmd.words.iter().skip(1).any(|w| {
+                names_xtrace(&w.text)
+                    || (takes_x
+                        && (w.text.starts_with('-') || w.text.starts_with('+'))
+                        && !w.text.starts_with("--")
+                        && w.text.contains('x'))
+            })
+        })
 }
 
 #[cfg(test)]
@@ -890,6 +1422,49 @@ mod tests {
             Some(Verdict::Allow(_)) => "allow",
             Some(Verdict::Ask(_)) => "ask",
             Some(Verdict::Deny(_)) => "deny",
+        }
+    }
+
+    #[test]
+    fn code_that_only_talks_to_this_machine_reaches_no_network() {
+        assert!(code_reaches_network("fetch('https://example.com')"));
+        assert!(!code_reaches_network("fetch('http://localhost:3000')"));
+        let both = "fetch('http://localhost:3000'); x = '\u{2014}https://example.com'";
+        assert!(code_reaches_network(both));
+    }
+
+    #[test]
+    fn this_machine_is_known_by_its_names_whatever_the_port() {
+        for url in [
+            "localhost",
+            "localhost:3000/x",
+            "http://localhost:$PORT/x?a=b",
+            "http://127.0.0.1:${PORT:-3000}/x",
+            "http://[::1]:3000/x",
+            "http://[::1]:$PORT",
+            "http://0.0.0.0:8899",
+            "ws://host.docker.internal:3000",
+            "http://api.localhost:3000/",
+            "http://me:$PASSWORD@localhost:3000/",
+            "http://LOCALHOST./",
+        ] {
+            assert!(all_local(&[url]), "{url}");
+            assert!(all_local(&["-d", "x", url]), "{url}");
+            assert!(!all_local(&[url, "https://example.com"]), "{url}");
+        }
+        for url in [
+            "http://localhost.example.com",
+            "http://localhost:3000@example.com/",
+            "http://localhost:$PORT@example.com/",
+            "http://$HOST:3000/",
+            "http://localhost$X:3000/",
+            "http://[::1].example.com/",
+            "http://127.0.0.10/",
+            "10.0.0.1",
+            "example.com",
+            "x",
+        ] {
+            assert!(!all_local(&[url]), "{url}");
         }
     }
 
@@ -1002,6 +1577,229 @@ mod tests {
                 "an env name leading to another file is not one"
             );
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_worktree_of_the_session_repository_is_the_same_project() {
+        let base = std::env::temp_dir().join(format!("envread_worktree_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        // `git worktree add` in `repo`: the admin dir, its `commondir`, the work tree's `.git`.
+        let worktree = |git_dir: &Path, work: &Path, name: &str, gitdir: &str| {
+            let admin = git_dir.join("worktrees").join(name);
+            std::fs::create_dir_all(&admin).unwrap();
+            std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+            std::fs::create_dir_all(work).unwrap();
+            std::fs::write(work.join(".git"), format!("gitdir: {gitdir}\n")).unwrap();
+            std::fs::write(work.join(".env"), "K=v\n").unwrap();
+        };
+        let (main, other) = (base.join("main"), base.join("other"));
+        let (main_git, other_git) = (main.join(".git"), other.join(".git"));
+        std::fs::create_dir_all(&main_git).unwrap();
+        std::fs::create_dir_all(&other_git).unwrap();
+        let wt = main.join(".claude/worktrees/abs");
+        let abs = main_git.join("worktrees/abs");
+        worktree(&main_git, &wt, "abs", &abs.to_string_lossy());
+        let rel = main.join(".claude/worktrees/rel");
+        worktree(&main_git, &rel, "rel", "../../../.git/worktrees/rel");
+        // A session in a linked worktree: another one of the same repository below it.
+        let inner = wt.join(".claude/worktrees/inner");
+        let inner_git = main_git.join("worktrees/inner");
+        worktree(&main_git, &inner, "inner", &inner_git.to_string_lossy());
+        for (root, dir) in [(&main, &wt), (&main, &rel), (&wt, &inner), (&main, &inner)] {
+            assert!(
+                is_project_env_in(".env", dir, root),
+                "{} in {}",
+                dir.display(),
+                root.display()
+            );
+        }
+
+        // Another project: a worktree of another repository, also when this one has an admin
+        // directory of its name, a submodule and a nested repository.
+        let foreign = main.join("ext/foreign");
+        let foreign_git = other_git.join("worktrees/foreign");
+        worktree(
+            &other_git,
+            &foreign,
+            "foreign",
+            &foreign_git.to_string_lossy(),
+        );
+        let forged = main.join("ext/forged");
+        worktree(&main_git, &forged, "forged", &foreign_git.to_string_lossy());
+        let sub = main.join("libs/sub");
+        std::fs::create_dir_all(main_git.join("modules/sub")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../../.git/modules/sub\n").unwrap();
+        let nested = main.join("vendor/lib");
+        std::fs::create_dir_all(nested.join(".git")).unwrap();
+        // A full repository whose own `.git` directory claims the session's common dir.
+        let planted = main.join("vendor/planted");
+        std::fs::create_dir_all(planted.join(".git")).unwrap();
+        std::fs::write(planted.join(".git/commondir"), "../../../.git\n").unwrap();
+        let mut others = vec![foreign, forged, sub, nested, planted];
+        // A `.git` file naming nothing, the common dir itself, or a path below a worktree's.
+        for (name, gitdir) in [
+            ("dangling", "/nowhere/worktrees/x"),
+            ("common", "../../.git"),
+            ("deeper", "../../.git/worktrees/abs/sub"),
+            ("parent", "../../.git/worktrees"),
+        ] {
+            let dir = main.join("ext").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(".git"), format!("gitdir: {gitdir}\n")).unwrap();
+            others.push(dir);
+        }
+        std::fs::create_dir_all(abs.join("sub")).unwrap();
+        for dir in &others {
+            std::fs::write(dir.join(".env"), "K=v\n").unwrap();
+            assert!(!is_project_env_in(".env", dir, &main), "{}", dir.display());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_print_only_into_a_project_env_file_is_left_to_the_env_write_rule() {
+        let base = std::env::temp_dir().join(format!("sas_envread_print_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj = base.join("proj");
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        std::fs::create_dir_all(base.join("elsewhere")).unwrap();
+        std::fs::write(proj.join("notes.txt"), "").unwrap();
+        let denies = |c: &str| matches!(decide_bash(c, &proj), Some(Verdict::Deny(_)));
+        for command in [
+            r#"printf '%s=%s\n' "$API_KEY" "$VALUE" >> .env"#,
+            r#"printf '%s=%s\n' HELIUS_API_KEY "$HELIUS_API_KEY" >> .env.local"#,
+            r#"printf -- '%s\n' "$API_KEY" > .env.development"#,
+            r#"printf '%-20s %5.3s %%\n' "$API_KEY" "$TOKEN" >>.env"#,
+            r#"echo "API_KEY=$API_KEY" >> .env"#,
+            r#"printf '%s=%s\n' "$API_KEY" "$VALUE" 1>> .env 2>&1"#,
+            r#"printf '%s=%s\n' "$API_KEY" "$VALUE" 2>/dev/null >> .env"#,
+            r#"printf '%s=%s\n' "$API_KEY" "$VALUE" &>> .env"#,
+            r#"printf '%s=%s\n' "$API_KEY" "$VALUE" >& .env"#,
+            r#"[ -n "$VALUE" ] && printf '%s=%s\n' "$API_KEY" "$VALUE" >> .env"#,
+            r#"echo "saving the key"; printf '%s=%s\n' "$API_KEY" "$VALUE" >> .env"#,
+            r#"printf 'A=%s\n' "$A_KEY" >> .env && printf 'B=%s\n' "$B_KEY" >> .env.local"#,
+            // Into a file that is no env file ([`printed`]).
+            r#"printf '%s\n' "$API_KEY" >> notes.txt"#,
+            r#"printf '%s\n' "$API_KEY" >> "$GITHUB_ENV""#,
+        ] {
+            assert!(!denies(command), "{command}");
+        }
+        // Nothing else on the line shows the file ([`printed`]).
+        for command in [
+            r#"printf '%s\n' "$API_KEY" >> ../elsewhere/.env"#,
+            r#"printf '%s\n' "$API_KEY" > /tmp/.env"#,
+            r#"cd sub && printf '%s\n' "$API_KEY" >> .env"#,
+            r#"print "$API_KEY" >> .env"#,
+            r#"ln -s /tmp/x .env; printf '%s' "$API_KEY" > .env"#,
+            r#"ln -sf notes.txt .env.local && printf '%s=%s\n' "$API_KEY" "$VALUE" >> .env.local"#,
+            r#"ln notes.txt .env.hard; printf '%s' "$API_KEY" >> .env.hard"#,
+            r#"mkfifo .env; printf '%s' "$API_KEY" > .env"#,
+            r#"mkfifo .env.p && printf '%s' "$API_KEY" > .env.p"#,
+            r#"cp /tmp/x .env; printf '%s' "$API_KEY" >> .env"#,
+            r#"mv /tmp/x .env && printf '%s' "$API_KEY" >> .env"#,
+            r#"rm -f .env; printf '%s' "$API_KEY" > .env"#,
+            r#"install -m 600 /dev/null .env; printf '%s' "$API_KEY" >> .env"#,
+            r#"touch .env && printf '%s' "$API_KEY" >> .env"#,
+            r#"echo x > notes.txt; printf '%s' "$API_KEY" >> .env"#,
+            r#"printf '%s' "$API_KEY" >> .env && cat .env > /tmp/x"#,
+            r#"printf 'A=%s\n' "$A_KEY" >> .env && printf 'B=%s\n' "$B_KEY" >> .env"#,
+            r#"printf 'A=%s\n' "$A_KEY" >> .env && printf 'B=%s\n' "$B_KEY" >> ./.e""nv"#,
+            r#"printf '%s' "$API_KEY" >> .env; [ -s .env ]"#,
+            r#"printf '%s' "$API_KEY" >> .env; echo .ENV"#,
+            r#"printf '%s' "$API_KEY" >> .env # appends to .env"#,
+            r#"printf '%s' "$API_KEY" >> .e""nv"#,
+            r#"printf '%s' "$API_KEY" >> .env 2> err.log"#,
+            r#"printf '%s' "$API_KEY" >> .env 3> other"#,
+            r#"/tmp/bin/printf '%s' "$API_KEY" >> .env"#,
+        ] {
+            assert!(!denies(command), "{command}");
+        }
+        // Something on the line can show it, or runs code the gate cannot rule that out for.
+        for command in [
+            r#"tee .env < /dev/null; printf '%s' "$API_KEY" >> .env"#,
+            r#"python3 -c "import os; os.symlink('/tmp/x', '.env')"; printf '%s' "$API_KEY" > .env"#,
+            r#"printf '%s' "$API_KEY" > .env; cat .env"#,
+            r#"printf '%s' "$API_KEY" > .env && source .env"#,
+            r#"bash -c 'printf "%s\n" "$API_KEY" >> .env'"#,
+            r#"printf() { cat > /tmp/x; }; printf '%s' "$API_KEY" > .env"#,
+            r#"eval "$SETUP"; printf '%s' "$API_KEY" >> .env"#,
+        ] {
+            assert!(denies(command), "{command}");
+        }
+        for command in [
+            // Not redirected, or into an env file that is not the project's.
+            r#"printf '%s=%s\n' "$API_KEY" "$VALUE""#,
+            r#"printf '%s\n' "$API_KEY" >> .env.example"#,
+            r#"printf '%s\n' "$API_KEY" >> .env*"#,
+            r#"printf '%s\n' "$API_KEY" 2>> .env"#,
+            r#"printf '%s\n' "$API_KEY" <> .env"#,
+            // Back to the transcript, or to a second place as well.
+            r#"printf '%s\n' "$API_KEY" > /dev/stdout"#,
+            r#"printf '%s\n' "$API_KEY" > /dev/stderr"#,
+            r#"printf '%s\n' "$API_KEY" > /dev/tty"#,
+            r#"printf '%s\n' "$API_KEY" > /dev/fd/1"#,
+            r#"printf '%s\n' "$API_KEY" > /proc/self/fd/1"#,
+            r#"printf '%s\n' "$API_KEY" >> .env >&1"#,
+            r#"printf '%s\n' "$API_KEY" >> .env >&2"#,
+            r#"printf '%s\n' "$API_KEY" >> .env 1>&2"#,
+            r#"printf '%s\n' "$API_KEY" >&2 >> .env"#,
+            r#"printf '%s\n' "$API_KEY" >> .env > /dev/stdout"#,
+            r#"printf '%s\n' "$API_KEY" > /dev/stdout >> .env"#,
+            r#"printf '%s\n' "$API_KEY" >> .env >&-"#,
+            r#"printf '%s\n' "$API_KEY" >> .env | tee x"#,
+            r#"printf '%s\n' "$API_KEY" >> .env | cat"#,
+            r#"printf '%s\n' "$API_KEY" >> .env |& cat"#,
+            r#"printf '%s\n' "$API_KEY" > >(cat)"#,
+            r#"printf '%s\n' "$API_KEY" >> .env > >(cat)"#,
+            // What it may also put on standard error.
+            r#"printf '%d\n' "$API_KEY" >> .env"#,
+            r#"printf '%*s\n' "$API_KEY" x >> .env"#,
+            r#"printf "$FORMAT" "$API_KEY" >> .env"#,
+            r#"set -x; printf '%s\n' "$API_KEY" >> .env"#,
+            r#"set -euxo pipefail; printf '%s\n' "$API_KEY" >> .env"#,
+            r#"set -o xtrace; printf '%s\n' "$API_KEY" >> .env"#,
+            r#"bash -xc 'printf "%s\n" "$API_KEY" >> .env'"#,
+            r#"SHELLOPTS=xtrace bash -c 'printf "%s\n" "$API_KEY" >> .env'"#,
+            // A directory change, another printer, a group's redirect, a second print.
+            r#"{ printf '%s\n' "$API_KEY"; } >> .env"#,
+            r#"printf '%s\n' "$API_KEY" >> .env; echo "$API_KEY""#,
+        ] {
+            assert!(denies(command), "{command}");
+        }
+        #[cfg(unix)]
+        {
+            // A link to another file, a dangling one, a second name of a file, a pipe: the value goes
+            // where nothing on the line shows it.
+            let link = |to: &str, name: &str| {
+                std::os::unix::fs::symlink(proj.join(to), proj.join(name)).unwrap();
+            };
+            link("notes.txt", ".env.linked");
+            link("missing.txt", ".env.dangling");
+            std::fs::hard_link(proj.join("notes.txt"), proj.join(".env.hard")).unwrap();
+            for name in [".env.linked", ".env.dangling", ".env.hard"] {
+                let command = format!(r#"printf '%s\n' "$API_KEY" >> {name}"#);
+                assert!(!denies(&command), "{command}");
+                assert!(denies(&format!("{command}; cat {name}")), "{command}");
+            }
+            // An existing plain project env file, and a link to one, are fine.
+            std::fs::write(proj.join(".env.test"), "A=1\n").unwrap();
+            assert!(!denies(r#"printf '%s\n' "$API_KEY" >> .env.test"#));
+            std::os::unix::fs::symlink(proj.join(".env.test"), proj.join(".env.alias")).unwrap();
+            assert!(!denies(r#"printf '%s\n' "$API_KEY" >> .env.alias"#));
+        }
+        // Nor does a long line, or one outside a project.
+        let print = r#"printf '%s=%s\n' "$API_KEY" "$VALUE" >> .env"#;
+        for before in [MAX_EXEMPT_COMMANDS - 1, MAX_EXEMPT_COMMANDS] {
+            assert!(!denies(&format!("{}{print}", "true; ".repeat(before))));
+        }
+        assert!(!matches!(
+            decide_bash(print, Path::new("/")),
+            Some(Verdict::Deny(_))
+        ));
         let _ = std::fs::remove_dir_all(&base);
     }
 

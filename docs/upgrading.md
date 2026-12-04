@@ -1,5 +1,6 @@
 # Upgrading
 
+- [From 1.3.4 to 1.3.5](#from-134-to-135)
 - [From 1.3.3 to 1.3.4](#from-133-to-134)
 - [From 1.3.2 to 1.3.3](#from-132-to-133)
 - [From 1.3.1 to 1.3.2](#from-131-to-132)
@@ -10,6 +11,17 @@
 - [Moving from `safe-ai-skill@stbr`](#moving-from-safe-ai-skillstbr)
 
 The complete list of changes is in the [CHANGELOG](../CHANGELOG.md).
+
+## From 1.3.4 to 1.3.5
+
+Far fewer prompts and denies at the default tier, CI runs that work without extra setup, and commands that are read more closely. Nothing to migrate.
+
+1. **At Relaxed, ordinary work is left alone.** Reading auto-memory, saved tool output and the project's own transcripts, API calls and webhooks, one-shot `npx` and `uvx` packages, token and authority commands on a test cluster, `git restore <file>`, an update of a skill pack: none of these ask any more. Medium and High keep their rules. The [table per gate](tiers.md#behaviour-per-gate) has every verdict.
+2. **CI and `claude -p` runs no longer fail on routine prompts.** At Off and Relaxed, an ask about routine work gives way to Claude Code's own permissions. A mainnet command still needs `CONFIRM_MAINNET=1` in the run's own environment, and SOL stays within the spend caps. See [Headless](tiers.md#headless).
+3. **Wrapped commands get the verdict of the plain one.** `pnpm exec`, `dotenvx run --`, `uv run`, `mise exec --` and similar no longer change the answer, so a mainnet deploy behind one asks as it does alone. So does one on a line that gives the project another cluster first (`cp Anchor.mainnet.toml Anchor.toml && anchor deploy`).
+4. **New prompts.** A Claude Code settings change that adds a hook, a helper command, a plugin or an approved MCP server asks (denied from Medium). So does a Solana transaction signed offline or over a blockhash you choose, whatever cluster it names, and so does the value of a secret-named variable in what `gh` publishes (`gh issue comment 1 --body "$OPENAI_API_KEY"`) or in the body of a request to a Solana RPC host. At High, `curl … | sh` of an unknown installer is now denied, as documented.
+5. **Redaction keeps code readable.** Constants, seeds, public keys and placeholders are no longer blanked in command output, and in a line that holds a secret only the secret is. Names of settings (`MAX_TOKENS`, `KEY_PREFIX`, `AUTH_MODE`, `*_PATH`) no longer count as secret; `SMTP_PASS` and `GPG_PASSPHRASE` do. The [table of names and values](tiers.md#names-and-values) has the rule.
+6. **Policy:** `supply_chain.drift: block` keeps a changed skill pack blocked at Off and Relaxed until you approve it. `secrets.key_material_extra_globs` now takes effect.
 
 ## From 1.3.3 to 1.3.4
 
@@ -57,7 +69,7 @@ Update the plugin, then start a session and read the SessionStart lines. This is
 2. **Relaxations need a code only you see.** Unexpired 1.0 grants become pending requests, and the 1.0 spend ledger counts as spent for the rest of that UTC day. Lowering the tier needs the same confirmation. See [Confirming a relaxation](cli.md#confirming-a-relaxation).
 3. **Project `.env` follows the tier.** The agent can read `.env` and `.env.*` at Off, Relaxed and Medium, and High denies the reads. `safe-ai-skill tier --env-read deny` keeps the 1.1.0 behaviour of denying at every tier. `.env.production` and `.env.prod*` are denied from Relaxed up. dotenvx private keys (`.env.keys`) are denied at every tier.
 4. **New denies.** At every tier: `git clean`, `git reset --hard`, `git checkout -- <path>` and other commands that discard work; printing a secret-named variable (`echo $HELIUS_API_KEY`); writes to shell startup files, `~/.gitconfig` and cargo config. From Relaxed up: a request to a host on the request-bin and tunnel list (such as `webhook.site`). Details: [Git and gh guard](tiers.md#git-and-gh-guard), [Tamper](tiers.md#tamper-settings-hooks-and-config-content), [Exfiltration tripwire](tiers.md#exfiltration-tripwire).
-5. **Undeclared one-shot packages ask.** `npx`, `pnpm dlx`, `bunx`, `uvx` and similar run a package the project does not declare: ask, and a deny in CI and at High. See [Download and run](tiers.md#download-and-run).
+5. **Undeclared one-shot packages ask from Medium.** `npx`, `pnpm dlx`, `bunx`, `uvx` and similar run a package the project does not declare: an ask at Medium, which is a deny in CI, and a deny at High. Off and Relaxed have no opinion. See [Download and run](tiers.md#download-and-run).
 6. **Irreversible actions and clusters.** `--final`, `program close` and `spl-token close|burn` deny on mainnet or an unidentified cluster and ask on an identified localnet, devnet or testnet. Testnet is treated like devnet. More authority changes (stake, vote, nonce, `spl-token approve`) are hard guards.
 7. **Token amounts are token units.** SOL spend caps and grants never cover `spl-token` or MCP token transfers.
 8. **`gate-bash` runs for every Bash call and fails closed**, and the Skill and `PermissionRequest` hooks fail closed too.

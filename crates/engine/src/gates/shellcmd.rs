@@ -14,9 +14,10 @@ use crate::context::{shell, Context};
 use crate::datadir::DataDir;
 use crate::gate::Verdict;
 use crate::gates::{
-    bash, containers, creddump, encoded, envread, envwrite, exfil, fetchexec, gitguard, keyfiles,
-    secrets, tamper, wallet,
+    bash, containers, creddump, encoded, envread, envwrite, exfil, fetchexec, gitguard, history,
+    keyfiles, secrets, sshdir, tamper, volumes, wallet, wipe,
 };
+use crate::headless;
 use crate::io::Decision;
 use crate::policy::tier::Tier;
 use crate::policy::Policy;
@@ -36,23 +37,56 @@ enum Level {
     Inner,
 }
 
+/// Where a command text stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// Typed by the agent.
+    Line,
+    /// Found in another command, whose directory and variables are not known: a decoded payload, a
+    /// git-nested command.
+    Part,
+    /// A script of the line ([`recovered_scripts`]): the gates that follow the line in the order it
+    /// runs ([`crate::gates::targets::walk`]) read it there, with what it sees.
+    Script,
+}
+
+/// In a headless run, a command that sets an escape for something it starts or writes is a hard
+/// ask: a later or detached session would honour it.
+fn escape_verdict(command: &str, policy: &Policy) -> Option<Verdict> {
+    if !policy.runtime.headless {
+        return None;
+    }
+    let var = headless::sets_escape(command)?.var();
+    Some(Verdict::Ask(format!(
+        "This command sets `{var}`, which lets a headless run past an ask; only whoever starts a \
+         run may set it."
+    )))
+}
+
 /// Every Bash-command tier gate on `command` (the set `gate-bash-secrets` joins with its
 /// secret-read decision), decoded payloads, the shell code it hands a shell
 /// ([`recovered_verdict`]) and `git submodule foreach` / `rebase --exec` strings judged by
 /// [`inner_verdict`]. The strictest wins; on a tie the later one.
 pub fn tier_verdict(command: &str, cwd: &Path, policy: &Policy, dir: &DataDir) -> Option<Verdict> {
-    verdicts(command, cwd, policy, dir, Level::Top)
+    verdicts(command, cwd, policy, dir, Level::Top, Origin::Line)
 }
 
-/// [`tier_verdict`] without the nested commands, for a caller that walks them itself.
-pub fn flat_verdict(command: &str, cwd: &Path, policy: &Policy, dir: &DataDir) -> Option<Verdict> {
-    verdicts(command, cwd, policy, dir, Level::Flat)
+/// [`tier_verdict`] without the nested commands, for a caller that walks them itself and says where
+/// `command` stands.
+pub fn flat_verdict(
+    command: &str,
+    cwd: &Path,
+    policy: &Policy,
+    dir: &DataDir,
+    origin: Origin,
+) -> Option<Verdict> {
+    verdicts(command, cwd, policy, dir, Level::Flat, origin)
 }
 
 /// A command text found inside another one (a decoded payload, a `git submodule foreach` or
 /// `rebase --exec` string), judged by every Bash gate as if it had been typed.
 pub fn inner_verdict(text: &str, cwd: &Path, policy: &Policy, dir: &DataDir) -> Option<Verdict> {
-    verdicts(text, cwd, policy, dir, Level::Inner)
+    verdicts(text, cwd, policy, dir, Level::Inner, Origin::Part)
 }
 
 /// An encoded payload piped or eval'd into a shell, decoded and judged by [`inner_verdict`];
@@ -131,7 +165,7 @@ pub fn recovered_verdict(
     };
     strictest(scripts.iter().flat_map(|script| {
         [
-            inner_verdict(script, cwd, policy, dir),
+            verdicts(script, cwd, policy, dir, Level::Inner, Origin::Script),
             encoded_verdict(script, cwd, policy, dir),
         ]
     }))
@@ -156,7 +190,10 @@ pub fn blocked_pack_verdict(
     cwd: &Path,
     tier: Tier,
 ) -> Option<Verdict> {
-    match verify::tier_action(verify::enforce::bash_verdict(dir, command, cwd), tier) {
+    match verify::tier_action(
+        verify::enforce::bash_verdict_at(dir, command, cwd, tier),
+        tier,
+    ) {
         deny @ Verdict::Deny(_) => Some(deny),
         _ => None,
     }
@@ -188,22 +225,29 @@ fn verdicts(
     policy: &Policy,
     dir: &DataDir,
     level: Level,
+    origin: Origin,
 ) -> Option<Verdict> {
     let tier = policy.tier();
     let mut all = Vec::with_capacity(16);
     if level == Level::Inner {
         let ctx = Context::build_in(command, cwd, dir);
-        all.push(decision_verdict(bash::decide(command, &ctx, policy).0));
+        all.push(decision_verdict(
+            bash::decide_inner(command, &ctx, policy).0,
+        ));
         all.push(decision_verdict(secrets::decide(command, cwd, policy)));
     }
+    all.push(escape_verdict(command, policy));
     all.extend([
         wallet::decide_bash(command, cwd, policy, tier),
-        creddump::decide(command, cwd, policy, tier),
+        match level {
+            Level::Inner => creddump::decide(command, cwd, policy, tier),
+            Level::Top | Level::Flat => creddump::decide_typed(command, cwd, policy, tier),
+        },
         envwrite::decide_cli(command, cwd, policy, tier),
         exfil::decide_bash(command, cwd, policy, tier),
         fetchexec::decide(command, cwd, policy, tier),
         tamper::decide_bash_writes(command, cwd, policy, tier),
-        envread::decide_bash(command),
+        envread::decide_bash(command, cwd),
     ]);
     match level {
         Level::Top => {
@@ -222,12 +266,15 @@ fn verdicts(
     all.extend([
         containers::decide(command, cwd, policy, tier),
         keyfiles::decide_bash(command, cwd, tier),
-        crate::gates::sshdir::decide_bash(command, cwd, policy, tier),
-        crate::gates::history::decide_bash(command, cwd, policy, tier),
-        crate::gates::publish::decide(command, cwd, policy, tier),
-        crate::gates::wipe::decide(command, cwd, policy, tier),
-        crate::gates::volumes::decide(command, cwd, policy, tier),
+        volumes::decide(command, cwd, policy, tier),
     ]);
+    if origin != Origin::Script {
+        all.extend([
+            sshdir::decide_bash(command, cwd, policy, tier),
+            history::decide_bash(command, cwd, policy, tier),
+            wipe::decide(command, cwd, policy, tier, origin == Origin::Part),
+        ]);
+    }
     strictest(all)
 }
 

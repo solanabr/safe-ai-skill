@@ -37,6 +37,7 @@ fn fixture_cases_reach_their_verdict() {
         let got = match case["tool"].as_str().unwrap() {
             "Bash" => label(envread::decide_bash(
                 case["tool_input"]["command"].as_str().unwrap(),
+                std::path::Path::new("/"),
             )),
             "EnvRead" => label(envread::production_verdict(
                 tier,
@@ -103,15 +104,18 @@ fn secret_env_names() {
         "WALLET_MNEMONIC",
         "SEED_PHRASE",
         "PRIVATE_KEY",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "OAUTH_CLIENT",
+        "OAUTH_CLIENT_SECRET",
+        "GPG_PASSPHRASE",
         "AUTHORIZATION",
-        "apikey",
+        "api_key",
         "UPGRADE_AUTHORITY_KEYPAIR",
     ] {
         assert!(redact::is_secret_env_name(name), "{name}");
     }
     for name in [
+        "apikey",
+        "authorization",
+        "pat",
         "PATH",
         "HOME",
         "SOLANA_PUBKEY",
@@ -123,6 +127,10 @@ fn secret_env_names() {
         "TOKENIZERS_PARALLELISM",
         "PYTHONHASHSEED",
         "AUTHOR",
+        "OAUTH_CLIENT",
+        "MAX_TOKENS",
+        "TOKEN_ACCOUNT",
+        "ISSUE_KEY",
         "",
     ] {
         assert!(!redact::is_secret_env_name(name), "{name}");
@@ -154,7 +162,7 @@ fn env_dump_shapes_are_blanked() {
         ),
         ("MY_SECRET=$'a\\'b'\n", "MY_SECRET=$'***REDACTED:env***'\n"),
         (
-            "K_TOKEN=x\0PATH=/bin\0",
+            "K_TOKEN=x1\0PATH=/bin\0",
             "K_TOKEN=***REDACTED:env***\0PATH=/bin\0",
         ),
         (
@@ -244,7 +252,7 @@ fn bench_decide_bash() {
     for r in &rows {
         let case = &r["case"];
         if let (Some(c), true) = (case["input"]["command"].as_str(), case["tool"] == "Bash") {
-            if let Some(Verdict::Deny(_)) = envread::decide_bash(c) {
+            if let Some(Verdict::Deny(_)) = envread::decide_bash(c, std::path::Path::new("/")) {
                 println!("deny {} want={} {c}", case["id"], case["want"]);
             }
         }
@@ -265,7 +273,7 @@ fn bench_decide_bash() {
     let t = std::time::Instant::now();
     for _ in 0..rounds {
         for c in &commands {
-            std::hint::black_box(envread::decide_bash(c));
+            std::hint::black_box(envread::decide_bash(c, std::path::Path::new("/")));
         }
     }
     let decide = t.elapsed();

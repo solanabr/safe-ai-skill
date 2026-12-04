@@ -5,6 +5,7 @@
 //! each own one file and are reached through one call line in a shared file.
 
 pub mod bash;
+pub(crate) mod codeuse;
 pub mod configchange;
 pub mod containers;
 pub mod creddump;
@@ -20,7 +21,6 @@ pub mod keyfiles;
 pub mod mcp;
 pub mod mcpexec;
 pub mod permreq;
-pub mod publish;
 pub mod read;
 pub mod secretpath;
 pub mod secrets;

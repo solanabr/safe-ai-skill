@@ -13,7 +13,7 @@ yet. Changing an `expect` needs both owners. Version: the contract's (see `../MA
 | `exfil.jsonl` | secret-to-network, exfil hosts, JSON-RPC quiet rows |
 | `env.jsonl` | project `.env` reads by tier, `env_read: deny`, other env files, writes, `.env.schema` |
 | `tier.jsonl` | tier selection inputs: raise-only hints, pending lowering |
-| `headless.jsonl` | the headless rule (every `ask` becomes `deny`) |
+| `headless.jsonl` | the headless rule: a routine `ask` gives way below Medium, a mainnet one needs its escape, the rest become `deny` |
 
 ## Row
 
@@ -79,7 +79,9 @@ checks them again on its actual verdicts for rows without `interim`.
 ## Where the verdicts come from
 
 - `plugin`: the engine's own design tables, which are not published. Class U denies on mainnet and
-  Unknown, asks on identified localnet/devnet/testnet, and is never grantable.
+  Unknown, and is never grantable. On an identified localnet, devnet or testnet it asks; below Medium
+  the rows whose loss costs nothing there have no opinion (the `spl-token` ones, and on localnet
+  `--final` and `finalize`), and neither have Class C authority changes.
 - `kit`: read from solanabr/solana-ai-kit `42755ab` (`onchain-guard.sh`, `secrets-guard.awk`,
   `egress-guard.sh`, `firewall.sh` deny lists), nothing executed. The pin is `42755ab`; the permanent
   wrapper denies below were re-checked at kit HEAD `edf0cb5` (same entries, different line numbers).
@@ -110,8 +112,8 @@ checks them again on its actual verdicts for rows without `interim`.
 - **Interim rows.** The exfil tripwire shipped (#19). The one exfil row that still carries
   `interim.plugin` is the file-body upload to a Solana RPC host, which keeps the POST ask at every
   tier.
-- **Class U on testnet.** The `-t` rows (`IR-6`, `U01-t`, ...) expect `AAAA`: testnet is treated like
-  devnet, a hard-guard ask, not a deny.
+- **Class U on testnet.** The `-t` rows (`IR-6`, `U01-t`, ...) are those of devnet: a hard-guard ask,
+  not a deny, and no opinion below Medium on the `spl-token` ones.
 - **Sandbox.** `sandbox: unset` and `off` both map to the engine's "off" override under `test-hooks`,
   so Unset-versus-Off and "Linux without bwrap" are not distinguishable here. Covered by the unit
   tests in `crates/engine/src/sandbox.rs`.

@@ -19,6 +19,7 @@
 mod common;
 
 use common::{Invocation, Run, TempDir};
+use safe_ai_skill::policy::tier::Tier;
 use std::path::{Path, PathBuf};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/v1/data");
@@ -166,6 +167,8 @@ impl World {
         self.root.join(name)
     }
 
+    /// A sweep at Medium, where a pin v1 recorded that no longer matches blocks as drift (at Off
+    /// and Relaxed a change that scans clean is re-pinned).
     fn session(&self, project: &str) -> Run {
         let home = self.root.join("home");
         let data = self.data();
@@ -173,6 +176,7 @@ impl World {
         Invocation::new(&["verify", "session"])
             .plugin_data(&data)
             .home(&home)
+            .tier(Tier::Medium)
             .stdin(
                 serde_json::json!({
                     "hook_event_name": "SessionStart",

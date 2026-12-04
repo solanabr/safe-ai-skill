@@ -226,6 +226,22 @@ fn repo_other_home_dirs_stay_refused() {
 }
 
 #[test]
+fn a_repo_may_keep_drift_blocking_but_never_stop_it() {
+    assert_eq!(base().supply_chain.drift, "repin");
+    let tighter = with_repo("supply_chain:\n  drift: block\n");
+    assert_eq!(tighter.supply_chain.drift, "block");
+    assert!(
+        tighter.ignored_overrides.is_empty(),
+        "{:?}",
+        tighter.ignored_overrides
+    );
+    let blocking_base = DEFAULT_POLICY_YAML.replace("drift: repin", "drift: block");
+    let looser = Policy::from_sources(&blocking_base, Some("supply_chain:\n  drift: repin\n"));
+    assert_eq!(looser.supply_chain.drift, "block");
+    assert!(noted(&looser, "supply_chain.drift"));
+}
+
+#[test]
 fn decisions_move_only_toward_deny() {
     let looser =
         with_repo("network:\n  mainnet: allow\nsupply_chain:\n  exec_install_scripts: allow\n");

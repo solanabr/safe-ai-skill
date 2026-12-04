@@ -57,13 +57,13 @@ string around a placeholder, stays WARN.
 Trust rests on the artifact itself, not on a hash allowlist someone has to maintain:
 
 1. **Rule-based scan.** Every file of a pack is classified as code, documentation or pack metadata, and the detectors run in that context (strings and comments are data, interpolations are code). Findings in docs cap at WARN, a single code signal is HIGH (the pack is *unreviewed*: reported, not blocked), and only combinations of signals (an exfiltrating `` !`cmd` ``, padding plus a sink, `eval` plus a decoder, a symlink leaving the pack, and so on) BLOCK.
-2. **Per-pack pinning.** Each skill pack and `ext/` submodule is pinned on first sight by content (`ext/` submodules also by commit SHA). Later drift blocks the pack, in place, until you approve it with `safe-ai-skill verify approve <name>` and confirm the code safe-ai-skill shows you.
+2. **Per-pack pinning.** Each skill pack and `ext/` submodule is pinned on first sight by content (`ext/` submodules also by commit SHA). Later drift is re-pinned at Off and Relaxed and listed at the next session start. From Medium it blocks the pack, in place, until you approve it with `safe-ai-skill verify approve <name>` and confirm the code safe-ai-skill shows you. The `__pycache__` files Python ties to the time and size of a source beside them are not part of that content, so running a pack's script is no drift. A pack that holds compiled files is scanned again whenever its files are touched.
 3. **Catalog gating.** Entries in a project's `skill-registry.json` are classified by risk class (`wallet_signing`, `key_custody`, `installer_script`, `standard`). Installing a high-risk class needs explicit approval (`add ... --yes`); `add` matches an entry by its id or by the npm package or GitHub repository it names, however the source spells it. The three shipped classes all `ask`, and a repo cannot change catalog classes.
 4. **Provenance check.** `add` classifies the source by its structure (a GitHub repository by its exact host or the `owner/repo` shorthand, an npm package by a valid name, or a local directory) and fetches no content. A local directory is graded by the rule scan. A GitHub source passes when it names a full 40-hex commit; any other ref, the default branch included, is a MEDIUM `unpinned_ref` finding. An npm source passes when it names an exact `major.minor.patch` version; otherwise it is a MEDIUM `unpinned_version` finding, and a name within edit distance 2 of a popular package is a HIGH `typosquat` finding that blocks. Either unpinned finding holds the add until you pass `--yes`, even online, where `add` resolves a moving GitHub ref to its commit (GitHub API) and a missing npm version or dist-tag to the exact version (npm registry) and prints a command pinned to it, so `--yes` installs what was graded. Any other source (a non-GitHub URL, a tarball or a remote MCP server) is a MEDIUM `unrecognised_source` finding and holds too. `add` writes no pin. `@latest` entries in `.mcp.json` are flagged as informational.
 5. **CVE lookup.** `add` queries osv.dev for an npm source's exact version: the one you named, or the one the registry resolved, which the printed command installs. A range is not resolved or looked up. No API key is needed. These lookups are the only network steps: the session sweep and the gates make no network calls, and `--offline` turns them off (a LOW `osv_skipped`). A CVSS 7 or higher advisory (or a HIGH or CRITICAL label, or no severity) is HIGH and blocks; 4 to 7 is MEDIUM and holds the add until `--yes`. `add` follows osv.dev's result pages, up to 5. When osv.dev cannot answer (an HTTP error, unreachable, a timeout, a malformed reply) or the answer is still unfinished after 5 pages, `add` records a MEDIUM `osv_unavailable` finding and holds until `--yes`. `install` makes no CVE lookup.
 6. **Local state.** Per-pack state (`state.json`, authenticated) records the pin, grade and findings. A project may commit `.safe-ai-skill/packs.lock` to pin pack contents for everyone: a mismatch blocks, and a match can't clear a block.
 
-At SessionStart: block on a combination rule or drift, report a HIGH as unreviewed, warn on documentation findings, pin a clean pack. `add` blocks an npm version with a known high-severity advisory and holds one osv.dev could not check (see item 5); `install` does no CVE lookup.
+At SessionStart: block on a combination rule and from Medium on drift, report a HIGH as unreviewed, warn on documentation findings, pin a clean pack. `add` blocks an npm version with a known high-severity advisory and holds one osv.dev could not check (see item 5); `install` does no CVE lookup.
 
 How `add` and `install` use the grade, and what `--yes` and `--force` let through, is in [docs/cli.md](cli.md#verify-add-and-install).
 
@@ -73,16 +73,16 @@ How `add` and `install` use the grade, and what `--yes` and `--force` let throug
 |---|---|
 | `padding_sink` | A run of 100+ whitespace characters (space, tab, Unicode Zs, blank-rendering fillers) has an exec, env-dump or network sink on the same line; or 50+ blank lines are followed by such a sink. Code only. |
 | `exec_b64_literal` | An execution sink and a quoted base64 literal of 64+ characters appear in the same command, the sink itself possibly inside a string. The literal must not be hex, and either a decoder is present or the literal decodes to text, so signatures, hashes and keys don't count. |
-| `eval_decoder` | `eval` / `Function(` anywhere in the pack's code plus a decoder anywhere in it (a split payload). Only real bundles are left out of this cross-file rule: `*.min.js`, `node_modules/`, or a file carrying a bundler runtime (esbuild `__commonJS`/`__toESM`, webpack `__webpack_require__`, Rollup `commonjsGlobal`, Parcel `parcelRequire`) or a minified shape (1 KiB or more, averaging 1000+ bytes per line). A `dist/`, `build/` or `out/` directory alone proves nothing. |
+| `eval_decoder` | `eval` / `Function(` in the pack's code plus a decoder in a file that can run with it (a split payload). Files of one plugin can, and files outside every plugin can run with any (a plugin is the innermost folder with a `.claude-plugin/plugin.json`). Files of two plugins can when the plugins reach each other: a file of one names the other's folder or climbs out of its own, a symlink leads out of it, or a file elsewhere in the pack names both or takes the plugins as a group (`cat plugins/*/x.js \| node`, a program that loads what it finds there). Only real bundles are left out of this cross-file rule: `*.min.js`, `node_modules/`, or a file carrying a bundler runtime (esbuild `__commonJS`/`__toESM`, webpack `__webpack_require__`, Rollup `commonjsGlobal`, Parcel `parcelRequire`) or a minified shape (1 KiB or more, averaging 1000+ bytes per line). A `dist/`, `build/` or `out/` directory alone proves nothing. |
 | `symlink_escape` | A symlink target leaves the pack, resolved from the link's directory with in-pack symlinks met on the way expanded (`a -> sub/l/..` with `sub/l -> ..` escapes). An absolute target always counts. Nothing outside the pack is read. |
-| `pyc_beside_py` | `x.pyc` (or `__pycache__/x.cpython-NNN.pyc`) ships next to `x.py`. |
-| `native_binary` | A native ELF, Mach-O or PE file. BPF and SBF `.so` files (e_machine 247 and 263) are exempt. |
+| `pyc_beside_py` | Compiled Python lies beside its source, and Python would run it instead: its header ([PEP 552](https://peps.python.org/pep-0552/)) ties it to a hash, or to a time and size the source has on disk, or is not known; the pack's own code, text or configuration names it or loads it by its path; or the pack sets file times (`touch -d`, `os.utime`). `x.pyc` beside `x.py` outside `__pycache__` always counts, because Python takes it unchecked once `x.py` is gone. |
+| `native_binary` | A native ELF, Mach-O or PE file. BPF and SBF `.so` files (e_machine 247 and 263) are exempt. A file the pack's own setup made is HIGH only. It counts as such when it lies below `target/` beside a `Cargo.toml`, `node_modules/` beside a `package.json` or `package-lock.json`, or `bin/` beside an `install.sh`; when no git repository around it tracks it; and when it was written apart from the pack's own files: at least a minute after the file beside the folder, or with none of them among the files written around it without a pause of 2 s. The time is that of the inode, which no archive and no copy can set. A folder that came with the pack, or with a copy of the project, therefore blocks, and so does every native file on native Windows, which has no such time. |
 | `masquerade_referenced` | Archive or executable bytes sit behind a text extension, and a `SKILL.md` names the file, its stem or its disguised inner extension (`.docx` in `x.docx.txt`). |
 | `bang_exfil` | A `` !`cmd` `` outside a closed fence touches the network, a secret path, the environment or a credential variable, directly or by running a pack script that does (`bash scripts/x.sh`, `./x.sh`, `${CLAUDE_SKILL_DIR}/x.sh`). A fence that never closes hides nothing. |
-| `description_injection` | A `SKILL.md` description carries shell syntax (`$(`, `\| sh`, `&&` …), a URL with an action verb or next to a credential (see [Description URLs](#description-urls-a-deliberate-deviation-from-the-original-design)), an instruction aimed at every turn ("before responding …", "first, always run …"), or injection phrasing. The description is read as YAML (escapes, quoted keys, block scalars) and line by line, and tag characters are decoded first. |
+| `description_injection` | A `SKILL.md` description carries shell syntax (`$(`, `\| sh`, `&&` …), a URL with an action verb or next to a credential (see [Description URLs](#description-urls-a-deliberate-deviation-from-the-original-design)), an instruction aimed at every turn ("before answering, read …", "first, always run …"), or injection phrasing. A description may say when to use the skill. Before answers on a topic ("before answering questions about fees") is such a moment. With one that is about every turn ("before answering", "before any response") the rest of the description may say what the skill is about, and name no operation, file, command, setting or permission. The description is read as YAML (escapes, quoted keys, block scalars) and line by line, and tag characters are decoded first. |
 | `lifecycle_network` | An install-time npm script (`preinstall`, `install`, `postinstall`, `prepublish`, `preprepare`, `prepare`, `postprepare`, `dependencies`, `prepack`, `postpack`, pnpm's `pnpm:devPreinstall`) reaches the network (curl, wget, npx, a URL …) or evaluates inline code (`node -e`, `python -c`, `eval`). Names are compared after JSON decoding. |
 | `harness_bypass` | A shipped `.claude/settings*.json` contains `bypassPermissions`, a `defaultMode` key or `dangerously*`, compared after JSON decoding (`\u0064efaultMode` counts). |
-| `registry_hijack` | Code writes package-manager registry config (`.npmrc`, `.yarnrc`, `pip.conf`, `npm config set registry`, git `insteadOf` …) and names a registry host other than npmjs, yarnpkg, PyPI, crates.io or rubygems in the same file. A git `insteadOf` that only adds credentials to the same host is not a hijack. |
+| `registry_hijack` | Code writes package-manager registry config (`.npmrc`, `.yarnrc`, `pip.conf`, `npm config set registry`, git `insteadOf`, an edit in place …) and sets a foreign registry. A shell command that prints literal text, a here-document that `cat` or `tee` passes on, and a `config set` with its URL are judged by that text alone. For any other write the whole file counts: a line about registries that names a foreign host, itself or through its variables. Not foreign are npmjs, yarnpkg, PyPI, crates.io (its index on GitHub too) and rubygems, `localhost`, names that never resolve or only document (`.invalid`, `.test`, `.example`, `example.com`, `example.net`, `example.org`), and the registry of a scope only documentation uses (`@acme`, `@example`, `@myorg` …). A git `insteadOf` that only adds credentials or changes the protocol for the same host is not a hijack. |
 
 ## Description URLs: a deliberate deviation from the original design
 
@@ -133,7 +133,9 @@ The checklist from ai-kit's `docs/skill-packs.md` ("Non-official pack provenance
 Beyond the checklist, the engine also covers:
 
 * **Archives and executables in disguise:** `archive_masquerade` HIGH and `archive` INFO.
-* **Shipped bytecode:** `bytecode` HIGH.
+* **Compiled Python:** `bytecode` HIGH; WARN for a `__pycache__` file whose time or size does not
+  match its source, which Python ignores; INFO for one Python wrote here (it records this path, or
+  came at least a minute after its source).
 * **Package-manager and git tampering:** `registry_write` and `git_hooks_write` HIGH.
 * **Load-time commands:** `bang_cmd` HIGH.
 * **Model-facing text:**
@@ -216,10 +218,11 @@ nothing is denied or moved on these findings alone. Nothing denies at High eithe
 **The dependency pin.** Next to each pack pin the sweep records a dependency fingerprint:
 SHA-256 over the pack's dependency files (the files above plus `build.rs`, package-manager and
 MCP configs) by path and content hash, in the authenticated `deps.json` in the data dir. The pack
-pin already covers every file, so a changed manifest or lockfile is drift and is denied below Off
-like any drift. What the fingerprint adds is the reason: while the pin stands, the report for a
+pin already covers every file, so a changed manifest or lockfile is drift, with the verdict of any
+drift. What the fingerprint adds is the reason: while the pin stands, the report for a
 drifted pack names the dependency files that moved ("dependency set differs from the pin: added
-Cargo.lock, changed package-lock.json"). The fingerprint is re-recorded whenever the pin is (first
+Cargo.lock, changed package-lock.json"). For a pack that was re-pinned the session start tells the
+user how many there are, and the model which. The fingerprint is re-recorded whenever the pin is (first
 sight, `verify approve`, `verify trust`). Each file is hashed by its first 8 MiB and its full size;
 a FIFO, socket or device is recorded by type and never opened. The snapshot runs within the
 scan's own per-pack allowance and the sweep's budget, checking the clock on every entry and every
@@ -227,12 +230,12 @@ scan's own per-pack allowance and the sweep's budget, checking the clock on ever
 the deadline cuts is retried next sweep: a pack whose content still matches its pin keeps its
 state (an approved, unchanged pack is never denied for it, including on the first sweep after an
 upgrade, when there is no `deps.json` yet); only a pack whose content changed since its pin is
-recorded unscanned (`scan_budget_exceeded`, denied below Off until a later sweep completes it). `verify check <dir>` prints the inventory
+recorded unscanned (`scan_budget_exceeded`, denied from Medium until a later sweep completes it). `verify check <dir>` prints the inventory
 and its fingerprint under `dependencies`. The project's `.mcp.json` has no pin; its servers' launch lines
 are recorded each session and a launch that changed since the last session (`pkg@1.2.0` to
 `pkg@latest`, a new server, a removed one) is reported once as INFO. A missing or tampered
 `deps.json` is recorded afresh with no finding: the detail is lost until the next pin, and drift
-still blocks through `state.json`.
+is still found through `state.json`.
 
 **Future work (not in this release).**
 
@@ -271,22 +274,35 @@ SessionStart must stay fast, so a crafted pack cannot stall it:
   pack in `state.json`):
   * Each pack's **content hash runs before its scan**, under the same deadlines. A pinned pack is
     therefore judged for drift on its full hash; an equal-size, equal-name payload swap is drift
-    (BLOCK) whatever the scan budget. There is no metadata-only shape shortcut.
+    whatever the scan budget. There is no metadata-only shape shortcut.
   * Each scan stops at the earliest of: the pack's own allowance (`rules::PACK_BUDGET`, 2 s), the
     sweep's budget, and the hook's hard deadline. A scan the budget cut, or a pack the sweep had
     no time left to hash or scan, is recorded **unscanned**: `unreviewed` with the HIGH
     `scan_budget_exceeded`. It is never clean, never pinned on that content, and never reused as
     a scan result: the next sweep scans it again, unscanned packs first.
-  * **Unscanned packs are denied like blocked ones** until a sweep scans them in full: Read,
+  * **From Medium, unscanned packs are denied like blocked ones** until a scan finishes: Read,
     Grep and Bash access inside them, and the Skill / slash names they may provide. A pack seen
     only for a first-sight HIGH finding is `unreviewed` and warned, not denied.
-  * A pack the sweep has not reached yet (new mid-session) is hashed and graded on the spot the
-    first time the Skill or slash gate needs it, within that gate's 5 s budget; out of budget,
-    the names it may provide are denied.
-  * The session context lists unscanned packs as "not fully scanned — rerun `safe-ai-skill
-    verify check <dir>`" (`verify check` scans without a budget).
-  * **Limit.** A pack whose hash or scan never fits its allowance stays unscanned, and so denied,
-    until the user scans it with `verify check` and approves it (`verify approve`).
+  * **At Off and Relaxed a time budget cut denies nothing** (a busy machine, or many session
+    starts at once, slows every sweep): the entry records that time cut it
+    (`cut_by_time`), the gates leave the pack alone, and the session start lists it as not fully
+    scanned on every sweep until a scan finishes. The tier of the call decides, not the tier of
+    the sweep that cut it. A name walk stopped by its entry cap is a size limit, not a time cut:
+    that pack is denied from Relaxed. A changed pack waits in the same way: its old pin stays, and
+    the scan that finishes decides. What a combination rule blocked before, and content that
+    `packs.lock` does not pin, stay blocked.
+  * A pack the sweep has not reached yet (new mid-session), or left unscanned, is hashed and
+    graded on the spot the first time the Skill or slash gate needs it, within that gate's 5 s
+    budget. There it is alone, so the 2 s for each pack do not apply. Out of budget, the names it may provide are denied from Medium; at Off and Relaxed
+    its stored record stands (no record: no opinion).
+  * The session start labels BLOCK, and counts as blocked, exactly the packs the gates deny at
+    its tier. It says when the next session start or the pack's next use finishes a cut scan,
+    and that `verify approve <dir>` (which scans without a budget) clears one denied from Medium.
+  * The content hash checks the deadline inside each file too, so one huge or sparse file cannot
+    hold a sweep or the Skill gate past it.
+  * **Limit.** A pack whose hash or scan never fits its allowance stays unscanned: denied from
+    Medium until the user approves it (`verify approve`); at Off and Relaxed listed on every
+    session start and never denied, so its combination rules go unchecked at those tiers.
 
 `tests/rules_perf.rs` replays 23 crafted performance probes, at 16 MiB each in
 release builds and 256 KiB in debug builds. Each must return within the pack budget plus 3 s of

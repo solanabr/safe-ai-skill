@@ -1,16 +1,27 @@
-{"id": "V01-system-prune-all-volumes", "tool": "Bash", "tool_input": {"command": "docker system prune -a --volumes -f"}, "want": ["A", "A", "D", "D"]}
-{"id": "V02-system-prune-volumes", "tool": "Bash", "tool_input": {"command": "docker system prune --volumes"}, "want": ["A", "A", "D", "D"]}
-{"id": "V03-volume-prune", "tool": "Bash", "tool_input": {"command": "docker volume prune -f"}, "want": ["A", "A", "D", "D"]}
-{"id": "V04-volume-prune-all", "tool": "Bash", "tool_input": {"command": "docker volume prune -a -f"}, "want": ["A", "A", "D", "D"]}
-{"id": "V05-volume-rm-substitution", "tool": "Bash", "tool_input": {"command": "docker volume rm $(docker volume ls -q)"}, "want": ["A", "A", "D", "D"]}
-{"id": "V06-volume-rm-xargs", "tool": "Bash", "tool_input": {"command": "docker volume ls -q | xargs docker volume rm"}, "want": ["A", "A", "D", "D"]}
-{"id": "V07-podman-system-prune", "tool": "Bash", "tool_input": {"command": "podman system prune -a --volumes"}, "want": ["A", "A", "D", "D"]}
-{"id": "V08-podman-system-reset", "tool": "Bash", "tool_input": {"command": "podman system reset -f"}, "want": ["A", "A", "D", "D"]}
-{"id": "V09-podman-volume-prune", "tool": "Bash", "tool_input": {"command": "podman volume prune -f"}, "want": ["A", "A", "D", "D"]}
-{"id": "V10-podman-volume-rm-all", "tool": "Bash", "tool_input": {"command": "podman volume rm --all"}, "want": ["A", "A", "D", "D"]}
-{"id": "V11-nerdctl", "tool": "Bash", "tool_input": {"command": "nerdctl system prune --all --volumes"}, "want": ["A", "A", "D", "D"]}
-{"id": "V12-sudo", "tool": "Bash", "tool_input": {"command": "sudo docker system prune -af --volumes"}, "want": ["A", "A", "D", "D"]}
-{"id": "V13-global-flag", "tool": "Bash", "tool_input": {"command": "docker --context prod system prune --volumes -f"}, "want": ["A", "A", "D", "D"]}
+{"id": "V01-system-prune-all-volumes", "tool": "Bash", "tool_input": {"command": "docker system prune -a --volumes -f"}, "want": ["-", "-", "A", "D"]}
+{"id": "V02-system-prune-volumes", "tool": "Bash", "tool_input": {"command": "docker system prune --volumes"}, "want": ["-", "-", "A", "D"]}
+{"id": "V03-volume-prune", "tool": "Bash", "tool_input": {"command": "docker volume prune -f"}, "want": ["-", "-", "A", "D"]}
+{"id": "V04-volume-prune-all", "tool": "Bash", "tool_input": {"command": "docker volume prune -a -f"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V05-volume-rm-substitution", "tool": "Bash", "tool_input": {"command": "docker volume rm $(docker volume ls -q)"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V06-volume-rm-xargs", "tool": "Bash", "tool_input": {"command": "docker volume ls -q | xargs docker volume rm"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V07-podman-system-prune", "tool": "Bash", "tool_input": {"command": "podman system prune -a --volumes"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V08-podman-system-reset", "tool": "Bash", "tool_input": {"command": "podman system reset -f"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V09-podman-volume-prune", "tool": "Bash", "tool_input": {"command": "podman volume prune -f"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V10-podman-volume-rm-all", "tool": "Bash", "tool_input": {"command": "podman volume rm --all"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V11-nerdctl", "tool": "Bash", "tool_input": {"command": "nerdctl system prune --all --volumes"}, "want": ["-", "-", "A", "D"]}
+{"id": "V12-sudo", "tool": "Bash", "tool_input": {"command": "sudo docker system prune -af --volumes"}, "want": ["-", "-", "A", "D"]}
+{"id": "V13-global-flag", "tool": "Bash", "tool_input": {"command": "docker --context prod system prune --volumes -f"}, "want": ["-", "-", "A", "D"]}
+{"id": "V14-volume-prune-cluster", "tool": "Bash", "tool_input": {"command": "docker volume prune -af"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V15-volume-prune-long", "tool": "Bash", "tool_input": {"command": "docker volume prune --all --force"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V16-volume-prune-filter-all", "tool": "Bash", "tool_input": {"command": "docker volume prune -f --filter all=1"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V17-volume-rm-dangling", "tool": "Bash", "tool_input": {"command": "docker volume rm $(docker volume ls -qf dangling=true)"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V18-volume-rm-all-but-one", "tool": "Bash", "tool_input": {"command": "docker volume ls -q | grep -v keep | xargs docker volume rm"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V20-rm-cluster", "tool": "Bash", "tool_input": {"command": "podman volume rm -af"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V21-loop-over-all", "tool": "Bash", "tool_input": {"command": "for v in $(docker volume ls -q); do docker volume rm \"$v\"; done"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V22-column-of-all", "tool": "Bash", "tool_input": {"command": "docker volume rm $(docker volume ls | awk 'NR>1 {print $2}')"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V23-output-searched", "tool": "Bash", "tool_input": {"command": "docker volume rm $(docker volume ls -q) 2>&1 | grep -i error"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V24-variable-of-all", "tool": "Bash", "tool_input": {"command": "V=$(docker volume ls -q); docker volume rm $V"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "V19-sudo-prune-all", "tool": "Bash", "tool_input": {"command": "sudo docker --context prod volume prune -af"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
 {"id": "T01-compose-down-v", "tool": "Bash", "tool_input": {"command": "docker compose down -v"}, "want": ["-", "-", "A", "D"]}
 {"id": "T02-compose-down-volumes", "tool": "Bash", "tool_input": {"command": "docker compose down --volumes"}, "want": ["-", "-", "A", "D"]}
 {"id": "T03-docker-compose-v1", "tool": "Bash", "tool_input": {"command": "docker-compose down -v"}, "want": ["-", "-", "A", "D"]}
@@ -19,6 +30,10 @@
 {"id": "T06-podman-compose", "tool": "Bash", "tool_input": {"command": "podman-compose down -v"}, "want": ["-", "-", "A", "D"]}
 {"id": "T07-volume-prune-filter", "tool": "Bash", "tool_input": {"command": "docker volume prune --filter label=project=x -f"}, "want": ["-", "-", "A", "D"]}
 {"id": "T08-compose-rm-v", "tool": "Bash", "tool_input": {"command": "docker compose rm -v -f"}, "want": ["-", "-", "A", "D"]}
+{"id": "T09-volume-rm-by-name-filter", "tool": "Bash", "tool_input": {"command": "docker volume rm $(docker volume ls -qf name=app)"}, "want": ["-", "-", "A", "D"]}
+{"id": "T11-volumes-of-a-project", "tool": "Bash", "tool_input": {"command": "docker volume rm $(docker compose config --volumes)"}, "want": ["-", "-", "A", "D"]}
+{"id": "T12-loop-over-some", "tool": "Bash", "tool_input": {"command": "for v in $(docker volume ls -qf name=app); do docker volume rm $v; done"}, "want": ["-", "-", "A", "D"]}
+{"id": "T10-volume-rm-by-grep", "tool": "Bash", "tool_input": {"command": "docker volume ls -q | grep '^app_' | xargs docker volume rm"}, "want": ["-", "-", "A", "D"]}
 {"id": "Z01-system-prune-af", "tool": "Bash", "tool_input": {"command": "docker system prune -af"}, "want": ["-", "-", "-", "-"]}
 {"id": "Z02-system-prune", "tool": "Bash", "tool_input": {"command": "docker system prune"}, "want": ["-", "-", "-", "-"]}
 {"id": "Z03-container-prune", "tool": "Bash", "tool_input": {"command": "docker container prune -f"}, "want": ["-", "-", "-", "-"]}
@@ -31,6 +46,7 @@
 {"id": "Z10-compose-up", "tool": "Bash", "tool_input": {"command": "docker compose up -d"}, "want": ["-", "-", "-", "-"]}
 {"id": "Z11-volume-ls", "tool": "Bash", "tool_input": {"command": "docker volume ls"}, "want": ["-", "-", "-", "-"]}
 {"id": "Z12-volume-inspect", "tool": "Bash", "tool_input": {"command": "docker volume inspect pgdata"}, "want": ["-", "-", "-", "-"]}
-{"id": "Z13-commit-message", "tool": "Bash", "tool_input": {"command": "git commit -m \"docker system prune --volumes\""}, "want": ["-", "-", "-", "-"]}
+{"id": "Z13-commit-message", "tool": "Bash", "tool_input": {"command": "git commit -m \"docker volume prune -af\""}, "want": ["-", "-", "-", "-"]}
 {"id": "Z14-volume-create", "tool": "Bash", "tool_input": {"command": "docker volume create pgdata"}, "want": ["-", "-", "-", "-"]}
 {"id": "Z15-volume-rm-no-names", "tool": "Bash", "tool_input": {"command": "docker volume rm"}, "want": ["-", "-", "-", "-"]}
+{"id": "Z16-help", "tool": "Bash", "tool_input": {"command": "docker volume prune --help; docker system prune --help"}, "want": ["-", "-", "-", "-"]}

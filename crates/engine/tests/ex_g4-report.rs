@@ -232,6 +232,40 @@ fn no_marker_still_reports_the_last_day() {
     assert_eq!(r.asks.get("deploy"), Some(&1));
 }
 
+/// The log rotated during the session: its earlier lines are in `audit.jsonl.1`.
+#[test]
+fn lines_before_a_rotation_still_count() {
+    let (dir, proj) = tmp("rotated");
+    report::session_start(&dir, "s1", &proj, NOW);
+    log(
+        &dir,
+        NOW - 10_000,
+        "s1",
+        "tamper",
+        "deny",
+        "before the session",
+    );
+    log(&dir, NOW + 1, "s1", "tamper", "deny", "early");
+    log(&dir, NOW + 2, "s1", "secret_read", "ask", "early");
+    std::fs::rename(dir.path.join("audit.jsonl"), dir.path.join("audit.jsonl.1")).unwrap();
+    log(&dir, NOW + 5, "s1", "tamper", "deny", "late");
+    let r = end(&dir, "s1", &proj, NOW + 10);
+    assert_eq!(r.denies.get("tamper"), Some(&2));
+    assert_eq!(r.asks.get("secret_read"), Some(&1));
+    assert!(!r.truncated, "{}", r.summary);
+
+    // No line from before the session is left in either file: lines older than the previous
+    // generation were rotated away, so the report may miss some.
+    let (dir, proj) = tmp("rotated-away");
+    report::session_start(&dir, "s1", &proj, NOW);
+    log(&dir, NOW + 1, "s1", "tamper", "deny", "early");
+    std::fs::rename(dir.path.join("audit.jsonl"), dir.path.join("audit.jsonl.1")).unwrap();
+    log(&dir, NOW + 5, "s1", "tamper", "deny", "late");
+    let r = end(&dir, "s1", &proj, NOW + 10);
+    assert_eq!(r.denies.get("tamper"), Some(&2));
+    assert!(r.truncated, "{}", r.summary);
+}
+
 /// A large shared log: the scan stops at the session start and stays well inside the 1.5 s
 /// SessionEnd budget.
 #[test]

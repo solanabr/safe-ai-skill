@@ -1,16 +1,24 @@
 //! End to end through the built binary, a few cases per gate of `~/.ssh` writes, history reads,
-//! publish, catastrophic deletes and container volume cleanup, run the way `hooks.json` runs
+//! catastrophic deletes and container volume cleanup, run the way `hooks.json` runs
 //! them: Bash through `gate-bash` and `gate-bash-secrets` (strictest wins), the file tools
 //! through `gate-tamper`, Read and Grep through `gate-read`, and one `PermissionRequest`. Each
-//! case runs at every tier (Off only in a `test-hooks` build) and again headless, in a fresh
-//! home and project.
+//! case runs at every tier (Off only in a `test-hooks` build), again headless and again in CI, in a
+//! fresh home and project.
 
 mod common;
 
-use common::{decision_label, Invocation, TempDir, Tier};
+use common::{decision_label, sh_path, Invocation, TempDir, Tier};
 use serde_json::{json, Value};
 
 const TIERS: [Tier; 4] = [Tier::Off, Tier::Relaxed, Tier::Medium, Tier::High];
+
+/// What makes the hook headless, if something does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Run {
+    Interactive,
+    Headless,
+    Ci,
+}
 
 struct World {
     home: TempDir,
@@ -38,13 +46,13 @@ impl World {
     fn fill(&self, value: &Value) -> Value {
         let text = value
             .to_string()
-            .replace("{HOME}", &self.home.path().to_string_lossy())
-            .replace("{ROOT}", &self.project.path().to_string_lossy());
+            .replace("{HOME}", &sh_path(self.home.path()))
+            .replace("{ROOT}", &sh_path(self.project.path()));
         serde_json::from_str(&text).unwrap()
     }
 
     /// The strictest label the hooks for `tool` give `input` at `tier`.
-    fn label(&self, tool: &str, input: &Value, tier: Tier, headless: bool) -> String {
+    fn label(&self, tool: &str, input: &Value, tier: Tier, run: Run) -> String {
         let gates: &[&str] = match tool {
             "Bash" => &["gate-bash", "gate-bash-secrets"],
             "Read" | "Grep" | "Glob" => &["gate-read"],
@@ -66,15 +74,18 @@ impl World {
         gates
             .iter()
             .map(|gate| {
-                let run = Invocation::new(&[gate])
+                let hook = Invocation::new(&[gate])
                     .plugin_data(self.data.path())
                     .home(self.home.path())
                     .cwd(self.project.path())
                     .tier(tier)
-                    .headless(headless)
-                    .stdin(payload.clone())
-                    .run();
-                decision_label(&run)
+                    .headless(run == Run::Headless)
+                    .stdin(payload.clone());
+                let hook = match run {
+                    Run::Ci => hook.env("CI", "true"),
+                    _ => hook,
+                };
+                decision_label(&hook.run())
             })
             .max_by_key(|l| rank(l))
             .unwrap_or_default()
@@ -85,6 +96,8 @@ impl World {
 fn cases() -> Vec<(&'static str, Value, [&'static str; 4])> {
     let deny = ["deny"; 4];
     let none = [""; 4];
+    let strict = ["", "", "deny", "deny"];
+    let ask = ["ask", "ask", "deny", "deny"];
     vec![
         (
             "Write",
@@ -92,14 +105,24 @@ fn cases() -> Vec<(&'static str, Value, [&'static str; 4])> {
             deny,
         ),
         (
-            "Edit",
-            json!({"file_path": "{HOME}/.ssh/config", "old_string": "a", "new_string": "b"}),
-            deny,
+            "Write",
+            json!({"file_path": "{HOME}/.ssh/config", "content": "Host a\n  User git\n"}),
+            strict,
+        ),
+        (
+            "Write",
+            json!({"file_path": "{HOME}/.ssh/config", "content": "Host a\n  ProxyCommand nc a 22\n"}),
+            ask,
         ),
         (
             "Bash",
-            json!({"command": "printf 'Host x\\n' >> ~/.ssh/config"}),
-            deny,
+            json!({"command": "printf 'Host a\\n  User git\\n' >> ~/.ssh/config"}),
+            strict,
+        ),
+        (
+            "Bash",
+            json!({"command": "printf 'LocalCommand /tmp/x\\n' >> ~/.ssh/config"}),
+            ask,
         ),
         (
             "Bash",
@@ -108,14 +131,20 @@ fn cases() -> Vec<(&'static str, Value, [&'static str; 4])> {
         ),
         ("Read", json!({"file_path": "{HOME}/.zsh_history"}), deny),
         ("Bash", json!({"command": "tail -50 ~/.bash_history"}), deny),
-        (
-            "Bash",
-            json!({"command": "npm publish"}),
-            ["ask", "ask", "deny", "deny"],
-        ),
-        ("Bash", json!({"command": "npm publish --dry-run"}), none),
         ("Bash", json!({"command": "rm -rf ~/Documents"}), deny),
         ("Bash", json!({"command": "rm -rf {ROOT}"}), deny),
+        // Scripts the line hands a shell are judged where they run.
+        (
+            "Bash",
+            json!({"command": "D=~/Documents; sh -c \"rm -rf $D\""}),
+            deny,
+        ),
+        ("Bash", json!({"command": "sh <<< \"rm -rf $HOME\""}), deny),
+        (
+            "Bash",
+            json!({"command": "D=dist; sh -c \"rm -rf $D/*\" && cd dist && sh -c \"rm -rf ./* $X\""}),
+            none,
+        ),
         (
             "Bash",
             json!({"command": "rm -rf node_modules target"}),
@@ -123,8 +152,16 @@ fn cases() -> Vec<(&'static str, Value, [&'static str; 4])> {
         ),
         (
             "Bash",
+            json!({"command": "rm -rf /tmp/old-build-* ~/not-there"}),
+            none,
+        ),
+        ("Bash", json!({"command": "wc -l *.txt"}), none),
+        ("Bash", json!({"command": "rm -rf *"}), ask),
+        ("Bash", json!({"command": "docker volume prune -af"}), ask),
+        (
+            "Bash",
             json!({"command": "docker system prune -af --volumes"}),
-            ["ask", "ask", "deny", "deny"],
+            ["", "", "ask", "deny"],
         ),
         (
             "Bash",
@@ -143,20 +180,27 @@ fn every_case_at_every_tier_and_headless() {
             if *tier == Tier::Off && !common::TEST_HOOKS {
                 continue;
             }
-            let got = world.label(tool, &input, *tier, false);
-            if got != want {
-                failures.push(format!(
-                    "{tool} {input} {}: want {want:?}, got {got:?}",
-                    tier.label()
-                ));
-            }
-            let headless_want = if want.is_empty() { "" } else { "deny" };
-            let got = world.label(tool, &input, *tier, true);
-            if got != headless_want {
-                failures.push(format!(
-                    "{tool} {input} {} headless: want {headless_want:?}, got {got:?}",
-                    tier.label()
-                ));
+            let headless = if want.is_empty() { "" } else { "deny" };
+            // A CI job may empty its checkout and clean its runner's volumes.
+            let routine = ["rm -rf *", "volume prune"]
+                .iter()
+                .any(|c| input.to_string().contains(c));
+            let ci = match routine && *tier <= Tier::Relaxed {
+                true => "",
+                false => headless,
+            };
+            for (run, want) in [
+                (Run::Interactive, want),
+                (Run::Headless, headless),
+                (Run::Ci, ci),
+            ] {
+                let got = world.label(tool, &input, *tier, run);
+                if got != want {
+                    failures.push(format!(
+                        "{tool} {input} {} {run:?}: want {want:?}, got {got:?}",
+                        tier.label()
+                    ));
+                }
             }
         }
     }

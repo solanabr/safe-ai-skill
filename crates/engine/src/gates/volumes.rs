@@ -1,15 +1,18 @@
-//! Container volume cleanup: deleting volumes deletes the data in them (local databases,
-//! ledgers, caches), with no undo.
+//! Container volume cleanup: deleting a volume deletes the data in it (a local database, a
+//! ledger), with no undo.
 //!
 //! | What | Off | Relaxed | Medium | High |
 //! |---|---|---|---|---|
-//! | Machine-wide: `system prune --volumes`, `volume prune` (any form), `volume rm` of names from a substitution or `xargs`, `podman volume rm --all`, `podman system reset` | ask | ask | deny | deny |
-//! | One project's or named volumes: `compose down -v`/`--volumes`, `compose rm -v`, `volume rm <names>`, a `volume prune --filter` | n/o | n/o | ask | deny |
+//! | Named volumes of every project: `volume prune --all`, `volume rm` of every name `volume ls` prints, `podman system prune --volumes`, `podman volume prune`, `podman system reset` | ask | ask | deny | deny |
+//! | One project's or named volumes: `compose down -v`/`--volumes`, `compose rm -v`, `volume rm <names>`, names a listing is filtered to; anonymous volumes: `volume prune`, `system prune --volumes` | n/o | n/o | ask | deny |
 //! | No volumes: `system prune` without `--volumes`, `container`/`image`/`builder`/`network prune`, `rm`, `rmi` | n/o | n/o | n/o | n/o |
 //!
-//! A machine-wide prune removes stopped containers first, then every volume no container uses
-//! (named ones too with `-a`): the data of every other project's stopped stack. Docker's own
-//! prompt is skipped by `-f`, which an agent always passes. Headless turns an ask into a deny.
+//! `docker volume prune` and `docker system prune --volumes` remove anonymous volumes only, since
+//! Docker 23 and in nerdctl; a container made them without a name, so no later one mounts them.
+//! `--all` adds the named ones no container uses, the data of every other project's stopped
+//! stack. Podman's `system prune --volumes` removes those too, and so does `volume prune` before
+//! Podman 6. The runtime's own prompt is skipped by `-f`, which an agent always passes. The ask is
+//! routine work in CI ([`headless`]), where a job cleans its runner this way.
 //!
 //! Covers `docker`, `podman`, `nerdctl` and `finch`, their `compose` subcommand, and
 //! `docker-compose` and `podman-compose`, behind global options and wrappers. Positions come
@@ -18,10 +21,11 @@
 
 use std::path::Path;
 
-use crate::context::shell::{self, SimpleCommand, Word};
+use crate::context::shell::{self, Parsed, SimpleCommand, Step, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
-use crate::policy::tier::Tier;
+use crate::headless::{self, Unattended};
+use crate::policy::tier::{Tier, TierContext};
 use crate::policy::Policy;
 
 /// Container runtimes.
@@ -76,21 +80,21 @@ const COMPOSE_VALUE_FLAGS: &[&str] = &[
 /// What a command removes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Removal {
-    /// Volumes across the machine.
+    /// The named volumes of every project.
     MachineWide(String),
-    /// One project's or named volumes.
+    /// One project's or named volumes, or anonymous ones.
     Targeted(String),
 }
 
 /// Decide a Bash `command` (see the module docs); `None` when it removes no volume.
-pub fn decide(command: &str, _cwd: &Path, _policy: &Policy, tier: Tier) -> Option<Verdict> {
+pub fn decide(command: &str, _cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict> {
     if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
         return None;
     }
     let parsed = shell::parse(command);
     let mut found: Option<Removal> = None;
-    for cmd in &parsed.commands {
-        match removal(cmd) {
+    for at in 0..parsed.commands.len() {
+        match removal(&parsed, at) {
             Some(r @ Removal::MachineWide(_)) => {
                 found = Some(r);
                 break;
@@ -99,16 +103,114 @@ pub fn decide(command: &str, _cwd: &Path, _policy: &Policy, tier: Tier) -> Optio
             _ => {}
         }
     }
-    verdict(&found?, tier)
+    let runtime = TierContext {
+        tier,
+        ..policy.runtime
+    };
+    verdict(&found?, &runtime)
 }
 
-fn verdict(removal: &Removal, tier: Tier) -> Option<Verdict> {
+/// Whether `name`, an argument of the `volume rm` at `at`, is every volume there is: what `volume ls`
+/// prints, in a substitution, through `xargs` or through a variable of the line.
+fn is_every_volume(parsed: &Parsed, at: usize, name: &Word) -> bool {
+    if !name.dynamic {
+        return false;
+    }
+    if name.text == "$XARGS" {
+        let piped = |i: &usize| parsed.streams_of(*i).is_some_and(|s| s.pipes_out);
+        let before = (0..at).rev().take_while(piped);
+        let commands: Vec<&SimpleCommand> = before.map(|i| &parsed.commands[i]).collect();
+        return lists_every(&commands);
+    }
+    if prints_every(&name.text) {
+        return true;
+    }
+    let variable = name
+        .text
+        .trim_start_matches(['$', '{'])
+        .trim_end_matches('}');
+    let assigned = parsed.steps.iter().any(|step| match step {
+        Step::Assign(word) => {
+            let value = word.text.strip_prefix(variable);
+            value.is_some_and(|v| v.starts_with('=') && prints_every(v))
+        }
+        _ => false,
+    });
+    assigned
+        || parsed.commands[..at].iter().any(|cmd| {
+            cmd.program() == "for"
+                && cmd.words.get(1).is_some_and(|w| w.text == variable)
+                && cmd.words.iter().skip(2).any(|w| prints_every(&w.text))
+        })
+}
+
+/// Whether a substitution in `text` prints the name of every volume.
+fn prints_every(text: &str) -> bool {
+    let code = match text.split_once("$(") {
+        Some((_, code)) => code.trim_end().strip_suffix(')'),
+        None => text.split('`').nth(1),
+    };
+    code.is_some_and(|code| {
+        let parsed = shell::parse(code);
+        lists_every(&parsed.commands.iter().collect::<Vec<_>>())
+    })
+}
+
+/// Whether the pipeline `commands` prints every volume: a `volume ls`, with no filter of its own by
+/// name or label and no search for some names.
+fn lists_every(commands: &[&SimpleCommand]) -> bool {
+    let words = |cmd: &SimpleCommand| -> Vec<String> {
+        cmd.words.iter().skip(1).map(|w| w.text.clone()).collect()
+    };
+    let lists = |cmd: &&SimpleCommand| {
+        let words = words(cmd);
+        RUNTIMES.contains(&cmd.program().as_str())
+            && words.iter().any(|w| w == "volume")
+            && words.iter().any(|w| matches!(w.as_str(), "ls" | "list"))
+    };
+    let narrows = |cmd: &&SimpleCommand| {
+        let words = words(cmd);
+        let by_name = |value: &str| value.starts_with("name=") || value.starts_with("label=");
+        match cmd.program().as_str() {
+            p if RUNTIMES.contains(&p) => {
+                // `--filter name=x`, `-f name=x`, `-qf name=x`, `--filter=name=x`.
+                let is_filter =
+                    |w: &str| w == "--filter" || (w.starts_with('-') && w.ends_with('f'));
+                words.windows(2).any(|w| is_filter(&w[0]) && by_name(&w[1]))
+                    || words
+                        .iter()
+                        .any(|w| w.strip_prefix("--filter=").is_some_and(by_name))
+            }
+            // `grep -v x` leaves the rest of the machine.
+            "grep" | "egrep" | "fgrep" | "rg" => {
+                let short = |w: &&String| w.starts_with('-') && !w.starts_with("--");
+                !words.iter().filter(short).any(|w| w.contains('v'))
+            }
+            // `awk '{print $2}'` only takes the column.
+            "awk" | "sed" => words.iter().any(|w| w.contains('/') || w.contains('~')),
+            _ => false,
+        }
+    };
+    commands.iter().any(lists) && !commands.iter().any(narrows)
+}
+
+fn verdict(removal: &Removal, runtime: &TierContext) -> Option<Verdict> {
+    let tier = runtime.tier;
     match (removal, tier) {
-        (Removal::MachineWide(what), Tier::Off | Tier::Relaxed) => Some(Verdict::Ask(format!(
-            "safe-ai-skill volume guard: `{what}` removes container volumes across the whole \
-             machine, the data of every other project's stopped containers, with no undo; \
-             approve it only if that is intended, or remove one project's volumes instead."
-        ))),
+        (Removal::MachineWide(what), Tier::Off | Tier::Relaxed) => {
+            let reason = format!(
+                "safe-ai-skill volume guard: `{what}` removes container volumes across the whole \
+                 machine, the data of every other project's stopped containers, with no undo; \
+                 approve it only if that is intended, or remove one project's volumes instead."
+            );
+            if !runtime.ci {
+                return Some(Verdict::Ask(reason));
+            }
+            match headless::verdict(runtime, Unattended::Routine, reason) {
+                Verdict::NoOpinion => None,
+                ask => Some(ask),
+            }
+        }
         (Removal::MachineWide(what), _) => Some(Verdict::Deny(format!(
             "safe-ai-skill volume guard: `{what}` removes container volumes across the whole \
              machine, which tier {} leaves to the user; remove one project's volumes, or ask \
@@ -162,10 +264,24 @@ fn flag(words: &[Word], names: &[&str]) -> bool {
     })
 }
 
-/// The volume removal `cmd` performs.
-fn removal(cmd: &SimpleCommand) -> Option<Removal> {
+/// Whether `words` hold the short flag `short`, alone or in a cluster (`-af`), or `long`.
+fn short_or_long(words: &[Word], short: char, long: &str) -> bool {
+    flag(words, &[long])
+        || words.iter().any(|w| {
+            w.text
+                .strip_prefix('-')
+                .is_some_and(|c| !c.starts_with('-') && c.contains(short))
+        })
+}
+
+/// The volume removal that the command at `at` performs.
+fn removal(parsed: &Parsed, at: usize) -> Option<Removal> {
+    let cmd = parsed.commands.get(at)?;
     let program = cmd.program();
     let rest = cmd.words.get(1..)?;
+    if flag(rest, &["--help"]) {
+        return None;
+    }
     if COMPOSE_PROGRAMS.contains(&program.as_str()) {
         return compose(rest, &program);
     }
@@ -186,22 +302,12 @@ fn removal(cmd: &SimpleCommand) -> Option<Removal> {
             let args = after(pos[0]);
             match positionals(args, &[]).first().map(|w| w.text.as_str()) {
                 Some("prune") if flag(args, &["--volumes"]) => {
-                    if flag(args, &["--filter"])
-                        || args.iter().any(|w| w.text.starts_with("--filter="))
-                    {
-                        Some(Removal::Targeted(label(&[
-                            "system",
-                            "prune",
-                            "--volumes",
-                            "--filter",
-                        ])))
-                    } else {
-                        Some(Removal::MachineWide(label(&[
-                            "system",
-                            "prune",
-                            "--volumes",
-                        ])))
-                    }
+                    let shown = label(&["system", "prune", "--volumes"]);
+                    // Podman's removes named volumes too.
+                    Some(match program == "podman" && !has_filter(args) {
+                        true => Removal::MachineWide(shown),
+                        false => Removal::Targeted(shown),
+                    })
                 }
                 Some("reset") if program == "podman" => {
                     Some(Removal::MachineWide(label(&["system", "reset"])))
@@ -214,30 +320,23 @@ fn removal(cmd: &SimpleCommand) -> Option<Removal> {
             let inner = positionals(args, &["--filter", "-t", "--time"]);
             match inner.first().map(|w| w.text.as_str()) {
                 Some("prune") => {
-                    if flag(args, &["--filter"])
-                        || args.iter().any(|w| w.text.starts_with("--filter="))
-                    {
-                        Some(Removal::Targeted(label(&["volume", "prune", "--filter"])))
-                    } else {
-                        Some(Removal::MachineWide(label(&["volume", "prune"])))
-                    }
+                    let all = short_or_long(args, 'a', "--all") || filters_all(args);
+                    let named = all || program == "podman";
+                    let narrowed = has_filter(args) && !filters_all(args);
+                    Some(match named && !narrowed {
+                        true if all => Removal::MachineWide(label(&["volume", "prune", "--all"])),
+                        true => Removal::MachineWide(label(&["volume", "prune"])),
+                        false => Removal::Targeted(label(&["volume", "prune"])),
+                    })
                 }
                 Some("rm" | "remove") => {
                     let names = &inner[1..];
-                    // `xargs docker volume rm` gets its names on standard input (the parser's
-                    // `$XARGS` word), `$(…)` from a listing: every volume, as far as can be told.
-                    if names.is_empty() && !flag(args, &["--all", "-a"]) {
+                    let all = short_or_long(args, 'a', "--all");
+                    if names.is_empty() && !all {
                         // `docker volume rm` with no names fails: nothing is removed.
                         return None;
                     }
-                    let mass = flag(args, &["--all", "-a"])
-                        || names.iter().any(|w| {
-                            w.dynamic
-                                && (w.text == "$XARGS"
-                                    || w.text.contains("$(")
-                                    || w.text.contains('`'))
-                        });
-                    if mass {
+                    if all || names.iter().any(|w| is_every_volume(parsed, at, w)) {
                         Some(Removal::MachineWide(label(&["volume", "rm"])))
                     } else {
                         let shown: Vec<&str> = names.iter().map(|w| w.text.as_str()).collect();
@@ -252,6 +351,20 @@ fn removal(cmd: &SimpleCommand) -> Option<Removal> {
         }
         _ => None,
     }
+}
+
+fn has_filter(args: &[Word]) -> bool {
+    flag(args, &["--filter"]) || args.iter().any(|w| w.text.starts_with("--filter="))
+}
+
+/// `--filter all=1`, the older spelling of `--all`.
+fn filters_all(args: &[Word]) -> bool {
+    args.iter().any(|w| {
+        let value = w.text.strip_prefix("--filter=").unwrap_or(&w.text);
+        value
+            .strip_prefix("all=")
+            .is_some_and(|v| !matches!(v, "0" | "false"))
+    })
 }
 
 /// The volume removal of a compose command (`args` after `compose`, or after
@@ -277,39 +390,64 @@ mod tests {
     use super::*;
 
     fn kind(command: &str) -> Option<Removal> {
-        shell::parse(command).commands.iter().find_map(removal)
+        let parsed = shell::parse(command);
+        let mut all = 0..parsed.commands.len();
+        all.find_map(|at| removal(&parsed, at))
     }
 
     #[test]
     fn machine_wide_and_targeted() {
-        assert!(matches!(
-            kind("docker system prune -af --volumes"),
-            Some(Removal::MachineWide(_))
-        ));
-        assert!(matches!(
-            kind("docker volume prune"),
-            Some(Removal::MachineWide(_))
-        ));
-        assert!(matches!(
-            kind("docker volume rm $(docker volume ls -q)"),
-            Some(Removal::MachineWide(_))
-        ));
-        assert!(matches!(
-            kind("docker compose down -v"),
-            Some(Removal::Targeted(_))
-        ));
-        assert!(matches!(
-            kind("docker volume rm a b"),
-            Some(Removal::Targeted(_))
-        ));
-        assert_eq!(kind("docker system prune -af"), None);
-        assert_eq!(kind("docker compose down"), None);
-        assert_eq!(kind("docker volume create a"), None);
+        for all in [
+            "docker volume prune -af",
+            "docker volume prune --all --force",
+            "docker volume prune -f --filter all=1",
+            "docker volume rm $(docker volume ls -q)",
+            "docker volume ls -q | xargs docker volume rm",
+            "docker volume ls -q | grep -v keep | xargs docker volume rm",
+            "docker volume rm $(docker volume ls | awk 'NR>1 {print $2}')",
+            "docker volume rm $(docker volume ls -q) 2>&1 | grep -i error",
+            "docker volume rm `docker volume ls -q`",
+            "for v in $(docker volume ls -q); do docker volume rm \"$v\"; done",
+            "V=$(docker volume ls -q); docker volume rm $V",
+            "podman volume rm -af",
+            "podman volume rm --all",
+            "podman volume prune -f",
+            "podman system prune -af --volumes",
+            "podman system reset --force",
+        ] {
+            assert!(matches!(kind(all), Some(Removal::MachineWide(_))), "{all}");
+        }
+        for some in [
+            "docker volume prune -f",
+            "docker system prune -af --volumes",
+            "docker compose down -v",
+            "docker volume rm a b",
+            "docker volume rm $(docker volume ls -qf name=app)",
+            "docker volume rm $(docker volume ls -q --filter label=com.docker.compose.project=app)",
+            "docker volume ls -q | grep '^app_' | xargs docker volume rm",
+            "docker volume rm $(docker volume ls | awk '/app/ {print $2}')",
+            "for v in $(docker volume ls -qf name=app); do docker volume rm $v; done",
+            "docker volume rm $(docker compose config --volumes)",
+            "docker volume ls -q; docker volume rm \"$V\"",
+            "podman volume prune --filter label=x",
+        ] {
+            assert!(matches!(kind(some), Some(Removal::Targeted(_))), "{some}");
+        }
+        for none in [
+            "docker system prune -af",
+            "docker compose down",
+            "docker volume create a",
+            "docker volume ls",
+            "docker volume prune --help",
+            "docker volume rm",
+        ] {
+            assert_eq!(kind(none), None, "{none}");
+        }
     }
 
     #[test]
     fn verdicts_by_tier() {
-        let wide = Removal::MachineWide("docker volume prune".into());
+        let wide = Removal::MachineWide("docker volume prune --all".into());
         let one = Removal::Targeted("docker compose down --volumes".into());
         let label = |v: Option<Verdict>| match v {
             Some(Verdict::Ask(_)) => "A",
@@ -317,9 +455,24 @@ mod tests {
             _ => "-",
         };
         let tiers = [Tier::Off, Tier::Relaxed, Tier::Medium, Tier::High];
-        let got: Vec<&str> = tiers.iter().map(|t| label(verdict(&wide, *t))).collect();
-        assert_eq!(got, ["A", "A", "D", "D"]);
-        let got: Vec<&str> = tiers.iter().map(|t| label(verdict(&one, *t))).collect();
-        assert_eq!(got, ["-", "-", "A", "D"]);
+        let labels = |removal: &Removal, headless: bool, ci: bool| -> Vec<&str> {
+            tiers
+                .iter()
+                .map(|tier| {
+                    let runtime = TierContext {
+                        tier: *tier,
+                        headless,
+                        ci,
+                        ..TierContext::default()
+                    };
+                    label(verdict(removal, &runtime))
+                })
+                .collect()
+        };
+        assert_eq!(labels(&wide, false, false), ["A", "A", "D", "D"]);
+        assert_eq!(labels(&one, false, false), ["-", "-", "A", "D"]);
+        // The hook makes an ask a deny where nobody is there. A CI job cleans its runner.
+        assert_eq!(labels(&wide, true, false), ["A", "A", "D", "D"]);
+        assert_eq!(labels(&wide, true, true), ["-", "-", "D", "D"]);
     }
 }

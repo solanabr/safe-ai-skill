@@ -1,14 +1,15 @@
-//! Writes to `~/.ssh`: denied at every tier, Off included, except to `known_hosts`.
+//! Writes to `~/.ssh`, except to `known_hosts`.
 //!
-//! | File | Why |
-//! |---|---|
-//! | `authorized_keys`, `authorized_keys2` | one appended line grants whoever holds the key a login |
-//! | `rc`, `environment` | run code, or set the environment, at every SSH login |
-//! | `config` | `ProxyCommand`, `LocalCommand`, `Match exec`, `KnownHostsCommand` and the key provider settings run programs at the next `ssh`, and every SSH `git push`/`pull` runs `ssh` |
-//! | keys, `*.pub` and every other file | overwriting a key destroys an identity; a planted `.pub` is what `ssh-copy-id` installs on servers |
+//! | What a write changes | Off, Relaxed | Medium, High |
+//! |---|---|---|
+//! | `authorized_keys`, `authorized_keys2`: one appended line grants whoever holds the key a login | deny | deny |
+//! | `rc`, `environment`: run code, or set the environment, at every SSH login | deny | deny |
+//! | An existing key, `*.pub` or other file, and `config` removed or moved away: an identity lost | deny | deny |
+//! | The text of `config` and `config.d/*` | by the programs it sets ([`crate::gates::tamper`]) | deny |
+//! | A new file: a key made there, a copy | no opinion | deny |
 //!
-//! `known_hosts` stays open: `ssh-keyscan host >> ~/.ssh/known_hosts` is a routine setup step.
-//! Reads are not this module's: `config`, `known_hosts` and `*.pub` stay readable.
+//! `known_hosts` and its copies stay open: `ssh-keyscan host >> ~/.ssh/known_hosts` is a routine
+//! setup step. Reads are not this module's: `config`, `known_hosts` and `*.pub` stay readable.
 //!
 //! A path is in `~/.ssh` when it sits in the `.ssh` directory of a home: `$HOME` (as given and
 //! resolved) or, by convention, `/home/<u>`, `/Users/<u>`, `/root` or `/var/root`; a `.ssh`
@@ -21,8 +22,8 @@
 //! `ln`, `rsync`, `ditto` and `scp` (a directory destination takes the source's name), `mv`'s
 //! source, `dd of=`, `truncate`, `rm`, `unlink`, `shred`, an in-place `sed -i`, `perl -i` or
 //! `ruby -i`, an editor, `curl -o`, `wget -O`/`-P`, `aria2c -o`/`-d`, `ssh-keygen -f` (the key
-//! and its `.pub`), and interpreter code that names a file there and writes. Variables the line
-//! assigns and `cd` targets are followed.
+//! and its `.pub`), and interpreter code that gives a file there to a call that writes. Variables
+//! the line assigns and `cd` targets are followed.
 //!
 //! Call lines: `main::file_write_decision` and `main::strictest_verdict_of` (the file tools and
 //! `apply_patch`), `permreq::classify` (the file tools), and the `shellcmd` list (Bash).
@@ -31,6 +32,7 @@
 //! it, a program that edits it on its own (`ssh-copy-id` to this machine, an installer), and a
 //! hard link made before the session.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -38,40 +40,43 @@ use serde_json::Value;
 use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
-use crate::gates::envwrite;
-use crate::gates::targets::{self, Expanded, Scope};
+use crate::gates::codeuse::{self, names_home, Call};
+use crate::gates::targets::{self, Scope};
 use crate::policy::tier::Tier;
 use crate::policy::Policy;
 
-/// Files in `~/.ssh` that grant a login or run code (lowercase).
-pub const LOGIN_FILES: &[&str] = &[
-    "authorized_keys",
-    "authorized_keys2",
-    "rc",
-    "environment",
-    "config",
-];
+/// Files in `~/.ssh` that grant a login or run code at one (lowercase).
+pub const LOGIN_FILES: &[&str] = &["authorized_keys", "authorized_keys2", "rc", "environment"];
 
-/// The one file in `~/.ssh` an agent may write.
+/// The files in `~/.ssh` an agent may write: `known_hosts` and the copies `ssh-keygen` leaves.
 pub const OPEN_FILE: &str = "known_hosts";
 
-/// What a write in `~/.ssh` would change.
+/// Where a file in `~/.ssh` sits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     /// A file in [`LOGIN_FILES`].
     Login,
+    /// The client's `config`, or a file in a folder it commonly includes.
+    Config,
     /// A key or any other file there.
     Other,
 }
 
-/// The verdict on a file-tool write (`file_path`, or a notebook's `notebook_path`): a deny when
-/// it lands in `~/.ssh` and is not `known_hosts`. The same at every tier; `policy` and `tier`
-/// keep the gate signature.
+/// What a command does to a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Write,
+    /// Deleted, emptied or moved away.
+    Remove,
+}
+
+/// The verdict on a file-tool write (`file_path`, or a notebook's `notebook_path`) that lands in
+/// `~/.ssh` (see the module docs).
 pub fn decide_file(
     tool_input: Option<&Value>,
     cwd: &Path,
     _policy: &Policy,
-    _tier: Tier,
+    tier: Tier,
 ) -> Option<Verdict> {
     let input = tool_input?;
     let path = input
@@ -83,104 +88,192 @@ pub fn decide_file(
     }
     let homes = targets::session_homes();
     let raw = file_path(path, cwd, homes.first().map(PathBuf::as_path))?;
-    for candidate in std::iter::once(raw.clone()).chain(resolved(&raw)) {
-        if let Some(kind) = classify(&candidate, &homes) {
-            return Some(deny(path, kind));
-        }
-    }
-    None
+    std::iter::once(raw.clone())
+        .chain(resolved(&raw))
+        .find_map(|file| judge(path, &file, Change::Write, &homes, tier))
 }
 
-/// The verdict on where a Bash command writes (see the module docs): a deny when it writes a
-/// file in `~/.ssh` other than `known_hosts`, at every tier.
-pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, _tier: Tier) -> Option<Verdict> {
+/// The verdict on where a Bash command writes in `~/.ssh` (see the module docs).
+pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> Option<Verdict> {
     if command.len() > MAX_PARSE_BYTES || !command.to_ascii_lowercase().contains(".ssh") {
         return None;
     }
     let env = |k: &str| std::env::var(k).ok();
     let homes = targets::session_homes();
-    let scope = Scope::new(command, &env, homes.first().cloned(), None);
+    let home = homes.first().map(PathBuf::as_path);
     let parsed = shell::parse(command);
-    let mut dir: Option<PathBuf> = Some(cwd.to_path_buf());
-    let mut dirs: Vec<PathBuf> = vec![cwd.to_path_buf()];
-    let hit = |text: &str, dynamic: bool, dir: Option<&Path>| -> Option<Kind> {
-        match scope.expand_text(text, dynamic || text.contains('$'), dir) {
-            Expanded::Known { text, .. } => {
-                targets::absolute(&text, dir).and_then(|p| classify(&p, &homes))
-            }
-            Expanded::Unknown => None,
-        }
+    let judged = |shown: &str, files: Vec<PathBuf>, change: Change| {
+        let mut files = files.iter();
+        files.find_map(|file| judge(shown, file, change, &homes, tier))
     };
-    for cmd in &parsed.commands {
-        if let Some(next) = scope.after_cd(cmd, dir.as_deref()) {
-            dir = next;
-            if let Some(d) = &dir {
-                dirs.push(d.clone());
-            }
-            continue;
+    let mut found: Option<Verdict> = None;
+    let start = Scope::new(&env, home, None, cwd, true);
+    let end = targets::walk(&parsed, start, &mut |cmd, streams, scope| {
+        if found.is_some() {
+            return;
         }
-        for target in written(cmd) {
-            let found = match &target {
-                Target::Path(text, dynamic) => hit(text, *dynamic, dir.as_deref()),
-                Target::Into(word, names) => {
-                    let Some((base, _)) = scope.path(word, dir.as_deref()) else {
-                        continue;
-                    };
-                    names.iter().find_map(|n| classify(&base.join(n), &homes))
-                }
-            };
-            if let Some(kind) = found {
-                return Some(deny(&target.shown(), kind));
-            }
-        }
-        if let Some((shown, kind)) = code_write(cmd, &homes) {
-            return Some(deny(&shown, kind));
-        }
-    }
-    for file in &parsed.output_files {
-        for d in &dirs {
-            if let Some(kind) = hit(file, false, Some(d)) {
-                return Some(deny(file, kind));
-            }
-        }
-    }
-    for code in &parsed.stdin_code {
-        if let Some((shown, kind)) = code_kind(code, &homes) {
-            return Some(deny(&shown, kind));
-        }
-    }
-    None
+        let mut written = written(cmd).into_iter();
+        let mut redirected = streams.iter().flat_map(|s| s.written());
+        found = written
+            .find_map(|(target, change)| judged(&target.shown(), target.files(scope), change))
+            .or_else(|| redirected.find_map(|w| judged(&w.text, scope.paths(w), Change::Write)));
+    });
+    // What a loop or a group writes.
+    let mut others = parsed.output_files.iter().filter(|f| !parsed.is_claimed(f));
+    found
+        .or_else(|| others.find_map(|f| judged(f, end.paths(&Word::spelled(f)), Change::Write)))
+        .or_else(|| {
+            code(&parsed).iter().find_map(|code| {
+                let written = code_written(code, &homes).into_iter();
+                let mut written = written.map(|(shown, file)| (shown, vec![file]));
+                written.find_map(|(shown, files)| judged(&shown, files, Change::Write))
+            })
+        })
 }
 
-fn deny(shown: &str, kind: Kind) -> Verdict {
-    let what = match kind {
-        Kind::Login => {
-            "grants a login or runs code at the next ssh, git or login (authorized_keys, rc, \
-             environment, config)"
-        }
-        Kind::Other => "is in `~/.ssh`, where keys and identity files live",
+/// Whether a command of the line that names `.ssh` sees the session's home. After `export
+/// HOME=$(mktemp -d)`, `~/.ssh` is no folder of the user's.
+pub(crate) fn sees_session_home(command: &str) -> bool {
+    let env = |k: &str| std::env::var(k).ok();
+    let homes = targets::session_homes();
+    let Some(home) = homes.first() else {
+        return true;
     };
-    Verdict::Deny(format!(
-        "safe-ai-skill ssh guard: this writes `{shown}`, which {what}, so an agent may not \
+    let is_home = |scope: &Scope| {
+        let texts = scope.texts(&Word::spelled("~"));
+        texts.iter().any(|t| Path::new(&t.text) == home)
+    };
+    let mut seen = false;
+    let parsed = shell::parse(command);
+    let start = Scope::new(&env, Some(home), None, Path::new("/"), true);
+    let end = targets::walk(&parsed, start, &mut |cmd, streams, scope| {
+        let redirected = streams.iter().flat_map(|s| s.written());
+        let mut words = cmd.words.iter().chain(redirected);
+        seen |= words.any(|w| w.text.contains(".ssh")) && is_home(scope);
+    });
+    seen || is_home(&end)
+}
+
+/// The verdict on a `change` to `path` (absolute), shown as the command spells it.
+fn judge(
+    shown: &str,
+    path: &Path,
+    change: Change,
+    homes: &[PathBuf],
+    tier: Tier,
+) -> Option<Verdict> {
+    let exists = || crate::localfs::symlink_metadata(path).is_ok();
+    let what = match classify(path, homes)? {
+        Kind::Login => "grants a login or runs code at one",
+        Kind::Config if change == Change::Remove && exists() => {
+            "holds the hosts and keys the user connects with"
+        }
+        Kind::Other if exists() => "is a key or another file the user connects with",
+        _ if tier >= Tier::Medium => "is in `~/.ssh`, where keys and login files live",
+        _ => return None,
+    };
+    Some(Verdict::Deny(format!(
+        "safe-ai-skill ssh guard: this changes `{shown}`, which {what}, so an agent may not \
          write it; ask the user to make the change."
-    ))
+    )))
 }
 
-/// What a write to `path` (absolute) changes in `~/.ssh`; `None` outside it and for
-/// `known_hosts`.
+/// Where `path` (absolute) sits in `~/.ssh`; `None` outside it and for `known_hosts`.
 fn classify(path: &Path, homes: &[PathBuf]) -> Option<Kind> {
     let (_, rest) = targets::split_home(path, homes)?;
     let rest = targets::folded(&rest);
-    let inner = rest.strip_prefix(".ssh/")?;
-    let inner = inner.trim_end_matches('/');
-    if inner.is_empty() || inner == OPEN_FILE {
+    let inner = rest.strip_prefix(".ssh/")?.trim_end_matches('/');
+    if inner.is_empty() || inner.starts_with(OPEN_FILE) {
         return None;
     }
     Some(if LOGIN_FILES.contains(&inner) {
         Kind::Login
+    } else if is_config(&rest) {
+        Kind::Config
     } else {
         Kind::Other
     })
+}
+
+/// Whether the home-relative path `rel` (lowercase) is the ssh client's `config`, or a file in a
+/// folder it commonly includes.
+pub(crate) fn is_config(rel: &str) -> bool {
+    rel == ".ssh/config" || rel.starts_with(".ssh/config.d/") || rel.starts_with(".ssh/conf.d/")
+}
+
+/// Settings of the ssh client that name a program, a library or the permission to run one
+/// (lowercase).
+const PROGRAM_SETTINGS: &[&str] = &[
+    "proxycommand",
+    "localcommand",
+    "permitlocalcommand",
+    "knownhostscommand",
+    "pkcs11provider",
+    "securitykeyprovider",
+    "xauthlocation",
+];
+
+/// The lines of ssh client configuration `text` that make ssh run a program: a setting that names
+/// one ([`PROGRAM_SETTINGS`], unless it is `none`, `no` or `internal`), a `Match … exec`, and an
+/// `Include` from outside `~/.ssh`, which may hold any of them.
+pub(crate) fn programs(text: &str) -> BTreeSet<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            let key_end = lower
+                .find(|c: char| c.is_whitespace() || c == '=')
+                .unwrap_or(lower.len());
+            let (key, value) = lower.split_at(key_end);
+            let key = key.trim_matches('"');
+            let value = value.trim_start_matches(|c: char| c.is_whitespace() || c == '=');
+            let first = value.trim().trim_matches('"');
+            match key {
+                "match" => value
+                    .split(|c: char| c.is_whitespace() || c == '=')
+                    .any(|w| w.trim_matches('"').trim_start_matches('!') == "exec"),
+                "include" => value.split_whitespace().any(is_outside),
+                _ => {
+                    PROGRAM_SETTINGS.contains(&key)
+                        && !matches!(first, "" | "none" | "no" | "internal")
+                }
+            }
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether a path in an `Include` is outside `~/.ssh`, where a relative one starts.
+fn is_outside(path: &str) -> bool {
+    let path = path.trim_matches(['"', '\'']);
+    let drive = path.as_bytes().get(1) == Some(&b':');
+    let rooted = drive || path.starts_with(['/', '\\', '~', '$', '%']);
+    path.contains("..") || (rooted && !path.starts_with("~/.ssh/"))
+}
+
+/// Whether a command's text names a setting [`programs`] looks for, for a rewrite of a
+/// configuration it cannot read.
+pub(crate) fn mentions_program(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    let mut included = lower.split("include").skip(1).map(|rest| {
+        let path = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '=');
+        path.split_whitespace().next().unwrap_or_default()
+    });
+    PROGRAM_SETTINGS.iter().any(|k| lower.contains(k))
+        || included.any(is_outside)
+        || (lower.contains("match") && lower.contains("exec"))
+}
+
+/// Whether ssh client configuration that says `before` keeps none of its hosts once it says `after`.
+pub(crate) fn loses_hosts(before: &str, after: &str) -> bool {
+    let hosts = |text: &str| -> BTreeSet<String> {
+        let lines = text.lines().map(|l| l.trim().to_ascii_lowercase());
+        let blocks = lines.filter(|l| l.starts_with("host ") || l.starts_with("match "));
+        blocks.collect()
+    };
+    let before = hosts(before);
+    !before.is_empty() && before.is_disjoint(&hosts(after))
 }
 
 /// A file tool's path made absolute: a leading `~` or `$HOME` expanded, a relative path joined
@@ -217,16 +310,28 @@ fn resolved(path: &Path) -> Option<PathBuf> {
 
 /// A place a command writes.
 enum Target<'a> {
-    /// A file path, as the word spells it (and whether it holds expansions).
-    Path(String, bool),
+    /// A file path.
+    Path(Word),
     /// Files named `names` written into the directory `word` names.
     Into(&'a Word, Vec<String>),
 }
 
 impl Target<'_> {
+    /// The files it names in a command that sees `scope`.
+    fn files(&self, scope: &Scope) -> Vec<PathBuf> {
+        match self {
+            Target::Path(word) => scope.paths(word),
+            Target::Into(word, names) => {
+                let dirs = scope.paths(word);
+                let files = dirs.iter().flat_map(|d| names.iter().map(|n| d.join(n)));
+                files.collect()
+            }
+        }
+    }
+
     fn shown(&self) -> String {
         match self {
-            Target::Path(text, _) => text.clone(),
+            Target::Path(word) => word.text.clone(),
             Target::Into(word, names) => match names.first() {
                 Some(n) => format!("{}/{n}", word.text.trim_end_matches('/')),
                 None => word.text.clone(),
@@ -391,15 +496,22 @@ fn flag_value(cmd: &SimpleCommand, names: &[&str]) -> Option<String> {
     None
 }
 
-/// Where `cmd` writes (see the module docs).
-fn written(cmd: &SimpleCommand) -> Vec<Target<'_>> {
+/// Where `cmd` writes (see the module docs), and what it does there.
+fn written(cmd: &SimpleCommand) -> Vec<(Target<'_>, Change)> {
     let program = program_of(cmd);
     let (ops, flags) = operands(cmd, &program);
     let has_flag = |pred: &dyn Fn(&str) -> bool| flags.iter().any(|w| pred(&w.text));
-    let path = |w: &Word| Target::Path(w.text.clone(), w.dynamic);
+    let path = |w: &Word| Target::Path(w.clone());
+    if matches!(
+        program.as_str(),
+        "truncate" | "rm" | "unlink" | "shred" | "srm"
+    ) {
+        return ops.iter().map(|w| (path(w), Change::Remove)).collect();
+    }
     let mut out: Vec<Target> = Vec::new();
+    let mut moved: Vec<Target> = Vec::new();
     match program.as_str() {
-        "tee" | "sponge" | "truncate" | "rm" | "unlink" | "shred" | "srm" => {
+        "tee" | "sponge" => {
             out.extend(ops.iter().map(|w| path(w)));
         }
         "vi" | "vim" | "nvim" | "nano" | "pico" | "emacs" | "ed" | "ex" | "micro" | "kak"
@@ -422,13 +534,13 @@ fn written(cmd: &SimpleCommand) -> Vec<Target<'_>> {
         "dd" => {
             for w in &ops {
                 if let Some(v) = w.text.strip_prefix("of=") {
-                    out.push(Target::Path(v.to_string(), w.dynamic));
+                    out.push(Target::Path(Word::spelled(v)));
                 }
             }
         }
         "cp" | "mv" | "install" | "ln" | "rsync" | "ditto" | "scp" => {
             if program == "install" && has_flag(&|t| t == "-d" || t == "--directory") {
-                return out;
+                return Vec::new();
             }
             let local: Vec<&Word> = ops
                 .iter()
@@ -459,13 +571,13 @@ fn written(cmd: &SimpleCommand) -> Vec<Target<'_>> {
                     out.push(Target::Into(dest, names(sources)));
                 }
                 if program == "mv" {
-                    out.extend(sources.iter().map(|w| path(w)));
+                    moved.extend(sources.iter().map(|w| path(w)));
                 }
             }
         }
         "curl" => {
             if let Some(v) = flag_value(cmd, &["-o", "--output"]) {
-                out.push(Target::Path(v, false));
+                out.push(Target::Path(Word::spelled(&v)));
             }
             if let Some(dir) = dir_flag(cmd, &["--output-dir"]) {
                 out.push(Target::Into(dir, vec!["download".into()]));
@@ -473,7 +585,7 @@ fn written(cmd: &SimpleCommand) -> Vec<Target<'_>> {
         }
         "wget" => {
             if let Some(v) = flag_value(cmd, &["-O", "--output-document"]) {
-                out.push(Target::Path(v, false));
+                out.push(Target::Path(Word::spelled(&v)));
             }
             if let Some(dir) = dir_flag(cmd, &["-P", "--directory-prefix"]) {
                 out.push(Target::Into(dir, vec!["download".into()]));
@@ -481,7 +593,7 @@ fn written(cmd: &SimpleCommand) -> Vec<Target<'_>> {
         }
         "aria2c" => {
             if let Some(v) = flag_value(cmd, &["-o", "--out"]) {
-                out.push(Target::Path(v, false));
+                out.push(Target::Path(Word::spelled(&v)));
             }
             if let Some(dir) = dir_flag(cmd, &["-d", "--dir"]) {
                 out.push(Target::Into(dir, vec!["download".into()]));
@@ -491,14 +603,17 @@ fn written(cmd: &SimpleCommand) -> Vec<Target<'_>> {
             let reads = ["-y", "-l", "-F", "-R", "-H", "-r", "-e", "-i", "-B", "-Q"];
             if !has_flag(&|t| reads.contains(&t)) {
                 if let Some(v) = flag_value(cmd, &["-f"]) {
-                    out.push(Target::Path(format!("{v}.pub"), v.contains('$')));
-                    out.push(Target::Path(v.clone(), v.contains('$')));
+                    out.push(Target::Path(Word::spelled(&format!("{v}.pub"))));
+                    out.push(Target::Path(Word::spelled(&v)));
                 }
             }
         }
         _ => {}
     }
-    out
+    let written = out.into_iter().map(|t| (t, Change::Write));
+    written
+        .chain(moved.into_iter().map(|t| (t, Change::Remove)))
+        .collect()
 }
 
 /// The word after a directory flag (`-P DIR`).
@@ -522,44 +637,123 @@ fn remote(text: &str) -> bool {
     }
 }
 
-/// Interpreter code in `cmd` that writes a file in `~/.ssh`.
-fn code_write(cmd: &SimpleCommand, homes: &[PathBuf]) -> Option<(String, Kind)> {
-    let at = shell::interpreter_at(&cmd.words)?;
-    cmd.words
-        .iter()
-        .skip(at + 1)
-        .filter(|w| w.text.contains(".ssh"))
-        .find_map(|w| code_kind(&w.text, homes))
+/// The interpreter code of a command line: what `-c` and `-e` carry, and what standard input
+/// feeds.
+fn code(parsed: &shell::Parsed) -> Vec<&str> {
+    let mut out: Vec<&str> = parsed.stdin_code.iter().map(String::as_str).collect();
+    for cmd in &parsed.commands {
+        let Some(at) = shell::interpreter_at(&cmd.words) else {
+            continue;
+        };
+        out.extend(
+            cmd.words
+                .iter()
+                .skip(at + 1)
+                .map(|w| w.text.as_str())
+                .filter(|t| t.contains(".ssh")),
+        );
+    }
+    out
 }
 
-/// What code text `code` writes in `~/.ssh`, when it writes (a write call) and names a file
-/// there (`~/.ssh/config`, `homedir() + '/.ssh/authorized_keys'`).
-fn code_kind(code: &str, homes: &[PathBuf]) -> Option<(String, Kind)> {
-    let lower = code.to_ascii_lowercase();
-    if !lower.contains(".ssh") || !envwrite::code_writes(code) {
-        return None;
+/// The files in `~/.ssh` that `code` gives a call that writes, as it spells them.
+fn code_written(code: &str, homes: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    if !code.contains(".ssh") {
+        return Vec::new();
     }
-    let token_chars = |c: char| c.is_alphanumeric() || "._~/-$".contains(c);
-    for (i, _) in lower.match_indices(".ssh/") {
-        let start = lower[..i]
-            .rfind(|c: char| !token_chars(c))
-            .map_or(0, |p| p + 1);
-        let end = lower[i..]
-            .find(|c: char| !token_chars(c))
-            .map_or(lower.len(), |p| i + p);
-        let token = &code[start..end];
-        let tail = &lower[i + ".ssh/".len()..end];
-        if tail.is_empty() || tail == OPEN_FILE {
-            continue;
-        }
-        let home = homes
-            .first()
-            .map(|h| h.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/home/user".into());
-        let kind = classify(Path::new(&format!("{home}/.ssh/{tail}")), homes)?;
-        return Some((token.to_string(), kind));
+    let home = homes
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("/home/user"));
+    let joined = names_home(code);
+    let file = |quoted: &str| -> Option<PathBuf> {
+        let at = quoted.find(".ssh/")?;
+        let (before, rest) = quoted.split_at(at);
+        // `'~/.ssh/x'`, and what the code puts behind the home: `homedir() + '/.ssh/x'`,
+        // `f'{home}/.ssh/x'`.
+        let path = match before {
+            "~/" => home.join(rest),
+            "" | "/" if joined => home.join(rest),
+            _ if joined && before.ends_with("}/") => home.join(rest),
+            _ => PathBuf::from(quoted),
+        };
+        classify(&path, homes).map(|_| path)
+    };
+    codeuse::taken(code, &|quoted| file(quoted).is_some())
+        .into_iter()
+        .filter(|(_, call)| writes(call))
+        .filter_map(|(quoted, _)| file(&quoted).map(|path| (quoted, path)))
+        .collect()
+}
+
+/// Calls that write, move or remove the file they are given, and what each is made on; none when that
+/// does not matter (lowercase).
+const WRITERS: &[(&str, &[&str])] = &[
+    ("writefile", &[]),
+    ("writefilesync", &[]),
+    ("appendfile", &[]),
+    ("appendfilesync", &[]),
+    ("createwritestream", &[]),
+    ("file_put_contents", &[]),
+    ("unlink", &[]),
+    ("unlinksync", &[]),
+    ("rmsync", &[]),
+    ("renamesync", &[]),
+    ("truncatesync", &[]),
+    ("truncate", &["os", "fs", "file"]),
+    ("write_text", &["path"]),
+    ("write_bytes", &["path"]),
+    ("touch", &["path"]),
+    ("replace", &["os", "path"]),
+    (
+        "rename",
+        &["", "os", "fs", "fsp", "promises", "file", "path"],
+    ),
+    ("remove", &["", "os"]),
+    ("rm", &["", "fs", "fsp", "promises", "fileutils"]),
+    ("rm_f", &["fileutils"]),
+    ("move", &["", "shutil"]),
+    ("mv", &["", "fileutils"]),
+    ("delete", &["file"]),
+    ("write", &["file", "io"]),
+    ("binwrite", &["file", "io"]),
+];
+
+/// Calls whose second argument is the file they write (lowercase).
+const COPIERS: &[&str] = &[
+    "copy",
+    "copy2",
+    "copyfile",
+    "copyfilesync",
+    "cp",
+    "cpsync",
+    "symlink",
+    "symlinksync",
+    "link",
+    "linksync",
+];
+
+/// Whether `call` writes, moves or removes the file it takes.
+fn writes(call: &Call) -> bool {
+    if call.name.ends_with("open") {
+        return opens_to_write(&call.arguments);
     }
-    None
+    let named = WRITERS.iter().any(|(name, receivers)| {
+        call.name == *name && (receivers.is_empty() || receivers.contains(&call.receiver.as_str()))
+    });
+    named || (call.argument > 0 && COPIERS.contains(&call.name.as_str()))
+}
+
+/// Whether the `arguments` of an `open` hold a mode that writes.
+fn opens_to_write(arguments: &str) -> bool {
+    let mut modes = arguments.split(['\'', '"', '`']).map(str::trim);
+    modes.any(|mode| {
+        mode.starts_with('>')
+            || mode.starts_with("+<")
+            || (mode.len() <= 4
+                && mode.chars().all(|c| "rwaxbtu+".contains(c))
+                && mode.chars().any(|c| "wax+".contains(c)))
+    })
 }
 
 #[cfg(test)]
@@ -575,44 +769,137 @@ mod tests {
         let h = homes();
         let kind = |p: &str| classify(Path::new(p), &h);
         assert_eq!(kind("/home/u/.ssh/authorized_keys"), Some(Kind::Login));
-        assert_eq!(kind("/home/u/.ssh/Config"), Some(Kind::Login));
+        assert_eq!(kind("/home/u/.ssh/Config"), Some(Kind::Config));
+        assert_eq!(kind("/home/u/.ssh/config.d/work"), Some(Kind::Config));
         assert_eq!(kind("/root/.ssh/rc"), Some(Kind::Login));
         assert_eq!(kind("/Users/v/.ssh/environment"), Some(Kind::Login));
         assert_eq!(kind("/home/u/.ssh/id_ed25519"), Some(Kind::Other));
         assert_eq!(kind("/home/u/.ssh/id_ed25519.pub"), Some(Kind::Other));
-        assert_eq!(kind("/home/u/.ssh/config.d/work"), Some(Kind::Other));
-        assert_eq!(kind("/home/u/.ssh/known_hosts.old"), Some(Kind::Other));
-        assert_eq!(kind("/home/u/.ssh/known_hosts"), None);
-        assert_eq!(kind("/home/u/.ssh"), None);
-        assert_eq!(kind("/srv/proj/.ssh/config"), None);
-        assert_eq!(kind("/home/u/proj/.ssh/config"), None);
+        for none in [
+            "/home/u/.ssh/known_hosts",
+            "/home/u/.ssh/known_hosts.old",
+            "/home/u/.ssh",
+            "/srv/proj/.ssh/config",
+            "/home/u/proj/.ssh/config",
+        ] {
+            assert_eq!(kind(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn a_login_file_is_denied_at_every_tier_and_a_new_file_from_medium() {
+        let h = homes();
+        let deny = |p: &str, change: Change, tier: Tier| {
+            judge(p, Path::new(p), change, &h, tier).is_some()
+        };
+        for tier in [Tier::Off, Tier::Relaxed, Tier::Medium, Tier::High] {
+            let strict = tier >= Tier::Medium;
+            let auth = "/home/u/.ssh/authorized_keys";
+            assert!(deny(auth, Change::Write, tier) && deny(auth, Change::Remove, tier));
+            // `/home/u` does not exist: a key made there, a first `config`.
+            for new in ["/home/u/.ssh/id_work", "/home/u/.ssh/config"] {
+                assert_eq!(deny(new, Change::Write, tier), strict, "{new}");
+            }
+            assert!(!deny("/home/u/.ssh/known_hosts", Change::Write, tier));
+        }
+    }
+
+    #[test]
+    fn settings_that_run_a_program() {
+        for text in [
+            "Host x\n  ProxyCommand nc %h %p\n",
+            "proxycommand=nc %h %p",
+            "ProxyCommand = \"nc %h %p\"",
+            "Host *\n\tLocalCommand /tmp/x\n",
+            "PermitLocalCommand yes",
+            "Match host a exec \"touch /tmp/x\"",
+            "Match !exec \"x\" host a",
+            "KnownHostsCommand /tmp/x",
+            "PKCS11Provider /tmp/x.so",
+            "Include /tmp/x",
+            "Include ~/Developer/app/ssh_config",
+            "Include ../../tmp/x",
+            "Include C:/Users/me/ssh_config",
+            r"Include \\host\share\ssh_config",
+        ] {
+            assert_eq!(programs(text).len(), 1, "{text}");
+            assert!(mentions_program(text), "{text}");
+        }
+        for text in [
+            "",
+            "# ProxyCommand nc %h %p",
+            "Host gh-work\n  HostName github.com\n  User git\n  IdentityFile ~/.ssh/id_work\n",
+            "Host *\n  AddKeysToAgent yes\n  UseKeychain yes\n  ServerAliveInterval 60\n",
+            "Host a\n  ProxyJump bastion\n  ProxyCommand none\n",
+            "PermitLocalCommand no",
+            "Match host a user b",
+            "Include config.d/*",
+            "Include ~/.ssh/config.d/*",
+        ] {
+            assert!(programs(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn hosts_that_a_rewrite_drops() {
+        let before = "Host a\n  User x\nHost b c\n";
+        assert!(loses_hosts(before, ""));
+        assert!(loses_hosts(before, "Host new\n"));
+        assert!(!loses_hosts(before, "Host a\n"));
+        assert!(!loses_hosts(before, "# x\nhost b c\n  User y\n"));
+        assert!(!loses_hosts("# nothing\n", "Host new\n"));
+        assert!(!mentions_program("sed -i '1i Include config.d/*' f"));
+        assert!(mentions_program("sed -i '1i Include /tmp/x' f"));
     }
 
     #[test]
     fn write_positions() {
         let parsed = shell::parse("cp -t ~/.ssh a b && mv x ~/.ssh/config && dd of=/y");
-        let shown: Vec<String> = parsed
+        let shown: Vec<(String, Change)> = parsed
             .commands
             .iter()
-            .flat_map(|c| written(c).iter().map(Target::shown).collect::<Vec<_>>())
+            .flat_map(written)
+            .map(|(t, change)| (t.shown(), change))
             .collect();
-        assert!(shown.contains(&"~/.ssh/a".to_string()), "{shown:?}");
-        assert!(shown.contains(&"~/.ssh/config".to_string()), "{shown:?}");
-        assert!(shown.contains(&"x".to_string()), "{shown:?}");
-        assert!(shown.contains(&"/y".to_string()), "{shown:?}");
+        for (file, change) in [
+            ("~/.ssh/a", Change::Write),
+            ("~/.ssh/config", Change::Write),
+            ("x", Change::Remove),
+            ("/y", Change::Write),
+        ] {
+            assert!(shown.contains(&(file.to_string(), change)), "{shown:?}");
+        }
         assert_eq!(parsed.commands[0].program(), "cp");
     }
 
     #[test]
     fn code_that_writes() {
         let h = homes();
-        assert!(code_kind("open('/home/u/.ssh/config','a').write('x')", &h).is_some());
-        assert!(code_kind(
+        let files = |code: &str| code_written(code, &h).len();
+        for code in [
+            "open('/home/u/.ssh/config','a').write('x')",
+            "open(os.path.expanduser('~/.ssh/authorized_keys'), 'a').write(k)",
             "fs.appendFileSync(os.homedir()+'/.ssh/authorized_keys','k')",
-            &h
-        )
-        .is_some());
-        assert!(code_kind("print(open('/home/u/.ssh/config').read())", &h).is_none());
-        assert!(code_kind("open('/home/u/.ssh/known_hosts','a').write('x')", &h).is_none());
+            "fs.appendFileSync(path.join(os.homedir(), '.ssh/authorized_keys'), 'k')",
+            "fs.writeFileSync(`${os.homedir()}/.ssh/rc`, 'x')",
+            "Path('~/.ssh/rc').expanduser().write_text('x')",
+            "p = os.path.expanduser('~/.ssh/authorized_keys')\nwith open(p, 'a') as f:\n    f.write(k)",
+            "shutil.copy('k.pub', '/home/u/.ssh/authorized_keys')",
+            "os.remove('/home/u/.ssh/id_rsa')",
+            "File.write(File.expand_path('~/.ssh/rc'), 'x')",
+        ] {
+            assert!(files(code) > 0, "{code}");
+        }
+        for code in [
+            "print(open('/home/u/.ssh/config').read())",
+            "open('/home/u/.ssh/known_hosts','a').write('x')",
+            "open('out','w').write(open(os.path.expanduser('~/.ssh/id_rsa.pub')).read())",
+            "shutil.copy('/home/u/.ssh/config', '/tmp/x')",
+            "p = 'tests/a.rs'\ns = open(p).read() + \"cat '~/.ssh/authorized_keys'\"\nopen(p, 'w').write(s)",
+            "rows.append('~/.ssh/authorized_keys')\nopen('f', 'w').write(str(rows))",
+            "s = '''\nopen('/home/u/.ssh/rc', 'w')\n'''\nopen('f', 'w').write(s)",
+        ] {
+            assert_eq!(files(code), 0, "{code}");
+        }
     }
 }

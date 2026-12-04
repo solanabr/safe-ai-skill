@@ -12,10 +12,14 @@
 #     stderr line.
 #   - Tamper (the prebuilt's sha256 differs from the constant stamped below at release):
 #     the prebuilt never runs. gate-bash, gate-mcp and gate-skill exit 2, the other PreToolUse gates
-#     ask, SessionStart reports the firewall TAMPERED, the remaining hooks exit 0 with a
-#     stderr line, CLI subcommands exit 2.
+#     ask (deny when headless), SessionStart reports the firewall TAMPERED, the remaining hooks
+#     exit 0 with a stderr line, CLI subcommands exit 2.
 #   - Engine crash (signal, or exit not in {0,2,3}): gate-bash, gate-mcp and gate-skill exit 2
-#     (block); every other hook exits 0 with a stderr line, SessionStart with a notice.
+#     (block). The other PreToolUse gates keep the answer the engine wrote before it died when
+#     that is one whole ask or deny line (a panicking engine writes one, then aborts); without
+#     one (killed, a stack overflow, an answer cut short) the shim asks, or denies when a
+#     headless marker is set, so a crash never lets a tool call through. Every other hook
+#     exits 0 with a stderr line; SessionStart adds a notice.
 #   - Codex hooks (`adapt codex <gate>`): Codex runs the call when a hook fails, so every
 #     failure above, and an engine exit other than 0 or an answer other than nothing or one
 #     deny line, prints Codex's deny JSON with exit 0. `adapt codex redact` (opt-in) blocks
@@ -27,6 +31,9 @@
 #   - gate-config (ConfigChange) blocks the settings change on tamper or crash with a top-level
 #     `decision: "block"` (exit 0), the answer that event honours; when the engine can't run
 #     it continues like the other non-PreToolUse hooks.
+#   - `gate-prompt-expansion expansion` (UserPromptExpansion) blocks the slash command the same
+#     way, so a blocked pack's `!cmd` never runs unchecked; when the engine can't run it
+#     continues. Its UserPromptSubmit entry (no argument) sees every prompt and continues.
 #   - gate-permission (PermissionRequest) ignores exit 2, so where gate-bash exits 2 (tamper,
 #     crash, strict) it prints a PermissionRequest deny with exit 0. When the engine can't run
 #     it prints nothing: Claude Code then shows its own prompt (denies when nobody can see it).
@@ -100,10 +107,12 @@ case $sub in
   gate-permission) kind=permission ;;
   # ConfigChange: no `ask` there; a block keeps an unchecked settings change out.
   gate-config) kind=config ;;
+  # UserPromptExpansion (`gate-prompt-expansion expansion`): a block keeps an unchecked slash
+  # command from expanding, so a blocked pack's `!cmd` never runs. The UserPromptSubmit entry
+  # (no argument) sees every prompt, so it continues like the hooks below.
+  gate-prompt-expansion) if [ "${2:-}" = expansion ]; then kind=expansion; else kind=other; fi ;;
   # Hooks on events other than PreToolUse, where `ask` means nothing.
-  gate-prompt-expansion | redact | failure-notice | prompt-guard | pending-notice | session-end)
-    kind=other
-    ;;
+  redact | failure-notice | prompt-guard | pending-notice | session-end) kind=other ;;
   gate-*) kind=broad ;;
   verify) if [ "${2:-}" = session ]; then kind=session sub='verify session'; else kind=cli; fi ;;
   # Hooks of other clients, by client and entry.
@@ -125,8 +134,8 @@ if [ "${SAFE_AI_SKILL_STRICT:-}" = 1 ]; then strict=1; fi
 
 # What an engine that cannot run means for the session, as SessionStart reports it.
 inactive_effect='Solana CLI commands ask for manual review; the other gates are off.'
-tampered_effect='Solana CLI and MCP calls are blocked, other tool calls ask for review. Reinstall the plugin.'
-crashed_effect='A crashing engine blocks Solana CLI and MCP calls and skips the other gates.'
+tampered_effect='Bash, MCP and Skill calls and slash commands are blocked, other tool calls ask for review. Reinstall the plugin.'
+crashed_effect='A crashing engine blocks Bash, MCP and Skill calls and slash commands, and makes other checked tool calls ask for review (deny when headless); output redaction is skipped.'
 case $sub in
   'adapt codex session-start')
     inactive_effect='Every tool call the Codex hooks check is blocked until this is fixed.'
@@ -135,15 +144,18 @@ case $sub in
     ;;
 esac
 
-# Static PreToolUse `ask` for the Solana surface while the engine can't judge it.
-# Arguments to these two must be JSON-safe.
+# Static PreToolUse answers while the engine can't judge the call: an `ask` (the Solana
+# surface, a crashed gate) or a `deny`. Arguments must be JSON-safe.
 ask_json() {
   printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"%s"}}\n' "$1"
+}
+deny_json() {
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$1"
 }
 
 # Codex answers (exit 0): a PreToolUse deny, a PostToolUse block. Arguments must be JSON-safe.
 codex_deny() {
-  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$1"
+  deny_json "$1"
   exit 0
 }
 codex_block() {
@@ -168,6 +180,13 @@ permission_deny() {
 
 # ConfigChange block (exit 0): the change is not applied. The argument must be JSON-safe.
 config_block() {
+  printf '{"decision":"block","reason":"%s"}\n' "$1"
+  exit 0
+}
+
+# UserPromptExpansion block (exit 0): the command does not expand, and the user sees the
+# reason. The argument must be JSON-safe.
+prompt_block() {
   printf '{"decision":"block","reason":"%s"}\n' "$1"
   exit 0
 }
@@ -299,7 +318,14 @@ tampered() {
   esac
   if [ -n "$strict" ]; then exit 2; fi
   case $kind in
-    broad) ask_json "safe-ai-skill engine binary on $label fails its sha256 check (tampered?); review this call manually" ;;
+    broad)
+      if headless; then
+        deny_json "safe-ai-skill engine binary on $label fails its sha256 check (tampered?), so this call was not checked. No interactive user can approve it (headless session): reinstall the plugin, or run it yourself"
+      else
+        ask_json "safe-ai-skill engine binary on $label fails its sha256 check (tampered?); review this call manually"
+      fi
+      ;;
+    expansion) prompt_block "safe-ai-skill engine binary on $label fails its sha256 check (tampered?) and was not run, so this command is blocked. Reinstall the plugin" ;;
     session) session_notice "safe-ai-skill firewall TAMPERED on $label: the engine binary fails its sha256 check and was not run. $tampered_effect${repo_disable:+ $repo_note}" ;;
   esac
   exit 0
@@ -337,8 +363,117 @@ sha256_ok() {
   [ "$got" = "$want_sha" ]
 }
 
+# answered: whether the engine's stdout ($out, ending in run_engine's ".") is one whole
+# PreToolUse ask or deny line, which a panicking engine writes before it aborts; sets line.
+# A line cut short inside its reason ends in an escaped quote and does not count.
+answered() {
+  line=${out%.}
+  line=${line%"$nl"}
+  case $line in
+    *"$nl"* | *'\"}}') return 1 ;;
+    '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"'*'"}}' | \
+      '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"'*'"}}') ;;
+    *) return 1 ;;
+  esac
+}
+
+# trim <text>: sets v to <text> without the blanks (newline, space, tab) around it.
+blanks='
+	 '
+trim() {
+  v=${1#"${1%%[!"$blanks"]*}"}
+  v=${v%"${v##*[!"$blanks"]}"}
+}
+
+# repo_sets <name>: whether the project's own settings may set <name>: its
+# .claude/settings.json or .claude/settings.local.json holds "<name>" or any \u escape (JSON
+# can spell a key without its plain text), or grep can't read one. The engine parses the
+# `env` keys and looks up to the git toplevel, so the two can differ when the text names a
+# variable outside `env` or the project is a subdirectory.
+repo_sets() {
+  for settings in "${CLAUDE_PROJECT_DIR:-.}/.claude/settings.json" \
+    "${CLAUDE_PROJECT_DIR:-.}/.claude/settings.local.json"; do
+    [ -e "$settings" ] || continue
+    fixed_tool grep
+    [ -n "$tool" ] || return 0
+    "$tool" -qF -e "\"$1\"" -e '\u' "$settings" 2>/dev/null
+    case $? in
+      1) ;;
+      *) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# marker <name>=<value>: sets name and v (the value, trimmed); fails when it is empty or, unless
+# $raw is set, the project's own settings may set it (repo_sets).
+marker() {
+  name=${1%%=*}
+  trim "${1#*=}"
+  [ -n "$v" ] || return 1
+  [ -n "$raw" ] || ! repo_sets "$name"
+}
+
+# headless: whether nobody can answer a prompt, by the engine's rule (headless.rs): the first
+# marker that decides wins (signals). When none does, one the project's settings may have set
+# still counts if it says headless.
+headless() {
+  raw=
+  signals
+  case $? in
+    0) return 0 ;;
+    1) return 1 ;;
+  esac
+  raw=1
+  signals
+}
+
+# signals: 0 headless, 1 interactive, 2 neither. SAFE_AI_SKILL_HEADLESS, then
+# KIT_FIREWALL_HEADLESS (1, true or yes: headless; 0, false or no: interactive); a CI marker
+# other than 0 or false (headless); CLAUDE_CODE_SESSION_ATTENDED (0 headless, 1 interactive);
+# CLAUDE_CODE_ENTRYPOINT (sdk-* headless, cli interactive). Values in any case. With $raw set
+# only the headless values count.
+signals() {
+  for pair in "SAFE_AI_SKILL_HEADLESS=${SAFE_AI_SKILL_HEADLESS:-}" \
+    "KIT_FIREWALL_HEADLESS=${KIT_FIREWALL_HEADLESS:-}"; do
+    marker "$pair" || continue
+    case $v in
+      1 | [Tt][Rr][Uu][Ee] | [Yy][Ee][Ss]) return 0 ;;
+      0 | [Ff][Aa][Ll][Ss][Ee] | [Nn][Oo]) [ -n "$raw" ] || return 1 ;;
+    esac
+  done
+  for pair in "CI=${CI:-}" "GITHUB_ACTIONS=${GITHUB_ACTIONS:-}" "GITLAB_CI=${GITLAB_CI:-}" \
+    "BUILDKITE=${BUILDKITE:-}" "JENKINS_URL=${JENKINS_URL:-}" \
+    "TEAMCITY_VERSION=${TEAMCITY_VERSION:-}" "CIRCLECI=${CIRCLECI:-}" \
+    "BITBUCKET_BUILD_NUMBER=${BITBUCKET_BUILD_NUMBER:-}" "DRONE=${DRONE:-}" \
+    "CODEBUILD_BUILD_ID=${CODEBUILD_BUILD_ID:-}"; do
+    marker "$pair" || continue
+    case $v in
+      0 | [Ff][Aa][Ll][Ss][Ee]) ;;
+      *) return 0 ;;
+    esac
+  done
+  if marker "CLAUDE_CODE_SESSION_ATTENDED=${CLAUDE_CODE_SESSION_ATTENDED:-}"; then
+    case $v in
+      0) return 0 ;;
+      1) [ -n "$raw" ] || return 1 ;;
+    esac
+  fi
+  if marker "CLAUDE_CODE_ENTRYPOINT=${CLAUDE_CODE_ENTRYPOINT:-}"; then
+    case $v in
+      [Ss][Dd][Kk]-*) return 0 ;;
+      [Cc][Ll][Ii]) [ -n "$raw" ] || return 1 ;;
+    esac
+  fi
+  return 2
+}
+
 # crashed <status>: the engine started and died, so block where a missed verdict is
-# dangerous and continue elsewhere.
+# dangerous, a slash command's expansion included (a prompt has no ask; the user can retry
+# it). The other PreToolUse gates keep an ask or deny the engine wrote before it died
+# (answered), and otherwise ask, or deny when headless: under `claude -p` whatever answers
+# prompts there (a PermissionRequest hook, a permission prompt tool, an SDK callback) can
+# approve an ask, and the engine turns its own asks into denies there too.
 crashed() {
   if [ "$1" -gt 128 ]; then how="signal $(($1 - 128))"; else how="exit $1"; fi
   codex_fail "the engine failed ($how)"
@@ -356,6 +491,30 @@ crashed() {
       config_block "safe-ai-skill engine crashed ($how); the settings change was not applied"
       ;;
   esac
+  if [ "$kind" = broad ] && [ -z "$strict" ]; then
+    if answered; then
+      printf 'safe-ai-skill: engine crashed (%s) after answering; %s kept its answer\n' "$how" "$sub" >&2
+      printf '%s\n' "$line"
+      exit 0
+    fi
+    gate=$sub
+    case $gate in
+      *[!$safe]*) gate=gate ;;
+    esac
+    reason="safe-ai-skill engine crashed ($how) before $gate answered, so this call was not checked"
+    if headless; then
+      printf 'safe-ai-skill: engine crashed (%s); %s denied this call (headless)\n' "$how" "$sub" >&2
+      deny_json "$reason. No interactive user can approve it (headless session): run it yourself"
+    else
+      printf 'safe-ai-skill: engine crashed (%s); %s asks for review\n' "$how" "$sub" >&2
+      ask_json "$reason; review it manually"
+    fi
+    exit 0
+  fi
+  if [ "$kind" = expansion ] && [ -z "$strict" ]; then
+    printf 'safe-ai-skill: engine crashed (%s); %s blocked this command\n' "$how" "$sub" >&2
+    prompt_block "safe-ai-skill engine crashed ($how) before this command was checked, so it is blocked. Retry it"
+  fi
   printf 'safe-ai-skill: engine crashed (%s); %s skipped\n' "$how" "$sub" >&2
   if [ -n "$strict" ]; then exit 2; fi
   if [ "$kind" = session ]; then

@@ -8,14 +8,17 @@
 //! | What the run requests | Off / Relaxed | Medium | High |
 //! |---|---|---|---|
 //! | `--privileged`, `--cap-add` beyond Docker's default set, `--security-opt` that turns confinement off | ask | ask | deny |
-//! | the host's PID, network, IPC, user, UTS or cgroup namespace (`--pid=host`, `network_mode: host`, …) | ask | ask | deny |
+//! | the host's PID, IPC, user, UTS or cgroup namespace (`--pid=host`, `ipc: host`, …), or its network namespace beside any other row | ask | ask | deny |
+//! | the host's network namespace alone (`--network host`, `network_mode: host`) | no opinion | ask | deny |
 //! | `--device`, `--device-cgroup-rule`, `devices:` | ask | ask | deny |
 //! | a bind mount of `/`, a system tree (`/etc`, `/proc`, `/sys`, `/dev`, `/boot`, …), the home directory, a credential store (the crate's credential list), a `*.sock` socket or the runtime's state dir (`/var/run`, `/var/lib/docker`, …) | ask | ask | deny |
 //! | `podman run --rootfs PATH` where PATH is one of those trees | ask | ask | deny |
 //!
-//! `Off` keeps the Relaxed asks; headless turns every ask into a deny upstream. Ordinary runs
-//! (published ports, named volumes, the project directory, `$(pwd)`) and every other subcommand
-//! (`build`, `ps`, `logs`, `pull`, …) stay silent.
+//! `Off` keeps the Relaxed asks. Headless ([`crate::headless`]), privileged mode, capabilities,
+//! host namespaces, the runtime's socket and [`ROUTINE_MOUNTS`] are routine, as CI builds use
+//! them; any other mount or device of the host is denied. Ordinary runs (published ports, named
+//! volumes, the project directory, `$(pwd)`) and every other subcommand (`build`, `ps`, `logs`,
+//! `pull`, …) stay silent.
 //!
 //! Positions come from [`shell::parse`], so a commit message naming `--privileged` is data, and
 //! flags after the image belong to the container's own command. Wrappers the parser does not
@@ -33,7 +36,8 @@ use crate::context::shell::{self, base_name, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
 use crate::gates::{credpaths, secretpath};
-use crate::policy::tier::Tier;
+use crate::headless::{self, Unattended};
+use crate::policy::tier::{Tier, TierContext};
 use crate::policy::Policy;
 
 /// The largest compose file read.
@@ -116,6 +120,41 @@ const RUNTIME_TREES: &[&str] = &[
     "/run/user",
 ];
 
+/// Sockets of container runtimes and builders, by file name.
+const RUNTIME_SOCKETS: &[&str] = &[
+    "docker.sock",
+    "podman.sock",
+    "containerd.sock",
+    "buildkitd.sock",
+    "crio.sock",
+];
+
+/// Host paths CI builds mount that hold no credentials: what a nested runtime needs, the user
+/// tables that map file owners, and name resolution.
+const ROUTINE_MOUNTS: &[&str] = &[
+    "/sys/fs/cgroup",
+    "/lib/modules",
+    "/dev/shm",
+    "/etc/passwd",
+    "/etc/group",
+    "/run/systemd/resolve",
+];
+
+/// Host devices that are no disk: emulation, tunnels, FUSE, graphics, sound, serial and USB.
+const ROUTINE_DEVICES: &[&str] = &[
+    "/dev/kvm",
+    "/dev/net/tun",
+    "/dev/fuse",
+    "/dev/null",
+    "/dev/dri",
+    "/dev/nvidia",
+    "/dev/snd",
+    "/dev/video",
+    "/dev/ttyusb",
+    "/dev/ttyacm",
+    "/dev/bus/usb",
+];
+
 /// Prefix programs that run the rest of their argv (the parser strips the common ones).
 const RUNNERS: &[&str] = &[
     "env",
@@ -159,14 +198,14 @@ const POSITIONAL_RUNNERS: &[&str] = &["flock", "sg", "runuser", "timeout", "task
 
 /// Decide a Bash `command` against the container privilege guard (see the module docs). `None`
 /// when nothing in it gives a container host-level access. `cwd` anchors relative mount sources
-/// and compose files; `policy` is unused and kept for the gate signature.
-pub fn decide(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> Option<Verdict> {
+/// and compose files; `policy` carries the headless state.
+pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict> {
     if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
         return None;
     }
     let parsed = shell::parse(command);
     let mut dir = cwd.to_path_buf();
-    let mut found: Vec<String> = Vec::new();
+    let mut found = Findings::default();
     let mut what = "container run";
     for cmd in &parsed.commands {
         // `cd infra && docker compose up`: compose reads the files where it runs.
@@ -191,39 +230,96 @@ pub fn decide(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> Option
                 None => continue,
             }
         };
-        let before = found.len();
+        let before = found.list.len();
         let label = judge(cmd, &dir, &mut found);
-        if found.len() > before {
+        if found.list.len() > before {
             what = label;
         }
     }
-    if found.is_empty() {
+    if found.list.is_empty() {
+        return None;
+    }
+    // Host networking alone adds the host's loopback services to the network a container
+    // already reaches: below Medium that is no ask.
+    if tier < Tier::Medium && found.host_network == found.list.len() {
         return None;
     }
     let named = found
+        .list
         .iter()
         .take(MAX_NAMED)
         .cloned()
         .collect::<Vec<_>>()
         .join(", ");
-    let more = found.len().saturating_sub(MAX_NAMED);
+    let more = found.list.len().saturating_sub(MAX_NAMED);
     let named = if more > 0 {
         format!("{named} and {more} more")
     } else {
         named
     };
-    Some(if tier >= Tier::High {
-        Verdict::Deny(format!(
+    if tier >= Tier::High {
+        return Some(Verdict::Deny(format!(
             "safe-ai-skill container guard: this {what} gives the container host-level access \
              ({named}); the high tier denies it, so drop that option or ask the user to run it \
              themselves."
-        ))
-    } else {
-        Verdict::Ask(format!(
-            "safe-ai-skill container guard: this {what} gives the container host-level access \
-             ({named}); confirm the container needs it before approving."
-        ))
-    })
+        )));
+    }
+    let reason = format!(
+        "safe-ai-skill container guard: this {what} gives the container host-level access \
+         ({named}); confirm the container needs it before approving."
+    );
+    let runtime = TierContext {
+        tier,
+        strict: policy.runtime.strict || found.hard,
+        ..policy.runtime
+    };
+    match headless::verdict(&runtime, Unattended::Routine, reason) {
+        Verdict::NoOpinion => None,
+        v => Some(v),
+    }
+}
+
+/// What a run requests that gives host-level access, in the order found.
+#[derive(Default)]
+struct Findings {
+    list: Vec<String>,
+    /// One of them is hard when headless: a host mount or device that is not routine, or a
+    /// compose file nothing read.
+    hard: bool,
+    /// How many of them are host networking.
+    host_network: usize,
+}
+
+impl Findings {
+    fn push(&mut self, finding: String) {
+        self.list.push(finding);
+    }
+
+    fn push_hard(&mut self, finding: String) {
+        self.hard = true;
+        self.list.push(finding);
+    }
+
+    /// The host's `kind` namespace (`pid`, `network`, `network_mode`, …).
+    fn push_namespace(&mut self, kind: &str) {
+        if matches!(kind, "network" | "net" | "network_mode") {
+            self.host_network = self.host_network.saturating_add(1);
+        }
+        self.list.push(namespace(kind));
+    }
+
+    /// `mount` after `context`.
+    fn push_mount(&mut self, context: &str, mount: Mount) {
+        self.hard |= !mount.routine;
+        self.list.push(format!("{context} {}", mount.what));
+    }
+}
+
+/// A host path given to a container.
+struct Mount {
+    what: String,
+    /// It is the runtime's socket or one of [`ROUTINE_MOUNTS`].
+    routine: bool,
 }
 
 /// The byte prefilter: `docker`, `podman`, `nerdctl` or `finch` in any case, with quotes and
@@ -355,7 +451,7 @@ fn next_positional(words: &[Word], start: usize, optarg: fn(&str) -> bool) -> Op
 }
 
 /// Judge one container command, pushing findings; returns what it is for the reason.
-fn judge(cmd: &SimpleCommand, dir: &Path, found: &mut Vec<String>) -> &'static str {
+fn judge(cmd: &SimpleCommand, dir: &Path, found: &mut Findings) -> &'static str {
     let words = &cmd.words;
     let program = cmd.program();
     if COMPOSE_PROGRAMS.contains(&program.as_str()) {
@@ -441,15 +537,15 @@ const LONG_BOOL: &[&str] = &[
 ];
 
 /// Read `run`-style options from `words` (after the subcommand) up to the image (or service).
-fn run_options(words: &[Word], dir: &Path, found: &mut Vec<String>, exec: bool) {
+fn run_options(words: &[Word], dir: &Path, found: &mut Findings, exec: bool) {
     let mut rootfs = false;
     let mut i = 0;
     while let Some(w) = words.get(i) {
         let t = w.text.as_str();
         if t == "--" || !t.starts_with('-') || t == "-" {
             if rootfs && !exec {
-                if let Some(why) = host_path_risk(t, dir) {
-                    found.push(format!("the root filesystem {why}"));
+                if let Some(mount) = host_path_risk(t, dir) {
+                    found.push_mount("the root filesystem", mount);
                 }
             }
             return;
@@ -489,7 +585,7 @@ fn run_options(words: &[Word], dir: &Path, found: &mut Vec<String>, exec: bool) 
 }
 
 /// One `run` option and its value.
-fn check_option(name: &str, value: Option<&str>, dir: &Path, found: &mut Vec<String>) {
+fn check_option(name: &str, value: Option<&str>, dir: &Path, found: &mut Findings) {
     let v = value.unwrap_or("");
     match name {
         "--privileged" => {
@@ -506,7 +602,7 @@ fn check_option(name: &str, value: Option<&str>, dir: &Path, found: &mut Vec<Str
         }
         "--pid" | "--network" | "--net" | "--ipc" | "--userns" | "--uts" | "--cgroupns" => {
             if v.eq_ignore_ascii_case("host") {
-                found.push(namespace(name.trim_start_matches('-')));
+                found.push_namespace(name.trim_start_matches('-'));
             }
         }
         "--security-opt" => {
@@ -514,18 +610,31 @@ fn check_option(name: &str, value: Option<&str>, dir: &Path, found: &mut Vec<Str
                 found.push(f);
             }
         }
-        "--device" | "--device-cgroup-rule" => found.push(format!("host device {}", short(v))),
+        "--device" | "--device-cgroup-rule" => device(v, found),
         "-v" | "--volume" => {
-            if let Some(why) = volume_spec(v, dir) {
-                found.push(why);
+            if let Some(mount) = volume_spec(v, dir) {
+                found.push_mount("a bind mount of", mount);
             }
         }
         "--mount" => {
-            if let Some(why) = mount_spec(v, dir) {
-                found.push(why);
+            if let Some(mount) = mount_spec(v, dir) {
+                found.push_mount("a bind mount of", mount);
             }
         }
         _ => {}
+    }
+}
+
+/// A device, a device cgroup rule or a CDI device name (`nvidia.com/gpu=all`).
+fn device(v: &str, found: &mut Findings) {
+    let what = format!("host device {}", short(v));
+    let host = v.split(':').next().unwrap_or(v).to_ascii_lowercase();
+    let cdi = !host.starts_with(['/', '.', '$', '~']) && host.contains('/') && host.contains('=');
+    let known = !host.contains("..") && ROUTINE_DEVICES.iter().any(|d| host.starts_with(d));
+    if cdi || known {
+        found.push(what);
+    } else {
+        found.push_hard(what);
     }
 }
 
@@ -572,9 +681,8 @@ fn short(v: &str) -> String {
 }
 
 /// A `-v host:container[:opts]` spec: the finding for its host side, if any.
-fn volume_spec(spec: &str, dir: &Path) -> Option<String> {
-    let host = host_side(spec)?;
-    host_path_risk(host, dir).map(|why| format!("a bind mount of {why}"))
+fn volume_spec(spec: &str, dir: &Path) -> Option<Mount> {
+    host_path_risk(host_side(spec)?, dir)
 }
 
 /// The host side of `host:container[:opts]`; `None` for an anonymous volume (`-v /data`).
@@ -603,7 +711,7 @@ fn host_side(spec: &str) -> Option<&str> {
 }
 
 /// A `--mount type=bind,source=…,target=…` spec.
-fn mount_spec(spec: &str, dir: &Path) -> Option<String> {
+fn mount_spec(spec: &str, dir: &Path) -> Option<Mount> {
     let mut kind = "volume";
     let mut source = None;
     for field in spec.split(',') {
@@ -617,7 +725,7 @@ fn mount_spec(spec: &str, dir: &Path) -> Option<String> {
     if !kind.eq_ignore_ascii_case("bind") {
         return None;
     }
-    host_path_risk(source?, dir).map(|why| format!("a bind mount of {why}"))
+    host_path_risk(source?, dir)
 }
 
 /// Whether a mount source names a path rather than a named volume.
@@ -653,14 +761,20 @@ fn lexical(path: &Path) -> PathBuf {
 
 /// What a host path given to a container is, when it is host-level: `None` for a named volume,
 /// the project tree or any ordinary directory.
-fn host_path_risk(raw: &str, dir: &Path) -> Option<String> {
+fn host_path_risk(raw: &str, dir: &Path) -> Option<Mount> {
     let raw = raw.trim().trim_matches(['"', '\'']);
     if raw.is_empty() || !is_path_like(raw) {
         return None;
     }
+    let hard = |what: &str| {
+        Some(Mount {
+            what: what.to_string(),
+            routine: false,
+        })
+    };
     let lower = raw.to_ascii_lowercase();
     if lower.contains("ssh_auth_sock") {
-        return Some("the SSH agent socket".into());
+        return hard("the SSH agent socket");
     }
     let rooted =
         raw.starts_with(['/', '~', '$', '%', '\\']) || raw.as_bytes().get(1) == Some(&b':');
@@ -678,31 +792,38 @@ fn host_path_risk(raw: &str, dir: &Path) -> Option<String> {
     let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
     let drive_root = segs.len() == 1 && segs[0].len() == 2 && segs[0].ends_with(':');
     if norm == "/" || segs.is_empty() && norm.starts_with('/') || drive_root {
-        return Some("the host's root filesystem".into());
-    }
-    if segs.last().is_some_and(|s| s.ends_with(".sock")) {
-        return Some(format!("the control socket {}", short(raw)));
+        return hard("the host's root filesystem");
     }
     let under = |tree: &str| norm == tree || norm.starts_with(&format!("{tree}/"));
+    let credential = credpaths::is_credential(Path::new(&norm));
+    let socket = segs.last().is_some_and(|s| RUNTIME_SOCKETS.contains(s));
+    let system = |what: &str| {
+        Some(Mount {
+            what: format!("{what} {}", short(raw)),
+            routine: !credential && (socket || ROUTINE_MOUNTS.iter().any(|t| under(t))),
+        })
+    };
+    if segs.last().is_some_and(|s| s.ends_with(".sock")) {
+        return system("the control socket");
+    }
     if RUNTIME_TREES.iter().any(|t| under(t)) {
-        return Some(format!("the runtime directory {}", short(raw)));
+        return system("the runtime directory");
     }
     let etc_ok = ETC_BENIGN.iter().any(|t| under(t));
     if !etc_ok && SYSTEM_TREES.iter().any(|t| under(t)) {
-        return Some(format!("the system path {}", short(raw)));
+        return system("the system path");
     }
     if is_home(&norm, &segs) {
-        return Some("your home directory".into());
+        return hard("your home directory");
     }
     if matches!(norm.as_str(), "/users" | "/home") {
-        return Some("every user's home directory".into());
+        return hard("every user's home directory");
     }
-    let path = Path::new(&norm);
-    if credpaths::is_credential(path) {
-        return Some(format!("the credential store {}", short(raw)));
+    if credential {
+        return hard(&format!("the credential store {}", short(raw)));
     }
     if credpaths::reaches_store(Path::new(&full)) {
-        return Some(format!("{}, which holds credential stores", short(raw)));
+        return hard(&format!("{}, which holds credential stores", short(raw)));
     }
     None
 }
@@ -753,7 +874,7 @@ fn compose_optarg(o: &str) -> bool {
 }
 
 /// `compose [opts] up|run|create …` with words from `start` (after `compose`).
-fn compose(words: &[Word], start: usize, dir: &Path, found: &mut Vec<String>) {
+fn compose(words: &[Word], start: usize, dir: &Path, found: &mut Findings) {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut project_dir = dir.to_path_buf();
     let mut i = start;
@@ -822,7 +943,7 @@ fn compose(words: &[Word], start: usize, dir: &Path, found: &mut Vec<String>) {
 }
 
 /// Judge every service (and top-level bind volume) of one compose file.
-fn compose_file(path: &Path, found: &mut Vec<String>) {
+fn compose_file(path: &Path, found: &mut Findings) {
     let Ok(meta) = std::fs::metadata(path) else {
         return;
     };
@@ -831,7 +952,7 @@ fn compose_file(path: &Path, found: &mut Vec<String>) {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     if meta.len() > MAX_COMPOSE_BYTES {
-        found.push(format!(
+        found.push_hard(format!(
             "compose file {} too large to inspect",
             short(&name)
         ));
@@ -848,9 +969,9 @@ fn compose_file(path: &Path, found: &mut Vec<String>) {
     if let Some(services) = doc.get("services").and_then(Value::as_mapping) {
         for (svc_name, svc) in services {
             let svc_name = svc_name.as_str().unwrap_or("?");
-            let before = found.len();
+            let before = found.list.len();
             service(svc, base, found);
-            for f in &mut found[before..] {
+            for f in &mut found.list[before..] {
                 *f = format!("service {} {f}", short(svc_name));
             }
         }
@@ -865,9 +986,9 @@ fn compose_file(path: &Path, found: &mut Vec<String>) {
             else {
                 continue;
             };
-            if let Some(why) = host_path_risk(device, base) {
+            if let Some(mount) = host_path_risk(device, base) {
                 let vol_name = vol_name.as_str().unwrap_or("?");
-                found.push(format!("volume {} bound to {why}", short(vol_name)));
+                found.push_mount(&format!("volume {} bound to", short(vol_name)), mount);
             }
         }
     }
@@ -892,7 +1013,7 @@ fn yaml_list(v: Option<&Value>) -> Vec<String> {
 }
 
 /// One compose service.
-fn service(svc: &Value, base: &Path, found: &mut Vec<String>) {
+fn service(svc: &Value, base: &Path, found: &mut Findings) {
     let truthy = |v: &Value| match v {
         Value::Bool(b) => *b,
         Value::String(s) => matches!(s.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"),
@@ -912,7 +1033,7 @@ fn service(svc: &Value, base: &Path, found: &mut Vec<String>) {
             .and_then(Value::as_str)
             .is_some_and(|v| v.eq_ignore_ascii_case("host"))
         {
-            found.push(namespace(key));
+            found.push_namespace(key);
         }
     }
     for opt in yaml_list(svc.get("security_opt")) {
@@ -927,29 +1048,29 @@ fn service(svc: &Value, base: &Path, found: &mut Vec<String>) {
                     let shown = yaml_str(d)
                         .or_else(|| d.get("source").and_then(yaml_str))
                         .unwrap_or_else(|| "access".into());
-                    found.push(format!("host device {}", short(&shown)));
+                    device(&shown, found);
                 }
             }
             Some(Value::Null) | None => {}
-            Some(_) => found.push("host device access".into()),
+            Some(_) => found.push_hard("host device access".into()),
         }
     }
     if let Some(Value::Sequence(volumes)) = svc.get("volumes") {
         for v in volumes {
-            let why = match v {
+            let mount = match v {
                 Value::String(spec) => volume_spec(spec, base),
                 Value::Mapping(_) => {
                     let kind = v.get("type").and_then(Value::as_str).unwrap_or("volume");
                     match v.get("source").and_then(Value::as_str) {
-                        Some(src) if kind.eq_ignore_ascii_case("bind") => {
-                            host_path_risk(src, base).map(|w| format!("a bind mount of {w}"))
-                        }
+                        Some(src) if kind.eq_ignore_ascii_case("bind") => host_path_risk(src, base),
                         _ => None,
                     }
                 }
                 _ => None,
             };
-            found.extend(why);
+            if let Some(mount) = mount {
+                found.push_mount("a bind mount of", mount);
+            }
         }
     }
 }
@@ -994,5 +1115,47 @@ mod tests {
         assert!(d("docker run --rm -p 8899:8899 image", Tier::High).is_none());
         assert!(d("docker run img ls --privileged", Tier::High).is_none());
         assert!(d("docker run --cap-add NET_BIND_SERVICE x", Tier::High).is_none());
+    }
+
+    #[test]
+    fn host_networking_alone_is_judged_from_medium() {
+        for cmd in [
+            "docker run --rm -it --network host postgres:16 psql -h localhost",
+            "docker run --net=host alpine",
+            "podman run --network=host -v $(pwd):/app img",
+        ] {
+            for tier in [Tier::Off, Tier::Relaxed] {
+                assert_eq!(d(cmd, tier), None, "{cmd} at {tier:?}");
+            }
+            assert!(
+                matches!(d(cmd, Tier::Medium), Some(Verdict::Ask(_))),
+                "{cmd}"
+            );
+            assert!(
+                matches!(d(cmd, Tier::High), Some(Verdict::Deny(_))),
+                "{cmd}"
+            );
+        }
+        // Beside anything else host-level it still asks, and is named.
+        for cmd in [
+            "docker run --network host --privileged img",
+            "docker run --network host --cap-add SYS_ADMIN img",
+            "docker run --network host --device /dev/kvm img",
+            "docker run --network host -v /var/run/docker.sock:/var/run/docker.sock img",
+            "docker run --network host -v /run/containerd/containerd.sock:/run/containerd/containerd.sock img",
+            "docker run --network host -v /:/host img",
+            "docker run --network host -v $HOME:/home/me img",
+            "docker run --network host --pid host img",
+            "docker run --network host --device \"/dev/x the host's network namespace\" img",
+        ] {
+            for tier in [Tier::Off, Tier::Relaxed] {
+                match d(cmd, tier) {
+                    Some(Verdict::Ask(r)) => {
+                        assert!(r.contains("the host's network namespace"), "{cmd}: {r}")
+                    }
+                    other => panic!("{cmd} at {tier:?}: {other:?}"),
+                }
+            }
+        }
     }
 }

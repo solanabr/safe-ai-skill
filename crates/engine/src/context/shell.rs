@@ -9,16 +9,55 @@
 //! out: `$(…)`, backticks, `<(…)`, `(…)` subshells, `bash|sh|zsh -c '…'`, `eval`, here-strings
 //! and here-documents fed to a shell, and `find -exec`-style launchers.
 //!
-//! It never evaluates anything. A word carrying an expansion is marked [`Word::dynamic`], and
-//! one the shell may split into several words or globs ([`Word::splits`]) makes every argument
-//! position after it unknowable. Shapes whose script is invisible on the command line (a
-//! shell reading a pipe, `eval "$x"`, `python -c` naming `solana`) set [`Parsed::opaque`];
-//! unbalanced quotes or substitutions set [`Parsed::unparseable`]. Pure: no I/O.
+//! It never evaluates anything, but for putting the values the line gives its variables into the
+//! scripts it hands a shell, and reading what a decoder prints for one. A word carrying an expansion
+//! is marked [`Word::dynamic`], and one the shell may split into several words or globs
+//! ([`Word::splits`]) makes every argument position after it unknowable. Shapes whose script is invisible on the command line (a
+//! shell reading a file's text, `eval` of a variable from elsewhere, `python -c` naming `solana`)
+//! set [`Parsed::opaque`]; unbalanced quotes or substitutions set [`Parsed::unparseable`]. Pure: no
+//! I/O.
+
+mod addresses;
+mod carriers;
+mod elsewhere;
+mod functions;
+mod inline;
+mod names;
+mod order;
+mod skip;
+mod variables;
+mod written;
 
 use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::context::{sets_unseen, Argv, Network};
+use crate::gates::bash::{is_solana_readonly, is_spl_readonly};
+use crate::gates::encoded::{self, Decoder};
+
+use carriers::{Carried, Runs as CarriedRuns};
+use functions::Body;
+pub use inline::{
+    code_moves_value, starts_any_program, starts_program_as, starts_program_in,
+    starts_program_in_file,
+};
+use inline::{Language, Runs};
+use order::{Order, Place};
+use skip::Skip;
+pub(crate) use skip::{code_end, expanded};
+pub use variables::{
+    expand_names, lists, literal_tail, names_bare, spelled_commands, with_temp_paths, LinePaths,
+    TEMP_DIR, TEMP_VARS,
+};
+use variables::{Code, Line};
+use written::{executed, By};
 
 /// Deepest nesting of substitutions and `-c` scripts followed; deeper is unparseable.
 const MAX_DEPTH: usize = 8;
+
+/// Most scripts made of the line's variables ([`run_script`]); a line with more counts as nested too
+/// deep.
+const MAX_SCRIPTS: usize = 512;
 
 /// The solana-family programs the Bash gate classifies.
 pub const FAMILY: &[&str] = &["solana", "spl-token", "anchor"];
@@ -45,6 +84,7 @@ const INTERPRETERS: &[&str] = &[
     "ruby",
     "deno",
     "bun",
+    "zx",
     "php",
     "lua",
     "luajit",
@@ -65,75 +105,13 @@ pub fn is_interpreter(program: &str) -> bool {
     })
 }
 
-/// Project runners that run their command in an environment: `(name, subcommand)`, where an
-/// empty subcommand means the name alone (`npx tsx`).
-const RUNNERS: &[(&str, &str)] = &[
-    ("uv", "run"),
-    ("uvx", ""),
-    ("poetry", "run"),
-    ("pipenv", "run"),
-    ("pdm", "run"),
-    ("hatch", "run"),
-    ("rye", "run"),
-    ("conda", "run"),
-    ("mamba", "run"),
-    ("micromamba", "run"),
-    ("npx", ""),
-    ("bunx", ""),
-    ("pnpx", ""),
-    ("pnpm", "exec"),
-    ("pnpm", "dlx"),
-    ("yarn", "exec"),
-    ("yarn", "dlx"),
-    ("npm", "exec"),
-];
-
-/// Value-taking options of [`RUNNERS`].
-const RUNNER_VALUE_FLAGS: &[&str] = &[
-    "--with",
-    "--python",
-    "-p",
-    "--project",
-    "--directory",
-    "-n",
-    "--name",
-    "--prefix",
-    "--package",
-    "--from",
-    "-e",
-    "--env",
-];
-
 /// The index of the interpreter a command runs: 0 for `python3 …`, the inner one behind a
-/// project runner (`uv run python …`, `npx tsx …`, `conda run -n x python …`). `None` when it
-/// runs none.
+/// project runner (`uv run python …`, `npx tsx …`, `pnpm tsx …`). `None` when it runs none.
 pub fn interpreter_at(words: &[Word]) -> Option<usize> {
-    let first = base_name(&words.first()?.text);
-    if is_interpreter(&first) {
-        return Some(0);
+    match is_interpreter(&base_name(&words.first()?.text)) {
+        true => Some(0),
+        false => carriers::interpreter_at(words),
     }
-    let second = words.get(1).map(|w| w.text.as_str()).unwrap_or_default();
-    let (_, sub) = RUNNERS
-        .iter()
-        .find(|(name, sub)| *name == first && (sub.is_empty() || *sub == second))?;
-    let mut i = if sub.is_empty() { 1 } else { 2 };
-    while let Some(word) = words.get(i) {
-        let text = word.text.as_str();
-        if text == "--" {
-            i += 1;
-            break;
-        }
-        if !text.starts_with('-') {
-            break;
-        }
-        i += if RUNNER_VALUE_FLAGS.contains(&text) {
-            2
-        } else {
-            1
-        };
-    }
-    let inner = base_name(&words.get(i)?.text);
-    is_interpreter(&inner).then_some(i)
 }
 
 /// Programs that run one of their later arguments as a command (`find … -exec solana …`).
@@ -143,7 +121,6 @@ const LAUNCHERS: &[&str] = &[
     "parallel",
     "flock",
     "chroot",
-    "ssh",
     "script",
     "unshare",
     "setpriv",
@@ -154,9 +131,6 @@ const LAUNCHERS: &[&str] = &[
     "valgrind",
     "hyperfine",
     "entr",
-    "npx",
-    "pnpx",
-    "bunx",
     "dbus-run-session",
     "taskset",
     "chrt",
@@ -169,9 +143,6 @@ const LAUNCHERS: &[&str] = &[
     "tmux",
     "screen",
     "nix-shell",
-    "direnv",
-    "mise",
-    "asdf",
     "arch",
     "sandbox-exec",
     "pkexec",
@@ -179,7 +150,166 @@ const LAUNCHERS: &[&str] = &[
     "fakeroot",
     "numactl",
     "chpst",
+    // They run quoted command lines.
+    "concurrently",
+    "conc",
+    "start-server-and-test",
+    "nodemon",
+    "watchexec",
+    "chokidar",
+    "onchange",
 ];
+
+/// The launchers that run quoted command lines only. A path among their words is one they watch.
+const LINE_LAUNCHERS: &[&str] = &[
+    "concurrently",
+    "conc",
+    "start-server-and-test",
+    "nodemon",
+    "watchexec",
+    "chokidar",
+    "onchange",
+];
+
+/// Options of a package runner that take the next word as their value.
+const PACKAGE_VALUE_OPTIONS: &[&str] = &["-p", "--package"];
+
+/// Options of a package runner that take no value. One in neither list may take a value, or be a
+/// shell string (`npx -c`).
+const PACKAGE_OPTIONS: &[&str] = &[
+    "-y",
+    "--yes",
+    "--no",
+    "--no-install",
+    "-q",
+    "--quiet",
+    "--silent",
+    "--offline",
+    "--prefer-offline",
+    "--bun",
+];
+
+/// What a launcher takes before the command it runs, for the ones whose command is not simply
+/// the first word after their options.
+struct Grammar {
+    launcher: &'static str,
+    /// The subcommands that run a command (`tmux new`); empty for a launcher without any.
+    subcommands: &'static [&'static str],
+    /// Words it takes first (`flock <file>`, `taskset <mask>`, `direnv exec <dir>`).
+    operands: usize,
+    /// Those words are numbers.
+    numbers: bool,
+    /// Options that name a session, file, unit or package: the next word is never the command.
+    names: &'static [&'static str],
+}
+
+const GRAMMARS: &[Grammar] = &[
+    grammar("flock", &[], 1, false, &[]),
+    grammar("chroot", &[], 1, false, &[]),
+    grammar("sg", &[], 1, false, &[]),
+    grammar("script", &[], 1, false, &["-I", "-O", "-B", "-T"]),
+    grammar("taskset", &[], 1, true, &[]),
+    grammar("chrt", &[], 1, true, &[]),
+    grammar("tmux", TMUX_RUNS, 0, false, &["-s", "-t", "-n", "-c", "-F"]),
+    grammar(
+        "screen",
+        &[],
+        0,
+        false,
+        &["-S", "-t", "-c", "-p", "-r", "-x"],
+    ),
+    grammar("strace", &[], 0, false, &["-o", "-p"]),
+    grammar("ltrace", &[], 0, false, &["-o", "-p", "-u"]),
+    grammar(
+        "systemd-run",
+        &[],
+        0,
+        false,
+        &["-u", "--unit", "-p", "--property"],
+    ),
+    // It runs the string after `--run` or `--command`; its other words are packages.
+    grammar("nix-shell", &["--run", "--command"], 0, false, &[]),
+];
+
+/// tmux subcommands that run a command or type one into a shell.
+const TMUX_RUNS: &[&str] = &[
+    "new",
+    "new-session",
+    "neww",
+    "new-window",
+    "splitw",
+    "split-window",
+    "respawnp",
+    "respawn-pane",
+    "send",
+    "send-keys",
+];
+
+const fn grammar(
+    launcher: &'static str,
+    subcommands: &'static [&'static str],
+    operands: usize,
+    numbers: bool,
+    names: &'static [&'static str],
+) -> Grammar {
+    Grammar {
+        launcher,
+        subcommands,
+        operands,
+        numbers,
+        names,
+    }
+}
+
+/// Subcommands that send a transaction or sign, which neither [`GATED_SEGMENTS`] nor
+/// [`FAMILY_VERBS`] names.
+const OTHER_VERBS: &[&str] = &[
+    "pay",
+    "feature",
+    "new-nonce",
+    "address-lookup-table",
+    "validator-info",
+    "vote-update-commission",
+    "vote-update-validator",
+    "sign-offchain-message",
+    "program-v4",
+    "freeze",
+    "thaw",
+    "gc",
+    "sync-native",
+    "pause",
+    "resume",
+    "set-transfer-fee",
+    "set-interest-rate",
+    "set-transfer-hook",
+    "update-metadata",
+    "initialize-metadata",
+    "legacy-idl",
+];
+
+/// Subcommands that do not, which the on-chain gate judges as well.
+const LOCAL_VERBS: &[&str] = &["config", "keygen", "test", "run"];
+
+/// What the second word of a command group is when the command only reads (`program show`).
+const READING_ACTIONS: &[&str] = &[
+    "show",
+    "dump",
+    "get",
+    "status",
+    "fetch",
+    "fetch-historical",
+    "authority",
+    "build",
+    "parse",
+    "type",
+    "convert",
+    "help",
+];
+
+/// Whether `word` is a subcommand that may move value or change who controls it.
+fn is_value_verb(word: &str) -> bool {
+    is_gated_word(word) || FAMILY_VERBS.contains(&word) || OTHER_VERBS.contains(&word)
+}
 
 /// Value-moving or irreversible subcommand segments. A word is gated when one of its `.`- or
 /// `-`-separated parts is one of these (`transfer`, `close-mint`, `set-upgrade-authority`,
@@ -264,104 +394,290 @@ pub const FAMILY_VERBS: &[&str] = &[
 const EMITTERS: &[&str] = &["echo", "printf", "print"];
 
 /// Whether an expansion used as a program word could spell a solana-family program: it names
-/// one (`$(printf %s ./solana)`), or a literal fragment of it is part of a family name
-/// (`$(echo sol)ana`, `${S}olana`, `$SOLANA_BIN`).
+/// one (`$(printf %s ./solana)`, `$(which solana)`), or a fragment of the text it can expand to
+/// is part of a family name (`$(echo sol)ana`, `${S}olana`, `$SOLANA_BIN`; [`name_fragments`]).
 pub fn could_spell_family(word: &str) -> bool {
     let lower = word.to_ascii_lowercase();
     mentions_family(&lower)
-        || lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
+        || name_fragments(&lower)
+            .iter()
             .filter(|f| f.len() >= 3)
             .any(|f| {
                 ["solana", "anchor", "spltoken"]
                     .iter()
-                    .any(|n| n.contains(f))
+                    .any(|n| n.contains(f.as_str()))
             })
 }
 
+/// Programs in a command substitution that run the rest of their words (`$(command echo x)`).
+const TRANSPARENT: &[&str] = &["command", "builtin", "exec", "env"];
+
+/// The fragments of an expansion's (lowercase) text that can end up in the name it expands to:
+///
+/// - each run of letters and digits in its literal text and variable names, in a substituted
+///   command's program word, and in what an emitter prints (`$(echo x-sol)`);
+/// - of another command's arguments, a whole word or last path segment (`$(ls bin | grep
+///   sola)`): they name files and patterns (`$(cat solana-setup.sh)`), not its output.
+///
+/// A URL has none.
+fn name_fragments(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    // For each open substitution, whether its command is an emitter; `None` before its program.
+    let mut open: Vec<Option<bool>> = Vec::new();
+    let mut backtick = false;
+    for token in text.split_inclusive(|c: char| {
+        c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}' | '<' | '>' | '`')
+    }) {
+        let end = token.chars().next_back().filter(|c| {
+            c.is_whitespace()
+                || matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}' | '<' | '>' | '`')
+        });
+        let word = end.map_or(token, |c| &token[..token.len() - c.len_utf8()]);
+        if !word.is_empty() && !word.contains("://") {
+            let runs = match open.last_mut() {
+                None => true,
+                Some(emitter) => match *emitter {
+                    Some(emitter) => emitter,
+                    None => {
+                        let program = base_name(word.trim_matches(['"', '\'']));
+                        if !program.contains('=') && !TRANSPARENT.contains(&program.as_str()) {
+                            *emitter = Some(EMITTERS.contains(&program.as_str()));
+                        }
+                        true
+                    }
+                },
+            };
+            if runs {
+                out.extend(
+                    word.split(|c: char| !c.is_ascii_alphanumeric())
+                        .map(str::to_string),
+                );
+            } else {
+                let last = word.rsplit('/').next().unwrap_or(word);
+                out.push(last.trim_matches(['"', '\'', '*', '?']).replace('-', ""));
+            }
+        }
+        match end {
+            Some('(') => open.push(None),
+            Some(')') => {
+                open.pop();
+            }
+            Some('`') => {
+                backtick = !backtick;
+                if backtick {
+                    open.push(None);
+                } else {
+                    open.pop();
+                }
+            }
+            Some(';' | '|' | '&' | '\n') => {
+                if let Some(emitter) = open.last_mut() {
+                    *emitter = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Whether `cmd` runs an expansion as its program that could be a solana-family program:
-/// the program word could spell one (`$(echo sol)ana`, `${S}olana`), the command line assigns
-/// a family name (`X=solana; $X …`, `for p in solana; do $p …`), or its first argument is a
-/// value-moving solana verb with no flag or file before it (`$X transfer …`).
+/// the program word could spell one (`$(echo sol)ana`, `${S}olana`), the command line gives a
+/// variable in it a family name (`X=solana; $X …`, `for p in solana; do $p …`), or its first
+/// argument is a value-moving solana verb, after nothing but the CLIs' own cluster and signer
+/// options (`$X transfer …`, `$X -um transfer …`; [`solana_verb_first`]).
 /// `$EDITOR close-notes.md`, `$PKG run deploy` and `$(npm bin)/hardhat deploy` are not.
 pub fn dynamic_family_program(cmd: &SimpleCommand, parsed: &Parsed) -> bool {
     let Some(program) = cmd.words.first().filter(|w| w.dynamic) else {
         return false;
     };
-    if program
-        .text
-        .rsplit_once('/')
-        .is_some_and(|(_, last)| !last.is_empty() && !last.contains(['$', '`', ')', '}']))
-    {
-        // A literal last path segment fixes the program, and it is not a family one.
-        return false;
-    }
-    let verb = cmd.words.get(1).is_some_and(|w| {
-        !w.dynamic
-            && !w.text.contains(['.', '/'])
-            && FAMILY_VERBS.contains(&w.text.to_ascii_lowercase().as_str())
-    });
-    could_spell_family(&program.text) || parsed.assigns_family || verb
+    // A literal one is not a family program.
+    !literal_program(&program.text)
+        && (could_spell_family(&program.text)
+            || variables::may_name_cli(parsed, &program.text)
+            || solana_verb_first(&cmd.words))
 }
 
-/// Whether the text a command writes is a script that runs a value-moving solana-family
-/// command: parsed as shell, a family program in command position with a value-moving or
-/// expanded word; else, as interpreter code, a quoted string that is such a script
-/// (`os.system('solana transfer …')`) or a family program string beside a value-moving one
-/// (`['solana', 'transfer', …]`). Prose naming a program (`anchor build failed`) is not.
-fn script_runs_family(text: &str, depth: usize) -> bool {
-    if text.trim().is_empty() {
+/// Whether the last part of an expansion's path is literal, which fixes the program (`$(npm
+/// bin)/hardhat`).
+fn literal_program(text: &str) -> bool {
+    text.rsplit_once('/')
+        .is_some_and(|(_, last)| !last.is_empty() && !last.contains(['$', '`', ')', '}']))
+}
+
+/// Whether a command's first argument is a value-moving subcommand of the solana CLIs, past the
+/// options that name their cluster, signer or token program. No other option is skipped: it may
+/// be any program's (`$PKG --filter web deploy`).
+fn solana_verb_first(words: &[Word]) -> bool {
+    let mut at = 1usize;
+    while let Some(word) = words.get(at).filter(|w| !w.dynamic) {
+        let text = word.text.to_ascii_lowercase();
+        if !text.starts_with('-') {
+            return !text.contains(['.', '/']) && FAMILY_VERBS.contains(&text.as_str());
+        }
+        let (name, attached) = match text.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (text.as_str(), false),
+        };
+        let cluster = |w: &Word| {
+            let t = w.text.to_ascii_lowercase();
+            t.contains("://")
+                || matches!(
+                    t.as_str(),
+                    "m" | "d" | "t" | "l" | "mainnet-beta" | "devnet" | "testnet" | "localhost"
+                )
+        };
+        let value = match name {
+            "-um" | "-ud" | "-ut" | "-ul" | "--program-2022" => false,
+            "-u" if words.get(at.saturating_add(1)).is_some_and(cluster) => true,
+            "-k" | "--url" | "--ws" | "--keypair" | "--fee-payer" | "--commitment"
+            | "--provider.cluster" | "--provider.wallet" => !attached,
+            _ => return false,
+        };
+        at = at.saturating_add(if value { 2 } else { 1 });
+    }
+    false
+}
+
+/// What a piece of shell text is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Text {
+    /// Code the line hands a shell. The gates read it again.
+    Handed,
+    /// A script the line writes: an unknown subcommand counts too, and an expansion that may be a
+    /// solana CLI.
+    Script,
+    /// A string in other code, often prose ([`reads_as_prose`]).
+    String,
+}
+
+/// Whether `code` runs a value-moving solana-family command, or hides one in text that does not
+/// parse. Prose naming a program (`anchor build failed`) does not.
+fn runs_family(code: &str, text: Text, depth: usize) -> bool {
+    if code.trim().is_empty() {
         return false;
     }
     if depth >= MAX_DEPTH {
-        return mentions_family(text);
+        return mentions_family(code);
     }
-    let mut parsed = Parsed::default();
-    parse_into(text, depth + 1, true, &mut parsed);
-    let runs = parsed.opaque_mention
-        || parsed.write_then_run
-        || (parsed.unparseable && mentions_family(text) && quoted_segments(text).is_empty())
-        || parsed.commands.iter().any(|c| {
-            (c.is_family()
-                && (c
-                    .words
-                    .iter()
-                    .skip(1)
-                    .any(|w| w.dynamic || is_gated_word(&w.text))
-                    || unknown_cli_subcommand(c)))
-                || dynamic_family_program(c, &parsed)
-        });
-    if runs {
-        return true;
-    }
-    let segments = quoted_segments(text);
-    segments.iter().any(|s| script_runs_family(s, depth + 1))
-        || (segments
+    let mut parsed = Parsed {
+        prose: text == Text::String,
+        ..Parsed::default()
+    };
+    parse_into(code, depth + 1, true, &mut parsed);
+    let counts = |words: &[Word]| match text {
+        Text::Handed => moves_value(words),
+        Text::Script => moves_value(words) || unknown_subcommand(words),
+        Text::String => (moves_value(words) || unknown_subcommand(words)) && !reads_as_prose(words),
+    };
+    let unread = || match quoted_segments(code) {
+        // Code in another language, whose strings may be commands.
+        segments if text != Text::Handed && !segments.is_empty() => segments
             .iter()
-            .any(|s| FAMILY.contains(&base_name(s.trim()).as_str()))
-            && segments.iter().any(|s| is_gated_word(s.trim())))
+            .any(|s| runs_family(s, Text::String, depth + 1)),
+        _ if text == Text::String => commands_spelled_in(code).any(|words| counts(&words)),
+        _ => mentions_family(code),
+    };
+    parsed.opaque_mention
+        || parsed.write_then_run
+        || (parsed.unparseable && unread())
+        || parsed
+            .commands
+            .iter()
+            .any(|c| match spelled_commands(c, &parsed) {
+                Some(commands) => commands.iter().any(|c| counts(&c.words)),
+                None => {
+                    counts(&c.words) || (text != Text::Handed && dynamic_family_program(c, &parsed))
+                }
+            })
 }
 
-/// A `solana` / `spl-token` command in a written script whose subcommand is not a known
-/// read-only one (`solana pay …`): the top-level gate asks on those, so a script running one
-/// counts as running a gated command.
-fn unknown_cli_subcommand(cmd: &SimpleCommand) -> bool {
-    let program = cmd.program();
-    let mut subs = cmd
-        .words
-        .iter()
-        .skip(1)
-        .map(|w| w.text.to_ascii_lowercase())
-        .filter(|t| !t.starts_with('-'));
-    let Some(sub) = subs.next() else {
+/// The solana-family commands that text which does not parse (`Solana Foundation's docs`) spells, as
+/// its words alone say.
+fn commands_spelled_in(text: &str) -> impl Iterator<Item = Vec<Word>> + '_ {
+    /// Most words read of one.
+    const MAX_WORDS: usize = 24;
+    let ends = |c: char| matches!(c, '\n' | ';' | '&' | '|' | '(' | ')' | '`' | '\'' | '"');
+    text.split(ends).flat_map(|part| {
+        let words: Vec<&str> = part.split_whitespace().collect();
+        let starts = (0..words.len()).filter(|&at| FAMILY.contains(&base_name(words[at]).as_str()));
+        let word = |text: &&str| Word {
+            text: text.to_string(),
+            ..Word::default()
+        };
+        let command = |at: usize| words.iter().skip(at).take(MAX_WORDS).map(word).collect();
+        starts.map(command).collect::<Vec<_>>()
+    })
+}
+
+/// Whether `words`, in a string of other code, may as well be prose: what they name is no action
+/// (`solana program tests`), or a capitalized program's (`Solana Pay`), and nothing in them is what a
+/// command acts on (an address, a key file, or for a program in lowercase a placeholder).
+fn reads_as_prose(words: &[Word]) -> bool {
+    let argv = Argv::from_shell(words);
+    let acts = match argv.positionals.as_slice() {
+        [first, ..] if is_gated_word(first) => true,
+        [group, action, ..] if *group == "config" || is_value_verb(group) => {
+            is_gated_word(action) || *action == "set"
+        }
+        _ => false,
+    };
+    let capital = words
+        .first()
+        .is_some_and(|w| inline::is_capitalized(&w.text));
+    let operand = |w: &Word| {
+        (!capital && w.text.contains(['$', '{', '%']))
+            || w.text.ends_with(".json")
+            || inline::is_address(&w.text)
+    };
+    (!acts || capital) && !words.iter().skip(1).any(operand)
+}
+
+/// Whether `words` are a solana-family command that may move value: its subcommand does, or is open.
+/// One that names a test cluster itself moves none that counts.
+fn moves_value(words: &[Word]) -> bool {
+    let program = words.first().map(|w| base_name(&w.text));
+    let program = program.as_deref().unwrap_or_default();
+    if !FAMILY.contains(&program) {
+        return false;
+    }
+    let argv = Argv::from_shell(words);
+    let word = |i: usize| argv.positionals.get(i).map(|w| w.to_ascii_lowercase());
+    let Some(first) = word(0) else {
+        return argv.uncertain_from == Some(0);
+    };
+    let open = argv.uncertain_from == Some(0) || first.contains(['$', '`']);
+    let reads = match program {
+        "solana" if is_solana_readonly(&first) => true,
+        "spl-token" if is_spl_readonly(&first) => true,
+        _ => word(1).is_some_and(|w| READING_ACTIONS.contains(&w.as_str())),
+    };
+    (open || ((first == "config" || is_value_verb(&first)) && !reads)) && !names_test_cluster(words)
+}
+
+/// Whether a solana-family command names a test cluster itself.
+fn names_test_cluster(words: &[Word]) -> bool {
+    matches!(
+        Argv::from_shell(words).network(),
+        Some(Network::Devnet | Network::Testnet | Network::Localnet)
+    )
+}
+
+/// Whether `words` are a `solana` or `spl-token` command whose subcommand is in no list: typed, it
+/// asks, unless it names a test cluster. [`moves_value`] judges the others.
+fn unknown_subcommand(words: &[Word]) -> bool {
+    let mut args = words.iter().skip(1).map(|w| w.text.as_str());
+    let Some(subcommand) = args.find(|t| !t.starts_with('-')) else {
         return false;
     };
-    match program.as_str() {
-        "solana" if sub.as_str() == "config" => subs.next().as_deref() != Some("get"),
-        "solana" => !crate::gates::bash::is_solana_readonly(&sub),
-        "spl-token" => !crate::gates::bash::is_spl_readonly(&sub),
-        _ => false,
-    }
+    let subcommand = subcommand.to_ascii_lowercase();
+    let program = words.first().map(|w| base_name(&w.text));
+    let listed = match program.as_deref().unwrap_or_default() {
+        "solana" => subcommand == "config" || is_solana_readonly(&subcommand),
+        "spl-token" => is_spl_readonly(&subcommand),
+        _ => true,
+    };
+    !listed && !is_value_verb(&subcommand) && !names_test_cluster(words)
 }
 
 /// The contents of the `'…'` and `"…"` strings in `text` (interpreter code).
@@ -543,20 +859,14 @@ fn decode_escapes(text: &str) -> String {
     out
 }
 
-/// Whether a command's words make it `tee` writing a file (`tee x.sh`, not `tee` or
-/// `tee /dev/null`).
-fn tee_writes(program: &str, args: &[Word]) -> bool {
-    program == "tee"
-        && args
-            .iter()
-            .any(|w| !w.text.starts_with('-') && !is_harmless_target(&w.text))
-}
-
 /// Reserved words stripped from the head of a simple command.
 const RESERVED: &[&str] = &[
     "!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "case",
     "in", "esac", "select", "function",
 ];
+
+/// The short flags of GNU and BSD `xargs` that take a value.
+const XARGS_VALUES: &str = "ILnPsdEaJRS";
 
 /// Wrappers: `(name, value-taking short flags, value-taking long flags, positionals before
 /// the command)`. Unknown flags of a wrapper are taken as boolean.
@@ -583,14 +893,16 @@ const WRAPPERS: &[(&str, &str, &[&str], usize)] = &[
     ("nohup", "", &[], 0),
     ("nice", "n", &["--adjustment"], 0),
     ("time", "fo", &["--format", "--output"], 0),
+    ("gtime", "fo", &["--format", "--output"], 0),
     ("command", "", &[], 0),
     ("builtin", "", &[], 0),
     ("exec", "a", &[], 0),
     ("timeout", "sk", &["--signal", "--kill-after"], 1),
+    ("gtimeout", "sk", &["--signal", "--kill-after"], 1),
     ("stdbuf", "ioe", &["--input", "--output", "--error"], 0),
     (
         "xargs",
-        "ILnPsdEa",
+        XARGS_VALUES,
         &[
             "--arg-file",
             "--delimiter",
@@ -630,6 +942,18 @@ pub struct Word {
     pub quoted: bool,
 }
 
+impl Word {
+    /// The word of `text` where a command line names a file in another place than its words: a
+    /// redirect, the value of a flag.
+    pub fn spelled(text: &str) -> Word {
+        Word {
+            text: text.to_string(),
+            dynamic: text.contains(['$', '`']),
+            ..Word::default()
+        }
+    }
+}
+
 /// One simple command: program word first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimpleCommand {
@@ -661,11 +985,84 @@ impl SimpleCommand {
     }
 }
 
+/// One redirection of a simple command, as written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Redirection {
+    /// The descriptor glued before the operator (`2` in `2>f`), if any.
+    pub fd: Option<String>,
+    /// The operator: `>`, `>>`, `>|`, `&>`, `&>>`, `>&`, `<`, `<>`, `<&`, `<<`, `<<-` or `<<<`;
+    /// `>(` for output into a process substitution (`> >(…)`).
+    pub op: String,
+    /// The target word; `None` for a process substitution.
+    pub target: Option<Word>,
+}
+
+/// The redirections of one simple command the command line spells, the pipes it reads and
+/// feeds, and the environment it is given.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Streams {
+    /// The command's index in [`Parsed::commands`].
+    pub command: usize,
+    /// Its redirections, in source order.
+    pub redirections: Vec<Redirection>,
+    /// Its standard output feeds a pipe (`|`, `|&`).
+    pub pipes_out: bool,
+    /// Its standard input is a pipe.
+    pub pipes_in: bool,
+    /// Its `NAME=value` prefix assignments, a wrapper's included (`env A=1 x`), in source
+    /// order: the words [`SimpleCommand::words`] drops. A command another one runs has that one's.
+    pub assignments: Vec<Word>,
+    /// Another command runs it and is recorded after it ([`carried_at`]).
+    pub carried: bool,
+}
+
+/// One step of a command line, in the order the shell takes them: what a command sees of the
+/// directory and the variables depends on those before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// A script inside the line begins. One in a `process` of its own (`sh -c`) sees only the
+    /// exported variables; a subshell, a substitution or an `eval` sees them all.
+    Enter { process: bool },
+    /// It ends, and what it changed is gone.
+    Leave,
+    /// A statement `NAME=value` (`NAME+=value`).
+    Assign(Word),
+    /// Assignments that only the next [`Step::Run`] and the scripts it starts see.
+    Prefix(Vec<Word>),
+    /// The command at this index of [`Parsed::commands`] runs.
+    Run(usize),
+    /// A shell gets the script at this index of [`Parsed::opaque_shell_scripts`], whose commands are no
+    /// steps of the line.
+    Script(usize),
+}
+
+impl Streams {
+    /// The files its redirections read or write, other than a descriptor.
+    fn files<'s>(&'s self, ops: &'s [&str]) -> impl Iterator<Item = &'s Word> {
+        let redirections = self.redirections.iter();
+        let files = redirections.filter(move |r| ops.contains(&r.op.as_str()));
+        let targets = files.filter_map(|r| r.target.as_ref());
+        targets.filter(|w| w.text != "-" && !w.text.chars().all(|c| c.is_ascii_digit()))
+    }
+
+    /// The files it reads from (`< F`).
+    pub fn read(&self) -> impl Iterator<Item = &Word> {
+        self.files(&["<", "<>"])
+    }
+
+    /// The files it writes to (`> F`, `&>> F`).
+    pub fn written(&self) -> impl Iterator<Item = &Word> {
+        self.files(&[">", ">>", ">|", ">&", "&>", "&>>", "<>"])
+    }
+}
+
 /// The parse of a whole command.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Parsed {
     /// Every simple command, in source order, recursion included.
     pub commands: Vec<SimpleCommand>,
+    /// Which of them have surely run when a later one does ([`Parsed::ran_before`]).
+    pub order: Order,
     /// Quotes, substitutions or subshells do not balance, or nesting is too deep.
     pub unparseable: bool,
     /// Nesting of substitutions and `-c`/`eval` scripts ran past [`MAX_DEPTH`], so the parser
@@ -683,20 +1080,40 @@ pub struct Parsed {
     /// solana`): an expansion run as a program may be it.
     pub assigns_family: bool,
     /// Sets a variable the solana CLIs read their config through (`HOME`, `XDG_CONFIG_HOME`,
-    /// `SOLANA_*`, `ANCHOR_*`), or sources a file that may.
+    /// `SOLANA_*` and `ANCHOR_*` other than a signer's, `ANCHOR_WALLET`), or sources a file that
+    /// may. A literal `ANCHOR_PROVIDER_URL` is in [`Parsed::provider_urls`] instead.
     pub env_changed: bool,
+    /// May set variables whose names the line does not show (`source .env`, `export $(cat .env)`).
+    pub sets_unseen: bool,
+    /// The literal values the command line assigns to `ANCHOR_PROVIDER_URL`, in source order.
+    pub provider_urls: Vec<String>,
     /// Changes directory (`cd`, `pushd`, `popd`, `env -C`) before a later command.
     pub cwd_changed: bool,
-    /// An opaque input (see [`Parsed::opaque`]) whose text names a solana-family program: a
-    /// solana command runs that the parser cannot read.
+    /// The text is a script another command line runs, set by the gate that parses it on its own:
+    /// what runs before it there is not in [`Parsed::commands`].
+    pub nested: bool,
+    /// The text may be prose: a string in other code.
+    pub prose: bool,
+    /// The command being read runs in another directory than the line, and so does what it runs.
+    pub moved: bool,
+    /// An opaque input (see [`Parsed::opaque`]) may run a value-moving command of a solana-family
+    /// program, or one the parser cannot read.
     pub opaque_mention: bool,
-    /// Writes a file with emitted script text that runs a value-moving solana-family command
+    /// Files written with emitted script text that runs a value-moving solana-family command
     /// (`echo 'solana transfer …' > x.sh`, `cat > x.sh <<EOF`, `printf 'solana …' | tee x.sh`).
     /// A command's output (`grep solana … > f`, `anchor build | tee log`) is not script text.
-    pub writes_family_text: bool,
-    /// After such a write, runs a file or standard input as code (`bash x.sh`, `cat x.sh |
-    /// bash`, `sh < x.sh`, `python3 x.py`, `source x`, `./x`, `xargs … sh -c`).
+    pub scripts: Vec<written::Script>,
+    /// Runs one of [`Parsed::scripts`] after writing it (`bash x.sh`, `cat x.sh | bash`, `sh <
+    /// x.sh`, `python3 x.py`, `source x`, `./x`, `xargs … sh -c`).
     pub write_then_run: bool,
+    /// What the line gives its variables, in source order.
+    pub variables: Vec<variables::Variable>,
+    /// How many scripts were made of its variables.
+    pub scripts_read: usize,
+    /// The files the line runs, in source order.
+    pub runs: Vec<written::Run>,
+    /// The functions the line defines.
+    pub functions: Vec<functions::Function>,
     /// The values of `NAME=value` prefix assignments, which [`SimpleCommand::words`] drops
     /// (`S=~/.ssh/id_ed25519; cat $S`): checked for credential paths.
     pub assigned_values: Vec<String>,
@@ -725,12 +1142,33 @@ pub struct Parsed {
     /// gate can read. A substitution that only prints a literal (`echo`, `printf`) is read in its
     /// place instead.
     pub substituted_code: bool,
+    /// The scripts that a decoder (`base64 -d`) prints for a shell or an interpreter. `None` for one
+    /// made of text the line does not spell out.
+    pub decoded: Vec<Option<String>>,
+    /// The redirections, pipe output and prefix assignments of each simple command the command
+    /// line spells, by index into [`Parsed::commands`] and in that order
+    /// ([`Parsed::streams_of`]). A command a launcher runs (`find -exec …`) has none.
+    pub streams: Vec<Streams>,
+    /// The line's commands, assignments and inner scripts in the order they run.
+    pub steps: Vec<Step>,
+    /// The next script read is a subshell or a substitution, not a process of its own.
+    pub(crate) subshell: bool,
 }
 
-/// Record that a command runs a file or stdin as code: after a family write, that is a
-/// solana command the gate cannot see.
-fn executes(out: &mut Parsed) {
-    out.write_then_run |= out.writes_family_text;
+impl Parsed {
+    /// Whether `file`, one of the line's redirects, is that of a command, not of a loop or a group.
+    pub fn is_claimed(&self, file: &str) -> bool {
+        let mut all = self.streams.iter().flat_map(|s| &s.redirections);
+        all.any(|r| r.target.as_ref().is_some_and(|w| w.text == file))
+    }
+
+    /// The redirections and pipe output of `commands[index]`, when the parser recorded them.
+    pub fn streams_of(&self, index: usize) -> Option<&Streams> {
+        self.streams
+            .binary_search_by_key(&index, |s| s.command)
+            .ok()
+            .and_then(|at| self.streams.get(at))
+    }
 }
 
 /// Mark `out` opaque because of code in `text` it cannot read.
@@ -739,16 +1177,53 @@ fn opaque(out: &mut Parsed, text: &str) {
     out.opaque_mention |= mentions_family(text);
 }
 
-/// [`opaque`] for shell code the command line spells out but holds an expansion, and that is NOT
-/// a word of any [`SimpleCommand`]: a dynamic here-string body (`sh <<< "…$VAR…"`), a launcher's
-/// quoted command line (`watch "…$VAR…"`), a `su -c "…$VAR…"` script. The body text is recorded
-/// so a gate that scans indirect commands (the secrets/exfil gate) can re-parse it; a gate
-/// reading [`Parsed::commands`] alone would never see it. A dynamic `-c`/`eval` script is reached
-/// through command words instead ([`crate::gates::bash::dynamic_script`]), so it is not recorded
-/// here.
-fn opaque_script(out: &mut Parsed, text: &str) {
-    opaque(out, text);
-    out.opaque_shell_scripts.push(text.to_string());
+/// Mark `out` opaque because of code in another language, which counts as naming a solana-family
+/// program when it may run a value-moving command of one ([`inline`]). One that it only writes counts
+/// when the line runs that file.
+fn opaque_code(out: &mut Parsed, language: Language, code: &str) {
+    out.opaque = true;
+    match inline::runs_family(language, code) {
+        true => out.opaque_mention = true,
+        false => written::named_by_code(out, language, code, &[]),
+    }
+}
+
+/// Record that an interpreter runs `code`.
+fn reads_code(out: &mut Parsed, language: Language, code: &Output) {
+    if let Output::Decoded(code) = code {
+        out.decoded.push(code.clone());
+    }
+    let code = code.text().unwrap_or_default();
+    opaque_code(out, language, code);
+    if !code.is_empty() {
+        out.stdin_code.push(code.to_string());
+    }
+}
+
+/// Mark `out` opaque because of shell code that still expands, for the gates to read again. It counts
+/// as naming a solana-family program when it may run a value-moving command of one, or when an
+/// expansion hides what is done with one (`eval "$X solana"`).
+fn opaque_shell(out: &mut Parsed, code: &str, depth: usize) {
+    out.opaque = true;
+    out.cwd_changed |= out.moved && mentions_family(code);
+    out.opaque_mention |= runs_family(code, Text::Handed, depth) || {
+        let mut words = code.split_whitespace();
+        let hidden = words.next().is_some_and(|w| w.starts_with(['$', '`']));
+        let cli = words.next().map(base_name);
+        hidden && words.next().is_none() && cli.is_some_and(|w| FAMILY.contains(&w.as_str()))
+    };
+}
+
+/// [`opaque_shell`] for code that is NOT a word of any [`SimpleCommand`]: a dynamic here-string body
+/// (`sh <<< "…$VAR…"`), a launcher's quoted command line (`watch "…$VAR…"`), a `su -c "…$VAR…"`
+/// script. The text is recorded so a gate that scans indirect commands (the secrets/exfil gate) can
+/// re-parse it; a gate reading [`Parsed::commands`] alone would never see it. A dynamic `-c`/`eval`
+/// script is reached through command words instead ([`crate::gates::bash::dynamic_script`]), so it is
+/// not recorded here.
+fn opaque_script(out: &mut Parsed, code: &str, depth: usize) {
+    opaque_shell(out, code, depth);
+    out.steps.push(Step::Script(out.opaque_shell_scripts.len()));
+    out.opaque_shell_scripts.push(code.to_string());
 }
 
 /// Shortest command whose parse [`parse`] keeps for the next call.
@@ -786,9 +1261,9 @@ fn parse_uncached(command: &str) -> Parsed {
 /// Whether `text` names a solana-family program as code would: a word, or the last segment of
 /// a path (`./solana`, `~/.local/…/bin/solana`, `/usr/bin/solana`), after removing quotes
 /// (and, in a second reading, backslashes: `s\olana`), or holds ANSI-C quoting
-/// (`$'\x73olana'`). `solana.exe` and `SOLANA` count; `solana-keygen`, `solana.so` and inner
-/// path segments (`programs/anchor/x`) do not. Only text that runs is scanned: data
-/// arguments of ordinary commands never are.
+/// (`$'\x73olana'`). `solana.exe` and `SOLANA` count; `solana-keygen`, `solana.so`, inner path
+/// segments (`programs/anchor/x`) and URLs (`https://example.com/solana`) do not. Only text that
+/// runs is scanned: data arguments of ordinary commands never are.
 pub fn mentions_family(text: &str) -> bool {
     text.contains("$'") || readings(text).iter().any(|r| scan(r))
 }
@@ -810,26 +1285,29 @@ fn scan(text: &str) -> bool {
     // (word, counts as a program mention)
     let mut words: Vec<(&str, bool)> = Vec::new();
     let is_path_sep = |c: char| matches!(c, '/' | '\\');
-    for token in text.split(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                ';' | '|'
-                    | '&'
-                    | '('
-                    | ')'
-                    | '<'
-                    | '>'
-                    | '='
-                    | ','
-                    | '['
-                    | ']'
-                    | '{'
-                    | '}'
-                    | '`'
-                    | '$'
-            )
-    }) {
+    let tokens = text
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '|'
+                        | '&'
+                        | '('
+                        | ')'
+                        | '<'
+                        | '>'
+                        | ','
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '`'
+                        | '$'
+                )
+        })
+        .filter(|token| !token.contains("://"))
+        .flat_map(|token| token.split('='));
+    for token in tokens {
         // In a path, only the last segment can be the program (`./solana`, `~/…/bin/solana`,
         // `$HOME/…/solana`, `C:\bin\solana.exe`); `programs/anchor/x` names none.
         // An npm scope (`@coral-xyz/anchor`) names a package, never a program.
@@ -859,11 +1337,25 @@ fn scan(text: &str) -> bool {
 /// `.exe` suffix removed (`C:\bin\Solana.EXE` → `solana`).
 pub fn base_name(word: &str) -> String {
     let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
-    let name = name.trim_start_matches('=').to_ascii_lowercase();
-    match name.strip_suffix(".exe") {
-        Some(stem) => stem.to_string(),
-        None => name,
+    let mut name = name.trim_start_matches('=').to_ascii_lowercase();
+    if name.ends_with(".exe") {
+        name.truncate(name.len() - ".exe".len());
     }
+    if is_avm_binary(&name) {
+        name.truncate("anchor".len());
+    }
+    name
+}
+
+/// Whether `name` is a version of the anchor CLI as avm keeps it (`~/.avm/bin/anchor-1.1.2`).
+fn is_avm_binary(name: &str) -> bool {
+    name.strip_prefix("anchor-").is_some_and(|version| {
+        let numbers = version.split_once('-').map_or(version, |(n, _)| n);
+        numbers.split('.').count() == 3
+            && numbers
+                .split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// What a script writes to its standard output, as far as the parser can tell.
@@ -876,6 +1368,8 @@ enum Output {
     Text(String),
     /// Text holding the output of a command substitution the parser cannot resolve.
     Substituted(String),
+    /// What a decoder prints (`base64 -d`), when the line spells out what it reads.
+    Decoded(Option<String>),
     /// Output the parser cannot resolve.
     Unknown,
 }
@@ -884,23 +1378,39 @@ impl Output {
     /// `self`, then `next` written after it.
     fn then(self, next: Output) -> Output {
         match (self, next) {
-            (Output::Unknown, _) | (_, Output::Unknown) => Output::Unknown,
             (Output::Nothing, next) => next,
             (done, Output::Nothing) => done,
+            (a, b) if a.decoded() || b.decoded() => {
+                Output::Decoded(a.exact().zip(b.exact()).map(|(a, b)| format!("{a}\n{b}")))
+            }
+            (Output::Unknown, _) | (_, Output::Unknown) => Output::Unknown,
             (Output::Text(a), Output::Text(b)) => Output::Text(format!("{a}\n{b}")),
-            (
-                Output::Text(a) | Output::Substituted(a),
-                Output::Text(b) | Output::Substituted(b),
-            ) => Output::Substituted(format!("{a}\n{b}")),
+            (a, b) => {
+                let text = |output: &Output| output.text().unwrap_or_default().to_string();
+                Output::Substituted(format!("{}\n{}", text(&a), text(&b)))
+            }
+        }
+    }
+
+    /// The text, when all of it is known.
+    fn exact(&self) -> Option<&str> {
+        match self {
+            Output::Text(text) | Output::Decoded(Some(text)) => Some(text),
+            _ => None,
         }
     }
 
     /// The text, when there is some (an unresolved substitution's left in place).
     fn text(&self) -> Option<&str> {
-        match self {
-            Output::Text(text) | Output::Substituted(text) if !text.trim().is_empty() => Some(text),
-            _ => None,
-        }
+        let text = match self {
+            Output::Substituted(text) => Some(text.as_str()),
+            other => other.exact(),
+        };
+        text.filter(|text| !text.trim().is_empty())
+    }
+
+    fn decoded(&self) -> bool {
+        matches!(self, Output::Decoded(_))
     }
 
     /// The text holds the output of a command substitution the parser cannot resolve.
@@ -914,13 +1424,33 @@ impl Output {
 struct Script {
     /// What it writes to its standard output.
     output: Output,
-    /// Its first command runs its standard input as shell code (`>(sh)`, `>(bash -s)`).
-    runs_stdin: bool,
+    /// What its commands read from its standard input.
+    reads: Reads,
+}
+
+/// What a command finds on its standard input.
+#[derive(Debug, Default)]
+struct Stdin {
+    text: Output,
+    /// The commands that write it (what a shell reading it runs).
+    from: String,
 }
 
 /// Parse `script` into `out` at nesting `depth`; `indirect` marks every command found. Returns
-/// what the script writes and whether it runs its standard input ([`Script`]).
+/// what the script writes and reads.
 fn parse_into(script: &str, depth: usize, indirect: bool, out: &mut Parsed) -> Script {
+    parse_given(script, None, depth, indirect, out)
+}
+
+/// [`parse_into`] for a script whose standard input holds `given`.
+fn parse_given(
+    script: &str,
+    given: Option<Rc<Stdin>>,
+    depth: usize,
+    indirect: bool,
+    out: &mut Parsed,
+) -> Script {
+    let process = !std::mem::take(&mut out.subshell);
     if depth > MAX_DEPTH {
         // Past the depth limit the deepest commands go unread: mark the parse unreadable and
         // record that the cause is excessive nesting, so the gate can ask even when nothing
@@ -929,26 +1459,33 @@ fn parse_into(script: &str, depth: usize, indirect: bool, out: &mut Parsed) -> S
         out.too_deep = true;
         return Script {
             output: Output::Unknown,
-            runs_stdin: false,
+            reads: Reads::Data,
         };
     }
-    let mut lx = Lexer {
-        chars: script.chars().collect(),
-        i: 0,
-        depth,
-        line_writes: false,
-        compound_seen: false,
-        output: Output::Nothing,
-        groups: Vec::new(),
-        first_reads: None,
-        subs: Vec::new(),
-        out,
-    };
+    let before = out.variables.len();
+    let here = out.order.here();
+    out.steps.push(Step::Enter { process });
+    let mut lx = Lexer::new(script, depth, out);
+    lx.given = given;
     lx.run(indirect);
-    Script {
+    let script = Script {
         output: lx.output,
-        runs_stdin: lx.first_reads == Some(Reads::Shell),
+        reads: lx.reads,
+    };
+    out.steps.push(Step::Leave);
+    out.order.back(here);
+    if depth > 0 {
+        variables::leave(out, before);
     }
+    script
+}
+
+/// [`parse_into`] for code that may not run.
+fn parse_perhaps(script: &str, depth: usize, out: &mut Parsed) -> Script {
+    let here = out.order.perhaps();
+    let script = parse_into(script, depth, true, out);
+    out.order.back(here);
+    script
 }
 
 /// A here-document waiting for its body.
@@ -957,17 +1494,70 @@ struct Heredoc {
     strip_tabs: bool,
     /// An unquoted delimiter: the body undergoes expansion (its substitutions run).
     expands: bool,
+    /// What decodes it on its way down its pipeline.
+    decoders: Vec<Decoder>,
+}
+
+impl Heredoc {
+    /// Its `body` as a word: what a program that copies it prints.
+    fn word(&self, body: &str) -> Word {
+        Word {
+            text: body.to_string(),
+            dynamic: self.expands && body.contains(['$', '`']),
+            splits: false,
+            quoted: !self.expands,
+        }
+    }
+
+    /// What the end of its pipeline reads of its `body`.
+    fn decoded(&self, body: &str, out: &Parsed) -> Output {
+        let body = match self.expands {
+            true => variables::in_place(out, body),
+            false => body.to_string(),
+        };
+        let mut decoders = self.decoders.iter();
+        Output::Decoded(decoders.try_fold(body, |text, decoder| decoder.decode(&text)))
+    }
+}
+
+/// A command that has here-documents.
+struct Documents {
+    /// How many.
+    documents: usize,
+    /// What it reads from its standard input.
+    reads: Reads,
+    /// Its output feeds a pipe.
+    piped: bool,
+    /// How many files the line had run before it.
+    runs: usize,
+    /// Its arguments.
+    args: Vec<Word>,
 }
 
 /// What a finished command reads from its standard input.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum Reads {
     /// Nothing that runs as code.
+    #[default]
     Data,
     /// An interpreter's code (`python3 -`).
-    Interpreter,
+    Interpreter(Language),
+    /// A script that a shell runs in a container or on another machine.
+    Elsewhere(elsewhere::Place),
     /// A shell script.
     Shell,
+    /// A shell script that the command around it reads line by line (`while read -r c; do eval "$c"`).
+    Lines,
+}
+
+/// A brace group or a compound command that is open.
+struct Group {
+    /// The level's output from before it, put back at the word that ends it.
+    before: Output,
+    /// What a pipe gives it.
+    stdin: Option<Rc<Stdin>>,
+    /// What its commands read from its standard input.
+    reads: Reads,
 }
 
 /// A simple command being collected.
@@ -975,46 +1565,126 @@ enum Reads {
 struct Pending {
     words: Vec<Word>,
     herestrings: Vec<Word>,
+    /// How many here-documents it has, and their bodies once they are read.
+    heredocs: usize,
+    documents: Vec<Word>,
+    /// How many the stages before it in its pipeline have.
+    heredocs_before: usize,
     writes_file: bool,
     piped_in: bool,
     /// Follows `|` or `||`, which Claude Code's `if` filters are not known to split on.
     after_pipe: bool,
-    /// The words of the earlier stages of its pipeline (what a shell reading the pipe runs).
-    upstream: String,
-    /// The text emitters upstream in its pipeline write to it (`printf '…' | tee x.sh`).
-    upstream_emits: String,
+    /// What the stage before it in its pipeline writes to it (`printf '…' | tee x.sh`), or what the
+    /// command it is in has on its standard input (`… | (cd app && sh)`).
+    stdin: Option<Rc<Stdin>>,
     /// The output of each process substitution among its words that [`parse_into`] resolved
     /// (`<(echo 'cat .env')` → `cat .env`): the code a shell or `source` reading it runs.
     procsubs: Vec<(String, Output)>,
-    /// What a subshell `( … )` in its place writes: the command it stands for.
-    subshell: Option<Output>,
+    /// A subshell `( … )` in its place: the command it stands for.
+    subshell: Option<Script>,
     /// Its output is redirected into a process substitution that runs it as shell code (`> >(sh)`).
     output_runs: bool,
-    /// The upstream text holds a command substitution's output the parser cannot resolve.
-    upstream_substituted: bool,
     /// The command substitutions among its words, each with its output ([`Lexer::subs`]).
     subs: Vec<(String, Output)>,
+    /// The process substitution it reads its input from (`cmd < <(…)`).
+    input: Option<Word>,
+    /// Its redirections, in source order.
+    redirections: Vec<Redirection>,
+    /// A descriptor glued to the redirection being lexed (`2` in `2>f`).
+    glued_fd: Option<String>,
+    /// The redirection being lexed began with `&` (`&>`, `&>>`).
+    both: bool,
+    /// Its standard output feeds a pipe.
+    pipes_out: bool,
+    /// The assignments before the command that runs it, when another one does.
+    inherited: Option<Vec<Word>>,
+    /// That command runs it in another directory.
+    moved: bool,
+    /// The line runs it whatever happens before: not in a compound command, a pipeline or behind
+    /// `&&` and `||`.
+    always: bool,
+    /// How many of its words [`Lexer::enter`] has seen.
+    entered: usize,
+}
+
+impl Pending {
+    /// Nothing of it has been read.
+    fn is_empty(&self) -> bool {
+        self.words.is_empty() && self.redirections.is_empty() && self.subshell.is_none()
+    }
+
+    /// Its standard input is its own: a here-string, a here-document or a file.
+    fn has_input(&self) -> bool {
+        self.heredocs > 0
+            || !self.herestrings.is_empty()
+            || self.input.is_some()
+            || input_files(&self.redirections).next().is_some()
+    }
 }
 
 struct Lexer<'p> {
     chars: Vec<char>,
     i: usize,
     depth: usize,
-    /// A command on the current line writes a file (a here-document may be its content).
-    line_writes: bool,
+    /// Files the commands on the current line write (a here-document may be their content).
+    line_targets: Vec<Option<String>>,
+    /// How many files had run ([`Parsed::runs`]) before the first of those commands.
+    line_runs: Option<usize>,
+    /// The line's commands that have here-documents, in source order.
+    line_documents: Vec<Documents>,
     /// A compound command (`for`, `case`, `while`, …) or a `case` pattern was seen at this
     /// level: later commands sit inside it, where the hook's `if` filters may not look.
     compound_seen: bool,
+    /// How many `case` commands are open at this level.
+    cases: usize,
     /// What the commands finished at this level have written to standard output.
     output: Output,
-    /// The level's output from before each brace group `{ …; }` still open, put back at its `}`.
-    groups: Vec<Output>,
-    /// What the first command at this level reads from its standard input.
-    first_reads: Option<Reads>,
+    /// The brace groups and compound commands still open.
+    groups: Vec<Group>,
+    /// The bodies of functions still open, with the number of `groups` open in each.
+    bodies: Vec<(usize, Body)>,
+    /// A function whose body begins next.
+    head: Option<Body>,
+    /// The next command follows `&&` or `||`.
+    chained: bool,
+    /// What the script has on its standard input, and what its commands read from there.
+    given: Option<Rc<Stdin>>,
+    reads: Reads,
     /// The command substitutions read since the last command finished, each as spelled in its
     /// word (`$(…)`, `` `…` ``) with what its body writes.
     subs: Vec<(String, Output)>,
+    /// How many characters the searches for closing characters may still look at ([`Skip`]).
+    fuel: usize,
+    /// Where the reading is among this level's lists and compound commands.
+    place: Place,
     out: &'p mut Parsed,
+}
+
+impl<'p> Lexer<'p> {
+    fn new(text: &str, depth: usize, out: &'p mut Parsed) -> Lexer<'p> {
+        let chars: Vec<char> = text.chars().collect();
+        Lexer {
+            fuel: chars.len().saturating_mul(8).saturating_add(64),
+            chars,
+            i: 0,
+            depth,
+            line_targets: Vec::new(),
+            line_runs: None,
+            line_documents: Vec::new(),
+            compound_seen: false,
+            cases: 0,
+            output: Output::Nothing,
+            groups: Vec::new(),
+            bodies: Vec::new(),
+            head: None,
+            chained: false,
+            given: None,
+            reads: Reads::Data,
+            subs: Vec::new(),
+            place: Place::new(&out.order),
+            out,
+        }
+    }
 }
 
 impl Lexer<'_> {
@@ -1030,68 +1700,90 @@ impl Lexer<'_> {
     fn run(&mut self, indirect: bool) {
         let mut cmd = Pending::default();
         let mut heredocs: Vec<Heredoc> = Vec::new();
+        // Here-documents that have been read and their consumers have not.
+        let mut bodies: Vec<(Heredoc, String)> = Vec::new();
         // A newline or single `&` was seen at this level: later commands are indirect.
         let mut after_break = false;
         // What the current line's commands read from stdin (a here-document's consumer).
         let mut line_reads = Reads::Data;
         loop {
+            self.enter(&mut cmd);
             self.skip_blanks();
             let Some(c) = self.peek() else {
-                self.flush(&mut cmd, indirect || after_break, false);
+                let reads = self.flush(&mut cmd, indirect || after_break, false);
+                self.place.next(&mut self.out.order, false);
+                self.here_documents(bodies, line_reads.max(reads));
                 break;
             };
             match c {
                 '#' if cmd_word_boundary(&self.chars, self.i) => self.skip_comment(),
                 '\n' => {
                     self.i += 1;
-                    line_reads =
-                        line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
                     for doc in heredocs.drain(..) {
                         let body = self.read_heredoc_body(&doc);
-                        match line_reads {
-                            Reads::Shell => {
-                                parse_into(&body, self.depth + 1, true, self.out);
-                            }
-                            // Interpreter code the parser cannot read.
-                            Reads::Interpreter => {
-                                opaque(self.out, &body);
-                                self.out.stdin_code.push(body);
-                            }
-                            Reads::Data => {
-                                self.out.writes_family_text |=
-                                    self.line_writes && script_runs_family(&body, self.depth);
-                                if doc.expands {
-                                    self.scan_expansions(&body);
-                                }
-                            }
-                        }
+                        bodies.push((doc, body));
                     }
+                    if (cmd.piped_in || self.chained) && cmd.is_empty() {
+                        // After `|`, `&&` and `||` the line goes on.
+                        after_break = true;
+                        continue;
+                    }
+                    // The last ones are the last command's.
+                    let others = bodies.len().saturating_sub(cmd.heredocs);
+                    let own = bodies.iter().skip(others);
+                    cmd.documents = own.map(|(doc, body)| doc.word(body)).collect();
+                    line_reads =
+                        line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
+                    self.chained = false;
+                    self.place.next(&mut self.out.order, false);
+                    self.here_documents(std::mem::take(&mut bodies), line_reads);
                     line_reads = Reads::Data;
-                    self.line_writes = false;
                     after_break = true;
                 }
                 ';' => {
                     self.i += 1;
-                    if self.peek() == Some(';') {
+                    // `;;`, `;&`, `;|` and `;;&` end a `case` arm.
+                    let ends_arm = self.cases > 0 && matches!(self.peek(), Some(';' | '&' | '|'));
+                    if ends_arm || self.peek() == Some(';') {
                         self.i += 1;
                     }
                     line_reads =
                         line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
+                    self.chained = false;
+                    self.place.next(&mut self.out.order, false);
+                    if ends_arm {
+                        if self.peek() == Some('&') {
+                            self.i += 1;
+                        }
+                        self.place.part(&mut self.out.order);
+                        if self.case_pattern() {
+                            cmd.words.push(Word {
+                                text: "esac".to_string(),
+                                ..Word::default()
+                            });
+                        }
+                    }
                 }
                 '&' => match self.peek_at(1) {
                     Some('&') => {
                         self.i += 2;
+                        let sure = order::succeeds(&cmd.words);
                         line_reads =
                             line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
+                        self.chained = true;
+                        self.place.and(&mut self.out.order, sure);
                     }
                     Some('>') => {
                         self.i += 1;
+                        cmd.both = true;
                         self.redirection(&mut cmd, &mut heredocs);
                     }
                     _ => {
                         self.i += 1;
                         line_reads =
                             line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
+                        self.chained = false;
+                        self.place.next(&mut self.out.order, true);
                         after_break = true;
                     }
                 },
@@ -1108,33 +1800,55 @@ impl Lexer<'_> {
                         }
                         _ => true,
                     };
+                    let decoder = encoded::decoder(&cmd.words).filter(|_| pipe);
+                    let given = cmd.heredocs_before + cmd.heredocs;
+                    for doc in heredocs.iter_mut().rev().take(given) {
+                        doc.decoders.extend(decoder);
+                    }
                     line_reads =
                         line_reads.max(self.flush(&mut cmd, indirect || after_break, pipe));
+                    self.chained |= !pipe;
+                    if pipe {
+                        self.place.pipe(&mut self.out.order);
+                    } else {
+                        self.place.or(&mut self.out.order);
+                    }
                     cmd.after_pipe = true;
                 }
                 '<' | '>' => self.redirection(&mut cmd, &mut heredocs),
-                '(' if cmd.words.iter().all(|w| {
-                    !w.quoted && (RESERVED.contains(&w.text.as_str()) || w.text == "time")
-                }) =>
+                '(' if is_head(&cmd.words)
+                    || cmd
+                        .words
+                        .iter()
+                        .all(|w| is_reserved(w) || (w.text == "time" && !w.quoted)) =>
                 {
-                    self.i += 1;
-                    if self.peek() == Some('(') {
-                        // `(( … ))` arithmetic.
-                        if self.matching_paren().is_none() {
-                            self.out.unparseable = true;
-                            return;
-                        }
+                    if is_head(&cmd.words) {
+                        // `f() ( … )`: the definition ends, its body begins.
+                        line_reads =
+                            line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
+                    }
+                    if let Some(expression) = self.arithmetic() {
+                        self.scan_expansions(&expression);
                         continue;
                     }
+                    self.i += 1;
                     match self.matching_paren() {
                         Some(body) => {
-                            let script = parse_into(&body, self.depth + 1, true, self.out);
-                            cmd.subshell = Some(script.output);
+                            let given = cmd.stdin.clone().or_else(|| self.given());
+                            let depth = self.depth + 1;
+                            let here = self.out.order.here();
+                            self.place.command(&mut self.out.order);
+                            self.out.subshell = true;
+                            let script = parse_given(&body, given, depth, true, self.out);
+                            self.out.order.back(here);
+                            match self.head.take() {
+                                // `f() ( … )`
+                                Some(function) => function.ends(script, self.out),
+                                None => cmd.subshell = Some(script),
+                            }
                         }
-                        None => {
-                            self.out.unparseable = true;
-                            return;
-                        }
+                        // What follows is still read, as commands of this level.
+                        None => self.out.unparseable = true,
                     }
                 }
                 ')' => {
@@ -1147,9 +1861,19 @@ impl Lexer<'_> {
                 _ => {
                     let start = self.i;
                     let Some(word) = self.read_word() else {
-                        self.out.unparseable = true;
-                        return;
+                        self.read_plainly(start);
+                        continue;
                     };
+                    let reserved = !word.quoted && cmd.words.iter().all(is_reserved);
+                    if reserved && word.text == "case" && self.case_head() {
+                        if let Some(group) = self.groups.last_mut() {
+                            group.stdin = cmd.stdin.clone();
+                        }
+                        continue;
+                    }
+                    if reserved && word.text == "esac" {
+                        self.cases = self.cases.saturating_sub(1);
+                    }
                     // `2>file`: an all-digit word glued to a redirection is a descriptor.
                     let glued = matches!(self.peek(), Some('<' | '>'))
                         && !word.quoted
@@ -1157,12 +1881,16 @@ impl Lexer<'_> {
                         && word.text.chars().all(|c| c.is_ascii_digit())
                         && self.i > start;
                     let lone_brace = word.text == "{" && !word.quoted && !word.splits;
-                    if lone_brace && !cmd.words.is_empty() {
-                        // `f() {`, `function f {`: the definition ends, its body begins.
+                    let body_begins = is_head(&cmd.words) && !is_function_name(&cmd.words);
+                    if (lone_brace && !cmd.words.is_empty()) || body_begins {
+                        // `f() {`, `function f {`, zsh's `f() command` and `for i (1 2) command`:
+                        // the head ends, its body begins.
                         line_reads =
                             line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
                         cmd.words.push(word);
-                    } else if !glued {
+                    } else if glued {
+                        cmd.glued_fd = Some(word.text);
+                    } else {
                         cmd.words.push(word);
                     }
                 }
@@ -1174,53 +1902,254 @@ impl Lexer<'_> {
         }
     }
 
+    /// Read the `bodies` of a line whose commands have been read: what those read from their standard
+    /// input says what a body is.
+    fn here_documents(&mut self, bodies: Vec<(Heredoc, String)>, reads: Reads) {
+        let targets = std::mem::take(&mut self.line_targets);
+        let runs = self.line_runs.take().unwrap_or_default();
+        let commands = std::mem::take(&mut self.line_documents);
+        let mut commands = commands
+            .iter()
+            .flat_map(|command| std::iter::repeat_n(command, command.documents));
+        for (doc, body) in bodies {
+            let command = commands.next();
+            let code = command.and_then(|command| match command.reads {
+                Reads::Interpreter(language) if doc.decoders.is_empty() => {
+                    Some((command, language))
+                }
+                _ => None,
+            });
+            if let Some((command, language)) = code {
+                opaque_code(self.out, language, &body);
+                written::named_by_code(self.out, language, &body, &command.args);
+                written::may_hold(self.out, targets.iter().cloned(), Some(language), &body);
+                written::ran_since(self.out, command.runs);
+                // `python3 - <<EOF | sh`
+                let printed = command.piped && matches!(reads, Reads::Shell | Reads::Lines);
+                self.out.write_then_run |= printed && inline::spells_family(language, &body);
+                self.out.stdin_code.push(body);
+                continue;
+            }
+            match reads {
+                Reads::Shell | Reads::Lines if !doc.decoders.is_empty() => {
+                    let code = doc.decoded(&body, self.out);
+                    runs_output(self.out, Some(&code), self.depth);
+                }
+                Reads::Shell | Reads::Lines => {
+                    // This shell puts its variables into an expanding body, and runs the lines it reads
+                    // itself.
+                    self.out.subshell = doc.expands || reads == Reads::Lines;
+                    parse_perhaps(&body, self.depth + 1, self.out);
+                }
+                Reads::Elsewhere(place) => {
+                    elsewhere::runs(self.out, place, &body, self.depth);
+                }
+                Reads::Interpreter(language) if !doc.decoders.is_empty() => {
+                    let code = doc.decoded(&body, self.out);
+                    reads_code(self.out, language, &code);
+                }
+                Reads::Interpreter(language) => {
+                    opaque_code(self.out, language, &body);
+                    self.out.stdin_code.push(body);
+                }
+                Reads::Data => {
+                    written::record(self.out, &targets, &body, self.depth);
+                    written::ran_since(self.out, runs);
+                    if doc.expands {
+                        self.scan_expansions(&body);
+                    }
+                }
+            }
+        }
+    }
+
+    /// After `case`: past its subject, `in` and the first pattern, whose substitutions run but
+    /// which name no command. `false`, with nothing consumed, when no `in` follows.
+    fn case_head(&mut self) -> bool {
+        let start = self.i;
+        self.skip_space();
+        let subject = self.i;
+        let named = self.read_word().is_some() && self.i > subject;
+        self.skip_space();
+        let opens = named
+            && self
+                .read_word()
+                .is_some_and(|word| word.text == "in" && !word.quoted);
+        if opens {
+            self.cases += 1;
+            self.compound_seen = true;
+            self.groups.push(Group {
+                before: std::mem::take(&mut self.output),
+                stdin: None,
+                reads: Reads::Data,
+            });
+            self.place.open(&mut self.out.order);
+            self.place.part(&mut self.out.order);
+            if self.case_pattern() {
+                self.close();
+                self.place.word(&mut self.out.order, "esac");
+            }
+        } else {
+            self.i = start;
+        }
+        opens
+    }
+
+    /// Before a `case` pattern or `esac`: past the `)` that ends the pattern, or past `esac`, which
+    /// it returns `true` for.
+    fn case_pattern(&mut self) -> bool {
+        let mut first = true;
+        let mut grouped = false;
+        loop {
+            self.skip_space();
+            let start = self.i;
+            match self.peek() {
+                Some(')') => {
+                    self.i += 1;
+                    // `(a|b)*)`: zsh lets a pattern go on after its parens.
+                    let goes_on = grouped && matches!(self.peek(), Some('*' | '?' | '|' | ')'));
+                    grouped = false;
+                    if !goes_on {
+                        return false;
+                    }
+                }
+                Some('|') => self.i += 1,
+                Some('(') if first => {
+                    self.i += 1;
+                    grouped = true;
+                }
+                Some(c) if c == '(' || !is_metachar(c) => {
+                    let Some(word) = self.read_word() else {
+                        self.read_plainly(start);
+                        return false;
+                    };
+                    if first && word.text == "esac" && !word.quoted {
+                        self.cases = self.cases.saturating_sub(1);
+                        return true;
+                    }
+                }
+                // Not a pattern: what follows is read as commands.
+                _ => return false,
+            }
+            first = false;
+        }
+    }
+
+    /// At the word that ends a group or a compound command: what the commands inside wrote and read.
+    /// A function's body does neither until the function is called.
+    fn close(&mut self) -> Option<Script> {
+        let open = self.groups.len();
+        let group = self.groups.pop()?;
+        let script = Script {
+            output: std::mem::replace(&mut self.output, group.before),
+            reads: group.reads,
+        };
+        match self.bodies.pop() {
+            Some((at, body)) if at == open => {
+                body.ends(script, self.out);
+                Some(Script::default())
+            }
+            other => {
+                self.bodies.extend(other);
+                Some(script)
+            }
+        }
+    }
+
+    /// What the compound command or the script being read has on its standard input.
+    fn given(&self) -> Option<Rc<Stdin>> {
+        let groups = self.groups.iter().rev();
+        let given = groups.filter_map(|g| g.stdin.as_ref()).next();
+        given.or(self.given.as_ref()).cloned()
+    }
+
+    /// Note what a command reads from the standard input of the command or the script it is in.
+    fn shares(&mut self, reads: Reads) {
+        let around = match self.groups.last_mut() {
+            Some(group) => &mut group.reads,
+            None => &mut self.reads,
+        };
+        *around = reads.max(*around);
+    }
+
     /// Finish the pending command, if any. Returns what it reads from stdin.
     fn flush(&mut self, cmd: &mut Pending, indirect: bool, pipe_next: bool) -> Reads {
+        self.enter(cmd);
         let mut pending = std::mem::take(cmd);
         pending.subs = std::mem::take(&mut self.subs);
-        // A brace group's `}` stands for the group: it writes what the commands inside wrote.
-        let closed = if is_lone(&pending.words, "}") {
-            let before = self.groups.pop();
-            before.map(|before| std::mem::replace(&mut self.output, before))
-        } else {
-            None
-        };
-        let group = pending.subshell.clone().or(closed);
+        pending.pipes_out = pipe_next;
+        pending.always = !self.chained && self.groups.is_empty() && !pending.piped_in && !pipe_next;
+        // The word that ends a compound command stands for it.
+        let ends = matches!(&pending.words[..], [w]
+            if !w.quoted && matches!(w.text.as_str(), "}" | "done" | "fi" | "esac"));
+        let closed = if ends { self.close() } else { None };
+        let group = pending.subshell.take().or(closed);
+        let shares = !pending.piped_in && !pending.has_input();
+        if shares {
+            pending.stdin = self.given();
+        }
+        let targets = written::targets(&pending.redirections, &pending.words);
+        if !targets.is_empty() {
+            // `{ echo …; } > x.sh`, and a function's `f > x.sh`
+            let name = pending.words.first().map(|w| w.text.as_str());
+            let called = name.and_then(|name| functions::called(self.out, name));
+            let output = group
+                .as_ref()
+                .map(|g| &g.output)
+                .or(called.map(|f| &f.output));
+            if let Some(text) = output.and_then(Output::text).map(str::to_string) {
+                written::record(self.out, &targets, &text, self.depth);
+            }
+        }
+        // What the commands of a compound command or a subshell read of its here-strings.
+        let mut group_reads = Reads::Data;
+        if let Some(group) = &group {
+            group_reads = group.reads;
+            let (texts, subs) = (&pending.herestrings, &pending.subs);
+            runs_input(self.out, group_reads, None, texts, subs, self.depth);
+            if shares {
+                self.shares(group_reads);
+            }
+        }
         cmd.piped_in = pipe_next;
         if pipe_next {
             let words: Vec<&str> = pending.words.iter().map(|w| w.text.as_str()).collect();
-            cmd.upstream = format!("{} {}", pending.upstream, words.join(" "));
-            let handed = match &group {
-                Some(group) => group.clone(),
-                None => pipe_output(&pending),
-            };
-            cmd.upstream_emits = handed.text().unwrap_or_default().to_string();
-            cmd.upstream_substituted = handed.substituted();
+            let before = pending.stdin.as_deref().map_or("", |stdin| &stdin.from);
+            cmd.heredocs_before = pending.heredocs_before + pending.heredocs;
+            cmd.stdin = Some(Rc::new(Stdin {
+                from: format!("{before} {}", words.join(" ")),
+                text: match group {
+                    Some(group) => group.output,
+                    None => pipe_output(&pending, self.out),
+                },
+            }));
         } else if let Some(group) = group {
-            self.output = std::mem::take(&mut self.output).then(group);
+            self.output = std::mem::take(&mut self.output).then(group.output);
         }
-        self.line_writes |= pending.writes_file || {
-            // `tee x.sh <<EOF`: the here-document is the file's content.
-            let skip = pending
-                .words
-                .iter()
-                .take_while(|w| assignment_name(w).is_some())
-                .count();
-            match pending.words.get(skip..).unwrap_or_default() {
-                [first, args @ ..] => tee_writes(&base_name(&first.text), args),
-                [] => false,
-            }
+        if !targets.is_empty() {
+            self.line_runs.get_or_insert(self.out.runs.len());
+            self.line_targets.extend(targets.iter().cloned());
+        }
+        let mut documents_of = Documents {
+            documents: pending.heredocs,
+            reads: group_reads,
+            piped: pipe_next,
+            runs: self.out.runs.len(),
+            args: match pending.heredocs {
+                0 => Vec::new(),
+                _ => pending.words.iter().skip(1).cloned().collect(),
+            },
         };
         if pending.words.is_empty() {
-            return Reads::Data;
+            self.line_documents.push(documents_of);
+            return group_reads;
         }
-        if pending
-            .words
-            .first()
-            .is_some_and(|w| w.text == "{" && !w.quoted)
-        {
-            // A brace group opens: what it writes is collected apart until its `}`.
-            self.groups.push(std::mem::take(&mut self.output));
+        let head = defines_function(&pending.words).then(|| pending.words.clone());
+        if is_head(&pending.words) {
+            self.place.head(&mut self.out.order, head.is_some());
+        } else {
+            let piped = pending.stdin.clone().filter(|_| pending.piped_in);
+            self.open(&pending.words, piped);
         }
         let indirect = indirect || self.compound_seen;
         self.compound_seen |= pending.words.first().is_some_and(|w| {
@@ -1231,35 +2160,97 @@ impl Lexer<'_> {
                 )
         });
         let herestrings = pending.herestrings.clone();
+        let documents = std::mem::take(&mut pending.documents);
         let subs = pending.subs.clone();
-        let upstream = pending
-            .piped_in
-            .then(|| match pending.upstream_substituted {
-                true => Output::Substituted(pending.upstream_emits.clone()),
-                false => Output::Text(pending.upstream_emits.clone()),
-            });
+        let stdin = pending.stdin.clone();
         let output_runs = pending.output_runs;
         let silent = pending.words.iter().all(|w| {
             !w.quoted && (RESERVED.contains(&w.text.as_str()) || assignment_name(w).is_some())
         });
         let before = self.out.commands.len();
-        let reads = finish_command(pending, indirect, self.depth, self.out);
-        self.first_reads.get_or_insert(reads);
+        let mut reads = finish_command(pending, indirect, self.depth, self.out);
+        documents_of.reads = reads;
+        self.line_documents.push(documents_of);
+        if reads == Reads::Lines {
+            // It runs lines that the loop around it reads.
+            let given = self.given();
+            runs_input(self.out, reads, given.as_deref(), &[], &[], self.depth);
+        }
+        if shares || reads == Reads::Lines {
+            self.shares(reads);
+        }
+        reads = reads.max(group_reads);
+        if let Some(head) = head {
+            self.head = Some(Body::after(&head, &self.out.commands));
+        } else if let Some((_, body)) = self.bodies.last_mut() {
+            body.reads(&self.out.commands);
+        }
+        let recorded = self.out.commands.get(before..).unwrap_or_default();
         // The command it recorded is the last one (anything nested in it comes first).
-        let written = match self.out.commands.get(before..).and_then(<[_]>::last) {
-            Some(recorded) => command_output(recorded, &herestrings, &subs, upstream),
+        let written = match recorded.last() {
+            Some(recorded) => command_output(
+                recorded,
+                &herestrings,
+                &documents,
+                &subs,
+                stdin.map(|stdin| stdin.text.clone()),
+                self.out,
+            ),
             None if silent => Output::Nothing,
             None => Output::Unknown,
         };
+        if let Output::Decoded(text) = &written {
+            written::decoded(self.out, &targets, text, self.depth);
+        }
         if output_runs {
             // `cmd > >(sh)`: what the command writes runs as shell code.
-            executes(self.out);
+            executed(self.out, By::Shell, None);
             self.out.opaque = true;
-            runs_output(self.out, Some(&written));
+            runs_output(self.out, Some(&written), self.depth);
         } else if !pipe_next {
             self.output = std::mem::take(&mut self.output).then(written);
         }
         reads
+    }
+
+    /// Follow the reserved words that begin a command, up to its first other word.
+    fn enter(&mut self, cmd: &mut Pending) {
+        while let Some(word) = cmd.words.get(cmd.entered) {
+            let begins_loop = !word.quoted && matches!(word.text.as_str(), "for" | "foreach");
+            if is_reserved(word) || begins_loop {
+                self.place.word(&mut self.out.order, &word.text);
+            } else {
+                self.place.command(&mut self.out.order);
+            }
+            let last = !is_reserved(word) || word.text == "select";
+            cmd.entered = if last { usize::MAX } else { cmd.entered + 1 };
+        }
+    }
+
+    /// Collect apart what the groups and compound commands that `words` open write and read of
+    /// `stdin`.
+    fn open(&mut self, words: &[Word], stdin: Option<Rc<Stdin>>) {
+        for word in words.iter().take_while(|w| !w.quoted) {
+            match word.text.as_str() {
+                "{" | "if" | "while" | "until" | "for" | "select" => {
+                    self.groups.push(Group {
+                        before: std::mem::take(&mut self.output),
+                        stdin: stdin.clone(),
+                        reads: Reads::Data,
+                    });
+                    if let Some(function) = self.head.take() {
+                        self.bodies.push((self.groups.len(), function));
+                    }
+                    if matches!(word.text.as_str(), "for" | "select") {
+                        break;
+                    }
+                }
+                _ if is_reserved(word) => {}
+                _ => break,
+            }
+        }
+        // `f() command`
+        self.head = None;
     }
 
     /// Spaces, tabs and line continuations.
@@ -1275,6 +2266,18 @@ impl Lexer<'_> {
         }
     }
 
+    /// Blanks, newlines and comments.
+    fn skip_space(&mut self) {
+        loop {
+            self.skip_blanks();
+            match self.peek() {
+                Some('\n') => self.i += 1,
+                Some('#') if cmd_word_boundary(&self.chars, self.i) => self.skip_comment(),
+                _ => return,
+            }
+        }
+    }
+
     fn skip_comment(&mut self) {
         while let Some(c) = self.peek() {
             if c == '\n' {
@@ -1286,6 +2289,8 @@ impl Lexer<'_> {
 
     /// Lex a redirection operator and its target at `self.i`.
     fn redirection(&mut self, cmd: &mut Pending, heredocs: &mut Vec<Heredoc>) {
+        let fd = cmd.glued_fd.take();
+        let both = std::mem::take(&mut cmd.both);
         let first = self.peek().unwrap_or('>');
         self.i += 1;
         // Process substitution is an argument, not a redirection.
@@ -1294,9 +2299,10 @@ impl Lexer<'_> {
             match self.matching_paren() {
                 Some(body) => {
                     self.out.substitution = true;
+                    self.out.subshell = true;
                     let text = format!("{first}({body})");
-                    let script = parse_into(&body, self.depth + 1, true, self.out);
-                    if script.output.text().is_some() {
+                    let script = parse_perhaps(&body, self.depth + 1, self.out);
+                    if script.output.text().is_some() || script.output.decoded() {
                         cmd.procsubs.push((text.clone(), script.output));
                     }
                     cmd.words.push(Word {
@@ -1305,10 +2311,16 @@ impl Lexer<'_> {
                         ..Word::default()
                     });
                 }
-                None => self.out.unparseable = true,
+                None => {
+                    // What follows is still read, as commands of this level.
+                    self.out.unparseable = true;
+                    self.flush(cmd, true, false);
+                }
             }
             return;
         }
+        let mut op = if both { "&".to_string() } else { String::new() };
+        op.push(first);
         let mut heredoc = false;
         let mut herestring = false;
         let mut strip_tabs = false;
@@ -1316,25 +2328,42 @@ impl Lexer<'_> {
         match (first, self.peek()) {
             ('<', Some('<')) => {
                 self.i += 1;
+                op.push('<');
                 if self.peek() == Some('<') {
                     self.i += 1;
+                    op.push('<');
                     herestring = true;
                 } else {
                     heredoc = true;
                     if self.peek() == Some('-') {
                         self.i += 1;
+                        op.push('-');
                         strip_tabs = true;
                     }
                 }
             }
             ('<', Some('>')) => {
                 self.i += 1;
+                op.push('>');
                 writes = true;
             }
-            ('>', Some('>' | '|' | '&')) | ('<', Some('&')) => self.i += 1,
+            ('>', Some(c @ ('>' | '|' | '&'))) | ('<', Some(c @ '&')) => {
+                self.i += 1;
+                op.push(c);
+            }
             _ => {}
         }
         self.skip_blanks();
+        let reads = first == '<' && !heredoc && !herestring;
+        if reads && self.peek() == Some('<') && self.peek_at(1) == Some('(') {
+            // `cmd < <(…)`: read as a word, which is its input rather than an argument.
+            let words = cmd.words.len();
+            self.redirection(cmd, heredocs);
+            if cmd.words.len() > words {
+                cmd.input = cmd.words.pop();
+            }
+            return;
+        }
         if first == '>' && self.peek() == Some('>') && self.peek_at(1) == Some('(') {
             // `cmd > >(…)`: the output goes to a process substitution, which may run it as code.
             self.i += 2;
@@ -1343,22 +2372,40 @@ impl Lexer<'_> {
                 return;
             };
             self.out.substitution = true;
-            cmd.output_runs |= parse_into(&body, self.depth + 1, true, self.out).runs_stdin;
+            self.out.subshell = true;
+            let script = parse_perhaps(&body, self.depth + 1, self.out);
+            cmd.output_runs |= script.reads >= Reads::Shell;
+            cmd.redirections.push(Redirection {
+                fd,
+                op: ">(".to_string(),
+                target: None,
+            });
             return;
         }
+        let start = self.i;
         let target = match self.peek() {
             Some(c) if !is_metachar(c) => self.read_word(),
             _ => None,
         };
         let Some(target) = target else {
+            if self.i > start {
+                self.read_plainly(start);
+            }
             self.out.unparseable = true;
             return;
         };
+        cmd.redirections.push(Redirection {
+            fd,
+            op,
+            target: Some(target.clone()),
+        });
         if heredoc {
+            cmd.heredocs += 1;
             heredocs.push(Heredoc {
                 delimiter: target.text,
                 strip_tabs,
                 expands: !target.quoted,
+                decoders: Vec::new(),
             });
         } else if herestring {
             cmd.herestrings.push(target);
@@ -1393,7 +2440,8 @@ impl Lexer<'_> {
             } else {
                 line.as_str()
             };
-            if check == doc.delimiter {
+            // A line may end in a carriage return, like the delimiter's.
+            if check.trim_end_matches('\r') == doc.delimiter {
                 break;
             }
             body.push_str(&line);
@@ -1402,59 +2450,48 @@ impl Lexer<'_> {
         body
     }
 
-    /// After an opening `(`: the text up to its matching `)`, which is consumed. Quotes,
-    /// escapes, backticks and nested parens are skipped over. `None` when unbalanced.
+    /// The index `find` returns for `self.i`, within the level's budget.
+    fn find(&mut self, find: impl FnOnce(&mut Skip, usize) -> Option<usize>) -> Option<usize> {
+        let mut skip = Skip {
+            chars: &self.chars,
+            fuel: self.fuel,
+        };
+        let found = find(&mut skip, self.i);
+        self.fuel = skip.fuel;
+        found
+    }
+
+    /// The text from `self.i` to `end`, consumed with the closing character there.
+    fn take_to(&mut self, end: usize) -> Option<String> {
+        let body = self.chars.get(self.i..end)?.iter().collect();
+        self.i = end + 1;
+        Some(body)
+    }
+
+    /// After the `(` of shell code: the text up to its `)`, which is consumed. `None` when
+    /// unbalanced.
     fn matching_paren(&mut self) -> Option<String> {
-        let start = self.i;
-        let mut depth = 1usize;
-        while let Some(c) = self.peek() {
-            match c {
-                '\\' => self.i += 1,
-                '\'' => {
-                    self.i += 1;
-                    while self.peek().is_some_and(|c| c != '\'') {
-                        self.i += 1;
-                    }
-                    self.peek()?;
-                }
-                '"' => {
-                    self.i += 1;
-                    while let Some(c) = self.peek() {
-                        if c == '\\' {
-                            self.i += 1;
-                        } else if c == '"' {
-                            break;
-                        }
-                        self.i += 1;
-                    }
-                    self.peek()?;
-                }
-                '`' => {
-                    self.i += 1;
-                    while let Some(c) = self.peek() {
-                        if c == '\\' {
-                            self.i += 1;
-                        } else if c == '`' {
-                            break;
-                        }
-                        self.i += 1;
-                    }
-                    self.peek()?;
-                }
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let body: String = self.chars.get(start..self.i)?.iter().collect();
-                        self.i += 1;
-                        return Some(body);
-                    }
-                }
-                _ => {}
-            }
-            self.i += 1;
-        }
-        None
+        let end = self.find(|skip, i| skip.code(i, 0))?;
+        self.take_to(end)
+    }
+
+    /// At `((`: the expression of `((…))` arithmetic, which is consumed. `None` for nested
+    /// subshells.
+    fn arithmetic(&mut self) -> Option<String> {
+        let end = self.find(|skip, i| skip.arithmetic(i, 0))?;
+        let expression = self.chars.get(self.i + 2..end - 2)?.iter().collect();
+        self.i = end;
+        Some(expression)
+    }
+
+    /// Read the text from `start` on, which does not balance, as plain words ([`plain`]): what
+    /// follows the unreadable part is still checked. Consumes the rest.
+    fn read_plainly(&mut self, start: usize) {
+        self.out.unparseable = true;
+        self.i = self.chars.len();
+        let text = plain(self.chars.get(start..).unwrap_or_default());
+        self.out.subshell = true;
+        parse_into(&text, self.depth + 1, true, self.out);
     }
 
     /// After an opening backtick: the unescaped body up to the closing one, consumed.
@@ -1478,43 +2515,39 @@ impl Lexer<'_> {
         None
     }
 
-    /// After an opening `{` of `${`: the body up to the matching `}`, consumed.
-    fn brace_body(&mut self) -> Option<String> {
-        let start = self.i;
-        let mut depth = 1usize;
-        while let Some(c) = self.peek() {
-            match c {
-                '\\' => self.i += 1,
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let body: String = self.chars.get(start..self.i)?.iter().collect();
-                        self.i += 1;
-                        return Some(body);
-                    }
-                }
-                _ => {}
-            }
-            self.i += 1;
-        }
-        None
+    /// After `${`: the body up to its `}`, consumed. `quoted` inside double quotes.
+    fn brace_body(&mut self, quoted: bool) -> Option<String> {
+        let end = self.find(|skip, i| skip.brace(i, quoted, 0))?;
+        self.take_to(end)
     }
 
-    /// Recurse into the substitutions of expandable text (a here-document body, a `${…}`).
+    /// Recurse into the substitutions of an array literal's elements.
+    fn scan_elements(&mut self, text: &str) {
+        let mut inner = Lexer::new(text, self.depth, self.out);
+        let mut sink = Pending::default();
+        loop {
+            inner.skip_blanks();
+            let start = inner.i;
+            match inner.peek() {
+                None => return,
+                Some('#') if cmd_word_boundary(&inner.chars, inner.i) => inner.skip_comment(),
+                Some('<' | '>') if inner.peek_at(1) == Some('(') => {
+                    inner.redirection(&mut sink, &mut Vec::new());
+                }
+                Some(c) if is_metachar(c) && c != '(' => inner.i += 1,
+                Some(_) => {
+                    if inner.read_word().is_none() {
+                        inner.read_plainly(start);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Recurse into the substitutions of expandable text (a here-document body, a `${…}`, an
+    /// arithmetic expression).
     fn scan_expansions(&mut self, text: &str) {
-        let mut inner = Lexer {
-            chars: text.chars().collect(),
-            i: 0,
-            depth: self.depth,
-            line_writes: false,
-            compound_seen: false,
-            output: Output::Nothing,
-            groups: Vec::new(),
-            first_reads: None,
-            subs: Vec::new(),
-            out: &mut *self.out,
-        };
+        let mut inner = Lexer::new(text, self.depth, self.out);
         let mut sink = Word::default();
         while inner.peek().is_some() {
             if inner.dq_char(&mut sink, None).is_none() {
@@ -1526,6 +2559,7 @@ impl Lexer<'_> {
 
     /// Read one word at `self.i`. `None` on an unterminated quote or substitution.
     fn read_word(&mut self) -> Option<Word> {
+        let start = self.i;
         let mut word = Word::default();
         while let Some(c) = self.peek() {
             match c {
@@ -1533,12 +2567,24 @@ impl Lexer<'_> {
                     // `f()`, `a=(1 2)`: a paren inside a command is part of its word.
                     if c == '(' {
                         self.i += 1;
-                        let body = self.matching_paren()?;
+                        let array = !word.quoted && word.text.ends_with('=');
+                        let end = self.find(|skip, i| match array {
+                            true => skip.array(i, 0),
+                            false => skip.glob(i, 0),
+                        })?;
+                        let body = self.take_to(end)?;
+                        match array {
+                            true => self.scan_elements(&body),
+                            false => self.scan_expansions(&body),
+                        }
+                        let ends = array || body.trim().is_empty();
                         word.text.push('(');
                         word.text.push_str(&body);
                         word.text.push(')');
-                        if body.trim().is_empty() {
+                        if ends && !(array && self.peek() == Some('#')) {
                             // `f()`: the definition's name ends here (`f(){` has its `{` next).
+                            // So does an array literal (zsh runs `a=(1)command`), but for a `#`,
+                            // which bash reads on as its word.
                             break;
                         }
                         continue;
@@ -1592,19 +2638,34 @@ impl Lexer<'_> {
                     word.splits = true;
                 }
                 '*' | '?' | '[' => {
-                    word.splits = true;
-                    word.text.push(c);
+                    // `a[1 << 2]=x`: the subscript is arithmetic.
+                    let subscript = match c {
+                        '[' => self.find(|skip, i| skip.subscript(start, i, 0)),
+                        _ => None,
+                    };
                     self.i += 1;
+                    word.text.push(c);
+                    if let Some(end) = subscript {
+                        let expression = self.take_to(end)?;
+                        self.scan_expansions(&expression);
+                        word.text.push_str(&expression);
+                        word.text.push(']');
+                    } else {
+                        word.splits = true;
+                    }
                 }
                 '{' => {
                     // A lone `{` is a reserved word; inside a word it may brace-expand.
                     let lone = word.text.is_empty()
                         && self.peek_at(1).is_none_or(|n| is_metachar(n) || n == ' ');
+                    word.text.push(c);
+                    self.i += 1;
+                    if lone && self.peek() == Some('(') {
+                        break; // `{(a)}`
+                    }
                     if !lone {
                         word.splits = true;
                     }
-                    word.text.push(c);
-                    self.i += 1;
                 }
                 _ => {
                     word.text.push(c);
@@ -1655,15 +2716,12 @@ impl Lexer<'_> {
         self.i += 1;
         match self.peek() {
             Some('(') => {
-                self.i += 1;
-                if self.peek() == Some('(') {
-                    // `$(( … ))` arithmetic: a number.
-                    let body = self.matching_paren()?;
-                    if self.peek() == Some(')') {
-                        self.i += 1;
-                    }
-                    word.text.push_str(&format!("$({body})"));
+                if let Some(expression) = self.arithmetic() {
+                    // `$(( … ))`: a number, whose substitutions run.
+                    self.scan_expansions(&expression);
+                    word.text.push_str(&format!("$(({expression}))"));
                 } else {
+                    self.i += 1;
                     let body = self.matching_paren()?;
                     self.substitute(format!("$({body})"), &body);
                     word.text.push_str(&format!("$({body})"));
@@ -1673,11 +2731,22 @@ impl Lexer<'_> {
             }
             Some('{') => {
                 self.i += 1;
-                let body = self.brace_body()?;
+                let body = self.brace_body(quoted)?;
                 self.scan_expansions(&body);
                 word.splits |= !quoted || body.starts_with('@') || body.contains("[@]");
                 word.text.push_str(&format!("${{{body}}}"));
                 word.dynamic = true;
+            }
+            Some('[') => {
+                // `$[ … ]`, the old spelling of `$(( … ))`.
+                word.text.push('$');
+                if let Some(end) = self.find(|skip, i| skip.bracket(i + 1, 0)) {
+                    let expression = self.take_to(end)?;
+                    self.scan_expansions(&expression);
+                    word.text.push_str(&format!("{expression}]"));
+                    word.dynamic = true;
+                }
+                word.splits |= !quoted;
             }
             Some('\'') if !quoted => {
                 // ANSI-C quoting: decoded, so `$'\x73olana'` reads as `solana`.
@@ -1770,9 +2839,99 @@ impl Lexer<'_> {
     /// (indirect), and what it writes is kept for [`resolve`].
     fn substitute(&mut self, spelling: String, body: &str) {
         self.out.substitution = true;
-        let script = parse_into(body, self.depth + 1, true, self.out);
+        self.out.subshell = true;
+        let script = parse_perhaps(body, self.depth + 1, self.out);
         self.subs.push((spelling, script.output));
     }
+}
+
+/// The words of an array literal's `body`; `None` when a command runs in it, or it holds another
+/// character that ends a word.
+fn literal_words(body: &str) -> Option<Vec<Word>> {
+    if ["$(", "<(", ">(", "`"].iter().any(|run| body.contains(run)) {
+        return None;
+    }
+    let mut unused = Parsed::default();
+    let mut lexer = Lexer::new(body, 1, &mut unused);
+    let mut words = Vec::new();
+    loop {
+        lexer.skip_space();
+        let start = lexer.i;
+        if lexer.peek().is_none() {
+            return Some(words);
+        }
+        words.push(lexer.read_word()?);
+        if lexer.i == start {
+            return None;
+        }
+    }
+}
+
+/// Text the lexer cannot read, as words: quotes, escapes, parentheses, comments and
+/// here-documents are taken apart, so nothing after the part that does not balance is hidden.
+fn plain(chars: &[char]) -> String {
+    let mut text = String::with_capacity(chars.len());
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            '\'' | '"' | '\\' => {}
+            '(' | ')' | '`' => text.push('\n'),
+            '<' | '#' => text.push(' '),
+            '$' | '{' | '}' if !in_simple_expansion(chars, i) => text.push(' '),
+            _ => text.push(c),
+        }
+    }
+    text
+}
+
+/// Whether the `$`, `{` or `}` at `i` belongs to `$NAME` or `${NAME}`.
+fn in_simple_expansion(chars: &[char], i: usize) -> bool {
+    let name = |c: &char| c.is_ascii_alphanumeric() || *c == '_';
+    let open = match chars.get(i) {
+        Some('$') if chars.get(i + 1) != Some(&'{') => return true,
+        Some('$') => i,
+        Some('{') => match i.checked_sub(1) {
+            Some(dollar) if chars.get(dollar) == Some(&'$') => dollar,
+            _ => return false,
+        },
+        _ => {
+            let before = chars.get(..i).unwrap_or_default();
+            let letters = before.iter().rev().take_while(|c| name(c)).count();
+            return letters > 0
+                && before
+                    .get(..before.len() - letters)
+                    .is_some_and(|b| b.ends_with(&['$', '{']));
+        }
+    };
+    let rest = chars.get(open + 2..).unwrap_or_default();
+    let letters = rest.iter().take_while(|c| name(c)).count();
+    letters > 0 && rest.get(letters) == Some(&'}')
+}
+
+/// Whether `word` is a reserved word that may stand before a command.
+fn is_reserved(word: &Word) -> bool {
+    !word.quoted && RESERVED.contains(&word.text.as_str())
+}
+
+/// Whether a command, the body, may follow `words`: a function definition's head (`f()`, `f ()`,
+/// `function f`) or a zsh loop's (`for i (1 2)`).
+fn is_head(words: &[Word]) -> bool {
+    let loops = matches!(words, [word, _, .., list]
+        if matches!(word.text.as_str(), "for" | "foreach" | "select")
+            && list.text.starts_with('(')
+            && list.text.ends_with(')'));
+    loops || defines_function(words)
+}
+
+/// Whether `words` are a function definition's head.
+fn defines_function(words: &[Word]) -> bool {
+    let last = words.last();
+    last.is_some_and(|w| !w.quoted && w.text.ends_with("()")) || is_function_name(words)
+}
+
+/// Whether `words` are `function f`, which a name may follow in zsh (`function f g { … }`).
+fn is_function_name(words: &[Word]) -> bool {
+    matches!(words, [before @ .., function, _]
+        if function.text == "function" && !function.quoted && before.iter().all(is_reserved))
 }
 
 /// Whether `c` ends an unquoted word.
@@ -1808,38 +2967,128 @@ fn assignment_name(word: &Word) -> Option<&str> {
     valid.then_some(name)
 }
 
-/// Whether assigning `name` changes where the solana CLIs find their config.
+/// Whether assigning `name` may change where the solana CLIs find their config or cluster. A
+/// `SOLANA_*` or `ANCHOR_*` variable naming a signer, with a `WALLET`, `KEYPAIR` or `SIGNER`
+/// part (`ANCHOR_WALLET`, `SOLANA_KEYPAIR_PATH`), names a key file, not a cluster.
 fn is_config_var(name: &str) -> bool {
+    let signer = || {
+        name.split('_')
+            .any(|part| matches!(part, "WALLET" | "KEYPAIR" | "SIGNER"))
+    };
     matches!(name, "HOME" | "XDG_CONFIG_HOME")
-        || name.starts_with("SOLANA_")
-        || name.starts_with("ANCHOR_")
+        || ((name.starts_with("SOLANA_") || name.starts_with("ANCHOR_")) && !signer())
 }
 
-/// Programs that write nothing to standard output.
+/// Record what `word`, an assignment to `name`, may do to the cluster the CLIs run on.
+fn note_config_var(out: &mut Parsed, name: &str, word: &Word) {
+    match word.text.strip_prefix("ANCHOR_PROVIDER_URL=") {
+        Some(url) if !word.dynamic => out.provider_urls.push(url.to_string()),
+        _ => out.env_changed |= is_config_var(name),
+    }
+}
+
+/// Programs and reserved words that write nothing to standard output.
 const SILENT: &[&str] = &[
-    "true", ":", "false", "cd", "export", "unset", "sleep", "wait", "shift",
+    "true", ":", "false", "cd", "export", "unset", "sleep", "wait", "shift", "for", "read", "test",
+    "[", "[[", "set", "local", "readonly", "let", "break", "continue", "return",
 ];
 
 /// What a finished command writes to its standard output: an emitter's literal text (its
 /// command substitutions `subs` resolved, [`resolve`]), what a pass-through `cat`/`tee`
-/// received (`upstream`, when it reads a pipe), nothing for a program that prints nothing, else
-/// output the parser cannot resolve.
+/// received (`upstream`, when it reads a pipe, or its here-documents), what a decoder makes of that,
+/// what a function of the line writes, nothing for a program that prints nothing, else output the
+/// parser cannot resolve.
 fn command_output(
     cmd: &SimpleCommand,
     herestrings: &[Word],
+    documents: &[Word],
     subs: &[(String, Output)],
     upstream: Option<Output>,
+    out: &Parsed,
 ) -> Output {
     let program = cmd.program();
     let args = cmd.words.get(1..).unwrap_or_default();
-    if let Some(text) = emitted_text(&program, args, herestrings) {
-        return resolve(&text, subs);
+    if let Some(output) = emitted(&program, args, herestrings, subs, out) {
+        return output;
+    }
+    let document = documents.last().map(|document| match document.dynamic {
+        true if document.text.contains(['`', '(']) => Output::Unknown,
+        true => Output::Text(variables::in_place(out, &document.text)),
+        false => Output::Text(document.text.clone()),
+    });
+    let copies = program == "cat" && args.iter().all(|w| w.text.starts_with('-'));
+    if let Some(document) = document.clone().filter(|_| copies) {
+        return document;
+    }
+    let given = document.or_else(|| given_text(herestrings, out));
+    if let Some(output) = decoder_output(&cmd.words, given.or_else(|| upstream.clone())) {
+        return output;
+    }
+    let first = cmd.words.first().map(|w| w.text.as_str());
+    if let Some(function) = first.and_then(|name| functions::called(out, name)) {
+        return function.output.clone();
     }
     match (program.as_str(), upstream) {
         ("cat" | "tee", Some(upstream)) if upstream.text().is_some() => upstream,
         (p, _) if SILENT.contains(&p) => Output::Nothing,
+        // What another program makes of it is not known.
+        (_, Some(Output::Decoded(_))) => Output::Decoded(None),
         _ => Output::Unknown,
     }
+}
+
+/// What a command's here-string gives it, with the line's variables in place.
+fn given_text(herestrings: &[Word], out: &Parsed) -> Option<Output> {
+    let here = herestrings.last()?;
+    Some(Output::Text(variables::in_place(out, &here.text)))
+}
+
+/// What `words` print when they decode their standard input, which holds what `given` prints. `None`
+/// for another command, and for one that reads a file.
+fn decoder_output(words: &[Word], given: Option<Output>) -> Option<Output> {
+    let decoder = encoded::decoder(words)?;
+    let given = given?;
+    Some(Output::Decoded(
+        given.exact().and_then(|text| decoder.decode(text)),
+    ))
+}
+
+/// What an emitter writes ([`emitted_text`]), with what its command substitutions print and the
+/// line's variables in place.
+fn emitted(
+    program: &str,
+    args: &[Word],
+    herestrings: &[Word],
+    subs: &[(String, Output)],
+    out: &Parsed,
+) -> Option<Output> {
+    let text = emitted_text(program, args, herestrings)?;
+    let coded = args.iter().any(|w| holds_codes(&w.text)) && !holds_codes(&text);
+    let resolved = match args.iter().chain(herestrings).any(|w| w.dynamic) {
+        true => match resolve(&text, subs) {
+            Output::Text(text) => Output::Text(variables::in_place(out, &text)),
+            Output::Substituted(text) => Output::Substituted(variables::in_place(out, &text)),
+            other => other,
+        },
+        false => Output::Text(text),
+    };
+    Some(match resolved {
+        Output::Text(text) if coded => Output::Decoded(Some(text)),
+        resolved => resolved,
+    })
+}
+
+/// Whether `text` spells characters by their codes (`\x73`, `\163`), as `printf` and `echo -e` read
+/// them: the line doesn't show what it stands for.
+pub(crate) fn holds_codes(text: &str) -> bool {
+    text.split('\\').skip(1).any(|escape| {
+        let mut chars = escape.chars();
+        match chars.next() {
+            Some('x' | 'u' | 'U') => chars.next().is_some_and(|c| c.is_ascii_hexdigit()),
+            Some('0'..='7') => chars.next().is_some_and(|c| c.is_digit(8)),
+            _ => false,
+        }
+    })
 }
 
 /// `text` with each command substitution of `subs` whose output the parser resolved put in its
@@ -1853,11 +3102,11 @@ fn resolve(text: &str, subs: &[(String, Output)]) -> Output {
             continue;
         }
         match output {
-            Output::Text(value) => {
+            Output::Text(value) | Output::Decoded(Some(value)) => {
                 resolved = resolved.replace(spelling.as_str(), value.trim_end_matches('\n'));
             }
             Output::Nothing => resolved = resolved.replace(spelling.as_str(), ""),
-            Output::Substituted(_) | Output::Unknown => open = true,
+            Output::Substituted(_) | Output::Decoded(None) | Output::Unknown => open = true,
         }
     }
     if open {
@@ -1867,104 +3116,326 @@ fn resolve(text: &str, subs: &[(String, Output)]) -> Output {
     }
 }
 
-/// Shell code with its command substitutions resolved, when nothing else in it expands: the
-/// code it runs, spelled out.
-fn resolved_code(text: &str, subs: &[(String, Output)]) -> Option<String> {
-    match resolve(text, subs) {
-        Output::Text(code) if !code.contains(['$', '`']) => Some(code),
-        _ => None,
+/// `text` with each command substitution of `subs` replaced by the literal it prints, or by a
+/// variable nobody sets when the parser cannot resolve it.
+fn settled(text: &str, subs: &[(String, Output)]) -> String {
+    let open = |output: &Output| *output != Output::Nothing && output.exact().is_none();
+    let (Output::Substituted(mut text) | Output::Text(mut text)) = resolve(text, subs) else {
+        return String::new();
+    };
+    for (spelling, _) in subs.iter().filter(|(_, output)| open(output)) {
+        text = text.replace(spelling.as_str(), "$_");
     }
+    text
+}
+
+/// `words` with what command substitutions print in place of their program (`$(echo npm) test`). `None`
+/// when the line does not spell it out, for decoded text, and for a Solana CLI that they spell
+/// (`$(echo sol)ana`): it asks.
+fn printed_program(words: &[Word], subs: &[(String, Output)]) -> Option<Vec<Word>> {
+    let (first, rest) = words.split_first()?;
+    let printed = |(spelling, _): &(String, Output)| first.text.contains(spelling.as_str());
+    if !subs.iter().any(printed) || holds_decoded(first, subs) {
+        return None;
+    }
+    let resolved = resolve(&first.text, subs);
+    let text = resolved.exact().filter(|text| !text.contains(['$', '`']))?;
+    let parts: Vec<&str> = match first.quoted {
+        true => vec![text],
+        false => text.split_whitespace().collect(),
+    };
+    let program = base_name(parts.first()?);
+    let words = parts.into_iter().map(|text| Word {
+        text: text.to_string(),
+        ..Word::default()
+    });
+    let spells_cli = FAMILY.contains(&program.as_str()) && could_spell_family(&first.text);
+    (!spells_cli).then(|| words.chain(rest.iter().cloned()).collect())
+}
+
+/// Whether a command substitution in `word` prints decoded text.
+fn holds_decoded(word: &Word, subs: &[(String, Output)]) -> bool {
+    subs.iter()
+        .any(|(spelling, output)| output.decoded() && word.text.contains(spelling))
+}
+
+/// List `code`, with what its command substitutions print in place ([`Parsed::decoded`]).
+fn decoded_script(out: &mut Parsed, code: &Word, subs: &[(String, Output)]) {
+    let code = resolve(&code.text, subs);
+    out.decoded.push(code.exact().map(str::to_string));
+}
+
+/// Read `script`, shell code that a command is given as a word, with what its command substitutions
+/// print and the variables the line sets in place. Returns that code: what is open in it is left for
+/// the gates to read. A script that a decoder printed is listed in [`Parsed::decoded`] as well: the line
+/// doesn't show its text to a gate that looks there.
+fn run_script(out: &mut Parsed, script: &Word, subs: &[(String, Output)], depth: usize) -> Code {
+    let subshell = std::mem::take(&mut out.subshell);
+    let mut codes = variables::scripts(out, script, subs);
+    let open = codes.iter().any(|code| code.open);
+    let decoded = holds_decoded(script, subs);
+    if script.dynamic {
+        out.scripts_read = out.scripts_read.saturating_add(codes.len());
+    }
+    if out.scripts_read > MAX_SCRIPTS {
+        // One value of a variable may run the others (`for x in 'eval "$x"' …`).
+        out.unparseable = true;
+        out.too_deep = true;
+    } else if open {
+        // With the substitutions as written.
+        let resolved = resolve(&script.text, subs);
+        let text = variables::in_place(out, resolved.text().unwrap_or_default());
+        codes = vec![Code { text, open }];
+    } else {
+        // The line does not spell out what a substitution prints.
+        out.opaque |= subs
+            .iter()
+            .any(|(spelling, _)| script.text.contains(spelling));
+        for code in &codes {
+            out.subshell = subshell;
+            if codes.len() == 1 {
+                parse_into(&code.text, depth + 1, true, out);
+            } else {
+                parse_perhaps(&code.text, depth + 1, out);
+            }
+        }
+        if script.dynamic {
+            // The line doesn't show it to a gate that reads the text.
+            let texts = codes.iter().map(|code| code.text.clone());
+            out.opaque_shell_scripts.extend(texts);
+        }
+    }
+    if decoded {
+        let script = |code: &Code| (!code.open).then(|| code.text.clone());
+        out.decoded.extend(codes.iter().map(script));
+    }
+    let texts: Vec<&str> = codes.iter().map(|code| code.text.as_str()).collect();
+    Code {
+        text: texts.join("\n"),
+        open,
+    }
+}
+
+/// Read a script that is NOT a word of any [`SimpleCommand`] ([`run_script`], [`opaque_script`]).
+fn run_line(out: &mut Parsed, line: &Word, subs: &[(String, Output)], depth: usize) -> bool {
+    let code = run_script(out, line, subs, depth);
+    if code.open {
+        opaque_script(out, &code.text, depth);
+    }
+    code.open
 }
 
 /// Record that an executor runs `output` ([`runs_producer`]), noting when it holds a command
 /// substitution's output the parser cannot resolve ([`Parsed::substituted_code`]).
-fn runs_output(out: &mut Parsed, output: Option<&Output>) {
+fn runs_output(out: &mut Parsed, output: Option<&Output>, depth: usize) {
     if let Some(output) = output {
+        if let Output::Decoded(script) = output {
+            out.decoded.push(script.clone());
+        }
         out.substituted_code |= output.substituted();
-        runs_producer(out, output.text().map(str::to_string));
+        runs_producer(out, output.text(), depth);
     }
 }
 
-/// A here-string a shell or `source` runs as its script: parsed when it is spelled out (its
-/// command substitutions resolved, [`resolved_code`]), else recorded for a gate to re-parse,
-/// since it is not a word of any command ([`opaque_script`]).
+/// Record that a shell runs what it finds on its standard input: the text, or else what the commands
+/// write that the line shows.
+fn runs_pipe(out: &mut Parsed, stdin: &Stdin, depth: usize) {
+    executed(out, By::Shell, Some(&stdin.from));
+    match stdin.text.text() {
+        Some(_) => out.opaque = true,
+        None => opaque(out, &stdin.from),
+    }
+    runs_output(out, Some(&stdin.text), depth);
+}
+
+/// Record that a command runs, as `reads` says, what it finds on its standard input and its
+/// here-strings, whose command substitutions print `subs`.
+fn runs_input(
+    out: &mut Parsed,
+    reads: Reads,
+    stdin: Option<&Stdin>,
+    herestrings: &[Word],
+    subs: &[(String, Output)],
+    depth: usize,
+) {
+    match reads {
+        Reads::Data => {}
+        Reads::Interpreter(language) => {
+            if let Some(stdin) = stdin {
+                executed(out, By::Interpreter, Some(&stdin.from));
+                reads_code(out, language, &stdin.text);
+            }
+            for here in herestrings {
+                opaque_code(out, language, &here.text);
+                out.stdin_code.push(here.text.clone());
+            }
+        }
+        Reads::Elsewhere(place) => {
+            let texts = herestrings.iter().map(|w| Output::Text(w.text.clone()));
+            for given in texts.chain(stdin.map(|stdin| stdin.text.clone())) {
+                elsewhere::runs_output(out, place, &given, depth);
+            }
+        }
+        Reads::Shell | Reads::Lines => {
+            if let Some(stdin) = stdin {
+                runs_pipe(out, stdin, depth);
+            }
+            for here in herestrings {
+                runs_herestring(out, here, subs, depth);
+            }
+        }
+    }
+}
+
+/// A here-string a shell or `source` runs as its script ([`run_line`]).
 fn runs_herestring(out: &mut Parsed, here: &Word, subs: &[(String, Output)], depth: usize) {
-    if !here.dynamic {
-        parse_into(&here.text, depth + 1, true, out);
-        return;
-    }
-    if let Some(code) = resolved_code(&here.text, subs) {
-        // Read in the substitution's place: code the command line does not spell out.
-        out.opaque = true;
-        parse_into(&code, depth + 1, true, out);
-        return;
-    }
-    let body = resolve(&here.text, subs);
-    out.substituted_code |= body.substituted();
-    opaque_script(out, body.text().unwrap_or(&here.text));
-}
-
-/// Whether `words` is the one unquoted word `text`.
-fn is_lone(words: &[Word], text: &str) -> bool {
-    matches!(words, [w] if w.text == text && !w.quoted)
+    let open = run_line(out, here, subs, depth);
+    out.substituted_code |= open && resolve(&here.text, subs).substituted();
 }
 
 /// What a pipeline stage hands the next one: an emitter's words or here-string (command
-/// substitutions resolved where the parser can, [`resolve`]), or what a pass-through
-/// `tee`/`cat` received from its own upstream. [`Output::Nothing`] for anything else.
-fn pipe_output(pending: &Pending) -> Output {
-    let words: Vec<&Word> = pending
-        .words
-        .iter()
-        .skip_while(|w| assignment_name(w).is_some())
-        .collect();
+/// substitutions resolved where the parser can, [`resolve`]), what a function of the line writes, what
+/// a pass-through `tee`/`cat` received from its own upstream, or what a decoder makes of that.
+/// [`Output::Nothing`] for anything else.
+fn pipe_output(pending: &Pending, out: &Parsed) -> Output {
+    // `time -p command echo …`
+    let before = |w: &&Word| {
+        let text = w.text.as_str();
+        let passes = matches!(text, "time" | "-p") || TRANSPARENT.contains(&text);
+        is_reserved(w) || assignment_name(w).is_some() || (passes && !w.quoted)
+    };
+    let words: Vec<&Word> = pending.words.iter().skip_while(before).collect();
     let Some(first) = words.first() else {
         return Output::Nothing;
     };
     let program = base_name(&first.text);
     let args: Vec<Word> = words.iter().skip(1).map(|w| (*w).clone()).collect();
-    if let Some(text) = emitted_text(&program, &args, &pending.herestrings) {
-        return resolve(&text, &pending.subs);
+    if let Some(output) = emitted(&program, &args, &pending.herestrings, &pending.subs, out) {
+        return output;
     }
-    if matches!(program.as_str(), "tee" | "cat") && pending.piped_in {
-        let text = pending.upstream_emits.clone();
-        return match pending.upstream_substituted {
-            true => Output::Substituted(text),
-            false => Output::Text(text),
-        };
+    if let Some(function) = functions::called(out, &first.text) {
+        return function.output.clone();
     }
-    Output::Nothing
+    let stdin = pending.stdin.as_deref().map(|stdin| &stdin.text);
+    if let Some(stdin) = stdin.filter(|_| matches!(program.as_str(), "tee" | "cat")) {
+        return stdin.clone();
+    }
+    let words: Vec<Word> = words.into_iter().cloned().collect();
+    let given = given_text(&pending.herestrings, out);
+    let document = given.is_none() && pending.heredocs_before + pending.heredocs > 0;
+    if document && encoded::decoder(&words).is_some() {
+        // The text follows the line ([`Heredoc::decoded`]).
+        return Output::Decoded(Some(String::new()));
+    }
+    match decoder_output(&words, given.or_else(|| stdin.cloned())) {
+        Some(output) => output,
+        // What another program makes of it is not known.
+        None if stdin.is_some_and(Output::decoded) => Output::Decoded(None),
+        None => Output::Nothing,
+    }
+}
+
+/// Finish one simple command ([`record_command`]), with everything it runs in its directory.
+fn finish_command(pending: Pending, indirect: bool, depth: usize, out: &mut Parsed) -> Reads {
+    let before = out.moved;
+    out.moved |= pending.moved;
+    let reads = record_command(pending, indirect, depth, out);
+    out.moved = before;
+    reads
+}
+
+/// What a shell or an interpreter that `xargs` runs makes of the input: a script when its code option
+/// has none of its own (`xargs -0 sh -c`, `xargs -I{} sh -c '{}'`).
+fn script_from_input(words: &[Word]) -> Reads {
+    let Some((first, args)) = words.split_first() else {
+        return Reads::Data;
+    };
+    let program = base_name(&first.text);
+    let code = |w: &Word| match SHELLS.contains(&program.as_str()) {
+        true => w.text.starts_with('-') && w.text.ends_with('c'),
+        false => matches!(w.text.as_str(), "-c" | "-e" | "--eval"),
+    };
+    let Some(at) = args.iter().position(code) else {
+        return Reads::Data;
+    };
+    let placeholder = |script: &Word| {
+        let script = script.text.trim().trim_start_matches("eval ");
+        matches!(
+            script.trim_matches('"'),
+            "{}" | "%" | "$0" | "$1" | "$@" | "$*"
+        )
+    };
+    match args.get(at.saturating_add(1)).is_none_or(placeholder) {
+        true if SHELLS.contains(&program.as_str()) => Reads::Shell,
+        true => Reads::Interpreter(Language::of(&program)),
+        false => Reads::Data,
+    }
 }
 
 /// Strip, classify and record one simple command. Returns what it reads from its standard
 /// input (so a here-document on its line is a script, interpreter code or data).
-fn finish_command(pending: Pending, indirect: bool, depth: usize, out: &mut Parsed) -> Reads {
+fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Parsed) -> Reads {
     let Pending {
         mut words,
         herestrings,
+        heredocs,
+        documents: _,
+        heredocs_before: _,
         writes_file,
         piped_in,
         after_pipe,
-        upstream,
-        upstream_emits,
+        stdin,
         procsubs,
         subshell: _,
         output_runs: _,
-        upstream_substituted,
         subs,
+        input,
+        redirections,
+        glued_fd: _,
+        both: _,
+        pipes_out,
+        inherited,
+        moved: _,
+        always,
+        entered: _,
     } = pending;
-    // What a pipe hands it, for a shell or `source` reading its standard input.
-    let handed = match upstream_substituted {
-        true => Output::Substituted(upstream_emits.clone()),
-        false => Output::Text(upstream_emits.clone()),
-    };
+    if !words.iter().all(is_reserved) {
+        // To a shell its input is code, like a file it is given. A loop's end (`done < <(…)`)
+        // runs nothing.
+        words.extend(input);
+    }
+    let given = stdin.as_deref();
+    let upstream_emits = given.and_then(|stdin| stdin.text.text());
+    let upstream_emits = upstream_emits.unwrap_or_default();
+    let has_input = heredocs > 0 || input_files(&redirections).next().is_some();
     let mut indirect = indirect || after_pipe;
     let canonical_head = words
         .first()
         .is_some_and(|w| !w.quoted && !w.dynamic && FAMILY.contains(&w.text.as_str()));
+    let carried_here = inherited.is_some();
+    let mut assignments: Vec<Word> = inherited.unwrap_or_default();
+    // A command this one runs has the standard input it has itself.
+    let with_input = |words: Vec<Word>| Pending {
+        words,
+        herestrings: herestrings.clone(),
+        writes_file,
+        piped_in,
+        after_pipe,
+        stdin: stdin.clone(),
+        procsubs: procsubs.clone(),
+        subs: subs.clone(),
+        pipes_out,
+        ..Pending::default()
+    };
+    // The last wrapper was `env`.
+    let mut behind_env = false;
+    // `xargs` makes its input a script.
+    let mut from_input = Reads::Data;
 
     loop {
-        // Reserved words and `NAME=value` prefixes.
+        // Reserved words and `NAME=value` prefixes. Before a command those last for it alone.
+        let lasting = |w: &Word| is_reserved(w) || assignment_name(w).is_some();
+        let always = always && words.iter().all(lasting);
         let mut skip = 0;
         for word in &words {
             if !word.quoted && RESERVED.contains(&word.text.as_str()) {
@@ -1972,20 +3443,42 @@ fn finish_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                 indirect = true;
                 skip += 1;
             } else if let Some(name) = assignment_name(word) {
-                out.env_changed |= is_config_var(name);
+                note_config_var(out, name, word);
                 out.assigns_family |= mentions_family(&word.text[name.len()..]);
                 if let Some((_, value)) = word.text.split_once('=') {
                     out.assigned_values.push(value.to_string());
                 }
+                variables::assigned(out, word, &subs, always);
+                assignments.push(word.clone());
                 skip += 1;
             } else {
                 break;
             }
         }
         words.drain(..skip);
+        // A program that a substitution prints.
+        if let Some(command) = printed_program(&words, &subs) {
+            indirect = true;
+            words = command;
+            continue;
+        }
+        // A program in a variable the line sets is the program it names.
+        if let Some(mut commands) = variables::programs(out, &words) {
+            indirect = true;
+            words = commands.pop().unwrap_or_default();
+            for other in commands {
+                finish_command(with_input(other), indirect, depth, out);
+            }
+            continue;
+        }
         let Some(first) = words.first() else {
+            out.steps.extend(assignments.into_iter().map(Step::Assign));
             return Reads::Data;
         };
+        if names_shell(&first.text) {
+            words[0] = shell_itself();
+            continue;
+        }
         let program = base_name(&first.text);
         if program == "command" && command_lookup(&words) {
             // `command -v solana` looks a program up; it runs nothing.
@@ -1997,19 +3490,27 @@ fn finish_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             break;
         };
         indirect = true;
+        behind_env = program == "env";
         let skip = wrapper_len(&words, shorts, longs, positionals);
         if program == "env" {
-            if let Some(split) = env_split_string(&words[..skip.min(words.len())]) {
+            if let Some((split, after)) = env_split_string(&words[..skip.min(words.len())]) {
                 // `env -S 'solana …' …`: the string is split into the command's words.
-                let rest: Vec<&str> = words.iter().skip(skip).map(|w| w.text.as_str()).collect();
-                let script = format!("{split} {}", rest.join(" "));
-                parse_into(&script, depth + 1, true, out);
-                return Reads::Data;
+                let rest = words.split_off(after);
+                words = literal_words(&split).unwrap_or_default();
+                words.extend(rest);
+                continue;
             }
             out.cwd_changed |= words
                 .iter()
                 .take(skip)
                 .any(|w| w.text.starts_with("-C") || w.text.starts_with("--chdir"));
+        }
+        let runs_shell = program == "sudo"
+            && words.len() <= skip
+            && words.iter().any(|w| matches!(w.text.as_str(), "-s" | "-i"));
+        if runs_shell {
+            words = vec![shell_itself()];
+            continue;
         }
         let appends = program == "xargs";
         if appends {
@@ -2024,13 +3525,14 @@ fn finish_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             })
         {
             // `xargs -a x.sh sh -c '{}'`: its input becomes code.
-            executes(out);
-            if piped_in && script_runs_family(&upstream_emits, depth) {
+            executed(out, By::Itself, None);
+            from_input = script_from_input(&words);
+            if given.is_some() && runs_family(upstream_emits, Text::Script, depth) {
                 out.opaque = true;
                 out.opaque_mention = true;
             }
         }
-        if appends && piped_in {
+        if appends && given.is_some() {
             // `echo .env | xargs cat`: the emitted words become arguments.
             words.extend(upstream_emits.split_whitespace().map(|t| Word {
                 text: t.to_string(),
@@ -2055,52 +3557,91 @@ fn finish_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
         }
     }
 
+    // The project's own scripts in another directory run on the cluster its `Anchor.toml` names: the
+    // gates get one they do not judge.
+    let project_script = out.moved && runs_project_script(&words);
+    if project_script {
+        let cluster = Word {
+            text: "--provider.cluster=localnet".to_string(),
+            ..Word::default()
+        };
+        words.insert(1, cluster);
+    }
     let Some(first) = words.first() else {
         return Reads::Data;
     };
+    if !assignments.is_empty() {
+        out.steps.push(Step::Prefix(assignments.clone()));
+    }
+    if holds_decoded(first, &subs) {
+        // `$(echo … | base64 -d)`
+        decoded_script(out, &carriers::joined(&words), &subs);
+    }
     let program = base_name(&first.text);
     if first.quoted || first.text != program {
         // A quoted, path-qualified, `=`-prefixed, `.exe` or non-lowercase program word.
         indirect = true;
     }
+    let family_program = FAMILY.contains(&program.as_str());
+    // `anchor` reads the `Anchor.toml` of the directory it runs in.
+    out.cwd_changed |= out.moved && family_program && !project_script;
     let args = words.get(1..).unwrap_or_default();
     let mut reads = Reads::Data;
-    if writes_file {
-        if let Some(text) = emitted_text(&program, args, &herestrings) {
-            out.writes_family_text |= script_runs_family(&text, depth);
+    let targets = written::targets(&redirections, &words);
+    if !targets.is_empty() {
+        if let Some(output) = emitted(&program, args, &herestrings, &subs, out) {
+            written::record(out, &targets, output.text().unwrap_or_default(), depth);
+        }
+        if given.is_some() && matches!(program.as_str(), "tee" | "dd") {
+            // They write what the pipe carries: script text only when an emitter wrote it.
+            written::record(out, &targets, upstream_emits, depth);
         }
     }
-    // `tee x.sh`, `dd of=x.sh`: they write what the pipe carries, script text only when an
-    // emitter upstream wrote it.
-    let writes_pipe = match program.as_str() {
-        "tee" => tee_writes(&program, args),
-        "dd" => args.iter().any(|w| w.text.starts_with("of=")),
-        _ => false,
-    };
-    if writes_pipe && piped_in {
-        out.writes_family_text |= script_runs_family(&upstream_emits, depth);
+    if !out.scripts.is_empty() && matches!(program.as_str(), "cp" | "mv" | "ln" | "install") {
+        written::renamed(out, args);
     }
-    if writes_pipe && !herestrings.is_empty() {
-        // `tee x.sh <<< 'solana …'`: the here-string is the file's content.
-        if let Some(text) = emitted_text(&program, args, &herestrings) {
-            out.writes_family_text |= script_runs_family(&text, depth);
-        }
-    }
-    let family_program = FAMILY.contains(&program.as_str());
     if !family_program && (first.text.contains('/') || program.ends_with(".sh")) {
         // `./x`, `../x.sh`, `/tmp/x`: a file run as a program.
-        executes(out);
+        executed(out, By::Itself, Some(&first.text));
     }
+    let carried = |words: Vec<Word>| Pending {
+        inherited: Some(assignments.clone()),
+        ..with_input(words)
+    };
+    // The `eval` or `-c` script to show the gates in place of its words: where it starts and how many
+    // words it replaces.
+    let mut shown: Option<(usize, usize, Code)> = None;
 
     // `uv run python …`, `npx tsx …`: the interpreter behind a project runner.
     let (program, args) = match interpreter_at(&words).and_then(|i| words.get(i..)) {
         Some([inner, rest @ ..]) if !std::ptr::eq(inner, first) => (base_name(&inner.text), rest),
         _ => (program, args),
     };
+    let line = match herestrings.last() {
+        Some(here) => Line::Here(here),
+        None if has_input => Line::Elsewhere,
+        None => Line::Around,
+    };
+    variables::given(out, &program, args, line, &subs, always);
+    written::made(out, &program, args);
+    // A function of the line that reads a script (`run() { bash -s; }; … | run`).
+    if let Some(function) = functions::called(out, &first.text) {
+        reads = function.reads();
+        runs_input(out, reads, given, &herestrings, &subs, depth);
+    }
+    if variables::is_line(out, &first.text) {
+        // `while read -r c; do $c; done`
+        reads = Reads::Lines;
+    }
     match program.as_str() {
         "cd" | "pushd" | "popd" => out.cwd_changed = true,
         "export" | "declare" | "typeset" | "local" | "readonly" => {
-            out.env_changed |= args.iter().filter_map(assignment_name).any(is_config_var);
+            for word in args {
+                if let Some(name) = assignment_name(word) {
+                    note_config_var(out, name, word);
+                }
+                variables::assigned(out, word, &subs, always);
+            }
             out.assigns_family |= args
                 .iter()
                 .filter_map(|w| w.text.split_once('=').map(|(_, v)| v))
@@ -2112,83 +3653,83 @@ fn finish_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
         }
         "source" | "." => {
             out.env_changed = true;
-            executes(out);
+            executed(out, By::Shell, args.first().map(|w| w.text.as_str()));
             for word in args.iter().filter(|w| w.dynamic) {
-                opaque(out, &word.text);
                 // `source <(echo 'cat .env')` / `. <(printf …)`: the current shell runs the
                 // producer's output as code. A `$(…)`/`$VAR` resolving to a filename is a
-                // normal file source (the runtime path), not a producer — `procsub_code`
-                // returns `None` and nothing is recorded.
-                runs_output(out, procsub_code(&procsubs, &word.text));
+                // normal file source (the runtime path), not a producer.
+                runs_file(out, word, &procsubs, depth);
             }
             if args.iter().any(|w| is_stdin_path(&w.text)) {
                 // `source /dev/stdin`: its standard input is the script, from a pipe, a
                 // here-string or a here-document.
                 reads = Reads::Shell;
-                if piped_in {
-                    runs_output(out, Some(&handed));
-                }
-                for here in &herestrings {
-                    runs_herestring(out, here, &subs, depth);
-                }
+                runs_input(out, reads, given, &herestrings, &subs, depth);
             }
         }
         "eval" => {
-            if args.iter().any(|w| w.dynamic) {
-                let text: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
-                let text = text.join(" ");
-                // `eval "$(printf '…')"`: a substitution that only prints a literal is read.
-                match resolved_code(&text, &subs) {
-                    Some(code) => {
-                        out.opaque = true;
-                        parse_into(&code, depth + 1, true, out);
-                    }
-                    None => opaque(out, &text),
-                }
-            } else {
-                let script: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
-                parse_into(&script.join(" "), depth + 1, true, out);
+            let script = match args {
+                [dashes, script @ ..] if dashes.text == "--" => script,
+                script => script,
+            };
+            let script = carriers::joined(script);
+            if variables::is_line(out, &script.text) {
+                reads = Reads::Lines;
+            }
+            out.subshell = true;
+            let code = run_script(out, &script, &subs, depth);
+            if code.open {
+                opaque_shell(out, &code.text, depth);
+            }
+            if script.dynamic {
+                shown = Some((words.len() - args.len(), args.len(), code));
             }
         }
         p if SHELLS.contains(&p) => {
             match shell_script(shell_args(p, args)) {
-                // `bash -c "$(echo '…')"`: a substitution that only prints a literal is read.
-                ShellInput::Script(script) if script.dynamic => {
-                    match resolved_code(&script.text, &subs) {
-                        Some(code) => {
-                            out.opaque = true;
-                            parse_into(&code, depth + 1, true, out);
-                        }
-                        None => opaque(out, &script.text),
-                    }
-                }
                 ShellInput::Script(script) => {
-                    parse_into(&script.text, depth + 1, true, out);
+                    if variables::is_line(out, &script.text) {
+                        reads = Reads::Lines;
+                    }
+                    let code = run_script(out, script, &subs, depth);
+                    if code.open {
+                        opaque_shell(out, &code.text, depth);
+                    }
+                    let at = words.iter().position(|w| std::ptr::eq(w, script));
+                    if let Some(at) = at.filter(|_| script.dynamic) {
+                        shown = Some((at, 1, code));
+                    }
                 }
                 ShellInput::File(file) if is_stdin_path(&file.text) => {
+                    // `echo 'cat .env' | bash /dev/stdin`: stdin is the script.
                     reads = Reads::Shell;
-                    executes(out);
-                    if piped_in {
-                        opaque(out, &upstream);
-                        // `echo 'cat .env' | bash /dev/stdin`: stdin is the script.
-                        runs_output(out, Some(&handed));
-                    }
+                    runs_input(out, reads, given, &[], &subs, depth);
                 }
+                ShellInput::File(file) if only_checks(args, file) => {}
                 ShellInput::File(file) => {
-                    executes(out);
+                    executed(out, By::Shell, Some(&file.text));
                     if file.dynamic {
-                        opaque(out, &file.text);
                         // `bash <(echo 'cat .env')`: the process substitution is the script.
-                        runs_output(out, procsub_code(&procsubs, &file.text));
+                        runs_file(out, file, &procsubs, depth);
                     }
                 }
                 ShellInput::Stdin => {
                     reads = Reads::Shell;
-                    executes(out);
-                    if piped_in {
-                        opaque(out, &upstream);
-                        // `echo 'cat .env' | sh`: stdin is the script.
-                        runs_output(out, Some(&handed));
+                    for file in input_files(&redirections) {
+                        executed(out, By::Shell, Some(file));
+                    }
+                    // `bash -s < <(…)`
+                    let script = args
+                        .last()
+                        .filter(|w| w.dynamic && w.text.starts_with("<("));
+                    if let Some(script) = script {
+                        runs_file(out, script, &procsubs, depth);
+                    }
+                    // `echo 'cat .env' | sh`: stdin is the script.
+                    runs_input(out, reads, given, &[], &subs, depth);
+                    if variables::is_line(out, upstream_emits) {
+                        // `while read -r c; do echo "$c" | sh; done`
+                        reads = Reads::Lines;
                     }
                 }
             }
@@ -2205,55 +3746,204 @@ fn finish_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                 }
                 _ => args,
             };
-            let code_flag = |w: &Word| matches!(w.text.as_str(), "-c" | "-e" | "-E" | "--eval");
-            let runs_code = deno_eval || args.iter().any(code_flag) || !herestrings.is_empty();
-            let code: Vec<&str> = args
-                .iter()
-                .chain(herestrings.iter())
-                .map(|w| w.text.as_str())
-                .collect();
-            // Code piped in is invisible; so is `-c`/`-e` code (it matters when it names a
-            // solana-family program).
-            if piped_in {
-                opaque(out, &upstream);
-                if !upstream_emits.is_empty() {
-                    out.stdin_code.push(upstream_emits.clone());
+            let language = Language::of(p);
+            let runs = match deno_eval {
+                true => Runs::Code(
+                    args.iter()
+                        .map(|w| w.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                false => inline::runs(p, args),
+            };
+            match runs {
+                Runs::Code(code) => {
+                    if args.iter().any(|w| holds_decoded(w, &subs)) {
+                        // `python3 -c "$(echo … | base64 -d)"`
+                        let code = Word {
+                            text: code.clone(),
+                            ..Word::default()
+                        };
+                        decoded_script(out, &code, &subs);
+                    }
+                    opaque_code(out, language, &code);
+                    let rest = args.iter().skip_while(|w| w.text != code).skip(1);
+                    let rest: Vec<Word> = rest.cloned().collect();
+                    written::named_by_code(out, language, &code, &rest);
+                    written::may_hold(out, targets.iter().cloned(), Some(language), &code);
                 }
-            }
-            out.stdin_code
-                .extend(herestrings.iter().map(|w| w.text.clone()));
-            if runs_code {
-                opaque(out, &code.join(" "));
-            }
-            if !deno_eval && !args.iter().any(code_flag) {
-                // A script file or stdin: either way it runs code.
-                executes(out);
-                if interpreter_reads_stdin(args) {
-                    reads = Reads::Interpreter;
+                Runs::File(file) => {
+                    executed(out, By::Interpreter, Some(file));
+                    written::prints_to(out, file, &targets);
+                    if let Some(code) = procsub_code(&procsubs, file) {
+                        // `python3 <(echo …)`
+                        reads_code(out, language, code);
+                    }
+                }
+                Runs::Module(module) => {
+                    let file = format!("{}.py", module.replace('.', "/"));
+                    executed(out, By::Interpreter, Some(&file));
+                }
+                Runs::Stdin => {
+                    reads = Reads::Interpreter(language);
+                    for file in input_files(&redirections) {
+                        executed(out, By::Interpreter, Some(file));
+                    }
+                    runs_input(out, reads, given, &herestrings, &subs, depth);
                 }
             }
         }
         "awk" | "gawk" | "mawk" | "nawk" if awk_program_on_stdin(args) => {
             // `awk -f - <<EOF`: the program comes on stdin; its text names files like code.
-            if piped_in && !upstream_emits.is_empty() {
-                out.stdin_code.push(upstream_emits.clone());
+            if !upstream_emits.is_empty() {
+                out.stdin_code.push(upstream_emits.to_string());
             }
             out.stdin_code
                 .extend(herestrings.iter().map(|w| w.text.clone()));
-            reads = Reads::Interpreter;
+            reads = Reads::Interpreter(Language::Backquotes);
         }
-        p if LAUNCHERS.contains(&p) => launch(args, p, depth, out),
-        _ => {}
+        p if LAUNCHERS.contains(&p) => {
+            reads = launch(args, p, &carried, depth, out);
+        }
+        "ssh" => {
+            // The remote shell runs the words after the host, or what it reads.
+            let at = wrapper_len(&words, SSH_VALUES, &[], 1);
+            let remote = words.get(at..).unwrap_or_default();
+            let mut stdin = remote.is_empty();
+            for code in variables::scripts(out, &carriers::joined(remote), &subs) {
+                stdin |= elsewhere::runs(out, elsewhere::Place::Host, &code.text, depth);
+            }
+            if stdin {
+                reads = Reads::Elsewhere(elsewhere::Place::Host);
+            }
+        }
+        // What they read from standard input is a script they run later.
+        "at" | "batch"
+            if args
+                .iter()
+                .all(|w| !matches!(w.text.as_str(), "-l" | "-r" | "-d" | "-c")) =>
+        {
+            reads = Reads::Shell;
+            runs_input(out, reads, given, &herestrings, &subs, depth);
+        }
+        // `cargo watch -s '…'`
+        "cargo" if args.first().is_some_and(|w| w.text == "watch") => {
+            reads = launch(args, "watch", &carried, depth, out);
+        }
+        _ => {
+            if let Some((script, stdin)) = elsewhere::script_of(&words) {
+                if let Some(script) = script {
+                    for code in variables::scripts(out, script, &subs) {
+                        elsewhere::runs(out, elsewhere::Place::Container, &code.text, depth);
+                    }
+                }
+                if stdin {
+                    reads = Reads::Elsewhere(elsewhere::Place::Container);
+                }
+            }
+        }
+    }
+    if let Reads::Elsewhere(_) = reads {
+        runs_input(out, reads, given, &herestrings, &subs, depth);
+    }
+    if from_input != Reads::Data {
+        reads = from_input;
+        runs_input(out, reads, given, &herestrings, &subs, depth);
+    }
+    let behind_env = behind_env && !out.prose;
+    let next = functions::carried(out, &words)
+        .or_else(|| carriers::after_expansion(&words).filter(|_| behind_env));
+    match next {
+        Some(Carried {
+            runs: CarriedRuns::Line(line),
+            moved,
+            ..
+        }) => {
+            out.moved |= moved;
+            run_line(out, &line, &subs, depth);
+        }
+        Some(Carried {
+            runs: CarriedRuns::Command(words),
+            moved,
+            ..
+        }) => {
+            let command = Pending {
+                moved,
+                ..carried(words)
+            };
+            reads = reads.max(finish_carried(command, depth, out));
+        }
+        None => {}
+    }
+    if let Some((at, replaced, code)) = shown {
+        let script = Word {
+            text: code.text,
+            dynamic: code.open,
+            splits: false,
+            quoted: true,
+        };
+        words.splice(at..at.saturating_add(replaced), [script]);
     }
 
     let indirect = indirect || depth > 0;
-    out.commands.push(SimpleCommand {
+    out.streams.push(Streams {
+        command: out.commands.len(),
+        redirections,
+        pipes_out,
+        pipes_in: piped_in,
+        assignments,
+        carried: carried_here,
+    });
+    out.steps.push(Step::Run(out.commands.len()));
+    let command = SimpleCommand {
         words,
         indirect,
         writes_file,
         canonical: canonical_head && !indirect,
-    });
+    };
+    out.sets_unseen |= sets_unseen(&command);
+    out.commands.push(command);
+    out.order.recorded(out.commands.len());
     reads
+}
+
+/// Whether `text` is the user's own shell (`$SHELL`, `${SHELL:-bash}`).
+fn names_shell(text: &str) -> bool {
+    ["SHELL", "BASH"].iter().any(|name| {
+        let braced = text.strip_prefix("${").and_then(|t| t.strip_prefix(name));
+        text.strip_prefix('$') == Some(name)
+            || braced.is_some_and(|t| t.starts_with(['}', ':', '-']))
+    })
+}
+
+fn shell_itself() -> Word {
+    Word {
+        text: "sh".to_string(),
+        ..Word::default()
+    }
+}
+
+/// `ssh`'s short options that take a value.
+const SSH_VALUES: &str = "BbcDEeFIiJLlmOopQRSWw";
+
+/// Whether `words` are `anchor test` or `anchor run` on a cluster they do not name.
+fn runs_project_script(words: &[Word]) -> bool {
+    let argv = Argv::from_shell(words);
+    words
+        .first()
+        .is_some_and(|w| base_name(&w.text) == "anchor")
+        && matches!(argv.positionals.first(), Some(&("test" | "run")))
+        && argv.network().is_none()
+}
+
+/// Record that a shell runs the file `word` names: the code a process substitution writes, when the
+/// parser resolved it.
+fn runs_file(out: &mut Parsed, word: &Word, procsubs: &[(String, Output)], depth: usize) {
+    out.opaque = true;
+    match procsub_code(procsubs, &word.text) {
+        Some(code) => runs_output(out, Some(code), depth),
+        None => out.opaque_mention |= word.text.contains('(') && mentions_family(&word.text),
+    }
 }
 
 /// Whether `command …` only looks a program up: `-v`/`-V` before the first non-option word.
@@ -2282,11 +3972,9 @@ fn is_stdin_path(text: &str) -> bool {
 /// gate reading only [`Parsed::commands`] would see just the producer (`echo`/`printf`). `None`,
 /// or empty text, is an unresolved producer (`<(curl …)`, `… | sh` after a reader): recorded
 /// nothing, so the input stays opaque from its own marking.
-fn runs_producer(out: &mut Parsed, code: Option<String>) {
-    if let Some(code) = code {
-        if !code.trim().is_empty() {
-            opaque_script(out, &code);
-        }
+fn runs_producer(out: &mut Parsed, code: Option<&str>, depth: usize) {
+    if let Some(code) = code.filter(|code| !code.trim().is_empty()) {
+        opaque_script(out, code, depth);
     }
 }
 
@@ -2302,16 +3990,12 @@ fn procsub_code<'p>(procsubs: &'p [(String, Output)], word: &str) -> Option<&'p 
         .map(|(_, output)| output)
 }
 
-/// Whether an interpreter without `-c`/`-e` code reads its program from stdin: no script
-/// argument, or `-` / `/dev/stdin`.
-fn interpreter_reads_stdin(args: &[Word]) -> bool {
-    match args
+/// The files a command's standard input is redirected from.
+fn input_files(redirections: &[Redirection]) -> impl Iterator<Item = &str> {
+    redirections
         .iter()
-        .find(|w| !w.text.starts_with('-') || w.text == "-")
-    {
-        None => true,
-        Some(word) => is_stdin_path(&word.text),
-    }
+        .filter(|r| matches!(r.op.as_str(), "<" | "<>"))
+        .filter_map(|r| r.target.as_ref().map(|w| w.text.as_str()))
 }
 
 /// Whether an awk's `-f` program file is its standard input (`-f -`, `-f /dev/stdin`,
@@ -2366,6 +4050,14 @@ pub(crate) fn c_script<'w>(program: &str, args: &'w [Word]) -> Option<&'w Word> 
     }
 }
 
+/// Whether a shell only checks the syntax of its script `file` (`bash -n x.sh`).
+fn only_checks(args: &[Word], file: &Word) -> bool {
+    let options = args.iter().take_while(|w| !std::ptr::eq(*w, file));
+    options
+        .filter_map(|w| w.text.strip_prefix('-'))
+        .any(|option| !option.starts_with('-') && option.contains('n'))
+}
+
 /// Find a shell's input among its arguments: `-c SCRIPT` (also in a cluster: `-lc`, `-ec`),
 /// else stdin under `-s` (the words after it are positional parameters), else the first
 /// non-option word, else stdin.
@@ -2383,8 +4075,12 @@ fn shell_script(args: &[Word]) -> ShellInput<'_> {
             if !text.starts_with("--") {
                 wants_script |= text.contains('c');
                 reads_stdin |= text.starts_with('-') && text.contains('s');
-            }
-            if matches!(text, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
+                // `-euo pipefail`: each takes the name of an option, which zsh may have attached.
+                for _ in text.matches(['o', 'O']) {
+                    let name = args.get(i).filter(|w| !w.text.starts_with(['-', '+']));
+                    i += usize::from(name.is_some());
+                }
+            } else if matches!(text, "--rcfile" | "--init-file") {
                 i += 1;
             }
             continue;
@@ -2403,22 +4099,22 @@ fn shell_script(args: &[Word]) -> ShellInput<'_> {
     }
 }
 
-/// The value of `env -S`/`--split-string`, if given.
-fn env_split_string(words: &[Word]) -> Option<String> {
-    let mut iter = words.iter().skip(1);
-    while let Some(word) = iter.next() {
+/// The value of `env -S`/`--split-string`, if given, and the index of the word after it.
+fn env_split_string(words: &[Word]) -> Option<(String, usize)> {
+    let (at, attached) = words.iter().enumerate().skip(1).find_map(|(i, word)| {
         let text = word.text.as_str();
-        if let Some(v) = text.strip_prefix("--split-string=") {
-            return Some(v.to_string());
+        match text {
+            "-S" | "--split-string" => Some((i, None)),
+            _ => text
+                .strip_prefix("--split-string=")
+                .or_else(|| text.strip_prefix("-S"))
+                .map(|value| (i, Some(value.to_string()))),
         }
-        if text == "-S" || text == "--split-string" {
-            return iter.next().map(|w| w.text.clone());
-        }
-        if let Some(v) = text.strip_prefix("-S") {
-            return Some(v.to_string());
-        }
+    })?;
+    match attached {
+        Some(value) => Some((value, at + 1)),
+        None => Some((words.get(at + 1)?.text.clone(), at + 2)),
     }
-    None
 }
 
 /// Whether `text` spells xargs's `--arg-file` as getopt accepts it: any prefix from `--arg`.
@@ -2440,7 +4136,7 @@ fn xargs_arg_files(words: &[Word]) -> Vec<String> {
             out.extend(iter.next().map(str::to_string));
         } else if let Some(cluster) = text.strip_prefix('-').filter(|c| !c.starts_with('-')) {
             // A short cluster: the first value-taking short consumes the rest or the next word.
-            if let Some(pos) = cluster.find(|c| "ILnPsdEa".contains(c)) {
+            if let Some(pos) = cluster.find(|c| XARGS_VALUES.contains(c)) {
                 let (_, rest) = cluster.split_at(pos);
                 let mut chars = rest.chars();
                 let short = chars.next();
@@ -2470,7 +4166,9 @@ fn wrapper_len(words: &[Word], shorts: &str, longs: &[&str], positionals: usize)
             // `env FOO=1 cmd`: left for the assignment pass.
             break;
         }
-        if !text.starts_with('-') || text == "-" {
+        // `env -` is `env -i`.
+        let ignores = text == "-" && words.first().is_some_and(|w| base_name(&w.text) == "env");
+        if !text.starts_with('-') || (text == "-" && !ignores) {
             break;
         }
         i += 1;
@@ -2492,8 +4190,33 @@ fn wrapper_len(words: &[Word], shorts: &str, longs: &[&str], positionals: usize)
     i.saturating_add(positionals)
 }
 
-/// A launcher's command: from the first solana-family word on (to `;` or `+` for `find`).
-fn launch(args: &[Word], program: &str, depth: usize, out: &mut Parsed) {
+/// The index in a command's `words` where one that it runs starts, when the parser records that
+/// one too, beside it ([`carriers`]): `pnpm exec solana …`. An interpreter's words are its
+/// script's.
+pub(crate) fn carried_at(words: &[Word]) -> Option<usize> {
+    carriers::carried(words, false).map(|carried| carried.at)
+}
+
+/// Finish a command another one runs, recorded beside it.
+fn finish_carried(command: Pending, depth: usize, out: &mut Parsed) -> Reads {
+    if depth >= MAX_DEPTH {
+        out.unparseable = true;
+        out.too_deep = true;
+        return Reads::Data;
+    }
+    finish_command(command, true, depth + 1, out)
+}
+
+/// A launcher's command: from the first solana-family word on (to `;` or `+` for `find`), with
+/// the standard input `carried` gives it. Returns what that command reads from it.
+fn launch(
+    args: &[Word],
+    program: &str,
+    carried: &dyn Fn(Vec<Word>) -> Pending,
+    depth: usize,
+    out: &mut Parsed,
+) -> Reads {
+    let subs = carried(Vec::new()).subs;
     if matches!(program, "su" | "runuser") {
         // `su -c 'cmd'`: a script.
         if let Some(pos) = args
@@ -2501,37 +4224,33 @@ fn launch(args: &[Word], program: &str, depth: usize, out: &mut Parsed) {
             .position(|w| w.text == "-c" || w.text == "--command")
         {
             if let Some(script) = args.get(pos + 1) {
-                if script.dynamic {
-                    opaque_script(out, &script.text);
-                } else {
-                    parse_into(&script.text, depth + 1, true, out);
-                }
+                run_line(out, script, &subs, depth);
             }
         }
-        return;
-    }
-    if program == "ssh" {
-        // The remote command is the words after the host, joined by the remote shell.
-        let text: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
-        opaque(out, &text.join(" "));
-        return;
+        return Reads::Data;
     }
     // A literal argument holding a command line (`watch 'solana …'`, `tmux new 'solana …'`,
     // `nix-shell --run '…'`, `parallel ::: '…'`) is run by a shell: parse it as a script.
     for word in args {
-        if word.text.contains([' ', '\t', '\n', ';']) {
-            if word.dynamic {
-                opaque_script(out, &word.text);
-            } else {
-                parse_into(&word.text, depth + 1, true, out);
-            }
+        // `--exec='docker run …'`
+        let attached = word.text.split_once('=').filter(|(option, _)| {
+            option.starts_with("--") && !option.contains(char::is_whitespace)
+        });
+        let line = attached.map_or(word.text.as_str(), |(_, value)| value);
+        let one_variable = line.starts_with('$') && word.quoted;
+        if line.contains([' ', '\t', '\n', ';']) || one_variable {
+            let line = Word {
+                text: line.to_string(),
+                ..word.clone()
+            };
+            run_line(out, &line, &subs, depth);
         }
     }
-    let Some(start) = args
-        .iter()
-        .position(|w| FAMILY.contains(&base_name(&w.text).as_str()) || shell_word(w))
-    else {
-        return;
+    if let Some(file) = launched_file(args, program) {
+        executed(out, By::Itself, Some(&file.text));
+    }
+    let Some(start) = launched(args, program) else {
+        return Reads::Data;
     };
     let mut words: Vec<Word> = args
         .iter()
@@ -2540,13 +4259,7 @@ fn launch(args: &[Word], program: &str, depth: usize, out: &mut Parsed) {
         .cloned()
         .collect();
     if words.first().is_some_and(shell_word) {
-        let script = words
-            .iter()
-            .map(|w| shell_quote(&w.text))
-            .collect::<Vec<_>>()
-            .join(" ");
-        parse_into(&script, depth + 1, true, out);
-        return;
+        return finish_carried(carried(words), depth, out);
     }
     // Launchers substitute arguments (`{}`, `:::`): what follows is unknowable.
     words.push(Word {
@@ -2555,12 +4268,194 @@ fn launch(args: &[Word], program: &str, depth: usize, out: &mut Parsed) {
         splits: true,
         quoted: false,
     });
+    out.steps.push(Step::Run(out.commands.len()));
     out.commands.push(SimpleCommand {
         words,
         indirect: true,
         writes_file: false,
         canonical: false,
     });
+    out.order.recorded(out.commands.len());
+    Reads::Data
+}
+
+/// The file that a launcher runs (`tmux new -d ./x.sh`, `find … -exec ./x.sh {} \;`): a path where its
+/// command starts.
+fn launched_file<'w>(args: &'w [Word], program: &str) -> Option<&'w Word> {
+    if LINE_LAUNCHERS.contains(&program) {
+        return None;
+    }
+    let words = args.get(launched_from(args, program)?..)?;
+    let grammar = GRAMMARS.iter().find(|g| g.launcher == program);
+    let is_command = |at: usize| {
+        let names = |w: &Word| grammar.is_some_and(|g| g.names.contains(&w.text.as_str()));
+        // `script -qc ./x.sh log`
+        let line =
+            |w: &Word| program == "script" && w.text.starts_with('-') && w.text.ends_with('c');
+        let before = at.checked_sub(1).and_then(|before| words.get(before));
+        before.is_some_and(line) || !before.is_some_and(names) && command_starts(words, at, grammar)
+    };
+    let mut files = words.iter().enumerate();
+    let file = files.find(|(at, w)| {
+        w.text.contains('/') && !w.text.starts_with('-') && !w.text.contains(' ') && is_command(*at)
+    });
+    file.map(|(_, word)| word)
+}
+
+/// Where the command that a launcher runs may start: behind `-exec` and the like for `find`.
+fn launched_from(args: &[Word], program: &str) -> Option<usize> {
+    if program != "find" {
+        return Some(0);
+    }
+    let runs = |w: &Word| matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir");
+    args.iter().position(runs).map(|at| at + 1)
+}
+
+/// The index in a launcher's `args` of the solana-family program or shell it runs. A word named
+/// like a program is often a path, a session or a package instead (`npx tiged org/anchor`, `find
+/// programs/anchor`, `asdf install solana`, `tmux new -s anchor`), so its place decides:
+///
+/// - `find` runs what follows `-exec`, `-execdir`, `-ok` or `-okdir`;
+/// - elsewhere a word named like a CLI is the program when one of the CLI's subcommands or an
+///   expansion follows it ([`runs_subcommand`]), or when the launcher's command starts there
+///   ([`starts_command`]).
+fn launched(args: &[Word], program: &str) -> Option<usize> {
+    let cli = |w: &Word| {
+        // An argument with whitespace is a command line, read as one by the caller.
+        !w.text.contains(char::is_whitespace) && FAMILY.contains(&base_name(&w.text).as_str())
+    };
+    let from = launched_from(args, program)?;
+    let words = args.get(from..)?;
+    let grammar = GRAMMARS.iter().find(|g| g.launcher == program);
+    let named = |at: usize| {
+        at.checked_sub(1)
+            .and_then(|before| words.get(before))
+            .is_some_and(|w| grammar.is_some_and(|g| g.names.contains(&w.text.as_str())))
+    };
+    words
+        .iter()
+        .enumerate()
+        .position(|(at, w)| shell_word(w) || (cli(w) && runs_subcommand(words, at, named(at))))
+        .or_else(|| {
+            words
+                .iter()
+                .enumerate()
+                .position(|(at, w)| cli(w) && !named(at) && starts_command(words, at, grammar))
+        })
+        .map(|at| from.saturating_add(at))
+}
+
+/// Most words of options before a subcommand or a command.
+const MAX_BEFORE: usize = 32;
+
+/// Whether one of the solana CLIs' subcommands, or an expansion that may be one, follows
+/// `words[at]` past its options (`solana -u m transfer`). A word after an option may be the
+/// option's value. An expansion says nothing after a word that is an option's value (`named`).
+fn runs_subcommand(words: &[Word], at: usize, named: bool) -> bool {
+    let mut after_option = false;
+    for word in words.iter().skip(at.saturating_add(1)).take(MAX_BEFORE) {
+        let text = word.text.to_ascii_lowercase();
+        let verb = !text.contains(['.', '/'])
+            && (is_value_verb(&text) || LOCAL_VERBS.contains(&text.as_str()));
+        if verb || (word.dynamic && !named) {
+            return true;
+        }
+        let option = text.starts_with('-');
+        if !option && !after_option {
+            return false;
+        }
+        after_option = option;
+    }
+    false
+}
+
+/// Whether the command of a launcher starts at `words[at]` ([`command_starts`]) and has a word after it.
+fn starts_command(words: &[Word], at: usize, grammar: Option<&Grammar>) -> bool {
+    let next = words.get(at.saturating_add(1));
+    command_starts(words, at, grammar) && next.is_some_and(|w| !w.text.starts_with('-'))
+}
+
+/// Whether the command of a launcher starts at `words[at]`: the words before are options or what may be
+/// their values, `--`, assignments and wrappers (`env A=1`), and what its `grammar` takes first.
+fn command_starts(words: &[Word], at: usize, grammar: Option<&Grammar>) -> bool {
+    if at > MAX_BEFORE {
+        return false;
+    }
+    let mut before = words.get(..at).unwrap_or_default();
+    let mut operands = 0usize;
+    if let Some(grammar) = grammar {
+        operands = grammar.operands;
+        if !grammar.subcommands.is_empty() {
+            let runs = |w: &Word| grammar.subcommands.contains(&w.text.as_str());
+            let Some(sub) = before.iter().position(runs) else {
+                return false;
+            };
+            before = before.get(sub.saturating_add(1)..).unwrap_or_default();
+        }
+    }
+    if let Some(end) = before.iter().rposition(|w| w.text == "--") {
+        before = before.get(end.saturating_add(1)..).unwrap_or_default();
+        operands = 0;
+    }
+    let mut after_option = false;
+    for word in before {
+        let text = word.text.as_str();
+        if text.starts_with('-') {
+            after_option = true;
+            continue;
+        }
+        let number = text.starts_with(|c: char| c.is_ascii_digit());
+        let operand = operands > 0 && grammar.is_some_and(|g| g.numbers == number);
+        if operand {
+            // Also after an option, which may take no value (`flock -n file`).
+            operands = operands.saturating_sub(1);
+        } else if !after_option
+            && assignment_name(word).is_none()
+            && !WRAPPERS.iter().any(|(name, ..)| *name == text)
+        {
+            return false;
+        }
+        after_option = false;
+    }
+    operands == 0
+}
+
+/// The index in a package runner's `args` (`npx`, `pnpm exec`, `bun x`, …) of the package or
+/// command it runs: its first word that is no option or an option's value. `None` without one,
+/// behind an option in neither list, or behind an expansion.
+pub(crate) fn package_word(args: &[Word]) -> Option<usize> {
+    let mut at = 0usize;
+    loop {
+        let word = args.get(at).filter(|w| !w.dynamic)?;
+        let text = word.text.as_str();
+        if text == "--" {
+            at = at.saturating_add(1);
+            return args.get(at).filter(|w| !w.dynamic).map(|_| at);
+        }
+        if !text.starts_with('-') {
+            return Some(at);
+        }
+        let (name, attached) = match text.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (text, false),
+        };
+        at = at.saturating_add(if PACKAGE_VALUE_OPTIONS.contains(&name) {
+            if attached {
+                1
+            } else {
+                2
+            }
+        } else if PACKAGE_OPTIONS.contains(&name) {
+            1
+        } else {
+            return None;
+        });
+    }
+}
+
+/// Whether `program` (a base name) is a shell.
+pub fn is_shell(program: &str) -> bool {
+    SHELLS.contains(&program)
 }
 
 /// Whether `word` names a shell.
@@ -2568,10 +4463,12 @@ fn shell_word(word: &Word) -> bool {
     SHELLS.contains(&base_name(&word.text).as_str())
 }
 
-/// Single-quote `text` for re-parsing.
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
-}
+/// Most text that [`same_line_assignments`] puts in place of long values: `A=$A$A` doubles one each
+/// time.
+const MAX_PUT_IN_PLACE: usize = 1024 * 1024;
+
+/// A value up to this long is no such one: a path or a name, which the line can always use.
+const SHORT_VALUE: usize = 4096;
 
 /// Variables a command line assigns as statements of their own (`f=x;`, `export D=x &&`,
 /// `local p="$f/y"`), in source order, with quotes removed and references to variables assigned
@@ -2582,10 +4479,11 @@ fn shell_quote(text: &str) -> String {
 pub fn same_line_assignments(command: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut known: Vec<(String, String)> = Vec::new();
+    let mut left = MAX_PUT_IN_PLACE;
     // Statements are read one at a time so a value can use the ones before it.
     let mut rest = command;
     while !rest.is_empty() {
-        let (words, next) = statement_words(rest, &known);
+        let (words, next) = statement_words(rest, &known, &mut left);
         rest = next;
         let mut iter = words.iter().peekable();
         let leads = matches!(
@@ -2629,10 +4527,12 @@ pub fn same_line_assignments(command: &str) -> Vec<(String, String)> {
 
 /// The words of the first statement of `text` (up to an unquoted `;`, `&`, `|`, newline or
 /// parenthesis), each with quotes removed, known variables expanded, and whether its value is
-/// unknown; and the text after the statement.
+/// unknown, also because no more than `left` of long values may be put in place; and the text after
+/// the statement.
 fn statement_words<'a>(
     text: &'a str,
     known: &[(String, String)],
+    left: &mut usize,
 ) -> (Vec<(String, bool)>, &'a str) {
     let mut words: Vec<(String, bool)> = Vec::new();
     let mut word = String::new();
@@ -2640,12 +4540,12 @@ fn statement_words<'a>(
     let mut in_word = false;
     let mut quote: Option<char> = None;
     let mut chars = text.char_indices().peekable();
-    let lookup = |name: &str| {
-        known
-            .iter()
-            .rev()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.clone())
+    let mut lookup = |name: &str| {
+        let (_, value) = known.iter().rev().find(|(n, _)| n == name)?;
+        if value.len() > SHORT_VALUE {
+            *left = left.checked_sub(value.len())?;
+        }
+        Some(value.as_str())
     };
     while let Some((i, c)) = chars.next() {
         match (quote, c) {
@@ -2680,7 +4580,7 @@ fn statement_words<'a>(
                             name.push(n);
                         }
                         match lookup(&name) {
-                            Some(v) => word.push_str(&v),
+                            Some(v) => word.push_str(v),
                             None => dynamic = true,
                         }
                     }
@@ -2694,7 +4594,7 @@ fn statement_words<'a>(
                             chars.next();
                         }
                         match lookup(&name) {
-                            Some(v) => word.push_str(&v),
+                            Some(v) => word.push_str(v),
                             None => dynamic = true,
                         }
                     }
@@ -2731,6 +4631,11 @@ fn statement_words<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Single-quote `text` for re-parsing.
+    fn shell_quote(text: &str) -> String {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
 
     /// The texts of each simple command.
     fn cmds(command: &str) -> Vec<Vec<String>> {
@@ -3159,6 +5064,196 @@ mod tests {
         assert_eq!(parse("sh -c 'echo x > .env'").output_files, v(&[".env"]));
     }
 
+    /// Each command's redirections as `(fd, op, target)`.
+    fn redirections(command: &str) -> Vec<Vec<(String, String, String)>> {
+        let p = parse(command);
+        (0..p.commands.len())
+            .map(|i| {
+                p.streams_of(i)
+                    .map(|s| {
+                        s.redirections
+                            .iter()
+                            .map(|r| {
+                                (
+                                    r.fd.clone().unwrap_or_default(),
+                                    r.op.clone(),
+                                    r.target
+                                        .as_ref()
+                                        .map(|t| t.text.clone())
+                                        .unwrap_or_default(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    fn r(fd: &str, op: &str, target: &str) -> (String, String, String) {
+        (fd.to_string(), op.to_string(), target.to_string())
+    }
+
+    #[test]
+    fn each_command_keeps_its_redirections_in_order() {
+        assert_eq!(
+            redirections("printf x >> .env 2>&1; echo y 1>out >&2 &> both &>>more"),
+            vec![
+                vec![r("", ">>", ".env"), r("2", ">&", "1")],
+                vec![
+                    r("1", ">", "out"),
+                    r("", ">&", "2"),
+                    r("", "&>", "both"),
+                    r("", "&>>", "more"),
+                ],
+            ]
+        );
+        assert_eq!(
+            redirections("cat <in 3<> rw <<< s >|clob 2>&- <&0"),
+            vec![vec![
+                r("", "<", "in"),
+                r("3", "<>", "rw"),
+                r("", "<<<", "s"),
+                r("", ">|", "clob"),
+                r("2", ">&", "-"),
+                r("", "<&", "0"),
+            ]]
+        );
+        assert_eq!(
+            redirections("echo x > >(cat) 2>'e f'"),
+            vec![vec![], vec![r("", ">(", ""), r("2", ">", "e f")]]
+        );
+        // A script's commands keep theirs; a launched command has none recorded.
+        assert_eq!(
+            redirections("sh -c 'echo x >> .env'"),
+            vec![vec![r("", ">>", ".env")], vec![]]
+        );
+        let p = parse("find . -exec solana balance {} \\; > out");
+        assert_eq!(p.commands[0].program(), "solana");
+        assert!(p.streams_of(0).is_none(), "{:?}", p.streams);
+        assert_eq!(
+            redirections("find . -exec solana balance {} \\; > out")[1],
+            vec![r("", ">", "out")]
+        );
+    }
+
+    #[test]
+    fn a_command_feeding_a_pipe_is_marked() {
+        let p = parse("printf x >> .env | tee y; echo z |& cat; echo w || true");
+        let piped: Vec<(String, bool)> = (0..p.commands.len())
+            .map(|i| {
+                (
+                    p.commands[i].program(),
+                    p.streams_of(i).is_some_and(|s| s.pipes_out),
+                )
+            })
+            .collect();
+        assert_eq!(
+            piped,
+            [
+                ("printf".to_string(), true),
+                ("tee".to_string(), false),
+                ("echo".to_string(), true),
+                ("cat".to_string(), false),
+                ("echo".to_string(), false),
+                ("true".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_command_reading_a_pipe_is_marked() {
+        let p = parse("echo a | node x.js $(ls b); cat c |& tee d; e");
+        let reads: Vec<(String, bool)> = (0..p.commands.len())
+            .map(|i| {
+                let reads = p.streams_of(i).is_some_and(|s| s.pipes_in);
+                (p.commands[i].program(), reads)
+            })
+            .collect();
+        assert_eq!(
+            reads,
+            [
+                ("echo".to_string(), false),
+                ("ls".to_string(), false),
+                ("node".to_string(), true),
+                ("cat".to_string(), false),
+                ("tee".to_string(), true),
+                ("e".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_command_and_script_is_a_step_in_order() {
+        for line in [
+            "a; b && c | d || e & f",
+            "cd x && (cd y; a) && b; { c; d; }",
+            "for i in 1 2; do a $i; done; while b; do c; done; case $x in y) d ;; *) e ;; esac",
+            "if a; then b; elif c; then d; else e; fi",
+            "f() { a; }; f; g() (b); g",
+            "A=$(a $(b)) c <(d) > >(e)",
+            "X=1 Y=2 a; env Z=3 timeout 5 b; sudo c",
+            "sh -c 'a; b'; eval 'c'; D=x; sh -c \"a $D; b\"; sh -c \"a $U\"",
+            "for i in 1 2; do sh -c \"a $i\"; done",
+            "bash <<'EOF'\na\nb\nEOF\nc",
+            "while read -r l; do eval \"$l\"; done <<'EOF'\na\nb\nEOF",
+            "echo 'a; b' | sh; { echo a; echo b; } | bash; run() { bash -s; }; echo a | run",
+            "printf 'a' | xargs -0 sh -c; echo a | xargs b; find . -exec c {} \\;",
+            "npx a; pnpm exec b; R='rm -rf'; $R c; $(echo d) e",
+            "echo YQ== | base64 -d | sh; sh <<< \"a $U\"; watch \"a $U\"",
+            "a 'it; \"is\" | b' # c\nd",
+        ] {
+            let parsed = parse(line);
+            assert!(!parsed.unparseable, "{line}");
+            let runs = parsed.steps.iter().filter_map(|step| match step {
+                Step::Run(at) => Some(*at),
+                _ => None,
+            });
+            assert!(runs.eq(0..parsed.commands.len()), "{line}");
+            let (mut open, mut scripts) = (0, 0);
+            for step in &parsed.steps {
+                match step {
+                    Step::Enter { .. } => open += 1,
+                    Step::Leave => open -= 1,
+                    Step::Script(at) => {
+                        assert!(*at < parsed.opaque_shell_scripts.len(), "{line}");
+                        scripts += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(open, 0, "{line}");
+            assert!(scripts <= parsed.opaque_shell_scripts.len(), "{line}");
+        }
+    }
+
+    #[test]
+    fn each_command_keeps_its_prefix_assignments() {
+        let p = parse("A=1 B=\"x y\" npx t; env C=3 node s.js; D=4; export E=5; cat $(F=6 ls)");
+        let given: Vec<(String, Vec<String>)> = (0..p.commands.len())
+            .map(|i| {
+                let words = p.streams_of(i).map_or_else(Vec::new, |s| {
+                    s.assignments.iter().map(|w| w.text.clone()).collect()
+                });
+                (p.commands[i].program(), words)
+            })
+            .collect();
+        let strings = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            given,
+            [
+                // `npx` runs `t` in its own environment.
+                ("t".to_string(), strings(&["A=1", "B=x y"])),
+                ("npx".to_string(), strings(&["A=1", "B=x y"])),
+                ("node".to_string(), strings(&["C=3"])),
+                ("export".to_string(), strings(&[])),
+                ("ls".to_string(), strings(&["F=6"])),
+                ("cat".to_string(), strings(&[])),
+            ]
+        );
+        assert_eq!(p.assigned_values, ["1", "x y", "3", "4", "6"]);
+    }
+
     #[test]
     fn expansions_are_marked() {
         let p = parse(r#"solana transfer $D "$Q" '$L' * {1,500} "$@""#);
@@ -3181,6 +5276,53 @@ mod tests {
     }
 
     #[test]
+    fn a_variable_naming_a_signer_is_no_config_change() {
+        for c in [
+            "ANCHOR_WALLET=x.json anchor test",
+            "export ANCHOR_WALLET=~/.config/solana/id.json && anchor test",
+            "env SOLANA_KEYPAIR=k.json anchor run seed",
+            "SOLANA_KEYPAIR_PATH=k.json ANCHOR_SIGNER=s.json anchor test",
+        ] {
+            assert!(!parse(c).env_changed, "{c}");
+        }
+        for c in [
+            "ANCHOR_PROVIDER_URL=$RPC anchor test",
+            "ANCHOR_WALLET=x.json SOLANA_URL=m anchor test",
+            "export ANCHOR_WALLET=x.json SOLANA_CONFIG_FILE=c.yml; anchor test",
+            "ANCHOR_WALLETS=x anchor test",
+            "ANCHOR_WALLET=x.json HOME=/y anchor test",
+        ] {
+            assert!(parse(c).env_changed, "{c}");
+        }
+    }
+
+    #[test]
+    fn literal_provider_urls_are_recorded_and_others_change_the_config() {
+        for (command, urls) in [
+            ("ANCHOR_PROVIDER_URL=http://localhost:8899 anchor test", vec!["http://localhost:8899"]),
+            (
+                "export ANCHOR_PROVIDER_URL='https://d.example/?k=1'; env ANCHOR_PROVIDER_URL=x anchor test",
+                vec!["https://d.example/?k=1", "x"],
+            ),
+        ] {
+            let parsed = parse(command);
+            assert_eq!(parsed.provider_urls, urls, "{command}");
+            assert!(!parsed.env_changed, "{command}");
+        }
+        for command in [
+            "ANCHOR_PROVIDER_URL=$RPC anchor test",
+            "ANCHOR_PROVIDER_URL=\"$(cat url)\" anchor test",
+            "ANCHOR_PROVIDER_URL+=x anchor test",
+            "export ANCHOR_PROVIDER_URL=https://x/$KEY; anchor test",
+            "ANCHOR_PROVIDER_URLS=x anchor test",
+        ] {
+            let parsed = parse(command);
+            assert!(parsed.provider_urls.is_empty(), "{command}");
+            assert!(parsed.env_changed, "{command}");
+        }
+    }
+
+    #[test]
     fn config_changes_are_noted() {
         assert!(parse("export HOME=/x; solana transfer X 1").env_changed);
         assert!(parse("HOME=/x solana transfer X 1").env_changed);
@@ -3188,6 +5330,12 @@ mod tests {
         assert!(!parse("FOO=1 solana transfer X 1").env_changed);
         assert!(parse("cd other && anchor deploy").cwd_changed);
         assert!(parse("env -C other anchor deploy").cwd_changed);
+        // A carrier runs it in another directory, also inside a script that still expands.
+        assert!(parse("pnpm --filter app exec anchor deploy").cwd_changed);
+        assert!(parse("pnpm --filter app exec sh -c 'anchor deploy'").cwd_changed);
+        assert!(parse("pnpm --filter app exec sh -c \"anchor deploy $ARGS\"").cwd_changed);
+        assert!(!parse("pnpm exec sh -c \"anchor deploy $ARGS\"").cwd_changed);
+        assert!(!parse("pnpm --filter app exec anchor test; anchor deploy").cwd_changed);
     }
 
     #[test]
@@ -3256,6 +5404,19 @@ mod tests {
     }
 
     #[test]
+    fn a_variable_behind_zsh_flags_may_be_a_cli() {
+        for command in [
+            "C='solana transfer X 1'; ${=C}",
+            "C=solana; ${(z)C} $X",
+            "C=solana; ${~C} x",
+        ] {
+            let parsed = parse(command);
+            let dynamic = |c: &SimpleCommand| dynamic_family_program(c, &parsed);
+            assert!(parsed.commands.iter().any(dynamic), "{command}");
+        }
+    }
+
+    #[test]
     fn zsh_modifiers_and_new_launchers() {
         for command in [
             "noglob solana transfer X 1",
@@ -3277,6 +5438,161 @@ mod tests {
     }
 
     #[test]
+    fn a_launchers_own_words_are_no_program() {
+        // Paths, names and packages a launcher is given, named like a CLI.
+        for command in [
+            "npx tiged org/repo/counter/anchor my-counter",
+            "npx -y degit org/repo/counter/anchor deploy",
+            "npx degit org/repo/solana",
+            "bunx create-foo templates/anchor",
+            "pnpx --package=tiged tiged org/anchor",
+            "find programs/anchor -name '*.rs'",
+            "find . -type d -name anchor",
+            "find . -path ./x -prune -o -name solana -print",
+            "find examples/anchor -type f -exec grep -l declare_id {} +",
+            "asdf install solana 1.18.26",
+            "asdf global anchor 0.31.1",
+            "mise install solana",
+            "mise use -g anchor",
+            "tmux new -d -s anchor",
+            "tmux new -s anchor bash",
+            "tmux kill-session -t solana",
+            "screen -S solana -X quit",
+            "screen -S anchor npm run dev",
+            "watch ls target/deploy/anchor",
+            "flock /tmp/anchor cargo build",
+            "script -q /tmp/anchor cargo test",
+            "hyperfine 'ls programs/anchor' 'ls programs/solana'",
+            "nix-shell -p solana",
+            "parallel ls ::: programs/anchor programs/solana",
+            "nix-shell -p git solana jq",
+            "flock -w 5 /tmp/anchor cargo build",
+            "strace -o solana ls -l",
+            "systemd-run --unit anchor sleep 5",
+            "asdf plugin add anchor https://github.com/x/anchor",
+            "direnv allow anchor x",
+        ] {
+            assert!(
+                family(command).is_empty(),
+                "{command}: {:?}",
+                family(command)
+            );
+        }
+        // The program a launcher runs.
+        for command in [
+            "npx anchor deploy",
+            "npx --yes -p @coral-xyz/anchor-cli anchor deploy",
+            "npx --registry https://r.example anchor deploy",
+            "npx --mystery anchor deploy",
+            "npx sh -c 'solana transfer X 1'",
+            "bunx --bun anchor frobnicate",
+            "find . -name x -exec solana transfer -um X 1 \\;",
+            "find . -exec env A=1 solana transfer X 1 \\;",
+            "strace -f -o out solana -u m transfer X 1",
+            "strace -f solana frobnicate",
+            "ltrace solana config set --url m",
+            "firejail --noprofile anchor test",
+            "flock /tmp/l solana transfer X 1",
+            "flock -w 5 /tmp/anchor anchor deploy",
+            "script -q /tmp/log spl-token burn X 1",
+            "parallel solana transfer {} 1 ::: A B",
+            "watch -n 5 anchor deploy",
+            "tmux new -d solana transfer X 1",
+            "tmux new -s anchor anchor deploy",
+            "nix-shell -p solana --run 'solana transfer X 1'",
+            "mise exec -- anchor deploy",
+            "asdf exec solana transfer X 1",
+            "direnv exec . anchor idl set-authority X",
+            "systemd-run --user solana $ARGS",
+            "taskset 1 spl-token create-token",
+            "chpst -u me anchor keygen new --force",
+            // A subcommand no list names, where the launcher's command starts.
+            "strace -o out solana frobnicate x",
+            "strace env A=1 solana frobnicate x",
+            "watch -n 5 spl-token frobnicate x",
+            "flock -n /tmp/l solana frobnicate x",
+            "flock -w 5 /tmp/l solana frobnicate x",
+            "taskset -c 0 solana frobnicate x",
+            "tmux new -d -s x solana frobnicate x",
+            "screen -dm -S x solana frobnicate x",
+            "direnv exec . solana frobnicate x",
+            "mise exec node@20 -- solana frobnicate x",
+            "asdf exec solana frobnicate x",
+            "sandbox-exec -p '(version 1)' solana frobnicate x",
+            "ltrace -S solana $ARGS",
+        ] {
+            assert!(!family(command).is_empty(), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_solana_verb_after_an_expansion_makes_it_a_possible_cli() {
+        let dynamic = |command: &str| {
+            let p = parse(command);
+            p.commands.iter().any(|c| dynamic_family_program(c, &p))
+        };
+        for command in [
+            "$X transfer A 1",
+            "$X -um transfer A 1",
+            "$(head -1 cli.path) --url m transfer A 1",
+            "$X -u https://api.devnet.solana.com -k k.json program close A",
+            "$X --provider.cluster=mainnet deploy",
+            "$X --program-2022 -um burn A 1",
+        ] {
+            assert!(dynamic(command), "{command}");
+        }
+        for command in [
+            "$EDITOR close-notes.md",
+            "$PKG run deploy",
+            "$PKG --filter web deploy",
+            "$MAKE -k deploy",
+            "$DOCKER -u root deploy",
+            "$X -v deploy",
+            "$X $ARGS",
+            "$X -um",
+        ] {
+            assert!(!dynamic(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn an_expansion_spells_a_program_only_with_text_it_can_expand_to() {
+        for word in [
+            "$(curl -sSfL https://release.solana.com/stable/install)",
+            "$(curl -fsSL https://example.com/anchor/install.sh | sed s/x/y/)",
+            "$(cat scripts/solana-setup.sh)",
+            "$(cat .anchor-env)",
+            "$(jq -r .solana.version versions.json)",
+            "$(node scripts/print-anchor-args.js)",
+            "`cat docs/solana-notes.md`",
+            "$(ssh-agent -s)",
+            "$EDITOR",
+        ] {
+            assert!(!could_spell_family(word), "{word}");
+        }
+        for word in [
+            "$(echo sol)ana",
+            "`echo sol`ana",
+            "${S}olana",
+            "$SOLANA_BIN",
+            "$(which solana)",
+            "$(command -v anchor)",
+            "$(printf %s ./solana)",
+            "$(printf '%s%s' sol ana)",
+            "$(command printf sol)$X",
+            "$(echo \"$(echo so)lana\")",
+            "$(echo x-solana-x | cut -d- -f2)",
+            "$(ls ~/bin | grep sola)",
+            "$(ls bin/sol*)",
+            "$(get-solana-path)",
+            "$(readlink -f ~/.local/bin/solana)",
+            "$(cat x; echo anch)or",
+        ] {
+            assert!(could_spell_family(word), "{word}");
+        }
+    }
+
+    #[test]
     fn mentions_use_word_boundaries_and_last_path_segments() {
         for text in [
             "x | /usr/bin/solana balance",
@@ -3287,6 +5603,10 @@ mod tests {
             "~/.local/share/solana/install/active_release/bin/solana $X",
             "$HOME/.local/share/solana/install/active_release/bin/solana $X",
             "os.system('./solana ' + a)",
+            "curl https://example.com/x;solana transfer",
+            "curl https://example.com/x&solana transfer",
+            "['https://example.com/x','solana']",
+            "curl https://example.com/$(solana address)",
         ] {
             assert!(mentions_family(text), "{text}");
         }
@@ -3297,6 +5617,11 @@ mod tests {
             "vim programs/anchor/tests/run.rs",
             "cat $HOME/.config/solana/cli/config.yml",
             "require('@coral-xyz/anchor')",
+            // A URL names a page or a file, never a program.
+            "curl -fsSL https://example.com/solana",
+            "requests.get('https://docs.example.com/solana?tab=anchor&x=1')",
+            "X=https://example.com/anchor",
+            "['curl', 'https://example.com/anchor']",
         ] {
             assert!(!mentions_family(text), "{text}");
         }
@@ -3485,6 +5810,17 @@ mod tests {
             ["open(1)\n"]
         );
         assert!(parse("cat <<< 'open(1)'").stdin_code.is_empty());
+    }
+
+    #[test]
+    fn a_variable_that_doubles_is_followed_to_a_limit() {
+        let doubled = |times: usize| format!("A=xxxxxxxxxx; {}B=b", "A=$A$A; ".repeat(times));
+        let got = same_line_assignments(&doubled(4));
+        assert_eq!(got[0].1.len(), 160);
+        // Past the limit the line does not say what it holds. The others are followed as before.
+        let got = same_line_assignments(&format!("{}; C=$B/c", doubled(60)));
+        let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+        assert_eq!(got, [pair("B", "b"), pair("C", "b/c")]);
     }
 
     #[test]

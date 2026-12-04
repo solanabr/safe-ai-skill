@@ -70,7 +70,7 @@
           "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": "Reading secret file `~/.config/solana/id.json` via `cat` is blocked (keypair/.env/config)"
+            "permissionDecisionReason": "Reading secret file `~/.config/solana/id.json` via `cat` is blocked (credential store)"
           }
         }
       }
