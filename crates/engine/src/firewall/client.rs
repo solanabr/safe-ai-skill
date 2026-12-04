@@ -389,7 +389,8 @@ mod tests {
             .iter()
             .chain(super::super::rules::SCALARS)
         {
-            assert!(seen.contains(path), "{path}");
+            // `env` takes any name.
+            assert!(seen.contains(path) || path.starts_with("env."), "{path}");
         }
     }
 

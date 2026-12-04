@@ -7,15 +7,27 @@
 # them (`src/firewall/domain.rs`).
 #
 # Sections (records sorted, LC_ALL=C):
+#   [allow-domains]     <host>: reached without a question at Relaxed
 #   [allow-read]        <path>: High's read-fence roots, written plain and as `/**`
 #   [allow-write]       <tier> <path>: `sandbox.filesystem.allowWrite` from that tier up
 #   [deny-read]         <tier> <path>: extra `sandbox.filesystem.denyRead`
 #   [deny-write]        <tier> <path>: extra `sandbox.filesystem.denyWrite`
 #   [exclude-commands]  <tier> <pattern…>: `sandbox.excludedCommands` from that tier up
+#   [exclude-commands-at-relaxed]  <pattern…>: the same at Relaxed alone
 #
 # The default wallet stays readable inside the sandbox, so sandboxed `solana` and `anchor` can
 # sign: it is in [deny-write] only. `surfpool` panics inside the sandbox on macOS and takes
 # `anchor test`'s default path with it, so both run outside it.
+#
+# A verifiable build runs in Docker, whose socket is closed inside. These start `docker` themselves, so an
+# entry for `docker` does not cover them. `anchor localnet` starts surfpool unless it is told otherwise.
+#
+# The public RPC hosts of the test clusters are open at Relaxed, for a headless run too. Mainnet's asks
+# at every tier: a script could send with the default wallet there.
+
+[allow-domains]
+api.devnet.solana.com
+api.testnet.solana.com
 
 [allow-read]
 ~/.anchor
@@ -37,3 +49,9 @@ relaxed ~/.config/solana/id.json
 [exclude-commands]
 relaxed anchor test*
 relaxed surfpool *
+
+[exclude-commands-at-relaxed]
+anchor build *--verifiable*
+anchor localnet*
+anchor verify *
+solana-verify *

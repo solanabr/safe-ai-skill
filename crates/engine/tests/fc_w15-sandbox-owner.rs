@@ -3,7 +3,9 @@
 //! offered (never written unasked) elsewhere, and guarded against edits that weaken it.
 //!
 //! Library-level on temp projects. The hook wiring is driven end to end through the binary in
-//! `hooks`, which needs a trusted data dir (`test-hooks` builds).
+//! `hooks`, which needs a trusted data dir (`test-hooks` builds). Not on native Windows: Claude Code has no
+//! sandbox there, and the hooks write no block.
+#![cfg(unix)]
 
 mod common;
 
@@ -237,9 +239,8 @@ fn assert_block_of(e: &Env, tier: Tier) {
 }
 
 /// `text` with the project's root masked, to compare blocks written for two projects.
-fn masked(e: &Env) -> String {
-    let root = Value::String(e.project.to_string_lossy().into_owned()).to_string();
-    e.text().replace(&root, "\"<root>\"")
+fn masked(e: &Env) -> Value {
+    masked_of(&e.text(), e)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1286,9 +1287,10 @@ fn a_kit_pack_changes_the_block_within_the_baseline() {
     }
 }
 
-fn masked_of(text: &str, e: &Env) -> String {
+/// The settings in `text` without the project's own path in them. Where a key stands does not count.
+fn masked_of(text: &str, e: &Env) -> Value {
     let root = Value::String(e.project.to_string_lossy().into_owned()).to_string();
-    text.replace(&root, "\"<root>\"")
+    serde_json::from_str(&text.replace(&root, "\"<root>\"")).unwrap()
 }
 
 #[test]
@@ -1600,6 +1602,13 @@ mod hooks {
         }
 
         fn run(&self, args: &[&str], payload: Value, env: &[(&str, &str)]) -> Run {
+            // What the sandbox needs on Linux, and a test machine may not have.
+            let bin = self.home.join("bin");
+            for program in ["bwrap", "socat"] {
+                write(&bin.join(program), "");
+            }
+            let machine = std::env::var("PATH").unwrap_or_default();
+            let path = format!("{}:{machine}", bin.display());
             let mut payload = payload;
             payload["session_id"] = j!("w15");
             payload["cwd"] = j!(self.proj.path());
@@ -1611,6 +1620,7 @@ mod hooks {
                 // The session counts as interactive whatever started the test run.
                 .env("SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF", "1")
                 .env("CLAUDE_CODE_SESSION_ID", "w15")
+                .env("PATH", &path)
                 .stdin(payload.to_string());
             for (k, v) in env {
                 inv = inv.env(k, v);

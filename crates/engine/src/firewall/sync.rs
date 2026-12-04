@@ -30,7 +30,7 @@ use super::asked::Asked;
 use super::guard::{self, Loss};
 use super::json::Json;
 use super::record::{self, Record};
-use super::rules::Block;
+use super::rules::{self, Block};
 use super::target::{self, Target};
 use super::{Apply, Ctx, Prior, EFFECT};
 use crate::confirm::{self, PendingKind};
@@ -440,9 +440,7 @@ fn present(doc: Option<&Json>, block: &Block) -> usize {
     };
     let scalars = block.scalars.iter();
     block.lists.iter().map(in_list).sum::<usize>()
-        + scalars
-            .filter(|s| doc.at(s) == Some(&Json::Bool(true)))
-            .count()
+        + scalars.filter(|s| rules::holds_scalar(doc, s)).count()
 }
 
 /// Keep the block of `rec` up, raise it, and make the request for a lowering.

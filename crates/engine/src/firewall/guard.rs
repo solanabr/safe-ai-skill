@@ -348,7 +348,7 @@ fn restrictions_of(t: &Target, record: &Record) -> Vec<Setting> {
     let scalars = recorded.chain(generated);
     out.extend(
         scalars
-            .filter(|s| *s != rules::LOOSENING_SCALAR)
+            .filter(|s| !rules::OPENING_SCALARS.contains(s))
             .map(|s| (s.to_string(), None)),
     );
     out.sort();
@@ -366,7 +366,7 @@ fn every_restriction(t: &Target) -> Vec<Setting> {
     let scalars = rules::SCALARS.iter();
     out.extend(
         scalars
-            .filter(|s| **s != rules::LOOSENING_SCALAR)
+            .filter(|s| !rules::OPENING_SCALARS.contains(s))
             .map(|s| ((*s).to_string(), None)),
     );
     out

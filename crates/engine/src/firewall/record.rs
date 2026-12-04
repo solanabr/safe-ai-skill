@@ -222,7 +222,8 @@ pub(super) fn lock(dir: &DataDir, t: &Target) -> Result<FileLock, String> {
 /// The block in `doc` that safe-ai-skill wrote and no record tells of, as the record of it.
 ///
 /// Its tier is the highest of which most of what it adds is there, so that a rule or two added by
-/// hand make no difference, and only what that tier writes is taken for safe-ai-skill's. The block
+/// hand make no difference, and only what that tier writes is taken for safe-ai-skill's. What the next
+/// tier leaves out again does not count, since a block of that one lacks it. The block
 /// names the project it was written for, between `.` and the temp directories: in a copied project
 /// that is the original, whose directories go with it.
 pub(super) fn recognised(doc: &Json, t: &Target, data: &SandboxData) -> Option<Record> {
@@ -240,27 +241,34 @@ pub(super) fn recognised(doc: &Json, t: &Target, data: &SandboxData) -> Option<R
         };
     }
     let has = |path: &str, entry: &str| doc.at(path).is_some_and(|v| v.strings().contains(&entry));
-    let mut below = rules::plan(Tier::Off, &[], &machine);
-    let mut found: Option<(Tier, Block)> = None;
-    for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
-        let block = rules::plan(tier, &super::domains(tier).ok()?, &machine);
+    let mut blocks = Vec::new();
+    for tier in [Tier::Off, Tier::Relaxed, Tier::Medium, Tier::High] {
+        blocks.push((
+            tier,
+            rules::plan(tier, &super::domains(tier).ok()?, &machine),
+        ));
+    }
+    let mut found: Option<&(Tier, Block)> = None;
+    for (i, (tier, block)) in blocks.iter().enumerate().skip(1) {
+        let (below, above) = (&blocks[i - 1].1, blocks.get(i + 1));
         let (mut adds, mut there) = (0usize, 0usize);
         for (path, entries) in &block.lists {
-            for entry in entries.iter().filter(|e| !below.list(path).contains(e)) {
+            let stays = |e: &&String| above.is_none_or(|(_, b)| b.list(path).contains(e));
+            let new = entries.iter().filter(|e| !below.list(path).contains(e));
+            for entry in new.filter(stays) {
                 adds += 1;
                 there += usize::from(has(path, entry));
             }
         }
         if there * 4 >= adds * 3 {
-            found = Some((tier, block.clone()));
-        } else if tier == Tier::Relaxed {
+            found = Some(&blocks[i]);
+        } else if *tier == Tier::Relaxed {
             return None;
         }
-        below = block;
     }
     let (tier, block) = found?;
     let mut record = Record {
-        tier,
+        tier: *tier,
         ..Record::empty(t)
     };
     for (path, entries) in &block.lists {
@@ -277,7 +285,7 @@ pub(super) fn recognised(doc: &Json, t: &Target, data: &SandboxData) -> Option<R
     record.scalars = block
         .scalars
         .iter()
-        .filter(|s| doc.at(s) == Some(&Json::Bool(true)))
+        .filter(|s| rules::holds_scalar(doc, s))
         .map(|s| (*s).to_string())
         .collect();
     Some(record)

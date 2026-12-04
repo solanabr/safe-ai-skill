@@ -140,7 +140,11 @@ fn apply_relaxed_writes_sandbox_block() {
     assert!(strings(&d, "sandbox.network.deniedDomains").contains(&"webhook.site".to_string()));
     assert!(!strings(&d, "sandbox.network.deniedDomains").contains(&"api.telegram.org".into()));
     let mut excluded = rules::EXCLUDED_COMMANDS.to_vec();
-    excluded.extend(domain::builtin().exclude_commands_at(Tier::Relaxed));
+    let daily = rules::excluded_at_relaxed();
+    excluded.extend(daily.iter().map(String::as_str));
+    let solana = domain::builtin();
+    excluded.extend(solana.exclude_commands_at(Tier::Relaxed));
+    excluded.extend(solana.exclude_at_relaxed.iter().map(String::as_str));
     assert_eq!(strings(&d, "sandbox.excludedCommands"), excluded);
     assert!(strings(&d, "sandbox.filesystem.allowWrite").contains(&"~/.cargo".to_string()));
     assert!(strings(&d, "sandbox.filesystem.denyWrite").contains(&"~/.zshrc".to_string()));
@@ -244,10 +248,10 @@ fn lowering_is_parked_and_writes_nothing() {
     let fresh = Env::new("lower-fresh");
     ok(fresh.apply(None, Tier::Relaxed));
     // The block names each project's root, so compare with the roots masked (as the JSON
-    // text spells them: a Windows `\` is written `\\`).
-    let masked = |env: &Env| {
+    // text spells them: a Windows `\` is written `\\`). Settings that came later stand further down.
+    let masked = |env: &Env| -> Value {
         let root = Value::String(env.project.to_string_lossy().into_owned()).to_string();
-        env.text().replace(&root, "\"<root>\"")
+        serde_json::from_str(&env.text().replace(&root, "\"<root>\"")).unwrap()
     };
     assert_eq!(masked(&e), masked(&fresh));
     let choice = safe_ai_skill::tierstate::user_choice(&e.data, &e.project);

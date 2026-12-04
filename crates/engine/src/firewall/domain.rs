@@ -12,8 +12,9 @@
 //! Until the pack loader and its confirmation flow exist, a project pack is trusted only as far
 //! as the baseline goes ([`accept`]):
 //! - its deny entries apply, since they only tighten, and the baseline's deny entries stay;
-//! - a carve-out (`exclude-commands`, `allow-write`, `allow-read`) applies only when the
-//!   baseline has the same entry at that tier or a lower one. Any other is held, with a note;
+//! - a carve-out (`exclude-commands`, `exclude-commands-at-relaxed`, `allow-write`, `allow-read`,
+//!   `allow-domains`) applies only when the baseline has the same entry, of one with a tier at that or
+//!   a lower one. Any other is held, with a note;
 //! - once a valid project pack carries a `sandbox.list`, a baseline carve-out it leaves out is
 //!   dropped, which tightens.
 //!
@@ -115,6 +116,8 @@ const FORBIDDEN_PROGRAMS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
     ExcludeCommands,
+    ExcludeAtRelaxed,
+    AllowDomains,
     AllowWrite,
     AllowRead,
     DenyRead,
@@ -125,6 +128,8 @@ impl Section {
     fn parse(header: &str) -> Option<Section> {
         match header {
             "exclude-commands" => Some(Section::ExcludeCommands),
+            "exclude-commands-at-relaxed" => Some(Section::ExcludeAtRelaxed),
+            "allow-domains" => Some(Section::AllowDomains),
             "allow-write" => Some(Section::AllowWrite),
             "allow-read" => Some(Section::AllowRead),
             "deny-read" => Some(Section::DenyRead),
@@ -139,6 +144,10 @@ impl Section {
 pub struct SandboxData {
     /// `sandbox.excludedCommands` patterns.
     pub exclude_commands: Vec<(Tier, String)>,
+    /// More of them, at Relaxed alone.
+    pub exclude_at_relaxed: Vec<String>,
+    /// `sandbox.network.allowedDomains` at Relaxed: hosts a command reaches without a question.
+    pub allow_domains: Vec<String>,
     /// `sandbox.filesystem.allowWrite` paths.
     pub allow_write: Vec<(Tier, String)>,
     /// High's read-fence roots, written plain and as `/**` into `allowRead`.
@@ -197,6 +206,8 @@ impl SandboxData {
     /// How many records it holds.
     fn len(&self) -> usize {
         self.exclude_commands.len()
+            + self.exclude_at_relaxed.len()
+            + self.allow_domains.len()
             + self.allow_write.len()
             + self.allow_read.len()
             + self.deny_read.len()
@@ -208,6 +219,12 @@ impl SandboxData {
         let mut out = self.clone();
         for e in &other.exclude_commands {
             push_unique(&mut out.exclude_commands, e);
+        }
+        for e in &other.exclude_at_relaxed {
+            push_unique(&mut out.exclude_at_relaxed, e);
+        }
+        for e in &other.allow_domains {
+            push_unique(&mut out.allow_domains, e);
         }
         for e in &other.allow_write {
             push_unique(&mut out.allow_write, e);
@@ -282,6 +299,16 @@ pub fn parse(text: &str) -> Result<SandboxData, LineError> {
             push_unique(&mut data.allow_read, &line.to_string());
             continue;
         }
+        if sec == Section::AllowDomains {
+            check_host(line).map_err(|kind| LineError { line: n, kind })?;
+            push_unique(&mut data.allow_domains, &line.to_string());
+            continue;
+        }
+        if sec == Section::ExcludeAtRelaxed {
+            check_command(line).map_err(|kind| LineError { line: n, kind })?;
+            push_unique(&mut data.exclude_at_relaxed, &line.to_string());
+            continue;
+        }
         let (tier_word, value) = line.split_once(' ').ok_or(LineError {
             line: n,
             kind: "a record without a value",
@@ -311,10 +338,28 @@ pub fn parse(text: &str) -> Result<SandboxData, LineError> {
             Section::DenyRead => push_unique(&mut data.deny_read, &entry),
             Section::DenyWrite => push_unique(&mut data.deny_write, &entry),
             // Read above, before the tier column.
-            Section::AllowRead => {}
+            Section::AllowRead | Section::AllowDomains | Section::ExcludeAtRelaxed => {}
         }
     }
     Ok(data)
+}
+
+/// A host by its name, in lower case: no wildcard, port, scheme or address, and no bare `localhost`.
+fn check_host(host: &str) -> Result<(), &'static str> {
+    let is_label = |label: &str| {
+        let is_part = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+        (1..=63).contains(&label.len())
+            && label.bytes().all(is_part)
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    };
+    let labels: Vec<&str> = host.split('.').collect();
+    let top = labels.last().copied().unwrap_or_default();
+    let is_address = top.bytes().all(|b| b.is_ascii_digit());
+    if labels.len() < 2 || is_address || !labels.iter().all(|l| is_label(l)) {
+        return Err("not the name of a host");
+    }
+    Ok(())
 }
 
 /// An excluded-command pattern: a literal program name first, which is not a shell, an
@@ -464,6 +509,20 @@ pub fn accept(baseline: &SandboxData, packs: &[PackData]) -> (SandboxData, Vec<S
         for e in &pack.data.exclude_commands {
             if covered(&baseline.exclude_commands, e) {
                 push_unique(&mut out.exclude_commands, e);
+            } else {
+                held += 1;
+            }
+        }
+        for e in &pack.data.exclude_at_relaxed {
+            if baseline.exclude_at_relaxed.contains(e) {
+                push_unique(&mut out.exclude_at_relaxed, e);
+            } else {
+                held += 1;
+            }
+        }
+        for e in &pack.data.allow_domains {
+            if baseline.allow_domains.contains(e) {
+                push_unique(&mut out.allow_domains, e);
             } else {
                 held += 1;
             }
@@ -746,6 +805,67 @@ mod tests {
         assert_eq!(b.deny_write_at(Tier::Relaxed), ["~/.config/solana/id.json"]);
         assert!(b.deny_read_at(Tier::High).is_empty());
         assert!(b.exclude_commands_at(Tier::Off).is_empty());
+        assert_eq!(
+            b.allow_domains,
+            ["api.devnet.solana.com", "api.testnet.solana.com"]
+        );
+        assert!(b
+            .exclude_at_relaxed
+            .contains(&"solana-verify *".to_string()));
+    }
+
+    #[test]
+    fn a_command_for_relaxed_alone_has_the_same_bounds_and_the_same_baseline() {
+        let read = |commands: &str| parse(&format!("[exclude-commands-at-relaxed]\n{commands}"));
+        for command in ["*", "bash -c x", "./x *", "python3 *"] {
+            assert!(read(command).is_err(), "{command}");
+        }
+        let pack = |commands: &str| PackData {
+            id: "kit".into(),
+            data: read(commands).unwrap(),
+        };
+        let (data, notes) = accept(builtin(), &[pack("solana-verify *\nmake *\n")]);
+        assert_eq!(data.exclude_at_relaxed, ["solana-verify *"]);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        // One that a pack leaves out is dropped, and one for Relaxed alone does not count for every tier.
+        assert!(accept(builtin(), &[pack("")])
+            .0
+            .exclude_at_relaxed
+            .is_empty());
+        let wider = PackData {
+            id: "kit".into(),
+            data: parse("[exclude-commands]\nrelaxed solana-verify *\n").unwrap(),
+        };
+        assert!(accept(builtin(), &[wider]).0.exclude_commands.is_empty());
+    }
+
+    #[test]
+    fn a_pack_names_hosts_and_only_those_of_the_baseline_count() {
+        let read = |hosts: &str| parse(&format!("[allow-domains]\n{hosts}"));
+        for host in [
+            "*",
+            "*.solana.com",
+            "localhost",
+            "https://x.org",
+            "x.org:443",
+            "X.org",
+            "x..org",
+            "-x.org",
+            "x.org/a",
+            "127.0.0.1",
+            "",
+        ] {
+            assert!(host.is_empty() || read(host).is_err(), "{host}");
+        }
+        let pack = |hosts: &str| PackData {
+            id: "kit".into(),
+            data: read(hosts).unwrap(),
+        };
+        let (data, notes) = accept(builtin(), &[pack("api.devnet.solana.com\nexample.com\n")]);
+        assert_eq!(data.allow_domains, ["api.devnet.solana.com"]);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        // One that a pack leaves out is dropped.
+        assert!(accept(builtin(), &[pack("")]).0.allow_domains.is_empty());
     }
 
     #[test]

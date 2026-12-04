@@ -272,8 +272,8 @@ mod tests {
             "~/.config/mytool",
             "~/.config/mytool*/**",
             "~/dev/**",
-            "/tmp",
-            "/private/tmp",
+            // Not a temporary folder: the test's home may be below it.
+            "/srv",
             "/opt/*",
             "~someone/.ssh",
             &format!("{h}/dev"),

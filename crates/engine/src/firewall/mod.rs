@@ -523,6 +523,7 @@ fn machine(t: &Target, domain: SandboxData) -> MachineInputs {
         project_root: Some(t.dir.to_string_lossy().into_owned()),
         domain,
         sandbox_os: crate::sandbox::os_has_sandbox(),
+        macos: cfg!(target_os = "macos"),
     }
 }
 
@@ -889,11 +890,11 @@ fn gap(live: Option<&Json>, rec: &Record, block: Option<&Block>) -> Gap {
             continue;
         }
         match live.and_then(|d| merge::obstacle(d, path)) {
-            // Anything else is stricter there, so the user's to choose.
-            Some(_) if *path == rules::LOOSENING_SCALAR => {}
+            // Anything else there is the user's to choose.
+            Some(_) if rules::OPENING_SCALARS.contains(path) => {}
             Some(found) => in_the_way(found),
             None if live.is_some_and(|d| d.at(path).is_some()) => {}
-            None => absent.push(format!("{path}: true")),
+            None => absent.push(rules::shown_scalar(path)),
         }
     }
     out.absent = absent;

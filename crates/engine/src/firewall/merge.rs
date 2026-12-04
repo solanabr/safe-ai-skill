@@ -6,14 +6,15 @@
 //! An entry the user wrote is never removed, and when it equals a generated one the block skips
 //! it and does not record it, so it stays the user's through every later tier change.
 //!
-//! Scalars follow the same rule: one is written only where the key is absent, only ever as
-//! `true`, and removed only when the record says this writer set it and it still holds `true`.
+//! Scalars follow the same rule: one is written only where the key is absent, only ever with one
+//! value ([`rules::scalar_value`]), and removed only when the record says this writer set it and it
+//! still holds that.
 //! A key the user set — including `sandbox.enabled: false` — is left as it is and reported.
 
 use std::collections::BTreeMap;
 
 use super::json::Json;
-use super::rules::{Block, LISTS, SCALARS};
+use super::rules::{self, Block, LISTS, SCALARS};
 
 /// The containers this writer may create, deepest first (the cleanup order).
 const CONTAINERS: &[&str] = &[
@@ -21,6 +22,7 @@ const CONTAINERS: &[&str] = &[
     "sandbox.network",
     "sandbox",
     "permissions",
+    "env",
 ];
 
 /// What a merge produced.
@@ -125,8 +127,9 @@ pub fn merge(
     for path in SCALARS {
         let want = block.scalars.contains(path);
         let ours = owned.scalars.iter().any(|s| s == path);
+        let value = rules::scalar_value(path);
         match out.at(path).cloned() {
-            Some(Json::Bool(true)) if ours => {
+            Some(v) if ours && v == value => {
                 if want {
                     scalars.push((*path).to_string());
                 } else {
@@ -135,7 +138,7 @@ pub fn merge(
                 }
             }
             Some(v) => {
-                if want && v != Json::Bool(true) {
+                if want && v != value {
                     user_held.push(format!(
                         "{path} is set to {} in this file by you; left as it is",
                         describe(&v)
@@ -143,9 +146,9 @@ pub fn merge(
                 }
             }
             None if want => {
-                if set_path(&mut out, path, Json::Bool(true)) {
+                if set_path(&mut out, path, value) {
                     scalars.push((*path).to_string());
-                    changes.push(format!("{path}: true"));
+                    changes.push(rules::shown_scalar(path));
                 } else {
                     user_held.push(format!("{path}: a parent setting is not an object; left"));
                 }
@@ -183,7 +186,7 @@ pub fn describe(v: &Json) -> String {
 }
 
 /// What keeps `doc` from holding the setting `path` as the block writes it, as `` `path` is
-/// value``: a parent that is no object, or something else than a list (or `true`) in its place.
+/// value``: a parent that is no object, or something else than a list (or the scalar's value) in its place.
 /// `None` when it can, or does.
 pub fn obstacle(doc: &Json, path: &str) -> Option<String> {
     let found = |upto: &str, v: &Json| Some(format!("`{upto}` is {}", describe(v)));
@@ -198,7 +201,7 @@ pub fn obstacle(doc: &Json, path: &str) -> Option<String> {
     }
     let wanted = |v: &Json| match LISTS.contains(&path) {
         true => matches!(v, Json::Arr(_)),
-        false => *v == Json::Bool(true),
+        false => *v == rules::scalar_value(path),
     };
     doc.at(path)
         .filter(|v| !wanted(v))
@@ -323,6 +326,33 @@ mod tests {
             r.doc.at("permissions.deny").unwrap().strings(),
             ["Bash(bash -c *)"]
         );
+    }
+
+    #[test]
+    fn a_variable_for_the_environment_is_written_as_text_and_goes_with_its_tier() {
+        let var = |m: &Merged| m.doc.at("env.NODE_USE_ENV_PROXY").cloned();
+        let one = Some(Json::Str("1".into()));
+        for (text, kept) in [
+            ("{}", "{}"),
+            (r#"{"env":{"A":"b"}}"#, r#"{"env":{"A":"b"}}"#),
+        ] {
+            let m = run(&parse(text).unwrap(), Tier::Relaxed, &Owned::default());
+            assert_eq!(var(&m), one, "{text}");
+            let owned = Owned {
+                rule_ids: Some(&m.rule_ids),
+                scalars: &m.scalars,
+            };
+            assert_eq!(var(&run(&m.doc, Tier::Relaxed, &owned)), one, "{text}");
+            let medium = run(&m.doc, Tier::Medium, &owned);
+            assert_eq!(var(&medium), None, "{text}");
+            let off = run(&m.doc, Tier::Off, &owned);
+            assert_eq!(off.doc, parse(kept).unwrap());
+        }
+        // Another value is the user's, at every tier.
+        let doc = parse(r#"{"env":{"NODE_USE_ENV_PROXY":"0"}}"#).unwrap();
+        let m = run(&doc, Tier::Relaxed, &Owned::default());
+        assert_eq!(var(&m), Some(Json::Str("0".into())));
+        assert!(!m.scalars.iter().any(|s| s.starts_with("env.")), "{m:?}");
     }
 
     #[test]

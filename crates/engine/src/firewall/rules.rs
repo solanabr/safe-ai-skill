@@ -22,6 +22,7 @@
 use std::path::Path;
 
 use super::domain::SandboxData;
+use super::json::Json;
 use crate::policy::tier::Tier;
 
 /// The rule-set version this engine ships. Bump whenever a tier's generated block changes in a
@@ -32,8 +33,10 @@ use crate::policy::tier::Tier;
 ///   the project root is added absolute ([`MachineInputs::project_root`]) beside `"."` in
 ///   `allowWrite` and High's `allowRead`: relative entries anchor at the session's working
 ///   directory, not the repository root.
-/// - 3: High sets `sandbox.failIfUnavailable`, the Solana carve-outs come from data, and the logins of
-///   the cloud CLIs are closed from Medium on.
+/// - 3: High sets `sandbox.failIfUnavailable`, the Solana carve-outs come from data, the logins of the cloud
+///   CLIs are closed from Medium on, package managers reach their stores, and at Relaxed daily commands that
+///   can't work inside are let out or helped ([`excluded_at_relaxed`], [`OPEN_HOSTS`], [`FILE_WATCHER`],
+///   [`OPENING_SCALARS`]).
 pub const RULE_SET_VERSION: u32 = 3;
 
 /// Entries an earlier rule set wrote that no tier writes now, per list: still owned, so a
@@ -69,6 +72,104 @@ pub const EXCLUDED_COMMANDS: &[&str] = &[
     "safe-ai-skill session *",
     "safe-ai-skill status",
     "safe-ai-skill doctor",
+];
+
+/// The daily commands that can't work inside, and no form of them that can ([`excluded_at_relaxed`]).
+const DAILY: &[&str] = &[
+    // The socket of the daemon is closed.
+    "docker *",
+    "docker-compose *",
+    // They write `.git/config`, `.git/hooks`, `.git/worktrees` or `.gitmodules`, which Claude Code's sandbox protects.
+    "git branch -m *",
+    "git branch -M *",
+    "git branch -u *",
+    "git branch --set-upstream-to*",
+    "git clone *",
+    "git config *",
+    "git init *",
+    "git remote *",
+    "git submodule add *",
+    "git submodule init *",
+    "git submodule sync *",
+    "git submodule update *",
+    "git worktree add *",
+    "git worktree move *",
+    "git worktree prune *",
+    "git worktree remove *",
+    // They log in with what is closed inside: an SSH key, the keychain, `~/.aws`, or a login they have to renew.
+    "git ls-remote *",
+    "gh *",
+    "aws *",
+    "az *",
+    "gcloud *",
+    "terraform *",
+    "kubectl *",
+    "helm *",
+    "ssh *",
+    "scp *",
+    "sftp *",
+    // To or from a host: `host:/srv`, `host:www/`.
+    "rsync *:*/*",
+    // As `expo` below.
+    "npx create-expo-app*",
+    // It installs into a folder of its own.
+    "brew *",
+    // Inside they see and reach only what the same command has started. `lsof` says nothing then, as if a port were
+    // free.
+    "ps *",
+    "pgrep *",
+    "top *",
+    "lsof *",
+    "netstat *",
+    "kill *",
+    "killall *",
+    "pkill *",
+];
+
+/// The same for tools that a project brings along, and [`RUNNERS`] start.
+///
+/// - `playwright`: no browser starts inside, and the download of one ends at a host that takes anybody's files.
+/// - The others write, whenever they start, into the folder that holds the user's login.
+const PROJECT_TOOLS: &[&str] = &["playwright", "expo", "vercel", "wrangler"];
+
+/// What stands before one of [`PROJECT_TOOLS`].
+const RUNNERS: &[&str] = &["", "npx ", "pnpm ", "pnpm exec ", "yarn ", "bunx "];
+
+/// What runs outside the sandbox at Relaxed besides [`EXCLUDED_COMMANDS`]. It goes through Claude Code's permissions
+/// like any command, which lets a line out only when entries cover every command in it.
+pub fn excluded_at_relaxed() -> Vec<String> {
+    let started = |tool| {
+        RUNNERS
+            .iter()
+            .map(move |runner| format!("{runner}{tool} *"))
+    };
+    let daily = DAILY.iter().map(|c| (*c).to_string());
+    daily
+        .chain(PROJECT_TOOLS.iter().flat_map(started))
+        .collect()
+}
+
+/// The service that tells a program on a Mac that a file has changed. Without it a dev server goes on with the old
+/// page or does not start, and `--watch` sees nothing.
+pub const FILE_WATCHER: &str = "com.apple.FSEvents";
+
+/// The hosts a command reaches at Relaxed without a question, which nobody could answer in a headless run:
+/// - what an install of packages talks to, downloads included: npm, Yarn, PyPI, crates.io and Go's modules;
+/// - Google's fonts, which the build of a new Next.js project loads;
+/// - the components of shadcn/ui.
+pub const OPEN_HOSTS: &[&str] = &[
+    "registry.npmjs.org",
+    "registry.yarnpkg.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+    "crates.io",
+    "index.crates.io",
+    "static.crates.io",
+    "proxy.golang.org",
+    "sum.golang.org",
+    "fonts.googleapis.com",
+    "fonts.gstatic.com",
+    "ui.shadcn.com",
 ];
 
 /// `SB_CREDENTIALS` (l.1467–1481) without the Solana wallet.
@@ -180,13 +281,39 @@ pub const SB_POLICY_FILES: &[&str] = &[
     "/Library/Application Support/ClaudeCode/managed-settings.json",
 ];
 
-/// `SB_TOOLCHAIN_WRITE` (l.1568–1579), the generic toolchains.
+/// `SB_TOOLCHAIN_WRITE` (l.1568–1579), the generic toolchains, and what the kit leaves out: where package
+/// managers keep what they download, without the programs they install.
+///
+/// - The caches of bun and Yarn 4.
+/// - pnpm's store. On macOS that takes its whole home, closed again by name ([`SB_PNPM_CLOSED`]): pnpm uses the
+///   store only when it can link a file right beside it. On Linux patterns don't work for writes.
+/// - The lock file `uvx` takes, and the file it keeps beside that one.
+/// - Go's modules and their checksums.
+/// - What `create-next-app` was last answered, on macOS and on Linux. It gives up when it can't write that.
 pub const SB_TOOLCHAIN_WRITE: &[&str] = &[
     "~/.cargo",
     "~/.rustup",
     "~/.cache",
     "~/.npm",
     "~/Library/Caches",
+    "~/.bun/install/cache",
+    "~/.yarn/berry",
+    "~/Library/pnpm",
+    "~/.local/share/pnpm/store",
+    "~/.local/share/uv/tools/.lock",
+    "~/.local/share/uv/tools/.gitignore",
+    "~/go/pkg",
+    "~/Library/Preferences/create-next-app-nodejs",
+    "~/.config/create-next-app-nodejs",
+];
+
+/// What stays closed in pnpm's home on macOS: the programs it installs and, up to pnpm 10, their launchers,
+/// which are on the `PATH`. That is every name that starts neither with `sto`, as the store does, nor with `_`,
+/// as pnpm's temporary files do. Letter case does not count.
+pub const SB_PNPM_CLOSED: &[&str] = &[
+    "~/Library/pnpm/[.+0-9@a-rt-z-]*",
+    "~/Library/pnpm/s[.+0-9_a-su-z-]*",
+    "~/Library/pnpm/st[.+0-9_a-np-z-]*",
 ];
 
 /// `SB_TEMP` (l.1584): absolute only, since a project-settings entry resolves against the root.
@@ -212,6 +339,10 @@ pub const SB_TOOLCHAIN_READ: &[&str] = &[
     "~/.bun/**",
     "~/.local/share/pnpm",
     "~/.local/share/pnpm/**",
+    "~/Library/pnpm",
+    "~/Library/pnpm/**",
+    "~/.yarn/berry",
+    "~/.yarn/berry/**",
     "~/Library/Caches",
     "~/Library/Caches/**",
 ];
@@ -227,6 +358,8 @@ pub const HIGH_FENCE: &[&str] = &["~/"];
 pub const LISTS: &[&str] = &[
     "permissions.deny",
     "sandbox.excludedCommands",
+    "sandbox.network.allowedDomains",
+    "sandbox.network.allowMachLookup",
     "sandbox.network.deniedDomains",
     "sandbox.filesystem.denyRead",
     "sandbox.filesystem.allowRead",
@@ -242,24 +375,58 @@ pub const RESTRICTING_LISTS: &[&str] = &[
     "sandbox.filesystem.denyWrite",
 ];
 
-/// The scalar settings this writer manages. Each is only ever written `true`.
+/// Tells Node to go through the proxy that the sandbox hands to every command, as other programs do by themselves.
+/// Node 22.21, 24.5 and later know it. Without it `fetch` and `https` reach no host at all.
+pub const NODE_PROXY: &str = "env.NODE_USE_ENV_PROXY";
+
+/// The scalar settings this writer manages. Each is only ever written with one value ([`scalar_value`]).
 pub const SCALARS: &[&str] = &[
     "sandbox.enabled",
     "sandbox.network.allowLocalBinding",
+    "sandbox.enableWeakerNetworkIsolation",
     "sandbox.failIfUnavailable",
     "permissions.blockReadsOutsideWorkingDirectories",
+    NODE_PROXY,
 ];
 
-/// The one of [`SCALARS`] that opens something up (local servers have to bind): any other value
-/// is stricter than the block's.
-pub const LOOSENING_SCALAR: &str = "sandbox.network.allowLocalBinding";
+/// The ones of [`SCALARS`] that restrict nothing: any other value is the user's to choose.
+///
+/// - Local servers have to bind.
+/// - On a Mac, programs written in Go check a certificate through the system's trust service.
+/// - [`NODE_PROXY`].
+pub const OPENING_SCALARS: &[&str] = &[
+    "sandbox.network.allowLocalBinding",
+    "sandbox.enableWeakerNetworkIsolation",
+    NODE_PROXY,
+];
+
+/// What the block writes for the scalar `path`: `true`, and the text `1` for the variable.
+pub fn scalar_value(path: &str) -> Json {
+    match path {
+        NODE_PROXY => Json::Str("1".to_string()),
+        _ => Json::Bool(true),
+    }
+}
+
+/// Whether `doc` holds the scalar `path` as the block writes it.
+pub fn holds_scalar(doc: &Json, path: &str) -> bool {
+    doc.at(path) == Some(&scalar_value(path))
+}
+
+/// The scalar `path` with its value, as messages show it.
+pub fn shown_scalar(path: &str) -> String {
+    match path {
+        NODE_PROXY => format!("{path}: \"1\""),
+        _ => format!("{path}: true"),
+    }
+}
 
 /// What one tier generates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     /// `(list path, entries)` for each of [`LISTS`], in that order.
     pub lists: Vec<(&'static str, Vec<String>)>,
-    /// The [`SCALARS`] this tier sets `true`; the rest it leaves unset.
+    /// The [`SCALARS`] this tier sets; the rest it leaves unset.
     pub scalars: Vec<&'static str>,
 }
 
@@ -288,6 +455,8 @@ pub struct MachineInputs {
     pub domain: SandboxData,
     /// Whether Claude Code has a sandbox for this OS ([`crate::sandbox::os_has_sandbox`]).
     pub sandbox_os: bool,
+    /// Whether this is a Mac.
+    pub macos: bool,
 }
 
 /// The paths no tier lets a sandboxed command write: credentials, host tokens, browser stores,
@@ -346,6 +515,7 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
             scalars: Vec::new(),
         };
     }
+    let relaxed = tier == Tier::Relaxed;
     let medium_up = tier >= Tier::Medium;
     let high = tier == Tier::High;
 
@@ -358,13 +528,27 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
     let domain = &machine.domain;
     let i = idx("sandbox.excludedCommands");
     push_all(&mut lists[i].1, EXCLUDED_COMMANDS);
+    if relaxed {
+        push_all(&mut lists[i].1, &excluded_at_relaxed());
+        let j = idx("sandbox.network.allowedDomains");
+        push_all(&mut lists[j].1, OPEN_HOSTS);
+        push_all(&mut lists[j].1, &domain.allow_domains);
+        if machine.macos {
+            let j = idx("sandbox.network.allowMachLookup");
+            push_all(&mut lists[j].1, &[FILE_WATCHER]);
+        }
+    }
     push_all(&mut lists[i].1, &domain.exclude_commands_at(tier));
+    if relaxed {
+        push_all(&mut lists[i].1, &domain.exclude_at_relaxed);
+    }
 
     let i = idx("sandbox.network.deniedDomains");
     push_all(&mut lists[i].1, domains);
 
     let i = idx("sandbox.filesystem.denyWrite");
     push_all(&mut lists[i].1, &protected_paths().collect::<Vec<_>>());
+    push_all(&mut lists[i].1, SB_PNPM_CLOSED);
     if medium_up {
         push_all(&mut lists[i].1, SB_CLOUD_LOGINS);
     }
@@ -408,6 +592,12 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
     }
 
     let mut scalars = vec!["sandbox.enabled", "sandbox.network.allowLocalBinding"];
+    if relaxed {
+        if machine.macos {
+            scalars.push("sandbox.enableWeakerNetworkIsolation");
+        }
+        scalars.push(NODE_PROXY);
+    }
     if high {
         if machine.sandbox_os {
             scalars.push("sandbox.failIfUnavailable");
@@ -527,6 +717,176 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 40, "{checked}");
+    }
+
+    /// Whether a sandbox pattern that is one name long fits `name`. A set has characters and ranges, and can't
+    /// be negated.
+    fn fits(pattern: &str, name: &str) -> bool {
+        let (Some(p), Some(n)) = (pattern.chars().next(), name.chars().next()) else {
+            return pattern.is_empty() && name.is_empty() || pattern == "*";
+        };
+        let rest = &name[n.len_utf8()..];
+        if pattern == "*" {
+            return true;
+        }
+        let Some((set, after)) = pattern.strip_prefix('[').and_then(|p| p.split_once(']')) else {
+            return p == n && fits(&pattern[p.len_utf8()..], rest);
+        };
+        let set: Vec<char> = set.chars().collect();
+        let mut at = 0;
+        let mut is_member = false;
+        while let Some(from) = set.get(at) {
+            let to = set.get(at + 2).filter(|_| set[at + 1] == '-');
+            is_member |= (*from..=*to.unwrap_or(from)).contains(&n);
+            at += if to.is_some() { 3 } else { 1 };
+        }
+        is_member && fits(after, rest)
+    }
+
+    /// A package manager that can't write what it keeps in the user's home refuses a project that was installed
+    /// from there. The programs it has installed for the user run outside the sandbox.
+    #[test]
+    fn package_managers_reach_their_stores_but_no_installed_program() {
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let block = plan(tier, D, &MachineInputs::default());
+            let list = |name: &str| block.list(&format!("sandbox.filesystem.{name}"));
+            let has = |name: &str, path: &str| list(name).iter().any(|entry| entry == path);
+            for store in [
+                "~/.npm",
+                "~/.bun/install/cache",
+                "~/.yarn/berry",
+                "~/Library/pnpm",
+                "~/.local/share/pnpm/store",
+                "~/.local/share/uv/tools/.lock",
+            ] {
+                assert!(has("allowWrite", store), "{store} at {tier:?}");
+            }
+            for store in [
+                "~/.npm",
+                "~/.yarn/berry",
+                "~/Library/pnpm",
+                "~/.local/share/pnpm",
+            ] {
+                let is_open = has("allowRead", store) && has("allowRead", &format!("{store}/**"));
+                assert_eq!(is_open, tier == Tier::High, "{store} at {tier:?}");
+            }
+            let is_closed = |name: &str| {
+                let in_pnpm = list("denyWrite")
+                    .iter()
+                    .filter_map(|e| e.strip_prefix("~/Library/pnpm/"));
+                // Letter case does not count for the sandbox.
+                in_pnpm
+                    .into_iter()
+                    .any(|pattern| fits(pattern, &name.to_lowercase()))
+            };
+            for name in [
+                ".tools", "bin", "global", "vercel", "serve", "stripe", "git", "sh", "SH", "ssh",
+                "stat", "7z", "@x", "+x", "-x",
+            ] {
+                assert!(is_closed(name), "{name} at {tier:?}");
+            }
+            for name in ["store", "_tmp_52_a1b2"] {
+                assert!(!is_closed(name), "{name} at {tier:?}");
+            }
+        }
+    }
+
+    /// What keeps daily commands working inside the sandbox, or lets them out of it, is for Relaxed alone.
+    #[test]
+    fn relaxed_lets_common_commands_work_and_higher_tiers_do_not() {
+        const COMMANDS: &str = "sandbox.excludedCommands";
+        const HOSTS: &str = "sandbox.network.allowedDomains";
+        const SERVICES: &str = "sandbox.network.allowMachLookup";
+        for macos in [true, false] {
+            let m = MachineInputs {
+                domain: super::super::domain::builtin().clone(),
+                macos,
+                ..MachineInputs::default()
+            };
+            let relaxed = plan(Tier::Relaxed, D, &m);
+            let has = |list: &str, entry: &str| relaxed.list(list).iter().any(|e| e == entry);
+            for command in [
+                "docker *",
+                "docker-compose *",
+                "git clone *",
+                "git init *",
+                "git remote *",
+                "gh *",
+                "aws *",
+                "ssh *",
+                "npx playwright *",
+                "pnpm exec expo *",
+                "wrangler *",
+                "brew *",
+                "kubectl *",
+                "git worktree add *",
+                "git branch -M *",
+                "ps *",
+                "lsof *",
+                "kill *",
+                "anchor build *--verifiable*",
+                "solana-verify *",
+            ] {
+                assert!(has(COMMANDS, command), "{command}");
+            }
+            // Their other forms work inside, or run what they are given.
+            for command in [
+                "git *",
+                "git branch *",
+                "git worktree *",
+                "git submodule *",
+                "anchor build *",
+                "npx *",
+            ] {
+                assert!(!has(COMMANDS, command), "{command}");
+            }
+            for host in [
+                "registry.npmjs.org",
+                "pypi.org",
+                "static.crates.io",
+                "fonts.gstatic.com",
+                "api.devnet.solana.com",
+            ] {
+                assert!(has(HOSTS, host), "{host}");
+            }
+            // A script could send with the default wallet there.
+            assert!(!relaxed.list(HOSTS).iter().any(|h| h.contains("mainnet")));
+            let trust = "sandbox.enableWeakerNetworkIsolation";
+            assert_eq!(relaxed.scalars.contains(&trust), macos);
+            assert!(relaxed.scalars.contains(&NODE_PROXY));
+            // Without it no program sees that a file changed: a dev server goes on with the old page.
+            let services: &[&str] = if macos { &["com.apple.FSEvents"] } else { &[] };
+            assert_eq!(relaxed.list(SERVICES), services);
+            for tier in [Tier::Medium, Tier::High] {
+                let block = plan(tier, D, &m);
+                assert!(block.list(HOSTS).is_empty(), "{tier:?}");
+                assert!(block.list(SERVICES).is_empty(), "{tier:?}");
+                let more = excluded_at_relaxed();
+                let alone =
+                    |c: &&String| more.contains(c) || m.domain.exclude_at_relaxed.contains(c);
+                assert_eq!(block.list(COMMANDS).iter().filter(alone).count(), 0);
+                for scalar in [trust, NODE_PROXY] {
+                    assert!(!block.scalars.contains(&scalar), "{scalar} at {tier:?}");
+                }
+            }
+        }
+    }
+
+    /// The guard calls what lets any command out of the sandbox a switch, whoever wrote it.
+    #[test]
+    fn no_entry_of_the_block_lets_any_command_out() {
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let m = MachineInputs {
+                domain: super::super::domain::builtin().clone(),
+                ..MachineInputs::default()
+            };
+            for command in plan(tier, D, &m).list("sandbox.excludedCommands") {
+                assert!(
+                    !super::super::domain::fits_any_command(command),
+                    "{command}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -39,6 +39,10 @@ impl World {
         let (home, data) = (base.join("home"), base.join("data"));
         std::fs::create_dir_all(home.join(".claude")).unwrap();
         std::fs::create_dir_all(&data).unwrap();
+        // What the sandbox needs on Linux, and a test machine may not have.
+        for program in ["bwrap", "socat"] {
+            put(&base.join("bin").join(program), "");
+        }
         World {
             _root: root,
             base,
@@ -78,7 +82,14 @@ impl World {
             .env(safe_ai_skill::datadir::TEST_TRUST_ENV, "1")
             // The session counts as interactive whatever started the test run.
             .env("SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF", "1")
+            .env("PATH", &self.path())
             .env("PWD", &dir.to_string_lossy())
+    }
+
+    /// The test machine's `PATH`, after the folder with the sandbox's programs.
+    fn path(&self) -> String {
+        let machine = std::env::var("PATH").unwrap_or_default();
+        format!("{}:{machine}", self.base.join("bin").display())
     }
 
     /// `safe-ai-skill firewall …` from a terminal in `dir`.
@@ -717,6 +728,74 @@ fn a_pack_may_not_flood_the_settings_file() {
     assert!(has(&p, DENY_READ, "~/.one-more"), "the others still apply");
 }
 
+/// Relaxed alone has what keeps daily commands going, and gives it up with the tier.
+#[test]
+fn what_relaxed_opens_goes_when_the_tier_goes_up() {
+    const HOSTS: &str = "sandbox.network.allowedDomains";
+    let w = World::new("daily");
+    let p = w.dir("proj");
+    put(
+        &local(&p),
+        r#"{"env":{"MINE":"1"},"sandbox":{"network":{"allowedDomains":["my.host"]}}}"#,
+    );
+    kit(&p, Tier::Relaxed);
+    let s = w.session(&p);
+    assert!(message(&s.start()).contains("turned on"));
+    let opened = |what: &str| {
+        let doc = settings(&text(&local(&p)));
+        match what {
+            "a host" => {
+                has(&p, HOSTS, "registry.npmjs.org") && has(&p, HOSTS, "api.devnet.solana.com")
+            }
+            "a command" => has(&p, EXCLUDED, "docker *") && has(&p, EXCLUDED, "gh *"),
+            "a command of the pack" => has(&p, EXCLUDED, "solana-verify *"),
+            "node" => doc["env"]["NODE_USE_ENV_PROXY"] == "1",
+            "the file watcher" => has(&p, "sandbox.network.allowMachLookup", "com.apple.FSEvents"),
+            _ => doc["sandbox"]["enableWeakerNetworkIsolation"] == true,
+        }
+    };
+    let is_open = |tier: Tier| {
+        for what in ["a host", "a command", "a command of the pack", "node"] {
+            assert_eq!(opened(what), tier == Tier::Relaxed, "{what} at {tier:?}");
+        }
+        for what in ["the file watcher", "the trust service"] {
+            let want = tier == Tier::Relaxed && cfg!(target_os = "macos");
+            assert_eq!(opened(what), want, "{what} at {tier:?}");
+        }
+        let doc = settings(&text(&local(&p)));
+        assert_eq!(doc["env"]["MINE"], "1");
+        assert!(has(&p, HOSTS, "my.host"));
+        assert_eq!(w.cli(&p, &["check"])["status"], "ok", "{tier:?}");
+    };
+    is_open(Tier::Relaxed);
+    // None of it is a switch that turns the sandbox down.
+    let next = w.session(&p).id("two").start();
+    assert!(!message(&next).contains("sandbox"), "{next}");
+    for tier in [Tier::Medium, Tier::High] {
+        kit(&p, tier);
+        s.changed(&p.join(tier::KIT_SECURITY));
+        assert_eq!(w.enforced(&p), tier.label());
+        is_open(tier);
+    }
+}
+
+#[test]
+fn the_user_can_close_again_what_relaxed_opens() {
+    let w = World::new("closeagain");
+    let p = w.managed("proj", Tier::Relaxed);
+    let closed = changed_text(&p, |doc| {
+        doc["env"]["NODE_USE_ENV_PROXY"] = j!("0");
+        doc["sandbox"]["enableWeakerNetworkIsolation"] = j!(false);
+    });
+    put(&local(&p), &closed);
+    for id in ["two", "three"] {
+        let start = w.session(&p).id(id).start();
+        assert!(!message(&start).contains("sandbox"), "{start}");
+        assert_eq!(settings(&text(&local(&p))), settings(&closed), "{id}");
+    }
+    assert_eq!(w.cli(&p, &["check"])["status"], "ok");
+}
+
 #[test]
 fn a_lowering_that_could_not_be_written_is_still_to_do() {
     for (from, to) in [
@@ -745,7 +824,8 @@ fn a_lowering_that_could_not_be_written_is_still_to_do() {
         s.prompt(&format!("safe-ai-skill confirm {shown}"));
         assert_eq!(w.enforced(&p), to.label());
         let fresh = w.managed("fresh", to);
-        let masked = |dir: &Path| text(&local(dir)).replace(&*dir.to_string_lossy(), "<root>");
+        let masked =
+            |dir: &Path| settings(&text(&local(dir)).replace(&*dir.to_string_lossy(), "<root>"));
         assert_eq!(masked(&p), masked(&fresh), "{from:?} to {to:?}");
     }
 }
