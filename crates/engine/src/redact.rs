@@ -65,13 +65,13 @@ enum EnvLines {
     /// No env-line pass: Read, Grep and MCP results, and Bash output that only prints env
     /// templates ([`reads_only_templates`]).
     Off,
-    /// Every secret-named value: the output of an env dump, an env-file read or a command that
-    /// cannot be read ([`bash_prints_environment`]), and the Solana CLI's config.
+    /// Every secret-named value: the output of an env dump or an env-file read, and the Solana CLI's config.
     Dump,
-    /// Tool output Claude Code saved to disk, read by Read or Grep ([`is_saved_tool_output`]), by a command
-    /// or by an MCP call that names it: the first for names in upper case, as an environment has them, and
-    /// the next for all others.
-    Saved,
+    /// Output that can be a dump or anything else: `Dump` for names in upper case, as an environment has
+    /// them, and `Output` for all others. That of code that reads the environment, of a command that cannot
+    /// be read, and tool output Claude Code saved to disk, read by Read or Grep ([`is_saved_tool_output`]),
+    /// by a command or by an MCP call that names it.
+    Either,
     /// The secrets themselves, not the code, the settings and the words around them
     /// ([`Source::Output`]): other Bash output, where `cat`, `sed`, `grep` and `git diff` print
     /// constants, seeds and assignments.
@@ -121,7 +121,7 @@ pub fn markers(text: &str) -> Vec<std::ops::Range<usize>> {
 /// [`scrub_env_lines`], so an allowed env dump (`printenv`, `env`, `set`, `export -p`,
 /// `declare -p`) reaches the model with its secret-named values blanked; in other Bash output the
 /// secret itself is blanked, not the code around it ([`EnvLines::Output`]). A Read, Grep or MCP call on tool
-/// output Claude Code saved to disk gets a pass between the two ([`EnvLines::Saved`]), since the file holds a
+/// output Claude Code saved to disk gets a pass between the two ([`EnvLines::Either`]), since the file holds a
 /// tool's raw output, which can be a dump. A Read of the Solana CLI's config and a Grep in it get the dump's.
 pub fn scrub_tool_response(
     input: &HookInput,
@@ -148,9 +148,7 @@ fn env_lines_for(input: &HookInput, response: &Value, cwd: &Path) -> EnvLines {
     match input.tool_name.as_deref() {
         Some("Bash") => match input.bash_command() {
             Some(command) if reads_only_templates(command, cwd) => EnvLines::Off,
-            Some(command) if bash_prints_environment(command) => EnvLines::Dump,
-            Some(command) if mentions_tool_results(command) => EnvLines::Saved,
-            Some(_) => EnvLines::Output,
+            Some(command) => printed_by(command, 0),
             None => EnvLines::Dump,
         },
         Some("Read") => {
@@ -162,7 +160,7 @@ fn env_lines_for(input: &HookInput, response: &Value, cwd: &Path) -> EnvLines {
             if paths.clone().any(|p| is_cli_config(p, cwd)) {
                 EnvLines::Dump
             } else if paths.any(|p| is_saved_tool_output(p, cwd, false)) {
-                EnvLines::Saved
+                EnvLines::Either
             } else {
                 EnvLines::Off
             }
@@ -172,7 +170,7 @@ fn env_lines_for(input: &HookInput, response: &Value, cwd: &Path) -> EnvLines {
             if is_cli_config(&root, cwd) {
                 EnvLines::Dump
             } else if is_saved_tool_output(&root, cwd, true) {
-                EnvLines::Saved
+                EnvLines::Either
             } else {
                 EnvLines::Off
             }
@@ -182,7 +180,7 @@ fn env_lines_for(input: &HookInput, response: &Value, cwd: &Path) -> EnvLines {
             let mut budget = MAX_ARGUMENT_STRINGS;
             match input.tool_input.as_ref() {
                 Some(args) if any_string(args, &mut budget, 0, &mentions_tool_results) => {
-                    EnvLines::Saved
+                    EnvLines::Either
                 }
                 _ => EnvLines::Off,
             }
@@ -303,57 +301,72 @@ const ENV_CODE_MARKERS: &[&str] = &[
     "$_SERVER",
 ];
 
-/// Whether the output of the Bash `command` may hold an environment, and so gets every
-/// secret-named value blanked ([`EnvLines::Dump`]): an empty command, one the parser cannot
-/// read (unbalanced, too deep, code it cannot see), an env dump word ([`ENV_DUMP_WORDS`]) as a
-/// program or argument, also in a remote command (`ssh host 'printenv | sort'`), a command of
-/// [`ENV_PRINTERS`], interpreter env access ([`ENV_CODE_MARKERS`]), or a word, input redirect or
-/// `xargs -a` file naming an env file. Erring towards a dump only keeps plain words blanked under the
-/// name of a secret.
-fn bash_prints_environment(command: &str) -> bool {
-    prints_environment(command, 0)
-}
-
-fn prints_environment(command: &str, depth: usize) -> bool {
-    if depth > 4
-        || command.trim().is_empty()
-        || command.to_ascii_lowercase().contains("environ")
-        || ENV_CODE_MARKERS.iter().any(|m| command.contains(m))
-    {
-        return true;
+/// The pass the output of the Bash `command` gets.
+///
+/// [`EnvLines::Dump`]: an empty command, an env dump word ([`ENV_DUMP_WORDS`]) as a program or argument, also
+/// in a remote command (`ssh host 'printenv | sort'`), a command of [`ENV_PRINTERS`], or a word, input redirect
+/// or `xargs -a` file naming an env file.
+///
+/// [`EnvLines::Either`]: interpreter env access ([`ENV_CODE_MARKERS`]), one of those words in a here-document, a
+/// command the parser cannot read (unbalanced, too deep, code it cannot see), or a path under a saved
+/// tool-output directory.
+fn printed_by(command: &str, depth: usize) -> EnvLines {
+    if command.trim().is_empty() {
+        return EnvLines::Dump;
+    }
+    if depth > 4 {
+        return EnvLines::Either;
     }
     let parsed = shell::parse(command);
     // The parser reads no remote command line.
     let remote = |c: &shell::SimpleCommand| REMOTE_SHELLS.contains(&c.program().as_str());
-    if parsed.unparseable
-        || (parsed.opaque && !parsed.commands.iter().any(remote))
-        || parsed.substituted_code
-        || parsed
-            .opaque_shell_scripts
-            .iter()
-            .any(|script| prints_environment(script, depth + 1))
-    {
-        return true;
-    }
     // By base name: `/usr/bin/env`, `sudo /usr/bin/printenv`.
     let names = |word: &str| {
         ENV_DUMP_WORDS.contains(&shell::base_name(word).as_str()) || names_env_file(word)
     };
-    parsed.commands.iter().any(|c| {
-        let words: Vec<&str> = c.words.iter().skip(1).map(|w| w.text.as_str()).collect();
-        let line = |word: &&str| word.contains(' ') && prints_environment(word, depth + 1);
-        names(&c.program())
-            || words.iter().any(|w| names(w))
-            || prints_secrets(&c.program(), &words)
-            || (remote(c) && words.iter().any(line))
-    }) || parsed
-        .input_files
+    let mut inner: Vec<&str> = parsed
+        .opaque_shell_scripts
         .iter()
-        .chain(&parsed.arg_files)
-        .any(|f| names_env_file(f))
-        // The parser drops `env` as a wrapper, so a bare `env` (or `sudo env`) leaves no
-        // command: read the raw words too.
-        || shell_words(command).iter().any(|w| names(w))
+        .map(String::as_str)
+        .collect();
+    let mut dumps = false;
+    for c in &parsed.commands {
+        let words: Vec<&str> = c.words.iter().skip(1).map(|w| w.text.as_str()).collect();
+        dumps |= names(&c.program())
+            || words.iter().any(|w| names(w))
+            || prints_secrets(&c.program(), &words);
+        if remote(c) {
+            inner.extend(words.iter().filter(|word| word.contains(' ')));
+        }
+    }
+    dumps = dumps
+        || parsed
+            .input_files
+            .iter()
+            .chain(&parsed.arg_files)
+            .any(|f| names_env_file(f));
+    // The parser drops `env` as a wrapper, so a bare `env` (or `sudo env`) leaves no command: the raw words are
+    // read too. In a here-document such a word can be a variable of the code.
+    let raw = shell_words(command).iter().any(|w| names(w));
+    dumps |= raw && !command.contains("<<");
+    let inner: Vec<EnvLines> = inner
+        .iter()
+        .map(|line| printed_by(line, depth + 1))
+        .collect();
+    if dumps || inner.contains(&EnvLines::Dump) {
+        return EnvLines::Dump;
+    }
+    let unread = raw
+        || parsed.unparseable
+        || (parsed.opaque && !parsed.commands.iter().any(remote))
+        || parsed.substituted_code
+        || mentions_tool_results(command)
+        || command.to_ascii_lowercase().contains("environ")
+        || ENV_CODE_MARKERS.iter().any(|m| command.contains(m));
+    match unread || inner.contains(&EnvLines::Either) {
+        true => EnvLines::Either,
+        false => EnvLines::Output,
+    }
 }
 
 /// Whether `program` with `args` is a command of [`ENV_PRINTERS`]. A word counts by its first part
@@ -573,12 +586,17 @@ fn is_template_name(word: &str) -> bool {
 
 /// Whether a command word names an env-class file (`.env`, `.env.local`, `x.env`, `.envrc`,
 /// `.dev.vars`, `.varlock-frozen-env`, the Solana CLI config) or a template or schema, also as a
-/// glob (`.env*`, `--include=*.env`).
+/// glob (`.env*`, `--include=*.env`). `os.environ` and `process.env` are code.
 fn names_env_file(word: &str) -> bool {
     let word = word.to_ascii_lowercase().replace('\\', "/");
     let base = word.rsplit('/').next().unwrap_or(&word);
-    base.contains(".env")
-        || base.starts_with(".dev.vars")
+    let env = base.match_indices(".env").any(|(at, dot)| {
+        let (before, after) = (&base[..at], &base[at + dot.len()..]);
+        let member = before.ends_with("process") || before.ends_with("import.meta");
+        !member
+            && (after.starts_with("rc") || !after.starts_with(|c: char| c.is_ascii_alphabetic()))
+    });
+    env || base.starts_with(".dev.vars")
         || base == ".varlock-frozen-env"
         || word.ends_with("solana/cli/config.yml")
 }
@@ -718,7 +736,7 @@ fn scrub_value(response: &Value, values: &[KnownValue], env_lines: EnvLines) -> 
             let source = match env_lines {
                 EnvLines::Off => return after_patterns.map(Value::String),
                 EnvLines::Dump => Some(Source::Environment),
-                EnvLines::Saved => None,
+                EnvLines::Either => None,
                 EnvLines::Output => Some(Source::Output),
             };
             let base = after_patterns.as_deref().unwrap_or(text);
@@ -2214,14 +2232,21 @@ mod tests {
             "heroku config:get DATABASE_URL",
             "terraform output -json",
             "aws secretsmanager get-secret-value --secret-id app",
-            "node -e 'console.log(process.env)'",
-            "python3 -c 'import os; print(os.environ)'",
             "bash -c printenv",
-            "cat \"unterminated",
+            "printenv; node -e 'console.log(process.env)'",
             "",
             "  ",
         ] {
-            assert!(bash_prints_environment(command), "{command}");
+            assert_eq!(printed_by(command, 0), EnvLines::Dump, "{command}");
+        }
+        for command in [
+            "node -e 'console.log(process.env)'",
+            "python3 -c 'import os; print(os.environ)'",
+            "cat \"unterminated",
+            "bash \"$SCRIPT\"",
+            "cat ~/.claude/projects/p/s/tool-results/t.txt",
+        ] {
+            assert_eq!(printed_by(command, 0), EnvLines::Either, "{command}");
         }
         for command in [
             "cat src/env.ts",
@@ -2238,7 +2263,7 @@ mod tests {
             "ssh host 'cat /srv/app/version.json'",
             "aws s3 ls",
         ] {
-            assert!(!bash_prints_environment(command), "{command}");
+            assert_eq!(printed_by(command, 0), EnvLines::Output, "{command}");
         }
     }
 
@@ -2438,7 +2463,7 @@ mod tests {
             for mode in [
                 EnvLines::Off,
                 EnvLines::Dump,
-                EnvLines::Saved,
+                EnvLines::Either,
                 EnvLines::Output,
             ] {
                 assert_eq!(scrub_value(&value, &[], mode), None, "{mode:?} {text}");

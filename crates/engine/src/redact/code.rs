@@ -101,6 +101,18 @@ pub(super) fn is_expression(name: &str, value: &str, assignment: bool) -> bool {
         || (called && value.ends_with([',', '(', '[', '{']))
 }
 
+/// [`is_expression`] for a value that can be a password as it stands (`(Xk2#p9!`): a bracket at its start
+/// closes or ends the line, and after another sign a type follows.
+pub(super) fn is_code_for_sure(name: &str, value: &str, assignment: bool) -> bool {
+    let v = value.trim();
+    let typed = || is_typed_declaration(v) || is_type_annotation(v);
+    match v.chars().next() {
+        Some('&' | '*') => typed(),
+        Some('(' | '<' | '[' | '{') => v.len() == 1 || close_of(v).is_some() || typed(),
+        _ => is_expression(name, value, assignment),
+    }
+}
+
 /// Whether `value`, inside a line, is minified code: `s&&f(s)?s:void`, `t),!this.email)throw`.
 pub(super) fn is_minified(value: &str) -> bool {
     const SIGNS: &[&str] = &[
@@ -264,7 +276,8 @@ const NULL_OR_BOOL: &[&str] = &[
 /// `$NAME` and the `>` of `NAME => …`) or a null or boolean literal ending there; or it is a
 /// typed declaration (`&[u8] = b"vault";`, `u64 = 100`, `string = process.env.KEY`), a bare
 /// type annotation (`string;`, `string | undefined;`, `str`) or a call, macro or index
-/// (`substr(arg, 1)`, `os.environ["KEY"]`, `include_str!("x")`).
+/// (`substr(arg, 1)`, `os.environ["KEY"]`, `include_str!("x")`), also with a `!` before it, or a closure
+/// ([`is_closure`]).
 pub(super) fn is_code_value(rest: &str, assignment: bool) -> bool {
     let v = rest.trim_start();
     v.starts_with(['&', '[', '{', '(', '<'])
@@ -274,7 +287,21 @@ pub(super) fn is_code_value(rest: &str, assignment: bool) -> bool {
         || is_null_or_bool(v)
         || is_typed_declaration(v)
         || is_type_annotation(v)
-        || is_call_or_index(v)
+        || is_call_or_index(v.strip_prefix('!').unwrap_or(v))
+        || is_closure(v)
+}
+
+/// `|p: &Path| p.exists()`, `move |x| x + 1`
+pub(super) fn is_closure(v: &str) -> bool {
+    let v = v.strip_prefix("move ").unwrap_or(v);
+    let parameters = v.strip_prefix('|').and_then(|v| v.split_once('|'));
+    let word = |p: &str| p.starts_with(|c: char| c.is_ascii_alphabetic() || "_&(".contains(c));
+    parameters.is_some_and(|(list, body)| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "_:&<>'()[], *".contains(c);
+        body.starts_with([' ', '{', '('])
+            && list.split(',').all(|p| word(p.trim()))
+            && list.chars().all(plain)
+    })
 }
 
 /// A null or boolean literal ([`NULL_OR_BOOL`]) that ends the value or is followed by a blank,
