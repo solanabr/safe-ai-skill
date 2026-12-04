@@ -102,7 +102,7 @@ obey a URL acts before any task does.
 * **WARN** (`description_url`) for a bare URL, and for scheme-only mentions such as `s3://`.
 
 The trade-off: a vendor description that says "install …" or "send …" next to its own URL blocks.
-The pack can still be reviewed and pinned.
+As with every combination, no approval clears that: the description has to change.
 
 ## ai-kit checklist coverage
 
@@ -265,8 +265,8 @@ SessionStart must stay fast, so a crafted pack cannot stall it:
     once the file is scanned, so flooding a file with thousands of sinks or padded lines hides
     nothing.
   * Stored findings stay capped at five per rule and severity.
-* **Per pack and per sweep.** `rules::scan_pack_within` takes a `ScanBudget` (2 s per pack, 4 s
-  per sweep), and `rules::scan_pack_until` an explicit deadline, which the verify sweep passes. The clock is checked between files, every 256 lines, statements or commands.
+* **Per pack and per sweep.** The verify sweep gives a pack 2 s and all packs together 20 s for hashing
+  and scanning (`rules::scan_pack_until`, `SWEEP_SCAN_BUDGET`). The clock is checked between files, every 256 lines, statements or commands.
 * **When the budget runs out.** The pack stops with `scan_budget_exceeded` HIGH: never clean,
   graded with the findings and combos found so far. A payload found before the cut still
   blocks.

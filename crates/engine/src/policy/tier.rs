@@ -755,9 +755,13 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
         [
             "as without the file",
             "as without the file",
-            "ask when the values are only in headers or credentials, else deny",
+            "ask when the loaded values are only in headers or credentials, else deny, also for one picked out of the file",
             "deny",
         ],
+    ),
+    (
+        "A curl/wget request with a variable that holds a wallet's key or a seed phrase, unless to this machine",
+        ["deny", "deny", "deny", "deny"],
     ),
     (
         "Inline curl/wget POST body to a known Solana RPC host",

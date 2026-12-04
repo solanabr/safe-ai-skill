@@ -183,7 +183,7 @@ The `status` field of the result is `pass`, `warn_hold`, `warn_proceed`, `blocke
 
 ### `registry`
 
-`registry list` (or `registry` alone) shows the project's `skill-registry.json` catalog (path from `catalog.registry_path`) with risk classes flagged. `registry verify` audits installed entries against it. A missing registry file is an empty catalog.
+`registry list` (or `registry` alone) shows the project's `skill-registry.json` catalog (path from `catalog.registry_path`) with risk classes flagged. `registry verify` also gives the decision that each high-risk entry gets, and writes one audit entry for it. Neither looks at what is installed. A missing registry file is an empty catalog.
 
 ## Health checks and adapters
 

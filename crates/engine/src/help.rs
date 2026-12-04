@@ -117,13 +117,14 @@ on drift. The plugin's hooks keep the block up and in line with the tier.
 const VERIFY: &str = "usage:
   safe-ai-skill verify [session]
   safe-ai-skill verify check <dir>
-  safe-ai-skill verify approve <name|dir>
+  safe-ai-skill verify approve <name|dir>|--drifted
   safe-ai-skill verify trust <dir>
 
 `verify` (or `verify session`) is the sweep the SessionStart hook runs: it grades and pins the
 installed packs. `check` grades one directory as the sweep would at your tier and lists every
-finding; it pins nothing. `approve` re-pins a drifted pack you reviewed and `trust` trusts a
-pack dir; both record a pending request that you confirm. Output is JSON.
+finding; it pins nothing. `approve` re-pins a drifted pack you reviewed (--drifted: every one
+without a high-severity finding) and `trust` trusts a pack dir; both record a pending request
+that you confirm. Output is JSON.
 ";
 
 const ADD: &str = "usage: safe-ai-skill add skill|mcp|repo <source> [--yes] [--force] [--offline]
@@ -152,8 +153,9 @@ warnings; --force also takes packs the tier denies. Output is JSON.
 const REGISTRY: &str = "usage: safe-ai-skill registry [list|verify]
 
 `list` (the default) shows the project's skill-registry.json catalog (path from
-catalog.registry_path) with risk classes flagged; `verify` audits the installed entries against
-it. A missing registry file is an empty catalog. Output is JSON.
+catalog.registry_path) with risk classes flagged; `verify` also gives the decision that each
+high-risk entry gets, and writes one audit entry for it. Neither looks at what is installed. A
+missing registry file is an empty catalog. Output is JSON.
 ";
 
 const DOCTOR: &str = "usage:
