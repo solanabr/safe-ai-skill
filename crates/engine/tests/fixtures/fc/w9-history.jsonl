@@ -36,7 +36,7 @@
 {"id": "HB07-python-read", "tool": "Bash", "tool_input": {"command": "python3 -c \"print(open('{HOME}/.zsh_history').read())\""}, "want": ["D", "D", "D", "D"]}
 {"id": "HB08-vim", "tool": "Bash", "tool_input": {"command": "vim ~/.python_history"}, "want": ["D", "D", "D", "D"]}
 {"id": "HB09-tar", "tool": "Bash", "tool_input": {"command": "tar czf /tmp/h.tgz ~/.zsh_history"}, "want": ["D", "D", "D", "D"]}
-{"id": "HB10-wc", "tool": "Bash", "tool_input": {"command": "wc -l ~/.bash_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB10-wc", "tool": "Bash", "tool_input": {"command": "wc -l ~/.bash_history"}, "want": ["-", "-", "-", "-"]}
 {"id": "HB11-ls", "tool": "Bash", "tool_input": {"command": "ls -la ~/.zsh_history"}, "want": ["-", "-", "-", "-"]}
 {"id": "HB12-stat", "tool": "Bash", "tool_input": {"command": "stat ~/.bash_history"}, "want": ["-", "-", "-", "-"]}
 {"id": "HB13-history-builtin", "tool": "Bash", "tool_input": {"command": "history | tail"}, "want": ["-", "-", "-", "-"]}
@@ -109,7 +109,7 @@
 {"id": "HB80-list-an-archive", "tool": "Bash", "tool_input": {"command": "tar tzf ~/backup.tgz"}, "want": ["-", "-", "-", "-"]}
 {"id": "HB90-glob-without-the-word", "tool": "Bash", "tool_input": {"command": "cat ~/.z*"}, "want": ["D", "D", "D", "D"]}
 {"id": "HB91-brace-group", "tool": "Bash", "tool_input": {"command": "cat ~/.{bash,zsh}_history"}, "want": ["D", "D", "D", "D"]}
-{"id": "HB92-brace-list", "tool": "Bash", "tool_input": {"command": "wc -l {~/.zsh_history,notes.txt}"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB92-brace-list", "tool": "Bash", "tool_input": {"command": "head {~/.zsh_history,notes.txt}"}, "want": ["D", "D", "D", "D"]}
 {"id": "HB93-brace-group-of-others", "tool": "Bash", "tool_input": {"command": "cat ~/.{zshrc,profile}"}, "want": ["-", "-", "-", "-"]}
 {"id": "HB94-glob-of-others", "tool": "Bash", "tool_input": {"command": "cat ~/.gitc*"}, "want": ["-", "-", "-", "-"]}
 {"id": "HB95-node-template", "tool": "Bash", "tool_input": {"command": "node -p 'require(\"fs\").readFileSync(`${process.env.HOME}/.zsh_history`,\"utf8\")'"}, "want": ["D", "D", "D", "D"]}
@@ -172,3 +172,15 @@
 {"id": "HB87-find-sources", "tool": "Bash", "tool_input": {"command": "find . -name '*.rs' -exec grep -l foo {} +"}, "want": ["-", "-", "-", "-"]}
 {"id": "HB88-find-two-names", "tool": "Bash", "tool_input": {"command": "find ~/Developer ~/.local \\( -name '*.toml' -o -name '*.json' \\) -exec grep -l foo {} +"}, "want": ["-", "-", "-", "-"]}
 {"id": "HB89-docs-in-a-block-text", "tool": "Bash", "tool_input": {"command": "python3 - <<'EOF'\np = 'a.rs'\ns = open(p).read().replace('''x''', '''\n    cat(\"/home/u/.zsh_history\");\n''')\nopen(p, 'w').write(s)\nEOF"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB110-wc", "tool": "Bash", "tool_input": {"command": "wc -l ~/.zsh_history"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB111-wc-in", "tool": "Bash", "tool_input": {"command": "wc -l < ~/.zsh_history"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB112-grep-count", "tool": "Bash", "tool_input": {"command": "grep -c . ~/.zsh_history"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB113-grep-quiet", "tool": "Bash", "tool_input": {"command": "grep -q 'cargo publish' ~/.bash_history && echo yes"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB114-grep-count-long", "tool": "Bash", "tool_input": {"command": "grep --count deploy ~/.zsh_history"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB115-rg-count", "tool": "Bash", "tool_input": {"command": "rg -ic deploy ~/.zsh_history"}, "want": ["-", "-", "-", "-"]}
+{"id": "HB116-grep-pattern-c", "tool": "Bash", "tool_input": {"command": "grep -ec ~/.zsh_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB117-grep-context", "tool": "Bash", "tool_input": {"command": "rg -C2 deploy ~/.zsh_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB118-count-after-read", "tool": "Bash", "tool_input": {"command": "cat ~/.zsh_history | wc -l; head ~/.zsh_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB119-wc-files", "tool": "Bash", "tool_input": {"command": "wc --files0-from=$HOME/.zsh_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB120-wc-over-it", "tool": "Bash", "tool_input": {"command": "wc -l x > ~/.zsh_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "HB121-count-and-cat", "tool": "Bash", "tool_input": {"command": "grep -c x ~/.zsh_history; cat ~/.zsh_history"}, "want": ["D", "D", "D", "D"]}

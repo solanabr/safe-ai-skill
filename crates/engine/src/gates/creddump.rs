@@ -4905,7 +4905,7 @@ fn shows_no_content(cmd: &SimpleCommand) -> bool {
 /// Whether the line only lists: every command on it shows names, sizes or counts ([`shows_no_content`]),
 /// or filters a pipe, and that goes to the screen. A list in a file or a variable, a command that takes
 /// one, a file on standard input and a folder in a variable that the line enters could all show more.
-fn only_lists(parsed: &shell::Parsed) -> bool {
+pub(crate) fn only_lists(parsed: &shell::Parsed) -> bool {
     let filters = |(i, cmd): (usize, &SimpleCommand)| {
         let program = cmd.program();
         let p = program.as_str();
@@ -5039,9 +5039,10 @@ fn loads_code(cmd: &SimpleCommand) -> bool {
 
 /// Indices of the words that are an SSH identity value, which may name a private key: `-i
 /// <path>`, `-i<path>`, `-o IdentityFile=<path>` (also `-oIdentityFile=…` and the one-word
-/// `IdentityFile <path>`) for `ssh`, `scp` and `sftp`, and `-f <path>` of `ssh-keygen -y`
-/// (prints the public key). Every other use of a key (`scp ~/.ssh/id_rsa host:`, `ssh-add
-/// <key>`, `ssh-keygen -p -f <key>`) is still a credential path.
+/// `IdentityFile <path>`) for `ssh`, `scp` and `sftp`, what `ssh-add` gives to the agent, and `-f
+/// <path>` of `ssh-keygen` when it prints the public key (`-y`) or the fingerprint (`-l`), or makes a
+/// key that isn't there yet (`-t`), and the new file that `cp` or `mv` makes ([`is_new_ssh_file`]). Every
+/// other use of a key (`scp ~/.ssh/id_rsa host:`, `ssh-keygen -p -f <key>`) is still a credential path.
 fn identity_values(program: &str, cmd: &SimpleCommand) -> Vec<usize> {
     let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
     let mut out = Vec::new();
@@ -5064,29 +5065,70 @@ fn identity_values(program: &str, cmd: &SimpleCommand) -> Vec<usize> {
                 }
             }
         }
+        "cp" | "install" | "mv" => {
+            let target = words.iter().rposition(|w| !w.starts_with('-'));
+            out.extend(target.filter(|at| *at > 1 && is_new_ssh_file(words[*at])));
+        }
+        "ssh-add" => {
+            let valued = |w: &str| matches!(w, "-E" | "-H" | "-S" | "-h" | "-t");
+            for (i, w) in words.iter().enumerate().skip(1) {
+                if !w.starts_with('-') && !valued(words[i - 1]) {
+                    out.push(i);
+                }
+            }
+        }
         "ssh-keygen" => {
-            let public_key = words
-                .iter()
-                .skip(1)
-                .any(|w| w.starts_with('-') && !w.starts_with("--") && w[1..].contains('y'));
-            if public_key {
-                for (i, w) in words.iter().enumerate().skip(1) {
-                    if *w == "-f"
-                        || (w.starts_with('-')
-                            && !w.starts_with("--")
-                            && w.ends_with('f')
-                            && w[1..].contains('y'))
-                    {
-                        out.push(i + 1);
-                    } else if w.starts_with("-f") && w.len() > 2 {
-                        out.push(i);
-                    }
+            let has = |letters: &[char]| {
+                let clusters = words.iter().skip(1).filter_map(|w| w.strip_prefix('-'));
+                // `-C comment`, `-N passphrase`: the value stands in the next word.
+                clusters
+                    .filter(|w| !w.starts_with('-'))
+                    .any(|w| w.contains(letters))
+            };
+            let shows = has(&['y', 'l', 'B']) && !has(&['p', 'e', 'i', 'c']);
+            let makes = has(&['t']) && !has(&['p', 'e', 'i', 'c', 's', 'y', 'Y']);
+            for (i, w) in words.iter().enumerate().skip(1) {
+                let cluster = w.starts_with('-') && !w.starts_with("--") && w.ends_with('f');
+                let at = match (cluster, w.strip_prefix("-f")) {
+                    (true, _) => i + 1,
+                    (false, Some(_)) => i,
+                    _ => continue,
+                };
+                let path = words.get(at).map(|w| w.trim_start_matches("-f"));
+                if shows || makes && path.is_some_and(is_not_there) {
+                    out.push(at);
                 }
             }
         }
         _ => {}
     }
     out
+}
+
+/// Whether nothing is at `path`, which starts at the home folder or the root.
+fn is_not_there(path: &str) -> bool {
+    let paths = expand_vars(path);
+    let places: Vec<PathBuf> = paths.iter().flat_map(|p| resolve_all(p, &[])).collect();
+    let missing = |place: &PathBuf| {
+        let found = crate::localfs::symlink_metadata(place);
+        found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    !places.is_empty() && places.iter().all(missing)
+}
+
+/// Whether `path` is a new file in an SSH folder that SSH doesn't read by its name: the copy of a config, a
+/// key that is put there.
+pub(crate) fn is_new_ssh_file(path: &str) -> bool {
+    let (folder, name) = path.rsplit_once('/').unwrap_or_default();
+    let read = [
+        "authorized_keys",
+        "authorized_keys2",
+        "config",
+        "environment",
+        "rc",
+    ];
+    let plain = !name.is_empty() && !name.contains(['*', '?', '[', '{', '$', '`']);
+    folder.ends_with("/.ssh") && plain && !read.contains(&name) && is_not_there(path)
 }
 
 /// Test and script runners a wallet may be named to as their signer ([`signer_uses`]).
@@ -6059,8 +6101,113 @@ pub(crate) const VALUE_FLAGS: &[&str] = &[
     "--iglob",
 ];
 
+/// Folders of the home with keys in them, which the copy of another folder can write to.
+const KEY_FOLDERS: &[&str] = &[".aws", ".config/solana", ".gnupg", ".ssh"];
+
+/// Programs that print names, sizes and dates at most, whatever files they get.
+const LISTERS: &[&str] = &[
+    "[", "basename", "dir", "dirname", "du", "echo", "file", "ls", "printf", "readlink",
+    "realpath", "stat", "test", "true",
+];
+
+/// Whether every program that `find` starts for what it finds is one of [`LISTERS`].
+fn runs_listers(find: &[&str]) -> bool {
+    let starts = |w: &str| matches!(w, "-exec" | "-execdir" | "-ok" | "-okdir");
+    let mut runs = (0..find.len()).filter(|i| starts(find[*i]));
+    runs.all(|at| {
+        let ends = |w: &&&str| !matches!(**w, ";" | "+");
+        let run: Vec<&str> = find[at + 1..].iter().take_while(ends).copied().collect();
+        let Some((program, args)) = run.split_first() else {
+            return false;
+        };
+        let program = shell::base_name(program);
+        let list = |w: &&str| {
+            w.contains(['$', '`'])
+                || w.starts_with("--files")
+                || (program == "file" && w.starts_with("-f"))
+        };
+        LISTERS.contains(&program.as_str()) && !args.iter().any(list)
+    })
+}
+
+/// Whether a `tar` with the arguments `words` puts files into an archive. One whose mode isn't seen does.
+fn tar_packs(words: &[&str]) -> bool {
+    let mut unpacks = false;
+    for (i, word) in words.iter().enumerate() {
+        if let Some(long) = word.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or(long);
+            let is = |modes: &[&str]| name.len() > 2 && modes.iter().any(|m| m.starts_with(name));
+            if is(&["append", "catenate", "concatenate", "create", "update"]) {
+                return true;
+            }
+            unpacks |= is(&["extract", "get", "list"]);
+            continue;
+        }
+        // `-xzf`, and the old `xzf` in the first place, where no letter has its value beside it.
+        let (letters, old) = match word.strip_prefix('-') {
+            Some(letters) => (letters, false),
+            None if i == 0 => (*word, true),
+            None => continue,
+        };
+        for letter in letters.chars() {
+            match letter {
+                'A' | 'c' | 'r' | 'u' => return true,
+                't' | 'x' => unpacks = true,
+                'C' | 'F' | 'H' | 'I' | 'K' | 'L' | 'N' | 'T' | 'V' | 'X' | 'b' | 'f' | 'g'
+                    if !old =>
+                {
+                    break
+                }
+                _ => {}
+            }
+        }
+    }
+    !unpacks
+}
+
+/// Options of `rsync` with a value that is no path it copies.
+const RSYNC_VALUES: &[&str] = &[
+    "--block-size",
+    "--bwlimit",
+    "--chmod",
+    "--chown",
+    "--debug",
+    "--exclude",
+    "--filter",
+    "--include",
+    "--info",
+    "--max-size",
+    "--min-size",
+    "--out-format",
+    "--port",
+    "--rsh",
+    "--rsync-path",
+    "--suffix",
+    "--timeout",
+    "-B",
+    "-M",
+    "-e",
+    "-f",
+];
+
+/// Drop from the operands of a copy what it writes to, which is the last of them unless an option named it.
+fn drop_target(program: &str, operands: &mut Vec<&Word>, named: bool) {
+    let copies = match program {
+        "cp" | "ditto" | "rsync" | "scp" => operands.len() > 1,
+        "rclone" => {
+            let sub = operands.first().map(|w| w.text.as_str());
+            let moves = ["copy", "copyto", "move", "moveto", "sync"];
+            operands.len() > 2 && sub.is_some_and(|sub| moves.contains(&sub))
+        }
+        _ => false,
+    };
+    if copies && !named {
+        operands.pop();
+    }
+}
+
 /// A recursive reader or archiver rooted at or above a credential store: the hit's text and
-/// what it would reach.
+/// what it would reach. What it only writes to or lists doesn't count.
 fn tree_hit(cmd: &SimpleCommand, program: &str, cwds: &[PathBuf]) -> Option<(String, Matched)> {
     let grep_family = matches!(program, "grep" | "egrep" | "fgrep" | "zgrep");
     let finder = program == "find";
@@ -6073,31 +6220,63 @@ fn tree_hit(cmd: &SimpleCommand, program: &str, cwds: &[PathBuf]) -> Option<(Str
                     || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains(['r', 'R']))
                     || *w == "-d=recurse"
             }));
-    let archive = TREE_READERS.contains(&program);
+    let unpacks = matches!(program, "tar" | "gtar" | "bsdtar") && !tar_packs(&words);
+    let archive = TREE_READERS.contains(&program) && !unpacks;
     let exec_find = finder
         && words
             .iter()
-            .any(|w| matches!(*w, "-exec" | "-execdir" | "-ok" | "-okdir"));
+            .any(|w| matches!(*w, "-exec" | "-execdir" | "-ok" | "-okdir"))
+        && !runs_listers(&words);
     if !(recursive || archive || exec_find) {
         return None;
     }
     let mut operands: Vec<&Word> = Vec::new();
     let all: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
     let unopened = unopened(&all);
-    let mut skip_next = false;
+    let (mut skip_next, mut target) = (false, false);
     for (word, unopened) in cmd.words.iter().zip(unopened).skip(1) {
         let w = word.text.as_str();
         if std::mem::take(&mut skip_next) || unopened {
             continue;
         }
         if w.starts_with('-') {
-            skip_next = (recursive || grep_family) && VALUE_FLAGS.contains(&w);
+            // `cp -rt DIR`
+            let short = !w.starts_with("--") && w.ends_with('t');
+            let names_target = program == "cp" && (short || w == "--target-directory");
+            target |= names_target || (program == "cp" && w.starts_with("--target-directory="));
+            skip_next = (recursive || grep_family) && VALUE_FLAGS.contains(&w)
+                || names_target
+                || program == "rsync" && RSYNC_VALUES.contains(&w);
             continue;
         }
         if exec_find && matches!(w, "(" | ")" | "!" | "{}" | "+" | ";") {
             continue;
         }
         operands.push(word);
+    }
+    if archive {
+        let places = |word: &str| -> Vec<PathBuf> {
+            let words = expand_vars(word).into_iter();
+            words.flat_map(|word| resolve_all(&word, cwds)).collect()
+        };
+        let homes = credpaths::home_dirs();
+        let stores = homes
+            .iter()
+            .flat_map(|h| KEY_FOLDERS.iter().map(|s| h.join(s)));
+        let stores: Vec<PathBuf> = stores.collect();
+        let near = |to: &Path| {
+            stores
+                .iter()
+                .any(|s| s.starts_with(to) || to.starts_with(s))
+        };
+        let copies = crate::gates::tamper::folders::copied(cmd, &places, &near);
+        if let Some(store) = stores.iter().find(|s| copies.iter().any(|c| c.fills(s))) {
+            return Some((
+                store.to_string_lossy().into_owned(),
+                Matched::CredentialStore,
+            ));
+        }
+        drop_target(program, &mut operands, target);
     }
     // `find` roots are the words before the first expression; searches take the pattern first.
     if exec_find {
@@ -6814,13 +6993,18 @@ mod tests {
             "sftp -i ~/.ssh/id_rsa host",
             "ssh-keygen -y -f ~/.ssh/id_rsa",
             "ssh-keygen -yf ~/.ssh/id_rsa",
+            "ssh-keygen -l -f ~/.ssh/id_rsa",
+            "ssh-keygen -t ed25519 -f ~/.ssh/not-there-yet -N ''",
+            "ssh-add ~/.ssh/id_rsa",
+            "ssh-add -t 3600 ~/.ssh/id_rsa",
         ] {
             assert_eq!(d(c), None, "{c}");
         }
         for c in [
             "scp ~/.ssh/id_rsa host:",
-            "ssh-add ~/.ssh/id_rsa",
+            "ssh-add ~/.aws/credentials",
             "ssh-keygen -p -f ~/.ssh/id_rsa",
+            "ssh-keygen -lp -f ~/.ssh/id_rsa",
             "ssh -o StrictHostKeyChecking=no ~/.ssh/id_rsa",
             "ssh -i ~/.ssh/a host cat ~/.aws/credentials",
             "ssh -i ~/.aws/credentials host",

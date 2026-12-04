@@ -981,6 +981,9 @@ fn decide_command(
             if write_side && matches!(classify_arg(arg, policy), Some(ArgClass::Env)) {
                 continue;
             }
+            if dest == Some(index) && creddump::is_new_ssh_file(arg) {
+                continue;
+            }
             if std::mem::take(&mut skip_identity) {
                 continue;
             }

@@ -14,7 +14,7 @@
 //! - the file the hook's own `HISTFILE` names, and the word `$HISTFILE` itself.
 //!
 //! [`decide_bash`] denies a Bash command that names one, whatever the program, metadata commands
-//! excepted (`ls`, `stat`, `test`, …): readers, `cp`, `tar`, editors, a script given the path,
+//! (`ls`, `stat`, `test`, …) and counts (`wc -l`, `grep -c`) excepted: readers, `cp`, `tar`, editors, a script given the path,
 //! interpreter code that gives the path to a call that reads ([`reads`]), an input or output
 //! redirect, `xargs -a`, a variable the line set, a pattern the shell expands to one, and a recursive
 //! reader ([`tree_roots`]) rooted at a directory that holds one. A name without a directory counts
@@ -340,9 +340,10 @@ impl Judge {
         streams: Option<&Streams>,
         scope: &Scope,
     ) -> Option<String> {
+        let counts = counts(cmd);
         let mut redirected = streams
             .iter()
-            .flat_map(|s| s.read().chain(s.written()))
+            .flat_map(|s| s.read().filter(|_| !counts).chain(s.written()))
             .filter(|w| self.names(w, &w.text, scope));
         if let Some(word) = redirected.next() {
             return Some(word.text.clone());
@@ -359,7 +360,7 @@ impl Judge {
             let file = files.find(|w| self.names(w, &w.text, scope))?;
             return Some(file.text.clone());
         }
-        if METADATA.contains(&program.as_str()) || (program == "git" && !git_reads(cmd)) {
+        if counts || METADATA.contains(&program.as_str()) || (program == "git" && !git_reads(cmd)) {
             return None;
         }
         let holds = |w: &&Word| scope.paths(w).iter().any(|p| self.holds_history(p));
@@ -492,6 +493,28 @@ impl Judge {
                 _ => is_named(&full) && kept_at_home(Path::new(&full), &self.homes),
             }
         })
+    }
+}
+
+/// Whether `cmd` shows nothing of what it reads but a number, or whether there is something: `wc -l`,
+/// `grep -c`, `grep -q`.
+fn counts(cmd: &SimpleCommand) -> bool {
+    let program = cmd.program();
+    let mut args = cmd.words.iter().skip(1).map(|w| w.text.as_str());
+    let counted = |w: &str| match w.strip_prefix('-') {
+        Some("-count" | "-quiet" | "-silent") => true,
+        Some(long) if long.starts_with('-') => false,
+        // Up to the first letter that takes the rest as its value (`-ec`, `-C2`).
+        Some(letters) => letters
+            .chars()
+            .take_while(|c| !"efmABCdDgtTEjMr".contains(*c))
+            .any(|c| matches!(c, 'c' | 'q')),
+        None => false,
+    };
+    match program.as_str() {
+        "wc" => !args.any(|w| w.starts_with("--files")),
+        "grep" | "egrep" | "fgrep" | "zgrep" | "rg" => args.any(counted),
+        _ => false,
     }
 }
 
