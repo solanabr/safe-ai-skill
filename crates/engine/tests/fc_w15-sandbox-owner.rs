@@ -1152,8 +1152,28 @@ fn the_option_words() {
     .unwrap();
     let option = &manifest["userConfig"]["sandbox"];
     assert_eq!(option["type"], "string", "{manifest}");
-    assert_eq!(option["options"], j!(["ask", "on", "off"]));
     assert_eq!(option["default"], "ask");
+    // Claude Code before 2.1.271 refuses the manifest of a plugin with any other field, `options` among them, and then
+    // runs none of its hooks without a word (tried with 2.1.270).
+    let older_takes = |keys: &[&str], value: &Value| {
+        let object = value.as_object().unwrap();
+        object.keys().all(|k| keys.contains(&k.as_str()))
+    };
+    let top = [
+        "name",
+        "version",
+        "description",
+        "author",
+        "license",
+        "keywords",
+        "userConfig",
+        "hooks",
+    ];
+    assert!(older_takes(&top, &manifest), "{manifest}");
+    for (name, option) in manifest["userConfig"].as_object().unwrap() {
+        let fields = ["type", "title", "description", "default"];
+        assert!(older_takes(&fields, option), "{name}: {option}");
+    }
     assert_eq!(sync::OPTION_ENV, "CLAUDE_PLUGIN_OPTION_SANDBOX");
     // An off in the user's plugin options stops the kit's first apply too.
     for tier in ON {
