@@ -286,6 +286,7 @@ The full checklist, the 1.1.0 and 1.2.0 notes and the `@stbr` migration are in [
 
 | Page | Contents |
 |---|---|
+| [docs/safe-ai-skill-features.md](docs/safe-ai-skill-features.md) | Every feature, with a link to the source it describes |
 | [docs/tiers.md](docs/tiers.md) | Tier behaviour per gate, each guard in detail, settings manager, headless |
 | [docs/cli.md](docs/cli.md) | Every command and flag, the hook table, environment variables |
 | [docs/upgrading.md](docs/upgrading.md) | Upgrade notes and the `@stbr` migration |
