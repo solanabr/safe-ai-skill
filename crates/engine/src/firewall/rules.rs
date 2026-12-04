@@ -34,11 +34,10 @@ use crate::policy::tier::Tier;
 ///   `allowWrite` and High's `allowRead`: relative entries anchor at the session's working
 ///   directory, not the repository root.
 /// - 3: High sets `sandbox.failIfUnavailable`, the Solana carve-outs come from data, the logins of the cloud
-///   CLIs are closed from Medium on, package managers reach their stores, cargo's folder is open by its parts except
-///   on a Mac ([`SB_CARGO_PARTS`]), Node uses the sandbox's network
-///   ([`NODE_PROXY`]), on a Mac programs see file changes ([`FILE_WATCHER`]), and at Relaxed daily commands
-///   that can't work inside are let out or helped ([`excluded_at_relaxed`], [`OPEN_HOSTS`],
-///   [`OPENING_SCALARS`]).
+///   CLIs are closed from Medium on, package managers reach their stores, Node uses the sandbox's network
+///   ([`NODE_PROXY`]), on Linux and WSL2 cargo and git find nothing in their way ([`SB_CARGO_PARTS`],
+///   `PROTECTED`), on a Mac programs see file changes ([`FILE_WATCHER`]), and at Relaxed daily commands that
+///   can't work inside are let out or helped ([`excluded_at_relaxed`], [`OPEN_HOSTS`], [`OPENING_SCALARS`]).
 pub const RULE_SET_VERSION: u32 = 3;
 
 /// Entries an earlier rule set wrote that no tier writes now, per list: still owned, so a
@@ -294,6 +293,53 @@ pub const SB_POLICY_FILES: &[&str] = &[
     "~/.claude/settings.local.json",
     "/Library/Application Support/ClaudeCode/managed-settings.json",
 ];
+
+/// What Claude Code's sandbox keeps commands from writing in the folder a session starts in, besides
+/// [`PROTECTED_ABOVE`]. On Linux and WSL2 it holds the place of a name the project lacks for as long as a command runs,
+/// and what it puts there is a device to the command: `git status` lists it, and `git add -A` stops at the first
+/// (<https://github.com/anthropics/claude-code/issues/78419>). Where another closed path lies beneath the name, it puts
+/// an empty folder there instead, and git passes over that. So [`folders_in_place`] closes one beneath each.
+const PROTECTED: &[&str] = &[
+    ".bash_profile",
+    ".bashrc",
+    ".gitconfig",
+    ".gitmodules",
+    ".idea",
+    ".profile",
+    ".ripgreprc",
+    ".vscode",
+    ".zprofile",
+    ".zshrc",
+];
+
+/// What it keeps them from writing in the folders above that one too. `.claude/settings.json` is left out: Claude Code
+/// takes the end of a folder there for a deletion of the shared settings, after every command.
+const PROTECTED_ABOVE: &[&str] = &[
+    ".mcp.json",
+    ".claude/agents",
+    ".claude/commands",
+    ".claude/hooks",
+    ".claude/launch.json",
+    ".claude/loop.md",
+    ".claude/output-styles",
+    ".claude/routines",
+    ".claude/scheduled_tasks.json",
+    ".claude/skills",
+    ".claude/workflows",
+];
+
+/// The paths beneath the names above, for the session's folder and for the project's root. They close nothing that
+/// isn't closed already. Two levels down, so that even in a folder Claude Code doesn't protect a folder is put.
+fn folders_in_place(root: Option<&str>) -> Vec<String> {
+    let here = PROTECTED.iter().chain(PROTECTED_ABOVE);
+    let above = root.into_iter().flat_map(|root| {
+        let names = PROTECTED_ABOVE.iter();
+        names.map(move |name| format!("{root}/{name}/empty/folder"))
+    });
+    here.map(|name| format!("./{name}/empty/folder"))
+        .chain(above)
+        .collect()
+}
 
 /// cargo's folder on a Mac, as the kit has it. Its configuration and its logins are closed by name.
 pub const SB_CARGO: &[&str] = &["~/.cargo"];
@@ -579,6 +625,10 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
         push_all(&mut lists[i].1, SB_CLOUD_LOGINS);
     }
     push_all(&mut lists[i].1, &domain.deny_write_at(tier));
+    if machine.sandbox_os && !machine.macos {
+        let in_place = folders_in_place(machine.project_root.as_deref());
+        push_all(&mut lists[i].1, &in_place);
+    }
 
     let i = idx("sandbox.filesystem.allowWrite");
     push_all(&mut lists[i].1, &["."]);
@@ -845,6 +895,47 @@ mod tests {
             // Who looks for the wallet needs it, and says so without it as well.
             assert_eq!(found, ["~/.config/solana/id.json"], "{tier:?}");
         }
+    }
+
+    /// On Linux and WSL2 the sandbox holds the place of a protected name that the project lacks, and git stops at what it
+    /// holds it with, unless that is a folder.
+    #[test]
+    fn git_passes_over_the_names_the_sandbox_protects() {
+        let closed = |tier, sandbox_os, macos| {
+            let m = MachineInputs {
+                project_root: Some("/repo".into()),
+                sandbox_os,
+                macos,
+                ..MachineInputs::default()
+            };
+            let block = plan(tier, D, &m);
+            let added = |e: &&String| e.ends_with("/empty/folder");
+            let list = block.list("sandbox.filesystem.denyWrite").iter();
+            list.filter(added).cloned().collect::<Vec<_>>()
+        };
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let on_linux = closed(tier, true, false);
+            let has = |entry: &str| on_linux.iter().any(|e| e == entry);
+            for name in [
+                ".bashrc",
+                ".gitmodules",
+                ".vscode",
+                ".mcp.json",
+                ".claude/agents",
+                ".claude/loop.md",
+            ] {
+                assert!(has(&format!("./{name}/empty/folder")), "{name} at {tier:?}");
+            }
+            // Claude Code protects its own files above the session's folder as well.
+            assert!(has("/repo/.mcp.json/empty/folder"));
+            assert!(has("/repo/.claude/workflows/empty/folder"));
+            assert!(!has("/repo/.bashrc/empty/folder"));
+            // It would take the folder for a change of the settings, after every command.
+            assert!(!on_linux.iter().any(|e| e.contains("settings")));
+            assert_eq!(closed(tier, true, true), [""; 0], "a Mac makes none");
+            assert_eq!(closed(tier, false, false), [""; 0], "no sandbox, no names");
+        }
+        assert_eq!(closed(Tier::Off, true, false), [""; 0]);
     }
 
     #[test]

@@ -251,7 +251,7 @@ fn lowering_is_parked_and_writes_nothing() {
     // text spells them: a Windows `\` is written `\\`). Settings that came later stand further down.
     let masked = |env: &Env| -> Value {
         let root = Value::String(env.project.to_string_lossy().into_owned()).to_string();
-        serde_json::from_str(&env.text().replace(&root, "\"<root>\"")).unwrap()
+        serde_json::from_str(&env.text().replace(root.trim_matches('"'), "<root>")).unwrap()
     };
     assert_eq!(masked(&e), masked(&fresh));
     let choice = safe_ai_skill::tierstate::user_choice(&e.data, &e.project);

@@ -641,6 +641,16 @@ order and indentation.
   `HOME`, which is what `~` in the settings is for Claude Code. The library takes the home from its caller,
   since tests run it in their own process. A test keeps the list to folders the block opens, with nothing
   closed in or around them but cargo's files on a Mac.
+- **Places held in the project** (`folders_in_place` in `rules.rs`, Linux and WSL2). While a command runs the
+  sandbox runtime puts something where a closed path doesn't exist: `/dev/null`, which git can't add, or an empty
+  folder when another closed path lies beneath. So the block closes one beneath each name that the runtime and
+  Claude Code (2.1.330) protect in the project. That is a rule of the runtime (0.0.83), not of the docs, and
+  `scripts/sandbox-check` watches it. `.claude/settings.json` is left out: Claude Code takes the end of a folder
+  there for a deletion, runs the `ConfigChange` hooks and reads the settings again. Relative entries count from
+  the folder the session was started in, the others from the project's root. Both checked live, as is that a
+  subagent's own worktree has the names protected too, where no entry reaches. A pattern in `info/exclude` can't
+  help the commands that remove folders (`git clean -d`, and `git stash -u` after it): one that hides the empty
+  `.idea` hides a real one, and a negated one undoes the user's own global ignore file.
 - **The guard** (`guard.rs`, `client.rs`). Records are looked up by the file that is written, not only
   by where the session started, since Claude Code settles at its start which file it reads. A change
   weakens a block when the file then lacks one of its restrictions, when Claude Code ignores the file
@@ -680,7 +690,8 @@ order and indentation.
   until removed). 3 sets `sandbox.failIfUnavailable` at High, where the OS has a sandbox, closes
   the logins of the cloud CLIs from Medium on (`SB_CLOUD_LOGINS`), takes the Solana exceptions from
   data, opens what package managers keep in the home folder (`SB_TOOLCHAIN_WRITE`), retires `~/.cargo` for its
-  parts except on a Mac (`SB_CARGO_PARTS`), and has the exceptions of Relaxed alone.
+  parts except on a Mac (`SB_CARGO_PARTS`), has folders hold the places of protected names on Linux, and has the
+  exceptions of Relaxed alone.
 
 ### `redact` / `promptguard`
 ```rust

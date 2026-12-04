@@ -1290,7 +1290,7 @@ fn a_kit_pack_changes_the_block_within_the_baseline() {
 /// The settings in `text` without the project's own path in them. Where a key stands does not count.
 fn masked_of(text: &str, e: &Env) -> Value {
     let root = Value::String(e.project.to_string_lossy().into_owned()).to_string();
-    serde_json::from_str(&text.replace(&root, "\"<root>\"")).unwrap()
+    serde_json::from_str(&text.replace(root.trim_matches('"'), "<root>")).unwrap()
 }
 
 #[test]

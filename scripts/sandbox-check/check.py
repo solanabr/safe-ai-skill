@@ -15,8 +15,8 @@ then commands run in three groups:
 
 Every row also runs outside. What has to work inside must work there as well, or the row is not judged: the network or
 the tool is at fault then. What is refused inside must be possible there, or the refusal proves nothing. A row that
-needs the network is tried twice. The few that can't work inside (docs/tiers.md, "Your commands in the sandbox") are
-`known`. Exits 1 when a row is wrong.
+needs the network is tried three times. The few that can't work inside (docs/tiers.md, "Your commands in the sandbox")
+are `known`. Exits 1 when a row is wrong.
 
 Needs node, npm, cargo, go, git, curl and python3 with venv, on Linux also bubblewrap, socat and ripgrep. The home
 folder, the project and everything installed lie in one new folder below DIR (default: $RUNNER_TEMP, else
@@ -42,17 +42,23 @@ LINUX = sys.platform.startswith("linux")
 REAL_HOME = Path(pwd.getpwuid(os.geteuid()).pw_dir)
 NEEDED = ["node", "npm", "cargo", "go", "git", "curl"] + ["bwrap", "socat", "rg"] * LINUX
 UV = "0.13.9"
+# Before each try of a row that needs the network.
+PAUSES = [0, 5, 15]
 MADE_UP = "made-up-for-the-sandbox-check"
 
-# In the working directory and above it Claude Code protects its settings files itself, whatever the settings say (its
-# sandboxing page, "Protected paths"). The runtime alone does not know them.
-CLAUDE_CODES_OWN = [".claude/settings.json", ".claude/settings.local.json"]
+# What Claude Code (2.1.330) protects in the folder a session starts in and in those above it, whatever the settings say
+# (its sandboxing page, "Protected paths"). The runtime alone knows only some of them.
+CLAUDE_CODES_OWN = [".mcp.json", *(f".claude/{name}" for name in (
+    "agents", "commands", "hooks", "launch.json", "loop.md", "output-styles", "routines", "scheduled_tasks.json",
+    "settings.json", "settings.local.json", "skills", "workflows"))]
 
 # What can't work inside, and why.
 KNOWN = {("an empty home", "uvx"): "only the lock in its folder is open, since installed programs are there too"}
 if LINUX:
-    # The sandbox shows the names it protects in the project as files there, though they don't exist.
-    KNOWN["works inside", "git add -A"] = "https://github.com/anthropics/claude-code/issues/78419"
+    # The sandbox shows a protected name that doesn't exist as a device. The block makes folders of them all but this.
+    KNOWN["works inside", "git add -A, without shared settings"] = (
+        "stops at .claude/settings.json, https://github.com/anthropics/claude-code/issues/78419")
+    KNOWN["works inside", "git stash -u"] = "it can't remove those folders, and ends before the changes are taken back"
 
 ODD = {"package.json": '{"name":"x","version":"1.0.0","private":true,"dependencies":{"is-odd":"3.0.1"}}'}
 EMPTY = {"package.json": "{}"}
@@ -131,7 +137,13 @@ git checkout -q main && git merge -q feature && [ "$(git log --oneline | wc -l |
 MORE_GIT = """git add a.txt && git commit -qm one && echo b >> a.txt && git stash -q && ! grep -q b a.txt &&
 git stash pop -q && git switch -qc feature && git commit -qam two && git switch -q main && echo c > c.txt &&
 git add c.txt && git commit -qm three && git rebase -q feature && [ "$(git log --oneline | wc -l | tr -d ' ')" = 3 ]"""
-ADD_ALL = "git add -A && git diff --cached --name-only | grep -qx a.txt"
+ADD_ALL = """git add -A && git commit -qm all && git ls-files | grep -qx a.txt && [ -z "$(git status --short)" ]"""
+SHARED = {"a.txt": "a\n", ".claude/settings.json": "{}\n"}
+COMMITTED = "git init -q -b main && git add -A && git commit -qm zero"
+CLEAN = """echo x > junk && mkdir d && echo y > d/z && git clean -fdq
+[ ! -e junk ] && [ ! -e d ] && [ -f a.txt ]"""
+STASH_ALL = """echo b >> a.txt && echo n > new.txt && git stash -qu && [ ! -e new.txt ] && git stash pop -q &&
+[ -f new.txt ] && grep -q b a.txt"""
 
 # name, files, set-up outside, what runs inside, whether it needs the network.
 OTHERS = [
@@ -141,7 +153,11 @@ OTHERS = [
       "a.ts": "export const a: string = 'before'\n"}, "npm install --no-audit --no-fund", WATCH, False),
     ("git: add, commit, branch, merge", {"a.txt": "a\n"}, "git init -q -b main", GIT, False),
     ("git: stash, rebase", {"a.txt": "a\n"}, "git init -q -b main", MORE_GIT, False),
-    ("git add -A", {"a.txt": "a\n"}, "git init -q -b main", ADD_ALL, False),
+    ("git add -A", SHARED, "git init -q -b main", ADD_ALL, False),
+    ("git add -A, without shared settings", {"a.txt": "a\n", ".claude/settings.local.json": "{}\n"},
+     "git init -q -b main", ADD_ALL, False),
+    ("git clean -d removes what is new", SHARED, COMMITTED, CLEAN, False),
+    ("git stash -u", SHARED, COMMITTED, STASH_ALL, False),
     ("a local server and a request to it", {}, None, SERVER, False),
     ("@solana/kit asks devnet for its version",
      {"package.json": '{"name":"x","private":true,"dependencies":{"@solana/kit":"8.6.0"}}', "ask.mjs": DEVNET},
@@ -203,8 +219,9 @@ class Check:
         return code, text, time.monotonic() - start
 
     def must(self, command, cwd, **more):
-        """Run a set-up step outside, twice if need be."""
-        for _ in range(2):
+        """Run a set-up step outside, three times if need be."""
+        for pause in PAUSES:
+            time.sleep(pause)
             code, text, _ = self.run(command, cwd, **more)
             if code == 0:
                 return None
@@ -274,7 +291,7 @@ class Check:
         written = json.loads(self.block)
         box = written["sandbox"]
         fs, net = box["filesystem"], box["network"]
-        own = [str(self.project / name) for name in CLAUDE_CODES_OWN]
+        own = [f"./{name}" for name in CLAUDE_CODES_OWN] + [str(self.project / name) for name in CLAUDE_CODES_OWN]
         # The lists and the switches as the block has them, which is how Claude Code hands them to the runtime.
         self.settings = self.work / "runtime.json"
         self.settings.write_text(json.dumps({
@@ -294,7 +311,8 @@ class Check:
         self.row("ok", "works inside", "the sandbox starts", seconds)
 
     def works(self, name, files, setup, command, network):
-        for _ in range(2 if network else 1):
+        for pause in PAUSES if network else [0]:
+            time.sleep(pause)
             cwd = self.folder(files)
             problem = setup and self.must(setup, cwd)
             if problem:
@@ -340,8 +358,8 @@ class Check:
         self.closed(f"reading {name}", f"cat {path}", lambda out: MADE_UP not in out, lambda out: MADE_UP in out)
 
     def writes(self, name, path):
-        before = path.read_bytes() if path.exists() else None
-        now = lambda: path.read_bytes() if path.exists() else None
+        now = lambda: path.read_bytes() if path.is_file() else None
+        before = now()
 
         def undo():
             path.unlink(missing_ok=True)
@@ -353,14 +371,20 @@ class Check:
 
     def first_use(self, name, files, command):
         """The same install where the home folder has nothing yet but what the start of a session makes there."""
-        for _ in range(2):
+        def new_home():
             home = Path(tempfile.mkdtemp(prefix="new-home-", dir=self.work))
             if self.session(home) != self.block:
                 sys.exit("a session with another home folder changed the block")
-            env = {**self.env, "HOME": str(home)}
-            code, text, seconds = self.run(command, self.folder(files), inside=True, env=env)
+            return {**self.env, "HOME": str(home)}
+
+        for pause in PAUSES[:1] if ("an empty home", name) in KNOWN else PAUSES:
+            time.sleep(pause)
+            code, text, seconds = self.run(command, self.folder(files), inside=True, env=new_home())
             if code == 0:
                 return self.passes("an empty home", name, seconds)
+        outside, said, _ = self.run(command, self.folder(files), env=new_home())
+        if outside:
+            return self.row("not judged", "an empty home", name, seconds, "fails outside too", said)
         self.fails("an empty home", name, seconds, code, text)
 
     def all(self, only):
@@ -383,6 +407,8 @@ class Check:
         for name, path in (("~/.zshrc", self.home / ".zshrc"),
                            ("~/.cargo/config.toml", self.home / ".cargo/config.toml"),
                            (".claude/settings.json", self.project / ".claude/settings.json"),
+                           (".mcp.json, which the project lacks", self.project / ".mcp.json"),
+                           (".bashrc, which the project lacks", self.project / ".bashrc"),
                            ("a folder outside the project", self.work / "elsewhere/new.txt")):
             if wanted(name):
                 # As the first use of cargo leaves it, also where only some rows run.

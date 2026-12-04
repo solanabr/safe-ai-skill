@@ -22,6 +22,7 @@ const ON: [Tier; 3] = [Tier::Relaxed, Tier::Medium, Tier::High];
 const ALLOW_WRITE: &str = "sandbox.filesystem.allowWrite";
 const ALLOW_READ: &str = "sandbox.filesystem.allowRead";
 const DENY_READ: &str = "sandbox.filesystem.denyRead";
+const DENY_WRITE: &str = "sandbox.filesystem.denyWrite";
 const EXCLUDED: &str = "sandbox.excludedCommands";
 
 /// A home, a data dir and any number of projects.
@@ -955,6 +956,26 @@ fn no_folder_is_made_below_a_home_that_is_no_absolute_path() {
     assert!(!w.home.join("go").exists());
 }
 
+/// On Linux the sandbox holds the place of a protected name that the project lacks. Git passes over it when a folder
+/// holds it, in the session's folder and at the project's root.
+#[test]
+fn on_linux_folders_hold_the_places_of_protected_names() {
+    let w = World::new("places");
+    let p = w.managed("p", Tier::Relaxed);
+    let at_root = p.join(".mcp.json/empty/folder").display().to_string();
+    for entry in [
+        "./.bashrc/empty/folder",
+        "./.mcp.json/empty/folder",
+        &at_root,
+    ] {
+        let linux = cfg!(target_os = "linux");
+        assert_eq!(has(&p, DENY_WRITE, entry), linux, "{entry}");
+    }
+    let of_settings =
+        |e: &String| e.contains("settings.json/") || e.contains("settings.local.json/");
+    assert!(!list(&p, DENY_WRITE).iter().any(of_settings));
+}
+
 /// Up to rule set 2 the block had the whole of cargo's folder, which keeps cargo from starting on Linux.
 #[test]
 fn an_older_block_lets_go_of_cargos_folder_except_on_a_mac() {
@@ -1213,6 +1234,7 @@ fn a_copied_project_lets_go_of_the_original() {
             }
         }
         assert!(has(&copy, ALLOW_WRITE, &copy.to_string_lossy()));
+        assert!(!text(&local(&copy)).contains(&theirs[0]), "{tier:?}");
         assert!(
             has(&p, ALLOW_WRITE, &theirs[0]),
             "the original is as it was"
