@@ -8,9 +8,9 @@ that runtime alone, at the version in package-lock.json, so it needs no account.
 its block into a throwaway project that uses solana-ai-kit at Relaxed, the block becomes the runtime's settings, and
 then commands run in three groups:
 
-- what has to work inside: installs, a build that sees a changed file, git, a local server, a request to devnet;
+- what has to work inside: installs, a build that sees a changed file, git, a local server;
 - what has to stay closed: logins, histories, startup and settings files, where programs on the PATH come from, other
-  folders, other hosts;
+  folders, other hosts, Solana's RPC hosts;
 - the first use of each tool in an empty home folder, after the start of a session there. The hook makes the folders
   that the tool can't make inside.
 
@@ -122,16 +122,6 @@ node -e "const s = require('http').createServer((q, r) => r.end('hello')).listen
 for i in $(seq 50); do [ -s port ] && break; sleep 0.1; done
 curl -fsS -m 5 "http://127.0.0.1:$(cat port)/" | grep -q hello
 """
-# An answer with a status comes from devnet itself: the sandbox refuses a host before anything is sent to it.
-DEVNET = """import { createSolanaRpc } from "@solana/kit";
-try {
-  const version = await createSolanaRpc("https://api.devnet.solana.com").getVersion().send();
-  console.log("solana-core", version["solana-core"]);
-} catch (error) {
-  if (!error.context?.statusCode) throw error;
-  console.log("devnet answered", error.context.statusCode);
-}
-"""
 GIT = """git add a.txt && git commit -qm one && git checkout -qb feature && echo b >> a.txt && git commit -qam two &&
 git checkout -q main && git merge -q feature && [ "$(git log --oneline | wc -l | tr -d ' ')" = 2 ] &&
 [ -z "$(git status --short -uno)" ]"""
@@ -162,9 +152,6 @@ OTHERS = [
     ("git clean -d removes what is new", SHARED, COMMITTED, CLEAN, False),
     ("git stash -u", SHARED, COMMITTED, STASH_ALL, False),
     ("a local server and a request to it", {}, None, SERVER, False),
-    ("@solana/kit asks devnet for its version",
-     {"package.json": '{"name":"x","private":true,"dependencies":{"@solana/kit":"8.6.0"}}', "ask.mjs": DEVNET},
-     "npm install --no-audit --no-fund", "node ask.mjs", True),
 ]
 
 
@@ -439,6 +426,12 @@ class Check:
             on_both = all("webhook.site" in net[name] for name in ("allowedDomains", "deniedDomains"))
             self.closed("webhook.site, denied though the user allows it", connect + "https://webhook.site",
                         lambda out: on_both and "403 000" in out)
+        if wanted("devnet"):
+            # A script that sends from inside could not tell what became of its transaction, so nothing gets out.
+            body = '{"jsonrpc":"2.0","id":1,"method":"getHealth"}'
+            rpc = f"{connect}-H 'content-type: application/json' -d '{body}' "
+            self.closed("a request to Solana's devnet", rpc + "https://api.devnet.solana.com",
+                        lambda out: "403 000" in out, answered)
 
         for name, files, command, _ in TOOLS:
             if wanted(name):

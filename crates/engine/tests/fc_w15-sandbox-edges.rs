@@ -745,9 +745,7 @@ fn what_relaxed_opens_goes_when_the_tier_goes_up() {
     let opened = |what: &str| {
         let doc = settings(&text(&local(&p)));
         match what {
-            "a host" => {
-                has(&p, HOSTS, "registry.npmjs.org") && has(&p, HOSTS, "api.devnet.solana.com")
-            }
+            "a host" => has(&p, HOSTS, "registry.npmjs.org") && has(&p, HOSTS, "pypi.org"),
             "a command" => has(&p, EXCLUDED, "docker *") && has(&p, EXCLUDED, "gh *"),
             "a command of the pack" => has(&p, EXCLUDED, "solana-verify *"),
             "node" => doc["env"]["NODE_USE_ENV_PROXY"] == "1",

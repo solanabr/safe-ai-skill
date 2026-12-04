@@ -10,6 +10,7 @@
 #   [allow-domains]     <host>: reached without a question at Relaxed
 #   [allow-read]        <path>: High's read-fence roots, written plain and as `/**`
 #   [allow-write]       <tier> <path>: `sandbox.filesystem.allowWrite` from that tier up
+#   [deny-domains]      <host> or *.<host>: `sandbox.network.deniedDomains` at every tier
 #   [deny-read]         <tier> <path>: extra `sandbox.filesystem.denyRead`
 #   [deny-write]        <tier> <path>: extra `sandbox.filesystem.denyWrite`
 #   [exclude-commands]  <tier> <pattern…>: `sandbox.excludedCommands` from that tier up
@@ -27,12 +28,11 @@
 # there by a command inside would run outside. So the installers leave at Relaxed and ask above it. `anchor` starts
 # them itself when a project's `[toolchain]` wants another version than the active one, and such a build fails inside.
 #
-# The public RPC hosts of the test clusters are open at Relaxed, for a headless run too. Mainnet's asks
-# at every tier: a script could send with the default wallet there.
-
-[allow-domains]
-api.devnet.solana.com
-api.testnet.solana.com
+# Solana's RPC hosts are closed inside at every tier: the public clusters' and the known providers'. Inside, web3.js 1
+# and Anchor's client can see a transaction land and still say that it failed, since they wait for a WebSocket that
+# doesn't go through the sandbox's proxy, and a second try sends it again. Closed, a script fails before it sends and
+# runs outside, where the gates read it. `solana`, `spl-token` and the deploys of `anchor` leave at Relaxed. The
+# providers' hosts that serve other chains too are named by their Solana part.
 
 [allow-read]
 ~/.anchor
@@ -45,6 +45,25 @@ api.testnet.solana.com
 relaxed ~/.anchor
 relaxed ~/.cache/solana
 relaxed ~/.config/solana
+
+[deny-domains]
+*.extrnode.com
+*.helius-rpc.com
+*.rpcpool.com
+*.solana-devnet.quiknode.pro
+*.solana-mainnet.quiknode.pro
+*.solana-testnet.quiknode.pro
+*.syndica.io
+api.devnet.solana.com
+api.mainnet-beta.solana.com
+api.testnet.solana.com
+helius-rpc.com
+solana-devnet.core.chainstack.com
+solana-devnet.drpc.org
+solana-devnet.g.alchemy.com
+solana-mainnet.core.chainstack.com
+solana-mainnet.g.alchemy.com
+solana.drpc.org
 
 [deny-write]
 relaxed ~/.avm/bin
@@ -59,8 +78,12 @@ relaxed surfpool *
 [exclude-commands-at-relaxed]
 agave-install *
 anchor build *--verifiable*
+anchor deploy*
 anchor localnet*
+anchor upgrade*
 anchor verify *
 avm *
+solana *
 solana-install *
 solana-verify *
+spl-token *

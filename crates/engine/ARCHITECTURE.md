@@ -23,8 +23,8 @@ All four must be green before a commit (`cargo clippy --all-targets -- -D warnin
 
 `python3 -I scripts/sandbox-check/check.py --engine crates/engine/target/debug/safe-ai-skill` runs commands in
 the sandbox Claude Code uses, with the block the engine writes at Relaxed. Installs, a build that watches its
-files, git and a request to devnet have to work inside, the installs in an empty home folder too; logins,
-histories, startup files, other folders and other hosts have to stay closed. It needs the network but no
+files and git have to work inside, the installs in an empty home folder too; logins, histories, startup files,
+other folders, other hosts and Solana's RPC hosts have to stay closed. It needs the network but no
 account. The `Sandbox` workflow runs it on Ubuntu and macOS when something it tests changes, and once a week.
 It is not a required check.
 
@@ -670,8 +670,9 @@ order and indentation.
 - **Relaxed alone** (`rules.rs`). `plan` opens there what fails inside on an ordinary machine: commands
   that need a login, a daemon, a browser, other processes or a file the sandbox protects
   (`excluded_at_relaxed`, and `[exclude-commands-at-relaxed]` of the domain data), the hosts an install and
-  a build load from (`OPEN_HOSTS`, GitHub's among them) and those of the test clusters (`[allow-domains]`),
-  and on macOS the trust service. Two settings stand at every tier: Node's use of the proxy
+  a build load from (`OPEN_HOSTS`, GitHub's among them), and on macOS the trust service. Solana's RPC hosts are
+  closed at every tier (`[deny-domains]`), so that a script fails before it sends instead of sending from inside,
+  where no gate reads it and web3.js 1 can report a landed transaction as failed. Two settings stand at every tier: Node's use of the proxy
   (`env.NODE_USE_ENV_PROXY`, the one scalar that is a text), and on macOS the service that tells of file
   changes (`FILE_WATCHER`). A command that has a form which works inside is
   listed by the forms that don't, since outside it goes through the permission prompts. Claude Code

@@ -2,7 +2,7 @@
 //!
 //! The generic block ([`super::rules`]) names no domain's paths or tools. A domain's carve-outs
 //! (Solana's toolchain caches, `surfpool` and `anchor test` outside the sandbox, write
-//! protection for the default wallet) come from the `sandbox.list` section of a domain pack, in
+//! protection for the default wallet, the RPC hosts closed inside) come from the `sandbox.list` section of a domain pack, in
 //! the pack format 1.0 grammar (the shared-list grammar: `#` comments, `[section]` headers, one
 //! whitespace-separated record per line):
 //! - the embedded `builtin-solana` pack ([`BUILTIN`]), the baseline;
@@ -11,7 +11,8 @@
 //!
 //! Until the pack loader and its confirmation flow exist, a project pack is trusted only as far
 //! as the baseline goes ([`accept`]):
-//! - its deny entries apply, since they only tighten, and the baseline's deny entries stay;
+//! - its deny entries (`deny-read`, `deny-write`, `deny-domains`) apply, since they only tighten,
+//!   and the baseline's deny entries stay;
 //! - a carve-out (`exclude-commands`, `exclude-commands-at-relaxed`, `allow-write`, `allow-read`,
 //!   `allow-domains`) applies only when the baseline has the same entry, of one with a tier at that or
 //!   a lower one. Any other is held, with a note;
@@ -122,6 +123,7 @@ enum Section {
     AllowRead,
     DenyRead,
     DenyWrite,
+    DenyDomains,
 }
 
 impl Section {
@@ -134,6 +136,7 @@ impl Section {
             "allow-read" => Some(Section::AllowRead),
             "deny-read" => Some(Section::DenyRead),
             "deny-write" => Some(Section::DenyWrite),
+            "deny-domains" => Some(Section::DenyDomains),
             _ => None,
         }
     }
@@ -156,6 +159,8 @@ pub struct SandboxData {
     pub deny_read: Vec<(Tier, String)>,
     /// Extra `sandbox.filesystem.denyWrite` paths.
     pub deny_write: Vec<(Tier, String)>,
+    /// `sandbox.network.deniedDomains` at every tier: hosts no command inside reaches.
+    pub deny_domains: Vec<String>,
 }
 
 fn at(list: &[(Tier, String)], tier: Tier) -> Vec<&str> {
@@ -212,6 +217,7 @@ impl SandboxData {
             + self.allow_read.len()
             + self.deny_read.len()
             + self.deny_write.len()
+            + self.deny_domains.len()
     }
 
     /// The union of `self` and `other`, each list in first-seen order.
@@ -237,6 +243,9 @@ impl SandboxData {
         }
         for e in &other.deny_write {
             push_unique(&mut out.deny_write, e);
+        }
+        for e in &other.deny_domains {
+            push_unique(&mut out.deny_domains, e);
         }
         out
     }
@@ -304,6 +313,12 @@ pub fn parse(text: &str) -> Result<SandboxData, LineError> {
             push_unique(&mut data.allow_domains, &line.to_string());
             continue;
         }
+        if sec == Section::DenyDomains {
+            check_host(line.strip_prefix("*.").unwrap_or(line))
+                .map_err(|kind| LineError { line: n, kind })?;
+            push_unique(&mut data.deny_domains, &line.to_string());
+            continue;
+        }
         if sec == Section::ExcludeAtRelaxed {
             check_command(line).map_err(|kind| LineError { line: n, kind })?;
             push_unique(&mut data.exclude_at_relaxed, &line.to_string());
@@ -338,7 +353,10 @@ pub fn parse(text: &str) -> Result<SandboxData, LineError> {
             Section::DenyRead => push_unique(&mut data.deny_read, &entry),
             Section::DenyWrite => push_unique(&mut data.deny_write, &entry),
             // Read above, before the tier column.
-            Section::AllowRead | Section::AllowDomains | Section::ExcludeAtRelaxed => {}
+            Section::AllowRead
+            | Section::AllowDomains
+            | Section::DenyDomains
+            | Section::ExcludeAtRelaxed => {}
         }
     }
     Ok(data)
@@ -498,6 +516,7 @@ pub fn accept(baseline: &SandboxData, packs: &[PackData]) -> (SandboxData, Vec<S
     let mut out = SandboxData {
         deny_read: baseline.deny_read.clone(),
         deny_write: baseline.deny_write.clone(),
+        deny_domains: baseline.deny_domains.clone(),
         ..SandboxData::default()
     };
     let covered = |list: &[(Tier, String)], (t, v): &(Tier, String)| {
@@ -546,6 +565,9 @@ pub fn accept(baseline: &SandboxData, packs: &[PackData]) -> (SandboxData, Vec<S
         }
         for e in &pack.data.deny_write {
             push_unique(&mut out.deny_write, e);
+        }
+        for e in &pack.data.deny_domains {
+            push_unique(&mut out.deny_domains, e);
         }
         if held > 0 {
             notes.push(format!(
@@ -813,10 +835,17 @@ mod tests {
         );
         assert!(b.deny_read_at(Tier::High).is_empty());
         assert!(b.exclude_commands_at(Tier::Off).is_empty());
-        assert_eq!(
-            b.allow_domains,
-            ["api.devnet.solana.com", "api.testnet.solana.com"]
-        );
+        assert!(b.allow_domains.is_empty());
+        for host in [
+            "api.devnet.solana.com",
+            "api.testnet.solana.com",
+            "api.mainnet-beta.solana.com",
+            "*.helius-rpc.com",
+        ] {
+            assert!(b.deny_domains.iter().any(|h| h == host), "{host}");
+        }
+        assert!(b.exclude_at_relaxed.contains(&"solana *".to_string()));
+        assert!(b.exclude_at_relaxed.contains(&"spl-token *".to_string()));
         assert!(b
             .exclude_at_relaxed
             .contains(&"solana-verify *".to_string()));
@@ -870,11 +899,45 @@ mod tests {
             id: "kit".into(),
             data: read(hosts).unwrap(),
         };
-        let (data, notes) = accept(builtin(), &[pack("api.devnet.solana.com\nexample.com\n")]);
+        let baseline = read("api.devnet.solana.com").unwrap();
+        let (data, notes) = accept(&baseline, &[pack("api.devnet.solana.com\nexample.com\n")]);
         assert_eq!(data.allow_domains, ["api.devnet.solana.com"]);
         assert_eq!(notes.len(), 1, "{notes:?}");
         // One that a pack leaves out is dropped.
-        assert!(accept(builtin(), &[pack("")]).0.allow_domains.is_empty());
+        assert!(accept(&baseline, &[pack("")]).0.allow_domains.is_empty());
+        // The embedded data opens none.
+        let (data, notes) = accept(builtin(), &[pack("api.devnet.solana.com\n")]);
+        assert!(data.allow_domains.is_empty());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+    }
+
+    /// A pack may close more hosts. Those of the embedded data stay closed whatever a pack says.
+    #[test]
+    fn closed_hosts_only_add_up() {
+        let read = |hosts: &str| parse(&format!("[deny-domains]\n{hosts}"));
+        for host in [
+            "*",
+            "*.*.x.org",
+            "x.org:443",
+            "https://x.org",
+            "127.0.0.1",
+            "X.org",
+        ] {
+            assert!(read(host).is_err(), "{host}");
+        }
+        let pack = PackData {
+            id: "kit".into(),
+            data: read("*.example-rpc.com\nrpc.example.org\n").unwrap(),
+        };
+        let (data, notes) = accept(builtin(), &[pack]);
+        assert!(notes.is_empty(), "{notes:?}");
+        for host in [
+            "api.devnet.solana.com",
+            "*.example-rpc.com",
+            "rpc.example.org",
+        ] {
+            assert!(data.deny_domains.iter().any(|h| h == host), "{host}");
+        }
     }
 
     #[test]

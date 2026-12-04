@@ -641,6 +641,7 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
 
     let i = idx("sandbox.network.deniedDomains");
     push_all(&mut lists[i].1, domains);
+    push_all(&mut lists[i].1, &domain.deny_domains);
 
     let i = idx("sandbox.filesystem.denyWrite");
     push_all(&mut lists[i].1, &protected_paths().collect::<Vec<_>>());
@@ -1111,12 +1112,19 @@ mod tests {
                 "fonts.gstatic.com",
                 "github.com",
                 "api.github.com",
-                "api.devnet.solana.com",
             ] {
                 assert!(has(HOSTS, host), "{host}");
             }
-            // A script could send with the default wallet there.
-            assert!(!relaxed.list(HOSTS).iter().any(|h| h.contains("mainnet")));
+            // A script that sends from inside can't be sure what became of it, and none of the plugin's gates reads it.
+            assert!(!relaxed.list(HOSTS).iter().any(|h| h.contains("solana")));
+            for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+                let denied = plan(tier, D, &m)
+                    .list("sandbox.network.deniedDomains")
+                    .to_vec();
+                for host in ["api.devnet.solana.com", "api.mainnet-beta.solana.com"] {
+                    assert!(denied.iter().any(|h| h == host), "{host} at {tier:?}");
+                }
+            }
             let trust = "sandbox.enableWeakerNetworkIsolation";
             assert_eq!(relaxed.scalars.contains(&trust), macos);
             for tier in [Tier::Medium, Tier::High] {
