@@ -22,6 +22,11 @@
 # A verifiable build runs in Docker, whose socket is closed inside. These start `docker` themselves, so an
 # entry for `docker` does not cover them. `anchor localnet` starts surfpool unless it is told otherwise.
 #
+# The programs that avm and Solana's installer put on the `PATH` are in [deny-write] at every tier, with the file that
+# tells the installer where: `git push` and others leave the sandbox by themselves, and a program of that name put
+# there by a command inside would run outside. So the installers leave at Relaxed and ask above it. `anchor` starts
+# them itself when a project's `[toolchain]` wants another version than the active one, and such a build fails inside.
+#
 # The public RPC hosts of the test clusters are open at Relaxed, for a headless run too. Mainnet's asks
 # at every tier: a script could send with the default wallet there.
 
@@ -38,20 +43,24 @@ api.testnet.solana.com
 
 [allow-write]
 relaxed ~/.anchor
-relaxed ~/.avm
 relaxed ~/.cache/solana
 relaxed ~/.config/solana
-relaxed ~/.local/share/solana
 
 [deny-write]
+relaxed ~/.avm/bin
 relaxed ~/.config/solana/id.json
+relaxed ~/.config/solana/install/config.yml
+relaxed ~/.local/share/solana/install
 
 [exclude-commands]
 relaxed anchor test*
 relaxed surfpool *
 
 [exclude-commands-at-relaxed]
+agave-install *
 anchor build *--verifiable*
 anchor localnet*
 anchor verify *
+avm *
+solana-install *
 solana-verify *

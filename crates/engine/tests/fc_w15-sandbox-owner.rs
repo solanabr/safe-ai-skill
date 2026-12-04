@@ -1223,7 +1223,7 @@ fn carve_outs_are_data_not_code() {
             assert!(excluded.iter().any(|x| x == c), "{tier:?}: {c}");
         }
         let writes = e.list("sandbox.filesystem.allowWrite");
-        for p in ["~/.avm", "~/.anchor", "~/.config/solana", "~/.rustup"] {
+        for p in ["~/.anchor", "~/.config/solana", "~/.rustup"] {
             assert!(writes.iter().any(|x| x == p), "{tier:?}: {p}");
         }
         let reads = e.list("sandbox.filesystem.allowRead");
@@ -1271,7 +1271,7 @@ fn a_kit_pack_changes_the_block_within_the_baseline() {
         // It drops the carve-outs it leaves out, and adds none the engine does not ship.
         let writes = e.list("sandbox.filesystem.allowWrite");
         assert!(writes.contains(&"~/.cache/solana".to_string()));
-        assert!(!writes.contains(&"~/.avm".to_string()), "{tier:?}");
+        assert!(!writes.contains(&"~/.anchor".to_string()), "{tier:?}");
         assert!(!writes.iter().any(|w| w.contains("ssh-agent")), "{tier:?}");
         assert!(!e
             .list("sandbox.excludedCommands")

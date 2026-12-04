@@ -801,8 +801,16 @@ mod tests {
             b.exclude_commands_at(Tier::Relaxed),
             ["anchor test*", "surfpool *"]
         );
-        assert!(b.allow_write_at(Tier::Relaxed).contains(&"~/.avm"));
-        assert_eq!(b.deny_write_at(Tier::Relaxed), ["~/.config/solana/id.json"]);
+        assert!(b.allow_write_at(Tier::Relaxed).contains(&"~/.anchor"));
+        assert_eq!(
+            b.deny_write_at(Tier::Relaxed),
+            [
+                "~/.avm/bin",
+                "~/.config/solana/id.json",
+                "~/.config/solana/install/config.yml",
+                "~/.local/share/solana/install",
+            ]
+        );
         assert!(b.deny_read_at(Tier::High).is_empty());
         assert!(b.exclude_commands_at(Tier::Off).is_empty());
         assert_eq!(
@@ -812,6 +820,7 @@ mod tests {
         assert!(b
             .exclude_at_relaxed
             .contains(&"solana-verify *".to_string()));
+        assert!(b.exclude_at_relaxed.contains(&"avm *".to_string()));
     }
 
     #[test]

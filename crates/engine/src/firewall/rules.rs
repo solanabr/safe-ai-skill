@@ -45,6 +45,8 @@ pub const RULE_SET_VERSION: u32 = 3;
 const RETIRED: &[(&str, &str)] = &[
     ("sandbox.filesystem.allowWrite", ".git"),
     ("sandbox.filesystem.allowWrite", "~/.cargo"),
+    ("sandbox.filesystem.allowWrite", "~/.avm"),
+    ("sandbox.filesystem.allowWrite", "~/.local/share/solana"),
 ];
 
 /// The entries an earlier rule set wrote into the list `path` and no tier writes now, on some system at least.
@@ -116,8 +118,13 @@ const DAILY: &[&str] = &[
     "rsync *:*/*",
     // As `expo` below.
     "npx create-expo-app*",
-    // It installs into a folder of its own.
+    // They install programs for the user, into folders that are closed ([`SB_ON_THE_PATH`]).
     "brew *",
+    "cargo install *",
+    "cargo uninstall *",
+    "cargo binstall *",
+    "rustup self *",
+    "rustup update *",
     // Inside they see and reach only what the same command has started. `lsof` says nothing then, as if a port were
     // free.
     "ps *",
@@ -273,6 +280,21 @@ pub const SB_PERSISTENCE: &[&str] = &[
     "~/.config/autostart",
 ];
 
+/// What puts programs on the `PATH`: the folder cargo installs into, what a shell reads at its start to find it, and
+/// the lists of what is installed there, without which `cargo install` ends before it compiles.
+///
+/// `git push`, `gh` and others leave the sandbox by themselves. A program that a command inside had put before them on
+/// the `PATH` would run outside in their place. The kit opens the whole of `~/.cargo`, and a closed name counts there too.
+pub const SB_ON_THE_PATH: &[&str] = &[
+    "~/.cargo/bin",
+    "~/.cargo/env",
+    "~/.cargo/env.fish",
+    "~/.cargo/env.nu",
+    "~/.cargo/env.tcsh",
+    "~/.cargo/.crates.toml",
+    "~/.cargo/.crates2.json",
+];
+
 /// `SB_HISTORY` (l.1541–1552).
 pub const SB_HISTORY: &[&str] = &[
     "~/.zsh_history",
@@ -341,7 +363,8 @@ fn folders_in_place(root: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// cargo's folder on a Mac, as the kit has it. Its configuration and its logins are closed by name.
+/// cargo's folder on a Mac, as the kit has it. Its configuration, its logins and the programs it installs are closed by
+/// name.
 pub const SB_CARGO: &[&str] = &["~/.cargo"];
 
 /// The parts of it that a build writes, for Linux and WSL2. There the sandbox puts a device over a closed file that
@@ -540,6 +563,7 @@ pub fn protected_paths() -> impl Iterator<Item = &'static str> {
         SB_HOST_CREDENTIALS,
         SB_BROWSER_STORES,
         SB_PERSISTENCE,
+        SB_ON_THE_PATH,
         SB_HISTORY,
         SB_POLICY_FILES,
     ]
@@ -892,8 +916,12 @@ mod tests {
                 .filter(|e| !e.starts_with("~/Library/"))
                 .filter(in_open)
                 .collect();
-            // Who looks for the wallet needs it, and says so without it as well.
-            assert_eq!(found, ["~/.config/solana/id.json"], "{tier:?}");
+            // Who looks for the wallet needs it, and says so without it as well. Solana's installer runs outside.
+            let without_trouble = [
+                "~/.config/solana/id.json",
+                "~/.config/solana/install/config.yml",
+            ];
+            assert_eq!(found, without_trouble, "{tier:?}");
         }
     }
 
@@ -967,6 +995,64 @@ mod tests {
             };
             let known = emittable("sandbox.filesystem.allowWrite", D, &m);
             assert_eq!(known.iter().filter(|e| *e == "~/.cargo").count(), 1);
+        }
+    }
+
+    /// `git push` and others leave by themselves, so a program that a command inside could put before `git` on the `PATH`
+    /// would run outside. The installers that need these places leave at Relaxed.
+    #[test]
+    fn what_puts_programs_on_the_path_is_closed_at_every_tier() {
+        for (macos, tier) in [true, false]
+            .into_iter()
+            .flat_map(|m| [Tier::Relaxed, Tier::Medium, Tier::High].map(|t| (m, t)))
+        {
+            let m = MachineInputs {
+                domain: super::super::domain::builtin().clone(),
+                macos,
+                ..MachineInputs::default()
+            };
+            let block = plan(tier, D, &m);
+            let has = |list: &str, entry: &str| block.list(list).iter().any(|e| e == entry);
+            for path in [
+                "~/.cargo/bin",
+                "~/.cargo/env",
+                "~/.cargo/env.fish",
+                "~/.cargo/.crates.toml",
+                "~/.avm/bin",
+                "~/.local/share/solana/install",
+                "~/.config/solana/install/config.yml",
+            ] {
+                assert!(
+                    has("sandbox.filesystem.denyWrite", path),
+                    "{path} at {tier:?}"
+                );
+            }
+            for path in ["~/.avm", "~/.local/share/solana"] {
+                assert!(
+                    !has("sandbox.filesystem.allowWrite", path),
+                    "{path} at {tier:?}"
+                );
+            }
+            for command in [
+                "cargo install *",
+                "cargo uninstall *",
+                "rustup update *",
+                "avm *",
+                "agave-install *",
+                "solana-install *",
+            ] {
+                let leaves = has("sandbox.excludedCommands", command);
+                assert_eq!(leaves, tier == Tier::Relaxed, "{command} at {tier:?}");
+            }
+        }
+        // An older block has both folders open.
+        let known = emittable(
+            "sandbox.filesystem.allowWrite",
+            D,
+            &MachineInputs::default(),
+        );
+        for path in ["~/.avm", "~/.local/share/solana"] {
+            assert!(known.iter().any(|e| e == path), "{path}");
         }
     }
 

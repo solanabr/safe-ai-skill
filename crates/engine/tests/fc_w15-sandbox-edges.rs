@@ -976,12 +976,13 @@ fn on_linux_folders_hold_the_places_of_protected_names() {
     assert!(!list(&p, DENY_WRITE).iter().any(of_settings));
 }
 
-/// Up to rule set 2 the block had the whole of cargo's folder, which keeps cargo from starting on Linux.
+/// Up to rule set 2 the block had the whole of cargo's folder, which keeps cargo from starting on Linux, and the folders
+/// with the programs that avm and Solana's installer put on the `PATH`.
 #[test]
-fn an_older_block_lets_go_of_cargos_folder_except_on_a_mac() {
+fn an_older_block_lets_go_of_what_is_no_longer_open() {
     fn older(list: &mut Vec<String>) {
         list.retain(|e| !e.starts_with("~/.cargo"));
-        list.push("~/.cargo".into());
+        list.extend(["~/.cargo", "~/.avm", "~/.local/share/solana"].map(String::from));
     }
     for with_record in [true, false] {
         let w = World::new("cargo");
@@ -1008,6 +1009,10 @@ fn an_older_block_lets_go_of_cargos_folder_except_on_a_mac() {
         for part in ["~/.cargo/registry", "~/.cargo/git"] {
             assert_eq!(has(&p, ALLOW_WRITE, part), !mac, "{part}, {with_record}");
         }
+        for path in ["~/.avm", "~/.local/share/solana"] {
+            assert!(!has(&p, ALLOW_WRITE, path), "{path}, {with_record}");
+        }
+        assert!(has(&p, DENY_WRITE, "~/.avm/bin"), "{with_record}");
     }
 }
 

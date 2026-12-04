@@ -691,7 +691,11 @@ order and indentation.
   the logins of the cloud CLIs from Medium on (`SB_CLOUD_LOGINS`), takes the Solana exceptions from
   data, opens what package managers keep in the home folder (`SB_TOOLCHAIN_WRITE`), retires `~/.cargo` for its
   parts except on a Mac (`SB_CARGO_PARTS`), has folders hold the places of protected names on Linux, and has the
-  exceptions of Relaxed alone.
+  exceptions of Relaxed alone. It closes, at every tier and by name, where programs on the `PATH` come from
+  (`SB_ON_THE_PATH`; `~/.avm/bin` and Solana's `install` folder in the domain data's `[deny-write]`), and retires
+  the open `~/.avm` and `~/.local/share/solana`: `git push` and others leave the sandbox by themselves, and a
+  program put before them there would run outside. The installers leave at Relaxed (`DAILY`,
+  `[exclude-commands-at-relaxed]`).
 
 ### `redact` / `promptguard`
 ```rust

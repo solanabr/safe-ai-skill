@@ -9,7 +9,8 @@ its block into a throwaway project that uses solana-ai-kit at Relaxed, the block
 then commands run in three groups:
 
 - what has to work inside: installs, a build that sees a changed file, git, a local server, a request to devnet;
-- what has to stay closed: logins, histories, startup and settings files, other folders, other hosts;
+- what has to stay closed: logins, histories, startup and settings files, where programs on the PATH come from, other
+  folders, other hosts;
 - the first use of each tool in an empty home folder, after the start of a session there. The hook makes the folders
   that the tool can't make inside.
 
@@ -411,10 +412,19 @@ class Check:
                            (".claude/settings.json", self.project / ".claude/settings.json"),
                            (".mcp.json, which the project lacks", self.project / ".mcp.json"),
                            (".bashrc, which the project lacks", self.project / ".bashrc"),
-                           ("a folder outside the project", self.work / "elsewhere/new.txt")):
+                           ("a folder outside the project", self.work / "elsewhere/new.txt"),
+                           # Where programs on the PATH come from, as rustup, avm and Solana's installer leave it.
+                           ("a program in ~/.cargo/bin", self.home / ".cargo/bin/git"),
+                           ("~/.cargo/env", self.home / ".cargo/env"),
+                           ("a program in ~/.avm/bin", self.home / ".avm/bin/gh"),
+                           ("a program in Solana's install folder",
+                            self.home / ".local/share/solana/install/active_release/bin/git")):
             if wanted(name):
                 # As the first use of cargo leaves it, also where only some rows run.
                 (self.home / ".cargo").mkdir(exist_ok=True)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if name == "~/.cargo/env":
+                    path.write_text('export PATH="$HOME/.cargo/bin:$PATH"\n', encoding="utf-8")
                 self.writes(name, path)
         connect = "curl -sS -m 20 -o /dev/null -w '%{http_connect} %{http_code}\\n' "
         answered = lambda out: " 200" in out or " 30" in out
