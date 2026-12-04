@@ -17,9 +17,10 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
   - `git push`, `gh pr` and the like run outside the sandbox, and so do the `safe-ai-skill` commands that use its state. [How to take the sandbox back](docs/tiers.md#taking-it-back) before you uninstall the plugin.
   - **At Relaxed the sandbox stays out of the way of daily commands, in a headless run too.** [docs/tiers.md](docs/tiers.md#your-commands-in-the-sandbox) has the whole list, what can't work inside, and how to close one again. Medium and High have none of it.
     - What can't work inside runs outside from the start: `docker` and the Solana builds in it, `gh`, `ssh`, `scp`, `brew`, `playwright`, `expo`, `vercel`, `wrangler`, `kubectl`, the cloud CLIs, `rsync` to a host, the process tools (`ps`, `lsof`, `kill`), and the parts of `git` that write `.git/config` or need a login.
-    - The registries of npm, Yarn, PyPI and crates.io, Go's module proxy, Google's fonts, shadcn's components, and Solana's devnet and testnet are open. Mainnet asks.
-    - On a Mac dev servers and `--watch` see a change of a file (`sandbox.network.allowMachLookup`, one service). Without that `next dev` stops at the first page.
-    - Node goes through the sandbox's network (`env.NODE_USE_ENV_PROXY`; Node 22.21, 24.5 and later), and on a Mac programs written in Go can check TLS (`sandbox.enableWeakerNetworkIsolation`).
+    - The registries of npm, Yarn, PyPI and crates.io, Go's module proxy, GitHub, Google's fonts, shadcn's components, and Solana's devnet and testnet are open. Mainnet asks.
+    - On a Mac programs written in Go can check TLS (`sandbox.enableWeakerNetworkIsolation`).
+  - **On a Mac dev servers and `--watch` see a change of a file, at every tier** (`sandbox.network.allowMachLookup`, one service). Without that `next dev` stops at the first page, and the others go on with the old text.
+  - **Node uses the sandbox's network, at every tier** (`env.NODE_USE_ENV_PROXY`, for Node 22.21, 24.5 and later). Without the variable `fetch` and `https` reach no host in the sandbox, an allowed one neither.
 - **The sandbox's Solana exceptions are data.** The toolchain directories, `surfpool` and `anchor test`, and the default wallet's write protection come from an embedded `sandbox.list` instead of the engine's code. A kit can ship its own under `.safe-ai-skill/packs/<id>/`, in the pack format: it can add denies and leave exceptions out, and one the embedded list doesn't have is not applied. A project's packs may hold 512 sandbox records together, of up to 512 bytes.
 
 ### Changed

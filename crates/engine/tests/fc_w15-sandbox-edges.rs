@@ -750,18 +750,17 @@ fn what_relaxed_opens_goes_when_the_tier_goes_up() {
             "a command" => has(&p, EXCLUDED, "docker *") && has(&p, EXCLUDED, "gh *"),
             "a command of the pack" => has(&p, EXCLUDED, "solana-verify *"),
             "node" => doc["env"]["NODE_USE_ENV_PROXY"] == "1",
-            "the file watcher" => has(&p, "sandbox.network.allowMachLookup", "com.apple.FSEvents"),
             _ => doc["sandbox"]["enableWeakerNetworkIsolation"] == true,
         }
     };
     let is_open = |tier: Tier| {
-        for what in ["a host", "a command", "a command of the pack", "node"] {
+        for what in ["a host", "a command", "a command of the pack"] {
             assert_eq!(opened(what), tier == Tier::Relaxed, "{what} at {tier:?}");
         }
-        for what in ["the file watcher", "the trust service"] {
-            let want = tier == Tier::Relaxed && cfg!(target_os = "macos");
-            assert_eq!(opened(what), want, "{what} at {tier:?}");
-        }
+        // It opens nothing, so it stays.
+        assert!(opened("node"), "{tier:?}");
+        let trust = tier == Tier::Relaxed && cfg!(target_os = "macos");
+        assert_eq!(opened("the trust service"), trust, "{tier:?}");
         let doc = settings(&text(&local(&p)));
         assert_eq!(doc["env"]["MINE"], "1");
         assert!(has(&p, HOSTS, "my.host"));
@@ -777,6 +776,75 @@ fn what_relaxed_opens_goes_when_the_tier_goes_up() {
         assert_eq!(w.enforced(&p), tier.label());
         is_open(tier);
     }
+}
+
+/// A git dependency of cargo comes from there, and the template of a new project.
+#[test]
+fn github_is_open_at_relaxed_and_a_host_of_the_user_stays() {
+    const HOSTS: &str = "sandbox.network.allowedDomains";
+    const GITHUB: [&str; 6] = [
+        "github.com",
+        "api.github.com",
+        "codeload.github.com",
+        "raw.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ];
+    let w = World::new("github");
+    for (name, mine) in [("plain", ""), ("own", "github.com")] {
+        let p = w.dir(name);
+        if !mine.is_empty() {
+            let own = j!({"sandbox": {"network": {"allowedDomains": [mine]}}});
+            put(&local(&p), &own.to_string());
+        }
+        kit(&p, Tier::Relaxed);
+        let s = w.session(&p).id(name);
+        assert!(message(&s.start()).contains("turned on"), "{name}");
+        for host in GITHUB {
+            assert!(has(&p, HOSTS, host), "{name}: {host}");
+        }
+        for tier in [Tier::Medium, Tier::High] {
+            kit(&p, tier);
+            s.changed(&p.join(tier::KIT_SECURITY));
+            for host in GITHUB {
+                assert_eq!(
+                    has(&p, HOSTS, host),
+                    host == mine,
+                    "{name}: {host} {tier:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Without it no program on a Mac sees that a file has changed: a dev server goes on with the old page.
+#[test]
+fn the_file_watcher_is_open_at_every_tier_on_a_mac() {
+    const SERVICES: &str = "sandbox.network.allowMachLookup";
+    let w = World::new("watcher");
+    let p = w.dir("proj");
+    kit(&p, Tier::Relaxed);
+    let s = w.session(&p);
+    assert!(message(&s.start()).contains("turned on"));
+    let want: &[&str] = match cfg!(target_os = "macos") {
+        true => &["com.apple.FSEvents"],
+        false => &[],
+    };
+    for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+        kit(&p, tier);
+        s.changed(&p.join(tier::KIT_SECURITY));
+        assert_eq!(w.enforced(&p), tier.label());
+        assert_eq!(list(&p, SERVICES), want, "{tier:?}");
+        assert_eq!(w.cli(&p, &["check"])["status"], "ok", "{tier:?}");
+    }
+    // Taken out by hand it comes back, like the rest of the block.
+    let without = changed_text(&p, |doc| {
+        let network = doc["sandbox"]["network"].as_object_mut().unwrap();
+        network.remove("allowMachLookup");
+    });
+    put(&local(&p), &without);
+    w.session(&p).id("next").start();
+    assert_eq!(list(&p, SERVICES), want);
 }
 
 #[test]

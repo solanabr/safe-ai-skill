@@ -296,7 +296,7 @@ mod tests {
             Json::Obj(e) => e.iter().map(|(k, _)| k.as_str()).collect(),
             _ => vec![],
         };
-        assert_eq!(keys, ["permissions", "model", "sandbox"]);
+        assert_eq!(keys, ["permissions", "model", "sandbox", "env"]);
     }
 
     #[test]
@@ -329,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn a_variable_for_the_environment_is_written_as_text_and_goes_with_its_tier() {
+    fn a_variable_for_the_environment_is_written_as_text_and_goes_with_the_block() {
         let var = |m: &Merged| m.doc.at("env.NODE_USE_ENV_PROXY").cloned();
         let one = Some(Json::Str("1".into()));
         for (text, kept) in [
@@ -342,17 +342,19 @@ mod tests {
                 rule_ids: Some(&m.rule_ids),
                 scalars: &m.scalars,
             };
-            assert_eq!(var(&run(&m.doc, Tier::Relaxed, &owned)), one, "{text}");
-            let medium = run(&m.doc, Tier::Medium, &owned);
-            assert_eq!(var(&medium), None, "{text}");
+            for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+                assert_eq!(var(&run(&m.doc, tier, &owned)), one, "{text} at {tier:?}");
+            }
             let off = run(&m.doc, Tier::Off, &owned);
             assert_eq!(off.doc, parse(kept).unwrap());
         }
         // Another value is the user's, at every tier.
         let doc = parse(r#"{"env":{"NODE_USE_ENV_PROXY":"0"}}"#).unwrap();
-        let m = run(&doc, Tier::Relaxed, &Owned::default());
-        assert_eq!(var(&m), Some(Json::Str("0".into())));
-        assert!(!m.scalars.iter().any(|s| s.starts_with("env.")), "{m:?}");
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let m = run(&doc, tier, &Owned::default());
+            assert_eq!(var(&m), Some(Json::Str("0".into())), "{tier:?}");
+            assert!(!m.scalars.iter().any(|s| s.starts_with("env.")), "{m:?}");
+        }
     }
 
     #[test]

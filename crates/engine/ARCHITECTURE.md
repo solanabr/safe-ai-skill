@@ -645,9 +645,10 @@ order and indentation.
 - **Relaxed alone** (`rules.rs`). `plan` opens there what fails inside on an ordinary machine: commands
   that need a login, a daemon, a browser, other processes or a file the sandbox protects
   (`excluded_at_relaxed`, and `[exclude-commands-at-relaxed]` of the domain data), the hosts an install and
-  a build load from (`OPEN_HOSTS`) and those of the test clusters (`[allow-domains]`), Node's use of the
-  proxy (`env.NODE_USE_ENV_PROXY`, the one scalar that is a text), and on macOS the trust service and the
-  service that tells of file changes (`FILE_WATCHER`). A command that has a form which works inside is
+  a build load from (`OPEN_HOSTS`, GitHub's among them) and those of the test clusters (`[allow-domains]`),
+  and on macOS the trust service. Two settings stand at every tier: Node's use of the proxy
+  (`env.NODE_USE_ENV_PROXY`, the one scalar that is a text), and on macOS the service that tells of file
+  changes (`FILE_WATCHER`). A command that has a form which works inside is
   listed by the forms that don't, since outside it goes through the permission prompts. Claude Code
   (2.1.330) takes a call out only when the entries cover every command in it, and never one with a `cd`.
   No entry may fit any command, or `guard.rs` would call the block a weakening of itself (a test checks

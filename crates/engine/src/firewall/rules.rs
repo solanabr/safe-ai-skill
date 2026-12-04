@@ -34,8 +34,9 @@ use crate::policy::tier::Tier;
 ///   `allowWrite` and High's `allowRead`: relative entries anchor at the session's working
 ///   directory, not the repository root.
 /// - 3: High sets `sandbox.failIfUnavailable`, the Solana carve-outs come from data, the logins of the cloud
-///   CLIs are closed from Medium on, package managers reach their stores, and at Relaxed daily commands that
-///   can't work inside are let out or helped ([`excluded_at_relaxed`], [`OPEN_HOSTS`], [`FILE_WATCHER`],
+///   CLIs are closed from Medium on, package managers reach their stores, Node uses the sandbox's network
+///   ([`NODE_PROXY`]), on a Mac programs see file changes ([`FILE_WATCHER`]), and at Relaxed daily commands
+///   that can't work inside are let out or helped ([`excluded_at_relaxed`], [`OPEN_HOSTS`],
 ///   [`OPENING_SCALARS`]).
 pub const RULE_SET_VERSION: u32 = 3;
 
@@ -149,14 +150,17 @@ pub fn excluded_at_relaxed() -> Vec<String> {
         .collect()
 }
 
-/// The service that tells a program on a Mac that a file has changed. Without it a dev server goes on with the old
-/// page or does not start, and `--watch` sees nothing.
+/// The service that tells a program on a Mac that a file has changed, at every tier. Without it a dev server goes on
+/// with the old page or does not start, and `--watch` sees nothing. It gives names of files, not what is in them.
 pub const FILE_WATCHER: &str = "com.apple.FSEvents";
 
 /// The hosts a command reaches at Relaxed without a question, which nobody could answer in a headless run:
 /// - what an install of packages talks to, downloads included: npm, Yarn, PyPI, crates.io and Go's modules;
 /// - Google's fonts, which the build of a new Next.js project loads;
-/// - the components of shadcn/ui.
+/// - the components of shadcn/ui;
+/// - GitHub, where a git dependency of cargo and the template of a new project come from. Its API host is one of
+///   them: github.com takes a push with a token that a script brings along, and npm's registry takes a package, so
+///   leaving it out would protect nothing.
 pub const OPEN_HOSTS: &[&str] = &[
     "registry.npmjs.org",
     "registry.yarnpkg.com",
@@ -170,6 +174,12 @@ pub const OPEN_HOSTS: &[&str] = &[
     "fonts.googleapis.com",
     "fonts.gstatic.com",
     "ui.shadcn.com",
+    "github.com",
+    "api.github.com",
+    "codeload.github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
 ];
 
 /// `SB_CREDENTIALS` (l.1467–1481) without the Solana wallet.
@@ -533,10 +543,10 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
         let j = idx("sandbox.network.allowedDomains");
         push_all(&mut lists[j].1, OPEN_HOSTS);
         push_all(&mut lists[j].1, &domain.allow_domains);
-        if machine.macos {
-            let j = idx("sandbox.network.allowMachLookup");
-            push_all(&mut lists[j].1, &[FILE_WATCHER]);
-        }
+    }
+    if machine.macos {
+        let j = idx("sandbox.network.allowMachLookup");
+        push_all(&mut lists[j].1, &[FILE_WATCHER]);
     }
     push_all(&mut lists[i].1, &domain.exclude_commands_at(tier));
     if relaxed {
@@ -592,11 +602,8 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
     }
 
     let mut scalars = vec!["sandbox.enabled", "sandbox.network.allowLocalBinding"];
-    if relaxed {
-        if machine.macos {
-            scalars.push("sandbox.enableWeakerNetworkIsolation");
-        }
-        scalars.push(NODE_PROXY);
+    if relaxed && machine.macos {
+        scalars.push("sandbox.enableWeakerNetworkIsolation");
     }
     if high {
         if machine.sandbox_os {
@@ -604,6 +611,7 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
         }
         scalars.push("permissions.blockReadsOutsideWorkingDirectories");
     }
+    scalars.push(NODE_PROXY);
     Block { lists, scalars }
 }
 
@@ -796,7 +804,6 @@ mod tests {
     fn relaxed_lets_common_commands_work_and_higher_tiers_do_not() {
         const COMMANDS: &str = "sandbox.excludedCommands";
         const HOSTS: &str = "sandbox.network.allowedDomains";
-        const SERVICES: &str = "sandbox.network.allowMachLookup";
         for macos in [true, false] {
             let m = MachineInputs {
                 domain: super::super::domain::builtin().clone(),
@@ -845,6 +852,8 @@ mod tests {
                 "pypi.org",
                 "static.crates.io",
                 "fonts.gstatic.com",
+                "github.com",
+                "api.github.com",
                 "api.devnet.solana.com",
             ] {
                 assert!(has(HOSTS, host), "{host}");
@@ -853,22 +862,41 @@ mod tests {
             assert!(!relaxed.list(HOSTS).iter().any(|h| h.contains("mainnet")));
             let trust = "sandbox.enableWeakerNetworkIsolation";
             assert_eq!(relaxed.scalars.contains(&trust), macos);
-            assert!(relaxed.scalars.contains(&NODE_PROXY));
-            // Without it no program sees that a file changed: a dev server goes on with the old page.
-            let services: &[&str] = if macos { &["com.apple.FSEvents"] } else { &[] };
-            assert_eq!(relaxed.list(SERVICES), services);
             for tier in [Tier::Medium, Tier::High] {
                 let block = plan(tier, D, &m);
                 assert!(block.list(HOSTS).is_empty(), "{tier:?}");
-                assert!(block.list(SERVICES).is_empty(), "{tier:?}");
                 let more = excluded_at_relaxed();
                 let alone =
                     |c: &&String| more.contains(c) || m.domain.exclude_at_relaxed.contains(c);
                 assert_eq!(block.list(COMMANDS).iter().filter(alone).count(), 0);
-                for scalar in [trust, NODE_PROXY] {
-                    assert!(!block.scalars.contains(&scalar), "{scalar} at {tier:?}");
-                }
+                assert!(!block.scalars.contains(&trust), "{tier:?}");
             }
+        }
+    }
+
+    /// Without it no program sees that a file changed: a dev server goes on with the old page.
+    #[test]
+    fn a_mac_tells_of_file_changes_at_every_tier() {
+        const SERVICES: &str = "sandbox.network.allowMachLookup";
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let services = |macos| {
+                let m = MachineInputs {
+                    macos,
+                    ..MachineInputs::default()
+                };
+                plan(tier, D, &m).list(SERVICES).to_vec()
+            };
+            assert_eq!(services(true), [FILE_WATCHER], "{tier:?}");
+            assert!(services(false).is_empty(), "{tier:?}");
+        }
+    }
+
+    /// It opens no host: Node then goes where every other program in the sandbox goes.
+    #[test]
+    fn node_uses_the_sandbox_network_at_every_tier() {
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let block = plan(tier, D, &MachineInputs::default());
+            assert!(block.scalars.contains(&NODE_PROXY), "{tier:?}");
         }
     }
 
