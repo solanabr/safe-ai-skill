@@ -2545,6 +2545,25 @@ fn what_the_user_chose_in_a_menu_is_left_alone() {
     }
 }
 
+/// A prompt just after a choice in `/sandbox` passes over it, since a hook may still be at work on the file. The next
+/// Bash command notes it, so it stays the user's when the same file changes again in that turn.
+#[test]
+fn a_choice_just_before_a_prompt_is_noted_after_a_command() {
+    let w = World::new("menusoon");
+    let p = w.managed("proj", Tier::Relaxed);
+    let s = w.session(&p).id("one");
+    s.start();
+    let chosen = changed_text(&p, |d| d["sandbox"]["enabled"] = j!(false));
+    put(&local(&p), &chosen);
+    s.prompt("go on");
+    std::thread::sleep(Duration::from_secs(11));
+    s.after_bash();
+    let more = changed_text(&p, |d| d["model"] = j!("opus"));
+    put(&local(&p), &more);
+    assert!(!s.blocks("local_settings", &local(&p)));
+    assert!(text(&local(&p)).contains("\"enabled\": false"));
+}
+
 /// `EnterWorktree` takes the project's settings along to a worktree, whose shared file may be another.
 #[test]
 fn a_worktree_the_session_moves_to_opens_nothing_unseen() {

@@ -1551,13 +1551,7 @@ fn cmd_prompt_guard() -> ExitCode {
     let dir = state_dir(&cwd);
     let now = now_secs();
     let session = hook_session(&input);
-    let homes = tamper::ConfigHomes::from_env();
-    if let Some(found) = configchange::settle(input.session_id.as_deref(), Some(&cwd), &homes, &dir)
-    {
-        let own = [configchange::session_key(input.session_id.as_deref())];
-        let about = (About::KeptOut, found.file.as_path());
-        told::leave(&dir, &own, about, &found.moved_into(), now);
-    }
+    settle_menu_choices(&input, &cwd, &dir, now);
     let outcome = relax::confirm_prompt(&dir, user_prompt, now, session.as_deref());
     if outcome.is_some() {
         // It may have been for a sandbox block.
@@ -1572,6 +1566,17 @@ fn cmd_prompt_guard() -> ExitCode {
         print_json(&out);
     }
     ExitCode::SUCCESS
+}
+
+/// Note what the user chose in Claude Code's menus since the last hook of the session ([`configchange::settle`]),
+/// so that it stays theirs when the same file changes again.
+fn settle_menu_choices(input: &HookInput, cwd: &Path, dir: &DataDir, now: u64) {
+    let homes = tamper::ConfigHomes::from_env();
+    if let Some(found) = configchange::settle(input.session_id.as_deref(), Some(cwd), &homes, dir) {
+        let own = [configchange::session_key(input.session_id.as_deref())];
+        let about = (About::KeptOut, found.file.as_path());
+        told::leave(dir, &own, about, &found.moved_into(), now);
+    }
 }
 
 /// The `systemMessage` of a hook Claude Code shows the user of `session`, and only them: the codes of
@@ -1609,8 +1614,9 @@ fn hook_session(input: &HookInput) -> Option<String> {
 
 /// `pending-notice` — the PostToolUse hook on Bash: show the user, in `systemMessage` only (never
 /// `additionalContext`), the codes of requests a Bash call just made and what a hook nobody sees left
-/// for them, each once. Anything but a PostToolUse/Bash payload gets nothing, and neither does a
-/// subagent's: Claude Code shows the user no message of its hooks.
+/// for them, each once, and note what the user chose in Claude Code's menus ([`settle_menu_choices`]).
+/// Anything but a PostToolUse/Bash payload gets nothing, and neither does a subagent's: Claude Code
+/// shows the user no message of its hooks.
 fn cmd_pending_notice() -> ExitCode {
     let Ok(input) = read_input().1 else {
         return ExitCode::SUCCESS;
@@ -1621,9 +1627,13 @@ fn cmd_pending_notice() -> ExitCode {
     {
         return ExitCode::SUCCESS;
     }
-    let dir = state_dir(&cwd_of(&input));
+    let cwd = cwd_of(&input);
+    let dir = state_dir(&cwd);
+    let now = now_secs();
+    // A choice in `/sandbox` made just before a prompt, which that prompt's hook passes over.
+    settle_menu_choices(&input, &cwd, &dir, now);
     let session = hook_session(&input);
-    if let Some(message) = for_the_user(&dir, now_secs(), session.as_deref(), None) {
+    if let Some(message) = for_the_user(&dir, now, session.as_deref(), None) {
         print_json(&serde_json::json!({ "systemMessage": message }));
     }
     ExitCode::SUCCESS
