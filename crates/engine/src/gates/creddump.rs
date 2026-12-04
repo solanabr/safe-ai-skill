@@ -4824,6 +4824,8 @@ enum Matched {
     Transcripts,
     /// A safe-ai-skill data dir's state key.
     StateKey,
+    /// A folder at or above one of these that a copy empties of what its source doesn't have.
+    Emptied,
 }
 
 impl Matched {
@@ -4833,6 +4835,7 @@ impl Matched {
             Matched::CredentialStore => "a credential store",
             Matched::Transcripts => "Claude Code transcripts",
             Matched::StateKey => "the safe-ai-skill state key",
+            Matched::Emptied => "a folder with keys in it",
         }
     }
 }
@@ -4859,6 +4862,12 @@ fn path_reason(what: &str, matched: Matched) -> String {
             "Claude Code's transcripts or the other files it keeps under `~/.claude/projects`",
         ),
         Matched::StateKey => ("safe-ai-skill state key", "safe-ai-skill's state key"),
+        Matched::Emptied => {
+            return format!(
+                "Delete blocked (`{what}`): this copy also deletes what is in the target and not in the source, \
+                 keys and settings included. Copy without the deletion, or ask the user to run it."
+            )
+        }
     };
     format!(
         "{blocked} blocked (`{what}`): a command naming {naming} is denied at every tier. Run it \
@@ -4966,6 +4975,7 @@ fn path_check(
 ) -> Result<Option<(String, Matched)>, TooComplex> {
     let mut cwds: Vec<PathBuf> = vec![hook_cwd.to_path_buf()];
     let mut budget = MAX_WORDS;
+    let dots = crate::gates::tamper::folders::dotglob(commands);
     for (c, cmd) in commands.iter().enumerate() {
         let program = cmd.program();
         if matches!(program.as_str(), "cd" | "pushd") {
@@ -4983,6 +4993,13 @@ fn path_check(
         let identity = identity_values(&program, cmd);
         let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
         let writes = Writes::of(&program, &words);
+        let unpacks = program == "unzip"
+            || matches!(program.as_str(), "tar" | "gtar" | "bsdtar")
+                && tar_does(&words[1..]) == Tar::Unpacks;
+        let copied_to = match program.as_str() {
+            "ditto" | "scp" => relocation_destinations(&words),
+            _ => Vec::new(),
+        };
         for (i, files) in operands(cmd).iter().enumerate().skip(skip) {
             budget = budget.checked_sub(1).ok_or(TooComplex)?;
             let exempt = if identity.contains(&i) {
@@ -4992,7 +5009,8 @@ fn path_check(
             } else {
                 Exempt::None
             };
-            let written = program == "mv" || writes.to(i, words[i]);
+            let written =
+                program == "mv" || unpacks || copied_to.contains(&i) || writes.to(i, words[i]);
             for file in files.iter().filter(|file| file.used != Use::Remote) {
                 let hit = || word_hit(&file.text, file.splits, &cwds, exempt);
                 let hit = match written || file.used == Use::Write {
@@ -5010,7 +5028,7 @@ fn path_check(
                 return Ok(Some((format!("assignment {hit}"), matched)));
             }
         }
-        let tree = || tree_hit(cmd, &program, &cwds);
+        let tree = || tree_hit(cmd, &program, &cwds, dots);
         let hit = match writes.every {
             true => secretpath::with_transcripts_closed(tree),
             false => tree(),
@@ -6129,17 +6147,26 @@ fn runs_listers(find: &[&str]) -> bool {
     })
 }
 
-/// Whether a `tar` with the arguments `words` puts files into an archive. One whose mode isn't seen does.
-fn tar_packs(words: &[&str]) -> bool {
-    let mut unpacks = false;
+/// What a run of `tar` does: put files into an archive, take them out, or print what is in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tar {
+    Packs,
+    Unpacks,
+    Prints,
+}
+
+/// What a `tar` with the arguments `words` does. One whose mode isn't seen packs.
+pub(crate) fn tar_does(words: &[&str]) -> Tar {
+    let (mut unpacks, mut prints) = (false, false);
     for (i, word) in words.iter().enumerate() {
         if let Some(long) = word.strip_prefix("--") {
             let name = long.split('=').next().unwrap_or(long);
             let is = |modes: &[&str]| name.len() > 2 && modes.iter().any(|m| m.starts_with(name));
             if is(&["append", "catenate", "concatenate", "create", "update"]) {
-                return true;
+                return Tar::Packs;
             }
-            unpacks |= is(&["extract", "get", "list"]);
+            unpacks |= is(&["extract", "get"]);
+            prints |= is(&["list", "to-stdout"]);
             continue;
         }
         // `-xzf`, and the old `xzf` in the first place, where no letter has its value beside it.
@@ -6150,8 +6177,9 @@ fn tar_packs(words: &[&str]) -> bool {
         };
         for letter in letters.chars() {
             match letter {
-                'A' | 'c' | 'r' | 'u' => return true,
-                't' | 'x' => unpacks = true,
+                'A' | 'c' | 'r' | 'u' => return Tar::Packs,
+                'x' => unpacks = true,
+                'O' | 't' => prints = true,
                 'C' | 'F' | 'H' | 'I' | 'K' | 'L' | 'N' | 'T' | 'V' | 'X' | 'b' | 'f' | 'g'
                     if !old =>
                 {
@@ -6161,7 +6189,23 @@ fn tar_packs(words: &[&str]) -> bool {
             }
         }
     }
-    !unpacks
+    match (prints, unpacks) {
+        (true, _) => Tar::Prints,
+        (false, true) => Tar::Unpacks,
+        (false, false) => Tar::Packs,
+    }
+}
+
+/// Whether a copy also removes what the target has and the source doesn't.
+fn empties(program: &str, words: &[&str]) -> bool {
+    match program {
+        "rsync" => words
+            .iter()
+            .any(|w| w.starts_with("--delete") || *w == "--del"),
+        "rclone" => words.iter().find(|w| !w.starts_with('-')) == Some(&"sync"),
+        "tar" | "gtar" => words.contains(&"--recursive-unlink"),
+        _ => false,
+    }
 }
 
 /// Options of `rsync` with a value that is no path it copies.
@@ -6195,7 +6239,7 @@ fn drop_target(program: &str, operands: &mut Vec<&Word>, named: bool) {
         "cp" | "ditto" | "rsync" | "scp" => operands.len() > 1,
         "rclone" => {
             let sub = operands.first().map(|w| w.text.as_str());
-            let moves = ["copy", "copyto", "move", "moveto", "sync"];
+            let moves = ["copy", "copyto", "move", "moveto"];
             operands.len() > 2 && sub.is_some_and(|sub| moves.contains(&sub))
         }
         _ => false,
@@ -6206,8 +6250,13 @@ fn drop_target(program: &str, operands: &mut Vec<&Word>, named: bool) {
 }
 
 /// A recursive reader or archiver rooted at or above a credential store: the hit's text and
-/// what it would reach. What it only writes to or lists doesn't count.
-fn tree_hit(cmd: &SimpleCommand, program: &str, cwds: &[PathBuf]) -> Option<(String, Matched)> {
+/// what it would reach. What it only writes to or lists doesn't count, unless it empties it.
+fn tree_hit(
+    cmd: &SimpleCommand,
+    program: &str,
+    cwds: &[PathBuf],
+    dots: bool,
+) -> Option<(String, Matched)> {
     let grep_family = matches!(program, "grep" | "egrep" | "fgrep" | "zgrep");
     let finder = program == "find";
     let words: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
@@ -6219,8 +6268,32 @@ fn tree_hit(cmd: &SimpleCommand, program: &str, cwds: &[PathBuf]) -> Option<(Str
                     || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains(['r', 'R']))
                     || *w == "-d=recurse"
             }));
-    let unpacks = matches!(program, "tar" | "gtar" | "bsdtar") && !tar_packs(&words);
-    let archive = TREE_READERS.contains(&program) && !unpacks;
+    let places = |word: &str| -> Vec<PathBuf> {
+        let words = expand_vars(word).into_iter();
+        words.flat_map(|word| resolve_all(&word, cwds)).collect()
+    };
+    let key_folders = || -> Vec<PathBuf> {
+        let homes = credpaths::home_dirs();
+        let folders = |home: &PathBuf| KEY_FOLDERS.iter().map(|s| home.join(s)).collect::<Vec<_>>();
+        homes.iter().flat_map(folders).collect()
+    };
+    let out = crate::gates::tamper::folders::unpacked(cmd);
+    if !out.is_empty() {
+        let stores = key_folders();
+        let into = |file: &&String| {
+            let places = places(file);
+            places
+                .iter()
+                .any(|p| stores.iter().any(|s| p.starts_with(s)))
+        };
+        if let Some(file) = out.iter().find(into) {
+            return Some((file.clone(), Matched::CredentialStore));
+        }
+    }
+    let empties = empties(program, &words);
+    let tar = matches!(program, "tar" | "gtar" | "bsdtar");
+    let archive =
+        TREE_READERS.contains(&program) && (!tar || empties || tar_does(&words) == Tar::Packs);
     let exec_find = finder
         && words
             .iter()
@@ -6253,29 +6326,24 @@ fn tree_hit(cmd: &SimpleCommand, program: &str, cwds: &[PathBuf]) -> Option<(Str
         }
         operands.push(word);
     }
+    let target_word = operands.last().copied();
     if archive {
-        let places = |word: &str| -> Vec<PathBuf> {
-            let words = expand_vars(word).into_iter();
-            words.flat_map(|word| resolve_all(&word, cwds)).collect()
-        };
-        let homes = credpaths::home_dirs();
-        let stores = homes
-            .iter()
-            .flat_map(|h| KEY_FOLDERS.iter().map(|s| h.join(s)));
-        let stores: Vec<PathBuf> = stores.collect();
+        let stores = key_folders();
         let near = |to: &Path| {
             stores
                 .iter()
                 .any(|s| s.starts_with(to) || to.starts_with(s))
         };
-        let copies = crate::gates::tamper::folders::copied(cmd, &places, &near);
+        let copies = crate::gates::tamper::folders::copied(cmd, dots, &places, &near);
         if let Some(store) = stores.iter().find(|s| copies.iter().any(|c| c.fills(s))) {
             return Some((
                 store.to_string_lossy().into_owned(),
                 Matched::CredentialStore,
             ));
         }
-        drop_target(program, &mut operands, target);
+        if !empties {
+            drop_target(program, &mut operands, target);
+        }
     }
     // `find` roots are the words before the first expression; searches take the pattern first.
     if exec_find {
@@ -6308,7 +6376,13 @@ fn tree_hit(cmd: &SimpleCommand, program: &str, cwds: &[PathBuf]) -> Option<(Str
                 for dir in resolve_all(clean, cwds) {
                     let dir = dir.to_string_lossy().replace("/./", "/");
                     if let Some(reach) = credpaths::reach(Path::new(&dir)) {
-                        return Some((expanded.clone(), reach.into()));
+                        let emptied =
+                            empties && target_word.is_some_and(|w| std::ptr::eq(w, *operand));
+                        let matched = match emptied {
+                            true => Matched::Emptied,
+                            false => reach.into(),
+                        };
+                        return Some((expanded.clone(), matched));
                     }
                 }
             }
