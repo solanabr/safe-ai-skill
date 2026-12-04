@@ -733,10 +733,10 @@ project overlay opts in, plus packs `install --from` put there) and each `ext/<n
 and the project `.mcp.json`. Per pack, the content hash runs first, then the scan (bounded by the
 pack allowance, the sweep budget and the hook deadline); `state::decide` moves the entry:
 first-seen clean → `clean`; doc-only findings → `warned`; a code HIGH → `unreviewed` (warned, not
-denied); a combination rule, drift from the pin, or a `packs.lock` mismatch → `blocked`. Drift to
-content grading clean or warn re-pins instead at Off and Relaxed (`Observation::repin_clean`,
-unless `supply_chain.drift: block`), here and at the Skill gate's re-hash; the entry keeps the
-re-pin (`repinned`, with `pinned_head` → `head` for a git checkout) until a sweep lists it for the
+denied); a combination rule, drift from the pin, or a `packs.lock` mismatch → `blocked`. Drift
+re-pins instead at Off and Relaxed, with a HIGH finding too, unless a combination rule fires or a
+link leaves the pack (`Observation::repin`, off under `supply_chain.drift: block`), here and at the
+Skill gate's re-hash; the entry keeps the re-pin (`repinned`, with `pinned_head` → `head` for a git checkout) until a sweep lists it for the
 user. From Medium such drift blocks and the sweep files one approve request covering every
 in-place pack it covers (`drift::request_batch`, also `verify approve --drifted`), whose summary
 flags a checkout that differs from its `HEAD` tree or whose `HEAD` does not descend from the

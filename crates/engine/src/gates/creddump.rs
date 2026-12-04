@@ -280,6 +280,7 @@ fn inspect(
             return Ok(Some(header_use(&file, &hosts, tier)));
         }
         Some(Flow::Dump(dump)) => verdicts.push(Some(envread::dump_to_network(&dump))),
+        Some(Flow::Wallet(name)) => return Ok(Some(envread::wallet_to_network(&name))),
         None => {}
     }
     verdicts.push(published_secret(command, parsed).map(|name| {
@@ -726,6 +727,8 @@ enum Flow {
     /// What the environment dump `.0` prints goes into the words of a network command: asks at
     /// every tier.
     Dump(String),
+    /// A request carries the variable `.0`, the key of a wallet: denied at every tier.
+    Wallet(String),
 }
 
 /// The verdict for values loaded from env file `file` sent in request headers to `hosts`: a
@@ -783,7 +786,9 @@ fn listed_host(host: &str, policy: &Policy, tier: Tier) -> bool {
 ///    curl …`, `deno run --env-file=.env https://…`);
 /// 5. interpreter code that names an env file and opens a network client (code strings only);
 /// 6. the text of an env file in what `gh` or `glab` publishes: an issue, a comment, a release
-///    ([`published_file`]).
+///    ([`published_file`]);
+/// 7. the key of a wallet in a curl or wget request, also one that the shell held before the line
+///    ([`Flow::Wallet`]).
 ///
 /// An env file loaded into the shell (`source`, `.`, `export`/`set`/`eval`, or a `$(…)` or
 /// backtick read) and followed later in the line by a sink with an expansion in its words, or by
@@ -928,6 +933,10 @@ impl Check for EnvToNetwork<'_> {
                 if let Some(flow) = self.uses_loaded(&sinks, &file) {
                     return Err(Stop::Found(flow));
                 }
+            }
+            // No service takes the key of a wallet, whoever put it into the shell.
+            if let Some(name) = sinks.iter().find_map(|cmd| self.wallet_in_request(cmd)) {
+                return Err(Stop::Found(Flow::Wallet(name)));
             }
         }
         if let Some(file) = loaded.filter(|_| self.code_sends_loaded(parsed)) {
@@ -1174,6 +1183,41 @@ impl EnvToNetwork<'_> {
                 || (self.names_wallet && secrets::expands_indirectly(&word.text))
                 || names.any(|name| redact::names_wallet_key(&name))
         })
+    }
+
+    /// The variable with the key of a wallet that a curl or wget request carries in any part, by its name or
+    /// through another one (`K=$PRIVATE_KEY`). What the line sets from a command's output is that output, an
+    /// address for one.
+    fn wallet_in_request(&self, cmd: &SimpleCommand) -> Option<String> {
+        if !matches!(cmd.program().as_str(), "curl" | "wget") {
+            return None;
+        }
+        let expanded = |text: &str| -> Vec<String> {
+            let names = secrets::expanded_names(text);
+            names.into_iter().map(str::to_string).collect()
+        };
+        let words = cmd.words.iter().skip(1).filter(|word| word.dynamic);
+        let mut names: Vec<String> = words.flat_map(|word| expanded(&word.text)).collect();
+        let mut at = 0;
+        while let Some(name) = names.get(at).cloned() {
+            at += 1;
+            let mut set = self.assigned.iter().filter(|(n, _)| *n == name).peekable();
+            if set.peek().is_none() {
+                if redact::names_wallet_key(&name) && redact::names_no_account(&name) {
+                    return Some(name);
+                }
+                continue;
+            }
+            for (_, text) in set.filter(|(_, text)| !text.contains("$(") && !text.contains('`')) {
+                let more: Vec<String> = expanded(text);
+                names.extend(
+                    more.into_iter()
+                        .filter(|name| !names.contains(name))
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        None
     }
 
     /// Whether a sink that is no curl or wget request is given a secret-named variable, or one it

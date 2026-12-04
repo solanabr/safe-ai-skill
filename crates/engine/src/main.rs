@@ -1803,7 +1803,7 @@ fn cmd_verify_request(action: &str, target: &str) -> ExitCode {
         let usage = if action == "trust" {
             "usage: verify trust <pack dir>"
         } else {
-            "usage: verify approve <skill-name | pack dir>"
+            "usage: verify approve <skill-name | pack dir | --drifted>"
         };
         print_json(&serde_json::json!({
             "command": command,

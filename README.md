@@ -23,7 +23,7 @@ safe-ai-skill is a Claude Code plugin with a Rust engine. Before a tool call run
 curl -fsSL https://raw.githubusercontent.com/solanabr/safe-ai-skill/main/install.sh | sh
 ```
 
-This installs the `safe-ai-skill` CLI and, when `claude` is on your `PATH`, the Claude Code plugin that runs the hooks. Every Claude Code session is now protected, at the default `relaxed` tier, with no per-project setup. A clean session prints nothing at start, so to see it work, ask Claude to run `git reset --hard` in a throwaway repo: it is denied. Other ways to install, and what the script does, are under [Install](#install).
+This installs the `safe-ai-skill` CLI and, when `claude` is on your `PATH`, the Claude Code plugin that runs the hooks. Every Claude Code session is now protected, at the default `relaxed` tier, with no per-project setup. A clean session prints nothing at start, so to see it work, ask Claude to run `echo "$DEMO_API_KEY"`. It is denied, though no such variable exists: the name says that it would hold a secret. Other ways to install, and what the script does, are under [Install](#install).
 
 Then try:
 
@@ -290,6 +290,7 @@ The full checklist, the 1.1.0 and 1.2.0 notes and the `@stbr` migration are in [
 
 | Page | Contents |
 |---|---|
+| [docs/safe-ai-skill-features.md](docs/safe-ai-skill-features.md) | Every feature, with a link to the source it describes |
 | [docs/tiers.md](docs/tiers.md) | Tier behaviour per gate, each guard in detail, settings manager, headless |
 | [docs/cli.md](docs/cli.md) | Every command and flag, the hook table, environment variables |
 | [docs/upgrading.md](docs/upgrading.md) | Upgrade notes and the `@stbr` migration |

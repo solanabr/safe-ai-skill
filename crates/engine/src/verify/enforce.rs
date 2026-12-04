@@ -948,7 +948,13 @@ pub fn slash_skill_name(payload: &Value) -> Option<String> {
 ///
 /// Without the tier, a pack whose scan a time budget cut is denied as from Medium; a caller
 /// that knows the tier uses [`read_verdict_at`].
-pub fn read_verdict(dir: &DataDir, tool_name: &str, tool_input: &Value, cwd: &Path) -> Verdict {
+#[cfg(test)]
+pub(crate) fn read_verdict(
+    dir: &DataDir,
+    tool_name: &str,
+    tool_input: &Value,
+    cwd: &Path,
+) -> Verdict {
     read_verdict_in(dir, tool_name, tool_input, cwd, false)
 }
 
@@ -1060,7 +1066,8 @@ fn first_hit(blocked: &[BlockedPack], hit: impl Fn(&BlockedPack) -> bool) -> Opt
 /// Bash enforcement (best effort): deny when a word of the command resolves inside a blocked
 /// pack, or a command runs with its working dir inside one. Without the tier, as
 /// [`read_verdict`]; a caller that knows it uses [`bash_verdict_at`].
-pub fn bash_verdict(dir: &DataDir, command: &str, cwd: &Path) -> Verdict {
+#[cfg(test)]
+pub(crate) fn bash_verdict(dir: &DataDir, command: &str, cwd: &Path) -> Verdict {
     bash_verdict_in(dir, command, cwd, false)
 }
 

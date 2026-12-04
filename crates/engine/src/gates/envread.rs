@@ -488,6 +488,13 @@ pub fn to_network(file: &str) -> Verdict {
     ))
 }
 
+/// The deny for a request with the key of a wallet in the variable `name`.
+pub(crate) fn wallet_to_network(name: &str) -> Verdict {
+    Verdict::Deny(format!(
+        "safe-ai-skill: this request carries `${name}`, which names the key of a wallet or a seed phrase; no service needs one, so sending it off the machine is denied at every tier. Sign on this machine and send the result, or ask the user to run it."
+    ))
+}
+
 /// The ask for an environment dump that goes into the words of a network command.
 pub(crate) fn dump_to_network(dump: &str) -> Verdict {
     Verdict::Ask(format!(

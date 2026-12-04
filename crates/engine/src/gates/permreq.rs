@@ -128,7 +128,7 @@ pub fn classify(
             if let Some(input) = tool_input {
                 // As PreToolUse has it act: a pack only High denies is no hard guard below.
                 found.verdict(verify::tier_action(
-                    verify::enforce::read_verdict(dir, tool, input, cwd),
+                    verify::enforce::read_verdict_at(dir, tool, input, cwd, tier),
                     tier,
                 ));
             }
@@ -191,7 +191,7 @@ fn bash_call(
         return;
     }
     found.verdict(verify::tier_action(
-        verify::enforce::bash_verdict(dir, command, cwd),
+        verify::enforce::bash_verdict_at(dir, command, cwd, policy.tier()),
         policy.tier(),
     ));
     found.hard(tamper::decide_nested_claude(command));

@@ -159,6 +159,29 @@ fn a_time_cut_sweep_at_off_and_relaxed_reports_the_pack_and_denies_nothing() {
     }
 }
 
+/// The permission gate judges a call again, and has to say the same as the gates before it.
+#[test]
+fn the_permission_gate_denies_a_time_cut_pack_only_from_medium() {
+    use crate::gates::permreq::{classify, Class};
+    for tier in [Tier::Off, Tier::Relaxed, Tier::Medium, Tier::High] {
+        let (d, project, _) = fresh(&format!("cut-permission-{tier:?}"));
+        sweep_at(&d, &project, tier, Duration::ZERO);
+        let cat = serde_json::json!({ "command": CAT });
+        for (tool, input) in [
+            ("Read", read_input()),
+            ("Grep", grep_input()),
+            ("Bash", cat),
+        ] {
+            let class = classify(tool, Some(&input), &project, &policy(tier), &d);
+            let denied = matches!(class, Class::HardGuard { denied: true, .. });
+            assert_eq!(denied, tier >= Tier::Medium, "{tier:?} {tool}: {class:?}");
+            if !denied {
+                assert_eq!(class, Class::Ordinary, "{tier:?} {tool}");
+            }
+        }
+    }
+}
+
 #[test]
 fn from_medium_a_time_cut_sweep_denies_and_the_notice_says_blocked() {
     for tier in [Tier::Medium, Tier::High] {

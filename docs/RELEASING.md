@@ -38,8 +38,11 @@ commit, pushes the tags and merges.
 
 1. **Bump the version** on the hotfix or feature branch: `npm/package.json`,
    `crates/engine/Cargo.toml` and `Cargo.lock`, `plugins/safe-ai-skill/.claude-plugin/plugin.json`,
-   `.claude-plugin/marketplace.json`, the README badge and the `install.sh` default.
-   `sh scripts/check-versions.sh` must pass. Date the CHANGELOG entry. Don't merge to `main`: CI's
+   `.claude-plugin/marketplace.json`, the README badge, the tag that `README.md` and
+   `npm/README.md` clone, and the `install.sh` default.
+   `sh scripts/check-versions.sh` must pass. Date the CHANGELOG entry. Bring
+   `docs/safe-ai-skill-features.md` up to the release: its version, its date, the commit its links
+   point to, and every section the CHANGELOG entry changes. Don't merge to `main`: CI's
    binary-version check fails until step 3, by design.
 2. **Create the release branch** from that branch's head and push it. The `release/v*` ruleset
    protects it from then on.
