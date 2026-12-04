@@ -25,6 +25,8 @@ pub enum Kind {
     Signing,
     /// Solana's `install` folder, where `anchor` switches the version a project needs.
     Toolchain,
+    /// A Solana RPC host that the Solana data closes inside.
+    Cluster,
     /// Something else outside.
     Other,
 }
@@ -54,6 +56,7 @@ impl Kind {
             Kind::Signals => &[],
             Kind::Signing => &["failed to sign", "failed to write commit object"],
             Kind::Toolchain => solana::STOPPED,
+            Kind::Cluster => &[],
             Kind::Other => &["browsertype.launch", "x509: ", "could not resolve host"],
         }
     }
@@ -75,7 +78,8 @@ impl Kind {
             _ => &[],
         };
         let mut signs = any.iter().chain(self.signs()).chain(after_failure);
-        quiet || signs.any(|sign| output.contains(sign))
+        let closed = self == Kind::Cluster && solana::names_a_closed_host(output);
+        quiet || closed || signs.any(|sign| output.contains(sign))
     }
 }
 
@@ -99,6 +103,7 @@ pub fn may_show(output: &Output) -> bool {
         Kind::Signals,
         Kind::Signing,
         Kind::Toolchain,
+        Kind::Cluster,
         Kind::Other,
     ];
     kinds.iter().any(|kind| kind.shown(&text, output.failed))
@@ -164,6 +169,10 @@ fn said(kind: Kind, names: &[String]) -> String {
         Kind::Toolchain => format!(
             "{caused} {list} can't switch to the Solana version the project needs {inside}, so this says nothing \
              about the project or its code; {after}"
+        ),
+        Kind::Cluster => format!(
+            "{caused} {list} can't reach the cluster's RPC host {inside}, so this says nothing about the cluster \
+             or the network; {after}"
         ),
         Kind::Other => format!(
             "{caused} {list} can't work {inside}, so this says nothing about the project or its setup; {after}"
@@ -351,6 +360,49 @@ mod tests {
         let output = failed("curl: (6) Could not resolve host: example.com");
         let said = sentence("make deploy 2>&1 | tail", &output, &place);
         assert!(said.is_some_and(|s| s.contains("`make deploy` can't work")));
+    }
+
+    const CLUSTER: &str = "The sandbox caused this failure: `solana` can't reach the cluster's RPC host inside Claude \
+                           Code's sandbox, so this says nothing about the cluster or the network; it works outside \
+                           the sandbox.";
+
+    /// What the Solana CLI, `spl-token` and `anchor deploy` print when they can't reach their RPC host.
+    fn unreached(url: &str) -> String {
+        format!("Error: error sending request for url ({url})")
+    }
+
+    #[test]
+    fn a_closed_rpc_host_is_explained() {
+        let place = place(&[]);
+        let devnet = unreached("https://api.devnet.solana.com/");
+        let said = sentence("solana balance 2>&1 | tail -1", &worked(&devnet), &place);
+        assert_eq!(said.as_deref(), Some(CLUSTER));
+        let provider = unreached("https://x.solana-mainnet.quiknode.pro/abc/");
+        let said = sentence("cd app && spl-token accounts", &failed(&provider), &place);
+        assert!(said.is_some_and(|s| s.contains("`spl-token` can't reach the cluster's RPC host")));
+        let said = sentence("cd app && anchor deploy", &failed(&devnet), &place);
+        assert!(
+            said.is_some_and(|s| s.contains("`anchor deploy` can't reach the cluster's RPC host"))
+        );
+    }
+
+    #[test]
+    fn an_rpc_host_that_stays_open_gets_none() {
+        let place = place(&[]);
+        for url in [
+            "http://127.0.0.1:8899/",
+            "https://rpc.ankr.com/solana",
+            "https://api.devnet.solana.com.example.org/",
+        ] {
+            let output = unreached(url);
+            assert_eq!(
+                sentence("solana balance | tail -1", &failed(&output), &place),
+                None,
+                "{url}"
+            );
+        }
+        let other = failed("Error: Dynamic program error: No default signer found");
+        assert_eq!(sentence("cd app && solana airdrop 1", &other, &place), None);
     }
 
     const ANCHOR: &str = "The sandbox caused this failure: `anchor` can't switch to the Solana version the project \

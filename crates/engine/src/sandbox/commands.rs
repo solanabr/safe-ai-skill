@@ -103,8 +103,8 @@ impl Line<'_> {
         let signed = git.filter(|git| SIGNED.contains(&git.sub));
         let (name, kind) = match (entry, signed) {
             // The entry `*` spells out none.
-            (Some(""), _) => (program.to_string(), kind(program, git)),
-            (Some(name), _) => (name.to_string(), kind(program, git)),
+            (Some(""), _) => (program.to_string(), kind(program, git, program)),
+            (Some(name), _) => (name.to_string(), kind(program, git, name)),
             (None, Some(git)) => (format!("git {}", git.sub), Kind::Signing),
             (None, None) => return None,
         };
@@ -159,9 +159,11 @@ impl Line<'_> {
     }
 }
 
-/// What a command of the lists can't reach inside.
-fn kind(program: &str, git: Option<&Git>) -> Kind {
+/// What a command of the lists, named `name` by its entry, can't reach inside.
+fn kind(program: &str, git: Option<&Git>, name: &str) -> Kind {
     match (program, git.map(|git| git.sub)) {
+        ("solana" | "spl-token", _) => Kind::Cluster,
+        ("anchor", _) if matches!(name, "anchor deploy" | "anchor upgrade") => Kind::Cluster,
         (_, Some("clone" | "fetch" | "ls-remote" | "pull" | "push")) => Kind::Login,
         (_, Some(_)) => Kind::Settings,
         ("aws" | "az" | "gcloud" | "gh" | "helm" | "kubectl" | "rsync" | "scp" | "sftp", _)

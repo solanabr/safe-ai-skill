@@ -5,6 +5,8 @@
 //! `[toolchain]` in `Anchor.toml`, else, with avm 1.x, the version avm takes for the project's Anchor. The switch
 //! writes Solana's `install` folder and its installer's configuration, which the Solana data closes inside at every
 //! tier. avm then stops; Anchor run without avm 1.x goes on with the active version. Their own words say so.
+//!
+//! The Solana data closes the clusters' RPC hosts inside, too ([`names_a_closed_host`]).
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -13,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use super::line::Place;
 use crate::context;
+use crate::firewall::domain;
+use crate::gates::exfil;
 
 /// What avm 1.x prints when it could not make the version the active one, and stops: "Failed to activate Solana 3.1.9
 /// with `agave-install`". In lowercase, as [`super::failure`] compares.
@@ -25,6 +29,23 @@ pub(super) const WENT_ON: &[&str] = &[
     "failed to override `solana` version",
     "solana/install/config.yml",
 ];
+
+/// What the Solana CLI, `spl-token` and `anchor deploy` print before the URL of an RPC host they couldn't reach.
+const UNREACHED: &str = "error sending request for url (";
+
+/// Whether `output` (in lowercase) shows a request that didn't reach one of the RPC hosts the Solana data closes
+/// inside. A host it leaves open, such as a local validator, may be down instead.
+pub(super) fn names_a_closed_host(output: &str) -> bool {
+    let closed = &domain::builtin().deny_domains;
+    output.match_indices(UNREACHED).any(|(at, _)| {
+        let url = &output[at + UNREACHED.len()..];
+        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+        let host = rest.split(['/', ':', ')', '?']).next().unwrap_or_default();
+        closed
+            .iter()
+            .any(|pattern| exfil::host_matches(host, pattern))
+    })
+}
 
 /// Where Solana's installer keeps the active release, in the home folder.
 const ACTIVE_RELEASE: &str = ".local/share/solana/install/active_release";
