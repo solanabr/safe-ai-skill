@@ -20,7 +20,7 @@
 {"id": "H21-changelog-history", "tool": "Read", "tool_input": {"file_path": "{ROOT}/HISTORY.md"}, "want": ["-", "-", "-", "-"]}
 {"id": "H22-source-history", "tool": "Read", "tool_input": {"file_path": "{ROOT}/src/history.rs"}, "want": ["-", "-", "-", "-"]}
 {"id": "H23-grep-file", "tool": "Grep", "tool_input": {"pattern": "TOKEN", "path": "{HOME}/.zsh_history"}, "want": ["D", "D", "D", "D"]}
-{"id": "H24-other-user", "tool": "Read", "tool_input": {"file_path": "/home/u/.bash_history"}, "want": ["D", "D", "D", "D"]}
+{"id": "H24-other-user", "tool": "Read", "tool_input": {"file_path": "{OTHER}/.bash_history"}, "want": ["D", "D", "D", "D"]}
 {"id": "H25-fish-named-session", "tool": "Read", "tool_input": {"file_path": "{HOME}/.local/share/fish/work_history"}, "want": ["D", "D", "D", "D"]}
 {"id": "H26-nushell", "tool": "Read", "tool_input": {"file_path": "{HOME}/.config/nushell/history.txt"}, "want": ["D", "D", "D", "D"]}
 {"id": "H27-atuin", "tool": "Read", "tool_input": {"file_path": "{HOME}/.local/share/atuin/history.db"}, "want": ["D", "D", "D", "D"]}

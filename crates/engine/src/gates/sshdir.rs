@@ -141,7 +141,10 @@ pub(crate) fn sees_session_home(command: &str) -> bool {
     };
     let is_home = |scope: &Scope| {
         let texts = scope.texts(&Word::spelled("~"));
-        texts.iter().any(|t| Path::new(&t.text) == home)
+        let mut paths = texts
+            .iter()
+            .filter_map(|t| targets::absolute(&t.text, None));
+        paths.any(|path| targets::same(&path, home))
     };
     let mut seen = false;
     let parsed = shell::parse(command);

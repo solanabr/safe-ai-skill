@@ -172,7 +172,7 @@ impl<'a> Scope<'a> {
         part: bool,
     ) -> Self {
         let home = home.map(|home| Variable {
-            value: Value::Set(vec![Text::of(&home.to_string_lossy())]),
+            value: Value::Set(vec![Text::of(&spelled(home))]),
             exported: true,
         });
         Scope {
@@ -249,7 +249,7 @@ impl<'a> Scope<'a> {
     /// cannot be known.
     fn home_of<'t>(&self, after: &'t str) -> Option<(Vec<Text>, &'t str)> {
         let (user, rest) = after.split_at(after.find('/').unwrap_or(after.len()));
-        let path = |path: &Option<PathBuf>| Some(vec![Text::of(&path.as_ref()?.to_string_lossy())]);
+        let path = |path: &Option<PathBuf>| Some(vec![Text::of(&spelled(path.as_ref()?))]);
         let home = match user {
             "" => match self.value("HOME") {
                 Value::Set(texts) => texts,
@@ -402,8 +402,7 @@ impl<'a> Scope<'a> {
             ["git", "rev-parse", "--show-toplevel"] => self.root.as_ref()?,
             _ => return None,
         };
-        let path = path.to_string_lossy();
-        Some(vec![Text::of(&crate::localfs::without_verbatim(&path))])
+        Some(vec![Text::of(&spelled(path))])
     }
 
     fn value(&self, name: &str) -> Value {
@@ -411,7 +410,7 @@ impl<'a> Scope<'a> {
             return variable.value.clone();
         }
         let path = |path: &Option<PathBuf>| match path {
-            Some(path) => Value::Set(vec![Text::of(&path.to_string_lossy())]),
+            Some(path) => Value::Set(vec![Text::of(&spelled(path))]),
             None => Value::Unknown,
         };
         match name {
@@ -420,11 +419,13 @@ impl<'a> Scope<'a> {
             _ if SHELL_SET.contains(&name) => return Value::Unknown,
             _ => {}
         }
-        match (self.env)(name).filter(|v| !v.is_empty()) {
-            Some(value) => Value::Set(vec![Text::of(&value)]),
+        let value = (self.env)(name).filter(|v| !v.is_empty());
+        match (value, shell::TEMP_VARS.contains(&name)) {
+            (Some(value), true) => Value::Set(vec![Text::of(&spelled(Path::new(&value)))]),
+            (Some(value), false) => Value::Set(vec![Text::of(&value)]),
             // Claude Code sets it for the commands it runs, not for its hooks.
-            None if shell::TEMP_VARS.contains(&name) => Value::Set(vec![Text::of(shell::TEMP_DIR)]),
-            None => Value::Unset,
+            (None, true) => Value::Set(vec![Text::of(shell::TEMP_DIR)]),
+            (None, false) => Value::Unset,
         }
     }
 
@@ -915,6 +916,16 @@ fn native(text: &str) -> Cow<'_, str> {
     Cow::Borrowed(text)
 }
 
+/// `path` as the shell has it in a variable: on Windows with `/`, as Git Bash has its home and the
+/// directory it is in. A script made of one with `\` would lose them.
+fn spelled(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    match cfg!(windows) {
+        true => crate::localfs::without_verbatim(&text).replace('\\', "/"),
+        false => text.into_owned(),
+    }
+}
+
 /// The Windows path Git Bash means by `text`, with `temp` the temporary folder: a drive for a
 /// first part of one letter, `temp` for `/tmp`. `None` for anything else: the rest of its `/` is
 /// its own installation.
@@ -983,6 +994,11 @@ pub(crate) fn session_homes() -> Vec<PathBuf> {
 /// Lowercased `/`-separated text of `path`, for comparing on case-insensitive filesystems.
 pub(crate) fn folded(path: &Path) -> String {
     secretpath::normalize(&path.to_string_lossy(), None)
+}
+
+/// Whether two directories are the same, by name.
+pub(crate) fn same(a: &Path, b: &Path) -> bool {
+    folded(a).trim_end_matches('/') == folded(b).trim_end_matches('/')
 }
 
 /// Whether `path` (absolute, folded by [`lexical`]) is a home directory: one of `homes`, or by
@@ -1151,7 +1167,10 @@ mod tests {
     fn what_the_line_assigns() {
         assert_shows("D=~/x; show \"$D\"/y", &["/home/u/x/y"]);
         assert_shows("H=$HOME; D=\"$H/x\" && show $D", &["/home/u/x"]);
-        assert_shows("D=$(pwd); cd /tmp && show $D $PWD", &["/work/proj", "/tmp"]);
+        assert_shows(
+            "D=$(pwd); cd /srv/a && show $D $PWD",
+            &["/work/proj", "/srv/a"],
+        );
         assert_shows(
             "D=$(mktemp -d); show $D; D=$PWD; show $D",
             &["?", "/work/proj"],

@@ -9,8 +9,9 @@
 //! `tamper::decide_file_content`, a Read or Grep row by the read gate.
 //!
 //! `{HOME}` is a fresh home and `{ROOT}` a project in it, at `~/Developer/app`; `{BASH_ROOT}` is
-//! the project as Git Bash spells it on Windows. A row runs in `{ROOT}`, or in the subdirectory its
-//! `cwd` names. Everything counts as two days old, unless the row says `"made": "today"`.
+//! the project as Git Bash spells it on Windows, and `{OTHER}` the home of another user. A row runs in
+//! `{ROOT}`, or in the subdirectory its `cwd` names. Everything counts as two days old, unless the row
+//! says `"made": "today"`.
 
 mod common;
 
@@ -207,11 +208,17 @@ impl World {
             }
             _ => root.clone(),
         };
+        let other = if cfg!(windows) {
+            "C:/Users/u"
+        } else {
+            "/home/u"
+        };
         match value {
             Value::String(s) => Value::String(
                 s.replace("{HOME}", &sh_path(&self.home))
                     .replace("{ROOT}", &root)
-                    .replace("{BASH_ROOT}", &bash_root),
+                    .replace("{BASH_ROOT}", &bash_root)
+                    .replace("{OTHER}", other),
             ),
             Value::Array(a) => Value::Array(a.iter().map(|v| self.substitute(v)).collect()),
             Value::Object(o) => Value::Object(

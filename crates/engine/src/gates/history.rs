@@ -199,13 +199,15 @@ fn is_named(full: &str) -> bool {
 }
 
 /// Whether `path` is where a tool keeps a file for a user: directly in a home, or below a folder
-/// of one for tools (`~/.local/share/fish/…`, `~/Library/…`, `~/AppData/…`).
+/// of one for tools (`~/.local/share/fish/…`, `~/Library/…`, `~/AppData/…`, which also holds the
+/// temporary folder).
 fn kept_at_home(path: &Path, homes: &[PathBuf]) -> bool {
     targets::split_home(path, homes).is_some_and(|(_, rest)| {
         let rest = targets::folded(&rest);
         match rest.split_once('/') {
             None => true,
-            Some((top, _)) => top.starts_with('.') || matches!(top, "library" | "appdata"),
+            Some(("appdata", below)) => !below.starts_with("local/temp/"),
+            Some((top, _)) => top.starts_with('.') || top == "library",
         }
     })
 }
@@ -706,6 +708,7 @@ mod tests {
             "/home/u/.zsh_sessions/abc.history",
             "/home/u/.history",
             "/users/other/.psql_history",
+            "c:/users/me/appdata/roaming/microsoft/windows/powershell/psreadline/consolehost_history.txt",
             "/srv/proj/.rhistory",
             "$histfile",
         ] {
@@ -714,6 +717,7 @@ mod tests {
         for path in [
             // No tool keeps its history there.
             "/home/u/dev/proj/.bash_history",
+            "c:/users/me/appdata/local/temp/h/.bash_history",
             "relative/.psql_history",
             "/srv/proj/.history/src/a.ts",
             "/srv/proj/.history",

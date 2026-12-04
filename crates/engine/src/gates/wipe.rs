@@ -439,7 +439,10 @@ impl Places {
         if let Some(git) = git {
             let project = self.root.as_ref().map(|r| r.join(".git"));
             let common = self.main.as_ref().map(|(_, common)| common.clone());
-            let sessions = project.into_iter().chain(common).any(|g| same(&g, git));
+            let sessions = project
+                .into_iter()
+                .chain(common)
+                .any(|g| targets::same(&g, git));
             let kept = sessions || !(self.is_temp(path) || self.is_recent(git));
             return (kept && has_own_work(git)).then_some(Kind::Git);
         }
@@ -469,7 +472,12 @@ impl Places {
         }
         // Where the home is the project (a container's), what is not hidden is the project's.
         let home = path.parent().unwrap_or(path);
-        if self.root.as_deref().is_some_and(|root| same(root, home)) && !name.starts_with('.') {
+        if self
+            .root
+            .as_deref()
+            .is_some_and(|root| targets::same(root, home))
+            && !name.starts_with('.')
+        {
             return None;
         }
         if holds_stores(name) {
@@ -593,7 +601,7 @@ impl Places {
             let below = self
                 .root
                 .clone()
-                .filter(|root| within(root, &start) && (!deeper || !same(root, &start)));
+                .filter(|root| within(root, &start) && (!deeper || !targets::same(root, &start)));
             let here = (!deeper).then_some(start);
             here.into_iter().chain(below).collect::<Vec<_>>()
         });
@@ -621,11 +629,6 @@ impl Places {
 /// Whether `path` is in Git Bash's own installation, which the hook does not look up.
 fn in_git_bash(path: &Path) -> bool {
     cfg!(windows) && !matches!(path.components().next(), Some(Component::Prefix(_)))
-}
-
-/// Whether two directories are the same, by name.
-fn same(a: &Path, b: &Path) -> bool {
-    targets::folded(a).trim_end_matches('/') == targets::folded(b).trim_end_matches('/')
 }
 
 /// Whether `inner` is `outer` or below it. Not [`Path::starts_with`]: what resolving a path gives on
