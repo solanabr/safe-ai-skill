@@ -4,6 +4,48 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **The plugin turns on Claude Code's sandbox and keeps it up.** A plugin can't ship sandbox settings, so the hooks write them into the project's `.claude/settings.local.json` ([docs/tiers.md](docs/tiers.md#settings-manager)).
+  - In a project that uses solana-ai-kit, the first session turns the sandbox on at the kit's tier. Nothing is written at the kit's tier `off`, or where a settings file sets `sandbox.enabled` to false.
+  - In any other project nothing is written until you say so: the first session offers it in one line. The plugin option "Manage Claude Code's sandbox" (`ask`, `on` or `off`, in `/config`) turns it on in every project or stops the offer.
+  - It follows the tier. A higher one applies at once, in the running session too when `.claude/security.json` changes (a new `FileChanged` hook, `firewall-sync`). A lower one waits for your confirmation code, and one you confirmed stays until you raise yours or the kit's file names a higher one than before. A tier in one session's environment doesn't move it.
+  - Settings of the block that went missing are put back. A block left by an earlier install of the plugin is taken over in projects that would get one, at the tier most of it belongs to; rules you added stay yours.
+  - The settings file is kept out of commits with a line in `.git/info/exclude`. One that git tracks is written only by `firewall apply`, and one that is read-only or a symlink is left as it is.
+  - `git push`, `gh pr` and the like run outside the sandbox, and so do the `safe-ai-skill` commands that use its state. [How to take the sandbox back](docs/tiers.md#taking-it-back) before you uninstall the plugin.
+  - **At Relaxed the sandbox stays out of the way of daily commands, in a headless run too.** [docs/tiers.md](docs/tiers.md#your-commands-in-the-sandbox) has the whole list, what can't work inside, and how to close one again. Medium and High have none of it.
+    - What can't work inside runs outside from the start: `docker` and the Solana builds in it, `gh`, `ssh`, `scp`, `brew`, `playwright`, `expo`, `vercel`, `wrangler`, `kubectl`, the cloud CLIs, `rsync` to a host, the process tools (`ps`, `lsof`, `kill`), and the parts of `git` that write `.git/config` or need a login.
+    - The registries of npm, Yarn, PyPI and crates.io, Go's module proxy, Google's fonts, shadcn's components, and Solana's devnet and testnet are open. Mainnet asks.
+    - On a Mac dev servers and `--watch` see a change of a file (`sandbox.network.allowMachLookup`, one service). Without that `next dev` stops at the first page.
+    - Node goes through the sandbox's network (`env.NODE_USE_ENV_PROXY`; Node 22.21, 24.5 and later), and on a Mac programs written in Go can check TLS (`sandbox.enableWeakerNetworkIsolation`).
+- **The sandbox's Solana exceptions are data.** The toolchain directories, `surfpool` and `anchor test`, and the default wallet's write protection come from an embedded `sandbox.list` instead of the engine's code. A kit can ship its own under `.safe-ai-skill/packs/<id>/`, in the pack format: it can add denies and leave exceptions out, and one the embedded list doesn't have is not applied. A project's packs may hold 512 sandbox records together, of up to 512 bytes.
+
+### Changed
+
+- **A sandbox change counts in the running session.** Claude Code re-reads its settings files within seconds, so `firewall apply` no longer speaks of the next session.
+- **High needs a working sandbox.** It now sets `sandbox.failIfUnavailable`, so Claude Code doesn't start without one, on every OS Claude Code has a sandbox for. An existing High block is brought up to date at the next session start (rule set 3).
+- **From Medium the sandbox also closes the logins of gcloud, Azure, doctl, Helm, Terraform Cloud and Vault,** as the shared list of credential stores has it. At Relaxed those tools read their logins in the sandbox as before.
+- **In the sandbox package managers reach what they keep in your home:** pnpm's store, the caches of bun and Yarn 4, Go's modules, and the lock file of `uvx`. `pnpm add`, `bun add` and `uvx` failed there for anyone who had used them outside it. The programs pnpm and uv have installed stay closed. Yarn 4 also needs two lines in its configuration.
+- **On Linux and WSL2 the sandbox counts as on only with `socat` as well as `bubblewrap`,** looked for where Claude Code looks. `firewall apply` and the session start name the install command for the distribution when one is missing. WSL1 counts as having no sandbox.
+- **While the plugin keeps the sandbox up, turning it down another way counts as turning protection off.** Agent writes are denied at every tier when they
+  - remove one of the block's restrictions, or make Claude Code ignore the file (it does, for one known setting with a wrong value). A new value for a setting the plugin doesn't know, or not every rule of, asks;
+  - set `sandbox.enabled` to false, or `sandbox.filesystem.disabled` in the user's settings;
+  - let any command out of the sandbox (`"excludedCommands": ["*"]`, `bash *`), or open a credential store or the whole home directory to it.
+
+  The `ConfigChange` guard keeps such a change out of the running session and puts back what it took out of the block. `safe-ai-skill firewall apply <tier> --project` and the confirmation code are the way down.
+- **The `ConfigChange` guard keeps a note per session:** what is on in it and what it refused, also over `/clear`, a compaction, `/resume` and `/branch`. What it refused keeps every other settings change out as long as it is there, since Claude Code reads all the files again with the next change. What you choose in Claude Code's own menus keeps none out. The shared settings of a worktree the session moves to count like a change. The hook answers within 8 seconds, and a change it could not check in that time stays out.
+- **You hear what became of a settings change.** Claude Code shows nobody what a `ConfigChange` hook says. The next hook it does show now says it, after a Bash command or at your next prompt: which file, what it held, and whether the change was undone or kept out. A change that was undone just before you closed the session is told by the next one there.
+- **Edits of settings files are placed as Claude Code's Edit tool places them:** with typographic quotes, `\uXXXX` escapes and plain line feeds in a file with CRLF. A `$` in a file tool's path is a letter.
+- **`firewall check` names more:** a value set by hand over one of the block's (`overridden`), apart from settings that are missing; a file Claude Code ignores (`ignored`); and a setting in any of the files a session reads that takes back what the block does (`opened`), such as `excludedCommands: ["*"]` in a project's shared settings. `firewall apply` and `doctor` say the last two as well, and a session says them too.
+- **`firewall` looks for the settings file where Claude Code does** in repositories with a separate git directory, worktrees of a bare repository, and worktrees that were moved by hand. A git directory outside the checkout is opened to sandboxed writes only when it names the checkout itself, as a worktree's and a submodule's do.
+- **`firewall apply` keeps the file's line endings and byte order mark,** never loses a change made at the same time, and puts its record back when the write fails. Each project has a state file of its own; the one of earlier versions is still read.
+- **`safe-ai-skill doctor` knows a sandbox the plugin keeps up,** says what is in its way, and no longer lists rules to add by hand for it. It reads the local settings file where Claude Code does, also from a worktree or a subdirectory.
+- **A command the sandbox keeps from the plugin's state says so,** and `safe-ai-skill session init` reports an error when it could not make the key.
+- **A hook no longer waits on a named pipe** in the place of a settings file, `.git` or a key file.
+- **The kit's older tier name `maintainer` reads as `relaxed`,** without a note that it is not a tier.
+
 ## [1.3.5] — unreleased
 
 ### Changed

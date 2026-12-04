@@ -1,5 +1,6 @@
 # Upgrading
 
+- [From 1.3.5 to the next version](#from-135-to-the-next-version)
 - [From 1.3.4 to 1.3.5](#from-134-to-135)
 - [From 1.3.3 to 1.3.4](#from-133-to-134)
 - [From 1.3.2 to 1.3.3](#from-132-to-133)
@@ -11,6 +12,16 @@
 - [Moving from `safe-ai-skill@stbr`](#moving-from-safe-ai-skillstbr)
 
 The complete list of changes is in the [CHANGELOG](../CHANGELOG.md).
+
+## From 1.3.5 to the next version
+
+The plugin turns on Claude Code's sandbox in projects that use solana-ai-kit, and offers it elsewhere. Nothing to migrate.
+
+1. **In a kit project the next session turns the sandbox on** at the kit's tier, in `.claude/settings.local.json`, and says so. Where `firewall apply` did that before, nothing changes but that missing settings come back by themselves. At Relaxed daily commands work as before, and [the table](tiers.md#your-commands-in-the-sandbox) says which of them run outside the sandbox, which hosts are open, and what can't work. At Medium and High every host asks at its first connection, and `docker` and others have to be run again outside.
+2. **In any other project the next session offers it once,** in one line. "Manage Claude Code's sandbox" in `/config` says `on` or `off` for all of them.
+3. **To turn it down, use the command:** `safe-ai-skill firewall apply off --project` (or a lower tier) and the code. While the plugin keeps the sandbox up, an edit of the settings file that turns it down during a session is undone, and you are told. What you pick in `/sandbox` holds until another open session sees it.
+4. **High needs a working sandbox.** On Linux and WSL2 Claude Code doesn't start at High without `bubblewrap` and `socat`.
+5. **Before you uninstall the plugin or go back to an older version,** [take the sandbox back](tiers.md#taking-it-back) in each project.
 
 ## From 1.3.4 to 1.3.5
 

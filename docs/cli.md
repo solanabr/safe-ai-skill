@@ -83,7 +83,11 @@ safe-ai-skill firewall show     # what safe-ai-skill owns in the settings file
 safe-ai-skill firewall check    # drift between the declared tier and the live file (exit non-zero on drift)
 ```
 
-`apply` writes a safe-ai-skill-owned block of sandbox restrictions into the project's `.claude/settings.local.json`; at High it also adds a permission deny and `permissions.blockReadsOutsideWorkingDirectories`. It writes nothing at Off except removing what it added earlier. **Naming a tier also sets the plugin tier**, as `safe-ai-skill tier <t>` does: for every project, or for this repository only with `--project` (`--project` needs a tier name). Without a tier name, `apply` uses the tier already in effect and records no tier. `--dry-run` (or `-n`) reports what it would write and writes nothing. Raising applies at once; lowering needs the confirmation code. Details and caveats: [docs/tiers.md](tiers.md#settings-manager).
+`apply` turns Claude Code's sandbox on for the project: it writes a safe-ai-skill-owned block of sandbox restrictions into `.claude/settings.local.json`; at High it also adds a permission deny and `permissions.blockReadsOutsideWorkingDirectories`, and at Relaxed a variable for Node under `env`. A running session picks the change up within seconds. At Off it writes nothing and removes what it added earlier. **Naming a tier also sets the plugin tier**, as `safe-ai-skill tier <t>` does: for every project, or for this repository only with `--project` (`--project` needs a tier name). Without a tier name, `apply` uses the tier the project already asks for and records no tier. `--dry-run` (or `-n`) reports what it would write and writes nothing. Raising applies at once; lowering needs the confirmation code.
+
+The hooks do the same by themselves: they turn the sandbox on in projects that use solana-ai-kit, follow the tier, and put missing settings back. In other projects they offer it once, or turn it on when you set the plugin's option "Manage Claude Code's sandbox" to `on` in `/config` (`ask` is the default; `off` starts it nowhere). Details and caveats: [docs/tiers.md](tiers.md#settings-manager).
+
+Sandboxed commands can't write the state these commands keep under `~/.claude`, so the block lets `allow`, `tier`, `firewall`, `session`, `status` and `doctor` run outside the sandbox when Claude runs them on their own. In a longer command line (`cd x && safe-ai-skill tier high`) they stay inside, and say so when the sandbox is in their way. What you type after `!` runs outside anyway, in all but a few kinds of session.
 
 ## Environment files
 
@@ -212,13 +216,14 @@ The plugin registers these hooks (`plugins/safe-ai-skill/hooks/hooks.json`). Eac
 | PermissionRequest | Bash, file tools, WebFetch, `mcp__.*` | `gate-permission` | block |
 | SessionEnd | all | `session-end` | continue |
 | ConfigChange | user, project and local settings | `gate-config` | continue |
+| FileChanged | the files SessionStart returns in `watchPaths`: `.claude/security.json` and the project's packs | `firewall-sync` | continue |
 | UserPromptSubmit | all | `prompt-guard`, `gate-prompt-expansion` | continue |
 | UserPromptExpansion | all | `gate-prompt-expansion expansion` | continue |
 | SessionStart | startup, resume, clear, compact, fork | `verify session` | continue |
 
 `onFailure` is only part of the failure behaviour. An engine crash blocks `gate-bash`, `gate-mcp` and `gate-skill` (exit 2) whatever their `onFailure` says. The other PreToolUse gates keep the `ask` or deny the engine wrote before it died (a panic writes one before the abort); when it wrote none, the shim answers `ask` itself, or `deny` when a headless marker is set, so a crash never lets a tool call through. At `gate-prompt-expansion expansion` (`UserPromptExpansion`) a crash, or a check still running at the 8 s deadline, blocks the command being expanded with that event's `decision: block`, so a slash command never expands unchecked; the `UserPromptSubmit` entries continue. A binary that cannot run on the platform fails open with a notice while Solana CLI commands still ask. The rules are in [SECURITY.md](../SECURITY.md#design-guarantees).
 
-Other hooks' jobs: `prompt-guard` blocks a prompt that holds a pasted keypair byte array, base58 secret key or checksummed BIP-39 phrase (the blocked text still reaches the session transcript); `gate-prompt-expansion` blocks a typed `/name` slash command whose skill pack is blocked; `pending-notice` shows you the confirmation code; `failure-notice` warns when a failed tool call's raw output held a secret; `session-end` writes the [session report](tiers.md#session-report).
+Other hooks' jobs: `prompt-guard` blocks a prompt that holds a pasted keypair byte array, base58 secret key or checksummed BIP-39 phrase (the blocked text still reaches the session transcript); `gate-prompt-expansion` blocks a typed `/name` slash command whose skill pack is blocked; `pending-notice` shows you the confirmation code; `failure-notice` warns when a failed tool call's raw output held a secret; `session-end` writes the [session report](tiers.md#session-report); `firewall-sync` brings the project's [sandbox](tiers.md#settings-manager) in line when the kit's tier or a pack changes, as `verify session` does at session start.
 
 ## Environment variables
 
@@ -238,5 +243,6 @@ Other hooks' jobs: `prompt-guard` blocks a prompt that holds a pasted keypair by
 | `SAFE_AI_SKILL_DEADLINE_MS` | Shortens the 8 s per-gate deadline after which a gate answers `ask` (`gate-permission`: its hard-guard answer; `gate-prompt-expansion expansion`: a block); it cannot lengthen it, and the floor is 2 s |
 | `SAFE_AI_SKILL_ENGINE` | Engine path for the opencode plugin |
 | `CLAUDE_PLUGIN_DATA`, `CLAUDE_CONFIG_DIR`, `CLAUDE_PROJECT_DIR` | Set by Claude Code; the CLI reads them to find the same state and project |
+| `CLAUDE_PLUGIN_OPTION_SANDBOX` | Set by Claude Code for the hooks: the plugin option "Manage Claude Code's sandbox" (`ask`, `on` or `off`; anything else counts as `ask`). It decides where a sandbox is started, never whether one that is managed stays up |
 
 The headless rule (which variables decide, in what order, and what a headless run does with each kind of `ask`) is in [docs/tiers.md](tiers.md#headless). A plain `claude -p` run is headless, and no confirmation code is shown or accepted there.
