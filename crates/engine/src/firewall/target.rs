@@ -81,10 +81,18 @@ const EXCLUDE_LINE: &str = "/.claude/settings.local.json";
 /// Keep a settings file safe-ai-skill created out of commits, with one line in the repository's
 /// `info/exclude` (git reads it beside `.gitignore` and never shares it). Claude Code adds the
 /// file to the user's global excludes only when it writes the file itself (docs: settings.md,
-/// "Keep personal settings out of a repository"). Does nothing outside a git repository.
+/// "Keep personal settings out of a repository"). Does nothing outside a git repository, and says so
+/// where the repository's git directory isn't known (`git init --separate-git-dir`, a home folder).
 pub fn keep_out_of_git(t: &Target) -> Result<(), String> {
     let Some(git) = &t.git_dir else {
-        return Ok(());
+        return match t.in_git {
+            true => Err(format!(
+                "safe-ai-skill can't tell where the git directory of {} is, so add {EXCLUDE_LINE} to \
+                 what git ignores yourself, or the settings file shows up as one to commit",
+                t.checkout.display()
+            )),
+            false => Ok(()),
+        };
     };
     let info = git.join("info");
     let exclude = info.join("exclude");

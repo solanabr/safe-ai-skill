@@ -598,7 +598,8 @@ fn the_file_is_placed_where_claude_code_reads_it() {
     );
     on(&of_bare);
     assert!(has(&of_bare, ALLOW_WRITE, &s(&bare)));
-    on(&separate);
+    let out = w.session(&separate).env(sync::OPTION_ENV, "on").start();
+    assert!(message(&out).contains("ignores yourself"), "{out}");
     assert!(has(&separate, ALLOW_WRITE, "."));
     assert!(
         !has(&separate, ALLOW_WRITE, &s(&store)),
