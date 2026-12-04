@@ -689,12 +689,13 @@ At Relaxed, the tier every install starts with, the sandbox is meant to stay out
 
 **A line leaves the sandbox only as a whole.** Claude Code takes a call out when every command in it is one of the second row (checked on 2.1.330). `docker compose up -d && docker ps` runs outside. What stays inside:
 
-- a line with another command in it: `docker ps && npm test`, `gh pr checks 12 | head -40`
-- a line with a `cd`, a redirect into a file, `$(…)`, a variable in front (`DEBUG=1 docker ps`), a subshell or a loop
+- a line with another command in it: `docker ps && npm test`, `gh pr checks 12 | head -40`, `git commit -m x && git push`
+- a line with a `cd`, a redirect into a file (`2>/dev/null` too), `$(…)`, a here-document, a variable in front (`DEBUG=1 docker ps`), a subshell or a loop
+- a pull request the way Claude usually opens one, since its text comes from a here-document: `gh pr create --title x --body "$(cat <<'EOF' …)"`
 - `git -C DIR`, `kubectl --kubeconfig FILE`, and `git clone` or `git worktree add` into a folder outside the project
 - a script or a `make` target that calls one of them
 
-The command fails there, and Claude usually runs it again outside. That goes through the same permission rules as without the sandbox: with a rule like `Bash(git push *)` nobody is asked, in a headless run either. You can save that round, and the times when Claude gives up instead, by telling it in the project's `CLAUDE.md` to give `docker`, `gh`, `git push` and the like a Bash call of their own.
+The command fails there, and Claude usually runs it again outside. That goes through the same permission rules as without the sandbox: with a rule like `Bash(git push *)` nobody is asked, in a headless run either. Sometimes it gives up instead: on a Mac `gh` can't reach its login inside and says that nobody is logged in, which Claude may take for the truth. You can save that round, and the times when it gives up, by telling it in the project's `CLAUDE.md` to give `docker`, `gh`, `git push` and the like a Bash call of their own.
 
 **What can't work inside, and what to do:**
 
