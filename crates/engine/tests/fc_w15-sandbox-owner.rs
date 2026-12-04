@@ -1428,8 +1428,9 @@ fn file_tools_cannot_weaken_the_managed_sandbox_at_any_tier() {
         let Some(Verdict::Deny(reason)) = e.file_tool(&weakening[0], tier) else {
             panic!()
         };
-        assert!(reason.contains("safe-ai-skill firewall apply"), "{reason}");
-        assert!(reason.contains("confirmation code"), "{reason}");
+        // Not a lower tier, which would not make the change.
+        assert!(reason.contains("restart Claude Code"), "{reason}");
+        assert!(reason.contains("No Sandbox in /sandbox"), "{reason}");
         assert!(
             reason.ends_with('.') && reason.matches(". ").count() == 0,
             "{reason}"

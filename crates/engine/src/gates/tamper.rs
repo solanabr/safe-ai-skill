@@ -2918,8 +2918,8 @@ impl ConfigHomes {
         if let Some(what) = session.weakens(path, before, after) {
             return Some(Verdict::Deny(format!(
                 "safe-ai-skill tamper tripwire: this change to `{shown}` {what}, which turns down the \
-                 sandbox safe-ai-skill keeps up, so an agent may never make it; only the user can, \
-                 with `safe-ai-skill firewall apply <tier> --project` and its confirmation code."
+                 sandbox safe-ai-skill keeps up, so an agent may never make it; the user can make it by \
+                 hand and restart Claude Code, or pick No Sandbox in /sandbox to have the sandbox off."
             )));
         }
         let setting = session.unclear(path, before, after)?;

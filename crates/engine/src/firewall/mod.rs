@@ -781,6 +781,8 @@ fn write(
     prior: &Prior,
     now: u64,
 ) -> Result<Preview, String> {
+    // A link or an odd file is named as such, before reading it says less.
+    target::check_writable(t)?;
     let before = match prior {
         Prior::Applied(r) => r.clone(),
         _ => Record::empty(t),

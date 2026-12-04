@@ -324,7 +324,7 @@ pub fn read_settings(path: &Path) -> Result<Option<String>, String> {
     }
     let file = match opts.open(path) {
         Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => f,
-        Ok(_) => return Err(format!("{} is not a regular file", path.display())),
+        Ok(_) => return Err(unused(path, "is not a regular file", "replace it with one")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
@@ -333,11 +333,19 @@ pub fn read_settings(path: &Path) -> Result<Option<String>, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if bytes.len() as u64 > MAX_SETTINGS_BYTES {
-        return Err(format!("{} is larger than 1 MiB", path.display()));
+        return Err(unused(path, "is larger than 1 MiB", "make it smaller"));
     }
     String::from_utf8(bytes)
         .map(Some)
-        .map_err(|_| format!("{} is not UTF-8", path.display()))
+        .map_err(|_| unused(path, "is not UTF-8", "save it as UTF-8"))
+}
+
+/// Why the settings file at `path` gets no sandbox settings, and what to do.
+fn unused(path: &Path, why: &str, fix: &str) -> String {
+    format!(
+        "{} {why}, so safe-ai-skill writes no sandbox settings into it; {fix} to have them",
+        path.display()
+    )
 }
 
 /// The file's unix permission bits, or `None` when it does not exist.

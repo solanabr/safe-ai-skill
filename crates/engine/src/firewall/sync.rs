@@ -430,21 +430,20 @@ fn aim(asked: &Asked, rec: &Record) -> Tier {
         .fold(rec.tier, Tier::max)
 }
 
-/// How many settings of `block` are in `doc`.
-fn present(doc: Option<&Json>, block: &Block) -> usize {
+/// The settings of `block` that are in `doc`, as messages show them.
+fn present(doc: Option<&Json>, block: &Block) -> Vec<String> {
     let Some(doc) = doc else {
-        return 0;
+        return Vec::new();
     };
-    let in_list = |(path, entries): &(&str, Vec<String>)| {
+    let mut out = Vec::new();
+    for (path, entries) in &block.lists {
         let have = doc.at(path).map(Json::strings).unwrap_or_default();
-        entries
-            .iter()
-            .filter(|e| have.contains(&e.as_str()))
-            .count()
-    };
-    let scalars = block.scalars.iter();
-    block.lists.iter().map(in_list).sum::<usize>()
-        + scalars.filter(|s| rules::holds_scalar(doc, s)).count()
+        let held = entries.iter().filter(|e| have.contains(&e.as_str()));
+        out.extend(held.map(|e| format!("{path}: {e}")));
+    }
+    let scalars = block.scalars.iter().filter(|s| rules::holds_scalar(doc, s));
+    out.extend(scalars.map(|s| rules::shown_scalar(s)));
+    out
 }
 
 /// Keep the block of `rec` up, raise it, and make the request for a lowering.
@@ -505,11 +504,24 @@ fn maintain(
                         tier.label()
                     )
                 } else {
-                    let back = present(Some(&p.merged.doc), &p.block)
-                        .saturating_sub(present(live.as_ref(), &p.block));
+                    let before = present(live.as_ref(), &p.block);
+                    let back: Vec<String> = present(Some(&p.merged.doc), &p.block)
+                        .into_iter()
+                        .filter(|e| !before.contains(e))
+                        .collect();
+                    let more = match back.len().saturating_sub(3) {
+                        0 => String::new(),
+                        n => format!(" and {n} more"),
+                    };
                     format!(
-                        "restored {back} sandbox setting(s) in {file} (tier {})",
-                        tier.label()
+                        "restored {} sandbox setting(s) in {file} (tier {}): {}{more}",
+                        back.len(),
+                        tier.label(),
+                        back.iter()
+                            .take(3)
+                            .map(|e| format!("`{e}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     )
                 };
                 // Claude Code ignoring the file is named below.

@@ -1908,6 +1908,20 @@ fn messages_say_what_is_so() {
         put(&local(&p), &dropped);
         let out = w.session(&p).start();
         assert!(message(&out).contains("restored 1 "), "{tier:?}: {out}");
+        assert!(
+            message(&out).contains("denyRead: ~/.gnupg"),
+            "{tier:?}: {out}"
+        );
+
+        // A linked settings file is named as one, not by what reading it said.
+        let p = w.dir("linked");
+        kit(&p, tier);
+        let elsewhere = w.base.join("elsewhere.json");
+        put(&elsewhere, "{}");
+        std::fs::create_dir_all(p.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, local(&p)).unwrap();
+        let out = w.session(&p).start();
+        assert!(message(&out).contains("is a symlink"), "{tier:?}: {out}");
 
         // A block something else stands in the way of says what it is, not to run a command that
         // changes nothing.
