@@ -202,6 +202,24 @@ pub fn emit_pretooluse(d: &Decision) -> std::io::Result<()> {
     write_opinion(render_pretooluse(d))
 }
 
+/// [`render_pretooluse`] with `note` for the model (`additionalContext`) about a call that runs: one with no
+/// opinion, an allow or an ask.
+pub fn render_pretooluse_noted(d: &Decision, note: Option<String>) -> Option<Value> {
+    let decided = render_pretooluse(d);
+    let Some(note) = note.filter(|_| !matches!(d, Decision::Deny { .. })) else {
+        return decided;
+    };
+    let alone = || json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse" } });
+    let mut out = decided.unwrap_or_else(alone);
+    out["hookSpecificOutput"]["additionalContext"] = Value::String(note);
+    Some(out)
+}
+
+/// [`emit_pretooluse`] with a note ([`render_pretooluse_noted`]).
+pub fn emit_pretooluse_noted(d: &Decision, note: Option<String>) -> std::io::Result<()> {
+    write_opinion(render_pretooluse_noted(d, note))
+}
+
 /// Build a PreToolUse input rewrite with no permission decision (no I/O):
 /// `{"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":…}}`. Claude Code
 /// applies `updatedInput` without an `allow`, so the normal permission flow still decides.
@@ -462,6 +480,33 @@ mod tests {
         assert_eq!(inner["hookEventName"], "PreToolUse");
         assert_eq!(inner["updatedInput"]["glob"], "!{a}");
         assert!(inner.get("permissionDecision").is_none());
+    }
+
+    #[test]
+    fn a_note_goes_with_a_call_that_runs() {
+        let note = || Some("n".to_string());
+        let told = |d: &Decision| {
+            render_pretooluse_noted(d, note()).map(|mut v| v["hookSpecificOutput"].take())
+        };
+        assert_eq!(
+            told(&Decision::Defer),
+            Some(json!({ "hookEventName": "PreToolUse", "additionalContext": "n" }))
+        );
+        assert_eq!(
+            told(&Decision::Ask { reason: "r".into() }),
+            Some(json!({
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "ask",
+                "permissionDecisionReason": "r",
+                "additionalContext": "n",
+            }))
+        );
+        let deny = Decision::Deny { reason: "r".into() };
+        assert_eq!(
+            render_pretooluse_noted(&deny, note()),
+            render_pretooluse(&deny)
+        );
+        assert_eq!(render_pretooluse_noted(&Decision::Defer, None), None);
     }
 
     #[test]

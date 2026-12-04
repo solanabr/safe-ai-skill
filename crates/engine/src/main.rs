@@ -31,6 +31,7 @@ use safe_ai_skill::gates::{
 use safe_ai_skill::io::{self, Decision, HookInput, Unreadable};
 use safe_ai_skill::policy::tier::{self, EnvRead, Tier};
 use safe_ai_skill::policy::{self, Policy};
+use safe_ai_skill::sandbox::{failure, line};
 use safe_ai_skill::spend::{self, SpendLedger};
 use safe_ai_skill::statefile::Loaded;
 use safe_ai_skill::tierstate::{self, Plan};
@@ -588,6 +589,19 @@ fn finish_pretooluse(
     input: &HookInput,
     raw: &[u8],
 ) -> ExitCode {
+    finish_noted(natural, meta, effective, dir, input, raw, None)
+}
+
+/// [`finish_pretooluse`] with a note for the model ([`io::render_pretooluse_noted`]).
+fn finish_noted(
+    natural: Decision,
+    meta: &GateMeta,
+    effective: &Policy,
+    dir: &DataDir,
+    input: &HookInput,
+    raw: &[u8],
+    note: Option<String>,
+) -> ExitCode {
     let plugin_data = dir.path.as_path();
     // An ask the headless rule let through stays no opinion: no grant and no within-cap allow
     // vouches for the call that holds it.
@@ -646,8 +660,40 @@ fn finish_pretooluse(
         meta.scope.label(),
         &decision,
     );
-    let _ = io::emit_pretooluse(&decision);
+    let _ = io::emit_pretooluse_noted(&decision, note);
     ExitCode::SUCCESS
+}
+
+/// Where a Bash call ran when the settings declare Claude Code's sandbox on: inside, unless it asked to run
+/// outside or Claude Code takes its line out ([`failure::sentence`]).
+fn sandbox_place(input: &HookInput, cwd: &Path) -> Option<line::Place> {
+    let outside = input.tool_input.as_ref().is_some_and(line::asks);
+    (!outside).then(|| sandbox_on(input, cwd))?
+}
+
+/// Where a Bash call of Claude Code runs when the settings declare its sandbox on.
+fn sandbox_on(input: &HookInput, cwd: &Path) -> Option<line::Place> {
+    let on = sandbox::state(&tier::session_root(cwd)) == sandbox::SandboxState::On;
+    let claude_code = input.tool_name.as_deref() == Some("Bash") && !adapt::is_foreign();
+    (on && claude_code).then(|| line::Place::of(cwd))?
+}
+
+/// What the model is told after a Bash call whose command failed in the sandbox ([`failure::sentence`]).
+fn sandbox_failure(input: &HookInput, output: &failure::Output, cwd: &Path) -> Option<String> {
+    if !failure::may_show(output) {
+        return None;
+    }
+    let place = sandbox_place(input, cwd)?;
+    failure::sentence(input.bash_command()?, output, &place)
+}
+
+/// What the model is told before a Bash call that it sends outside Claude Code's sandbox ([`line::note`]).
+fn outside_note(input: &HookInput, command: &str, cwd: &Path) -> Option<String> {
+    input
+        .tool_input
+        .as_ref()
+        .filter(|given| line::asks(given))?;
+    line::note(command, &sandbox_on(input, cwd)?)
 }
 
 /// Current Unix time in seconds (`0` on clock error; never panics).
@@ -816,7 +862,9 @@ fn cmd_gate_bash_secrets() -> ExitCode {
         &effective,
     );
     let (decision, meta) = join_tier(tier_verdict, decision, meta);
-    finish_pretooluse(decision, &meta, &effective, &dir, &input, &raw)
+    // Only this entry adds the note: Claude Code joins it with what the other one decides.
+    let note = outside_note(&input, command, &cwd);
+    finish_noted(decision, &meta, &effective, &dir, &input, &raw, note)
 }
 
 fn cmd_gate_read() -> ExitCode {
@@ -1478,7 +1526,8 @@ fn cmd_redact() -> ExitCode {
 /// output unchanged: this event's only output is `additionalContext` (plus the common
 /// `systemMessage`), so it cannot be redacted. When the error text holds what `redact` would
 /// scrub, the model is told not to repeat or send it and the user is warned; names only, never
-/// a value. Otherwise, or on anything unreadable, no output.
+/// a value. After a Bash call the model is also told when its command failed because of Claude Code's
+/// sandbox ([`sandbox_failure`]). Otherwise, or on anything unreadable, no output.
 fn cmd_failure_notice() -> ExitCode {
     let input = match io::read_payload_bounded(std::io::stdin(), redact::MAX_SCAN_BYTES).1 {
         Ok(input) => input,
@@ -1506,29 +1555,42 @@ fn cmd_failure_notice() -> ExitCode {
     };
     let cwd = cwd_of(&input);
     let effective = load_effective_policy(&cwd, &state_dir(&cwd));
-    if !effective.redact.enabled {
+    let holds_secret = effective.redact.enabled && {
+        let values = safe_ai_skill::env::values::load(&cwd);
+        let response = serde_json::Value::String(error.to_string());
+        redact::scrub_tool_response(&input, &response, &values, &cwd, &effective).is_some()
+    };
+    let secret = holds_secret.then(|| {
+        "safe-ai-skill: the error output of this failed tool call contains secret material (an env \
+         value or key) that could not be redacted. Do not repeat, quote, store, or send it anywhere; \
+         refer to it only by its name."
+            .to_string()
+    });
+    let output = failure::Output {
+        text: error,
+        failed: true,
+    };
+    let sandbox = sandbox_failure(&input, &output, &cwd);
+    let told: Vec<String> = secret.into_iter().chain(sandbox).collect();
+    if told.is_empty() {
         return ExitCode::SUCCESS;
     }
-    let values = safe_ai_skill::env::values::load(&cwd);
-    let response = serde_json::Value::String(error.to_string());
-    if redact::scrub_tool_response(&input, &response, &values, &cwd, &effective).is_none() {
-        return ExitCode::SUCCESS;
-    }
-    let tool = input.tool_name.as_deref().unwrap_or("tool");
-    print_json(&serde_json::json!({
-        "systemMessage": format!(
+    let mut out = serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUseFailure",
+            "additionalContext": told.join(" "),
+        },
+    });
+    if holds_secret {
+        let tool = input.tool_name.as_deref().unwrap_or("tool");
+        out["systemMessage"] = serde_json::Value::String(format!(
             "safe-ai-skill: the failed {tool} call's output held secret material (an env value \
              or key) and reached the model unredacted: Claude Code cannot replace the output of \
              a failed tool call. Rotate the value if this session's transcript can leave this \
              machine."
-        ),
-        "hookSpecificOutput": {
-            "hookEventName": "PostToolUseFailure",
-            "additionalContext": "safe-ai-skill: the error output of this failed tool call \
-                 contains secret material (an env value or key) that could not be redacted. Do \
-                 not repeat, quote, store, or send it anywhere; refer to it only by its name.",
-        },
-    }));
+        ));
+    }
+    print_json(&out);
     ExitCode::SUCCESS
 }
 
@@ -1612,29 +1674,52 @@ fn hook_session(input: &HookInput) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// `pending-notice` — the PostToolUse hook on Bash: show the user, in `systemMessage` only (never
+/// `pending-notice` — the PostToolUse hook on Bash. It shows the user, in `systemMessage` only (never
 /// `additionalContext`), the codes of requests a Bash call just made and what a hook nobody sees left
-/// for them, each once, and note what the user chose in Claude Code's menus ([`settle_menu_choices`]).
-/// Anything but a PostToolUse/Bash payload gets nothing, and neither does a subagent's: Claude Code
-/// shows the user no message of its hooks.
+/// for them, each once, and notes what the user chose in Claude Code's menus ([`settle_menu_choices`]);
+/// not after a subagent's call: Claude Code shows the user no message of its hooks. The model is told
+/// why when a command has failed in Claude Code's sandbox though the line ended with 0
+/// ([`sandbox_failure`]). Anything but a PostToolUse/Bash payload gets nothing.
 fn cmd_pending_notice() -> ExitCode {
     let Ok(input) = read_input().1 else {
         return ExitCode::SUCCESS;
     };
     if input.hook_event_name.as_deref() != Some("PostToolUse")
         || input.tool_name.as_deref() != Some("Bash")
-        || input.agent_id.is_some()
     {
         return ExitCode::SUCCESS;
     }
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
-    let now = now_secs();
-    // A choice in `/sandbox` made just before a prompt, which that prompt's hook passes over.
-    settle_menu_choices(&input, &cwd, &dir, now);
-    let session = hook_session(&input);
-    if let Some(message) = for_the_user(&dir, now, session.as_deref(), None) {
-        print_json(&serde_json::json!({ "systemMessage": message }));
+    let mut out = serde_json::Map::new();
+    if input.agent_id.is_none() {
+        let now = now_secs();
+        // A choice in `/sandbox` made just before a prompt, which that prompt's hook passes over.
+        settle_menu_choices(&input, &cwd, &dir, now);
+        let session = hook_session(&input);
+        let message = for_the_user(&dir, now, session.as_deref(), None);
+        out.extend(message.map(|message| ("systemMessage".to_string(), message.into())));
+    }
+    if let Some(response) = &input.tool_response {
+        let stream = |name: &str| response[name].as_str().unwrap_or_default().trim();
+        let printed = match response.as_str() {
+            Some(text) => text.to_string(),
+            None => format!("{}\n{}", stream("stdout"), stream("stderr")),
+        };
+        let output = failure::Output {
+            text: printed.trim(),
+            failed: false,
+        };
+        if let Some(sentence) = sandbox_failure(&input, &output, &cwd) {
+            let told = serde_json::json!({
+                "hookEventName": "PostToolUse",
+                "additionalContext": sentence,
+            });
+            out.insert("hookSpecificOutput".to_string(), told);
+        }
+    }
+    if !out.is_empty() {
+        print_json(&serde_json::Value::Object(out));
     }
     ExitCode::SUCCESS
 }

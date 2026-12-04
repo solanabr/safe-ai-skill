@@ -398,7 +398,7 @@ struct GitWalk<'a> {
 }
 
 /// A git-level option that takes the next word (`lib-tokenize.awk` `kit_git_optarg`).
-fn git_optarg(o: &str) -> bool {
+pub(crate) fn git_optarg(o: &str) -> bool {
     matches!(
         o,
         "-C" | "-c"

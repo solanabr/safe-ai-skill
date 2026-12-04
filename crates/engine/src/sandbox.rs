@@ -8,13 +8,19 @@
 //! and WSL2 with `bwrap` and `socat` installed; never native Windows or WSL1.
 //!
 //! This is **declared configuration, not a runtime proof**. Its effects: the tier label reads
-//! `(hooks only)` when it is not `On`, the `doctor` snippet, and what the settings manager says
-//! when it writes the sandbox block ([`missing_dependencies`]).
+//! `(hooks only)` when it is not `On`, the `doctor` snippet, what the settings manager says
+//! when it writes the sandbox block ([`missing_dependencies`]), and where it is `On`, what the
+//! model is told after a Bash command failed inside ([`failure`]) and before a call that runs
+//! outside names `$TMPDIR` ([`line::note`]).
 
 use std::path::{Path, PathBuf};
 
 use crate::firewall::client;
 use crate::firewall::json::Json;
+
+mod commands;
+pub mod failure;
+pub mod line;
 
 /// Largest settings file read.
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
@@ -82,6 +88,79 @@ pub enum Declared {
     ExplicitlyOff,
     /// No settings file sets it.
     Unset,
+}
+
+/// What the settings files say about the commands in the sandbox. Claude Code joins their lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// `sandbox.excludedCommands`: what runs outside.
+    pub excluded: Vec<String>,
+    /// `sandbox.filesystem.denyRead`.
+    pub closed: Vec<String>,
+    /// Nothing else does: `sandbox.allowUnsandboxedCommands` is `false`, or an organization requires the
+    /// sandbox.
+    pub strict: bool,
+}
+
+impl Settings {
+    /// What `files` say.
+    pub fn read(files: &[PathBuf]) -> Settings {
+        let mut all = Settings::default();
+        for block in files.iter().filter_map(|file| block(file)) {
+            let texts = |path: &str| -> Vec<String> {
+                let Some(Json::Arr(list)) = block.at(path) else {
+                    return Vec::new();
+                };
+                let texts = list.iter().filter_map(|t| match t {
+                    Json::Str(text) => Some(text.clone()),
+                    _ => None,
+                });
+                texts.collect()
+            };
+            all.excluded.extend(texts("excludedCommands"));
+            all.closed.extend(texts("filesystem.denyRead"));
+            all.strict |= block.at("allowUnsandboxedCommands") == Some(&Json::Bool(false))
+                || block.at("network.allowManagedDomainsOnly") == Some(&Json::Bool(true));
+        }
+        all
+    }
+
+    /// Whether an entry names `command`.
+    pub fn excludes(&self, command: &str) -> bool {
+        self.excluded.iter().any(|entry| names(entry, command))
+    }
+}
+
+/// Whether an entry of `sandbox.excludedCommands` names `command`. It is a Bash permission rule: `*`
+/// stands for any text, and ` *` at its end (or `:*`) for none, too.
+pub fn names(entry: &str, command: &str) -> bool {
+    let entry = entry.trim();
+    let prefix = entry.strip_suffix(":*").or(entry.strip_suffix(" *"));
+    let entry = match prefix {
+        Some(prefix) if fits(prefix, command) => return true,
+        Some(prefix) => format!("{prefix} *"),
+        None => entry.to_string(),
+    };
+    !entry.is_empty() && fits(&entry, command)
+}
+
+/// Whether `text` is `pattern` with some text for each `*`.
+fn fits(pattern: &str, text: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let Some(last) = parts.next_back() else {
+        return rest.is_empty();
+    };
+    for part in parts {
+        match rest.split_once(part) {
+            Some((_, after)) => rest = after,
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
 }
 
 /// The sandbox state for the project at `root` (see the module docs).
@@ -270,13 +349,18 @@ pub fn platform_supported() -> bool {
 
 /// `sandbox.enabled` from one settings file, when Claude Code takes the file and it sets that.
 fn setting(path: &Path) -> Option<bool> {
-    let client::Text::Read(text) = client::read(path) else {
-        return None;
-    };
-    match client::settings(&text).ok()?.at("sandbox.enabled") {
+    match block(path)?.get("enabled") {
         Some(Json::Bool(on)) => Some(*on),
         _ => None,
     }
+}
+
+/// `sandbox` from one settings file, when Claude Code takes the file and it has that.
+fn block(path: &Path) -> Option<Json> {
+    let client::Text::Read(text) = client::read(path) else {
+        return None;
+    };
+    client::settings(&text).ok()?.get("sandbox").cloned()
 }
 
 #[cfg(test)]
