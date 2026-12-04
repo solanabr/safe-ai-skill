@@ -1,0 +1,11 @@
+{
+  "name": "sandbox-check",
+  "private": true,
+  "description": "What check.py runs: the sandbox runtime of Claude Code 2.1.330 and the package managers it tests.",
+  "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.83",
+    "bun": "1.4.4",
+    "pnpm": "11.28.13",
+    "yarn": "1.22.22"
+  }
+}

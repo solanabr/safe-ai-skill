@@ -21,6 +21,7 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
     - On a Mac programs written in Go can check TLS (`sandbox.enableWeakerNetworkIsolation`).
   - **On a Mac dev servers and `--watch` see a change of a file, at every tier** (`sandbox.network.allowMachLookup`, one service). Without that `next dev` stops at the first page, and the others go on with the old text.
   - **Node uses the sandbox's network, at every tier** (`env.NODE_USE_ENV_PROXY`, for Node 22.21, 24.5 and later). Without the variable `fetch` and `https` reach no host in the sandbox, an allowed one neither.
+  - **CI runs commands in the real sandbox** on Ubuntu and macOS, with the settings the plugin writes: daily ones have to work, and logins, startup files, other folders and other hosts have to stay closed (`scripts/sandbox-check`).
 - **The sandbox's Solana exceptions are data.** The toolchain directories, `surfpool` and `anchor test`, and the default wallet's write protection come from an embedded `sandbox.list` instead of the engine's code. A kit can ship its own under `.safe-ai-skill/packs/<id>/`, in the pack format: it can add denies and leave exceptions out, and one the embedded list doesn't have is not applied. A project's packs may hold 512 sandbox records together, of up to 512 bytes.
 
 ### Changed

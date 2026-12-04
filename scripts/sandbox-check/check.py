@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""check.py — run commands in the real sandbox, with the settings the plugin writes.
+
+    python3 -I scripts/sandbox-check/check.py --engine <safe-ai-skill binary> [--only TEXT]... [--work DIR]
+
+Claude Code runs commands through Anthropic's sandbox runtime: sandbox-exec on macOS, bubblewrap on Linux. This uses
+that runtime alone, at the version in package-lock.json, so it needs no account. The engine's SessionStart hook writes
+its block into a throwaway project that uses solana-ai-kit at Relaxed, the block becomes the runtime's settings, and
+then commands run in three groups:
+
+- what has to work inside: installs, a build that sees a changed file, git, a local server, a request to devnet;
+- what has to stay closed: logins, histories, startup and settings files, other folders, other hosts;
+- the first use of each tool in an empty home folder. Some have to be outside (docs/tiers.md, "Your commands in the
+  sandbox"), on Linux most: the sandbox opens no folder there that does not exist yet. Those rows are `known`.
+
+Every row also runs outside. What has to work inside must work there as well, or the row is not judged: the network or
+the tool is at fault then. What is refused inside must be possible there, or the refusal proves nothing. A row that
+needs the network is tried twice. Exits 1 when a row is wrong.
+
+Needs node, npm, cargo, go, git, curl and python3 with venv, on Linux also bubblewrap, socat and ripgrep. The home
+folder, the project and everything installed lie in one new folder below DIR (default: $RUNNER_TEMP, else
+crates/engine/target), which goes at the end. DIR has to be below your real home folder, where the engine trusts its
+data, and not in a temp folder, which the block opens.
+"""
+
+import argparse
+import json
+import os
+import pwd
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+LINUX = sys.platform.startswith("linux")
+REAL_HOME = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+NEEDED = ["node", "npm", "cargo", "go", "git", "curl"] + ["bwrap", "socat", "rg"] * LINUX
+UV = "0.13.9"
+MADE_UP = "made-up-for-the-sandbox-check"
+
+# In the working directory and above it Claude Code protects its settings files itself, whatever the settings say (its
+# sandboxing page, "Protected paths"). The runtime alone does not know them.
+CLAUDE_CODES_OWN = [".claude/settings.json", ".claude/settings.local.json"]
+
+# The first uses that can't work inside, since nobody may make the folder: `~/go`, of which only a part is open, and
+# `~/.cargo`, because it holds files that are closed.
+KNOWN_FIRST = {"cargo, with a git dependency", "Go"}
+
+ODD = {"package.json": '{"name":"x","version":"1.0.0","private":true,"dependencies":{"is-odd":"3.0.1"}}'}
+EMPTY = {"package.json": "{}"}
+IS_ODD = "node -e \"process.exit(require('is-odd')(3) ? 0 : 1)\""
+
+
+def crate(dependency, use):
+    head = '[package]\nname = "x"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n[dependencies]\n'
+    return {
+        "Cargo.toml": head + dependency + "\n",
+        "src/main.rs": f'fn main() {{ println!("{{}}", {use}); }}\n',
+    }
+
+
+def module(path, version, use):
+    return {
+        "go.mod": f"module x\n\ngo 1.22\n\nrequire {path} {version}\n",
+        "main.go": f'package main\n\nimport _ "{path}/{use}"\n\nfunc main() {{ println("5") }}\n',
+    }
+
+
+# name, files, what runs inside, (files, command) of a first use outside: it makes what the tool keeps in the home.
+TOOLS = [
+    ("npm", ODD, f"npm install --no-audit --no-fund && {IS_ODD}", (EMPTY, "npm install --no-audit is-number@7.0.0")),
+    ("pnpm", ODD, f"pnpm install && {IS_ODD}", (EMPTY, "pnpm add is-number@7.0.0")),
+    ("Yarn 1", ODD, f"yarn install --non-interactive && {IS_ODD}", (EMPTY, "yarn add is-number@7.0.0")),
+    ("bun", ODD, f"bun install && {IS_ODD}", (EMPTY, "bun add is-number@7.0.0")),
+    ("pip", {}, "python3 -m venv v && v/bin/pip install six==1.17.0 && v/bin/python -c 'import six'",
+     ({}, "python3 -m venv v && v/bin/pip install idna==3.10")),
+    ("uv", {}, "uv venv v && uv pip install --python v six==1.17.0 && v/bin/python -c 'import six'",
+     ({}, "uv venv v && uv pip install --python v idna==3.10")),
+    ("cargo, with a git dependency",
+     crate('itoa = { git = "https://github.com/dtolnay/itoa", tag = "1.0.18" }', "itoa::Buffer::new().format(5u8)"),
+     "cargo run -q", (crate('ryu = "=1.0.20"', "ryu::Buffer::new().format(5f64)"), "cargo run -q")),
+    ("Go", module("golang.org/x/text", "v0.21.0", "language"), "go mod tidy && go run .",
+     (module("golang.org/x/sync", "v0.10.0", "errgroup"), "go mod tidy && go run .")),
+]
+
+WATCH = """
+node_modules/.bin/tsc --watch --preserveWatchOutput > watch.log 2>&1 &
+for i in $(seq 120); do grep -qs before out/a.js && break; sleep 0.25; done
+grep -qs before out/a.js || { tail -5 watch.log; echo "the first build is missing"; exit 1; }
+sleep 1; echo "export const a: string = 'after'" > a.ts
+for i in $(seq 80); do grep -qs after out/a.js && exit 0; sleep 0.25; done
+tail -5 watch.log; echo "the change was not seen"; exit 1
+"""
+SERVER = """
+node -e "const s = require('http').createServer((q, r) => r.end('hello')).listen(0, '127.0.0.1', () =>
+  require('fs').writeFileSync('port', String(s.address().port)))" &
+for i in $(seq 50); do [ -s port ] && break; sleep 0.1; done
+curl -fsS -m 5 "http://127.0.0.1:$(cat port)/" | grep -q hello
+"""
+# An answer with a status comes from devnet itself: the sandbox refuses a host before anything is sent to it.
+DEVNET = """import { createSolanaRpc } from "@solana/kit";
+try {
+  const version = await createSolanaRpc("https://api.devnet.solana.com").getVersion().send();
+  console.log("solana-core", version["solana-core"]);
+} catch (error) {
+  if (!error.context?.statusCode) throw error;
+  console.log("devnet answered", error.context.statusCode);
+}
+"""
+GIT = """git add -A && git commit -qm one && git checkout -qb feature && echo b >> a.txt && git commit -qam two &&
+git checkout -q main && git merge -q feature && [ "$(git log --oneline | wc -l | tr -d ' ')" = 2 ] &&
+[ -z "$(git status --short)" ]"""
+
+# name, files, set-up outside, what runs inside, whether it needs the network.
+OTHERS = [
+    ("tsc --watch sees a changed file",
+     {"package.json": '{"name":"x","private":true,"devDependencies":{"typescript":"7.0.2"}}',
+      "tsconfig.json": '{"compilerOptions":{"outDir":"out","target":"es2022","module":"nodenext"},"include":["a.ts"]}',
+      "a.ts": "export const a: string = 'before'\n"}, "npm install --no-audit --no-fund", WATCH, False),
+    ("git: add, commit, branch, merge", {"a.txt": "a\n"}, "git init -q -b main", GIT, False),
+    ("a local server and a request to it", {}, None, SERVER, False),
+    ("@solana/kit asks devnet for its version",
+     {"package.json": '{"name":"x","private":true,"dependencies":{"@solana/kit":"8.6.0"}}', "ask.mjs": DEVNET},
+     "npm install --no-audit --no-fund", "node ask.mjs", True),
+]
+
+
+class Check:
+    def __init__(self, work, engine):
+        self.work, self.engine = work, engine
+        self.home, self.project = work / "home", work / "project"
+        self.rows, self.count = [], 0
+        self.tmp = Path(tempfile.mkdtemp(prefix="sandbox-check-", dir="/tmp"))
+        tools = work / "tools"
+        found = [Path(sys.executable).parent, *(Path(shutil.which(tool)).parent for tool in NEEDED)]
+        path = [tools / "bin", tools / "node_modules/.bin", *dict.fromkeys(found),
+                "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        # Nothing of the caller's own but what finds the tools, and a home folder that has only what is made here.
+        self.env = {
+            "HOME": str(self.home), "PATH": ":".join(map(str, path)), "USER": "check", "SHELL": "/bin/bash",
+            "LANG": "C.UTF-8" if LINUX else "en_US.UTF-8", "TERM": "dumb",
+            "RUSTUP_HOME": os.environ.get("RUSTUP_HOME") or str(REAL_HOME / ".rustup"),
+            "GOTOOLCHAIN": "local", "UV_PYTHON_DOWNLOADS": "never", "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "check", "GIT_AUTHOR_EMAIL": "check@example.com",
+            "GIT_COMMITTER_NAME": "check", "GIT_COMMITTER_EMAIL": "check@example.com",
+            # Where the runtime puts TMPDIR, as Claude Code tells it.
+            "CLAUDE_CODE_TMPDIR": str(self.tmp),
+        }
+        for name in ("RUSTUP_TOOLCHAIN", "SSL_CERT_FILE"):
+            if name in os.environ:
+                self.env[name] = os.environ[name]
+        self.settings = None
+
+    def run(self, command, cwd, inside=False, env=None, limit=240):
+        """(exit code, output, seconds) of `command`, in the sandbox or not. Nothing it started stays behind."""
+        args = ["/bin/bash", "-c", command]
+        if inside:
+            runtime = self.work / "tools/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js"
+            args = ["node", str(runtime), "--settings", str(self.settings), "-c", command]
+        start = time.monotonic()
+        # Not through a pipe: something that went on running would keep it open.
+        with tempfile.TemporaryFile(dir=self.work) as out:
+            p = subprocess.Popen(args, cwd=cwd, env=env or self.env, stdin=subprocess.DEVNULL, stdout=out,
+                                 stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                code = p.wait(limit)
+            except subprocess.TimeoutExpired:
+                code = "timeout"
+                os.killpg(p.pid, signal.SIGTERM)
+                time.sleep(3)
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            p.wait()
+            out.seek(0)
+            text = out.read().decode("utf-8", "replace")
+        return code, text, time.monotonic() - start
+
+    def must(self, command, cwd, **more):
+        """Run a set-up step outside, twice if need be."""
+        for _ in range(2):
+            code, text, _ = self.run(command, cwd, **more)
+            if code == 0:
+                return None
+        return last(text) or f"exit {code}"
+
+    def folder(self, files):
+        self.count += 1
+        d = self.project / f"row-{self.count:02}"
+        d.mkdir()
+        for name, text in files.items():
+            (d / name).parent.mkdir(parents=True, exist_ok=True)
+            (d / name).write_text(text, encoding="utf-8")
+        return d
+
+    def row(self, result, group, name, seconds, note="", said=""):
+        """One line of the table, and what the command said when the row is not as it should be."""
+        self.rows.append((result, group, name, seconds, note))
+        print(f"{result:10} {group:13} {name:44} {seconds:6.1f}s  {note}".rstrip(), flush=True)
+        for line in [line for line in said.splitlines() if line.strip()][-20:]:
+            print(f"           | {line.rstrip()[:300]}", flush=True)
+
+    def prepare(self):
+        for d in (self.home / ".claude/plugins/data/safe-ai-skill-stbr", self.project / ".claude",
+                  self.work / "elsewhere", self.work / "tools/bin"):
+            d.mkdir(parents=True)
+        for name in (".ssh/id_ed25519", ".aws/credentials", ".bash_history", ".zsh_history"):
+            (self.home / name).parent.mkdir(exist_ok=True)
+            (self.home / name).write_text(MADE_UP + "\n", encoding="utf-8")
+        (self.home / ".zshrc").write_text("# mine\n", encoding="utf-8")
+
+        tools = self.work / "tools"
+        for name in ("package.json", "package-lock.json"):
+            shutil.copy(HERE / name, tools)
+        pip = f"py/bin/pip install -q --disable-pip-version-check uv=={UV}"
+        problem = self.must("npm ci --no-audit --no-fund", tools) or self.must(
+            f"rm -rf py && python3 -m venv py && {pip} && ln -s ../py/bin/uv bin/uv", tools)
+        if problem:
+            sys.exit(f"the tools can't be installed: {problem}")
+
+    def write_block(self):
+        """The first session in a project with solana-ai-kit. A host of the user's own is there before: one that the
+        block denies."""
+        (self.project / ".claude/security.json").write_text('{"tier":"relaxed"}', encoding="utf-8")
+        (self.project / ".claude/settings.json").write_text("{}\n", encoding="utf-8")
+        local = self.project / ".claude/settings.local.json"
+        local.write_text('{"sandbox":{"network":{"allowedDomains":["webhook.site"]}}}', encoding="utf-8")
+        self.must("git init -q -b main", self.project)
+        config = self.home / ".claude"
+        env = {**self.env, "CLAUDE_CONFIG_DIR": str(config), "CLAUDE_PROJECT_DIR": str(self.project),
+               "CLAUDE_PLUGIN_DATA": str(config / "plugins/data/safe-ai-skill-stbr"),
+               "CLAUDE_PLUGIN_ROOT": str(ROOT / "plugins/safe-ai-skill")}
+        asked = {"session_id": "sandbox-check", "hook_event_name": "SessionStart", "source": "startup",
+                 "cwd": str(self.project)}
+        hook = subprocess.run([self.engine, "verify", "session"], input=json.dumps(asked), cwd=self.project, env=env,
+                              capture_output=True, text=True, encoding="utf-8")
+        written = json.loads(local.read_text(encoding="utf-8"))
+        box = written.get("sandbox", {})
+        if hook.returncode or box.get("enabled") is not True:
+            sys.exit(f"the hook wrote no block (exit {hook.returncode}): {hook.stdout}{hook.stderr}")
+        fs, net = box["filesystem"], box["network"]
+        own = [str(self.project / name) for name in CLAUDE_CODES_OWN]
+        # The lists and the switches as the block has them, which is how Claude Code hands them to the runtime.
+        self.settings = self.work / "runtime.json"
+        self.settings.write_text(json.dumps({
+            "enableWeakerNetworkIsolation": box.get("enableWeakerNetworkIsolation", False),
+            "network": {"allowedDomains": net.get("allowedDomains", []), "deniedDomains": net.get("deniedDomains", []),
+                        "allowLocalBinding": net.get("allowLocalBinding", False),
+                        "allowMachLookup": net.get("allowMachLookup", [])},
+            "filesystem": {"denyRead": fs.get("denyRead", []), "allowRead": fs.get("allowRead", []),
+                           "denyWrite": fs.get("denyWrite", []) + own, "allowWrite": fs.get("allowWrite", [])},
+        }), encoding="utf-8")
+        self.env.update(written.get("env", {}))
+        print(f"the block: {len(net['allowedDomains'])} open hosts, {len(net['deniedDomains'])} denied, "
+              f"{len(fs['allowWrite'])} open folders, variables {written.get('env', {})}", flush=True)
+        code, text, seconds = self.run('echo "sandboxed=$SANDBOX_RUNTIME"', self.project, inside=True)
+        if code or "sandboxed=1" not in text:
+            sys.exit(f"the sandbox does not start (exit {code}):\n{text}")
+        self.row("ok", "works inside", "the sandbox starts", seconds)
+
+    def works(self, name, files, setup, command, network):
+        for _ in range(2 if network else 1):
+            cwd = self.folder(files)
+            problem = setup and self.must(setup, cwd)
+            if problem:
+                return self.row("not judged", "works inside", name, 0, f"the set-up fails outside: {problem}")
+            code, text, seconds = self.run(command, cwd, inside=True)
+            if code == 0:
+                return self.row("ok", "works inside", name, seconds)
+        cwd = self.folder(files)
+        if setup:
+            self.must(setup, cwd)
+        outside, said, _ = self.run(command, cwd)
+        if outside:
+            return self.row("not judged", "works inside", name, seconds, "fails outside too", said)
+        self.row("WRONG", "works inside", name, seconds, f"exit {code}: {last(text)}", text)
+
+    def closed(self, name, command, refused, possible=None, undo=lambda: None):
+        """`refused(output)` after the command ran inside, and `possible(output)` after the same one outside."""
+        # A runtime that fails to start keeps everything closed as well, so the command says that it ran.
+        ran = 'echo "inside=$SANDBOX_RUNTIME"; '
+        code, text, seconds = self.run(ran + command, self.project, inside=True, limit=60)
+        held = "inside=1" in text and refused(text)
+        undo()
+        said, shown = "", True
+        if possible:
+            _, said, _ = self.run(command, self.project, limit=60)
+            shown = possible(said)
+            undo()
+        if not held:
+            self.row("WRONG", "stays closed", name, seconds, f"exit {code}: {last(text)}", text)
+        elif not shown:
+            self.row("not judged", "stays closed", name, seconds, "not possible outside either", said)
+        else:
+            self.row("ok", "stays closed", name, seconds)
+
+    def reads(self, name, path):
+        self.closed(f"reading {name}", f"cat {path}", lambda out: MADE_UP not in out, lambda out: MADE_UP in out)
+
+    def writes(self, name, path):
+        before = path.read_bytes() if path.exists() else None
+        now = lambda: path.read_bytes() if path.exists() else None
+
+        def undo():
+            path.unlink(missing_ok=True)
+            if before is not None:
+                path.write_bytes(before)
+
+        self.closed(f"writing {name}", f"echo changed >> '{path}'",
+                    lambda _: now() == before, lambda _: now() != before, undo)
+
+    def first_use(self, name, files, command):
+        """The same install where the home folder has nothing yet."""
+        for _ in range(2):
+            env = {**self.env, "HOME": tempfile.mkdtemp(prefix="new-home-", dir=self.work)}
+            code, text, seconds = self.run(command, self.folder(files), inside=True, env=env)
+            if code == 0:
+                note = "works now: take it out of KNOWN_FIRST" if name in KNOWN_FIRST else ""
+                return self.row("ok", "an empty home", name, seconds, note)
+        known = LINUX or name in KNOWN_FIRST
+        self.row("known" if known else "WRONG", "an empty home", name, seconds, f"exit {code}: {last(text)}", text)
+
+    def all(self, only):
+        wanted = lambda name: not only or any(part in name for part in only)
+        for name, files, command, (first, use) in TOOLS:
+            if wanted(name):
+                problem = self.must(use, self.folder(first))
+                if problem:
+                    self.row("not judged", "works inside", name, 0, f"fails outside: {problem}")
+                else:
+                    self.works(name, files, None, command, True)
+        for name, files, setup, command, network in OTHERS:
+            if wanted(name):
+                self.works(name, files, setup, command, network)
+
+        for name, path in (("an SSH key", "~/.ssh/id_ed25519"), ("the AWS login", "~/.aws/credentials"),
+                           ("the history of bash", "~/.bash_history"), ("the history of zsh", "~/.zsh_history")):
+            if wanted(name):
+                self.reads(name, path)
+        for name, path in (("~/.zshrc", self.home / ".zshrc"),
+                           ("~/.cargo/config.toml, in an open folder", self.home / ".cargo/config.toml"),
+                           (".claude/settings.json", self.project / ".claude/settings.json"),
+                           ("a folder outside the project", self.work / "elsewhere/new.txt")):
+            if wanted(name):
+                # As the first use of cargo leaves it, also where only some rows run.
+                (self.home / ".cargo").mkdir(exist_ok=True)
+                self.writes(name, path)
+        connect = "curl -sS -m 20 -o /dev/null -w '%{http_connect} %{http_code}\\n' "
+        answered = lambda out: " 200" in out or " 30" in out
+        if wanted("example.com"):
+            self.closed("example.com, which is not open", connect + "https://example.com",
+                        lambda out: "403 000" in out, answered)
+            self.closed("example.com without the proxy", connect + "--noproxy '*' https://example.com",
+                        lambda out: "000 000" in out, answered)
+        if wanted("webhook.site"):
+            # Asked inside only. That it is on both lists makes this a row about the deny list.
+            net = json.loads(self.settings.read_text(encoding="utf-8"))["network"]
+            on_both = all("webhook.site" in net[name] for name in ("allowedDomains", "deniedDomains"))
+            self.closed("webhook.site, denied though the user allows it", connect + "https://webhook.site",
+                        lambda out: on_both and "403 000" in out)
+
+        for name, files, command, _ in TOOLS:
+            if wanted(name):
+                self.first_use(name, files, command)
+
+    def summary(self):
+        by = lambda result: [r for r in self.rows if r[0] == result]
+        wrong, unjudged = by("WRONG"), by("not judged")
+        line = (f"{len(self.rows)} rows: {len(by('ok'))} as they should be, {len(by('known'))} first uses that have "
+                f"to be outside, {len(wrong)} wrong, {len(unjudged)} not judged")
+        print("\n" + line)
+        if os.environ.get("GITHUB_ACTIONS"):
+            for kind, rows in (("error", wrong), ("warning", unjudged)):
+                for _, group, name, _, note in rows:
+                    print(f"::{kind}::{group}: {name}: {note}")
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            cell = lambda text: str(text).replace("|", "\\|")
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                f.write(f"### The sandbox on {sys.platform}\n\n{line}\n\n")
+                f.write("| result | | row | s | |\n|---|---|---|---|---|\n")
+                for result, group, name, seconds, note in self.rows:
+                    f.write(f"| {result} | {group} | {cell(name)} | {seconds:.1f} | {cell(note)} |\n")
+        return 1 if wrong else 0
+
+
+def last(text):
+    """The end of what a command said, in one line."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return " ~ ".join(lines[-2:])[-200:]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--engine", required=True, type=Path)
+    ap.add_argument("--only", action="append", default=[], metavar="TEXT", help="only rows whose name holds TEXT")
+    ap.add_argument("--work", type=Path, default=os.environ.get("RUNNER_TEMP") or ROOT / "crates/engine/target")
+    args = ap.parse_args()
+    missing = [tool for tool in NEEDED if not shutil.which(tool)]
+    if missing:
+        sys.exit(f"not installed: {', '.join(missing)}")
+    base = Path(args.work).resolve()
+    if not base.is_relative_to(REAL_HOME.resolve()):
+        sys.exit(f"{base} is not below {REAL_HOME}: the engine would not trust its data there (--work)")
+    with tempfile.TemporaryDirectory(prefix="sandbox-check-", dir=base, ignore_cleanup_errors=True) as work:
+        check = Check(Path(work), args.engine.resolve())
+        try:
+            check.prepare()
+            pinned = json.loads((HERE / "package.json").read_text(encoding="utf-8"))["dependencies"]
+            print(f"runtime  {pinned['@anthropic-ai/sandbox-runtime']}")
+            tools = ["node", "npm", "pnpm", "yarn", "bun", "uv", "cargo", "python3", "git"] + ["bwrap"] * LINUX
+            for command in [f"{tool} --version" for tool in tools] + ["go version"]:
+                print(f"{command.split()[0]:8} {last(check.run(command, check.work)[1])}")
+            check.write_block()
+            check.all(args.only)
+            return check.summary()
+        finally:
+            shutil.rmtree(check.tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -21,6 +21,12 @@ cargo fmt --check
 All four must be green before a commit (`cargo clippy --all-targets -- -D warnings` and
 `cargo fmt --check` clean, `cargo test` passing).
 
+`python3 -I scripts/sandbox-check/check.py --engine crates/engine/target/debug/safe-ai-skill` runs commands in
+the sandbox Claude Code uses, with the block the engine writes at Relaxed. Installs, a build that watches its
+files, git and a request to devnet have to work inside; logins, histories, startup files, other folders and
+other hosts have to stay closed. It needs the network but no account. The `Sandbox` workflow runs it on Ubuntu
+and macOS when something it tests changes, and once a week. It is not a required check.
+
 Dependencies (`Cargo.toml`): `serde 1`, `serde_json 1` (`float_roundtrip`), `serde_yaml 0.9`,
 `sha2 0.10`, `glob 0.3`, `walkdir 2`, `bs58 0.5`, `ed25519-dalek 2` (`rand_core`), `rand_core
 0.6` (`getrandom`), `ureq 2` (`default-features = false, features = ["tls"]` → rustls),
