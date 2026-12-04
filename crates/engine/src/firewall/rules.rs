@@ -34,17 +34,21 @@ use crate::policy::tier::Tier;
 ///   `allowWrite` and High's `allowRead`: relative entries anchor at the session's working
 ///   directory, not the repository root.
 /// - 3: High sets `sandbox.failIfUnavailable`, the Solana carve-outs come from data, the logins of the cloud
-///   CLIs are closed from Medium on, package managers reach their stores, Node uses the sandbox's network
+///   CLIs are closed from Medium on, package managers reach their stores, cargo's folder is open by its parts except
+///   on a Mac ([`SB_CARGO_PARTS`]), Node uses the sandbox's network
 ///   ([`NODE_PROXY`]), on a Mac programs see file changes ([`FILE_WATCHER`]), and at Relaxed daily commands
 ///   that can't work inside are let out or helped ([`excluded_at_relaxed`], [`OPEN_HOSTS`],
 ///   [`OPENING_SCALARS`]).
 pub const RULE_SET_VERSION: u32 = 3;
 
 /// Entries an earlier rule set wrote that no tier writes now, per list: still owned, so a
-/// record naming one removes it on the next apply.
-const RETIRED: &[(&str, &str)] = &[("sandbox.filesystem.allowWrite", ".git")];
+/// record naming one removes it on the next apply. A Mac still has [`SB_CARGO`].
+const RETIRED: &[(&str, &str)] = &[
+    ("sandbox.filesystem.allowWrite", ".git"),
+    ("sandbox.filesystem.allowWrite", "~/.cargo"),
+];
 
-/// The entries an earlier rule set wrote into the list `path` and no tier writes now.
+/// The entries an earlier rule set wrote into the list `path` and no tier writes now, on some system at least.
 pub fn retired(path: &str) -> impl Iterator<Item = &'static str> + '_ {
     RETIRED
         .iter()
@@ -291,8 +295,21 @@ pub const SB_POLICY_FILES: &[&str] = &[
     "/Library/Application Support/ClaudeCode/managed-settings.json",
 ];
 
+/// cargo's folder on a Mac, as the kit has it. Its configuration and its logins are closed by name.
+pub const SB_CARGO: &[&str] = &["~/.cargo"];
+
+/// The parts of it that a build writes, for Linux and WSL2. There the sandbox puts a device over a closed file that
+/// doesn't exist, where the folder is open, and no cargo command starts with one in place of `config.toml`. What
+/// `cargo install` writes stays closed.
+pub const SB_CARGO_PARTS: &[&str] = &[
+    "~/.cargo/registry",
+    "~/.cargo/git",
+    "~/.cargo/.package-cache",
+    "~/.cargo/.package-cache-mutate",
+];
+
 /// `SB_TOOLCHAIN_WRITE` (l.1568–1579), the generic toolchains, and what the kit leaves out: where package
-/// managers keep what they download, without the programs they install.
+/// managers keep what they download, without the programs they install. cargo's comes before them ([`SB_CARGO`]).
 ///
 /// - The caches of bun and Yarn 4.
 /// - pnpm's store. On macOS that takes its whole home, closed again by name ([`SB_PNPM_CLOSED`]): pnpm uses the
@@ -301,7 +318,6 @@ pub const SB_POLICY_FILES: &[&str] = &[
 /// - Go's modules and their checksums.
 /// - What `create-next-app` was last answered, on macOS and on Linux. It gives up when it can't write that.
 pub const SB_TOOLCHAIN_WRITE: &[&str] = &[
-    "~/.cargo",
     "~/.rustup",
     "~/.cache",
     "~/.npm",
@@ -568,6 +584,12 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
     push_all(&mut lists[i].1, &["."]);
     push_all(&mut lists[i].1, machine.project_root.as_slice());
     push_all(&mut lists[i].1, SB_TEMP);
+    let cargo = if machine.macos {
+        SB_CARGO
+    } else {
+        SB_CARGO_PARTS
+    };
+    push_all(&mut lists[i].1, cargo);
     push_all(&mut lists[i].1, SB_TOOLCHAIN_WRITE);
     push_all(&mut lists[i].1, &domain.allow_write_at(tier));
     push_all(&mut lists[i].1, machine.git_dir.as_slice());
@@ -796,6 +818,64 @@ mod tests {
             for name in ["store", "_tmp_52_a1b2"] {
                 assert!(!is_closed(name), "{name} at {tier:?}");
             }
+        }
+    }
+
+    /// On Linux and WSL2 the sandbox puts a device over a closed file that doesn't exist, where the folder is open. A
+    /// program that looks for the file then can't go on: no cargo command starts with one in place of `config.toml`.
+    #[test]
+    fn on_linux_no_closed_file_lies_in_an_open_folder() {
+        let m = MachineInputs {
+            domain: super::super::domain::builtin().clone(),
+            ..MachineInputs::default()
+        };
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let block = plan(tier, D, &m);
+            let open = block.list("sandbox.filesystem.allowWrite");
+            let in_open = |closed: &&String| {
+                open.iter().any(|o| {
+                    o.starts_with("~/") && closed.as_str() != o && Path::new(closed).starts_with(o)
+                })
+            };
+            let closed = block.list("sandbox.filesystem.denyWrite").iter();
+            let found: Vec<&String> = closed
+                .filter(|e| !e.starts_with("~/Library/"))
+                .filter(in_open)
+                .collect();
+            // Who looks for the wallet needs it, and says so without it as well.
+            assert_eq!(found, ["~/.config/solana/id.json"], "{tier:?}");
+        }
+    }
+
+    #[test]
+    fn cargo_reaches_its_downloads_on_every_system() {
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let writes = |macos| {
+                let m = MachineInputs {
+                    macos,
+                    ..MachineInputs::default()
+                };
+                let block = plan(tier, D, &m);
+                let of_cargo = |e: &&String| e.starts_with("~/.cargo");
+                let list = block.list("sandbox.filesystem.allowWrite").iter();
+                list.filter(of_cargo).cloned().collect::<Vec<_>>()
+            };
+            assert_eq!(writes(true), ["~/.cargo"], "{tier:?}");
+            let by_name = writes(false);
+            for folder in ["~/.cargo/registry", "~/.cargo/git"] {
+                assert!(by_name.iter().any(|e| e == folder), "{folder} at {tier:?}");
+            }
+            // It is on the `PATH`.
+            assert!(!by_name.iter().any(|e| e.starts_with("~/.cargo/bin")));
+        }
+        // An older block has the whole folder, on Linux too.
+        for macos in [true, false] {
+            let m = MachineInputs {
+                macos,
+                ..MachineInputs::default()
+            };
+            let known = emittable("sandbox.filesystem.allowWrite", D, &m);
+            assert_eq!(known.iter().filter(|e| *e == "~/.cargo").count(), 1);
         }
     }
 

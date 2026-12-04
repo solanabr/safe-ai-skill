@@ -670,8 +670,8 @@ order and indentation.
   (`MachineInputs`, `Target::git_dir`) and retires the relative `.git` entry (`RETIRED`, still owned
   until removed). 3 sets `sandbox.failIfUnavailable` at High, where the OS has a sandbox, closes
   the logins of the cloud CLIs from Medium on (`SB_CLOUD_LOGINS`), takes the Solana exceptions from
-  data, opens what package managers keep in the home folder (`SB_TOOLCHAIN_WRITE`), and has the exceptions
-  of Relaxed alone.
+  data, opens what package managers keep in the home folder (`SB_TOOLCHAIN_WRITE`), retires `~/.cargo` for its
+  parts except on a Mac (`SB_CARGO_PARTS`), and has the exceptions of Relaxed alone.
 
 ### `redact` / `promptguard`
 ```rust

@@ -272,10 +272,11 @@ pub(super) fn recognised(doc: &Json, t: &Target, data: &SandboxData) -> Option<R
         ..Record::empty(t)
     };
     for (path, entries) in &block.lists {
+        let retired = rules::retired(path).filter(|e| !entries.iter().any(|entry| entry == e));
         let ours: Vec<String> = entries
             .iter()
             .cloned()
-            .chain(rules::retired(path).map(str::to_string))
+            .chain(retired.map(str::to_string))
             .filter(|e| has(path, e))
             .collect();
         if !ours.is_empty() {

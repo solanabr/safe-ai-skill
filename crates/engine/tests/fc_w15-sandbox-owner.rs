@@ -1223,7 +1223,7 @@ fn carve_outs_are_data_not_code() {
             assert!(excluded.iter().any(|x| x == c), "{tier:?}: {c}");
         }
         let writes = e.list("sandbox.filesystem.allowWrite");
-        for p in ["~/.avm", "~/.anchor", "~/.config/solana", "~/.cargo"] {
+        for p in ["~/.avm", "~/.anchor", "~/.config/solana", "~/.rustup"] {
             assert!(writes.iter().any(|x| x == p), "{tier:?}: {p}");
         }
         let reads = e.list("sandbox.filesystem.allowRead");

@@ -146,7 +146,7 @@ fn apply_relaxed_writes_sandbox_block() {
     excluded.extend(solana.exclude_commands_at(Tier::Relaxed));
     excluded.extend(solana.exclude_at_relaxed.iter().map(String::as_str));
     assert_eq!(strings(&d, "sandbox.excludedCommands"), excluded);
-    assert!(strings(&d, "sandbox.filesystem.allowWrite").contains(&"~/.cargo".to_string()));
+    assert!(strings(&d, "sandbox.filesystem.allowWrite").contains(&"~/.rustup".to_string()));
     assert!(strings(&d, "sandbox.filesystem.denyWrite").contains(&"~/.zshrc".to_string()));
 }
 
