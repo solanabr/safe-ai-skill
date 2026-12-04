@@ -884,6 +884,13 @@ fn a_start_makes_the_folders_that_installed_tools_need() {
         assert_eq!(start(), usual, "{tier:?}");
         assert!(w.home.join("go/pkg").is_dir(), "{tier:?}");
         assert_eq!(text(&local(&p)), settings, "{tier:?}");
+        // Nor where a variable keeps the folder elsewhere.
+        std::fs::remove_dir_all(w.home.join("go")).unwrap();
+        let elsewhere = w.dir("gopath");
+        let s = w.session(&p).id("later").env("PATH", &path);
+        s.env("GOPATH", &elsewhere.to_string_lossy())
+            .source("resume");
+        assert!(!w.home.join("go").exists(), "{tier:?}");
     }
 }
 

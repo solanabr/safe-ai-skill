@@ -45,8 +45,14 @@ const ON_A_MAC: &[Folder] = &[
 
 /// Make the folders in `home` that aren't there yet, for the programs `is_installed` knows. They are empty and have
 /// the user's usual rights. Whatever else has the name is left alone, and what can't be made is no error: the tool
-/// says so when it needs the folder.
-pub fn make(home: &Path, macos: bool, is_installed: &dyn Fn(&str) -> bool) {
+/// says so when it needs the folder. Nor is one made whose tool keeps it elsewhere: where the variable that moves it
+/// is set (`is_set`), a user who tidied the home folder would see it come back.
+pub fn make(
+    home: &Path,
+    macos: bool,
+    is_installed: &dyn Fn(&str) -> bool,
+    is_set: &dyn Fn(&str) -> bool,
+) {
     if !is_for_this_user(home) {
         return;
     }
@@ -55,10 +61,28 @@ pub fn make(home: &Path, macos: bool, is_installed: &dyn Fn(&str) -> bool) {
         let dir = home.join(folder.trim_start_matches("~/"));
         // A link to nothing is there as well.
         let is_missing = std::fs::symlink_metadata(&dir).is_err();
-        if is_missing && programs.iter().any(|name| is_installed(name)) {
+        let is_moved = moved_by(folder).is_some_and(is_set);
+        if is_missing && !is_moved && programs.iter().any(|name| is_installed(name)) {
             let _ = std::fs::create_dir_all(&dir);
         }
     }
+}
+
+/// The variable that puts the tool's `folder` elsewhere.
+fn moved_by(folder: &str) -> Option<&'static str> {
+    Some(match folder {
+        "~/.cache" => "XDG_CACHE_HOME",
+        "~/.npm" => "npm_config_cache",
+        "~/.config/create-next-app-nodejs" => "XDG_CONFIG_HOME",
+        "~/.local/share/pnpm/store" => "XDG_DATA_HOME",
+        "~/Library/pnpm" => "PNPM_HOME",
+        "~/.yarn/berry" => "YARN_GLOBAL_FOLDER",
+        "~/.bun/install/cache" => "BUN_INSTALL",
+        "~/.rustup" => "RUSTUP_HOME",
+        "~/go/pkg" => "GOPATH",
+        cargo if cargo.starts_with("~/.cargo") => "CARGO_HOME",
+        _ => return None,
+    })
 }
 
 /// Whether `home` is a folder, and of no other user when this runs as root (`sudo` can keep `HOME`): they couldn't
@@ -135,7 +159,7 @@ mod tests {
                 "go", "cargo", "npm", "pnpm", "yarn", "bun", "python3", "psql",
             ] {
                 let home = home(installed);
-                make(&home, macos, &|name| name == installed);
+                make(&home, macos, &|name| name == installed, &|_| false);
                 for (folder, programs) in folders {
                     let dir = at(&home, folder);
                     assert_eq!(dir.is_dir(), programs.contains(&installed), "{folder}");
@@ -143,8 +167,25 @@ mod tests {
                 }
             }
             let home = home("none");
-            make(&home, macos, &|_| false);
+            make(&home, macos, &|_| false, &|_| false);
             assert!(is_empty(&home));
+        }
+    }
+
+    /// `CARGO_HOME`, `GOPATH` and the like keep a tool's folder elsewhere.
+    #[test]
+    fn a_folder_a_variable_moves_is_not_made() {
+        for (macos, folders) in SYSTEMS {
+            let all = home("moved");
+            make(&all, macos, &|_| true, &|_| true);
+            assert!(is_empty(&all), "{macos}");
+            for (folder, _) in folders {
+                assert!(moved_by(folder).is_some(), "{folder}");
+            }
+            let one = home("cargo-moved");
+            make(&one, macos, &|_| true, &|name| name == "CARGO_HOME");
+            assert!(!one.join(".cargo").exists(), "{macos}");
+            assert!(one.join("go").is_dir(), "{macos}");
         }
     }
 
@@ -156,7 +197,7 @@ mod tests {
                 std::fs::create_dir_all(at(&home, folder)).unwrap();
                 std::fs::write(at(&home, folder).join("kept"), "mine").unwrap();
             }
-            make(&home, macos, &|_| true);
+            make(&home, macos, &|_| true, &|_| false);
             for (folder, _) in folders {
                 let kept = std::fs::read_to_string(at(&home, folder).join("kept"));
                 assert_eq!(kept.unwrap(), "mine", "{folder}");
@@ -176,13 +217,13 @@ mod tests {
                 std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
 
                 std::fs::write(&dir, "mine").unwrap();
-                make(&home, macos, &its_own);
+                make(&home, macos, &its_own, &|_| false);
                 assert_eq!(std::fs::read_to_string(&dir).unwrap(), "mine", "{folder}");
 
                 for target in [elsewhere.to_path_buf(), elsewhere.join("nothing")] {
                     std::fs::remove_file(&dir).unwrap();
                     symlink(&target, &dir).unwrap();
-                    make(&home, macos, &its_own);
+                    make(&home, macos, &its_own, &|_| false);
                     assert_eq!(std::fs::read_link(&dir).unwrap(), target, "{folder}");
                 }
                 assert!(is_empty(&elsewhere), "{folder}");
@@ -192,7 +233,7 @@ mod tests {
             for name in ["go", ".yarn", ".bun", "Library", ".local", ".config"] {
                 std::fs::write(home.join(name), "mine").unwrap();
             }
-            make(&home, macos, &|_| true);
+            make(&home, macos, &|_| true, &|_| false);
             assert_eq!(std::fs::read_to_string(home.join("go")).unwrap(), "mine");
             let (cargo, _) = folders.iter().find(|(_, p)| *p == ["cargo"]).unwrap();
             assert!(
@@ -209,7 +250,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let home = home("rights");
         std::fs::create_dir(home.join("by-hand")).unwrap();
-        make(&home, false, &|_| true);
+        make(&home, false, &|_| true, &|_| false);
         let rights = |dir: PathBuf| std::fs::metadata(dir).unwrap().permissions().mode();
         let usual = rights(home.join("by-hand"));
         for folder in ["~/.npm", "~/.local", "~/.local/share/pnpm/store"] {
@@ -220,7 +261,7 @@ mod tests {
     #[test]
     fn a_home_that_is_not_there_is_not_made() {
         let home = home("gone").join("nobody");
-        make(&home, false, &|_| true);
+        make(&home, false, &|_| true, &|_| false);
         assert!(!home.exists());
     }
 

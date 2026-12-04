@@ -1096,7 +1096,8 @@ fn make_home_dirs(dir: &DataDir, start: &Path) {
     if let Some(home) = home.filter(|home| home.is_absolute()) {
         if sandbox::os_has_sandbox() && has_block() {
             let macos = cfg!(target_os = "macos");
-            firewall::homedirs::make(&home, macos, &sandbox::on_path);
+            let is_set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+            firewall::homedirs::make(&home, macos, &sandbox::on_path, &is_set);
         }
     }
 }
