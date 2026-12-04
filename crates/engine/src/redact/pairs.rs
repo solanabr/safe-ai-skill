@@ -5,7 +5,7 @@
 //! it is the string, the word or the default of an expansion that holds the secret, so that the code
 //! around it stays.
 
-use super::code::{is_expression, is_minified, strings};
+use super::code::{is_closure, is_code_for_sure, is_expression, is_minified, strings};
 use super::literal::{
     is_app_password, is_public_material, is_secret_string, is_secret_value, is_secret_word,
     is_token, looks_like_secret, Source,
@@ -357,11 +357,14 @@ fn name_start(text: &str, line: usize) -> usize {
     at
 }
 
-/// Add the values in `text` that are secrets by their name and their looks ([`is_secret_value`]).
-pub(super) fn collect(text: &str, source: Source, spans: &mut Vec<(usize, usize)>) {
+/// Add the values in `text` that are secrets by their name and their looks ([`is_secret_value`]). Without a
+/// `source` the text can be an environment or other output. An environment has its names in upper case, and no
+/// code after them.
+pub(super) fn collect(text: &str, source: Option<Source>, spans: &mut Vec<(usize, usize)>) {
     let mut scan = Scan {
         text,
-        source,
+        source: source.unwrap_or(Source::Environment),
+        either: source.is_none(),
         spans,
         line: 0,
         first: None,
@@ -384,7 +387,10 @@ pub(super) fn collect(text: &str, source: Source, spans: &mut Vec<(usize, usize)
 
 struct Scan<'a> {
     text: &'a str,
+    /// Where the pair stands that is read.
     source: Source,
+    /// Whether each pair's name tells that.
+    either: bool,
     spans: &'a mut Vec<(usize, usize)>,
     /// Where the line starts.
     line: usize,
@@ -414,6 +420,20 @@ impl<'a> Scan<'a> {
         let url = || names_keyed_url(name) && urls::starts_url(self.text, pair.value);
         if pair.value >= self.text.len() || (naming(name) < bar && !url()) {
             return at;
+        }
+        // "Second pass: `cargo audit`", `PASS: the gate asks`
+        let noun = !pair.assigned && !pair.quoted && name.eq_ignore_ascii_case("pass");
+        if noun && (name == "PASS" || first != pair.start) && !self.names_word(&pair) {
+            return at;
+        }
+        if self.either {
+            let line = &self.text[pair.value..line_end(self.text, pair.value)];
+            let exact = pair.assigned && pair.tight;
+            let code = !exact && is_code_for_sure(name, line, pair.assigned);
+            self.source = match lower || code {
+                true => Source::Output,
+                false => Source::Environment,
+            };
         }
         // A lower-case name inside a line is a word of a text or code.
         let variable = !lower || pair.quoted || (starts && pair.tight);
@@ -452,6 +472,17 @@ impl<'a> Scan<'a> {
         }
     }
 
+    /// Whether the value of `pair` is one word on its line, or one in quotes that no text has.
+    fn names_word(&self, pair: &Pair) -> bool {
+        let value = &self.text[pair.value..];
+        if value.starts_with(['"', '\'', '`']) {
+            let word = string_at(self.text, pair.value).map(|(start, end)| &self.text[start..end]);
+            return word.is_some_and(|w| !w.contains(' ') && is_secret_word(pair.name, w));
+        }
+        // `echo "PASS: $1"`
+        !value.starts_with('$') && self.is_setting(pair)
+    }
+
     /// Whether the value of `pair` is one word, with nothing but a comment after it: `password: hunter2`.
     fn is_setting(&self, pair: &Pair) -> bool {
         let line = &self.text[pair.value..line_end(self.text, pair.value)];
@@ -468,6 +499,10 @@ impl<'a> Scan<'a> {
         let before = pair.start.checked_sub(1).map(|i| bytes[i]);
         // `NAME=${X:-default}`, also in quotes
         let quote = usize::from(matches!(bytes[from], b'"' | b'\''));
+        // What a command prints stands in a script, not in an environment.
+        if text[from + quote..].starts_with("$(") {
+            return None;
+        }
         let default = default_at(text, from + quote);
         let string = escaped_string(text, from).filter(|_| !starts);
         let (start, end) = match bytes[from] {
@@ -475,6 +510,8 @@ impl<'a> Scan<'a> {
             _ if string.is_some() => string?,
             b'\n' | 0 => return None,
             b'{' | b'[' if !pair.assigned => return None,
+            // "Set `NAME=` there": the end of the code in a text.
+            b'`' if before == Some(b'`') => return None,
             b'\'' | b'"' | b'$' if starts => quoted_value(text, from).unwrap_or((from, line)),
             b'\'' | b'"' | b'`' => string_from(text, from).unwrap_or((from + 1, line)),
             _ if starts => (from, line),
@@ -536,6 +573,9 @@ impl<'a> Scan<'a> {
         }
         if is_public_material(&text[from..end]) {
             return Some(end);
+        }
+        if is_closure(&text[from..end]) {
+            return None;
         }
         let (found, stop) = strings(text, from, end);
         if !found.is_empty() {

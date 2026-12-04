@@ -37,6 +37,7 @@ pub(crate) fn is_secret_value(name: &str, value: &str, source: Source) -> bool {
     if named == Naming::Public
         || says_nothing(value)
         || is_plain_path(value)
+        || is_path_in_variable(value)
         || is_public_material(value)
     {
         return false;
@@ -51,6 +52,9 @@ pub(crate) fn is_secret_value(name: &str, value: &str, source: Source) -> bool {
         return false;
     }
     let alone = |word: &str| name.trim().eq_ignore_ascii_case(word);
+    if alone("SESSION") && is_uuid(value) {
+        return false;
+    }
     if is_base58_pubkey(value) {
         return named >= Naming::Secret || name.to_ascii_uppercase().contains("SEED");
     }
@@ -66,8 +70,9 @@ pub(crate) fn is_secret_value(name: &str, value: &str, source: Source) -> bool {
     if source == Source::Output && (is_pattern(value) || is_sequence(value)) {
         return false;
     }
-    // The count of passed tests.
-    if alone("PASS") && value.bytes().all(|b| b.is_ascii_digit()) {
+    // The count of passed tests: `PASS=12 FAIL=0`
+    let first = value.split_whitespace().next().unwrap_or_default();
+    if alone("PASS") && first.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
     let mut words = value.split_whitespace().take(4);
@@ -897,6 +902,34 @@ const FILE_EXTENSIONS: &[&str] = &[
     "asc", "cer", "cfg", "conf", "crt", "der", "env", "gpg", "ini", "jks", "json", "key", "p12",
     "p8", "pem", "pfx", "pub", "sock", "toml", "txt", "yaml", "yml",
 ];
+
+/// A UUID, which numbers things. It is also what some services give as an API key.
+fn is_uuid(value: &str) -> bool {
+    let groups: Vec<&str> = value.split('-').collect();
+    let hex = |group: &&str| group.bytes().all(|b| b.is_ascii_hexdigit());
+    groups.iter().map(|group| group.len()).eq([8, 4, 4, 4, 12]) && groups.iter().all(hex)
+}
+
+/// A file below the folder in a variable: `$ROOT/keys/dev.json`, `${DIR}/id.json`.
+fn is_path_in_variable(value: &str) -> bool {
+    let v = value.trim_matches(['"', '\'']);
+    let Some((variable, path)) = v.strip_prefix('$').and_then(|v| v.split_once('/')) else {
+        return false;
+    };
+    let name = match variable.strip_prefix('{') {
+        Some(name) => name.strip_suffix('}').unwrap_or_default(),
+        None => variable,
+    };
+    let word = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+    let extension = path.rsplit_once('.').map(|(_, ext)| ext);
+    !name.is_empty()
+        && name.chars().all(word)
+        && extension.is_some_and(|e| {
+            (1..=8).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_lowercase())
+        })
+        && !path.contains(char::is_whitespace)
+        && !path.split('/').any(has_secret_format)
+}
 
 /// Whether a value is a plain filesystem path, public whatever its name: a keypair *file*
 /// location, not the key. It starts with `./`, `../`, `~/` or `$HOME/`, which base64 never does.

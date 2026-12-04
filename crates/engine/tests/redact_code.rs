@@ -123,6 +123,63 @@ fn code_in_command_output_keeps_its_values() {
     }
 }
 
+/// Closures, the report of a test script and "pass" as a word of a sentence come back unchanged. So does an
+/// answer that a script prints which also reads the environment: names there are in lower case.
+#[test]
+fn closures_reports_and_sentences_stay() {
+    let w = World::new();
+    let script = "python3 -c 'import os, subprocess as s; s.run([\"./t.sh\"], env=os.environ)'";
+    for line in [
+        "    let secret = |p: &Path| p.exists();",
+        "    let secret_value = |value: &String| !value.is_empty();",
+        "    let password = move |name: &str, _: u8| names.get(name);",
+        "        \"KEY\" if last == \"PRIVATE\" => !any(&PRIVATE_API_KEYS),",
+        "PASS: firewall.sh off denies `rm -rf ~`",
+        "  PASS: the headless denial names the escape",
+        "commands    rc=1    PASS: parallel.md runs a call",
+        "2. Automated pass: `cargo audit`",
+        "Nothing was run in this pass: \"covered\" means read.",
+        "One pass: a variable-indirected command (`G=git; $G clean -fd`)",
+        "Any other operator keeps the full pass: `sudo`, `env`.",
+        "First pass: \"what is there\", second pass: \"what is missing\"",
+        "PASS=12 FAIL=0",
+        "    PASS=$((PASS + 1))",
+        "    echo \"  PASS: $1\"",
+        "SIGNER_KEY=$PROJECT_DIR/keys/signer.json",
+        "WALLET_KEY=\"${ROOT}/id.json\"",
+        "keys=$(grep -oE '^[A-Z_]+=' \"$TARGET_DIR/.env.example\" || true)",
+        "const SESSION: &str = \"0b6f2a3c-1d2e-4f5a-8b9c-0123456789ab\";",
+        "{\"session\": \"0b6f2a3c-1d2e-4f5a-8b9c-0123456789ab\"}",
+        "MINT_KEY=$(solana-keygen pubkey x.json)",
+        "keys=\"$(python3 -c 'import json')\"",
+        "{\"token\": \"SOL\", \"amount\": \"0.01\"}",
+    ] {
+        let document = "python3 - <<'E'\nenv = {\"A\": \"1\"}\nprint(run(env))\nE";
+        for command in ["cat notes.md", script, document, "bash \"$RUNNER\""] {
+            assert_eq!(w.bash(Some(command), line), None, "{command}: {line}");
+        }
+    }
+    // A password can start like a variable.
+    let out = w.bash(Some(script), "DB_PASSWORD=$Xk9mP2q/w8").unwrap();
+    assert!(!out.contains("Xk9mP2q"), "{out}");
+    for (line, secret) in [
+        ("PASS=hunter2", "hunter2"),
+        ("PASS: hunter2", "hunter2"),
+        ("db pass: Xk9mP2qLw8sT", "Xk9mP2qLw8sT"),
+        ("Login pass: `hunter2`", "hunter2"),
+        ("pass: \"Xk9mP2qLw8sT\"", "Xk9mP2qLw8sT"),
+        ("DB_PASSWORD=|Xk9mP2q|w8", "Xk9mP2q"),
+        ("SESSION=q8Zr4XyT2pLmN7vB3cKd9WfHs6JgA1Ee", "q8Zr4XyT2p"),
+        ("API_KEY=0b6f2a3c-1d2e-4f5a-8b9c-0123456789ab", "0b6f2a3c"),
+        ("password = !Xk9mP2q(w8", "Xk9mP2q"),
+    ] {
+        for command in ["cat notes.md", script] {
+            let out = w.bash(Some(command), line).expect(line);
+            assert!(!out.contains(secret), "{command}: {out}");
+        }
+    }
+}
+
 /// Values that are not code stay blanked in any Bash output.
 #[test]
 fn secret_values_in_command_output_stay_blanked() {
@@ -227,8 +284,6 @@ fn env_dumps_blank_values_that_look_like_code() {
         Some("sudo env"),
         Some("/usr/bin/printenv"),
         Some("sudo /usr/bin/env"),
-        Some("awk 'BEGIN{for(k in ENVIRON)print k\"=\"ENVIRON[k]}'"),
-        Some("jq -rn '$ENV|to_entries[]|\"\\(.key)=\\(.value)\"'"),
         Some("dokku config:show web"),
         Some("helm get values release"),
         Some("export -p"),
@@ -239,10 +294,7 @@ fn env_dumps_blank_values_that_look_like_code() {
         Some("cat < .env.production"),
         Some("docker exec web env"),
         Some("docker inspect web"),
-        Some("node -e 'console.log(process.env)'"),
-        Some("python3 -c 'import os; print(os.environ)'"),
         Some("bash -c 'printenv'"),
-        Some("cat \"unterminated"),
         None,
         Some(""),
     ] {
@@ -251,6 +303,34 @@ fn env_dumps_blank_values_that_look_like_code() {
             Some(want),
             "{command:?}"
         );
+    }
+    // Output that can be a dump or anything else: code after a colon stays.
+    for command in [
+        "awk 'BEGIN{for(k in ENVIRON)print k\"=\"ENVIRON[k]}'",
+        "jq -rn '$ENV|to_entries[]|\"\\(.key)=\\(.value)\"'",
+        "node -e 'console.log(process.env)'",
+        "python3 -c 'import os; print(os.environ)'",
+        "grep -rn 'process.env' src",
+        "cat \"unterminated",
+    ] {
+        let want = "PATH=/usr/bin\nDB_PASSWORD=***REDACTED:env***\nAUTH_TOKEN: u64 = 100\n";
+        assert_eq!(
+            w.bash(Some(command), stdout).as_deref(),
+            Some(want),
+            "{command}"
+        );
+        for dump in [
+            "{ PATH: '/usr/bin', DB_PASSWORD: '(Xk2#p9!' }",
+            "environ({'PATH': '/usr/bin', 'DB_PASSWORD': '(Xk2#p9!'})",
+            "{\"PATH\":\"/usr/bin\",\"DB_PASSWORD\":\"(Xk2#p9!\"}",
+            "PATH: /usr/bin\nDB_PASSWORD: (Xk2#p9!",
+            "PATH = /usr/bin\nDB_PASSWORD = &Xk2#p9!",
+        ] {
+            let out = w.bash(Some(command), dump).expect(dump);
+            assert!(!out.contains("Xk2#p9!"), "{command}: {out}");
+        }
+        let source = "src/rpc.ts:3:const API_KEY = process.env.HELIUS_API_KEY!;\nsrc/rpc.ts:9:  API_KEY: process.env.API_KEY ?? \"\",\nsrc/a.rs:1:pub const SECRET_NAMES: &[&str] = &[\nsrc/a.rs:7:const API_TOKEN: &str = env!(\"API_TOKEN\");\n";
+        assert_eq!(w.bash(Some(command), source), None, "{command}");
     }
     // The same text from a command that prints neither keeps the code-shaped values.
     assert_eq!(w.bash(Some("./show.sh"), stdout), None);
@@ -494,6 +574,51 @@ fn saved_tool_output_gets_the_env_dump_pass() {
         w.bash(Some(&cat), "DB_PASSWORD=(Xk2#p9!\n").as_deref(),
         Some("DB_PASSWORD=***REDACTED:env***\n")
     );
+
+    // What isn't an environment is judged by its value, as in other output: an API answer, a config, a
+    // page. A name in upper case is an environment's.
+    let text_of = |content: &str| {
+        let file = file.to_string_lossy().into_owned();
+        let response = json!({
+            "type": "text",
+            "file": { "filePath": file, "content": content, "numLines": 1, "startLine": 1, "totalLines": 1 }
+        });
+        let payload = w.payload("Read", json!({ "file_path": file }), response);
+        w.redact(payload, Some(&config)).map(|v| {
+            v["file"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+    };
+    let kept = [
+        "{\"token\": \"SOL\", \"amount\": \"0.01\"}",
+        "{\\\"token\\\": \\\"USDC\\\"}",
+        "[{\"token\": \"jitoSOL\", \"secret\": \"none\"}]",
+        "token: BONK",
+        "token = \"Bonk\"",
+        "Set `API_KEY=` and `API_SECRET=` in the dashboard.",
+        "The binding stands above `HELIUS_API_KEY=` as `# @proxy(domain=[\"*.helius.xyz\"])`.",
+    ];
+    for content in kept {
+        assert_eq!(text_of(content), None, "{content}");
+        assert_eq!(w.bash(Some(&cat), content), None, "{content}");
+    }
+    for (content, secret) in [
+        ("POSTGRES_PASSWORD: hunter2", "hunter2"),
+        ("  \"POSTGRES_PASSWORD=hunter2\",", "hunter2"),
+        ("export API_TOKEN=plainword", "plainword"),
+        ("{\"DB_PASSWORD\": \"hunter2\"}", "hunter2"),
+        ("{\"password\": \"hunter2x\"}", "hunter2x"),
+        (
+            "{\"token\": \"q8Zr4XyT2pLmN7vB3cKd9WfHs6JgA1Ee\"}",
+            "q8Zr4XyT2p",
+        ),
+        ("`API_KEY=q8Zr4XyT2pLmN7vB3cKd9WfHs6JgA1Ee`", "q8Zr4XyT2p"),
+    ] {
+        let out = text_of(content).expect(content);
+        assert!(!out.contains(secret), "{out}");
+    }
 
     // An ordinary file, or another file of the projects tree, gets no env-line pass.
     assert_eq!(read(&w.proj().join("notes/app.ini"), None), None);
