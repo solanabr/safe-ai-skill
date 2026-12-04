@@ -168,6 +168,8 @@ pub const FILE_WATCHER: &str = "com.apple.FSEvents";
 /// - what an install of packages talks to, downloads included: npm, Yarn, PyPI, crates.io and Go's modules;
 /// - Google's fonts, which the build of a new Next.js project loads;
 /// - the components of shadcn/ui;
+/// - the Rust toolchain a project's `rust-toolchain.toml` names, which rustup loads at the first build (`anchor init`
+///   writes such a file) into `~/.rustup`, which is open;
 /// - GitHub, where a git dependency of cargo and the template of a new project come from. Its API host is one of
 ///   them: github.com takes a push with a token that a script brings along, and npm's registry takes a package, so
 ///   leaving it out would protect nothing.
@@ -184,6 +186,7 @@ pub const OPEN_HOSTS: &[&str] = &[
     "fonts.googleapis.com",
     "fonts.gstatic.com",
     "ui.shadcn.com",
+    "static.rust-lang.org",
     "github.com",
     "api.github.com",
     "codeload.github.com",
@@ -1120,6 +1123,7 @@ mod tests {
                 "fonts.gstatic.com",
                 "github.com",
                 "api.github.com",
+                "static.rust-lang.org",
             ] {
                 assert!(has(HOSTS, host), "{host}");
             }
