@@ -32,9 +32,12 @@ fn each(want: &str, commands: &[String]) {
         std::fs::write(project.join(file), "## Usage\n").unwrap();
     }
     std::fs::write(home.join(".ssh/id_rsa"), "x").unwrap();
+    let own = format!("{}/", common::sh_path(home.path()));
     let mut wrong = Vec::new();
     for tier in tiers() {
         for command in commands {
+            // `/home/x` is the home.
+            let command = command.replace("/home/x/", &own);
             let input = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
                                "cwd": project.path(), "tool_input": {"command": command}});
             let run = Invocation::new(&["gate-bash-secrets"])

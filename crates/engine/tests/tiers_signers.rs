@@ -549,7 +549,9 @@ fn plain_commands_may_stand_beside_an_exported_wallet() {
 #[test]
 fn anything_else_naming_the_key_denies_at_every_tier() {
     let w = World::new("signer-denied");
-    for command in STILL_DENIED {
+    // The link is made on unix only.
+    let here = |command: &&&str| cfg!(unix) || !command.contains("link.json");
+    for command in STILL_DENIED.iter().filter(here) {
         for tier in tiers() {
             let got = w.hook("gate-bash-secrets", tier, false, command);
             assert_eq!(got, "deny", "{command} at {tier:?}");

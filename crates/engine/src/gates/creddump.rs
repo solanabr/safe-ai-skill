@@ -6552,7 +6552,7 @@ mod tests {
     #[test]
     fn names_printed_in_text_are_not_read() {
         let policy = Policy::default();
-        let pipe = "ls ~/.ssh/id_* | xargs cat";
+        let pipe = "ls ~/.ssh/id_rsa | xargs cat";
         let verdict = |command: &str| decide(command, Path::new("/tmp"), &policy, Tier::Relaxed);
         for command in [
             format!("x=$({pipe})"),
@@ -6570,6 +6570,8 @@ mod tests {
         }
     }
 
+    /// With a project below `/tmp`, which Windows has not.
+    #[cfg(unix)]
     #[test]
     fn a_long_walk_asks_nothing_new_and_drops_no_deny() {
         let policy = Policy::default();

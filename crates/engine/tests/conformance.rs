@@ -87,6 +87,8 @@ fn run_case(case: &Value) -> Outcome {
         .env_clear()
         .env("PATH", &empty_path)
         .env("HOME", &home)
+        // Else the engine looks in the home of the account the test runs under.
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
         .env("TMPDIR", sandbox.path())
         .env("CLAUDE_PLUGIN_DATA", &plugin_data)
         .stdin(Stdio::piped())

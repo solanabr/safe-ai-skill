@@ -45,7 +45,19 @@ fn git_init(dir: &Path) {
     assert!(out.status.success(), "{out:?}");
 }
 
+/// The checks run in this process, and the spend ledger is in the data folder that the environment names:
+/// never in the one of the account the tests run under.
+fn own_data_folder() {
+    static DATA: std::sync::OnceLock<common::TempDir> = std::sync::OnceLock::new();
+    DATA.get_or_init(|| {
+        let data = common::TempDir::outside_home("rf-mcp-state");
+        std::env::set_var("CLAUDE_PLUGIN_DATA", data.path());
+        data
+    });
+}
+
 fn project(tag: &str) -> (common::TempDir, std::path::PathBuf, DataDir) {
+    own_data_folder();
     let tmp = common::TempDir::outside_home(tag);
     let proj = tmp.join("proj");
     std::fs::create_dir_all(&proj).unwrap();

@@ -39,7 +39,7 @@ pub(super) fn claude_files(guarded: &[PathBuf]) -> Vec<String> {
 pub(super) fn may_name(raw: &str, places: &Places, files: &[String], homes: &ConfigHomes) -> bool {
     let raw = with_temp_paths(raw);
     let text = as_pattern(&raw, &places.vars);
-    let absolute = text.starts_with(['/', '~', '*']);
+    let absolute = text.starts_with(['~', '*']) || super::starts_at_root(&text);
     let dirs = places.known.iter().map(PathBuf::as_path);
     let mut patterns: Vec<String> = match absolute {
         true => vec![text.clone()],

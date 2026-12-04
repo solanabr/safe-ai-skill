@@ -155,7 +155,7 @@ fn the_pipe_to_the_shell_may_be_written_any_way() {
         "echo B64 | openssl base64 -d -A | sh",
         "echo B64 | base64 -d | (sh)",
         "echo B64 | base64 -d | (cd /tmp && bash)",
-        "echo B64 | base64 -d | { cd /tmp; bash; }",
+        "echo B64 | base64 -d | { cd /usr; bash; }",
         "echo B64 | base64 -d | (cat | sh)",
         "cat <<'EOF' | base64 -d | xargs -0 sh -c\nB64\nEOF",
         "cat <<'EOF' | base64 -d | (cd /tmp && bash)\nB64\nEOF",

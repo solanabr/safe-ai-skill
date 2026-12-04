@@ -803,7 +803,7 @@ fn is_note(file: &str, cwd_changed: bool, protected: &Protected) -> bool {
         }
     };
     let name = path.rsplit('/').next().unwrap_or_default();
-    path.starts_with('/')
+    starts_at_root(&path)
         && !path.contains(EXPANSION)
         && !path
             .split('/')
@@ -1861,6 +1861,13 @@ fn is_absolute(word: &str) -> bool {
     let bytes = word.as_bytes();
     word.starts_with(['/', '~', '$'])
         || (bytes.get(1) == Some(&b':') && bytes.first().is_some_and(u8::is_ascii_alphabetic))
+}
+
+/// Whether a path starts at a root, `/` or a Windows drive (`C:/`).
+fn starts_at_root(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let drive = bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':');
+    path.starts_with('/') || (drive && matches!(bytes.get(2), Some(b'/' | b'\\')))
 }
 
 /// Whether a normalised directory is a `plugins` dir.
@@ -6591,6 +6598,16 @@ mod tests {
             "ls -la $(which safe-ai-skill) && echo ok",
         ] {
             assert_defer(cmd);
+        }
+    }
+
+    #[test]
+    fn a_path_starts_at_a_root_or_a_drive() {
+        for path in ["/a/b.md", "/", "C:/Users/me/b.md", r"d:\x"] {
+            assert!(starts_at_root(path), "{path}");
+        }
+        for path in ["a/b.md", "c:b.md", "C:", "1:/x", "~/x", ""] {
+            assert!(!starts_at_root(path), "{path}");
         }
     }
 

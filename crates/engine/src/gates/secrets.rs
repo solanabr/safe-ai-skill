@@ -6601,7 +6601,11 @@ mod tests {
             let dir = std::env::temp_dir()
                 .join(format!("sas-secrets-{tag}-{}-{nanos}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
-            Self(std::fs::canonicalize(&dir).unwrap())
+            // `/var` is a link on macOS. On Windows the result would be a `\\?\C:\…`, which no hook gives.
+            Self(match cfg!(windows) {
+                true => dir,
+                false => std::fs::canonicalize(&dir).unwrap(),
+            })
         }
 
         fn decide(&self, command: &str, policy: &Policy) -> Decision {

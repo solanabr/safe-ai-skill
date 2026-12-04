@@ -217,6 +217,8 @@ fn write(w: &BashWorld, path: &str, content: &str) -> String {
     )
 }
 
+/// `/tmp` and `$TMPDIR` are the temp folder on unix.
+#[cfg(unix)]
 #[test]
 fn settings_of_a_throwaway_project_have_no_opinion() {
     let w = world("claude-dir-throwaway");

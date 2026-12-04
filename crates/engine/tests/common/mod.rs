@@ -82,6 +82,18 @@ fn unique() -> String {
     format!("{}-{}-{}", std::process::id(), t, n)
 }
 
+/// The temp folder, on Windows by its long name: `%TEMP%` can hold a short one
+/// (`C:\Users\RUNNER~1\AppData\Local\Temp`), as Claude Code gives none.
+fn temp_base() -> PathBuf {
+    let base = std::env::temp_dir();
+    let long = match cfg!(windows) {
+        true => std::fs::canonicalize(&base).ok(),
+        false => None,
+    };
+    let long = long.and_then(|p| Some(PathBuf::from(p.to_str()?.strip_prefix(r"\\?\")?)));
+    long.unwrap_or(base)
+}
+
 /// A self-cleaning temporary directory under `$TMPDIR`.
 pub struct TempDir {
     path: PathBuf,
@@ -90,7 +102,7 @@ pub struct TempDir {
 impl TempDir {
     /// Create a fresh, empty temp dir tagged with `tag`.
     pub fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("safe-ai-skill-it-{tag}-{}", unique()));
+        let path = temp_base().join(format!("safe-ai-skill-it-{tag}-{}", unique()));
         std::fs::create_dir_all(&path).expect("create temp dir");
         TempDir { path }
     }
@@ -425,11 +437,11 @@ pub fn without_windows_notice(stdout: &str) -> String {
             && text.contains(" (default); sandbox: ")
             && !text.contains('\n')
     };
-    let ctx = v["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .map(strip)
-        .unwrap_or_default();
-    let drop_tier = plain_default(&ctx);
+    // On unix the tier line leads whenever there is anything to say, to the user or to the model.
+    let said = |text: &serde_json::Value| text.as_str().map(strip).unwrap_or_default();
+    let quiet = |text: &str| text.is_empty() || plain_default(text);
+    let drop_tier = quiet(&said(&v["hookSpecificOutput"]["additionalContext"]))
+        && quiet(&said(&v["systemMessage"]));
     let fields: [&[&str]; 2] = [
         &["hookSpecificOutput", "additionalContext"],
         &["systemMessage"],

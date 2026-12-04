@@ -382,7 +382,7 @@ mod tests {
     fn shell_executor_code_gets_the_bash_decisions() {
         for code in [
             "cat ~/.ssh/id_rsa",
-            "solana-keygen new --force",
+            "spl-token burn 4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU 1 --url mainnet-beta",
             "paste ~/.aws/credentials",
         ] {
             assert_eq!(

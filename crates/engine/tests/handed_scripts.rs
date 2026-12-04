@@ -320,7 +320,7 @@ fn a_compound_command_passes_its_input_on() {
             "echo 'CMD' | ( cd /tmp && bash )",
             "echo 'CMD' | (cd /tmp; (sh -s))",
             "echo 'CMD' | (cat | sh)",
-            "echo 'CMD' | { cd /tmp; bash; }",
+            "echo 'CMD' | { cd /usr; bash; }",
             "echo 'CMD' | if true; then bash; fi",
             "echo 'CMD' | for i in 1; do sh; done",
             "cat <<'EOF' | (cd app && bash)\nCMD\nEOF",
