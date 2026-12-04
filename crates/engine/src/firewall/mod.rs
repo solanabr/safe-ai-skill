@@ -1087,9 +1087,12 @@ pub fn check(ctx: &Ctx<'_>) -> Report {
         }
         Some(r) => {
             // A lower tier the user confirmed is no drift, nor is a worktree asking for less
-            // than the block it shares with the main checkout.
-            let settled =
-                r.keeps_below(ctx.effective) || (t.linked_worktree && r.tier > ctx.effective);
+            // than the block it shares with the main checkout, nor a higher block where nobody asks
+            // for a tier (a branch without the kit's file): that changes nothing.
+            let asked = Asked::read(ctx.dir, ctx.cwd, &t);
+            let nobody = asked.user.is_none() && asked.kit.is_none() && asked.files.is_none();
+            let settled = r.keeps_below(ctx.effective)
+                || ((t.linked_worktree || nobody) && r.tier > ctx.effective);
             if r.tier != ctx.effective && !settled {
                 drift.push(Drift {
                     kind: "tier",

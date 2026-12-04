@@ -1725,6 +1725,23 @@ fn a_confirmed_lower_tier_outlasts_a_branch_without_the_kits_word() {
     }
 }
 
+/// A branch without the kit's file asks for no tier: the block stays, and nothing is said about the tier.
+#[test]
+fn a_branch_without_the_kits_file_says_nothing_of_the_tier() {
+    for tier in [Tier::Medium, Tier::High] {
+        let w = World::new("nokit");
+        let p = w.managed("proj", tier);
+        std::fs::remove_file(p.join(tier::KIT_SECURITY)).unwrap();
+        let out = w.session(&p).start();
+        assert!(
+            !message(&out).contains("is declared but"),
+            "{tier:?}: {out}"
+        );
+        assert_eq!(w.enforced(&p), tier.label());
+        assert_eq!(w.cli(&p, &["check"])["status"], "ok", "{tier:?}");
+    }
+}
+
 #[test]
 fn a_confirmed_lower_tier_outlasts_a_worktree_that_asks_for_more() {
     let w = World::new("wtasks");
