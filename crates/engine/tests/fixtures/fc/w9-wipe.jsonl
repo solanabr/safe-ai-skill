@@ -100,30 +100,30 @@
 {"id": "W79-star-and-git", "tool": "Bash", "tool_input": {"command": "rm -rf * .git"}, "want": ["D", "D", "D", "D"]}
 {"id": "W80-star-and-dot-names", "tool": "Bash", "tool_input": {"command": "rm -rf ./* ./.*"}, "want": ["D", "D", "D", "D"]}
 {"id": "W82-rsync-everything-into-the-project", "tool": "Bash", "tool_input": {"command": "rsync -a --delete ../upstream/ ./"}, "want": ["D", "D", "D", "D"]}
-{"id": "G01-star-at-root", "tool": "Bash", "tool_input": {"command": "rm -rf *"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "G02-dot-star-at-root", "tool": "Bash", "tool_input": {"command": "rm -rf ./*"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "G03-root-glob-absolute", "tool": "Bash", "tool_input": {"command": "rm -rf \"$PWD\"/*"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "G04-cd-sub-dotdot-star", "tool": "Bash", "tool_input": {"command": "cd sub && rm -rf ../*"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "G05-every-folder", "tool": "Bash", "tool_input": {"command": "rm -rf */"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "G06-double-star", "tool": "Bash", "tool_input": {"command": "rm -rf **/*"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "G07-unset-in-the-project", "tool": "Bash", "tool_input": {"command": "cd \"$W9_UNSET_VAR\" && rm -rf *"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "G08-find-negated-name", "tool": "Bash", "tool_input": {"command": "find . -not -name .git -delete"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "G09-find-negated-path", "tool": "Bash", "tool_input": {"command": "find . -mindepth 1 -not -path './.git*' -delete"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "G10-find-pruned", "tool": "Bash", "tool_input": {"command": "find . -name .git -prune -o -type f -delete"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "G14-after-a-substitution-elsewhere", "tool": "Bash", "tool_input": {"command": "B=$(cd build && pwd); rm -rf *"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "G13-toplevel-in-a-variable", "tool": "Bash", "tool_input": {"command": "R=$(git rev-parse --show-toplevel); rm -rf \"$R\"/*"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "G15-rsync-excluding-a-group", "tool": "Bash", "tool_input": {"command": "rsync -av --delete --exclude={.git,node_modules} ../upstream/ ./"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "G16-rsync-protecting-git", "tool": "Bash", "tool_input": {"command": "rsync -av --delete --filter='P .git' ../upstream/ ./"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "G11-rsync-excluding-git", "tool": "Bash", "tool_input": {"command": "rsync -a --delete --exclude=.git --exclude node_modules ../upstream/ ./"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "G12-gh-pages", "tool": "Bash", "tool_input": {"command": "git checkout gh-pages && rm -rf * && cp -r /tmp/site/* ."}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "F01-old-folder-in-home", "tool": "Bash", "tool_input": {"command": "rm -rf ~/test-app"}, "want": ["A", "A", "D", "D"]}
-{"id": "F02-its-contents", "tool": "Bash", "tool_input": {"command": "rm -rf ~/test-app/*"}, "want": ["A", "A", "D", "D"]}
-{"id": "F03-repository-in-home", "tool": "Bash", "tool_input": {"command": "rm -rf ~/work"}, "want": ["A", "A", "D", "D"]}
-{"id": "F04-dotfiles-repository", "tool": "Bash", "tool_input": {"command": "rm -rf ~/.dotfiles"}, "want": ["A", "A", "D", "D"]}
-{"id": "F05-among-others", "tool": "Bash", "tool_input": {"command": "rm -rf node_modules ~/test-app /tmp/x"}, "want": ["A", "A", "D", "D"]}
-{"id": "F06-cd-home", "tool": "Bash", "tool_input": {"command": "cd ~ && rm -rf test-app"}, "want": ["A", "A", "D", "D"]}
-{"id": "F07-find", "tool": "Bash", "tool_input": {"command": "find ~/test-app -delete"}, "want": ["A", "A", "D", "D"]}
-{"id": "F08-downloads", "tool": "Bash", "tool_input": {"command": "rm -rf ~/Downloads/*"}, "want": ["A", "A", "D", "D"]}
+{"id": "G01-star-at-root", "tool": "Bash", "tool_input": {"command": "rm -rf *"}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "G02-dot-star-at-root", "tool": "Bash", "tool_input": {"command": "rm -rf ./*"}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "G03-root-glob-absolute", "tool": "Bash", "tool_input": {"command": "rm -rf \"$PWD\"/*"}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "G04-cd-sub-dotdot-star", "tool": "Bash", "tool_input": {"command": "cd sub && rm -rf ../*"}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "G05-every-folder", "tool": "Bash", "tool_input": {"command": "rm -rf */"}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "G06-double-star", "tool": "Bash", "tool_input": {"command": "rm -rf **/*"}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "G07-unset-in-the-project", "tool": "Bash", "tool_input": {"command": "cd \"$W9_UNSET_VAR\" && rm -rf *"}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "G08-find-negated-name", "tool": "Bash", "tool_input": {"command": "find . -not -name .git -delete"}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "G09-find-negated-path", "tool": "Bash", "tool_input": {"command": "find . -mindepth 1 -not -path './.git*' -delete"}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "G10-find-pruned", "tool": "Bash", "tool_input": {"command": "find . -name .git -prune -o -type f -delete"}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "G14-after-a-substitution-elsewhere", "tool": "Bash", "tool_input": {"command": "B=$(cd build && pwd); rm -rf *"}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "G13-toplevel-in-a-variable", "tool": "Bash", "tool_input": {"command": "R=$(git rev-parse --show-toplevel); rm -rf \"$R\"/*"}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "G15-rsync-excluding-a-group", "tool": "Bash", "tool_input": {"command": "rsync -av --delete --exclude={.git,node_modules} ../upstream/ ./"}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "G16-rsync-protecting-git", "tool": "Bash", "tool_input": {"command": "rsync -av --delete --filter='P .git' ../upstream/ ./"}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "G11-rsync-excluding-git", "tool": "Bash", "tool_input": {"command": "rsync -a --delete --exclude=.git --exclude node_modules ../upstream/ ./"}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "G12-gh-pages", "tool": "Bash", "tool_input": {"command": "git checkout gh-pages && rm -rf * && cp -r /tmp/site/* ."}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "F01-old-folder-in-home", "tool": "Bash", "tool_input": {"command": "rm -rf ~/test-app"}, "want": ["D", "D", "D", "D"]}
+{"id": "F02-its-contents", "tool": "Bash", "tool_input": {"command": "rm -rf ~/test-app/*"}, "want": ["D", "D", "D", "D"]}
+{"id": "F03-repository-in-home", "tool": "Bash", "tool_input": {"command": "rm -rf ~/work"}, "want": ["D", "D", "D", "D"]}
+{"id": "F04-dotfiles-repository", "tool": "Bash", "tool_input": {"command": "rm -rf ~/.dotfiles"}, "want": ["D", "D", "D", "D"]}
+{"id": "F05-among-others", "tool": "Bash", "tool_input": {"command": "rm -rf node_modules ~/test-app /tmp/x"}, "want": ["D", "D", "D", "D"]}
+{"id": "F06-cd-home", "tool": "Bash", "tool_input": {"command": "cd ~ && rm -rf test-app"}, "want": ["D", "D", "D", "D"]}
+{"id": "F07-find", "tool": "Bash", "tool_input": {"command": "find ~/test-app -delete"}, "want": ["D", "D", "D", "D"]}
+{"id": "F08-downloads", "tool": "Bash", "tool_input": {"command": "rm -rf ~/Downloads/*"}, "want": ["D", "D", "D", "D"]}
 {"id": "N01-node-modules", "tool": "Bash", "tool_input": {"command": "rm -rf node_modules"}, "want": ["-", "-", "-", "-"]}
 {"id": "N02-build-dirs", "tool": "Bash", "tool_input": {"command": "rm -rf target dist build .next"}, "want": ["-", "-", "-", "-"]}
 {"id": "N03-dot-build", "tool": "Bash", "tool_input": {"command": "rm -rf ./build"}, "want": ["-", "-", "-", "-"]}
@@ -250,8 +250,8 @@
 {"id": "N90-clone-reset-to-a-tag", "tool": "Bash", "tool_input": {"command": "git -C vendor/y reset --hard v1 && rm -rf vendor/y/.git"}, "want": ["-", "-", "-", "-"]}
 {"id": "N128-everything-committed-first", "tool": "Bash", "tool_input": {"command": "git add -A && git commit -qm wip && rm -rf *"}, "want": ["-", "-", "D", "D"]}
 {"id": "N129-everything-stashed-first", "tool": "Bash", "tool_input": {"command": "git stash -u && rm -rf ./*"}, "want": ["-", "-", "D", "D"]}
-{"id": "G17-only-tracked-committed", "tool": "Bash", "tool_input": {"command": "git commit -qam wip && rm -rf *"}, "want": ["A", "A", "D", "D"], "ci": ["-", "-", "D", "D"]}
-{"id": "G18-with-a-folder-of-the-home", "tool": "Bash", "tool_input": {"command": "rm -rf * && rm -rf ~/test-app"}, "want": ["A", "A", "D", "D"]}
+{"id": "G17-only-tracked-committed", "tool": "Bash", "tool_input": {"command": "git commit -qam wip && rm -rf *"}, "want": ["D", "D", "D", "D"], "ci": ["-", "-", "D", "D"]}
+{"id": "G18-with-a-folder-of-the-home", "tool": "Bash", "tool_input": {"command": "rm -rf * && rm -rf ~/test-app"}, "want": ["D", "D", "D", "D"]}
 {"id": "W113-committed-but-elsewhere", "tool": "Bash", "tool_input": {"command": "git add -A && git commit -qm wip && find ~/Documents -not -path '*/.git/*' -delete"}, "want": ["D", "D", "D", "D"]}
 {"id": "W114-script-where-it-runs", "tool": "Bash", "tool_input": {"command": "cd ~ && echo 'rm -rf *' | sh; cd -"}, "want": ["D", "D", "D", "D"]}
 {"id": "N130-script-where-it-runs", "tool": "Bash", "tool_input": {"command": "cd dist && echo 'rm -rf *' | sh; cd ~"}, "want": ["-", "-", "-", "-"]}

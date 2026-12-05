@@ -3,7 +3,7 @@
 //!
 //! | What | Off | Relaxed | Medium | High |
 //! |---|---|---|---|---|
-//! | Named volumes of every project: `volume prune --all`, `volume rm` of every name `volume ls` prints, `podman system prune --volumes`, `podman volume prune`, `podman system reset` | ask | ask | deny | deny |
+//! | Named volumes of every project: `volume prune --all`, `volume rm` of every name `volume ls` prints, `podman system prune --volumes`, `podman volume prune`, `podman system reset` | deny | deny | deny | deny |
 //! | One project's or named volumes: `compose down -v`/`--volumes`, `compose rm -v`, `volume rm <names>`, names a listing is filtered to; anonymous volumes: `volume prune`, `system prune --volumes` | n/o | n/o | ask | deny |
 //! | No volumes: `system prune` without `--volumes`, `container`/`image`/`builder`/`network prune`, `rm`, `rmi` | n/o | n/o | n/o | n/o |
 //!
@@ -11,8 +11,8 @@
 //! Docker 23 and in nerdctl; a container made them without a name, so no later one mounts them.
 //! `--all` adds the named ones no container uses, the data of every other project's stopped
 //! stack. Podman's `system prune --volumes` removes those too, and so does `volume prune` before
-//! Podman 6. The runtime's own prompt is skipped by `-f`, which an agent always passes. The ask is
-//! routine work in CI ([`headless`]), where a job cleans its runner this way.
+//! Podman 6. The runtime's own prompt is skipped by `-f`, which an agent always passes. Below
+//! Medium a CI run may do it ([`headless`]): a job cleans its runner this way.
 //!
 //! Covers `docker`, `podman`, `nerdctl` and `finch`, their `compose` subcommand, and
 //! `docker-compose` and `podman-compose`, behind global options and wrappers. Positions come
@@ -197,26 +197,22 @@ fn lists_every(commands: &[&SimpleCommand]) -> bool {
 fn verdict(removal: &Removal, runtime: &TierContext) -> Option<Verdict> {
     let tier = runtime.tier;
     match (removal, tier) {
-        (Removal::MachineWide(what), Tier::Off | Tier::Relaxed) => {
+        (Removal::MachineWide(what), _) => {
             let reason = format!(
-                "safe-ai-skill volume guard: `{what}` removes container volumes across the whole \
-                 machine, the data of every other project's stopped containers, with no undo; \
-                 approve it only if that is intended, or remove one project's volumes instead."
+                "safe-ai-skill volume guard: `{what}` removes the named container volumes of every \
+                 project on this machine, and their data with no undo, so an agent may not run it; \
+                 remove one project's volumes instead, or ask the user to run it."
             );
-            if !runtime.ci {
-                return Some(Verdict::Ask(reason));
+            // A CI job cleans its runner.
+            let waived = || {
+                headless::verdict(runtime, Unattended::Routine, reason.clone())
+                    == Verdict::NoOpinion
+            };
+            if runtime.ci && tier <= Tier::Relaxed && waived() {
+                return None;
             }
-            match headless::verdict(runtime, Unattended::Routine, reason) {
-                Verdict::NoOpinion => None,
-                ask => Some(ask),
-            }
+            Some(Verdict::Deny(reason))
         }
-        (Removal::MachineWide(what), _) => Some(Verdict::Deny(format!(
-            "safe-ai-skill volume guard: `{what}` removes container volumes across the whole \
-             machine, which tier {} leaves to the user; remove one project's volumes, or ask \
-             the user to run it.",
-            tier.label()
-        ))),
         (Removal::Targeted(_), Tier::Off | Tier::Relaxed) => None,
         (Removal::Targeted(what), Tier::Medium) => Some(Verdict::Ask(format!(
             "safe-ai-skill volume guard: `{what}` deletes container volumes and the data in \
@@ -469,10 +465,10 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(labels(&wide, false, false), ["A", "A", "D", "D"]);
+        assert_eq!(labels(&wide, false, false), ["D", "D", "D", "D"]);
         assert_eq!(labels(&one, false, false), ["-", "-", "A", "D"]);
-        // The hook makes an ask a deny where nobody is there. A CI job cleans its runner.
-        assert_eq!(labels(&wide, true, false), ["A", "A", "D", "D"]);
+        // A CI job cleans its runner.
+        assert_eq!(labels(&wide, true, false), ["D", "D", "D", "D"]);
         assert_eq!(labels(&wide, true, true), ["-", "-", "D", "D"]);
     }
 }

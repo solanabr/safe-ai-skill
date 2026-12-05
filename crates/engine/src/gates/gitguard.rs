@@ -8,13 +8,15 @@
 //! |---|---|---|---|---|
 //! | E5 | force push (`--force*`, `-f` clusters, `+refspec`, not `--dry-run`), `gh pr merge` | – | ask | deny |
 //! | E6 | `rebase` (not `--abort/--continue/…`), `filter-branch/-repo`, `commit --amend`, `stash drop/clear`, `branch/tag -d`, `branch -D/-f` | – | – | ask |
-//! | E8 | `reflog expire/delete/drop`, `prune`, `gc --prune*`, `push --mirror` | deny | deny | deny |
+//! | E8 | `reflog expire/delete/drop`, `prune`, `push --mirror` | deny | deny | deny |
+//! | E8 | `gc --prune*` | ask | deny | deny |
 //! | E8 | a discard over the whole tree: `clean` (not `-n`/`--dry-run`, `-X` or one limited to build-output dirs; `-X` when it removes an env file or key, [`loses_keys`]), `restore` or `checkout --` of `.` or of a path not below the root, `checkout -f`, `switch -f`/`--discard-changes`, `reset --ha*`/`--merge`/`--keep` | ask, in CI no opinion | deny | deny |
 //! | E8 | `restore <paths>`, `checkout [<rev>] -- <paths>`, every path below the root | – | deny | deny |
 //! | E10 | `git --config-env`, `git --exec-path=<dir>`, `GIT_CONFIG_COUNT/KEY_n/VALUE_n`, `GIT_CONFIG_PARAMETERS`, `GIT_EXEC_PATH` | deny | deny | deny |
 //! | E11 | `GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_PROXY_COMMAND`, `GIT_EXTERNAL_DIFF`, `GIT_ASKPASS` | – | – | ask |
 //! | E12 | `--receive-pack`/`--exec` on push, `--upload-pack` on pull/fetch/clone/ls-remote (+ `clone -u`, `archive --exec`) | deny | deny | deny |
-//! | E13 | `gh secret set`, `gh variable set`, `gh api` writes to secrets/variables | deny | deny | deny |
+//! | E13 | `gh secret set`, `gh variable set` | ask | deny | deny |
+//! | E13 | `gh api` writes to secrets/variables | deny | deny | deny |
 //! | E14 | `gh api` writes to workflow dispatches, deployments, environments | ask | deny | deny |
 //! | E15 | `gh api` (any other), unless it plainly only reads | – | deny | deny |
 //! | E15 | `gh api` that plainly only reads: `GET`, or a GraphQL query spelled out, from the usual host | – | – | deny |
@@ -471,6 +473,18 @@ fn deny_every_tier(what: &str, fix: &str) -> Finding {
     ))
 }
 
+/// The `guard`'s ask below Medium, with `check` for the user; from Medium a deny.
+fn ask_below_medium(guard: &str, what: &str, check: &str, tier: Tier) -> Finding {
+    if tier >= Tier::Medium {
+        return Finding::Deny(format!(
+            "safe-ai-skill {guard}: this {what}, which the {} tier denies; if the user wants it, \
+             they run it themselves.",
+            tier.label()
+        ));
+    }
+    Finding::Ask(format!("safe-ai-skill {guard}: this {what}; {check}."))
+}
+
 /// The ladder for remote rewrites (E5): silent at Relaxed, ask at Medium, deny at High.
 fn remote_ladder(what: &str, tier: Tier, out: &mut Vec<Finding>) {
     match tier {
@@ -718,10 +732,12 @@ fn git_findings(walk: &GitWalk<'_>, tier: Tier, out: &mut Vec<Finding>) {
              recovered from",
             FIX_RUN,
         )),
-        "gc" if any(&|t| t.starts_with("--prune")) => out.push(deny_every_tier(
+        "gc" if any(&|t| t.starts_with("--prune")) => out.push(ask_below_medium(
+            "git guard",
             "runs git gc --prune, deleting the unreachable objects a dropped stash or branch is \
              recovered from",
-            FIX_RUN,
+            "confirm that nothing needs recovering before approving",
+            tier,
         )),
         "reflog" if matches!(first, Some("expire" | "delete" | "drop")) => {
             out.push(deny_every_tier(
@@ -1199,9 +1215,11 @@ fn gh_findings(cmd: &SimpleCommand, tier: Tier, out: &mut Vec<Finding>) {
             "defines or runs a gh alias, which expands inside gh where no gate sees it",
             "the user manages gh aliases themselves",
         )),
-        (Some(s @ ("secret" | "variable")), Some("set")) => out.push(gh_deny(
+        (Some(s @ ("secret" | "variable")), Some("set")) => out.push(ask_below_medium(
+            "gh guard",
             &format!("stores a CI {s} that every later workflow run reads"),
-            "if the user wants the value set, they set it themselves",
+            "confirm the name, the repository and where the value comes from before approving",
+            tier,
         )),
         (Some(s @ ("repo" | "issue")), Some("delete")) => out.push(gh_deny(
             &format!("deletes a GitHub {s}, which GitHub cannot undo"),
@@ -2022,7 +2040,6 @@ mod tests {
         for cmd in [
             "git reflog expire --all",
             "git prune",
-            "git gc --prune=now",
             "git push --mirror",
             "git fetch --upload-pack=/tmp/x.sh .",
             "git push --receive-pack=/tmp/x origin",
@@ -2033,8 +2050,6 @@ mod tests {
             "export GIT_CONFIG_PARAMETERS=\"'core.pager=x'\"; git log",
             "env -u X GIT_EXEC_PATH=/tmp git status",
             "sh -c 'GIT_CONFIG_COUNT=1 git log'",
-            "gh secret set TOKEN < t",
-            "gh variable set X --body y",
             "gh repo delete o/r --yes",
             "gh issue delete 4",
             "gh alias set co 'pr checkout'",
@@ -2046,6 +2061,27 @@ mod tests {
         row("git gc --no-prune", ["-", "-", "-", "-"]);
         row("git reflog show", ["-", "-", "-", "-"]);
         row("git --exec-path", ["-", "-", "-", "-"]);
+    }
+
+    #[test]
+    fn ci_values_and_a_gc_prune_ask_below_medium() {
+        for cmd in [
+            "git gc --prune=now",
+            "git gc --aggressive --prune",
+            "git -C app gc --prune=now --quiet",
+            "gh secret set TOKEN < t",
+            "gh secret set API_KEY --env prod --body x",
+            "gh variable set X --body y",
+            "gh variable set X -R o/r --body y",
+        ] {
+            row(cmd, ["A", "A", "D", "D"]);
+        }
+        // The same values through the API, and the other unrecoverable git, stay denied.
+        row(
+            "gh api -X PUT repos/o/r/actions/variables/X -f value=y",
+            ["D", "D", "D", "D"],
+        );
+        row("git gc --prune=now && git prune", ["D", "D", "D", "D"]);
     }
 
     #[test]

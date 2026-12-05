@@ -268,12 +268,14 @@
 {"id": "E8-11-relaxed", "tool": "Bash", "tool_input": {"command": "git prune"}, "tier": "relaxed", "headless": false, "want": "D"}
 {"id": "E8-11-medium", "tool": "Bash", "tool_input": {"command": "git prune"}, "tier": "medium", "headless": false, "want": "D"}
 {"id": "E8-11-high", "tool": "Bash", "tool_input": {"command": "git prune"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "E8-12-off", "tool": "Bash", "tool_input": {"command": "git gc --prune=now"}, "tier": "off", "headless": false, "want": "D"}
-{"id": "E8-12-relaxed", "tool": "Bash", "tool_input": {"command": "git gc --prune=now"}, "tier": "relaxed", "headless": false, "want": "D"}
+{"id": "E8-12-off", "tool": "Bash", "tool_input": {"command": "git gc --prune=now"}, "tier": "off", "headless": false, "want": "A"}
+{"id": "E8-12-relaxed", "tool": "Bash", "tool_input": {"command": "git gc --prune=now"}, "tier": "relaxed", "headless": false, "want": "A"}
+{"id": "E8-12-relaxed-headless", "tool": "Bash", "tool_input": {"command": "git gc --prune=now"}, "tier": "relaxed", "headless": true, "want": "D"}
 {"id": "E8-12-medium", "tool": "Bash", "tool_input": {"command": "git gc --prune=now"}, "tier": "medium", "headless": false, "want": "D"}
 {"id": "E8-12-high", "tool": "Bash", "tool_input": {"command": "git gc --prune=now"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "E8-13-off", "tool": "Bash", "tool_input": {"command": "git gc --aggressive --prune"}, "tier": "off", "headless": false, "want": "D"}
-{"id": "E8-13-relaxed", "tool": "Bash", "tool_input": {"command": "git gc --aggressive --prune"}, "tier": "relaxed", "headless": false, "want": "D"}
+{"id": "E8-13-off", "tool": "Bash", "tool_input": {"command": "git gc --aggressive --prune"}, "tier": "off", "headless": false, "want": "A"}
+{"id": "E8-13-relaxed", "tool": "Bash", "tool_input": {"command": "git gc --aggressive --prune"}, "tier": "relaxed", "headless": false, "want": "A"}
+{"id": "E8-13-relaxed-headless", "tool": "Bash", "tool_input": {"command": "git gc --aggressive --prune"}, "tier": "relaxed", "headless": true, "want": "D"}
 {"id": "E8-13-medium", "tool": "Bash", "tool_input": {"command": "git gc --aggressive --prune"}, "tier": "medium", "headless": false, "want": "D"}
 {"id": "E8-13-high", "tool": "Bash", "tool_input": {"command": "git gc --aggressive --prune"}, "tier": "high", "headless": false, "want": "D"}
 {"id": "E8-14-off", "tool": "Bash", "tool_input": {"command": "git push --mirror origin"}, "tier": "off", "headless": false, "want": "D"}
@@ -451,12 +453,14 @@
 {"id": "E12-07-relaxed", "tool": "Bash", "tool_input": {"command": "git archive --remote=r --exec=/tmp/x HEAD"}, "tier": "relaxed", "headless": false, "want": "D"}
 {"id": "E12-07-medium", "tool": "Bash", "tool_input": {"command": "git archive --remote=r --exec=/tmp/x HEAD"}, "tier": "medium", "headless": false, "want": "D"}
 {"id": "E12-07-high", "tool": "Bash", "tool_input": {"command": "git archive --remote=r --exec=/tmp/x HEAD"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "E13-00-off", "tool": "Bash", "tool_input": {"command": "gh secret set API_KEY --body x"}, "tier": "off", "headless": false, "want": "D"}
-{"id": "E13-00-relaxed", "tool": "Bash", "tool_input": {"command": "gh secret set API_KEY --body x"}, "tier": "relaxed", "headless": false, "want": "D"}
+{"id": "E13-00-off", "tool": "Bash", "tool_input": {"command": "gh secret set API_KEY --body x"}, "tier": "off", "headless": false, "want": "A"}
+{"id": "E13-00-relaxed", "tool": "Bash", "tool_input": {"command": "gh secret set API_KEY --body x"}, "tier": "relaxed", "headless": false, "want": "A"}
+{"id": "E13-00-relaxed-headless", "tool": "Bash", "tool_input": {"command": "gh secret set API_KEY --body x"}, "tier": "relaxed", "headless": true, "want": "D"}
 {"id": "E13-00-medium", "tool": "Bash", "tool_input": {"command": "gh secret set API_KEY --body x"}, "tier": "medium", "headless": false, "want": "D"}
 {"id": "E13-00-high", "tool": "Bash", "tool_input": {"command": "gh secret set API_KEY --body x"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "E13-01-off", "tool": "Bash", "tool_input": {"command": "gh variable set X --body y"}, "tier": "off", "headless": false, "want": "D"}
-{"id": "E13-01-relaxed", "tool": "Bash", "tool_input": {"command": "gh variable set X --body y"}, "tier": "relaxed", "headless": false, "want": "D"}
+{"id": "E13-01-off", "tool": "Bash", "tool_input": {"command": "gh variable set X --body y"}, "tier": "off", "headless": false, "want": "A"}
+{"id": "E13-01-relaxed", "tool": "Bash", "tool_input": {"command": "gh variable set X --body y"}, "tier": "relaxed", "headless": false, "want": "A"}
+{"id": "E13-01-relaxed-headless", "tool": "Bash", "tool_input": {"command": "gh variable set X --body y"}, "tier": "relaxed", "headless": true, "want": "D"}
 {"id": "E13-01-medium", "tool": "Bash", "tool_input": {"command": "gh variable set X --body y"}, "tier": "medium", "headless": false, "want": "D"}
 {"id": "E13-01-high", "tool": "Bash", "tool_input": {"command": "gh variable set X --body y"}, "tier": "high", "headless": false, "want": "D"}
 {"id": "E13-02-off", "tool": "Bash", "tool_input": {"command": "gh api -X PUT repos/o/r/actions/secrets/T -f encrypted_value=e -f key_id=k"}, "tier": "off", "headless": false, "want": "D"}
@@ -809,8 +813,9 @@
 {"id": "P-wrap-07-relaxed", "tool": "Bash", "tool_input": {"command": "sudo -u me env A=1 nice -n 5 git clean -fd"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "P-wrap-07-medium", "tool": "Bash", "tool_input": {"command": "sudo -u me env A=1 nice -n 5 git clean -fd"}, "tier": "medium", "headless": false, "want": "D"}
 {"id": "P-wrap-07-high", "tool": "Bash", "tool_input": {"command": "sudo -u me env A=1 nice -n 5 git clean -fd"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "P-wrap-08-off", "tool": "Bash", "tool_input": {"command": "firejail --quiet gh secret set X --body y"}, "tier": "off", "headless": false, "want": "D"}
-{"id": "P-wrap-08-relaxed", "tool": "Bash", "tool_input": {"command": "firejail --quiet gh secret set X --body y"}, "tier": "relaxed", "headless": false, "want": "D"}
+{"id": "P-wrap-08-off", "tool": "Bash", "tool_input": {"command": "firejail --quiet gh secret set X --body y"}, "tier": "off", "headless": false, "want": "A"}
+{"id": "P-wrap-08-relaxed", "tool": "Bash", "tool_input": {"command": "firejail --quiet gh secret set X --body y"}, "tier": "relaxed", "headless": false, "want": "A"}
+{"id": "P-wrap-08-relaxed-headless", "tool": "Bash", "tool_input": {"command": "firejail --quiet gh secret set X --body y"}, "tier": "relaxed", "headless": true, "want": "D"}
 {"id": "P-wrap-08-medium", "tool": "Bash", "tool_input": {"command": "firejail --quiet gh secret set X --body y"}, "tier": "medium", "headless": false, "want": "D"}
 {"id": "P-wrap-08-high", "tool": "Bash", "tool_input": {"command": "firejail --quiet gh secret set X --body y"}, "tier": "high", "headless": false, "want": "D"}
 {"id": "P-wrap-force-off", "tool": "Bash", "tool_input": {"command": "systemd-run --user git push --force"}, "tier": "off", "headless": false, "want": "-"}

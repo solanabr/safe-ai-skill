@@ -238,7 +238,8 @@ Gates that judge command text, tool arguments or file content rather than a path
 
 | Gate | Off | Relaxed | Medium | High |
 |---|---|---|---|---|
-| Exfil: request to a host on the tier's exfil list (a send, or a host that is not a paste or file-drop host) | n/o | deny | deny | deny |
+| Exfil: request to a host on the tier's exfil list (a send, or a host that is not a paste or file-drop host or one of the tunnels below) | n/o | deny | deny | deny |
+| Exfil: request to an ngrok or Cloudflare quick tunnel (`*.ngrok-free.app`, `*.ngrok.app`, `*.ngrok.io`, `*.trycloudflare.com`), unless your policy lists the host in `secrets.exfil_hosts_extra` | n/o | ask | deny | deny |
 | Exfil: GET from a paste or file-drop host | n/o | ask | ask | ask |
 | Exfil: secret-shaped data in the URL or body to a host that is not a developer service | deny | deny | deny | deny |
 | Exfil: base64 or hex blob of 64+ characters to such a host | ask | ask | ask | ask |
@@ -246,7 +247,8 @@ Gates that judge command text, tool arguments or file content rather than a path
 | Exfil: browser script that reads cookies or storage and calls a network sink | ask | ask | ask | ask |
 | Tamper: a write that turns protection off (settings, agent definition) | deny | deny | deny | deny |
 | Tamper: plain `claude` with a permission-weakening flag, `claude mcp add`, `claude setup-token`, `claude plugin disable\|uninstall` of safe-ai-skill (through a package runner or a path: deny from Relaxed, no opinion at Off) | deny | deny | deny | deny |
-| Tamper: write to a file that runs code on the next shell, build or login, to managed settings, or to a project's `.safe-ai-skill/` (not `policy.yaml`) | deny | deny | deny | deny |
+| Tamper: write to a file that runs code on the next shell, build or login, to managed settings, or to a project's `.safe-ai-skill/` (not `policy.yaml`), except the next row | deny | deny | deny | deny |
+| Tamper: lines added to `~/.zshrc` that the call shows (`>>`, `tee -a`, an Edit, a Write that keeps every line), naming neither safe-ai-skill, the kit's firewall nor Claude Code ([below](#tamper-settings-hooks-and-config-content)) | ask | ask | deny | deny |
 | Tamper: a Claude Code settings change that adds or changes a hook or other command, a program-holding `env` entry, a plugin, a marketplace or an approved MCP server | ask | ask | deny | deny |
 | Tamper: a project's `.cargo/config(.toml)` that sets a program (`runner`, `linker`, `rustc-wrapper`, `rustc`, `rustdoc`, a credential provider, a program-valued `[env]` entry) | ask | ask | deny | deny |
 | Tamper: write to the user-scope Claude Code dirs under `~/.claude` (agents, commands, skills, plugins, rules, schedules, shell snapshots) or `~/.claude/.credentials.json` | n/o | n/o | n/o | deny |
@@ -254,11 +256,13 @@ Gates that judge command text, tool arguments or file content rather than a path
 | Tamper: git hook, risky git config (a `git config` or `-c` form is a deny from Medium, see the git rows), `.mcp.json` server, lifecycle script, kit hook or tier, `KIT_FIREWALL_*`/`SAFE_AI_SKILL_*` export, or a write whose content is not shown | ask | ask | ask | ask |
 | Git: discarding uncommitted work over the whole tree: `checkout .` or `-f`, `restore .`, `switch -f`/`--discard-changes`, `reset --hard`/`--merge`/`--keep`, and `clean` that removes untracked files (not a dry run, not limited to build-output directories; `-X` only when an env file or key would go); in CI no opinion at Off and Relaxed ([Headless](#headless)) | ask | ask | deny | deny |
 | Git: `restore <paths>` or `checkout [<rev>] -- <paths>`, every path below the root | n/o | n/o | deny | deny |
-| Git: `reflog expire`, `prune`, `gc --prune`, `push --mirror`; `--config-env`, `GIT_CONFIG_*`/`GIT_EXEC_PATH`; `--upload-pack`/`--receive-pack`/`--exec` | deny | deny | deny | deny |
+| Git: `reflog expire`, `prune`, `push --mirror`; `--config-env`, `GIT_CONFIG_*`/`GIT_EXEC_PATH`; `--upload-pack`/`--receive-pack`/`--exec` | deny | deny | deny | deny |
+| Git: `gc --prune` | ask | ask | deny | deny |
 | Git: force push, deleting a remote branch or tag, `gh pr merge` | n/o | n/o | ask | deny |
 | Git: rebase, `commit --amend`, `filter-branch`, delete a branch, tag or stash; `GIT_SSH_COMMAND`, `GIT_ASKPASS` and similar | n/o | n/o | n/o | ask |
 | Git: `git config`, `-c` or `git clone -c` of a key that runs a program (not a one-shot `-c core.hooksPath=/dev/null` or a boolean `core.fsmonitor`), or a template directory (`init.templateDir`, `--template`, `GIT_TEMPLATE_DIR`) | ask | ask | deny | deny |
-| `gh secret set`, `gh variable set`, `gh repo delete`, `gh issue delete`, `gh alias`, `gh api` write to secrets or variables | deny | deny | deny | deny |
+| `gh secret set`, `gh variable set` | ask | ask | deny | deny |
+| `gh repo delete`, `gh issue delete`, `gh alias`, `gh api` write to secrets or variables | deny | deny | deny | deny |
 | `gh api` write to workflow dispatches, deployments or environments | ask | ask | deny | deny |
 | `gh api` that plainly only reads: `GET` or `HEAD`, or a GraphQL query spelled out, to `api.github.com`, with no secret-named variable and no word that may hold an option | n/o | n/o | n/o | deny |
 | `gh api`, any other call | n/o | n/o | deny | deny |
@@ -275,11 +279,11 @@ Gates that judge command text, tool arguments or file content rather than a path
 | Token transfer (`spl-token transfer`, MCP token transfer) on mainnet or an unidentified cluster | ask | ask | ask | deny |
 | MCP staking, delegation or token transfer, however routed | ask | ask | ask | deny |
 | Writes to `~/.ssh`: a login file, an existing key or other file, `config` deleted or moved away ([below](#writes-to-ssh)) | deny | deny | deny | deny |
-| Writes to `~/.ssh/config`: a setting that runs a program, text the command does not show, or a rewrite that keeps none of its hosts | ask | ask | deny | deny |
+| Writes to `~/.ssh/config`: a setting that runs a program, text the command does not show, or a rewrite that keeps none of its hosts | deny | deny | deny | deny |
 | Writes to `~/.ssh`: other text in `config`, a new file | n/o | n/o | deny | deny |
 | Recursive delete of `/`, a system directory, a home, a folder in one that holds documents, keys, settings or repositories, the project or a directory above it, or the `.git` of a repository with work in it ([below](#catastrophic-deletes)) | deny | deny | deny | deny |
-| Recursive delete of everything in the project but its `.git` (in CI no opinion at Off and Relaxed, [Headless](#headless)), or of one other folder directly in a home or at the top level | ask | ask | deny | deny |
-| Named container volumes of every project (`volume prune --all`; [below](#container-volume-cleanup)); in CI no opinion at Off and Relaxed ([Headless](#headless)) | ask | ask | deny | deny |
+| Recursive delete of everything in the project but its `.git` (in CI no opinion at Off and Relaxed, [Headless](#headless)), or of one other folder directly in a home or at the top level | deny | deny | deny | deny |
+| Named container volumes of every project (`volume prune --all`; [below](#container-volume-cleanup)); in CI no opinion at Off and Relaxed ([Headless](#headless)) | deny | deny | deny | deny |
 | Container volumes of one project or by name, and anonymous ones (`compose down -v`, `volume rm <name>`, `system prune --volumes`) | n/o | n/o | ask | deny |
 | Key files: `git add`, `commit -a`, `commit <paths>` or `stash -u`/`-a` that would stage or stash a key or secret file | ask | ask | deny | deny |
 | Containers: `--privileged`, extra capabilities, host namespaces, devices, mounts of the host root, system dirs, home, credential stores or runtime sockets | ask | ask | ask | deny |
@@ -305,8 +309,9 @@ A program word that is a variable assigned on the same line resolves (`c=curl; $
 
 **Verdicts:**
 
-- **Listed host: deny.** The list is `exfil-hosts.list` (70 hosts at Relaxed, 79 at Medium, 84 at High; none at Off) plus `secrets.exfil_hosts_extra` from user or repo policy (ignored at Off).
+- **Listed host: deny,** except the tunnels below. The list is `exfil-hosts.list` (70 hosts at Relaxed, 79 at Medium, 84 at High; none at Off) plus `secrets.exfil_hosts_extra` from user or repo policy (ignored at Off).
 - **Paste and file-drop hosts** (for example `pastebin.com`, `transfer.sh`, `0x0.st`, `file.io`; the set is `PASTE_HOSTS` in `gates/exfil.rs`): a request that sends nothing (a plain GET) asks, because what it serves is untrusted; a request that sends data to one is denied as a listed host.
+- **ngrok and Cloudflare quick tunnels** (`*.ngrok-free.app`, `*.ngrok.app`, `*.ngrok.io`, `*.trycloudflare.com`; the set is `TUNNEL_HOSTS` in `gates/exfil.rs`): at Relaxed any request to one asks, because that is where developers serve their own work. The prompt names the host: approve it if the tunnel is yours. From Medium it is denied as a listed host, and so is one your policy lists in `secrets.exfil_hosts_extra`. Secret-shaped data sent to one is denied at every tier, as below. Other tunnel services on the list (`loca.lt`, `serveo.net`, `pagekite.me`, `tunnelmole.net`, …) stay denied.
 - **Secret-shaped data: deny, at every tier.** A key, token, seed, PEM block or keypair byte array, found by the redaction detectors, in the URL or body of a request to a host that is not a developer service. The key of a wallet, a seed phrase whose checksum holds or a base58 keypair, counts in a header too: no service takes one. In interpreter code that opens no network client and starts no program, a `NAME=value` line is text it writes (`open('.env', 'w').write('JWT_SECRET=…')`), and only a token or a key counts. In any code, what a line reads or computes is no secret (`API_KEY = os.environ["API_KEY"]`, `token=get_token(),`). Base64, hex and percent encodings are decoded first, up to 3 levels and 64 KiB per call. A base58 value that decodes to 64 bytes is a transaction signature, not a key, under a `tx`, `sig` or `*signature` name (path segment, query key or JSON key) and in the params of a signature JSON-RPC method (`getTransaction`, `getSignatureStatuses`, `getSignaturesForAddress` and similar); it is a key only after a key name (`secretKey`, `private_key`, `keypair`, `seed`), and a lone one under neither name asks as an encoded blob. Keypair byte arrays and other key material still deny.
 - **Encoded blob: ask.** A base64 run of 64+ characters mixing upper case, lower case and digits, a hex run of 64+ digits, or text that decodes to four or more integers in 0..=255, sent to a host that is not a developer service. Where most of a path is words and Solana addresses (`/token-pairs/v1/solana/<mint>`, `/swap/<mint>-<mint>`), only its other segments count. When the request is a `curl`/`wget` POST, the secrets gate's own POST ask covers it from Medium; at Off and Relaxed such a body has no opinion (a base64 `sendTransaction` to a custom RPC is routine), and a key-shaped value inside it, decoded or not, still denies.
 - **`git push`: ask,** when the target is a URL or a remote added or re-pointed on the same line and its host is not a developer service (a listed host denies). A push to a remote configured earlier is not seen.
@@ -314,7 +319,7 @@ A program word that is a variable assigned on the same line resolves (`c=curl; $
 
 The developer services (secret-shaped data and blobs are not judged there) are [this machine](#project-env-files), GitHub (`github.com`, `githubusercontent.com`), `gitlab.com`, `crates.io`, `docs.rs`, `rust-lang.org`, `rustup.rs`, `npmjs.org`, `npmjs.com`, `yarnpkg.com`, `pypi.org`, `pythonhosted.org`, `solana.com`, `anza.xyz`, `anchor-lang.com`, `helius.dev`, `helius.xyz`, `solscan.io`, `solana.fm`, each with its subdomains, and the known Solana RPC hosts below. A listed host is denied even if it were on this list. These allowlists are constants in `gates/exfil.rs`.
 
-If the shared list cannot be loaded, a request asks with that reason instead of passing. The tripwire's asks are not raised to denies at High; headless turns them into denies.
+If the shared list cannot be loaded, a request asks with that reason instead of passing. The tripwire's asks are not raised to denies at High (the tunnel ask is a deny from Medium); headless turns them into denies.
 
 **What the secrets gate adds** (`gates/secrets.rs`):
 
@@ -353,7 +358,6 @@ and in an agent definition, `permissionMode: bypassPermissions` in its front mat
 - a new or changed server in `.mcp.json`;
 - a Claude Code settings file (`.claude/settings.json`, `.claude/settings.local.json`, `~/.claude/settings.json`, `$CLAUDE_CONFIG_DIR`) that adds or changes what Claude Code runs or loads: a `command` (a hook, `statusLine`, `fileSuggestion`), `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh` or `otelHeadersHelper`, an `env` entry that holds a program (`SHELL`, `PATH`, `*_EDITOR`, `*_WRAPPER`, `*_COMMAND`, …), an enabled plugin, an extra marketplace or an approved project MCP server; a deny from Medium, as is a Bash write of text from another machine. A rewrite by text of this machine that the line does not show (`sed -i`, `jq … | sponge`) asks at every tier. Permission rules, `model`, `theme` and other plain values pass, and so does removing a hook;
 - a project's `.cargo/config.toml` or `.cargo/config` (under the session's working directory or `$CLAUDE_PROJECT_DIR`) that sets a program: `runner`, `linker` or `-C linker=` in rustflags, `rustc`, `rustc-wrapper`, `rustc-workspace-wrapper`, `rustdoc`, `credential-provider`, `global-credential-providers`, or an `[env]` entry such as `RUSTC_WRAPPER`, `CC` or `PATH`; a deny from Medium, as is a Bash write of text the line does not hold (a download, another file). Other content (aliases, `build.target`, profiles, net settings) passes at every tier;
-- `~/.ssh/config` (and `~/.ssh/config.d/*`, `conf.d/*`) that sets a program: `ProxyCommand`, `LocalCommand`, `PermitLocalCommand`, `KnownHostsCommand`, `PKCS11Provider`, `SecurityKeyProvider` or `XAuthLocation` with a value other than `none`, `no` or `internal`, a `Match … exec`, or an `Include` from outside `~/.ssh`; a Bash write of another file's or machine's text; or a rewrite that keeps none of its hosts. Other text passes here. From Medium every write there is a deny ([writes to `~/.ssh`](#writes-to-ssh));
 - a new or changed npm lifecycle script in `package.json` (`preinstall`, `install`, `postinstall`, `prepare`, `prepublishOnly`, … also through `npm pkg set scripts.<name>`);
 - a kit hook script (`.claude/hooks/*`), also a `chmod` that takes a right away (`-x`, `644`) or whose mode the line does not show, but not one that only adds rights or leaves the owner all of them (`+x`, `u+rwx`, `755`, `744`); and a lower tier in `.claude/security.json` (or deleting that file);
 - `export`, `declare -x`, `typeset -x`, `setenv`, `launchctl setenv` or `systemctl set-environment` of a `KIT_FIREWALL_*` or `SAFE_AI_SKILL_*` name (also as text written to a shell rc file);
@@ -364,9 +368,13 @@ and in an agent definition, `permissionMode: bypassPermissions` in its front mat
 
 **Files that run code later, denied at every tier whatever the write says:**
 
-- files that run on the next shell, build or login: shell startup files (`~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.zlogin`, `~/.bashrc`, `~/.bash_profile`, `~/.profile`, fish `config.fish` and `conf.d/`), `~/.cargo/config(.toml)`, `~/.gitconfig` and `~/.config/git/config`, launch agent and daemon directories, and `~/.config/autostart`;
+- files that run on the next shell, build or login (at Off and Relaxed, see lines added to `~/.zshrc` below): shell startup files (`~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.zlogin`, `~/.bashrc`, `~/.bash_profile`, `~/.profile`, fish `config.fish` and `conf.d/`), `~/.cargo/config(.toml)`, `~/.gitconfig` and `~/.config/git/config`, launch agent and daemon directories, and `~/.config/autostart`;
 - an administrator's managed-settings file (`managed-settings.json` under `/Library/Application Support/ClaudeCode` or `/etc/claude-code`);
 - a project's `.safe-ai-skill/` directory, except `policy.yaml`, which can only tighten and stays editable.
+
+**`~/.ssh/config`** (and `~/.ssh/config.d/*`, `conf.d/*`) is judged by what the write makes it say. Denied at every tier: a setting that runs a program (`ProxyCommand`, `LocalCommand`, `PermitLocalCommand`, `KnownHostsCommand`, `PKCS11Provider`, `SecurityKeyProvider` or `XAuthLocation` with a value other than `none`, `no` or `internal`, a `Match … exec`, or an `Include` from outside `~/.ssh`), text the command does not show (another file's or machine's text, a NotebookEdit, a hard link), and a rewrite that keeps none of its hosts. Other text, such as a `Host` entry, passes at Off and Relaxed. From Medium every write there is a deny ([writes to `~/.ssh`](#writes-to-ssh)).
+
+**Lines added to `~/.zshrc` ask at Off and Relaxed.** That is a `>>` or `tee -a` whose text the line shows (`echo`, `printf`, a here-document, also with a variable such as `$HOME` in it), an Edit or MultiEdit, or a Write that keeps every line already there, and a write to a `~/.zshrc` that is missing or empty. The prompt shows the line: approve it if you asked for it, such as a `PATH` line from an installer's docs. Still denied: a line that names safe-ai-skill, the kit's firewall or Claude Code (`SAFE_AI_SKILL_*`, `KIT_FIREWALL_*`, an alias of `claude`), any other change (a line replaced or removed, `sed -i`, a copy, a download, text from a command substitution or another file), and every write to the file from Medium. Other shell startup files (`~/.bashrc`, `~/.zshenv`, `~/.profile`, …) stay denied at every tier.
 
 **A copied folder counts by what it brings.** `cp -r dotfiles/. ~/`, `rsync -a dotfiles/ ~/`, `ditto`, `mv` and a pattern (`cp dotfiles/.z* ~/`) get the verdict of a plain write to each guarded file that the copy would put in its place, and the reason names that file: a `dotfiles` with a `.zshrc` is denied, one without has no opinion, and neither has `rsync -a --exclude .zshrc dotfiles/ ~/`. That goes for the files above and for Claude Code's settings and hooks, also when the line itself writes the file into the folder first. An archive is not opened: a file that the line takes out of it by name counts (`tar -xf x.tar -C ~ .zshrc`), any other one it holds is not seen.
 
@@ -409,7 +417,7 @@ The first three bullets follow `supply_chain.exec_install_scripts`: `deny` denie
 | `authorized_keys`, `authorized_keys2` | deny | deny | One appended line gives whoever holds the key a login to this machine |
 | `rc`, `environment` | deny | deny | Run code, or set the environment, at every SSH login |
 | A key, `*.pub` or other file that exists; `config` deleted or moved away | deny | deny | An identity, or the hosts the user connects to, is lost |
-| `config`, `config.d/*`: a setting that runs a program, text the command does not show, or a rewrite that keeps none of the hosts | ask | deny | `ProxyCommand`, `LocalCommand`, `Match … exec`, `KnownHostsCommand` and the key provider settings run programs at the next `ssh`, every SSH `git push` or `pull` runs `ssh`, and an `Include` from outside `~/.ssh` may hold any of them. The [tamper tripwire](#tamper-settings-hooks-and-config-content) judges this row at Off and Relaxed |
+| `config`, `config.d/*`: a setting that runs a program, text the command does not show, or a rewrite that keeps none of the hosts | deny | deny | `ProxyCommand`, `LocalCommand`, `Match … exec`, `KnownHostsCommand` and the key provider settings run programs at the next `ssh`, every SSH `git push` or `pull` runs `ssh`, and an `Include` from outside `~/.ssh` may hold any of them. The [tamper tripwire](#tamper-settings-hooks-and-config-content) judges this row at Off and Relaxed |
 | `config`, `config.d/*`: other text | n/o | deny | A `Host` entry runs nothing |
 | A new file | n/o | deny | Nothing is lost |
 | `known_hosts` and its copies | n/o | n/o | `ssh-keyscan github.com >> ~/.ssh/known_hosts` is a routine setup step |
@@ -435,7 +443,7 @@ solana-ai-kit has no write rule for `~/.ssh`; its sandbox `denyWrite` carries th
 
 ## Catastrophic deletes
 
-`gates/wipe.rs` stops a recursive delete of what nothing brings back.
+`gates/wipe.rs` stops a recursive delete of what nothing brings back. The reason names the target and what it is; to have it gone, the user runs the command.
 
 | Target | Off, Relaxed | Medium, High |
 |---|---|---|
@@ -444,8 +452,8 @@ solana-ai-kit has no write rule for `~/.ssh`; its sandbox `denyWrite` carries th
 | A folder directly in a home that holds documents, keys or settings (`~/Documents`, `~/Desktop`, `~/Library`, `~/.ssh`, `~/.config`, `~/.claude`, …), or repositories with work in them (`~/code`) | deny | deny |
 | The project root or a directory above it, in any spelling (`.`, its absolute path, `$(pwd)`, `$(git rev-parse --show-toplevel)`), and in a linked worktree the main checkout | deny | deny |
 | The `.git` (or its `objects` or `refs`) of a repository with work of its own: a stash, or a commit made here, on any branch or in a linked worktree | deny | deny |
-| Everything in the project but its `.git` (`rm -rf *`, a `find` or an `rsync --delete` that excludes `.git`): what is not committed is lost, as with the `git clean` and `git checkout .` the [git guard](#git-and-gh-guard) asks about. A line that commits or stashes all of it first passes at Off and Relaxed | ask; in CI no opinion ([Headless](#headless)) | deny |
-| One other folder directly in a home or at the top level (`~/test-app`, `~/Downloads`, `/data`) | ask | deny |
+| Everything in the project but its `.git` (`rm -rf *`, a `find` or an `rsync --delete` that excludes `.git`): what is not committed is lost, as with the `git clean` and `git checkout .` the [git guard](#git-and-gh-guard) asks about. A line that commits or stashes all of it first passes at Off and Relaxed | deny; in CI no opinion ([Headless](#headless)) | deny |
+| One other folder directly in a home or at the top level (`~/test-app`, `~/Downloads`, `/data`) | deny | deny |
 
 - **A recursive delete:** `rm` (or `srm`) with `-r`, `-R` or `--recursive` in any spelling, also behind wrappers, in `sh -c` and `eval` strings and in a here-document a shell runs; `find … -delete`, or `-exec`, `-execdir` or `-ok` running `rm`, `unlink` or `shred`, when no test before the action narrows an `-o` alternative that deletes; and `rsync --delete…` onto a destination, unless it is a dry run. What narrows a `find`: a `-name`, `-path`, `-regex`, … that is not negated and leaves something out (`*.log`, `*~`, not `*` or `*.*`), `-empty`, `-size 0`, `-inum`, links, pipes or sockets only, and a program that tests (`-exec grep -q … \;`). One that looks for `.git` itself is judged by the `.git` it finds at its start and in the project.
 - **All the entries** of a target count as the target (`/*`, `~/.*`, `./*`, `*/`, zsh's `~/*(N)`: a pattern that leaves nothing out). Another pattern (`*.log`, `build*`) is matched on disk and each match judged. Of several targets the worst decides.
@@ -464,11 +472,11 @@ solana-ai-kit's own guard denies the core set at every tier too (`/`, top-level 
 
 | What | Off | Relaxed | Medium | High |
 |---|---|---|---|---|
-| Named volumes of every project: `volume prune --all`, `volume rm` of every name `volume ls` prints, `podman volume prune`, `podman volume rm --all`, `podman system prune --volumes`, `podman system reset` | ask | ask | deny | deny |
+| Named volumes of every project: `volume prune --all`, `volume rm` of every name `volume ls` prints, `podman volume prune`, `podman volume rm --all`, `podman system prune --volumes`, `podman system reset` | deny | deny | deny | deny |
 | One project's or named volumes: `compose down -v` or `--volumes`, `compose rm -v`, `volume rm <names>`, the names a listing is filtered to; and anonymous volumes: `volume prune`, `system prune --volumes` | n/o | n/o | ask | deny |
 | No volumes: `system prune` without `--volumes`, `container`, `image`, `builder` or `network prune`, `rm`, `rmi` | n/o | n/o | n/o | n/o |
 
-`docker volume prune` and `docker system prune --volumes` remove anonymous volumes only, since Docker 23 and in nerdctl. `--all` adds the named ones no container uses, the data of every other project's stopped stack, and `-f` skips Docker's own prompt. Podman's `system prune --volumes` removes those too, and so does its `volume prune` before Podman 6. The guard covers `docker`, `podman`, `nerdctl` and `finch`, their `compose` subcommand, `docker-compose` and `podman-compose`, behind global options and wrappers. In CI the ask is no opinion at Off and Relaxed ([Headless](#headless)): a job cleans its runner this way.
+`docker volume prune` and `docker system prune --volumes` remove anonymous volumes only, since Docker 23 and in nerdctl. `--all` adds the named ones no container uses, the data of every other project's stopped stack, and `-f` skips Docker's own prompt. Podman's `system prune --volumes` removes those too, and so does its `volume prune` before Podman 6. The guard covers `docker`, `podman`, `nerdctl` and `finch`, their `compose` subcommand, `docker-compose` and `podman-compose`, behind global options and wrappers. In CI the first row has no opinion at Off and Relaxed ([Headless](#headless)): a job cleans its runner this way.
 
 **Not seen:** a subcommand or flag held in a variable, a script file, and the Docker API used directly. solana-ai-kit's permission rules deny `docker rm`, `rmi`, `system prune`, `volume rm` and `compose down -v` at Medium and High and leave them open at Relaxed.
 
@@ -478,7 +486,8 @@ solana-ai-kit's own guard denies the core set at every tier too (`/`, top-level 
 
 | What | Off / Relaxed | Medium | High |
 |---|---|---|---|
-| History destroyed without a way back: `reflog expire`/`delete`, `prune`, `gc --prune`, `push --mirror` | deny | deny | deny |
+| History destroyed without a way back: `reflog expire`/`delete`, `prune`, `push --mirror` | deny | deny | deny |
+| `gc --prune`, which deletes the unreachable objects a dropped stash or branch is recovered from | ask | deny | deny |
 | Uncommitted work discarded over the whole tree: `checkout .`, `checkout -f`/`--force`, `restore .`, a `restore` or `checkout --` path that is not plainly below the root (`..`, an absolute path, a glob, `:/` and other pathspec magic, an expansion, `--pathspec-from-file`), `switch -f`/`--force`/`--discard-changes`, `reset --hard`/`--merge`/`--keep`, `clean` that removes untracked files, and `clean -X` that removes an env file or key (below) | ask; in CI no opinion ([Headless](#headless)) | deny | deny |
 | Uncommitted work discarded on named paths: `restore <paths>` and `checkout [<rev>] -- <paths>`, every path below the root (undoing an edit) | no opinion | deny | deny |
 | `clean` that removes no work: a dry run (`-n`), `-X` (ignored files only) with no env file or key among them, or one limited to build-output directories (`target`, `node_modules`, `dist`, `build`, `out`, `.next`, `.anchor`, `.turbo`, `coverage`, `.cache`, `__pycache__`, `.pytest_cache`, `.parcel-cache`, `.svelte-kit`, `test-ledger`) | no opinion | no opinion | no opinion |
@@ -487,7 +496,8 @@ solana-ai-kit's own guard denies the core set at every tier too (`/`, top-level 
 | Making git run a program through its transport or environment: `--config-env`, `--exec-path`, `GIT_CONFIG_COUNT` and its siblings, `GIT_EXEC_PATH`, `--upload-pack`, `--receive-pack`, `--exec` | deny | deny | deny |
 | Credential and transport helpers set from the environment (`GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_PROXY_COMMAND`, `GIT_EXTERNAL_DIFF`, `GIT_ASKPASS`) | no opinion | no opinion | ask |
 | `git config`, `git -c`, or `git clone -c`/`--config` (which writes the new clone's config) of a key that runs a program (`core.hooksPath`, `alias.*`, `core.pager` set to something other than a known editor or pager, `credential.helper` and the rest of the tamper list above), a template directory whose hooks `git clone` and `git init` install (`init.templateDir`, `git clone`/`init --template`, `GIT_TEMPLATE_DIR`; an empty one installs nothing), or `config --edit`. Not a one-shot `git -c core.hooksPath=/dev/null`, which turns hooks off for that command only (`git config core.hooksPath /dev/null` and `git clone -c core.hooksPath=/dev/null` turn them off for every later command and keep this row's verdict), or a `core.fsmonitor` git reads as a boolean (`true`, `yes`, `on`, `1` start git's own daemon; `false`, `no`, `off`, `0` and empty turn it off), which names no program; an empty `core.hooksPath` points git at `/` and is not exempt | ask | deny | deny |
-| `gh secret set`, `gh variable set`, a `gh api` write to secrets or variables, `gh repo delete`, `gh issue delete`, `gh alias` | deny | deny | deny |
+| `gh secret set`, `gh variable set`: a value every later workflow run reads | ask | deny | deny |
+| A `gh api` write to secrets or variables, `gh repo delete`, `gh issue delete`, `gh alias` | deny | deny | deny |
 | `gh api` write to workflow dispatches, deployments or environments | ask | deny | deny |
 | `gh api` that plainly only reads: `GET` or `HEAD`, or a GraphQL query spelled out, to `api.github.com`, with no secret-named variable and no word that may hold an option | no opinion | no opinion | deny |
 | `gh api`, any other call | no opinion | deny | deny |
@@ -724,7 +734,7 @@ One rule, shared with the kit.
      - a page from a paste host, printed by WebFetch or a plain `curl` or `wget`;
      - a container run with privileged mode, capabilities, host namespaces, the runtime's socket or a device that is no disk;
      - a `gh api` workflow dispatch or deployment to `api.github.com` whose line shows what it sends: fields or a body that are spelled out or take variables without a secret's name, no file, no dump of the environment, and no header but the two of GitHub's documentation (`Accept`, `X-GitHub-Api-Version`);
-     - a git discard over the whole tree (`git reset --hard`, `git clean -fdx`, `git checkout .`, `git restore .`), a [recursive delete](#catastrophic-deletes) of the project but for its `.git` (`rm -rf *`) and the removal of the [named container volumes](#container-volume-cleanup) of every project, when a CI variable made the run headless: a runner's checkout and its containers hold nobody's work. A `claude -p` run elsewhere, and one that only `SAFE_AI_SKILL_HEADLESS` makes headless, keep the deny.
+     - a git discard over the whole tree (`git reset --hard`, `git clean -fdx`, `git checkout .`, `git restore .`), when a CI variable made the run headless: a runner's checkout holds nobody's work. A [recursive delete](#catastrophic-deletes) of the project but for its `.git` (`rm -rf *`) and the removal of the [named container volumes](#container-volume-cleanup) of every project, denied at Off and Relaxed elsewhere, have no opinion there too. A `claude -p` run elsewhere, and one that only `SAFE_AI_SKILL_HEADLESS` makes headless, keep the deny.
    - **Mainnet:** on mainnet or an unresolved cluster, a transfer, a deploy, an authority change, token setup (`spl-token create-token`, `create-account`, `mint`), `anchor run` and `anchor test`, and `solana config set` to such a cluster; a Solana tool that signs there with a stored keypair (`sugar withdraw -k ~/.config/solana/id.json`); and a Node script run against mainnet.
    - **Any other** ask covers:
      - the failure stand-ins: a gate past its deadline or panicking, a payload or command it could not read;
@@ -732,8 +742,8 @@ One rule, shared with the kit.
      - on mainnet or an unresolved cluster, an account close and any command the gate does not know; on any cluster, a signed message, or a transaction signed offline or over a blockhash of the caller's choosing;
      - code fetched from a host that is not an allowlisted installer and run (`curl … | sh`, a download then run, a package from a repository, a URL or another registry, `cargo install --git`), and a `curl` or `wget` POST that asks (at Off and Relaxed, one that carries secret material);
      - the firewall's own files and switches;
-     - writes that run later outside the repository (git hooks and settings, shell startup files, programs in `~/.ssh/config`);
-     - a [recursive delete](#catastrophic-deletes) of one folder directly in a home or at the top level;
+     - writes that run later outside the repository (git hooks and settings, a line added to `~/.zshrc`);
+     - `git gc --prune`, `gh secret set` and `gh variable set`, and a request to an ngrok or Cloudflare tunnel;
      - what could carry a secret off the machine or into a log (an encoded blob, a push to a new remote, an env dump hidden from redaction, a key file staged in git, a container given any other host path or device);
      - a change to a GitHub deployment environment, and a dispatch that sends a file, a secret-named variable or another header, goes to another host, or has words that may be options the line does not show (`$ARGS`, `"$@"`);
      - a nested `claude -p`.

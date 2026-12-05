@@ -449,6 +449,44 @@ fn reasons_are_one_sentence_ending_in_a_remedy() {
     }
 }
 
+/// What was asked about before is refused at Relaxed, and the reason says what and why.
+#[test]
+fn refusals_at_relaxed_say_what_they_refuse_and_why() {
+    let world = World::new();
+    let all: Vec<Value> = FIXTURES.iter().flat_map(|(_, text)| rows(text)).collect();
+    for (id, needles) in [
+        (
+            "F01-old-folder-in-home",
+            &[
+                "`~/test-app`",
+                "a folder directly in the home directory",
+                "nothing brings back",
+            ][..],
+        ),
+        ("G01-star-at-root", &["`*`", "not committed"]),
+        (
+            "S04-write-config-proxycommand",
+            &["ProxyCommand", "run a program"],
+        ),
+        ("B04-cp-unseen-config", &["does not show", "run a program"]),
+        ("S30-write-config-dropping-hosts", &["none of the hosts"]),
+        (
+            "V04-volume-prune-all",
+            &["`docker volume prune --all`", "every project"],
+        ),
+    ] {
+        let row = all.iter().find(|r| r["id"] == id).unwrap();
+        match world.decide(row, Tier::Relaxed, Run::Interactive) {
+            Decision::Deny { reason } => {
+                for needle in needles {
+                    assert!(reason.contains(needle), "{id}: {needle:?} in {reason}");
+                }
+            }
+            other => panic!("{id}: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn other_fixtures_wanting_none_stay_silent() {
     let world = World::new();

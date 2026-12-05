@@ -158,6 +158,31 @@ Observed on 2026-10-26 (re-check; the settings drift):
 - npm-e2e.yml's scheduled run skips while the manifest version has no GitHub Release; it only
   proves the install path again once the release is published.
 
+## CI
+
+`ci.yml` runs in one of two tiers; its `Plan` job says which.
+
+- **Full:** a push to `main`, a PR into `main`, a PR labelled `full-ci` (from its next push), or
+  a manual run from the Actions tab. Everything: the test-hooks suite on macOS and Linux, the
+  default build's suite on Linux and Windows, the cross and musl builds, binary versions, the
+  macOS shim. Every check that `main` requires is in it, under the name the ruleset knows; rename
+  one of those jobs and every merge waits until the ruleset names the new one. A release needs a
+  green full run.
+- **Quick:** a PR into any other branch. Linux runs the whole test-hooks suite in four shards, and
+  the default build's doctests and npm smoke. macOS runs one job without the verdict matrices that
+  read commands the same way on every system (nextest profile `pr-mac`). Windows runs the unit
+  tests and the gate smoke. The release-only jobs wait for the full run. The jobs that run in both
+  tiers report as `Quick tests / …` here, so a quick run never counts for `main`'s required checks:
+  a PR retargeted to `main` needs a push or a manual run before it can merge.
+
+So work on a branch of its own, where each push gets the quick run, and open the PR into `main`
+when it's ready.
+
+Some checks stay out of CI and are run by hand before a release: live Claude Code sessions (they
+cost money and need an account), replays of real session transcripts (they hold private data),
+trials with real tools that change the machine (another Solana or Anchor version), and long fuzzing
+runs.
+
 ## Bumping the toolchain
 
 `RUST_TOOLCHAIN` is pinned at the top of both `release.yml` and `ci.yml`. Change both in the same

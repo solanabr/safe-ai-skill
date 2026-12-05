@@ -5,7 +5,8 @@
 //! | `authorized_keys`, `authorized_keys2`: one appended line grants whoever holds the key a login | deny | deny |
 //! | `rc`, `environment`: run code, or set the environment, at every SSH login | deny | deny |
 //! | An existing key, `*.pub` or other file, and `config` removed or moved away: an identity lost | deny | deny |
-//! | The text of `config` and `config.d/*` | by the programs it sets ([`crate::gates::tamper`]) | deny |
+//! | The text of `config` and `config.d/*` that sets a program, text the command does not show, a rewrite that keeps none of its hosts ([`crate::gates::tamper`]) | deny | deny |
+//! | Other text of `config` and `config.d/*` | no opinion | deny |
 //! | A new file: a key made there, a copy | no opinion | deny |
 //!
 //! `known_hosts` and its copies stay open: `ssh-keyscan host >> ~/.ssh/known_hosts` is a routine

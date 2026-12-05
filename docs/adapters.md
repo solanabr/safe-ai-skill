@@ -189,8 +189,9 @@ and of your passwd home:
   `SAFE_AI_SKILL_*`, `KIT_FIREWALL_*`, `CODEX_HOME` or `OPENCODE_CONFIG*` is denied, through
   file tools, patches and the shell, and so is a copy, move, link or download onto one (its
   content can't be seen). **Since the full-coverage work, the tamper gate (`gate-tamper` and
-  `gate-bash-secrets`) also denies every agent write to these rc files, an alias or prompt edit
-  included, at every tier**, because they run code on the next shell. This guard's finer
+  `gate-bash-secrets`) also stops every agent write to these rc files, an alias or prompt edit
+  included, at every tier**, because they run code on the next shell: a line added to `~/.zshrc`
+  asks at Off and Relaxed, which these clients turn into a deny. This guard's finer
   PATH-and-variable rule therefore only decides which reason text you see; edit these files
   yourself.
 

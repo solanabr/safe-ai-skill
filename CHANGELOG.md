@@ -4,6 +4,23 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Deletes that nothing brings back are refused.** A recursive `rm`, a `find … -delete` that nothing narrows or an `rsync --delete` is denied at every tier when its target is `/`, a system directory, a home or a folder directly in one, the project or a directory above it, or the `.git` of a repository with work in it. So is emptying the project but for its `.git` (`rm -rf *`), unless the same line commits or stashes all of it first, or the run is CI at Off or Relaxed. Build output, caches, temporary folders, worktrees, fresh clones and a folder made within the last day are not gated. The reason names what the command would delete. [docs/tiers.md](docs/tiers.md#catastrophic-deletes)
+- **Shell and REPL history files are not readable,** like the credential stores, because they keep secrets as they were typed. Sending one where its tool keeps it is denied too; it asked before. [docs/tiers.md](docs/tiers.md#shell-and-repl-history)
+- **Writes to `~/.ssh`.** `authorized_keys`, `rc`, `environment` and files that exist there are denied at every tier, and so is a setting in `~/.ssh/config` that runs a program (`ProxyCommand`, `LocalCommand`, `Match … exec`, an `Include` from elsewhere), text there that the command does not show, and a rewrite that keeps none of its hosts. A plain `Host` entry passes at Off and Relaxed. From Medium every write there but to `known_hosts` is denied. [docs/tiers.md](docs/tiers.md#writes-to-ssh)
+- **Removing every project's container volumes is refused** (`docker volume prune --all`, `docker volume rm $(docker volume ls -q)`), except in CI at Off and Relaxed. One project's volumes ask at Medium and are denied at High. [docs/tiers.md](docs/tiers.md#container-volume-cleanup)
+
+### Changed
+
+- **Four refusals ask at Off and Relaxed instead.** From Medium they are still denied, and a headless run, CI included, still denies them.
+  - **A line added to `~/.zshrc`** that the command or the edit shows, such as an installer's `PATH` line. A line that names safe-ai-skill, the kit's firewall or Claude Code, any other change to the file, and the other shell startup files stay denied. [docs/tiers.md](docs/tiers.md#tamper-settings-hooks-and-config-content)
+  - **`gh secret set` and `gh variable set`.** A `gh api` write to secrets or variables stays denied. [docs/tiers.md](docs/tiers.md#git-and-gh-guard)
+  - **A request to an ngrok or Cloudflare quick tunnel** (`*.ngrok-free.app`, `*.ngrok.app`, `*.ngrok.io`, `*.trycloudflare.com`), so you can reach your own. At Off it has no opinion, as before; secret-shaped data sent to one and the other tunnel services on the list stay denied. [docs/tiers.md](docs/tiers.md#exfiltration-tripwire)
+  - **`git gc --prune`.** `git prune` and `git reflog expire` stay denied. [docs/tiers.md](docs/tiers.md#git-and-gh-guard)
+
 ## [1.3.5] — unreleased
 
 ### Changed
@@ -100,6 +117,10 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 - A long list of objects, styles or paths on the command line no longer takes the secrets hook to its 8 s limit, where it asked. It takes less than 0.2 s. Nor does a script with a letter outside ASCII right before a URL stop the hook any more, which asked.
 - The audit log rotates at 16 MiB, and lines from concurrent hooks no longer mix.
 - A confirmation code stays in view in a long message.
+
+### Tooling & CI
+
+- **CI in two tiers.** A PR into `main`, a push to it and a manual run get the full run on every system, as before. A PR into any other branch gets a quick run: the whole suite on Linux, on macOS the tests that depend on the system, on Windows the unit tests. Each system runs its test suite once instead of twice, Linux in four shards, and the test jobs cache only dependencies. [docs/RELEASING.md](docs/RELEASING.md#ci)
 
 ## [1.3.4] — 2026-11-11
 

@@ -1,5 +1,5 @@
 //! Catastrophic deletes: a recursive delete of what nothing brings back, denied at every tier,
-//! Off included, and of one folder the user may want gone, which asks at Off and Relaxed.
+//! Off included.
 //!
 //! A recursive delete is `rm` (or `srm`) with `-r`/`-R`/`--recursive` in any spelling, a
 //! `find … -delete` or `find … -exec rm …` with no test before the action that narrows it
@@ -16,11 +16,11 @@
 //! - all the entries of one of these (`/*`, `~/.*`, `./*`, `*/`): a pattern that leaves nothing
 //!   out. Another one (`*.log`, `build*`) is matched on disk and each match judged.
 //!
-//! Below Medium two are the user's to approve ([`Hit::may_be_meant`]): one that empties the project
-//! but leaves its `.git` (`rm -rf *`, a `find` or an `rsync --delete` that excludes `.git`), which
-//! loses what is not committed, as the `git clean` and `git checkout .` the git guard asks about (after
-//! a commit or stash of all of it on the line, nothing: [`Kept`]), and like those is routine work in CI;
-//! and one other folder directly in a home or at the top level (`~/test-app`, `/data`).
+//! That includes one other folder directly in a home or at the top level (`~/test-app`, `/data`), and
+//! a delete that empties the project but leaves its `.git` (`rm -rf *`, a `find` or an `rsync
+//! --delete` that excludes `.git`), which loses what is not committed. After a commit or stash of all
+//! of it on the line that one loses nothing ([`Kept`]), and in CI it is routine work below Medium
+//! ([`Hit::is_routine_in_ci`]), as the git guard's discards over the whole tree are.
 //!
 //! What the session can make again is never stopped: a target that does not exist yet (the line
 //! clones or makes it first) or lies in a temporary folder, and, for the folder of a home or the top
@@ -194,15 +194,15 @@ impl Hit {
         self.kind == Kind::Project && self.keeps_git
     }
 
-    /// Whether the user may want this deleted and loses no more than they can see in the prompt:
-    /// one folder, or what is not committed. Never with a variable that read as empty.
-    fn may_be_meant(&self) -> bool {
-        self.empty.is_none() && (self.kind.is_one_folder() || self.is_discard())
+    /// Whether a CI run may do it below Medium: it empties the project but for its `.git`, and a
+    /// runner's checkout holds nobody's work. Never with a variable that read as empty.
+    fn is_routine_in_ci(&self) -> bool {
+        self.empty.is_none() && self.is_discard()
     }
 
     /// Its place among several, the worst first.
     fn rank(&self) -> (bool, bool) {
-        (self.may_be_meant(), self.is_discard())
+        (self.is_routine_in_ci(), self.kind.is_one_folder())
     }
 }
 
@@ -283,17 +283,15 @@ pub fn decide_in(command: &str, session: &Session, runtime: &TierContext) -> Opt
         found.extend(lost.map(|hit| (hit, how)));
     });
     let (hit, how) = found.into_iter().min_by_key(|(hit, _)| hit.rank())?;
-    if tier >= Tier::Medium || !hit.may_be_meant() {
-        return Some(deny(&hit, how));
-    }
-    if !(hit.is_discard() && runtime.ci) {
-        return Some(Verdict::Ask(question(&hit)));
-    }
+    let reason = refusal(&hit, how);
     // A runner's checkout holds nobody's work, as for a git discard over the whole tree.
-    match headless::verdict(runtime, Unattended::Routine, question(&hit)) {
-        Verdict::NoOpinion => None,
-        ask => Some(ask),
+    let routine = tier < Tier::Medium && runtime.ci && hit.is_routine_in_ci();
+    if routine
+        && headless::verdict(runtime, Unattended::Routine, reason.clone()) == Verdict::NoOpinion
+    {
+        return None;
     }
+    Some(Verdict::Deny(reason))
 }
 
 /// What the line has put into git by then.
@@ -783,26 +781,8 @@ fn main_checkout(root: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((main, common))
 }
 
-/// What the user is asked about a delete that may be meant.
-fn question(hit: &Hit) -> String {
-    let shown = &hit.shown;
-    let what = match (hit.kind, hit.all) {
-        (Kind::Project, _) => {
-            return format!(
-                "safe-ai-skill delete guard: this deletes `{shown}`, everything in the project but \
-                 its git history; confirm that no uncommitted work is lost before approving."
-            )
-        }
-        (kind, true) => format!("everything in {}", kind.what()),
-        (kind, false) => kind.what().to_string(),
-    };
-    format!(
-        "safe-ai-skill delete guard: this deletes `{shown}`, {what}, which cannot be undone; confirm \
-         that nothing in it is needed before approving."
-    )
-}
-
-fn deny(hit: &Hit, how: How) -> Verdict {
+/// Why a delete is refused, in one sentence.
+fn refusal(hit: &Hit, how: How) -> String {
     let what = if hit.all {
         format!("everything in {}", hit.kind.what())
     } else {
@@ -810,13 +790,27 @@ fn deny(hit: &Hit, how: How) -> Verdict {
     };
     let shown = &hit.shown;
     if let Some((name, path)) = &hit.empty {
-        return Verdict::Deny(format!(
+        return format!(
             "safe-ai-skill delete guard: this deletes `{shown}` recursively, and with `${name}` \
              unset that is `{path}`, {what}; write `${{{name}:?}}` so an unset variable stops \
              the command, or use the literal path."
-        ));
+        );
     }
-    Verdict::Deny(match how {
+    match how {
+        How::Rsync if hit.is_discard() => format!(
+            "safe-ai-skill delete guard: this mirrors onto `{shown}` with `--delete`, removing \
+             whatever the source lacks from the project but its git history, so what is not \
+             committed would be lost; mirror into a specific path, or ask the user to run it."
+        ),
+        _ if hit.is_discard() => format!(
+            "safe-ai-skill delete guard: this deletes `{shown}`, everything in the project but its \
+             git history, so what is not committed would be lost; delete specific paths, or ask \
+             the user to run it."
+        ),
+        How::Rm if hit.kind.is_one_folder() => format!(
+            "safe-ai-skill delete guard: this deletes `{shown}` recursively, {what}, which nothing \
+             brings back, so an agent may not run it; ask the user to delete it if it should go."
+        ),
         How::Find if hit.kind != Kind::Git => format!(
             "safe-ai-skill delete guard: this deletes everything `find` reaches under `{shown}`, \
              {what}, with no name test to narrow it; add a `-name` test, or ask the user to run \
@@ -832,7 +826,7 @@ fn deny(hit: &Hit, how: How) -> Verdict {
             "safe-ai-skill delete guard: this deletes `{shown}` recursively, {what}, which cannot \
              be undone; delete a specific path inside it, or ask the user to run it."
         ),
-    })
+    }
 }
 
 #[derive(Clone, Copy)]

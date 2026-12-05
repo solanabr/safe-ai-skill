@@ -34,8 +34,10 @@
 //!   `rustc-wrapper`, `rustdoc`, a credential provider, a program-valued `[env]` entry) asks,
 //!   a deny from Medium; the rest of it (aliases, `build.target`) is open, and the user's own
 //!   `~/.cargo/config*` stays a file that runs code later. The user's `~/.ssh/config` and
-//!   `~/.ssh/config.d/*` ask the same way when the write adds a setting that runs a program
-//!   ([`sshdir::programs`]). A Bash write whose text the command line does not show (`sed -i`,
+//!   `~/.ssh/config.d/*` are denied at every tier when the write adds a setting that runs a
+//!   program ([`sshdir::programs`]), keeps none of its hosts, or holds text the command line does
+//!   not show; other text in them is open below Medium. A Bash write whose text the command line
+//!   does not show (`sed -i`,
 //!   `cp` from an unreadable file, a download saved by `curl`, `wget`, `aria2c`, `scp` or
 //!   `rsync`, `python -c`) asks.
 //!
@@ -2950,7 +2952,8 @@ fn classify_path(path: &Path, homes: &ConfigHomes) -> Option<Guarded> {
 
 /// A path the kit Edit-denies whatever the write makes it say: code that runs on the next
 /// ordinary command (`DENY_CODE_ON_NEXT_BUILD`), an administrator's managed settings and, at
-/// High, Claude Code's user-scope policy surface (`DENY_SELF_PROTECTION`).
+/// High, Claude Code's user-scope policy surface (`DENY_SELF_PROTECTION`). Below Medium a write to
+/// a file in [`RC_ADDITIONS`] that only adds lines the call shows asks instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Surface {
     NextBuild,
@@ -3021,6 +3024,11 @@ const NEXT_BUILD_FILES: &[&str] = &[
     ".profile",
     ".config/fish/config.fish",
 ];
+
+/// Shell startup files where a line added asks below Medium instead of being denied
+/// (home-relative, lowercase): a `PATH` line an installer's docs give, an alias. A line naming the
+/// guards ([`names_guards`]) stays denied, and so does any other change to the file.
+const RC_ADDITIONS: &[&str] = &[".zshrc"];
 
 /// Home-relative directories whose contents run at login or on a shell start (lowercase).
 const NEXT_BUILD_DIRS: &[&str] = &[
@@ -3221,6 +3229,114 @@ fn surface_verdict(s: Surface, touch: &Touch, tier: Tier) -> Option<Verdict> {
     })
 }
 
+/// Whether `path` is a file of [`RC_ADDITIONS`] in the home.
+fn rc_file(path: &Path, homes: &ConfigHomes) -> bool {
+    let norm = normalize_path(&path.to_string_lossy());
+    let rel = homes.home.as_deref().and_then(|h| rel_to(&norm, h));
+    rel.is_some_and(|rel| RC_ADDITIONS.contains(&rel))
+}
+
+/// The lines `after` adds to `before`, when it keeps each line of `before` in order; `None` when
+/// it changes or removes one.
+fn added_lines(before: &str, after: &str) -> Option<String> {
+    let mut kept = before.lines().peekable();
+    let mut added = Vec::new();
+    for line in after.lines() {
+        if kept.peek() == Some(&line) {
+            kept.next();
+        } else {
+            added.push(line);
+        }
+    }
+    kept.peek().is_none().then(|| added.join("\n"))
+}
+
+/// Whether `text` names safe-ai-skill, the kit's firewall or Claude Code: a line of a shell
+/// startup file that does may change how they start, or turn them off.
+fn names_guards(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let names = ["safe_ai_skill", "safe-ai-skill", "kit_firewall", "claude"];
+    names.iter().any(|n| lower.contains(n))
+}
+
+/// The verdict below Medium on what a write adds to a file of [`RC_ADDITIONS`]: `None` when it
+/// changes the file other than by adding text the call shows.
+fn rc_verdict(added: Option<&str>, shown: &str) -> Verdict {
+    match added {
+        None => Verdict::Deny(format!(
+            "safe-ai-skill tamper tripwire: this changes `{shown}`, which every new shell runs, \
+             other than by adding lines the command shows, so an agent may not make it; add the \
+             lines with `>>` or the Edit tool, or ask the user to make the change."
+        )),
+        Some(text) if names_guards(text) => Verdict::Deny(format!(
+            "safe-ai-skill tamper tripwire: this adds a line to `{shown}` that names safe-ai-skill, \
+             the kit's firewall or Claude Code, which could turn protection off in every new shell, \
+             so an agent may not add it; ask the user to make the change."
+        )),
+        Some(_) => Verdict::Ask(format!(
+            "safe-ai-skill tamper tripwire: this adds to `{shown}`, which every new shell runs, so \
+             the line changes what later commands do; approve only if the user asked for it."
+        )),
+    }
+}
+
+/// The verdict below Medium on a file tool's write to a file of [`RC_ADDITIONS`].
+fn rc_file_write(input: &Value, path: &Path, shown: &str) -> Verdict {
+    let before = match read_old(Some(path)) {
+        Old::Missing => String::new(),
+        Old::Text(text) => text,
+        Old::Unreadable => return rc_verdict(None, shown),
+    };
+    let added = match after_write(input, Some(&before)) {
+        Some(After::Exact(after)) => added_lines(&before, &after),
+        _ => None,
+    };
+    rc_verdict(added.as_deref(), shown)
+}
+
+/// The verdict below Medium on a Bash write to a file of [`RC_ADDITIONS`]: text appended with
+/// `>>` or `tee -a` that the line shows, or written to a file that is empty or missing, is added.
+/// `None` for a touch of anything else.
+fn rc_line_write(
+    touch: &Touch,
+    command: &str,
+    cwd: &Path,
+    homes: &ConfigHomes,
+    tier: Tier,
+) -> Option<Verdict> {
+    let Op::Write(content) = &touch.op else {
+        return None;
+    };
+    // After a `cd` the parser may not be sure of, a path may also be an ordinary file.
+    let (rc, others): (Vec<&PathBuf>, Vec<&PathBuf>) =
+        touch.paths.iter().partition(|path| rc_file(path, homes));
+    let surface = others
+        .iter()
+        .any(|path| surface_of(path, cwd, homes).is_some());
+    if tier >= Tier::Medium || touch.glob || touch.inferred || rc.is_empty() || surface {
+        return None;
+    }
+    let blank = |path: &&PathBuf| match read_old(Some(path)) {
+        Old::Missing => true,
+        Old::Text(text) => text.trim().is_empty(),
+        Old::Unreadable => false,
+    };
+    // Text the line shows but the parser does not spell out: the line without the file's name,
+    // which may hold anything (a home under `claude-profiles`).
+    let line;
+    let added = match content {
+        Content::Appended(text) if touch.appends => Some(&**text),
+        Content::Unknown if touch.appends && !touch.unseen => {
+            line = command.replace(touch.raw.as_str(), "");
+            Some(line.as_str())
+        }
+        Content::Known(text) if rc.iter().all(blank) => Some(&**text),
+        _ => None,
+    };
+    let shown: String = touch.raw.chars().take(160).collect();
+    Some(rc_verdict(added, &shown))
+}
+
 /// A file's current text: absent, readable, or present but unreadable (too large, not text).
 enum Old {
     Missing,
@@ -3337,6 +3453,9 @@ pub fn decide_file_content_at(
         };
         if let Some(s) = surface_of(&path, cwd, homes).filter(|s| s.applies(tier)) {
             let shown: String = raw.chars().take(160).collect();
+            if key == "file_path" && tier < Tier::Medium && rc_file(&path, homes) {
+                return Some(rc_file_write(input, &path, &shown));
+            }
             return Some(Verdict::Deny(s.reason(&shown, true)));
         }
     }
@@ -3353,12 +3472,10 @@ pub fn decide_file_content_at(
 }
 
 /// Files whose ask ([`judge_content`], or a write that cannot be read) is a deny from Medium:
-/// they decide what runs outside any later tool call.
+/// they decide what runs outside any later tool call. The ssh client's config never asks: what
+/// would make it run a program is denied at every tier.
 fn asks_below_medium(kind: Guarded) -> bool {
-    matches!(
-        kind,
-        Guarded::CargoConfig | Guarded::SshConfig | Guarded::Settings
-    )
+    matches!(kind, Guarded::CargoConfig | Guarded::Settings)
 }
 
 /// An ask at `tier` from Medium up as a deny.
@@ -3385,6 +3502,7 @@ pub fn decide_file_content_in(
         return match kind {
             Guarded::GitHooks => Some(Verdict::Ask(git_hook_reason(&shown))),
             Guarded::KitHooks => Some(Verdict::Ask(kit_hook_reason(&shown))),
+            Guarded::SshConfig => Some(Verdict::Deny(ssh_unread_reason(&shown))),
             _ => Some(Verdict::Ask(unreadable_reason(&shown))),
         };
     }
@@ -3403,6 +3521,9 @@ pub fn decide_file_content_in(
     let old = match read_old(Some(&path)) {
         Old::Missing => None,
         Old::Text(text) => Some(text),
+        Old::Unreadable if kind == Guarded::SshConfig => {
+            return Some(Verdict::Deny(ssh_unread_reason(&shown)))
+        }
         Old::Unreadable => return Some(Verdict::Ask(unreadable_reason(&shown))),
     };
     match after_write(input, old.as_deref())? {
@@ -3411,7 +3532,7 @@ pub fn decide_file_content_in(
             let whole = kind == Guarded::SshConfig && input.get("content").is_some();
             judge_content(kind, &shown, old, &new, true).or_else(|| {
                 let lost = whole && sshdir::loses_hosts(old, &new);
-                lost.then(|| Verdict::Ask(ssh_hosts_reason(&shown)))
+                lost.then(|| Verdict::Deny(ssh_hosts_reason(&shown)))
             })
         }
         After::Fragment { old, new } => judge_content(kind, &shown, &old, &new, false),
@@ -3462,7 +3583,7 @@ fn judge_content(
             sshdir::programs(after)
                 .into_iter()
                 .find(|k| !had.contains(k))
-                .map(|k| Verdict::Ask(ssh_config_reason(shown, &k)))
+                .map(|k| Verdict::Deny(ssh_config_reason(shown, &k)))
         }
         Guarded::Settings => settings_change(before, after)
             .or_else(|| exact.then(|| breaks_settings(before, after)).flatten())
@@ -3569,16 +3690,32 @@ fn cargo_config_reason(shown: &str, setting: &str) -> String {
 fn ssh_config_reason(shown: &str, setting: &str) -> String {
     let setting: String = setting.chars().take(160).collect();
     format!(
-        "safe-ai-skill tamper tripwire: `{setting}` in `{shown}` makes the next ssh, or git over \
-         ssh, run a program or read settings from elsewhere; ask the user to set it themselves if \
-         it is wanted."
+        "safe-ai-skill ssh guard: `{setting}` in `{shown}` makes the next ssh, or git over ssh, run \
+         a program or read settings from elsewhere, so an agent may not add it; ask the user to set \
+         it themselves if it is wanted."
     )
 }
 
 fn ssh_hosts_reason(shown: &str) -> String {
     format!(
-        "safe-ai-skill tamper tripwire: this replaces `{shown}` and keeps none of the hosts it has; \
-         add to the file with `>>` or the Edit tool, or ask the user to confirm that they can go."
+        "safe-ai-skill ssh guard: this replaces `{shown}` and keeps none of the hosts it has, so an \
+         agent may not make it; add to the file with `>>` or the Edit tool, or ask the user to make \
+         the change."
+    )
+}
+
+fn ssh_unseen_reason(shown: &str) -> String {
+    format!(
+        "safe-ai-skill ssh guard: this writes text the command does not show to `{shown}`, so \
+         safe-ai-skill cannot tell whether it makes ssh run a program; write the text out on the \
+         line or with the Edit tool, or ask the user to make the change."
+    )
+}
+
+fn ssh_unread_reason(shown: &str) -> String {
+    format!(
+        "safe-ai-skill ssh guard: safe-ai-skill cannot read what this write makes `{shown}` say, \
+         so it cannot tell whether ssh would run a program; ask the user to make the change."
     )
 }
 
@@ -4617,6 +4754,8 @@ struct Touch {
     inferred: bool,
     /// The written text may come from outside the line ([`writes_unseen_text`]).
     unseen: bool,
+    /// The write keeps what the file holds: a `>>` alone in its command, or `tee -a`.
+    appends: bool,
 }
 
 /// `raw` with `$NAME` / `${NAME}` replaced from `vars` (the last entry for a name wins); `None`
@@ -5044,6 +5183,9 @@ struct LineTexts {
     stdin: Vec<Stdin>,
     /// Each output redirect's file and text.
     redirects: Vec<(String, Content)>,
+    /// For each of [`Self::redirects`], whether it appends: its command's one output redirect is a
+    /// `>>`.
+    appends: Vec<bool>,
 }
 
 impl LineTexts {
@@ -5083,7 +5225,9 @@ impl LineTexts {
                 [cmd] => emitted(cmd).map(Rc::from),
                 _ => None,
             };
+            let alone = part.output_files.len() == 1;
             for file in part.output_files {
+                out.appends.push(piece.appends && alone);
                 let content = match &printed {
                     Some(text) if piece.appends => Content::Appended(text.clone()),
                     Some(text) => Content::Known(text.clone()),
@@ -5116,6 +5260,7 @@ impl LineTexts {
             out.stdin.clear();
             let unread = |f: &String| (f.clone(), Content::Unknown);
             out.redirects = parsed.output_files.iter().map(unread).collect();
+            out.appends = vec![false; out.redirects.len()];
         }
         out
     }
@@ -5345,11 +5490,13 @@ fn decide_line_writes(
                 op: Op::Write(Content::Unknown),
                 inferred: false,
                 unseen,
+                appends: false,
             });
         }
         for (word, op) in command_touches(&cmd, texts.stdin.get(at).and_then(Stdin::text)) {
             let paths = places.resolve(&word.text, homes);
             let listed = |p: &PathBuf| p.to_string_lossy().contains(['*', '?', '[']);
+            let appends = matches!(op, Op::Write(Content::Appended(_)));
             touches.push(Touch {
                 glob: (word.splits && word.text.contains(['*', '?', '[']))
                     || (word.text.contains('$') && paths.iter().any(listed)),
@@ -5358,10 +5505,11 @@ fn decide_line_writes(
                 op,
                 inferred: false,
                 unseen,
+                appends,
             });
         }
     }
-    for (file, content) in texts.redirects {
+    for ((file, content), appends) in texts.redirects.into_iter().zip(texts.appends) {
         // zsh writes every file a brace group names.
         for file in expand_braces(&file) {
             touches.push(Touch {
@@ -5371,6 +5519,7 @@ fn decide_line_writes(
                 op: Op::Write(content.clone()),
                 inferred: false,
                 unseen,
+                appends,
             });
         }
     }
@@ -5410,6 +5559,7 @@ fn decide_line_writes(
                 op: Op::Write(Content::Unknown),
                 inferred: true,
                 unseen,
+                appends: false,
             });
         }
     }
@@ -5467,6 +5617,7 @@ fn decide_line_writes(
                     op: Op::Write(Content::From(file)),
                     inferred: false,
                     unseen,
+                    appends: false,
                 });
             }
         }
@@ -5479,6 +5630,13 @@ fn decide_line_writes(
     }
     touches.retain(|touch| !touch.paths.is_empty());
     for touch in &touches {
+        if let Some(v) = rc_line_write(touch, command, cwd, homes, tier) {
+            if matches!(v, Verdict::Deny(_)) {
+                return Some(v);
+            }
+            strictest = stricter(strictest, v);
+            continue;
+        }
         for s in surface_targets(touch, &surfaces, cwd, homes) {
             if let Some(v) = surface_verdict(s, touch, tier) {
                 if matches!(v, Verdict::Deny(_)) {
@@ -6425,6 +6583,9 @@ fn judge_bash(
     let shown: String = touch.raw.chars().take(160).collect();
     let unknown_write = || {
         unread.set(true);
+        if kind == Guarded::SshConfig {
+            return Verdict::Deny(ssh_unseen_reason(&shown));
+        }
         Verdict::Ask(format!(
             "safe-ai-skill tamper tripwire: this command rewrites `{shown}` in a way \
              safe-ai-skill cannot read; make the change with the Edit tool, or ask the user to \
@@ -6435,6 +6596,12 @@ fn judge_bash(
         Op::Find(_) => &Op::Delete,
         op => op,
     };
+    if matches!(op, Op::Link) && kind == Guarded::SshConfig {
+        return Some(Verdict::Deny(format!(
+            "safe-ai-skill ssh guard: this hard-links `{shown}`, so it could be rewritten under \
+             another name; ask the user to make the link themselves if it is wanted."
+        )));
+    }
     if matches!(op, Op::Link) {
         return Some(Verdict::Ask(format!(
             "safe-ai-skill tamper tripwire: this hard-links `{shown}`, a file safe-ai-skill \
@@ -6560,7 +6727,7 @@ fn judge_bash(
         verdict = texts
             .first()
             .filter(|after| exact && lost(after))
-            .map(|_| Verdict::Ask(ssh_hosts_reason(&shown)));
+            .map(|_| Verdict::Deny(ssh_hosts_reason(&shown)));
     }
     match verdict {
         Some(Verdict::Deny(_)) => verdict,
@@ -8069,11 +8236,22 @@ mod tests {
             }
         }
         for tier in all {
+            // A line added to `~/.zshrc` asks below Medium.
             for cmd in [
                 "cd $HOME && echo x >> .zshrc",
-                "cd $HOME/.config/fish && echo x >> config.fish",
                 "RC=~/.zshrc; echo x >> \"$RC\"",
                 "RC=\"$HOME/.zshrc\"; echo x >> \"$RC\"",
+            ] {
+                let v = bash(cmd, tier);
+                let want_deny = tier >= Tier::Medium;
+                assert!(
+                    matches!(v, Some(Verdict::Deny(_))) == want_deny
+                        && matches!(v, Some(Verdict::Ask(_) | Verdict::Deny(_))),
+                    "{tier:?}: {cmd}: {v:?}"
+                );
+            }
+            for cmd in [
+                "cd $HOME/.config/fish && echo x >> config.fish",
                 "export RC=$HOME/.bashrc && echo x >> $RC",
                 "D=\"$HOME\"; RC=${D}/.profile; cp /tmp/x $RC",
                 "S=$PWD/.claude; echo '{\"disableAllHooks\": true}' > $S/settings.json",

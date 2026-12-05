@@ -1,7 +1,8 @@
 //! End to end through the built binary, a few cases per gate of `~/.ssh` writes, history reads,
-//! catastrophic deletes and container volume cleanup, run the way `hooks.json` runs
-//! them: Bash through `gate-bash` and `gate-bash-secrets` (strictest wins), the file tools
-//! through `gate-tamper`, Read and Grep through `gate-read`, and one `PermissionRequest`. Each
+//! catastrophic deletes and container volume cleanup, and of the refusals that ask at Off and
+//! Relaxed, run the way `hooks.json` runs them: Bash through `gate-bash` and `gate-bash-secrets`
+//! (strictest wins), the file tools through `gate-tamper`, Read and Grep through `gate-read`,
+//! WebFetch through `gate-webfetch`, and one `PermissionRequest`. Each
 //! case runs at every tier (Off only in a `test-hooks` build), again headless and again in CI, in a
 //! fresh home and project.
 
@@ -35,6 +36,7 @@ impl World {
         std::fs::create_dir_all(home.join("Documents")).unwrap();
         std::fs::write(home.join(".zsh_history"), "export API_KEY=abc\n").unwrap();
         std::fs::write(home.join(".bash_history"), "ls\n").unwrap();
+        std::fs::write(home.join(".zshrc"), "export EDITOR=vim\n").unwrap();
         std::fs::create_dir_all(project.join(".git")).unwrap();
         World {
             home,
@@ -56,6 +58,7 @@ impl World {
         let gates: &[&str] = match tool {
             "Bash" => &["gate-bash", "gate-bash-secrets"],
             "Read" | "Grep" | "Glob" => &["gate-read"],
+            "WebFetch" => &["gate-webfetch"],
             _ => &["gate-tamper"],
         };
         let payload = json!({
@@ -97,7 +100,6 @@ fn cases() -> Vec<(&'static str, Value, [&'static str; 4])> {
     let deny = ["deny"; 4];
     let none = [""; 4];
     let strict = ["", "", "deny", "deny"];
-    let ask = ["ask", "ask", "deny", "deny"];
     vec![
         (
             "Write",
@@ -112,7 +114,7 @@ fn cases() -> Vec<(&'static str, Value, [&'static str; 4])> {
         (
             "Write",
             json!({"file_path": "{HOME}/.ssh/config", "content": "Host a\n  ProxyCommand nc a 22\n"}),
-            ask,
+            deny,
         ),
         (
             "Bash",
@@ -122,7 +124,7 @@ fn cases() -> Vec<(&'static str, Value, [&'static str; 4])> {
         (
             "Bash",
             json!({"command": "printf 'LocalCommand /tmp/x\\n' >> ~/.ssh/config"}),
-            ask,
+            deny,
         ),
         (
             "Bash",
@@ -156,8 +158,8 @@ fn cases() -> Vec<(&'static str, Value, [&'static str; 4])> {
             none,
         ),
         ("Bash", json!({"command": "wc -l *.txt"}), none),
-        ("Bash", json!({"command": "rm -rf *"}), ask),
-        ("Bash", json!({"command": "docker volume prune -af"}), ask),
+        ("Bash", json!({"command": "rm -rf *"}), deny),
+        ("Bash", json!({"command": "docker volume prune -af"}), deny),
         (
             "Bash",
             json!({"command": "docker system prune -af --volumes"}),
@@ -193,6 +195,79 @@ fn every_case_at_every_tier_and_headless() {
                 (Run::Interactive, want),
                 (Run::Headless, headless),
                 (Run::Ci, ci),
+            ] {
+                let got = world.label(tool, &input, *tier, run);
+                if got != want {
+                    failures.push(format!(
+                        "{tool} {input} {} {run:?}: want {want:?}, got {got:?}",
+                        tier.label()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Refusals that ask at Off and Relaxed instead: a line added to `~/.zshrc`, a CI secret or
+/// variable, a request to an ngrok or Cloudflare tunnel (no opinion at Off, where no host is
+/// listed), and `git gc --prune`. Headless and in CI each is a deny.
+fn questions() -> Vec<(&'static str, Value, [&'static str; 4])> {
+    let ask = ["ask", "ask", "deny", "deny"];
+    let listed = ["", "ask", "deny", "deny"];
+    vec![
+        (
+            "Bash",
+            json!({"command": "echo 'export PATH=\"$HOME/.avm/bin:$PATH\"' >> ~/.zshrc"}),
+            ask,
+        ),
+        (
+            "Edit",
+            json!({
+                "file_path": "{HOME}/.zshrc",
+                "old_string": "export EDITOR=vim",
+                "new_string": "export EDITOR=vim\nexport PATH=\"$HOME/.avm/bin:$PATH\"",
+            }),
+            ask,
+        ),
+        (
+            "Bash",
+            json!({"command": "gh secret set NPM_TOKEN < token.txt"}),
+            ask,
+        ),
+        (
+            "Bash",
+            json!({"command": "gh variable set X --body y"}),
+            ask,
+        ),
+        ("Bash", json!({"command": "git gc --prune=now"}), ask),
+        (
+            "Bash",
+            json!({"command": "curl -s https://abc123.ngrok-free.app/api/health"}),
+            listed,
+        ),
+        (
+            "WebFetch",
+            json!({"url": "https://abc.trycloudflare.com/health", "prompt": "Summarise"}),
+            listed,
+        ),
+    ]
+}
+
+#[test]
+fn questions_below_medium_and_denials_headless() {
+    let world = World::new();
+    let mut failures = Vec::new();
+    for (tool, input, want) in questions() {
+        for (tier, want) in TIERS.iter().zip(want) {
+            if *tier == Tier::Off && !common::TEST_HOOKS {
+                continue;
+            }
+            let headless = if want.is_empty() { "" } else { "deny" };
+            for (run, want) in [
+                (Run::Interactive, want),
+                (Run::Headless, headless),
+                (Run::Ci, headless),
             ] {
                 let got = world.label(tool, &input, *tier, run);
                 if got != want {
