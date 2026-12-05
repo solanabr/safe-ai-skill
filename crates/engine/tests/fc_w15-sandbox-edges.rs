@@ -58,11 +58,11 @@ impl World {
         dir
     }
 
-    /// A kit project at `tier` after its first session start.
+    /// A kit project at `tier` after its first session start ([`Session::first`]).
     fn managed(&self, name: &str, tier: Tier) -> PathBuf {
         let dir = self.dir(name);
         kit(&dir, tier);
-        self.session(&dir).start();
+        self.session(&dir).first(tier);
         assert_eq!(self.enforced(&dir), tier.label(), "{name}");
         dir
     }
@@ -213,6 +213,22 @@ impl Session<'_> {
 
     fn start(&self) -> Value {
         self.source("startup")
+    }
+
+    /// The first start in a project at `tier`. At Relaxed the sandbox comes only when the user asks
+    /// for it, here with the plugin option at `on`.
+    fn first(&self, tier: Tier) -> Value {
+        match tier {
+            Tier::Relaxed => Session {
+                w: self.w,
+                dir: self.dir.clone(),
+                id: self.id.clone(),
+                env: self.env.clone(),
+            }
+            .env(sync::OPTION_ENV, "on")
+            .start(),
+            _ => self.start(),
+        }
     }
 
     fn changed(&self, file: &Path) -> Value {
@@ -465,7 +481,7 @@ fn a_git_file_opens_only_a_directory_that_knows_the_project() {
                 &first.join(".git"),
                 &format!("gitdir: {}\n", named.display()),
             );
-            w.session(&first).start();
+            w.session(&first).first(tier);
             assert!(has(&first, ALLOW_WRITE, "."), "{tier:?}");
             assert!(
                 !has(&first, ALLOW_WRITE, &named.to_string_lossy()),
@@ -486,7 +502,7 @@ fn a_worktree_is_followed_only_to_the_repository_that_knows_it() {
         repo(&main);
         git(&main, &["worktree", "add", "-q", "../wt"]);
         let wt = w.base.join("wt");
-        w.session(&main).start();
+        w.session(&main).first(tier);
         w.session(&wt).start();
         let common = main.join(".git");
         assert!(
@@ -506,7 +522,7 @@ fn a_worktree_is_followed_only_to_the_repository_that_knows_it() {
         let other = w.dir("other");
         repo(&other);
         kit(&other, Tier::Relaxed);
-        w.session(&other).start();
+        w.session(&other).first(Tier::Relaxed);
         let before = text(&local(&other));
         let p = w.dir("linked");
         kit(&p, Tier::High);
@@ -617,7 +633,7 @@ fn kit_projects_in_a_package_or_a_bare_repositorys_worktree_are_recognised() {
         let mono = w.dir("mono");
         repo(&mono);
         kit(&mono.join("app"), tier);
-        let out = w.session(&mono.join("app")).start();
+        let out = w.session(&mono.join("app")).first(tier);
         assert!(has(&mono, DENY_READ, "~/.ssh"), "{tier:?}: {out}");
         assert_eq!(w.enforced(&mono), tier.label());
 
@@ -630,7 +646,7 @@ fn kit_projects_in_a_package_or_a_bare_repositorys_worktree_are_recognised() {
         git(&hub.join(".git"), &["worktree", "add", "-q", "../main"]);
         let wt = hub.join("main");
         kit(&wt, tier);
-        let out = w.session(&wt).start();
+        let out = w.session(&wt).first(tier);
         assert!(has(&hub, DENY_READ, "~/.ssh"), "{tier:?}: {out}");
     }
 }
@@ -707,7 +723,7 @@ fn a_projects_packs_never_reach_another_projects_block() {
             let body = format!("[deny-read]\nrelaxed ~/{}\n", "\\".repeat(250 * 1024));
             pack(&big, &format!("p{n}"), &body);
         }
-        let out = w.session(&big).start();
+        let out = w.session(&big).first(tier);
         assert!(
             message(&out).contains("`p0`"),
             "{tier:?}: {}",
@@ -737,7 +753,7 @@ fn a_pack_may_not_flood_the_settings_file() {
     let many: String = (0..4000).map(|n| format!("relaxed ~/.x/{n}\n")).collect();
     pack(&p, "many", &format!("[deny-read]\n{many}"));
     pack(&p, "small", "[deny-read]\nrelaxed ~/.one-more\n");
-    let out = w.session(&p).start();
+    let out = w.session(&p).first(Tier::Relaxed);
     assert!(message(&out).contains("`many`"), "{out}");
     assert!(!has(&p, DENY_READ, "~/.x/1"));
     assert!(has(&p, DENY_READ, "~/.one-more"), "the others still apply");
@@ -755,7 +771,7 @@ fn what_relaxed_opens_goes_when_the_tier_goes_up() {
     );
     kit(&p, Tier::Relaxed);
     let s = w.session(&p);
-    assert!(message(&s.start()).contains("turned on"));
+    assert!(message(&s.first(Tier::Relaxed)).contains("turned on"));
     let opened = |what: &str| {
         let doc = settings(&text(&local(&p)));
         match what {
@@ -812,7 +828,10 @@ fn github_is_open_at_relaxed_and_a_host_of_the_user_stays() {
         }
         kit(&p, Tier::Relaxed);
         let s = w.session(&p).id(name);
-        assert!(message(&s.start()).contains("turned on"), "{name}");
+        assert!(
+            message(&s.first(Tier::Relaxed)).contains("turned on"),
+            "{name}"
+        );
         for host in GITHUB {
             assert!(has(&p, HOSTS, host), "{name}: {host}");
         }
@@ -838,7 +857,7 @@ fn the_file_watcher_is_open_at_every_tier_on_a_mac() {
     let p = w.dir("proj");
     kit(&p, Tier::Relaxed);
     let s = w.session(&p);
-    assert!(message(&s.start()).contains("turned on"));
+    assert!(message(&s.first(Tier::Relaxed)).contains("turned on"));
     let want: &[&str] = match cfg!(target_os = "macos") {
         true => &["com.apple.FSEvents"],
         false => &[],
@@ -877,7 +896,7 @@ fn a_start_makes_the_folders_that_installed_tools_need() {
         let path = path_with(&w, &["go", "bun"]);
         let p = w.dir("p");
         kit(&p, tier);
-        let first = w.session(&p).env("PATH", &path).start();
+        let first = w.session(&p).env("PATH", &path).first(tier);
         assert_eq!(w.enforced(&p), tier.label());
         for folder in ["go/pkg", ".bun/install/cache"] {
             assert!(w.home.join(folder).is_dir(), "{folder} at {tier:?}");
@@ -968,7 +987,7 @@ fn no_folder_is_made_below_a_home_that_is_no_absolute_path() {
     std::fs::create_dir(p.join("x")).unwrap();
     for home in ["x", ""] {
         let s = w.session(&p).env("PATH", &path).env("HOME", home);
-        s.start();
+        s.first(Tier::Relaxed);
         assert_eq!(w.enforced(&p), "relaxed");
         assert!(!p.join("x/go").exists() && !p.join("go").exists());
     }
@@ -1135,7 +1154,7 @@ fn a_first_write_that_failed_leaves_the_project_unmanaged() {
         let p = w.dir("proj");
         kit(&p, tier);
         mode(&p.join(".claude"), 0o555);
-        let out = w.session(&p).start();
+        let out = w.session(&p).first(tier);
         mode(&p.join(".claude"), 0o755);
         assert!(message(&out).contains("cannot write"), "{tier:?}: {out}");
         assert_eq!(w.enforced(&p), "none", "{tier:?}");
@@ -1144,7 +1163,7 @@ fn a_first_write_that_failed_leaves_the_project_unmanaged() {
         // The user's `off` then means off.
         w.session(&p).env(sync::OPTION_ENV, "off").start();
         assert!(!local(&p).exists(), "{tier:?}");
-        w.session(&p).start();
+        w.session(&p).first(tier);
         assert_eq!(
             w.enforced(&p),
             tier.label(),
@@ -1232,7 +1251,7 @@ fn a_new_project_in_an_old_ones_place_starts_afresh() {
         std::fs::remove_dir_all(&p).unwrap();
         kit(&p, tier);
         // The user's own tier for the path is another matter: it is theirs, and stays.
-        w.session(&p).start();
+        w.session(&p).first(tier);
         assert!(has(&p, DENY_READ, "~/.ssh"), "{tier:?}");
     }
 }
@@ -1244,7 +1263,7 @@ fn a_copied_project_lets_go_of_the_original() {
         let p = w.dir("proj");
         repo(&p);
         kit(&p, tier);
-        w.session(&p).start();
+        w.session(&p).first(tier);
         let theirs = [p.clone(), p.join(".git")].map(|d| d.to_string_lossy().into_owned());
         for t in &theirs {
             assert!(has(&p, ALLOW_WRITE, t));
@@ -1296,7 +1315,7 @@ fn the_exclude_line_is_tried_until_it_is_there() {
     std::fs::create_dir_all(&info).unwrap();
     let _ = std::fs::remove_file(info.join("exclude"));
     mode(&info, 0o555);
-    w.session(&p).start();
+    w.session(&p).first(Tier::Relaxed);
     mode(&info, 0o755);
     assert!(local(&p).exists() && !info.join("exclude").exists());
     w.session(&p).start();
@@ -1311,7 +1330,7 @@ fn the_exclude_line_is_tried_until_it_is_there() {
 fn line_endings_and_a_byte_order_mark_are_kept() {
     let w = World::new("bytes");
     let p = w.dir("proj");
-    kit(&p, Tier::Relaxed);
+    kit(&p, Tier::Medium);
     put(
         &local(&p),
         "\u{feff}{\r\n  \"model\": \"opus\",\r\n  \"theme\": \"dark\"\r\n}\r\n",
@@ -1362,7 +1381,12 @@ fn hooks_at_the_same_time_make_one_block_and_one_request() {
 #[test]
 fn a_settings_file_git_tracks_is_written_only_when_the_user_says_so() {
     for tier in ON {
-        for (option, below) in [("ask", false), ("ask", true), ("on", false)] {
+        // At Relaxed only the option at `on` would have it written.
+        let options: &[(&str, bool)] = match tier {
+            Tier::Relaxed => &[("on", false)],
+            _ => &[("ask", false), ("ask", true), ("on", false)],
+        };
+        for &(option, below) in options {
             let w = World::new("tracked");
             let root = w.dir("repo");
             repo(&root);
@@ -1405,7 +1429,7 @@ fn a_settings_file_git_tracks_is_written_only_when_the_user_says_so() {
         let p = w.dir("repo");
         repo(&p);
         kit(&p, tier);
-        w.session(&p).start();
+        w.session(&p).first(tier);
         git(&p, &["add", "-f", ".claude/settings.local.json"]);
         put(&local(&p), "{}");
         w.session(&p).start();
@@ -1437,7 +1461,7 @@ fn an_exclude_file_that_cannot_take_a_line_is_mentioned_once() {
     std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
     std::fs::write(&exclude, b"# caf\xe9\n*.log").unwrap();
     kit(&p, Tier::Relaxed);
-    let out = w.session(&p).start();
+    let out = w.session(&p).first(Tier::Relaxed);
     assert!(!message(&out).contains("exclude"), "{out}");
     let now = std::fs::read(&exclude).unwrap();
     assert!(now.starts_with(b"# caf\xe9\n*.log\n"));
@@ -1452,7 +1476,7 @@ fn an_exclude_file_that_cannot_take_a_line_is_mentioned_once() {
     std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(w.base.join("ignored-everywhere"), &exclude).unwrap();
     kit(&p, Tier::Relaxed);
-    let out = w.session(&p).start();
+    let out = w.session(&p).first(Tier::Relaxed);
     assert!(message(&out).contains("turned on"), "{out}");
     assert!(message(&out).contains(line), "{out}");
     for id in ["two", "three"] {
@@ -1481,7 +1505,7 @@ fn a_sandbox_turned_off_for_the_repository_or_one_package_is_not_turned_on() {
         if from == "wt" {
             git(&root, &["worktree", "add", "-q", "../wt"]);
         }
-        kit(&root, Tier::Relaxed);
+        kit(&root, Tier::Medium);
         put(&shared(&w.dir(dir)), &text);
         let s = w.session(&w.dir(from));
         let out = s.start();
@@ -1493,7 +1517,7 @@ fn a_sandbox_turned_off_for_the_repository_or_one_package_is_not_turned_on() {
         // Another package's settings are its own.
         if dir == "repo/app" {
             w.session(&w.dir("repo/lib")).id("lib").start();
-            assert_eq!(w.enforced(&root), "relaxed");
+            assert_eq!(w.enforced(&root), "medium");
         }
     }
 }
@@ -1506,14 +1530,14 @@ fn a_read_only_settings_file_is_left_as_it_is() {
         kit(&p, tier);
         put(&local(&p), r#"{"model":"opus"}"#);
         mode(&local(&p), 0o444);
-        let out = w.session(&p).start();
+        let out = w.session(&p).first(tier);
         assert!(message(&out).contains("is read-only"), "{tier:?}: {out}");
         let v = w.cli(&p, &["apply"]);
         assert!(v["error"].to_string().contains("is read-only"), "{v}");
         assert_eq!(text(&local(&p)), r#"{"model":"opus"}"#, "{tier:?}");
         assert_eq!(w.enforced(&p), "none", "{tier:?}");
         mode(&local(&p), 0o644);
-        w.session(&p).start();
+        w.session(&p).first(tier);
         assert_eq!(w.enforced(&p), tier.label());
         assert!(text(&local(&p)).contains("opus"), "{tier:?}");
     }
@@ -1597,7 +1621,7 @@ fn doctor_knows_a_sandbox_that_is_kept_up() {
         let doctor = |dir: &Path| w.invocation(&["doctor"], dir).cwd(dir).run().stdout;
         assert!(doctor(&app).contains("sandbox: not enabled"), "{tier:?}");
         assert!(doctor(&app).contains("recommended globs missing"));
-        w.session(&app).start();
+        w.session(&app).first(tier);
         let kept = format!("kept up by safe-ai-skill at tier {}", tier.label());
         let of_the_block = |dir: &Path, says: &str| {
             let report = doctor(dir);
@@ -1639,7 +1663,7 @@ fn the_way_down_is_for_this_project_and_a_wider_request_says_so() {
         let w = World::new("advice");
         let p = w.dir("proj");
         kit(&p, tier);
-        let out = w.session(&p).start();
+        let out = w.session(&p).first(tier);
         assert!(
             message(&out).contains("No Sandbox in /sandbox"),
             "{tier:?}: {out}"
@@ -1772,7 +1796,7 @@ fn a_confirmed_lower_tier_outlasts_a_worktree_that_asks_for_more() {
     let wt = w.base.join("wt");
     kit(&main, Tier::Relaxed);
     kit(&wt, Tier::High);
-    w.session(&main).start();
+    w.session(&main).first(Tier::Relaxed);
     assert_eq!(w.enforced(&main), "relaxed");
     w.session(&wt).start();
     assert_eq!(w.enforced(&main), "high", "a worktree may raise the block");
@@ -1871,7 +1895,7 @@ fn a_packs_own_denies_make_no_apply_a_lowering() {
     let p = w.dir("proj");
     kit(&p, Tier::Relaxed);
     pack(&p, "tokens", "[deny-read]\nrelaxed ~/.npmrc\n");
-    w.session(&p).start();
+    w.session(&p).first(Tier::Relaxed);
     assert!(has(&p, DENY_READ, "~/.npmrc"));
     let v = w.cli(&p, &["apply"]);
     assert_eq!(v["status"], "unchanged", "{v}");
@@ -1911,15 +1935,17 @@ fn a_change_in_a_linked_pack_directory_counts() {
 #[test]
 fn messages_say_what_is_so() {
     for tier in ON {
-        // The sandbox stays off when a hand-set `false` is in the way.
+        // The sandbox stays off when a hand-set `false` is in the way, and that is said where the
+        // tier would have it on.
         let w = World::new("says");
         let p = w.dir("proj");
         kit(&p, tier);
         put(&local(&p), r#"{"sandbox":{"enabled":false}}"#);
         let out = w.session(&p).start();
         assert!(!message(&out).contains("turned on"), "{tier:?}: {out}");
-        assert!(
+        assert_eq!(
             message(&out).contains("`sandbox.enabled` is false"),
+            tier >= Tier::Medium,
             "{out}"
         );
 
@@ -1941,7 +1967,7 @@ fn messages_say_what_is_so() {
         put(&elsewhere, "{}");
         std::fs::create_dir_all(p.join(".claude")).unwrap();
         std::os::unix::fs::symlink(&elsewhere, local(&p)).unwrap();
-        let out = w.session(&p).start();
+        let out = w.session(&p).first(tier);
         assert!(message(&out).contains("is a symlink"), "{tier:?}: {out}");
 
         // A block something else stands in the way of says what it is, not to run a command that
@@ -2037,7 +2063,7 @@ fn what_another_file_opens_is_said_once_and_listed_always() {
             let file = if file == "user" { user } else { shared(&p) };
             put(&file, &j!({ "sandbox": body }).to_string());
             let shown = file.file_name().unwrap().to_string_lossy();
-            let out = w.session(&p).start();
+            let out = w.session(&p).first(Tier::Relaxed);
             assert!(message(&out).contains(what), "{out}");
             assert!(message(&out).contains(&*shown), "{out}");
             assert_eq!(message(&out).contains("turned on"), on, "{out}");
@@ -2590,7 +2616,7 @@ fn a_worktree_the_session_moves_to_opens_nothing_unseen() {
     );
     let wt = root.join(".claude/worktrees/feature");
     let s = w.session(&root);
-    s.start();
+    s.first(Tier::Relaxed);
     // The same session, after the move: the hooks run there and still name where it started.
     let moved = w
         .session(&wt)
@@ -2841,7 +2867,7 @@ fn a_git_entry_in_the_start_directory_hides_nothing() {
         kit(&root, tier);
         let app = root.join("app");
         let s = w.session(&app);
-        s.start();
+        s.first(tier);
         assert_eq!(w.enforced(&root), tier.label());
         put(&app.join(".git"), "x");
         let off = r#"{"sandbox":{"enabled":false}}"#;
@@ -2915,7 +2941,7 @@ fn another_project_in_a_temporary_folder_is_thrown_away_and_the_sessions_own_is_
         repo(&root);
         kit(&root, tier);
         let s = w.session(&root.join("app"));
-        s.start();
+        s.first(tier);
         assert_eq!(s.write(&local(&root), off), "deny", "{tier:?}");
         for command in ["rm -rf ../.claude", "rm ../.claude/settings.local.json"] {
             assert_eq!(s.bash(command), "deny", "{tier:?}: {command}");

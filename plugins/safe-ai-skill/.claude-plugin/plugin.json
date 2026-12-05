@@ -19,7 +19,7 @@
     "sandbox": {
       "type": "string",
       "title": "Manage Claude Code's sandbox",
-      "description": "ask: turn the sandbox on in projects that use solana-ai-kit, at the kit's tier, and offer it in others. on: turn it on in every project, at your tier. off: turn it on nowhere; a sandbox safe-ai-skill already manages stays up until you run `safe-ai-skill firewall apply off --project` there.",
+      "description": "ask: turn the sandbox on at tier medium and high, and offer it at relaxed. on: turn it on in every project, at relaxed too. off: turn it on nowhere; a sandbox safe-ai-skill already manages stays up until you run `safe-ai-skill firewall apply off --project` there.",
       "default": "ask"
     }
   },

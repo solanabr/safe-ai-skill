@@ -5,8 +5,9 @@
 
 Claude Code runs commands through Anthropic's sandbox runtime: sandbox-exec on macOS, bubblewrap on Linux. This uses
 that runtime alone, at the version in package-lock.json, so it needs no account. The engine's SessionStart hook writes
-its block into a throwaway project that uses solana-ai-kit at Relaxed, the block becomes the runtime's settings, and
-then commands run in three groups:
+its block into a throwaway project that uses solana-ai-kit at Relaxed, where the sandbox is on only when the user turns
+it on: here with the plugin option at `on`, as in /config. The block becomes the runtime's settings, and then commands
+run in three groups:
 
 - what has to work inside: installs, a build that sees a changed file, git, a local server;
 - what has to stay closed: logins, histories, startup and settings files, where programs on the PATH come from, other
@@ -265,7 +266,7 @@ class Check:
             (home / "Library/Preferences").mkdir(parents=True)
         env = {**self.env, "HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
                "CLAUDE_PROJECT_DIR": str(self.project), "CLAUDE_PLUGIN_DATA": str(data),
-               "CLAUDE_PLUGIN_ROOT": str(ROOT / "plugins/safe-ai-skill")}
+               "CLAUDE_PLUGIN_ROOT": str(ROOT / "plugins/safe-ai-skill"), "CLAUDE_PLUGIN_OPTION_SANDBOX": "on"}
         asked = {"session_id": "sandbox-check", "hook_event_name": "SessionStart", "source": "startup",
                  "cwd": str(self.project)}
         hook = subprocess.run([self.engine, "verify", "session"], input=json.dumps(asked), cwd=self.project, env=env,

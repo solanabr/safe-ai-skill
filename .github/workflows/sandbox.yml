@@ -1,7 +1,8 @@
 # Sandbox — safe-ai-skill
 #
 # Runs commands in the sandbox Claude Code uses, with the settings the plugin writes: the engine's
-# SessionStart hook writes its block into a throwaway project with solana-ai-kit at Relaxed, and
+# SessionStart hook writes its block into a throwaway project with solana-ai-kit at Relaxed (the user's
+# option turns the sandbox on there), and
 # scripts/sandbox-check/check.py gives that block to Anthropic's sandbox runtime (sandbox-exec on macOS,
 # bubblewrap on Linux). Daily commands have to work inside; logins, startup files, folders outside the
 # project and other hosts have to stay closed. The runtime runs alone, so no account and no key.

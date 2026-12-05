@@ -5,11 +5,13 @@
 //! kit's tier file names the tier of its project and of no other.
 //!
 //! - **No block yet.** With the user's `sandbox` plugin option at `on` every project gets one, unless
-//!   all that names a tier is a kit file that says Off; at `off` none does. At `ask`, the default, a kit
-//!   project (one with `.claude/security.json`) gets one at its tier, unless that is Off or a settings
-//!   file turns the sandbox off. Elsewhere, and where git tracks the file the block goes into, nothing
-//!   is written, and the user is told once how to turn it on ([`offer`]). A block that is in the file
-//!   but in no record is taken over on the same terms ([`record::recognised`]).
+//!   all that names a tier is a kit file that says Off; at `off` none does. At `ask`, the default, a
+//!   project at Medium or High gets one, unless a settings file turns the sandbox off. At Relaxed the
+//!   sandbox stays off until the user turns it on, and they are told once how ([`offer`]); only in a
+//!   kit project (one with `.claude/security.json`) where a settings file has it on already, as the
+//!   kit's own does, the block comes, with what keeps commands working in it. Where git tracks the file
+//!   the block goes into nothing is written. A block that is in the file but in no record is taken
+//!   over on the same terms ([`record::recognised`]).
 //! - **A block.** It is raised at once when a higher tier is asked for ([`aim`]), rewritten when the
 //!   rules or the packs changed, and completed when entries went missing: restoring what was
 //!   applied is never a lowering. Whatever the option says, an applied block is kept up, since the
@@ -45,7 +47,7 @@ pub const OPTION_ENV: &str = "CLAUDE_PLUGIN_OPTION_SANDBOX";
 /// The plugin's `sandbox` option: whether safe-ai-skill starts managing Claude Code's sandbox.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SandboxOption {
-    /// In kit projects; elsewhere offer it (the default).
+    /// From Medium on; at Relaxed offer it (the default).
     #[default]
     Ask,
     /// In every project.
@@ -224,21 +226,46 @@ pub fn run(input: &Input<'_>) -> Outcome {
     out
 }
 
-/// The tier of a first block here, when there is consent to write one: the kit's own, or the
-/// user's option.
+/// The tier of a first block here, when there is consent to write one: the tier's own from Medium
+/// on, or the user's option. At Relaxed a kit project whose settings have the sandbox on already gets
+/// the block that keeps its commands working.
 fn first_tier(input: &Input<'_>, t: &Target) -> Option<Tier> {
+    let tier = input.ctx.effective;
     let consent = match input.option {
         SandboxOption::Off => false,
         SandboxOption::On => true,
-        SandboxOption::Ask => kit_asks(&input.asked) && input.declared != Declared::ExplicitlyOff,
+        SandboxOption::Ask => match input.declared {
+            Declared::ExplicitlyOff => false,
+            _ if by_itself(own_tier(input, t)) => true,
+            Declared::On => kit_asks(&input.asked),
+            Declared::Unset => false,
+        },
     };
-    Some(input.ctx.effective).filter(|tier| {
+    Some(tier).filter(|tier| {
         consent
             && *tier != Tier::Off
             && input.sandbox_os
             && input.event != Event::SettingsChanged
             && may_start_in(&t.dir, input.ctx.home)
     })
+}
+
+/// Whether the hooks turn the sandbox on at `tier` without being asked: from Medium on.
+fn by_itself(tier: Tier) -> bool {
+    tier >= Tier::Medium
+}
+
+/// The tier the project of the settings file in `t` asks for: in a linked worktree not what its own
+/// files ask for, since the file is the main checkout's, unless that is a bare repository with no files.
+fn own_tier(input: &Input<'_>, t: &Target) -> Tier {
+    match t.linked_worktree && !t.bare {
+        true => Asked {
+            files: None,
+            ..input.asked
+        }
+        .tier(),
+        false => input.ctx.effective,
+    }
 }
 
 /// Whether the project uses the kit, at a tier with a sandbox.
@@ -258,9 +285,9 @@ fn may_start_in(dir: &Path, home: Option<&Path>) -> bool {
 }
 
 /// What to tell the user of a new session about a sandbox the hooks leave alone: where one is asked for
-/// but git tracks the settings file (`tracked`), where the kit asks for one and a settings file turns it
-/// off, where the user wants one everywhere and the kit says Off, and in a project nobody decided about.
-/// Each once per project: a line that comes back at every session is noise.
+/// but git tracks the settings file (`tracked`), where the tier asks for one and a settings file turns
+/// it off, where the user wants one everywhere and the kit says Off, and at Relaxed where nobody decided
+/// about it. Each once per project: a line that comes back at every session is noise.
 fn offer(input: &Input<'_>, t: &Target, tracked: bool) -> Option<String> {
     let ask = input.option == SandboxOption::Ask;
     let off_by_kit = input.option == SandboxOption::On && input.ctx.effective == Tier::Off;
@@ -270,6 +297,7 @@ fn offer(input: &Input<'_>, t: &Target, tracked: bool) -> Option<String> {
     {
         return None;
     }
+    let own = own_tier(input, t);
     let (what, text) = match input.declared {
         _ if tracked => (
             "tracked",
@@ -287,18 +315,21 @@ fn offer(input: &Input<'_>, t: &Target, tracked: bool) -> Option<String> {
              --project`."
                 .to_string(),
         ),
-        Declared::ExplicitlyOff if ask && kit_asks(&input.asked) => (
+        Declared::ExplicitlyOff if ask && by_itself(own) => (
             "off",
-            "safe-ai-skill: solana-ai-kit asks for Claude Code's sandbox in this project, but \
-             `sandbox.enabled` is false in your settings or the project's, so safe-ai-skill doesn't \
-             turn it on. To have it, pick it in /sandbox; the next session then keeps it up."
-                .to_string(),
+            format!(
+                "safe-ai-skill turns Claude Code's sandbox on at tier {}, but `sandbox.enabled` is \
+                 false in your settings or the project's, so it stays off here. To have it, pick it \
+                 in /sandbox; the next session then keeps it up.",
+                own.label()
+            ),
         ),
-        Declared::Unset if ask && !input.asked.in_kit => (
+        Declared::Unset if ask && !by_itself(own) => (
             "offer",
-            "safe-ai-skill: Claude Code's sandbox is off in this project. To turn it on and keep it \
-             up, run `! safe-ai-skill firewall apply`. To do that in every project, or never to be \
-             asked, set \"Manage Claude Code's sandbox\" in /config to on or off."
+            "safe-ai-skill: at tier relaxed Claude Code's sandbox stays off until you turn it on. \
+             To turn it on in this project and keep it up, run `! safe-ai-skill firewall apply`. To \
+             do that in every project, or never to be asked, set \"Manage Claude Code's sandbox\" \
+             in /config to on or off."
                 .to_string(),
         ),
         _ => return None,
