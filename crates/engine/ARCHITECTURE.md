@@ -625,11 +625,14 @@ order and indentation.
   outlives the session.
 - **The hooks** (`sync.rs`). `verify session` and the `FileChanged` hook (`firewall-sync`) call
   `sync::run`, and so does `gate-config` after a block, to put back what was lost. A first block, and
-  taking over one without a record, need consent: a kit project at the checkout that holds the
-  settings file, unless a settings file says `sandbox.enabled: false` or the file is in git's index, or
-  the plugin option at `on` (`CLAUDE_PLUGIN_OPTION_SANDBOX`), which overrules both and gives way only to
-  a kit file that says Off where the user chose no tier. The offer, a first write that failed and a
-  pack's notes are said once per project (`tips/firewall-<hash>`, as `env`'s and `keyfiles`' tips are).
+  taking over one without a record, need consent (`first_tier`): the tier at Medium or High, in any
+  project; at Relaxed a kit project at the checkout that holds the settings file whose settings have
+  the sandbox on already. Neither while a settings file says `sandbox.enabled: false` or the file is in
+  git's index. The plugin option at `on` (`CLAUDE_PLUGIN_OPTION_SANDBOX`) is consent at any tier,
+  overrules both and gives way only to a kit file that says Off where the user chose no tier; at `off`
+  there is none. The offer (`offer`, at Relaxed), a first write that failed and a pack's notes are said
+  once per project (`tips/firewall-<hash>`, as `env`'s and `keyfiles`' tips are). What a first write
+  said in a session nobody reads (`claude -p`) waits in `told` for the next session in that folder.
   Raising applies at once, up to
   what the user chose and what the project's files ask for beyond `accepted` (a kit tier that rose is
   a new ask). A lowering the kit's tier file asks for becomes a `PendingKind::Firewall` request, one
@@ -657,7 +660,9 @@ order and indentation.
   weakens a block when the file then lacks one of its restrictions, when Claude Code ignores the file
   (`policy/settings-types.list` has the values it takes and `client/hooks.rs` the hooks, both compared
   with `claude doctor` on random files), or when a settings file the session reads undoes the block
-  (`switches`). Where a setting has more rules than that (`client::unclear`), an agent's new value asks.
+  (`switches`; an `allowRead` counts over a credential store the block's tier closes, `rules::closed_reads`,
+  and a session notes what would count at a higher tier too, so that a raise makes none of it new).
+  Where a setting has more rules than that (`client::unclear`), an agent's new value asks.
   Live on Claude Code 2.1.330: a settings file
   rewritten mid-session re-configures the sandbox of the running session, a ConfigChange block stops
   that until the next accepted change of any settings file, and the local file's `enabled: true`
