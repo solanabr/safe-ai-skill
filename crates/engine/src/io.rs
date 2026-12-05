@@ -39,6 +39,8 @@ pub enum Unreadable {
 pub struct HookInput {
     /// Session identifier.
     pub session_id: Option<String>,
+    /// The session's transcript.
+    pub transcript_path: Option<String>,
     /// Current working directory of the session.
     pub cwd: Option<String>,
     /// Permission mode (e.g. `bypassPermissions`).
@@ -57,6 +59,8 @@ pub struct HookInput {
     pub source: Option<String>,
     /// What went wrong (PostToolUseFailure); for Bash, `Exit code N` and the output.
     pub error: Option<String>,
+    /// The subagent whose hook this is, `None` in the main conversation.
+    pub agent_id: Option<String>,
 }
 
 impl HookInput {

@@ -82,7 +82,8 @@ pub fn loosenings(inputs: &Inputs<'_>) -> Option<String> {
             }
         }
         Loaded::Tampered => lines.push(
-            "tier.json failed authentication; ignored (the default tier applies)".to_string(),
+            "tier.json failed authentication; tier high applies until you choose a tier again"
+                .to_string(),
         ),
         Loaded::Missing => {}
     }
@@ -266,7 +267,7 @@ mod tests {
         let text = loosenings(&i).unwrap();
         for needle in [
             "grants.json failed authentication",
-            "tier.json failed authentication",
+            "tier.json failed authentication; tier high applies",
             "spend.json failed authentication",
         ] {
             assert!(text.contains(needle), "{needle}: {text}");
@@ -311,7 +312,7 @@ mod tests {
             line.starts_with("safe-ai-skill tier: relaxed (hooks only) (default); sandbox: off"),
             "{line}"
         );
-        assert!(line.contains("lists: contract 1.2.0 "), "{line}");
+        assert!(line.contains("lists: contract 1.2.1 "), "{line}");
         ctx.sandbox = SandboxState::On;
         assert!(tier_line(&resolution, &ctx).contains("tier: relaxed (default); sandbox: on"));
     }

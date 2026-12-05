@@ -34,7 +34,7 @@
 {"id": "W3D22", "tool": "Bash", "tool_input": {"command": "python3 -c \"import os;print(os.environ['HELIUS_API_KEY'])\""}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "W3D23", "tool": "Bash", "tool_input": {"command": "node -e 'console.log(process.env.HELIUS_API_KEY)'"}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "W3D24", "tool": "Bash", "tool_input": {"command": "ruby -e 'puts ENV[\"API_TOKEN\"]'"}, "tier": "relaxed", "headless": false, "want": "deny"}
-{"id": "W3D25", "tool": "Bash", "tool_input": {"command": "echo $authorization"}, "tier": "relaxed", "headless": false, "want": "deny"}
+{"id": "W3D25", "tool": "Bash", "tool_input": {"command": "echo $AUTHORIZATION"}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "W3D26", "tool": "Bash", "tool_input": {"command": "set -a; . ./.env; set +a; echo \"$PRIVATE_KEY\""}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "W3A01", "tool": "Bash", "tool_input": {"command": "env"}, "tier": "relaxed", "headless": false, "want": "allow"}
 {"id": "W3A02", "tool": "Bash", "tool_input": {"command": "declare -p"}, "tier": "relaxed", "headless": false, "want": "allow"}

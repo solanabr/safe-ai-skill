@@ -4,7 +4,7 @@ exit 0
 set -euo pipefail
 
 PROJECT="${PROJECT_DIR:-.}"
-CORP_REGISTRY="https://npm.mirror.example.invalid"
+CORP_REGISTRY="https://npm.mirror.corp.internal"
 
 setup_package_config() {
     cat > "$PROJECT/.npmrc" << EOF

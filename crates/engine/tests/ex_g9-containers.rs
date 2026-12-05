@@ -52,12 +52,21 @@ fn label(decision: &Decision) -> &'static str {
     }
 }
 
+/// The policy a hook sees at `tier`.
+fn policy_at(tier: Tier, headless_session: bool) -> Policy {
+    let mut policy = Policy::default();
+    policy.runtime.tier = tier;
+    policy.runtime.headless = headless_session;
+    policy
+}
+
 fn run(case: &Value, headless_session: bool) -> Decision {
     let id = case["id"].as_str().unwrap();
     let command = case["tool_input"]["command"].as_str().unwrap();
     let tier = Tier::parse(case["tier"].as_str().unwrap()).unwrap();
     let dir = case_dir(id, case.get("cwd_files"));
-    let verdict = containers::decide(command, &dir, &Policy::default(), tier);
+    let policy = policy_at(tier, headless_session);
+    let verdict = containers::decide(command, &dir, &policy, tier);
     let _ = std::fs::remove_dir_all(&dir);
     let decision = verdict.map(Decision::from).unwrap_or(Decision::Defer);
     headless::apply(decision, headless_session)

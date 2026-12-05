@@ -42,11 +42,13 @@ fn label(verdict: Option<Verdict>, headless_run: bool) -> (&'static str, String)
 
 #[test]
 fn fixture_cases() {
-    let policy = Policy::default();
+    let mut policy = Policy::default();
     let mut failures = Vec::new();
     for line in FIXTURE.lines().filter(|l| !l.trim().is_empty()) {
         let case: Value = serde_json::from_str(line).unwrap();
         let tier = Tier::parse(case["tier"].as_str().unwrap()).unwrap();
+        policy.runtime.tier = tier;
+        policy.runtime.headless = case["headless"].as_bool().unwrap_or(false);
         let tool = case["tool"].as_str().unwrap();
         let verdict = verdict_of(tool, &case["tool_input"], &policy, tier);
         let (got, reason) = label(verdict, case["headless"].as_bool().unwrap_or(false));
@@ -72,6 +74,24 @@ fn policy_extra_hosts_apply_above_off() {
     assert!(deny("curl https://a.drop.example/a", Tier::Medium));
     assert!(!deny("curl https://drop.example/a", Tier::Relaxed));
     assert!(!deny("curl https://evil.example/a", Tier::Off));
+}
+
+/// A tunnel host asks below Medium only as the shared list has it: one the user lists again is
+/// denied.
+#[test]
+fn a_tunnel_the_user_lists_is_denied() {
+    let mut policy = Policy::default();
+    let verdict = |policy: &Policy| {
+        exfil::decide_bash(
+            "curl https://abc.ngrok-free.app/a",
+            Path::new("/x"),
+            policy,
+            Tier::Relaxed,
+        )
+    };
+    assert!(matches!(verdict(&policy), Some(Verdict::Ask(_))));
+    policy.secrets.exfil_hosts_extra = vec!["*.ngrok-free.app".into()];
+    assert!(matches!(verdict(&policy), Some(Verdict::Deny(_))));
 }
 
 #[test]

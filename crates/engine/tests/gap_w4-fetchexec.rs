@@ -33,8 +33,17 @@ fn label(decision: &Decision) -> &'static str {
     }
 }
 
+/// The policy a hook sees at `tier`.
+fn policy_at(tier: Tier, headless_session: bool) -> Policy {
+    let mut policy = Policy::default();
+    policy.runtime.tier = tier;
+    policy.runtime.headless = headless_session;
+    policy
+}
+
 fn run(command: &str, cwd: &Path, tier: Tier, headless_session: bool) -> Decision {
-    let verdict = fetchexec::decide(command, cwd, &Policy::default(), tier);
+    let policy = policy_at(tier, headless_session);
+    let verdict = fetchexec::decide(command, cwd, &policy, tier);
     let decision = verdict.map(Decision::from).unwrap_or(Decision::Defer);
     headless::apply(decision, headless_session)
 }

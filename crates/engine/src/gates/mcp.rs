@@ -146,12 +146,20 @@ pub fn decide(
     // `signMessage` and key-custody surfaces may not be). This is the kit's most
     // dangerous MCP surface, so it cannot fall through the fast path.
     if let Some((kind, decision_word)) = high_risk_class(tool_name, policy) {
-        let reason = high_risk_reason(kind, short_name(tool_name));
-        let decision = match decision_word {
-            "deny" => Decision::Deny { reason },
-            _ => Decision::Ask { reason },
-        };
-        return (decision, GateMeta::new(Scope::Other, false));
+        // Below Medium a wallet-signing server's reads (balances, addresses, prices, positions,
+        // its session login) are judged like any other call; everything else keeps the ask.
+        let read = kind == "wallet_signing"
+            && decision_word != "deny"
+            && policy.tier() < Tier::Medium
+            && is_wallet_read(tool_name, payload);
+        if !read {
+            let reason = high_risk_reason(kind, short_name(tool_name));
+            let decision = match decision_word {
+                "deny" => Decision::Deny { reason },
+                _ => Decision::Ask { reason },
+            };
+            return (decision, GateMeta::new(Scope::Other, false));
+        }
     }
 
     // Routed tools (Helius `heliusWrite`, …) carry the verb in `tool_input.action`, not the
@@ -165,7 +173,10 @@ pub fn decide(
         .collect();
     let mut class_tokens = name_tokens(tool_name);
     class_tokens.extend(action_tokens.iter().cloned());
-    let wallet_ctx = is_wallet_context(&class_tokens);
+    let tool_tokens = name_tokens(short_name(tool_name));
+    let wallet_ctx = is_wallet_context(&class_tokens)
+        || names_token_authority(&without_read_prefix(tool_tokens.clone()))
+        || names_token_authority(&action_tokens);
 
     let name_sensitive = tokens_match_sensitive(
         &class_tokens,
@@ -184,7 +195,6 @@ pub fn decide(
     // SOL send. On a wallet surface such a verb gates even when the sensitive pattern lacks it
     // (`freezeAccount`, `approve`), unless it follows a read verb (`getFreezeStatus`) or acts
     // on something that is no Solana object (`approveFinding`, `revokeCertificate`).
-    let tool_tokens = name_tokens(short_name(tool_name));
     let call_tokens: Vec<String> = tool_tokens.iter().chain(&action_tokens).cloned().collect();
     let guard = guarded_scope(&call_tokens, true);
     let guard_gates = wallet_ctx && guard.is_some() && {
@@ -308,6 +318,11 @@ pub fn decide(
                  covers it) — approve to proceed"
             )
         }
+        // A message a wallet or payment tool sends, with no amount: not called a transfer.
+        _ if signal.is_none() && is_message_send(&call_tokens) => format!(
+            "MCP message send: {short_tool} (no amount, so no grant covers it) — approve to \
+             proceed"
+        ),
         _ => {
             let dest_str = dest
                 .as_deref()
@@ -563,7 +578,7 @@ fn fold(s: &str) -> String {
 /// `transferSol` → `["transfer", "sol"]`, `SPLToken` → `["spl", "token"]`), after [`fold`].
 /// Token-boundary matching keeps
 /// `display`/`design`/`minted` from matching `pay`/`sign`/`mint`.
-fn name_tokens(s: &str) -> Vec<String> {
+pub(crate) fn name_tokens(s: &str) -> Vec<String> {
     let chars: Vec<char> = fold(s).chars().collect();
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -613,6 +628,16 @@ const CONTEXT_VERBS: &[&str] = &[
     "close",
 ];
 
+/// Value verbs that are everyday words elsewhere (`send_message`, `sign_jwt`, `mint_token`,
+/// `drain_node`, `upgrade_package`, `burn_after_reading`): like [`CONTEXT_VERBS`] they count
+/// only with [`is_wallet_context`], but there they still match run together (`signandsend`).
+const WALLET_ONLY_VERBS: &[&str] = &["send", "sign", "mint", "upgrade", "drain", "burn"];
+
+/// Tokens that mark a payment surface (`send_payout`, `sign_x402_payment`, `send_usdc`).
+const PAYMENT_CONTEXT: &[&str] = &[
+    "payment", "payments", "payout", "payouts", "x402", "usdc", "usdt", "pyusd",
+];
+
 /// Tokens that mark a server, tool or action as wallet / Solana / DeFi / transaction surface.
 const WALLET_CONTEXT: &[&str] = &[
     "wallet",
@@ -644,16 +669,25 @@ const WALLET_CONTEXT: &[&str] = &[
     "web3",
 ];
 
-/// Whether the tokens carry a wallet / Solana / DeFi signal.
+/// Whether the tokens carry a wallet / Solana / DeFi or payment signal.
 fn is_wallet_context(tokens: &[String]) -> bool {
-    tokens.iter().any(|t| WALLET_CONTEXT.contains(&t.as_str()))
+    tokens
+        .iter()
+        .any(|t| WALLET_CONTEXT.contains(&t.as_str()) || PAYMENT_CONTEXT.contains(&t.as_str()))
+}
+
+/// Whether the tokens name an authority only a Solana token or program has
+/// (`setMintAuthority`, `revoke_freeze_authority`), on whatever server.
+fn names_token_authority(tokens: &[String]) -> bool {
+    let has = |set: &[&str]| tokens.iter().any(|t| set.contains(&t.as_str()));
+    has(AUTHORITY_STEMS) && has(&["mint", "freeze", "upgrade"])
 }
 
 /// Whether an alternative of the sensitive-name `pattern` matches the tokens.
 ///
-/// A whole token always matches. A [`CONTEXT_VERBS`] alternative matches only with
-/// `wallet_ctx`. With `wallet_ctx`, a non-context alternative of 4+ letters also matches
-/// inside a token, so run-together spellings on a wallet server (`signandsend`,
+/// A whole token always matches. A [`CONTEXT_VERBS`] or [`WALLET_ONLY_VERBS`] alternative
+/// matches only with `wallet_ctx`. With `wallet_ctx`, any other alternative of 4+ letters
+/// also matches inside a token, so run-together spellings on a wallet server (`signandsend`,
 /// `TRANSFERSOL`) still gate; on other servers matching stays token-exact.
 fn tokens_match_sensitive(tokens: &[String], pattern: &str, wallet_ctx: bool) -> bool {
     pattern
@@ -663,7 +697,7 @@ fn tokens_match_sensitive(tokens: &[String], pattern: &str, wallet_ctx: bool) ->
         .any(|alt| {
             let a = alt.to_ascii_lowercase();
             let contextual = CONTEXT_VERBS.contains(&a.as_str());
-            if contextual && !wallet_ctx {
+            if (contextual || WALLET_ONLY_VERBS.contains(&a.as_str())) && !wallet_ctx {
                 return false;
             }
             tokens.contains(&a)
@@ -895,6 +929,38 @@ fn names_sol(tokens: &[String]) -> bool {
     tokens
         .iter()
         .any(|t| matches!(t.as_str(), "sol" | "solana" | "lamports" | "lamport"))
+}
+
+/// What a `send` delivers when it sends a message rather than value (`send_message`,
+/// `sendEmail`, `send_sms`).
+const MESSAGE_WORDS: &[&str] = &[
+    "message",
+    "messages",
+    "msg",
+    "email",
+    "emails",
+    "mail",
+    "sms",
+    "text",
+    "chat",
+    "dm",
+    "notification",
+    "notifications",
+    "reply",
+    "invite",
+    "invitation",
+    "reminder",
+];
+
+/// Whether the call's tokens send a message: `send` beside a [`MESSAGE_WORDS`] word, with no
+/// transaction ([`OPAQUE_WORDS`]), token or SOL word.
+fn is_message_send(tokens: &[String]) -> bool {
+    let has = |set: &[&str]| tokens.iter().any(|t| set.contains(&t.as_str()));
+    has(&["send"])
+        && has(MESSAGE_WORDS)
+        && !has(OPAQUE_WORDS)
+        && !has_token_word(tokens)
+        && !names_sol(tokens)
 }
 
 /// Whether the tokens indicate a TOKEN (SPL) transfer: a `token` token alongside a
@@ -1147,6 +1213,52 @@ fn is_read_verb(token: &str) -> bool {
             | "analyze"
             | "analyse"
     )
+}
+
+/// Words of a wallet tool that only reports, or manages its session (`wallet_balances`,
+/// `perps_positions`, `phantom_login`).
+const READ_WORDS: &[&str] = &[
+    "login",
+    "logout",
+    "status",
+    "address",
+    "addresses",
+    "balance",
+    "balances",
+    "allowance",
+    "allowances",
+    "price",
+    "prices",
+    "quote",
+    "quotes",
+    "markets",
+    "account",
+    "accounts",
+    "positions",
+    "orders",
+    "history",
+    "portfolio",
+    "tokens",
+];
+
+/// Whether a call only reads: its tool name and every routed action, after a leading read verb
+/// ([`without_read_prefix`]), hold nothing but [`READ_WORDS`] and wallet or chain words.
+fn is_wallet_read(tool_name: &str, payload: Option<&Value>) -> bool {
+    let only_reads = |name: &str| {
+        without_read_prefix(name_tokens(name)).iter().all(|t| {
+            let t = t.as_str();
+            READ_WORDS.contains(&t)
+                || WALLET_CONTEXT.contains(&t)
+                || OTHER_CHAINS.contains(&t)
+                || t == "perps"
+        })
+    };
+    only_reads(short_name(tool_name))
+        && payload
+            .map(extract_actions)
+            .unwrap_or_default()
+            .iter()
+            .all(|a| only_reads(a))
 }
 
 /// Classify an MCP tool against `policy.catalog.high_risk_classes`.
@@ -1437,10 +1549,12 @@ mod tests {
     #[test]
     fn dot_suffixed_send_token_matches() {
         // The dot-suffixed short name tokenizes to include the `send` verb as a whole token.
+        let tokens = name_tokens("mcp__helius__heliusWrite.sendSol");
+        assert!(tokens.iter().any(|t| t == "send"), "{tokens:?}");
         assert!(tokens_match_sensitive(
-            &name_tokens("mcp__helius__heliusWrite.sendSol"),
+            &tokens,
             &Policy::default().mcp.sensitive_name_pattern,
-            false,
+            is_wallet_context(&tokens),
         ));
     }
 
@@ -2076,5 +2190,238 @@ mod tests {
         // helius must NOT be misclassified as a high-risk server.
         let (d, _) = decide("mcp__helius__getBalance", None, &ctx(), &Policy::default());
         assert_eq!(d, Decision::Defer);
+    }
+
+    #[test]
+    fn everyday_send_sign_mint_drain_upgrade_and_burn_tools_gate_nothing() {
+        let text = json!({ "to": "x", "text": "hello" });
+        for (tool, payload) in [
+            (
+                "mcp__claude_ai_Slack__slack_send_message",
+                json!({ "channel_id": "C123", "message": "Deployed vault to devnet" }),
+            ),
+            (
+                "mcp__claude_ai_Slack__slack_send_message_draft",
+                text.clone(),
+            ),
+            (
+                "mcp__claude_ai_Gmail__send_message",
+                json!({ "to": "team@example.com", "subject": "release", "body": "v0.2.0 is out" }),
+            ),
+            (
+                "mcp__claude_ai_ClickUp__clickup_send_chat_message",
+                json!({ "channel_id": "c1", "content": "build green" }),
+            ),
+            (
+                "mcp__claude_ai_Notion__notion-send-message-to-session",
+                text.clone(),
+            ),
+            ("mcp__resend__send_email", text.clone()),
+            ("mcp__twilio__send_sms", text.clone()),
+            ("mcp__discord__send_message", text.clone()),
+            ("mcp__docusign__sign_envelope", text.clone()),
+            ("mcp__gpg__sign_commit", text.clone()),
+            ("mcp__auth__sign_jwt", text.clone()),
+            ("mcp__jwt__mint_token", text.clone()),
+            ("mcp__kubernetes__drain_node", json!({ "node": "worker-1" })),
+            ("mcp__queue__drain_queue", text.clone()),
+            (
+                "mcp__npm__upgrade_package",
+                json!({ "name": "next", "version": "15.1.1" }),
+            ),
+            ("mcp__homebrew__upgrade", text.clone()),
+            ("mcp__memory__burn_after_reading", text.clone()),
+            ("mcp__tokenkit__getMintAuthority", json!({})),
+            ("mcp__pki__update_authority", text.clone()),
+        ] {
+            let (d, _) = decide_with(tool, payload);
+            assert_eq!(d, Decision::Defer, "{tool}");
+        }
+    }
+
+    #[test]
+    fn send_sign_mint_drain_upgrade_and_burn_gate_on_a_wallet_or_payment_surface() {
+        for tool in [
+            "mcp__wallet__sign_and_send",
+            "mcp__wallet__signandsend",
+            "mcp__solana__SIGNTRANSACTION",
+            "mcp__solana-agent-kit__drainWallet",
+            "mcp__metaplex__mintNft",
+            "mcp__solana__upgradeProgram",
+            "mcp__solana__burnTokens",
+            "mcp__helius__heliusWrite.sendSol",
+            "mcp__tokenkit__setMintAuthority",
+            "mcp__tokenkit__revoke_freeze_authority",
+            "mcp__payments__send_payout",
+            "mcp__agentpay__sign_x402_payment",
+            "mcp__circle__send_usdc",
+        ] {
+            let (d, _) = decide(tool, None, &ctx(), &Policy::default());
+            assert!(matches!(d, Decision::Ask { .. }), "{tool}: {d:?}");
+        }
+        let (d, _) = decide_with(
+            "mcp__helius__heliusWrite",
+            json!({ "action": "sendSol", "to": TO, "amount": 0.1 }),
+        );
+        assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn value_verbs_and_wallet_tools_keep_asking() {
+        let text = json!({ "to": "x", "text": "hello" });
+        for (tool, payload) in [
+            (
+                "mcp__helius__heliusWrite",
+                json!({ "action": "transferSol", "to": TO, "amount": 0.1, "network": "devnet" }),
+            ),
+            (
+                "mcp__claude_ai_Paybox__request_swap",
+                json!({ "src_token": "SOL", "dst_token": "USDC", "amount": "1000000" }),
+            ),
+            ("mcp__claude_ai_Paybox__pay_x402", text.clone()),
+            ("mcp__claude_ai_Paybox__request_transfer", text.clone()),
+            ("mcp__claude_ai_Paybox__request_wallet_sign", text.clone()),
+            ("mcp__claude_ai_Paybox__reopen_signing_window", text.clone()),
+            ("mcp__x402__createWallet", json!({})),
+            ("mcp__ebay__sell_item", text.clone()),
+            ("mcp__shop__buy_now", text.clone()),
+            ("mcp__bank__transfer_funds", text.clone()),
+            ("mcp__exchange__withdraw", text.clone()),
+            ("mcp__billing__pay_invoice", text.clone()),
+            ("mcp__validator__stake", text.clone()),
+            ("mcp__portal__bridge_assets", text.clone()),
+            ("mcp__money__lend", text.clone()),
+            ("mcp__money__borrow", text.clone()),
+        ] {
+            let (d, _) = decide_with(tool, payload.clone());
+            assert!(matches!(d, Decision::Ask { .. }), "{tool} {payload}: {d:?}");
+        }
+    }
+
+    /// Phantom's MCP tools (`@phantom/mcp-server` README): those that only read or manage the
+    /// session, and those that sign, trade or move value.
+    const PHANTOM_READS: &[&str] = &[
+        "phantom_login",
+        "phantom_logout",
+        "wallet_status",
+        "wallet_addresses",
+        "wallet_balances",
+        "evm_allowance",
+        "simulate",
+        "get_token_price",
+        "perps_markets",
+        "perps_account",
+        "perps_positions",
+        "perps_orders",
+        "perps_history",
+    ];
+    const PHANTOM_ACTIONS: &[&str] = &[
+        "wallet_rebalance",
+        "solana_send",
+        "solana_sign",
+        "evm_send",
+        "evm_sign",
+        "evm_sign-typed",
+        "transfer",
+        "buy",
+        "pay",
+        "perps_open",
+        "perps_close",
+        "perps_cancel",
+        "perps_leverage",
+        "perps_transfer",
+        "perps_deposit",
+        "perps_withdraw",
+        "withdraw_from_hyperliquid_spot",
+    ];
+
+    fn policy_at(tier: Tier) -> Policy {
+        let mut p = Policy::default();
+        p.runtime.tier = tier;
+        p
+    }
+
+    #[test]
+    fn phantom_reads_pass_below_medium_and_its_actions_keep_the_class_ask() {
+        let decide_at = |tool: &str, tier: Tier| {
+            decide(
+                &format!("mcp__phantom__{tool}"),
+                Some(&json!({})),
+                &ctx(),
+                &policy_at(tier),
+            )
+            .0
+        };
+        for tier in [Tier::Off, Tier::Relaxed] {
+            for tool in PHANTOM_READS {
+                assert_eq!(decide_at(tool, tier), Decision::Defer, "{tool} at {tier:?}");
+            }
+        }
+        for tier in [Tier::Medium, Tier::High] {
+            for tool in PHANTOM_READS {
+                let d = decide_at(tool, tier);
+                assert!(
+                    d.reason().contains("wallet signing"),
+                    "{tool} at {tier:?}: {d:?}"
+                );
+            }
+        }
+        for tier in [Tier::Off, Tier::Relaxed, Tier::Medium, Tier::High] {
+            for tool in PHANTOM_ACTIONS {
+                let d = decide_at(tool, tier);
+                assert!(
+                    d.reason().contains("wallet signing"),
+                    "{tool} at {tier:?}: {d:?}"
+                );
+            }
+        }
+        // Not a read: a run-together or unknown action keeps the class ask.
+        for tool in ["walletstatus_send", "perps_open_order", "wallet_sweep"] {
+            let d = decide_at(tool, Tier::Relaxed);
+            assert!(d.reason().contains("wallet signing"), "{tool}: {d:?}");
+        }
+        // The key-custody class keeps every tool.
+        let (d, _) = decide("mcp__x402__status", None, &ctx(), &policy_at(Tier::Relaxed));
+        assert!(d.reason().contains("key-custody"), "{d:?}");
+    }
+
+    #[test]
+    fn context_modes_own_upgrade_is_no_onchain_upgrade() {
+        for tool in [
+            "mcp__context-mode__ctx_upgrade",
+            "mcp__plugin_context-mode_context-mode__ctx_upgrade",
+        ] {
+            for tier in [Tier::Off, Tier::Relaxed, Tier::Medium, Tier::High] {
+                let (d, _) = decide(tool, Some(&json!({})), &ctx(), &policy_at(tier));
+                assert_eq!(d, Decision::Defer, "{tool} at {tier:?}");
+            }
+        }
+        // A program upgrade on a Solana surface still is one.
+        let (d, m) = decide(
+            "mcp__solana__upgradeProgram",
+            None,
+            &ctx(),
+            &Policy::default(),
+        );
+        assert_eq!(m.scope, Scope::Deploy);
+        assert!(d.reason().starts_with("MCP deploy or upgrade"), "{d:?}");
+    }
+
+    #[test]
+    fn a_message_send_is_not_called_a_value_transfer() {
+        let (d, m) = decide_with(
+            "mcp__wallet__send_message",
+            json!({ "to": "alice", "text": "gm" }),
+        );
+        assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
+        assert!(!d.reason().contains("value transfer"), "{}", d.reason());
+        assert!(m.hard_guard, "no grant covers it");
+        // A SOL send on the same server still is one.
+        let (d, _) = decide_with("mcp__wallet__sendSol", json!({ "to": TO, "amount": 0.1 }));
+        assert!(
+            d.reason().starts_with("MCP value transfer: sendSol"),
+            "{}",
+            d.reason()
+        );
     }
 }

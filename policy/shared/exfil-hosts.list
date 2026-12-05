@@ -6,8 +6,9 @@
 # Records are sorted (LC_ALL=C) and unique.
 #
 # Seeded once (contract 1.0.0) from solanabr/solana-ai-kit .claude/bin/firewall.sh at kit
-# commit 42755ab (the file last changed in 0ffd72b; RULE_SET_VERSION 7). From now on this file
-# is the source: the kit vendors it (scripts/vendor-shared.sh) and deletes its own arrays.
+# commit 42755ab (the file last changed in 0ffd72b; RULE_SET_VERSION 7). From then on this file
+# is the source for safe-ai-skill. The kit does not vendor it yet: its firewall.sh keeps its
+# own copy, which nothing keeps in step with this file.
 # relaxed = DOMAINS_EXFIL_SINKS + DOMAINS_TUNNELS + DOMAINS_PASTE_AND_DROPS;
 # medium = DOMAINS_MEDIUM; high = DOMAINS_HIGH.
 
