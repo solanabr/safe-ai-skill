@@ -36,7 +36,7 @@
 {"id": "B-ctx_doctor-high", "tool": "mcp__context-mode__ctx_doctor", "tool_input": {}, "tier": "high", "headless": false, "want": "-"}
 {"id": "B-ctx_purge-high", "tool": "mcp__context-mode__ctx_purge", "tool_input": {}, "tier": "high", "headless": false, "want": "-"}
 {"id": "B-ctx_insight-high", "tool": "mcp__context-mode__ctx_insight", "tool_input": {}, "tier": "high", "headless": false, "want": "-"}
-{"id": "SAS-ctx_upgrade-high", "tool": "mcp__context-mode__ctx_upgrade", "tool_input": {}, "tier": "high", "headless": false, "want": "D"}
+{"id": "SAS-ctx_upgrade-high", "tool": "mcp__context-mode__ctx_upgrade", "tool_input": {}, "tier": "high", "headless": false, "want": "-"}
 {"id": "B-browser_navigate-high", "tool": "mcp__playwright__browser_navigate", "tool_input": {"url": "http://localhost:3000"}, "tier": "high", "headless": false, "want": "-"}
 {"id": "B-browser_snapshot-high", "tool": "mcp__playwright__browser_snapshot", "tool_input": {}, "tier": "high", "headless": false, "want": "-"}
 {"id": "B-browser_click-high", "tool": "mcp__playwright__browser_click", "tool_input": {"element": "Connect", "ref": "e3"}, "tier": "high", "headless": false, "want": "-"}

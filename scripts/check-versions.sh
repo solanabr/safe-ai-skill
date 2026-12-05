@@ -12,7 +12,8 @@
 #   crates/engine/Cargo.lock                      safe-ai-skill package version
 #   plugins/safe-ai-skill/.claude-plugin/plugin.json   "version": "X"
 #   .claude-plugin/marketplace.json               "version": "X"
-#   README.md                                     badge/version-X-blue
+#   README.md                                     badge/version-X-blue, git clone --branch vX
+#   npm/README.md                                 git clone --branch vX
 #   install.sh                                    ${SAFE_AI_SKILL_VERSION:-X}
 #
 # Exits non-zero (and prints the offending values) if any disagree.
@@ -38,6 +39,10 @@ lock_v="$(awk 'found && /^version = / { gsub(/^version = "|"$/, ""); print; exit
 plugin_v="$(json_version plugins/safe-ai-skill/.claude-plugin/plugin.json)"
 market_v="$(json_version .claude-plugin/marketplace.json)"
 readme_v="$(grep -m1 'badge/version-' README.md | sed 's/.*badge\/version-\([0-9][^-]*\)-.*/\1/')"
+# The tag that a README has people clone.
+clone_version() { sed -n 's/.*git clone --branch v\([0-9.]*\) .*/\1/p' "$1" | head -n 1; }
+clone_v="$(clone_version README.md)"
+npm_clone_v="$(clone_version npm/README.md)"
 install_v="$(grep -m1 '^VERSION=' install.sh | sed 's/.*:-\([^}]*\)}.*/\1/')"
 
 printf '%-12s %s\n' "npm:"        "${npm_v}"
@@ -46,9 +51,11 @@ printf '%-12s %s\n' "cargo.lock:" "${lock_v}"
 printf '%-12s %s\n' "plugin:"     "${plugin_v}"
 printf '%-12s %s\n' "marketplace:" "${market_v}"
 printf '%-12s %s\n' "readme:"     "${readme_v}"
+printf '%-12s %s\n' "clone:"      "${clone_v}"
+printf '%-12s %s\n' "npm clone:"  "${npm_clone_v}"
 printf '%-12s %s\n' "install.sh:" "${install_v}"
 
-for v in "${cargo_v}" "${lock_v}" "${plugin_v}" "${market_v}" "${readme_v}" "${install_v}"; do
+for v in "${cargo_v}" "${lock_v}" "${plugin_v}" "${market_v}" "${readme_v}" "${clone_v}" "${npm_clone_v}" "${install_v}"; do
   if [ "${v}" != "${npm_v}" ]; then
     fail=1
   fi

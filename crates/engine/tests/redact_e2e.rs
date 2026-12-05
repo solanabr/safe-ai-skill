@@ -30,8 +30,16 @@ fn base58_secret() -> String {
     bs58::encode([seed.as_slice(), public.as_bytes()].concat()).into_string()
 }
 
+/// A keypair byte array (`id.json`): a seed followed by the public key it derives. Unnamed, 64
+/// bytes that are not a keypair are not redacted either.
 fn keypair_array() -> String {
-    let bytes: Vec<String> = (0..64).map(|i| ((i * 7 + 3) % 256).to_string()).collect();
+    let seed: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+    let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
+    let bytes: Vec<String> = seed
+        .iter()
+        .chain(public.as_bytes())
+        .map(|b| b.to_string())
+        .collect();
     format!("[{}]", bytes.join(","))
 }
 
@@ -354,7 +362,8 @@ fn clean_results_and_payloads_without_tool_response_print_nothing() {
 #[test]
 fn bare_and_keygen_seed_phrases_are_redacted() {
     let w = World::new();
-    let phrase = "scheme spot photo card baby mountain device kick cradle pact join borrow";
+    // A checksum-valid phrase that is not a published test vector (those pass unredacted).
+    let phrase = "session twin stem shop glass chat dune switch upset such noble wave";
     let keygen = format!(
         "Wrote new keypair to /tmp/k.json\n====\npubkey: 7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU\n====\n\
          Save this seed phrase to recover your new keypair:\n{phrase}\n====\n"

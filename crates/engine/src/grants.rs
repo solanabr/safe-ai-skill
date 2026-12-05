@@ -576,6 +576,7 @@ pub(crate) mod tests {
             program: None,
             destination: None,
             hard_guard: false,
+            escaped: false,
         }
     }
 
@@ -605,6 +606,7 @@ pub(crate) mod tests {
             program: None,
             destination: None,
             hard_guard: false,
+            escaped: false,
         };
         assert!(find_match_at(&grants, &swap, 100).is_none());
     }

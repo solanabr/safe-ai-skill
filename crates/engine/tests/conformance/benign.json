@@ -392,7 +392,8 @@
     {
       "name": "gate-prompt-expansion: plugin slash command",
       "args": [
-        "gate-prompt-expansion"
+        "gate-prompt-expansion",
+        "expansion"
       ],
       "stdin": {
         "hook_event_name": "UserPromptExpansion",
@@ -487,6 +488,23 @@
         "session_id": "conf",
         "cwd": "{cwd}",
         "source": "compact"
+      },
+      "expect": {
+        "exit": 0,
+        "stdout": ""
+      }
+    },
+    {
+      "name": "verify session: fork",
+      "args": [
+        "verify",
+        "session"
+      ],
+      "stdin": {
+        "hook_event_name": "SessionStart",
+        "session_id": "conf",
+        "cwd": "{cwd}",
+        "source": "fork"
       },
       "expect": {
         "exit": 0,

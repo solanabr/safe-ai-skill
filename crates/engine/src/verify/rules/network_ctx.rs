@@ -85,6 +85,8 @@ const CURL_VALUE_SHORT: &[u8] = b"AbcCDeEHKmoPQrtuUwxyYz";
 #[derive(Default)]
 pub(crate) struct VarCache {
     map: Option<HashMap<String, String>>,
+    /// Every assignment, for the registry writes.
+    pub(super) values: super::registry::Values,
 }
 
 impl VarCache {

@@ -147,7 +147,8 @@ fn the_issue10_stealer_is_blocked_and_denied_at_every_tier_but_off() {
         } else {
             // Approval never clears a combination rule, so no approve hint.
             assert!(
-                text.contains("fix or remove the pack") && !text.contains("verify approve"),
+                text.contains("no approval clears a combination rule; remove or fix")
+                    && !text.contains("verify approve"),
                 "{text}"
             );
         }

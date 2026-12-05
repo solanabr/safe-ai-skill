@@ -280,6 +280,8 @@ fn codex_hooks_template_names_offered_entries() {
 #[test]
 fn apply_patch_run_through_the_shell_gets_the_patch_checks() {
     let w = World::new("adapt-shell-patch");
+    std::fs::create_dir_all(w.home.join(".config/solana")).unwrap();
+    std::fs::write(w.home.join(".config/solana/id.json"), "[]").unwrap();
     for command in [
         "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: ~/.config/solana/id.json\n+[]\n*** End Patch\nEOF",
         "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: .codex/hooks.json\n@@\n-a\n+b\n*** End Patch\nEOF",

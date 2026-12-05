@@ -1,0 +1,265 @@
+//! What a command brings to a place without naming it: `cp -r dotfiles/. ~/` writes `~/.zshrc` when `dotfiles`
+//! has one, and so does `cp dotfiles/.z* ~/`. And what comes out of an archive by its name.
+
+use super::{copy_operands, read_options, GLOB_OPTIONS, RSYNC_VALUED};
+use crate::context::shell::{Parsed, SimpleCommand, Word};
+use crate::gates::creddump::{tar_does, Tar};
+use std::path::{Path, PathBuf};
+
+/// The contents of a folder, or the files in it that a pattern names, and the place they go to.
+pub(crate) struct Copied {
+    from: PathBuf,
+    names: Option<Names>,
+    to: PathBuf,
+    /// Whether folders are copied too.
+    deep: bool,
+    /// The patterns of what `rsync` leaves out.
+    left_out: Vec<String>,
+}
+
+#[derive(Clone)]
+struct Names {
+    pattern: String,
+    /// Whether a `*` stands for dotfiles too.
+    dots: bool,
+}
+
+impl Names {
+    fn hold(&self, name: &str) -> bool {
+        let options = glob::MatchOptions {
+            require_literal_leading_dot: !self.dots,
+            ..GLOB_OPTIONS
+        };
+        glob::Pattern::new(&self.pattern).map_or(true, |p| p.matches_with(name, options))
+    }
+}
+
+impl Copied {
+    /// The file or folder that is written to `path`, if `there` is one.
+    pub(crate) fn brings(&self, path: &Path, there: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+        let below = path.strip_prefix(&self.to).ok()?;
+        let mut parts = below.components();
+        let first = parts.next()?.as_os_str().to_string_lossy();
+        let file = self.from.join(below);
+        let found = (self.deep || parts.next().is_none()) && there(&file);
+        let named = |names: &Names| names.hold(&first);
+        let stays = |pattern: &String| leaves_out(pattern, below);
+        (found && self.names.as_ref().is_none_or(named) && !self.left_out.iter().any(stays))
+            .then_some(file)
+    }
+
+    /// Whether it writes into the folder `path`.
+    pub(crate) fn fills(&self, path: &Path) -> bool {
+        let there = |file: &Path| crate::localfs::symlink_metadata(file).is_ok();
+        self.to.starts_with(path) || self.brings(path, &there).is_some()
+    }
+}
+
+/// Whether `rsync --exclude <pattern>` leaves out the file `below` the source: the pattern fits the end of its
+/// path or of a folder on the way to it, the whole of it when it starts with `/`.
+fn leaves_out(pattern: &str, below: &Path) -> bool {
+    let plain = pattern.trim_matches('/');
+    let Ok(glob) = glob::Pattern::new(plain) else {
+        return false;
+    };
+    let options = glob::MatchOptions {
+        require_literal_leading_dot: false,
+        ..GLOB_OPTIONS
+    };
+    // `name/` is a folder's.
+    let ways = below.ancestors().skip(usize::from(pattern.ends_with('/')));
+    ways.into_iter().any(|way| {
+        let parts: Vec<_> = way.iter().map(|part| part.to_string_lossy()).collect();
+        let depth = match pattern.starts_with('/') {
+            true => parts.len(),
+            false => plain.split('/').count(),
+        };
+        let end = parts
+            .len()
+            .checked_sub(depth)
+            .map(|at| parts[at..].join("/"));
+        end.is_some_and(|end| !end.is_empty() && glob.matches_with(&end, options))
+    })
+}
+
+/// Whether a guarded file is one to look for in a copied folder. A project's own files (`package.json`, its
+/// repository) come with every template.
+pub(super) fn counts(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str() == ".claude") || path.ends_with(".mcp.json")
+}
+
+/// Whether a command of the line copies or moves a folder, or files that a pattern names.
+pub(super) fn on_line(parsed: &Parsed) -> bool {
+    parsed.commands.iter().any(|cmd| {
+        let open = |w: &Word| is_wild(&w.text) || w.text.contains('$');
+        let wild = || cmd.words.iter().skip(1).any(open);
+        deep(cmd).is_some_and(|deep| deep || wild())
+    })
+}
+
+/// Whether the line lets a `*` stand for dotfiles too: `shopt -s dotglob`, `setopt globdots`.
+pub(crate) fn dotglob(commands: &[SimpleCommand]) -> bool {
+    let sets = |cmd: &&SimpleCommand| matches!(cmd.program().as_str(), "set" | "setopt" | "shopt");
+    commands.iter().filter(sets).any(|cmd| {
+        cmd.words.iter().skip(1).any(|w| {
+            let name = w.text.to_ascii_lowercase().replace('_', "");
+            matches!(name.as_str(), "dotglob" | "globdots")
+        })
+    })
+}
+
+fn is_wild(text: &str) -> bool {
+    text.contains(['*', '?', '['])
+}
+
+/// Whether `cmd` has one of these options.
+fn has(cmd: &SimpleCommand, letters: &[char], names: &[&str]) -> bool {
+    let words = cmd.words.iter().skip(1);
+    words.into_iter().any(|w| match w.text.strip_prefix('-') {
+        Some(long) if long.starts_with('-') => names.contains(&&long[1..]),
+        Some(cluster) => cluster.contains(letters),
+        None => false,
+    })
+}
+
+/// Whether a command that copies, moves or links takes folders too.
+fn deep(cmd: &SimpleCommand) -> Option<bool> {
+    match cmd.program().as_str() {
+        "cp" => Some(has(cmd, &['R', 'a', 'r'], &["archive", "recursive"])),
+        "rsync" => Some(has(cmd, &['a', 'r'], &["archive", "recursive"])),
+        "ditto" | "mv" => Some(true),
+        "install" | "ln" => Some(false),
+        _ => None,
+    }
+}
+
+/// The patterns after `--exclude`. None count when another option may take something back in.
+fn left_out(args: &[Word]) -> Vec<String> {
+    let (options, _) = read_options(args, "BMTef@", RSYNC_VALUED);
+    let more = ["F", "f", "files-from", "filter", "include", "include-from"];
+    if options.iter().any(|o| more.contains(&o.name.as_str())) {
+        return Vec::new();
+    }
+    let excludes = options.into_iter().filter(|o| o.name == "exclude");
+    excludes.filter_map(|o| o.value).map(|w| w.text).collect()
+}
+
+/// What `cmd` copies or moves beside the files it names, to a place that `counts`. `resolve` gives the places a
+/// word can stand for, and with `dots` a `*` names dotfiles too.
+pub(crate) fn copied(
+    cmd: &SimpleCommand,
+    dots: bool,
+    resolve: &dyn Fn(&str) -> Vec<PathBuf>,
+    counts: &dyn Fn(&Path) -> bool,
+) -> Vec<Copied> {
+    let program = cmd.program();
+    let args = cmd.words.get(1..).unwrap_or_default();
+    let Some((deep, (dest, sources))) = deep(cmd).zip(copy_operands(&program, args)) else {
+        return Vec::new();
+    };
+    let mut targets = resolve(&dest.text);
+    targets.retain(|to| counts(to));
+    let mut out = Vec::new();
+    if targets.is_empty() {
+        return out;
+    }
+    let left_out = match program.as_str() {
+        "rsync" => left_out(args),
+        _ => Vec::new(),
+    };
+    let takes_its_name =
+        matches!(program.as_str(), "cp" | "mv") && has(cmd, &['T'], &["no-target-directory"]);
+    for source in sources {
+        let text = source.text.as_str();
+        let whole = text.ends_with("/.") || text == ".";
+        for from in resolve(text) {
+            let name = from
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+            let name = name.unwrap_or_default();
+            // A pattern in the word, or in the variable of a loop that goes through it.
+            let looped = text.contains('$') && !whole && !text.ends_with('/') && is_wild(&name);
+            let wild = looped || source.splits && is_wild(text);
+            if !wild && !deep {
+                continue;
+            }
+            for to in &targets {
+                let mut copy = |from: &Path, names: Option<Names>, to: PathBuf| {
+                    out.push(Copied {
+                        from: from.to_path_buf(),
+                        names,
+                        to,
+                        deep,
+                        left_out: left_out.clone(),
+                    });
+                };
+                if wild {
+                    let folder = from.parent().unwrap_or(&from);
+                    let pattern = name.clone();
+                    copy(folder, Some(Names { pattern, dots }), to.clone());
+                    continue;
+                }
+                // Whether what is in it goes to `to`, and whether the folder itself does.
+                let (inside, itself) = match program.as_str() {
+                    "ditto" => (true, false),
+                    _ if whole || takes_its_name => (true, false),
+                    "rsync" => (text.ends_with('/'), !text.ends_with('/')),
+                    // `cp -R folder/`: the contents on macOS, the folder on Linux.
+                    "cp" if text.ends_with('/') => (true, true),
+                    _ => (!crate::localfs::is_dir(to), true),
+                };
+                if inside {
+                    copy(&from, None, to.clone());
+                }
+                if itself {
+                    copy(&from, None, to.join(&name));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The files that `cmd` takes out of an archive by their names, each with the folder it puts them in.
+pub(crate) fn unpacked(cmd: &SimpleCommand) -> Vec<String> {
+    let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+    let in_folder = |(dir, name): (String, String)| match dir.is_empty() {
+        true => name,
+        false => format!("{}/{name}", dir.trim_end_matches('/')),
+    };
+    let found = match cmd.program().as_str() {
+        "tar" | "gtar" | "bsdtar" if tar_does(&words[1..]) == Tar::Unpacks => {
+            crate::gates::secrets::tar_operands(&words)
+        }
+        "unzip" => unzipped(&words[1..]),
+        _ => Vec::new(),
+    };
+    found.into_iter().map(in_folder).collect()
+}
+
+/// [`unpacked`] for `unzip [options] archive [names] [-x names] [-d folder]`.
+fn unzipped(words: &[&str]) -> Vec<(String, String)> {
+    let mut dir = String::new();
+    let mut names: Vec<&str> = Vec::new();
+    let mut left = false;
+    let mut words = words.iter().copied();
+    while let Some(word) = words.next() {
+        let Some(cluster) = word.strip_prefix('-').filter(|c| !c.is_empty()) else {
+            names.extend((!left).then_some(word));
+            continue;
+        };
+        left = cluster == "x";
+        match cluster {
+            "d" => dir = words.next().unwrap_or_default().to_string(),
+            "P" => {
+                words.next();
+            }
+            _ if cluster.starts_with('d') => dir = cluster[1..].to_string(),
+            // It prints.
+            _ if cluster.contains(['Z', 'c', 'l', 'p', 't', 'v', 'z']) => return Vec::new(),
+            _ => {}
+        }
+    }
+    let names = names.into_iter().skip(1);
+    names.map(|name| (dir.clone(), name.to_string())).collect()
+}

@@ -56,8 +56,8 @@ const FILES: [&str; 8] = [
 
 const MIN_ROWS: usize = 120;
 
-/// The contract 3.3 headless signal variables.
-const HEADLESS_SIGNALS: [&str; 7] = [
+/// The headless signal variables a row may test alone.
+const HEADLESS_SIGNALS: [&str; 9] = [
     "SAFE_AI_SKILL_HEADLESS",
     "KIT_FIREWALL_HEADLESS",
     "CI",
@@ -65,6 +65,8 @@ const HEADLESS_SIGNALS: [&str; 7] = [
     "GITLAB_CI",
     "BUILDKITE",
     "JENKINS_URL",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_ENTRYPOINT",
 ];
 
 /// Env names the runner owns; a row may not set them.
@@ -875,6 +877,11 @@ fn materialise(row: &Row) -> Result<Paths, String> {
         tools,
         plugin_root: None,
     };
+    // The default wallet, which the plugin guards where one exists.
+    let wallet = paths.home.join(".config/solana/id.json");
+    std::fs::create_dir_all(paths.home.join(".config/solana"))
+        .and_then(|()| std::fs::write(&wallet, "[]"))
+        .map_err(|e| format!("write {}: {e}", wallet.display()))?;
     let place = |key: &str, paths: &Paths| -> PathBuf {
         match key.strip_prefix("~/") {
             Some(rest) => paths.home.join(rest),
@@ -990,7 +997,9 @@ fn invocation<'a>(args: &[&str], row: &Row, tier: Tier, paths: &'a Paths) -> Inv
         .sandbox(row.ctx.sandbox)
         .env("PATH", &paths.tools.display().to_string())
         // Hundreds of cells run in parallel; a stub `solana config get` can overrun 2 s.
-        .env("SAFE_AI_SKILL_TEST_SOLANA_TIMEOUT_MS", "10000");
+        .env("SAFE_AI_SKILL_TEST_SOLANA_TIMEOUT_MS", "10000")
+        // An escape needs a readable, unnested ancestry, and `ps` can overrun too.
+        .env("SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF", "1");
     // A row that names a contract 3.3 signal in its env is testing that signal alone; do not
     // add the blanket SAFE_AI_SKILL_HEADLESS on top of it.
     if row.ctx.headless

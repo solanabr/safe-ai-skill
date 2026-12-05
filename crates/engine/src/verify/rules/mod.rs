@@ -35,6 +35,8 @@
 mod bang_cmd;
 mod binary_magic;
 mod blob;
+mod built;
+pub(crate) mod bytecode;
 mod combo;
 mod context;
 pub mod deps;
@@ -45,6 +47,9 @@ mod lexer;
 mod lifecycle;
 mod network_ctx;
 mod padding;
+mod plugins;
+mod registry;
+mod routing;
 mod secrets_ctx;
 mod symlink;
 mod unicode;
@@ -356,7 +361,7 @@ const COMBOS: &[(&str, &str)] = &[
     ("symlink_escape", "symlink whose target leaves the pack"),
     (
         "pyc_beside_py",
-        "compiled .pyc shipped next to its .py source",
+        "compiled .pyc that Python runs instead of the .py source next to it",
     ),
     (
         "native_binary",
@@ -415,10 +420,12 @@ pub(crate) enum Signal {
     LifecycleNet(u32),
     /// Settings that bypass permissions.
     HarnessBypass(u32),
-    /// Registry configuration write.
+    /// Registry configuration write whose text is not visible.
     RegistryWrite(u32),
     /// Non-default registry host.
     RegistryHost(u32),
+    /// Registry configuration write that sets a non-default host.
+    RegistryHijack(u32),
     /// Symlink escaping the pack.
     SymlinkEscape,
     /// Native executable.
@@ -427,7 +434,7 @@ pub(crate) enum Signal {
 
 impl Signal {
     /// Number of signal kinds (the length of [`Signals`]' per-kind table).
-    const KINDS: usize = 14;
+    const KINDS: usize = 15;
 
     /// Index of this signal's kind in [`Signals`]' per-kind table.
     fn kind(self) -> usize {
@@ -446,6 +453,7 @@ impl Signal {
             Signal::RegistryHost(_) => 11,
             Signal::SymlinkEscape => 12,
             Signal::NativeBinary => 13,
+            Signal::RegistryHijack(_) => 14,
         }
     }
 
@@ -463,7 +471,8 @@ impl Signal {
             | Signal::LifecycleNet(l)
             | Signal::HarnessBypass(l)
             | Signal::RegistryWrite(l)
-            | Signal::RegistryHost(l) => Some(l),
+            | Signal::RegistryHost(l)
+            | Signal::RegistryHijack(l) => Some(l),
             Signal::SymlinkEscape | Signal::NativeBinary => None,
         }
     }
@@ -722,12 +731,16 @@ pub(crate) struct PackFacts {
     pub(crate) files: HashSet<PathBuf>,
     /// Lowercased `SKILL.md` bodies.
     pub(crate) skill_md: Vec<String>,
-    /// Compiled `.pyc` files.
-    pub(crate) pyc: Vec<PathBuf>,
+    /// Compiled Python files.
+    pub(crate) pyc: Vec<bytecode::Pyc>,
     /// Archive/executable bytes behind a text extension.
     pub(crate) masquerade: Vec<PathBuf>,
     /// Load-time commands that run pack scripts.
     pub(crate) bang_runs: Vec<bang_cmd::BangRun>,
+    /// Native files the pack's own build or install made.
+    pub(crate) built: HashSet<PathBuf>,
+    /// Plugins of the pack that reach each other (an `eval`'s, a decoder's).
+    pub(crate) joined: Vec<(PathBuf, PathBuf)>,
 }
 
 /// 1-based line number of 0-based line index `i`.
@@ -821,7 +834,23 @@ fn scan_pack_inner(root: &Path, cap: u64, deadline: Option<Instant>) -> PackRepo
     if exceeded.is_none() {
         exceeded = deps::scan(base, &facts.files, cap, deadline, &mut outs);
     }
-    if let Some(path) = exceeded {
+    if exceeded.is_none() {
+        let apart = combo::apart(&outs, &facts);
+        if let Some((plugin, _)) = apart.first().cloned() {
+            let links: Vec<&Path> = outs
+                .iter()
+                .filter(|o| o.findings.iter().any(|f| f.rule.starts_with("symlink")))
+                .map(|o| o.path.as_path())
+                .collect();
+            match plugins::joined(base, &facts.files, &links, apart, cap, deadline) {
+                Some(joined) => facts.joined = joined,
+                None => exceeded = Some(plugin),
+            }
+        }
+    }
+    let late = bytecode::settle(base, cap, deadline, &mut outs, &mut facts);
+    let late = late.or(built::settle(base, deadline, &outs, &mut facts));
+    if let Some(path) = exceeded.or(late) {
         let mut out = FileOut::new(&path);
         out.emit("scan_budget_exceeded", Severity::High, None, Ctx::Meta);
         outs.push(out);
@@ -861,6 +890,41 @@ fn scan_pack_inner(root: &Path, cap: u64, deadline: Option<Instant>) -> PackRepo
         combos,
         capped,
     }
+}
+
+/// A text file read again after the walk, lowercased, when its class is `wanted`. A file without a
+/// known extension counts as a script by its first line.
+pub(super) fn reread(
+    base: &Path,
+    rel: &Path,
+    cap: u64,
+    buf: &mut Vec<u8>,
+    wanted: impl Fn(FileClass) -> bool,
+) -> Option<(FileClass, String)> {
+    let known = context::is_text_like(rel);
+    if known && !wanted(context::classify(rel, "", false)) {
+        return None;
+    }
+    buf.clear();
+    let mut file = std::fs::File::open(base.join(rel)).ok()?;
+    if !known {
+        Read::by_ref(&mut file).take(128).read_to_end(buf).ok()?;
+        if !buf.starts_with(b"#!") {
+            return None;
+        }
+    }
+    file.take(cap).read_to_end(buf).ok()?;
+    // UTF-16 text is ASCII between zeros.
+    buf.retain(|&b| b != 0);
+    let text = String::from_utf8_lossy(buf).to_ascii_lowercase();
+    let class = context::classify(rel, text.lines().next().unwrap_or(""), false);
+    wanted(class).then_some((class, text))
+}
+
+/// The folder in the pack path `path` that a build or an install fills (`target`, `node_modules`,
+/// an installer's `bin`), by its name alone.
+pub(crate) fn filled_folder(path: &str) -> Option<&str> {
+    built::folder_by_name(path)
 }
 
 /// True when any execute bit is set (always false off unix).
@@ -1121,7 +1185,7 @@ fn scan_text(
             facts.skill_md.push(doc.lower[..cut].to_string());
         }
     }
-    lifecycle::scan_registry_hosts(doc, out);
+    lifecycle::scan_registry_hosts(doc, &mut vars, out);
     if package_json {
         lifecycle::scan_package_json(doc, &mut vars, out);
     }
@@ -1197,7 +1261,7 @@ pub(crate) fn scan_stmt(
         exec_sinks::scan_cmd(&cmd, out);
         network_ctx::scan_cmd(&cmd, doc, vars, out);
         secrets_ctx::scan_cmd(&cmd, out);
-        lifecycle::scan_cmd(&cmd, out);
+        lifecycle::scan_cmd(&cmd, doc, vars, out);
     }
 }
 

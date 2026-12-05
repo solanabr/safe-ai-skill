@@ -1,6 +1,6 @@
 # safe-ai-skill default policy — the FULL schema (kept equivalent to the embedded
 # DEFAULT_POLICY_YAML in crates/engine/src/policy/mod.rs). A project's
-# <cwd>/.safe-ai-skill/policy.yaml may only tighten it, field by field: caps take the lower
+# <project>/.safe-ai-skill/policy.yaml may only tighten it, field by field: caps take the lower
 # value, deny-lists add entries, allow-lists drop them; anything looser (and any profile
 # setting) is ignored and listed at SessionStart. Every field below has a serde default so a
 # partial override still parses.
@@ -18,7 +18,11 @@ spend:
   hard_tx_sol_max: 10.0
   daily_sol_max: 5.0
 mcp:
-  # value-moving verbs matched in MCP tool names (expanded for heliusWrite staking + future tools)
+  # value-moving verbs matched in MCP tool names (expanded for heliusWrite staking + future tools).
+  # send, sign, mint, upgrade, drain, burn, deposit, execute, submit, authority, launch, deploy
+  # and close count only when the tool or action also names a wallet, Solana, DeFi or payment
+  # word (crates/engine/src/gates/mcp.rs); elsewhere they are everyday names (send_message,
+  # sign_jwt, upgrade_package, close_issue).
   sensitive_name_pattern: "transfer|sign|swap|send|withdraw|burn|pay|upgrade|stake|delegate|mint|bridge|lend|borrow|trade|buy|sell|drain|deposit|execute|submit|authority|launch|deploy|close|unstake|deactivate"
 swap:
   rugcheck: true                # GET rugcheck report before allowing swaps
@@ -55,7 +59,8 @@ catalog:
   # on entries matching a high-risk class by id or by keyword in safety/description/tag text.
   registry_path: ".claude/skills/skill-registry.json"
   high_risk_classes:
-    - kind: wallet_signing            # phantom-mcp: can sign/submit transactions
+    - kind: wallet_signing            # phantom-mcp: can sign/submit transactions (at off and relaxed
+                                      # its read and login tools are judged like any other MCP call)
       decision: ask
       keywords: [ "wallet signing", "sign/submit", "signing" ]
       ids: [ "phantom-mcp" ]
@@ -74,6 +79,7 @@ supply_chain:
   verify_ext_submodules: true       # walk .claude/skills/ext/<name> as individual verifiable units
   ext_dir: ".claude/skills/ext"
   exec_install_scripts: ask         # runtime curl … | sh/bash gate: allow | ask | deny
+  drift: repin                      # a pack that changed, at tiers off and relaxed: repin | block (a project may only set block)
   on_block: deny                    # blocked skill packs: deny in place | move to quarantine
 # Hard guards (mainnet deploy, authority changes, account close, secret reads, irreversible
 # flags) are built into the gates: no tier, grant or policy relaxes them. To turn the

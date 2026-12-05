@@ -208,14 +208,20 @@ fn authority_commands(cluster: &str) -> Vec<String> {
 
 #[test]
 fn authority_verbs_are_hard_guard_authority_changes_no_grant_lifts() {
-    for cluster in ["-um", "-ud", "-ul", ""] {
+    for (cluster, tier) in [
+        ("-um", Tier::Relaxed),
+        ("", Tier::Relaxed),
+        // Below Medium they have no opinion on a test cluster.
+        ("-ud", Tier::Medium),
+        ("-ul", Tier::Medium),
+    ] {
         for cmd in authority_commands(cluster) {
             let net = if cluster.is_empty() {
                 Network::Unknown
             } else {
                 Network::Devnet
             };
-            let (natural, meta, last) = pipeline(&cmd, net, Tier::Relaxed, true, false);
+            let (natural, meta, last) = pipeline(&cmd, net, tier, true, false);
             assert!(
                 matches!(natural, Decision::Ask { .. }),
                 "{cmd}: {natural:?}"
@@ -224,8 +230,13 @@ fn authority_verbs_are_hard_guard_authority_changes_no_grant_lifts() {
             assert!(meta.hard_guard, "{cmd}: a grant must not cover it");
             assert_eq!(meta.amount_sol, None, "{cmd}: never a SOL amount");
             assert_eq!(label(&last), "ask", "{cmd} with a grant");
-            let (_, _, hl) = pipeline(&cmd, net, Tier::Relaxed, true, true);
+            // Headless it is denied without the escape.
+            let (_, _, hl) = pipeline(&cmd, net, tier, true, true);
             assert_eq!(label(&hl), "deny", "{cmd} headless");
+            if tier == Tier::Medium {
+                let (_, _, relaxed) = pipeline(&cmd, net, Tier::Relaxed, true, true);
+                assert_eq!(label(&relaxed), "", "{cmd} at Relaxed");
+            }
         }
         for cmd in authority_commands("-um") {
             let (_, _, high) = pipeline(&cmd, Network::Devnet, Tier::High, true, false);
@@ -496,24 +507,35 @@ fn r7_only_feature_status_is_read_only() {
 #[test]
 fn r8_more_authority_verbs_name_an_authority_change() {
     for cmd in [
-        format!("solana stake-set-lockup S --new-custodian {PK} -ud"),
-        "solana stake-set-lockup-checked S --new-custodian ~/c.json -ud".to_string(),
-        "solana vote-update-validator V ~/id.json ~/w.json -ud".to_string(),
-        format!("solana create-stake-account ~/s.json 1 --stake-authority {PK} -ud"),
-        "solana create-stake-account-checked ~/s.json 1 --withdraw-authority ~/w.json -ud"
-            .to_string(),
-        format!("solana create-stake-account ~/s.json 1 --custodian {PK} -ud"),
-        format!("solana create-nonce-account ~/n.json 1 --nonce-authority {PK} -ud"),
+        format!("solana stake-set-lockup S --new-custodian {PK}"),
+        "solana stake-set-lockup-checked S --new-custodian ~/c.json".to_string(),
+        "solana vote-update-validator V ~/id.json ~/w.json".to_string(),
+        format!("solana create-stake-account ~/s.json 1 --stake-authority {PK}"),
+        "solana create-stake-account-checked ~/s.json 1 --withdraw-authority ~/w.json".to_string(),
+        format!("solana create-stake-account ~/s.json 1 --custodian {PK}"),
+        format!("solana create-nonce-account ~/n.json 1 --nonce-authority {PK}"),
     ] {
-        let d = decide_in(&cmd, Network::Devnet, &[]);
+        let d = decide_in(&format!("{cmd} -um"), Network::Devnet, &[]);
         assert!(
             matches!(&d, Decision::Ask { reason } if reason.contains("uthority change")),
             "{cmd}: {d:?}"
         );
+        // On a test cluster it has no opinion at Relaxed.
+        let d = decide_in(&format!("{cmd} -ud"), Network::Mainnet, &[]);
+        assert_eq!(d, Decision::Defer, "{cmd}");
     }
-    // Without an authority flag a create stays the generic ask.
+    // Without an authority flag a create is a subcommand the gate does not recognise: no opinion
+    // on devnet at Relaxed, the generic ask (not an authority change) on mainnet.
+    assert_eq!(
+        decide_in(
+            "solana create-stake-account ~/s.json 1 -ud",
+            Network::Devnet,
+            &[]
+        ),
+        Decision::Defer
+    );
     let d = decide_in(
-        "solana create-stake-account ~/s.json 1 -ud",
+        "solana create-stake-account ~/s.json 1 -um",
         Network::Devnet,
         &[],
     );

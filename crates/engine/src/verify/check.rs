@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::state::{self, PackKind, PackStatus, Reason, StoredFinding};
-use super::{grading, history, trust, PackReportLine, Verdict};
+use super::{grading, history, trust, PackReportLine, ScanState, Verdict};
 use crate::datadir::DataDir;
 use crate::gate;
 use crate::policy::tier::Tier;
@@ -119,6 +119,8 @@ pub fn check_dir_with(
         escapes: !walked.escaping.is_empty(),
         hash,
         grade: grading::grade(&report),
+        repin: false,
+        waits: false,
     };
     let mut t = state::decide(None, &obs, None);
     // The sweep records an unscanned pack `unreviewed` whatever it trusts, and denies it like a
@@ -154,6 +156,14 @@ pub fn check_dir_with(
         moved_to: None,
         origin: state::key_of(&canonical),
         not_moved: None,
+        // Off denies nothing: there the label says what the pack is.
+        denied: denied || t.state == PackStatus::Blocked,
+        scan: if unscanned {
+            ScanState::TooLarge
+        } else {
+            ScanState::Complete
+        },
+        repinned: false,
     };
     let mut lines = Vec::new();
     if t.state != PackStatus::Clean || !findings.is_empty() {
@@ -168,6 +178,7 @@ pub fn check_dir_with(
             tier: ctx.tier,
             installing: ctx.installing,
             display,
+            fix: super::combo_fix(display, &line.findings),
         }));
     }
     Ok(Check {
@@ -230,6 +241,8 @@ struct Action<'a> {
     tier: Tier,
     installing: bool,
     display: &'a str,
+    /// What frees it of a combination rule.
+    fix: String,
 }
 
 /// What the tier does with a reported pack, in the sweep's words.
@@ -242,10 +255,9 @@ fn action_line(a: &Action) -> String {
     };
     let what = match (a.state, a.denied) {
         // Approval never clears a combination rule.
-        (PackStatus::Blocked, true) if a.reason == Some(Reason::Combo) => format!(
-            "{gates}: a combination rule fires, which neither approval nor trust clears; fix or \
-             remove the pack"
-        ),
+        (PackStatus::Blocked, true) if a.reason == Some(Reason::Combo) => {
+            format!("{gates}: {}", a.fix)
+        }
         (PackStatus::Blocked, true) => format!(
             "{gates} until approved; review it, then run `safe-ai-skill verify approve {shown}`"
         ),
@@ -421,7 +433,9 @@ mod tests {
         );
         assert_eq!(c.verdict, Verdict::Block);
         assert!(
-            c.report.iter().any(|l| l.contains("fix or remove")),
+            c.report.iter().any(|l| {
+                l.contains("no approval clears a combination rule; remove or fix p/sub")
+            }),
             "{:?}",
             c.report
         );

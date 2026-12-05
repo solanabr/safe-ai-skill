@@ -116,7 +116,14 @@ fn modes_that_wait_for_the_user_never_deny() {
         reason: "x.".into(),
         denied: true,
     };
-    for mode in [None, Some("default"), Some("manual"), Some("plan")] {
+    // `bubble`: a fork subagent under a Manual parent, whose prompt goes to the parent's dialog.
+    for mode in [
+        None,
+        Some("default"),
+        Some("manual"),
+        Some("plan"),
+        Some("bubble"),
+    ] {
         assert!(permreq::unattended(mode, false, true).is_none());
         assert!(permreq::render(&hard, mode, false).unwrap()["systemMessage"].is_string());
     }
@@ -227,4 +234,110 @@ fn state_goes_to_the_given_data_dir() {
         dir.path.join("spend.json").is_file(),
         "the spend ledger was not read from the given dir"
     );
+}
+
+/// The permission modes Claude Code 2.1.330 puts in hook payloads (its internal mode table:
+/// `plan`, `bubble`, `default`, `dontAsk`, `acceptEdits`, `auto`, `bypassPermissions`).
+#[test]
+fn every_known_mode_is_classified() {
+    let hard = Class::HardGuard {
+        reason: "x.".into(),
+        denied: false,
+    };
+    for (mode, denies) in [
+        ("default", false),
+        ("plan", false),
+        ("bubble", false),
+        ("acceptEdits", false),
+        ("auto", false),
+        ("bypassPermissions", false),
+        ("dontAsk", true),
+    ] {
+        let out = permreq::render(&hard, Some(mode), false).unwrap();
+        let denied = out["hookSpecificOutput"]["decision"]["behavior"] == "deny";
+        assert_eq!(denied, denies, "{mode}: {out}");
+        if denies {
+            let message = out["hookSpecificOutput"]["decision"]["message"]
+                .as_str()
+                .unwrap();
+            assert!(!message.contains("not recognise"), "{message}");
+        }
+    }
+}
+
+/// A mode nobody listed still fails closed (a new mode might approve calls on its own), and the
+/// reason says so.
+#[test]
+fn an_unrecognised_mode_is_denied_and_says_so() {
+    let hard = Class::HardGuard {
+        reason: "x.".into(),
+        denied: false,
+    };
+    let out = permreq::render(&hard, Some("yolo"), false).unwrap();
+    let message = out["hookSpecificOutput"]["decision"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(
+        message.contains("`yolo`") && message.contains("does not recognise"),
+        "{message}"
+    );
+    assert!(
+        message.contains("github.com/solanabr/safe-ai-skill/issues"),
+        "{message}"
+    );
+    assert!(message.ends_with('.'), "{message}");
+}
+
+/// A fork subagent's call: `bubble` and the agent fields, at every tier. The prompt reaches the
+/// parent's dialog, so a hard guard leaves it to the user (a deny only when headless).
+#[test]
+fn a_fork_subagent_call_is_left_to_the_parent_dialog_at_every_tier() {
+    let dir = common::TempDir::outside_home("ex-g7-fork");
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let input = serde_json::json!({"command": "cat ~/.config/solana/id.json"});
+    for tier in [Tier::Off, Tier::Relaxed, Tier::Medium, Tier::High] {
+        for (mode, headless, want) in [
+            ("bubble", false, "msg"),
+            ("default", false, "msg"),
+            ("bubble", true, "deny"),
+        ] {
+            let out = permreq::decide(
+                "Bash",
+                Some(&input),
+                Some(mode),
+                &proj,
+                &policy(tier, headless),
+                &datadir::unresolved(),
+            );
+            assert_eq!(
+                label(&out),
+                want,
+                "{tier:?} {mode} headless={headless}: {out:?}"
+            );
+        }
+    }
+    // Through the hook, with the payload a fork subagent sends.
+    let home = common::TempDir::new("ex-g7-fork-home");
+    let data = common::TempDir::new("ex-g7-fork-data");
+    let payload = serde_json::json!({
+        "session_id": "it-fork",
+        "cwd": proj.to_str().unwrap(),
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "Bash",
+        "tool_input": input,
+        "permission_mode": "bubble",
+        "agent_id": "a5c6b8e91eb8026ba",
+        "agent_type": "fork",
+    });
+    let run = common::Invocation::new(&["gate-permission"])
+        .plugin_data(data.path())
+        .home(home.path())
+        .cwd(&proj)
+        .stdin(payload.to_string())
+        .run();
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let out = run.json();
+    assert!(out["systemMessage"].is_string(), "{out}");
+    assert!(out.get("hookSpecificOutput").is_none(), "{out}");
 }

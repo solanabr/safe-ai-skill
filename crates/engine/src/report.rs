@@ -4,10 +4,11 @@
 //!   (`reports/<sid>.start.json`: start time, project hash, spend-ledger and grant-budget snapshot)
 //!   and returns a one-line recap of the previous session in this project when it had any deny
 //!   or ask, once. Silent otherwise.
-//! - **SessionEnd** ([`session_end`]): reads this session's lines from `audit.jsonl` (tail
-//!   first, stopping at the session's start), diffs the spend ledger and grant budgets against
-//!   the start marker, and writes `reports/<sid>.json` (with a one-line `summary`) plus the
-//!   per-project pointer `reports/last-<project hash>.json` the next recap reads.
+//! - **SessionEnd** ([`session_end`]): reads this session's lines from `audit.jsonl` and the
+//!   generation its rotation kept (tail first, stopping at the session's start), diffs the
+//!   spend ledger and grant budgets against the start marker, and writes `reports/<sid>.json`
+//!   (with a one-line `summary`) plus the per-project pointer `reports/last-<project hash>.json`
+//!   the next recap reads.
 //!
 //! Nothing here runs on the gate hot path, and nothing new is tracked there: the sources are
 //! the audit log, the spend ledger and `grants.json`, read without repairing anything. Claude
@@ -28,6 +29,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::audit;
 use crate::datadir::DataDir;
 use crate::grants::{self, Grants};
 use crate::spend::{SpendLedger, EXHAUSTED_SOL, SPEND_FILE};
@@ -38,8 +40,8 @@ pub const REPORTS_DIR: &str = "reports";
 /// Report schema version.
 pub const SCHEMA: u32 = 1;
 
-/// Most audit bytes read back from the end of the log.
-const MAX_SCAN_BYTES: u64 = 16 << 20;
+/// Most audit bytes read back from the end of the log (both generations together).
+const MAX_SCAN_BYTES: u64 = audit::MAX_AUDIT_BYTES;
 /// Read chunk for the backward scan.
 const CHUNK: u64 = 64 << 10;
 /// Wall-time budget for the scan (SessionEnd hooks get 1.5 s in all).
@@ -268,7 +270,7 @@ pub fn build(
     let mut reasons: BTreeMap<(String, String, String), u64> = BTreeMap::new();
     let mine = format!("\"session_id\":{}", json_str(session_id));
     let window = started_at.map(|s| (s, now));
-    report.truncated = scan_tail(&dir.path.join("audit.jsonl"), |line| {
+    report.truncated = scan_log(&dir.path, |line| {
         let Some(ts) = leading_ts(line) else {
             return true;
         };
@@ -468,30 +470,70 @@ fn summary_line(r: &SessionReport) -> String {
     format!("{head}: {}.", parts.join("; "))
 }
 
-/// Walk `path` from the end, one complete line at a time (newest first), until `visit`
-/// returns false or the log starts. Returns whether a byte or time cap stopped it first.
-fn scan_tail(path: &Path, mut visit: impl FnMut(&[u8]) -> bool) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
+/// Walk the audit log from the end, one complete line at a time (newest first): `audit.jsonl`,
+/// then the generation its last rotation kept, until `visit` returns false. The two share one
+/// byte and time cap. Returns whether the walk ended before `visit` stopped it: at a cap, or at
+/// the start of the previous generation, before which lines were rotated away.
+fn scan_log(dir: &Path, mut visit: impl FnMut(&[u8]) -> bool) -> bool {
+    let deadline = Instant::now() + SCAN_BUDGET;
+    let mut budget = MAX_SCAN_BYTES;
+    // Both are opened before either is read, so a rotation during the walk cannot hand the
+    // generation already read to the second open.
+    let live = std::fs::File::open(dir.join(audit::AUDIT_FILE));
+    let previous = std::fs::File::open(dir.join(audit::PREVIOUS_AUDIT_FILE));
+    let rotated = previous.is_ok();
+    for file in [live, previous] {
+        match scan_tail(file, &mut budget, deadline, &mut visit) {
+            Scan::Stopped => return false,
+            Scan::Capped => return true,
+            Scan::Exhausted => {}
+        }
+    }
+    rotated
+}
+
+/// How [`scan_tail`] ended.
+enum Scan {
+    /// `visit` returned false, or the file could not be read.
+    Stopped,
+    /// The byte or time cap ended it before the file's first line.
+    Capped,
+    /// Every line was visited, or the file does not exist.
+    Exhausted,
+}
+
+/// Walk `file` from the end, one complete line at a time (newest first), until `visit`
+/// returns false or the file starts, reading at most `budget` bytes (deducted) until
+/// `deadline`.
+fn scan_tail(
+    file: std::io::Result<std::fs::File>,
+    budget: &mut u64,
+    deadline: Instant,
+    visit: &mut impl FnMut(&[u8]) -> bool,
+) -> Scan {
+    let mut file = match file {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Scan::Exhausted,
+        Err(_) => return Scan::Stopped,
     };
     let Ok(len) = file.metadata().map(|m| m.len()) else {
-        return false;
+        return Scan::Stopped;
     };
-    let deadline = Instant::now() + SCAN_BUDGET;
-    let floor = len.saturating_sub(MAX_SCAN_BYTES);
+    let floor = len.saturating_sub(*budget);
+    *budget -= len - floor;
     let mut pos = len;
     let mut carry: Vec<u8> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
     while pos > floor {
         if Instant::now() > deadline {
-            return true;
+            return Scan::Capped;
         }
         let start = pos.saturating_sub(CHUNK).max(floor);
         let n = (pos - start) as usize;
         buf.clear();
         buf.resize(n, 0);
         if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
-            return false;
+            return Scan::Stopped;
         }
         buf.extend_from_slice(&carry);
         let at_start = start == 0;
@@ -508,14 +550,18 @@ fn scan_tail(path: &Path, mut visit: impl FnMut(&[u8]) -> bool) -> bool {
                 continue;
             }
             if !visit(line) {
-                return false;
+                return Scan::Stopped;
             }
         }
         carry = head.to_vec();
         pos = start;
     }
     // The cap cut a line in two: anything left was not seen.
-    floor > 0
+    if floor > 0 {
+        Scan::Capped
+    } else {
+        Scan::Exhausted
+    }
 }
 
 /// `ts` from a line that starts `{"ts":<digits>` (the audit entry's first field).
@@ -597,7 +643,7 @@ pub fn project_key(cwd: &Path) -> String {
 }
 
 fn project_hash(project: &str) -> String {
-    crate::audit::sha256_hex(project.as_bytes())[..16].to_string()
+    audit::sha256_hex(project.as_bytes())[..16].to_string()
 }
 
 /// A session id safe as a file name: `[A-Za-z0-9_-]`, at most 64 chars, else `unknown`.

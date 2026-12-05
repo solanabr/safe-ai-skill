@@ -45,7 +45,19 @@ fn git_init(dir: &Path) {
     assert!(out.status.success(), "{out:?}");
 }
 
+/// The checks run in this process, and the spend ledger is in the data folder that the environment names:
+/// never in the one of the account the tests run under.
+fn own_data_folder() {
+    static DATA: std::sync::OnceLock<common::TempDir> = std::sync::OnceLock::new();
+    DATA.get_or_init(|| {
+        let data = common::TempDir::outside_home("rf-mcp-state");
+        std::env::set_var("CLAUDE_PLUGIN_DATA", data.path());
+        data
+    });
+}
+
 fn project(tag: &str) -> (common::TempDir, std::path::PathBuf, DataDir) {
+    own_data_folder();
     let tmp = common::TempDir::outside_home(tag);
     let proj = tmp.join("proj");
     std::fs::create_dir_all(&proj).unwrap();
@@ -83,6 +95,52 @@ fn shell_code_gets_the_gates_bash_secrets_uses() {
         ] {
             let got = mcp(&payload, &proj, Tier::Relaxed, &dir);
             assert_eq!(got.label(), *want, "{payload}: {got:?}");
+        }
+    }
+}
+
+/// Code in another language gets the rule of the same code in a Bash command: what only names a Solana
+/// CLI has no opinion, what runs a value-moving command asks.
+#[test]
+fn code_in_another_language_counts_when_it_moves_value() {
+    let (_tmp, proj, dir) = project("rf-mcp-code");
+    let quiet = [
+        ("python", "print([l for l in open('build.log') if 'anchor' in l][:20])"),
+        ("python", "s = open('README.md').read()\nprint(s.lower().count('solana'))"),
+        (
+            "javascript",
+            "const anchor = require('@coral-xyz/anchor'); const idl = require('./target/idl/escrow.json'); console.log(idl.instructions.map(i => i.name));",
+        ),
+        ("typescript", "const solana: string = 'solana'; console.log(solana)"),
+        ("rust", "fn main() { println!(\"anchor build\"); }"),
+        ("python", "print('Solana program size:', 1)"),
+        (
+            "python",
+            "import subprocess; print(subprocess.run(['solana', 'program', 'deploy', 'a.so', '--url', 'devnet']))",
+        ),
+    ];
+    let asks = [
+        (
+            "python",
+            "import subprocess; subprocess.run(['solana', 'program', 'deploy', 'a.so', '--url', 'mainnet-beta'])",
+        ),
+        (
+            "javascript",
+            "require('child_process').execSync('solana transfer 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin 5 -um')",
+        ),
+        (
+            "rust",
+            "fn main() { std::process::Command::new(\"solana\").args([\"transfer\", \"x\", \"5\"]).status().unwrap(); }",
+        ),
+        ("go", "package main\nfunc main() { exec.Command(\"solana\", \"transfer\", to, \"5\").Run() }"),
+        ("ruby", "puts `solana transfer 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin 5 -um`"),
+        ("elixir", "System.cmd(\"solana\", [\"transfer\", to, \"5\"])"),
+    ];
+    for (want, cases) in [("defer", &quiet[..]), ("ask", &asks[..])] {
+        for (language, code) in cases {
+            let payload = json!({ "language": language, "code": code });
+            let got = mcp(&payload, &proj, Tier::Relaxed, &dir);
+            assert_eq!(got.label(), want, "{language}: {code}: {got:?}");
         }
     }
 }

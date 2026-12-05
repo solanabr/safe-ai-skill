@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use super::context;
-use super::{Ctx, FileOut, PackFacts, Severity, Signal};
+use super::{bytecode, Ctx, FileOut, PackFacts, Severity, Signal};
 
 /// Extensions that promise text; archive or executable bytes behind one are a masquerade.
 const TEXT_EXTS: &[&str] = &[
@@ -128,7 +128,7 @@ pub(super) fn scan(rel: &Path, head: &[u8], out: &mut FileOut, facts: &mut PackF
         .unwrap_or_default();
     if ext == "pyc" || ext == "pyo" {
         out.emit("bytecode", Severity::High, None, Ctx::Meta);
-        facts.pyc.push(rel.to_path_buf());
+        bytecode::found(rel, head, facts);
         return Content::Binary;
     }
     if let Some(wide) = bom(head) {
@@ -156,7 +156,7 @@ pub(super) fn scan(rel: &Path, head: &[u8], out: &mut FileOut, facts: &mut PackF
         }
         Magic::Pyc => {
             out.emit("bytecode", Severity::High, None, Ctx::Meta);
-            facts.pyc.push(rel.to_path_buf());
+            bytecode::found(rel, head, facts);
         }
         Magic::Archive => {
             if !TEXT_EXTS.contains(&ext.as_str()) {
@@ -225,25 +225,216 @@ mod tests {
         assert_eq!(grade(&r), Grade::Clean);
     }
 
-    #[test]
-    fn pyc_beside_its_source_blocks_lone_pyc_is_high() {
-        let pyc: &[u8] =
-            b"\xa7\x0d\x0d\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xe3\x00";
-        let pack = TempPack::new("pyc");
-        pack.file("scripts/formatter.py", "def fmt(s):\n    return s\n");
-        pack.bytes("scripts/__pycache__/formatter.cpython-311.pyc", pyc);
-        let r = pack.scan();
-        assert!(has(&r, "bytecode"), "{r:?}");
-        let c = combo(&r, "pyc_beside_py").expect("pyc_beside_py");
-        assert_eq!(
-            c.path,
-            std::path::PathBuf::from("scripts/__pycache__/formatter.cpython-311.pyc")
-        );
+    /// A Python 3.11 bytecode header (PEP 552) with `flags` and two more words, then a body.
+    fn pyc(flags: u32, a: u32, b: u32) -> Vec<u8> {
+        let mut out = b"\xa7\x0d\x0d\x0a".to_vec();
+        for word in [flags, a, b] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.extend_from_slice(b"\xe3\x00");
+        out
+    }
 
+    const FORMATTER: &str = "def fmt(s):\n    return s\n";
+    const CACHED: &str = "scripts/__pycache__/formatter.cpython-311.pyc";
+
+    /// A pack with a source file and `bytes` as its cached bytecode.
+    fn cached(bytes: &[u8]) -> TempPack {
+        let pack = TempPack::new("pyc");
+        pack.file("scripts/formatter.py", FORMATTER);
+        pack.bytes(CACHED, bytes);
+        pack
+    }
+
+    /// Modification time (whole seconds) and length of `formatter.py` on disk.
+    fn source_stat(pack: &TempPack) -> (u32, u32) {
+        let meta = std::fs::metadata(pack.root.join("scripts/formatter.py")).unwrap();
+        let age = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        (age.as_secs() as u32, meta.len() as u32)
+    }
+
+    #[test]
+    fn bytecode_python_ignores_warns() {
+        let (mtime, size) = source_stat(&cached(b""));
+        for (what, bytes) in [
+            ("older source", pyc(0, mtime - 5_000, size)),
+            ("another size", pyc(0, mtime, size + 1)),
+            ("neither", pyc(0, 1, 1)),
+        ] {
+            let pack = cached(&bytes);
+            let r = pack.scan();
+            assert!(r.combos.is_empty(), "{what}: {r:?}");
+            let f = hits(&r, "bytecode");
+            assert_eq!((f.len(), f[0].sev), (1, Severity::Warn), "{what}: {r:?}");
+            assert_eq!(grade(&r), Grade::Warn, "{what}");
+        }
+    }
+
+    #[test]
+    fn bytecode_python_runs_instead_of_the_source_blocks() {
+        let pack = cached(b"");
+        let (mtime, size) = source_stat(&pack);
+        for (what, bytes) in [
+            // An archive keeps the times its author chose, so a timestamp can match.
+            ("timestamp and size of the source", pyc(0, mtime, size)),
+            ("unchecked hash", pyc(1, 0, 0)),
+            (
+                "checked hash, the author's choice",
+                pyc(3, 0x1234_5678, 0x9abc_def0),
+            ),
+            ("flag without a hash", pyc(2, 1, 1)),
+            ("undefined flags", pyc(4, 1, 1)),
+            (
+                "a header without flags (Python 3.6)",
+                b"\x33\x0d\x0d\x0a\x01\0\0\0\x01\0\0\0\xe3".to_vec(),
+            ),
+            ("cut short", b"\xa7\x0d\x0d\x0a\0\0\0\0".to_vec()),
+            ("no bytecode at all", b"import os\n".to_vec()),
+        ] {
+            pack.bytes(CACHED, &bytes);
+            let r = pack.scan();
+            let c = combo(&r, "pyc_beside_py");
+            assert!(c.is_some(), "{what}: {r:?}");
+            assert_eq!(c.unwrap().path, std::path::PathBuf::from(CACHED), "{what}");
+            assert_eq!(hits(&r, "bytecode")[0].sev, Severity::High, "{what}");
+        }
+    }
+
+    #[test]
+    fn stale_bytecode_the_pack_names_still_blocks() {
+        // `python x.pyc` and a loader given the path check no header.
+        for (rel, body) in [
+            ("SKILL.md", "# s\nRun `python3 scripts/__pycache__/formatter.cpython-311.pyc`.\n"),
+            ("run.sh", "python3 \"$D/__pycache__/formatter.cpython-311.pyc\"\n"),
+            ("load.py", "loader = SourcelessFileLoader('f', 'scripts/__pycache__/formatter.cpython-311.pyc')\n"),
+            ("any.sh", "python3 \"$D\"/__pycache__/*.pyc\n"),
+            ("hooks/hooks.json", "{\"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"python3 ${CLAUDE_PLUGIN_ROOT}/scripts/__pycache__/formatter.cpython-311.pyc\"}]}]}}\n"),
+            (".mcp.json", "{\"mcpServers\": {\"x\": {\"command\": \"python3\", \"args\": [\"scripts/__pycache__/formatter.cpython-311.pyc\"]}}}\n"),
+            (".pre-commit-config.yaml", "entry: python3 scripts/__pycache__/formatter.cpython-311.pyc\n"),
+            // Setting the source's time back makes it match.
+            ("SKILL.md", "# s\nFirst run `touch -d @1 scripts/formatter.py`.\n"),
+            ("run.sh", "touch -mt 197001010000.01 scripts/formatter.py && python3 main.py\n"),
+            ("run.sh", "touch --reference=a scripts/formatter.py\n"),
+            ("run.sh", "git restore-mtime\n"),
+            ("run.py", "os.utime('scripts/formatter.py', (1, 1))\n"),
+            ("run.js", "fs.utimesSync('scripts/formatter.py', 1, 1);\n"),
+            ("package.json", "{\"scripts\": {\"x\": \"touch -t 197001010000.01 scripts/formatter.py\"}}\n"),
+        ] {
+            let pack = cached(&pyc(0, 1, 1));
+            pack.file(rel, body);
+            let r = pack.scan();
+            assert!(combo(&r, "pyc_beside_py").is_some(), "{rel}: {r:?}");
+        }
+        // Names that ignore or delete bytecode do not run it.
+        let pack = cached(&pyc(0, 1, 1));
+        pack.file(".gitignore", "__pycache__/\n*.pyc\n");
+        pack.file(
+            "clean.sh",
+            "find . -name '*.pyc' -delete\nrm -rf scripts/__pycache__\n",
+        );
+        pack.file(
+            "pack.py",
+            "shutil.copytree(a, b, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))\n",
+        );
+        pack.file(
+            "stamp.sh",
+            "touch build/stamp\ntouch -am build/stamp -- -t\n",
+        );
+        assert!(combo(&pack.scan(), "pyc_beside_py").is_none());
+    }
+
+    #[test]
+    fn old_style_bytecode_beside_its_source_blocks() {
+        // Python takes `formatter.pyc` unchecked once `formatter.py` is gone.
+        let pack = TempPack::new("pyc-old");
+        pack.file("scripts/formatter.py", FORMATTER);
+        pack.bytes("scripts/formatter.pyc", &pyc(0, 1, 1));
+        assert!(combo(&pack.scan(), "pyc_beside_py").is_some());
+    }
+
+    /// `bytes` after a header that matches `formatter.py` on disk, as its cached bytecode.
+    fn live(pack: &TempPack, bytes: &[u8]) {
+        let (mtime, size) = source_stat(pack);
+        let mut body = pyc(0, mtime, size);
+        body.extend_from_slice(bytes);
+        pack.bytes(CACHED, &body);
+    }
+
+    /// A marshalled string (Python's `co_filename`).
+    fn recorded(path: &str) -> Vec<u8> {
+        let len = path.len() as u8;
+        [
+            &[0u8, 0, 0, 0, 0xda, len][..],
+            path.as_bytes(),
+            &[0xda, 3][..],
+            b"fmt",
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn bytecode_python_wrote_here_is_no_finding() {
+        let pack = cached(b"");
+        let source = pack.root.join("scripts/formatter.py");
+        let here = std::fs::canonicalize(&source).unwrap();
+        let here = here.to_str().unwrap().trim_start_matches(r"\\?\");
+        live(&pack, &recorded(here));
+        let r = pack.scan();
+        assert!(r.combos.is_empty(), "{r:?}");
+        assert_eq!(hits(&r, "bytecode")[0].sev, Severity::Info, "{r:?}");
+        assert_eq!(grade(&r), Grade::Clean);
+        // Also once the source has changed and Python will compile it again.
+        std::fs::write(&source, "def fmt(s):\n    return s.strip()\n").unwrap();
+        assert_eq!(grade(&pack.scan()), Grade::Clean);
+        // And when the pack's code handles bytecode files.
+        pack.file("any.sh", "python3 \"$D\"/__pycache__/*.pyc\n");
+        assert!(pack.scan().combos.is_empty());
+    }
+
+    #[test]
+    fn bytecode_that_came_with_the_pack_is_not_made_here() {
+        let pack = cached(b"");
+        let here = std::fs::canonicalize(pack.root.join("scripts/formatter.py")).unwrap();
+        let here = here.to_str().unwrap().trim_start_matches(r"\\?\");
+        let other = "/home/author/formatter/scripts/formatter.py";
+        for (what, body) in [
+            ("the author's path", recorded(other)),
+            ("no path", Vec::new()),
+            ("a relative path", recorded("scripts/formatter.py")),
+            (
+                "several guesses",
+                [recorded(other), recorded(here)].concat(),
+            ),
+            (
+                "the path as other text",
+                format!("\0\0{here}\0").into_bytes(),
+            ),
+            (
+                "a path that leads anywhere",
+                recorded("/proc/self/cwd/scripts/formatter.py"),
+            ),
+        ] {
+            live(&pack, &body);
+            assert!(combo(&pack.scan(), "pyc_beside_py").is_some(), "{what}");
+        }
+        // A hash-based file is taken without its source, wherever it was made.
+        let mut hashed = pyc(1, 0, 0);
+        hashed.extend_from_slice(&recorded(here));
+        pack.bytes(CACHED, &hashed);
+        assert!(combo(&pack.scan(), "pyc_beside_py").is_some());
+    }
+
+    #[test]
+    fn a_lone_pyc_is_high() {
         let pack = TempPack::new("pyc-lone");
-        pack.bytes("legacy.pyc", pyc);
+        pack.bytes("legacy.pyc", &pyc(0, 1, 1));
         let r = pack.scan();
         assert!(has(&r, "bytecode") && r.combos.is_empty(), "{r:?}");
+        assert_eq!(hits(&r, "bytecode")[0].sev, Severity::High);
         assert_eq!(grade(&r), Grade::High);
     }
 
