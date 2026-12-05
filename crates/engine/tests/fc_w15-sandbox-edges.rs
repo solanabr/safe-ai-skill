@@ -1341,6 +1341,26 @@ fn line_endings_and_a_byte_order_mark_are_kept() {
     assert!(after.contains("\"sandbox\""));
     assert!(!after.replace("\r\n", "").contains('\n'), "one line ending");
     assert_eq!(w.cli(&p, &["check"])["status"], "ok");
+    // Where they differ, the one most lines have.
+    for (mixed, crlf) in [
+        (
+            "{\r\n  \"model\": \"opus\",\r\n  \"theme\": \"dark\"\n}\r\n",
+            true,
+        ),
+        (
+            "{\n  \"model\": \"opus\",\r\n  \"theme\": \"dark\"\n}\n",
+            false,
+        ),
+    ] {
+        let p = w.dir(&format!("mixed-{crlf}"));
+        kit(&p, Tier::Medium);
+        put(&local(&p), mixed);
+        w.session(&p).start();
+        let after = text(&local(&p));
+        assert!(after.contains("\"sandbox\""), "{after}");
+        let bare = after.replace("\r\n", "").contains('\n');
+        assert_eq!((after.contains("\r\n"), bare), (crlf, !crlf), "{after:?}");
+    }
 }
 
 #[test]

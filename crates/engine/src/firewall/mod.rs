@@ -659,7 +659,9 @@ fn compute(
         let was = original.as_deref().unwrap_or_default();
         let unit = json::detect_indent(was);
         let mut out = json::to_text_with(&merged.doc, &unit);
-        if was.contains("\r\n") {
+        // The ending most of its lines have, where they differ.
+        let crlf = was.matches("\r\n").count();
+        if crlf * 2 > was.matches('\n').count() {
             out = out.replace('\n', "\r\n");
         }
         if was.starts_with('\u{feff}') {
