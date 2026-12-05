@@ -170,7 +170,6 @@ fn combo_fix(shown: &str, e: &PackEntry) -> Option<String> {
 /// The verdict for `class`: `Deny` for a hard pack, the `Ask` marker for a high one. `fix` is what
 /// frees the pack when no approval does.
 fn denial(subject: &str, shown: &str, why: &str, fix: Option<&str>, class: Class) -> Verdict {
-    let cli = super::cli();
     match class {
         Class::Hard => Verdict::Deny(format!(
             "safe-ai-skill: {subject} the skill pack {shown}, which is blocked ({why}). {}",
@@ -181,8 +180,8 @@ fn denial(subject: &str, shown: &str, why: &str, fix: Option<&str>, class: Class
         )),
         Class::High => Verdict::Ask(format!(
             "safe-ai-skill: {subject} the skill pack {shown}, which tier high denies until it is \
-             trusted ({why}). The user must review it and run `{cli} verify trust \
-             {shown}` in a terminal, then confirm it."
+             trusted ({why}). {}",
+            trust_hint(shown)
         )),
     }
 }
@@ -681,10 +680,9 @@ impl UnknownNames {
                 self.high.get_or_insert_with(|| {
                     format!(
                         "{}, whose skill names are not all known ({names}) and which tier high \
-                         denies until it is trusted ({HIGH_WHY}). The user must review it and \
-                         run `safe-ai-skill verify trust {shown}` in a terminal, then confirm \
-                         it.",
-                        may_come_from(skill, shown)
+                         denies until it is trusted ({HIGH_WHY}). {}",
+                        may_come_from(skill, shown),
+                        trust_hint(shown)
                     )
                 });
             }
@@ -730,8 +728,17 @@ fn may_come_from(skill: &str, shown: &str) -> String {
 
 fn approve_hint(shown: &str) -> String {
     format!(
-        "The user must review it and run `safe-ai-skill verify approve {shown}` in a terminal, \
-         then confirm it."
+        "The user must review it and run `{} verify approve {shown}` in a terminal, then confirm \
+         it.",
+        super::cli()
+    )
+}
+
+fn trust_hint(shown: &str) -> String {
+    format!(
+        "The user must review it and run `{} verify trust {shown}` in a terminal, then confirm \
+         it.",
+        super::cli()
     )
 }
 

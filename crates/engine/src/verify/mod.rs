@@ -2389,7 +2389,7 @@ fn render_report(
     if let Some(rest) = ordered.get(shown..).filter(|rest| !rest.is_empty()) {
         let blocked = rest.iter().filter(|l| l.denied).count();
         model.push(format!(
-            " … {} more pack(s) ({blocked} blocked); `safe-ai-skill verify check <pack dir>` \
+            " … {} more pack(s) ({blocked} blocked); `{cli} verify check <pack dir>` \
              lists their findings",
             rest.len()
         ));
@@ -2447,11 +2447,11 @@ fn render_report(
                 PackStatus::Unreviewed if l.scan == ScanState::Waiting => String::new(),
                 PackStatus::Unreviewed if l.scan == ScanState::TimedOut => format!(
                     "; the next session start or its next use scans it again, or review it and \
-                     run `safe-ai-skill verify approve {}`",
+                     run `{cli} verify approve {}`",
                     escape_for_report(&l.display)
                 ),
                 PackStatus::Unreviewed if l.scan == ScanState::TooLarge => format!(
-                    "; review it, then run `safe-ai-skill verify approve {}`",
+                    "; review it, then run `{cli} verify approve {}`",
                     escape_for_report(&l.display)
                 ),
                 PackStatus::Blocked if l.reason == Some(Reason::Combo) => {
@@ -2502,17 +2502,16 @@ fn render_report(
             ));
         }
         if repins.iter().any(|r| !r.high.is_empty()) {
-            user.push(
-                "`safe-ai-skill verify check <pack dir>` shows the high-severity findings."
-                    .to_string(),
-            );
+            user.push(format!(
+                "`{cli} verify check <pack dir>` shows the high-severity findings."
+            ));
         }
     }
     if let Some((id, n)) = batch {
         user.push(format!(
             "safe-ai-skill: one approval covers the {n} drifted pack(s) whose new content has \
              no high-severity finding: confirm request {} with the code safe-ai-skill shows you, \
-             or run `safe-ai-skill verify approve --drifted` in a terminal.",
+             or run `{cli} verify approve --drifted` in a terminal.",
             escape_for_report(id)
         ));
     }
@@ -7317,6 +7316,9 @@ mod cli_tests {
             moved_to: None,
             origin: format!("/p/{display}"),
             not_moved: None,
+            denied: state >= PackStatus::Unreviewed,
+            scan: ScanState::Complete,
+            repinned: false,
         }
     }
 
@@ -7331,6 +7333,11 @@ mod cli_tests {
             Some(Reason::Drift),
         );
         moved.moved_to = Some("/q/moved".to_string());
+        let cut = |display: &str, scan: ScanState| {
+            let mut l = line(display, PackStatus::Unreviewed, None);
+            l.scan = scan;
+            l
+        };
         let mut lines = vec![
             moved,
             line(
@@ -7338,6 +7345,8 @@ mod cli_tests {
                 PackStatus::Unreviewed,
                 Some(Reason::Heuristic),
             ),
+            cut(".claude/skills/slow", ScanState::TimedOut),
+            cut(".claude/skills/huge", ScanState::TooLarge),
         ];
         // Past the cap, so the user's message points at `verify check`.
         lines.extend(
@@ -7345,31 +7354,42 @@ mod cli_tests {
                 .map(|i| line(&format!(".claude/skills/w{i}"), PackStatus::Warned, None)),
         );
         let high = [".claude/skills/new".to_string()];
+        let repins = [drift::RepinLine {
+            display: ".claude/skills/bumped".to_string(),
+            kind: PackKind::Skill,
+            from: None,
+            to: None,
+            high: vec!["remote_exec".to_string()],
+            deps: 0,
+        }];
         let render = || {
             let mut r = SessionResult::default();
             let extras = ReportExtras {
                 tampered: false,
                 tier: Tier::High,
                 high_denied: &high,
+                repins: &repins,
+                batch: Some(("r1", 2)),
             };
             let quarantined = ["old-pack".to_string()];
             render_report(&mut r, &lines, &[], &quarantined, &[], &base, &extras);
             r
         };
         let (bare, plugin) = (render(), with_exe(&exe, render));
-        // The user's: approve and its restore, trust, `verify check` past the cap, tier high's
-        // trust and the leftover quarantine's approve.
+        // The user's: approve and its restore, trust, the cut scans' approve, `verify check` past
+        // the cap and for the re-pinned pack's findings, the drifted batch, tier high's trust and
+        // the leftover quarantine's approve.
         let user = &bare.system_message;
-        assert_eq!(user.matches("`safe-ai-skill verify ").count(), 6, "{user}");
+        assert_eq!(user.matches("`safe-ai-skill verify ").count(), 10, "{user}");
         assert_eq!(
             plugin.system_message,
             user.replace("`safe-ai-skill verify ", &shim)
         );
-        // The model's: the moved pack's restore.
+        // The model's: the moved pack's restore and `verify check` past the cap.
         let model = &bare.additional_context;
         assert_eq!(
             model.matches("`safe-ai-skill verify ").count(),
-            1,
+            2,
             "{model}"
         );
         assert_eq!(
