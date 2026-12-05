@@ -129,8 +129,9 @@ jobs:
           path: ~/.cargo/bin/cargo-nextest
           key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-${{ env.NEXTEST_VERSION }}
 
+      # The release build, checked against a pinned sha256; nothing when the cache restored it.
       - name: Install cargo-nextest (${{ env.NEXTEST_VERSION }})
-        run: command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --locked --version "$NEXTEST_VERSION"
+        run: sh scripts/ci-install-nextest.sh
 
       - uses: actions/setup-node@v4
         with:
@@ -177,8 +178,9 @@ jobs:
           path: ~/.cargo/bin/cargo-nextest
           key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-${{ env.NEXTEST_VERSION }}
 
+      # The release build, checked against a pinned sha256; nothing when the cache restored it.
       - name: Install cargo-nextest (${{ env.NEXTEST_VERSION }})
-        run: command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --locked --version "$NEXTEST_VERSION"
+        run: sh scripts/ci-install-nextest.sh
 
       - uses: actions/setup-node@v4
         with:
@@ -246,8 +248,9 @@ jobs:
           path: ~/.cargo/bin/cargo-nextest
           key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-${{ env.NEXTEST_VERSION }}
 
+      # The release build, checked against a pinned sha256; nothing when the cache restored it.
       - name: Install cargo-nextest (${{ env.NEXTEST_VERSION }})
-        run: command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --locked --version "$NEXTEST_VERSION"
+        run: sh scripts/ci-install-nextest.sh
 
       - uses: actions/setup-node@v4
         with:
@@ -637,7 +640,7 @@ jobs:
           [ "$got" = "$want" ] || { echo "::error::npm pack would publish: $got (want: $want)"; exit 1; }
 
       - name: shellcheck (install.sh + scripts)
-        run: shellcheck install.sh scripts/check-versions.sh scripts/check-binary-versions.sh scripts/smoke-static-linux.sh scripts/test-smoke-static-linux.sh scripts/stamp-shim.sh scripts/gate-smoke.sh scripts/ci-npm-smoke.sh
+        run: shellcheck install.sh scripts/check-versions.sh scripts/check-binary-versions.sh scripts/smoke-static-linux.sh scripts/test-smoke-static-linux.sh scripts/stamp-shim.sh scripts/gate-smoke.sh scripts/ci-npm-smoke.sh scripts/ci-install-nextest.sh
 
       - name: sh -n (install.sh + scripts)
         run: |
@@ -649,6 +652,7 @@ jobs:
           sh -n scripts/stamp-shim.sh
           sh -n scripts/gate-smoke.sh
           sh -n scripts/ci-npm-smoke.sh
+          sh -n scripts/ci-install-nextest.sh
           python3 -I -m py_compile scripts/latency-budget.py scripts/windows-test-gate.py
 
       - name: smoke-static-linux.sh logic (stubbed readelf + docker)
