@@ -8,6 +8,7 @@
 //! `ANCHOR_PROVIDER_URL` in the hook environment may only make an anchor command riskier.
 //! Nothing here panics: any failure yields [`Network::Unknown`].
 
+mod anchor_toml;
 pub mod shell;
 
 use std::cell::OnceCell;
@@ -21,6 +22,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::datadir::{self, DataDir};
 use crate::statefile::{self, Loaded};
+
+pub use anchor_toml::{
+    anchor_localnet, anchor_toml_file_network, network_from_anchor_toml, toolchain_solana_version,
+};
 
 /// How long `solana config get` may run before the CLI network counts as unknown.
 pub const SOLANA_CONFIG_TIMEOUT: Duration = Duration::from_secs(2);
@@ -80,7 +85,8 @@ impl Context {
     /// Build a context for `command` in the session `cwd`.
     ///
     /// The defaults are resolved only when some solana-family command in `command` names no
-    /// cluster of its own, so a command that needs none never runs `solana config get`.
+    /// cluster of its own (by either reading of its flags), so a command that needs none never
+    /// runs `solana config get`.
     pub fn build(command: &str, cwd: &Path) -> Context {
         Self::build_with(command, cwd, None)
     }
@@ -93,7 +99,7 @@ impl Context {
     }
 
     fn build_with(command: &str, cwd: &Path, dir: Option<&DataDir>) -> Context {
-        let parsed = shell::parse(command);
+        let parsed = parse_line(command, command);
         let cli = OnceCell::new();
         let cli_net = || {
             *cli.get_or_init(|| match dir {
@@ -101,11 +107,21 @@ impl Context {
                 None => cli_network(cwd),
             })
         };
+        // A CLI in a variable the line sets is that CLI.
+        let spelled = |c: &shell::SimpleCommand| {
+            shell::spelled_commands(c, &parsed).unwrap_or_else(|| vec![c.clone()])
+        };
+        let commands: Vec<shell::SimpleCommand> =
+            parsed.commands.iter().flat_map(spelled).collect();
         let needs_default = |anchor: bool| {
-            parsed.commands.iter().any(|c| {
+            commands.iter().any(|c| {
+                let argv = Argv::from_shell(&c.words);
                 c.is_family()
                     && (c.program() == "anchor") == anchor
-                    && explicit_network(&Argv::from_shell(&c.words), Some(cwd)).is_none()
+                    // Unknown flags can leave the strict reading in doubt where the lenient one
+                    // names no cluster and so needs the default.
+                    && (explicit_network(&argv, Some(cwd)).is_none()
+                        || lenient_explicit_network(&argv, Some(cwd)).is_none())
             })
         };
         let network = if needs_default(false) {
@@ -127,11 +143,198 @@ impl Context {
     }
 }
 
+/// [`shell::parse`] of `command`, a part of `line` or all of it, with what is known of the variables
+/// its Solana commands take: the cluster is spelled out where a cluster flag takes one that names a
+/// known cluster (`--url "$RPC_URL"`), and a word the environment makes a single one splits no more. Nor
+/// does an address that a substitution prints ([`shell::Parsed::join_addresses`]).
+pub fn parse_line(command: &str, line: &str) -> shell::Parsed {
+    let mut parsed = shell::parse(command);
+    let splits_on_blanks = !line.contains("IFS");
+    if splits_on_blanks {
+        parsed.join_addresses();
+    }
+    let family = parsed.commands.iter().any(shell::SimpleCommand::is_family);
+    if !family || parsed.opaque || parsed.commands.iter().any(sets_unseen) {
+        return parsed;
+    }
+    let given = shell::lists(&parsed);
+    let environment = |name: &str| {
+        let shown = !UNSHOWN.contains(&name);
+        Some(vec![environment_value(name, line).filter(|_| shown)?])
+    };
+    for cmd in parsed.commands.iter_mut().filter(|cmd| cmd.is_family()) {
+        let mut takes_url = false;
+        for word in cmd.words.iter_mut().skip(1) {
+            if word.splits && word.dynamic && splits_on_blanks {
+                let values = shell::expand_names(&word.text, &environment);
+                word.splits = !values.is_some_and(|values| values.iter().all(|v| is_one_word(v)));
+            }
+            let value = match kind(&word.text) {
+                _ if std::mem::take(&mut takes_url) => word.text.as_str(),
+                Kind::Attached(name, value) if URL_FLAGS.contains(&name) => value,
+                Kind::TakesValue(name) => {
+                    takes_url = URL_FLAGS.contains(&name);
+                    continue;
+                }
+                _ => continue,
+            };
+            if let Some(network) = variable_network(value, line, &given) {
+                let flag = &word.text[..word.text.len() - value.len()];
+                *word = shell::Word {
+                    text: format!("{flag}{}", network.label()),
+                    ..shell::Word::default()
+                };
+            }
+        }
+    }
+    parsed
+}
+
+/// Whether a command may set variables whose names the line does not show: it sources a file, or takes
+/// its assignments from an expansion (`export $(cat .env)`).
+fn sets_unseen(cmd: &shell::SimpleCommand) -> bool {
+    match cmd.program().as_str() {
+        "source" | "." => true,
+        "export" | "declare" | "typeset" => {
+            let named = |w: &shell::Word| {
+                w.text
+                    .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            };
+            cmd.words.iter().any(|w| w.dynamic && !named(w))
+        }
+        _ => false,
+    }
+}
+
+/// Whether an unquoted variable with this value stays one word, and no flag.
+fn is_one_word(value: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._-/:@%+,=~".contains(c);
+    !value.is_empty() && !value.starts_with('-') && value.chars().all(plain)
+}
+
+/// The value the commands of `line` get for the variable `name` from this process's environment. `None`
+/// when it has none, when the line mentions the name other than to expand it and so may set it, and
+/// when another shell expands it (`doppler run -- sh -c '… $NAME'`), which may have another one.
+fn environment_value(name: &str, line: &str) -> Option<String> {
+    let value = std::env::var(name).ok()?;
+    if sets_by_expansion(name, line) {
+        return None;
+    }
+    let in_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    // The quote that is open where the name stands.
+    let (mut open, mut read) = (None, 0);
+    for (at, _) in line.match_indices(name) {
+        open = line[read..at].chars().fold(open, |open, c| match open {
+            None if matches!(c, '\'' | '"') => Some(c),
+            Some(quote) if quote == c => None,
+            open => open,
+        });
+        read = at;
+        let (before, after) = (&line[..at], &line[at + name.len()..]);
+        let dollar = before.strip_suffix('{').unwrap_or(before).strip_suffix('$');
+        let expanded = dollar.is_some_and(|before| !before.ends_with('\\') && open != Some('\''));
+        if !expanded && !before.ends_with(in_name) && !after.starts_with(in_name) {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+/// Whether an expansion on the line sets `name` when nothing has (`${NAME:=x}`).
+fn sets_by_expansion(name: &str, line: &str) -> bool {
+    ["=", ":="]
+        .map(|set| format!("${{{name}{set}"))
+        .iter()
+        .any(|e| line.contains(e))
+}
+
+/// The cluster that `value`, `$NAME` or `${NAME}`, names by moniker or RPC URL: the environment's, or,
+/// where the line spells out what it sets (`given`), the riskiest of those and the environment's.
+/// `None` when one is no known cluster.
+fn variable_network(value: &str, line: &str, given: &[(String, Vec<String>)]) -> Option<Network> {
+    let name = value.strip_prefix('$')?;
+    let braced = name.strip_prefix('{').and_then(|n| n.strip_suffix('}'));
+    let name = braced.unwrap_or(name);
+    let values = match given.iter().find(|(n, _)| n == name) {
+        Some(_) if sets_by_expansion(name, line) => return None,
+        Some((_, set)) => set.iter().cloned().chain(std::env::var(name)).collect(),
+        None => vec![environment_value(name, line)?],
+    };
+    let network = values.iter().map(|v| classify_url(v)).reduce(riskier)?;
+    (network != Network::Unknown).then_some(network)
+}
+
+/// The cluster that another Solana tool names by one of `flags`, an RPC URL or a moniker, also from a
+/// variable as for the CLIs ([`parse_line`]): the riskiest of several. `None` without such a flag.
+pub(crate) fn flag_network(
+    words: &[shell::Word],
+    flags: &[&str],
+    line: &str,
+    parsed: &shell::Parsed,
+) -> Option<Network> {
+    let shown = !parsed.opaque && !parsed.commands.iter().any(sets_unseen);
+    let given = shell::lists(parsed);
+    let network = |value: &str| {
+        let variable = variable_network(value, line, &given).filter(|_| shown);
+        variable.unwrap_or_else(|| classify_url(value))
+    };
+    // An unquoted variable can bring options of its own.
+    let spelled = |word: &shell::Word| {
+        let name = word.text.strip_prefix('$').filter(|_| word.splits);
+        let name = name.unwrap_or_default().trim_matches(['{', '}']);
+        let set = given.iter().filter(|(n, _)| n == name);
+        let set = set.flat_map(|(_, values)| values.clone());
+        let values = set.chain(environment_value(name, line).filter(|_| !name.is_empty()));
+        let values: Vec<String> = values.collect();
+        match values.iter().any(|v| v.trim_start().starts_with('-')) {
+            true => {
+                let words = values.iter().flat_map(|v| v.split_whitespace());
+                words.map(String::from).collect()
+            }
+            false => vec![word.text.clone()],
+        }
+    };
+    let words = words.iter().skip(1).take_while(|w| w.text != "--");
+    let words: Vec<String> = words.flat_map(spelled).collect();
+    let values = words.iter().enumerate().filter_map(|(i, word)| {
+        let next = words.get(i + 1).map_or("", String::as_str);
+        flags.iter().find_map(|flag| {
+            let long = flag.starts_with("--");
+            match word.strip_prefix(flag) {
+                Some("") => Some(next),
+                Some(rest) if long => rest.strip_prefix('='),
+                Some(rest) => Some(rest.strip_prefix('=').unwrap_or(rest)),
+                // `-yu devnet`
+                None if long || !word.starts_with('-') || word.starts_with("--") => None,
+                None => word.ends_with(&flag[1..]).then_some(next),
+            }
+        })
+    });
+    values.map(network).reduce(riskier)
+}
+
+/// The cluster that the config file of a Solana tool names: the `rpcUrl` of a JSON file, else what the
+/// CLI reads from it. `None` when a JSON file is not there or names none.
+pub(crate) fn config_network(file: &str) -> Option<Network> {
+    if !file.ends_with(".json") {
+        return Some(config_file_network(file, None));
+    }
+    let path = named_file(file, None).filter(|path| crate::localfs::exists(path))?;
+    let text = read_small_file(&path).unwrap_or_default();
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(config) => match &config["rpcUrl"] {
+            serde_json::Value::Null => None,
+            url => Some(url.as_str().map_or(Network::Unknown, classify_url)),
+        },
+        Err(_) => Some(Network::Unknown),
+    }
+}
+
 /// Resolve the network of the first solana-family command in `command`, run in `cwd`: its
 /// own flags ([`explicit_network`]), else [`anchor_network`] for `anchor` and
 /// [`cli_network`] for the rest. [`Network::Unknown`] when nothing resolves.
 pub fn resolve_network(command: &str, cwd: &Path) -> Network {
-    let parsed = shell::parse(command);
+    let parsed = parse_line(command, command);
     let Some(cmd) = parsed.commands.iter().find(|c| c.is_family()) else {
         return Network::Unknown;
     };
@@ -202,15 +405,36 @@ fn cli_network_in(dir: Option<DataDir>) -> Network {
     classify_url(&url)
 }
 
+/// Hosts of RPC endpoints that serve one test cluster and nothing else, as their providers document
+/// them. One that starts with a dot has the name of the customer's endpoint before it.
+const TEST_CLUSTER_HOSTS: &[(&str, Network)] = &[
+    ("api.devnet.solana.com", Network::Devnet),
+    ("api.testnet.solana.com", Network::Testnet),
+    ("devnet.helius-rpc.com", Network::Devnet),
+    ("solana-devnet.g.alchemy.com", Network::Devnet),
+    (".solana-devnet.quiknode.pro", Network::Devnet),
+    (".devnet.rpcpool.com", Network::Devnet),
+    (".testnet.rpcpool.com", Network::Testnet),
+    ("solana-devnet.core.chainstack.com", Network::Devnet),
+    ("solana-devnet.drpc.org", Network::Devnet),
+];
+
+/// Whether `host` is `known`, an entry of [`TEST_CLUSTER_HOSTS`].
+fn is_endpoint_host(host: &str, known: &str) -> bool {
+    match host.strip_suffix(known) {
+        Some(name) => known.starts_with('.') != name.is_empty(),
+        None => false,
+    }
+}
+
 /// Map an RPC URL or cluster moniker to a [`Network`].
 ///
 /// Anything naming mainnet is mainnet (the riskier reading is always safe). Otherwise only
-/// exact hosts count: `api.devnet.solana.com`/`devnet.helius-rpc.com` (devnet),
-/// `api.testnet.solana.com` (testnet), and `localhost`, `127.0.0.1`, `[::1]` or `0.0.0.0`
+/// exact hosts count: [`TEST_CLUSTER_HOSTS`], and `localhost`, `127.0.0.1`, `[::1]` or `0.0.0.0`
 /// with nothing after the host but a port (localnet). `devnet.attacker.example` is unknown,
 /// and so is a host without an `http(s)://` / `ws(s)://` scheme (`devnet.helius-rpc.com`):
 /// the CLIs do not take it as that endpoint, so it identifies nothing.
-fn classify_url(raw: &str) -> Network {
+pub(crate) fn classify_url(raw: &str) -> Network {
     let s = raw
         .trim()
         .trim_matches(|c| c == '"' || c == '\'')
@@ -228,10 +452,6 @@ fn classify_url(raw: &str) -> Network {
     if s.contains("mainnet") {
         return Network::Mainnet;
     }
-    // An expansion's value is unknown, whatever else its spelling says.
-    if s.contains('$') || s.contains('`') {
-        return Network::Unknown;
-    }
     let rest = match s.split_once("://") {
         Some(("http" | "https" | "ws" | "wss", rest)) => rest,
         _ => return Network::Unknown,
@@ -240,7 +460,8 @@ fn classify_url(raw: &str) -> Network {
     // schemes: `https://evil.example\@api.devnet.solana.com` is the host `evil.example`.
     let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
     let (authority, after) = rest.split_at(end);
-    // Anything a URL parser could strip, decode or read differently identifies nothing.
+    // Anything a URL parser could strip, decode or read differently identifies nothing, nor does an
+    // expansion. One in the path or the query (`/?api-key=$KEY`) leaves the host as it is.
     if !authority
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '@' | '[' | ']'))
@@ -257,9 +478,10 @@ fn classify_url(raw: &str) -> Network {
         "localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0" if after.is_empty() || after == "/" => {
             Network::Localnet
         }
-        "api.devnet.solana.com" | "devnet.helius-rpc.com" => Network::Devnet,
-        "api.testnet.solana.com" => Network::Testnet,
-        _ => Network::Unknown,
+        _ => TEST_CLUSTER_HOSTS
+            .iter()
+            .find(|(known, _)| is_endpoint_host(host, known))
+            .map_or(Network::Unknown, |&(_, network)| network),
     }
 }
 
@@ -297,6 +519,10 @@ const VALUE_FLAGS: &[&str] = &[
     "--expected-fee",
     "--multisig-signer",
     "--transfer-hook-account",
+    // Closes and authority changes.
+    "--authority",
+    "--buffer-authority",
+    "--recipient",
     // `anchor deploy` / `anchor program deploy`.
     "--program-name",
     "--program-keypair",
@@ -333,6 +559,26 @@ const BOOL_FLAGS: &[&str] = &[
     // `solana program close` (Class U): a program's confirmation, and every buffer.
     "--bypass-warning",
     "--buffers",
+    "--lamports",
+    // Authority changes and account cleanup.
+    "--skip-new-upgrade-authority-signer-check",
+    "--close-empty-associated-accounts",
+    // `anchor test|localnet|build|deploy|program|idl` (0.32 and 1.x); `--use-rpc` is
+    // `solana program deploy`'s too.
+    "--skip-deploy",
+    "--skip-local-validator",
+    "--skip-build",
+    "--skip-lint",
+    "--no-idl",
+    "--no-docs",
+    "--detach",
+    "--profile",
+    "--ignore-keys",
+    "--verifiable",
+    "--use-rpc",
+    "--security-metadata",
+    "--non-canonical",
+    "--close-buffer",
 ];
 
 /// Short flags that take a value, with the long flag each stands for (`-p` differs by CLI).
@@ -349,6 +595,21 @@ const BOOL_SHORTS: &[char] = &['v', 'h', 'V'];
 
 /// Long flags whose value is an RPC URL or cluster moniker (`-u` is the short form).
 const URL_FLAGS: &[&str] = &["--url", "--cluster", "--provider.cluster"];
+
+/// Subcommands of the same CLIs whose next word is the verb.
+pub const GROUPS: &[&str] = &[
+    "program",
+    "program-v4",
+    "address-lookup-table",
+    "feature",
+    "config",
+    "validator-info",
+    "idl",
+    "legacy-idl",
+    "keys",
+    "keygen",
+    "codama",
+];
 
 /// The cluster `command` names explicitly, or `None` when it names none: the riskiest of what
 /// each simple command's [`Argv::network`] says. Config files are not read.
@@ -374,34 +635,51 @@ pub fn explicit_network(argv: &Argv, base: Option<&Path>) -> Option<Network> {
         (None, None) if argv.config_flag_without_value() => Some(Network::Unknown),
         (None, None) => None,
     };
-    if argv.ambiguous_value {
+    if argv.in_doubt(argv.ambiguous_value) {
         return Some(net.map_or(Network::Unknown, |n| riskier(n, Network::Unknown)));
     }
     net
 }
 
+/// [`explicit_network`] reading past long flags the tables do not know: such a flag before a
+/// `-`-word does not put the cluster in doubt, because none of the CLIs takes a `-`-word as an
+/// option's value and none spells a cluster flag any other way. Everything else stays in
+/// doubt: a word the shell may split, a value flag without its value, an unknown short cluster
+/// that may hide `-u` or `-C`; and with `-C/--config` the strict reading is returned.
+pub fn lenient_explicit_network(argv: &Argv, base: Option<&Path>) -> Option<Network> {
+    if argv.config_file().is_some() || argv.config_flag_without_value() {
+        return explicit_network(argv, base);
+    }
+    let named = argv.url_network();
+    if argv.in_doubt(argv.cluster_doubt) {
+        return Some(named.map_or(Network::Unknown, |n| riskier(n, Network::Unknown)));
+    }
+    named
+}
+
 /// The cluster of a solana CLI config file's `json_rpc_url`, or [`Network::Unknown`].
 fn config_file_network(file: &str, base: Option<&Path>) -> Network {
-    if file.contains(['$', '`', '*', '?', '[']) || file.is_empty() {
-        return Network::Unknown;
+    let text = named_file(file, base).and_then(|path| read_small_file(&path));
+    text.map_or(Network::Unknown, |text| config_text_network(&text))
+}
+
+/// The path of a file a word spells out: `~/…` or `$HOME/…` in the hook's `HOME`, an absolute path,
+/// or one relative to `base`. `None` for an empty word, one holding another expansion or a glob, and
+/// a relative path without a `base`.
+pub fn named_file(file: &str, base: Option<&Path>) -> Option<PathBuf> {
+    let in_home = ["~/", "$HOME/", "${HOME}/"]
+        .iter()
+        .find_map(|home| file.strip_prefix(home));
+    if in_home.unwrap_or(file).contains(['$', '`', '*', '?', '[']) || file.is_empty() {
+        return None;
     }
-    let path = if let Some(rest) = file.strip_prefix("~/") {
-        match std::env::var_os("HOME") {
-            Some(home) => PathBuf::from(home).join(rest),
-            None => return Network::Unknown,
-        }
-    } else if Path::new(file).is_absolute() {
-        PathBuf::from(file)
-    } else {
-        match base {
-            Some(base) => base.join(file),
-            None => return Network::Unknown,
-        }
-    };
-    let Some(text) = read_small_file(&path) else {
-        return Network::Unknown;
-    };
-    config_text_network(&text)
+    if let Some(rest) = in_home {
+        return std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest));
+    }
+    if Path::new(file).is_absolute() {
+        return Some(PathBuf::from(file));
+    }
+    base.map(|base| base.join(file))
 }
 
 /// The cluster a CLI config file's text names: its one top-level `json_rpc_url`.
@@ -469,10 +747,24 @@ pub struct Argv<'a> {
     pub uncertain_from: Option<usize>,
     /// Flags as `(long name, value)`; shorts appear under their long name.
     flags: Vec<(&'a str, Option<&'a str>)>,
-    /// A value-taking flag was followed by a `-`-word or by nothing, an unknown long flag was
-    /// followed by a `-`-word, or a word may split into flags. The cluster named is uncertain.
+    /// A value-taking flag was followed by a `-`-word or by nothing, or an unknown long flag was
+    /// followed by a `-`-word. The cluster named is uncertain.
     ambiguous_value: bool,
+    /// [`Argv::ambiguous_value`] for any reason but a long flag of unknown arity followed by a
+    /// `-`-word, or an unknown short cluster that may hide a cluster flag
+    /// ([`may_hide_cluster_flag`]) wherever it stands: the doubt [`lenient_explicit_network`]
+    /// keeps.
+    cluster_doubt: bool,
+    /// A word may split into flags ([`Splits::may_be_flags`]). It names no other cluster beside a
+    /// flag that stands ([`Argv::cluster_flag_stands`]).
+    may_hold_flags: bool,
+    /// How many positional words stand before the last cluster flag with a value.
+    cluster_flag_at: Option<usize>,
 }
+
+/// Names the parser gives the arguments a command gets that its line does not show (`xargs solana …`,
+/// `parallel solana … ::: …`).
+const UNSHOWN: &[&str] = &["XARGS", "LAUNCHER"];
 
 /// Whether the shell may turn one word into a different number of words.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -481,11 +773,36 @@ enum Splits {
     No,
     /// Only through an unquoted glob or brace character (`*`, `?`, `[`, `{`): no expansion.
     Glob,
-    /// Through an expansion (`$X`, `$(…)`, `"$@"`): its text is unknown.
+    /// Through the value of a variable (`$X`, `$HOME/k.json`), which is words and no flags unless
+    /// the line gives it some.
+    Variable,
+    /// Through another expansion (`$(…)`, `"$@"`): its text is unknown.
     Yes,
 }
 
 impl Splits {
+    fn of(word: &shell::Word) -> Splits {
+        let variable = |name: &str| (!UNSHOWN.contains(&name)).then(|| vec![String::new()]);
+        match (word.splits, word.dynamic) {
+            (false, _) => Splits::No,
+            (true, false) => Splits::Glob,
+            (true, true) if shell::expand_names(&word.text, &variable).is_some() => {
+                Splits::Variable
+            }
+            (true, true) => Splits::Yes,
+        }
+    }
+
+    /// Whether one of the words `word` becomes may be a flag. A path keeps its start.
+    fn may_be_flags(self, word: &str) -> bool {
+        let literal = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '~' | '_');
+        match self {
+            Splits::No | Splits::Variable => false,
+            Splits::Glob => !word.starts_with(literal),
+            Splits::Yes => true,
+        }
+    }
+
     /// Whether this word, the value of flag `name`, is a URL whose glob leaves its cluster as
     /// spelled ([`inert_url_glob`]).
     fn inert_as_url(self, name: &str, value: &str) -> bool {
@@ -552,14 +869,7 @@ impl<'a> Argv<'a> {
         let words: Vec<(&'a str, Splits)> = words
             .iter()
             .skip(1)
-            .map(|w| {
-                let splits = match (w.splits, w.dynamic) {
-                    (false, _) => Splits::No,
-                    (true, false) => Splits::Glob,
-                    (true, true) => Splits::Yes,
-                };
-                (w.text.as_str(), splits)
-            })
+            .map(|w| (w.text.as_str(), Splits::of(w)))
             .collect();
         Argv::parse_words(&words)
     }
@@ -570,17 +880,24 @@ impl<'a> Argv<'a> {
             uncertain_from: None,
             flags: Vec::new(),
             ambiguous_value: false,
+            cluster_doubt: false,
+            may_hold_flags: false,
+            cluster_flag_at: None,
         };
         let mut i = 0;
+        // An option before the subcommand takes a variable.
+        let mut behind_variable = false;
         while let Some(&(word, splits)) = words.get(i) {
             i += 1;
-            let inert = match kind(word) {
-                Kind::Attached(name, value) => splits.inert_as_url(name, value),
-                _ => false,
+            let (attached, inert) = match kind(word) {
+                Kind::Attached(name, value) => (true, splits.inert_as_url(name, value)),
+                _ => (false, false),
             };
-            if splits != Splits::No && !inert {
-                // Its words, flags included, are unknowable: so is everything after it.
-                argv.ambiguous_value = true;
+            if attached && splits == Splits::Variable && argv.positionals.is_empty() {
+                behind_variable = true;
+            } else if splits != Splits::No && !inert {
+                // Its words are unknowable: so is every position after it.
+                argv.may_hold_flags |= splits.may_be_flags(word);
                 argv.mark_uncertain();
             }
             if word == "--" {
@@ -591,20 +908,26 @@ impl<'a> Argv<'a> {
                 let passed_on = Argv::parse_words(rest);
                 argv.flags.extend(passed_on.flags);
                 argv.ambiguous_value |= passed_on.ambiguous_value;
+                argv.cluster_doubt |= passed_on.cluster_doubt;
+                argv.may_hold_flags |= passed_on.may_hold_flags;
                 break;
             }
             let next = words.get(i).map(|&(w, _)| w);
             match kind(word) {
                 Kind::Positional => argv.positionals.push(word),
-                Kind::Attached(name, value) => argv.flags.push((name, Some(value))),
+                Kind::Attached(name, value) => argv.add_flag(name, value),
                 Kind::Bool(name) => argv.flags.push((name, None)),
                 Kind::TakesValue(name) => match next {
                     Some(value) if !is_flag_like(value) => {
-                        argv.flags.push((name, Some(value)));
+                        argv.add_flag(name, value);
                         i += 1;
                         let value_splits = words.get(i - 1).map_or(Splits::No, |&(_, s)| s);
-                        if value_splits != Splits::No && !value_splits.inert_as_url(name, value) {
-                            argv.ambiguous_value = true;
+                        if value_splits == Splits::Variable && argv.positionals.is_empty() {
+                            behind_variable = true;
+                        } else if value_splits != Splits::No
+                            && !value_splits.inert_as_url(name, value)
+                        {
+                            argv.may_hold_flags |= value_splits.may_be_flags(value);
                             argv.mark_uncertain();
                         }
                     }
@@ -612,10 +935,13 @@ impl<'a> Argv<'a> {
                     _ => {
                         argv.flags.push((name, None));
                         argv.ambiguous_value = true;
+                        argv.cluster_doubt = true;
                     }
                 },
                 Kind::Unknown(name) => {
                     argv.flags.push((name, None));
+                    // An unknown short cluster may itself hide `-u` or `-C` (`-xum`).
+                    argv.cluster_doubt |= may_hide_cluster_flag(name);
                     match next {
                         Some(w) if !is_flag_like(w) => argv.mark_uncertain(),
                         // `--mystery -ud`: `-ud` may be the mystery flag's value.
@@ -625,7 +951,42 @@ impl<'a> Argv<'a> {
                 }
             }
         }
+        if behind_variable {
+            // It is the one word an option takes, as far as the subcommand goes; what that gets is
+            // uncertain.
+            let verbs = argv.verbs();
+            argv.uncertain_from = Some(argv.uncertain_from.map_or(verbs, |from| from.min(verbs)));
+        }
         argv
+    }
+
+    fn add_flag(&mut self, name: &'a str, value: &'a str) {
+        self.flags.push((name, Some(value)));
+        if URL_FLAGS.contains(&name) {
+            self.cluster_flag_at = Some(self.positionals.len());
+        }
+    }
+
+    /// Whether a cluster flag stands after the subcommand. The CLIs refuse a second one there, so
+    /// what the words beside it expand to names no other cluster.
+    pub fn cluster_flag_stands(&self) -> bool {
+        let verbs = self.verbs();
+        self.uncertain_from.is_none_or(|from| from >= verbs)
+            && self.cluster_flag_at.is_some_and(|at| at >= verbs)
+    }
+
+    /// How many words the subcommand has (`balance`, `program deploy`).
+    fn verbs(&self) -> usize {
+        match self.positionals.first() {
+            Some(first) if GROUPS.contains(first) => 2,
+            _ => 1,
+        }
+    }
+
+    /// Whether the cluster the arguments name is in doubt, given a `doubt` about the flags they
+    /// spell.
+    fn in_doubt(&self, doubt: bool) -> bool {
+        doubt || (self.may_hold_flags && !self.cluster_flag_stands())
     }
 
     /// Positions from the current one on are uncertain.
@@ -640,6 +1001,24 @@ impl<'a> Argv<'a> {
         self.flags.iter().any(|&(flag, _)| flag == name)
     }
 
+    /// The values of flag `name`, as in [`Argv::has_flag`], in order; `None` for one given without
+    /// a value.
+    pub fn flag_values(&self, name: &str) -> Vec<Option<&'a str>> {
+        let named = self.flags.iter().filter(|&&(flag, _)| flag == name);
+        named.map(|&(_, value)| value).collect()
+    }
+
+    /// The last value of flag `name`.
+    pub fn flag_value(&self, name: &str) -> Option<&'a str> {
+        self.flag_values(name).into_iter().rev().flatten().next()
+    }
+
+    /// Whether some `-`-word may be a flag's value rather than a flag, or a word may split into
+    /// flags (see the `ambiguous_value` field).
+    pub fn is_ambiguous(&self) -> bool {
+        self.ambiguous_value || self.may_hold_flags
+    }
+
     /// The cluster these arguments name, or `None` when they name none.
     ///
     /// A URL flag (`--url`, `-u`, `--cluster`, Anchor's `--provider.cluster`) whose value names
@@ -651,7 +1030,7 @@ impl<'a> Argv<'a> {
         let net = self
             .url_network()
             .or_else(|| self.has_flag("--config").then_some(Network::Unknown));
-        if self.ambiguous_value {
+        if self.in_doubt(self.ambiguous_value) {
             return Some(net.map_or(Network::Unknown, |n| riskier(n, Network::Unknown)));
         }
         net
@@ -718,6 +1097,12 @@ fn kind(word: &str) -> Kind<'_> {
         }
         None => Kind::Unknown(word),
     }
+}
+
+/// Whether a flag word the tables do not know could hide a cluster flag: a short cluster
+/// holding `u` or `C` (`-xum` is `-x -u m` to a CLI that knows `-x`). A long flag cannot.
+fn may_hide_cluster_flag(word: &str) -> bool {
+    !word.starts_with("--") && word.contains(['u', 'C'])
 }
 
 /// Whether `word` reads as a flag (`-x`, `--x`); a lone `-` is a value (stdin).
@@ -787,87 +1172,6 @@ pub fn tokenize(text: &str) -> Vec<String> {
         tokens.push(current);
     }
     tokens
-}
-
-/// The nearest `Anchor.toml` (cwd, then ancestors; the first that exists wins) provider
-/// cluster: `Some` of its cluster ([`Network::Unknown`] when unrecognized, when the file cannot
-/// be read or is oversized, or when it mentions `cluster` in a form this parser does not
-/// understand), `None` when there is no file or it sets no cluster.
-fn network_from_anchor_toml(cwd: &Path) -> Option<Network> {
-    let path = cwd
-        .ancestors()
-        .map(|dir| dir.join("Anchor.toml"))
-        .find(|p| crate::localfs::symlink_metadata(p).is_ok())?;
-    let Some(text) = read_small_file(&path) else {
-        return Some(Network::Unknown);
-    };
-    anchor_toml_cluster(&text)
-}
-
-/// The provider cluster of `Anchor.toml` text, in any of the forms `[provider] cluster = …`,
-/// top-level `provider.cluster = …` or `provider = { cluster = … }`. Several fold to the
-/// riskiest.
-fn anchor_toml_cluster(text: &str) -> Option<Network> {
-    let unquote = |v: &str| {
-        v.trim()
-            .trim_matches(|c| c == '"' || c == '\'')
-            .trim()
-            .to_string()
-    };
-    let mut section = String::new();
-    let mut found: Option<Network> = None;
-    let mut add = |value: &str| {
-        let net = classify_url(&unquote(value));
-        found = Some(found.map_or(net, |prev| riskier(prev, net)));
-    };
-    for raw_line in text.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if let Some(header) = line.strip_prefix('[') {
-            section = header
-                .trim_end_matches(']')
-                .trim()
-                .trim_matches('"')
-                .to_string();
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key: String = key
-            .chars()
-            .filter(|c| !matches!(c, '"' | '\'' | ' ' | '\t'))
-            .collect();
-        match (section.as_str(), key.as_str()) {
-            ("provider", "cluster") | ("", "provider.cluster") => add(value),
-            ("", "provider") => {
-                // Inline table: `provider = { cluster = "…", wallet = "…" }`.
-                let inner = value.trim().trim_start_matches('{').trim_end_matches('}');
-                for pair in inner.split(',') {
-                    if let Some((k, v)) = pair.split_once('=') {
-                        if k.trim().trim_matches(|c| c == '"' || c == '\'') == "cluster" {
-                            add(v);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    found.or_else(|| text.contains("cluster").then_some(Network::Unknown))
-}
-
-/// `line` without a `#` comment (a `#` inside quotes is kept).
-fn strip_toml_comment(line: &str) -> &str {
-    let mut quote: Option<char> = None;
-    for (i, c) in line.char_indices() {
-        match (quote, c) {
-            (None, '"' | '\'') => quote = Some(c),
-            (Some(q), c) if c == q => quote = None,
-            (None, '#') => return &line[..i],
-            _ => {}
-        }
-    }
-    line
 }
 
 /// The cached `solana config get` URL.
@@ -1015,6 +1319,35 @@ mod tests {
         assert_eq!(classify_url("garbage"), Network::Unknown);
     }
 
+    /// A key in the path or the query is no part of the host; an expansion before them is.
+    #[test]
+    fn classify_urls_with_expansions() {
+        for (url, want) in [
+            (
+                "https://devnet.helius-rpc.com/?api-key=$HELIUS_API_KEY",
+                Network::Devnet,
+            ),
+            (
+                "https://solana-devnet.g.alchemy.com/v2/${KEY}",
+                Network::Devnet,
+            ),
+            ("https://api.devnet.solana.com?x=`cat k`", Network::Devnet),
+            (
+                "https://mainnet.helius-rpc.com/?api-key=$K",
+                Network::Mainnet,
+            ),
+            ("https://devnet.helius-rpc.com$X", Network::Unknown),
+            ("https://$HOST/?api-key=$K", Network::Unknown),
+            ("https://$X@devnet.helius-rpc.com/", Network::Unknown),
+            ("https://devnet.helius-rpc.com:$PORT/", Network::Unknown),
+            ("$SCHEME://devnet.helius-rpc.com/", Network::Unknown),
+            ("http://localhost:8899/$X", Network::Unknown),
+            ("$RPC_URL", Network::Unknown),
+        ] {
+            assert_eq!(classify_url(url), want, "{url}");
+        }
+    }
+
     #[test]
     fn classify_monikers() {
         assert_eq!(classify_url("mainnet-beta"), Network::Mainnet);
@@ -1098,6 +1431,100 @@ mod tests {
         );
         // `-k` takes a value, so `-ku` is a keypair path, not a URL flag.
         assert_eq!(network_from_flags("solana -ku balance"), None);
+    }
+
+    /// The CLIs refuse a second cluster flag after the subcommand, so nothing a word there expands to
+    /// can name another cluster. Before it, the one after it counts.
+    #[test]
+    fn a_cluster_flag_after_the_subcommand_stands_beside_expansions() {
+        for (command, want) in [
+            (
+                "solana program extend $P 10240 --url devnet",
+                Network::Devnet,
+            ),
+            ("solana program extend $(cat id) 10 -ud", Network::Devnet),
+            ("solana program deploy *.so --url devnet", Network::Devnet),
+            (
+                "solana transfer `cat to` 1 --url http://localhost:8899",
+                Network::Localnet,
+            ),
+            (
+                "spl-token mint $(cat mint) 1000 --url localhost",
+                Network::Localnet,
+            ),
+            (
+                "anchor idl init -f t.json $(cat id) --provider.cluster devnet",
+                Network::Devnet,
+            ),
+            (
+                "anchor deploy --provider.cluster devnet -- $(cat args)",
+                Network::Devnet,
+            ),
+            ("solana transfer $(cat to) 1 -ud -um", Network::Mainnet),
+            // The flag stands before the subcommand, or may belong to a deeper one.
+            ("solana -ud transfer $(cat args)", Network::Unknown),
+            ("solana program -ud deploy $(cat args)", Network::Unknown),
+            ("solana program $(cat args) -ud", Network::Unknown),
+            ("solana $(cat args) -ud", Network::Unknown),
+            ("solana \"$@\" transfer D 1 -ud", Network::Unknown),
+            // What follows `--` is for another program.
+            (
+                "anchor deploy $(cat args) -- --url devnet",
+                Network::Unknown,
+            ),
+            // Another doubt than what a word expands to.
+            (
+                "solana transfer $(cat to) 1 -ud --mystery -k",
+                Network::Unknown,
+            ),
+            ("solana transfer $(cat to) 1 --url $URL", Network::Unknown),
+            ("solana transfer $(cat to) 1 --url", Network::Unknown),
+        ] {
+            assert_eq!(network_from_flags(command), Some(want), "{command}");
+        }
+    }
+
+    /// A variable's value and the files a path with a glob matches are words, not flags.
+    #[test]
+    fn a_variable_or_a_path_with_a_glob_names_no_cluster() {
+        for (command, want) in [
+            ("solana program deploy $SO", None),
+            (
+                "solana program deploy ${DIR}/p.so --keypair $HOME/k.json",
+                None,
+            ),
+            ("solana program deploy target/deploy/*.so", None),
+            ("spl-token create-account $MINT", None),
+            (
+                "solana config set --keypair $HOME/.config/solana/ci.json",
+                None,
+            ),
+            ("solana -ud transfer $TO $AMOUNT", Some(Network::Devnet)),
+            // These may be any words.
+            ("solana program deploy $(cat args)", Some(Network::Unknown)),
+            ("solana program deploy $@", Some(Network::Unknown)),
+            ("solana program deploy \"$@\"", Some(Network::Unknown)),
+            ("solana program deploy $*", Some(Network::Unknown)),
+            ("solana program deploy $1", Some(Network::Unknown)),
+            ("solana program deploy ${X:-a b}", Some(Network::Unknown)),
+            ("solana program deploy *", Some(Network::Unknown)),
+            ("solana program deploy {p.so,-um}", Some(Network::Unknown)),
+            (
+                "cat args | xargs solana program deploy p.so",
+                Some(Network::Unknown),
+            ),
+            (
+                "parallel -a args solana program deploy p.so",
+                Some(Network::Unknown),
+            ),
+        ] {
+            assert_eq!(network_from_flags(command), want, "{command}");
+        }
+        // Which word is which stays uncertain.
+        let words = shell::parse("solana transfer $TO 1 -um").commands[0]
+            .words
+            .clone();
+        assert_eq!(Argv::from_shell(&words).uncertain_from, Some(1));
     }
 
     #[test]
@@ -1204,19 +1631,6 @@ mod tests {
     }
 
     #[test]
-    fn anchor_toml_provider_cluster() {
-        let dir = std::env::temp_dir().join(format!("safe_ai_skill_anchor_{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("Anchor.toml"),
-            "[provider]\ncluster = \"devnet\"\nwallet = \"~/.config/solana/id.json\"\n",
-        )
-        .unwrap();
-        assert_eq!(network_from_anchor_toml(&dir), Some(Network::Devnet));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn precedence_flag_beats_anchor_toml() {
         let dir = std::env::temp_dir().join(format!("safe_ai_skill_prec_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -1311,6 +1725,30 @@ mod tests {
             network_from_flags("solana transfer --mystery -ud D 1"),
             Some(Network::Unknown)
         );
+        assert_eq!(
+            network_from_flags("anchor test --mystery --provider.cluster devnet"),
+            Some(Network::Unknown)
+        );
+    }
+
+    #[test]
+    fn anchor_boolean_flags_name_no_cluster() {
+        for command in [
+            "anchor test --skip-local-validator --skip-deploy",
+            "anchor test --skip-build --skip-deploy --skip-lint --no-idl --detach",
+            "anchor test --skip-local-validator -- --nocapture",
+            "anchor idl init --non-canonical --filepath p.json P",
+        ] {
+            assert_eq!(network_from_flags(command), None, "{command}");
+        }
+        assert_eq!(
+            network_from_flags("anchor test --skip-local-validator --provider.cluster devnet"),
+            Some(Network::Devnet)
+        );
+        assert_eq!(
+            network_from_flags("anchor test --skip-local-validator --provider.cluster mainnet"),
+            Some(Network::Mainnet)
+        );
     }
 
     #[test]
@@ -1341,26 +1779,6 @@ mod tests {
             explicit_network(&Argv::from_shell(&words), Some(&dir)),
             Some(Network::Devnet)
         );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn anchor_toml_is_found_upward_and_unrecognized_cluster_is_unknown() {
-        let dir = temp_dir("anchorup");
-        fs::write(
-            dir.join("Anchor.toml"),
-            "[provider]\ncluster = \"Localnet\" # local\n",
-        )
-        .unwrap();
-        let sub = dir.join("programs/p");
-        fs::create_dir_all(&sub).unwrap();
-        assert_eq!(network_from_anchor_toml(&sub), Some(Network::Localnet));
-        fs::write(
-            dir.join("Anchor.toml"),
-            "[provider]\ncluster = \"https://rpc.example.com\"\n",
-        )
-        .unwrap();
-        assert_eq!(network_from_anchor_toml(&sub), Some(Network::Unknown));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1416,59 +1834,44 @@ mod tests {
     }
 
     #[test]
-    fn anchor_toml_cluster_forms() {
-        assert_eq!(
-            anchor_toml_cluster("provider = { cluster = \"Devnet\", wallet = \"k\" }\n"),
-            Some(Network::Devnet)
-        );
-        assert_eq!(
-            anchor_toml_cluster("provider.cluster = 'localnet'\n"),
-            Some(Network::Localnet)
-        );
-        assert_eq!(
-            anchor_toml_cluster("[provider]\ncluster = \"devnet\"\n[x]\ncluster = \"m\"\n"),
-            Some(Network::Devnet)
-        );
-        // Two provider clusters fold to the riskier.
-        assert_eq!(
-            anchor_toml_cluster(
-                "provider.cluster = \"devnet\"\n[provider]\ncluster = \"mainnet\"\n"
+    fn devnet_endpoints_of_rpc_providers_are_devnet() {
+        for (url, want) in [
+            ("https://solana-devnet.g.alchemy.com/v2/k", Network::Devnet),
+            (
+                "https://calm-name.solana-devnet.quiknode.pro/abc/",
+                Network::Devnet,
             ),
-            Some(Network::Mainnet)
-        );
-        // Mentions a cluster in a form the parser does not read: unknown, not a fallback.
-        assert_eq!(
-            anchor_toml_cluster("[\"provider\".x]\ncluster = \"devnet\"\n"),
-            Some(Network::Unknown)
-        );
-        assert_eq!(anchor_toml_cluster("[provider]\nwallet = \"k\"\n"), None);
-    }
-
-    #[test]
-    fn nearest_anchor_toml_wins_and_unreadable_is_unknown() {
-        let dir = temp_dir("anchornear");
-        fs::write(
-            dir.join("Anchor.toml"),
-            "[provider]\ncluster = \"devnet\"\n",
-        )
-        .unwrap();
-        let sub = dir.join("sub");
-        fs::create_dir_all(&sub).unwrap();
-        // The nearer file sets no cluster: no fallback to the parent's.
-        fs::write(sub.join("Anchor.toml"), "[workspace]\n").unwrap();
-        assert_eq!(network_from_anchor_toml(&sub), None);
-        // Oversized: unknown.
-        fs::write(
-            sub.join("Anchor.toml"),
-            "#".repeat(MAX_CONFIG_BYTES as usize + 1),
-        )
-        .unwrap();
-        assert_eq!(network_from_anchor_toml(&sub), Some(Network::Unknown));
-        // A directory named Anchor.toml cannot be read: unknown.
-        fs::remove_file(sub.join("Anchor.toml")).unwrap();
-        fs::create_dir_all(sub.join("Anchor.toml")).unwrap();
-        assert_eq!(network_from_anchor_toml(&sub), Some(Network::Unknown));
-        let _ = fs::remove_dir_all(&dir);
+            ("https://acme.devnet.rpcpool.com/abc", Network::Devnet),
+            ("https://acme.testnet.rpcpool.com/abc", Network::Testnet),
+            (
+                "https://solana-devnet.core.chainstack.com/k",
+                Network::Devnet,
+            ),
+            ("https://solana-devnet.drpc.org", Network::Devnet),
+            // The provider's host for another network, or somebody else's.
+            ("https://solana-devnet.quiknode.pro/abc/", Network::Unknown),
+            ("https://.solana-devnet.quiknode.pro/abc/", Network::Unknown),
+            ("https://devnet.rpcpool.com/abc", Network::Unknown),
+            ("https://calm-name.quiknode.pro/abc/", Network::Unknown),
+            (
+                "https://solana-devnet.g.alchemy.com.evil.example/v2/k",
+                Network::Unknown,
+            ),
+            (
+                "https://evil.example/solana-devnet.g.alchemy.com",
+                Network::Unknown,
+            ),
+            (
+                "https://solana-mainnet.g.alchemy.com/v2/k",
+                Network::Mainnet,
+            ),
+            (
+                "https://x.solana-mainnet.quiknode.pro/abc/",
+                Network::Mainnet,
+            ),
+        ] {
+            assert_eq!(classify_url(url), want, "{url}");
+        }
     }
 
     #[test]

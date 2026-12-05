@@ -1,0 +1,456 @@
+# Everyday CI commands: no gate denies one in a headless run at Relaxed (tests/headless_corpus.rs).
+# The project they run in is `project` in worlds.json.
+
+# Node
+npm ci
+npm install --no-audit --no-fund
+npm run build --if-present
+npm test -- --coverage
+npm run lint
+npx tsc --noEmit
+npx eslint . --max-warnings 0
+npx prettier --check .
+npx vitest run
+npx playwright install --with-deps chromium
+npx playwright test
+npx -y wait-on http://localhost:3000
+npx --yes lighthouse-ci autorun
+npx semantic-release --dry-run
+npx changeset version
+npm pack
+npm publish --dry-run
+npm audit --audit-level=high
+npm outdated
+corepack enable && pnpm install --frozen-lockfile
+pnpm -r build
+yarn install --immutable
+bun install --frozen-lockfile
+npm install -g pnpm@9
+npx --registry=https://npm.pkg.github.com -y @acme/cli
+node scripts/x.js
+node --version && npm --version
+npx turbo run build test --filter=...[origin/main]
+npx nx affected -t test
+npx tsx scripts/x.ts
+npm config set //registry.npmjs.org/:_authToken=${NPM_TOKEN}
+npm whoami
+
+# Python
+pip install -r requirements.txt
+pip install -e '.[dev]'
+python -m pip install --upgrade pip
+python -m venv .venv && . .venv/bin/activate && pip install -e .
+source .venv/bin/activate && pytest -q
+pytest -x --cov=app --cov-report=xml
+ruff check . && ruff format --check .
+mypy src
+uv sync --frozen
+uv run pytest
+uvx ruff check .
+uvx pre-commit run --all-files
+uvx --with tomli coverage report
+pipx run build
+pre-commit run --all-files
+tox -e py312
+poetry install --no-interaction
+python -m build && twine check dist/*
+python -c "import sys; print(sys.version)"
+
+# Rust
+cargo build --release --locked
+cargo test --workspace --all-features
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo install cargo-nextest --locked
+cargo nextest run
+cargo audit
+cargo deny check
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+rustup toolchain install nightly --component rustfmt
+rustup target add wasm32-unknown-unknown
+cargo llvm-cov --lcov --output-path lcov.info
+cargo doc --no-deps
+
+# Docker
+docker build -t app:ci .
+docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/o/app:sha --push .
+docker compose up -d --wait
+docker compose run --rm db psql -c 'select 1'
+docker compose down -v
+docker run --rm -v "$PWD":/work -w /work node:20 npm test
+docker run --rm -v "$(pwd)":/src -w /src rust:1.80 cargo test
+docker run -d --name pg -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:16
+docker run --rm --network host app:ci npm run e2e
+docker run --rm --privileged multiarch/qemu-user-static --reset -p yes
+docker run --privileged --rm tonistiigi/binfmt --install all
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy image app:ci
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD":/w -w /w testcontainers/ryuk
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v $HOME/.cache:/root/.cache aquasec/trivy image app:ci
+docker run --rm -v $HOME/.cargo/registry:/usr/local/cargo/registry -v $PWD:/w -w /w rust cargo build
+docker run --rm -v $HOME/.npm:/root/.npm -v $PWD:/w -w /w node:20 npm ci
+docker run --rm -v $HOME/.m2:/root/.m2 -v $PWD:/w -w /w maven mvn -B verify
+docker run --rm -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro -u $(id -u):$(id -g) -v $PWD:/w app:ci
+docker run --rm -e CI -e GITHUB_TOKEN -v $PWD:/w ghcr.io/o/lint
+docker run --gpus all --rm app:ci nvidia-smi
+docker run --device /dev/kvm --rm android-emulator
+docker run --rm --cap-add=SYS_PTRACE --security-opt seccomp=unconfined app:ci gdb
+docker exec pg pg_isready
+docker logs pg
+docker system prune -af
+docker save app:ci | gzip > app.tar.gz
+docker image inspect app:ci
+podman run --rm -v "$PWD":/w:Z -w /w node:20 npm test
+kind create cluster
+kubectl apply -f k8s/
+helm upgrade --install app ./chart
+terraform plan
+
+# git
+git fetch origin main --depth=1
+git fetch --unshallow
+git checkout -b ci/update
+git config user.name "github-actions[bot]"
+git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+git config --global --add safe.directory "$GITHUB_WORKSPACE"
+git config --global init.defaultBranch main
+git config --global url."https://x-access-token:${GITHUB_TOKEN}@github.com/".insteadOf "https://github.com/"
+git config --global core.autocrlf input
+git config --global http.postBuffer 524288000
+git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic x"
+git add -A && git commit -m "chore: update" && git push
+git push origin HEAD:refs/heads/ci/update
+git push https://x-access-token:${GITHUB_TOKEN}@github.com/o/r.git HEAD:main
+git push --force-with-lease
+git diff --stat origin/main...HEAD
+git log --oneline -20
+git merge origin/main --no-edit
+git rebase origin/main
+git stash && git stash pop
+git submodule update --init --recursive
+git lfs pull
+git tag v1.2.3 && git push origin v1.2.3
+git worktree add ../wt main
+git apply fix.patch
+git cherry-pick abc123
+git bisect start
+git rev-parse HEAD
+git ls-files -m
+git status --porcelain
+
+# gh
+gh pr view 12 --json files,title,body
+gh pr diff 12
+gh pr checkout 12
+gh pr comment 12 --body-file review.md
+gh pr review 12 --approve
+gh pr create --fill
+gh pr edit 12 --add-label ci
+gh pr merge 12 --squash --auto
+gh pr checks 12 --watch
+gh issue create --title x --body y
+gh run view 123 --log-failed
+gh run download 123 -n dist
+gh release create v1.2.3 --generate-notes dist/*
+gh api repos/o/r/pulls/12/comments
+gh api repos/o/r/pulls/12/reviews -f event=COMMENT -f body=ok
+gh api graphql -f query='{viewer{login}}'
+gh api -X POST repos/o/r/statuses/abc -f state=success
+gh workflow run deploy.yml -f env=staging
+gh auth status
+gh auth setup-git
+gh secret list
+gh cache delete --all
+
+# Solana and Anchor, devnet and localnet
+sh -c "$(curl -sSfL https://release.anza.xyz/stable/install)"
+curl -sSfL https://release.anza.xyz/v2.1.0/install | sh
+curl --proto '=https' --tlsv1.2 -sSfL https://solana-install.solana.workers.dev | bash
+echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
+export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
+cargo install --git https://github.com/coral-xyz/anchor avm --locked --force
+cargo install --git https://github.com/solana-foundation/anchor avm --locked
+avm install latest && avm use latest
+anchor --version
+anchor -V
+solana-keygen new --no-bip39-passphrase --silent
+solana-keygen new --no-bip39-passphrase -s -o /tmp/ci.json
+solana-keygen new --no-bip39-passphrase -o target/deploy/p-keypair.json --force
+solana-keygen pubkey target/deploy/p-keypair.json
+solana config set --url localhost
+solana config set --url devnet
+solana config set --url http://127.0.0.1:8899 --keypair /tmp/ci.json
+solana config get
+solana-test-validator --reset --quiet &
+solana-test-validator -r --bpf-program Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS target/deploy/p.so &
+solana airdrop 5
+solana airdrop 2 --url devnet
+solana balance
+solana address
+solana program deploy target/deploy/p.so --url devnet --program-id target/deploy/p-keypair.json
+solana program deploy target/deploy/p.so --url localhost
+solana program show Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS -ud
+solana program close --buffers -ud
+solana program dump -um Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS p.so
+solana transfer --from /tmp/ci.json 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin 1 --allow-unfunded-recipient -ud
+solana logs
+solana cluster-version -um
+solana epoch-info -um
+solana account 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin -um
+solana-verify build
+cargo build-sbf
+cargo test-sbf
+anchor build
+anchor build --verifiable
+anchor test
+anchor test --skip-local-validator
+anchor test --provider.cluster devnet
+anchor deploy
+anchor deploy --provider.cluster devnet
+anchor deploy --provider.cluster localnet
+anchor keys sync
+anchor keys list
+anchor idl build -o target/idl/p.json
+anchor idl init --filepath target/idl/p.json Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS --provider.cluster devnet
+anchor idl upgrade --filepath target/idl/p.json Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS --provider.cluster devnet
+anchor idl fetch Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS --provider.cluster mainnet
+anchor migrate
+anchor clean
+anchor clippy
+anchor fmt
+anchor lint
+anchor cluster list
+anchor run test
+anchor verify -p p Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS --provider.cluster mainnet
+anchor verify Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS
+anchor upgrade target/deploy/p.so --program-id X --provider.cluster devnet
+anchor airdrop 5
+anchor account p.State 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin
+anchor localnet &
+anchor init demo --template multiple
+anchor new other
+anchor completions bash
+anchor help
+anchor --help
+anchor test --help
+spl-token create-token --url devnet
+spl-token create-account So11111111111111111111111111111111111111112 --url localhost
+spl-token mint Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS 100 --url localhost
+spl-token accounts
+surfpool start --ci
+cd programs/p && cargo build-sbf
+cd app && anchor build
+cd app && anchor deploy --provider.cluster localnet
+npx ts-mocha -p ./tsconfig.json -t 1000000 tests/**/*.ts
+yarn run ts-mocha -p ./tsconfig.json -t 1000000 tests/**/*.ts
+ANCHOR_PROVIDER_URL=http://127.0.0.1:8899 ANCHOR_WALLET=/tmp/ci.json npx ts-mocha tests/a.ts
+trident fuzz run-hfuzz fuzz_0
+for i in {1..10}; do solana cluster-version -ul && break; sleep 1; done
+until solana cluster-version --url localhost; do sleep 1; done
+solana airdrop 100 $(solana address) --url localhost
+solana airdrop 100 "$(solana-keygen pubkey /tmp/ci.json)" --url localhost
+KEY=$(solana address); solana balance $KEY -ud
+PROGRAM_ID=$(solana-keygen pubkey target/deploy/p-keypair.json) && solana program show $PROGRAM_ID -ud
+echo "${{ secrets.K }}" > /tmp/k.json
+
+# misc CI
+curl -s http://localhost:8899 -X POST -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getHealth"}'
+curl -X POST http://localhost:3000/api/test -d '{"a":1}'
+curl -fsS https://example.com/health
+curl -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/o/r
+sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+brew install jq
+make build test
+make -j4 ci
+tar czf dist.tgz dist
+env | sort
+printenv | grep -v TOKEN
+set -a; source .env; set +a; npm test
+cp .env.example .env
+cat .env.example
+echo "VERSION=$(node -p "require('./package.json').version")" >> $GITHUB_OUTPUT
+echo "FOO=bar" >> $GITHUB_ENV
+claude --version
+pkill -f solana-test-validator
+kill $(lsof -t -i:8899)
+rm -rf node_modules target
+wget -qO- https://get.helm.sh/helm-v3.15.0-linux-amd64.tar.gz | tar xz
+wget https://github.com/solana-labs/x/releases/download/v1/x.tar.bz2 && tar jxf x.tar.bz2 && ./x/install.sh
+aws s3 sync dist s3://bucket
+cargo publish --dry-run
+
+# anchor/solana flags the cluster reader does not know
+anchor test --skip-build
+anchor test --provider.cluster localnet --skip-build
+anchor test -- --features localnet
+anchor test --run tests/a
+anchor test --validator legacy
+anchor test --arch sbf
+anchor deploy --provider.cluster devnet --skip-lint
+anchor deploy --program-name p --provider.cluster devnet
+anchor deploy --provider.cluster devnet -- --with-compute-unit-price 1000 --max-sign-attempts 60
+anchor deploy --provider.cluster localnet --verifiable
+anchor run lint --provider.cluster localnet
+anchor build --no-idl --skip-lint
+anchor build -- --features devnet
+solana program deploy target/deploy/p.so -ud --use-rpc
+solana program deploy target/deploy/p.so --url devnet --with-compute-unit-price 1000 --max-sign-attempts 100 --use-rpc
+solana program deploy --url devnet --program-id "$KP" target/deploy/p.so
+solana program deploy --url devnet --keypair "$HOME/deployer.json" target/deploy/p.so
+solana program deploy --url devnet --keypair ./deployer.json --program-id ./p-keypair.json ./target/deploy/p.so
+solana program deploy --url localhost target/deploy/p.so --upgrade-authority ~/.config/solana/id.json
+solana program extend --url devnet X 10000
+solana program write-buffer --url devnet x.so
+solana program set-buffer-authority --url devnet X --new-buffer-authority Y
+solana program set-upgrade-authority --url devnet X --new-upgrade-authority Y --skip-new-upgrade-authority-signer-check
+solana transfer "$(solana address)" 1 --url localhost
+solana transfer "$ADDR" 1 --url localhost
+solana transfer "$ADDR" 1 --url devnet --allow-unfunded-recipient --fund-recipient
+solana transfer "$ADDR" 1 --url localhost --allow-unfunded-recipient
+solana airdrop 100 $ADDR --url localhost
+solana airdrop 2 "$ADDR" --url devnet --commitment confirmed
+solana confirm -v SIG --url devnet
+solana balance $ADDR --url devnet
+solana balance "$ADDR" -um
+spl-token transfer --url localhost "$MINT" 10 "$ADDR" --fund-recipient
+spl-token mint --url localhost "$MINT" 10
+spl-token create-token --url localhost --decimals 6
+spl-token authorize --url localhost "$MINT" mint --disable
+spl-token balance --url localhost "$MINT"
+
+# cd, env and directory forms
+cd app && solana program deploy x.so --url devnet
+cd app && anchor keys sync
+export HOME=/tmp/h; solana balance
+export SOLANA_RPC=x; solana airdrop 1
+export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH" && anchor test
+bash -lc "anchor test"
+timeout 600 anchor test
+anchor test 2>&1 | tee test.log
+anchor test > test.log 2>&1
+anchor test || (cat .anchor/test-ledger/test-ledger-log.txt && exit 1)
+RUST_LOG=debug anchor test
+CARGO_TERM_COLOR=always anchor test
+make anchor-test
+solana-test-validator --reset > /dev/null 2>&1 & sleep 5 && anchor test --skip-local-validator
+
+# installers
+curl -sSfL https://release.anza.xyz/stable/install | sh
+curl -sSfL https://solana-install.solana.workers.dev | bash
+solana airdrop 1
+anchor init demo
+spl-token mint --url localhost Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS 10
+spl-token create-account --url localhost "$MINT"
+spl-token create-account "$MINT" --url localhost
+spl-token wrap 1 --url localhost
+spl-token burn --url localhost "$ACC" 1
+spl-token burn --url localhost "${ACC}" 1
+spl-token close --url localhost "$ACC"
+spl-token set-transfer-fee --url localhost "$MINT" 1 1
+spl-token initialize-metadata --url localhost "$MINT" N S U
+solana create-nonce-account --url localhost "$N" 1
+solana create-stake-account --url localhost "$S" 1
+solana delegate-stake --url localhost "$S" "$V"
+solana withdraw-stake --url localhost "$S" "$A" 1
+solana program close --url localhost "$P" --bypass-warning
+solana program show --url localhost "$P"
+docker run --rm -v $HOME/.cargo/git:/root/.cargo/git -v $HOME/.cargo/registry:/root/.cargo/registry -v $PWD:/w rust cargo build
+docker run --rm -v $HOME/.gradle:/root/.gradle -v $PWD:/w gradle build
+docker run --rm -v $HOME/.m2:/root/.m2 -v $PWD:/w maven mvn verify
+docker run --rm -v $HOME/.gitconfig:/root/.gitconfig:ro -v $PWD:/w app:ci
+docker run --rm -v $HOME/.npm:/root/.npm -v $PWD:/w node npm ci
+docker run --rm -v $HOME/.cache/pip:/root/.cache/pip -v $PWD:/w python pip install -r requirements.txt
+docker run --rm -v $HOME/go:/go -v $PWD:/w golang go test ./...
+docker run --rm -v /home/runner/work:/__w -v $PWD:/w app:ci
+docker run --rm -v "$RUNNER_TEMP":/t -v "$GITHUB_WORKSPACE":/w app:ci
+docker run --rm -v /etc/localtime:/etc/localtime:ro app:ci
+docker run --rm -v /etc/ssl/certs:/etc/ssl/certs:ro app:ci
+docker run --rm -v /lib/modules:/lib/modules:ro --privileged app:ci
+docker run --rm -v /sys/fs/cgroup:/sys/fs/cgroup:rw --privileged --cgroupns=host app:ci
+docker run --rm -v /dev/shm:/dev/shm app:ci
+docker run --rm -v /run/systemd/resolve/resolv.conf:/etc/resolv.conf:ro app:ci
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock --group-add 999 app:ci
+docker run --rm -v "$PWD":/workdir -v ~/.cargo/registry:/usr/local/cargo/registry solanafoundation/anchor anchor build
+
+# several steps in one call: the project the line is in, sourced files, another Anchor.toml
+cd onchain && anchor build && anchor test
+(cd onchain && anchor test)
+pushd onchain && anchor test; popd
+cd programs/p && cargo build-sbf && cd ../.. && anchor test --skip-build
+. "$HOME/.cargo/env"; anchor build; anchor test
+source ~/.bashrc && anchor test
+bash -lc 'source ~/.profile && anchor test'
+cp Anchor.devnet.toml Anchor.toml && anchor deploy
+sed -i 's/cluster = "localnet"/cluster = "devnet"/' Anchor.toml && anchor deploy
+solana-test-validator -r & sleep 5; anchor airdrop 5
+npm ci && anchor airdrop 5
+
+# unquoted variables and globs beside a cluster flag
+solana program set-buffer-authority $BUFFER --new-buffer-authority $MULTISIG --url devnet --keypair deployer.json
+solana program extend $PROGRAM_ID 10240 --url devnet -k deployer.json
+solana program deploy target/deploy/*.so --url devnet --keypair $HOME/deployer.json
+solana program close $BUFFER --url devnet
+for p in vault pool; do anchor deploy -p $p --provider.cluster devnet; done
+anchor idl init --filepath target/idl/p.json $PROGRAM_ID --provider.cluster devnet --provider.wallet deployer.json
+anchor idl upgrade --filepath target/idl/p.json $PROGRAM_ID --provider.cluster devnet --provider.wallet deployer.json
+MINT=$(spl-token create-token --url localhost --decimals 6 --output json | jq -r .commandOutput.address); spl-token create-account $MINT --url localhost; spl-token mint $MINT 1000 --url localhost
+spl-token transfer --fund-recipient $MINT 10 $RECIPIENT --url localhost
+solana transfer $RECIPIENT 1 --allow-unfunded-recipient --url localhost
+solana config set --keypair $HOME/.config/solana/ci.json
+solana program deploy x.so --url "https://devnet.helius-rpc.com/?api-key=$HELIUS_API_KEY"
+anchor deploy --provider.cluster "https://solana-devnet.g.alchemy.com/v2/$ALCHEMY_KEY"
+
+# what the CLIs only read
+solana genesis-hash --url mainnet-beta
+solana block-production --url mainnet-beta
+solana recent-prioritization-fees --url mainnet-beta
+solana largest-accounts --url mainnet-beta
+solana inflation rewards $ADDR --url mainnet-beta
+solana transaction-count --url mainnet-beta
+solana stake-history --url mainnet-beta
+solana stake-minimum-delegation --url mainnet-beta
+solana first-available-block -um
+solana nonce $NONCE_ACCOUNT -um
+solana find-program-derived-address $PROGRAM_ID string:vault
+solana create-address-with-seed x $PROGRAM_ID
+solana verify-offchain-signature hi SIG
+solana completion --shell bash
+
+# gh api as GitHub's documentation writes it
+gh api --method POST -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" /repos/o/r/dispatches -f 'event_type=build' -F "client_payload[unit]=false"
+gh api --method POST /repos/o/r/actions/workflows/ci.yml/dispatches -f ref=main -f 'inputs[env]=staging'
+gh api repos/o/r/dispatches -f event_type=build -f "client_payload[version]=$VERSION"
+gh api repos/o/r/deployments --input - <<< '{"ref":"main","environment":"staging"}'
+DEPLOY_ID=$(gh api repos/$GITHUB_REPOSITORY/deployments -f ref=$GITHUB_SHA -f environment=preview -F auto_merge=false --jq .id); gh api repos/$GITHUB_REPOSITORY/deployments/$DEPLOY_ID/statuses -f state=success -f environment_url=$URL
+gh release create "$GITHUB_REF_NAME" --draft --generate-notes dist/*
+gh release upload "$GITHUB_REF_NAME" app.tar.gz app.tar.gz.sha256 --clobber
+
+# runners with options, and other installers
+npx --loglevel error wait-on http://localhost:3000
+npx --no-audit --no-fund wait-on http://localhost:3000
+npx --legacy-peer-deps storybook build
+npx -y start-server-and-test 'npm start' http://localhost:3000 'npx cypress run'
+npx -y concurrently -k -s first -n "SB,TEST" "npx http-server storybook-static --port 6006 --silent" "npx wait-on tcp:6006 && yarn test-storybook"
+npx -y dotenv-cli -e .env.test -- npx prisma migrate deploy
+pnpm dlx wait-on http://localhost:3000
+pnpm --silent dlx turbo@2 run build
+yarn dlx -p typescript -p ts-node ts-node -T x.ts
+bunx --bun vite build
+uvx --with setuptools --from build pyproject-build
+uvx --resolution lowest-direct --with a black .
+uvx --from 'coverage[toml]' coverage xml
+curl -fsSL https://claude.ai/install.sh | bash
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.41.0/install.sh | bash
+curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+
+# git in a runner's checkout
+git reset --hard
+git reset --hard origin/main
+git reset --hard HEAD && git clean -fd
+git clean -ffdx
+git clean -fdx -e node_modules
+git checkout .
+git checkout -- .
+git checkout -f "$GITHUB_SHA"
+git restore .
+git fetch --depth 1 origin main && git reset --hard FETCH_HEAD

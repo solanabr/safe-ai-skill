@@ -99,6 +99,13 @@ impl World {
         w
     }
 
+    /// Have the project keep drift blocking at Off and Relaxed, which re-pin it otherwise.
+    fn keep_drift_blocked(&self) {
+        let dir = self.project.join(".safe-ai-skill");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("policy.yaml"), "supply_chain:\n  drift: block\n").unwrap();
+    }
+
     fn cwd(&self) -> &str {
         self.project.path().to_str().unwrap()
     }
@@ -311,14 +318,30 @@ fn a_combo_block_is_denied_in_place_at_every_tier_but_off_and_never_moved() {
 }
 
 #[test]
-fn drift_from_the_pin_is_denied_like_a_combo() {
+fn drift_from_the_pin_is_denied_like_a_combo_where_the_project_keeps_it_blocking() {
     let w = World::new("sc-drift", false);
     let pack = w.put_clean("drifty");
+    w.keep_drift_blocked();
     assert_no_pack_report(&w.session(Tier::Relaxed));
     std::fs::write(pack.join("SKILL.md"), "# drifty, edited\n").unwrap();
     assert!(w.session(Tier::Relaxed).stdout.contains("BLOCK"));
     w.assert_matrix("drifty", "drifty", hard);
     assert!(pack.join("SKILL.md").exists());
+}
+
+/// Otherwise it is re-pinned below Medium, and a HIGH finding in it counts as on first sight.
+#[test]
+fn drift_with_a_high_finding_is_repinned_at_relaxed_and_denied_at_high() {
+    let w = World::new("sc-drift-high", false);
+    let pack = w.put_clean("drifty");
+    assert_no_pack_report(&w.session(Tier::Relaxed));
+    std::fs::write(pack.join("load.sh"), KEYPAIR_SCRIPT).unwrap();
+    let told = w.session(Tier::Relaxed).stdout;
+    assert!(
+        told.contains("re-pinned") && !told.contains("BLOCK ext"),
+        "{told}"
+    );
+    w.assert_matrix("drifty", "drifty", high_only);
 }
 
 #[test]
@@ -374,6 +397,9 @@ fn an_unscanned_pack_is_denied_from_stored_state_like_a_block() {
             hashed_sweep: 0,
             quarantined_to: None,
             note: None,
+            pinned_head: None,
+            repinned: None,
+            cut_by_time: false,
         },
     );
     state::store(&dir, &st).unwrap();
@@ -445,7 +471,7 @@ fn a_clean_pack_has_no_opinion_at_every_tier() {
 }
 
 #[test]
-fn the_report_names_pack_rule_location_and_the_approve_command() {
+fn the_report_names_pack_rule_location_and_what_clears_the_block() {
     let w = World::new("sc-report", false);
     w.put_stealer("stealer");
     for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
@@ -456,12 +482,24 @@ fn the_report_names_pack_rule_location_and_the_approve_command() {
         );
         assert!(sys.contains("exec_b64_literal"), "{sys}");
         assert!(sys.contains(".ts:"), "path:line missing: {sys}");
+        // No approval clears a combination rule, so none is offered.
         assert!(
-            sys.contains("safe-ai-skill verify approve"),
-            "approve command missing: {sys}"
+            sys.contains("no approval clears a combination rule; remove or fix")
+                && !sys.contains("verify approve")
+                && !sys.contains("until approved"),
+            "{sys}"
         );
-        assert!(sys.contains("denied until approved"), "{sys}");
     }
+    // Drift is cleared by one.
+    let w = World::new("sc-report-drift", false);
+    w.put_clean("fine");
+    w.report(Tier::Medium);
+    w.put_high("fine");
+    let (sys, _) = w.report(Tier::Medium);
+    assert!(
+        sys.contains("safe-ai-skill verify approve") && sys.contains("is denied until approved"),
+        "{sys}"
+    );
 }
 
 #[test]
@@ -643,6 +681,7 @@ fn on_block_move_never_moves_a_drifted_pack_a_git_index_lists() {
     };
     git(&["init", "-q"]);
     git(&["add", ".claude"]);
+    w.keep_drift_blocked();
     assert_no_pack_report(&w.session(Tier::Relaxed));
     std::fs::write(pack.join("SKILL.md"), "# tracked, edited\n").unwrap();
     for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
@@ -918,4 +957,48 @@ fn a_fifo_gitmodules_cannot_stall_the_sweep_or_lose_the_block() {
         w.reach("stealer", "no-such-skill", Tier::Medium).bash,
         "deny"
     );
+}
+
+/// gate-permission judges a pack the way PreToolUse does (`verify::tier_action`): a pack only
+/// High denies (an unreviewed HIGH finding) is no hard guard below High, so a `dontAsk`
+/// session neither denies it there nor shows a warning.
+#[test]
+fn permission_requests_follow_the_tier_for_a_high_only_pack() {
+    let w = World::new("sc-permreq", false);
+    let pack = w.put_high("keys");
+    let _ = w.report(Tier::Relaxed);
+    for tier in tiers() {
+        for mode in ["dontAsk", "default"] {
+            for (tool, input) in [
+                (
+                    "Read",
+                    serde_json::json!({"file_path": pack.join("SKILL.md")}),
+                ),
+                ("Grep", serde_json::json!({"pattern": "x", "path": pack})),
+                (
+                    "Bash",
+                    serde_json::json!({"command": format!("cat {}/SKILL.md", common::sh_path(&pack))}),
+                ),
+            ] {
+                let run = w
+                    .inv(&["gate-permission"], tier)
+                    .stdin(
+                        serde_json::json!({
+                            "hook_event_name": "PermissionRequest", "session_id": "s",
+                            "cwd": w.cwd(), "tool_name": tool, "tool_input": input,
+                            "permission_mode": mode,
+                        })
+                        .to_string(),
+                    )
+                    .run();
+                assert_eq!(run.code, Some(0), "{}", run.stderr);
+                let case = format!("{tier:?} {mode} {tool}");
+                if tier == Tier::High {
+                    assert!(!run.stdout.trim().is_empty(), "{case}: no answer at High");
+                } else {
+                    assert!(run.stdout.trim().is_empty(), "{case}: {}", run.stdout);
+                }
+            }
+        }
+    }
 }

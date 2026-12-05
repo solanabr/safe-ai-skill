@@ -6,14 +6,15 @@
 //! An entry the user wrote is never removed, and when it equals a generated one the block skips
 //! it and does not record it, so it stays the user's through every later tier change.
 //!
-//! Scalars follow the same rule: one is written only where the key is absent, only ever as
-//! `true`, and removed only when the record says this writer set it and it still holds `true`.
+//! Scalars follow the same rule: one is written only where the key is absent, only ever with one
+//! value ([`rules::scalar_value`]), and removed only when the record says this writer set it and it
+//! still holds that.
 //! A key the user set — including `sandbox.enabled: false` — is left as it is and reported.
 
 use std::collections::BTreeMap;
 
 use super::json::Json;
-use super::rules::{Block, LISTS, SCALARS};
+use super::rules::{self, Block, LISTS, SCALARS};
 
 /// The containers this writer may create, deepest first (the cleanup order).
 const CONTAINERS: &[&str] = &[
@@ -21,6 +22,7 @@ const CONTAINERS: &[&str] = &[
     "sandbox.network",
     "sandbox",
     "permissions",
+    "env",
 ];
 
 /// What a merge produced.
@@ -125,8 +127,9 @@ pub fn merge(
     for path in SCALARS {
         let want = block.scalars.contains(path);
         let ours = owned.scalars.iter().any(|s| s == path);
+        let value = rules::scalar_value(path);
         match out.at(path).cloned() {
-            Some(Json::Bool(true)) if ours => {
+            Some(v) if ours && v == value => {
                 if want {
                     scalars.push((*path).to_string());
                 } else {
@@ -135,7 +138,7 @@ pub fn merge(
                 }
             }
             Some(v) => {
-                if want && v != Json::Bool(true) {
+                if want && v != value {
                     user_held.push(format!(
                         "{path} is set to {} in this file by you; left as it is",
                         describe(&v)
@@ -143,9 +146,9 @@ pub fn merge(
                 }
             }
             None if want => {
-                if set_path(&mut out, path, Json::Bool(true)) {
+                if set_path(&mut out, path, value) {
                     scalars.push((*path).to_string());
-                    changes.push(format!("{path}: true"));
+                    changes.push(rules::shown_scalar(path));
                 } else {
                     user_held.push(format!("{path}: a parent setting is not an object; left"));
                 }
@@ -170,7 +173,8 @@ pub fn merge(
     }
 }
 
-fn describe(v: &Json) -> String {
+/// A setting's value as a message shows it: never the text of a string.
+pub fn describe(v: &Json) -> String {
     match v {
         Json::Bool(b) => b.to_string(),
         Json::Null => "null".to_string(),
@@ -178,6 +182,55 @@ fn describe(v: &Json) -> String {
         Json::Str(_) => "a string".to_string(),
         Json::Arr(_) => "a list".to_string(),
         Json::Obj(_) => "an object".to_string(),
+    }
+}
+
+/// What keeps `doc` from holding the setting `path` as the block writes it, as `` `path` is
+/// value``: a parent that is no object, or something else than a list (or the scalar's value) in its place.
+/// `None` when it can, or does.
+pub fn obstacle(doc: &Json, path: &str) -> Option<String> {
+    let found = |upto: &str, v: &Json| Some(format!("`{upto}` is {}", describe(v)));
+    let mut node = doc;
+    for (i, _) in path.match_indices('.') {
+        let key = path[..i].rsplit('.').next().unwrap_or_default();
+        match node.get(key) {
+            None => return None,
+            Some(child @ Json::Obj(_)) => node = child,
+            Some(other) => return found(&path[..i], other),
+        }
+    }
+    let wanted = |v: &Json| match LISTS.contains(&path) {
+        true => matches!(v, Json::Arr(_)),
+        false => *v == rules::scalar_value(path),
+    };
+    doc.at(path)
+        .filter(|v| !wanted(v))
+        .and_then(|v| found(path, v))
+}
+
+/// Remove from `doc` what [`obstacle`] finds in the way of `path`.
+pub fn clear_way(doc: &mut Json, path: &str) {
+    let prefixes = path.match_indices('.').map(|(i, _)| &path[..i]);
+    for upto in prefixes {
+        if doc.at(upto).is_some_and(|v| !matches!(v, Json::Obj(_))) {
+            remove_path(doc, upto);
+            return;
+        }
+    }
+    if obstacle(doc, path).is_some() {
+        remove_path(doc, path);
+    }
+}
+
+/// Take a `null` out of the way of `path`, where the block needs an object: it holds nothing of the
+/// user's, and Claude Code takes the file only without it.
+pub fn clear_null(doc: &mut Json, path: &str) {
+    for (i, _) in path.match_indices('.') {
+        match doc.at(&path[..i]) {
+            Some(Json::Obj(_)) => {}
+            Some(Json::Null) => return remove_path(doc, &path[..i]),
+            _ => return,
+        }
     }
 }
 
@@ -255,7 +308,7 @@ mod tests {
             Json::Obj(e) => e.iter().map(|(k, _)| k.as_str()).collect(),
             _ => vec![],
         };
-        assert_eq!(keys, ["permissions", "model", "sandbox"]);
+        assert_eq!(keys, ["permissions", "model", "sandbox", "env"]);
     }
 
     #[test]
@@ -288,12 +341,86 @@ mod tests {
     }
 
     #[test]
+    fn a_variable_for_the_environment_is_written_as_text_and_goes_with_the_block() {
+        let var = |m: &Merged| m.doc.at("env.NODE_USE_ENV_PROXY").cloned();
+        let one = Some(Json::Str("1".into()));
+        for (text, kept) in [
+            ("{}", "{}"),
+            (r#"{"env":{"A":"b"}}"#, r#"{"env":{"A":"b"}}"#),
+        ] {
+            let m = run(&parse(text).unwrap(), Tier::Relaxed, &Owned::default());
+            assert_eq!(var(&m), one, "{text}");
+            let owned = Owned {
+                rule_ids: Some(&m.rule_ids),
+                scalars: &m.scalars,
+            };
+            for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+                assert_eq!(var(&run(&m.doc, tier, &owned)), one, "{text} at {tier:?}");
+            }
+            let off = run(&m.doc, Tier::Off, &owned);
+            assert_eq!(off.doc, parse(kept).unwrap());
+        }
+        // Another value is the user's, at every tier.
+        let doc = parse(r#"{"env":{"NODE_USE_ENV_PROXY":"0"}}"#).unwrap();
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let m = run(&doc, tier, &Owned::default());
+            assert_eq!(var(&m), Some(Json::Str("0".into())), "{tier:?}");
+            assert!(!m.scalars.iter().any(|s| s.starts_with("env.")), "{m:?}");
+        }
+    }
+
+    #[test]
     fn never_writes_false_and_keeps_user_false() {
         let doc = parse(r#"{"sandbox":{"enabled":false}}"#).unwrap();
         let m = run(&doc, Tier::High, &Owned::default());
         assert_eq!(m.doc.at("sandbox.enabled"), Some(&Json::Bool(false)));
         assert!(m.user_held.iter().any(|n| n.contains("sandbox.enabled")));
         assert!(!m.scalars.contains(&"sandbox.enabled".to_string()));
+    }
+
+    #[test]
+    fn what_stands_in_the_way_is_named_and_can_be_cleared() {
+        for (text, path, what) in [
+            (
+                r#"{"sandbox":"off"}"#,
+                "sandbox.enabled",
+                "`sandbox` is a string",
+            ),
+            (
+                r#"{"sandbox":{"filesystem":[]}}"#,
+                "sandbox.filesystem.denyRead",
+                "`sandbox.filesystem` is a list",
+            ),
+            (
+                r#"{"sandbox":{"enabled":false}}"#,
+                "sandbox.enabled",
+                "`sandbox.enabled` is false",
+            ),
+            (
+                r#"{"sandbox":{"excludedCommands":"git *"}}"#,
+                "sandbox.excludedCommands",
+                "`sandbox.excludedCommands` is a string",
+            ),
+        ] {
+            let mut doc = parse(text).unwrap();
+            assert_eq!(obstacle(&doc, path).as_deref(), Some(what), "{text}");
+            clear_way(&mut doc, path);
+            assert_eq!(obstacle(&doc, path), None, "{text}");
+            assert_eq!(doc.at(path), None, "{text}");
+        }
+        for text in [
+            "{}",
+            r#"{"sandbox":{}}"#,
+            r#"{"sandbox":{"enabled":true,"filesystem":{"denyRead":[]}}}"#,
+        ] {
+            let mut doc = parse(text).unwrap();
+            let before = doc.clone();
+            for path in ["sandbox.enabled", "sandbox.filesystem.denyRead"] {
+                assert_eq!(obstacle(&doc, path), None, "{text}");
+                clear_way(&mut doc, path);
+            }
+            assert_eq!(doc, before);
+        }
     }
 
     #[test]

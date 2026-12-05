@@ -312,13 +312,23 @@ fn a_changed_dependency_set_is_drift_named_in_the_report() {
         let (sys, ctx) = w.report(tier);
         let note =
             "dependency set differs from the pin: added Cargo.lock, changed package-lock.json";
-        assert!(sys.contains("BLOCK skill .claude/skills/drifty"), "{sys}");
-        assert!(sys.contains(note), "{sys}");
         assert!(ctx.contains(note), "{ctx}");
-        let expect = if tier == Tier::Off { open() } else { denied() };
-        assert_eq!(w.reach("drifty", tier), expect, "{tier:?}");
-        // Blocked drift is listed every session, the dependency detail with it.
-        assert!(w.report(tier).0.contains(note));
+        // The change scans with warnings only: re-pinned at Off and Relaxed, blocked above.
+        if matches!(tier, Tier::Off | Tier::Relaxed) {
+            assert!(
+                sys.contains("re-pinned") && sys.contains("drifty (2 dependency files changed)"),
+                "{sys}"
+            );
+            assert!(!sys.contains(note), "{sys}");
+            assert_eq!(w.reach("drifty", tier), open(), "{tier:?}");
+            assert!(!w.report(tier).0.contains("drifty"), "said once");
+        } else {
+            assert!(sys.contains(note), "{sys}");
+            assert!(sys.contains("BLOCK skill .claude/skills/drifty"), "{sys}");
+            assert_eq!(w.reach("drifty", tier), denied(), "{tier:?}");
+            // Blocked drift is listed every session, the dependency detail with it.
+            assert!(w.report(tier).0.contains(note));
+        }
         assert!(pack.join("package-lock.json").exists(), "never moved");
     }
 }
@@ -327,9 +337,9 @@ fn a_changed_dependency_set_is_drift_named_in_the_report() {
 fn a_pack_without_dependency_files_drifts_without_a_dependency_note() {
     let w = World::new("deps-plain-drift");
     let pack = w.pack("plain", &[]);
-    w.session(Tier::Relaxed);
+    w.session(Tier::Medium);
     std::fs::write(pack.join("SKILL.md"), "# edited\n").unwrap();
-    let (sys, _) = w.report(Tier::Relaxed);
+    let (sys, _) = w.report(Tier::Medium);
     assert!(sys.contains("BLOCK skill .claude/skills/plain"), "{sys}");
     assert!(!sys.contains("dependency set"), "{sys}");
 }

@@ -1,0 +1,114 @@
+# Sandbox — safe-ai-skill
+#
+# Runs commands in the sandbox Claude Code uses, with the settings the plugin writes: the engine's
+# SessionStart hook writes its block into a throwaway project with solana-ai-kit at Relaxed (the user's
+# option turns the sandbox on there), and
+# scripts/sandbox-check/check.py gives that block to Anthropic's sandbox runtime (sandbox-exec on macOS,
+# bubblewrap on Linux). Daily commands have to work inside; logins, startup files, folders outside the
+# project and other hosts have to stay closed. The runtime runs alone, so no account and no key.
+#
+# The rows install from the public registries and GitHub and ask Solana's devnet, so a run can fail for
+# reasons that are not ours. It is a workflow of its own for that, and not a required check. It runs when
+# something it tests changes, once a week, and on demand.
+
+name: Sandbox
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - ".github/workflows/sandbox.yml"
+      - "scripts/sandbox-check/**"
+      - "crates/engine/src/firewall/**"
+      - "crates/engine/src/sandbox.rs"
+      - "crates/engine/policy/**"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - ".github/workflows/sandbox.yml"
+      - "scripts/sandbox-check/**"
+      - "crates/engine/src/firewall/**"
+      - "crates/engine/src/sandbox.rs"
+      - "crates/engine/policy/**"
+  schedule:
+    - cron: "30 9 * * 1"   # Mondays 09:30 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels the superseded run; pushes to main, scheduled and manual runs never cancel.
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_TOOLCHAIN: "1.98.1"   # same pin as ci.yml
+  MANIFEST: crates/engine/Cargo.toml
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  sandbox:
+    name: Real sandbox / ${{ matrix.os }}
+    timeout-minutes: 25
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (${{ env.RUST_TOOLCHAIN }})
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            crates/engine/target
+          key: cargo-sandbox-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/engine/Cargo.lock') }}
+          restore-keys: |
+            cargo-sandbox-${{ runner.os }}-${{ runner.arch }}-
+
+      # 24.5 is the first 24 that reads NODE_USE_ENV_PROXY, which the block sets.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: false
+
+      # What Claude Code's sandboxing page asks for on Ubuntu: the packages, and an AppArmor profile that
+      # lets bubblewrap make user namespaces. The runtime's own helper makes another one inside.
+      - name: What the sandbox needs on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap socat ripgrep
+          sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+          sudo systemctl reload apparmor
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-user --unshare-pid unshare --user --map-root-user true; then
+            echo "::warning::the AppArmor profile alone is not enough on this runner; lifting the restriction for all programs"
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Build the engine
+        run: cargo build --manifest-path "$MANIFEST" --locked
+
+      - name: scripts/sandbox-check/check.py
+        run: python3 -I scripts/sandbox-check/check.py --engine crates/engine/target/debug/safe-ai-skill

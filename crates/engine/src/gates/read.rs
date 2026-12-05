@@ -75,19 +75,28 @@ pub fn decide_tool(tool: &str, input: Option<&Value>, cwd: &Path, policy: &Polic
         "Grep" => decide_grep(input, cwd, policy),
         _ => {
             let path = field("file_path").or_else(|| field("path")).unwrap_or("");
-            ReadVerdict::Decide(decide_path(path, cwd, policy))
+            ReadVerdict::Decide(decide_path_by(By::Tool, path, cwd, policy))
         }
     }
 }
 
 /// Judge a read of `path` (see the module docs for precedence).
 pub fn decide_path(path: &str, cwd: &Path, policy: &Policy) -> Decision {
-    decide_path_with(path, cwd, policy, true)
+    decide_path_by(By::Other, path, cwd, policy)
 }
 
-/// [`decide_path`]; without `unknown`, content on an unopened share is not asked about (a Grep
-/// root there gets the exclusions instead).
-fn decide_path_with(path: &str, cwd: &Path, policy: &Policy, unknown: bool) -> Decision {
+/// What reads a path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// A Read, or a Grep in a file. Its output is redacted as a command's is.
+    Tool,
+    /// A Grep in a folder. The exclusions cover content on an unopened share.
+    Folder,
+    /// An MCP server, or code.
+    Other,
+}
+
+fn decide_path_by(by: By, path: &str, cwd: &Path, policy: &Policy) -> Decision {
     if path.trim().is_empty() {
         return Decision::Defer;
     }
@@ -130,7 +139,12 @@ fn decide_path_with(path: &str, cwd: &Path, policy: &Policy, unknown: bool) -> D
 
     if verdicts.contains(&Verdict::Env) {
         let project = envread::is_project_env(path, cwd);
-        let verdict = env_verdict(path, project, policy, varlock_hint(cwd, &raw));
+        let open = |file: &String| envread::opens_cli_config(policy, file);
+        let verdict = if by == By::Tool && candidates.iter().all(open) {
+            Decision::Defer
+        } else {
+            env_verdict(path, project, policy, varlock_hint(cwd, &raw))
+        };
         // A project env file the tier opens is still denied when it holds key material.
         if matches!(verdict, Decision::Defer) {
             if let Some(what) = envread::key_material_in(file) {
@@ -151,7 +165,7 @@ fn decide_path_with(path: &str, cwd: &Path, policy: &Policy, unknown: bool) -> D
     }
     // A file on a network share that is not looked up: its content is unknown, and it could be
     // a keypair under any name.
-    if unknown
+    if by != By::Folder
         && sniffed == Sniffed::Unreadable
         && (crate::localfs::is_foreign(&raw) || crate::localfs::is_foreign(file))
     {
@@ -494,12 +508,12 @@ fn decide_grep(input: Option<&Value>, cwd: &Path, policy: &Policy) -> ReadVerdic
         if path.trim().is_empty() {
             return ReadVerdict::Decide(Decision::Defer);
         }
-        return ReadVerdict::Decide(decide_path(path, cwd, policy));
+        return ReadVerdict::Decide(decide_path_by(By::Tool, path, cwd, policy));
     }
     // It may be a file too: its name rules still deny (its unknown content is covered by the
     // exclusions when it is a directory, and asked about by a Read).
     if foreign {
-        if let deny @ Decision::Deny { .. } = decide_path_with(path, cwd, policy, false) {
+        if let deny @ Decision::Deny { .. } = decide_path_by(By::Folder, path, cwd, policy) {
             return ReadVerdict::Decide(deny);
         }
     }
@@ -532,7 +546,7 @@ fn decide_grep(input: Option<&Value>, cwd: &Path, policy: &Policy) -> ReadVerdic
     let exclusion = if keep_env {
         grep_exclusion_keeping_env(&real, &target)
     } else {
-        grep_exclusion_as(&real, &target)
+        grep_exclusion_searching_templates(&real, &target, policy)
     };
     let new_glob = if glob.trim().is_empty() {
         exclusion
@@ -559,6 +573,40 @@ fn grep_exclusion_as(dir: &Path, given: &Path) -> String {
     format!("!{{{}}}", alts.join(","))
 }
 
+/// [`grep_exclusion_as`] with the `**/.env.*` rule narrowed so the templates the policy keeps
+/// readable stay searchable ([`searchable_templates`], [`credpaths::env_dot_exclusions`]).
+fn grep_exclusion_searching_templates(dir: &Path, given: &Path, policy: &Policy) -> String {
+    let templates = searchable_templates(policy);
+    let alts: Vec<String> = credpaths::grep_exclusions_as(dir, given)
+        .into_iter()
+        .flat_map(|g| {
+            if g == "**/.env.*" {
+                credpaths::env_dot_exclusions(&templates)
+            } else {
+                vec![g]
+            }
+        })
+        .map(|g| case_insensitive(&g))
+        .collect();
+    format!("!{{{}}}", alts.join(","))
+}
+
+/// The env templates (`.env.example|.sample|.template|.dist`) a directory Grep may search: those
+/// the policy's `allow_read_globs` keep readable wherever they sit, matched as written (the
+/// allow-list is case-sensitive). A `.env.schema` is not one: it can hold values, and its content
+/// guard ([`guard_env_schema`]) runs on a Read, not inside a directory search.
+fn searchable_templates(policy: &Policy) -> Vec<&'static str> {
+    secretpath::TEMPLATES
+        .iter()
+        .copied()
+        .filter(|name| {
+            [format!("/p/{name}"), format!("/p/a/b/{name}")]
+                .iter()
+                .all(|probe| allowed(probe, policy))
+        })
+        .collect()
+}
+
 /// [`grep_exclusion`] without the project env globs (`**/.env`, `**/.env.*`), for an env Grep
 /// the tier leaves open. The dotenvx key globs (`**/.env.keys`, …, from `credentials.list`)
 /// and every other env glob stay.
@@ -572,17 +620,41 @@ fn grep_exclusion_keeping_env(dir: &Path, given: &Path) -> String {
 }
 
 /// `**/.env` → `**/.[eE][nN][vV]`: letters become two-case classes (`rg --glob` is
-/// case-sensitive and Claude Code never passes `--glob-case-insensitive`).
+/// case-sensitive and Claude Code never passes `--glob-case-insensitive`). A bracket expression
+/// (`[e]`, `[!dest]`, `]` first in it taken literally) is kept as written: a glob that spells its
+/// own classes is cased already.
 fn case_insensitive(glob: &str) -> String {
-    glob.chars()
-        .map(|c| {
-            if c.is_ascii_alphabetic() {
-                format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
-            } else {
-                c.to_string()
+    let chars: Vec<char> = glob.chars().collect();
+    let mut out = String::with_capacity(glob.len() * 4);
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '[' {
+            let mut end = i + 1;
+            if matches!(chars.get(end), Some('!' | '^')) {
+                end += 1;
             }
-        })
-        .collect()
+            if chars.get(end) == Some(&']') {
+                end += 1;
+            }
+            if let Some(close) = chars[end.min(chars.len())..].iter().position(|&c| c == ']') {
+                let close = end + close;
+                out.extend(&chars[i..=close]);
+                i = close + 1;
+                continue;
+            }
+        }
+        if c.is_ascii_alphabetic() {
+            out.push('[');
+            out.push(c.to_ascii_lowercase());
+            out.push(c.to_ascii_uppercase());
+            out.push(']');
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Whether a Grep `glob` explicitly targets secret files: some positive glob in it matches a
@@ -688,6 +760,211 @@ pub fn decide_mcp_args(input: Option<&Value>, cwd: &Path, policy: &Policy) -> De
     }
 }
 
+/// [`decide_mcp_args`] for a call of `tool`. A sentence that names a path is text
+/// ([`is_sentence`]), unless the tool reads files or runs something ([`ACTS`]), or the sentence has code
+/// in it and goes to another server than one for documentation ([`DOCS`]).
+pub fn decide_mcp(tool: &str, input: Option<&Value>, cwd: &Path, policy: &Policy) -> Decision {
+    let decision = decide_mcp_args(input, cwd, policy);
+    let acts = crate::gates::mcp::name_tokens(tool)
+        .iter()
+        .any(|word| ACTS.contains(&word.as_str()));
+    match input {
+        Some(value) if !matches!(decision, Decision::Defer) && !acts => {
+            let docs = DOCS.iter().any(|server| tool.contains(server));
+            let text = |text: &str| is_sentence(text, cwd) && (docs || !is_code(text, cwd, policy));
+            let rest = without_texts("path", value, 0, &text);
+            decide_mcp_args(Some(&rest), cwd, policy)
+        }
+        _ => decision,
+    }
+}
+
+/// Servers that only look up documentation.
+const DOCS: &[&str] = &["context7", "solana-dev"];
+
+/// Words in the name of a tool that reads files or runs something.
+const ACTS: &[&str] = &[
+    "agent",
+    "agents",
+    "assistant",
+    "bash",
+    "cli",
+    "cmd",
+    "codex",
+    "command",
+    "commands",
+    "console",
+    "copilot",
+    "ctx",
+    "desktop",
+    "directory",
+    "duckdb",
+    "eval",
+    "evaluate",
+    "exec",
+    "execute",
+    "file",
+    "files",
+    "filesystem",
+    "folder",
+    "fs",
+    "gemini",
+    "interpreter",
+    "javascript",
+    "js",
+    "jupyter",
+    "kernel",
+    "llm",
+    "notebook",
+    "powershell",
+    "python",
+    "read",
+    "repl",
+    "run",
+    "script",
+    "shell",
+    "spawn",
+    "sql",
+    "sqlite",
+    "ssh",
+    "terminal",
+    "tmux",
+    "upload",
+];
+
+/// Arguments that something is done with, in lower case and without `_` and `-`.
+const DONE_WITH: &[&str] = &[
+    "args",
+    "argv",
+    "arguments",
+    "cmd",
+    "code",
+    "command",
+    "commands",
+    "cwd",
+    "dest",
+    "destination",
+    "env",
+    "expression",
+    "function",
+    "glob",
+    "goal",
+    "input",
+    "instruction",
+    "instructions",
+    "js",
+    "link",
+    "params",
+    "pattern",
+    "prompt",
+    "root",
+    "script",
+    "source",
+    "sql",
+    "src",
+    "stdin",
+    "target",
+    "task",
+    "template",
+];
+
+/// How the name of an argument ends that is a file, a folder or a URI.
+const PATH_ENDS: &[&str] = &[
+    "dir",
+    "directory",
+    "file",
+    "filename",
+    "files",
+    "folder",
+    "path",
+    "paths",
+    "uri",
+    "uris",
+    "url",
+    "urls",
+];
+
+/// `value`, the argument `key` of an MCP call, without the strings that are `text`.
+fn without_texts(key: &str, value: &Value, depth: usize, text: &dyn Fn(&str) -> bool) -> Value {
+    let key = key.replace(['_', '-'], "").to_lowercase();
+    let path = DONE_WITH.contains(&key.as_str()) || PATH_ENDS.iter().any(|end| key.ends_with(end));
+    match value {
+        Value::String(s) if !path && text(s) => Value::Null,
+        Value::Array(items) if depth < MAX_MCP_DEPTH => {
+            let items = items.iter();
+            items
+                .map(|v| without_texts(&key, v, depth + 1, text))
+                .collect()
+        }
+        Value::Object(map) if depth < MAX_MCP_DEPTH => {
+            let fields = map.iter();
+            let fields = fields.map(|(k, v)| (k.clone(), without_texts(k, v, depth + 1, text)));
+            Value::Object(fields.collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// First words of SQL that can read a file.
+const SQL: &[&str] = &[
+    "attach", "copy", "create", "explain", "from", "import", "insert", "load", "select", "with",
+];
+
+/// What a call with a text, a template or a reference to a file has in it.
+const CODE: &[&str] = &[
+    "('",
+    "(\"",
+    "(`",
+    "{%",
+    "{{",
+    "!include",
+    "#include",
+    "include::",
+    "\\input",
+    "file:",
+    "@/",
+    "@~",
+    "@.",
+    "@$",
+];
+
+/// Whether `text` is a command, or has code in it.
+fn is_code(text: &str, cwd: &Path, policy: &Policy) -> bool {
+    let first = text
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
+    let sql = SQL.contains(&first.as_str()) && text.contains(['\'', '"']);
+    sql || CODE.iter().any(|sign| text.contains(sign))
+        || !matches!(
+            crate::gates::secrets::decide(text, cwd, policy),
+            Decision::Defer
+        )
+}
+
+/// Whether `text` is a sentence, which may name a path: two of its words are words and no files, and it is
+/// no path with blanks in it and no list that starts with a path.
+fn is_sentence(text: &str, cwd: &Path) -> bool {
+    let plain = |word: &&str| {
+        let word = word.trim_start_matches(['"', '\'', '(', '[', '*', '`']);
+        let word =
+            word.trim_end_matches(['"', '\'', ')', ']', '*', '`', '.', ',', ':', ';', '!', '?']);
+        let letters = |c: char| c.is_alphabetic() || matches!(c, '\'' | '’' | '-');
+        word.chars().count() > 1
+            && word.chars().all(letters)
+            && !crate::localfs::exists(cwd.join(word))
+    };
+    let text = text.trim();
+    let rooted = text.starts_with(['/', '\\', '~', '$', '%', '.']) || is_windows_absolute(text);
+    let whole = cwd.join(text);
+    let folder = whole.parent().filter(|dir| *dir != cwd);
+    text.split_whitespace().filter(plain).count() > 1
+        && !rooted
+        && !crate::localfs::exists(&whole)
+        && !folder.is_some_and(crate::localfs::is_dir)
+}
+
 /// Whether `arg` names a directory that is a Claude Code config dir (`<home>/.claude`,
 /// `$CLAUDE_CONFIG_DIR`), lies in a transcript tree, or is in, at or above a safe-ai-skill data
 /// dir (so `$HOME` and `/` too): an MCP tool searching there would reach transcripts or the
@@ -723,7 +1000,10 @@ fn holds_claude_state(arg: &str, cwd: &Path) -> bool {
     forms.iter().any(|f| {
         configs.contains(f)
             || secretpath::data_dir_reach(f, &homes).is_some()
-            || secretpath::is_transcript_tree(f, &homes)
+            || match secretpath::projects_place(f, &homes) {
+                secretpath::Projects::Outside => false,
+                place => !place.is_readable_part() || credpaths::reach(Path::new(f)).is_some(),
+            }
     })
 }
 
@@ -909,8 +1189,8 @@ mod tests {
 
     #[test]
     fn deny_superstack_config() {
-        std::env::set_var("HOME", "/home/tester");
-        let d = decide("/home/tester/.superstack/config.json");
+        std::env::set_var("HOME", "/Users/tester");
+        let d = decide("/Users/tester/.superstack/config.json");
         assert!(matches!(d, Decision::Deny { .. }));
     }
 
@@ -963,7 +1243,7 @@ mod tests {
 
     #[test]
     fn tilde_expansion_solana_config() {
-        std::env::set_var("HOME", "/home/tester");
+        std::env::set_var("HOME", "/Users/tester");
         assert!(matches!(
             decide("~/.config/solana/id.json"),
             Decision::Deny { .. }
@@ -1043,6 +1323,52 @@ mod tests {
         );
         assert!(ex.ends_with('}'));
         assert!(!ex.contains(' '));
+    }
+
+    #[test]
+    fn case_folding_leaves_bracket_expressions_as_written() {
+        assert_eq!(case_insensitive("**/.env.*"), "**/.[eE][nN][vV].*");
+        for glob in [
+            "**/.[e][n][v].[!dest]*",
+            "**/.[E][nN][vV].*",
+            "[]a]",
+            "[!]a]",
+        ] {
+            assert_eq!(case_insensitive(glob), glob, "{glob}");
+        }
+        assert_eq!(case_insensitive("[]a]x"), "[]a][xX]");
+        assert_eq!(case_insensitive("a[b"), "[aA][[bB]");
+        assert_eq!(case_insensitive("[x]y"), "[x][yY]");
+    }
+
+    #[test]
+    fn a_directory_grep_searches_the_templates_the_policy_keeps_readable() {
+        let p = Project::new("tmpl");
+        let rewrite = |policy: &Policy| -> String {
+            let input = serde_json::json!({"pattern": "KEY", "path": p.0.to_string_lossy()});
+            match decide_tool("Grep", Some(&input), &p.0, policy) {
+                ReadVerdict::Rewrite(v) => v["glob"].as_str().unwrap_or_default().to_string(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let glob = rewrite(&policy());
+        assert!(!glob.contains(",**/.[eE][nN][vV].*,"), "{glob}");
+        assert!(glob.contains("**/.[e][n][v].[!dest]*"), "{glob}");
+        assert!(
+            glob.contains("**/.[e][n][v].[e][x][a][m][p][l][e]?*"),
+            "{glob}"
+        );
+        // A template the policy no longer allows stays excluded, as does every other spelling.
+        let mut narrowed = policy();
+        narrowed
+            .secrets
+            .allow_read_globs
+            .retain(|g| g != "**/.env.example");
+        let glob = rewrite(&narrowed);
+        assert!(glob.contains("**/.[e][n][v].[!dst]*"), "{glob}");
+        let mut none = policy();
+        none.secrets.allow_read_globs.clear();
+        assert!(rewrite(&none).contains(",**/.[eE][nN][vV].*,"));
     }
 
     #[test]

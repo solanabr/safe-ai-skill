@@ -55,8 +55,9 @@ fn copy_tree(src: &Path, dst: &Path) {
 fn magic_bytes(kind: &str, body: &str) -> Vec<u8> {
     let mut b: Vec<u8> = match kind {
         "zip" => b"PK\x03\x04\x0a\x00\x00\x00\x00\x00".to_vec(),
+        // Python 3.11, flags 1: an unchecked hash, so Python never compares it with the source.
         "pyc" => {
-            b"\xa7\x0d\x0d\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xe3\x00".to_vec()
+            b"\xa7\x0d\x0d\x0a\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xe3\x00".to_vec()
         }
         "elf-x86_64" => {
             let mut e = vec![0u8; 64];

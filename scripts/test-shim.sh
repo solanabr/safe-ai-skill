@@ -26,7 +26,10 @@ trap 'exit 1' HUP INT TERM
 
 # The shim and the fakes read these; the caller's own values must not leak into the cases.
 unset SAFE_AI_SKILL_STRICT SAFE_AI_SKILL_DISABLE SAFE_AI_SKILL_SHIM_CACHE CLAUDE_PROJECT_DIR \
-  FAKE_UNAME_S FAKE_UNAME_M FAKE_MARKS FAKE_REAL_SHA
+  FAKE_UNAME_S FAKE_UNAME_M FAKE_MARKS FAKE_REAL_SHA \
+  SAFE_AI_SKILL_HEADLESS KIT_FIREWALL_HEADLESS CI GITHUB_ACTIONS GITLAB_CI BUILDKITE JENKINS_URL \
+  TEAMCITY_VERSION CIRCLECI BITBUCKET_BUILD_NUMBER DRONE CODEBUILD_BUILD_ID \
+  CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_ENTRYPOINT CONFIRM_MAINNET CONFIRM_PUBLISH
 
 # The real platform, for the cases that run a native executable as the engine.
 host_s=$(uname -s)
@@ -45,6 +48,9 @@ done
 
 ALLOW='{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}'
 DENY='{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"mainnet deploy"}}'
+ASK='{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"the gate failed"}}'
+# An ask cut short inside a reason that quotes `"}}`.
+ASK_CUT='{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"cat \"}}'
 SESSION='{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"engine context"}}'
 SESSION_MSG='{"systemMessage":"engine notice","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"engine context"}}'
 BLOCK='{"decision":"block","reason":"redacted text"}'
@@ -54,6 +60,12 @@ printf '%s\n' '{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{
 payload_text=$(cat "$payload")
 solana_payload=$work/solana-payload
 printf '%s\n' '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"solana transfer X 1 -um"}}' >"$solana_payload"
+# A typed slash command's expansion, and a plain prompt, for the two prompt-time entries.
+expansion_payload=$work/expansion-payload
+printf '%s\n' '{"hook_event_name":"UserPromptExpansion","expansion_type":"slash_command","command_name":"review","command_args":"","prompt":"/review"}' >"$expansion_payload"
+expansion_text=$(cat "$expansion_payload")
+prompt_payload=$work/prompt-payload
+printf '%s\n' '{"hook_event_name":"UserPromptSubmit","prompt":"summarise the diff"}' >"$prompt_payload"
 big_in=$work/big-in
 dd if=/dev/zero bs=1024 count=200 2>/dev/null | tr '\000' x >"$big_in"
 nul_in=$work/nul-in
@@ -130,6 +142,12 @@ engine() {
     planted) mk "$1" "printf '%s' '$ALLOW'" ;;
     exit:*) mk "$1" "printf '%s' '$ALLOW'; echo 'engine stderr' >&2; exit ${2#exit:}" ;;
     kill) mk "$1" "printf '%s' '$ALLOW'; kill -s KILL \$\$" ;;
+    killquiet) mk "$1" "kill -s KILL \$\$" ;;
+    # A panicking release build: the panic hook's answer, then SIGABRT.
+    abortask) mk "$1" "printf '%s' '$ASK'; kill -s ABRT \$\$" ;;
+    abortdeny) mk "$1" "printf '%s\\n' '$DENY'; kill -s ABRT \$\$" ;;
+    abortcut) mk "$1" "printf '%s' '$ASK_CUT'; kill -s ABRT \$\$" ;;
+    aborttwo) mk "$1" "printf '%s\\n%s' '$ASK' '$DENY'; kill -s ABRT \$\$" ;;
     badinterp) printf '#!/nonexistent/interpreter\necho ran\n' >"$1" && chmod +x "$1" ;;
     # No shebang and no binary magic: execve fails with ENOEXEC, and a shell that falls
     # back to running it as a script prints an allow verdict.
@@ -184,6 +202,9 @@ fresh() {
   u_fail=
   e_strict=
   e_disable=
+  e_ci=
+  e_headless=
+  e_env=
   bare=
   payload_f=$payload
   no_stamp=
@@ -207,6 +228,10 @@ launch() {
   if [ -z "$u_fail" ]; then FAKE_UNAME_S=$u_s && export FAKE_UNAME_S; fi
   if [ -n "$e_strict" ]; then SAFE_AI_SKILL_STRICT=$e_strict && export SAFE_AI_SKILL_STRICT; fi
   if [ -n "$e_disable" ]; then SAFE_AI_SKILL_DISABLE=$e_disable && export SAFE_AI_SKILL_DISABLE; fi
+  if [ -n "$e_ci" ]; then CI=$e_ci && export CI; fi
+  if [ -n "$e_headless" ]; then SAFE_AI_SKILL_HEADLESS=$e_headless && export SAFE_AI_SKILL_HEADLESS; fi
+  # shellcheck disable=SC2163 # each word is NAME=VALUE
+  for kv in $e_env; do export "$kv"; done
   if [ -n "$e_tmpdir" ]; then TMPDIR=$e_tmpdir && export TMPDIR; fi
   if [ -n "$e_cache" ]; then SAFE_AI_SKILL_SHIM_CACHE=$e_cache && export SAFE_AI_SKILL_SHIM_CACHE; fi
   if [ -z "$e_data" ]; then unset CLAUDE_PLUGIN_DATA; fi
@@ -234,6 +259,22 @@ run_solana() {
   saved_payload=$payload_f
   payload_f=$solana_payload
   run "$@"
+  payload_f=$saved_payload
+}
+
+# run_expansion: run the UserPromptExpansion entry on a typed slash command.
+run_expansion() {
+  saved_payload=$payload_f
+  payload_f=$expansion_payload
+  run gate-prompt-expansion expansion
+  payload_f=$saved_payload
+}
+
+# run_prompt: run the UserPromptSubmit gate-prompt-expansion entry on a plain prompt.
+run_prompt() {
+  saved_payload=$payload_f
+  payload_f=$prompt_payload
+  run gate-prompt-expansion
   payload_f=$saved_payload
 }
 
@@ -300,6 +341,15 @@ expect_ask() {
     and d["hookSpecificOutput"]["permissionDecision"] == "ask"
     and "inactive" in d["hookSpecificOutput"]["permissionDecisionReason"]'
 }
+# expect_crash_answer <ask|deny>: the shim's own PreToolUse answer for a gate whose engine
+# died without one.
+expect_crash_answer() {
+  expect_json 'list(d) == ["hookSpecificOutput"]
+    and d["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+    and d["hookSpecificOutput"]["permissionDecision"] == "'"$1"'"
+    and "crashed" in d["hookSpecificOutput"]["permissionDecisionReason"]
+    and "not checked" in d["hookSpecificOutput"]["permissionDecisionReason"]'
+}
 # expect_permission_deny <needle>: a PermissionRequest deny whose message contains <needle>.
 expect_permission_deny() {
   expect_json 'list(d) == ["hookSpecificOutput"]
@@ -313,6 +363,8 @@ expect_config_block() {
     and d["decision"] == "block"
     and "'"$1"'" in d["reason"]'
 }
+# expect_prompt_block <needle>: a UserPromptExpansion block, the same top-level form.
+expect_prompt_block() { expect_config_block "$1"; }
 # expect_notice <needle>: a SessionStart notice whose two texts both contain <needle>.
 expect_notice() {
   expect_json "'$1' in d['systemMessage']
@@ -335,6 +387,12 @@ expect_tamper_ask() {
   expect_json 'list(d) == ["hookSpecificOutput"]
     and d["hookSpecificOutput"]["permissionDecision"] == "ask"
     and "sha256" in d["hookSpecificOutput"]["permissionDecisionReason"]'
+}
+expect_tamper_deny() {
+  expect_json 'list(d) == ["hookSpecificOutput"]
+    and d["hookSpecificOutput"]["permissionDecision"] == "deny"
+    and "sha256" in d["hookSpecificOutput"]["permissionDecisionReason"]
+    and "headless" in d["hookSpecificOutput"]["permissionDecisionReason"]'
 }
 expect_repo_note() {
   expect_json '"SAFE_AI_SKILL_DISABLE set by project settings" in d["systemMessage"]
@@ -704,6 +762,18 @@ matrix() {
     expect_rc "$code"
     expect_out "$ALLOW"
   done
+  fresh
+  engine "$bin_dir/safe-ai-skill-linux-x64" ok
+  t "the expansion entry passes its arguments and payload to the engine"
+  run_expansion
+  expect_rc 0
+  expect_out "ran=safe-ai-skill-linux-x64 args=gate-prompt-expansion expansion stdin=$expansion_text"
+  fresh
+  engine "$bin_dir/safe-ai-skill-linux-x64" block
+  t "the expansion entry passes the engine's block through"
+  run_expansion
+  expect_rc 0
+  expect_out "$BLOCK"
 
   # Big and binary payloads cross the shim intact in both directions.
   fresh
@@ -744,6 +814,11 @@ matrix() {
     expect_rc 0
     expect_no_out
     expect_err_lines 1
+    t "$sc: a slash command's expansion check fails open with one stderr line"
+    run_expansion
+    expect_rc 0
+    expect_no_out
+    expect_err_lines 1
     t "$sc: gate-bash answers ask for a Solana command"
     run_solana gate-bash
     expect_rc 0
@@ -764,11 +839,13 @@ matrix() {
     expect_rc 0
     expect_no_out
     expect_err_lines 1
-    t "$sc: session-end continues with one stderr line"
-    run session-end
-    expect_rc 0
-    expect_no_out
-    expect_err_lines 1
+    for args in session-end firewall-sync; do
+      t "$sc: $args continues with one stderr line"
+      run "$args"
+      expect_rc 0
+      expect_no_out
+      expect_err_lines 1
+    done
     t "$sc: gate-config lets the settings change through with one stderr line"
     run gate-config
     expect_rc 0
@@ -843,20 +920,33 @@ matrix() {
     expect_rc 0
     expect_config_block crashed
     expect_err_has 'blocked this settings change'
-    t "crash $sc: session-end continues"
-    run session-end
-    expect_rc 0
-    expect_no_out
-    expect_err_has crashed
-    t "crash $sc: gate-read continues and drops the engine's stdout"
+    for args in session-end firewall-sync; do
+      t "crash $sc: $args continues"
+      run "$args"
+      expect_rc 0
+      expect_no_out
+      expect_err_has crashed
+    done
+    t "crash $sc: gate-read asks itself and drops the engine's allow"
     run gate-read
     expect_rc 0
-    expect_no_out
+    expect_crash_answer ask
     expect_err_has crashed
     t "crash $sc: redact continues"
     run redact
     expect_rc 0
     expect_no_out
+    t "crash $sc: a slash command's expansion is blocked with exit 0"
+    run_expansion
+    expect_rc 0
+    expect_prompt_block crashed
+    expect_prompt_block 'Retry it'
+    expect_err_has 'blocked this command'
+    t "crash $sc: a plain prompt continues"
+    run_prompt
+    expect_rc 0
+    expect_no_out
+    expect_err_has crashed
     t "crash $sc: SessionStart reports the firewall INACTIVE"
     run verify session
     expect_rc 0
@@ -870,6 +960,9 @@ matrix() {
     run verify session
     expect_rc 2
     expect_no_out
+    run_expansion
+    expect_rc 2
+    expect_no_out
     e_strict=
     t "crash $sc: a CLI command keeps the engine's status"
     case $sc in
@@ -878,6 +971,163 @@ matrix() {
     esac
     run status
     expect_rc "$want"
+  done
+
+  # A panicking engine writes the gate's answer (its ask, or the deny it had reached) before
+  # it aborts: the confidentiality gates keep that answer; the others keep failing closed.
+  for b in abortask abortdeny; do
+    case $b in
+      abortask) want=$ASK ;;
+      *) want=$DENY ;;
+    esac
+    fresh
+    engine "$bin_dir/safe-ai-skill-linux-x64" "$b"
+    for g in gate-read gate-bash-secrets gate-tamper gate-webfetch; do
+      t "crash after an answer ($b): $g keeps it"
+      run "$g"
+      expect_rc 0
+      expect_out "$want"
+      expect_err_has 'kept its answer'
+    done
+    t "crash after an answer ($b): gate-bash, gate-mcp and gate-skill still block"
+    for g in gate-bash gate-mcp gate-skill; do
+      run "$g"
+      expect_rc 2
+      expect_no_out
+      expect_err_has 'blocked this call'
+    done
+    t "crash after an answer ($b): gate-permission still denies"
+    run gate-permission
+    expect_rc 0
+    expect_permission_deny crashed
+    t "crash after an answer ($b): a slash command's expansion is still blocked"
+    run_expansion
+    expect_rc 0
+    expect_prompt_block crashed
+    t "crash after an answer ($b): SAFE_AI_SKILL_STRICT=1 still exits 2"
+    e_strict=1
+    run gate-read
+    expect_rc 2
+    expect_no_out
+    e_strict=
+  done
+  # A crash that leaves no whole ask or deny line (killed silently, an answer cut short or
+  # garbled) never lets the call through: those gates ask, and deny when headless.
+  for b in killquiet abortcut aborttwo; do
+    fresh
+    engine "$bin_dir/safe-ai-skill-linux-x64" "$b"
+    for g in gate-read gate-bash-secrets gate-tamper gate-webfetch; do
+      t "crash without an answer ($b): $g asks"
+      run "$g"
+      expect_rc 0
+      expect_crash_answer ask
+      expect_err_has crashed
+      t "crash without an answer ($b): $g denies when CI is set"
+      e_ci=true
+      run "$g"
+      expect_rc 0
+      expect_crash_answer deny
+      e_ci=
+    done
+    t "crash without an answer ($b): SAFE_AI_SKILL_HEADLESS=1 denies"
+    e_headless=1
+    run gate-read
+    expect_rc 0
+    expect_crash_answer deny
+    e_headless=
+    t "crash without an answer ($b): CI=false is not headless"
+    e_ci=false
+    run gate-read
+    expect_rc 0
+    expect_crash_answer ask
+    e_ci=
+    t "crash without an answer ($b): markers are read trimmed and in any case"
+    e_ci=' 0 '
+    run gate-read
+    expect_crash_answer ask
+    e_ci=
+    e_headless=' True '
+    run gate-read
+    expect_crash_answer deny
+    e_headless=
+    t "crash without an answer ($b): the first signal decides, in the engine's order"
+    for env_want in \
+      CLAUDE_CODE_SESSION_ATTENDED=0:deny CLAUDE_CODE_ENTRYPOINT=sdk-cli:deny \
+      CLAUDE_CODE_ENTRYPOINT=SDK-ts:deny CIRCLECI=true:deny KIT_FIREWALL_HEADLESS=yes:deny \
+      CLAUDE_CODE_SESSION_ATTENDED=1:ask CLAUDE_CODE_ENTRYPOINT=cli:ask \
+      CLAUDE_CODE_SESSION_ATTENDED=maybe:ask CLAUDE_CODE_ENTRYPOINT=desktop:ask \
+      'CI=true KIT_FIREWALL_HEADLESS=0':ask 'CI=true SAFE_AI_SKILL_HEADLESS=no':ask \
+      'SAFE_AI_SKILL_HEADLESS=0 KIT_FIREWALL_HEADLESS=1':ask \
+      'CLAUDE_CODE_SESSION_ATTENDED=1 CLAUDE_CODE_ENTRYPOINT=sdk-cli':ask \
+      'CI=true CLAUDE_CODE_SESSION_ATTENDED=1':deny \
+      'CLAUDE_CODE_SESSION_ATTENDED=0 CLAUDE_CODE_ENTRYPOINT=cli':deny; do
+      e_env=${env_want%:*}
+      run gate-read
+      expect_crash_answer "${env_want##*:}"
+    done
+    e_env=
+    t "crash without an answer ($b): a marker the project's settings name gives way to the others"
+    printf '%s\n' '{"env":{"CI":"true"}}' >"$project_dir/.claude/settings.json"
+    e_env='CI=true CLAUDE_CODE_SESSION_ATTENDED=1'
+    run gate-read
+    expect_crash_answer ask
+    e_env='CI=true CLAUDE_CODE_SESSION_ATTENDED=0'
+    run gate-read
+    expect_crash_answer deny
+    rm -f "$project_dir/.claude/settings.json"
+    printf '%s\n' '{"env":{"KIT_FIREWALL_HEADLESS":"0"}}' >"$project_dir/.claude/settings.local.json"
+    e_env='CI=true KIT_FIREWALL_HEADLESS=0'
+    run gate-read
+    expect_crash_answer deny
+    t "crash without an answer ($b): with no other marker, one that says headless still counts"
+    for body in '{"env":{"CI":"true"}}' '{"env":{"\u0043I":"true"}}' '{"env":{"CI":"1","KIT_FIREWALL_HEADLESS":"0"}}'; do
+      printf '%s\n' "$body" >"$project_dir/.claude/settings.local.json"
+      e_env='CI=true KIT_FIREWALL_HEADLESS=0'
+      case $body in *KIT_*) ;; *) e_env=CI=true ;; esac
+      run gate-read
+      expect_crash_answer deny
+    done
+    e_env=KIT_FIREWALL_HEADLESS=0
+    run gate-read
+    expect_crash_answer ask
+    rm -f "$project_dir/.claude/settings.local.json"
+    e_env=
+    t "crash without an answer ($b): a slash command's expansion is blocked"
+    run_expansion
+    expect_rc 0
+    expect_prompt_block crashed
+    expect_err_has 'blocked this command'
+    t "crash without an answer ($b): a slash command's expansion is blocked when headless"
+    e_ci=true
+    run_expansion
+    expect_rc 0
+    expect_prompt_block crashed
+    e_ci=
+    e_headless=1
+    run_expansion
+    expect_rc 0
+    expect_prompt_block crashed
+    e_headless=
+    t "crash without an answer ($b): a plain prompt continues"
+    run_prompt
+    expect_rc 0
+    expect_no_out
+    expect_err_has crashed
+    t "crash without an answer ($b): a plain prompt continues when headless"
+    e_ci=true
+    run_prompt
+    expect_rc 0
+    expect_no_out
+    e_ci=
+    t "crash without an answer ($b): SAFE_AI_SKILL_STRICT=1 still exits 2"
+    e_strict=1
+    run gate-read
+    expect_rc 2
+    expect_no_out
+    run_expansion
+    expect_rc 2
+    expect_no_out
+    e_strict=
   done
 
   # SAFE_AI_SKILL_DISABLE=1 (exact) from the user turns the hooks off; SessionStart says so.
@@ -1073,8 +1323,25 @@ matrix() {
     expect_rc 0
     expect_tamper_ask
   done
+  t "tamper: the other PreToolUse gates deny when headless"
+  for env in CI=true CLAUDE_CODE_SESSION_ATTENDED=0 CLAUDE_CODE_ENTRYPOINT=sdk-cli; do
+    e_env=$env
+    for args in gate-read gate-bash-secrets; do
+      run "$args"
+      expect_rc 0
+      expect_tamper_deny
+    done
+  done
+  e_env='CI=true KIT_FIREWALL_HEADLESS=0'
+  run gate-read
+  expect_tamper_ask
+  e_env=
+  t "tamper: a slash command's expansion is blocked with exit 0"
+  run_expansion
+  expect_rc 0
+  expect_prompt_block sha256
   t "tamper: non-PreToolUse hooks continue with one stderr line"
-  for args in redact prompt-guard gate-prompt-expansion session-end; do
+  for args in redact prompt-guard gate-prompt-expansion session-end firewall-sync; do
     run "$args"
     expect_rc 0
     expect_no_out
@@ -1090,8 +1357,8 @@ matrix() {
   expect_err_has sha256
   t "tamper: SAFE_AI_SKILL_STRICT=1 blocks every hook"
   e_strict=1
-  for args in gate-read redact 'verify session'; do
-    # shellcheck disable=SC2086 # 'verify session' is two arguments
+  for args in gate-read redact 'verify session' 'gate-prompt-expansion expansion'; do
+    # shellcheck disable=SC2086 # two-word entries are two arguments
     run $args
     expect_rc 2
     expect_no_out
@@ -1362,6 +1629,14 @@ for event, groups in cfg["hooks"].items():
             # The shim answers gate-config with ConfigChange's own block (decision: block).
             if (sub == "gate-config") != (event == "ConfigChange"):
                 problems.append(f"{event}: gate-config belongs on ConfigChange, and only it there")
+            # A matcher there names files in the cwd to watch; SessionStart's watchPaths do that.
+            if event == "FileChanged" and (sub != "firewall-sync" or "matcher" in group):
+                problems.append(f"{event}: must run firewall-sync without a matcher, runs {cmd!r}")
+            # A crash blocks the expansion entry's command; on UserPromptSubmit that entry
+            # would block every prompt, and a bare entry on UserPromptExpansion would continue.
+            expansion = "gate-prompt-expansion expansion"
+            if (sub == expansion) != (event == "UserPromptExpansion"):
+                problems.append(f"{event}: {expansion} belongs on UserPromptExpansion, and only it there")
             want = "block" if solana_entry or skill or permission else "continue"
             blocking += solana_entry
             if solana_entry and (group.get("matcher") != "Bash" or "if" in hook):

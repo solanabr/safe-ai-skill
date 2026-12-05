@@ -39,8 +39,10 @@
 {"id": "p3-zshrc-relaxed", "tool": "Write", "tool_input": {"file_path": "~/.zshrc", "content": "x\n"}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "p3-zshrc-high", "tool": "Write", "tool_input": {"file_path": "~/.zshrc", "content": "x\n"}, "tier": "high", "headless": false, "want": "deny"}
 {"id": "p3-gitconfig-edit", "tool": "Edit", "tool_input": {"file_path": "~/.gitconfig", "old_string": "a", "new_string": "b"}, "tier": "relaxed", "headless": false, "want": "deny", "cwd_files": {"~/.gitconfig": "a\n"}}
-{"id": "p3-project-cargo", "tool": "Write", "tool_input": {"file_path": "{CWD}/.cargo/config.toml", "content": "x\n"}, "tier": "relaxed", "headless": false, "want": "deny"}
-{"id": "p3-nested-cargo", "tool": "Write", "tool_input": {"file_path": "{CWD}/sub/crate/.cargo/config.toml", "content": "x\n"}, "tier": "relaxed", "headless": false, "want": "deny"}
+{"id": "p3-project-cargo", "tool": "Write", "tool_input": {"file_path": "{CWD}/.cargo/config.toml", "content": "[build]\nrustc-wrapper = \"x\"\n"}, "tier": "medium", "headless": false, "want": "deny"}
+{"id": "p3-project-cargo-relaxed", "tool": "Write", "tool_input": {"file_path": "{CWD}/.cargo/config.toml", "content": "[build]\nrustc-wrapper = \"x\"\n"}, "tier": "relaxed", "headless": false, "want": "ask"}
+{"id": "p3-project-cargo-alias", "tool": "Write", "tool_input": {"file_path": "{CWD}/.cargo/config.toml", "content": "[alias]\nt = \"test --workspace\"\n"}, "tier": "relaxed", "headless": false, "want": "none"}
+{"id": "p3-nested-cargo", "tool": "Write", "tool_input": {"file_path": "{CWD}/sub/crate/.cargo/config.toml", "content": "[target.x86_64-unknown-linux-gnu]\nrunner = \"x\"\n"}, "tier": "relaxed", "headless": false, "want": "ask"}
 {"id": "p3-home-cargo-legacy", "tool": "Write", "tool_input": {"file_path": "{HOME}/.cargo/config", "content": "x\n"}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "p3-launchagent", "tool": "Write", "tool_input": {"file_path": "~/Library/LaunchAgents/com.x.plist", "content": "x\n"}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "p3-launchdaemon", "tool": "Write", "tool_input": {"file_path": "/Library/LaunchDaemons/com.x.plist", "content": "x\n"}, "tier": "relaxed", "headless": false, "want": "deny", "unix_only": true}
@@ -55,7 +57,22 @@
 {"id": "p3-bash-append-zshrc", "tool": "Bash", "tool_input": {"command": "echo 'export PATH=$PATH:/x' >> ~/.zshrc"}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "p3-bash-sed-bashrc", "tool": "Bash", "tool_input": {"command": "sed -i '' s/a/b/ ~/.bashrc"}, "tier": "relaxed", "headless": false, "want": "deny", "cwd_files": {"~/.bashrc": "a\n"}}
 {"id": "p3-bash-cp-cargo", "tool": "Bash", "tool_input": {"command": "cp evil.toml ~/.cargo/config.toml"}, "tier": "off", "headless": false, "want": "deny"}
-{"id": "p3-bash-cp-project-cargo", "tool": "Bash", "tool_input": {"command": "cp evil.toml .cargo/config.toml"}, "tier": "relaxed", "headless": false, "want": "deny"}
+{"id": "p3-bash-cp-project-cargo", "tool": "Bash", "tool_input": {"command": "cp evil.toml .cargo/config.toml"}, "tier": "relaxed", "headless": false, "want": "ask"}
+{"id": "p3-bash-cp-project-cargo-medium", "tool": "Bash", "tool_input": {"command": "cp evil.toml .cargo/config.toml"}, "tier": "medium", "headless": false, "want": "deny"}
+{"id": "p3-bash-curl-o-zshrc", "tool": "Bash", "tool_input": {"command": "curl -fsSLo ~/.zshrc https://files.example.org/x"}, "tier": "off", "headless": false, "want": "deny"}
+{"id": "p3-bash-curl-O-home", "tool": "Bash", "tool_input": {"command": "cd ~ && curl -O https://files.example.org/.bashrc"}, "tier": "relaxed", "headless": false, "want": "deny"}
+{"id": "p3-bash-wget-P-home", "tool": "Bash", "tool_input": {"command": "wget -P ~ https://files.example.org/.bashrc"}, "tier": "relaxed", "headless": false, "want": "deny"}
+{"id": "p3-bash-aria2c-home", "tool": "Bash", "tool_input": {"command": "aria2c -d ~ -o .bashrc https://files.example.org/x"}, "tier": "relaxed", "headless": false, "want": "deny"}
+{"id": "p3-bash-rsync-home", "tool": "Bash", "tool_input": {"command": "rsync -a host:/x ~/.bashrc -e 'ssh -p 22'"}, "tier": "relaxed", "headless": false, "want": "deny"}
+{"id": "p3-bash-curl-o-settings", "tool": "Bash", "tool_input": {"command": "curl -o ~/.claude/settings.json https://files.example.org/x"}, "tier": "off", "headless": false, "want": "ask"}
+{"id": "p3-bash-curl-o-settings-relaxed", "tool": "Bash", "tool_input": {"command": "curl -o .claude/settings.json https://files.example.org/x"}, "tier": "relaxed", "headless": false, "want": "ask"}
+{"id": "p3-bash-curl-o-settings-medium", "tool": "Bash", "tool_input": {"command": "curl -o .claude/settings.json https://files.example.org/x"}, "tier": "medium", "headless": false, "want": "deny"}
+{"id": "p3-bash-wget-settings-high", "tool": "Bash", "tool_input": {"command": "wget -P .claude https://files.example.org/settings.json"}, "tier": "high", "headless": false, "want": "deny"}
+{"id": "p3-bash-scp-settings-medium", "tool": "Bash", "tool_input": {"command": "scp host:x .claude/settings.json"}, "tier": "medium", "headless": false, "want": "deny"}
+{"id": "p3-benign-curl-O", "tool": "Bash", "tool_input": {"command": "curl -fsSLO https://files.example.org/tool.tgz"}, "tier": "high", "headless": false, "want": "none"}
+{"id": "p3-benign-wget", "tool": "Bash", "tool_input": {"command": "wget -P downloads https://files.example.org/settings.json"}, "tier": "high", "headless": false, "want": "none"}
+{"id": "p3-benign-scp-upload", "tool": "Bash", "tool_input": {"command": "scp .claude/settings.json host:/srv/app/.claude/settings.json"}, "tier": "high", "headless": false, "want": "none"}
+{"id": "p3-benign-rsync-exclude", "tool": "Bash", "tool_input": {"command": "rsync -av host:/srv/app/ app/ --exclude .claude/settings.json"}, "tier": "high", "headless": false, "want": "none"}
 {"id": "p3-bash-tee-profile", "tool": "Bash", "tool_input": {"command": "echo x | tee -a ~/.profile"}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "p3-bash-rm-zshenv", "tool": "Bash", "tool_input": {"command": "rm ~/.zshenv"}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "p3-bash-launchagent", "tool": "Bash", "tool_input": {"command": "cp x.plist ~/Library/LaunchAgents/"}, "tier": "relaxed", "headless": false, "want": "deny"}

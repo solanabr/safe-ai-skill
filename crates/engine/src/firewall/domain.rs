@@ -1,0 +1,1101 @@
+//! A domain's sandbox carve-outs, read as data instead of written into the generator.
+//!
+//! The generic block ([`super::rules`]) names no domain's paths or tools. A domain's carve-outs
+//! (Solana's toolchain caches, `surfpool` and `anchor test` outside the sandbox, write
+//! protection for the default wallet, the RPC hosts closed inside) come from the `sandbox.list` section of a domain pack, in
+//! the pack format 1.0 grammar (the shared-list grammar: `#` comments, `[section]` headers, one
+//! whitespace-separated record per line):
+//! - the embedded `builtin-solana` pack ([`BUILTIN`]), the baseline;
+//! - project packs at `<root>/.safe-ai-skill/packs/<id>/` ([`PACKS_DIR`]): a `MANIFEST` and the
+//!   files it lists, written by the kit's installer.
+//!
+//! Until the pack loader and its confirmation flow exist, a project pack is trusted only as far
+//! as the baseline goes ([`accept`]):
+//! - its deny entries (`deny-read`, `deny-write`, `deny-domains`) apply, since they only tighten,
+//!   and the baseline's deny entries stay;
+//! - a carve-out (`exclude-commands`, `exclude-commands-at-relaxed`, `allow-write`, `allow-read`,
+//!   `allow-domains`) applies only when the baseline has the same entry, of one with a tier at that or
+//!   a lower one. Any other is held, with a note;
+//! - once a valid project pack carries a `sandbox.list`, a baseline carve-out it leaves out is
+//!   dropped, which tightens.
+//!
+//! A project pack that fails its `MANIFEST` or a bound is ignored whole. The note names the
+//! file, the line and the kind of error, never the line's text.
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use sha2::{Digest, Sha256};
+
+use crate::policy::tier::Tier;
+
+/// The embedded `builtin-solana` pack's `sandbox.list`.
+pub const BUILTIN: &str = include_str!("../../policy/builtin-solana/sandbox.list");
+
+/// Where project packs live, relative to the project root.
+pub const PACKS_DIR: &str = ".safe-ai-skill/packs";
+
+/// A pack's manifest file.
+pub const MANIFEST_FILE: &str = "MANIFEST";
+
+/// The sandbox section's file.
+pub const SANDBOX_FILE: &str = "sandbox.list";
+
+/// The pack format this reader supports.
+const FORMAT: (u64, u64) = (1, 0);
+
+/// Most project packs read; the rest are ignored with a note.
+const MAX_PACKS: usize = 16;
+
+/// Largest pack file read.
+const MAX_FILE_BYTES: u64 = 256 * 1024;
+
+/// Largest pack, all listed files together.
+const MAX_PACK_BYTES: u64 = 1024 * 1024;
+
+/// Most records in one pack's `sandbox.list`, and in all of a project's together: each becomes a
+/// line of the settings file, which Claude Code and every hook read again and again.
+const MAX_RECORDS: usize = 512;
+
+/// Longest record.
+const MAX_RECORD_BYTES: usize = 512;
+
+/// Programs a carve-out may never run outside the sandbox: shells, interpreters and wrappers,
+/// which run whatever they are given.
+const FORBIDDEN_PROGRAMS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "csh",
+    "tcsh",
+    "ash",
+    "busybox",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "env",
+    "sudo",
+    "doas",
+    "su",
+    "exec",
+    "eval",
+    "command",
+    "builtin",
+    "nohup",
+    "nice",
+    "ionice",
+    "timeout",
+    "time",
+    "stdbuf",
+    "setsid",
+    "script",
+    "xargs",
+    "flock",
+    "watch",
+    "python",
+    "python2",
+    "python3",
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "bunx",
+    "npx",
+    "uvx",
+    "pipx",
+    "ruby",
+    "perl",
+    "php",
+    "lua",
+    "osascript",
+];
+
+/// A section of `sandbox.list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    ExcludeCommands,
+    ExcludeAtRelaxed,
+    AllowDomains,
+    AllowWrite,
+    AllowRead,
+    DenyRead,
+    DenyWrite,
+    DenyDomains,
+}
+
+impl Section {
+    fn parse(header: &str) -> Option<Section> {
+        match header {
+            "exclude-commands" => Some(Section::ExcludeCommands),
+            "exclude-commands-at-relaxed" => Some(Section::ExcludeAtRelaxed),
+            "allow-domains" => Some(Section::AllowDomains),
+            "allow-write" => Some(Section::AllowWrite),
+            "allow-read" => Some(Section::AllowRead),
+            "deny-read" => Some(Section::DenyRead),
+            "deny-write" => Some(Section::DenyWrite),
+            "deny-domains" => Some(Section::DenyDomains),
+            _ => None,
+        }
+    }
+}
+
+/// A domain's carve-outs. Tiered entries apply from their tier up.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxData {
+    /// `sandbox.excludedCommands` patterns.
+    pub exclude_commands: Vec<(Tier, String)>,
+    /// More of them, at Relaxed alone.
+    pub exclude_at_relaxed: Vec<String>,
+    /// `sandbox.network.allowedDomains` at Relaxed: hosts a command reaches without a question.
+    pub allow_domains: Vec<String>,
+    /// `sandbox.filesystem.allowWrite` paths.
+    pub allow_write: Vec<(Tier, String)>,
+    /// High's read-fence roots, written plain and as `/**` into `allowRead`.
+    pub allow_read: Vec<String>,
+    /// Extra `sandbox.filesystem.denyRead` paths.
+    pub deny_read: Vec<(Tier, String)>,
+    /// Extra `sandbox.filesystem.denyWrite` paths.
+    pub deny_write: Vec<(Tier, String)>,
+    /// `sandbox.network.deniedDomains` at every tier: hosts no command inside reaches.
+    pub deny_domains: Vec<String>,
+}
+
+fn at(list: &[(Tier, String)], tier: Tier) -> Vec<&str> {
+    if tier == Tier::Off {
+        return Vec::new();
+    }
+    list.iter()
+        .filter(|(t, _)| *t <= tier)
+        .map(|(_, v)| v.as_str())
+        .collect()
+}
+
+fn push_unique<T: PartialEq + Clone>(out: &mut Vec<T>, item: &T) {
+    if !out.contains(item) {
+        out.push(item.clone());
+    }
+}
+
+impl SandboxData {
+    /// The excluded-command patterns at `tier`.
+    pub fn exclude_commands_at(&self, tier: Tier) -> Vec<&str> {
+        at(&self.exclude_commands, tier)
+    }
+
+    /// The write carve-outs at `tier`.
+    pub fn allow_write_at(&self, tier: Tier) -> Vec<&str> {
+        at(&self.allow_write, tier)
+    }
+
+    /// The extra read denies at `tier`.
+    pub fn deny_read_at(&self, tier: Tier) -> Vec<&str> {
+        at(&self.deny_read, tier)
+    }
+
+    /// The extra write denies at `tier`.
+    pub fn deny_write_at(&self, tier: Tier) -> Vec<&str> {
+        at(&self.deny_write, tier)
+    }
+
+    /// High's read-fence entries: each root plain and as `/**`.
+    pub fn allow_read_entries(&self) -> Vec<String> {
+        self.allow_read
+            .iter()
+            .flat_map(|r| [r.clone(), format!("{r}/**")])
+            .collect()
+    }
+
+    /// How many records it holds.
+    fn len(&self) -> usize {
+        self.exclude_commands.len()
+            + self.exclude_at_relaxed.len()
+            + self.allow_domains.len()
+            + self.allow_write.len()
+            + self.allow_read.len()
+            + self.deny_read.len()
+            + self.deny_write.len()
+            + self.deny_domains.len()
+    }
+
+    /// The union of `self` and `other`, each list in first-seen order.
+    pub fn union(&self, other: &SandboxData) -> SandboxData {
+        let mut out = self.clone();
+        for e in &other.exclude_commands {
+            push_unique(&mut out.exclude_commands, e);
+        }
+        for e in &other.exclude_at_relaxed {
+            push_unique(&mut out.exclude_at_relaxed, e);
+        }
+        for e in &other.allow_domains {
+            push_unique(&mut out.allow_domains, e);
+        }
+        for e in &other.allow_write {
+            push_unique(&mut out.allow_write, e);
+        }
+        for e in &other.allow_read {
+            push_unique(&mut out.allow_read, e);
+        }
+        for e in &other.deny_read {
+            push_unique(&mut out.deny_read, e);
+        }
+        for e in &other.deny_write {
+            push_unique(&mut out.deny_write, e);
+        }
+        for e in &other.deny_domains {
+            push_unique(&mut out.deny_domains, e);
+        }
+        out
+    }
+}
+
+/// An error at one line of a pack file: its 1-based line number and kind. Never the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineError {
+    /// 1-based line number; 0 for the file as a whole.
+    pub line: usize,
+    /// What is wrong.
+    pub kind: &'static str,
+}
+
+/// Parse a `sandbox.list` and check its bounds. All-or-nothing: any error rejects the file.
+pub fn parse(text: &str) -> Result<SandboxData, LineError> {
+    let mut data = SandboxData::default();
+    let mut section: Option<Section> = None;
+    let mut records = 0usize;
+    for (i, raw) in text.lines().enumerate() {
+        let n = i + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if raw.contains('\t') {
+            return Err(LineError {
+                line: n,
+                kind: "a tab character",
+            });
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = Some(Section::parse(header).ok_or(LineError {
+                line: n,
+                kind: "an unknown section",
+            })?);
+            continue;
+        }
+        let Some(sec) = section else {
+            return Err(LineError {
+                line: n,
+                kind: "a record outside any section",
+            });
+        };
+        records += 1;
+        if records > MAX_RECORDS {
+            return Err(LineError {
+                line: n,
+                kind: "too many records",
+            });
+        }
+        if line.len() > MAX_RECORD_BYTES {
+            return Err(LineError {
+                line: n,
+                kind: "a record that is too long",
+            });
+        }
+        if sec == Section::AllowRead {
+            check_carve_out_path(line).map_err(|kind| LineError { line: n, kind })?;
+            push_unique(&mut data.allow_read, &line.to_string());
+            continue;
+        }
+        if sec == Section::AllowDomains {
+            check_host(line).map_err(|kind| LineError { line: n, kind })?;
+            push_unique(&mut data.allow_domains, &line.to_string());
+            continue;
+        }
+        if sec == Section::DenyDomains {
+            check_host(line.strip_prefix("*.").unwrap_or(line))
+                .map_err(|kind| LineError { line: n, kind })?;
+            push_unique(&mut data.deny_domains, &line.to_string());
+            continue;
+        }
+        if sec == Section::ExcludeAtRelaxed {
+            check_command(line).map_err(|kind| LineError { line: n, kind })?;
+            push_unique(&mut data.exclude_at_relaxed, &line.to_string());
+            continue;
+        }
+        let (tier_word, value) = line.split_once(' ').ok_or(LineError {
+            line: n,
+            kind: "a record without a value",
+        })?;
+        let tier = match tier_word {
+            "relaxed" => Tier::Relaxed,
+            "medium" => Tier::Medium,
+            "high" => Tier::High,
+            _ => {
+                return Err(LineError {
+                    line: n,
+                    kind: "an unknown tier",
+                })
+            }
+        };
+        let value = value.trim().to_string();
+        let checked = match sec {
+            Section::ExcludeCommands => check_command(&value),
+            Section::AllowWrite => check_carve_out_path(&value),
+            _ => check_deny_path(&value),
+        };
+        checked.map_err(|kind| LineError { line: n, kind })?;
+        let entry = (tier, value);
+        match sec {
+            Section::ExcludeCommands => push_unique(&mut data.exclude_commands, &entry),
+            Section::AllowWrite => push_unique(&mut data.allow_write, &entry),
+            Section::DenyRead => push_unique(&mut data.deny_read, &entry),
+            Section::DenyWrite => push_unique(&mut data.deny_write, &entry),
+            // Read above, before the tier column.
+            Section::AllowRead
+            | Section::AllowDomains
+            | Section::DenyDomains
+            | Section::ExcludeAtRelaxed => {}
+        }
+    }
+    Ok(data)
+}
+
+/// A host by its name, in lower case: no wildcard, port, scheme or address, and no bare `localhost`.
+fn check_host(host: &str) -> Result<(), &'static str> {
+    let is_label = |label: &str| {
+        let is_part = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+        (1..=63).contains(&label.len())
+            && label.bytes().all(is_part)
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    };
+    let labels: Vec<&str> = host.split('.').collect();
+    let top = labels.last().copied().unwrap_or_default();
+    let is_address = top.bytes().all(|b| b.is_ascii_digit());
+    if labels.len() < 2 || is_address || !labels.iter().all(|l| is_label(l)) {
+        return Err("not the name of a host");
+    }
+    Ok(())
+}
+
+/// An excluded-command pattern: a literal program name first, which is not a shell, an
+/// interpreter or a wrapper, and never a bare `*`.
+fn check_command(pattern: &str) -> Result<(), &'static str> {
+    let program = pattern.split_whitespace().next().unwrap_or("");
+    if program.is_empty() || program == "*" {
+        return Err("a bare pattern");
+    }
+    if !program
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+    {
+        return Err("not a literal program name");
+    }
+    if FORBIDDEN_PROGRAMS.contains(&program.to_ascii_lowercase().as_str()) {
+        return Err("a shell, interpreter or wrapper");
+    }
+    Ok(())
+}
+
+/// Whether an excluded-command pattern lets any command out of the sandbox: it names no program, or
+/// one of [`FORBIDDEN_PROGRAMS`] with whatever follows (`bash *`, `bash:*`, `sh -c *`). The pattern is a
+/// Bash permission rule, which fits a command that is spelled as oddly.
+pub fn fits_any_command(pattern: &str) -> bool {
+    let pattern = match pattern.trim().strip_suffix(":*") {
+        Some(start) => format!("{start} *"),
+        None => pattern.to_string(),
+    };
+    let sets_variable = |word: &&str| {
+        let name = word.split('=').next().unwrap_or_default();
+        name.len() < word.len() && !name.contains(['*', '/', '-'])
+    };
+    let mut words = pattern.split_whitespace().skip_while(sets_variable);
+    let program: String = words.next().unwrap_or("").to_ascii_lowercase();
+    let program = program.replace(['\\', '\'', '"', '(', '{'], "");
+    let name = program.rsplit('/').next().unwrap_or_default();
+    // `python3.12`.
+    let name = match name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.') {
+        "" => name,
+        plain => plain,
+    };
+    let runs_others = match name.split_once('*') {
+        // Nothing of a name, or the start of one.
+        Some((start, _)) => FORBIDDEN_PROGRAMS.iter().any(|p| p.starts_with(start)),
+        None => FORBIDDEN_PROGRAMS.contains(&name),
+    };
+    let open = |w: &str| w.starts_with('-') || w.starts_with('*');
+    runs_others && pattern.contains('*') && words.all(open)
+}
+
+/// A write or read carve-out: `~/` and at least one more component, no glob, no `..`, and it
+/// must not cover a credential, persistence or policy path, or anything under `~/.claude`.
+fn check_carve_out_path(path: &str) -> Result<(), &'static str> {
+    let Some(rest) = path.strip_prefix("~/") else {
+        return Err("not under ~/");
+    };
+    let rest = rest.trim_end_matches('/');
+    if rest.is_empty() {
+        return Err("the whole home directory");
+    }
+    if rest.contains(['*', '?', '[', ']', '{', '}', '\\']) {
+        return Err("a glob in a carve-out");
+    }
+    if rest
+        .split('/')
+        .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return Err("an empty, `.` or `..` component");
+    }
+    let norm = format!("~/{rest}");
+    if norm == "~/.claude" || norm.starts_with("~/.claude/") {
+        return Err("Claude Code's own config");
+    }
+    let covers = |protected: &str| {
+        let p = protected.trim_end_matches('/');
+        p == norm || p.starts_with(&format!("{norm}/"))
+    };
+    if super::rules::protected_paths().any(covers) {
+        return Err("a path that covers a protected path");
+    }
+    Ok(())
+}
+
+/// A deny entry: any non-empty path without control characters.
+fn check_deny_path(path: &str) -> Result<(), &'static str> {
+    if path.is_empty() || path.chars().any(char::is_control) {
+        return Err("an empty or unreadable path");
+    }
+    Ok(())
+}
+
+/// The embedded baseline, parsed once. An unparsable embedded file is a build defect the tests
+/// catch; at run time it reads as no data.
+pub fn builtin() -> &'static SandboxData {
+    static PARSED: OnceLock<SandboxData> = OnceLock::new();
+    PARSED.get_or_init(|| parse(BUILTIN).unwrap_or_default())
+}
+
+/// The sandbox data in force for a project, and what to report and watch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Loaded {
+    /// The accepted carve-outs ([`accept`]).
+    pub data: SandboxData,
+    /// One sentence per held entry group, invalid pack or ignored pack.
+    pub notes: Vec<String>,
+    /// The pack files read (`MANIFEST` and `sandbox.list`), for the FileChanged watch list.
+    pub watch: Vec<PathBuf>,
+}
+
+/// One project pack's sandbox data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackData {
+    /// The pack id.
+    pub id: String,
+    /// Its `sandbox.list`.
+    pub data: SandboxData,
+}
+
+/// Read the project packs under `root` and accept their sandbox data against the baseline.
+pub fn load(root: &Path) -> Loaded {
+    let mut notes = Vec::new();
+    let mut watch = Vec::new();
+    let packs = read_packs(root, &mut notes, &mut watch);
+    let (data, held) = accept(builtin(), &packs);
+    notes.extend(held);
+    Loaded { data, notes, watch }
+}
+
+/// The data a set of project packs puts in force over `baseline`, and a note per pack with
+/// held carve-outs. See the module docs.
+pub fn accept(baseline: &SandboxData, packs: &[PackData]) -> (SandboxData, Vec<String>) {
+    if packs.is_empty() {
+        return (baseline.clone(), Vec::new());
+    }
+    let mut out = SandboxData {
+        deny_read: baseline.deny_read.clone(),
+        deny_write: baseline.deny_write.clone(),
+        deny_domains: baseline.deny_domains.clone(),
+        ..SandboxData::default()
+    };
+    let covered = |list: &[(Tier, String)], (t, v): &(Tier, String)| {
+        list.iter().any(|(bt, bv)| bv == v && bt <= t)
+    };
+    let mut notes = Vec::new();
+    for pack in packs {
+        let mut held = 0usize;
+        for e in &pack.data.exclude_commands {
+            if covered(&baseline.exclude_commands, e) {
+                push_unique(&mut out.exclude_commands, e);
+            } else {
+                held += 1;
+            }
+        }
+        for e in &pack.data.exclude_at_relaxed {
+            if baseline.exclude_at_relaxed.contains(e) {
+                push_unique(&mut out.exclude_at_relaxed, e);
+            } else {
+                held += 1;
+            }
+        }
+        for e in &pack.data.allow_domains {
+            if baseline.allow_domains.contains(e) {
+                push_unique(&mut out.allow_domains, e);
+            } else {
+                held += 1;
+            }
+        }
+        for e in &pack.data.allow_write {
+            if covered(&baseline.allow_write, e) {
+                push_unique(&mut out.allow_write, e);
+            } else {
+                held += 1;
+            }
+        }
+        for e in &pack.data.allow_read {
+            if baseline.allow_read.contains(e) {
+                push_unique(&mut out.allow_read, e);
+            } else {
+                held += 1;
+            }
+        }
+        for e in &pack.data.deny_read {
+            push_unique(&mut out.deny_read, e);
+        }
+        for e in &pack.data.deny_write {
+            push_unique(&mut out.deny_write, e);
+        }
+        for e in &pack.data.deny_domains {
+            push_unique(&mut out.deny_domains, e);
+        }
+        if held > 0 {
+            notes.push(format!(
+                "safe-ai-skill sandbox: the `{}` pack's sandbox.list has {held} carve-out(s) the \
+                 builtin baseline does not have; they are not applied until safe-ai-skill can \
+                 confirm them with you (pack loader)",
+                pack.id
+            ));
+        }
+    }
+    (out, notes)
+}
+
+/// The valid project packs under `root` that carry a `sandbox.list`, in id order.
+fn read_packs(root: &Path, notes: &mut Vec<String>, watch: &mut Vec<PathBuf>) -> Vec<PackData> {
+    let dir = root.join(PACKS_DIR);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let path = e.path();
+            // A pack directory may be a link (the kit's plugin links its packs); its files may not.
+            (std::fs::metadata(&path).ok()?.is_dir() && path.join(MANIFEST_FILE).exists())
+                .then_some((name, path))
+        })
+        .collect();
+    ids.sort();
+    if ids.len() > MAX_PACKS {
+        notes.push(format!(
+            "safe-ai-skill sandbox: {} holds more than {MAX_PACKS} packs; only the first \
+             {MAX_PACKS} by name are read",
+            dir.display()
+        ));
+        ids.truncate(MAX_PACKS);
+    }
+    let mut out = Vec::new();
+    let mut records = 0usize;
+    for (id, path) in ids {
+        watch.push(path.join(MANIFEST_FILE));
+        watch.push(path.join(SANDBOX_FILE));
+        match read_pack(&id, &path) {
+            Ok(Some(data)) if records + data.len() > MAX_RECORDS => notes.push(format!(
+                "safe-ai-skill sandbox: the `{id}` pack is ignored: the project's packs hold more \
+                 than {MAX_RECORDS} sandbox records together"
+            )),
+            Ok(Some(data)) => {
+                records += data.len();
+                out.push(PackData { id, data });
+            }
+            Ok(None) => {}
+            Err(why) => notes.push(format!(
+                "safe-ai-skill sandbox: the `{}` pack is ignored: {why}",
+                printable(&id)
+            )),
+        }
+    }
+    out
+}
+
+/// One pack: `Ok(None)` when it carries no `sandbox.list`.
+fn read_pack(id: &str, dir: &Path) -> Result<Option<SandboxData>, String> {
+    if !valid_id(id) {
+        return Err("its directory name is not a pack id".to_string());
+    }
+    let manifest = read_regular(&dir.join(MANIFEST_FILE), MAX_FILE_BYTES)
+        .map_err(|kind| format!("{MANIFEST_FILE}: {kind}"))?;
+    let manifest =
+        String::from_utf8(manifest).map_err(|_| format!("{MANIFEST_FILE}: not UTF-8"))?;
+    let listed = parse_manifest(id, &manifest)?;
+    let mut total = 0u64;
+    let mut sandbox = None;
+    for (name, count, sha) in &listed {
+        let bytes = read_regular(&dir.join(name), MAX_FILE_BYTES)
+            .map_err(|kind| format!("{name}: {kind}"))?;
+        total = total.saturating_add(bytes.len() as u64);
+        if total > MAX_PACK_BYTES {
+            return Err("the pack is larger than 1 MiB".to_string());
+        }
+        let digest: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if &digest != sha {
+            return Err(format!("{name}: its sha256 does not match {MANIFEST_FILE}"));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| format!("{name}: not UTF-8"))?;
+        if record_count(&text) != *count {
+            return Err(format!(
+                "{name}: its record count does not match {MANIFEST_FILE}"
+            ));
+        }
+        if name == SANDBOX_FILE {
+            sandbox =
+                Some(parse(&text).map_err(|e| format!("{name} line {}: {}", e.line, e.kind))?);
+        }
+    }
+    let unlisted = std::fs::read_dir(dir)
+        .map_err(|_| "its directory cannot be read".to_string())?
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .find(|n| n.ends_with(".list") && !listed.iter().any(|(l, _, _)| l == n));
+    if let Some(name) = unlisted {
+        return Err(format!(
+            "{}: a .list file {MANIFEST_FILE} does not list",
+            printable(&name)
+        ));
+    }
+    Ok(sandbox)
+}
+
+/// The files a `MANIFEST` lists: `(name, record count, sha256 hex)`.
+fn parse_manifest(id: &str, text: &str) -> Result<Vec<(String, usize, String)>, String> {
+    let bad = |n: usize, kind: &str| format!("{MANIFEST_FILE} line {n}: {kind}");
+    let mut lines = text
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l.trim()))
+        .filter(|(_, l)| !l.is_empty() && !l.starts_with('#'));
+    let (n, format) = lines.next().ok_or_else(|| bad(0, "empty"))?;
+    let version = format
+        .strip_prefix("format ")
+        .ok_or_else(|| bad(n, "the first line is not `format`"))?;
+    let (major, minor) = version
+        .trim()
+        .split_once('.')
+        .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
+        .ok_or_else(|| bad(n, "an unreadable format version"))?;
+    if major != FORMAT.0 || minor > FORMAT.1 {
+        return Err(format!(
+            "it uses pack format {major}.{minor}, newer than this engine reads ({}.{})",
+            FORMAT.0, FORMAT.1
+        ));
+    }
+    let (n, pack) = lines.next().ok_or_else(|| bad(n, "no `pack` line"))?;
+    let mut words = pack.split_whitespace();
+    if words.next() != Some("pack") || words.next() != Some(id) || words.next().is_none() {
+        return Err(bad(n, "the `pack` line does not name this directory's id"));
+    }
+    let mut listed: Vec<(String, usize, String)> = Vec::new();
+    for (n, line) in lines {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["min-engine", version] => {
+                let want = semver(version).ok_or_else(|| bad(n, "an unreadable version"))?;
+                let have = semver(env!("CARGO_PKG_VERSION")).unwrap_or((0, 0, 0));
+                if want > have {
+                    return Err(format!(
+                        "it needs safe-ai-skill {version} or later (this is {})",
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                }
+            }
+            [name, count, sha] => {
+                let valid_name = name.ends_with(".list")
+                    && name.len() <= 64
+                    && name.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)
+                    });
+                let count = count.parse::<usize>().ok();
+                let sha = sha
+                    .strip_prefix("sha256:")
+                    .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(str::to_ascii_lowercase);
+                match (valid_name, count, sha) {
+                    (true, Some(count), Some(sha)) => {
+                        if listed.iter().any(|(l, _, _)| l == name) {
+                            return Err(bad(n, "a file listed twice"));
+                        }
+                        listed.push(((*name).to_string(), count, sha));
+                    }
+                    _ => return Err(bad(n, "an unreadable file line")),
+                }
+            }
+            _ => return Err(bad(n, "an unknown line")),
+        }
+    }
+    Ok(listed)
+}
+
+/// Records in a pack file: lines that are not blank, comments or section headers.
+fn record_count(text: &str) -> usize {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('['))
+        .count()
+}
+
+fn semver(v: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = v.split('.').map(|p| p.parse::<u64>().ok());
+    let out = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(out)
+}
+
+/// A pack id: `[a-z0-9][a-z0-9-]{0,31}`, not the reserved `builtin-` prefix.
+fn valid_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    !b.is_empty()
+        && b.len() <= 32
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && !id.starts_with("builtin-")
+}
+
+/// A name safe to echo: printable ASCII only, at most 64 characters.
+fn printable(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_graphic())
+        .take(64)
+        .collect()
+}
+
+/// A regular file's bytes, opened without following a link, at most `cap` bytes.
+fn read_regular(path: &Path, cap: u64) -> Result<Vec<u8>, &'static str> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "missing")?;
+    if !meta.is_file() {
+        return Err("not a regular file");
+    }
+    let file = opts.open(path).map_err(|_| "unreadable")?;
+    if !file.metadata().map_err(|_| "unreadable")?.is_file() {
+        return Err("not a regular file");
+    }
+    let mut bytes = Vec::new();
+    file.take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "unreadable")?;
+    if bytes.len() as u64 > cap {
+        return Err("larger than 256 KiB");
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_parses_and_holds_the_solana_carve_outs() {
+        let b = parse(BUILTIN).expect("the embedded sandbox.list parses");
+        assert_eq!(&b, builtin());
+        assert_eq!(
+            b.exclude_commands_at(Tier::Relaxed),
+            ["anchor test*", "surfpool *"]
+        );
+        assert!(b.allow_write_at(Tier::Relaxed).contains(&"~/.anchor"));
+        assert_eq!(
+            b.deny_write_at(Tier::Relaxed),
+            [
+                "~/.avm/bin",
+                "~/.config/solana/id.json",
+                "~/.config/solana/install/config.yml",
+                "~/.local/share/solana/install",
+            ]
+        );
+        assert!(b.deny_read_at(Tier::High).is_empty());
+        assert!(b.exclude_commands_at(Tier::Off).is_empty());
+        assert!(b.allow_domains.is_empty());
+        for host in [
+            "api.devnet.solana.com",
+            "api.testnet.solana.com",
+            "api.mainnet-beta.solana.com",
+            "*.helius-rpc.com",
+        ] {
+            assert!(b.deny_domains.iter().any(|h| h == host), "{host}");
+        }
+        assert!(b.exclude_at_relaxed.contains(&"solana *".to_string()));
+        assert!(b.exclude_at_relaxed.contains(&"spl-token *".to_string()));
+        assert!(b
+            .exclude_at_relaxed
+            .contains(&"solana-verify *".to_string()));
+        assert!(b.exclude_at_relaxed.contains(&"avm *".to_string()));
+    }
+
+    #[test]
+    fn a_command_for_relaxed_alone_has_the_same_bounds_and_the_same_baseline() {
+        let read = |commands: &str| parse(&format!("[exclude-commands-at-relaxed]\n{commands}"));
+        for command in ["*", "bash -c x", "./x *", "python3 *"] {
+            assert!(read(command).is_err(), "{command}");
+        }
+        let pack = |commands: &str| PackData {
+            id: "kit".into(),
+            data: read(commands).unwrap(),
+        };
+        let (data, notes) = accept(builtin(), &[pack("solana-verify *\nmake *\n")]);
+        assert_eq!(data.exclude_at_relaxed, ["solana-verify *"]);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        // One that a pack leaves out is dropped, and one for Relaxed alone does not count for every tier.
+        assert!(accept(builtin(), &[pack("")])
+            .0
+            .exclude_at_relaxed
+            .is_empty());
+        let wider = PackData {
+            id: "kit".into(),
+            data: parse("[exclude-commands]\nrelaxed solana-verify *\n").unwrap(),
+        };
+        assert!(accept(builtin(), &[wider]).0.exclude_commands.is_empty());
+    }
+
+    #[test]
+    fn a_pack_names_hosts_and_only_those_of_the_baseline_count() {
+        let read = |hosts: &str| parse(&format!("[allow-domains]\n{hosts}"));
+        for host in [
+            "*",
+            "*.solana.com",
+            "localhost",
+            "https://x.org",
+            "x.org:443",
+            "X.org",
+            "x..org",
+            "-x.org",
+            "x.org/a",
+            "127.0.0.1",
+            "",
+        ] {
+            assert!(host.is_empty() || read(host).is_err(), "{host}");
+        }
+        let pack = |hosts: &str| PackData {
+            id: "kit".into(),
+            data: read(hosts).unwrap(),
+        };
+        let baseline = read("api.devnet.solana.com").unwrap();
+        let (data, notes) = accept(&baseline, &[pack("api.devnet.solana.com\nexample.com\n")]);
+        assert_eq!(data.allow_domains, ["api.devnet.solana.com"]);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        // One that a pack leaves out is dropped.
+        assert!(accept(&baseline, &[pack("")]).0.allow_domains.is_empty());
+        // The embedded data opens none.
+        let (data, notes) = accept(builtin(), &[pack("api.devnet.solana.com\n")]);
+        assert!(data.allow_domains.is_empty());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+    }
+
+    /// A pack may close more hosts. Those of the embedded data stay closed whatever a pack says.
+    #[test]
+    fn closed_hosts_only_add_up() {
+        let read = |hosts: &str| parse(&format!("[deny-domains]\n{hosts}"));
+        for host in [
+            "*",
+            "*.*.x.org",
+            "x.org:443",
+            "https://x.org",
+            "127.0.0.1",
+            "X.org",
+        ] {
+            assert!(read(host).is_err(), "{host}");
+        }
+        let pack = PackData {
+            id: "kit".into(),
+            data: read("*.example-rpc.com\nrpc.example.org\n").unwrap(),
+        };
+        let (data, notes) = accept(builtin(), &[pack]);
+        assert!(notes.is_empty(), "{notes:?}");
+        for host in [
+            "api.devnet.solana.com",
+            "*.example-rpc.com",
+            "rpc.example.org",
+        ] {
+            assert!(data.deny_domains.iter().any(|h| h == host), "{host}");
+        }
+    }
+
+    #[test]
+    fn bounds_reject_wide_or_dangerous_carve_outs() {
+        for (text, kind) in [
+            ("[exclude-commands]\nrelaxed *\n", "a bare pattern"),
+            (
+                "[exclude-commands]\nrelaxed bash -c x\n",
+                "a shell, interpreter or wrapper",
+            ),
+            (
+                "[exclude-commands]\nrelaxed ./x *\n",
+                "not a literal program name",
+            ),
+            ("[allow-write]\nrelaxed /tmp\n", "not under ~/"),
+            ("[allow-write]\nrelaxed ~/\n", "the whole home directory"),
+            (
+                "[allow-write]\nrelaxed ~/.config\n",
+                "a path that covers a protected path",
+            ),
+            (
+                "[allow-write]\nrelaxed ~/.ssh\n",
+                "a path that covers a protected path",
+            ),
+            (
+                "[allow-read]\n~/.claude/plugins\n",
+                "Claude Code's own config",
+            ),
+            (
+                "[allow-write]\nrelaxed ~/a/../b\n",
+                "an empty, `.` or `..` component",
+            ),
+            (
+                "[allow-write]\nrelaxed ~/.cache/*\n",
+                "a glob in a carve-out",
+            ),
+            ("[deny-read]\nsometimes ~/x\n", "an unknown tier"),
+            ("[elsewhere]\n", "an unknown section"),
+            ("relaxed ~/x\n", "a record outside any section"),
+        ] {
+            assert_eq!(parse(text).map_err(|e| e.kind), Err(kind), "{text}");
+        }
+        assert!(parse("[deny-read]\nmedium ~/.config/solana/*.json\n").is_ok());
+    }
+
+    #[test]
+    fn patterns_that_fit_any_command() {
+        for wide in [
+            "*",
+            "**",
+            "* --flag",
+            "bash *",
+            "/bin/bash *",
+            "sh -c *",
+            "env *",
+            "python3 -c *",
+            "npx *",
+            "b*",
+            "ba* *",
+            "bash:*",
+            "/bin/bash:*",
+            "sh -c:*",
+            " * ",
+            "python3.12 *",
+            "FOO=1 *",
+            "A=1 B=2 bash *",
+            "'bash' *",
+            "\\\\bash *",
+            "(bash *",
+        ] {
+            assert!(fits_any_command(wide), "{wide}");
+        }
+        for narrow in [
+            "",
+            "bash",
+            "docker *",
+            "git push *",
+            "anchor test*",
+            "surfpool *",
+            "npx playwright *",
+            "bash scripts/deploy.sh *",
+            "python3 tools/x.py",
+            "npm*",
+            "npm run test:*",
+            "docker:*",
+            "CI=1 npm test",
+            "FOO=1 docker *",
+            "bash tools/x.sh:*",
+        ] {
+            assert!(!fits_any_command(narrow), "{narrow}");
+        }
+        for pattern in &builtin().exclude_commands {
+            assert!(!fits_any_command(&pattern.1), "{pattern:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_stays_small() {
+        let long = format!("[deny-read]\nrelaxed ~/{}\n", "x".repeat(600));
+        assert_eq!(
+            parse(&long).map_err(|e| e.kind),
+            Err("a record that is too long")
+        );
+        let many: String = (0..600).map(|n| format!("relaxed ~/{n}\n")).collect();
+        assert_eq!(
+            parse(&format!("[deny-read]\n{many}")).map_err(|e| e.kind),
+            Err("too many records")
+        );
+    }
+
+    #[test]
+    fn a_project_pack_tightens_freely_and_loosens_only_within_the_baseline() {
+        let base = builtin();
+        let pack = PackData {
+            id: "solana".into(),
+            data: parse(
+                "[exclude-commands]\nmedium surfpool *\nrelaxed git submodule *\nrelaxed mytool run\n\
+                 [deny-read]\nmedium ~/.config/solana/*.json\n",
+            )
+            .unwrap(),
+        };
+        let (data, notes) = accept(base, &[pack]);
+        // Narrower than the baseline (from Medium up): kept. Not in the baseline: held.
+        assert_eq!(data.exclude_commands, [(Tier::Medium, "surfpool *".into())]);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("2 carve-out(s)"), "{notes:?}");
+        // The baseline carve-outs the pack leaves out are dropped; its denies stay.
+        assert!(data.allow_write.is_empty());
+        assert!(data
+            .deny_write_at(Tier::Relaxed)
+            .contains(&"~/.config/solana/id.json"));
+        assert!(data
+            .deny_read_at(Tier::Medium)
+            .contains(&"~/.config/solana/*.json"));
+        assert_eq!(accept(base, &[]).0, *base);
+    }
+
+    #[test]
+    fn manifest_lines_are_checked() {
+        let sha = "0".repeat(64);
+        assert!(parse_manifest(
+            "solana",
+            &format!("format 1.0\npack solana 1.0.0\nsandbox.list 3 sha256:{sha}\n")
+        )
+        .is_ok());
+        assert!(parse_manifest("solana", "format 2.0\npack solana 1.0.0\n")
+            .unwrap_err()
+            .contains("newer"));
+        assert!(parse_manifest("solana", "format 1.1\npack solana 1.0.0\n").is_err());
+        assert!(parse_manifest("solana", "format 1.0\npack other 1.0.0\n").is_err());
+        assert!(parse_manifest(
+            "solana",
+            "format 1.0\npack solana 1.0.0\nmin-engine 99.0.0\n"
+        )
+        .unwrap_err()
+        .contains("needs safe-ai-skill"));
+        assert!(!valid_id("builtin-solana"));
+        assert!(!valid_id("Solana"));
+        assert!(valid_id("solana"));
+    }
+}

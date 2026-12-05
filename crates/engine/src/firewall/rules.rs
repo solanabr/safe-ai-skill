@@ -8,14 +8,21 @@
 //! Departures from the kit, each by a decision already in force:
 //! - `sandbox.enabled` is written `true` from Relaxed up and **never `false`**: at Off the key
 //!   is removed instead of being set false (kit `plan()`, `"sandbox.enabled": not off`, l.1786).
-//! - The Solana CLI config dir is never sandbox-read-denied, at any tier: the shared contract's
-//!   `credentials.list` marks `~/.config/solana/id.json` and `~/.config/solana/` `sb=never`
-//!   ("sandboxed solana/anchor must sign"), so the kit's `~/.config/solana/id.json` (in
-//!   `SB_CREDENTIALS`, l.1467) and Medium's `~/.config/solana/*.json` (l.1853) are dropped from
-//!   `denyRead`. `denyWrite` keeps `id.json`. High's `~/` fence still covers it (kit behaviour).
+//! - No domain's paths or tools are named here. The kit's Solana entries (the toolchain dirs,
+//!   `surfpool` and `anchor test` outside the sandbox, the default wallet) are data
+//!   ([`super::domain`]), added to these tables by [`plan`] through [`MachineInputs::domain`].
+//!   The data denies writes to the default wallet and never its reads, at any tier: the shared
+//!   contract's `credentials.list` marks `~/.config/solana/` `sb=never` ("sandboxed
+//!   solana/anchor must sign"). High's `~/` fence still covers it (kit behaviour).
+//! - `sandbox.failIfUnavailable` is written at High, where Claude Code has a sandbox for the OS
+//!   at all: there it must not start without one (user decision 2026-12-02).
 //! - `deniedDomains` comes from the shared `policy/shared/exfil-hosts.list` (seeded from the
 //!   kit's `DOMAINS_*` groups, l.1638–1696) through [`crate::lists::exfil_hosts`].
 
+use std::path::Path;
+
+use super::domain::SandboxData;
+use super::json::Json;
 use crate::policy::tier::Tier;
 
 /// The rule-set version this engine ships. Bump whenever a tier's generated block changes in a
@@ -26,35 +33,173 @@ use crate::policy::tier::Tier;
 ///   the project root is added absolute ([`MachineInputs::project_root`]) beside `"."` in
 ///   `allowWrite` and High's `allowRead`: relative entries anchor at the session's working
 ///   directory, not the repository root.
-pub const RULE_SET_VERSION: u32 = 2;
+/// - 3: High sets `sandbox.failIfUnavailable`, the Solana carve-outs come from data, the logins of the cloud
+///   CLIs are closed from Medium on, package managers reach their stores, Node uses the sandbox's network
+///   ([`NODE_PROXY`]), on Linux and WSL2 cargo and git find nothing in their way ([`SB_CARGO_PARTS`],
+///   `PROTECTED`), on a Mac programs see file changes ([`FILE_WATCHER`]), and at Relaxed daily commands that
+///   can't work inside are let out or helped ([`excluded_at_relaxed`], [`OPEN_HOSTS`], [`OPENING_SCALARS`]).
+pub const RULE_SET_VERSION: u32 = 3;
 
 /// Entries an earlier rule set wrote that no tier writes now, per list: still owned, so a
-/// record naming one removes it on the next apply.
-const RETIRED: &[(&str, &str)] = &[("sandbox.filesystem.allowWrite", ".git")];
+/// record naming one removes it on the next apply. A Mac still has [`SB_CARGO`].
+const RETIRED: &[(&str, &str)] = &[
+    ("sandbox.filesystem.allowWrite", ".git"),
+    ("sandbox.filesystem.allowWrite", "~/.cargo"),
+    ("sandbox.filesystem.allowWrite", "~/.avm"),
+    ("sandbox.filesystem.allowWrite", "~/.local/share/solana"),
+];
+
+/// The entries an earlier rule set wrote into the list `path` and no tier writes now, on some system at least.
+pub fn retired(path: &str) -> impl Iterator<Item = &'static str> + '_ {
+    RETIRED
+        .iter()
+        .filter(move |(p, _)| *p == path)
+        .map(|(_, entry)| *entry)
+}
 
 /// `DENY_BASH_C` (l.1032–1034), written at High only (the kit: Medium and High, l.1747): a
 /// skill's set-up line reaches Claude Code's permission rules only, never a hook.
 pub const DENY_BASH_C: &[&str] = &["Bash(bash -c *)"];
 
-/// `EXCLUDED_COMMANDS` (l.1393–1402), Relaxed and up (l.1777). Each entry is a hole kept for
-/// shippability: git/gh cannot authenticate inside the sandbox, `surfpool` cannot run in it.
+/// The generic part of `EXCLUDED_COMMANDS` (l.1393–1402), Relaxed and up (l.1777): git and gh
+/// cannot authenticate inside the sandbox. This engine's own commands that use the state it keeps
+/// under `~/.claude` cannot write it there (a request for a grant, say), nor read it at High. Each is
+/// named, since others read or run what the project holds.
 pub const EXCLUDED_COMMANDS: &[&str] = &[
-    "surfpool *",
-    "anchor test*",
     "git push *",
     "git pull *",
     "git fetch *",
     "gh pr *",
     "gh run *",
     "gh issue *",
+    "safe-ai-skill allow *",
+    "safe-ai-skill tier *",
+    "safe-ai-skill firewall *",
+    "safe-ai-skill session *",
+    "safe-ai-skill status",
+    "safe-ai-skill doctor",
 ];
 
-/// `SB_CREDENTIALS` (l.1467–1481).
+/// The daily commands that can't work inside, and no form of them that can ([`excluded_at_relaxed`]).
+const DAILY: &[&str] = &[
+    // The socket of the daemon is closed.
+    "docker *",
+    "docker-compose *",
+    // They write `.git/config`, `.git/hooks`, `.git/worktrees` or `.gitmodules`, which Claude Code's sandbox protects.
+    "git branch -m *",
+    "git branch -M *",
+    "git branch -u *",
+    "git branch --set-upstream-to*",
+    "git clone *",
+    "git config *",
+    "git init *",
+    "git remote *",
+    "git submodule add *",
+    "git submodule init *",
+    "git submodule sync *",
+    "git submodule update *",
+    "git worktree add *",
+    "git worktree move *",
+    "git worktree prune *",
+    "git worktree remove *",
+    // They log in with what is closed inside: an SSH key, the keychain, `~/.aws`, or a login they have to renew.
+    "git ls-remote *",
+    "gh *",
+    "aws *",
+    "az *",
+    "gcloud *",
+    "terraform *",
+    "kubectl *",
+    "helm *",
+    "ssh *",
+    "scp *",
+    "sftp *",
+    // To or from a host: `host:/srv`, `host:www/`.
+    "rsync *:*/*",
+    // As `expo` below.
+    "npx create-expo-app*",
+    // They install programs for the user, into folders that are closed ([`SB_ON_THE_PATH`]).
+    "brew *",
+    "cargo install *",
+    "cargo uninstall *",
+    "cargo binstall *",
+    "rustup self *",
+    "rustup update *",
+    // Inside they see and reach only what the same command has started. `lsof` says nothing then, as if a port were
+    // free.
+    "ps *",
+    "pgrep *",
+    "top *",
+    "lsof *",
+    "netstat *",
+    "kill *",
+    "killall *",
+    "pkill *",
+];
+
+/// The same for tools that a project brings along, and [`RUNNERS`] start.
+///
+/// - `playwright`: no browser starts inside, and the download of one ends at a host that takes anybody's files.
+/// - The others write, whenever they start, into the folder that holds the user's login.
+const PROJECT_TOOLS: &[&str] = &["playwright", "expo", "vercel", "wrangler"];
+
+/// What stands before one of [`PROJECT_TOOLS`].
+const RUNNERS: &[&str] = &["", "npx ", "pnpm ", "pnpm exec ", "yarn ", "bunx "];
+
+/// What runs outside the sandbox at Relaxed besides [`EXCLUDED_COMMANDS`]. It goes through Claude Code's permissions
+/// like any command, which lets a line out only when entries cover every command in it.
+pub fn excluded_at_relaxed() -> Vec<String> {
+    let started = |tool| {
+        RUNNERS
+            .iter()
+            .map(move |runner| format!("{runner}{tool} *"))
+    };
+    let daily = DAILY.iter().map(|c| (*c).to_string());
+    daily
+        .chain(PROJECT_TOOLS.iter().flat_map(started))
+        .collect()
+}
+
+/// The service that tells a program on a Mac that a file has changed, at every tier. Without it a dev server goes on
+/// with the old page or does not start, and `--watch` sees nothing. It gives names of files, not what is in them.
+pub const FILE_WATCHER: &str = "com.apple.FSEvents";
+
+/// The hosts a command reaches at Relaxed without a question, which nobody could answer in a headless run:
+/// - what an install of packages talks to, downloads included: npm, Yarn, PyPI, crates.io and Go's modules;
+/// - Google's fonts, which the build of a new Next.js project loads;
+/// - the components of shadcn/ui;
+/// - the Rust toolchain a project's `rust-toolchain.toml` names, which rustup loads at the first build (`anchor init`
+///   writes such a file) into `~/.rustup`, which is open;
+/// - GitHub, where a git dependency of cargo and the template of a new project come from. Its API host is one of
+///   them: github.com takes a push with a token that a script brings along, and npm's registry takes a package, so
+///   leaving it out would protect nothing.
+pub const OPEN_HOSTS: &[&str] = &[
+    "registry.npmjs.org",
+    "registry.yarnpkg.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+    "crates.io",
+    "index.crates.io",
+    "static.crates.io",
+    "proxy.golang.org",
+    "sum.golang.org",
+    "fonts.googleapis.com",
+    "fonts.gstatic.com",
+    "ui.shadcn.com",
+    "static.rust-lang.org",
+    "github.com",
+    "api.github.com",
+    "codeload.github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// `SB_CREDENTIALS` (l.1467–1481) without the Solana wallet.
 pub const SB_CREDENTIALS: &[&str] = &[
     "~/.ssh",
     "~/.gnupg",
     "~/.aws",
-    "~/.config/solana/id.json",
     "~/.claude/.credentials.json",
     "~/Library/Keychains",
     "/Library/Keychains",
@@ -65,9 +210,6 @@ pub const SB_CREDENTIALS: &[&str] = &[
     "~/.config/Bitwarden",
     "~/.config/keepassxc",
 ];
-
-/// Entries the shared contract forbids in `denyRead` (`credentials.list`, `sb=never`).
-const NEVER_DENY_READ: &[&str] = &["~/.config/solana/id.json"];
 
 /// `SB_HOST_CREDENTIALS` (l.1483–1494).
 pub const SB_HOST_CREDENTIALS: &[&str] = &[
@@ -81,6 +223,17 @@ pub const SB_HOST_CREDENTIALS: &[&str] = &[
     "~/.kube/config",
     "~/.pypirc",
     "~/.gem/credentials",
+];
+
+/// The logins of the cloud and infrastructure CLIs, closed from Medium on as the shared list has it. At
+/// Relaxed there is no rule about them, so a folder the user opens for writing is open.
+pub const SB_CLOUD_LOGINS: &[&str] = &[
+    "~/.azure",
+    "~/.config/doctl",
+    "~/.config/gcloud",
+    "~/.config/helm",
+    "~/.terraform.d/credentials.tfrc.json",
+    "~/.vault-token",
 ];
 
 /// `SB_BROWSER_STORES` (l.1496–1519).
@@ -130,6 +283,21 @@ pub const SB_PERSISTENCE: &[&str] = &[
     "~/.config/autostart",
 ];
 
+/// What puts programs on the `PATH`: the folder cargo installs into, what a shell reads at its start to find it, and
+/// the lists of what is installed there, without which `cargo install` ends before it compiles.
+///
+/// `git push`, `gh` and others leave the sandbox by themselves. A program that a command inside had put before them on
+/// the `PATH` would run outside in their place. The kit opens the whole of `~/.cargo`, and a closed name counts there too.
+pub const SB_ON_THE_PATH: &[&str] = &[
+    "~/.cargo/bin",
+    "~/.cargo/env",
+    "~/.cargo/env.fish",
+    "~/.cargo/env.nu",
+    "~/.cargo/env.tcsh",
+    "~/.cargo/.crates.toml",
+    "~/.cargo/.crates2.json",
+];
+
 /// `SB_HISTORY` (l.1541–1552).
 pub const SB_HISTORY: &[&str] = &[
     "~/.zsh_history",
@@ -151,24 +319,106 @@ pub const SB_POLICY_FILES: &[&str] = &[
     "/Library/Application Support/ClaudeCode/managed-settings.json",
 ];
 
-/// `SB_TOOLCHAIN_WRITE` (l.1568–1579).
+/// What Claude Code's sandbox keeps commands from writing in the folder a session starts in, besides
+/// [`PROTECTED_ABOVE`]. On Linux and WSL2 it holds the place of a name the project lacks for as long as a command runs,
+/// and what it puts there is a device to the command: `git status` lists it, and `git add -A` stops at the first
+/// (<https://github.com/anthropics/claude-code/issues/78419>). Where another closed path lies beneath the name, it puts
+/// an empty folder there instead, and git passes over that. So [`folders_in_place`] closes one beneath each.
+const PROTECTED: &[&str] = &[
+    ".bash_profile",
+    ".bashrc",
+    ".gitconfig",
+    ".gitmodules",
+    ".idea",
+    ".profile",
+    ".ripgreprc",
+    ".vscode",
+    ".zprofile",
+    ".zshrc",
+];
+
+/// What it keeps them from writing in the folders above that one too. `.claude/settings.json` is left out: Claude Code
+/// takes the end of a folder there for a deletion of the shared settings, after every command.
+const PROTECTED_ABOVE: &[&str] = &[
+    ".mcp.json",
+    ".claude/agents",
+    ".claude/commands",
+    ".claude/hooks",
+    ".claude/launch.json",
+    ".claude/loop.md",
+    ".claude/output-styles",
+    ".claude/routines",
+    ".claude/scheduled_tasks.json",
+    ".claude/skills",
+    ".claude/workflows",
+];
+
+/// The paths beneath the names above, for the session's folder and for the project's root. They close nothing that
+/// isn't closed already. Two levels down, so that even in a folder Claude Code doesn't protect a folder is put.
+fn folders_in_place(root: Option<&str>) -> Vec<String> {
+    let here = PROTECTED.iter().chain(PROTECTED_ABOVE);
+    let above = root.into_iter().flat_map(|root| {
+        let names = PROTECTED_ABOVE.iter();
+        names.map(move |name| format!("{root}/{name}/empty/folder"))
+    });
+    here.map(|name| format!("./{name}/empty/folder"))
+        .chain(above)
+        .collect()
+}
+
+/// cargo's folder on a Mac, as the kit has it. Its configuration, its logins and the programs it installs are closed by
+/// name.
+pub const SB_CARGO: &[&str] = &["~/.cargo"];
+
+/// The parts of it that a build writes, for Linux and WSL2. There the sandbox puts a device over a closed file that
+/// doesn't exist, where the folder is open, and no cargo command starts with one in place of `config.toml`. What
+/// `cargo install` writes stays closed.
+pub const SB_CARGO_PARTS: &[&str] = &[
+    "~/.cargo/registry",
+    "~/.cargo/git",
+    "~/.cargo/.package-cache",
+    "~/.cargo/.package-cache-mutate",
+];
+
+/// `SB_TOOLCHAIN_WRITE` (l.1568–1579), the generic toolchains, and what the kit leaves out: where package
+/// managers keep what they download, without the programs they install. cargo's comes before them ([`SB_CARGO`]).
+///
+/// - The caches of bun and Yarn 4.
+/// - pnpm's store. On macOS that takes its whole home, closed again by name ([`SB_PNPM_CLOSED`]): pnpm uses the
+///   store only when it can link a file right beside it. On Linux patterns don't work for writes.
+/// - The lock file `uvx` takes, and the file it keeps beside that one.
+/// - Go's modules and their checksums.
+/// - What `create-next-app` was last answered, on macOS and on Linux. It gives up when it can't write that.
 pub const SB_TOOLCHAIN_WRITE: &[&str] = &[
-    "~/.cargo",
     "~/.rustup",
     "~/.cache",
-    "~/.cache/solana",
-    "~/.local/share/solana",
-    "~/.avm",
     "~/.npm",
-    "~/.anchor",
-    "~/.config/solana",
     "~/Library/Caches",
+    "~/.bun/install/cache",
+    "~/.yarn/berry",
+    "~/Library/pnpm",
+    "~/.local/share/pnpm/store",
+    "~/.local/share/uv/tools/.lock",
+    "~/.local/share/uv/tools/.gitignore",
+    "~/go/pkg",
+    "~/Library/Preferences/create-next-app-nodejs",
+    "~/.config/create-next-app-nodejs",
+];
+
+/// What stays closed in pnpm's home on macOS: the programs it installs and, up to pnpm 10, their launchers,
+/// which are on the `PATH`. That is every name that starts neither with `sto`, as the store does, nor with `_`,
+/// as pnpm's temporary files do. Letter case does not count.
+pub const SB_PNPM_CLOSED: &[&str] = &[
+    "~/Library/pnpm/[.+0-9@a-rt-z-]*",
+    "~/Library/pnpm/s[.+0-9_a-su-z-]*",
+    "~/Library/pnpm/st[.+0-9_a-np-z-]*",
 ];
 
 /// `SB_TEMP` (l.1584): absolute only, since a project-settings entry resolves against the root.
 pub const SB_TEMP: &[&str] = &["/tmp", "/private/tmp", "/var/folders"];
 
-/// `SB_TOOLCHAIN_READ` (l.1595–1630): each root in a glob-free and a `/**` spelling.
+/// `SB_TOOLCHAIN_READ` (l.1595–1630), the generic toolchains: each root in a glob-free and a
+/// `/**` spelling.
 pub const SB_TOOLCHAIN_READ: &[&str] = &[
     "~/.cargo/registry",
     "~/.cargo/registry/**",
@@ -179,12 +429,6 @@ pub const SB_TOOLCHAIN_READ: &[&str] = &[
     "~/.cargo/env",
     "~/.rustup",
     "~/.rustup/**",
-    "~/.cache/solana",
-    "~/.cache/solana/**",
-    "~/.local/share/solana",
-    "~/.local/share/solana/**",
-    "~/.avm",
-    "~/.avm/**",
     "~/.npm",
     "~/.npm/**",
     "~/.nvm",
@@ -193,15 +437,15 @@ pub const SB_TOOLCHAIN_READ: &[&str] = &[
     "~/.bun/**",
     "~/.local/share/pnpm",
     "~/.local/share/pnpm/**",
-    "~/.anchor",
-    "~/.anchor/**",
+    "~/Library/pnpm",
+    "~/Library/pnpm/**",
+    "~/.yarn/berry",
+    "~/.yarn/berry/**",
     "~/Library/Caches",
     "~/Library/Caches/**",
-    "~/.config/solana/cli",
-    "~/.config/solana/cli/**",
 ];
 
-/// The Medium `denyRead` extras (l.1851–1858) minus `~/.config/solana/*.json` (module docs).
+/// The Medium `denyRead` extras (l.1851–1858) minus the Solana ones (module docs).
 pub const MEDIUM_DENY_READ_EXTRA: &[&str] =
     &["~/.claude/projects/**/*.jsonl", "~/.claude/history.jsonl"];
 
@@ -212,6 +456,9 @@ pub const HIGH_FENCE: &[&str] = &["~/"];
 pub const LISTS: &[&str] = &[
     "permissions.deny",
     "sandbox.excludedCommands",
+    "sandbox.network.allowedDomains",
+    "sandbox.network.allowMachLookup",
+    "sandbox.network.allowUnixSockets",
     "sandbox.network.deniedDomains",
     "sandbox.filesystem.denyRead",
     "sandbox.filesystem.allowRead",
@@ -219,19 +466,69 @@ pub const LISTS: &[&str] = &[
     "sandbox.filesystem.allowWrite",
 ];
 
-/// The scalar settings this writer manages. Each is only ever written `true`.
-pub const SCALARS: &[&str] = &[
-    "sandbox.enabled",
-    "sandbox.network.allowLocalBinding",
-    "permissions.blockReadsOutsideWorkingDirectories",
+/// The [`LISTS`] whose entries restrict; the entries of the others are carve-outs.
+pub const RESTRICTING_LISTS: &[&str] = &[
+    "permissions.deny",
+    "sandbox.network.deniedDomains",
+    "sandbox.filesystem.denyRead",
+    "sandbox.filesystem.denyWrite",
 ];
+
+/// Tells Node to go through the proxy that the sandbox hands to every command, as other programs do by themselves.
+/// Node 22.21, 24.5 and later know it. Without it `fetch` and `https` reach no host at all.
+pub const NODE_PROXY: &str = "env.NODE_USE_ENV_PROXY";
+
+/// The switch that turns Claude Code's sandbox on.
+pub const ENABLED: &str = "sandbox.enabled";
+
+/// The scalar settings this writer manages. Each is only ever written with one value ([`scalar_value`]).
+pub const SCALARS: &[&str] = &[
+    ENABLED,
+    "sandbox.network.allowLocalBinding",
+    "sandbox.enableWeakerNetworkIsolation",
+    "sandbox.failIfUnavailable",
+    "permissions.blockReadsOutsideWorkingDirectories",
+    NODE_PROXY,
+];
+
+/// The ones of [`SCALARS`] that restrict nothing: any other value is the user's to choose.
+///
+/// - Local servers have to bind.
+/// - On a Mac, programs written in Go check a certificate through the system's trust service.
+/// - [`NODE_PROXY`].
+pub const OPENING_SCALARS: &[&str] = &[
+    "sandbox.network.allowLocalBinding",
+    "sandbox.enableWeakerNetworkIsolation",
+    NODE_PROXY,
+];
+
+/// What the block writes for the scalar `path`: `true`, and the text `1` for the variable.
+pub fn scalar_value(path: &str) -> Json {
+    match path {
+        NODE_PROXY => Json::Str("1".to_string()),
+        _ => Json::Bool(true),
+    }
+}
+
+/// Whether `doc` holds the scalar `path` as the block writes it.
+pub fn holds_scalar(doc: &Json, path: &str) -> bool {
+    doc.at(path) == Some(&scalar_value(path))
+}
+
+/// The scalar `path` with its value, as messages show it.
+pub fn shown_scalar(path: &str) -> String {
+    match path {
+        NODE_PROXY => format!("{path}: \"1\""),
+        _ => format!("{path}: true"),
+    }
+}
 
 /// What one tier generates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     /// `(list path, entries)` for each of [`LISTS`], in that order.
     pub lists: Vec<(&'static str, Vec<String>)>,
-    /// The [`SCALARS`] this tier sets `true`; the rest it leaves unset.
+    /// The [`SCALARS`] this tier sets; the rest it leaves unset.
     pub scalars: Vec<&'static str>,
 }
 
@@ -249,15 +546,71 @@ impl Block {
 /// Machine-specific inputs to a block.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MachineInputs {
-    /// The git common dir's real path when it lies outside the project (a linked worktree).
-    pub git_common_outside: Option<String>,
-    /// The repository's `.git` directory, absolute (a relative sandbox path anchors at the
+    /// The git directory of the checkout, absolute (a relative sandbox path anchors at the
     /// session's working directory, which may be a subdirectory of the repository).
     pub git_dir: Option<String>,
     /// The directory holding the settings file (the repository root), absolute. `"."` stays
     /// beside it: it is the session's own working directory, which for a linked worktree
     /// outside the main checkout is not under this root.
     pub project_root: Option<String>,
+    /// The domain carve-outs in force ([`super::domain`]).
+    pub domain: SandboxData,
+    /// Whether Claude Code has a sandbox for this OS ([`crate::sandbox::os_has_sandbox`]).
+    pub sandbox_os: bool,
+    /// Whether this is a Mac.
+    pub macos: bool,
+    /// Claude Code's temp folder ([`super::claude_temp`]). On a Mac it is open to Unix sockets at Relaxed: `tsx`
+    /// puts the one it talks to itself over there, also behind `npm run dev`.
+    pub claude_temp: Option<String>,
+}
+
+/// The paths no tier lets a sandboxed command write: credentials, host tokens, browser stores,
+/// persistence files, histories and Claude Code's settings files. No domain carve-out may
+/// cover one of them.
+pub fn protected_paths() -> impl Iterator<Item = &'static str> {
+    [
+        SB_CREDENTIALS,
+        SB_HOST_CREDENTIALS,
+        SB_BROWSER_STORES,
+        SB_PERSISTENCE,
+        SB_ON_THE_PATH,
+        SB_HISTORY,
+        SB_POLICY_FILES,
+    ]
+    .into_iter()
+    .flatten()
+    .copied()
+}
+
+/// The credential stores some tier closes to sandboxed reads: what no read carve-out may open.
+pub fn protected_reads() -> impl Iterator<Item = &'static str> {
+    [
+        SB_CREDENTIALS,
+        SB_HOST_CREDENTIALS,
+        SB_CLOUD_LOGINS,
+        SB_BROWSER_STORES,
+        SB_HISTORY,
+    ]
+    .into_iter()
+    .flatten()
+    .copied()
+}
+
+/// The credential stores of [`protected_reads`] that `tier` closes to sandboxed reads: all of them from
+/// Medium on, and at Relaxed all but the host credentials and the cloud CLIs' logins.
+pub fn closed_reads(tier: Tier) -> Vec<&'static str> {
+    let lists: &[&[&'static str]] = match tier {
+        Tier::Off => &[],
+        Tier::Relaxed => &[SB_CREDENTIALS, SB_BROWSER_STORES, SB_HISTORY],
+        Tier::Medium | Tier::High => &[
+            SB_CREDENTIALS,
+            SB_HOST_CREDENTIALS,
+            SB_CLOUD_LOGINS,
+            SB_BROWSER_STORES,
+            SB_HISTORY,
+        ],
+    };
+    lists.iter().flat_map(|list| list.iter().copied()).collect()
 }
 
 /// The index of `path` in [`LISTS`] (and so in [`Block::lists`]).
@@ -265,16 +618,17 @@ fn idx(path: &str) -> usize {
     LISTS.iter().position(|p| *p == path).unwrap_or(0)
 }
 
-fn push_all(out: &mut Vec<String>, items: &[&str]) {
-    for item in items {
+fn push_all<S: AsRef<str>>(out: &mut Vec<String>, items: &[S]) {
+    for item in items.iter().map(AsRef::as_ref) {
         if !out.iter().any(|e| e == item) {
-            out.push((*item).to_string());
+            out.push(item.to_string());
         }
     }
 }
 
 /// The block for `tier` (kit `plan()`, l.1714–1879, within this writer's items). `domains` is
-/// the exfil host list for the tier ([`crate::lists::exfil_hosts`]).
+/// the exfil host list for the tier ([`crate::lists::exfil_hosts`]); the domain carve-outs of
+/// `machine` follow the generic entries of their list.
 pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
     let mut lists: Vec<(&'static str, Vec<String>)> =
         LISTS.iter().map(|p| (*p, Vec::new())).collect();
@@ -284,6 +638,7 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
             scalars: Vec::new(),
         };
     }
+    let relaxed = tier == Tier::Relaxed;
     let medium_up = tier >= Tier::Medium;
     let high = tier == Tier::High;
 
@@ -293,63 +648,98 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
         push_all(&mut lists[i].1, DENY_BASH_C);
     }
 
+    let domain = &machine.domain;
     let i = idx("sandbox.excludedCommands");
     push_all(&mut lists[i].1, EXCLUDED_COMMANDS);
+    if relaxed {
+        push_all(&mut lists[i].1, &excluded_at_relaxed());
+        let j = idx("sandbox.network.allowedDomains");
+        push_all(&mut lists[j].1, OPEN_HOSTS);
+        push_all(&mut lists[j].1, &domain.allow_domains);
+    }
+    if machine.macos {
+        let j = idx("sandbox.network.allowMachLookup");
+        push_all(&mut lists[j].1, &[FILE_WATCHER]);
+    }
+    if machine.macos && relaxed {
+        let j = idx("sandbox.network.allowUnixSockets");
+        push_all(&mut lists[j].1, machine.claude_temp.as_slice());
+    }
+    push_all(&mut lists[i].1, &domain.exclude_commands_at(tier));
+    if relaxed {
+        push_all(&mut lists[i].1, &domain.exclude_at_relaxed);
+    }
 
     let i = idx("sandbox.network.deniedDomains");
     push_all(&mut lists[i].1, domains);
+    push_all(&mut lists[i].1, &domain.deny_domains);
 
     let i = idx("sandbox.filesystem.denyWrite");
-    for group in [
-        SB_CREDENTIALS,
-        SB_HOST_CREDENTIALS,
-        SB_BROWSER_STORES,
-        SB_PERSISTENCE,
-        SB_HISTORY,
-        SB_POLICY_FILES,
-    ] {
-        push_all(&mut lists[i].1, group);
+    push_all(&mut lists[i].1, &protected_paths().collect::<Vec<_>>());
+    push_all(&mut lists[i].1, SB_PNPM_CLOSED);
+    if medium_up {
+        push_all(&mut lists[i].1, SB_CLOUD_LOGINS);
+    }
+    push_all(&mut lists[i].1, &domain.deny_write_at(tier));
+    if machine.sandbox_os && !machine.macos {
+        let in_place = folders_in_place(machine.project_root.as_deref());
+        push_all(&mut lists[i].1, &in_place);
     }
 
-    let root: Vec<&str> = machine.project_root.iter().map(String::as_str).collect();
     let i = idx("sandbox.filesystem.allowWrite");
     push_all(&mut lists[i].1, &["."]);
-    push_all(&mut lists[i].1, &root);
+    push_all(&mut lists[i].1, machine.project_root.as_slice());
     push_all(&mut lists[i].1, SB_TEMP);
+    let cargo = if machine.macos {
+        SB_CARGO
+    } else {
+        SB_CARGO_PARTS
+    };
+    push_all(&mut lists[i].1, cargo);
     push_all(&mut lists[i].1, SB_TOOLCHAIN_WRITE);
-    if let Some(git_dir) = &machine.git_dir {
-        push_all(&mut lists[i].1, &[git_dir.as_str()]);
-    }
-    if let Some(common) = &machine.git_common_outside {
-        push_all(&mut lists[i].1, &[common.as_str()]);
-    }
+    push_all(&mut lists[i].1, &domain.allow_write_at(tier));
+    push_all(&mut lists[i].1, machine.git_dir.as_slice());
 
     let i = idx("sandbox.filesystem.denyRead");
-    let creds: Vec<&str> = SB_CREDENTIALS
-        .iter()
-        .copied()
-        .filter(|e| !NEVER_DENY_READ.contains(e))
-        .collect();
-    push_all(&mut lists[i].1, &creds);
+    push_all(&mut lists[i].1, SB_CREDENTIALS);
     push_all(&mut lists[i].1, SB_BROWSER_STORES);
     push_all(&mut lists[i].1, SB_HISTORY);
     if medium_up {
         push_all(&mut lists[i].1, SB_HOST_CREDENTIALS);
+        push_all(&mut lists[i].1, SB_CLOUD_LOGINS);
         push_all(&mut lists[i].1, MEDIUM_DENY_READ_EXTRA);
     }
+    push_all(&mut lists[i].1, &domain.deny_read_at(tier));
     if high {
         push_all(&mut lists[i].1, HIGH_FENCE);
         let j = idx("sandbox.filesystem.allowRead");
         push_all(&mut lists[j].1, &["."]);
-        push_all(&mut lists[j].1, &root);
+        push_all(&mut lists[j].1, machine.project_root.as_slice());
         push_all(&mut lists[j].1, SB_TEMP);
         push_all(&mut lists[j].1, SB_TOOLCHAIN_READ);
+        push_all(&mut lists[j].1, &domain.allow_read_entries());
+        // A submodule's, say: the project root does not cover it.
+        let outside = |git: &&String| {
+            let root = machine.project_root.as_deref().unwrap_or_default();
+            !Path::new(git.as_str()).starts_with(root)
+        };
+        push_all(
+            &mut lists[j].1,
+            machine.git_dir.as_ref().filter(outside).as_slice(),
+        );
     }
 
     let mut scalars = vec!["sandbox.enabled", "sandbox.network.allowLocalBinding"];
+    if relaxed && machine.macos {
+        scalars.push("sandbox.enableWeakerNetworkIsolation");
+    }
     if high {
+        if machine.sandbox_os {
+            scalars.push("sandbox.failIfUnavailable");
+        }
         scalars.push("permissions.blockReadsOutsideWorkingDirectories");
     }
+    scalars.push(NODE_PROXY);
     Block { lists, scalars }
 }
 
@@ -364,9 +754,9 @@ pub fn emittable(path: &str, domains_high: &[&str], machine: &MachineInputs) -> 
             }
         }
     }
-    for (p, e) in RETIRED {
-        if *p == path && !out.iter().any(|o| o == e) {
-            out.push((*e).to_string());
+    for e in retired(path) {
+        if !out.iter().any(|o| o == e) {
+            out.push(e.to_string());
         }
     }
     out
@@ -375,6 +765,7 @@ pub fn emittable(path: &str, domains_high: &[&str], machine: &MachineInputs) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lists::SbTier;
 
     const D: &[&str] = &["webhook.site"];
 
@@ -386,8 +777,26 @@ mod tests {
     }
 
     #[test]
+    fn the_stores_a_tier_closes_are_in_its_block() {
+        let all: Vec<&str> = protected_reads().collect();
+        for tier in Tier::ALL {
+            let block = plan(tier, D, &MachineInputs::default());
+            let deny_read = block.list("sandbox.filesystem.denyRead");
+            let closed = closed_reads(tier);
+            for store in &all {
+                let is_closed = deny_read.iter().any(|d| d == store);
+                assert_eq!(closed.contains(store), is_closed, "{store} at {tier:?}");
+            }
+        }
+        assert_eq!(closed_reads(Tier::High), all);
+    }
+
+    #[test]
     fn tier_matrix() {
-        let m = MachineInputs::default();
+        let m = MachineInputs {
+            domain: super::super::domain::builtin().clone(),
+            ..MachineInputs::default()
+        };
         let r = plan(Tier::Relaxed, D, &m);
         let md = plan(Tier::Medium, D, &m);
         let h = plan(Tier::High, D, &m);
@@ -425,12 +834,426 @@ mod tests {
         }
     }
 
+    /// The shared list names the lowest tier whose sandbox keeps commands from each store.
+    #[test]
+    fn the_shared_credential_stores_are_closed_from_their_tier_on() {
+        let mut checked = 0;
+        for store in crate::lists::credentials().unwrap() {
+            let from = match store.sb {
+                SbTier::Relaxed => Tier::Relaxed,
+                SbTier::Medium => Tier::Medium,
+                SbTier::High => Tier::High,
+                SbTier::Never => continue,
+            };
+            // A store inside a browser's profile is closed with the profile.
+            if store.exception || store.glob.starts_with("**/") {
+                continue;
+            }
+            let path = store
+                .glob
+                .replace("${CLAUDE_CONFIG_DIR:-~/.claude}", "~/.claude");
+            let path = path.trim_end_matches('/');
+            for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+                let block = plan(tier, D, &MachineInputs::default());
+                let closed = |list: &str| block.list(list).iter().any(|e| e == path);
+                assert_eq!(
+                    closed("sandbox.filesystem.denyRead"),
+                    tier >= from,
+                    "{path} at {tier:?}"
+                );
+                if tier >= from {
+                    assert!(closed("sandbox.filesystem.denyWrite"), "{path} at {tier:?}");
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 40, "{checked}");
+    }
+
+    /// Whether a sandbox pattern that is one name long fits `name`. A set has characters and ranges, and can't
+    /// be negated.
+    fn fits(pattern: &str, name: &str) -> bool {
+        let (Some(p), Some(n)) = (pattern.chars().next(), name.chars().next()) else {
+            return pattern.is_empty() && name.is_empty() || pattern == "*";
+        };
+        let rest = &name[n.len_utf8()..];
+        if pattern == "*" {
+            return true;
+        }
+        let Some((set, after)) = pattern.strip_prefix('[').and_then(|p| p.split_once(']')) else {
+            return p == n && fits(&pattern[p.len_utf8()..], rest);
+        };
+        let set: Vec<char> = set.chars().collect();
+        let mut at = 0;
+        let mut is_member = false;
+        while let Some(from) = set.get(at) {
+            let to = set.get(at + 2).filter(|_| set[at + 1] == '-');
+            is_member |= (*from..=*to.unwrap_or(from)).contains(&n);
+            at += if to.is_some() { 3 } else { 1 };
+        }
+        is_member && fits(after, rest)
+    }
+
+    /// A package manager that can't write what it keeps in the user's home refuses a project that was installed
+    /// from there. The programs it has installed for the user run outside the sandbox.
+    #[test]
+    fn package_managers_reach_their_stores_but_no_installed_program() {
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let block = plan(tier, D, &MachineInputs::default());
+            let list = |name: &str| block.list(&format!("sandbox.filesystem.{name}"));
+            let has = |name: &str, path: &str| list(name).iter().any(|entry| entry == path);
+            for store in [
+                "~/.npm",
+                "~/.bun/install/cache",
+                "~/.yarn/berry",
+                "~/Library/pnpm",
+                "~/.local/share/pnpm/store",
+                "~/.local/share/uv/tools/.lock",
+            ] {
+                assert!(has("allowWrite", store), "{store} at {tier:?}");
+            }
+            for store in [
+                "~/.npm",
+                "~/.yarn/berry",
+                "~/Library/pnpm",
+                "~/.local/share/pnpm",
+            ] {
+                let is_open = has("allowRead", store) && has("allowRead", &format!("{store}/**"));
+                assert_eq!(is_open, tier == Tier::High, "{store} at {tier:?}");
+            }
+            let is_closed = |name: &str| {
+                let in_pnpm = list("denyWrite")
+                    .iter()
+                    .filter_map(|e| e.strip_prefix("~/Library/pnpm/"));
+                // Letter case does not count for the sandbox.
+                in_pnpm
+                    .into_iter()
+                    .any(|pattern| fits(pattern, &name.to_lowercase()))
+            };
+            for name in [
+                ".tools", "bin", "global", "vercel", "serve", "stripe", "git", "sh", "SH", "ssh",
+                "stat", "7z", "@x", "+x", "-x",
+            ] {
+                assert!(is_closed(name), "{name} at {tier:?}");
+            }
+            for name in ["store", "_tmp_52_a1b2"] {
+                assert!(!is_closed(name), "{name} at {tier:?}");
+            }
+        }
+    }
+
+    /// On Linux and WSL2 the sandbox puts a device over a closed file that doesn't exist, where the folder is open. A
+    /// program that looks for the file then can't go on: no cargo command starts with one in place of `config.toml`.
+    #[test]
+    fn on_linux_no_closed_file_lies_in_an_open_folder() {
+        let m = MachineInputs {
+            domain: super::super::domain::builtin().clone(),
+            ..MachineInputs::default()
+        };
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let block = plan(tier, D, &m);
+            let open = block.list("sandbox.filesystem.allowWrite");
+            let in_open = |closed: &&String| {
+                open.iter().any(|o| {
+                    o.starts_with("~/") && closed.as_str() != o && Path::new(closed).starts_with(o)
+                })
+            };
+            let closed = block.list("sandbox.filesystem.denyWrite").iter();
+            let found: Vec<&String> = closed
+                .filter(|e| !e.starts_with("~/Library/"))
+                .filter(in_open)
+                .collect();
+            // Who looks for the wallet needs it, and says so without it as well. Solana's installer runs outside.
+            let without_trouble = [
+                "~/.config/solana/id.json",
+                "~/.config/solana/install/config.yml",
+            ];
+            assert_eq!(found, without_trouble, "{tier:?}");
+        }
+    }
+
+    /// On Linux and WSL2 the sandbox holds the place of a protected name that the project lacks, and git stops at what it
+    /// holds it with, unless that is a folder.
+    #[test]
+    fn git_passes_over_the_names_the_sandbox_protects() {
+        let closed = |tier, sandbox_os, macos| {
+            let m = MachineInputs {
+                project_root: Some("/repo".into()),
+                sandbox_os,
+                macos,
+                ..MachineInputs::default()
+            };
+            let block = plan(tier, D, &m);
+            let added = |e: &&String| e.ends_with("/empty/folder");
+            let list = block.list("sandbox.filesystem.denyWrite").iter();
+            list.filter(added).cloned().collect::<Vec<_>>()
+        };
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let on_linux = closed(tier, true, false);
+            let has = |entry: &str| on_linux.iter().any(|e| e == entry);
+            for name in [
+                ".bashrc",
+                ".gitmodules",
+                ".vscode",
+                ".mcp.json",
+                ".claude/agents",
+                ".claude/loop.md",
+            ] {
+                assert!(has(&format!("./{name}/empty/folder")), "{name} at {tier:?}");
+            }
+            // Claude Code protects its own files above the session's folder as well.
+            assert!(has("/repo/.mcp.json/empty/folder"));
+            assert!(has("/repo/.claude/workflows/empty/folder"));
+            assert!(!has("/repo/.bashrc/empty/folder"));
+            // It would take the folder for a change of the settings, after every command.
+            assert!(!on_linux.iter().any(|e| e.contains("settings")));
+            assert_eq!(closed(tier, true, true), [""; 0], "a Mac makes none");
+            assert_eq!(closed(tier, false, false), [""; 0], "no sandbox, no names");
+        }
+        assert_eq!(closed(Tier::Off, true, false), [""; 0]);
+    }
+
+    #[test]
+    fn cargo_reaches_its_downloads_on_every_system() {
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let writes = |macos| {
+                let m = MachineInputs {
+                    macos,
+                    ..MachineInputs::default()
+                };
+                let block = plan(tier, D, &m);
+                let of_cargo = |e: &&String| e.starts_with("~/.cargo");
+                let list = block.list("sandbox.filesystem.allowWrite").iter();
+                list.filter(of_cargo).cloned().collect::<Vec<_>>()
+            };
+            assert_eq!(writes(true), ["~/.cargo"], "{tier:?}");
+            let by_name = writes(false);
+            for folder in ["~/.cargo/registry", "~/.cargo/git"] {
+                assert!(by_name.iter().any(|e| e == folder), "{folder} at {tier:?}");
+            }
+            // It is on the `PATH`.
+            assert!(!by_name.iter().any(|e| e.starts_with("~/.cargo/bin")));
+        }
+        // An older block has the whole folder, on Linux too.
+        for macos in [true, false] {
+            let m = MachineInputs {
+                macos,
+                ..MachineInputs::default()
+            };
+            let known = emittable("sandbox.filesystem.allowWrite", D, &m);
+            assert_eq!(known.iter().filter(|e| *e == "~/.cargo").count(), 1);
+        }
+    }
+
+    /// `git push` and others leave by themselves, so a program that a command inside could put before `git` on the `PATH`
+    /// would run outside. The installers that need these places leave at Relaxed.
+    #[test]
+    fn what_puts_programs_on_the_path_is_closed_at_every_tier() {
+        for (macos, tier) in [true, false]
+            .into_iter()
+            .flat_map(|m| [Tier::Relaxed, Tier::Medium, Tier::High].map(|t| (m, t)))
+        {
+            let m = MachineInputs {
+                domain: super::super::domain::builtin().clone(),
+                macos,
+                ..MachineInputs::default()
+            };
+            let block = plan(tier, D, &m);
+            let has = |list: &str, entry: &str| block.list(list).iter().any(|e| e == entry);
+            for path in [
+                "~/.cargo/bin",
+                "~/.cargo/env",
+                "~/.cargo/env.fish",
+                "~/.cargo/.crates.toml",
+                "~/.avm/bin",
+                "~/.local/share/solana/install",
+                "~/.config/solana/install/config.yml",
+            ] {
+                assert!(
+                    has("sandbox.filesystem.denyWrite", path),
+                    "{path} at {tier:?}"
+                );
+            }
+            for path in ["~/.avm", "~/.local/share/solana"] {
+                assert!(
+                    !has("sandbox.filesystem.allowWrite", path),
+                    "{path} at {tier:?}"
+                );
+            }
+            for command in [
+                "cargo install *",
+                "cargo uninstall *",
+                "rustup update *",
+                "avm *",
+                "agave-install *",
+                "solana-install *",
+            ] {
+                let leaves = has("sandbox.excludedCommands", command);
+                assert_eq!(leaves, tier == Tier::Relaxed, "{command} at {tier:?}");
+            }
+        }
+        // An older block has both folders open.
+        let known = emittable(
+            "sandbox.filesystem.allowWrite",
+            D,
+            &MachineInputs::default(),
+        );
+        for path in ["~/.avm", "~/.local/share/solana"] {
+            assert!(known.iter().any(|e| e == path), "{path}");
+        }
+    }
+
+    /// What keeps daily commands working inside the sandbox, or lets them out of it, is for Relaxed alone.
+    #[test]
+    fn relaxed_lets_common_commands_work_and_higher_tiers_do_not() {
+        const COMMANDS: &str = "sandbox.excludedCommands";
+        const HOSTS: &str = "sandbox.network.allowedDomains";
+        for macos in [true, false] {
+            let m = MachineInputs {
+                domain: super::super::domain::builtin().clone(),
+                macos,
+                ..MachineInputs::default()
+            };
+            let relaxed = plan(Tier::Relaxed, D, &m);
+            let has = |list: &str, entry: &str| relaxed.list(list).iter().any(|e| e == entry);
+            for command in [
+                "docker *",
+                "docker-compose *",
+                "git clone *",
+                "git init *",
+                "git remote *",
+                "gh *",
+                "aws *",
+                "ssh *",
+                "npx playwright *",
+                "pnpm exec expo *",
+                "wrangler *",
+                "brew *",
+                "kubectl *",
+                "git worktree add *",
+                "git branch -M *",
+                "ps *",
+                "lsof *",
+                "kill *",
+                "anchor build *--verifiable*",
+                "solana-verify *",
+            ] {
+                assert!(has(COMMANDS, command), "{command}");
+            }
+            // Their other forms work inside, or run what they are given.
+            for command in [
+                "git *",
+                "git branch *",
+                "git worktree *",
+                "git submodule *",
+                "anchor build *",
+                "npx *",
+            ] {
+                assert!(!has(COMMANDS, command), "{command}");
+            }
+            for host in [
+                "registry.npmjs.org",
+                "pypi.org",
+                "static.crates.io",
+                "fonts.gstatic.com",
+                "github.com",
+                "api.github.com",
+                "static.rust-lang.org",
+            ] {
+                assert!(has(HOSTS, host), "{host}");
+            }
+            // A script that sends from inside can't be sure what became of it, and none of the plugin's gates reads it.
+            assert!(!relaxed.list(HOSTS).iter().any(|h| h.contains("solana")));
+            for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+                let denied = plan(tier, D, &m)
+                    .list("sandbox.network.deniedDomains")
+                    .to_vec();
+                for host in ["api.devnet.solana.com", "api.mainnet-beta.solana.com"] {
+                    assert!(denied.iter().any(|h| h == host), "{host} at {tier:?}");
+                }
+            }
+            let trust = "sandbox.enableWeakerNetworkIsolation";
+            assert_eq!(relaxed.scalars.contains(&trust), macos);
+            for tier in [Tier::Medium, Tier::High] {
+                let block = plan(tier, D, &m);
+                assert!(block.list(HOSTS).is_empty(), "{tier:?}");
+                let more = excluded_at_relaxed();
+                let alone =
+                    |c: &&String| more.contains(c) || m.domain.exclude_at_relaxed.contains(c);
+                assert_eq!(block.list(COMMANDS).iter().filter(alone).count(), 0);
+                assert!(!block.scalars.contains(&trust), "{tier:?}");
+            }
+        }
+    }
+
+    /// Without it no program sees that a file changed: a dev server goes on with the old page.
+    #[test]
+    fn a_mac_tells_of_file_changes_at_every_tier() {
+        const SERVICES: &str = "sandbox.network.allowMachLookup";
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let services = |macos| {
+                let m = MachineInputs {
+                    macos,
+                    ..MachineInputs::default()
+                };
+                plan(tier, D, &m).list(SERVICES).to_vec()
+            };
+            assert_eq!(services(true), [FILE_WATCHER], "{tier:?}");
+            assert!(services(false).is_empty(), "{tier:?}");
+        }
+    }
+
+    /// `tsx` talks to itself over a socket in the temp folder, which the sandbox closes on a Mac.
+    #[test]
+    fn a_mac_opens_claude_codes_temp_folder_to_sockets_at_relaxed() {
+        const SOCKETS: &str = "sandbox.network.allowUnixSockets";
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let sockets = |macos| {
+                let m = MachineInputs {
+                    macos,
+                    claude_temp: Some("/tmp/claude-501".into()),
+                    ..MachineInputs::default()
+                };
+                plan(tier, D, &m).list(SOCKETS).to_vec()
+            };
+            let open = sockets(true) == ["/tmp/claude-501"];
+            assert_eq!(open, tier == Tier::Relaxed, "{tier:?}");
+            assert!(sockets(false).is_empty(), "{tier:?}");
+        }
+    }
+
+    /// It opens no host: Node then goes where every other program in the sandbox goes.
+    #[test]
+    fn node_uses_the_sandbox_network_at_every_tier() {
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let block = plan(tier, D, &MachineInputs::default());
+            assert!(block.scalars.contains(&NODE_PROXY), "{tier:?}");
+        }
+    }
+
+    /// The guard calls what lets any command out of the sandbox a switch, whoever wrote it.
+    #[test]
+    fn no_entry_of_the_block_lets_any_command_out() {
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let m = MachineInputs {
+                domain: super::super::domain::builtin().clone(),
+                ..MachineInputs::default()
+            };
+            for command in plan(tier, D, &m).list("sandbox.excludedCommands") {
+                assert!(
+                    !super::super::domain::fits_any_command(command),
+                    "{command}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn repo_git_dir_is_absolute_and_relative_git_is_retired() {
         let m = MachineInputs {
-            git_common_outside: None,
             git_dir: Some("/repo/.git".into()),
             project_root: Some("/repo".into()),
+            ..MachineInputs::default()
         };
         let h = plan(Tier::High, D, &m);
         for list in [
@@ -449,15 +1272,29 @@ mod tests {
     }
 
     #[test]
-    fn git_common_dir_is_writable_when_outside() {
+    fn a_git_dir_outside_the_project_is_open_to_git() {
+        let git = "/outer/.git/modules/sub".to_string();
         let m = MachineInputs {
-            git_common_outside: Some("/repo/.git".into()),
-            git_dir: None,
-            project_root: None,
+            git_dir: Some(git.clone()),
+            project_root: Some("/outer/sub".into()),
+            ..MachineInputs::default()
         };
-        let b = plan(Tier::Relaxed, D, &m);
-        assert!(b
-            .list("sandbox.filesystem.allowWrite")
-            .contains(&"/repo/.git".to_string()));
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let b = plan(tier, D, &m);
+            assert!(b.list("sandbox.filesystem.allowWrite").contains(&git));
+            assert_eq!(
+                b.list("sandbox.filesystem.allowRead").contains(&git),
+                tier == Tier::High,
+                "{tier:?}"
+            );
+        }
+        let inside = MachineInputs {
+            git_dir: Some("/repo/.git".into()),
+            project_root: Some("/repo".into()),
+            ..MachineInputs::default()
+        };
+        let reads = plan(Tier::High, D, &inside);
+        let reads = reads.list("sandbox.filesystem.allowRead");
+        assert!(!reads.contains(&"/repo/.git".to_string()), "{reads:?}");
     }
 }

@@ -23,20 +23,21 @@
 //! - `read::decide_grep` → [`grep_root`] and, through `read::grep_exclusion`,
 //!   [`grep_exclusions`].
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::gate::Verdict;
-use crate::gates::secretpath;
+use crate::gates::secretpath::{self, Projects};
 use crate::lists::{self, Credential, Os, SbTier};
 
 /// Appended to a directory Grep's `glob`: env-class names, key files and the hard-deny trees
-/// (1.1.0 list). Template and schema files fall under `.env.*` too, so a directory Grep never
-/// searches `.env.example` or `.env.schema` (read them directly); re-including them would turn
-/// the glob list into a whitelist. The list's `**/…` records (wallet extension stores) are
-/// appended to it at run time ([`grep_exclusions`]).
+/// (1.1.0 list). Template and schema files fall under `.env.*` too; the read gate narrows that
+/// rule to leave the templates the policy keeps readable searchable ([`env_dot_exclusions`]).
+/// The list's `**/…` records (wallet extension stores) are appended to it at run time
+/// ([`grep_exclusions`]).
 const GREP_EXCLUDED: &[&str] = &[
     "**/.env",
     "**/.env.*",
@@ -54,8 +55,75 @@ const GREP_EXCLUDED: &[&str] = &[
     "**/.superstack/**",
     "**/.config/varlock/**",
     "**/.varlock/**",
-    "**/.claude/projects/**",
+    PROJECTS_EXCLUDED,
 ];
+
+/// The `**/.env.*` rule of a directory Grep with `templates` (exact names such as
+/// `.env.example`, lowercase letters after `.env.`) left out of it, as alternatives of the one
+/// negated group: their union is every `.env.<X>` spelling but those names. A positive glob
+/// cannot re-include them (one turns ripgrep's globs into a whitelist), so the rest is spelled
+/// out: the prefix with any capital, then, after `.env.`, every suffix that is not one of the
+/// names, through their prefix trie (a suffix that stops early, turns off it, or runs on past a
+/// name). Every letter sits in a one-letter bracket class, which the rewrite's case folding
+/// leaves alone, so the names match as written, as the allow-list does.
+pub fn env_dot_exclusions(templates: &[&str]) -> Vec<String> {
+    let words: Vec<&str> = templates
+        .iter()
+        .filter_map(|t| t.strip_prefix(".env."))
+        .filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase()))
+        .collect();
+    if words.is_empty() {
+        return vec!["**/.env.*".to_string()];
+    }
+    let spell = |s: &str| -> String { s.chars().map(|c| format!("[{c}]")).collect() };
+    let mut out = vec![
+        "**/.[E][nN][vV].*".to_string(),
+        "**/.[e][N][vV].*".to_string(),
+        "**/.[e][n][V].*".to_string(),
+    ];
+    let prefix = format!("**/.{}.", spell("env"));
+    // Depth-first over the prefixes of the names; `""` is the root.
+    let mut stack: Vec<String> = vec![String::new()];
+    while let Some(p) = stack.pop() {
+        let mut next: Vec<char> = words
+            .iter()
+            .filter_map(|w| w.strip_prefix(p.as_str()).and_then(|r| r.chars().next()))
+            .collect();
+        next.sort_unstable();
+        next.dedup();
+        let here = format!("{prefix}{}", spell(&p));
+        if !words.contains(&p.as_str()) {
+            // The suffix stops here without being a name.
+            out.push(here.clone());
+        }
+        if next.is_empty() {
+            // A name with nothing after it in the trie: a longer suffix is not that name.
+            out.push(format!("{here}?*"));
+        } else {
+            let others: String = next.iter().collect();
+            out.push(format!("{here}[!{others}]*"));
+            for c in next.iter().rev() {
+                stack.push(format!("{p}{c}"));
+            }
+        }
+    }
+    out
+}
+
+/// The Claude Code projects trees in [`GREP_EXCLUDED`]: left out for a root in a readable part
+/// of one ([`Projects::is_readable_part`]), whose paths would all match it.
+const PROJECTS_EXCLUDED: &str = "**/.claude/projects/**";
+
+/// Excluded from a Grep rooted in a session's saved tool output whatever the directory holds:
+/// a hook `systemMessage` Claude Code saves there, which is the user's ([`tool_output_exclusions`]).
+const SYSTEM_MESSAGE_EXCLUDED: &str = "**/*systemmessage*";
+
+/// The blanket exclusions for a saved tool output directory that cannot be listed: every name
+/// Claude Code saves there with a `-`, model-facing or not.
+const TOOL_OUTPUT_FALLBACK: &[&str] = &["**/hook-*", "**/*-*", SYSTEM_MESSAGE_EXCLUDED];
+
+/// Most entries of a saved tool output directory listed for its exclusions.
+const MAX_TOOL_OUTPUT_ENTRIES: usize = 4096;
 
 /// Where a glob is anchored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +180,42 @@ const ENV_STORES: &[(&str, &[&str])] = &[
     ("AZURE_CONFIG_DIR", &["/"]),
 ];
 
+thread_local! {
+    /// The policy's `secrets.key_material_extra_globs` ([`use_key_material_extra`]): as given,
+    /// and compiled.
+    static EXTRA: RefCell<(Vec<String>, Vec<Entry>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// Takes the policy's `secrets.key_material_extra_globs` as key material for this thread, matched
+/// with every `credentials.list` record ([`entries`]): Read, Grep roots and exclusions, MCP path
+/// arguments and Bash deny them at every tier. They are written in the list's dialect (`~/`, an
+/// absolute path, `**/`, a trailing `/` for a directory and everything below it), with `{a,b}`
+/// alternatives expanded; a glob without an anchor matches anywhere (`wallet-notes.txt` is
+/// `**/wallet-notes.txt`). Union only: a glob starting with `!` is no exception, it is ignored.
+/// The hook process calls this once its policy is loaded (`policy::load_runtime`).
+pub fn use_key_material_extra(globs: &[String]) {
+    EXTRA.with(|extra| {
+        let mut extra = extra.borrow_mut();
+        if extra.0 == globs {
+            return;
+        }
+        let compiled = globs
+            .iter()
+            .map(|glob| glob.trim())
+            .filter(|glob| !glob.is_empty() && !glob.starts_with('!'))
+            .flat_map(crate::gates::creddump::expand_braces)
+            .map(|glob| {
+                let anchored = glob.starts_with(['/', '~'])
+                    || glob.starts_with("**/")
+                    || glob.starts_with(CONFIG_DIR_PREFIX);
+                let glob = if anchored { glob } else { format!("**/{glob}") };
+                compile(false, Box::leak(glob.into_boxed_str()))
+            })
+            .collect();
+        *extra = (globs.to_vec(), compiled);
+    });
+}
+
 /// The compiled list and [`HOOK_STORES`], `None` when the embedded lists failed to parse.
 fn list_entries() -> Option<&'static [Entry]> {
     static COMPILED: OnceLock<Option<Vec<Entry>>> = OnceLock::new();
@@ -127,25 +231,31 @@ fn list_entries() -> Option<&'static [Entry]> {
         .as_deref()
 }
 
-/// [`list_entries`] plus the stores the environment moves ([`env_entries`]), rebuilt only when
-/// one of those variables changes.
+/// [`list_entries`] plus the stores the environment moves ([`env_entries`]) and the policy's
+/// extra key material ([`use_key_material_extra`]), rebuilt only when one of those changes.
 fn entries() -> Option<Arc<Vec<Entry>>> {
-    type Cache = Mutex<Option<(OsString, Arc<Vec<Entry>>)>>;
-    static CACHE: OnceLock<Cache> = OnceLock::new();
+    type Cache = RefCell<Option<(OsString, Vec<String>, Arc<Vec<Entry>>)>>;
+    thread_local! {
+        static CACHE: Cache = const { RefCell::new(None) };
+    }
     let base = list_entries()?;
     let key = env_key();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    let Ok(mut cache) = cache.lock() else {
-        return Some(Arc::new(with_env(base)));
-    };
-    if let Some((k, all)) = cache.as_ref() {
-        if *k == key {
-            return Some(Arc::clone(all));
-        }
-    }
-    let all = Arc::new(with_env(base));
-    *cache = Some((key, Arc::clone(&all)));
-    Some(all)
+    EXTRA.with(|extra| {
+        let extra = extra.borrow();
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some((k, globs, all)) = cache.as_ref() {
+                if *k == key && *globs == extra.0 {
+                    return Some(Arc::clone(all));
+                }
+            }
+            let mut all = with_env(base);
+            all.extend(extra.1.iter().cloned());
+            let all = Arc::new(all);
+            *cache = Some((key, extra.0.clone(), Arc::clone(&all)));
+            Some(all)
+        })
+    })
 }
 
 fn with_env(base: &[Entry]) -> Vec<Entry> {
@@ -413,7 +523,18 @@ fn pat_match(pat: &str, text: &str, classes: bool) -> bool {
 
 /// `*`/`?` of a list record against a literal path segment.
 fn seg_match(pat: &str, text: &str) -> bool {
-    pat_match(pat, text, false)
+    if pat.contains('?') {
+        return pat_match(pat, text, false);
+    }
+    match pat.split_once('*') {
+        None => pat == text,
+        Some((before, after)) if !after.contains('*') => {
+            text.len() >= before.len() + after.len()
+                && text.starts_with(before)
+                && text.ends_with(after)
+        }
+        Some(_) => pat_match(pat, text, false),
+    }
 }
 
 /// The literal text before the first and after the last wildcard of a segment.
@@ -471,9 +592,9 @@ fn canonical(path: &str) -> Option<String> {
     cache
         .entry(path.to_string())
         .or_insert_with(|| {
-            crate::localfs::canonicalize(path)
-                .ok()
-                .and_then(|p| p.to_str().map(str::to_string))
+            let real = crate::localfs::canonicalize(path).ok()?;
+            // The `?` of `\\?\C:\…` is no wildcard.
+            Some(crate::localfs::without_verbatim(real.to_str()?).into_owned())
         })
         .clone()
 }
@@ -563,8 +684,9 @@ pub fn is_credential_pattern(path: &Path) -> bool {
     })
 }
 
-/// The trees [`secretpath`] hard-denies by name anywhere (its `tree_class`), as patterns an
-/// unexpanded word is matched against.
+/// The trees [`secretpath`] hard-denies by name anywhere (its `tree_class` and projects trees),
+/// as patterns an unexpanded word is matched against. A pattern in a session's saved tool
+/// output counts too: it could name the hook output there.
 const PATTERN_TREES: &[&str] = &[
     "**/.config/solana/**",
     "**/.superstack/**",
@@ -581,7 +703,10 @@ fn check(path: &Path, globbing: bool, unexpanded: bool) -> bool {
     };
     let text = secretpath::normalize(&path.to_string_lossy(), None);
     let all_segs = segments(&text);
-    let roots = home_roots(false);
+    let roots = std::cell::OnceCell::new();
+    let roots = || roots.get_or_init(|| home_roots(false));
+    // A path without a wildcard has every plain segment of a record it matches.
+    let plain = !(globbing || unexpanded) || !all_segs.iter().any(|seg| has_wild(seg));
     // A home segment anywhere re-roots the rest under every concrete home.
     let mut candidates: Vec<(bool, Vec<String>)> = Vec::new();
     match all_segs.iter().position(|s| is_home_seg(s)) {
@@ -594,9 +719,14 @@ fn check(path: &Path, globbing: bool, unexpanded: bool) -> bool {
         }
         None => candidates.push((is_absolute(&text), all_segs)),
     }
-    let config = config_dirs();
+    let config = std::cell::OnceCell::new();
+    let config = || config.get_or_init(config_dirs);
     let hit = |entry: &Entry| {
         candidates.iter().any(|(abs, segs)| {
+            let mut needed = entry.segs.iter().filter(|seg| !has_wild(seg));
+            if plain && !needed.all(|seg| segs.contains(seg)) {
+                return false;
+            }
             let path: Vec<&str> = segs.iter().map(String::as_str).collect();
             let matches = |pat: &[String]| segs_match(pat, &path, entry.dir, globbing);
             match entry.root {
@@ -605,12 +735,15 @@ fn check(path: &Path, globbing: bool, unexpanded: bool) -> bool {
                 // wildcard word decides those.
                 Root::Anywhere => segs_match(&entry.segs, &path, entry.dir, unexpanded),
                 Root::Abs => *abs && matches(&entry.segs),
-                Root::Home => *abs && roots.iter().any(|root| matches(&joined(root, &entry.segs))),
+                Root::Home => {
+                    let mut roots = roots().iter();
+                    *abs && roots.any(|root| matches(&joined(root, &entry.segs)))
+                }
                 Root::ConfigDir => {
-                    *abs && roots
+                    *abs && roots()
                         .iter()
                         .map(|root| joined(root, &[".claude".to_string()]))
-                        .chain(config.iter().cloned())
+                        .chain(config().iter().cloned())
                         .any(|dir| matches(&joined(&dir, &entry.segs)))
                 }
             }
@@ -640,42 +773,115 @@ fn is_absolute(normalised: &str) -> bool {
     normalised.starts_with('/') || normalised.as_bytes().get(1) == Some(&b':')
 }
 
+/// What a recursive search or archive rooted at a directory would reach ([`reach`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// A credential store.
+    Store,
+    /// Claude Code's transcripts: anything in a projects tree but a regular file in a part the
+    /// agent may read.
+    Transcripts,
+    /// A safe-ai-skill data dir, which holds its state key.
+    DataDir,
+}
+
 /// Whether the directory `dir` (absolute, or home-relative with `~`) is at or above a
-/// credential store: a recursive search or archive rooted there would reach one.
+/// credential store: a recursive search or archive rooted there would reach one ([`reach`]).
 pub fn reaches_store(dir: &Path) -> bool {
+    reach(dir).is_some()
+}
+
+/// Most entries of a readable folder looked at, and how deep below it.
+const MAX_INSIDE: (usize, usize) = (10_000, 6);
+
+/// Whether a readable part of a projects tree in `dir` holds nothing that leads out of it, and no message
+/// for the user among the saved tool output.
+fn stays_inside(dir: &Path, place: Projects) -> bool {
+    let mut left = MAX_INSIDE.0;
+    let mut open = vec![(dir.to_path_buf(), 0)];
+    while let Some((dir, depth)) = open.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in entries {
+            let Some((entry, kind)) = entry
+                .ok()
+                .and_then(|e| e.file_type().ok().map(|kind| (e, kind)))
+            else {
+                return false;
+            };
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let readable = match place {
+                Projects::ToolOutput => kind.is_file() && secretpath::is_tool_output_name(&name),
+                Projects::OwnTranscripts if name.contains("systemmessage") => false,
+                _ => kind.is_file() || kind.is_dir(),
+            };
+            if !readable || left == 0 || (kind.is_dir() && depth == MAX_INSIDE.1) {
+                return false;
+            }
+            left -= 1;
+            if kind.is_dir() {
+                open.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    true
+}
+
+/// What a recursive search or archive rooted at `dir` (absolute, or home-relative with `~`)
+/// would reach, if anything it must not: a credential store at or below it, a safe-ai-skill
+/// data dir, or a Claude Code projects tree. Anything in a projects tree counts, except a regular
+/// file in a part the agent may read and a folder there that leads nowhere else
+/// ([`stays_inside`]).
+pub fn reach(dir: &Path) -> Option<Reach> {
     let Some(entries) = entries() else {
-        return true;
+        return Some(Reach::Store);
     };
     let homes = secretpath::homes_resolved();
     let text = dir.to_string_lossy();
     let real = canonical(&text);
     let claude_state = |d: &str| {
-        secretpath::data_dir_reach(d, &homes).is_some() || secretpath::is_transcript_tree(d, &homes)
+        if secretpath::data_dir_reach(d, &homes).is_some() {
+            return Some(Reach::DataDir);
+        }
+        let transcripts = match secretpath::projects_place(d, &homes) {
+            Projects::Outside => false,
+            place if place.is_readable_part() => {
+                let file =
+                    crate::localfs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_file());
+                // What a pattern matches is below the folder before it.
+                let pattern = d.split_inclusive('/').take_while(|part| !has_wild(part));
+                !file && !stays_inside(Path::new(&pattern.collect::<String>()), place)
+            }
+            _ => true,
+        };
+        transcripts.then_some(Reach::Transcripts)
     };
-    if claude_state(&text) || real.as_deref().is_some_and(claude_state) {
-        return true;
+    if let Some(reach) = claude_state(&text).or_else(|| real.as_deref().and_then(claude_state)) {
+        return Some(reach);
     }
-    let text = secretpath::normalize(&dir.to_string_lossy(), None);
-    let mut segs = segments(&text);
-    if let Some(i) = segs.iter().position(|s| is_home_seg(s)) {
-        // `~` itself: every concrete home is at or above its own stores.
-        return home_roots(true).iter().any(|root| {
-            let mut full = root.clone();
-            full.extend(segs[i + 1..].iter().cloned());
-            reaches_abs(&entries, &full)
-        });
-    }
-    if !is_absolute(&text) {
-        return false;
-    }
-    if reaches_abs(&entries, &segs) {
-        return true;
-    }
-    if let Some(real) = canonical(&dir.to_string_lossy()) {
-        segs = segments(&secretpath::normalize(&real, None));
-        return reaches_abs(&entries, &segs);
-    }
-    false
+    let store = || {
+        let text = secretpath::normalize(&dir.to_string_lossy(), None);
+        let segs = segments(&text);
+        if let Some(i) = segs.iter().position(|s| is_home_seg(s)) {
+            // `~` itself: every concrete home is at or above its own stores.
+            return home_roots(true).iter().any(|root| {
+                let mut full = root.clone();
+                full.extend(segs[i + 1..].iter().cloned());
+                reaches_abs(&entries, &full)
+            });
+        }
+        if !is_absolute(&text) {
+            return false;
+        }
+        if reaches_abs(&entries, &segs) {
+            return true;
+        }
+        canonical(&dir.to_string_lossy()).is_some_and(|real| {
+            reaches_abs(&entries, &segments(&secretpath::normalize(&real, None)))
+        })
+    };
+    store().then_some(Reach::Store)
 }
 
 fn reaches_abs(entries: &[Entry], dir: &[String]) -> bool {
@@ -823,7 +1029,28 @@ pub fn grep_exclusions(dir: &Path) -> Vec<String> {
 /// [`grep_exclusions`] for the canonical root `dir` that the Grep names as `given` (a symlink
 /// or another spelling): ripgrep prints paths under `given`.
 pub fn grep_exclusions_as(dir: &Path, given: &Path) -> Vec<String> {
-    let mut globs: Vec<String> = GREP_EXCLUDED.iter().map(|g| g.to_string()).collect();
+    let homes = secretpath::homes_resolved();
+    // A root on a network share that is not looked up is unknown: it may hold a home or a data
+    // dir, so it gets everything.
+    let foreign = crate::localfs::is_foreign(dir) || crate::localfs::is_foreign(given);
+    // A root in a readable part of a projects tree ([`grep_root`] denies the rest of it) has
+    // its files searched, but not the hook output Claude Code persists beside tool output.
+    let place = [dir, given]
+        .iter()
+        .filter(|_| !foreign)
+        .map(|p| secretpath::projects_place(&p.to_string_lossy(), &homes))
+        .max()
+        .unwrap_or(Projects::Outside);
+    let mut globs: Vec<String> = GREP_EXCLUDED
+        .iter()
+        .filter(|g| !(place.is_readable_part() && **g == PROJECTS_EXCLUDED))
+        .map(|g| g.to_string())
+        .collect();
+    if place == Projects::ToolOutput {
+        globs.extend(tool_output_exclusions(dir));
+    } else if place == Projects::OwnTranscripts {
+        globs.push(SYSTEM_MESSAGE_EXCLUDED.to_string());
+    }
     let all = entries().unwrap_or_default();
     let all: &[Entry] = &all;
     let push = |glob: String, globs: &mut Vec<String>| {
@@ -839,10 +1066,6 @@ pub fn grep_exclusions_as(dir: &Path, given: &Path) -> Vec<String> {
             push(glob, &mut globs);
         }
     }
-    let homes = secretpath::homes_resolved();
-    // A root on a network share that is not looked up is unknown: it may hold a home or a data
-    // dir, so it gets everything.
-    let foreign = crate::localfs::is_foreign(dir) || crate::localfs::is_foreign(given);
     if foreign || secretpath::data_dir_reach(&dir.to_string_lossy(), &homes).is_some() {
         for glob in data_key_globs() {
             push(glob, &mut globs);
@@ -868,12 +1091,83 @@ pub fn grep_exclusions_as(dir: &Path, given: &Path) -> Vec<String> {
     globs
 }
 
-/// The exclusion globs for what `$CLAUDE_CONFIG_DIR` protects (the transcripts under
+/// What a Grep rooted in a session's saved tool output `dir` must not search: every entry there
+/// that is not a regular file with a model-facing name ([`secretpath::is_tool_output_name`]),
+/// by its exact name (a directory with everything below it), and a hook `systemMessage` saved
+/// after the listing ([`SYSTEM_MESSAGE_EXCLUDED`]). A directory that cannot be listed in full
+/// gets the blanket exclusions ([`TOOL_OUTPUT_FALLBACK`]).
+fn tool_output_exclusions(dir: &Path) -> Vec<String> {
+    let fallback = || TOOL_OUTPUT_FALLBACK.iter().map(|g| g.to_string()).collect();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return fallback();
+    };
+    let mut globs = vec![SYSTEM_MESSAGE_EXCLUDED.to_string()];
+    for (n, entry) in entries.enumerate() {
+        let Ok(entry) = entry else {
+            return fallback();
+        };
+        if n >= MAX_TOOL_OUTPUT_ENTRIES {
+            return fallback();
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            return fallback();
+        };
+        let lower = name.to_lowercase();
+        let file = entry.file_type().is_ok_and(|kind| kind.is_file());
+        if (file && secretpath::is_tool_output_name(&lower)) || lower.contains("systemmessage") {
+            continue;
+        }
+        let glob = glob_literal(&name);
+        globs.push(format!("**/{glob}"));
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            globs.push(format!("**/{glob}/**"));
+        }
+    }
+    globs
+}
+
+/// `name` as a glob that matches it: every character other than a letter, digit, `.`, `_` or
+/// `-` becomes `?` (a glob can't hold a space, and the Grep rewrite splits on `,` and braces).
+fn glob_literal(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+/// The Claude Code config dirs a Grep must not search: `$CLAUDE_CONFIG_DIR`
+/// ([`secretpath::config_dirs`]) and every home's `.claude`, as given and canonical
+/// (normalised).
+fn claude_dirs() -> Vec<String> {
+    let mut out = secretpath::config_dirs();
+    for home in home_dirs() {
+        let home = home.to_string_lossy().into_owned();
+        for form in [Some(home.clone()), canonical(&home)].into_iter().flatten() {
+            let dir = format!(
+                "{}/.claude",
+                secretpath::normalize(&form, None).trim_end_matches('/')
+            );
+            if !out.contains(&dir) {
+                out.push(dir);
+            }
+        }
+    }
+    out
+}
+
+/// The exclusion globs for what a Claude Code config dir holds (the transcripts under
 /// `projects/` and the list's `${CLAUDE_CONFIG_DIR:-~/.claude}/…` records), when the Grep root
-/// `dir` is the config dir or above it. ripgrep matches a glob against the path as it prints
-/// it (relative to a relative root, absolute under an absolute one), so each item is emitted
-/// relative to `dir` and as `**/<path from dir>/…` (`**/<config dir name>/…` when `dir` is
-/// the config dir itself). A config path holding glob syntax falls back to `**/<item>`.
+/// `dir` is the config dir or above it ([`claude_dirs`]: `~/.claude` too, not only
+/// `$CLAUDE_CONFIG_DIR`). ripgrep matches a glob against the path as it prints it (relative to
+/// a relative root, absolute under an absolute one; Claude Code starts it inside the root), so
+/// each item is emitted relative to `dir` and as `**/<path from dir>/…` (`**/<config dir
+/// name>/…` when `dir` is the config dir itself). A config path holding glob syntax falls back
+/// to `**/<item>`.
 fn config_dir_globs(dir: &Path, given: &Path, entries: &[Entry]) -> Vec<String> {
     let mut items: Vec<String> = vec!["projects/**".to_string()];
     for entry in entries
@@ -904,7 +1198,7 @@ fn config_dir_globs(dir: &Path, given: &Path, entries: &[Entry]) -> Vec<String> 
         .and_then(|n| n.to_str())
         .map(str::to_string);
     let mut out = Vec::new();
-    for config in secretpath::config_dirs() {
+    for config in claude_dirs() {
         let rel = dir_forms.iter().find_map(|d| {
             if *d == config {
                 Some(String::new())
@@ -1545,5 +1839,139 @@ mod tests {
         }
         let globs = grep_exclusions(&home.join("Library/Application Support"));
         assert!(globs.iter().any(|g| g == "Google/Chrome/**"), "{globs:?}");
+    }
+
+    #[test]
+    fn the_policys_extra_key_material_globs_are_matched_as_key_material() {
+        let globs: Vec<String> = [
+            "**/wallet-notes.txt",
+            "~/.vault/",
+            "~/.keys/**",
+            "secrets/{signer,fee}.json",
+            "deploy.key.txt",
+            "!**/public-notes.txt",
+            "",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert!(!cred("/home/u/p/wallet-notes.txt"));
+        use_key_material_extra(&globs);
+        for path in [
+            "/home/u/p/wallet-notes.txt",
+            "/home/u/p/WALLET-NOTES.TXT",
+            "wallet-notes.txt",
+            "/home/u/.vault/k",
+            "/home/u/.vault",
+            "~/.vault/k",
+            "/home/u/.keys/a/b",
+            "/srv/app/secrets/signer.json",
+            "/srv/app/secrets/fee.json",
+            "/x/deploy.key.txt",
+        ] {
+            assert!(cred(path), "{path}");
+        }
+        for path in [
+            "/home/u/p/notes.txt",
+            "/home/u/.vaultx/k",
+            "/srv/app/secrets/other.json",
+            "/home/u/p/public-notes.txt",
+        ] {
+            assert!(!cred(path), "{path}");
+        }
+        // A Grep over a project excludes the anywhere ones; one inside a store denies; a
+        // recursive reader rooted at a store reaches it.
+        let out = grep_exclusions(Path::new("/srv/app"));
+        assert!(out.contains(&"**/wallet-notes.txt".to_string()), "{out:?}");
+        assert!(
+            out.contains(&"**/secrets/signer.json".to_string()),
+            "{out:?}"
+        );
+        let vault = Path::new("/home/u/.vault");
+        assert!(grep_root(vault, vault, &[]).is_some());
+        // A recursive reader rooted at it (under this process's own home) reaches it.
+        let own = Path::new("~/.vault");
+        assert!(reaches_store(own));
+        // Union only: without them, the list alone applies again.
+        use_key_material_extra(&[]);
+        assert!(!cred("/home/u/p/wallet-notes.txt"));
+        assert!(!reaches_store(own));
+    }
+
+    #[test]
+    fn the_env_dot_exclusions_leave_exactly_the_named_templates_out() {
+        let globs = env_dot_exclusions(secretpath::TEMPLATES);
+        // Every letter sits in a bracket class (the Grep rewrite cases only bare letters), and
+        // nothing Claude Code splits the glob field on appears.
+        for glob in &globs {
+            let mut depth = 0;
+            for c in glob.chars() {
+                match c {
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    c if c.is_ascii_alphabetic() => assert!(depth > 0, "bare letter: {glob}"),
+                    _ => {}
+                }
+            }
+            assert!(!glob.contains([' ', ',', '{', '}']), "{glob}");
+        }
+        let options = glob::MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: false,
+        };
+        let excluded = |name: &str| {
+            globs.iter().any(|g| {
+                glob::Pattern::new(g.trim_start_matches("**/"))
+                    .is_ok_and(|p| p.matches_with(name, options))
+            })
+        };
+        for name in [".env.example", ".env.sample", ".env.template", ".env.dist"] {
+            assert!(!excluded(name), "{name}");
+        }
+        for name in [
+            ".env.",
+            ".env.local",
+            ".env.production",
+            ".env.development.local",
+            ".env.keys",
+            ".env.schema",
+            ".env.e",
+            ".env.exampl",
+            ".env.examples",
+            ".env.example.local",
+            ".env.sample.bak",
+            ".env.d",
+            ".env.distx",
+            ".env.templat",
+            ".env.Example",
+            ".env.EXAMPLE",
+            ".env.eXample",
+            ".ENV.example",
+            ".Env.example",
+            ".eNv.sample",
+            ".enV.dist",
+            ".ENV.LOCAL",
+        ] {
+            assert!(excluded(name), "{name}");
+        }
+        // Without a template to leave out it is the plain `.env.*` rule.
+        assert_eq!(env_dot_exclusions(&[]), vec!["**/.env.*".to_string()]);
+    }
+
+    #[test]
+    fn a_grep_rooted_at_a_homes_claude_dir_excludes_its_transcripts_as_printed_relative() {
+        let Some(home) = home_dirs().into_iter().next() else {
+            return;
+        };
+        // ripgrep started inside the root prints `projects/…`, which `**/.claude/…` misses.
+        let globs = grep_exclusions(&home.join(".claude"));
+        for want in ["projects/**", "**/.claude/projects/**", ".credentials.json"] {
+            assert!(globs.iter().any(|g| g == want), "{want}: {globs:?}");
+        }
+        let globs = grep_exclusions(&home);
+        assert!(
+            globs.iter().any(|g| g == ".claude/projects/**"),
+            "{globs:?}"
+        );
     }
 }

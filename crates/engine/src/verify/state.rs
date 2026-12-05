@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use super::grading::{self, Grade};
+use super::rules::bytecode;
 use crate::datadir::DataDir;
 use crate::error::EngineError;
 use crate::statefile::{self, Loaded};
@@ -208,6 +209,30 @@ pub struct PackEntry {
     /// A one-off note for the next report (e.g. a v1 re-baseline), cleared once reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The commit [`Self::head`] showed while the content matched the pin: once the pack
+    /// drifts, the commit it moved from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_head: Option<String>,
+    /// A change the pin followed on its own ([`Transition::repinned`]), for the next
+    /// SessionStart to report; cleared once reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repinned: Option<Repin>,
+    /// Its last scan, [`Self::unscanned`], stopped at a time budget rather than a size limit: a
+    /// later scan can finish it, so tiers Off and Relaxed give it no opinion meanwhile
+    /// ([`Self::unscanned_at`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_by_time: bool,
+}
+
+/// A re-pin to report: the commits a git checkout moved between, when known.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repin {
+    /// The commit the old pin was taken at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// The commit the new pin was taken at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -227,10 +252,22 @@ pub const FINGERPRINT_TRUSTED: bool = cfg!(unix);
 
 impl PackEntry {
     /// Unreviewed because it was not fully scanned (deferred past the sweep budget, or its hash,
-    /// name walk or scan overran): the gates deny its paths like a blocked pack's.
+    /// name walk or scan overran).
     pub fn unscanned(&self) -> bool {
         self.state == PackStatus::Unreviewed
             && self.flagged_rules.iter().any(|r| r == SCAN_BUDGET_RULE)
+    }
+
+    /// [`Self::unscanned`] as the gates deny it: at every tier when a size limit cut its scan,
+    /// and from Medium only when time did (`lazy`: the tier is Off or Relaxed).
+    pub fn unscanned_at(&self, lazy: bool) -> bool {
+        self.unscanned() && !(lazy && self.cut_by_time)
+    }
+
+    /// Unscanned for now: a time budget cut its scan, and the tier (`lazy`) waits for a later
+    /// one.
+    pub fn deferred_at(&self, lazy: bool) -> bool {
+        lazy && self.unscanned() && self.cut_by_time
     }
 
     /// Holds a symlink that resolves outside the pack (never cleared by approval or trust).
@@ -328,6 +365,13 @@ pub struct Observation {
     pub lock_matches: bool,
     /// The content holds a symlink resolving outside the pack: blocked whatever is trusted.
     pub escapes: bool,
+    /// Content that differs from its pin becomes the pin instead of blocking, when nothing in it
+    /// blocks a pack seen for the first time (tiers Off and Relaxed, unless the policy keeps drift
+    /// blocking; never content whose scan was cut short).
+    pub repin: bool,
+    /// Such a change, but a time budget cut the scan: it waits for one that finishes, its pin
+    /// kept, as a pack seen for the first time does ([`PackEntry::deferred_at`]).
+    pub waits: bool,
 }
 
 /// The result of [`decide`].
@@ -339,6 +383,9 @@ pub struct Transition {
     pub reason: Option<Reason>,
     /// The pin to keep.
     pub pin: String,
+    /// The pin moved to changed content on its own ([`Observation::repin`]), not by
+    /// the user's approval or trust.
+    pub repinned: bool,
 }
 
 /// The pure state transition.
@@ -348,7 +395,8 @@ pub struct Transition {
 ///
 /// In order: a combo, or a symlink escaping the pack, blocks (trust never clears a
 /// BLOCK); trusted content is clean and becomes the pin; content that
-/// differs from its pin blocks (drift); content that differs from the committed `packs.lock`
+/// differs from its pin blocks (drift), unless [`Observation::repin`] lets it
+/// become the pin or [`Observation::waits`]; content that differs from the committed `packs.lock`
 /// blocks; otherwise the grade decides (HIGH → unreviewed, unless `packs.lock` pins this
 /// exact content, which counts as reviewed → warned).
 pub fn decide(pin: Option<&str>, obs: &Observation, floor: Option<PackStatus>) -> Transition {
@@ -361,14 +409,27 @@ pub fn decide(pin: Option<&str>, obs: &Observation, floor: Option<PackStatus>) -
             state: PackStatus::Clean,
             reason: None,
             pin: obs.hash.clone(),
+            repinned: false,
         };
     }
-    if pin.is_some_and(|p| p != obs.hash) {
+    let drifted = pin.is_some_and(|p| p != obs.hash);
+    let repinned = drifted && obs.repin;
+    let waits = drifted && !repinned && obs.waits;
+    if drifted && !repinned && !waits {
         return blocked(Reason::Drift, recorded);
     }
     if obs.lock.as_deref().is_some_and(|l| l != obs.hash) {
         return blocked(Reason::LockMismatch, recorded);
     }
+    if waits {
+        return Transition {
+            state: PackStatus::Unreviewed,
+            reason: Some(Reason::Heuristic),
+            pin: recorded,
+            repinned: false,
+        };
+    }
+    let recorded = if repinned { obs.hash.clone() } else { recorded };
     let (state, reason) = match obs.grade {
         Grade::High if obs.lock_matches => (PackStatus::Warned, Some(Reason::Heuristic)),
         Grade::High => (PackStatus::Unreviewed, Some(Reason::Heuristic)),
@@ -380,11 +441,13 @@ pub fn decide(pin: Option<&str>, obs: &Observation, floor: Option<PackStatus>) -
             state: f,
             reason: reason.or(Some(Reason::Heuristic)),
             pin: recorded,
+            repinned,
         },
         _ => Transition {
             state,
             reason,
             pin: recorded,
+            repinned,
         },
     }
 }
@@ -394,6 +457,7 @@ fn blocked(reason: Reason, pin: String) -> Transition {
         state: PackStatus::Blocked,
         reason: Some(reason),
         pin,
+        repinned: false,
     }
 }
 
@@ -480,7 +544,10 @@ fn rel_display(path: &Path) -> String {
 /// `(path, 'F', exec bit, sha256(content))`, a symlink as `(path, 'L', target)` (never
 /// followed), anything else as `(path, 'O')`, and an unreadable entry as `(path, 'E')`. Only
 /// the pack-root `.git` (a checkout's dir or a submodule's gitlink file) is skipped, so a
-/// `git fetch` inside a checkout is not drift; a nested `.git` is content like any other.
+/// `git fetch` inside a checkout is not drift; a nested `.git` is content like any other. So are
+/// the files Python caches beside a source it checks them against ([`bytecode::is_cache`]):
+/// running a pack's script writes them. The scan judges them whenever the pack's files are
+/// touched.
 /// Only the exec bit of the mode counts (as git tracks it), so umask differences between
 /// clones and worktrees do not change the hash. A missing `root` hashes to the empty string.
 pub fn tree_hash(root: &Path) -> String {
@@ -525,8 +592,11 @@ pub fn tree_hash_until(root: &Path, deadline: Option<std::time::Instant>) -> Opt
             match entry {
                 Ok(e) if e.file_type().is_dir() => {}
                 Ok(e) => {
-                    let rel = rel_bytes(e.path().strip_prefix(root).unwrap_or(e.path()));
-                    entries.push((rel, entry_record(e.path())));
+                    let path = e.path().strip_prefix(root).unwrap_or(e.path());
+                    if is_python_cache(root, path) {
+                        continue;
+                    }
+                    entries.push((rel_bytes(path), entry_record(e.path(), deadline)?));
                 }
                 Err(err) => {
                     if let Some(path) = err.path() {
@@ -541,10 +611,34 @@ pub fn tree_hash_until(root: &Path, deadline: Option<std::time::Instant>) -> Opt
             .file_name()
             .map(|n| rel_bytes(Path::new(n)))
             .unwrap_or_default();
-        entries.push((name, entry_record(root)));
+        entries.push((name, entry_record(root, deadline)?));
     }
-    entries.sort();
+    Some(hash_entries(entries))
+}
 
+/// `rel` is a regular file Python keeps for a source beside it, and the source is there.
+fn is_python_cache(root: &Path, rel: &Path) -> bool {
+    let regular = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_file());
+    bytecode::in_cache_dir(rel)
+        && regular(&root.join(rel))
+        && bytecode::source_of(rel).is_some_and(|s| regular(&root.join(s)))
+        && bytecode::is_cache(rel, &bytecode::head_of(&root.join(rel)))
+}
+
+/// `root` holds a compiled Python file. Whether Python runs it depends on times the content hash
+/// leaves out, so such a pack is scanned again once its files are touched.
+pub fn holds_bytecode(root: &Path) -> bool {
+    WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+        .any(|e| e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "pyc"))
+}
+
+/// The [`tree_hash`] of a pack whose entries are `(relative path, record)`: `/`-separated
+/// paths, records as [`file_record`] and [`link_record`] make them.
+pub(crate) fn hash_entries(mut entries: Vec<(Vec<u8>, Vec<u8>)>) -> String {
+    entries.sort();
     let mut hasher = Sha256::new();
     hasher.update(TREE_DOMAIN);
     for (rel, record) in &entries {
@@ -553,7 +647,21 @@ pub fn tree_hash_until(root: &Path, deadline: Option<std::time::Instant>) -> Opt
         hasher.update((record.len() as u64).to_le_bytes());
         hasher.update(record);
     }
-    Some(hex(&hasher.finalize()))
+    hex(&hasher.finalize())
+}
+
+/// The [`tree_hash`] record of a regular file holding `content`.
+pub(crate) fn file_record(executable: bool, content: &[u8]) -> Vec<u8> {
+    let mut r = vec![b'F', if executable { b'x' } else { b'-' }];
+    r.extend_from_slice(&Sha256::digest(content));
+    r
+}
+
+/// The [`tree_hash`] record of a symlink to `target`.
+pub(crate) fn link_record(target: &[u8]) -> Vec<u8> {
+    let mut r = b"L".to_vec();
+    r.extend_from_slice(target);
+    r
 }
 
 /// A cheap identity of a pack's entry set, from metadata only (no file is read), or `None` once
@@ -654,41 +762,45 @@ fn stat_record(path: &Path) -> Vec<u8> {
     r
 }
 
-/// The record of one non-directory entry (see [`tree_hash`]).
-fn entry_record(path: &Path) -> Vec<u8> {
+/// The record of one non-directory entry (see [`tree_hash`]), or `None` once `deadline` passes
+/// while its content is read (one file can hold more than any budget allows).
+fn entry_record(path: &Path, deadline: Option<std::time::Instant>) -> Option<Vec<u8>> {
     let Ok(meta) = path.symlink_metadata() else {
-        return b"E".to_vec();
+        return Some(b"E".to_vec());
     };
     let ft = meta.file_type();
     if ft.is_symlink() {
-        return match std::fs::read_link(path) {
+        return Some(match std::fs::read_link(path) {
             Ok(target) => {
                 let mut r = b"L".to_vec();
                 r.extend(rel_bytes(&target));
                 r
             }
             Err(_) => b"E".to_vec(),
-        };
+        });
     }
     if !ft.is_file() {
-        return b"O".to_vec();
+        return Some(b"O".to_vec());
     }
     let mut file = match std::fs::File::open(path) {
         Ok(f) => f,
-        Err(_) => return b"E".to_vec(),
+        Err(_) => return Some(b"E".to_vec()),
     };
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return None;
+        }
         match file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => hasher.update(&buf[..n]),
-            Err(_) => return b"E".to_vec(),
+            Err(_) => return Some(b"E".to_vec()),
         }
     }
     let mut r = vec![b'F', if is_exec(&meta) { b'x' } else { b'-' }];
     r.extend_from_slice(&hasher.finalize());
-    r
+    Some(r)
 }
 
 #[cfg(unix)]
@@ -745,6 +857,9 @@ pub struct SkillNames {
     pub escaping: Vec<String>,
     /// The walk spent [`MAX_NAME_WALK_ENTRIES`] work units or hit the deadline before finishing.
     pub over_budget: bool,
+    /// It stopped at its work-unit cap, a size limit that more time does not lift (not the
+    /// deadline).
+    pub capped: bool,
 }
 
 /// The skill names a pack provides: its directory name, and for every entry named `SKILL.md`
@@ -804,6 +919,7 @@ pub(crate) fn skill_names_bounded(
         if *units > max_entries {
             out.over_budget = true;
             out.unparseable = true;
+            out.capped = true;
         }
         out.over_budget
     };
@@ -1091,6 +1207,8 @@ mod tests {
             trusted: false,
             lock_matches: false,
             escapes: false,
+            repin: false,
+            waits: false,
         }
     }
 
@@ -1225,10 +1343,34 @@ mod tests {
         }
         assert!(!skill_names_bounded(&files_only, None, 10).over_budget);
         let capped = skill_names_bounded(&d, None, 10);
-        assert!(capped.over_budget && capped.unparseable, "{capped:?}");
+        assert!(
+            capped.over_budget && capped.unparseable && capped.capped,
+            "{capped:?}"
+        );
         let late = skill_names_until(&d, Some(std::time::Instant::now()));
-        assert!(late.over_budget, "{late:?}");
+        assert!(
+            late.over_budget && !late.capped,
+            "the deadline is not a cap: {late:?}"
+        );
         assert!(!skill_names_until(&d, None).over_budget);
+    }
+
+    /// A sparse file reads as zeros without using the disk.
+    #[cfg(unix)]
+    #[test]
+    fn a_hash_gives_up_inside_a_huge_file_once_the_deadline_passes() {
+        let d = tmp("huge-file");
+        fs::write(d.join("SKILL.md"), "# huge\n").unwrap();
+        let file = fs::File::create(d.join("blob.bin")).unwrap();
+        file.set_len(64 << 30).unwrap();
+        drop(file);
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_millis(200);
+        let hash = tree_hash_until(&d, Some(deadline));
+        let took = start.elapsed();
+        let _ = fs::remove_dir_all(&d);
+        assert!(hash.is_none());
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     }
 
     #[cfg(unix)]
@@ -1357,6 +1499,52 @@ mod tests {
         );
         let t = decide(Some("new"), &obs("new", Grade::Clean), None);
         assert_eq!(t.state, PackStatus::Clean);
+    }
+
+    #[test]
+    fn decide_repins_drift_only_when_allowed_and_never_a_combo() {
+        // As a pack seen for the first time with the same content.
+        for (grade, state) in [
+            (Grade::Clean, PackStatus::Clean),
+            (Grade::Warn, PackStatus::Warned),
+            (Grade::High, PackStatus::Unreviewed),
+        ] {
+            let mut o = obs("new", grade);
+            o.repin = true;
+            let t = decide(Some("old"), &o, None);
+            assert_eq!(
+                (t.state, t.pin.as_str(), t.repinned),
+                (state, "new", true),
+                "{grade:?}"
+            );
+            o.repin = false;
+            let t = decide(Some("old"), &o, None);
+            assert_eq!(
+                (t.state, t.reason, t.pin.as_str(), t.repinned),
+                (PackStatus::Blocked, Some(Reason::Drift), "old", false)
+            );
+        }
+        // A combo or an escaping link keeps it blocked.
+        let mut o = obs("new", Grade::Block);
+        o.repin = true;
+        assert_eq!(decide(Some("old"), &o, None).reason, Some(Reason::Combo));
+        let mut o = obs("new", Grade::Clean);
+        o.repin = true;
+        o.escapes = true;
+        assert_eq!(decide(Some("old"), &o, None).reason, Some(Reason::Combo));
+        // A committed packs.lock still decides, and an unchanged pack is no re-pin.
+        let mut o = obs("new", Grade::Clean);
+        o.repin = true;
+        o.lock = Some("other".into());
+        let t = decide(Some("old"), &o, None);
+        assert_eq!(
+            (t.reason, t.pin.as_str()),
+            (Some(Reason::LockMismatch), "old")
+        );
+        let mut o = obs("same", Grade::Clean);
+        o.repin = true;
+        assert!(!decide(Some("same"), &o, None).repinned);
+        assert!(!decide(None, &o, None).repinned);
     }
 
     #[test]
@@ -1519,6 +1707,9 @@ mod tests {
                     hashed_sweep: 0,
                     quarantined_to: None,
                     note: None,
+                    pinned_head: None,
+                    repinned: None,
+                    cut_by_time: false,
                 },
             );
         }

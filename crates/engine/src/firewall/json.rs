@@ -114,10 +114,21 @@ impl Json {
 
 /// Parse a settings file. A UTF-8 byte order mark is skipped.
 pub fn parse(text: &str) -> Result<Json, String> {
+    parse_with(text, false)
+}
+
+/// [`parse`] for a reader that writes nothing back: an unpaired surrogate escape, which Claude Code
+/// takes, reads as U+FFFD instead of failing.
+pub fn parse_lossy(text: &str) -> Result<Json, String> {
+    parse_with(text, true)
+}
+
+fn parse_with(text: &str, lossy: bool) -> Result<Json, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut p = Parser {
         s: text.as_bytes(),
         i: 0,
+        lossy,
     };
     p.ws();
     let v = p.value(0)?;
@@ -131,6 +142,7 @@ pub fn parse(text: &str) -> Result<Json, String> {
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    lossy: bool,
 }
 
 impl Parser<'_> {
@@ -300,22 +312,25 @@ impl Parser<'_> {
                         b't' => '\t',
                         b'u' => {
                             let hi = self.hex4()?;
-                            let code = if (0xD800..0xDC00).contains(&hi) {
-                                if self.s.get(self.i..self.i + 2) != Some(b"\\u") {
-                                    return self.err("unpaired surrogate");
-                                }
+                            let next = self.i;
+                            let mut code = hi;
+                            if (0xD800..0xDC00).contains(&hi)
+                                && self.s.get(self.i..self.i + 2) == Some(b"\\u")
+                            {
                                 self.i += 2;
                                 let lo = self.hex4()?;
-                                if !(0xDC00..0xE000).contains(&lo) {
-                                    return self.err("unpaired surrogate");
+                                if (0xDC00..0xE000).contains(&lo) {
+                                    code = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
                                 }
-                                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
-                            } else {
-                                hi
-                            };
+                            }
                             match char::from_u32(code) {
                                 Some(c) => c,
-                                None => return self.err("invalid code point"),
+                                None if self.lossy => {
+                                    // What follows is an escape of its own.
+                                    self.i = next;
+                                    char::REPLACEMENT_CHARACTER
+                                }
+                                None => return self.err("unpaired surrogate"),
                             }
                         }
                         _ => return self.err("invalid escape"),
@@ -447,6 +462,17 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_reader_may_take_unpaired_surrogates() {
+        let read = |text: &str| parse_lossy(text).map(|v| v.strings().concat());
+        assert_eq!(read(r#"["a\ud800b"]"#).unwrap(), "a\u{fffd}b");
+        assert_eq!(read(r#"["\udc00"]"#).unwrap(), "\u{fffd}");
+        assert_eq!(read(r#"["\ud800A"]"#).unwrap(), "\u{fffd}A");
+        assert_eq!(read(r#"["\ud800😀"]"#).unwrap(), "\u{fffd}\u{1F600}");
+        assert!(parse(r#"["\ud800A"]"#).is_err());
+        assert!(parse_lossy("[1,]").is_err());
     }
 
     #[test]
