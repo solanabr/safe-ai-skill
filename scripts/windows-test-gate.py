@@ -8,7 +8,8 @@ Runs `cargo test --no-fail-fast` on crates/engine and collects each failing test
 `safe_ai_skill::datadir::tests::the_root_itself_is_untrusted`). Fails when a test fails
 that is not in the allowlist (crates/engine/tests/windows-known-failures.txt), or when
 cargo fails without any test failing (a build error). An allowlisted test that now passes
-is reported so its line can be deleted. Used by ci.yml's Windows job.
+is reported so its line can be deleted. For a run by hand on Windows: ci.yml's Windows jobs
+run the suite with cargo-nextest, where every test must pass.
 """
 
 import argparse

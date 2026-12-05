@@ -248,7 +248,7 @@ Gates that judge command text, tool arguments or file content rather than a path
 | Tamper: a write that turns protection off (settings, agent definition) | deny | deny | deny | deny |
 | Tamper: plain `claude` with a permission-weakening flag, `claude mcp add`, `claude setup-token`, `claude plugin disable\|uninstall` of safe-ai-skill (through a package runner or a path: deny from Relaxed, no opinion at Off) | deny | deny | deny | deny |
 | Tamper: write to a file that runs code on the next shell, build or login, to managed settings, or to a project's `.safe-ai-skill/` (not `policy.yaml`), except the next row | deny | deny | deny | deny |
-| Tamper: lines added to `~/.zshrc` that the call shows (`>>`, `tee -a`, an Edit, a Write that keeps every line), naming neither safe-ai-skill, the kit's firewall nor Claude Code ([below](#tamper-settings-hooks-and-config-content)) | ask | ask | deny | deny |
+| Tamper: lines added to a shell startup file (`~/.zshrc`, `~/.bashrc`, `~/.profile`, …) that the call shows (`>>`, `tee -a`, an Edit, a Write that keeps every line), naming neither safe-ai-skill, the kit's firewall nor Claude Code ([below](#tamper-settings-hooks-and-config-content)) | ask | ask | deny | deny |
 | Tamper: a Claude Code settings change that adds or changes a hook or other command, a program-holding `env` entry, a plugin, a marketplace or an approved MCP server | ask | ask | deny | deny |
 | Tamper: a project's `.cargo/config(.toml)` that sets a program (`runner`, `linker`, `rustc-wrapper`, `rustc`, `rustdoc`, a credential provider, a program-valued `[env]` entry) | ask | ask | deny | deny |
 | Tamper: write to the user-scope Claude Code dirs under `~/.claude` (agents, commands, skills, plugins, rules, schedules, shell snapshots) or `~/.claude/.credentials.json` | n/o | n/o | n/o | deny |
@@ -368,13 +368,13 @@ and in an agent definition, `permissionMode: bypassPermissions` in its front mat
 
 **Files that run code later, denied at every tier whatever the write says:**
 
-- files that run on the next shell, build or login (at Off and Relaxed, see lines added to `~/.zshrc` below): shell startup files (`~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.zlogin`, `~/.bashrc`, `~/.bash_profile`, `~/.profile`, fish `config.fish` and `conf.d/`), `~/.cargo/config(.toml)`, `~/.gitconfig` and `~/.config/git/config`, launch agent and daemon directories, and `~/.config/autostart`;
+- files that run on the next shell, build or login (at Off and Relaxed, see lines added to a shell startup file below): shell startup files (`~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.zlogin`, `~/.bashrc`, `~/.bash_profile`, `~/.profile`, fish `config.fish` and `conf.d/`), `~/.cargo/config(.toml)`, `~/.gitconfig` and `~/.config/git/config`, launch agent and daemon directories, and `~/.config/autostart`;
 - an administrator's managed-settings file (`managed-settings.json` under `/Library/Application Support/ClaudeCode` or `/etc/claude-code`);
 - a project's `.safe-ai-skill/` directory, except `policy.yaml`, which can only tighten and stays editable.
 
 **`~/.ssh/config`** (and `~/.ssh/config.d/*`, `conf.d/*`) is judged by what the write makes it say. Denied at every tier: a setting that runs a program (`ProxyCommand`, `LocalCommand`, `PermitLocalCommand`, `KnownHostsCommand`, `PKCS11Provider`, `SecurityKeyProvider` or `XAuthLocation` with a value other than `none`, `no` or `internal`, a `Match … exec`, or an `Include` from outside `~/.ssh`), text the command does not show (another file's or machine's text, a NotebookEdit, a hard link), and a rewrite that keeps none of its hosts. Other text, such as a `Host` entry, passes at Off and Relaxed. From Medium every write there is a deny ([writes to `~/.ssh`](#writes-to-ssh)).
 
-**Lines added to `~/.zshrc` ask at Off and Relaxed.** That is a `>>` or `tee -a` whose text the line shows (`echo`, `printf`, a here-document, also with a variable such as `$HOME` in it), an Edit or MultiEdit, or a Write that keeps every line already there, and a write to a `~/.zshrc` that is missing or empty. The prompt shows the line: approve it if you asked for it, such as a `PATH` line from an installer's docs. Still denied: a line that names safe-ai-skill, the kit's firewall or Claude Code (`SAFE_AI_SKILL_*`, `KIT_FIREWALL_*`, an alias of `claude`), any other change (a line replaced or removed, `sed -i`, a copy, a download, text from a command substitution or another file), and every write to the file from Medium. Other shell startup files (`~/.bashrc`, `~/.zshenv`, `~/.profile`, …) stay denied at every tier.
+**Lines added to a shell startup file ask at Off and Relaxed.** The files are `~/.zshenv`, `~/.zshrc`, `~/.zprofile`, `~/.zlogin`, `~/.bashrc`, `~/.bash_profile`, `~/.profile`, `~/.config/fish/config.fish` and each file in `~/.config/fish/conf.d/`, the ones solana-ai-kit asks about too. An addition is a `>>` or `tee -a` whose text the line shows (`echo`, `printf`, a here-document, also with a variable such as `$HOME` in it), an Edit or MultiEdit, or a Write that keeps every line already there, and a write to a file that is missing or empty. The prompt shows the line: approve it if you asked for it, such as a `PATH` line from an installer's docs. Still denied: a line that names safe-ai-skill, the kit's firewall or Claude Code (`SAFE_AI_SKILL_*`, `KIT_FIREWALL_*`, an alias of `claude`), any other change (a line replaced or removed, `sed -i`, a copy, a download, text from a command substitution or another file, a delete), and every write to these files from Medium. The other files in the list above, such as `~/.gitconfig` and `~/.cargo/config.toml`, stay denied at every tier.
 
 **A copied folder counts by what it brings.** `cp -r dotfiles/. ~/`, `rsync -a dotfiles/ ~/`, `ditto`, `mv` and a pattern (`cp dotfiles/.z* ~/`) get the verdict of a plain write to each guarded file that the copy would put in its place, and the reason names that file: a `dotfiles` with a `.zshrc` is denied, one without has no opinion, and neither has `rsync -a --exclude .zshrc dotfiles/ ~/`. That goes for the files above and for Claude Code's settings and hooks, also when the line itself writes the file into the folder first. An archive is not opened: a file that the line takes out of it by name counts (`tar -xf x.tar -C ~ .zshrc`), any other one it holds is not seen.
 
@@ -573,6 +573,27 @@ Off acts as Relaxed. When [headless](#headless), privileged mode, capabilities, 
 
 **Limits.** The audit log cannot tell a grant-relaxed allow from a natural one, so "grants used" shows only grants whose spent budget rose, which means budgeted (value) scopes. The spend ledger and grant budgets are global, so a concurrent session's spend lands in the delta. A session that never reaches `SessionEnd` (killed) gets no report. Under Codex and opencode there is no `session-end` entry, so there are no reports and no recap.
 
+## Refusals you are told about
+
+A deny's reason goes to Claude. What you see of it depends on where it happened, so `refusals.rs` tells you of every refusal once, in one line, at the first hook whose message Claude Code shows you:
+
+| Where it was refused | What Claude Code shows you (2.1.330) | What safe-ai-skill adds |
+|---|---|---|
+| A tool call in the main conversation | the call's error line, `PreToolUse:Bash hook error: <reason>` | one line beside it: ``safe-ai-skill refused the command `cat id.json`: <reason>.`` |
+| A tool call in a subagent or a background agent | nothing: it shows no message of a hook that runs there, and Claude may not mention it | a line when the subagent returns, after the next Bash call, or at the next prompt (a background agent reporting back is one) |
+| A permission request `gate-permission` denies | the call's error line; the hook's message is not shown | a line after the next Bash call or at the next prompt |
+| A settings change `gate-config` blocks | nothing: a blocked change surfaces no message | a line after the next Bash call or at the next prompt |
+| A headless run (`claude -p`) | only what Claude writes; `--output-format stream-json` also carries the main conversation's messages | the line in the run's own output, and again when the next interactive session on this machine starts (or at its first prompt or Bash call), naming the project when it is another one, and how long ago |
+| A session that ended before it could tell you | nothing | the next interactive session |
+
+- **Once, and grouped.** Several refusals come as one message, one line each, at most five and then a count: `safe-ai-skill: 3 refusals (details: <data dir>/audit.jsonl):`. One call refused by two gates is one refusal, and the same call refused again in the same session within 10 minutes is not told again. A subagent that tries again before you are told is counted (`, 3 times`).
+- **Where to look further.** A message about something you did not watch names the audit log.
+- **After `/resume` or `/branch`** Claude Code shows no SessionStart message that comes with context, so the next prompt brings what waits.
+- **Not repeated:** a blocked prompt (a pasted secret, a blocked pack's `/name`), whose reason Claude Code shows you itself.
+- **Storage.** What waits is in `refusals.json` in the data dir (authenticated): the session, the project folder, the call cut to 100 characters and the reason cut to 160, both passed through the output scrubber. A refusal you were told of is dropped after 10 minutes, one nobody saw after 7 days; at most 200 are kept.
+
+**Limits.** In an untrusted data dir nothing is stored: a deny in the main conversation is still told beside it, the others are not told. A gate that misses its deadline or crashes answers without the line. The headless rule says whether anyone is there; a session it takes for interactive tells only in its own output. Codex rejects a PreToolUse answer with a field it does not know, so nothing is added there; opencode shows the deny's reason itself, and neither has the hooks that tell later. Inside a subagent, Claude is still told why its call was refused, as before.
+
 ## Environment dumps
 
 `gates/envread.rs` and the `redact` hook keep secret values out of the transcript when the model dumps the environment.
@@ -742,7 +763,7 @@ One rule, shared with the kit.
      - on mainnet or an unresolved cluster, an account close and any command the gate does not know; on any cluster, a signed message, or a transaction signed offline or over a blockhash of the caller's choosing;
      - code fetched from a host that is not an allowlisted installer and run (`curl … | sh`, a download then run, a package from a repository, a URL or another registry, `cargo install --git`), and a `curl` or `wget` POST that asks (at Off and Relaxed, one that carries secret material);
      - the firewall's own files and switches;
-     - writes that run later outside the repository (git hooks and settings, a line added to `~/.zshrc`);
+     - writes that run later outside the repository (git hooks and settings, a line added to a shell startup file);
      - `git gc --prune`, `gh secret set` and `gh variable set`, and a request to an ngrok or Cloudflare tunnel;
      - what could carry a secret off the machine or into a log (an encoded blob, a push to a new remote, an env dump hidden from redaction, a key file staged in git, a container given any other host path or device);
      - a change to a GitHub deployment environment, and a dispatch that sends a file, a secret-named variable or another header, goes to another host, or has words that may be options the line does not show (`$ARGS`, `"$@"`);

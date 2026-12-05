@@ -207,7 +207,7 @@ The plugin registers these hooks (`plugins/safe-ai-skill/hooks/hooks.json`). Eac
 | PreToolUse | `mcp__.*` | `gate-mcp` | continue |
 | PreToolUse | Skill | `gate-skill` | block |
 | PostToolUse | Bash, Read, Grep, `mcp__.*` | `redact` | continue |
-| PostToolUse | Bash | `pending-notice` | continue |
+| PostToolUse | Bash, Agent, Task | `pending-notice` | continue |
 | PostToolUseFailure | Bash, Read, Grep, `mcp__.*` | `failure-notice` | continue |
 | PermissionRequest | Bash, file tools, WebFetch, `mcp__.*` | `gate-permission` | block |
 | SessionEnd | all | `session-end` | continue |
@@ -218,7 +218,7 @@ The plugin registers these hooks (`plugins/safe-ai-skill/hooks/hooks.json`). Eac
 
 `onFailure` is only part of the failure behaviour. An engine crash blocks `gate-bash`, `gate-mcp` and `gate-skill` (exit 2) whatever their `onFailure` says. The other PreToolUse gates keep the `ask` or deny the engine wrote before it died (a panic writes one before the abort); when it wrote none, the shim answers `ask` itself, or `deny` when a headless marker is set, so a crash never lets a tool call through. At `gate-prompt-expansion expansion` (`UserPromptExpansion`) a crash, or a check still running at the 8 s deadline, blocks the command being expanded with that event's `decision: block`, so a slash command never expands unchecked; the `UserPromptSubmit` entries continue. A binary that cannot run on the platform fails open with a notice while Solana CLI commands still ask. The rules are in [SECURITY.md](../SECURITY.md#design-guarantees).
 
-Other hooks' jobs: `prompt-guard` blocks a prompt that holds a pasted keypair byte array, base58 secret key or checksummed BIP-39 phrase (the blocked text still reaches the session transcript); `gate-prompt-expansion` blocks a typed `/name` slash command whose skill pack is blocked; `pending-notice` shows you the confirmation code; `failure-notice` warns when a failed tool call's raw output held a secret; `session-end` writes the [session report](tiers.md#session-report).
+Other hooks' jobs: `prompt-guard` blocks a prompt that holds a pasted keypair byte array, base58 secret key or checksummed BIP-39 phrase (the blocked text still reaches the session transcript); `gate-prompt-expansion` blocks a typed `/name` slash command whose skill pack is blocked; `pending-notice` shows you the confirmation code and the [refusals](tiers.md#refusals-you-are-told-about) you have not been told of; `failure-notice` warns when a failed tool call's raw output held a secret; `session-end` writes the [session report](tiers.md#session-report).
 
 ## Environment variables
 

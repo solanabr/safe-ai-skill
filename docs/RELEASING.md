@@ -164,7 +164,8 @@ Observed on 2026-10-26 (re-check; the settings drift):
 
 - **Full:** a push to `main`, a PR into `main`, a PR labelled `full-ci` (from its next push), or
   a manual run from the Actions tab. Everything: the test-hooks suite on macOS and Linux, the
-  default build's suite on Linux and Windows, the cross and musl builds, binary versions, the
+  default build's suite on Linux and on Windows (three nextest shards, every test must pass, beside
+  a job for the release build and the gate smoke), the cross and musl builds, binary versions, the
   macOS shim. Every check that `main` requires is in it, under the name the ruleset knows; rename
   one of those jobs and every merge waits until the ruleset names the new one. A release needs a
   green full run.

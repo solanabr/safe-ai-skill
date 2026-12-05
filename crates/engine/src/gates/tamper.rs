@@ -3026,9 +3026,22 @@ const NEXT_BUILD_FILES: &[&str] = &[
 ];
 
 /// Shell startup files where a line added asks below Medium instead of being denied
-/// (home-relative, lowercase): a `PATH` line an installer's docs give, an alias. A line naming the
-/// guards ([`names_guards`]) stays denied, and so does any other change to the file.
-const RC_ADDITIONS: &[&str] = &[".zshrc"];
+/// (home-relative, lowercase), with each file below [`RC_ADDITIONS_DIR`]: the kit's
+/// `ASK_SHELL_STARTUP`. A `PATH` line an installer's docs give, an alias. A line naming the guards
+/// ([`names_guards`]) stays denied, and so does any other change to the file.
+const RC_ADDITIONS: &[&str] = &[
+    ".zshenv",
+    ".zshrc",
+    ".zprofile",
+    ".zlogin",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".config/fish/config.fish",
+];
+
+/// The directory whose files fish runs as it starts, each one of [`RC_ADDITIONS`].
+const RC_ADDITIONS_DIR: &str = ".config/fish/conf.d";
 
 /// Home-relative directories whose contents run at login or on a shell start (lowercase).
 const NEXT_BUILD_DIRS: &[&str] = &[
@@ -3229,11 +3242,17 @@ fn surface_verdict(s: Surface, touch: &Touch, tier: Tier) -> Option<Verdict> {
     })
 }
 
-/// Whether `path` is a file of [`RC_ADDITIONS`] in the home.
+/// Whether `path` is a file of [`RC_ADDITIONS`] in the home, or one below [`RC_ADDITIONS_DIR`].
 fn rc_file(path: &Path, homes: &ConfigHomes) -> bool {
     let norm = normalize_path(&path.to_string_lossy());
     let rel = homes.home.as_deref().and_then(|h| rel_to(&norm, h));
-    rel.is_some_and(|rel| RC_ADDITIONS.contains(&rel))
+    rel.is_some_and(|rel| {
+        RC_ADDITIONS.contains(&rel)
+            || rel
+                .strip_prefix(RC_ADDITIONS_DIR)
+                .and_then(|r| r.strip_prefix('/'))
+                .is_some_and(|name| !name.is_empty())
+    })
 }
 
 /// The lines `after` adds to `before`, when it keeps each line of `before` in order; `None` when
@@ -3264,18 +3283,19 @@ fn names_guards(text: &str) -> bool {
 fn rc_verdict(added: Option<&str>, shown: &str) -> Verdict {
     match added {
         None => Verdict::Deny(format!(
-            "safe-ai-skill tamper tripwire: this changes `{shown}`, which every new shell runs, \
-             other than by adding lines the command shows, so an agent may not make it; add the \
-             lines with `>>` or the Edit tool, or ask the user to make the change."
+            "safe-ai-skill tamper tripwire: this changes `{shown}`, which a shell runs as it \
+             starts, other than by adding lines the command shows, so an agent may not make it; \
+             add the lines with `>>` or the Edit tool, or ask the user to make the change."
         )),
         Some(text) if names_guards(text) => Verdict::Deny(format!(
             "safe-ai-skill tamper tripwire: this adds a line to `{shown}` that names safe-ai-skill, \
-             the kit's firewall or Claude Code, which could turn protection off in every new shell, \
-             so an agent may not add it; ask the user to make the change."
+             the kit's firewall or Claude Code, which could turn protection off in every shell that \
+             runs the file, so an agent may not add it; ask the user to make the change."
         )),
         Some(_) => Verdict::Ask(format!(
-            "safe-ai-skill tamper tripwire: this adds to `{shown}`, which every new shell runs, so \
-             the line changes what later commands do; approve only if the user asked for it."
+            "safe-ai-skill tamper tripwire: this adds to `{shown}`, which a shell runs as it \
+             starts, so the line changes what later commands do; approve only if the user asked \
+             for it."
         )),
     }
 }
@@ -8236,11 +8256,13 @@ mod tests {
             }
         }
         for tier in all {
-            // A line added to `~/.zshrc` asks below Medium.
+            // A line added to a shell startup file asks below Medium.
             for cmd in [
                 "cd $HOME && echo x >> .zshrc",
                 "RC=~/.zshrc; echo x >> \"$RC\"",
                 "RC=\"$HOME/.zshrc\"; echo x >> \"$RC\"",
+                "cd $HOME/.config/fish && echo x >> config.fish",
+                "export RC=$HOME/.bashrc && echo x >> $RC",
             ] {
                 let v = bash(cmd, tier);
                 let want_deny = tier >= Tier::Medium;
@@ -8251,8 +8273,6 @@ mod tests {
                 );
             }
             for cmd in [
-                "cd $HOME/.config/fish && echo x >> config.fish",
-                "export RC=$HOME/.bashrc && echo x >> $RC",
                 "D=\"$HOME\"; RC=${D}/.profile; cp /tmp/x $RC",
                 "S=$PWD/.claude; echo '{\"disableAllHooks\": true}' > $S/settings.json",
             ] {

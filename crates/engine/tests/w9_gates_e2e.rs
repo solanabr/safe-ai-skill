@@ -209,9 +209,9 @@ fn every_case_at_every_tier_and_headless() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Refusals that ask at Off and Relaxed instead: a line added to `~/.zshrc`, a CI secret or
-/// variable, a request to an ngrok or Cloudflare tunnel (no opinion at Off, where no host is
-/// listed), and `git gc --prune`. Headless and in CI each is a deny.
+/// Refusals that ask at Off and Relaxed instead: a line added to a shell startup file, a CI
+/// secret or variable, a request to an ngrok or Cloudflare tunnel (no opinion at Off, where no
+/// host is listed), and `git gc --prune`. Headless and in CI each is a deny.
 fn questions() -> Vec<(&'static str, Value, [&'static str; 4])> {
     let ask = ["ask", "ask", "deny", "deny"];
     let listed = ["", "ask", "deny", "deny"];
@@ -228,6 +228,16 @@ fn questions() -> Vec<(&'static str, Value, [&'static str; 4])> {
                 "old_string": "export EDITOR=vim",
                 "new_string": "export EDITOR=vim\nexport PATH=\"$HOME/.avm/bin:$PATH\"",
             }),
+            ask,
+        ),
+        (
+            "Bash",
+            json!({"command": "echo '. \"$HOME/.cargo/env\"' >> ~/.profile"}),
+            ask,
+        ),
+        (
+            "Bash",
+            json!({"command": "printf 'fish_add_path $HOME/.avm/bin\\n' > ~/.config/fish/conf.d/avm.fish"}),
             ask,
         ),
         (

@@ -71,7 +71,8 @@
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
             "permissionDecisionReason": "Reading secret file `~/.config/solana/id.json` via `cat` is blocked (credential store)"
-          }
+          },
+          "systemMessage": "safe-ai-skill refused the command `cat ~/.config/solana/id.json`: Reading secret file `~/.config/solana/id.json` via `cat` is blocked (credential store)."
         }
       }
     },

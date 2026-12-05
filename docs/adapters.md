@@ -190,10 +190,10 @@ and of your passwd home:
   file tools, patches and the shell, and so is a copy, move, link or download onto one (its
   content can't be seen). **Since the full-coverage work, the tamper gate (`gate-tamper` and
   `gate-bash-secrets`) also stops every agent write to these rc files, an alias or prompt edit
-  included, at every tier**, because they run code on the next shell: a line added to `~/.zshrc`
-  asks at Off and Relaxed, which these clients turn into a deny. This guard's finer
-  PATH-and-variable rule therefore only decides which reason text you see; edit these files
-  yourself.
+  included, at every tier**, because they run code on the next shell: a line added to one, or
+  to another shell startup file, asks at Off and Relaxed, which these clients turn into a deny.
+  This guard's finer PATH-and-variable rule therefore only decides which reason text you see;
+  edit these files yourself.
 
 Reading or sourcing these files passes. Not seen: other files they `source`, a `PATH` line
 built so none of those words appear, terminal or launcher configs, and a directory another

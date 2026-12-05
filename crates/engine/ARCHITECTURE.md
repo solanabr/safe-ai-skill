@@ -55,7 +55,8 @@ stdin → io::read_payload                           # bytes (≤ 1 MiB + 1) + p
       → relax::apply(decision, meta, effective, plugin_data)  # may upgrade Ask→Allow (never at High)
       → headless post-processor                      # Ask→Deny when headless (grants confirmed earlier still allow)
       → audit::append(...)                          # when policy.audit.enabled
-      → io::emit_pretooluse(final_decision)         # authoritative JSON; exit 0
+      → refusals::record / take                     # a deny: what the person is told
+      → io::emit_pretooluse_told(final_decision, …) # authoritative JSON; exit 0
 ```
 
 `Defer` from a gate emits nothing (empty stdout, exit 0): no opinion leaves Claude Code's normal
@@ -123,7 +124,7 @@ contract:
   needs Claude Code 2.1.295 or newer; older versions ignore it, so a hook that can't start
   never blocks.
 
-`hooks.json` entries (matcher, subcommand, `onFailure`): `Bash` → `gate-bash` (block), `gate-bash-secrets`; `Write|Edit|MultiEdit|NotebookEdit` → `gate-tamper`; `Read|Grep|Glob` → `gate-read`; `WebFetch` → `gate-webfetch`; `mcp__.*` → `gate-mcp`; ConfigChange (`user_settings|project_settings|local_settings`) → `gate-config`; `Skill` → `gate-skill` (block); PermissionRequest → `gate-permission` (block); SessionEnd → `session-end`; PostToolUse `Bash|Read|Grep|mcp__.*` → `redact`, `Bash` → `pending-notice`; PostToolUseFailure → `failure-notice`; UserPromptSubmit → `prompt-guard` and `gate-prompt-expansion`; UserPromptExpansion → `gate-prompt-expansion expansion`; SessionStart → `verify session`. Every entry other than `gate-bash`, `gate-skill` and `gate-permission` is `continue`. The Codex template (`adapters/codex/hooks.json`) wires `gate-bash`, `gate-bash-secrets`, `gate-tamper` (on `apply_patch`) and `gate-mcp` only; the opencode plugin wires those plus `gate-read`. Neither has `gate-webfetch`.
+`hooks.json` entries (matcher, subcommand, `onFailure`): `Bash` → `gate-bash` (block), `gate-bash-secrets`; `Write|Edit|MultiEdit|NotebookEdit` → `gate-tamper`; `Read|Grep|Glob` → `gate-read`; `WebFetch` → `gate-webfetch`; `mcp__.*` → `gate-mcp`; ConfigChange (`user_settings|project_settings|local_settings`) → `gate-config`; `Skill` → `gate-skill` (block); PermissionRequest → `gate-permission` (block); SessionEnd → `session-end`; PostToolUse `Bash|Read|Grep|mcp__.*` → `redact`, `Bash|Agent|Task` → `pending-notice`; PostToolUseFailure → `failure-notice`; UserPromptSubmit → `prompt-guard` and `gate-prompt-expansion`; UserPromptExpansion → `gate-prompt-expansion expansion`; SessionStart → `verify session`. Every entry other than `gate-bash`, `gate-skill` and `gate-permission` is `continue`. The Codex template (`adapters/codex/hooks.json`) wires `gate-bash`, `gate-bash-secrets`, `gate-tamper` (on `apply_patch`) and `gate-mcp` only; the opencode plugin wires those plus `gate-read`. Neither has `gate-webfetch`.
 
 CLI subcommands (not hooks) run the engine with live output and keep its exit status; an environment failure exits 1 (2 under `SAFE_AI_SKILL_STRICT`).
 
@@ -133,12 +134,16 @@ CLI subcommands (not hooks) run the engine with live output and keep its exit st
 
 - **PreToolUse**:
   `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow|ask|deny"[,"permissionDecisionReason":"…"]}}`
-  (reason key omitted for `allow`); `Defer` → no output.
+  (reason key omitted for `allow`); `Defer` → no output. Under Claude Code a deny may carry a
+  top-level `"systemMessage"` for the person (`refusals`; never under Codex, which rejects a
+  field it does not know).
 - **PostToolUse redact**: no output (no change) or
   `{"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":…}}` in the tool's own
   response shape (Read, Bash, Grep, MCP).
-- **PostToolUse pending-notice** (Bash): no output, or `{"systemMessage":"…"}` with confirmation
-  codes (user only; `confirm::announcement_message`: every code first, at most 3,000 bytes).
+- **PostToolUse pending-notice** (Bash, Agent, Task; main conversation only): no output, or
+  `{"systemMessage":"…"}` with confirmation codes (Bash only; user only;
+  `confirm::announcement_message`: every code first, at most 3,000 bytes), then the refusals the
+  person has not been told of (`refusals::take`).
 - **PostToolUseFailure failure-notice** (Bash, Read, Grep, MCP): no output, or, when the error
   text holds what `redact` would scrub, `{"systemMessage":"…","hookSpecificOutput":{"hookEventName":"PostToolUseFailure","additionalContext":"…"}}`
   (a warning, never a value; the event cannot replace the output).
@@ -186,7 +191,8 @@ passwd home and not inside the project or hook cwd (see `datadir` docs). Hooks r
 | `pending.json` | `confirm` | pending requests: id, payload, code **hash** once announced, failure count (authenticated) |
 | `migrated.json` | `migrate` | authenticated marker: 1.0 state was converted |
 | `reports/<sid>.json`, `reports/<sid>.start.json`, `reports/last-<project hash>.json` | `report` | session report written at SessionEnd, start marker written at SessionStart (time, project hash, spend and grant-budget snapshot), and the per-project pointer the next recap reads. The project is stored as a hash, never a path. Newest 200 reports kept, markers pruned after 30 days. Informational: nothing reads them to decide |
-| `*.lock` | `statefile::FileLock` | `state.lock` (stores), `pending.lock`, `grants.lock`, `audit.lock` (rotation), `spend.lock` (the ledger's check and debit) |
+| `refusals.json` | `refusals` | refusals waiting to be told: session, project folder, the call (100 characters) and the reason (160), both scrubbed; told ones dropped after 10 minutes, the rest after 7 days, at most 200 (authenticated; trusted data dir only) |
+| `*.lock` | `statefile::FileLock` | `state.lock` (stores), `pending.lock`, `grants.lock`, `audit.lock` (rotation), `spend.lock` (the ledger's check and debit), `refusals.lock` |
 
 ---
 
@@ -630,6 +636,28 @@ an environment-printing program or a command the parser cannot read, and for a R
 call on tool output Claude Code saved under `<config>/projects/<project>/<session>/tool-results/`; a
 pass that blanks the secret itself and keeps the code around it (`Source::Output`) for other Bash output; none for Bash output that only prints env templates (`reads_only_templates`) and
 for other tools.
+
+### `refusals`
+```rust
+pub fn record(dir: &DataDir, refusal: &Refusal, now: u64) -> bool;   // false: not stored
+pub fn take(dir: &DataDir, viewer: &Viewer, now: u64) -> Option<String>; // told once
+pub fn any_waiting(dir: &DataDir) -> bool;                              // fast path
+pub fn session_over(dir: &DataDir, session: &str, now: u64);           // SessionEnd
+pub fn phrase_call(tool: &str, input: Option<&Value>) -> String;       // "the command `…`"
+pub fn short_reason(reason: &str) -> String;                           // first clause
+```
+Claude Code shows the person no message of a hook that runs in a subagent or background agent,
+of a `PermissionRequest` hook or of a `ConfigChange` hook (live runs, 2.1.330). So `main.rs`
+records every refusal: a PreToolUse deny (`emit_gate`, also for the unreadable-input and tamper
+paths), a `gate-permission` deny and a `gate-config` block. A deny in the main conversation then
+takes what waits for its session into its own `systemMessage`; the others wait for
+`pending-notice` (PostToolUse on Bash, Agent and Task in the main conversation), `prompt-guard`,
+or `verify session` (not after `resume`/`fork`, nor in a subagent). A refusal of a headless run
+is told in its own output and kept (`later`) for the next interactive session; `session-end`
+hands what a session did not tell to the next one. Repeats of one call (`tool_use_id`, or the
+same call text within `REPEAT_SECS`) are told once. A deny emitted by the deadline or panic
+path carries no message, and nothing is stored in an untrusted data dir (a main-conversation deny
+is then told beside it with `said_now`). Codex and opencode get none of it.
 
 ### `spend` / `rugcheck`
 ```rust
