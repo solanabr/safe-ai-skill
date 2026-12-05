@@ -266,6 +266,100 @@ fn deletes_volumes_and_ssh_programs_in_a_subagent_are_told_when_it_returns() {
     assert_eq!(world.after("s1", "Agent"), None, "told once");
 }
 
+/// The git config programs and kills refused at every tier, and a publish refused at Medium.
+const NEW_GATES: [(&str, &str); 4] = [
+    (
+        "git config core.hooksPath .h",
+        "git guard: this writes git config core.hookspath",
+    ),
+    ("kill -9 -1", "kill guard: this runs kill on PID -1"),
+    ("pkill -f claude", "kill guard: this runs pkill on claude"),
+    ("npm publish", "publish gate: this runs `npm publish`"),
+];
+
+impl World {
+    /// [`World::bash`] through `gate-bash-secrets` at tier Medium.
+    fn bash_at_medium(&self, agent: Option<&str>, call: &str, command: &str) -> Value {
+        let mut payload = json!({
+            "session_id": "s1",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": call,
+            "cwd": self.proj.path(),
+            "tool_input": { "command": command },
+        });
+        if let Some(agent) = agent {
+            payload["agent_id"] = json!(agent);
+        }
+        let run = Invocation::new(&["gate-bash-secrets"])
+            .plugin_data(self.data.path())
+            .home(self.home.path())
+            .cwd(self.proj.path())
+            .env(safe_ai_skill::datadir::TEST_TRUST_ENV, "1")
+            .tier(safe_ai_skill::policy::tier::Tier::Medium)
+            .stdin(payload.to_string())
+            .run();
+        assert_eq!(run.code, Some(0), "{command}: {}", run.stderr);
+        output(&run)
+    }
+}
+
+#[test]
+fn git_programs_kills_and_publishes_are_told_in_the_main_conversation() {
+    for (i, (command, why)) in NEW_GATES.iter().enumerate() {
+        let world = World::new(&format!("rf-new-{i}"));
+        let out = world.bash_at_medium(None, "toolu_1", command);
+        assert_eq!(decision(&out), "deny", "{command}: {out}");
+        let msg = told(&out).unwrap_or_default();
+        let head = format!("safe-ai-skill refused the command `{command}`: {why}");
+        assert!(msg.starts_with(&head), "{command}: {msg}");
+    }
+    // A headless run denies the publish it would ask about, and says so in its own output.
+    let world = World::new("rf-new-headless");
+    let run = world.run(
+        &["gate-bash-secrets"],
+        json!({
+            "session_id": "h1",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": "toolu_1",
+            "cwd": world.proj.path(),
+            "tool_input": { "command": "npm publish" },
+        }),
+        true,
+    );
+    let out = output(&run);
+    assert_eq!(decision(&out), "deny", "{out}");
+    let msg = told(&out).unwrap_or_default();
+    assert!(
+        msg.contains("publish gate: this runs `npm publish`"),
+        "{msg}"
+    );
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn git_programs_kills_and_publishes_in_a_subagent_are_told_when_it_returns() {
+    let world = World::new("rf-new-sub");
+    for (i, (command, _)) in NEW_GATES.iter().enumerate() {
+        let out = world.bash_at_medium(Some("agent-1"), &format!("toolu_{i}"), command);
+        assert_eq!(decision(&out), "deny", "{command}: {out}");
+        assert!(told(&out).is_none(), "{command}: {out}");
+    }
+    let msg = world
+        .after("s1", "Agent")
+        .expect("told when the subagent returns");
+    assert!(
+        msg.starts_with("safe-ai-skill: 4 refusals (details: "),
+        "{msg}"
+    );
+    for (command, why) in NEW_GATES {
+        let line = format!("\n- refused the command `{command}` in a subagent: {why}");
+        assert!(msg.contains(&line), "{command}: {msg}");
+    }
+    assert_eq!(world.after("s1", "Agent"), None, "told once");
+}
+
 #[test]
 fn nothing_is_said_when_nothing_is_refused() {
     let world = World::new("rf-quiet");
