@@ -484,15 +484,13 @@ solana-ai-kit's own guard denies the core set at every tier too (`/`, top-level 
 
 ## Package publish
 
-`gates/publish.rs` judges commands that upload a package version to a registry, in `gate-bash-secrets` (so also under Codex and opencode, where an `ask` is a deny). A registry keeps what it publishes: npm never reuses a version, and a yanked crates.io version stays downloadable. The registry is also a host every other check lets through, so no host list stops the upload. Off acts as Relaxed.
+`gates/publish.rs` judges commands that upload a package version to a registry, in `gate-bash-secrets`. A registry keeps what it publishes (npm never reuses a version, a yanked crates.io version stays downloadable), and it is a host every other check lets through.
 
 | What | Off / Relaxed | Medium | High |
 |---|---|---|---|
 | A publish: `npm publish`, `npm unpublish`, `pnpm publish`, `yarn publish`, `yarn npm publish`, `bun publish`, `deno publish`, `jsr publish`, `lerna publish`, `changeset publish`, `semantic-release`, `release-it`, `np`, `cargo publish`, `cargo workspaces publish`, `cargo release --execute`, `twine upload`, `poetry publish`, `uv publish`, `flit publish`, `hatch publish`, `pdm publish`, `rye publish`, `maturin publish`, `maturin upload`, `gem push`, `dotnet nuget push`, `nuget push`, `dart pub publish`, `flutter pub publish`, `mix hex.publish`, `pod trunk push`, `vsce publish`, `ovsx publish` | ask | deny | deny |
 
-Headless turns the ask into a deny. A dry run passes where the tool has one: `--dry-run` for npm, pnpm, `yarn npm`, bun, deno, jsr, cargo, `cargo workspaces`, poetry, uv, pdm, dart, flutter and mix, and `-n` for cargo, dart and flutter. Positions come from the shell parser, so a commit message or a changelog line naming `npm publish` is data. The publisher is found behind options before its subcommand (`npm --registry R publish`, `cargo +nightly publish`, `pnpm --filter ./pkg publish`), behind wrappers (`flock`, `taskset`, `env`, `sudo`, …), package runners (`npx`, `pnpm dlx`, `yarn dlx`, `bunx`, `uvx`, `npm exec`, …) and `python -m twine`, in a `yarn` or `pnpm` that runs a publisher's binary (`yarn lerna publish`), in `yarn workspace NAME …` and `yarn workspaces foreach …`, and in the strings git runs as shell code.
-
-A `package.json` script that publishes is a publish too: `npm run NAME`, `pnpm NAME`, `yarn NAME` and `bun run NAME` are followed into the script, its `pre` and `post` scripts and the scripts it runs. An upload to a registry on this machine (`--registry http://localhost:4873`, or `npm_config_registry` on the line) passes.
+Headless turns the ask into a deny. A dry run passes where the tool has one (`--dry-run`, and `-n` for cargo, dart and flutter), and so does an upload to a registry on this machine (`--registry http://localhost:4873`, or `npm_config_registry` on the line). The publisher is found behind options before its subcommand (`npm --registry R publish`, `cargo +nightly publish`), wrappers and package runners (`flock`, `npx`, `pnpm dlx`, `uvx`, `yarn workspaces foreach`, …), `python -m twine`, a `pnpm` or `yarn` that runs a publisher's binary (`pnpm changeset publish`), and in the strings git runs as shell code. A `package.json` script that publishes is a publish too: `npm run NAME`, `pnpm NAME`, `yarn NAME` and `bun run NAME` are followed into the script, its `pre` and `post` scripts and the scripts it runs.
 
 **Not seen:** a publish inside a Makefile target or a script file, a program or subcommand held in a variable, and an upload by `curl`.
 

@@ -143,7 +143,7 @@ A starting policy, to adapt:
 The kit's `stbr` marketplace installs this plugin. Don't add this marketplace too: with two copies installed, only one copy's hooks register. The kit pins a specific commit of this plugin, so a release here reaches kit users only when the kit moves the pin.
 
 **Division of labour** (see [docs/tiers.md](docs/tiers.md)):
-- **The kit enforces:** the OS sandbox, permission rules, tier selection, and its git, publish, fetch-and-execute, `gh` and MCP tool-name gates. This plugin has hook-level counterparts of the git, `gh`, fetch-and-execute and MCP tool-name rules (not publish), kept as defence in depth.
+- **The kit enforces:** the OS sandbox, permission rules, tier selection, and its git, publish, fetch-and-execute, `gh` and MCP tool-name gates. This plugin has hook-level counterparts of the git, `gh`, fetch-and-execute, publish and MCP tool-name rules, kept as defence in depth.
 - **This plugin enforces:** cluster-aware on-chain gates, spend caps and grants, key material and home credential store read blocking, `.env` tooling and redaction, and the session-start supply-chain check. A best-effort exfil tripwire ([#19](https://github.com/solanabr/safe-ai-skill/issues/19)) denies requests to listed exfil hosts and secret-shaped data sent out; the kit's sandbox `deniedDomains` (or your own) covers the same hosts at the syscall.
 - **Duplicated hard denies are kept as defence in depth,** for example default-wallet `solana-keygen --force`, and irreversible actions on mainnet or an unidentified cluster. Two denies never conflict.
 

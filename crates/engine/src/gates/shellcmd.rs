@@ -10,7 +10,8 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::context::{shell, Context};
+use crate::context::shell::{self, base_name, Word};
+use crate::context::Context;
 use crate::datadir::DataDir;
 use crate::gate::Verdict;
 use crate::gates::{
@@ -295,6 +296,116 @@ fn decision_verdict(d: Decision) -> Option<Verdict> {
         Decision::Ask { reason } => Some(Verdict::Ask(reason)),
         _ => None,
     }
+}
+
+/// Prefix programs that run the rest of their argv as a command. The parser strips the common
+/// ones (`env`, `sudo`, `nice`, `timeout`, `xargs`, …); a gate looks behind the rest with [`peel`].
+const RUNNERS: &[&str] = &[
+    "env",
+    "sudo",
+    "doas",
+    "nice",
+    "nohup",
+    "time",
+    "timeout",
+    "stdbuf",
+    "ionice",
+    "chrt",
+    "taskset",
+    "numactl",
+    "arch",
+    "xargs",
+    "setsid",
+    "unbuffer",
+    "chronic",
+    "caffeinate",
+    "command",
+    "builtin",
+    "exec",
+    "noglob",
+    "nocorrect",
+    "watch",
+    "parallel",
+    "flock",
+    "chroot",
+    "prlimit",
+    "cpulimit",
+    "trickle",
+    "nsenter",
+    "unshare",
+    "runuser",
+    "pkexec",
+    "sg",
+    "faketime",
+    "firejail",
+    "systemd-run",
+    "proxychains",
+    "proxychains4",
+    "torsocks",
+    "tsocks",
+    "strace",
+    "ltrace",
+    "valgrind",
+    "catchsegv",
+    "rlwrap",
+    "xvfb-run",
+    "dbus-run-session",
+    "ssh-agent",
+];
+
+/// Prefix programs whose first positional is not the command (`chroot DIR cmd`, `flock FILE cmd`).
+const POSITIONAL_RUNNERS: &[&str] = &["chroot", "flock", "sg", "runuser", "timeout", "taskset"];
+
+/// Whether `program` (a base name) is one of [`RUNNERS`].
+pub(crate) fn is_runner(program: &str) -> bool {
+    RUNNERS.contains(&program)
+}
+
+/// Where the command a chain of [`RUNNERS`] in `words` runs starts: at the first word whose base
+/// name `is_target` takes. Every word before it is a runner, an option, an option's value, a number
+/// or mask (`5`, `0x1`), an assignment or a runner's positional operand; `None` when a word in
+/// between is another program.
+pub(crate) fn peel(words: &[Word], is_target: impl Fn(&str) -> bool) -> Option<usize> {
+    let first = base_name(&words.first()?.text);
+    let leftover = |t: &str| t.starts_with('-') || is_number(t);
+    if !RUNNERS.contains(&first.as_str()) && !leftover(&words[0].text) {
+        return None;
+    }
+    let mut prev_runner = Some(first);
+    let mut prev_option = false;
+    for (i, w) in words.iter().enumerate().skip(1) {
+        let t = w.text.as_str();
+        let base = base_name(t);
+        if is_target(&base) {
+            return Some(i);
+        }
+        let positional = prev_runner
+            .as_deref()
+            .is_some_and(|r| POSITIONAL_RUNNERS.contains(&r));
+        let assignment = t.split_once('=').is_some_and(|(n, _)| {
+            !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        let runner = RUNNERS.contains(&base.as_str());
+        if !(t.starts_with('-')
+            || is_number(t)
+            || assignment
+            || runner
+            || prev_option
+            || positional)
+        {
+            return None;
+        }
+        prev_option = t.starts_with('-') && !t.contains('=');
+        prev_runner = runner.then_some(base);
+    }
+    None
+}
+
+/// A count, priority, duration or CPU mask: `5`, `0x1`, `1.5s`, `0-3,7`.
+fn is_number(t: &str) -> bool {
+    t.starts_with(|c: char| c.is_ascii_digit())
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ',' | '-' | ':'))
 }
 
 #[cfg(test)]

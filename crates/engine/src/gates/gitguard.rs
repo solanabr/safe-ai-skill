@@ -40,6 +40,7 @@ use crate::context::shell::{self, base_name, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
 use crate::gates::keyfiles::clean::{loses_keys, Clean};
+use crate::gates::shellcmd;
 use crate::headless::{self, Unattended};
 use crate::policy::tier::{Tier, TierContext};
 use crate::policy::Policy;
@@ -219,7 +220,7 @@ fn scan(text: &str, tier: Tier, depth: usize, mode: Mode, out: &mut Vec<Finding>
     // wrapper option the parser misreads can swallow the program word itself.
     let mut peeled: Vec<SimpleCommand> = Vec::new();
     for cmd in &parsed.commands {
-        if !matches!(cmd.program().as_str(), "git" | "gh") {
+        if !is_git(&cmd.program()) {
             peeled.extend(peel(&cmd.words));
         }
     }
@@ -236,7 +237,7 @@ fn scan(text: &str, tier: Tier, depth: usize, mode: Mode, out: &mut Vec<Finding>
             .collect();
         if words
             .first()
-            .is_some_and(|w| RUNNERS.contains(&base_name(&w.text).as_str()))
+            .is_some_and(|w| shellcmd::is_runner(&base_name(&w.text)))
         {
             peeled.extend(peel(&words));
         }
@@ -244,6 +245,21 @@ fn scan(text: &str, tier: Tier, depth: usize, mode: Mode, out: &mut Vec<Finding>
     for cmd in parsed.commands.iter().chain(&peeled) {
         judge(cmd, tier, depth, mode, out);
     }
+}
+
+fn is_git(program: &str) -> bool {
+    matches!(program, "git" | "gh")
+}
+
+/// The git or gh command a chain of runners runs ([`shellcmd::peel`]).
+fn peel(words: &[Word]) -> Option<SimpleCommand> {
+    let at = shellcmd::peel(words, is_git)?;
+    Some(SimpleCommand {
+        words: words[at..].to_vec(),
+        indirect: true,
+        writes_file: false,
+        canonical: false,
+    })
 }
 
 /// Judge one simple command whose program may be git or gh.
@@ -276,113 +292,6 @@ fn judge(cmd: &SimpleCommand, tier: Tier, depth: usize, mode: Mode, out: &mut Ve
     for code in git_code_strings(cmd) {
         scan(&code, tier, depth + 1, mode, out);
     }
-}
-
-/// Prefix programs that run the rest of their argv as a command.
-const RUNNERS: &[&str] = &[
-    "env",
-    "sudo",
-    "doas",
-    "nice",
-    "nohup",
-    "time",
-    "timeout",
-    "stdbuf",
-    "ionice",
-    "chrt",
-    "taskset",
-    "numactl",
-    "arch",
-    "xargs",
-    "setsid",
-    "unbuffer",
-    "chronic",
-    "caffeinate",
-    "command",
-    "builtin",
-    "exec",
-    "noglob",
-    "nocorrect",
-    "watch",
-    "flock",
-    "chroot",
-    "prlimit",
-    "cpulimit",
-    "trickle",
-    "nsenter",
-    "unshare",
-    "runuser",
-    "pkexec",
-    "sg",
-    "faketime",
-    "firejail",
-    "systemd-run",
-    "proxychains",
-    "proxychains4",
-    "torsocks",
-    "tsocks",
-    "strace",
-    "ltrace",
-    "valgrind",
-    "catchsegv",
-    "rlwrap",
-    "xvfb-run",
-    "dbus-run-session",
-    "ssh-agent",
-];
-
-/// Prefix programs whose first positional is not the command (`chroot DIR cmd`, `flock FILE cmd`).
-const POSITIONAL_RUNNERS: &[&str] = &["chroot", "flock", "sg", "runuser", "timeout", "taskset"];
-
-/// The git or gh command a chain of [`RUNNERS`] runs, if `words` is one: every word before it
-/// is a runner, an option, an option's value, a number or mask (`5`, `0x1`), an assignment or a
-/// runner's positional operand. `None` when a word in between is another program.
-fn peel(words: &[Word]) -> Option<SimpleCommand> {
-    let first = base_name(&words.first()?.text);
-    let leftover = |t: &str| t.starts_with('-') || is_number(t);
-    if !RUNNERS.contains(&first.as_str()) && !leftover(&words[0].text) {
-        return None;
-    }
-    let mut prev_runner = Some(first);
-    let mut prev_option = false;
-    for (i, w) in words.iter().enumerate().skip(1) {
-        let t = w.text.as_str();
-        let base = base_name(t);
-        if matches!(base.as_str(), "git" | "gh") {
-            return Some(SimpleCommand {
-                words: words[i..].to_vec(),
-                indirect: true,
-                writes_file: false,
-                canonical: false,
-            });
-        }
-        let positional = prev_runner
-            .as_deref()
-            .is_some_and(|r| POSITIONAL_RUNNERS.contains(&r));
-        let assignment = t.split_once('=').is_some_and(|(n, _)| {
-            !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        });
-        let runner = RUNNERS.contains(&base.as_str());
-        if !(t.starts_with('-')
-            || is_number(t)
-            || assignment
-            || runner
-            || prev_option
-            || positional)
-        {
-            return None;
-        }
-        prev_option = t.starts_with('-') && !t.contains('=');
-        prev_runner = runner.then_some(base);
-    }
-    None
-}
-
-/// A count, priority, duration or CPU mask: `5`, `0x1`, `1.5s`, `0-3,7`.
-fn is_number(t: &str) -> bool {
-    t.starts_with(|c: char| c.is_ascii_digit())
-        && t.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ',' | '-' | ':'))
 }
 
 // ---- git ---------------------------------------------------------------------------------

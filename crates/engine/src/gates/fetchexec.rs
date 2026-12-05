@@ -1977,20 +1977,27 @@ fn without_trailing_commas(text: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-/// The script names of the `package.json` a package manager run in `dir` uses: the nearest one,
-/// from `dir` up to the git toplevel.
+/// The script names of the `package.json` a package manager run in `dir` uses ([`package_json_scripts`]).
 pub(crate) fn package_scripts(dir: &Path) -> Vec<String> {
+    package_json_scripts(dir).keys().cloned().collect()
+}
+
+/// The `scripts` of the `package.json` a package manager run in `dir` uses: the nearest one, from
+/// `dir` up to the git toplevel.
+pub(crate) fn package_json_scripts(dir: &Path) -> serde_json::Map<String, serde_json::Value> {
     for dir in dir.ancestors().take(MAX_ANCESTORS + 1) {
         if let Some(text) = read_capped(&dir.join("package.json"), MAX_MANIFEST_BYTES) {
-            let value = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
-            let scripts = value.get("scripts").and_then(|s| s.as_object());
-            return scripts.map_or_else(Vec::new, |s| s.keys().cloned().collect());
+            let mut value = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+            return match value.get_mut("scripts").map(serde_json::Value::take) {
+                Some(serde_json::Value::Object(scripts)) => scripts,
+                _ => serde_json::Map::new(),
+            };
         }
         if crate::localfs::exists(dir.join(".git")) {
             break;
         }
     }
-    Vec::new()
+    serde_json::Map::new()
 }
 
 /// The dependency names of a `package.json`.

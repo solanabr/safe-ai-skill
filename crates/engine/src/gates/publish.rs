@@ -1,23 +1,24 @@
 //! Package publish gate: a command that uploads a package version to a registry.
 //!
-//! Ported from the ai-kit `egress-guard` publish check. A registry keeps a published version (npm
-//! never reuses one, and a yanked crates.io version stays downloadable), and the registry is a
-//! host every other check lets through, so no host list stops the upload.
+//! A registry keeps a published version (npm never reuses one, and a yanked crates.io version
+//! stays downloadable), and the registry is a host every other check lets through, so no host list
+//! stops the upload.
 //!
 //! | What | Off / Relaxed | Medium | High |
 //! |---|---|---|---|
 //! | A publish (`PUBLISHERS`): `npm`, `pnpm`, `yarn` and `bun publish`, `yarn npm publish`, `npm unpublish`, `cargo publish`, `twine upload`, `gem push`, … | ask | deny | deny |
 //!
-//! `Off` acts as `Relaxed`; headless turns the ask into a deny upstream. A dry run (`--dry-run`,
-//! and `cargo publish -n`) is not a publish, for the tools that have one. Nor is an upload to a
-//! registry on this machine (`--registry http://localhost:4873`).
+//! Headless turns the ask into a deny upstream. A dry run (`--dry-run`, and `cargo publish -n`) is
+//! not a publish, for the tools that have one. Nor is an upload to a registry on this machine
+//! (`--registry http://localhost:4873`).
 //!
 //! Positions come from [`shell::parse`], so a commit message or a changelog line naming
-//! `npm publish` is data. A publisher is also found behind a wrapper the parser does not strip
-//! (`flock`, `taskset`, …), a package runner (`npx`, `pnpm dlx`, `uvx`, …), `python -m twine`,
-//! and a `yarn`, `pnpm` or `bun` that runs a publisher's own binary (`yarn lerna publish`). A
-//! `package.json` script that publishes is a publish too, with its `pre` and `post` scripts
-//! (`npm run release`, `pnpm release`).
+//! `npm publish` is data. A publisher is also found behind a package runner the parser reads
+//! through (`npx`, `pnpm dlx`, `uvx`, `yarn workspaces foreach`, …), a runner it does not strip
+//! ([`shellcmd::peel`]: `flock`, `taskset`, …), `python -m twine`, and a `yarn`, `pnpm` or `bun`
+//! that runs a publisher's own binary (`pnpm changeset publish`). A `package.json` script that
+//! publishes is a publish too, with its `pre` and `post` scripts (`npm run release`,
+//! `pnpm release`).
 //!
 //! Known misses: a publish inside a Makefile target or a script file, a program or subcommand held
 //! in a variable, and an upload by `curl`.
@@ -27,14 +28,13 @@ use std::path::{Path, PathBuf};
 use crate::context::shell::{self, base_name, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
+use crate::gates::targets::{self, Scope};
+use crate::gates::{envread, fetchexec, shellcmd};
 use crate::policy::tier::Tier;
 use crate::policy::Policy;
 
 /// Deepest chain of runners followed (`flock f npx lerna publish`), and of package scripts.
 const MAX_DEPTH: usize = 4;
-
-/// Largest `package.json` read.
-const MAX_PACKAGE_BYTES: u64 = 512 * 1024;
 
 /// Publishers: the program, the subcommand words that make it upload, and its dry-run flags.
 const PUBLISHERS: &[(&str, &[&str], &[&str])] = &[
@@ -76,101 +76,17 @@ const PUBLISHERS: &[(&str, &[&str], &[&str])] = &[
     ("np", &[], &["--preview"]),
 ];
 
-/// Prefix programs that run the rest of their argv as a command (the parser strips the common
-/// ones: `env`, `sudo`, `nice`, `timeout`, `xargs`, …).
-const RUNNERS: &[&str] = &[
-    "env",
-    "sudo",
-    "doas",
-    "nice",
-    "nohup",
-    "time",
-    "timeout",
-    "stdbuf",
-    "ionice",
-    "chrt",
-    "taskset",
-    "numactl",
-    "arch",
-    "xargs",
-    "setsid",
-    "unbuffer",
-    "chronic",
-    "caffeinate",
-    "command",
-    "builtin",
-    "exec",
-    "watch",
-    "flock",
-    "chroot",
-    "prlimit",
-    "nsenter",
-    "unshare",
-    "runuser",
-    "sg",
-    "faketime",
-    "firejail",
-    "systemd-run",
-    "proxychains",
-    "proxychains4",
-    "torsocks",
-    "strace",
-    "ltrace",
-    "rlwrap",
-    "xvfb-run",
-    "dbus-run-session",
-    "parallel",
-];
-
-/// Runners whose first positional is not the command (`flock FILE cmd`, `chroot DIR cmd`).
-const POSITIONAL_RUNNERS: &[&str] = &["chroot", "flock", "sg", "runuser", "timeout", "taskset"];
-
-/// Package runners that run a package's binary: `(runner, subcommand)`, an empty subcommand
-/// meaning the runner alone (`npx lerna publish`).
-const PACKAGE_RUNNERS: &[(&str, &str)] = &[
-    ("npx", ""),
-    ("pnpx", ""),
-    ("bunx", ""),
-    ("uvx", ""),
-    ("npm", "exec"),
-    ("npm", "x"),
-    ("pnpm", "exec"),
-    ("pnpm", "dlx"),
-    ("yarn", "exec"),
-    ("yarn", "dlx"),
-    ("yarn", "run"),
-    ("bun", "x"),
-    ("bun", "run"),
-    ("uv", "run"),
-    ("pipx", "run"),
-    ("poetry", "run"),
-    ("pdm", "run"),
-    ("hatch", "run"),
-];
-
-/// Value-taking options of [`PACKAGE_RUNNERS`].
-const RUNNER_VALUE_OPTIONS: &[&str] = &[
-    "-p",
-    "--package",
-    "--with",
-    "--from",
-    "--spec",
-    "--python",
-    "--project",
-    "--directory",
-    "-e",
-    "--env",
-];
+fn is_publisher(program: &str) -> bool {
+    PUBLISHERS.iter().any(|(name, _, _)| *name == program)
+}
 
 /// Decide a Bash `command` that runs in `cwd` against the publish gate (see the module docs).
-/// `None` when it publishes nothing. `policy` is unused and kept for the gate signature.
+/// `None` when it publishes nothing. Off asks as Relaxed does.
 pub fn decide(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> Option<Verdict> {
     if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
         return None;
     }
     let found = publish_in(command, cwd, 0)?;
-    // `Off` keeps the Relaxed ask.
-    let tier = tier.max(Tier::Relaxed);
     Some(if tier >= Tier::Medium {
         Verdict::Deny(format!(
             "safe-ai-skill publish gate: this runs `{found}`, which uploads a package to a \
@@ -193,39 +109,25 @@ fn publish_in(command: &str, cwd: &Path, depth: usize) -> Option<String> {
         return None;
     }
     let parsed = shell::parse(command);
-    if parsed.assigned_values.iter().any(|v| is_local_url(v)) {
-        // `npm_config_registry=http://localhost:4873 npm publish`
+    // `npm_config_registry=http://localhost:4873 npm publish`
+    if parsed
+        .assigned_values
+        .iter()
+        .any(|v| envread::all_local(&[v.as_str()]))
+    {
         return None;
     }
-    let mut dir = cwd.to_path_buf();
-    for cmd in &parsed.commands {
-        if let [cd, to] = cmd.words.as_slice() {
-            if cd.text == "cd" && !to.dynamic {
-                dir.push(&to.text);
-                continue;
-            }
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = targets::session_homes();
+    let start = Scope::new(&env, homes.first().map(PathBuf::as_path), None, cwd, false);
+    let mut found = None;
+    targets::walk(&parsed, start, &mut |cmd, _, scope| {
+        if found.is_none() {
+            found = publish(&cmd.words, 0)
+                .or_else(|| script_publish(&cmd.words, scope.dir.as_deref()?, depth));
         }
-        if let Some(found) = publish(&cmd.words, 0) {
-            return Some(found);
-        }
-        if let Some(found) = script_publish(&cmd.words, &dir, depth) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-/// Whether `text` holds the URL of a registry on this machine.
-fn is_local_url(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    ["://localhost", "://127.0.0.1", "://[::1]", "://0.0.0.0"]
-        .iter()
-        .any(|host| {
-            lower
-                .split(host)
-                .nth(1)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/', '"', '\'']))
-        })
+    });
+    found
 }
 
 /// The publish a `package.json` script runs, when `words` runs one (`npm run NAME`, `pnpm NAME`)
@@ -260,7 +162,7 @@ fn script_publish(words: &[Word], dir: &Path, depth: usize) -> Option<String> {
         ("pnpm" | "yarn" | "bun", [name, ..]) => name,
         _ => return None,
     };
-    let scripts = package_scripts(&dir)?;
+    let scripts = fetchexec::package_json_scripts(&dir);
     [
         format!("pre{name}"),
         name.to_string(),
@@ -271,18 +173,6 @@ fn script_publish(words: &[Word], dir: &Path, depth: usize) -> Option<String> {
     .map(|found| format!("{found}` in the `{name}` script of `package.json"))
 }
 
-/// The `scripts` of the `package.json` in `dir`.
-fn package_scripts(dir: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let path = dir.join("package.json");
-    let meta = crate::localfs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_PACKAGE_BYTES {
-        return None;
-    }
-    let package: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
-    Some(package.get("scripts")?.as_object()?.clone())
-}
-
 /// The byte prefilter: a word of a publish (`publish`, `upload`, `push`, `release`, `np`) or a
 /// package manager that may run a script, in any case, with quotes and backslashes inside the word
 /// skipped (`pub"l"ish`, `p\ush`), or ANSI-C quoting. Allocation-free.
@@ -291,8 +181,8 @@ pub fn may_concern(command: &str) -> bool {
     if b.windows(2).any(|w| w == b"$'") {
         return true;
     }
-    const NEEDLES: [&[u8]; 9] = [
-        b"publish", b"upload", b"push", b"release", b"npm", b"yarn", b"bun", b"npx", b"np",
+    const NEEDLES: [&[u8]; 7] = [
+        b"publish", b"upload", b"push", b"release", b"np", b"yarn", b"bun",
     ];
     let skip = |c: u8| matches!(c, b'\\' | b'\'' | b'"');
     for i in 0..b.len() {
@@ -325,19 +215,18 @@ fn publish(words: &[Word], depth: usize) -> Option<String> {
     }
     let program = base_name(&words.first()?.text);
     for (name, sub, dry_run) in PUBLISHERS {
-        if *name != program {
+        if *name != program || !runs_subcommand(words, sub) {
             continue;
         }
-        if runs_subcommand(words, sub) {
-            // A dry-run flag counts anywhere after the program (`npm --dry-run publish`).
-            let dry = dry_run_of(&words[1..], dry_run);
-            // `cargo release` only shows its plan without this.
-            let plan = *sub == ["release"] && !dry_run_of(words, &["--execute", "-x"]);
-            if dry || plan || words.iter().any(|w| is_local_url(&w.text)) {
-                return None;
-            }
-            return Some([&[*name], *sub].concat().join(" "));
+        // A dry-run flag counts anywhere after the program (`npm --dry-run publish`).
+        let dry = dry_run_of(&words[1..], dry_run);
+        // `cargo release` only shows its plan without this.
+        let plan = *sub == ["release"] && !dry_run_of(words, &["--execute", "-x"]);
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        if dry || plan || envread::all_local(&texts) {
+            return None;
         }
+        return Some([&[*name], *sub].concat().join(" "));
     }
     // `yarn workspace <name> <command>` and `yarn workspaces foreach [options] <command>` run
     // `yarn <command>` in the workspaces.
@@ -423,78 +312,24 @@ fn dry_run_of(words: &[Word], flags: &[&str]) -> bool {
     })
 }
 
-/// The index of the command a runner at `words[0]` (base name `program`) runs, if it is one:
-/// a prefix program, a package runner, `python -m twine`, or a `yarn`, `pnpm` or `bun` that runs
-/// a publisher's binary.
+/// The index of the command a runner at `words[0]` (base name `program`) runs, if it is one: a
+/// package runner the parser reads through ([`shell::carried_at`]), `python -m twine`, a `yarn`,
+/// `pnpm` or `bun` that runs a publisher's binary, or a prefix program ([`shellcmd::peel`]).
 fn runner_target(words: &[Word], program: &str) -> Option<usize> {
-    if RUNNERS.contains(&program) {
-        return prefix_target(words, program);
+    if let Some(at) = shell::carried_at(words) {
+        return Some(at);
     }
     if shell::is_interpreter(program) && program.starts_with("python") {
         let at = words.iter().position(|w| w.text == "-m")?;
         return (words.get(at + 1)?.text == "twine").then_some(at + 1);
     }
-    let second = words.get(1).map(|w| w.text.as_str()).unwrap_or_default();
-    if let Some((_, sub)) = PACKAGE_RUNNERS
-        .iter()
-        .find(|(name, sub)| *name == program && (sub.is_empty() || *sub == second))
-    {
-        let mut i = if sub.is_empty() { 1 } else { 2 };
-        while let Some(w) = words.get(i) {
-            let t = w.text.as_str();
-            if t == "--" {
-                i += 1;
-                break;
-            }
-            if !t.starts_with('-') {
-                break;
-            }
-            let o = t.split_once('=').map_or(t, |(o, _)| o);
-            i += if RUNNER_VALUE_OPTIONS.contains(&o) && !t.contains('=') {
-                2
-            } else {
-                1
-            };
-        }
-        return (i < words.len()).then_some(i);
+    let second = words.get(1).map(|w| base_name(&w.text)).unwrap_or_default();
+    if matches!(program, "yarn" | "pnpm" | "bun") && is_publisher(&second) && second != program {
+        return Some(1);
     }
-    // `yarn lerna publish`: a package manager running a binary by name.
-    let bin = matches!(program, "yarn" | "pnpm" | "bun")
-        && PUBLISHERS
-            .iter()
-            .any(|(name, _, _)| *name == base_name(second) && *name != program);
-    bin.then_some(1)
-}
-
-/// The command behind a chain of [`RUNNERS`]: every word before it is a runner, an option, an
-/// option's value, a number or mask, an assignment or a runner's positional operand.
-fn prefix_target(words: &[Word], first: &str) -> Option<usize> {
-    let mut prev_runner = Some(first.to_string());
-    let mut prev_option = false;
-    for (i, w) in words.iter().enumerate().skip(1) {
-        let t = w.text.as_str();
-        let base = base_name(t);
-        if PUBLISHERS.iter().any(|(name, _, _)| *name == base)
-            || PACKAGE_RUNNERS.iter().any(|(name, _)| *name == base)
-            || shell::is_interpreter(&base)
-        {
-            return Some(i);
-        }
-        let positional = prev_runner
-            .as_deref()
-            .is_some_and(|r| POSITIONAL_RUNNERS.contains(&r));
-        let number = t.starts_with(|c: char| c.is_ascii_digit());
-        let assignment = t.split_once('=').is_some_and(|(n, _)| {
-            !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        });
-        let runner = RUNNERS.contains(&base.as_str());
-        if !(t.starts_with('-') || number || assignment || runner || prev_option || positional) {
-            return None;
-        }
-        prev_option = t.starts_with('-') && !t.contains('=');
-        prev_runner = runner.then_some(base);
-    }
-    None
+    shellcmd::peel(words, |p| {
+        is_publisher(p) || shell::is_interpreter(p) || matches!(p, "npx" | "pnpx" | "bunx" | "uvx")
+    })
 }
 
 #[cfg(test)]
@@ -510,7 +345,7 @@ mod tests {
     }
 
     fn row(command: &str, want: [&str; 4]) {
-        let got = [Tier::Off, Tier::Relaxed, Tier::Medium, Tier::High].map(|t| v(command, t));
+        let got = Tier::ALL.map(|t| v(command, t));
         assert_eq!(got, want, "{command}");
     }
 
@@ -576,6 +411,7 @@ mod tests {
             "nice -n 5 npm publish",
             "timeout 600 cargo publish",
             "flock /tmp/l npm publish",
+            "flock /tmp/l npx lerna publish",
             "taskset 0x1 cargo publish",
             "arch -arm64 npm publish",
             "\"npm\" pub\"l\"ish",
