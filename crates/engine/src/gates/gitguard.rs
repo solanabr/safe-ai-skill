@@ -21,8 +21,8 @@
 //! | E15 | `gh api` (any other), unless it plainly only reads | – | deny | deny |
 //! | E15 | `gh api` that plainly only reads: `GET`, or a GraphQL query spelled out, from the usual host | – | – | deny |
 //! | E15 | `gh repo delete`, `gh issue delete`, `gh alias`, `gh api -X DELETE repos/O/R` | deny | deny | deny |
-//! | E7 | `git config` / `git -c` / `git clone -c` keys that name a program git runs (`core.hooksPath`, `core.sshCommand`, a `!` alias, …), a template directory (`init.templateDir`, `--template`), `config --edit`, a `--rename-section` onto their sections ([`decide_git_config_risk`]) | deny | deny | deny |
-//! | E7 | `git config` / `git -c` of an `alias.*` that names a git command, or a `credential.helper` that names an installed helper; `GIT_TEMPLATE_DIR` | ask | deny | deny |
+//! | E7 | `git config` / `git -c` / `git clone -c` keys that name a program git runs (`core.hooksPath`, `core.sshCommand`, a `!` alias, …), a template directory (`init.templateDir`, `--template`, `GIT_TEMPLATE_DIR`), `config --edit`, a `--rename-section` onto their sections ([`decide_git_config_risk`]) | deny | deny | deny |
+//! | E7 | `git config` / `git -c` of an `alias.*` that names a git command, or a `credential.helper` that names an installed helper | ask | deny | deny |
 //!
 //! Positions are read from [`shell::parse`], so a commit message or an issue body naming any of
 //! these is data. Strings git itself runs as shell code (`git submodule foreach CMD`, `git
@@ -261,15 +261,12 @@ fn judge(cmd: &SimpleCommand, tier: Tier, depth: usize, mode: Mode, out: &mut Ve
                     Runs::Program => {
                         deny_every_tier(&why, "ask the user to set the key themselves")
                     }
-                    Runs::Helper if tier >= Tier::Medium => Finding::Deny(format!(
-                        "safe-ai-skill git guard: this {why}; the {} tier denies it, so ask the user to \
-                         set the key themselves.",
-                        tier.label()
-                    )),
-                    Runs::Helper => Finding::Ask(format!(
-                        "safe-ai-skill git guard: this {why}; confirm the key and what it runs \
-                         before approving."
-                    )),
+                    Runs::Helper => ask_below_medium(
+                        "git guard",
+                        &why,
+                        "confirm the key and what it runs before approving",
+                        tier,
+                    ),
                 });
             }
         }
@@ -991,7 +988,9 @@ fn config_write(walk: &GitWalk<'_>) -> Option<(Runs, String)> {
         if has_template(walk.rest) {
             return Some((
                 Runs::Program,
-                format!("runs git {sub} --template, whose hooks git installs in the new repository"),
+                format!(
+                    "runs git {sub} --template, whose hooks git installs in the new repository"
+                ),
             ));
         }
     }
@@ -2006,20 +2005,11 @@ fn env_scan(text: &str, tier: Tier, depth: usize, out: &mut Vec<Finding>) {
         }
     }
     if template {
-        let what = "sets GIT_TEMPLATE_DIR, a template directory whose hooks git clone and git \
-                    init install in the new repository";
-        out.push(if tier >= Tier::Medium {
-            Finding::Deny(format!(
-                "safe-ai-skill git guard: this {what}; the {} tier denies it, so ask the user to \
-                 set it themselves.",
-                tier.label()
-            ))
-        } else {
-            Finding::Ask(format!(
-                "safe-ai-skill git guard: this {what}; confirm the directory and its hooks before \
-                 approving."
-            ))
-        });
+        out.push(deny_every_tier(
+            "sets GIT_TEMPLATE_DIR, a template directory whose hooks git clone and git init \
+             install in the new repository",
+            "if the user needs it set, they set it themselves",
+        ));
     }
     for code in codes {
         env_scan(&code, tier, depth + 1, out);
@@ -2393,7 +2383,7 @@ mod tests {
             "git -c alias.co=checkout config core.hooksPath .h",
             "git config --rename-section foo core",
         ] {
-            for tier in [Tier::Off, Tier::Relaxed, Tier::Medium, Tier::High] {
+            for tier in Tier::ALL {
                 assert_eq!(v(cmd, tier), Some("deny"), "{cmd} at {tier:?}");
             }
             assert_eq!(d(cmd, Tier::Relaxed), "D", "{cmd}");
@@ -2449,8 +2439,8 @@ mod tests {
             }
         }
         // A persistent `/dev/null` turns off the hooks of every later command, so it keeps its
-        // verdict, asked below Medium and denied from it; so do a look-alike, an expansion, an
-        // empty hooks path (git then looks in `/`) and the values that name a program.
+        // deny; so do a look-alike, an expansion, an empty hooks path (git then looks in `/`) and
+        // the values that name a program.
         for cmd in [
             "git config core.hooksPath /dev/null",
             "git config --local core.hooksPath /dev/null",
@@ -2489,10 +2479,9 @@ mod tests {
             "git config core.hooksPath .githooks",
             "git -c core.fsmonitor=./fsm.sh status",
         ] {
-            assert_eq!(v(cmd, Tier::Off), Some("ask"), "{cmd}");
-            assert_eq!(v(cmd, Tier::Relaxed), Some("ask"), "{cmd}");
-            assert_eq!(v(cmd, Tier::Medium), Some("deny"), "{cmd}");
-            assert_eq!(v(cmd, Tier::High), Some("deny"), "{cmd}");
+            for tier in Tier::ALL {
+                assert_eq!(v(cmd, tier), Some("deny"), "{cmd} at {tier:?}");
+            }
         }
     }
 
@@ -2513,18 +2502,21 @@ mod tests {
             format!("git clone {url} d -c core.hooksPath=.evil"),
             format!("git clone -c user.name=x -c core.fsmonitor=/tmp/x {url} d"),
             format!("git clone --depth 1 -c alias.st='!sh -c id' {url} d"),
-            format!("git clone -c alias.co=checkout {url} d"),
             format!("git clone -c CORE.HOOKSPATH=.evil {url} d"),
             format!("git clone -c core.hooksPath {url} d"),
             format!("git clone -c core.hooksPath=/dev/null {url} d"),
             format!("git -C /tmp clone -c core.pager=/tmp/p {url} d"),
             format!("git -c core.hooksPath=/dev/null clone -c core.hooksPath=.evil {url} d"),
+            format!("git clone -c alias.co=checkout -c core.pager=/tmp/p {url} d"),
         ] {
-            assert_eq!(v(&cmd, Tier::Off), Some("ask"), "{cmd}");
-            assert_eq!(v(&cmd, Tier::Relaxed), Some("ask"), "{cmd}");
-            assert_eq!(v(&cmd, Tier::Medium), Some("deny"), "{cmd}");
-            assert_eq!(v(&cmd, Tier::High), Some("deny"), "{cmd}");
+            for tier in Tier::ALL {
+                assert_eq!(v(&cmd, tier), Some("deny"), "{cmd} at {tier:?}");
+            }
         }
+        row(
+            &format!("git clone -c alias.co=checkout {url} d"),
+            ["A", "A", "D", "D"],
+        );
         for cmd in [
             format!("git clone -c core.fsmonitor=false {url} d"),
             format!("git clone -c core.fsmonitor {url} d"),
@@ -2563,10 +2555,9 @@ mod tests {
             "git init --t=/tmp/t x".to_string(),
             "git init --bare --template /tmp/t x.git".to_string(),
         ] {
-            assert_eq!(v(&cmd, Tier::Off), Some("ask"), "{cmd}");
-            assert_eq!(v(&cmd, Tier::Relaxed), Some("ask"), "{cmd}");
-            assert_eq!(v(&cmd, Tier::Medium), Some("deny"), "{cmd}");
-            assert_eq!(v(&cmd, Tier::High), Some("deny"), "{cmd}");
+            for tier in Tier::ALL {
+                assert_eq!(v(&cmd, tier), Some("deny"), "{cmd} at {tier:?}");
+            }
         }
         for cmd in [
             format!("GIT_TEMPLATE_DIR=/tmp/t git clone {url} d"),
@@ -2575,7 +2566,7 @@ mod tests {
             "sh -c 'GIT_TEMPLATE_DIR=/tmp/t git init x'".to_string(),
             "GIT_TEMPLATE_DIR=$T git init x".to_string(),
         ] {
-            row(&cmd, ["A", "A", "D", "D"]);
+            row(&cmd, ["D", "D", "D", "D"]);
         }
         // An empty template directory installs nothing; other `init` keys name no program.
         for cmd in [

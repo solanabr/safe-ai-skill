@@ -8,7 +8,7 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 ### Behaviour changes (read before upgrading)
 
-- **A `git config` key that names a program git runs is denied at every tier.** `core.hooksPath`, `core.sshCommand`, an `alias.*` starting with `!`, `core.pager` or `core.editor` set to a program that is not a known editor or pager, a `credential.helper` that starts with `!` or holds a path, and the rest of the tamper gate's list, set by `git config` or a one-shot `git -c`, used to ask at Off and Relaxed; so did `git config --edit` and a `--rename-section` onto one of their sections. They are now denied from Off up, as solana-ai-kit's guard denies them. An alias that names a git command (`alias.co checkout`) and a `credential.helper` that names an installed helper (`store`, `osxkeychain`) still ask at Off and Relaxed and are denied from Medium.
+- **A `git config` or `git -c` key that names a program git runs is denied at every tier,** as solana-ai-kit's guard denies it: `core.hooksPath`, `core.sshCommand`, a `!` alias, a pager or editor that is not a known one, a `credential.helper` that starts with `!` or holds a path, the rest of the tamper list, a template directory, `git config --edit`. It asked at Off and Relaxed. An alias that names a git command (`alias.co checkout`) and an installed credential helper (`store`) still ask there. [docs/tiers.md](docs/tiers.md#git-and-gh-guard)
 
 ### Added
 
