@@ -44,9 +44,10 @@ use sha2::{Digest, Sha256};
 use crate::datadir::{self, DataDir};
 use crate::firewall::client::{self, Text};
 use crate::firewall::guard::{self, Loss, Managed, Session};
-use crate::firewall::target;
+use crate::firewall::{rules, target};
 use crate::gate::Verdict;
 use crate::gates::tamper::{self, ConfigHomes};
+use crate::policy::tier::Tier;
 use crate::statefile::{self, FileLock, Loaded};
 
 /// State file: what each session has on, and what it refused.
@@ -266,7 +267,7 @@ pub fn judge(input: &Value, homes: &ConfigHomes, dir: &DataDir) -> Option<Judgem
             key,
             changed: n == 0 || is_moved,
             fresh: changed_just_now(path),
-            now: found.all(),
+            now: found.noted(),
             new,
             refused: BTreeSet::new(),
         });
@@ -635,7 +636,7 @@ fn first_note(session: &Session<'_>) -> Note {
     files.add_all(session, block.as_ref());
     let on = files.0.iter().map(|(path, user)| {
         let found = reasons(path, *user, &client::read(path), block.as_ref());
-        (file_key(path), found.all())
+        (file_key(path), found.noted())
     });
     let local = block.as_ref().map(|b| b.settings().to_path_buf());
     Note {
@@ -768,11 +769,24 @@ struct Found {
     always: BTreeSet<String>,
     /// The sandbox block, where there is one.
     sandbox: BTreeSet<String>,
+    /// What would turn it off at a higher tier. It is noted as on all the same, so that raising the
+    /// tier later makes none of it new.
+    higher: BTreeSet<String>,
 }
 
 impl Found {
     fn all(self) -> BTreeSet<String> {
         self.always.into_iter().chain(self.sandbox).collect()
+    }
+
+    /// [`Found::all`], and what would count at a higher tier.
+    fn noted(self) -> BTreeSet<String> {
+        let Found {
+            always,
+            sandbox,
+            higher,
+        } = self;
+        always.into_iter().chain(sandbox).chain(higher).collect()
     }
 }
 
@@ -786,7 +800,13 @@ fn reasons(path: &Path, user: bool, text: &Text, block: Option<&Managed>) -> Fou
             if NEEDLES.iter().any(|n| lower.contains(n)) {
                 out.always = tamper::settings_disable_reasons(text, !user);
             }
-            out.sandbox = guard::switches(path, text, user);
+            let every = rules::closed_reads(Tier::High);
+            let reads = block.map_or(every.as_slice(), Managed::reads);
+            out.sandbox = guard::switches(path, text, user, reads);
+            if reads.len() < every.len() {
+                let higher = guard::switches(path, text, user, &every);
+                out.higher = higher.difference(&out.sandbox).cloned().collect();
+            }
         }
         Text::Unreadable if path.is_file() => {
             let what = "cannot be read, so Claude Code ignores it";

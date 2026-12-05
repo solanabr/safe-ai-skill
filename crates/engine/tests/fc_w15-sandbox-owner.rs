@@ -1567,6 +1567,44 @@ fn a_settings_change_from_anywhere_cannot_weaken_the_managed_sandbox() {
     }
 }
 
+/// Relaxed leaves the host logins and the cloud CLIs' folders open, so opening one to reads takes nothing back there.
+#[test]
+fn a_read_opened_counts_only_over_what_the_tier_closes() {
+    let opens = |entry: &str| j!({"sandbox": {"filesystem": {"allowRead": [entry]}}}).to_string();
+    for (entry, closed_from) in [
+        ("~/.cargo", Tier::Medium),
+        ("~/.kube", Tier::Medium),
+        ("~/.ssh", Tier::Relaxed),
+    ] {
+        for tier in ON {
+            let e = Env::applied("reads", tier);
+            let project = e.project.join(".claude/settings.json");
+            let input = j!({"file_path": project, "content": opens(entry)});
+            let closed = tier >= closed_from;
+            assert_eq!(
+                denied(&e.file_tool(&input, tier)),
+                closed,
+                "{entry} at {tier:?}"
+            );
+            e.session_starts();
+            write(&project, &opens(entry));
+            let v = e.config_change("project_settings", &project);
+            assert_eq!(denied(&v), closed, "{entry} at {tier:?}: {v:?}");
+        }
+    }
+    // There at the start of a session at Relaxed, it is no news after a raise.
+    let e = Env::applied("reads-raised", Tier::Relaxed);
+    let project = e.project.join(".claude/settings.json");
+    write(&project, &opens("~/.cargo"));
+    e.session_starts();
+    e.kit_tier(Tier::Medium);
+    assert_eq!(e.sync(Event::FileChanged).applied, Some(Tier::Medium));
+    let mut more: Value = serde_json::from_str(&opens("~/.cargo")).unwrap();
+    more["model"] = j!("opus");
+    write(&project, &more.to_string());
+    assert_eq!(e.config_change("project_settings", &project), None);
+}
+
 #[test]
 fn a_switch_that_was_there_before_the_session_blocks_nothing_later() {
     for tier in ON {

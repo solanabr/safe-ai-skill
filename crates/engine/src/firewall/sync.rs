@@ -408,12 +408,12 @@ fn begin(
     match super::write(held, input.ctx.dir, t, &apply, &Prior::None, input.ctx.now) {
         Ok(p) if p.changed() => {
             out.applied = Some(tier);
+            let let_out = super::opened(&input.ctx, t, tier)
+                .iter()
+                .any(|(_, what)| guard::lets_out(what));
             let file = t.settings.display();
             let tier = tier.label();
             let enabled = p.merged.doc.at("sandbox.enabled") == Some(&Json::Bool(true));
-            let let_out = super::opened(&input.ctx, t)
-                .iter()
-                .any(|(_, what)| guard::lets_out(what));
             // What is in the way otherwise was there before; a line below names it.
             let what = match p.ignored(t) {
                 None if enabled && !let_out && input.declared != Declared::On => format!(

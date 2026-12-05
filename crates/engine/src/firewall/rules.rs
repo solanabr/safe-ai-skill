@@ -593,6 +593,23 @@ pub fn protected_reads() -> impl Iterator<Item = &'static str> {
     .copied()
 }
 
+/// The credential stores of [`protected_reads`] that `tier` closes to sandboxed reads: all of them from
+/// Medium on, and at Relaxed all but the host credentials and the cloud CLIs' logins.
+pub fn closed_reads(tier: Tier) -> Vec<&'static str> {
+    let lists: &[&[&'static str]] = match tier {
+        Tier::Off => &[],
+        Tier::Relaxed => &[SB_CREDENTIALS, SB_BROWSER_STORES, SB_HISTORY],
+        Tier::Medium | Tier::High => &[
+            SB_CREDENTIALS,
+            SB_HOST_CREDENTIALS,
+            SB_CLOUD_LOGINS,
+            SB_BROWSER_STORES,
+            SB_HISTORY,
+        ],
+    };
+    lists.iter().flat_map(|list| list.iter().copied()).collect()
+}
+
 /// The index of `path` in [`LISTS`] (and so in [`Block::lists`]).
 fn idx(path: &str) -> usize {
     LISTS.iter().position(|p| *p == path).unwrap_or(0)
@@ -754,6 +771,21 @@ mod tests {
         let b = plan(Tier::Off, D, &MachineInputs::default());
         assert!(b.lists.iter().all(|(_, v)| v.is_empty()));
         assert!(b.scalars.is_empty());
+    }
+
+    #[test]
+    fn the_stores_a_tier_closes_are_in_its_block() {
+        let all: Vec<&str> = protected_reads().collect();
+        for tier in Tier::ALL {
+            let block = plan(tier, D, &MachineInputs::default());
+            let deny_read = block.list("sandbox.filesystem.denyRead");
+            let closed = closed_reads(tier);
+            for store in &all {
+                let is_closed = deny_read.iter().any(|d| d == store);
+                assert_eq!(closed.contains(store), is_closed, "{store} at {tier:?}");
+            }
+        }
+        assert_eq!(closed_reads(Tier::High), all);
     }
 
     #[test]

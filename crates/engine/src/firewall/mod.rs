@@ -288,7 +288,7 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
     let needs_confirm = lowering_block || lowering_tier;
     let opened = match tier {
         Tier::Off => Vec::new(),
-        _ => opened(ctx, &t).iter().map(opening_line).collect(),
+        _ => opened(ctx, &t, tier).iter().map(opening_line).collect(),
     };
 
     if dry_run || needs_confirm {
@@ -977,8 +977,9 @@ pub struct Drift {
 const OPENED: &str = "opened";
 
 /// What the settings a session here reads open again of what the block closes: each file, with how
-/// [`guard::switches`] puts it. Claude Code merges the lists of all of them.
-fn opened(ctx: &Ctx<'_>, t: &Target) -> Vec<(PathBuf, String)> {
+/// [`guard::switches`] puts it, against the block of `tier`. Claude Code merges the lists of all of them.
+fn opened(ctx: &Ctx<'_>, t: &Target, tier: Tier) -> Vec<(PathBuf, String)> {
+    let reads = rules::closed_reads(tier);
     let session = ConfigHomes::from_env().session(ctx.dir, None, Some(ctx.cwd));
     let shared = t.config_dir.join("settings.json");
     let project = session.project_files().into_iter().chain([shared]);
@@ -998,7 +999,7 @@ fn opened(ctx: &Ctx<'_>, t: &Target) -> Vec<(PathBuf, String)> {
             continue;
         };
         if client::settings(&text).is_ok() {
-            let found = guard::switches(&file, &text, user).into_iter();
+            let found = guard::switches(&file, &text, user, &reads).into_iter();
             // `sandbox.enabled` is the block's own file's to say.
             let found = found.filter(|s| s != guard::ENABLED_FALSE);
             out.extend(found.map(|what| (file.clone(), what)));
@@ -1172,7 +1173,7 @@ pub fn check(ctx: &Ctx<'_>) -> Report {
             }
             // Nothing of the block holds in a file that is ignored.
             if r.tier != Tier::Off && ignored.is_none() {
-                drift.extend(opened(ctx, &t).iter().map(|opening| Drift {
+                drift.extend(opened(ctx, &t, r.tier).iter().map(|opening| Drift {
                     kind: OPENED,
                     message: opening_line(opening),
                 }));

@@ -42,6 +42,9 @@ pub struct Managed {
     /// Whether that is what the last apply wrote. When its record was deleted or forged, it is
     /// everything some tier writes, so only losing one of them tells anything.
     recorded: bool,
+    /// The credential stores it closes to sandboxed reads ([`rules::closed_reads`]): every one
+    /// unless its record says the tier.
+    reads: Vec<&'static str>,
 }
 
 /// A setting of the block: `(list, Some(entry))`, or `(setting, None)`.
@@ -132,15 +135,17 @@ impl Session<'_> {
             return block.weakens(before, after);
         }
         let user = self.is_user_file(path);
-        let switch = new_switch(path, before, after, user)?;
         // It matters in a file that is read together with a block: this session's, or the shared
         // one beside another project's.
         let read_here = user
             || self.project_files().iter().any(|f| same_file(f, path))
             || self.is_worktrees(path);
         let beside = path.with_file_name("settings.local.json");
-        ((read_here && Managed::of(self).is_some()) || Managed::at(self.dir, &beside).is_some())
-            .then_some(switch)
+        let block = read_here
+            .then(|| Managed::of(self))
+            .flatten()
+            .or_else(|| Managed::at(self.dir, &beside))?;
+        new_switch(path, before, after, user, block.reads())
     }
 }
 
@@ -182,12 +187,24 @@ impl Managed {
             let _held = record::lock(dir, &t);
             prior = super::prior(dir, &t);
         }
-        let (owned, recorded) = match prior {
-            Prior::Applied(r) | Prior::Untrusted(Some(r)) => (restrictions_of(&t, &r), true),
-            Prior::FailClosed => (every_restriction(&t), false),
+        let every = || rules::closed_reads(tier::Tier::High);
+        let (owned, recorded, reads) = match prior {
+            Prior::Applied(r) => (restrictions_of(&t, &r), true, rules::closed_reads(r.tier)),
+            Prior::Untrusted(Some(r)) => (restrictions_of(&t, &r), true, every()),
+            Prior::FailClosed => (every_restriction(&t), false, every()),
             Prior::None | Prior::Untrusted(None) => return None,
         };
-        (!owned.is_empty()).then_some(Managed { t, owned, recorded })
+        (!owned.is_empty()).then_some(Managed {
+            t,
+            owned,
+            recorded,
+            reads,
+        })
+    }
+
+    /// The credential stores it closes to sandboxed reads.
+    pub fn reads(&self) -> &[&'static str] {
+        &self.reads
     }
 
     /// The settings file holding the block.
@@ -234,7 +251,8 @@ impl Managed {
             // It was ignored already: nothing in it held.
             (Err(_), _) => return None,
         }
-        new_switch(self.settings(), before, after, false).filter(|s| s != ENABLED_FALSE)
+        new_switch(self.settings(), before, after, false, self.reads())
+            .filter(|s| s != ENABLED_FALSE)
     }
 
     /// What the block's own file, as `text`, lacks of it, one reason each.
@@ -384,17 +402,24 @@ pub fn lets_out(switch: &str) -> bool {
 const LETS_OUT: &str = "runs `";
 
 /// The first of [`switches`] that `after` has and `before` has not.
-fn new_switch(file: &Path, before: &str, after: &str, user: bool) -> Option<String> {
-    let had = switches(file, before, user);
-    switches(file, after, user)
+fn new_switch(
+    file: &Path,
+    before: &str,
+    after: &str,
+    user: bool,
+    reads: &[&str],
+) -> Option<String> {
+    let had = switches(file, before, user, reads);
+    switches(file, after, user, reads)
         .into_iter()
         .find(|s| !had.contains(s))
 }
 
 /// The settings in `text`, of the settings file `file`, that switch a block off without being in its way.
 /// `user`: whether it is the user's own, the only one of theirs and the project's whose
-/// `sandbox.filesystem.disabled` Claude Code honours (docs: sandboxing.md; checked on 2.1.330).
-pub fn switches(file: &Path, text: &str, user: bool) -> BTreeSet<String> {
+/// `sandbox.filesystem.disabled` Claude Code honours (docs: sandboxing.md; checked on 2.1.330). `reads`:
+/// the credential stores the block closes to reads ([`Managed::reads`]).
+pub fn switches(file: &Path, text: &str, user: bool, reads: &[&str]) -> BTreeSet<String> {
     // Of the project's files the directory they are for, of the user's the one it is in.
     let dir = file.parent().unwrap_or(file);
     let base = if user {
@@ -405,7 +430,7 @@ pub fn switches(file: &Path, text: &str, user: bool) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let (disabled, unfenced) = match json::parse_lossy(text) {
         Ok(doc) => {
-            out.extend(openings(&doc, base));
+            out.extend(openings(&doc, base, reads));
             (
                 doc.at("sandbox.enabled") == Some(&Json::Bool(false)),
                 doc.at("sandbox.filesystem.disabled") == Some(&Json::Bool(true)),
@@ -434,7 +459,7 @@ pub fn switches(file: &Path, text: &str, user: bool) -> BTreeSet<String> {
 }
 
 /// The lists in `doc` that open what the block closes. `base`: where its relative paths go from.
-fn openings(doc: &Json, base: &Path) -> Vec<String> {
+fn openings(doc: &Json, base: &Path, reads: &[&str]) -> Vec<String> {
     let list = |path: &str| doc.at(path).map(Json::strings).unwrap_or_default();
     let shown = |entry: &str| -> String {
         entry
@@ -450,7 +475,7 @@ fn openings(doc: &Json, base: &Path) -> Vec<String> {
         }
     }
     for path in list("sandbox.filesystem.allowRead") {
-        if CarveOut::read(path, base).opens_credentials() {
+        if CarveOut::read(path, base).opens_credentials(reads) {
             out.push(format!("opens `{}` to sandboxed reads", shown(path)));
         }
     }
@@ -498,12 +523,17 @@ mod tests {
     #[test]
     fn switches_are_read_as_claude_code_reads_the_file() {
         let file = Path::new("/home/u/.claude/settings.json");
-        let found = |text: &str| switches(file, text, true).into_iter().collect::<Vec<_>>();
+        let all = rules::closed_reads(tier::Tier::High);
+        let found = |text: &str| {
+            switches(file, text, true, &all)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
         assert_eq!(found(r#"{"sandbox":{"enabled":false}}"#), [ENABLED_FALSE]);
         let unfenced = r#"{"sandbox":{"filesystem":{"disabled":true}}}"#;
         assert_eq!(found(unfenced), [FILESYSTEM_DISABLED]);
         assert!(
-            switches(file, unfenced, false).is_empty(),
+            switches(file, unfenced, false, &all).is_empty(),
             "the user's file only"
         );
         // The last of a repeated key wins, and JSON escapes spell the same key.

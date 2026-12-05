@@ -7,7 +7,6 @@
 
 use std::path::{Path, PathBuf};
 
-use super::rules;
 use crate::localfs;
 
 /// The components of an absolute path, in lower case.
@@ -41,14 +40,14 @@ impl CarveOut {
         self.reaches(&home, |_, within| within.iter().all(wild))
     }
 
-    /// Whether it takes in a credential store that some tier closes, or something in one that is not
-    /// public anyway.
-    pub fn opens_credentials(&self) -> bool {
+    /// Whether it takes in one of the credential `stores` ([`super::rules::closed_reads`]), or something in
+    /// one that is not public anyway.
+    pub fn opens_credentials(&self, stores: &[&str]) -> bool {
         let is_public = |name: &String| {
             matches!(name.as_str(), "config" | "known_hosts" | "known_hosts.old")
                 || name.ends_with(".pub")
         };
-        rules::protected_reads().any(|store| {
+        stores.iter().any(|store| {
             let store = names(store, None, self.home.as_deref());
             self.reaches(&store, |store, within| {
                 let ssh = store.last().is_some_and(|dir| dir == ".ssh");
@@ -177,6 +176,8 @@ fn resolve(parts: &Parts) -> Parts {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::firewall::rules;
+    use crate::policy::tier::Tier;
 
     /// A home directory with credential stores, and a project in it.
     fn world() -> (PathBuf, PathBuf) {
@@ -199,6 +200,7 @@ mod tests {
         std::os::unix::fs::symlink(home.join("dotfiles/aws"), home.join(".aws")).unwrap();
         let h = home.to_string_lossy();
         let read = |entry: &str| CarveOut::with_home(entry, &project, Some(home.clone()));
+        let all = rules::closed_reads(Tier::High);
         for entry in [
             "~/.ssh",
             "~/.ssh/",
@@ -233,7 +235,7 @@ mod tests {
             &format!("{h}/.SSH"),
             &format!("{h}/../Home/.ssh"),
         ] {
-            assert!(read(entry).opens_credentials(), "{entry}");
+            assert!(read(entry).opens_credentials(&all), "{entry}");
             assert!(!read(entry).opens_home(), "{entry}");
         }
         for entry in [
@@ -252,7 +254,7 @@ mod tests {
             &format!("{h}/.."),
             &format!("{}/*", home.parent().unwrap().display()),
         ] {
-            assert!(read(entry).opens_credentials(), "{entry}");
+            assert!(read(entry).opens_credentials(&all), "{entry}");
             assert!(read(entry).opens_home(), "{entry}");
         }
         for entry in [
@@ -278,8 +280,29 @@ mod tests {
             "~someone/.ssh",
             &format!("{h}/dev"),
         ] {
-            assert!(!read(entry).opens_credentials(), "{entry}");
+            assert!(!read(entry).opens_credentials(&all), "{entry}");
             assert!(!read(entry).opens_home(), "{entry}");
+        }
+        // What Relaxed leaves open: host credentials and the cloud CLIs' logins.
+        let relaxed = rules::closed_reads(Tier::Relaxed);
+        for entry in [
+            "~/.cargo",
+            "~/.kube",
+            "~/.kube/config",
+            "~/.config/gcloud",
+            "~/.npmrc",
+        ] {
+            assert!(read(entry).opens_credentials(&all), "{entry}");
+            assert!(!read(entry).opens_credentials(&relaxed), "{entry}");
+        }
+        for entry in [
+            "~/.config",
+            "~/.ssh",
+            "~/.aws/config",
+            "~/.zsh_history",
+            "~",
+        ] {
+            assert!(read(entry).opens_credentials(&relaxed), "{entry}");
         }
         let _ = std::fs::remove_dir_all(home.parent().unwrap());
     }
