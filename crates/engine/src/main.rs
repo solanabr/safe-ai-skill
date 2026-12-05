@@ -1942,6 +1942,15 @@ fn cmd_verify_session() -> ExitCode {
     let synced = is_main
         .then(|| firewall_sync(&cwd, &dir, event, hook_session(&input).as_deref(), None))
         .flatten();
+    let attended = std::cell::OnceCell::new();
+    let read = || {
+        *attended.get_or_init(|| headless::session_check() == headless::SessionCheck::Interactive)
+    };
+    // What a `claude -p` did to the settings file is for the next session the user is in.
+    let unread = synced
+        .as_ref()
+        .filter(|fw| is_shown && fw.applied.is_some() && !read())
+        .map(|fw| fw.notes.join("\n"));
     let mut runtime = effective.runtime;
     if synced.is_some() {
         runtime.sandbox = sandbox::state(&root);
@@ -2052,15 +2061,20 @@ fn cmd_verify_session() -> ExitCode {
         }
     }
     // What waited for this session, and for the one before it.
+    let start = tier::session_dir(&cwd);
     if is_main && input.source.as_deref() != Some("compact") {
-        let start = tier::session_dir(&cwd);
-        told::adopt(&dir, &own, before.as_deref(), &start, now);
+        // A session nobody reads leaves what waits in the directory for the next one.
+        let here = !(told::waits_later(&dir, &start) && !read());
+        told::adopt(&dir, &own, before.as_deref(), here.then_some(&*start), now);
     }
     if let Some(waited) = is_shown.then(|| told::take(&dir, &own, now)).flatten() {
         if !res.system_message.is_empty() {
             res.system_message.push('\n');
         }
         res.system_message.push_str(&waited);
+    }
+    if let Some(text) = unread {
+        told::leave_later(&dir, (About::News, cwd.as_path()), &text, &start, now);
     }
     // Key hygiene: the remedy (untrack, chmod) is the user's to run, so only they see it.
     if let Some(k) = key_hygiene {

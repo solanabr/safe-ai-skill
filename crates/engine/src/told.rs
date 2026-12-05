@@ -112,6 +112,50 @@ pub fn leave(
     });
 }
 
+/// Leave `text` for the next session to begin in `start`: what a session that nobody reads (`claude -p`)
+/// was told.
+pub fn leave_later(
+    dir: &DataDir,
+    (about, file): (About, &Path),
+    text: &str,
+    start: &Path,
+    now: u64,
+) {
+    if text.is_empty() || !dir.trusted || statefile::create_dir_private(&dir.path).is_err() {
+        return;
+    }
+    let later = Some(start.to_string_lossy().into_owned());
+    change(dir, now, |messages| {
+        match messages
+            .iter_mut()
+            .find(|m| m.about == about && m.text == text)
+        {
+            Some(same) => {
+                same.at = now;
+                same.seen = false;
+                same.later = later;
+            }
+            None => messages.push(Message {
+                at: now,
+                about,
+                file: file.to_string_lossy().into_owned(),
+                text: text.to_string(),
+                sessions: Vec::new(),
+                later,
+                seen: false,
+            }),
+        }
+        let extra = messages.len().saturating_sub(MAX_MESSAGES);
+        messages.drain(..extra);
+    });
+}
+
+/// Whether something waits for the next session to begin in `start`.
+pub fn waits_later(dir: &DataDir, start: &Path) -> bool {
+    let start = Some(start.to_string_lossy().into_owned());
+    waits(dir, |m| m.later == start)
+}
+
 /// What waits for `session`, oldest first; it is told once.
 pub fn take(dir: &DataDir, session: &str, now: u64) -> Option<String> {
     // Asked after every Bash command, and nearly always for nothing.
@@ -131,10 +175,12 @@ pub fn take(dir: &DataDir, session: &str, now: u64) -> Option<String> {
 }
 
 /// `session` began in `start`: what waits for the one `before` it in its process, and what an earlier
-/// one there ended too early for ([`end`]), waits for it.
-pub fn adopt(dir: &DataDir, session: &str, before: Option<&str>, start: &Path, now: u64) {
-    let start = Some(start.to_string_lossy().into_owned());
-    let is_for_it = |m: &Message| before.is_some_and(|b| m.is_for(b)) || m.later == start;
+/// one there ended too early for ([`end`]) or was not read in ([`leave_later`]), waits for it. Without
+/// `start`, a session nobody reads, only the former.
+pub fn adopt(dir: &DataDir, session: &str, before: Option<&str>, start: Option<&Path>, now: u64) {
+    let start = start.map(|s| s.to_string_lossy().into_owned());
+    let is_for_it =
+        |m: &Message| before.is_some_and(|b| m.is_for(b)) || (start.is_some() && m.later == start);
     if waits(dir, is_for_it) {
         change(dir, now, |messages| {
             for message in messages.iter_mut().filter(|m| is_for_it(m)) {
@@ -299,13 +345,13 @@ mod tests {
         let (p, q) = (Path::new("/p"), Path::new("/q"));
         let both = ["a".to_string(), "b".to_string()];
         let begins = |session: &str, start: &Path| {
-            adopt(&dir, session, None, start, 100);
+            adopt(&dir, session, None, Some(start), 100);
             take(&dir, session, 100)
         };
         // In the same process.
         leave(&dir, &both[..1], undone(), "undone", 1);
         leave(&dir, &both[..1], kept_out(), "kept out", 1);
-        adopt(&dir, "new", Some("a"), q, 2);
+        adopt(&dir, "new", Some("a"), Some(q), 2);
         assert_eq!(take(&dir, "a", 3), None);
         assert_eq!(take(&dir, "new", 3).as_deref(), Some("undone\nkept out"));
         assert_eq!(begins("newer", p), None);
@@ -332,6 +378,28 @@ mod tests {
             }
             assert_eq!(begins("new", p), None, "{first}");
         }
+        let _ = std::fs::remove_dir_all(&dir.path);
+    }
+
+    #[test]
+    fn what_a_session_nobody_reads_was_told_waits_for_the_next_one_there() {
+        let dir = world("unread");
+        let (p, q) = (Path::new("/p"), Path::new("/q"));
+        let news = (About::News, p);
+        leave_later(&dir, news, "turned on", p, 1);
+        leave_later(&dir, news, "turned on", p, 2);
+        assert!(waits_later(&dir, p));
+        assert!(!waits_later(&dir, q));
+        // Another one nobody reads leaves it there, and one elsewhere doesn't get it.
+        adopt(&dir, "unread", None, None, 3);
+        assert_eq!(take(&dir, "unread", 3), None);
+        adopt(&dir, "elsewhere", None, Some(q), 4);
+        assert_eq!(take(&dir, "elsewhere", 4), None);
+        adopt(&dir, "read", None, Some(p), 5);
+        assert_eq!(take(&dir, "read", 5).as_deref(), Some("turned on"));
+        assert!(!waits_later(&dir, p));
+        adopt(&dir, "next", None, Some(p), 6);
+        assert_eq!(take(&dir, "next", 6), None);
         let _ = std::fs::remove_dir_all(&dir.path);
     }
 }

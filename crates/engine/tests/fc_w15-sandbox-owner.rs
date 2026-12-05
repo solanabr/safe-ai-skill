@@ -1875,6 +1875,25 @@ mod hooks {
     }
 
     #[test]
+    fn a_first_block_only_a_run_nobody_reads_saw_is_told_in_the_next_session() {
+        if !sandbox::os_has_sandbox() {
+            return;
+        }
+        let w = World::new("unread");
+        w.kit(Tier::Medium);
+        // As Claude Code tells the hooks of a `claude -p` run.
+        let unread = [("CLAUDE_CODE_SESSION_ATTENDED", "0")];
+        let out = w.session(&unread);
+        assert!(w.settings().contains("\"sandbox\""));
+        assert!(message(&out).contains("turned on"), "{out}");
+        // Another such run leaves it for the user.
+        assert!(!message(&w.session(&unread)).contains("turned on"));
+        let out = w.session(&[]);
+        assert!(message(&out).contains("turned on"), "{out}");
+        assert!(!message(&w.session(&[])).contains("turned on"));
+    }
+
+    #[test]
     fn without_the_kit_the_session_offers_and_the_option_decides() {
         if !sandbox::os_has_sandbox() {
             return;
