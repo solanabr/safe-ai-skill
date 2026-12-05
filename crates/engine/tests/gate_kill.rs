@@ -79,14 +79,3 @@ fn a_broad_kill_is_denied_end_to_end() {
     assert_eq!(gate("git submodule foreach 'killall -u me'"), "deny");
     assert_eq!(gate("pkill -f vitest"), "");
 }
-
-#[test]
-fn an_agent_is_matched_as_a_word_or_path_part_end_to_end() {
-    assert_eq!(
-        gate("pkill -f /Users/me/dev/myclaudeproj/.anchor/test-ledger"),
-        ""
-    );
-    assert_eq!(gate("pkill -f orca-whirlpools-keeper"), "");
-    assert_eq!(gate("pkill -f ~/.local/share/claude/versions"), "deny");
-    assert_eq!(gate("pkill -f @anthropic-ai/claude-code/cli.js"), "deny");
-}

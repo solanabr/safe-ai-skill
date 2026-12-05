@@ -580,7 +580,7 @@ Off acts as Relaxed. When [headless](#headless), privileged mode, capabilities, 
 
 ## Process kill
 
-`gates/kill.rs` judges signals sent to many processes at once, in `gate-bash-secrets` (so also under Codex and opencode). Killing one process by its PID, or a worker by its own name (`pkill -f vitest`, `killall node`, `kill $(lsof -t -i :3000)`), stays silent at every tier.
+`gates/kill.rs` judges signals sent to many processes at once, in `gate-bash-secrets`. Killing one process by its PID, or a worker by its own name (`pkill -f vitest`, `killall node`, `kill $(lsof -t -i :3000)`), stays silent at every tier.
 
 | What | Off | Relaxed | Medium | High |
 |---|---|---|---|---|
@@ -588,7 +588,7 @@ Off acts as Relaxed. When [headless](#headless), privileged mode, capabilities, 
 | `pkill` or `killall` naming a coding agent (`claude`, `codex`, `opencode`, `orca`, or an install name such as `claude-code` or `opencode-ai`, as a whole word or path part in any case, also with a version or platform suffix: `pkill -f claude`, `pkill -f 'node .*claude'`, `pkill -f @anthropic-ai/claude-code/cli.js`, `pkill -f ~/.local/share/claude/versions`), and `kill` of the PIDs a `pgrep` or `pidof` substitution finds for one. A word or path part that only contains an agent's name (`orca-whirlpools-keeper`, a project directory whose name contains `claude`) is not one | deny | deny | deny | deny |
 | `pkill` or `killall` of every process: a pattern that matches any name (`.`, `.*`, `^`, `''`), `pkill -v` (every process but the match), or a user, group, session or terminal with no pattern (`pkill -u "$USER"`, `pkill -s 0`, `killall -u me`) | deny | deny | deny | deny |
 
-Signal 0, which only checks that a process exists, and the list options (`kill -l`, `killall -l`) are not a kill. Positions come from the shell parser, so a commit message naming `pkill claude` is data, and the kill is found behind wrappers (`sudo`, `taskset`, `flock`, …), in `sh -c` and `watch` strings, and in the strings git runs as shell code.
+Signal 0, which only checks that a process exists, and the list options (`kill -l`, `killall -l`) are not a kill. A commit message naming `pkill claude` is data; the kill is found behind wrappers (`sudo`, `taskset`, `flock`, …), in `sh -c` and `watch` strings, and in the strings git runs as shell code.
 
 **Not seen:** a PID or pattern held in a variable or read from a file, PIDs piped in (`pgrep claude | xargs kill`), and a kill run from a script file. A `pkill -f` pattern is a regular expression matched against whole command lines, so the guard cannot know every process it takes in: one that reaches an agent without spelling its name as a word passes (`[c]laude`, `cl.ude`, a bare `node` that also matches an npm-installed agent), as does a path or word that appears in an agent's arguments. solana-ai-kit's permission rules deny `kill -9`, `killall` and `pkill` outright at Medium and High; this guard does not repeat them.
 

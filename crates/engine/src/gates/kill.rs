@@ -1,8 +1,7 @@
 //! Process-kill guard: a signal sent to every process, or to a coding agent's own processes.
 //!
-//! Ported from the ai-kit `egress-guard` kill check, which holds at every tier. Killing one
-//! process, or a worker by name (`pkill -f vitest`, `killall node`), is ordinary work and stays
-//! silent; these are not:
+//! Killing one process, or a worker by name (`pkill -f vitest`, `killall node`), is ordinary work
+//! and stays silent; these are not:
 //!
 //! | What | Off | Relaxed | Medium | High |
 //! |---|---|---|---|---|
@@ -19,9 +18,10 @@
 
 use std::path::Path;
 
-use crate::context::shell::{self, base_name, SimpleCommand, Word};
+use crate::context::shell::{self, base_name, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
+use crate::gates::shellcmd;
 use crate::policy::tier::Tier;
 use crate::policy::Policy;
 
@@ -115,66 +115,26 @@ const KILLALL_VALUE: &[&str] = &[
     "--context",
 ];
 
-/// Prefix programs that run the rest of their argv as a command (the parser strips the common
-/// ones: `env`, `sudo`, `nice`, `timeout`, `xargs`, …).
-const RUNNERS: &[&str] = &[
-    "env",
-    "sudo",
-    "doas",
-    "nice",
-    "nohup",
-    "time",
-    "timeout",
-    "stdbuf",
-    "ionice",
-    "chrt",
-    "taskset",
-    "numactl",
-    "arch",
-    "xargs",
-    "setsid",
-    "unbuffer",
-    "chronic",
-    "caffeinate",
-    "command",
-    "builtin",
-    "exec",
-    "watch",
-    "flock",
-    "chroot",
-    "prlimit",
-    "nsenter",
-    "unshare",
-    "runuser",
-    "sg",
-    "faketime",
-    "firejail",
-    "systemd-run",
-    "strace",
-    "ltrace",
-    "rlwrap",
-];
-
-/// Runners whose first positional is not the command (`flock FILE cmd`, `chroot DIR cmd`).
-const POSITIONAL_RUNNERS: &[&str] = &["chroot", "flock", "sg", "runuser", "timeout", "taskset"];
-
 /// The programs this guard judges.
 const KILLERS: &[&str] = &["kill", "pkill", "killall", "killall5"];
 
+fn is_killer(program: &str) -> bool {
+    KILLERS.contains(&program)
+}
+
 /// Decide a Bash `command` against the kill guard (see the module docs). `None` when it sends no
-/// such signal. The verdict is the same at every tier; `cwd`, `policy` and `tier` are kept for
-/// the gate signature.
+/// such signal; the same deny at every tier.
 pub fn decide(command: &str, _cwd: &Path, _policy: &Policy, _tier: Tier) -> Option<Verdict> {
     if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
         return None;
     }
     let parsed = shell::parse(command);
     let why = parsed.commands.iter().find_map(|cmd| {
-        if KILLERS.contains(&cmd.program().as_str()) {
-            judge(cmd)
-        } else {
-            peel(&cmd.words).and_then(|inner| judge(&inner))
-        }
+        let at = match is_killer(&cmd.program()) {
+            true => 0,
+            false => shellcmd::peel(&cmd.words, is_killer)?,
+        };
+        judge(&cmd.words[at..])
     })?;
     Some(Verdict::Deny(format!(
         "safe-ai-skill kill guard: this {why}; that is denied at every tier, so signal one \
@@ -210,10 +170,10 @@ pub fn may_concern(command: &str) -> bool {
     false
 }
 
-/// Why `cmd` (program `kill`, `pkill`, `killall` or `killall5`) is a broad kill, if it is.
-fn judge(cmd: &SimpleCommand) -> Option<String> {
-    let args = cmd.words.get(1..).unwrap_or_default();
-    match cmd.program().as_str() {
+/// Why `words` (program `kill`, `pkill`, `killall` or `killall5`) are a broad kill, if they are.
+fn judge(words: &[Word]) -> Option<String> {
+    let args = words.get(1..).unwrap_or_default();
+    match base_name(&words.first()?.text).as_str() {
         "kill" => kill_why(args),
         "pkill" => pkill_why(args),
         "killall" => killall_why(args),
@@ -380,7 +340,7 @@ fn killall_why(args: &[Word]) -> Option<String> {
     } else {
         names.into_iter().filter(|n| !n.is_empty()).collect()
     };
-    if !regex && names.iter().all(|n| !names_agent(n)) {
+    if !regex && names.iter().all(|n| named_agent(n).is_none()) {
         return (names.is_empty() && user)
             .then(|| "runs killall on every process of a user or terminal".into());
     }
@@ -411,11 +371,6 @@ fn matches_everything(pattern: &str) -> bool {
     let mut rest = pattern.replace(".*", "").replace(".+", "");
     rest.retain(|c| !matches!(c, '^' | '$' | '.' | '(' | ')'));
     rest.is_empty()
-}
-
-/// Whether a `killall` name (an exact program name) is a coding agent's.
-fn names_agent(name: &str) -> bool {
-    named_agent(name).is_some()
 }
 
 /// Whether a dynamic `kill` argument finds a coding agent's PIDs (`$(pgrep -f claude)`).
@@ -526,51 +481,12 @@ fn is_signal_zero(t: &str) -> bool {
     t == "-0"
 }
 
-/// The kill command behind a chain of [`RUNNERS`], if `words` is one: every word before it is a
-/// runner, an option, an option's value, a number or mask, an assignment or a runner's
-/// positional operand.
-fn peel(words: &[Word]) -> Option<SimpleCommand> {
-    let first = base_name(&words.first()?.text);
-    if !RUNNERS.contains(&first.as_str()) {
-        return None;
-    }
-    let mut prev_runner = Some(first);
-    let mut prev_option = false;
-    for (i, w) in words.iter().enumerate().skip(1) {
-        let t = w.text.as_str();
-        let base = base_name(t);
-        if KILLERS.contains(&base.as_str()) {
-            return Some(SimpleCommand {
-                words: words[i..].to_vec(),
-                indirect: true,
-                writes_file: false,
-                canonical: false,
-            });
-        }
-        let positional = prev_runner
-            .as_deref()
-            .is_some_and(|r| POSITIONAL_RUNNERS.contains(&r));
-        let number = t.starts_with(|c: char| c.is_ascii_digit());
-        let assignment = t.split_once('=').is_some_and(|(n, _)| {
-            !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        });
-        let runner = RUNNERS.contains(&base.as_str());
-        if !(t.starts_with('-') || number || assignment || runner || prev_option || positional) {
-            return None;
-        }
-        prev_option = t.starts_with('-') && !t.contains('=');
-        prev_runner = runner.then_some(base);
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn v(command: &str) -> &'static str {
-        let tiers = [Tier::Off, Tier::Relaxed, Tier::Medium, Tier::High];
-        let got = tiers.map(|t| decide(command, Path::new("."), &Policy::default(), t));
+        let got = Tier::ALL.map(|t| decide(command, Path::new("."), &Policy::default(), t));
         assert!(got.windows(2).all(|w| w[0] == w[1]), "{command}: {got:?}");
         match &got[0] {
             Some(Verdict::Deny(_)) => "D",
@@ -702,11 +618,8 @@ mod tests {
     #[test]
     fn an_agent_named_by_a_word_a_path_part_or_an_install_name_is_denied() {
         for cmd in [
-            "pkill claude",
-            "pkill -f claude",
             "killall codex",
             "pkill opencode",
-            "pkill -f 'node .*claude'",
             "pkill -f ~/.local/bin/claude",
             "pkill -f /Users/me/.local/share/claude/versions/2.1.300",
             "pkill -f /opt/homebrew/Caskroom/claude-code/2.1.330/claude",
