@@ -6,10 +6,6 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 ## [Unreleased]
 
-### Behaviour changes (read before upgrading)
-
-- **A `git config` or `git -c` key that names a program git runs is denied at every tier,** as solana-ai-kit's guard denies it: `core.hooksPath`, `core.sshCommand`, a `!` alias, a pager or editor that is not a known one, a `credential.helper` that starts with `!` or holds a path, the rest of the tamper list, a template directory, `git config --edit`. It asked at Off and Relaxed. An alias that names a git command (`alias.co checkout`) and an installed credential helper (`store`) still ask there. [docs/tiers.md](docs/tiers.md#git-and-gh-guard)
-
 ### Added
 
 - **Deletes that nothing brings back are refused.** A recursive `rm`, a `find … -delete` that nothing narrows or an `rsync --delete` is denied at every tier when its target is `/`, a system directory, a home or a folder directly in one, the project or a directory above it, or the `.git` of a repository with work in it. So is emptying the project but for its `.git` (`rm -rf *`), unless the same line commits or stashes all of it first, or the run is CI at Off or Relaxed. Build output, caches, temporary folders, worktrees, fresh clones and a folder made within the last day are not gated. The reason names what the command would delete. [docs/tiers.md](docs/tiers.md#catastrophic-deletes)
@@ -22,6 +18,7 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 ### Changed
 
+- **A `git config` or `git -c` key that names a program git runs is denied at every tier,** as solana-ai-kit's guard denies it: `core.hooksPath`, `core.sshCommand`, a `!` alias, a pager or editor that is not a known one, a `credential.helper` that starts with `!` or holds a path, the rest of the tamper list, a template directory, `git config --edit`. It asked at Off and Relaxed. An alias that names a git command (`alias.co checkout`) and an installed credential helper (`store`) still ask there. [docs/tiers.md](docs/tiers.md#git-and-gh-guard)
 - **Four refusals ask at Off and Relaxed instead.** From Medium they are still denied, and a headless run, CI included, still denies them.
   - **A line added to a shell startup file** that the command or the edit shows, such as an installer's `PATH` line: `~/.zshenv`, `~/.zshrc`, `~/.zprofile`, `~/.zlogin`, `~/.bashrc`, `~/.bash_profile`, `~/.profile`, fish's `config.fish` and the files in its `conf.d/`, the ones solana-ai-kit asks about. A line that names safe-ai-skill, the kit's firewall or Claude Code, and any other change to the file, stay denied. [docs/tiers.md](docs/tiers.md#tamper-settings-hooks-and-config-content)
   - **`gh secret set` and `gh variable set`.** A `gh api` write to secrets or variables stays denied. [docs/tiers.md](docs/tiers.md#git-and-gh-guard)
