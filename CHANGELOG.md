@@ -152,6 +152,10 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 - The audit log rotates at 16 MiB, and lines from concurrent hooks no longer mix.
 - A confirmation code stays in view in a long message.
 
+### Tooling & CI
+
+- **CI in two tiers.** A PR into `main`, a push to it and a manual run get the full run on every system, as before. A PR into any other branch gets a quick run: the whole suite on Linux, on macOS the tests that depend on the system, on Windows the unit tests. Each system runs its test suite once instead of twice, Linux in four shards, and the test jobs cache only dependencies. [docs/RELEASING.md](docs/RELEASING.md#ci)
+
 ## [1.3.4] — 2026-11-11
 
 ### Fixed
