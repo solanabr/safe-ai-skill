@@ -1,8 +1,15 @@
 # CI — safe-ai-skill
 #
-# Runs on every push and PR. Builds and tests the safe-ai-skill engine crate
-# across all three shipping platforms, then verifies the committed
-# plugin binary checksum and shim syntax.
+# Builds and tests the safe-ai-skill engine crate across all three shipping platforms, then
+# verifies the committed plugin binaries and the shim.
+#
+# Two tiers (`plan` decides):
+# - full: a push to main, a PR into main, a PR labelled `full-ci`, or a manual run. Everything,
+#   on every system. The required checks of main are all in it.
+# - quick: a PR into any other branch. Linux runs the whole suite; macOS skips the verdict
+#   matrices that don't depend on the system (nextest profile `pr-mac`); Windows runs the unit
+#   tests and a gate smoke; release-only builds (cross, musl, binary versions, the macOS shim) wait
+#   for the full run. Work on a branch of its own, then open the PR into main.
 #
 # NOTE: There is no workspace Cargo.toml at the repo root; the engine
 # crate lives at crates/engine/ and all cargo commands use
@@ -19,7 +26,8 @@ on:
   push:
     branches: ["main"]
   pull_request:
-    branches: ["main"]
+  # A full run of any branch, from the Actions tab. Its checks show on the branch's PR.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -33,9 +41,32 @@ concurrency:
 env:
   RUST_TOOLCHAIN: "1.98.1"   # same pin as release.yml; bump both together
   MANIFEST: crates/engine/Cargo.toml
+  NEXTEST_VERSION: "0.9.151"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  # ── which tier ────────────────────────────────────────────────────────────
+  plan:
+    name: Plan
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    outputs:
+      full: ${{ steps.tier.outputs.full }}
+    steps:
+      - id: tier
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.base_ref }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          full=true
+          if [ "$EVENT" = pull_request ] && [ "$BASE" != main ] && ! printf '%s' "$LABELS" | grep -q '"full-ci"'; then
+            full=false
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+          if [ "$full" = true ]; then tier=full; else tier=quick; fi
+          echo "CI tier: $tier" >> "$GITHUB_STEP_SUMMARY"
+
   # ── lint (fmt + clippy) ───────────────────────────────────────────────────
   lint:
     name: Lint (fmt + clippy)
@@ -50,16 +81,10 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy, rustfmt
 
-      - name: Cache Cargo
-        uses: actions/cache@v4
+      # Dependencies only; the crate itself is rebuilt each run.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            crates/engine/target
-          key: cargo-lint-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/engine/Cargo.lock') }}
-          restore-keys: |
-            cargo-lint-${{ runner.os }}-${{ runner.arch }}-
+          workspaces: crates/engine -> target
 
       - name: cargo fmt --check
         run: cargo fmt --manifest-path ${{ env.MANIFEST }} --all -- --check
@@ -70,23 +95,19 @@ jobs:
       - name: cargo clippy --features test-hooks
         run: cargo clippy --manifest-path ${{ env.MANIFEST }} --all-targets --features test-hooks -- -D warnings
 
-  # ── build + test matrix ──────────────────────────────────────────────────
-  build-test:
-    name: Build + test / ${{ matrix.name }}
-    timeout-minutes: 50
-    needs: lint
-    runs-on: ${{ matrix.os }}
+  # ── Linux: the test-hooks suite in four shards ───────────────────────────
+  # The test-only overrides (trusted data dir, sandbox state, crash trigger) exist only in this
+  # build: the tier matrix, the shared corpus plugin column and the Off / `env_read: deny` / grant
+  # rows that drive the binary run here. Each shard builds from the shared dependency cache and
+  # runs a quarter of the tests (`slice`: round-robin across all test binaries).
+  linux-hooks:
+    name: Linux tests / test-hooks ${{ matrix.shard }} of 4
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: macos-arm64
-            os: macos-15          # GitHub-hosted M-series runner (aarch64-apple-darwin)
-            plat: darwin-arm64
-          - name: linux-x64
-            os: ubuntu-latest     # x86_64-unknown-linux-gnu
-            plat: linux-x64
-
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
 
@@ -95,79 +116,167 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Cache Cargo
-        uses: actions/cache@v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            crates/engine/target
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/engine/Cargo.lock') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-${{ runner.arch }}-
+          workspaces: crates/engine -> target
+          shared-key: linux-test-hooks
+          cache-bin: false   # cargo-nextest has its own cache, keyed by its version
+          save-if: ${{ matrix.shard == 1 }}
 
-      # cargo-nextest runs the suites below. Cached by its version, so it installs only on a bump.
       - name: Cache cargo-nextest
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/cargo-nextest
-          key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-0.9.151
+          key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-${{ env.NEXTEST_VERSION }}
 
-      # Installed from crates.io (no extra action), version-pinned and --locked; skipped when the
-      # cache above restored the binary.
-      - name: Install cargo-nextest (0.9.151)
-        run: command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --locked --version 0.9.151
+      - name: Install cargo-nextest (${{ env.NEXTEST_VERSION }})
+        run: command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --locked --version "$NEXTEST_VERSION"
 
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      # nextest runs each test in its own process (faster, more isolated). It does NOT run
-      # doctests, so `cargo test --doc` keeps the crate's doctests. nextest builds the crate and
-      # its binary (for the integration tests and the npm smoke below), so no standalone build.
-      - name: nextest + doctests (default)
+      - name: nextest (test-hooks), shard ${{ matrix.shard }} of 4
         env:
           # The opencode plugin's Node tests (real engine) must run, not skip.
           SAFE_AI_SKILL_REQUIRE_NODE_TESTS: "1"
-        run: |
-          cargo nextest run --manifest-path ${{ env.MANIFEST }} --no-fail-fast
-          cargo test --manifest-path ${{ env.MANIFEST }} --doc --no-fail-fast
+        run: >-
+          cargo nextest run --manifest-path ${{ env.MANIFEST }} --features test-hooks --no-fail-fast
+          --partition slice:${{ matrix.shard }}/4
 
-      # The test-only overrides (trusted data dir, sandbox state, crash trigger) exist only in
-      # these builds: the tier matrix, the shared corpus plugin column and the Off /
-      # `env_read: deny` / grant rows that drive the binary run here. A separate target dir
-      # keeps the default debug binary (used by the npm smoke) from being clobbered.
-      - name: nextest + doctests (test-hooks)
-        run: |
-          cargo nextest run --manifest-path ${{ env.MANIFEST }} --features test-hooks --no-fail-fast --target-dir crates/engine/target/test-hooks
-          cargo test --manifest-path ${{ env.MANIFEST }} --features test-hooks --doc --no-fail-fast --target-dir crates/engine/target/test-hooks
+      - name: doctests (test-hooks)
+        if: matrix.shard == 1
+        run: cargo test --manifest-path ${{ env.MANIFEST }} --features test-hooks --doc --no-fail-fast
+
+  # ── Linux: the default build ──────────────────────────────────────────────
+  # Without the test overrides the engine takes its production paths (no trusted test data dir),
+  # so the full run tests them here once. The quick run builds the binary, runs the doctests and
+  # the npm smoke.
+  linux-plain:
+    name: Linux tests / default build
+    needs: plan
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (${{ env.RUST_TOOLCHAIN }})
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/engine -> target
+          shared-key: linux-default
+          cache-bin: false   # cargo-nextest has its own cache, keyed by its version
+
+      - name: Cache cargo-nextest
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-nextest
+          key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-${{ env.NEXTEST_VERSION }}
+
+      - name: Install cargo-nextest (${{ env.NEXTEST_VERSION }})
+        run: command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --locked --version "$NEXTEST_VERSION"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: nextest (default build)
+        if: needs.plan.outputs.full == 'true'
+        env:
+          SAFE_AI_SKILL_REQUIRE_NODE_TESTS: "1"
+        run: cargo nextest run --manifest-path ${{ env.MANIFEST }} --no-fail-fast
+
+      - name: build (default)
+        run: cargo build --manifest-path ${{ env.MANIFEST }}
+
+      - name: doctests (default)
+        run: cargo test --manifest-path ${{ env.MANIFEST }} --doc --no-fail-fast
 
       # Prove the npm launcher stub (bin/cli.js) resolves and execs the binary.
       # No network: we use the freshly built binary, not a release download.
       - name: npm launcher smoke (no network)
-        shell: bash
+        run: sh scripts/ci-npm-smoke.sh crates/engine/target/debug/safe-ai-skill linux-x64
+
+  # The required check for Linux: green when the shards and the default build are. The jobs that
+  # run in both tiers take main's required names only in the full one, so a quick run can never
+  # stand in for them, not even after its PR is retargeted to main (that needs a push or a manual run).
+  linux:
+    name: ${{ needs.plan.outputs.full == 'true' && 'Build + test / linux-x64' || 'Quick tests / linux-x64' }}
+    needs: [plan, linux-hooks, linux-plain]
+    if: always()
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
-          set -euo pipefail
-          bin="crates/engine/target/debug/safe-ai-skill"
-          test -x "$bin"
-          mkdir -p npm/bin
-          cp "$bin" "npm/bin/safe-ai-skill-${{ matrix.plat }}"
-          node --check npm/bin/cli.js
-          export CLAUDE_PLUGIN_DATA="$RUNNER_TEMP/plugin-data"
-          mkdir -p "$CLAUDE_PLUGIN_DATA"
-          out=$(node npm/bin/cli.js status)
-          echo "$out"
-          echo "$out" | grep -q '"command":"status"'
+          echo "$RESULTS"
+          if printf '%s' "$RESULTS" | grep -qE '"(failure|cancelled|skipped)"'; then
+            echo "::error::a Linux test job did not pass"
+            exit 1
+          fi
+
+  # ── macOS ─────────────────────────────────────────────────────────────────
+  # One macOS job per run: GitHub allows few macOS jobs at a time per account.
+  macos:
+    name: ${{ needs.plan.outputs.full == 'true' && 'Build + test / macos-arm64' || 'Quick tests / macos-arm64' }}
+    needs: plan
+    timeout-minutes: 50
+    runs-on: macos-15            # GitHub-hosted M-series runner (aarch64-apple-darwin)
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (${{ env.RUST_TOOLCHAIN }})
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/engine -> target
+          cache-bin: false   # cargo-nextest has its own cache, keyed by its version
+
+      - name: Cache cargo-nextest
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-nextest
+          key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-${{ env.NEXTEST_VERSION }}
+
+      - name: Install cargo-nextest (${{ env.NEXTEST_VERSION }})
+        run: command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --locked --version "$NEXTEST_VERSION"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # The quick run leaves out what Linux already ran and doesn't depend on the system.
+      - name: nextest (test-hooks)
+        env:
+          SAFE_AI_SKILL_REQUIRE_NODE_TESTS: "1"
+          NEXTEST_PROFILE: ${{ needs.plan.outputs.full == 'true' && 'default' || 'pr-mac' }}
+        run: cargo nextest run --manifest-path ${{ env.MANIFEST }} --features test-hooks --no-fail-fast
+
+      - name: doctests (test-hooks)
+        if: needs.plan.outputs.full == 'true'
+        run: cargo test --manifest-path ${{ env.MANIFEST }} --features test-hooks --doc --no-fail-fast
+
+      - name: npm launcher smoke (no network)
+        run: sh scripts/ci-npm-smoke.sh crates/engine/target/debug/safe-ai-skill darwin-arm64
 
   # ── cross-build (darwin-x64, build-only) ──────────────────────────────────
-  # release.yml ships four binaries; the build-test matrix above only builds +
-  # tests the two NATIVE targets and linux-musl below covers both Linux ones.
-  # Foreign-arch tests can't run on these runners, so here we BUILD darwin-x64
-  # to catch compile regressions on that target before a release tag.
+  # release.yml ships four binaries; the test jobs above only build + test the two
+  # NATIVE targets and linux-musl below covers both Linux ones. Foreign-arch tests
+  # can't run on these runners, so here we BUILD darwin-x64 to catch compile
+  # regressions on that target before a release tag. Full run only.
   cross-build:
     name: Cross-build / ${{ matrix.target }}
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
     timeout-minutes: 30
-    needs: lint
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -202,11 +311,12 @@ jobs:
   # ── Linux release targets: static musl build + container smoke ────────────
   # Builds the two Linux targets exactly as release.yml does (preinstalled
   # rustup, pinned toolchain, --locked, musl-gcc for ring's C code), then proves
-  # each binary is static and runs on alpine, debian:11 and ubuntu:20.04.
+  # each binary is static and runs on alpine, debian:11 and ubuntu:20.04. Full run only.
   linux-musl:
     name: Linux static (musl) / ${{ matrix.target }}
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
     timeout-minutes: 30
-    needs: lint
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -269,7 +379,6 @@ jobs:
   verify-attestations:
     name: Verify binary provenance
     timeout-minutes: 20
-    needs: lint
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -300,9 +409,11 @@ jobs:
   # binaries they call: a 1.0.0 engine answers `allow` to subcommands it doesn't
   # know. Each runner runs its native binary (--version) and checks the others
   # embed "safe-ai-skill <version>". Fails until release.yml has vendored the
-  # binaries for the version in plugin.json.
+  # binaries for the version in plugin.json. Full run only: it guards main.
   binary-versions:
     name: Binary versions / ${{ matrix.os }}
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
     timeout-minutes: 20
     runs-on: ${{ matrix.os }}
     strategy:
@@ -319,7 +430,6 @@ jobs:
   verify-plugin-bin:
     name: Verify committed plugin binaries
     timeout-minutes: 20
-    needs: lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -353,39 +463,48 @@ jobs:
   # ── shim failure contract (fake uname + fake engines, no build) ─────────
   # /bin/sh is dash on Ubuntu and bash 3.2 on macOS; the script also runs dash and
   # bash --posix wherever they exist.
-  shim-tests:
-    name: Shim tests / ${{ matrix.os }}
+  shim-tests-linux:
+    name: Shim tests / ubuntu-latest
     timeout-minutes: 20
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: shellcheck (shim + test)
-        if: runner.os == 'Linux'
         run: shellcheck plugins/safe-ai-skill/bin/safe-ai-skill scripts/test-shim.sh scripts/stamp-shim.sh
 
       - name: scripts/test-shim.sh
         run: sh scripts/test-shim.sh
 
+  # Full run only, to keep to one macOS job in the quick run.
+  shim-tests-macos:
+    name: Shim tests / macos-15
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    timeout-minutes: 20
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: scripts/test-shim.sh
+        run: sh scripts/test-shim.sh
+
   # ── Windows (1.1.0 tier: Git Bash) — build + engine tests ────────────────
-  # release.yml ships safe-ai-skill-windows-x64.exe built with +crt-static and
-  # /Brepro; this builds the same way, checks the hard guards with a gate smoke,
-  # and runs the whole engine suite. Any failing test not listed in
-  # crates/engine/tests/windows-known-failures.txt fails the job.
+  # The full run builds as release.yml ships safe-ai-skill-windows-x64.exe (+crt-static, /Brepro),
+  # checks the hard guards with a gate smoke, and runs the whole engine suite. Any failing test not
+  # listed in crates/engine/tests/windows-known-failures.txt fails the job. The quick run checks the
+  # guards on a test build and runs the unit tests.
   windows:
-    name: Windows / x86_64-pc-windows-msvc
+    name: ${{ needs.plan.outputs.full == 'true' && 'Windows / x86_64-pc-windows-msvc' || 'Quick tests / windows-x64' }}
+    needs: plan
     timeout-minutes: 60
-    needs: lint
     runs-on: windows-2025
     defaults:
       run:
         shell: bash
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static -C link-arg=/Brepro
+      FULL: ${{ needs.plan.outputs.full }}
     steps:
       - uses: actions/checkout@v4
 
@@ -394,25 +513,25 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Cache Cargo
-        uses: actions/cache@v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            crates/engine/target
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/engine/Cargo.lock') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-${{ runner.arch }}-
+          workspaces: crates/engine -> target
 
-      - name: cargo build --release --locked
-        run: cargo build --manifest-path "$MANIFEST" --release --locked
+      - name: Build
+        run: |
+          if [ "$FULL" = true ]; then
+            cargo build --manifest-path "$MANIFEST" --release --locked
+            echo "ENGINE=crates/engine/target/release/safe-ai-skill.exe" >> "$GITHUB_ENV"
+          else
+            cargo build --manifest-path "$MANIFEST" --locked
+            echo "ENGINE=crates/engine/target/debug/safe-ai-skill.exe" >> "$GITHUB_ENV"
+          fi
 
       - name: --version runs
-        run: crates/engine/target/release/safe-ai-skill.exe --version
+        run: '"$ENGINE" --version'
 
       - name: Gate smoke (mainnet --final deploy, credential-store read)
-        run: sh scripts/gate-smoke.sh crates/engine/target/release/safe-ai-skill.exe
+        run: sh scripts/gate-smoke.sh "$ENGINE"
 
       # The engine suite reports any state in the default standalone data dir as "another data
       # dir holds state". Fail here, naming the culprit, instead of in 20 unrelated tests.
@@ -426,7 +545,12 @@ jobs:
           fi
 
       - name: Engine suite (fails on any failure not in the known-failures list)
-        run: python -I scripts/windows-test-gate.py
+        run: |
+          if [ "$FULL" = true ]; then
+            python -I scripts/windows-test-gate.py
+          else
+            python -I scripts/windows-test-gate.py -- --lib
+          fi
 
   # ── latency budget (cold gate < 50 ms, sweep <= 2x baseline) ──────────────
   # The cold gate-read goes through the real shim with the static musl build;
@@ -435,7 +559,6 @@ jobs:
   latency:
     name: Latency budget
     timeout-minutes: 30
-    needs: lint
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -514,7 +637,7 @@ jobs:
           [ "$got" = "$want" ] || { echo "::error::npm pack would publish: $got (want: $want)"; exit 1; }
 
       - name: shellcheck (install.sh + scripts)
-        run: shellcheck install.sh scripts/check-versions.sh scripts/check-binary-versions.sh scripts/smoke-static-linux.sh scripts/test-smoke-static-linux.sh scripts/stamp-shim.sh scripts/gate-smoke.sh
+        run: shellcheck install.sh scripts/check-versions.sh scripts/check-binary-versions.sh scripts/smoke-static-linux.sh scripts/test-smoke-static-linux.sh scripts/stamp-shim.sh scripts/gate-smoke.sh scripts/ci-npm-smoke.sh
 
       - name: sh -n (install.sh + scripts)
         run: |
@@ -525,6 +648,7 @@ jobs:
           sh -n scripts/test-smoke-static-linux.sh
           sh -n scripts/stamp-shim.sh
           sh -n scripts/gate-smoke.sh
+          sh -n scripts/ci-npm-smoke.sh
           python3 -I -m py_compile scripts/latency-budget.py scripts/windows-test-gate.py
 
       - name: smoke-static-linux.sh logic (stubbed readelf + docker)
