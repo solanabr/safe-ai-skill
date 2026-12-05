@@ -75,6 +75,10 @@ pub struct Record {
     /// Whether the file was created here and is still to be kept out of commits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclude_due: bool,
+    /// Whether the user turned the sandbox on themselves: `firewall apply`, or the plugin option at
+    /// `on`. Only then does a block at Relaxed hold `sandbox.enabled` ([`Record::chosen`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen: Option<bool>,
 }
 
 impl Record {
@@ -91,7 +95,16 @@ impl Record {
             kit: None,
             place: place(&t.dir),
             exclude_due: false,
+            chosen: None,
         }
+    }
+
+    /// Whether the user turned the sandbox on themselves. A record that doesn't say is of 1.3.4 or older,
+    /// whose blocks only `firewall apply` wrote, or of an earlier build of this one, whose hooks wrote
+    /// them unasked.
+    pub fn chosen(&self) -> bool {
+        self.chosen
+            .unwrap_or((1..3).contains(&self.rule_set_version))
     }
 
     /// Whether the user confirmed this tier in a project whose files ask for `wanted`.
@@ -289,6 +302,10 @@ pub(super) fn recognised(doc: &Json, t: &Target, data: &SandboxData) -> Option<R
         .filter(|s| rules::holds_scalar(doc, s))
         .map(|s| (*s).to_string())
         .collect();
+    // At Relaxed a block holds the switch only by the user's word, unless an earlier build wrote it: one
+    // that is there is taken for that word, and never taken away.
+    let on = record.scalars.iter().any(|s| s == rules::ENABLED);
+    record.chosen = Some(*tier == Tier::Relaxed && on);
     Some(record)
 }
 

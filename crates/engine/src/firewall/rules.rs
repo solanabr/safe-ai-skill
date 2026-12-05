@@ -478,9 +478,12 @@ pub const RESTRICTING_LISTS: &[&str] = &[
 /// Node 22.21, 24.5 and later know it. Without it `fetch` and `https` reach no host at all.
 pub const NODE_PROXY: &str = "env.NODE_USE_ENV_PROXY";
 
+/// The switch that turns Claude Code's sandbox on.
+pub const ENABLED: &str = "sandbox.enabled";
+
 /// The scalar settings this writer manages. Each is only ever written with one value ([`scalar_value`]).
 pub const SCALARS: &[&str] = &[
-    "sandbox.enabled",
+    ENABLED,
     "sandbox.network.allowLocalBinding",
     "sandbox.enableWeakerNetworkIsolation",
     "sandbox.failIfUnavailable",

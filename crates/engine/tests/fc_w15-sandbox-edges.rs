@@ -1101,7 +1101,12 @@ fn a_lowering_that_could_not_be_written_is_still_to_do() {
         let fresh = w.managed("fresh", to);
         let masked =
             |dir: &Path| settings(&text(&local(dir)).replace(&*dir.to_string_lossy(), "<root>"));
-        assert_eq!(masked(&p), masked(&fresh), "{from:?} to {to:?}");
+        let mut want = masked(&fresh);
+        if to == Tier::Relaxed {
+            // A lower tier the kit asked for is no word of the user's to have the sandbox on.
+            want["sandbox"].as_object_mut().unwrap().remove("enabled");
+        }
+        assert_eq!(masked(&p), want, "{from:?} to {to:?}");
     }
 }
 

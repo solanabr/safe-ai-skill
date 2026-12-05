@@ -457,7 +457,13 @@ fn a_lowered_kit_tier_waits_for_the_code() {
                 assert!(e.doc().at("sandbox").is_none(), "{}", e.text());
             } else {
                 let fresh = Env::applied(&format!("lower-fresh-{}", to.label()), to);
-                assert_eq!(masked(&e), masked(&fresh), "{from:?} -> {to:?}");
+                let mut want = masked(&fresh);
+                if to == Tier::Relaxed {
+                    // The user confirmed a lower tier, and didn't turn the sandbox on at Relaxed.
+                    assert_eq!(e.doc().at("sandbox.enabled"), None, "{}", e.text());
+                    want["sandbox"].as_object_mut().unwrap().remove("enabled");
+                }
+                assert_eq!(masked(&e), want, "{from:?} -> {to:?}");
             }
             // Confirmed means settled: the next session has nothing to do or to say.
             let after = e.text();
@@ -767,7 +773,7 @@ fn settings_the_user_already_had_are_guarded_and_restored_and_stay_theirs() {
             let e = Env::new("theirs");
             e.set_text(own);
             e.kit_tier(tier);
-            assert_eq!(e.sync(Event::Startup).applied, Some(tier));
+            assert_eq!(e.first(tier).applied, Some(tier));
             e.session_starts();
             e
         };
@@ -797,6 +803,114 @@ fn settings_the_user_already_had_are_guarded_and_restored_and_stay_theirs() {
         e.user_applies(Tier::Off);
         let left: Value = serde_json::from_str(&e.text()).unwrap();
         assert_eq!(left, serde_json::from_str::<Value>(own).unwrap());
+    }
+}
+
+/// A kit project at Relaxed whose own settings turn the sandbox on gets Relaxed's settings and never
+/// `sandbox.enabled`: when the kit's settings stop turning it on, it is off.
+#[test]
+fn at_relaxed_the_block_never_keeps_the_sandbox_on_by_itself() {
+    let on = r#"{"sandbox":{"enabled":true}}"#;
+    let e = Env::new("relaxed-kit-on");
+    let shared = e.project.join(".claude/settings.json");
+    e.kit_tier(Tier::Relaxed);
+    write(&shared, on);
+    let out = e.sync(Event::Startup);
+    assert_eq!(out.applied, Some(Tier::Relaxed), "{out:?}");
+    assert!(!out.notes.join("\n").contains("turned on"), "{out:?}");
+    assert_eq!(e.doc().at("sandbox.enabled"), None, "{}", e.text());
+    assert!(e
+        .list("sandbox.filesystem.denyRead")
+        .contains(&"~/.ssh".to_string()));
+    assert!(e
+        .list("sandbox.excludedCommands")
+        .contains(&"docker *".to_string()));
+    assert!(firewall::check(&e.ctx()).drift.is_empty());
+    // Turning it down where the kit turns it on is not the block's business.
+    e.session_starts();
+    let off = r#"{"sandbox":{"enabled":false}}"#;
+    let input = j!({"file_path": shared, "content": off});
+    assert_eq!(e.file_tool(&input, Tier::Relaxed), None);
+    write(&shared, off);
+    assert_eq!(e.config_change("project_settings", &shared), None);
+    // The kit stops turning it on: the sandbox is off, and nothing puts it back.
+    write(&shared, "{}");
+    for event in [Event::Startup, Event::Resumed, Event::FileChanged] {
+        assert_eq!(e.sync(event).applied, None, "{event:?}");
+    }
+    assert_eq!(e.doc().at("sandbox.enabled"), None, "{}", e.text());
+    let files = sandbox::settings_files_with(&e.project, None, Some(e.home.clone()));
+    assert_eq!(sandbox::declared_in(&files), sandbox::Declared::Unset);
+}
+
+/// The command, the option at `on`, and that option later in a project whose block was without it.
+#[test]
+fn at_relaxed_the_users_word_keeps_it_on() {
+    let on = |e: &Env| e.doc().at("sandbox.enabled") == Some(&json::Json::Bool(true));
+    let e = Env::new("relaxed-command");
+    e.kit_tier(Tier::Relaxed);
+    e.user_applies(Tier::Relaxed);
+    let e2 = Env::new("relaxed-option");
+    e2.kit_tier(Tier::Relaxed);
+    let out = sync::run(&e2.input(Event::Startup, SandboxOption::On));
+    assert!(out.notes.join("\n").contains("turned on"), "{out:?}");
+    for e in [&e, &e2] {
+        assert!(on(e), "{}", e.text());
+        for event in [Event::Startup, Event::Resumed] {
+            assert_eq!(e.sync(event).applied, None, "{event:?}");
+        }
+        assert!(on(e), "{}", e.text());
+        // Their word is kept up like the rest of the block.
+        let input = j!({"file_path": e.settings(), "content": e.text().replace("\"enabled\": true", "\"enabled\": false")});
+        assert!(denied(&e.file_tool(&input, Tier::Relaxed)));
+    }
+    let e = Env::new("relaxed-later");
+    e.kit_tier(Tier::Relaxed);
+    write(
+        &e.project.join(".claude/settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    );
+    e.sync(Event::Startup);
+    assert!(!on(&e));
+    let out = sync::run(&e.input(Event::Startup, SandboxOption::On));
+    assert_eq!(out.applied, Some(Tier::Relaxed), "{out:?}");
+    assert!(on(&e), "{}", e.text());
+    // A lower tier the user confirms with their own command is their word too, one the kit asks for is not.
+    let e = Env::applied("relaxed-lowered", Tier::High);
+    e.user_applies(Tier::Relaxed);
+    assert!(on(&e), "{}", e.text());
+}
+
+/// A Relaxed block this branch wrote before it kept the user's word loses its switch at the next start,
+/// and nothing else; one of 1.3.4, which only `firewall apply` wrote, keeps it.
+#[test]
+fn a_relaxed_block_from_before_without_the_users_word_drops_only_its_switch() {
+    for (version, keeps) in [(rules::RULE_SET_VERSION, false), (2, true)] {
+        let e = Env::applied(&format!("before-{version}"), Tier::Relaxed);
+        let whole = e.text();
+        let mut file: firewall::RecordFile = match statefile::load(&e.data, &e.record_file()) {
+            statefile::Loaded::Valid(f) => f,
+            _ => panic!(),
+        };
+        for rec in file.targets.values_mut() {
+            rec.chosen = None;
+            rec.rule_set_version = version;
+        }
+        statefile::store(&e.data, &e.record_file(), &file).unwrap();
+        let out = e.sync(Event::Startup);
+        assert!(out.lowering.is_none(), "{out:?}");
+        let mut want: Value = serde_json::from_str(&whole).unwrap();
+        if !keeps {
+            assert_eq!(out.applied, Some(Tier::Relaxed), "{out:?}");
+            want["sandbox"].as_object_mut().unwrap().remove("enabled");
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&e.text()).unwrap(),
+            want,
+            "{version}"
+        );
+        assert_eq!(e.record().and_then(|r| r.chosen), Some(keeps), "{version}");
+        assert!(e.sync(Event::Startup).notes.is_empty(), "{version}");
     }
 }
 

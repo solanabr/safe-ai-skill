@@ -292,7 +292,7 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
     };
 
     if dry_run || needs_confirm {
-        let preview = match compute(&t, tier, &prior, &data, &[]) {
+        let preview = match compute(&t, tier, true, &prior, &data, &[]) {
             Ok(mut p) => {
                 p.warnings = warnings(&t, tier, missing.as_ref());
                 p
@@ -347,6 +347,8 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
             _ => None,
         },
         kit: asked.kit,
+        // The user's own word, which Off takes back.
+        chosen: tier != Tier::Off,
         data: &data,
         missing: missing.as_ref(),
         lost: &[],
@@ -427,6 +429,10 @@ pub fn apply_confirmed(
             .max(asked.user.filter(|_| tier == Tier::Off))
             .filter(|a| *a > tier),
         kit: asked.kit,
+        // A lowering the hooks asked for is no word of the user's to have the sandbox on.
+        chosen: tier != Tier::Off
+            && (payload[confirm::MADE_BY] != confirm::A_HOOK
+                || prior.record().is_some_and(Record::chosen)),
         data: &domain_of(&t).data,
         missing: None,
         lost: &[],
@@ -494,6 +500,8 @@ struct Apply<'a> {
     accepted: Option<Tier>,
     /// For [`Record::kit`], when the kit's file names a tier now.
     kit: Option<Tier>,
+    /// For [`Record::chosen`].
+    chosen: bool,
     data: &'a SandboxData,
     /// What the machine lacks for the sandbox to work.
     missing: Option<&'a Missing>,
@@ -585,13 +593,15 @@ fn claude_temp() -> Option<String> {
     given.filter(|dir| dir.starts_with('/')).or(usual)
 }
 
-/// The block this engine generates for `t` at `tier`.
-fn block_for(t: &Target, tier: Tier, data: &SandboxData) -> Result<Block, String> {
-    Ok(rules::plan(
-        tier,
-        &domains(tier)?,
-        &machine(t, data.clone()),
-    ))
+/// The block this engine generates for `t` at `tier`. At Relaxed it turns the sandbox on only when the
+/// user did so themselves (`chosen`, [`Record::chosen`]): otherwise the sandbox is on there only by
+/// another file's word, and off without it.
+fn block_for(t: &Target, tier: Tier, chosen: bool, data: &SandboxData) -> Result<Block, String> {
+    let mut block = rules::plan(tier, &domains(tier)?, &machine(t, data.clone()));
+    if tier == Tier::Relaxed && !chosen {
+        block.scalars.retain(|s| *s != rules::ENABLED);
+    }
+    Ok(block)
 }
 
 /// What some tier can write into the list `path` for `t`, with the data in force or with the
@@ -604,6 +614,7 @@ fn emittable(t: &Target, data: &SandboxData, path: &str) -> Vec<String> {
 fn compute(
     t: &Target,
     tier: Tier,
+    chosen: bool,
     prior: &Prior,
     data: &SandboxData,
     lost: &[String],
@@ -632,7 +643,7 @@ fn compute(
     for path in lost {
         merge::clear_way(&mut doc, path);
     }
-    let block = block_for(t, tier, data)?;
+    let block = block_for(t, tier, chosen, data)?;
     let written = rules::LISTS
         .iter()
         .filter(|path| !block.list(path).is_empty());
@@ -798,7 +809,7 @@ fn write(
     let mut marked = false;
     let mut attempt = || {
         for _ in 0..WRITE_TRIES {
-            let mut preview = compute(t, apply.tier, prior, apply.data, apply.lost)?;
+            let mut preview = compute(t, apply.tier, apply.chosen, prior, apply.data, apply.lost)?;
             preview.warnings = warnings(t, apply.tier, apply.missing);
             let mut done = Record {
                 tier: apply.tier,
@@ -809,6 +820,7 @@ fn write(
                 applied_at: now,
                 accepted: apply.accepted,
                 kit: apply.kit.or(before.kit),
+                chosen: Some(apply.chosen),
                 ..Record::empty(t)
             };
             // From the first moment the block is in it.
@@ -1115,7 +1127,7 @@ pub fn check(ctx: &Ctx<'_>) -> Report {
                     ),
                 });
             }
-            let block = block_for(&t, r.tier, &domain_of(&t).data).ok();
+            let block = block_for(&t, r.tier, r.chosen(), &domain_of(&t).data).ok();
             if r.sha256.is_empty() {
                 drift.push(Drift {
                     kind: "rule-set",
@@ -1206,7 +1218,7 @@ pub fn show(ctx: &Ctx<'_>) -> Value {
     let t = target::locate(ctx.cwd, ctx.home);
     let data = domain_of(&t);
     v["pack_notes"] = j!(data.notes);
-    if let Ok(block) = block_for(&t, ctx.effective, &data.data) {
+    if let Ok(block) = block_for(&t, ctx.effective, true, &data.data) {
         let counts: BTreeMap<&str, usize> =
             block.lists.iter().map(|(p, e)| (*p, e.len())).collect();
         v["declared_block"] = j!({ "lists": counts, "scalars": block.scalars });

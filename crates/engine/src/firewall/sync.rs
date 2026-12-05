@@ -9,7 +9,9 @@
 //!   project at Medium or High gets one, unless a settings file turns the sandbox off. At Relaxed the
 //!   sandbox stays off until the user turns it on, and they are told once how ([`offer`]); only in a
 //!   kit project (one with `.claude/security.json`) where a settings file has it on already, as the
-//!   kit's own does, the block comes, with what keeps commands working in it. Where git tracks the file
+//!   kit's own does, the block comes, with what keeps commands working in it and without
+//!   `sandbox.enabled`, which a block at Relaxed holds only by the user's word ([`Record::chosen`]).
+//!   Where git tracks the file
 //!   the block goes into nothing is written. A block that is in the file but in no record is taken
 //!   over on the same terms ([`record::recognised`]).
 //! - **A block.** It is raised at once when a higher tier is asked for ([`aim`]), rewritten when the
@@ -401,6 +403,7 @@ fn begin(
         tier,
         accepted: None,
         kit: input.asked.kit,
+        chosen: input.option == SandboxOption::On,
         data: &data.data,
         missing: input.missing.as_ref(),
         lost: &[],
@@ -498,15 +501,17 @@ fn maintain(
         tier,
         accepted: rec.accepted.filter(|a| *a > tier),
         kit,
+        chosen: rec.chosen() || input.option == SandboxOption::On,
         data: &data.data,
         missing: input.missing.as_ref(),
         lost: input.loss.map_or(&[], |l| l.paths.as_slice()),
     };
-    let block = super::block_for(t, rec.tier, &data.data).ok();
+    let block = super::block_for(t, rec.tier, rec.chosen(), &data.data).ok();
     let outdated = block.as_ref().is_some_and(|b| !super::up_to_date(rec, b));
     let live = super::live_doc(t);
     let due = tier != rec.tier
         || apply.accepted != rec.accepted
+        || apply.chosen != rec.chosen()
         || (kit.is_some() && kit != rec.kit)
         || rec.exclude_due
         || outdated
@@ -521,12 +526,24 @@ fn maintain(
             Ok(p) if p.changed() => {
                 out.applied = Some(tier);
                 let file = t.settings.display();
+                let switch = |scalars: &[String]| scalars.iter().any(|s| s == rules::ENABLED);
+                let (had, has) = (switch(&rec.scalars), switch(&p.merged.scalars));
                 let what = if tier > rec.tier {
                     format!(
                         "raised the sandbox block in {file} from {} to {}, {}",
                         rec.tier.label(),
                         tier.label(),
                         asked.by(tier)
+                    )
+                } else if tier == Tier::Relaxed && has && !had {
+                    format!(
+                        "turned on Claude Code's sandbox in {file} at tier relaxed, as \"Manage \
+                         Claude Code's sandbox\" in /config asks"
+                    )
+                } else if tier == Tier::Relaxed && had && !has {
+                    format!(
+                        "took `sandbox.enabled` out of the sandbox block in {file}: at tier relaxed \
+                         the sandbox is on only when you turn it on"
                     )
                 } else if outdated {
                     format!(

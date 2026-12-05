@@ -17,7 +17,8 @@
 //! Not judged: other settings that widen the sandbox, such as more `allowedDomains`, a carve-out
 //! for a tool, or `allowUnixSockets`, which a project may well need. A change from outside the
 //! agent's tools that sets `sandbox.enabled: false` in a file the block's own outranks is let
-//! through as well ([`Managed::outranks`]).
+//! through as well ([`Managed::outranks`]), and so is any such `false`, by anyone, where the block
+//! doesn't turn the sandbox on: at Relaxed without the user's word ([`Managed::turns_on`]).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -145,7 +146,8 @@ impl Session<'_> {
             .then(|| Managed::of(self))
             .flatten()
             .or_else(|| Managed::at(self.dir, &beside))?;
-        new_switch(path, before, after, user, block.reads())
+        let counts = |s: &String| block.turns_on() || s != ENABLED_FALSE;
+        new_switch(path, before, after, user, block.reads(), counts)
     }
 }
 
@@ -207,6 +209,14 @@ impl Managed {
         &self.reads
     }
 
+    /// Whether it turns the sandbox on. At Relaxed it does only by the user's word, and a `false`
+    /// elsewhere is then none of its business.
+    pub fn turns_on(&self) -> bool {
+        self.owned
+            .iter()
+            .any(|(path, entry)| path == rules::ENABLED && entry.is_none())
+    }
+
     /// The settings file holding the block.
     pub fn settings(&self) -> &Path {
         &self.t.settings
@@ -217,17 +227,18 @@ impl Managed {
         same_file(path, self.settings())
     }
 
-    /// Whether `switch`, found in another file than the block's, has no effect: `sandbox.enabled:
-    /// false`, while the block's own says `true`. Claude Code takes the local file's value over the
-    /// project's and the user's (checked live on 2.1.330), and the kit writes a `false` into the
-    /// project's when its tier goes to Off.
+    /// Whether `switch`, found in another file than the block's, has no effect on it: `sandbox.enabled:
+    /// false`, while the block's own says `true`, or where the block doesn't turn the sandbox on. Claude
+    /// Code takes the local file's value over the project's and the user's (checked live on 2.1.330), and
+    /// the kit writes a `false` into the project's when its tier goes to Off.
     pub fn outranks(&self, switch: &str) -> bool {
         let on = |text: &str| {
             client::settings(text)
-                .is_ok_and(|doc| doc.at("sandbox.enabled") == Some(&Json::Bool(true)))
+                .is_ok_and(|doc| doc.at(rules::ENABLED) == Some(&Json::Bool(true)))
         };
         switch == ENABLED_FALSE
-            && matches!(client::read(self.settings()), Text::Read(text) if on(&text))
+            && (!self.turns_on()
+                || matches!(client::read(self.settings()), Text::Read(text) if on(&text)))
     }
 
     /// How going from `before` to `after` weakens the block, when they are texts of its own file.
@@ -251,8 +262,9 @@ impl Managed {
             // It was ignored already: nothing in it held.
             (Err(_), _) => return None,
         }
-        new_switch(self.settings(), before, after, false, self.reads())
-            .filter(|s| s != ENABLED_FALSE)
+        new_switch(self.settings(), before, after, false, self.reads(), |s| {
+            s != ENABLED_FALSE
+        })
     }
 
     /// What the block's own file, as `text`, lacks of it, one reason each.
@@ -348,7 +360,7 @@ fn entries<'a>(list: &'a str, of: impl IntoIterator<Item = String> + 'a) -> Vec<
 fn restrictions_of(t: &Target, record: &Record) -> Vec<Setting> {
     let unfinished = record.sha256.is_empty();
     let newer = record.rule_set_version > rules::RULE_SET_VERSION;
-    let block = super::block_for(t, record.tier, &super::domain_of(t).data)
+    let block = super::block_for(t, record.tier, record.chosen(), &super::domain_of(t).data)
         .ok()
         .filter(|b| unfinished || (!newer && super::up_to_date(record, b)));
     let named = (!unfinished).then_some(record);
@@ -401,17 +413,19 @@ pub fn lets_out(switch: &str) -> bool {
 
 const LETS_OUT: &str = "runs `";
 
-/// The first of [`switches`] that `after` has and `before` has not.
+/// The first of [`switches`] that `after` has and `before` has not, of those that `counts`.
 fn new_switch(
     file: &Path,
     before: &str,
     after: &str,
     user: bool,
     reads: &[&str],
+    counts: impl Fn(&String) -> bool,
 ) -> Option<String> {
     let had = switches(file, before, user, reads);
     switches(file, after, user, reads)
         .into_iter()
+        .filter(counts)
         .find(|s| !had.contains(s))
 }
 
