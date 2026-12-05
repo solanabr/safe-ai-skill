@@ -222,6 +222,18 @@ pub fn clear_way(doc: &mut Json, path: &str) {
     }
 }
 
+/// Take a `null` out of the way of `path`, where the block needs an object: it holds nothing of the
+/// user's, and Claude Code takes the file only without it.
+pub fn clear_null(doc: &mut Json, path: &str) {
+    for (i, _) in path.match_indices('.') {
+        match doc.at(&path[..i]) {
+            Some(Json::Obj(_)) => {}
+            Some(Json::Null) => return remove_path(doc, &path[..i]),
+            _ => return,
+        }
+    }
+}
+
 /// Set a dotted path, creating missing objects. `false` when a parent is not an object.
 fn set_path(doc: &mut Json, path: &str, value: Json) -> bool {
     let mut parts: Vec<&str> = path.split('.').collect();

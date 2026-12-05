@@ -800,6 +800,26 @@ fn settings_the_user_already_had_are_guarded_and_restored_and_stay_theirs() {
     }
 }
 
+/// A `null` holds nothing of the user's, and the block goes in its place.
+#[test]
+fn a_null_where_the_block_goes_is_no_setting() {
+    for text in [
+        r#"{"sandbox":null}"#,
+        r#"{"sandbox":{"filesystem":null},"env":null}"#,
+    ] {
+        let e = Env::new("null");
+        e.set_text(text);
+        e.kit_tier(Tier::Medium);
+        let out = e.sync(Event::Startup);
+        assert_eq!(out.applied, Some(Tier::Medium), "{text}");
+        assert_block_of(&e, Tier::Medium);
+        let notes = out.notes.join("\n");
+        assert!(notes.contains("turned on"), "{text}: {notes}");
+        assert!(!notes.contains("ignores"), "{text}: {notes}");
+        assert!(firewall::check(&e.ctx()).drift.is_empty(), "{text}");
+    }
+}
+
 /// No Sandbox in `/sandbox` is the way down: the plugin leaves it alone and says nothing more of it.
 #[test]
 fn the_users_own_switch_is_kept_and_not_talked_about() {

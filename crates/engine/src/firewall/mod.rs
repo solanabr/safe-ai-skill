@@ -633,6 +633,12 @@ fn compute(
         merge::clear_way(&mut doc, path);
     }
     let block = block_for(t, tier, data)?;
+    let written = rules::LISTS
+        .iter()
+        .filter(|path| !block.list(path).is_empty());
+    for path in written.chain(&block.scalars) {
+        merge::clear_null(&mut doc, path);
+    }
     let taken_over = prior
         .record()
         .is_none()
