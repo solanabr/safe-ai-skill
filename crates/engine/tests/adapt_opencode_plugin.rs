@@ -66,6 +66,7 @@ fn plugin_fails_closed_under_node() {
         .env("HOME", home.path())
         .env("TMPDIR", tmp.path())
         .env("SAFE_AI_SKILL_TEST_ENGINE", common::bin())
+        .env(common::SOLANA_ENV, "on")
         .env_remove("SAFE_AI_SKILL_ENGINE")
         // Else the engine finds the one in the home of the account the test runs under.
         .env("CLAUDE_PLUGIN_DATA", data.path())
