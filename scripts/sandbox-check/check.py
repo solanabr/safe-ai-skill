@@ -449,7 +449,7 @@ class Check:
         if wanted("example.com") and every:
             # The proxy's answer is what this row is about: it let the host through (CONNECT 200). On some
             # runners curl's own certificate check then fails inside, which is no matter of the host list.
-            through = lambda out: out.lstrip().startswith("200 ") or answered(out)
+            through = lambda out: out.strip().splitlines()[-1:] in (["200 000"], ["200 200"]) or answered(out)
             self.reached("example.com, open as every host", connect + "https://example.com", through)
         elif wanted("example.com"):
             self.closed("example.com, which is not open", connect + "https://example.com",
