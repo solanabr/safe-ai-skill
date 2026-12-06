@@ -62,7 +62,7 @@ Per Claude Code's hooks documentation, the reason of a `deny` is shown to the mo
 |---|---|---|
 | **On-chain (Solana)**, [when on](#the-solana-rules) | [Irreversible actions](docs/tiers.md#on-chain-unrecoverable-vs-counterparty): `program close`, `spl-token close-mint` and `burn`, `authorize --disable`, `anchor idl close`, `--final` | Denied on mainnet or an unknown cluster. On localnet, devnet or testnet it asks, except below Medium where the loss costs nothing (test tokens; `--final` on localnet). No grant relaxes it |
 | | Transfers, swaps, deploys and authority changes (`solana`, `spl-token`, `anchor`) | Asks on mainnet or an unknown cluster (denied at High), with spend caps and time-boxed grants for transfers, swaps and deploys. On localnet, devnet or testnet, deploys pass, transfers pass within the caps, and authority changes pass below Medium |
-| | [MCP tools that move value](docs/tiers.md#mcp-calls) (`transfer`, `swap`, `stake`, `withdraw`, …) | Asks on any connected MCP (denied at High) |
+| | [MCP tools that move value](docs/tiers.md#mcp-calls) (`transfer`, `swap`, `stake`, `withdraw`, …) | Asks on any connected MCP (denied at High), with the Solana rules off too; a grant relaxes a plain SOL send only with them on |
 | **Secrets** | [Keys and credential stores](docs/tiers.md#key-material-and-home-credential-stores): `~/.ssh`, `~/.aws`, keychains, wallets, Solana keypairs, other projects' transcripts | Read denied at every tier |
 | | [Shell and REPL history](docs/tiers.md#shell-and-repl-history): `~/.zsh_history`, `~/.bash_history`, fish, `.python_history`, `.psql_history`, … | Read denied at every tier |
 | | [Project `.env` files](docs/tiers.md#project-env-files) | Follow the tier (denied at High); `.env.production` is denied from Relaxed. `safe-ai-skill env` lets the agent work with keys, never values |
@@ -229,7 +229,7 @@ Environment variables are listed in [docs/cli.md](docs/cli.md#environment-variab
 
 ### The Solana rules
 
-The Solana rules are off by default: the on-chain gates (mainnet asks and denies, spend caps, grants, transfers allowed within the caps on devnet), the handling of the `solana`, `spl-token` and `anchor` CLIs, the MCP value-moving checks, the mainnet Node script check and the Solana carve-outs in the [sandbox block](#settings-manager-firewall). Any one of these turns them on, and nothing turns them off once one does:
+The Solana rules are off by default: the on-chain gates (mainnet asks and denies, spend caps, grants, transfers allowed within the caps on devnet), the handling of the `solana`, `spl-token` and `anchor` CLIs, the mainnet Node script check and the Solana carve-outs in the [sandbox block](#settings-manager-firewall). An MCP call that moves value asks either way; with the rules off no grant relaxes it. Any one of these turns them on, and nothing turns them off once one does:
 
 - a solana-ai-kit project (its `.claude/security.json`), with no step of yours;
 - `solana: on` in `~/.safe-ai-skill/policy.yaml` (every project; `install.sh --solana` writes it) or in a repository's `.safe-ai-skill/policy.yaml`;

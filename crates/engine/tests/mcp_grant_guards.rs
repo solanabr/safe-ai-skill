@@ -65,7 +65,13 @@ impl Sandbox {
     }
 
     fn gate(&self, tier: Tier, tool: &str, input: &Value) -> String {
+        self.gate_with(true, tier, tool, input)
+    }
+
+    /// [`Sandbox::gate`] with the Solana rules on or off.
+    fn gate_with(&self, solana: bool, tier: Tier, tool: &str, input: &Value) -> String {
         let run = Invocation::new(&["gate-mcp"])
+            .solana(solana)
             .plugin_data(self.data.path())
             .home(self.home.path())
             .cwd(self.proj.path())
@@ -378,4 +384,20 @@ fn a_transfer_grant_does_not_cover_shell_code_in_the_same_call() {
         }
     }
     assert_eq!(sb.spent(), 0.0, "the grant was debited");
+}
+
+#[test]
+fn a_transfer_grant_relaxes_a_sol_send_only_with_the_solana_rules_on() {
+    let sb = Sandbox::with_transfer_grant("mcp-switch");
+    let send = json!({ "destination": DEST, "amount": 0.5 });
+    assert_eq!(
+        sb.gate_with(false, Tier::Relaxed, "mcp__wallet__sendSol", &send),
+        "ask"
+    );
+    assert_eq!(sb.spent(), 0.0, "nothing is debited with the switch off");
+    assert_eq!(
+        sb.gate_with(true, Tier::Relaxed, "mcp__wallet__sendSol", &send),
+        "allow"
+    );
+    assert!((sb.spent() - 0.5).abs() < 1e-9);
 }

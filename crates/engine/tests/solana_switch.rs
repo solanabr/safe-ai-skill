@@ -1,7 +1,8 @@
-//! The Solana switch through the binary: off by default, so the on-chain gates, the MCP
-//! value-moving checks and the mainnet script check give no opinion; each source turns it on and
-//! the same rows keep their verdicts; key-file protection, the Solana wallet included, holds
-//! either way; a project that looks like Solana work hears how to turn it on, once.
+//! The Solana switch through the binary: off by default, so the on-chain gates and the mainnet
+//! script check give no opinion; each source turns it on and the same rows keep their verdicts;
+//! an MCP call that moves value asks either way (with the switch off no grant relaxes it);
+//! key-file protection, the Solana wallet included, holds either way; a project that looks like
+//! Solana work hears how to turn it on, once.
 
 mod common;
 
@@ -144,8 +145,6 @@ fn off_by_default_the_solana_rows_have_no_opinion() {
     for (command, _) in solana_rows() {
         assert_eq!(w.bash(false, &command), "", "{command}");
     }
-    let (tool, input) = mcp_transfer();
-    assert_eq!(w.mcp(false, tool, input), "");
     let status = w.status(false);
     assert_eq!(status["solana"], "off");
     assert!(status["solana_source"].is_null());
@@ -162,6 +161,33 @@ fn on_the_solana_rows_keep_their_verdicts() {
     let status = w.status(true);
     assert_eq!(status["solana"], "on");
     assert_eq!(status["solana_source"], "env SAFE_AI_SKILL_SOLANA");
+}
+
+#[test]
+fn mcp_calls_that_move_value_ask_with_the_switch_off() {
+    let w = World::new("sw-mcp");
+    let to = json!({ "to": D, "amount": 0.5 });
+    for on in [false, true] {
+        let (tool, input) = mcp_transfer();
+        assert_eq!(w.mcp(on, tool, input), "ask", "solana {on}");
+        for tool in [
+            "mcp__claude_ai_Paybox__pay_x402",
+            "mcp__payments__send_payout",
+            "mcp__wallet__signandsend",
+            "mcp__evm__transfer_native",
+        ] {
+            assert_eq!(w.mcp(on, tool, to.clone()), "ask", "solana {on}: {tool}");
+        }
+        assert_eq!(
+            w.mcp(
+                on,
+                "mcp__claude_ai_Slack__slack_send_message",
+                json!({ "text": "hi" })
+            ),
+            "",
+            "solana {on}"
+        );
+    }
 }
 
 #[test]

@@ -2,8 +2,9 @@
 //!
 //! The Solana rules are the on-chain gates (mainnet asks and denies, spend caps, grants, the
 //! devnet allow), the handling of the `solana`, `spl-token` and `anchor` CLIs (their cluster,
-//! `solana config get`, `Anchor.toml`), the MCP value-moving checks, the mainnet Node script
-//! check, and the Solana sandbox carve-outs. Gates ask [`crate::policy::Policy::solana`].
+//! `solana config get`, `Anchor.toml`), MCP grants and Solana token-authority names (an MCP
+//! value move asks either way), the mainnet Node script check, and the Solana sandbox
+//! carve-outs. Gates ask [`crate::policy::Policy::solana`].
 //!
 //! Any one source turns the switch on ([`resolve`]); nothing turns it off once one does:
 //!
