@@ -355,6 +355,19 @@ fn remember(dir: &DataDir, tip: &Path) -> bool {
             .is_ok()
 }
 
+/// What the `warnings` of a write of `apply` say, the line about missing packages once in a project, as at a
+/// session start: it would come back at every one until they are there.
+fn warned(input: &Input<'_>, t: &Target, apply: &Apply<'_>, warnings: &[String]) -> Vec<String> {
+    let lacking = apply
+        .missing
+        .map(|m| super::missing_packages(m, apply.tier));
+    let say = |w: &String| match lacking.as_ref() == Some(w) {
+        true => once(input, t, said(w)),
+        false => Some(said(w)),
+    };
+    warnings.iter().filter_map(say).collect()
+}
+
 /// The files to watch: the kit's tier files, and the packs' files.
 fn watch(t: &Target, dir: &Path, packs: Vec<PathBuf>) -> Vec<PathBuf> {
     roots(t, dir)
@@ -414,7 +427,7 @@ fn begin(
                 "{what}. Commands in the sandbox write only in the project and your tools' folders, \
                  {hosts}. To have it off here, pick No Sandbox in /sandbox"
             )));
-            out.notes.extend(p.warnings.iter().map(|w| said(w)));
+            out.notes.extend(warned(input, t, &apply, &p.warnings));
             out.notes
                 .extend(p.no_exclude.and_then(|why| once(input, t, said(&why))));
         }
@@ -556,7 +569,7 @@ fn maintain(
                     .ignored(t)
                     .map_or(format!(". {EFFECT}"), |_| String::new());
                 out.notes.push(said(&format!("{what}{effect}")));
-                out.notes.extend(p.warnings.iter().map(|w| said(w)));
+                out.notes.extend(warned(input, t, &apply, &p.warnings));
             }
             // All there was to do is the line that keeps the file out of commits, and it still fails.
             Ok(p) => out
@@ -569,8 +582,8 @@ fn maintain(
         return;
     }
     if let (Event::Startup, None, Some(missing)) = (input.event, out.applied, &input.missing) {
-        out.notes
-            .push(said(&super::missing_packages(missing, tier)));
+        let text = said(&super::missing_packages(missing, tier));
+        out.notes.extend(once(input, t, text));
     }
     out.notes.extend(once(input, t, data.notes.join("\n")));
     let wanted = asked.tier();

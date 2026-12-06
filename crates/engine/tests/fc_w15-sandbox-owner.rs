@@ -648,31 +648,51 @@ fn missing_linux_packages_are_named_with_the_install_command() {
             install: "sudo apt-get install bubblewrap socat".to_string(),
         })
     };
+    let start = |e: &Env, event: Event| {
+        let out = sync::run(&Input {
+            missing: missing(),
+            ..e.input(event, SandboxOption::Ask)
+        });
+        out.notes.join("\n")
+    };
     for tier in ON {
+        // When the block is written, once in a project: it would come back at every start until they are there.
         let e = Env::new("packages");
         e.kit_tier(tier);
-        // When the block is written, and at every new session until they are there.
-        for event in [Event::Startup, Event::Startup, Event::Resumed] {
-            let out = sync::run(&Input {
-                missing: missing(),
-                ..e.input(event, SandboxOption::Ask)
-            });
-            let note = out.notes.join("\n");
-            assert_eq!(
-                note.contains("sudo apt-get install bubblewrap socat"),
-                event == Event::Startup,
-                "{tier:?}/{event:?}: {note}"
-            );
-            if event == Event::Startup {
-                assert_eq!(
-                    note.contains("does not start"),
-                    tier == Tier::High,
-                    "{note}"
-                );
-            }
+        let note = start(&e, Event::Startup);
+        assert!(
+            note.contains("sudo apt-get install bubblewrap socat"),
+            "{tier:?}: {note}"
+        );
+        assert_eq!(
+            note.contains("does not start"),
+            tier == Tier::High,
+            "{note}"
+        );
+        for event in [Event::Startup, Event::Resumed, Event::Startup] {
+            assert_eq!(start(&e, event), "", "{tier:?}/{event:?}");
         }
         assert!(e.sync(Event::Startup).notes.is_empty(), "{tier:?}");
+        // Also where the block was there before them.
+        let e = Env::applied("packages-later", tier);
+        let note = start(&e, Event::Startup);
+        assert!(
+            note.contains("sudo apt-get install bubblewrap socat"),
+            "{tier:?}: {note}"
+        );
+        assert_eq!(start(&e, Event::Startup), "", "{tier:?}");
     }
+    // Nobody read it in a run without a user: the next session says it.
+    let e = Env::new("packages-unread");
+    e.kit_tier(Tier::Medium);
+    let unread = sync::run(&Input {
+        missing: missing(),
+        interactive: &|| false,
+        ..e.input(Event::Startup, SandboxOption::Ask)
+    });
+    assert!(unread.notes.join("\n").contains("socat"), "{unread:?}");
+    assert!(start(&e, Event::Startup).contains("socat"));
+    assert_eq!(start(&e, Event::Startup), "");
 }
 
 #[test]
@@ -876,9 +896,12 @@ fn at_relaxed_every_block_turns_the_sandbox_on() {
 fn a_relaxed_block_from_before_without_the_switch_gets_it_at_the_next_start() {
     let e = Env::applied("before", Tier::Relaxed);
     let whole = e.text();
-    let without = whole.replacen("    \"enabled\": true,\n", "", 1);
-    assert_ne!(without, whole);
-    e.set_text(&without);
+    let mut without: Value = serde_json::from_str(&whole).unwrap();
+    without["sandbox"]
+        .as_object_mut()
+        .unwrap()
+        .remove("enabled");
+    e.set_text(&serde_json::to_string_pretty(&without).unwrap());
     let mut file: Value = match statefile::load(&e.data, &e.record_file()) {
         statefile::Loaded::Valid(f) => f,
         _ => panic!(),
