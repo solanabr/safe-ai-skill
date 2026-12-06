@@ -242,8 +242,9 @@ fn scan(text: &str, tier: Tier, depth: usize, mode: Mode, out: &mut Vec<Finding>
             peeled.extend(peel(&words));
         }
     }
+    let given = shell::lists(&parsed);
     for cmd in parsed.commands.iter().chain(&peeled) {
-        judge(cmd, tier, depth, mode, out);
+        judge(cmd, &given, tier, depth, mode, out);
     }
 }
 
@@ -262,10 +263,27 @@ fn peel(words: &[Word]) -> Option<SimpleCommand> {
     })
 }
 
-/// Judge one simple command whose program may be git or gh.
-fn judge(cmd: &SimpleCommand, tier: Tier, depth: usize, mode: Mode, out: &mut Vec<Finding>) {
+/// Judge one simple command whose program may be git or gh; `given` are the values the line gives
+/// its variables ([`shell::lists`]).
+fn judge(
+    cmd: &SimpleCommand,
+    given: &[(String, Vec<String>)],
+    tier: Tier,
+    depth: usize,
+    mode: Mode,
+    out: &mut Vec<Finding>,
+) {
     match cmd.program().as_str() {
         "git" => {
+            if let Some(why) = hidden_dash_c(&cmd.words, given) {
+                out.push(deny_every_tier(
+                    &format!(
+                        "runs git with a -c the command line does not spell out ({why}), whose \
+                         key may name a program git runs"
+                    ),
+                    "spell the -c key and value out, or ask the user to run it",
+                ));
+            }
             let Some(walk) = git_walk(&cmd.words) else {
                 return;
             };
@@ -323,6 +341,77 @@ pub(crate) fn git_optarg(o: &str) -> bool {
             | "--config-env"
             | "--shallow-file"
     )
+}
+
+/// The words the shell may make of `word`, as far as the line spells them out: its brace
+/// alternatives, or the values the line gives the variables in it (`given`), split at blanks where
+/// the shell splits them. `None` when an expansion's value is not on the line.
+fn spelled_as(word: &Word, given: &[(String, Vec<String>)]) -> Option<Vec<String>> {
+    if !word.dynamic {
+        return Some(match word.splits {
+            true => crate::gates::creddump::expand_braces(&word.text),
+            false => vec![word.text.clone()],
+        });
+    }
+    let lookup = |name: &str| {
+        given
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    };
+    let values = shell::expand_names(&word.text, &lookup)?;
+    Some(match word.splits {
+        true => values
+            .iter()
+            .flat_map(|v| v.split_whitespace().map(String::from))
+            .collect(),
+        false => values,
+    })
+}
+
+/// Why git (`words[0]`) may run with a `-c` the line does not spell out, if it may: the word where
+/// its subcommand stands, or the value of one of its own options, is one the shell can make into
+/// options (a brace expansion such as `{-c,k=v}`, a variable or substitution whose value the line
+/// does not give, `"$@"`), or a `-c` key is an expansion. A named descriptor (`{fd}>f`) is no word
+/// ([`shell::parse`]). An option's value that is an unknown expansion counts only when it spells a
+/// `-c` itself (`$(echo . -c k=v)`), so that `-C $DIR` stays a directory.
+fn hidden_dash_c(words: &[Word], given: &[(String, Vec<String>)]) -> Option<String> {
+    let options = |made: &[String]| made.iter().any(|m| m.starts_with('-'));
+    let mut i = 1;
+    while let Some(w) = words.get(i) {
+        let t = w.text.as_str();
+        let plain = !w.dynamic && !w.splits;
+        if !(plain && t.starts_with('-') && t != "-" && t != "--") {
+            return match spelled_as(w, given) {
+                None => Some(format!("`{t}` stands where its subcommand does")),
+                Some(made) if options(&made) => Some(format!("`{t}` expands into options")),
+                Some(_) => None,
+            };
+        }
+        let o = t.split_once('=').map_or(t, |(o, _)| o);
+        if !git_optarg(o) || t.contains('=') {
+            i += 1;
+            continue;
+        }
+        let value = words.get(i + 1)?;
+        let v = value.text.as_str();
+        if o == "-c"
+            && v.split('=')
+                .next()
+                .is_some_and(|key| key.contains(['$', '`']))
+        {
+            return Some(format!("its key `{v}` is an expansion"));
+        }
+        if value.splits {
+            let made = spelled_as(value, given);
+            let spells_c = v.contains("-c") || v.contains("--config");
+            if made.map_or(spells_c, |made| options(&made)) {
+                return Some(format!("`{v}` expands into options"));
+            }
+        }
+        i += 2;
+    }
+    None
 }
 
 /// Walk git's own options (`words[0]` is `git`). `None` for no words.
@@ -1976,10 +2065,52 @@ mod tests {
             "git -P push --force",
             "nice git push \\\n --force",
             "gh pr merge 3 --squash",
+            // Runners whose options take values, before their own operand.
+            "flock -w 5 /tmp/l git push --force origin main",
+            "flock --timeout 5 /tmp/l git push --force origin main",
+            "flock -n -E 9 /tmp/l git push --force origin main",
+            "nice --adj 5 git push --force",
+            "timeout --sig KILL 5 git push --force",
+            "chroot --userspec u:g / git push --force",
+            "find . -maxdepth 0 -exec git push --force \\;",
+            "trap 'git push --force' EXIT",
         ] {
             row(cmd, ["-", "-", "A", "D"]);
         }
         row("git push --force --dry-run", ["-", "-", "-", "-"]);
+    }
+
+    #[test]
+    fn a_dash_c_the_line_does_not_spell_out_is_denied_everywhere() {
+        for cmd in [
+            "git {fd}>/dev/null -c 'alias.zz=!echo PWNED' zz",
+            "git {-c,core.pager=/tmp/x.sh} log",
+            "git -c core.fsmonitor=false {-c,core.pager=/tmp/x.sh} log",
+            "git -C {.,-c,alias.zz=!cmd} zz",
+            "git $(echo -c) core.pager=/tmp/x log",
+            "git \"$(echo -c)\" core.pager=/tmp/x log",
+            "git `echo -c` core.pager=/tmp/x log",
+            "G=-c; git $G core.pager=/tmp/x log",
+            "git $G core.pager=/tmp/x log",
+            "git -C $(echo . -c alias.zz=x) zz",
+            "git -c \"$K=x\" log",
+            "git -c \"$KV\" log",
+            "f() { git \"$@\"; }; f -c core.pager=/tmp/x log",
+        ] {
+            row(cmd, ["D", "D", "D", "D"]);
+        }
+        for cmd in [
+            "for c in status log; do git $c; done",
+            "S=status; git $S",
+            "git -C \"$DIR\" status",
+            "git -C $DIR status",
+            "git -C \"$(git rev-parse --show-toplevel)\" status",
+            "git -C $(pwd)/sub status",
+            "git -c \"user.name=$NAME\" -c user.email=\"$EMAIL\" commit -m x",
+            "git {fd}>/dev/null status",
+        ] {
+            row(cmd, ["-", "-", "-", "-"]);
+        }
     }
 
     #[test]
