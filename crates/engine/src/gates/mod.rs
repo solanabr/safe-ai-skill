@@ -5,6 +5,7 @@
 //! each own one file and are reached through one call line in a shared file.
 
 pub mod bash;
+pub(crate) mod codeuse;
 pub mod configchange;
 pub mod containers;
 pub mod creddump;
@@ -15,14 +16,21 @@ pub mod envwrite;
 pub mod exfil;
 pub mod fetchexec;
 pub mod gitguard;
+pub mod history;
 pub mod keyfiles;
+pub mod kill;
 pub mod mcp;
 pub mod mcpexec;
 pub mod permreq;
+pub mod publish;
 pub mod read;
 pub mod secretpath;
 pub mod secrets;
 pub mod shellcmd;
 pub mod skill;
+pub mod sshdir;
 pub mod tamper;
+pub(crate) mod targets;
+pub mod volumes;
 pub mod wallet;
+pub mod wipe;

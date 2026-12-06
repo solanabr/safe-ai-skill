@@ -62,7 +62,8 @@ stdin → io::read_payload                           # bytes (≤ 1 MiB + 1) + p
       → relax::apply(decision, meta, effective, plugin_data)  # may upgrade Ask→Allow (never at High)
       → headless post-processor                      # Ask→Deny when headless (grants confirmed earlier still allow)
       → audit::append(...)                          # when policy.audit.enabled
-      → io::emit_pretooluse(final_decision)         # authoritative JSON; exit 0
+      → refusals::record / take                     # a deny: what the person is told
+      → io::emit_pretooluse_told(final_decision, …) # authoritative JSON; exit 0
 ```
 
 `Defer` from a gate emits nothing (empty stdout, exit 0): no opinion leaves Claude Code's normal
@@ -131,7 +132,7 @@ contract:
   needs Claude Code 2.1.295 or newer; older versions ignore it, so a hook that can't start
   never blocks.
 
-`hooks.json` entries (matcher, subcommand, `onFailure`): `Bash` → `gate-bash` (block), `gate-bash-secrets`; `Write|Edit|MultiEdit|NotebookEdit` → `gate-tamper`; `Read|Grep|Glob` → `gate-read`; `WebFetch` → `gate-webfetch`; `mcp__.*` → `gate-mcp`; ConfigChange (`user_settings|project_settings|local_settings`) → `gate-config`; FileChanged (no matcher: the files SessionStart returns in `watchPaths`) → `firewall-sync`; `Skill` → `gate-skill` (block); PermissionRequest → `gate-permission` (block); SessionEnd → `session-end`; PostToolUse `Bash|Read|Grep|mcp__.*` → `redact`, `Bash` → `pending-notice`; PostToolUseFailure → `failure-notice`; UserPromptSubmit → `prompt-guard` and `gate-prompt-expansion`; UserPromptExpansion → `gate-prompt-expansion expansion`; SessionStart → `verify session`. Every entry other than `gate-bash`, `gate-skill` and `gate-permission` is `continue`. The Codex template (`adapters/codex/hooks.json`) wires `gate-bash`, `gate-bash-secrets`, `gate-tamper` (on `apply_patch`) and `gate-mcp` only; the opencode plugin wires those plus `gate-read`. Neither has `gate-webfetch`.
+`hooks.json` entries (matcher, subcommand, `onFailure`): `Bash` → `gate-bash` (block), `gate-bash-secrets`; `Write|Edit|MultiEdit|NotebookEdit` → `gate-tamper`; `Read|Grep|Glob` → `gate-read`; `WebFetch` → `gate-webfetch`; `mcp__.*` → `gate-mcp`; ConfigChange (`user_settings|project_settings|local_settings`) → `gate-config`; FileChanged (no matcher: the files SessionStart returns in `watchPaths`) → `firewall-sync`; `Skill` → `gate-skill` (block); PermissionRequest → `gate-permission` (block); SessionEnd → `session-end`; PostToolUse `Bash|Read|Grep|mcp__.*` → `redact`, `Bash|Agent|Task` → `pending-notice`; PostToolUseFailure → `failure-notice`; UserPromptSubmit → `prompt-guard` and `gate-prompt-expansion`; UserPromptExpansion → `gate-prompt-expansion expansion`; SessionStart → `verify session`. Every entry other than `gate-bash`, `gate-skill` and `gate-permission` is `continue`. The Codex template (`adapters/codex/hooks.json`) wires `gate-bash`, `gate-bash-secrets`, `gate-tamper` (on `apply_patch`) and `gate-mcp` only; the opencode plugin wires those plus `gate-read`. Neither has `gate-webfetch`.
 
 CLI subcommands (not hooks) run the engine with live output and keep its exit status; an environment failure exits 1 (2 under `SAFE_AI_SKILL_STRICT`).
 
@@ -141,12 +142,16 @@ CLI subcommands (not hooks) run the engine with live output and keep its exit st
 
 - **PreToolUse**:
   `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow|ask|deny"[,"permissionDecisionReason":"…"]}}`
-  (reason key omitted for `allow`); `Defer` → no output.
+  (reason key omitted for `allow`); `Defer` → no output. Under Claude Code a deny may carry a
+  top-level `"systemMessage"` for the person (`refusals`; never under Codex, which rejects a
+  field it does not know).
 - **PostToolUse redact**: no output (no change) or
   `{"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":…}}` in the tool's own
   response shape (Read, Bash, Grep, MCP).
-- **PostToolUse pending-notice** (Bash): no output, or `{"systemMessage":"…"}` with confirmation
-  codes (user only; `confirm::announcement_message`: every code first, at most 3,000 bytes).
+- **PostToolUse pending-notice** (Bash, Agent, Task; main conversation only): no output, or
+  `{"systemMessage":"…"}` with confirmation codes (Bash only; user only;
+  `confirm::announcement_message`: every code first, at most 3,000 bytes), then the refusals the
+  person has not been told of (`refusals::take`).
 - **PostToolUseFailure failure-notice** (Bash, Read, Grep, MCP): no output, or, when the error
   text holds what `redact` would scrub, `{"systemMessage":"…","hookSpecificOutput":{"hookEventName":"PostToolUseFailure","additionalContext":"…"}}`
   (a warning, never a value; the event cannot replace the output).
@@ -197,7 +202,8 @@ passwd home and not inside the project or hook cwd (see `datadir` docs). Hooks r
 | `firewall-<hash>.json` | `firewall::record` | the sandbox block written into one settings file, named by the hash of its path (authenticated); `firewall.json` of engines up to 1.3.5 held them all and is still read |
 | `configchange.json` | `gates::configchange` | per session the disabling switches that are on in it, and the ones it refused (authenticated). `unanswered/<hash>`: a change of the session got no noted answer; `next/<hash>`: which session goes on as the next one in a directory |
 | `told.json` | `told` | what became of a settings change, for the sessions that have not been shown it yet; 16 messages, a day (authenticated) |
-| `*.lock` | `statefile::FileLock` | `state.lock` (stores), `pending.lock`, `grants.lock`, `audit.lock` (rotation), `spend.lock` (the ledger's check and debit), `told.lock`, `firewall-<hash>.lock` |
+| `refusals.json` | `refusals` | refusals waiting to be told: session, project folder, the call (100 characters) and the reason (160), both scrubbed; told ones dropped after 10 minutes, the rest after 7 days, at most 200 (authenticated; trusted data dir only) |
+| `*.lock` | `statefile::FileLock` | `state.lock` (stores), `pending.lock`, `grants.lock`, `audit.lock` (rotation), `spend.lock` (the ledger's check and debit), `told.lock`, `refusals.lock`, `firewall-<hash>.lock` |
 
 ---
 
@@ -208,6 +214,7 @@ The firewall takes a tier as an **input**; solana-ai-kit owns permission rules a
 | Module | Role |
 |---|---|
 | `policy/tier.rs` | `Tier {Off, Relaxed, Medium, High}` (`Ord`; aliases `strict`, `paranoid`, `autopilot`), `TierSource`, `session_root(cwd)` (the git toplevel of `CLAUDE_PROJECT_DIR`, else of `cwd`; fixed for the session), and `resolve(root, &DataDir, env, OtherProject) -> (Tier, EnvRead, Vec<Note>)`: `base` (`relaxed`), then the user value from `tier.json` (`projects[root]`, else `global`), then `max()` with the raise-only hints (kit `.claude/security.json` `tier`/`declared.tier`/`enforced.tier`, repo `policy.yaml` `tier`, env `SAFE_AI_SKILL_TIER`). In another checkout of the repository the session is rooted in (`is_worktree_of`), the session's checkout is a floor. A lower hint is ignored with a note. When `cwd` is in another project (a nested repository), that project's own resolution (its entry, else `global`, else base; its kit hint) raises only, without notes, as do the hints of another overlay `cwd` would use (`OtherProject`). The per-gate table in `docs/tiers.md` is checked against the table in this file. |
+| `policy/solana.rs` | The Solana switch, off by default. `resolve(roots, project, env) -> Option<Source>`: a kit `.claude/security.json` at the session's or the call's project root, `solana: on` in an overlay (`Policy::repo_solana`, taken out of the overlay by the ratchet), in `$HOME/.safe-ai-skill/policy.yaml` (only that key is read; `install.sh --solana` writes it), or `SAFE_AI_SKILL_SOLANA`; any one turns it on, none turns it off. `load_runtime` stores it in `TierContext::solana` (and `Resolution::solana`, which `status` and `tier` print); gates ask `Policy::solana()`. `TierContext::default()` has it on, so a policy built without `load_runtime` (unit tests) judges as 1.3.x did. Off: `gates/bash.rs` judges no family command, expansion program, opaque mention or written script (the substitution and depth asks stay), `Context::build_gated` resolves no cluster (no `solana config get`), `gates/mcp.rs` keeps every check but makes each value-moving ask a hard guard (no grant, no debit) and counts `names_token_authority` toward a wallet surface only with the switch on, `gates/fetchexec.rs` drops the mainnet script finding, and `firewall/rules.rs` leaves out `SOLANA_ONLY` (`firewall::Ctx::solana`, from the caller's policy; a parked lowering carries it in its payload). Key-file and wallet gates never ask it. `note_use` (from `gate-bash`) and `session_hint` (SessionStart) give one hint per project under `<data>/tips/`. |
 | `tierstate.rs` | The authenticated `tier.json` v1 under the statefile MAC and generation index; the writer behind `safe-ai-skill tier`. A raise applies at once; a lowering or an `env_read` loosening (`deny` < `tier`; a stored 1.1.0 `ask` loads as `tier` and is rewritten at SessionStart) becomes a `confirm::PendingKind::Tier` request. `mode.rs` stays as a deprecated alias. |
 | `sandbox.rs` | `state(root) -> {On, Off, Unknown}` from the first `sandbox.enabled` in managed, project-local, project, then user settings (passwd home, never env `HOME`; `$CLAUDE_CONFIG_DIR`). `On` also needs macOS, or Linux/WSL2 with `bwrap` and `socat` (system directories or `PATH`, as Claude Code looks), never native Windows or WSL1; `missing_dependencies` names what is missing and the install command. Declared configuration, not a runtime proof. A test override exists only under `test-hooks`. |
 | `sandbox/failure.rs`, `sandbox/line.rs`, `sandbox/commands.rs`, `sandbox/solana.rs` | What Claude is told about the sandbox; nothing changes where a call runs. `line::cannot_work` names the commands of a Bash line that can't work inside (the lists in `firewall/rules.rs` and the Solana data's `sandbox.list`, `excludedCommands`, a commit git may sign; per system, Mac or Linux) and none for a line `excludedCommands` lets out as a whole. `failure::sentence` turns those whose output shows what the sandbox did (or, for `lsof`, `ps`, `pgrep`, an empty output or an error) into one sentence, for `failure-notice` (`PostToolUseFailure`) and `pending-notice` (`PostToolUse`, a pipe that ends with 0). `line::note` is `gate-bash-secrets`' `additionalContext` before a `dangerouslyDisableSandbox` call that names `$TMPDIR`. `solana.rs`, which moves to the kit's domain pack with the Solana data: `anchor` counts where it may switch the Solana version (the nearest `Anchor.toml` from the folder the line's `cd`s lead to names none under `[toolchain]`, or another than the active release's `version.yml` or, for a named channel, its `solana --version` within 2 s), and avm's and Anchor's words for a switch that failed are the signs. Claude Code only; nothing where the settings let nothing out. |
@@ -219,7 +226,15 @@ The firewall takes a tier as an **input**; solana-ai-kit owns permission rules a
 | `gates/exfil.rs` | The exfil tripwire (#19): `decide_bash` (called from `gate-bash-secrets`), `decide_mcp` (`gate-mcp`) and `decide_webfetch` (`gate-webfetch`). Host list per tier from `exfil-hosts.list`, secret-shaped data and blobs to non-developer hosts, `git push` to a same-line remote, browser scripts. Secret uploads by path are denied by `gates/secrets.rs`; an env read beside a network command by `gates/creddump.rs` (`envread::to_network`). |
 | `gates/tamper.rs` | The self-grant tripwire (protected paths: `decide_bash`, `decide_file`, `decide_nested_claude`) and the content-aware checks (`decide_file_content`, `decide_bash_writes`): settings, hooks, git config, `.mcp.json`, lifecycle scripts, kit tier. `gate-tamper` covers Write/Edit/MultiEdit/NotebookEdit; `gate-bash-secrets` the Bash forms. A word naming the plugin's installed binary or dir counts as the binary being run only when it is the program of a simple command (after the assignments and wrappers the shell parser strips) with one of its subcommands first (`parse_runs`, `SUBCOMMANDS`; the user-only and hook subcommands are denied before that); each such run excuses one reference to the same word, and every other reference gets the plugin directory's protection. A mutating subcommand after a name of the binary is not a run when the command runs only inert programs (`runs_only_inert`, `INERT_PROGRAMS`) and writes no file but a note (`is_note`). `tamper/mentions.rs` takes the text out of a line before the tripwire reads it: patterns, messages, documents, code that starts no program. `tamper/computed.rs` finds paths under `.claude` that a line puts together. `tamper/folders.rs` tells which guarded files a copied folder or pattern brings, and which ones a line takes out of an archive by name, also for `creddump`. |
 | `gates/fetchexec.rs` | Download-and-run (`decide`): a download then run, a downloaded script piped to an interpreter, from Medium undeclared one-shot runners (a package an MCP config starts a server from is declared at Medium), `cargo install --git` outside the allowlist, mainnet Node scripts. `fetchexec/program.rs`: where an interpreter or a shell takes its program from, by its own options. Called from `gate-bash-secrets`. |
-| `gates/shellcmd.rs` | The one list of gates a shell command text goes through, shared by `gate-bash-secrets` (`tier_verdict`), `gate-bash` (`encoded_verdict`), `PermissionRequest` (`flat_verdict`, its caller walks nested commands) and the MCP command runners (`mcpexec`, `tier_verdict`). `inner_verdict` judges a text found inside another (a decoded payload, a `git submodule foreach` or `rebase --exec` string) through `bash::decide`, `secrets::decide` and the whole list; `strictest` picks the verdict (deny over ask, the later on a tie). A gate added to the list reaches every entry. |
+| `gates/publish.rs` | Package publishes (`decide`): `npm`, `pnpm`, `yarn`, `bun` and `cargo publish`, `twine upload` and the other registry uploads in `PUBLISHERS`, found behind wrappers and package runners and in `package.json` scripts; a dry run and a registry on this machine pass. Asks at Off and Relaxed, denies from Medium. An entry of the `shellcmd` list. |
+| `gates/sshdir.rs` | Writes to `~/.ssh` (`decide_file` for the file tools and `apply_patch`, `decide_bash` for Bash), `known_hosts` excepted: login files (`authorized_keys`, `rc`, `environment`), an existing key or other file, and a `config` removed or moved are denied at every tier; a new file and any text in `config` from Medium. Below it the text of `config` is `tamper`'s, which denies a program it sets, text the line does not show and a rewrite that keeps none of its hosts (`is_config`, `programs`, `mentions_program`, `loses_hosts`). A home's `.ssh` only. Bash write positions come from the shell parser. |
+| `gates/history.rs` | Shell and REPL history files: `is_history` (called from `secretpath::classify_with_homes`, so Read, Grep, MCP paths and key-file staging see a `HardDeny`), `grep_globs` (a directory Grep reaching a home) and `decide_bash`, the only gate that judges history in Bash: any command naming one, recursive readers above one, and what loads one into a shell. Every tier. |
+| `gates/wipe.rs` | Catastrophic recursive deletes (`decide`; `decide_in` with a `Session`: directory, project root, homes, time): `rm -r`, `find -delete` with no name test, `rsync --delete`. `Places::classify` names the place (`Kind`) from the path and the disk: what does not exist, is temporary or was made by the session (`is_own`) is none. Deny at every tier; emptying the project but its `.git` is routine in CI below Medium (`Hit::is_routine_in_ci`, `TierContext::ci`). |
+| `gates/volumes.rs` | Container volume removal (`decide`): the named volumes of every project are denied (routine in CI below Medium); one project's, named or anonymous volumes ask at Medium and are denied at High. |
+| `gates/kill.rs` | Broad process kills (`decide`): `kill` of PID -1, `killall5`, and `pkill`/`killall` of a coding agent (`AGENTS`) or of every process (a match-anything pattern, `pkill -v`, a whole user, group, session or terminal). Deny at every tier. An entry of the `shellcmd` list. |
+| `gates/targets.rs` | What a command of a line sees, for `sshdir`, `history` and `wipe`: `walk` takes the parser's `Step`s in the order they run and gives each command with its `Scope` (directory, variables, home), also in the scripts the line makes for a shell. `Scope::texts` and `paths` expand a word: brace groups, `~`, variables, patterns matched on disk as the shell does. Also homes, temporary folders and Git Bash's spellings on Windows. |
+| `gates/codeuse.rs` | Which call takes a path in interpreter code, itself or through a variable (`taken`), for `sshdir` and `history`: a path that only stands in a text the code handles is taken by none. |
+| `gates/shellcmd.rs` | The one list of gates a shell command text goes through, shared by `gate-bash-secrets` (`tier_verdict`), `gate-bash` (`encoded_verdict`), `PermissionRequest` (`flat_verdict`, its caller walks nested commands and says where each stands: `Origin`) and the MCP command runners (`mcpexec`, `tier_verdict`). `inner_verdict` judges a text found inside another (a decoded payload, a `git submodule foreach` or `rebase --exec` string) through `bash::decide`, `secrets::decide` and the whole list; `strictest` picks the verdict (deny over ask, the later on a tie). A gate added to the list reaches every entry. `peel` finds the command behind a prefix program the parser does not strip (`flock`, `taskset`, …), for the git, publish and kill gates. |
 | `gates/encoded.rs` | Encoded payloads. The shell parser asks `decoder` what a decoder prints on a script's way to a shell, and lists the scripts in `Parsed::decoded`. `expand` returns their texts (depth 3, 64 KiB) and what an interpreter one-liner decodes and runs, and `decide` asks on an undecodable one. `shellcmd::encoded_verdict` runs each decoded text through `shellcmd::inner_verdict` and takes the strictest verdict. |
 | `gates/envread.rs` (env dumps) | `decide_bash`: `/proc/*/environ`, `ps e`, printing a secret-named variable (deny; an `echo`/`printf` whose output goes only into a project env file, read from `shell::Parsed::streams`, is left to the env-write rule) and a dump whose names can get lost on the way, or written to a file (ask). `envread/printed.rs` decides whether a printed variable is a secret and whether it is shown: what the line sets itself, what a program takes in, what only makes a header, code that only asks. `envread/calls.rs` reads where inline code puts a variable: in what it calls a service with, or in what it sends. The names come from `redact::is_secret_env_name`; the matching value blanking is `redact::scrub_env_lines`. |
 | `gates/mcp.rs`, `gates/mcpexec.rs` | MCP name/action classification (`mcp.sensitive_name_pattern`, routed actions, staking and token transfers as hard guards) and the Bash checks for shell code run through an MCP executor: a blocked pack, a nested `claude`, and `shellcmd::tier_verdict`, with gate state in the caller's data dir. |
@@ -429,6 +444,10 @@ literal substitutions in place. Code that still expands is left to the gates: in
 a subshell, a loop or a function read what the whole has on its standard input (`… | (cd app && sh)`,
 `while read -r c; do eval "$c"; done <<EOF`).
 
+`Parsed::steps` holds the line's commands, its assignments and the scripts inside it in the order they
+run (`Step`). `gates/targets.rs` walks it, to judge each command with the directory and the variables it
+sees.
+
 It does not follow:
 
 - positional parameters outside a function of the line (`set -- cmd; "$@"`, `bash -c '"$@"' _ cmd`),
@@ -501,6 +520,7 @@ pub fn gates::exfil::decide_bash(command: &str, cwd: &Path, policy: &Policy, tie
 pub fn gates::exfil::decide_mcp(tool: &str, payload: Option<&Value>, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict>;
 pub fn gates::exfil::decide_webfetch(url: &str, prompt: &str, policy: &Policy, tier: Tier) -> Option<Verdict>;
 pub fn gates::fetchexec::decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict>;
+pub fn gates::publish::decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict>;     // package publishes, run by gate-bash-secrets
 pub fn gates::gitguard::decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict>;     // git and gh, run by gate-bash-secrets
 pub fn gates::gitguard::decide_git_config_risk(command: &str, tier: Tier) -> Option<Verdict>;                  // exec-capable config keys (tamper shares it)
 pub fn gates::gitguard::inner_commands(command: &str) -> Vec<String>;      // `submodule foreach` / `rebase --exec` strings, re-judged by every Bash gate
@@ -513,7 +533,14 @@ pub fn gates::encoded::expand(command: &str) -> Vec<String>;      // decoded pay
 pub fn gates::encoded::decide(command: &str) -> Option<Verdict>;  // undecodable payload → Ask
 pub fn gates::envread::decide_bash(command: &str, cwd: &Path) -> Option<Verdict>;   // env dumps
 pub fn gates::containers::decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict>; // container privilege guard, run by gate-bash-secrets
+pub fn gates::kill::decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict>;       // broad process kills, run by gate-bash-secrets
 pub fn gates::keyfiles::decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict>;         // git add / commit -a / stash -u|-a of a key file, via shellcmd
+pub fn gates::sshdir::decide_file(tool_input: Option<&Value>, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict>; // a file-tool write to ~/.ssh, run by gate-tamper and PermissionRequest
+pub fn gates::sshdir::decide_bash(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict>;  // a Bash write to ~/.ssh, via shellcmd
+pub fn gates::history::is_history(full: &str, homes: &[String]) -> bool;                                        // a history file, for secretpath::classify_with_homes
+pub fn gates::history::decide_bash(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict>; // a Bash command naming a history file, via shellcmd
+pub fn gates::wipe::decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier, part: bool) -> Option<Verdict>; // catastrophic deletes, via shellcmd
+pub fn gates::volumes::decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict>;      // container volume cleanup, via shellcmd
 pub fn gates::keyfiles::clean::loses_keys(command: &str, cwd: &Path) -> Option<String>;                 // env files and keys that a `git clean -X` removes, for gitguard
 pub fn gates::keyfiles::session_notice(cwd: &Path, plugin_data: &Path) -> Option<SessionNotice>;       // SessionStart notice (bounded sweep), once per project and finding set
 pub fn gates::permreq::decide(tool: &str, tool_input: Option<&Value>, permission_mode: Option<&str>, cwd: &Path, policy: &Policy, dir: &DataDir) -> Option<Value>; // PermissionRequest answer
@@ -744,6 +771,28 @@ an environment-printing program or a command the parser cannot read, and for a R
 call on tool output Claude Code saved under `<config>/projects/<project>/<session>/tool-results/`; a
 pass that blanks the secret itself and keeps the code around it (`Source::Output`) for other Bash output; none for Bash output that only prints env templates (`reads_only_templates`) and
 for other tools.
+
+### `refusals`
+```rust
+pub fn record(dir: &DataDir, refusal: &Refusal, now: u64) -> bool;   // false: not stored
+pub fn take(dir: &DataDir, viewer: &Viewer, now: u64) -> Option<String>; // told once
+pub fn any_waiting(dir: &DataDir) -> bool;                              // fast path
+pub fn session_over(dir: &DataDir, session: &str, now: u64);           // SessionEnd
+pub fn phrase_call(tool: &str, input: Option<&Value>) -> String;       // "the command `…`"
+pub fn short_reason(reason: &str) -> String;                           // first clause
+```
+Claude Code shows the person no message of a hook that runs in a subagent or background agent,
+of a `PermissionRequest` hook or of a `ConfigChange` hook (live runs, 2.1.330). So `main.rs`
+records every refusal: a PreToolUse deny (`emit_gate`, also for the unreadable-input and tamper
+paths), a `gate-permission` deny and a `gate-config` block. A deny in the main conversation then
+takes what waits for its session into its own `systemMessage`; the others wait for
+`pending-notice` (PostToolUse on Bash, Agent and Task in the main conversation), `prompt-guard`,
+or `verify session` (not after `resume`/`fork`, nor in a subagent). A refusal of a headless run
+is told in its own output and kept (`later`) for the next interactive session; `session-end`
+hands what a session did not tell to the next one. Repeats of one call (`tool_use_id`, or the
+same call text within `REPEAT_SECS`) are told once. A deny emitted by the deadline or panic
+path carries no message, and nothing is stored in an untrusted data dir (a main-conversation deny
+is then told beside it with `said_now`). Codex and opencode get none of it.
 
 ### `spend` / `rugcheck`
 ```rust

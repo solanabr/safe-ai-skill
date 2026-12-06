@@ -10,12 +10,13 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::context::{shell, Context};
+use crate::context::shell::{self, base_name, Word};
+use crate::context::Context;
 use crate::datadir::DataDir;
 use crate::gate::Verdict;
 use crate::gates::{
-    bash, containers, creddump, encoded, envread, envwrite, exfil, fetchexec, gitguard, keyfiles,
-    secrets, tamper, wallet,
+    bash, containers, creddump, encoded, envread, envwrite, exfil, fetchexec, gitguard, history,
+    keyfiles, kill, publish, secrets, sshdir, tamper, volumes, wallet, wipe,
 };
 use crate::headless;
 use crate::io::Decision;
@@ -37,6 +38,19 @@ enum Level {
     Inner,
 }
 
+/// Where a command text stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// Typed by the agent.
+    Line,
+    /// Found in another command, whose directory and variables are not known: a decoded payload, a
+    /// git-nested command.
+    Part,
+    /// A script of the line ([`recovered_scripts`]): the gates that follow the line in the order it
+    /// runs ([`crate::gates::targets::walk`]) read it there, with what it sees.
+    Script,
+}
+
 /// In a headless run, a command that sets an escape for something it starts or writes is a hard
 /// ask: a later or detached session would honour it.
 fn escape_verdict(command: &str, policy: &Policy) -> Option<Verdict> {
@@ -55,18 +69,25 @@ fn escape_verdict(command: &str, policy: &Policy) -> Option<Verdict> {
 /// ([`recovered_verdict`]) and `git submodule foreach` / `rebase --exec` strings judged by
 /// [`inner_verdict`]. The strictest wins; on a tie the later one.
 pub fn tier_verdict(command: &str, cwd: &Path, policy: &Policy, dir: &DataDir) -> Option<Verdict> {
-    verdicts(command, cwd, policy, dir, Level::Top)
+    verdicts(command, cwd, policy, dir, Level::Top, Origin::Line)
 }
 
-/// [`tier_verdict`] without the nested commands, for a caller that walks them itself.
-pub fn flat_verdict(command: &str, cwd: &Path, policy: &Policy, dir: &DataDir) -> Option<Verdict> {
-    verdicts(command, cwd, policy, dir, Level::Flat)
+/// [`tier_verdict`] without the nested commands, for a caller that walks them itself and says where
+/// `command` stands.
+pub fn flat_verdict(
+    command: &str,
+    cwd: &Path,
+    policy: &Policy,
+    dir: &DataDir,
+    origin: Origin,
+) -> Option<Verdict> {
+    verdicts(command, cwd, policy, dir, Level::Flat, origin)
 }
 
 /// A command text found inside another one (a decoded payload, a `git submodule foreach` or
 /// `rebase --exec` string), judged by every Bash gate as if it had been typed.
 pub fn inner_verdict(text: &str, cwd: &Path, policy: &Policy, dir: &DataDir) -> Option<Verdict> {
-    verdicts(text, cwd, policy, dir, Level::Inner)
+    verdicts(text, cwd, policy, dir, Level::Inner, Origin::Part)
 }
 
 /// An encoded payload piped or eval'd into a shell, decoded and judged by [`inner_verdict`];
@@ -145,7 +166,7 @@ pub fn recovered_verdict(
     };
     strictest(scripts.iter().flat_map(|script| {
         [
-            inner_verdict(script, cwd, policy, dir),
+            verdicts(script, cwd, policy, dir, Level::Inner, Origin::Script),
             encoded_verdict(script, cwd, policy, dir),
         ]
     }))
@@ -205,11 +226,12 @@ fn verdicts(
     policy: &Policy,
     dir: &DataDir,
     level: Level,
+    origin: Origin,
 ) -> Option<Verdict> {
     let tier = policy.tier();
     let mut all = Vec::with_capacity(16);
     if level == Level::Inner {
-        let ctx = Context::build_in(command, cwd, dir);
+        let ctx = Context::build_gated(command, cwd, Some(dir), policy.solana());
         all.push(decision_verdict(
             bash::decide_inner(command, &ctx, policy).0,
         ));
@@ -225,6 +247,7 @@ fn verdicts(
         envwrite::decide_cli(command, cwd, policy, tier),
         exfil::decide_bash(command, cwd, policy, tier),
         fetchexec::decide(command, cwd, policy, tier),
+        publish::decide(command, cwd, policy, tier),
         tamper::decide_bash_writes(command, cwd, policy, tier),
         envread::decide_bash(command, cwd),
     ]);
@@ -245,7 +268,16 @@ fn verdicts(
     all.extend([
         containers::decide(command, cwd, policy, tier),
         keyfiles::decide_bash(command, cwd, tier),
+        volumes::decide(command, cwd, policy, tier),
+        kill::decide(command, cwd, policy, tier),
     ]);
+    if origin != Origin::Script {
+        all.extend([
+            sshdir::decide_bash(command, cwd, policy, tier),
+            history::decide_bash(command, cwd, policy, tier),
+            wipe::decide(command, cwd, policy, tier, origin == Origin::Part),
+        ]);
+    }
     strictest(all)
 }
 
@@ -265,6 +297,116 @@ fn decision_verdict(d: Decision) -> Option<Verdict> {
         Decision::Ask { reason } => Some(Verdict::Ask(reason)),
         _ => None,
     }
+}
+
+/// Prefix programs that run the rest of their argv as a command. The parser strips the common
+/// ones (`env`, `sudo`, `nice`, `timeout`, `xargs`, …); a gate looks behind the rest with [`peel`].
+const RUNNERS: &[&str] = &[
+    "env",
+    "sudo",
+    "doas",
+    "nice",
+    "nohup",
+    "time",
+    "timeout",
+    "stdbuf",
+    "ionice",
+    "chrt",
+    "taskset",
+    "numactl",
+    "arch",
+    "xargs",
+    "setsid",
+    "unbuffer",
+    "chronic",
+    "caffeinate",
+    "command",
+    "builtin",
+    "exec",
+    "noglob",
+    "nocorrect",
+    "watch",
+    "parallel",
+    "flock",
+    "chroot",
+    "prlimit",
+    "cpulimit",
+    "trickle",
+    "nsenter",
+    "unshare",
+    "runuser",
+    "pkexec",
+    "sg",
+    "faketime",
+    "firejail",
+    "systemd-run",
+    "proxychains",
+    "proxychains4",
+    "torsocks",
+    "tsocks",
+    "strace",
+    "ltrace",
+    "valgrind",
+    "catchsegv",
+    "rlwrap",
+    "xvfb-run",
+    "dbus-run-session",
+    "ssh-agent",
+];
+
+/// Prefix programs whose first positional is not the command (`chroot DIR cmd`, `flock FILE cmd`).
+const POSITIONAL_RUNNERS: &[&str] = &["chroot", "flock", "sg", "runuser", "timeout", "taskset"];
+
+/// Whether `program` (a base name) is one of [`RUNNERS`].
+pub(crate) fn is_runner(program: &str) -> bool {
+    RUNNERS.contains(&program)
+}
+
+/// Where the command a chain of [`RUNNERS`] in `words` runs starts: at the first word whose base
+/// name `is_target` takes. Every word before it is a runner, an option, an option's value, a number
+/// or mask (`5`, `0x1`), an assignment or a runner's positional operand; `None` when a word in
+/// between is another program.
+pub(crate) fn peel(words: &[Word], is_target: impl Fn(&str) -> bool) -> Option<usize> {
+    let first = base_name(&words.first()?.text);
+    let leftover = |t: &str| t.starts_with('-') || is_number(t);
+    if !RUNNERS.contains(&first.as_str()) && !leftover(&words[0].text) {
+        return None;
+    }
+    let mut prev_runner = Some(first);
+    let mut prev_option = false;
+    for (i, w) in words.iter().enumerate().skip(1) {
+        let t = w.text.as_str();
+        let base = base_name(t);
+        if is_target(&base) {
+            return Some(i);
+        }
+        let positional = prev_runner
+            .as_deref()
+            .is_some_and(|r| POSITIONAL_RUNNERS.contains(&r));
+        let assignment = t.split_once('=').is_some_and(|(n, _)| {
+            !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        let runner = RUNNERS.contains(&base.as_str());
+        if !(t.starts_with('-')
+            || is_number(t)
+            || assignment
+            || runner
+            || prev_option
+            || positional)
+        {
+            return None;
+        }
+        prev_option = t.starts_with('-') && !t.contains('=');
+        prev_runner = runner.then_some(base);
+    }
+    None
+}
+
+/// A count, priority, duration or CPU mask: `5`, `0x1`, `1.5s`, `0-3,7`.
+fn is_number(t: &str) -> bool {
+    t.starts_with(|c: char| c.is_ascii_digit())
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ',' | '-' | ':'))
 }
 
 #[cfg(test)]

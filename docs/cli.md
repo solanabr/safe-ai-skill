@@ -25,6 +25,20 @@ From a terminal, the CLI reads and writes the same state as the hooks. The data 
 
 If the plugin is installed but Claude Code has not created its data dir yet (it does so on the first hook run), the CLI says to start a session once. The full order, with the Codex notes, is in [docs/adapters.md](adapters.md#state-tiers-grants-and-audit). `status` prints the dir it used.
 
+## The Solana switch
+
+The Solana rules are off by default ([docs/tiers.md](tiers.md#the-solana-switch)). The config key is `solana`, in YAML:
+
+```yaml
+solana: on    # also true, yes, 1; off, false, no or 0 is the same as leaving it out
+```
+
+- **For every project:** `~/.safe-ai-skill/policy.yaml` (under `$HOME`). Only `solana` is read from this file. `install.sh --solana` writes the line, keeping the file's other lines: `curl -fsSL https://raw.githubusercontent.com/solanabr/safe-ai-skill/main/install.sh | sh -s -- --solana`.
+- **For one repository:** its `.safe-ai-skill/policy.yaml`.
+- **By itself:** in a solana-ai-kit project (a `.claude/security.json` at the root), and with `SAFE_AI_SKILL_SOLANA=on` in the environment.
+
+Any one of them turns the rules on; a `solana: off` anywhere does not turn off what another turned on. `status` and `tier` print `solana` (`on` or `off`) and `solana_source`.
+
 ## Tier and grants
 
 ### `tier`
@@ -65,7 +79,7 @@ A command line that chains two or more gated on-chain actions, or holds any hard
 
 ### `status`
 
-`safe-ai-skill status` prints JSON: the tier and its source, the `tier_line`, the sandbox state, live grants (each with `inert`, true for a grant that relaxes nothing), pending requests (id, kind, created, lapses; never the code), the spend ledger and caps (`per_tx_sol_max`, `hard_tx_sol_max`, `daily_sol_max`, `today_sol`), the `env_read` setting, recent audit entries, and the data dir it used. It does not list pins; use `verify` for those.
+`safe-ai-skill status` prints JSON: the tier and its source, the `tier_line`, whether [the Solana rules](#the-solana-switch) are on (`solana`, `solana_source`), the sandbox state, live grants (each with `inert`, true for a grant that relaxes nothing), pending requests (id, kind, created, lapses; never the code), the spend ledger and caps (`per_tx_sol_max`, `hard_tx_sol_max`, `daily_sol_max`, `today_sol`), the `env_read` setting, recent audit entries, and the data dir it used. It does not list pins; use `verify` for those.
 
 ### `session`
 
@@ -211,7 +225,7 @@ The plugin registers these hooks (`plugins/safe-ai-skill/hooks/hooks.json`). Eac
 | PreToolUse | `mcp__.*` | `gate-mcp` | continue |
 | PreToolUse | Skill | `gate-skill` | block |
 | PostToolUse | Bash, Read, Grep, `mcp__.*` | `redact` | continue |
-| PostToolUse | Bash | `pending-notice` | continue |
+| PostToolUse | Bash, Agent, Task | `pending-notice` | continue |
 | PostToolUseFailure | Bash, Read, Grep, `mcp__.*` | `failure-notice` | continue |
 | PermissionRequest | Bash, file tools, WebFetch, `mcp__.*` | `gate-permission` | block |
 | SessionEnd | all | `session-end` | continue |
@@ -223,7 +237,7 @@ The plugin registers these hooks (`plugins/safe-ai-skill/hooks/hooks.json`). Eac
 
 `onFailure` is only part of the failure behaviour. An engine crash blocks `gate-bash`, `gate-mcp` and `gate-skill` (exit 2) whatever their `onFailure` says. The other PreToolUse gates keep the `ask` or deny the engine wrote before it died (a panic writes one before the abort); when it wrote none, the shim answers `ask` itself, or `deny` when a headless marker is set, so a crash never lets a tool call through. At `gate-prompt-expansion expansion` (`UserPromptExpansion`) a crash, or a check still running at the 8 s deadline, blocks the command being expanded with that event's `decision: block`, so a slash command never expands unchecked; the `UserPromptSubmit` entries continue. A binary that cannot run on the platform fails open with a notice while Solana CLI commands still ask. The rules are in [SECURITY.md](../SECURITY.md#design-guarantees).
 
-Other hooks' jobs: `prompt-guard` blocks a prompt that holds a pasted keypair byte array, base58 secret key or checksummed BIP-39 phrase (the blocked text still reaches the session transcript); `gate-prompt-expansion` blocks a typed `/name` slash command whose skill pack is blocked; `pending-notice` shows you the confirmation code; `failure-notice` warns when a failed tool call's raw output held a secret; `session-end` writes the [session report](tiers.md#session-report); `firewall-sync` brings the project's [sandbox](tiers.md#settings-manager) in line when the kit's tier or a pack changes, as `verify session` does at session start.
+Other hooks' jobs: `prompt-guard` blocks a prompt that holds a pasted keypair byte array, base58 secret key or checksummed BIP-39 phrase (the blocked text still reaches the session transcript); `gate-prompt-expansion` blocks a typed `/name` slash command whose skill pack is blocked; `pending-notice` shows you the confirmation code and the [refusals](tiers.md#refusals-you-are-told-about) you have not been told of; `failure-notice` warns when a failed tool call's raw output held a secret; `session-end` writes the [session report](tiers.md#session-report); `firewall-sync` brings the project's [sandbox](tiers.md#settings-manager) in line when the kit's tier or a pack changes, as `verify session` does at session start.
 
 ## Environment variables
 
@@ -232,11 +246,12 @@ Other hooks' jobs: `prompt-guard` blocks a prompt that holds a pasted keypair by
 | `SAFE_AI_SKILL_DISABLE=1` | The shim turns the hooks off. Ignored (the hooks keep running) in strict mode, or when the project's committed `.claude/settings.json` mentions it or cannot be read. SessionStart reports it. This is not the tier `off` |
 | `SAFE_AI_SKILL_STRICT=1` | If the engine cannot run, block instead of failing open |
 | `SAFE_AI_SKILL_TIER` | Raise the tier for this process; it can never lower it. `SAFE_AI_SKILL_PROFILE` is the old name |
+| `SAFE_AI_SKILL_SOLANA` | `on`, `true`, `yes` or `1` turns on [the Solana rules](#the-solana-switch); it can never turn them off |
 | `SAFE_AI_SKILL_SHIM_CACHE=0` | Turn off the shim's verified-hash cache, so every hook call hashes the engine binary again |
 | `SAFE_AI_SKILL_DATA` | Absolute path of the standalone data dir (used when the plugin's dir is not in play) |
 | `SAFE_AI_SKILL_BIN_DIR` | Where `install.sh` puts the binary (default `~/.local/bin`) |
 | `SAFE_AI_SKILL_VERSION` | Release `install.sh` downloads (default: the version it ships with) |
-| `SAFE_AI_SKILL_PLUGIN` | `0`: `install.sh` installs the CLI only, without the Claude Code plugin that runs the hooks |
+| `SAFE_AI_SKILL_PLUGIN` | `0`: `install.sh` installs the CLI only, without the Claude Code plugin that runs the hooks. `install.sh --solana` also writes `solana: on` into `~/.safe-ai-skill/policy.yaml` ([the Solana switch](#the-solana-switch)) |
 | `SAFE_AI_SKILL_HOME` | Install root for `install --from`, like `--home` |
 | `SAFE_AI_SKILL_HEADLESS`, `KIT_FIREWALL_HEADLESS` | `1`, `true` or `yes` makes the run headless; `0`, `false` or `no` makes it interactive (see below) |
 | `CONFIRM_MAINNET` | `1`, `true` or `yes` lets a headless run make a mainnet move below High, SOL within the spend caps, outside a nested session; ignored when the project's own settings set it (see below) |

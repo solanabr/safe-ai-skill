@@ -1482,7 +1482,7 @@ fn names_secret_file(word: &str) -> bool {
     let homes = secretpath::homes_resolved();
     let path = secretpath::normalize(word, homes.first().map(String::as_str));
     !matches!(
-        secretpath::classify(word),
+        secretpath::classify_in_command(word, &homes),
         Class::Plain | Class::Template | Class::Schema
     ) || credpaths::is_credential(std::path::Path::new(&path))
 }

@@ -1227,7 +1227,7 @@ fn classify_arg(arg: &str, policy: &Policy) -> Option<ArgClass> {
     if path.is_empty() {
         return None;
     }
-    let class = secretpath::classify(&path);
+    let class = secretpath::classify_in_command(&path, &secretpath::homes());
     if let Class::HardDeny(what) = class {
         return Some(ArgClass::Secret(what.to_string()));
     }

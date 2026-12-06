@@ -91,6 +91,8 @@ fn run_case(case: &Value) -> Outcome {
         .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
         .env("TMPDIR", sandbox.path())
         .env("CLAUDE_PLUGIN_DATA", &plugin_data)
+        // The corpus was written with the Solana rules on.
+        .env(common::SOLANA_ENV, "on")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -302,7 +304,7 @@ fn hooks_json_final_shape() {
         "Write|Edit|MultiEdit|NotebookEdit",
         "gate-tamper"
     ));
-    assert!(has("PostToolUse", "Bash", "pending-notice"));
+    assert!(has("PostToolUse", "Bash|Agent|Task", "pending-notice"));
     assert!(has(
         "PostToolUseFailure",
         "Bash|Read|Grep|mcp__.*",

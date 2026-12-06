@@ -40,7 +40,9 @@ commit, pushes the tags and merges.
    `crates/engine/Cargo.toml` and `Cargo.lock`, `plugins/safe-ai-skill/.claude-plugin/plugin.json`,
    `.claude-plugin/marketplace.json`, the README badge, the tag that `README.md` and
    `npm/README.md` clone, and the `install.sh` default.
-   `sh scripts/check-versions.sh` must pass. Date the CHANGELOG entry. Don't merge to `main`: CI's
+   `sh scripts/check-versions.sh` must pass. Date the CHANGELOG entry. Bring
+   `docs/safe-ai-skill-features.md` up to the release: its version, its date, the commit its links
+   point to, and every section the CHANGELOG entry changes. Don't merge to `main`: CI's
    binary-version check fails until step 3, by design.
 2. **Create the release branch** from that branch's head and push it. The `release/v*` ruleset
    protects it from then on.
@@ -162,7 +164,8 @@ Observed on 2026-10-26 (re-check; the settings drift):
 
 - **Full:** a push to `main`, a PR into `main`, a PR labelled `full-ci` (from its next push), or
   a manual run from the Actions tab. Everything: the test-hooks suite on macOS and Linux, the
-  default build's suite on Linux and Windows, the cross and musl builds, binary versions, the
+  default build's suite on Linux and on Windows (three nextest shards, every test must pass, beside
+  a job for the release build and the gate smoke), the cross and musl builds, binary versions, the
   macOS shim. Every check that `main` requires is in it, under the name the ruleset knows; rename
   one of those jobs and every merge waits until the ruleset names the new one. A release needs a
   green full run.

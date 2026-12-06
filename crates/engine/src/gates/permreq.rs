@@ -34,6 +34,7 @@ use serde_json::{json, Value};
 use crate::context::Context;
 use crate::datadir::DataDir;
 use crate::gate::{GateMeta, Scope, Verdict};
+use crate::gates::shellcmd::Origin;
 use crate::gates::{
     bash, encoded, envwrite, exfil, gitguard, mcp, mcpexec, read, secrets, shellcmd, tamper, wallet,
 };
@@ -114,7 +115,15 @@ pub fn classify(
     };
     let mut found = Strictest::default();
     match tool {
-        "Bash" => bash_call(field("command"), cwd, policy, dir, 1, false, &mut found),
+        "Bash" => bash_call(
+            field("command"),
+            cwd,
+            policy,
+            dir,
+            1,
+            Origin::Line,
+            &mut found,
+        ),
         "Read" | "Grep" | "Glob" => {
             if let Some(input) = tool_input {
                 // As PreToolUse has it act: a pack only High denies is no hard guard below.
@@ -159,20 +168,23 @@ pub fn classify(
             found.tier(wallet::decide_file(tool_input, cwd, policy, tier));
             found.tier(envwrite::decide_file(tool_input, cwd, policy, tier));
             found.tier(tamper::decide_file_content(tool_input, cwd, policy, tier));
+            found.tier(crate::gates::sshdir::decide_file(
+                tool_input, cwd, policy, tier,
+            ));
         }
     }
     found.class()
 }
 
-/// The Bash gates on `command`; decoded payloads, git-nested commands and the shell code it
-/// hands a shell are judged the same way (`nested`), `depth` levels down.
+/// The Bash gates on `command`, which stands at `origin`; decoded payloads, git-nested commands and the
+/// shell code it hands a shell are judged the same way, `depth` levels down.
 fn bash_call(
     command: &str,
     cwd: &Path,
     policy: &Policy,
     dir: &DataDir,
     depth: u8,
-    nested: bool,
+    origin: Origin,
     found: &mut Strictest,
 ) {
     if command.is_empty() {
@@ -185,7 +197,7 @@ fn bash_call(
     found.hard(tamper::decide_nested_claude(command));
     // Every Bash-command tier gate, from the list `gate-bash-secrets` uses; nested commands
     // are walked below with the rest of this function.
-    found.tier(shellcmd::flat_verdict(command, cwd, policy, dir));
+    found.tier(shellcmd::flat_verdict(command, cwd, policy, dir, origin));
     let (d, meta) = bash::with_indirection_prefilter(
         secrets::decide(command, cwd, policy),
         GateMeta::new(Scope::SecretRead, true),
@@ -198,12 +210,15 @@ fn bash_call(
         let (d, meta) = bash::over_cap(policy);
         found.meta(d, &meta);
     } else if bash::may_concern(command) {
-        let (d, meta) = bash::decide(command, &Context::build_in(command, cwd, dir), policy);
+        let (d, meta) = bash::decide(
+            command,
+            &Context::build_gated(command, cwd, Some(dir), policy.solana()),
+            policy,
+        );
         // A command found inside another one joins as a tier verdict (no grant lifts it).
-        if nested {
-            found.hard(d);
-        } else {
-            found.meta(d, &meta);
+        match origin {
+            Origin::Line => found.meta(d, &meta),
+            Origin::Part | Origin::Script => found.hard(d),
         }
     }
     if depth == 0 {
@@ -215,12 +230,13 @@ fn bash_call(
         found.meta(d, &meta);
         Vec::new()
     });
-    for inner in encoded::expand(command)
+    let parts = encoded::expand(command)
         .into_iter()
         .chain(gitguard::inner_commands(command))
-        .chain(recovered)
-    {
-        bash_call(&inner, cwd, policy, dir, depth - 1, true, found);
+        .map(|part| (part, Origin::Part));
+    let scripts = recovered.into_iter().map(|s| (s, Origin::Script));
+    for (inner, origin) in parts.chain(scripts) {
+        bash_call(&inner, cwd, policy, dir, depth - 1, origin, found);
     }
 }
 

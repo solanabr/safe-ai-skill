@@ -30,7 +30,7 @@ use safe_ai_skill::gates::{
 };
 use safe_ai_skill::io::{self, Decision, HookInput, Unreadable};
 use safe_ai_skill::policy::tier::{self, EnvRead, Tier};
-use safe_ai_skill::policy::{self, Policy};
+use safe_ai_skill::policy::{self, solana, Policy};
 use safe_ai_skill::sandbox::{failure, line};
 use safe_ai_skill::spend::{self, SpendLedger};
 use safe_ai_skill::statefile::Loaded;
@@ -38,7 +38,7 @@ use safe_ai_skill::tierstate::{self, Plan};
 use safe_ai_skill::told::{self, About};
 use safe_ai_skill::{
     adapt, adapt_opencode, grants, headless, migrate, notice, platform, promptguard, redact,
-    registry, relax, sandbox, session, verify,
+    refusals, registry, relax, sandbox, session, verify,
 };
 
 mod help;
@@ -449,8 +449,140 @@ fn ask_unreadable(why: Unreadable, input: &HookInput, raw: &[u8]) -> ExitCode {
     let decision = headless::apply(decision, effective.runtime.headless);
     record_decision(&decision);
     write_audit(&effective, &dir.path, input, raw, "unreadable", &decision);
-    let _ = io::emit_pretooluse(&decision);
+    emit_gate(&decision, input, &dir, effective.runtime.headless, None);
     ExitCode::SUCCESS
+}
+
+/// Emit a PreToolUse gate's decision, with what the person is told of a deny
+/// ([`refusal_notice`]).
+fn emit_gate(
+    decision: &Decision,
+    input: &HookInput,
+    dir: &DataDir,
+    headless: bool,
+    note: Option<String>,
+) {
+    let _ = match decision {
+        Decision::Deny { .. } => {
+            let told = refusal_notice(decision, input, dir, headless);
+            io::emit_pretooluse_told(decision, told)
+        }
+        _ => io::emit_pretooluse_noted(decision, note),
+    };
+}
+
+/// What the person is told of a PreToolUse deny ([`refusals`]). In the main conversation: this
+/// refusal, unless the same call was just told, and whatever else waits for the session. In a
+/// subagent, whose hook messages Claude Code shows nobody: nothing, the refusal waits for the
+/// main conversation.
+fn refusal_notice(
+    decision: &Decision,
+    input: &HookInput,
+    dir: &DataDir,
+    headless: bool,
+) -> Option<String> {
+    let Decision::Deny { reason } = decision else {
+        return None;
+    };
+    if adapt::is_foreign() {
+        return None;
+    }
+    let session = hook_session(input).unwrap_or_default();
+    let project = payload_cwd(input);
+    let refusal = refusals::Refusal {
+        session: &session,
+        call: input.tool_use_id.as_deref(),
+        subagent: input.agent_id.is_some(),
+        origin: refusals::Origin::Call,
+        headless,
+        project: &project,
+        what: refusals::phrase_call(
+            input.tool_name.as_deref().unwrap_or(""),
+            input.tool_input.as_ref(),
+        ),
+        why: refusals::short_reason(reason),
+    };
+    let now = now_secs();
+    let stored = refusals::record(dir, &refusal, now);
+    if refusal.subagent {
+        return None;
+    }
+    if !stored {
+        return Some(refusals::said_now(&refusal));
+    }
+    let log = audit_log(dir);
+    let viewer = refusals::Viewer {
+        session: &session,
+        interactive: !headless,
+        here: &project,
+        log: log.as_deref(),
+    };
+    refusals::take(dir, &viewer, now)
+}
+
+/// Record a refusal of `input`'s hook, whose message Claude Code shows nobody, for the next
+/// hook that is shown.
+fn record_unseen(
+    input: &HookInput,
+    dir: &DataDir,
+    origin: refusals::Origin,
+    what: String,
+    reason: &str,
+) {
+    if adapt::is_foreign() {
+        return;
+    }
+    let session = hook_session(input).unwrap_or_default();
+    let project = payload_cwd(input);
+    let refusal = refusals::Refusal {
+        session: &session,
+        call: None,
+        subagent: input.agent_id.is_some(),
+        origin,
+        headless: headless::detect(),
+        project: &project,
+        what,
+        why: refusals::short_reason(reason),
+    };
+    refusals::record(dir, &refusal, now_secs());
+}
+
+/// The payload's working directory as given, else the process's.
+fn payload_cwd(input: &HookInput) -> PathBuf {
+    input
+        .cwd
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(process_cwd)
+}
+
+/// The audit log, when there is one to point at.
+fn audit_log(dir: &DataDir) -> Option<PathBuf> {
+    Some(dir.path.join(audit::AUDIT_FILE)).filter(|log| log.is_file())
+}
+
+/// What waits to be told in the session of `input`'s hook, whose message the person sees: the
+/// main conversation's ([`refusals::take`]).
+fn waiting_refusals(input: &HookInput, dir: &DataDir) -> Option<String> {
+    if adapt::is_foreign() || input.agent_id.is_some() || !refusals::any_waiting(dir) {
+        return None;
+    }
+    let session = hook_session(input)?;
+    let here = payload_cwd(input);
+    let log = audit_log(dir);
+    let viewer = refusals::Viewer {
+        session: &session,
+        interactive: !headless::detect(),
+        here: &here,
+        log: log.as_deref(),
+    };
+    refusals::take(dir, &viewer, now_secs())
+}
+
+/// The texts that are there, one per line.
+fn joined<const N: usize>(texts: [Option<String>; N]) -> Option<String> {
+    let texts: Vec<String> = texts.into_iter().flatten().collect();
+    (!texts.is_empty()).then(|| texts.join("\n"))
 }
 
 /// Load the policy for `cwd` with its runtime tier context ([`load_runtime`]).
@@ -660,7 +792,7 @@ fn finish_noted(
         meta.scope.label(),
         &decision,
     );
-    let _ = io::emit_pretooluse_noted(&decision, note);
+    emit_gate(&decision, input, dir, effective.runtime.headless, note);
     ExitCode::SUCCESS
 }
 
@@ -801,12 +933,16 @@ fn cmd_gate_bash() -> ExitCode {
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
     let effective = load_read_policy(&input, &cwd, &dir);
+    // A Solana command while the Solana rules are off: the next session says how to turn them on.
+    if !effective.solana() && solana::runs_family(command) {
+        solana::note_use(&dir, &tier::session_root(&cwd));
+    }
     // Too large or nested to parse in budget: a hard-guard ask, never the watchdog's.
     if safe_ai_skill::gates::bash::over_work_cap(command) {
         let (decision, meta) = safe_ai_skill::gates::bash::over_cap(&effective);
         return finish_pretooluse(decision, &meta, &effective, &dir, &input, &raw);
     }
-    let ctx = Context::build(command, &cwd);
+    let ctx = Context::build_gated(command, &cwd, None, effective.solana());
     let (decision, meta) = safe_ai_skill::gates::bash::decide(command, &ctx, &effective);
     // Default-wallet destruction is joined here too, so the commands the fast path passes on
     // (keygen, file-clobbering programs, redirections) get it from this `onFailure: block`
@@ -1117,6 +1253,7 @@ fn firewall_sync(
             effective: asked.tier(),
             home: home.as_deref(),
             now: now_secs(),
+            solana: load_effective_policy(cwd, dir).solana(),
         },
         asked,
         option: sync::SandboxOption::parse(std::env::var(sync::OPTION_ENV).ok().as_deref()),
@@ -1191,13 +1328,17 @@ fn cmd_gate_permission() -> ExitCode {
                 reason: msg.to_string(),
             },
         );
+        // Claude Code shows no message of this event's hooks: the next one that is shown tells.
+        let what = refusals::phrase_call(tool, input.tool_input.as_ref());
+        record_unseen(&input, &dir, refusals::Origin::Permission, what, msg);
     }
     let _ = io::emit_value(out);
     ExitCode::SUCCESS
 }
 
-/// `session-end`: the SessionEnd hook writes this session's report (informational). Claude
-/// Code discards SessionEnd output, so nothing is printed and it always exits 0.
+/// `session-end`: the SessionEnd hook writes this session's report (informational), and what
+/// the session did not get to say of its refusals waits for the next one. Claude Code discards
+/// SessionEnd output, so nothing is printed and it always exits 0.
 fn cmd_session_end() -> ExitCode {
     let (raw, parsed) = read_input();
     let input = parsed.unwrap_or_default();
@@ -1215,6 +1356,9 @@ fn cmd_session_end() -> ExitCode {
         }
     }
     let _ = safe_ai_skill::report::session_end(&dir, &raw, now_secs());
+    if let Some(session) = hook_session(&input) {
+        refusals::session_over(&dir, &session, now_secs());
+    }
     ExitCode::SUCCESS
 }
 
@@ -1301,6 +1445,7 @@ fn file_write_decision(
         wallet::decide_file(tool_input, cwd, effective, tier),
         envwrite::decide_file(tool_input, cwd, effective, tier),
         tamper::decide_file_content(tool_input, cwd, effective, tier),
+        safe_ai_skill::gates::sshdir::decide_file(tool_input, cwd, effective, tier),
     ]);
     join_tier(tier_verdict, decision, GateMeta::new(Scope::Other, true)).0
 }
@@ -1361,6 +1506,7 @@ fn strictest_verdict_of(
         wallet::decide_file(Some(file), cwd, effective, tier),
         envwrite::decide_file(Some(file), cwd, effective, tier),
         tamper::decide_file_content(Some(file), cwd, effective, tier),
+        safe_ai_skill::gates::sshdir::decide_file(Some(file), cwd, effective, tier),
     ])
 }
 
@@ -1489,7 +1635,7 @@ fn cmd_gate_tamper() -> ExitCode {
     let decision = headless::apply(decision, effective.runtime.headless);
     record_decision(&decision);
     write_audit(&effective, &dir.path, &input, &raw, "tamper", &decision);
-    let _ = io::emit_pretooluse(&decision);
+    emit_gate(&decision, &input, &dir, effective.runtime.headless, None);
     ExitCode::SUCCESS
 }
 
@@ -1621,7 +1767,9 @@ fn cmd_prompt_guard() -> ExitCode {
     }
     let mut out = outcome.map_or_else(|| serde_json::json!({}), |o| o.hook_output());
     let answer = out["systemMessage"].as_str().map(str::to_string);
-    if let Some(message) = for_the_user(&dir, now, session.as_deref(), answer) {
+    let told = for_the_user(&dir, now, session.as_deref(), answer);
+    // Refusals the user has not been told of come last.
+    if let Some(message) = joined([told, waiting_refusals(&input, &dir)]) {
         out["systemMessage"] = serde_json::Value::String(message);
     }
     if out.as_object().is_some_and(|fields| !fields.is_empty()) {
@@ -1674,18 +1822,20 @@ fn hook_session(input: &HookInput) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// `pending-notice` — the PostToolUse hook on Bash. It shows the user, in `systemMessage` only (never
-/// `additionalContext`), the codes of requests a Bash call just made and what a hook nobody sees left
-/// for them, each once, and notes what the user chose in Claude Code's menus ([`settle_menu_choices`]);
-/// not after a subagent's call: Claude Code shows the user no message of its hooks. The model is told
-/// why when a command has failed in Claude Code's sandbox though the line ended with 0
-/// ([`sandbox_failure`]). Anything but a PostToolUse/Bash payload gets nothing.
+/// `pending-notice` — the PostToolUse hook on Bash, Agent and Task. It shows the user, in `systemMessage`
+/// only (never `additionalContext`), the codes of requests just made, what a hook nobody sees left for
+/// them and the refusals they have not been told of ([`refusals`]), each once, and notes what the user
+/// chose in Claude Code's menus ([`settle_menu_choices`]); not after a subagent's call: Claude Code
+/// shows the user no message of its hooks, so a subagent's refusals come when it returns. The model is
+/// told why when a command has failed in Claude Code's sandbox though the line ended with 0
+/// ([`sandbox_failure`]). Anything but such a payload gets nothing.
 fn cmd_pending_notice() -> ExitCode {
     let Ok(input) = read_input().1 else {
         return ExitCode::SUCCESS;
     };
+    let tool = input.tool_name.as_deref().unwrap_or("");
     if input.hook_event_name.as_deref() != Some("PostToolUse")
-        || input.tool_name.as_deref() != Some("Bash")
+        || !matches!(tool, "Bash" | "Agent" | "Task")
     {
         return ExitCode::SUCCESS;
     }
@@ -1697,10 +1847,11 @@ fn cmd_pending_notice() -> ExitCode {
         // A choice in `/sandbox` made just before a prompt, which that prompt's hook passes over.
         settle_menu_choices(&input, &cwd, &dir, now);
         let session = hook_session(&input);
-        let message = for_the_user(&dir, now, session.as_deref(), None);
+        let told = for_the_user(&dir, now, session.as_deref(), None);
+        let message = joined([told, waiting_refusals(&input, &dir)]);
         out.extend(message.map(|message| ("systemMessage".to_string(), message.into())));
     }
-    if let Some(response) = &input.tool_response {
+    if let Some(response) = input.tool_response.as_ref().filter(|_| tool == "Bash") {
         let stream = |name: &str| response[name].as_str().unwrap_or_default().trim();
         let printed = match response.as_str() {
             Some(text) => text.to_string(),
@@ -2110,6 +2261,26 @@ fn cmd_verify_session() -> ExitCode {
     // just made are announced. Never under Codex: a code is confirmed through Claude Code's
     // UserPromptSubmit hook, and announcing it here would only spend it. Nor where the user would not
     // see it.
+    //
+    // Before them, a project that looks like Solana work while the Solana rules are off gets how to
+    // turn them on, once, and then the refusals the user has not been told of (a headless run's, an
+    // earlier session's). Neither where the message is not shown, so that it is not spent there.
+    if is_shown && !effective.solana() {
+        if let Some(hint) = solana::session_hint(&dir, &root, &cwd) {
+            if !res.system_message.is_empty() {
+                res.system_message.push('\n');
+            }
+            res.system_message.push_str(&hint);
+        }
+    }
+    if is_shown {
+        if let Some(refused) = waiting_refusals(&input, &dir) {
+            if !res.system_message.is_empty() {
+                res.system_message.push('\n');
+            }
+            res.system_message.push_str(&refused);
+        }
+    }
     if !adapt::is_codex() && is_shown {
         if let Some(codes) = relax::announce(&dir, now_secs(), hook_session(&input).as_deref()) {
             res.system_message = confirm::announcement_first(&codes, &res.system_message);
@@ -3182,6 +3353,7 @@ fn cmd_firewall(rest: &[String]) -> ExitCode {
     let Some(dir) = cli_state_dir("firewall", &cwd) else {
         return ExitCode::FAILURE;
     };
+    let effective = load_effective_policy(&cwd, &dir);
     let home = datadir::passwd_home();
     let ctx = firewall::Ctx {
         dir: &dir,
@@ -3189,6 +3361,7 @@ fn cmd_firewall(rest: &[String]) -> ExitCode {
         effective: firewall::asked_at(&dir, &cwd, home.as_deref()).tier(),
         home: home.as_deref(),
         now: now_secs(),
+        solana: effective.solana(),
     };
     match firewall::run(&cmd, &ctx) {
         firewall::Outcome::Ok(v) => {
@@ -3224,6 +3397,8 @@ fn print_tier(cwd: &Path, dir: &DataDir, command: &str) -> ExitCode {
         "user": resolution.user.label(),
         "user_source": resolution.user_source.label(),
         "env_read": resolution.env_read.label(),
+        "solana": if effective.solana() { "on" } else { "off" },
+        "solana_source": resolution.solana.map(|s| s.label()),
         "sandbox": effective.runtime.sandbox.label(),
         "headless": effective.runtime.headless,
         "line": notice::tier_line(&resolution, &effective.runtime),
@@ -3332,6 +3507,8 @@ fn cmd_status() -> ExitCode {
         "tier_line": notice::tier_line(&resolution, &effective.runtime),
         "tier_notes": resolution.notes,
         "env_read": resolution.env_read.label(),
+        "solana": if effective.solana() { "on" } else { "off" },
+        "solana_source": resolution.solana.map(|s| s.label()),
         "sandbox": effective.runtime.sandbox.label(),
         "data_dir_trusted": dir.trusted,
         "other_state_dirs": datadir::other_state_dirs(&dir)

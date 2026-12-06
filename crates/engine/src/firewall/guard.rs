@@ -279,7 +279,7 @@ impl Managed {
         match self.missing(text) {
             Err(why) => one(ignored(&why)),
             Ok(_) if !self.recorded => {
-                let data = super::domain_of(&self.t).data;
+                let data = super::domain_of(&self.t, true).data;
                 let there = json::parse(text)
                     .is_ok_and(|doc| record::recognised(&doc, &self.t, &data).is_some());
                 if there {
@@ -361,9 +361,13 @@ fn entries<'a>(list: &'a str, of: impl IntoIterator<Item = String> + 'a) -> Vec<
 fn restrictions_of(t: &Target, record: &Record) -> Vec<Setting> {
     let unfinished = record.sha256.is_empty();
     let newer = record.rule_set_version > rules::RULE_SET_VERSION;
-    let block = super::block_for(t, record.tier, &super::domain_of(t).data)
-        .ok()
-        .filter(|b| unfinished || (!newer && super::up_to_date(record, b)));
+    // Written with the Solana rules on or off: the block that matches the record.
+    let block = [true, false]
+        .into_iter()
+        .filter_map(|solana| {
+            super::block_for(t, record.tier, &super::domain_of(t, solana).data).ok()
+        })
+        .find(|b| unfinished || (!newer && super::up_to_date(record, b)));
     let named = (!unfinished).then_some(record);
     let mut out: Vec<Setting> = Vec::new();
     for path in rules::RESTRICTING_LISTS {
@@ -389,7 +393,7 @@ fn restrictions_of(t: &Target, record: &Record) -> Vec<Setting> {
 
 /// Every restriction some tier can write for `t`.
 fn every_restriction(t: &Target) -> Vec<Setting> {
-    let data = super::domain_of(t).data;
+    let data = super::domain_of(t, true).data;
     let mut out: Vec<Setting> = Vec::new();
     for path in rules::RESTRICTING_LISTS {
         out.extend(entries(path, super::emittable(t, &data, path)));

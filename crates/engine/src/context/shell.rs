@@ -942,6 +942,18 @@ pub struct Word {
     pub quoted: bool,
 }
 
+impl Word {
+    /// The word of `text` where a command line names a file in another place than its words: a
+    /// redirect, the value of a flag.
+    pub fn spelled(text: &str) -> Word {
+        Word {
+            text: text.to_string(),
+            dynamic: text.contains(['$', '`']),
+            ..Word::default()
+        }
+    }
+}
+
 /// One simple command: program word first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimpleCommand {
@@ -1002,6 +1014,46 @@ pub struct Streams {
     pub assignments: Vec<Word>,
     /// Another command runs it and is recorded after it ([`carried_at`]).
     pub carried: bool,
+}
+
+/// One step of a command line, in the order the shell takes them: what a command sees of the
+/// directory and the variables depends on those before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// A script inside the line begins. One in a `process` of its own (`sh -c`) sees only the
+    /// exported variables; a subshell, a substitution or an `eval` sees them all.
+    Enter { process: bool },
+    /// It ends, and what it changed is gone.
+    Leave,
+    /// A statement `NAME=value` (`NAME+=value`).
+    Assign(Word),
+    /// Assignments that only the next [`Step::Run`] and the scripts it starts see.
+    Prefix(Vec<Word>),
+    /// The command at this index of [`Parsed::commands`] runs.
+    Run(usize),
+    /// A shell gets the script at this index of [`Parsed::opaque_shell_scripts`], whose commands are no
+    /// steps of the line.
+    Script(usize),
+}
+
+impl Streams {
+    /// The files its redirections read or write, other than a descriptor.
+    fn files<'s>(&'s self, ops: &'s [&str]) -> impl Iterator<Item = &'s Word> {
+        let redirections = self.redirections.iter();
+        let files = redirections.filter(move |r| ops.contains(&r.op.as_str()));
+        let targets = files.filter_map(|r| r.target.as_ref());
+        targets.filter(|w| w.text != "-" && !w.text.chars().all(|c| c.is_ascii_digit()))
+    }
+
+    /// The files it reads from (`< F`).
+    pub fn read(&self) -> impl Iterator<Item = &Word> {
+        self.files(&["<", "<>"])
+    }
+
+    /// The files it writes to (`> F`, `&>> F`).
+    pub fn written(&self) -> impl Iterator<Item = &Word> {
+        self.files(&[">", ">>", ">|", ">&", "&>", "&>>", "<>"])
+    }
 }
 
 /// The parse of a whole command.
@@ -1097,9 +1149,19 @@ pub struct Parsed {
     /// line spells, by index into [`Parsed::commands`] and in that order
     /// ([`Parsed::streams_of`]). A command a launcher runs (`find -exec …`) has none.
     pub streams: Vec<Streams>,
+    /// The line's commands, assignments and inner scripts in the order they run.
+    pub steps: Vec<Step>,
+    /// The next script read is a subshell or a substitution, not a process of its own.
+    pub(crate) subshell: bool,
 }
 
 impl Parsed {
+    /// Whether `file`, one of the line's redirects, is that of a command, not of a loop or a group.
+    pub fn is_claimed(&self, file: &str) -> bool {
+        let mut all = self.streams.iter().flat_map(|s| &s.redirections);
+        all.any(|r| r.target.as_ref().is_some_and(|w| w.text == file))
+    }
+
     /// The redirections and pipe output of `commands[index]`, when the parser recorded them.
     pub fn streams_of(&self, index: usize) -> Option<&Streams> {
         self.streams
@@ -1160,6 +1222,7 @@ fn opaque_shell(out: &mut Parsed, code: &str, depth: usize) {
 /// not recorded here.
 fn opaque_script(out: &mut Parsed, code: &str, depth: usize) {
     opaque_shell(out, code, depth);
+    out.steps.push(Step::Script(out.opaque_shell_scripts.len()));
     out.opaque_shell_scripts.push(code.to_string());
 }
 
@@ -1387,6 +1450,7 @@ fn parse_given(
     indirect: bool,
     out: &mut Parsed,
 ) -> Script {
+    let process = !std::mem::take(&mut out.subshell);
     if depth > MAX_DEPTH {
         // Past the depth limit the deepest commands go unread: mark the parse unreadable and
         // record that the cause is excessive nesting, so the gate can ask even when nothing
@@ -1400,6 +1464,7 @@ fn parse_given(
     }
     let before = out.variables.len();
     let here = out.order.here();
+    out.steps.push(Step::Enter { process });
     let mut lx = Lexer::new(script, depth, out);
     lx.given = given;
     lx.run(indirect);
@@ -1407,6 +1472,7 @@ fn parse_given(
         output: lx.output,
         reads: lx.reads,
     };
+    out.steps.push(Step::Leave);
     out.order.back(here);
     if depth > 0 {
         variables::leave(out, before);
@@ -1772,6 +1838,7 @@ impl Lexer<'_> {
                             let depth = self.depth + 1;
                             let here = self.out.order.here();
                             self.place.command(&mut self.out.order);
+                            self.out.subshell = true;
                             let script = parse_given(&body, given, depth, true, self.out);
                             self.out.order.back(here);
                             match self.head.take() {
@@ -1869,6 +1936,9 @@ impl Lexer<'_> {
                     runs_output(self.out, Some(&code), self.depth);
                 }
                 Reads::Shell | Reads::Lines => {
+                    // This shell puts its variables into an expanding body, and runs the lines it reads
+                    // itself.
+                    self.out.subshell = doc.expands || reads == Reads::Lines;
                     parse_perhaps(&body, self.depth + 1, self.out);
                 }
                 Reads::Elsewhere(place) => {
@@ -2229,6 +2299,7 @@ impl Lexer<'_> {
             match self.matching_paren() {
                 Some(body) => {
                     self.out.substitution = true;
+                    self.out.subshell = true;
                     let text = format!("{first}({body})");
                     let script = parse_perhaps(&body, self.depth + 1, self.out);
                     if script.output.text().is_some() || script.output.decoded() {
@@ -2301,6 +2372,7 @@ impl Lexer<'_> {
                 return;
             };
             self.out.substitution = true;
+            self.out.subshell = true;
             let script = parse_perhaps(&body, self.depth + 1, self.out);
             cmd.output_runs |= script.reads >= Reads::Shell;
             cmd.redirections.push(Redirection {
@@ -2418,6 +2490,7 @@ impl Lexer<'_> {
         self.out.unparseable = true;
         self.i = self.chars.len();
         let text = plain(self.chars.get(start..).unwrap_or_default());
+        self.out.subshell = true;
         parse_into(&text, self.depth + 1, true, self.out);
     }
 
@@ -2766,6 +2839,7 @@ impl Lexer<'_> {
     /// (indirect), and what it writes is kept for [`resolve`].
     fn substitute(&mut self, spelling: String, body: &str) {
         self.out.substitution = true;
+        self.out.subshell = true;
         let script = parse_perhaps(body, self.depth + 1, self.out);
         self.subs.push((spelling, script.output));
     }
@@ -3096,6 +3170,7 @@ fn decoded_script(out: &mut Parsed, code: &Word, subs: &[(String, Output)]) {
 /// the gates to read. A script that a decoder printed is listed in [`Parsed::decoded`] as well: the line
 /// doesn't show its text to a gate that looks there.
 fn run_script(out: &mut Parsed, script: &Word, subs: &[(String, Output)], depth: usize) -> Code {
+    let subshell = std::mem::take(&mut out.subshell);
     let mut codes = variables::scripts(out, script, subs);
     let open = codes.iter().any(|code| code.open);
     let decoded = holds_decoded(script, subs);
@@ -3117,6 +3192,7 @@ fn run_script(out: &mut Parsed, script: &Word, subs: &[(String, Output)], depth:
             .iter()
             .any(|(spelling, _)| script.text.contains(spelling));
         for code in &codes {
+            out.subshell = subshell;
             if codes.len() == 1 {
                 parse_into(&code.text, depth + 1, true, out);
             } else {
@@ -3396,6 +3472,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             continue;
         }
         let Some(first) = words.first() else {
+            out.steps.extend(assignments.into_iter().map(Step::Assign));
             return Reads::Data;
         };
         if names_shell(&first.text) {
@@ -3493,6 +3570,9 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
     let Some(first) = words.first() else {
         return Reads::Data;
     };
+    if !assignments.is_empty() {
+        out.steps.push(Step::Prefix(assignments.clone()));
+    }
     if holds_decoded(first, &subs) {
         // `$(echo … | base64 -d)`
         decoded_script(out, &carriers::joined(&words), &subs);
@@ -3596,6 +3676,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             if variables::is_line(out, &script.text) {
                 reads = Reads::Lines;
             }
+            out.subshell = true;
             let code = run_script(out, &script, &subs, depth);
             if code.open {
                 opaque_shell(out, &code.text, depth);
@@ -3813,6 +3894,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
         assignments,
         carried: carried_here,
     });
+    out.steps.push(Step::Run(out.commands.len()));
     let command = SimpleCommand {
         words,
         indirect,
@@ -4186,6 +4268,7 @@ fn launch(
         splits: true,
         quoted: false,
     });
+    out.steps.push(Step::Run(out.commands.len()));
     out.commands.push(SimpleCommand {
         words,
         indirect: true,
@@ -5098,6 +5181,50 @@ mod tests {
                 ("e".to_string(), false),
             ]
         );
+    }
+
+    #[test]
+    fn every_command_and_script_is_a_step_in_order() {
+        for line in [
+            "a; b && c | d || e & f",
+            "cd x && (cd y; a) && b; { c; d; }",
+            "for i in 1 2; do a $i; done; while b; do c; done; case $x in y) d ;; *) e ;; esac",
+            "if a; then b; elif c; then d; else e; fi",
+            "f() { a; }; f; g() (b); g",
+            "A=$(a $(b)) c <(d) > >(e)",
+            "X=1 Y=2 a; env Z=3 timeout 5 b; sudo c",
+            "sh -c 'a; b'; eval 'c'; D=x; sh -c \"a $D; b\"; sh -c \"a $U\"",
+            "for i in 1 2; do sh -c \"a $i\"; done",
+            "bash <<'EOF'\na\nb\nEOF\nc",
+            "while read -r l; do eval \"$l\"; done <<'EOF'\na\nb\nEOF",
+            "echo 'a; b' | sh; { echo a; echo b; } | bash; run() { bash -s; }; echo a | run",
+            "printf 'a' | xargs -0 sh -c; echo a | xargs b; find . -exec c {} \\;",
+            "npx a; pnpm exec b; R='rm -rf'; $R c; $(echo d) e",
+            "echo YQ== | base64 -d | sh; sh <<< \"a $U\"; watch \"a $U\"",
+            "a 'it; \"is\" | b' # c\nd",
+        ] {
+            let parsed = parse(line);
+            assert!(!parsed.unparseable, "{line}");
+            let runs = parsed.steps.iter().filter_map(|step| match step {
+                Step::Run(at) => Some(*at),
+                _ => None,
+            });
+            assert!(runs.eq(0..parsed.commands.len()), "{line}");
+            let (mut open, mut scripts) = (0, 0);
+            for step in &parsed.steps {
+                match step {
+                    Step::Enter { .. } => open += 1,
+                    Step::Leave => open -= 1,
+                    Step::Script(at) => {
+                        assert!(*at < parsed.opaque_shell_scripts.len(), "{line}");
+                        scripts += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(open, 0, "{line}");
+            assert!(scripts <= parsed.opaque_shell_scripts.len(), "{line}");
+        }
     }
 
     #[test]

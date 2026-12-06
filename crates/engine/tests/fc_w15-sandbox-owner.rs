@@ -111,6 +111,7 @@ impl Env {
             effective: self.asked().tier(),
             home: Some(&self.home),
             now: 1_000,
+            solana: true,
         }
     }
 

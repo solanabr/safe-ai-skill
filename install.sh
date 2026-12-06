@@ -18,6 +18,10 @@
 # it and is the entry point Codex hooks need (it turns an engine failure into a block).
 # A release without it, and Windows, get the binary alone as `safe-ai-skill`.
 #
+# --solana turns on the Solana rules (mainnet asks, spend caps, grants, the Solana CLI and
+# Anchor handling) for every project: it writes `solana: on` into ~/.safe-ai-skill/policy.yaml.
+# They are off by default; a solana-ai-kit project turns them on by itself.
+#
 # This mirrors the npm postinstall path (npm/scripts/postinstall.js). It is the
 # checksum-verified alternative to `curl <url> | bash`: it FAILS LOUDLY and
 # installs nothing on a checksum mismatch or download error. A broken silent
@@ -28,6 +32,7 @@
 #   SAFE_AI_SKILL_BIN_DIR=/usr/local/bin sh install.sh
 #   SAFE_AI_SKILL_VERSION=1.3.5 sh install.sh
 #   curl -fsSL …/install.sh | SAFE_AI_SKILL_PLUGIN=0 sh     # CLI only, no hooks
+#   curl -fsSL …/install.sh | sh -s -- --solana             # with the Solana rules on
 
 set -eu
 
@@ -48,6 +53,35 @@ err() {
 fatal() {
   err "INSTALL FAILED — $1"
   exit 1
+}
+
+solana=0
+for arg in "$@"; do
+  case "${arg}" in
+    --solana) solana=1 ;;
+    *) fatal "unknown option ${arg} (the only option is --solana)." ;;
+  esac
+done
+
+# solana_on: set `solana: on` in the user's config, keeping its other lines.
+solana_on() {
+  config_dir="${HOME}/.safe-ai-skill"
+  config="${config_dir}/policy.yaml"
+  mkdir -p "${config_dir}" || fatal "could not create ${config_dir}."
+  if [ -f "${config}" ] && grep -q '^solana:' "${config}"; then
+    tmp_config="${config}.install.$$"
+    if ! sed 's/^solana:.*/solana: on/' "${config}" >"${tmp_config}"; then
+      fatal "could not write ${config}."
+    fi
+    mv -f "${tmp_config}" "${config}" || fatal "could not write ${config}."
+  else
+    # A last line without its newline would run into the new one.
+    if [ -s "${config}" ] && [ -n "$(tail -c 1 "${config}")" ]; then
+      printf '\n' >>"${config}" || fatal "could not write ${config}."
+    fi
+    printf 'solana: on\n' >>"${config}" || fatal "could not write ${config}."
+  fi
+  err "the Solana rules are on for every project (solana: on in ${config})."
 }
 
 # ── platform detection ──────────────────────────────────────────────────────
@@ -173,6 +207,10 @@ case ":${PATH}:" in
   *":${BIN_DIR}:"*) ;;
   *) err "note: ${BIN_DIR} is not on your PATH. Add it, e.g.: export PATH=\"${BIN_DIR}:\$PATH\"" ;;
 esac
+
+if [ "${solana}" = "1" ]; then
+  solana_on
+fi
 
 # ── Claude Code plugin (the hooks) ──────────────────────────────────────────
 

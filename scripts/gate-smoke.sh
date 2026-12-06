@@ -38,6 +38,9 @@ HOME=$work/home
 USERPROFILE=$home
 export HOME USERPROFILE
 unset SAFE_AI_SKILL_PROFILE SAFE_AI_SKILL_DISABLE CLAUDE_PROJECT_DIR
+# The mainnet deploy is a Solana rule, off by default; this turns it on (an older engine ignores it).
+SAFE_AI_SKILL_SOLANA=on
+export SAFE_AI_SKILL_SOLANA
 
 fails=0
 # expect <want-regex> <subcommand> <payload>

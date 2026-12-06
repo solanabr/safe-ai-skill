@@ -142,6 +142,9 @@ pub struct Ctx<'a> {
     pub home: Option<&'a Path>,
     /// Unix seconds.
     pub now: u64,
+    /// Whether the Solana rules are on for the project ([`crate::policy::Policy::solana`]): the
+    /// Solana carve-outs ([`rules::SOLANA_ONLY`]) are written only then.
+    pub solana: bool,
 }
 
 /// The result of a command.
@@ -196,9 +199,10 @@ pub fn in_force(dir: &DataDir, cwd: &Path, home: Option<&Path>) -> Option<Tier> 
 }
 
 /// The domain carve-outs for `t`, from the packs of the checkout that holds the settings file:
-/// worktrees sharing the file then get the same block.
-fn domain_of(t: &Target) -> domain::Loaded {
-    domain::load(&t.dir)
+/// worktrees sharing the file then get the same block. Without the Solana rules, the embedded pack's
+/// protections alone ([`domain::load`]).
+fn domain_of(t: &Target, solana: bool) -> domain::Loaded {
+    domain::load(&t.dir, solana)
 }
 
 /// The keys on a path this writer manages (or a parent of one) that `doc` repeats. Claude Code
@@ -267,7 +271,7 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
         Ok(held) => held,
         Err(e) => return Outcome::Error(e),
     };
-    let data = domain_of(&t).data;
+    let data = domain_of(&t, ctx.solana).data;
     let missing = crate::sandbox::missing_dependencies();
     let tier = named.unwrap_or(ctx.effective);
     let changes = named.map_or_else(Vec::new, |n| tier_changes(ctx, &t, n, project));
@@ -379,6 +383,7 @@ fn request(ctx: &Ctx<'_>, t: &Target, tier: Tier) -> Value {
         "projects": [],
         "cwd": ctx.cwd.to_string_lossy(),
         "settings": t.key(),
+        "solana": ctx.solana,
     })
 }
 
@@ -404,6 +409,11 @@ pub fn apply_confirmed(
     target::check_writable(&t)?;
     let held = record::lock(dir, &t)?;
     let prior = prior(dir, &t);
+    // The switch as it was previewed; a request parked before it existed keeps the carve-outs.
+    let solana = payload
+        .get("solana")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let scopes = payload.get("projects").and_then(Value::as_array);
     let changes: Vec<tierstate::Change> = scopes
         .into_iter()
@@ -427,7 +437,7 @@ pub fn apply_confirmed(
             .max(asked.user.filter(|_| tier == Tier::Off))
             .filter(|a| *a > tier),
         kit: asked.kit,
-        data: &domain_of(&t).data,
+        data: &domain_of(&t, solana).data,
         missing: None,
         lost: &[],
     };
@@ -1115,7 +1125,7 @@ pub fn check(ctx: &Ctx<'_>) -> Report {
                     ),
                 });
             }
-            let block = block_for(&t, r.tier, &domain_of(&t).data).ok();
+            let block = block_for(&t, r.tier, &domain_of(&t, ctx.solana).data).ok();
             if r.sha256.is_empty() {
                 drift.push(Drift {
                     kind: "rule-set",
@@ -1204,7 +1214,7 @@ pub fn show(ctx: &Ctx<'_>) -> Value {
     v["action"] = Value::String("show".to_string());
     v["absent_entries"] = j!(report.absent);
     let t = target::locate(ctx.cwd, ctx.home);
-    let data = domain_of(&t);
+    let data = domain_of(&t, ctx.solana);
     v["pack_notes"] = j!(data.notes);
     if let Ok(block) = block_for(&t, ctx.effective, &data.data) {
         let counts: BTreeMap<&str, usize> =

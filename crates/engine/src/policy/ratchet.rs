@@ -48,6 +48,15 @@ pub(super) fn apply_project_overlay(policy: &mut Policy, base: &Yaml, text: &str
         policy.ignored_overrides.push(PROFILES_REMOVED.to_string());
     }
     policy.repo_env_read = env_read_of(&overlay);
+    // `solana` is a switch the overlay can only turn on (`policy::solana`), never a policy field.
+    if let Some(value) = overlay.remove(super::solana::KEY) {
+        match super::solana::word(&value) {
+            Some(on) => policy.repo_solana = on,
+            None => policy
+                .ignored_overrides
+                .push("solana: neither on nor off; ignored".to_string()),
+        }
+    }
 
     for key in REMOVED_TOP_LEVEL {
         if overlay.remove(key).is_some() {

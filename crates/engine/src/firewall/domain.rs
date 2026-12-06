@@ -524,12 +524,30 @@ pub struct PackData {
     pub data: SandboxData,
 }
 
-/// Read the project packs under `root` and accept their sandbox data against the baseline.
-pub fn load(root: &Path) -> Loaded {
+/// The baseline while the Solana rules are off ([`crate::policy::Policy::solana`]): the embedded pack's
+/// protections (closed reads and writes, the wallet's among them, and closed hosts) without its carve-outs.
+pub fn protections() -> &'static SandboxData {
+    static ONLY: OnceLock<SandboxData> = OnceLock::new();
+    ONLY.get_or_init(|| {
+        let all = builtin();
+        SandboxData {
+            deny_read: all.deny_read.clone(),
+            deny_read_at_relaxed: all.deny_read_at_relaxed.clone(),
+            deny_write: all.deny_write.clone(),
+            deny_domains: all.deny_domains.clone(),
+            ..SandboxData::default()
+        }
+    })
+}
+
+/// Read the project packs under `root` and accept their sandbox data against the baseline: the embedded
+/// pack while the Solana rules are on, else its protections alone ([`protections`]).
+pub fn load(root: &Path, solana: bool) -> Loaded {
     let mut notes = Vec::new();
     let mut watch = Vec::new();
     let packs = read_packs(root, &mut notes, &mut watch);
-    let (data, held) = accept(builtin(), &packs);
+    let baseline = if solana { builtin() } else { protections() };
+    let (data, held) = accept(baseline, &packs);
     notes.extend(held);
     Loaded { data, notes, watch }
 }

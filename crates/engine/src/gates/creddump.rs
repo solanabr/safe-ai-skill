@@ -385,7 +385,7 @@ fn redirect_onto_key_material(
             for path in resolve_all(&variant, &cwds) {
                 let real = crate::localfs::canonicalize(&path).ok();
                 let class = |p: &Path| {
-                    crate::gates::secretpath::classify_with_homes(&p.to_string_lossy(), &homes)
+                    crate::gates::secretpath::classify_in_command(&p.to_string_lossy(), &homes)
                 };
                 let hard =
                     class(&path).is_hard() || real.as_deref().is_some_and(|r| class(r).is_hard());
@@ -3299,10 +3299,11 @@ const KEEPS_CONTENT: &[&str] = &[
 /// output, or this cannot tell.
 fn reads_remotely(command: &str) -> bool {
     let parsed = shell::parse(command);
+    let homes = secretpath::homes();
     let names = |text: &str| {
         pieces(text)
             .iter()
-            .any(|piece| secretpath::classify(piece) != secretpath::Class::Plain)
+            .any(|piece| secretpath::classify_in_command(piece, &homes) != secretpath::Class::Plain)
     };
     let reads = |cmd: &SimpleCommand| {
         let program = cmd.program();
@@ -6133,7 +6134,7 @@ fn candidate_hit(word: &str, cwds: &[PathBuf], exempt: Exempt) -> Option<Matched
 // ---------------------------------------------------------------------------------------
 
 /// Flags of the search tools that take the next word as their value.
-const VALUE_FLAGS: &[&str] = &[
+pub(crate) const VALUE_FLAGS: &[&str] = &[
     "-e",
     "-f",
     "-g",

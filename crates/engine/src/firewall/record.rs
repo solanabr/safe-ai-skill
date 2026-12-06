@@ -186,7 +186,7 @@ pub fn prior(dir: &DataDir, t: &Target) -> Prior {
         None => true,
     };
     // Then only a block still in the file says that this project had one.
-    let data = super::domain_of(t).data;
+    let data = super::domain_of(t, true).data;
     if lost && super::live_doc(t).is_some_and(|doc| recognised(&doc, t, &data).is_some()) {
         Prior::FailClosed
     } else {

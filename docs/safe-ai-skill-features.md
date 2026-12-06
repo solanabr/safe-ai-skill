@@ -90,7 +90,7 @@ flowchart TD
 | `PreToolUse` | `mcp__.*` | `gate-mcp` checks names, actions, arguments and executable content |
 | `PreToolUse` | `Skill` | `gate-skill` checks the providing pack |
 | `PostToolUse` | Bash, Read, Grep, MCP | `redact` scrubs successful results |
-| `PostToolUse` | Bash | `pending-notice` displays pending confirmation codes to the user |
+| `PostToolUse` | Bash, Agent, Task | `pending-notice` displays pending confirmation codes and the refusals the user has not been told of |
 | `PostToolUseFailure` | Bash, Read, Grep, MCP | `failure-notice` warns when failed output contains recognizable secrets |
 | `PermissionRequest` | Bash, file tools, WebFetch, MCP | `gate-permission` rechecks hard guards before approval |
 | `ConfigChange` | User, project and local settings | `gate-config` detects newly introduced disabling settings |

@@ -112,12 +112,16 @@ fn kept_up(cwd: &Path) -> Result<Option<(Tier, Vec<String>)>, String> {
     };
     crate::statefile::check_readable(&dir.path).map_err(|e| e.to_string())?;
     let home = crate::datadir::passwd_home();
+    let env = |k: &str| std::env::var(k).ok();
+    let off = crate::sandbox::SandboxState::Off;
+    let (policy, _) = crate::policy::load_runtime(cwd, &dir, &env, off, false);
     let report = firewall::check(&firewall::Ctx {
         dir: &dir,
         cwd,
         effective: firewall::asked_at(&dir, cwd, home.as_deref()).tier(),
         home: home.as_deref(),
         now: 0,
+        solana: policy.solana(),
     });
     let tier = report.enforced.map_or(Tier::Off, |record| record.tier);
     let wrong = report.drift.into_iter().map(|d| d.message).collect();

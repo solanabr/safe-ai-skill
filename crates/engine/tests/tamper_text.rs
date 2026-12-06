@@ -152,11 +152,16 @@ fn a_nested_session_asks() {
             "awk 'BEGIN{ \"claude -p hi\" | getline x; print x }'",
             "awk 'BEGIN{ print \"x\" | \"claude -p hi\" }'",
             "git grep -O'x; claude -p hi' foo",
-            "git -c core.pager='x; claude -p hi' log",
             "source <(echo 'cd x; claude -p hi')",
             ". /dev/stdin <<< 'cd x; claude -p hi'",
             "sed 's/.*/cd x; claude -p hi/' notes.md > x.sh; . x.sh",
         ],
+    );
+    // The git guard denies a pager that names a program at every tier.
+    BashWorld::new("tamper-nested-pager").expect(
+        Tier::Relaxed,
+        "deny",
+        &["git -c core.pager='x; claude -p hi' log"],
     );
 }
 

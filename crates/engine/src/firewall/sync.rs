@@ -203,7 +203,7 @@ pub fn run(input: &Input<'_>) -> Outcome {
         }
     };
     crate::env::write::sweep_temp(&t.config_dir);
-    let data = super::domain_of(&t);
+    let data = super::domain_of(&t, ctx.solana);
     // Read under the lock. A block without a usable record is told by its content.
     let in_file = || super::live_doc(&t).and_then(|doc| record::recognised(&doc, &t, &data.data));
     let known = match super::prior(ctx.dir, &t) {
