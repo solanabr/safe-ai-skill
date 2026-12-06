@@ -21,6 +21,7 @@ use serde::Deserialize;
 use serde_yaml::Value as Yaml;
 
 mod ratchet;
+pub mod solana;
 pub mod tier;
 
 use ratchet::{apply_project_overlay, is_user_skills, PROJECT_POLICY, SCAN_DIRS_OUTSIDE};
@@ -149,6 +150,10 @@ pub struct Policy {
     /// tighten the user's choice).
     #[serde(skip)]
     pub repo_env_read: Option<EnvRead>,
+    /// Whether the project overlay says `solana: on` ([`solana`]: it can only turn the Solana
+    /// rules on).
+    #[serde(skip)]
+    pub repo_solana: bool,
     /// The resolved tier, `env_read`, sandbox state and headless flag ([`load_runtime`]); the
     /// default (Relaxed, deny, sandbox unknown, interactive) until then.
     #[serde(skip)]
@@ -474,6 +479,7 @@ impl Default for Policy {
             base_tier: Tier::Relaxed,
             repo_tier_hints: Vec::new(),
             repo_env_read: None,
+            repo_solana: false,
             runtime: TierContext::default(),
             project_scan_dirs: Vec::new(),
         }
@@ -507,8 +513,17 @@ pub fn load_runtime(
         (here != root).then_some(here.as_path()),
         (own_overlay != overlay).then_some(own_overlay.as_path()),
     );
-    let resolution = tier::resolve(&root, dir, &policy, env, other);
+    let mut resolution = tier::resolve(&root, dir, &policy, env, other);
+    // The Solana switch, for the session's project and for where the call stands: either may
+    // only turn it on.
+    let own_solana = own_overlay != overlay && project_overlay_solana(&own_overlay);
+    resolution.solana = solana::resolve(
+        &[root.as_path(), here.as_path()],
+        policy.repo_solana || own_solana,
+        env,
+    );
     policy.runtime = TierContext {
+        solana: resolution.solana.is_some(),
         tier: resolution.tier,
         source: resolution.source,
         env_read: resolution.env_read,
@@ -574,6 +589,14 @@ fn project_overlay_tier_inputs(dir: &Path) -> (Vec<RawHint>, Option<EnvRead>) {
         .flatten()
         .map(|text| ratchet::overlay_tier_inputs(&text))
         .unwrap_or_default()
+}
+
+/// Whether the overlay in `dir` says `solana: on`.
+fn project_overlay_solana(dir: &Path) -> bool {
+    project_overlay(dir)
+        .ok()
+        .flatten()
+        .is_some_and(|text| solana::on_in_text(&text))
 }
 
 /// The base policy alone (the plugin's default policy file, else the embedded one), with no
@@ -713,6 +736,7 @@ impl Policy {
             base_tier: Tier::Relaxed,
             repo_tier_hints: Vec::new(),
             repo_env_read: None,
+            repo_solana: false,
             runtime: TierContext::default(),
             project_scan_dirs: Vec::new(),
         }
@@ -728,6 +752,13 @@ impl Policy {
     /// The effective tier ([`Policy::runtime`]).
     pub fn tier(&self) -> Tier {
         self.runtime.tier
+    }
+
+    /// Whether the Solana rules run ([`solana`], resolved into [`Policy::runtime`]): the
+    /// on-chain gates, the Solana CLI and Anchor handling, the MCP value-moving checks and the
+    /// Solana sandbox carve-outs. Key-file protection never asks it.
+    pub fn solana(&self) -> bool {
+        self.runtime.solana
     }
 
     /// The SessionStart notice listing [`Policy::ignored_overrides`]; `None` when there are

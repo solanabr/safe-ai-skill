@@ -302,6 +302,7 @@ mod tests {
             user_source: TierSource::Base,
             env_read: EnvRead::Tier,
             notes: Vec::new(),
+            solana: None,
         };
         let mut ctx = TierContext {
             sandbox: SandboxState::Off,
