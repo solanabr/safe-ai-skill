@@ -215,20 +215,9 @@ impl Session<'_> {
         self.source("startup")
     }
 
-    /// The first start in a project at `tier`. At Relaxed the sandbox comes only when the user asks
-    /// for it, here with the plugin option at `on`.
-    fn first(&self, tier: Tier) -> Value {
-        match tier {
-            Tier::Relaxed => Session {
-                w: self.w,
-                dir: self.dir.clone(),
-                id: self.id.clone(),
-                env: self.env.clone(),
-            }
-            .env(sync::OPTION_ENV, "on")
-            .start(),
-            _ => self.start(),
-        }
+    /// The first start in a project at `tier`: at every tier but Off it turns the sandbox on.
+    fn first(&self, _tier: Tier) -> Value {
+        self.start()
     }
 
     fn changed(&self, file: &Path) -> Value {
@@ -943,7 +932,15 @@ fn every_change_of_the_block_makes_them_and_nothing_else_does() {
         std::fs::remove_dir_all(&go).unwrap();
     };
 
-    s.start();
+    let first = w.dir("first");
+    w.session(&first).env("PATH", &path).start();
+    made("the first session");
+
+    // With the option at `off` the session start writes no block.
+    w.session(&p)
+        .env("PATH", &path)
+        .env(sync::OPTION_ENV, "off")
+        .start();
     cli(&["show"]);
     cli(&["check"]);
     cli(&["apply", "relaxed", "--project", "--dry-run"]);
@@ -1101,12 +1098,7 @@ fn a_lowering_that_could_not_be_written_is_still_to_do() {
         let fresh = w.managed("fresh", to);
         let masked =
             |dir: &Path| settings(&text(&local(dir)).replace(&*dir.to_string_lossy(), "<root>"));
-        let mut want = masked(&fresh);
-        if to == Tier::Relaxed {
-            // A lower tier the kit asked for is no word of the user's to have the sandbox on.
-            want["sandbox"].as_object_mut().unwrap().remove("enabled");
-        }
-        assert_eq!(masked(&p), want, "{from:?} to {to:?}");
+        assert_eq!(masked(&p), masked(&fresh), "{from:?} to {to:?}");
     }
 }
 
@@ -1224,19 +1216,19 @@ fn a_block_is_taken_over_only_where_the_user_wants_one() {
     for tier in ON {
         let w = World::new("lookalike");
         let donor = w.managed("donor", tier);
-        for option in ["ask", "off"] {
-            // A repository without the kit that ships such a file.
+        // A repository without the kit that ships such a file.
+        let p = w.dir("proj-off");
+        put(&local(&p), &text(&local(&donor)));
+        let before = text(&local(&p));
+        w.session(&p).env(sync::OPTION_ENV, "off").start();
+        assert_eq!(text(&local(&p)), before, "{tier:?}");
+        assert_eq!(w.enforced(&p), "none", "{tier:?}");
+        for option in ["ask", "on"] {
             let p = w.dir(&format!("proj-{option}"));
             put(&local(&p), &text(&local(&donor)));
-            let before = text(&local(&p));
             w.session(&p).env(sync::OPTION_ENV, option).start();
-            assert_eq!(text(&local(&p)), before, "{tier:?}/{option}");
-            assert_eq!(w.enforced(&p), "none", "{tier:?}/{option}");
+            assert_eq!(w.enforced(&p), tier.label(), "{tier:?}/{option}");
         }
-        let p = w.dir("proj-on");
-        put(&local(&p), &text(&local(&donor)));
-        w.session(&p).env(sync::OPTION_ENV, "on").start();
-        assert_eq!(w.enforced(&p), tier.label(), "{tier:?}");
     }
 }
 
@@ -1406,12 +1398,7 @@ fn hooks_at_the_same_time_make_one_block_and_one_request() {
 #[test]
 fn a_settings_file_git_tracks_is_written_only_when_the_user_says_so() {
     for tier in ON {
-        // At Relaxed only the option at `on` would have it written.
-        let options: &[(&str, bool)] = match tier {
-            Tier::Relaxed => &[("on", false)],
-            _ => &[("ask", false), ("ask", true), ("on", false)],
-        };
-        for &(option, below) in options {
+        for (option, below) in [("ask", false), ("ask", true), ("on", false)] {
             let w = World::new("tracked");
             let root = w.dir("repo");
             repo(&root);
@@ -1972,9 +1959,8 @@ fn messages_say_what_is_so() {
         put(&local(&p), r#"{"sandbox":{"enabled":false}}"#);
         let out = w.session(&p).start();
         assert!(!message(&out).contains("turned on"), "{tier:?}: {out}");
-        assert_eq!(
+        assert!(
             message(&out).contains("`sandbox.enabled` is false"),
-            tier >= Tier::Medium,
             "{out}"
         );
 

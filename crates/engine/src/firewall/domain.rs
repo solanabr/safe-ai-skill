@@ -163,8 +163,9 @@ pub struct SandboxData {
     pub deny_read_at_relaxed: Vec<String>,
     /// Extra `sandbox.filesystem.denyWrite` paths.
     pub deny_write: Vec<(Tier, String)>,
-    /// `sandbox.network.deniedDomains` at every tier: hosts no command inside reaches.
-    pub deny_domains: Vec<String>,
+    /// `sandbox.network.deniedDomains`: hosts no command inside reaches. A record without a tier is
+    /// at every tier.
+    pub deny_domains: Vec<(Tier, String)>,
 }
 
 fn at(list: &[(Tier, String)], tier: Tier) -> Vec<&str> {
@@ -202,6 +203,11 @@ impl SandboxData {
     /// The extra write denies at `tier`.
     pub fn deny_write_at(&self, tier: Tier) -> Vec<&str> {
         at(&self.deny_write, tier)
+    }
+
+    /// The hosts closed inside at `tier`.
+    pub fn deny_domains_at(&self, tier: Tier) -> Vec<&str> {
+        at(&self.deny_domains, tier)
     }
 
     /// High's read-fence entries: each root plain and as `/**`.
@@ -322,9 +328,13 @@ pub fn parse(text: &str) -> Result<SandboxData, LineError> {
             continue;
         }
         if sec == Section::DenyDomains {
-            check_host(line.strip_prefix("*.").unwrap_or(line))
+            let (tier, host) = match line.split_once(' ') {
+                Some((word, host)) => (tier_named(word, n)?, host.trim()),
+                None => (Tier::Relaxed, line),
+            };
+            check_host(host.strip_prefix("*.").unwrap_or(host))
                 .map_err(|kind| LineError { line: n, kind })?;
-            push_unique(&mut data.deny_domains, &line.to_string());
+            push_unique(&mut data.deny_domains, &(tier, host.to_string()));
             continue;
         }
         if sec == Section::ExcludeAtRelaxed {
@@ -341,17 +351,7 @@ pub fn parse(text: &str) -> Result<SandboxData, LineError> {
             line: n,
             kind: "a record without a value",
         })?;
-        let tier = match tier_word {
-            "relaxed" => Tier::Relaxed,
-            "medium" => Tier::Medium,
-            "high" => Tier::High,
-            _ => {
-                return Err(LineError {
-                    line: n,
-                    kind: "an unknown tier",
-                })
-            }
-        };
+        let tier = tier_named(tier_word, n)?;
         let value = value.trim().to_string();
         let checked = match sec {
             Section::ExcludeCommands => check_command(&value),
@@ -374,6 +374,19 @@ pub fn parse(text: &str) -> Result<SandboxData, LineError> {
         }
     }
     Ok(data)
+}
+
+/// The tier a record of line `n` names first.
+fn tier_named(word: &str, n: usize) -> Result<Tier, LineError> {
+    match word {
+        "relaxed" => Ok(Tier::Relaxed),
+        "medium" => Ok(Tier::Medium),
+        "high" => Ok(Tier::High),
+        _ => Err(LineError {
+            line: n,
+            kind: "an unknown tier",
+        }),
+    }
 }
 
 /// A host by its name, in lower case: no wildcard, port, scheme or address, and no bare `localhost`.
@@ -856,14 +869,31 @@ mod tests {
         assert_eq!(b.deny_read_at_relaxed, ["~/.config/solana/id.json"]);
         assert!(b.exclude_commands_at(Tier::Off).is_empty());
         assert!(b.allow_domains.is_empty());
+        // Mainnet's RPC hosts are closed at every tier; the test clusters' are open at Relaxed.
+        for host in [
+            "api.mainnet-beta.solana.com",
+            "solana-mainnet.g.alchemy.com",
+            "*.solana-mainnet.quiknode.pro",
+            "*.helius-rpc.com",
+        ] {
+            for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+                assert!(b.deny_domains_at(tier).contains(&host), "{host} {tier:?}");
+            }
+        }
         for host in [
             "api.devnet.solana.com",
             "api.testnet.solana.com",
-            "api.mainnet-beta.solana.com",
-            "*.helius-rpc.com",
+            "*.solana-devnet.quiknode.pro",
+            "*.solana-testnet.quiknode.pro",
+            "solana-devnet.core.chainstack.com",
+            "solana-devnet.drpc.org",
+            "solana-devnet.g.alchemy.com",
         ] {
-            assert!(b.deny_domains.iter().any(|h| h == host), "{host}");
+            assert!(!b.deny_domains_at(Tier::Relaxed).contains(&host), "{host}");
+            assert!(b.deny_domains_at(Tier::Medium).contains(&host), "{host}");
+            assert!(b.deny_domains_at(Tier::High).contains(&host), "{host}");
         }
+        assert!(b.deny_domains_at(Tier::Off).is_empty());
         assert!(b.exclude_at_relaxed.contains(&"solana *".to_string()));
         assert!(b.exclude_at_relaxed.contains(&"spl-token *".to_string()));
         assert!(b
@@ -975,19 +1005,48 @@ mod tests {
         ] {
             assert!(read(host).is_err(), "{host}");
         }
+        for line in [
+            "low rpc.example.org",
+            "medium x.org:443",
+            "medium *",
+            "relaxed",
+        ] {
+            assert!(read(line).is_err(), "{line}");
+        }
         let pack = PackData {
             id: "kit".into(),
-            data: read("*.example-rpc.com\nrpc.example.org\n").unwrap(),
+            data: read("*.example-rpc.com\nrpc.example.org\nmedium *.test-rpc.example.org\n")
+                .unwrap(),
         };
         let (data, notes) = accept(builtin(), &[pack]);
         assert!(notes.is_empty(), "{notes:?}");
         for host in [
-            "api.devnet.solana.com",
+            "api.mainnet-beta.solana.com",
             "*.example-rpc.com",
             "rpc.example.org",
         ] {
-            assert!(data.deny_domains.iter().any(|h| h == host), "{host}");
+            assert!(
+                data.deny_domains_at(Tier::Relaxed).contains(&host),
+                "{host}"
+            );
         }
+        // A host with a tier is closed from that tier on.
+        for host in ["api.devnet.solana.com", "*.test-rpc.example.org"] {
+            assert!(
+                !data.deny_domains_at(Tier::Relaxed).contains(&host),
+                "{host}"
+            );
+            assert!(data.deny_domains_at(Tier::Medium).contains(&host), "{host}");
+        }
+        // A pack that closes a host at every tier closes it at Relaxed, whatever the baseline says.
+        let pack = PackData {
+            id: "kit".into(),
+            data: read("api.devnet.solana.com\n").unwrap(),
+        };
+        let (data, _) = accept(builtin(), &[pack]);
+        assert!(data
+            .deny_domains_at(Tier::Relaxed)
+            .contains(&"api.devnet.solana.com"));
     }
 
     #[test]

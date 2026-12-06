@@ -17,6 +17,7 @@ use super::line::Place;
 use crate::context;
 use crate::firewall::domain;
 use crate::gates::exfil;
+use crate::policy::tier::Tier;
 
 /// What avm 1.x prints when it could not make the version the active one, and stops: "Failed to activate Solana 3.1.9
 /// with `agave-install`". In lowercase, as [`super::failure`] compares.
@@ -34,9 +35,10 @@ pub(super) const WENT_ON: &[&str] = &[
 const UNREACHED: &str = "error sending request for url (";
 
 /// Whether `output` (in lowercase) shows a request that didn't reach one of the RPC hosts the Solana data closes
-/// inside. A host it leaves open, such as a local validator, may be down instead.
+/// inside. A host it leaves open, such as a local validator, may be down instead. The commands that print it run
+/// inside from Medium on, where every one of them is closed.
 pub(super) fn names_a_closed_host(output: &str) -> bool {
-    let closed = &domain::builtin().deny_domains;
+    let closed = domain::builtin().deny_domains_at(Tier::High);
     output.match_indices(UNREACHED).any(|(at, _)| {
         let url = &output[at + UNREACHED.len()..];
         let rest = url.split_once("://").map_or(url, |(_, rest)| rest);

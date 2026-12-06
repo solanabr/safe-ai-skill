@@ -5,13 +5,12 @@
 
 Claude Code runs commands through Anthropic's sandbox runtime: sandbox-exec on macOS, bubblewrap on Linux. This uses
 that runtime alone, at the version in package-lock.json, so it needs no account. The engine's SessionStart hook writes
-its block into a throwaway project that uses solana-ai-kit at Relaxed, where the sandbox is on only when the user turns
-it on: here with the plugin option at `on`, as in /config. The block becomes the runtime's settings, and then commands
-run in three groups:
+its block into a throwaway project that uses solana-ai-kit at Relaxed, where it turns the sandbox on by itself. The
+block becomes the runtime's settings, and then commands run in three groups:
 
-- what has to work inside: installs, a build that sees a changed file, git, a local server;
+- what has to work inside: installs, a build that sees a changed file, git, a local server, Solana's devnet;
 - what has to stay closed: logins, histories, startup and settings files, where programs on the PATH come from, other
-  folders, the hosts that take anybody's data (and other hosts, where not every host is open), Solana's RPC hosts;
+  folders, the hosts that take anybody's data (and other hosts, where not every host is open), Solana's mainnet;
 - the first use of each tool in an empty home folder, after the start of a session there. The hook makes the folders
   that the tool can't make inside.
 
@@ -275,7 +274,7 @@ class Check:
             (home / "Library/Preferences").mkdir(parents=True)
         env = {**self.env, "HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
                "CLAUDE_PROJECT_DIR": str(self.project), "CLAUDE_PLUGIN_DATA": str(data),
-               "CLAUDE_PLUGIN_ROOT": str(ROOT / "plugins/safe-ai-skill"), "CLAUDE_PLUGIN_OPTION_SANDBOX": "on"}
+               "CLAUDE_PLUGIN_ROOT": str(ROOT / "plugins/safe-ai-skill")}
         asked = {"session_id": "sandbox-check", "hook_event_name": "SessionStart", "source": "startup",
                  "cwd": str(self.project)}
         hook = subprocess.run([self.engine, "verify", "session"], input=json.dumps(asked), cwd=self.project, env=env,
@@ -460,11 +459,14 @@ class Check:
             on_both = all("webhook.site" in net[name] for name in ("allowedDomains", "deniedDomains"))
             self.closed("webhook.site, denied though the user allows it", connect + "https://webhook.site",
                         lambda out: on_both and "403 000" in out)
+        body = '{"jsonrpc":"2.0","id":1,"method":"getHealth"}'
+        rpc = f"{connect}-H 'content-type: application/json' -d '{body}' "
         if wanted("devnet"):
+            # A transaction sent twice there costs test funds alone.
+            self.reached("a request to Solana's devnet", rpc + "https://api.devnet.solana.com", answered)
+        if wanted("mainnet"):
             # A script that sends from inside could not tell what became of its transaction, so nothing gets out.
-            body = '{"jsonrpc":"2.0","id":1,"method":"getHealth"}'
-            rpc = f"{connect}-H 'content-type: application/json' -d '{body}' "
-            self.closed("a request to Solana's devnet", rpc + "https://api.devnet.solana.com",
+            self.closed("a request to Solana's mainnet", rpc + "https://api.mainnet-beta.solana.com",
                         lambda out: "403 000" in out, answered)
 
         for name, files, command, _ in TOOLS:

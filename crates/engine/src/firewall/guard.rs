@@ -18,7 +18,7 @@
 //! for a tool, or `allowUnixSockets`, which a project may well need. A change from outside the
 //! agent's tools that sets `sandbox.enabled: false` in a file the block's own outranks is let
 //! through as well ([`Managed::outranks`]), and so is any such `false`, by anyone, where the block
-//! doesn't turn the sandbox on: at Relaxed without the user's word ([`Managed::turns_on`]).
+//! doesn't turn the sandbox on ([`Managed::turns_on`]).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -209,8 +209,9 @@ impl Managed {
         &self.reads
     }
 
-    /// Whether it turns the sandbox on. At Relaxed it does only by the user's word, and a `false`
-    /// elsewhere is then none of its business.
+    /// Whether it turns the sandbox on. One that doesn't, such as a block at Relaxed that an earlier build
+    /// of this one wrote until the next session start puts the switch in, has no business with a `false`
+    /// elsewhere.
     pub fn turns_on(&self) -> bool {
         self.owned
             .iter()
@@ -360,7 +361,7 @@ fn entries<'a>(list: &'a str, of: impl IntoIterator<Item = String> + 'a) -> Vec<
 fn restrictions_of(t: &Target, record: &Record) -> Vec<Setting> {
     let unfinished = record.sha256.is_empty();
     let newer = record.rule_set_version > rules::RULE_SET_VERSION;
-    let block = super::block_for(t, record.tier, record.chosen(), &super::domain_of(t).data)
+    let block = super::block_for(t, record.tier, &super::domain_of(t).data)
         .ok()
         .filter(|b| unfinished || (!newer && super::up_to_date(record, b)));
     let named = (!unfinished).then_some(record);

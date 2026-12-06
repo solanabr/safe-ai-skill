@@ -112,12 +112,13 @@ def reset_stub(s):
 # Check 8 ------------------------------------------------------------------------------------
 
 def first_start(c, o):
-    """A plain project's first session start: one line offers the user the sandbox, where the data
-    dir is trusted and the OS has one; nothing else, and nothing for the model."""
+    """A plain project's first session start: where the data dir is trusted and the OS has a
+    sandbox, the hooks turn it on and say so to the user and the model; elsewhere nothing."""
     text = o.user_text().strip()
-    offered = c.trusted and sys.platform in ("darwin", "linux")
-    offer = "safe-ai-skill firewall apply" in text and "\n" not in text
-    return not o.model and (offer if offered else not text)
+    if not (c.trusted and sys.platform in ("darwin", "linux")):
+        return not text and not o.model
+    said = "turned on Claude Code's sandbox"
+    return said in text and said in o.model_text()
 
 
 def check8(c):

@@ -676,7 +676,7 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
 
     let i = idx("sandbox.network.deniedDomains");
     push_all(&mut lists[i].1, domains);
-    push_all(&mut lists[i].1, &domain.deny_domains);
+    push_all(&mut lists[i].1, &domain.deny_domains_at(tier));
 
     let i = idx("sandbox.filesystem.denyWrite");
     push_all(&mut lists[i].1, &protected_paths().collect::<Vec<_>>());
@@ -1184,14 +1184,17 @@ mod tests {
             ] {
                 assert!(has(HOSTS, host), "{host}");
             }
-            // A script that sends from inside can't be sure what became of it, and none of the plugin's gates reads it.
+            // A script that sends from inside can't be sure what became of it, and none of the plugin's gates reads it:
+            // mainnet stays closed, and from Medium on the test clusters too.
             assert!(!relaxed.list(HOSTS).iter().any(|h| h.contains("solana")));
             for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
                 let denied = plan(tier, D, &m)
                     .list("sandbox.network.deniedDomains")
                     .to_vec();
-                for host in ["api.devnet.solana.com", "api.mainnet-beta.solana.com"] {
-                    assert!(denied.iter().any(|h| h == host), "{host} at {tier:?}");
+                let is_denied = |host: &str| denied.iter().any(|h| h == host);
+                assert!(is_denied("api.mainnet-beta.solana.com"), "{tier:?}");
+                for host in ["api.devnet.solana.com", "api.testnet.solana.com"] {
+                    assert_eq!(is_denied(host), tier >= Tier::Medium, "{host} at {tier:?}");
                 }
                 // Claude Code refuses a denied host also where every host is open.
                 assert!(denied.iter().any(|h| h == D[0]), "{tier:?}");
