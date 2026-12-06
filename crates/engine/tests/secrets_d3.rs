@@ -408,7 +408,9 @@ fn repo_can_remove_schema_from_the_allow_list() {
 // Grep / Glob / MCP
 // ---------------------------------------------------------------------------------------
 
-const EXCLUSION_HEAD: &str = "!{**/.[eE][nN][vV],**/.[eE][nN][vV].*";
+/// `.env`, then the `.env.*` rule narrowed around the readable templates (a capital in the
+/// prefix first).
+const EXCLUSION_HEAD: &str = "!{**/.[eE][nN][vV],**/.[E][nN][vV].*,";
 
 #[test]
 fn grep_on_a_secret_file_or_secret_glob_denies() {
@@ -781,7 +783,7 @@ fn redact_patterns_still_apply_and_clean_output_is_silent() {
     let sb = Sandbox::new();
     let run = sb.redact(
         "Bash",
-        json!({ "stdout": format!("k = {}", keypair_json()), "stderr": "" }),
+        json!({ "stdout": format!("keypair = {}", keypair_json()), "stderr": "" }),
     );
     let out = updated(&run);
     assert!(

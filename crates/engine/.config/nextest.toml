@@ -14,3 +14,14 @@ rules-perf-serial = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = "binary(rules_perf)"
 test-group = "rules-perf-serial"
+
+# macOS in CI's quick run (a PR into a branch other than main). It leaves out the verdict matrices
+# and corpora that read commands the same way on every system and that Linux runs in the same run.
+# The full run (a PR into main) runs everything.
+[profile.pr-mac]
+default-filter = """
+not (
+    binary(tiers_matrix) | binary(tiers_onchain) | binary(headless_corpus) | binary(compound_pipes)
+    | binary(env_key_headers) | binary(handed_scripts) | binary(carried_commands)
+)
+"""

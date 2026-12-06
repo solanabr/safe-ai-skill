@@ -40,6 +40,9 @@ pub struct Inputs<'a> {
     pub migrated: &'a [String],
     /// What the settings files declare about the sandbox.
     pub sandbox: Declared,
+    /// Whether the user turned it off where safe-ai-skill keeps it up ([`crate::firewall::off_by_user`]),
+    /// which is said no more.
+    pub sandbox_off_by_user: bool,
     /// Epoch seconds.
     pub now: u64,
 }
@@ -82,7 +85,8 @@ pub fn loosenings(inputs: &Inputs<'_>) -> Option<String> {
             }
         }
         Loaded::Tampered => lines.push(
-            "tier.json failed authentication; ignored (the default tier applies)".to_string(),
+            "tier.json failed authentication; tier high applies until you choose a tier again"
+                .to_string(),
         ),
         Loaded::Missing => {}
     }
@@ -132,6 +136,7 @@ pub fn loosenings(inputs: &Inputs<'_>) -> Option<String> {
     lines.extend(inputs.migrated.iter().cloned());
 
     let sandbox_off = match inputs.sandbox {
+        _ if inputs.sandbox_off_by_user => false,
         Declared::On => false,
         Declared::ExplicitlyOff => true,
         Declared::Unset => !lines.is_empty(),
@@ -170,6 +175,7 @@ mod tests {
             spend: LedgerState::Valid,
             migrated,
             sandbox: Declared::Unset,
+            sandbox_off_by_user: false,
             now: 100,
         }
     }
@@ -266,7 +272,7 @@ mod tests {
         let text = loosenings(&i).unwrap();
         for needle in [
             "grants.json failed authentication",
-            "tier.json failed authentication",
+            "tier.json failed authentication; tier high applies",
             "spend.json failed authentication",
         ] {
             assert!(text.contains(needle), "{needle}: {text}");
@@ -301,6 +307,7 @@ mod tests {
             user_source: TierSource::Base,
             env_read: EnvRead::Tier,
             notes: Vec::new(),
+            solana: None,
         };
         let mut ctx = TierContext {
             sandbox: SandboxState::Off,
@@ -311,7 +318,7 @@ mod tests {
             line.starts_with("safe-ai-skill tier: relaxed (hooks only) (default); sandbox: off"),
             "{line}"
         );
-        assert!(line.contains("lists: contract 1.2.0 "), "{line}");
+        assert!(line.contains("lists: contract 1.2.1 "), "{line}");
         ctx.sandbox = SandboxState::On;
         assert!(tier_line(&resolution, &ctx).contains("tier: relaxed (default); sandbox: on"));
     }

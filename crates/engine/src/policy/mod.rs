@@ -5,9 +5,9 @@
 //! project override over the default — it may only tighten it, see [`ratchet`] — and FAILS
 //! CLOSED on any unrecoverable parse error.
 //!
-//! The strictness the user picked is a [`tier::Tier`]: [`load_runtime`] resolves it
-//! ([`tier::resolve`]) together with the sandbox state and the headless rule into
-//! [`Policy::runtime`], which gates read. The base policy names the base tier (`tier`, or the
+//! The strictness the user picked is a [`tier::Tier`]: [`load_runtime`] resolves it for the
+//! session's project ([`tier::resolve`]) together with the sandbox state and the headless rule
+//! into [`Policy::runtime`], which gates read. The base policy names the base tier (`tier`, or the
 //! legacy `active_profile` alias); a project's `tier`/`active_profile` and `secrets.env_read`
 //! are raise-only hints recorded here for the resolver. Hard guards are set by the gates
 //! themselves ([`crate::gate::GateMeta::hard_guard`]); no tier, grant or policy relaxes them.
@@ -21,6 +21,7 @@ use serde::Deserialize;
 use serde_yaml::Value as Yaml;
 
 mod ratchet;
+pub mod solana;
 pub mod tier;
 
 use ratchet::{apply_project_overlay, is_user_skills, PROJECT_POLICY, SCAN_DIRS_OUTSIDE};
@@ -102,6 +103,7 @@ supply_chain:
   verify_ext_submodules: true
   ext_dir: ".claude/skills/ext"
   exec_install_scripts: ask
+  drift: repin
   on_block: deny
 "#;
 
@@ -148,6 +150,10 @@ pub struct Policy {
     /// tighten the user's choice).
     #[serde(skip)]
     pub repo_env_read: Option<EnvRead>,
+    /// Whether the project overlay says `solana: on` ([`solana`]: it can only turn the Solana
+    /// rules on).
+    #[serde(skip)]
+    pub repo_solana: bool,
     /// The resolved tier, `env_read`, sandbox state and headless flag ([`load_runtime`]); the
     /// default (Relaxed, deny, sandbox unknown, interactive) until then.
     #[serde(skip)]
@@ -254,6 +260,11 @@ pub struct SupplyChainPolicy {
     /// Runtime gate for `curl … | sh/bash` installer execution: `allow` | `ask` | `deny`.
     #[serde(default = "default_exec_install_scripts")]
     pub exec_install_scripts: String,
+    /// What a pinned pack that changed to content scanning clean or with warnings gets at tiers
+    /// Off and Relaxed: `repin` (the default: the pin follows it, reported at SessionStart) or
+    /// `block` (denied until approved, as at Medium and High). Any other word blocks.
+    #[serde(default = "default_drift")]
+    pub drift: String,
     /// What a blocked skill pack gets: `deny` (enforced in place by the gates, the default) or
     /// `move` (also moved into `${DATA}/quarantine/`, origin recorded, never overwriting).
     #[serde(default = "default_on_block")]
@@ -305,6 +316,10 @@ fn default_exec_install_scripts() -> String {
 
 fn default_on_block() -> String {
     "deny".to_string()
+}
+
+fn default_drift() -> String {
+    "repin".to_string()
 }
 
 impl Default for NetworkPolicy {
@@ -383,6 +398,7 @@ impl Default for SupplyChainPolicy {
             verify_ext_submodules: true,
             ext_dir: default_ext_dir(),
             exec_install_scripts: default_exec_install_scripts(),
+            drift: default_drift(),
             on_block: default_on_block(),
         }
     }
@@ -463,16 +479,20 @@ impl Default for Policy {
             base_tier: Tier::Relaxed,
             repo_tier_hints: Vec::new(),
             repo_env_read: None,
+            repo_solana: false,
             runtime: TierContext::default(),
             project_scan_dirs: Vec::new(),
         }
     }
 }
 
-/// Load the policy for a session rooted at `cwd` and resolve its runtime tier context: the
-/// tier and `env_read` ([`tier::resolve`], against the project root of `cwd`), with `sandbox`
-/// and `headless` as given. Returns the policy (with [`Policy::runtime`] set) and the
-/// resolution, whose notes SessionStart and `status` print.
+/// Load the policy of the session's project ([`tier::session_root`], fixed for the session
+/// whatever the call's `cwd`) and resolve its runtime tier context: the tier and `env_read`
+/// ([`tier::resolve`]), with `sandbox` and `headless` as given. Where the call's `cwd` is in
+/// another project, or would use another overlay, that may only raise them
+/// ([`tier::OtherProject`]): no call gets less than its own directory gives it. Returns the
+/// policy (with [`Policy::runtime`] set) and the resolution, whose notes SessionStart and
+/// `status` print.
 pub fn load_runtime(
     cwd: &Path,
     dir: &DataDir,
@@ -480,17 +500,93 @@ pub fn load_runtime(
     sandbox: SandboxState,
     headless: bool,
 ) -> (Policy, tier::Resolution) {
-    let mut policy = Policy::load(cwd);
-    let root = tier::project_root(cwd);
-    let resolution = tier::resolve(&root, dir, &policy, env);
+    let session = tier::session_dir(cwd);
+    let root = tier::project_root(&session);
+    let overlay = overlay_dir(&session, &root);
+    let mut policy = Policy::load(&overlay);
+    crate::gates::credpaths::use_key_material_extra(&policy.secrets.key_material_extra_globs);
+    let here = tier::project_root(cwd);
+    let own_overlay = overlay_dir(cwd, &here);
+    let other = tier::OtherProject::read(
+        dir,
+        &root,
+        (here != root).then_some(here.as_path()),
+        (own_overlay != overlay).then_some(own_overlay.as_path()),
+    );
+    let mut resolution = tier::resolve(&root, dir, &policy, env, other);
+    // The Solana switch, for the session's project and for where the call stands: either may
+    // only turn it on.
+    let own_solana = own_overlay != overlay && project_overlay_solana(&own_overlay);
+    resolution.solana = solana::resolve(
+        &[root.as_path(), here.as_path()],
+        policy.repo_solana || own_solana,
+        env,
+    );
     policy.runtime = TierContext {
+        solana: resolution.solana.is_some(),
         tier: resolution.tier,
         source: resolution.source,
         env_read: resolution.env_read,
         sandbox,
         headless,
+        ci: crate::headless::in_ci(),
+        escapes: crate::headless::Escapes::from_env(&crate::headless::rule_env),
+        strict: headless && crate::headless::unproven(),
     };
     (policy, resolution)
+}
+
+/// The largest overlay read.
+const MAX_OVERLAY_BYTES: u64 = 256 * 1024;
+
+/// The dir whose overlay applies for a session or call in `start`, inside the project at
+/// `root`: `start` itself when it holds one, else `root`.
+pub(crate) fn overlay_dir(start: &Path, root: &Path) -> std::path::PathBuf {
+    let start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let path = start.join(".safe-ai-skill").join("policy.yaml");
+    if std::fs::symlink_metadata(path).is_ok() {
+        start
+    } else {
+        root.to_path_buf()
+    }
+}
+
+/// The overlay text in `dir`: `Ok(None)` without one, `Err(())` when the path holds anything
+/// but a regular UTF-8 file of at most [`MAX_OVERLAY_BYTES`]. A planted FIFO fails at once
+/// instead of hanging the hook.
+fn project_overlay(dir: &Path) -> Result<Option<String>, ()> {
+    use std::io::Read;
+    let file = match tier::open_regular(&dir.join(".safe-ai-skill").join("policy.yaml")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let mut text = String::new();
+    file.take(MAX_OVERLAY_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| ())?;
+    if text.len() as u64 > MAX_OVERLAY_BYTES {
+        return Err(());
+    }
+    Ok(Some(text))
+}
+
+/// The tier inputs of the overlay in `dir` alone: its raise-only tier hints and its
+/// `secrets.env_read` ([`tier::OtherProject`]).
+fn project_overlay_tier_inputs(dir: &Path) -> (Vec<RawHint>, Option<EnvRead>) {
+    project_overlay(dir)
+        .ok()
+        .flatten()
+        .map(|text| ratchet::overlay_tier_inputs(&text))
+        .unwrap_or_default()
+}
+
+/// Whether the overlay in `dir` says `solana: on`.
+fn project_overlay_solana(dir: &Path) -> bool {
+    project_overlay(dir)
+        .ok()
+        .flatten()
+        .is_some_and(|text| solana::on_in_text(&text))
 }
 
 /// The base policy alone (the plugin's default policy file, else the embedded one), with no
@@ -501,21 +597,28 @@ pub fn base() -> Policy {
 }
 
 impl Policy {
-    /// Load the base policy for a project.
+    /// Load the base policy with the overlay in `dir` (the session's: [`load_runtime`]).
     ///
     /// Order: parse `${CLAUDE_PLUGIN_ROOT}/policy/default.policy.yaml` if present, else the
-    /// embedded [`DEFAULT_POLICY_YAML`]; then ratchet `<cwd>/.safe-ai-skill/policy.yaml` over
-    /// it, which may only tighten it. An unparsable base → [`Policy::fail_closed`] (every
-    /// soft gate becomes `ask`). Scan dirs the project added are kept only when they resolve,
-    /// on disk, to a directory strictly inside `cwd`. The tier is resolved separately
-    /// ([`load_runtime`]).
-    pub fn load(cwd: &Path) -> Policy {
+    /// embedded [`DEFAULT_POLICY_YAML`]; then ratchet `<dir>/.safe-ai-skill/policy.yaml` over
+    /// it, which may only tighten it (anything there but a regular UTF-8 file of at most 256 KiB
+    /// is ignored with a note). An unparsable base → [`Policy::fail_closed`] (every soft gate
+    /// becomes `ask`). Scan dirs the project added are kept only when they resolve, on disk, to
+    /// a directory strictly inside `dir`. The tier is resolved separately ([`load_runtime`]).
+    pub fn load(dir: &Path) -> Policy {
         let base_src = plugin_default_src().unwrap_or_else(|| DEFAULT_POLICY_YAML.to_string());
-        let project_src =
-            std::fs::read_to_string(cwd.join(".safe-ai-skill").join("policy.yaml")).ok();
-        let mut policy = Policy::from_sources(&base_src, project_src.as_deref());
+        let (overlay, unusable) = match project_overlay(dir) {
+            Ok(text) => (text, false),
+            Err(()) => (None, true),
+        };
+        let mut policy = Policy::from_sources(&base_src, overlay.as_deref());
+        if unusable {
+            policy.ignored_overrides.push(format!(
+                "{PROJECT_POLICY}: not a regular UTF-8 file of at most 256 KiB; ignored"
+            ));
+        }
         let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
-        policy.confine_project_dirs(cwd, home.as_deref().map(Path::new));
+        policy.confine_project_dirs(dir, home.as_deref().map(Path::new));
         policy
     }
 
@@ -623,6 +726,7 @@ impl Policy {
             base_tier: Tier::Relaxed,
             repo_tier_hints: Vec::new(),
             repo_env_read: None,
+            repo_solana: false,
             runtime: TierContext::default(),
             project_scan_dirs: Vec::new(),
         }
@@ -638,6 +742,13 @@ impl Policy {
     /// The effective tier ([`Policy::runtime`]).
     pub fn tier(&self) -> Tier {
         self.runtime.tier
+    }
+
+    /// Whether the Solana rules run ([`solana`], resolved into [`Policy::runtime`]): the
+    /// on-chain gates, the Solana CLI and Anchor handling, the MCP value-moving checks and the
+    /// Solana sandbox carve-outs. Key-file protection never asks it.
+    pub fn solana(&self) -> bool {
+        self.runtime.solana
     }
 
     /// The SessionStart notice listing [`Policy::ignored_overrides`]; `None` when there are
@@ -824,6 +935,7 @@ mod tests {
             embedded.supply_chain.exec_install_scripts
         );
         assert_eq!(disk.supply_chain.on_block, embedded.supply_chain.on_block);
+        assert_eq!(disk.supply_chain.drift, embedded.supply_chain.drift);
         assert_eq!(
             disk.secrets.key_material_extra_globs,
             embedded.secrets.key_material_extra_globs
@@ -942,6 +1054,30 @@ mod tests {
         let p = Policy::load(&dir);
         assert_eq!(p.spend.per_tx_sol_max, 0.1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn another_projects_overlay_gives_only_its_tier_inputs() {
+        let dir = std::env::temp_dir().join(format!("safe_ai_skill_other_{}", std::process::id()));
+        let cfg = dir.join(".safe-ai-skill");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(
+            cfg.join("policy.yaml"),
+            "tier: high\nactive_profile: nonsense\nsecrets:\n  env_read: deny\nspend:\n  \
+             per_tx_sol_max: 0.1\n",
+        )
+        .unwrap();
+        let (hints, env_read) = project_overlay_tier_inputs(&dir);
+        let hints: Vec<_> = hints.iter().map(|h| (h.field, h.tier)).collect();
+        assert_eq!(
+            hints,
+            [("tier", Some(Tier::High)), ("active_profile", None)]
+        );
+        assert_eq!(env_read, Some(EnvRead::Deny));
+        fs::write(cfg.join("policy.yaml"), "- not a mapping\n").unwrap();
+        assert!(project_overlay_tier_inputs(&dir).0.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+        assert!(project_overlay_tier_inputs(&dir).0.is_empty());
     }
 
     #[test]

@@ -366,15 +366,29 @@ pub fn atomic_replace(target: &Path, bytes: &[u8], mode: u32) -> io::Result<()> 
 
 /// Write `bytes` to a new file `target` atomically, never replacing an existing one: the
 /// content goes to a synced temp file that is then hard-linked into place (`link` fails when
-/// `target` exists, symlinks included). Fails with `AlreadyExists` in that case.
+/// `target` exists, symlinks included). Fails with `AlreadyExists` in that case. On a filesystem
+/// without hard links (FAT, some network mounts; Linux says "not permitted" there) it is renamed into
+/// place when nothing is there.
 pub fn create_new_atomic(target: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let dir = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
     };
     let (tmp, file) = create_temp(&dir)?;
-    let result =
-        fill(file, bytes, mode, &mut |_| Ok(())).and_then(|()| fs::hard_link(&tmp, target));
+    let result = fill(file, bytes, mode, &mut |_| Ok(())).and_then(|()| {
+        fs::hard_link(&tmp, target).or_else(|e| match fs::symlink_metadata(target) {
+            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            Err(_)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                fs::rename(&tmp, target)
+            }
+            Err(_) => Err(e),
+        })
+    });
     let _ = fs::remove_file(&tmp);
     result?;
     sync_dir(&dir);
@@ -420,6 +434,34 @@ fn fill(
     file.sync_all()
 }
 
+/// The name every temp file starts with.
+const TEMP_PREFIX: &str = ".env.safe-ai-skill-";
+
+/// Seconds after which a temp file is nobody's any more.
+const TEMP_STALE_SECS: u64 = 60;
+
+/// Remove what a killed process left in `dir`: a temp file holds the text of the file it was to
+/// replace.
+pub(crate) fn sweep_temp(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(TEMP_PREFIX) || !name.ends_with(".tmp") {
+            continue;
+        }
+        let stale = entry.metadata().is_ok_and(|m| {
+            m.is_file()
+                && m.modified()
+                    .ok()
+                    .and_then(|at| at.elapsed().ok())
+                    .is_some_and(|age| age.as_secs() > TEMP_STALE_SECS)
+        });
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Create a fresh temp file (`O_EXCL`, 0600) in `dir`. Its `.env.` name keeps it env-class, so
 /// the read gate covers it for the instant it exists.
 fn create_temp(dir: &Path) -> io::Result<(PathBuf, File)> {
@@ -431,7 +473,7 @@ fn create_temp(dir: &Path) -> io::Result<(PathBuf, File)> {
     for _ in 0..8 {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!(
-            ".env.safe-ai-skill-{}-{nanos}-{n}.tmp",
+            "{TEMP_PREFIX}{}-{nanos}-{n}.tmp",
             std::process::id()
         ));
         let mut options = OpenOptions::new();
@@ -830,6 +872,29 @@ mod tests {
         }
         atomic_replace(&dir.join("fresh.env"), b"x", 0o600).unwrap();
         assert_eq!(names(&dir), [".env.local", "fresh.env"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_a_killed_process_left_is_swept() {
+        let dir = scratch("sweep");
+        let old = dir.join(".env.safe-ai-skill-1-2-3.tmp");
+        let new = dir.join(".env.safe-ai-skill-4-5-6.tmp");
+        let mine = dir.join(".env.local");
+        for file in [&old, &new, &mine] {
+            fs::write(file, "A=1\n").unwrap();
+        }
+        let long_ago = SystemTime::now() - std::time::Duration::from_secs(3600);
+        for file in [&old, &mine] {
+            File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
+        sweep_temp(&dir);
+        assert!(!old.exists() && new.exists() && mine.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

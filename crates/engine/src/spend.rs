@@ -256,6 +256,58 @@ pub fn record_and_check(plugin_data: &Path, sol_amount: f64, policy: &Policy) ->
     decision
 }
 
+/// The wrapped-SOL mints of the two token programs: their token units are SOL.
+pub const WSOL_MINTS: [&str; 2] = [
+    "So11111111111111111111111111111111111111112",
+    "9pan9bMn5HatX4EJdBwg9VgCa7Uz5HL8N1m5D3NdXejP",
+];
+
+/// What a call an escape could let through spends, as far as it can be read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SolMove {
+    /// Nothing the SOL caps cover: a transfer of another token, a deploy, an authority change.
+    None,
+    /// This much SOL.
+    Sol(f64),
+    /// SOL nobody can read: the whole balance, a withdrawal, a pre-built transaction, a call with
+    /// no SOL amount.
+    Unknown,
+}
+
+/// Whether an escape may let `spend` through a headless run: an escape lifts no cap, so a SOL
+/// amount must be readable and within all of them.
+pub fn escape_fits_caps(spend: SolMove, plugin_data: &Path, policy: &Policy) -> bool {
+    let SolMove::Sol(sol) = spend else {
+        return spend == SolMove::None;
+    };
+    matches!(
+        check(sol, &SpendLedger::load(plugin_data), policy),
+        Decision::Allow | Decision::Defer
+    )
+}
+
+/// Lock file for the ledger's read-check-write.
+const SPEND_LOCK: &str = "spend.lock";
+
+/// Debit `sol` for a value move an escape lets through a headless run, if it still fits the caps.
+/// The ledger is read, checked and saved under one lock, so parallel calls cannot spend the same
+/// room. `Err` says why the call must not run, a ledger that cannot be locked or saved included.
+pub fn debit_escaped(plugin_data: &Path, sol: f64, policy: &Policy) -> Result<(), String> {
+    let _lock = statefile::FileLock::acquire(plugin_data, SPEND_LOCK)
+        .map_err(|e| format!("The spend ledger could not be locked ({e})"))?;
+    let mut ledger = SpendLedger::load(plugin_data);
+    match check(sol, &ledger, policy) {
+        Decision::Allow | Decision::Defer => {}
+        Decision::Ask { reason } | Decision::Deny { reason } => {
+            return Err(reason.trim_end_matches(" — approve to proceed").to_string());
+        }
+    }
+    ledger.add(sol);
+    ledger
+        .save(plugin_data)
+        .map_err(|e| format!("The spend ledger could not be saved ({e})"))
+}
+
 /// Commit a SOL spend to today's ledger WITHOUT re-deciding (load → add → save).
 ///
 /// `main.rs` calls this exactly once, after the *final* (post-relaxation) decision for a
@@ -264,6 +316,8 @@ pub fn record_and_check(plugin_data: &Path, sol_amount: f64, policy: &Policy) ->
 /// decision nor double-counts. A persist failure is swallowed (best-effort) so a disk error
 /// can never escalate an allowed action into a block.
 pub fn commit(plugin_data: &Path, sol_amount: f64) {
+    // Best effort too: without the lock, a concurrent debit could be lost.
+    let _lock = statefile::FileLock::acquire(plugin_data, SPEND_LOCK).ok();
     let mut ledger = SpendLedger::load(plugin_data);
     ledger.add(sol_amount);
     let _ = ledger.save(plugin_data);
@@ -356,6 +410,22 @@ mod tests {
         p.spend.hard_tx_sol_max = hard_tx;
         p.spend.daily_sol_max = daily;
         p
+    }
+
+    #[test]
+    fn an_escape_fits_the_caps_or_does_not_pass() {
+        let dir = temp_dir("escape");
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = policy_with_caps(1.0, 10.0, 5.0);
+        let fits = |spend| escape_fits_caps(spend, &dir, &policy);
+        assert!(fits(SolMove::Sol(0.5)) && fits(SolMove::None));
+        // Over the per-transaction cap, over the hard cap, or no readable amount.
+        assert!(!fits(SolMove::Sol(2.0)) && !fits(SolMove::Sol(20.0)) && !fits(SolMove::Unknown));
+        // Wider caps of the user's own count; the hard cap holds whatever they are.
+        let policy = policy_with_caps(50.0, 10.0, 100.0);
+        assert!(escape_fits_caps(SolMove::Sol(9.0), &dir, &policy));
+        assert!(!escape_fits_caps(SolMove::Sol(11.0), &dir, &policy));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {

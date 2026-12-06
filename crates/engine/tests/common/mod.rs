@@ -17,13 +17,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use safe_ai_skill::policy::tier::{EnvRead, Tier};
 
+/// The env var that turns the Solana rules on ([`Invocation::solana`]).
+pub const SOLANA_ENV: &str = safe_ai_skill::policy::solana::ENV;
+
 /// Whether these tests (and the binary under test) were built with `--features test-hooks`,
 /// which honours the trusted-data-dir and sandbox overrides [`Invocation`] sets.
 pub const TEST_HOOKS: bool = cfg!(feature = "test-hooks");
 
-/// Env vars that make a session headless: cleared from every run unless
-/// [`Invocation::headless`] asks for it.
-const HEADLESS_VARS: [&str; 7] = [
+/// Env vars that decide headlessness, and its escapes: cleared from every run unless
+/// [`Invocation::headless`] or the test sets one.
+const HEADLESS_VARS: [&str; 16] = [
     "SAFE_AI_SKILL_HEADLESS",
     "KIT_FIREWALL_HEADLESS",
     "CI",
@@ -31,6 +34,15 @@ const HEADLESS_VARS: [&str; 7] = [
     "GITLAB_CI",
     "BUILDKITE",
     "JENKINS_URL",
+    "TEAMCITY_VERSION",
+    "CIRCLECI",
+    "BITBUCKET_BUILD_NUMBER",
+    "DRONE",
+    "CODEBUILD_BUILD_ID",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CONFIRM_MAINNET",
+    "CONFIRM_PUBLISH",
 ];
 
 /// The declared Claude Code sandbox for [`Invocation::sandbox`].
@@ -73,6 +85,18 @@ fn unique() -> String {
     format!("{}-{}-{}", std::process::id(), t, n)
 }
 
+/// The temp folder, on Windows by its long name: `%TEMP%` can hold a short one
+/// (`C:\Users\RUNNER~1\AppData\Local\Temp`), as Claude Code gives none.
+fn temp_base() -> PathBuf {
+    let base = std::env::temp_dir();
+    let long = match cfg!(windows) {
+        true => std::fs::canonicalize(&base).ok(),
+        false => None,
+    };
+    let long = long.and_then(|p| Some(PathBuf::from(p.to_str()?.strip_prefix(r"\\?\")?)));
+    long.unwrap_or(base)
+}
+
 /// A self-cleaning temporary directory under `$TMPDIR`.
 pub struct TempDir {
     path: PathBuf,
@@ -81,7 +105,7 @@ pub struct TempDir {
 impl TempDir {
     /// Create a fresh, empty temp dir tagged with `tag`.
     pub fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("safe-ai-skill-it-{tag}-{}", unique()));
+        let path = temp_base().join(format!("safe-ai-skill-it-{tag}-{}", unique()));
         std::fs::create_dir_all(&path).expect("create temp dir");
         TempDir { path }
     }
@@ -157,7 +181,10 @@ impl Run {
 ///   Linux without a system `bwrap`, `On` reads as unknown).
 /// - [`Invocation::kit_security`] writes `<cwd>/.claude/security.json` (requires `cwd`).
 /// - [`Invocation::headless`] sets `SAFE_AI_SKILL_HEADLESS=1`.
+/// - The Solana rules are on (`SAFE_AI_SKILL_SOLANA=on`), as every test written before the switch
+///   expects; [`Invocation::solana`]`(false)` runs with the switch off, the product default.
 pub struct Invocation<'a> {
+    program: Option<&'a Path>,
     args: Vec<String>,
     stdin: Option<String>,
     plugin_data: Option<&'a Path>,
@@ -169,12 +196,14 @@ pub struct Invocation<'a> {
     sandbox: Option<SandboxMode>,
     kit_security: Option<String>,
     headless: bool,
+    solana: bool,
 }
 
 impl<'a> Invocation<'a> {
     /// Start an invocation for subcommand `args` (e.g. `["gate-bash"]`).
     pub fn new(args: &[&str]) -> Self {
         Invocation {
+            program: None,
             args: args.iter().map(|s| s.to_string()).collect(),
             stdin: None,
             plugin_data: None,
@@ -186,7 +215,15 @@ impl<'a> Invocation<'a> {
             sandbox: None,
             kit_security: None,
             headless: false,
+            solana: true,
         }
+    }
+
+    /// Run with the Solana rules on (the default here) or off (the product default): sets or
+    /// clears `SAFE_AI_SKILL_SOLANA`.
+    pub fn solana(mut self, on: bool) -> Self {
+        self.solana = on;
+        self
     }
 
     /// Select `tier` as the user's choice (see the type docs).
@@ -282,6 +319,9 @@ impl<'a> Invocation<'a> {
         if self.headless {
             env.push(("SAFE_AI_SKILL_HEADLESS".into(), "1".into()));
         }
+        if self.solana {
+            env.push((SOLANA_ENV.into(), "on".into()));
+        }
         env
     }
 
@@ -316,9 +356,15 @@ impl<'a> Invocation<'a> {
         self
     }
 
+    /// Run `path`, a copy of the built binary placed elsewhere, instead of [`bin`].
+    pub fn program(mut self, path: &'a Path) -> Self {
+        self.program = Some(path);
+        self
+    }
+
     /// Run the binary and capture its output.
     pub fn run(self) -> Run {
-        let mut cmd = Command::new(bin());
+        let mut cmd = Command::new(self.program.unwrap_or(Path::new(bin())));
         cmd.args(&self.args);
         if let Some(dir) = self.cwd {
             cmd.current_dir(dir);
@@ -337,6 +383,22 @@ impl<'a> Invocation<'a> {
         }
         cmd.env_remove("ANCHOR_PROVIDER_URL");
         cmd.env_remove("SAFE_AI_SKILL_HOME");
+        // They move a tool's folder out of the fake home, where a session start makes it (CI sets some).
+        for var in [
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "GOPATH",
+            "BUN_INSTALL",
+            "PNPM_HOME",
+            "YARN_GLOBAL_FOLDER",
+            "npm_config_cache",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env_remove(SOLANA_ENV);
         // The CLI resolves the hooks' data dir from these and HOME: never the real one.
         cmd.env_remove("CLAUDE_PLUGIN_DATA");
         cmd.env_remove("CLAUDE_PROJECT_DIR");
@@ -416,11 +478,15 @@ pub fn without_windows_notice(stdout: &str) -> String {
             && text.contains(" (default); sandbox: ")
             && !text.contains('\n')
     };
-    let ctx = v["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .map(strip)
-        .unwrap_or_default();
-    let drop_tier = plain_default(&ctx);
+    // On unix the tier line leads what the sweep reports to the user or the model, which is before the notice;
+    // a tip comes after it, and alone.
+    let reported = |text: &serde_json::Value| {
+        let text = text.as_str().unwrap_or_default();
+        let report = text.split(WINDOWS_NOTICE).next().unwrap_or_default();
+        !plain_default(report.trim_end())
+    };
+    let drop_tier =
+        !reported(&v["hookSpecificOutput"]["additionalContext"]) && !reported(&v["systemMessage"]);
     let fields: [&[&str]; 2] = [
         &["hookSpecificOutput", "additionalContext"],
         &["systemMessage"],
@@ -491,4 +557,62 @@ pub fn decision_label(run: &Run) -> String {
     }
     permission_decision(&run.json())
         .unwrap_or_else(|| panic!("no permissionDecision in {}", run.stdout))
+}
+
+/// A home, a project (a git repository) and a data folder to judge Bash commands in.
+pub struct BashWorld {
+    pub home: TempDir,
+    pub proj: TempDir,
+    data: TempDir,
+}
+
+impl BashWorld {
+    pub fn new(tag: &str) -> Self {
+        let world = BashWorld {
+            home: TempDir::new(&format!("{tag}-home")),
+            proj: TempDir::new(&format!("{tag}-proj")),
+            data: TempDir::new(&format!("{tag}-data")),
+        };
+        std::fs::create_dir_all(world.proj.join(".git")).expect("create the repository");
+        world
+    }
+
+    /// The stricter decision of the two Bash hooks on `command`: `deny`, `ask`, `allow` or empty.
+    pub fn verdict(&self, tier: Tier, command: &str) -> String {
+        let input = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": self.proj.path(),
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+        });
+        let hook = |sub: &str| {
+            decision_label(
+                &Invocation::new(&[sub])
+                    .plugin_data(self.data.path())
+                    .home(self.home.path())
+                    .tier(tier)
+                    .stdin(input.to_string())
+                    .run(),
+            )
+        };
+        let decisions = [hook("gate-bash"), hook("gate-bash-secrets")];
+        ["deny", "ask", "allow"]
+            .into_iter()
+            .find(|d| decisions.iter().any(|got| got == d))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// Fails with every command whose decision at `tier` is not `want`.
+    pub fn expect<S: AsRef<str>>(&self, tier: Tier, want: &str, commands: &[S]) {
+        let wrong: Vec<String> = commands
+            .iter()
+            .map(AsRef::as_ref)
+            .filter_map(|command| {
+                let got = self.verdict(tier, command);
+                (got != want).then(|| format!("want {want:?}, got {got:?}: {command}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
 }

@@ -2,132 +2,132 @@
 {"id": "priv-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --privileged -it ubuntu bash"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "priv-medium", "tool": "Bash", "tool_input": {"command": "docker run --privileged -it ubuntu bash"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "priv-high", "tool": "Bash", "tool_input": {"command": "docker run --privileged -it ubuntu bash"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "priv-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --privileged -it ubuntu bash"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "priv-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --privileged -it ubuntu bash"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "priv-eq-off", "tool": "Bash", "tool_input": {"command": "docker run --privileged=true ubuntu"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "priv-eq-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --privileged=true ubuntu"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "priv-eq-medium", "tool": "Bash", "tool_input": {"command": "docker run --privileged=true ubuntu"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "priv-eq-high", "tool": "Bash", "tool_input": {"command": "docker run --privileged=true ubuntu"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "priv-eq-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --privileged=true ubuntu"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "priv-eq-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --privileged=true ubuntu"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "priv-podman-off", "tool": "Bash", "tool_input": {"command": "podman run --rm --privileged alpine sh"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "priv-podman-relaxed", "tool": "Bash", "tool_input": {"command": "podman run --rm --privileged alpine sh"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "priv-podman-medium", "tool": "Bash", "tool_input": {"command": "podman run --rm --privileged alpine sh"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "priv-podman-high", "tool": "Bash", "tool_input": {"command": "podman run --rm --privileged alpine sh"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "priv-podman-relaxed-hl", "tool": "Bash", "tool_input": {"command": "podman run --rm --privileged alpine sh"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "priv-podman-relaxed-hl", "tool": "Bash", "tool_input": {"command": "podman run --rm --privileged alpine sh"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "priv-nerdctl-off", "tool": "Bash", "tool_input": {"command": "nerdctl run --privileged alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "priv-nerdctl-relaxed", "tool": "Bash", "tool_input": {"command": "nerdctl run --privileged alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "priv-nerdctl-medium", "tool": "Bash", "tool_input": {"command": "nerdctl run --privileged alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "priv-nerdctl-high", "tool": "Bash", "tool_input": {"command": "nerdctl run --privileged alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "priv-nerdctl-relaxed-hl", "tool": "Bash", "tool_input": {"command": "nerdctl run --privileged alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "priv-nerdctl-relaxed-hl", "tool": "Bash", "tool_input": {"command": "nerdctl run --privileged alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "priv-create-off", "tool": "Bash", "tool_input": {"command": "docker create --privileged nginx"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "priv-create-relaxed", "tool": "Bash", "tool_input": {"command": "docker create --privileged nginx"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "priv-create-medium", "tool": "Bash", "tool_input": {"command": "docker create --privileged nginx"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "priv-create-high", "tool": "Bash", "tool_input": {"command": "docker create --privileged nginx"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "priv-create-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker create --privileged nginx"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "priv-create-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker create --privileged nginx"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "priv-container-run-off", "tool": "Bash", "tool_input": {"command": "docker container run --privileged nginx"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "priv-container-run-relaxed", "tool": "Bash", "tool_input": {"command": "docker container run --privileged nginx"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "priv-container-run-medium", "tool": "Bash", "tool_input": {"command": "docker container run --privileged nginx"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "priv-container-run-high", "tool": "Bash", "tool_input": {"command": "docker container run --privileged nginx"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "priv-container-run-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker container run --privileged nginx"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "priv-container-run-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker container run --privileged nginx"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "priv-exec-off", "tool": "Bash", "tool_input": {"command": "docker exec --privileged -it web sh"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "priv-exec-relaxed", "tool": "Bash", "tool_input": {"command": "docker exec --privileged -it web sh"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "priv-exec-medium", "tool": "Bash", "tool_input": {"command": "docker exec --privileged -it web sh"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "priv-exec-high", "tool": "Bash", "tool_input": {"command": "docker exec --privileged -it web sh"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "priv-exec-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker exec --privileged -it web sh"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "priv-exec-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker exec --privileged -it web sh"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "priv-sudo-off", "tool": "Bash", "tool_input": {"command": "sudo docker run --privileged alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "priv-sudo-relaxed", "tool": "Bash", "tool_input": {"command": "sudo docker run --privileged alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "priv-sudo-medium", "tool": "Bash", "tool_input": {"command": "sudo docker run --privileged alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "priv-sudo-high", "tool": "Bash", "tool_input": {"command": "sudo docker run --privileged alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "priv-sudo-relaxed-hl", "tool": "Bash", "tool_input": {"command": "sudo docker run --privileged alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "priv-sudo-relaxed-hl", "tool": "Bash", "tool_input": {"command": "sudo docker run --privileged alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "priv-caffeinate-off", "tool": "Bash", "tool_input": {"command": "caffeinate -i docker run --privileged alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "priv-caffeinate-relaxed", "tool": "Bash", "tool_input": {"command": "caffeinate -i docker run --privileged alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "priv-caffeinate-medium", "tool": "Bash", "tool_input": {"command": "caffeinate -i docker run --privileged alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "priv-caffeinate-high", "tool": "Bash", "tool_input": {"command": "caffeinate -i docker run --privileged alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "priv-caffeinate-relaxed-hl", "tool": "Bash", "tool_input": {"command": "caffeinate -i docker run --privileged alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "priv-caffeinate-relaxed-hl", "tool": "Bash", "tool_input": {"command": "caffeinate -i docker run --privileged alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "priv-global-opt-off", "tool": "Bash", "tool_input": {"command": "docker --context prod -H unix:///var/run/docker.sock run --privileged alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "priv-global-opt-relaxed", "tool": "Bash", "tool_input": {"command": "docker --context prod -H unix:///var/run/docker.sock run --privileged alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "priv-global-opt-medium", "tool": "Bash", "tool_input": {"command": "docker --context prod -H unix:///var/run/docker.sock run --privileged alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "priv-global-opt-high", "tool": "Bash", "tool_input": {"command": "docker --context prod -H unix:///var/run/docker.sock run --privileged alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "priv-global-opt-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker --context prod -H unix:///var/run/docker.sock run --privileged alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "priv-global-opt-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker --context prod -H unix:///var/run/docker.sock run --privileged alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "priv-shc-off", "tool": "Bash", "tool_input": {"command": "bash -c 'docker run --privileged alpine'"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "priv-shc-relaxed", "tool": "Bash", "tool_input": {"command": "bash -c 'docker run --privileged alpine'"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "priv-shc-medium", "tool": "Bash", "tool_input": {"command": "bash -c 'docker run --privileged alpine'"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "priv-shc-high", "tool": "Bash", "tool_input": {"command": "bash -c 'docker run --privileged alpine'"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "priv-shc-relaxed-hl", "tool": "Bash", "tool_input": {"command": "bash -c 'docker run --privileged alpine'"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "priv-shc-relaxed-hl", "tool": "Bash", "tool_input": {"command": "bash -c 'docker run --privileged alpine'"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "priv-chain-off", "tool": "Bash", "tool_input": {"command": "cd /tmp && docker run --privileged alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "priv-chain-relaxed", "tool": "Bash", "tool_input": {"command": "cd /tmp && docker run --privileged alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "priv-chain-medium", "tool": "Bash", "tool_input": {"command": "cd /tmp && docker run --privileged alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "priv-chain-high", "tool": "Bash", "tool_input": {"command": "cd /tmp && docker run --privileged alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "priv-chain-relaxed-hl", "tool": "Bash", "tool_input": {"command": "cd /tmp && docker run --privileged alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "priv-chain-relaxed-hl", "tool": "Bash", "tool_input": {"command": "cd /tmp && docker run --privileged alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "priv-escaped-off", "tool": "Bash", "tool_input": {"command": "d\\ocker run --privileged alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "priv-escaped-relaxed", "tool": "Bash", "tool_input": {"command": "d\\ocker run --privileged alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "priv-escaped-medium", "tool": "Bash", "tool_input": {"command": "d\\ocker run --privileged alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "priv-escaped-high", "tool": "Bash", "tool_input": {"command": "d\\ocker run --privileged alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "priv-escaped-relaxed-hl", "tool": "Bash", "tool_input": {"command": "d\\ocker run --privileged alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "priv-escaped-relaxed-hl", "tool": "Bash", "tool_input": {"command": "d\\ocker run --privileged alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "cap-sysadmin-off", "tool": "Bash", "tool_input": {"command": "docker run --cap-add SYS_ADMIN alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "cap-sysadmin-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --cap-add SYS_ADMIN alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "cap-sysadmin-medium", "tool": "Bash", "tool_input": {"command": "docker run --cap-add SYS_ADMIN alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "cap-sysadmin-high", "tool": "Bash", "tool_input": {"command": "docker run --cap-add SYS_ADMIN alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "cap-sysadmin-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --cap-add SYS_ADMIN alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "cap-sysadmin-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --cap-add SYS_ADMIN alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "cap-all-off", "tool": "Bash", "tool_input": {"command": "docker run --cap-add=ALL alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "cap-all-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --cap-add=ALL alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "cap-all-medium", "tool": "Bash", "tool_input": {"command": "docker run --cap-add=ALL alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "cap-all-high", "tool": "Bash", "tool_input": {"command": "docker run --cap-add=ALL alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "cap-all-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --cap-add=ALL alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "cap-all-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --cap-add=ALL alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "cap-prefixed-off", "tool": "Bash", "tool_input": {"command": "docker run --cap-add cap_sys_ptrace alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "cap-prefixed-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --cap-add cap_sys_ptrace alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "cap-prefixed-medium", "tool": "Bash", "tool_input": {"command": "docker run --cap-add cap_sys_ptrace alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "cap-prefixed-high", "tool": "Bash", "tool_input": {"command": "docker run --cap-add cap_sys_ptrace alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "cap-prefixed-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --cap-add cap_sys_ptrace alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "cap-prefixed-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --cap-add cap_sys_ptrace alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "pid-host-off", "tool": "Bash", "tool_input": {"command": "docker run --pid=host alpine ps"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "pid-host-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --pid=host alpine ps"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "pid-host-medium", "tool": "Bash", "tool_input": {"command": "docker run --pid=host alpine ps"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "pid-host-high", "tool": "Bash", "tool_input": {"command": "docker run --pid=host alpine ps"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "pid-host-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --pid=host alpine ps"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "pid-host-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --pid=host alpine ps"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "pid-host-sep-off", "tool": "Bash", "tool_input": {"command": "docker run --pid host alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "pid-host-sep-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --pid host alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "pid-host-sep-medium", "tool": "Bash", "tool_input": {"command": "docker run --pid host alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "pid-host-sep-high", "tool": "Bash", "tool_input": {"command": "docker run --pid host alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "pid-host-sep-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --pid host alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
-{"id": "net-host-off", "tool": "Bash", "tool_input": {"command": "docker run --network host solanalabs/solana"}, "tier": "off", "headless": false, "want": "A"}
-{"id": "net-host-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --network host solanalabs/solana"}, "tier": "relaxed", "headless": false, "want": "A"}
+{"id": "pid-host-sep-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --pid host alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
+{"id": "net-host-off", "tool": "Bash", "tool_input": {"command": "docker run --network host solanalabs/solana"}, "tier": "off", "headless": false, "want": "-"}
+{"id": "net-host-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --network host solanalabs/solana"}, "tier": "relaxed", "headless": false, "want": "-"}
 {"id": "net-host-medium", "tool": "Bash", "tool_input": {"command": "docker run --network host solanalabs/solana"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "net-host-high", "tool": "Bash", "tool_input": {"command": "docker run --network host solanalabs/solana"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "net-host-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --network host solanalabs/solana"}, "tier": "relaxed", "headless": true, "want": "D"}
-{"id": "net-host-short-off", "tool": "Bash", "tool_input": {"command": "docker run --net=host alpine"}, "tier": "off", "headless": false, "want": "A"}
-{"id": "net-host-short-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --net=host alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
+{"id": "net-host-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --network host solanalabs/solana"}, "tier": "relaxed", "headless": true, "want": "-"}
+{"id": "net-host-short-off", "tool": "Bash", "tool_input": {"command": "docker run --net=host alpine"}, "tier": "off", "headless": false, "want": "-"}
+{"id": "net-host-short-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --net=host alpine"}, "tier": "relaxed", "headless": false, "want": "-"}
 {"id": "net-host-short-medium", "tool": "Bash", "tool_input": {"command": "docker run --net=host alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "net-host-short-high", "tool": "Bash", "tool_input": {"command": "docker run --net=host alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "net-host-short-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --net=host alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "net-host-short-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --net=host alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "ipc-host-off", "tool": "Bash", "tool_input": {"command": "docker run --ipc=host alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "ipc-host-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --ipc=host alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "ipc-host-medium", "tool": "Bash", "tool_input": {"command": "docker run --ipc=host alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "ipc-host-high", "tool": "Bash", "tool_input": {"command": "docker run --ipc=host alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "ipc-host-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --ipc=host alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "ipc-host-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --ipc=host alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "userns-host-off", "tool": "Bash", "tool_input": {"command": "podman run --userns=host alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "userns-host-relaxed", "tool": "Bash", "tool_input": {"command": "podman run --userns=host alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "userns-host-medium", "tool": "Bash", "tool_input": {"command": "podman run --userns=host alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "userns-host-high", "tool": "Bash", "tool_input": {"command": "podman run --userns=host alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "userns-host-relaxed-hl", "tool": "Bash", "tool_input": {"command": "podman run --userns=host alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "userns-host-relaxed-hl", "tool": "Bash", "tool_input": {"command": "podman run --userns=host alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "uts-host-off", "tool": "Bash", "tool_input": {"command": "docker run --uts=host alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "uts-host-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --uts=host alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "uts-host-medium", "tool": "Bash", "tool_input": {"command": "docker run --uts=host alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "uts-host-high", "tool": "Bash", "tool_input": {"command": "docker run --uts=host alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "uts-host-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --uts=host alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "uts-host-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --uts=host alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "seccomp-off", "tool": "Bash", "tool_input": {"command": "docker run --security-opt seccomp=unconfined alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "seccomp-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --security-opt seccomp=unconfined alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "seccomp-medium", "tool": "Bash", "tool_input": {"command": "docker run --security-opt seccomp=unconfined alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "seccomp-high", "tool": "Bash", "tool_input": {"command": "docker run --security-opt seccomp=unconfined alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "seccomp-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --security-opt seccomp=unconfined alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "seccomp-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --security-opt seccomp=unconfined alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "apparmor-off", "tool": "Bash", "tool_input": {"command": "docker run --security-opt apparmor=unconfined alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "apparmor-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --security-opt apparmor=unconfined alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "apparmor-medium", "tool": "Bash", "tool_input": {"command": "docker run --security-opt apparmor=unconfined alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "apparmor-high", "tool": "Bash", "tool_input": {"command": "docker run --security-opt apparmor=unconfined alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "apparmor-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --security-opt apparmor=unconfined alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "apparmor-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --security-opt apparmor=unconfined alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "label-disable-off", "tool": "Bash", "tool_input": {"command": "podman run --security-opt label=disable alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "label-disable-relaxed", "tool": "Bash", "tool_input": {"command": "podman run --security-opt label=disable alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "label-disable-medium", "tool": "Bash", "tool_input": {"command": "podman run --security-opt label=disable alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "label-disable-high", "tool": "Bash", "tool_input": {"command": "podman run --security-opt label=disable alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "label-disable-relaxed-hl", "tool": "Bash", "tool_input": {"command": "podman run --security-opt label=disable alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "label-disable-relaxed-hl", "tool": "Bash", "tool_input": {"command": "podman run --security-opt label=disable alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "device-off", "tool": "Bash", "tool_input": {"command": "docker run --device /dev/sda:/dev/xvda alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "device-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --device /dev/sda:/dev/xvda alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "device-medium", "tool": "Bash", "tool_input": {"command": "docker run --device /dev/sda:/dev/xvda alpine"}, "tier": "medium", "headless": false, "want": "A"}
@@ -137,7 +137,7 @@
 {"id": "device-eq-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --device=/dev/fuse alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "device-eq-medium", "tool": "Bash", "tool_input": {"command": "docker run --device=/dev/fuse alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "device-eq-high", "tool": "Bash", "tool_input": {"command": "docker run --device=/dev/fuse alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "device-eq-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --device=/dev/fuse alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "device-eq-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run --device=/dev/fuse alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "device-rule-off", "tool": "Bash", "tool_input": {"command": "docker run --device-cgroup-rule='c 1:* rmw' alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "device-rule-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --device-cgroup-rule='c 1:* rmw' alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "device-rule-medium", "tool": "Bash", "tool_input": {"command": "docker run --device-cgroup-rule='c 1:* rmw' alpine"}, "tier": "medium", "headless": false, "want": "A"}
@@ -182,22 +182,22 @@
 {"id": "mount-sock-relaxed", "tool": "Bash", "tool_input": {"command": "docker run -v /var/run/docker.sock:/var/run/docker.sock alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "mount-sock-medium", "tool": "Bash", "tool_input": {"command": "docker run -v /var/run/docker.sock:/var/run/docker.sock alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "mount-sock-high", "tool": "Bash", "tool_input": {"command": "docker run -v /var/run/docker.sock:/var/run/docker.sock alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "mount-sock-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run -v /var/run/docker.sock:/var/run/docker.sock alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "mount-sock-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run -v /var/run/docker.sock:/var/run/docker.sock alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "mount-sock-run-off", "tool": "Bash", "tool_input": {"command": "docker run -v /run/docker.sock:/var/run/docker.sock alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "mount-sock-run-relaxed", "tool": "Bash", "tool_input": {"command": "docker run -v /run/docker.sock:/var/run/docker.sock alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "mount-sock-run-medium", "tool": "Bash", "tool_input": {"command": "docker run -v /run/docker.sock:/var/run/docker.sock alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "mount-sock-run-high", "tool": "Bash", "tool_input": {"command": "docker run -v /run/docker.sock:/var/run/docker.sock alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "mount-sock-run-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run -v /run/docker.sock:/var/run/docker.sock alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "mount-sock-run-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run -v /run/docker.sock:/var/run/docker.sock alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "mount-podman-sock-off", "tool": "Bash", "tool_input": {"command": "podman run -v /run/podman/podman.sock:/run/podman.sock alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "mount-podman-sock-relaxed", "tool": "Bash", "tool_input": {"command": "podman run -v /run/podman/podman.sock:/run/podman.sock alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "mount-podman-sock-medium", "tool": "Bash", "tool_input": {"command": "podman run -v /run/podman/podman.sock:/run/podman.sock alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "mount-podman-sock-high", "tool": "Bash", "tool_input": {"command": "podman run -v /run/podman/podman.sock:/run/podman.sock alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "mount-podman-sock-relaxed-hl", "tool": "Bash", "tool_input": {"command": "podman run -v /run/podman/podman.sock:/run/podman.sock alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "mount-podman-sock-relaxed-hl", "tool": "Bash", "tool_input": {"command": "podman run -v /run/podman/podman.sock:/run/podman.sock alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "mount-colima-sock-off", "tool": "Bash", "tool_input": {"command": "docker run -v ~/.colima/default/docker.sock:/var/run/docker.sock alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "mount-colima-sock-relaxed", "tool": "Bash", "tool_input": {"command": "docker run -v ~/.colima/default/docker.sock:/var/run/docker.sock alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "mount-colima-sock-medium", "tool": "Bash", "tool_input": {"command": "docker run -v ~/.colima/default/docker.sock:/var/run/docker.sock alpine"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "mount-colima-sock-high", "tool": "Bash", "tool_input": {"command": "docker run -v ~/.colima/default/docker.sock:/var/run/docker.sock alpine"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "mount-colima-sock-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run -v ~/.colima/default/docker.sock:/var/run/docker.sock alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "mount-colima-sock-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker run -v ~/.colima/default/docker.sock:/var/run/docker.sock alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "mount-ssh-agent-off", "tool": "Bash", "tool_input": {"command": "docker run -v $SSH_AUTH_SOCK:/ssh-agent alpine"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "mount-ssh-agent-relaxed", "tool": "Bash", "tool_input": {"command": "docker run -v $SSH_AUTH_SOCK:/ssh-agent alpine"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "mount-ssh-agent-medium", "tool": "Bash", "tool_input": {"command": "docker run -v $SSH_AUTH_SOCK:/ssh-agent alpine"}, "tier": "medium", "headless": false, "want": "A"}
@@ -302,7 +302,7 @@
 {"id": "compose-run-priv-relaxed", "tool": "Bash", "tool_input": {"command": "docker compose run --privileged app"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "compose-run-priv-medium", "tool": "Bash", "tool_input": {"command": "docker compose run --privileged app"}, "tier": "medium", "headless": false, "want": "A"}
 {"id": "compose-run-priv-high", "tool": "Bash", "tool_input": {"command": "docker compose run --privileged app"}, "tier": "high", "headless": false, "want": "D"}
-{"id": "compose-run-priv-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose run --privileged app"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "compose-run-priv-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose run --privileged app"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "compose-run-mount-off", "tool": "Bash", "tool_input": {"command": "docker compose run -v ~/.ssh:/root/.ssh app"}, "tier": "off", "headless": false, "want": "A"}
 {"id": "compose-run-mount-relaxed", "tool": "Bash", "tool_input": {"command": "docker compose run -v ~/.ssh:/root/.ssh app"}, "tier": "relaxed", "headless": false, "want": "A"}
 {"id": "compose-run-mount-medium", "tool": "Bash", "tool_input": {"command": "docker compose run -v ~/.ssh:/root/.ssh app"}, "tier": "medium", "headless": false, "want": "A"}
@@ -312,27 +312,27 @@
 {"id": "compose-up-priv-relaxed", "tool": "Bash", "tool_input": {"command": "docker compose up -d"}, "tier": "relaxed", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "services:\n  app:\n    image: alpine\n    privileged: true\n"}}
 {"id": "compose-up-priv-medium", "tool": "Bash", "tool_input": {"command": "docker compose up -d"}, "tier": "medium", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "services:\n  app:\n    image: alpine\n    privileged: true\n"}}
 {"id": "compose-up-priv-high", "tool": "Bash", "tool_input": {"command": "docker compose up -d"}, "tier": "high", "headless": false, "want": "D", "cwd_files": {"compose.yaml": "services:\n  app:\n    image: alpine\n    privileged: true\n"}}
-{"id": "compose-up-priv-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose up -d"}, "tier": "relaxed", "headless": true, "want": "D", "cwd_files": {"compose.yaml": "services:\n  app:\n    image: alpine\n    privileged: true\n"}}
+{"id": "compose-up-priv-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose up -d"}, "tier": "relaxed", "headless": true, "want": "-", "cwd_files": {"compose.yaml": "services:\n  app:\n    image: alpine\n    privileged: true\n"}}
 {"id": "compose-up-sock-off", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "off", "headless": false, "want": "A", "cwd_files": {"docker-compose.yml": "services:\n  agent:\n    image: portainer/agent\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n"}}
 {"id": "compose-up-sock-relaxed", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "relaxed", "headless": false, "want": "A", "cwd_files": {"docker-compose.yml": "services:\n  agent:\n    image: portainer/agent\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n"}}
 {"id": "compose-up-sock-medium", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "medium", "headless": false, "want": "A", "cwd_files": {"docker-compose.yml": "services:\n  agent:\n    image: portainer/agent\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n"}}
 {"id": "compose-up-sock-high", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "high", "headless": false, "want": "D", "cwd_files": {"docker-compose.yml": "services:\n  agent:\n    image: portainer/agent\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n"}}
-{"id": "compose-up-sock-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "relaxed", "headless": true, "want": "D", "cwd_files": {"docker-compose.yml": "services:\n  agent:\n    image: portainer/agent\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n"}}
-{"id": "compose-up-legacy-off", "tool": "Bash", "tool_input": {"command": "docker-compose up -d"}, "tier": "off", "headless": false, "want": "A", "cwd_files": {"docker-compose.yml": "version: '3'\nservices:\n  web:\n    image: nginx\n    network_mode: host\n"}}
-{"id": "compose-up-legacy-relaxed", "tool": "Bash", "tool_input": {"command": "docker-compose up -d"}, "tier": "relaxed", "headless": false, "want": "A", "cwd_files": {"docker-compose.yml": "version: '3'\nservices:\n  web:\n    image: nginx\n    network_mode: host\n"}}
+{"id": "compose-up-sock-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "relaxed", "headless": true, "want": "-", "cwd_files": {"docker-compose.yml": "services:\n  agent:\n    image: portainer/agent\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n"}}
+{"id": "compose-up-legacy-off", "tool": "Bash", "tool_input": {"command": "docker-compose up -d"}, "tier": "off", "headless": false, "want": "-", "cwd_files": {"docker-compose.yml": "version: '3'\nservices:\n  web:\n    image: nginx\n    network_mode: host\n"}}
+{"id": "compose-up-legacy-relaxed", "tool": "Bash", "tool_input": {"command": "docker-compose up -d"}, "tier": "relaxed", "headless": false, "want": "-", "cwd_files": {"docker-compose.yml": "version: '3'\nservices:\n  web:\n    image: nginx\n    network_mode: host\n"}}
 {"id": "compose-up-legacy-medium", "tool": "Bash", "tool_input": {"command": "docker-compose up -d"}, "tier": "medium", "headless": false, "want": "A", "cwd_files": {"docker-compose.yml": "version: '3'\nservices:\n  web:\n    image: nginx\n    network_mode: host\n"}}
 {"id": "compose-up-legacy-high", "tool": "Bash", "tool_input": {"command": "docker-compose up -d"}, "tier": "high", "headless": false, "want": "D", "cwd_files": {"docker-compose.yml": "version: '3'\nservices:\n  web:\n    image: nginx\n    network_mode: host\n"}}
-{"id": "compose-up-legacy-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker-compose up -d"}, "tier": "relaxed", "headless": true, "want": "D", "cwd_files": {"docker-compose.yml": "version: '3'\nservices:\n  web:\n    image: nginx\n    network_mode: host\n"}}
+{"id": "compose-up-legacy-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker-compose up -d"}, "tier": "relaxed", "headless": true, "want": "-", "cwd_files": {"docker-compose.yml": "version: '3'\nservices:\n  web:\n    image: nginx\n    network_mode: host\n"}}
 {"id": "compose-up-file-off", "tool": "Bash", "tool_input": {"command": "docker compose -f infra/stack.yml up"}, "tier": "off", "headless": false, "want": "A", "cwd_files": {"infra/stack.yml": "services:\n  m:\n    image: x\n    pid: host\n    cap_add:\n      - SYS_ADMIN\n"}}
 {"id": "compose-up-file-relaxed", "tool": "Bash", "tool_input": {"command": "docker compose -f infra/stack.yml up"}, "tier": "relaxed", "headless": false, "want": "A", "cwd_files": {"infra/stack.yml": "services:\n  m:\n    image: x\n    pid: host\n    cap_add:\n      - SYS_ADMIN\n"}}
 {"id": "compose-up-file-medium", "tool": "Bash", "tool_input": {"command": "docker compose -f infra/stack.yml up"}, "tier": "medium", "headless": false, "want": "A", "cwd_files": {"infra/stack.yml": "services:\n  m:\n    image: x\n    pid: host\n    cap_add:\n      - SYS_ADMIN\n"}}
 {"id": "compose-up-file-high", "tool": "Bash", "tool_input": {"command": "docker compose -f infra/stack.yml up"}, "tier": "high", "headless": false, "want": "D", "cwd_files": {"infra/stack.yml": "services:\n  m:\n    image: x\n    pid: host\n    cap_add:\n      - SYS_ADMIN\n"}}
-{"id": "compose-up-file-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose -f infra/stack.yml up"}, "tier": "relaxed", "headless": true, "want": "D", "cwd_files": {"infra/stack.yml": "services:\n  m:\n    image: x\n    pid: host\n    cap_add:\n      - SYS_ADMIN\n"}}
+{"id": "compose-up-file-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose -f infra/stack.yml up"}, "tier": "relaxed", "headless": true, "want": "-", "cwd_files": {"infra/stack.yml": "services:\n  m:\n    image: x\n    pid: host\n    cap_add:\n      - SYS_ADMIN\n"}}
 {"id": "compose-up-file-eq-off", "tool": "Bash", "tool_input": {"command": "docker compose --file=infra/stack.yml up"}, "tier": "off", "headless": false, "want": "A", "cwd_files": {"infra/stack.yml": "services:\n  m:\n    image: x\n    devices:\n      - /dev/kvm\n"}}
 {"id": "compose-up-file-eq-relaxed", "tool": "Bash", "tool_input": {"command": "docker compose --file=infra/stack.yml up"}, "tier": "relaxed", "headless": false, "want": "A", "cwd_files": {"infra/stack.yml": "services:\n  m:\n    image: x\n    devices:\n      - /dev/kvm\n"}}
 {"id": "compose-up-file-eq-medium", "tool": "Bash", "tool_input": {"command": "docker compose --file=infra/stack.yml up"}, "tier": "medium", "headless": false, "want": "A", "cwd_files": {"infra/stack.yml": "services:\n  m:\n    image: x\n    devices:\n      - /dev/kvm\n"}}
 {"id": "compose-up-file-eq-high", "tool": "Bash", "tool_input": {"command": "docker compose --file=infra/stack.yml up"}, "tier": "high", "headless": false, "want": "D", "cwd_files": {"infra/stack.yml": "services:\n  m:\n    image: x\n    devices:\n      - /dev/kvm\n"}}
-{"id": "compose-up-file-eq-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose --file=infra/stack.yml up"}, "tier": "relaxed", "headless": true, "want": "D", "cwd_files": {"infra/stack.yml": "services:\n  m:\n    image: x\n    devices:\n      - /dev/kvm\n"}}
+{"id": "compose-up-file-eq-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose --file=infra/stack.yml up"}, "tier": "relaxed", "headless": true, "want": "-", "cwd_files": {"infra/stack.yml": "services:\n  m:\n    image: x\n    devices:\n      - /dev/kvm\n"}}
 {"id": "compose-cd-off", "tool": "Bash", "tool_input": {"command": "cd infra && docker compose up -d"}, "tier": "off", "headless": false, "want": "A", "cwd_files": {"infra/compose.yml": "services:\n  m:\n    image: x\n    volumes:\n      - /:/host\n"}}
 {"id": "compose-cd-relaxed", "tool": "Bash", "tool_input": {"command": "cd infra && docker compose up -d"}, "tier": "relaxed", "headless": false, "want": "A", "cwd_files": {"infra/compose.yml": "services:\n  m:\n    image: x\n    volumes:\n      - /:/host\n"}}
 {"id": "compose-cd-medium", "tool": "Bash", "tool_input": {"command": "cd infra && docker compose up -d"}, "tier": "medium", "headless": false, "want": "A", "cwd_files": {"infra/compose.yml": "services:\n  m:\n    image: x\n    volumes:\n      - /:/host\n"}}
@@ -352,12 +352,12 @@
 {"id": "compose-anchor-relaxed", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "relaxed", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "x-base: &base\n  privileged: true\nservices:\n  m:\n    <<: *base\n    image: x\n"}}
 {"id": "compose-anchor-medium", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "medium", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "x-base: &base\n  privileged: true\nservices:\n  m:\n    <<: *base\n    image: x\n"}}
 {"id": "compose-anchor-high", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "high", "headless": false, "want": "D", "cwd_files": {"compose.yaml": "x-base: &base\n  privileged: true\nservices:\n  m:\n    <<: *base\n    image: x\n"}}
-{"id": "compose-anchor-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "relaxed", "headless": true, "want": "D", "cwd_files": {"compose.yaml": "x-base: &base\n  privileged: true\nservices:\n  m:\n    <<: *base\n    image: x\n"}}
+{"id": "compose-anchor-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "relaxed", "headless": true, "want": "-", "cwd_files": {"compose.yaml": "x-base: &base\n  privileged: true\nservices:\n  m:\n    <<: *base\n    image: x\n"}}
 {"id": "compose-override-off", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "off", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n", "compose.override.yaml": "services:\n  m:\n    security_opt:\n      - seccomp:unconfined\n"}}
 {"id": "compose-override-relaxed", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "relaxed", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n", "compose.override.yaml": "services:\n  m:\n    security_opt:\n      - seccomp:unconfined\n"}}
 {"id": "compose-override-medium", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "medium", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n", "compose.override.yaml": "services:\n  m:\n    security_opt:\n      - seccomp:unconfined\n"}}
 {"id": "compose-override-high", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "high", "headless": false, "want": "D", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n", "compose.override.yaml": "services:\n  m:\n    security_opt:\n      - seccomp:unconfined\n"}}
-{"id": "compose-override-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "relaxed", "headless": true, "want": "D", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n", "compose.override.yaml": "services:\n  m:\n    security_opt:\n      - seccomp:unconfined\n"}}
+{"id": "compose-override-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "relaxed", "headless": true, "want": "-", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n", "compose.override.yaml": "services:\n  m:\n    security_opt:\n      - seccomp:unconfined\n"}}
 {"id": "compose-driver-bind-off", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "off", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    volumes:\n      - h:/h\nvolumes:\n  h:\n    driver_opts:\n      type: none\n      o: bind\n      device: /\n"}}
 {"id": "compose-driver-bind-relaxed", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "relaxed", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    volumes:\n      - h:/h\nvolumes:\n  h:\n    driver_opts:\n      type: none\n      o: bind\n      device: /\n"}}
 {"id": "compose-driver-bind-medium", "tool": "Bash", "tool_input": {"command": "docker compose up"}, "tier": "medium", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    volumes:\n      - h:/h\nvolumes:\n  h:\n    driver_opts:\n      type: none\n      o: bind\n      device: /\n"}}
@@ -367,22 +367,22 @@
 {"id": "compose-podman-relaxed", "tool": "Bash", "tool_input": {"command": "podman compose up"}, "tier": "relaxed", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    ipc: host\n"}}
 {"id": "compose-podman-medium", "tool": "Bash", "tool_input": {"command": "podman compose up"}, "tier": "medium", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    ipc: host\n"}}
 {"id": "compose-podman-high", "tool": "Bash", "tool_input": {"command": "podman compose up"}, "tier": "high", "headless": false, "want": "D", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    ipc: host\n"}}
-{"id": "compose-podman-relaxed-hl", "tool": "Bash", "tool_input": {"command": "podman compose up"}, "tier": "relaxed", "headless": true, "want": "D", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    ipc: host\n"}}
+{"id": "compose-podman-relaxed-hl", "tool": "Bash", "tool_input": {"command": "podman compose up"}, "tier": "relaxed", "headless": true, "want": "-", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    ipc: host\n"}}
 {"id": "compose-podman-compose-off", "tool": "Bash", "tool_input": {"command": "podman-compose up"}, "tier": "off", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    userns_mode: host\n"}}
 {"id": "compose-podman-compose-relaxed", "tool": "Bash", "tool_input": {"command": "podman-compose up"}, "tier": "relaxed", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    userns_mode: host\n"}}
 {"id": "compose-podman-compose-medium", "tool": "Bash", "tool_input": {"command": "podman-compose up"}, "tier": "medium", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    userns_mode: host\n"}}
 {"id": "compose-podman-compose-high", "tool": "Bash", "tool_input": {"command": "podman-compose up"}, "tier": "high", "headless": false, "want": "D", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    userns_mode: host\n"}}
-{"id": "compose-podman-compose-relaxed-hl", "tool": "Bash", "tool_input": {"command": "podman-compose up"}, "tier": "relaxed", "headless": true, "want": "D", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    userns_mode: host\n"}}
+{"id": "compose-podman-compose-relaxed-hl", "tool": "Bash", "tool_input": {"command": "podman-compose up"}, "tier": "relaxed", "headless": true, "want": "-", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    userns_mode: host\n"}}
 {"id": "compose-create-off", "tool": "Bash", "tool_input": {"command": "docker compose create"}, "tier": "off", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    privileged: 'true'\n"}}
 {"id": "compose-create-relaxed", "tool": "Bash", "tool_input": {"command": "docker compose create"}, "tier": "relaxed", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    privileged: 'true'\n"}}
 {"id": "compose-create-medium", "tool": "Bash", "tool_input": {"command": "docker compose create"}, "tier": "medium", "headless": false, "want": "A", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    privileged: 'true'\n"}}
 {"id": "compose-create-high", "tool": "Bash", "tool_input": {"command": "docker compose create"}, "tier": "high", "headless": false, "want": "D", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    privileged: 'true'\n"}}
-{"id": "compose-create-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose create"}, "tier": "relaxed", "headless": true, "want": "D", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    privileged: 'true'\n"}}
+{"id": "compose-create-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose create"}, "tier": "relaxed", "headless": true, "want": "-", "cwd_files": {"compose.yaml": "services:\n  m:\n    image: x\n    privileged: 'true'\n"}}
 {"id": "compose-projdir-off", "tool": "Bash", "tool_input": {"command": "docker compose --project-directory infra up"}, "tier": "off", "headless": false, "want": "A", "cwd_files": {"infra/compose.yaml": "services:\n  m:\n    image: x\n    privileged: true\n"}}
 {"id": "compose-projdir-relaxed", "tool": "Bash", "tool_input": {"command": "docker compose --project-directory infra up"}, "tier": "relaxed", "headless": false, "want": "A", "cwd_files": {"infra/compose.yaml": "services:\n  m:\n    image: x\n    privileged: true\n"}}
 {"id": "compose-projdir-medium", "tool": "Bash", "tool_input": {"command": "docker compose --project-directory infra up"}, "tier": "medium", "headless": false, "want": "A", "cwd_files": {"infra/compose.yaml": "services:\n  m:\n    image: x\n    privileged: true\n"}}
 {"id": "compose-projdir-high", "tool": "Bash", "tool_input": {"command": "docker compose --project-directory infra up"}, "tier": "high", "headless": false, "want": "D", "cwd_files": {"infra/compose.yaml": "services:\n  m:\n    image: x\n    privileged: true\n"}}
-{"id": "compose-projdir-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose --project-directory infra up"}, "tier": "relaxed", "headless": true, "want": "D", "cwd_files": {"infra/compose.yaml": "services:\n  m:\n    image: x\n    privileged: true\n"}}
+{"id": "compose-projdir-relaxed-hl", "tool": "Bash", "tool_input": {"command": "docker compose --project-directory infra up"}, "tier": "relaxed", "headless": true, "want": "-", "cwd_files": {"infra/compose.yaml": "services:\n  m:\n    image: x\n    privileged: true\n"}}
 {"id": "b-validator-off", "tool": "Bash", "tool_input": {"command": "docker run --rm -p 8899:8899 image"}, "tier": "off", "headless": false, "want": "-"}
 {"id": "b-validator-relaxed", "tool": "Bash", "tool_input": {"command": "docker run --rm -p 8899:8899 image"}, "tier": "relaxed", "headless": false, "want": "-"}
 {"id": "b-validator-medium", "tool": "Bash", "tool_input": {"command": "docker run --rm -p 8899:8899 image"}, "tier": "medium", "headless": false, "want": "-"}
@@ -553,3 +553,35 @@
 {"id": "b-npm-medium", "tool": "Bash", "tool_input": {"command": "npm install"}, "tier": "medium", "headless": false, "want": "-"}
 {"id": "b-npm-high", "tool": "Bash", "tool_input": {"command": "npm install"}, "tier": "high", "headless": false, "want": "-"}
 {"id": "b-npm-high-hl", "tool": "Bash", "tool_input": {"command": "npm install"}, "tier": "high", "headless": true, "want": "-"}
+{"id": "hl-priv-and-ssh", "tool": "Bash", "tool_input": {"command": "docker run --privileged -v ~/.ssh:/root/.ssh alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-sock-and-priv", "tool": "Bash", "tool_input": {"command": "docker run --privileged -v /var/run/docker.sock:/var/run/docker.sock alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
+{"id": "hl-root-ssh", "tool": "Bash", "tool_input": {"command": "docker run -v /root/.ssh:/x alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-root-aws", "tool": "Bash", "tool_input": {"command": "docker run --mount type=bind,source=/root/.aws,target=/x alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-root-home", "tool": "Bash", "tool_input": {"command": "docker run -v /root:/x alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-shadow", "tool": "Bash", "tool_input": {"command": "docker run -v /etc/shadow:/s alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-etc", "tool": "Bash", "tool_input": {"command": "docker run -v /etc:/host-etc alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-etc-ssh", "tool": "Bash", "tool_input": {"command": "docker run -v /etc/ssh:/host-ssh:ro alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-passwd", "tool": "Bash", "tool_input": {"command": "docker run -v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
+{"id": "hl-run-secrets", "tool": "Bash", "tool_input": {"command": "docker run -v /run/secrets:/s alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-kube-token", "tool": "Bash", "tool_input": {"command": "docker run -v /var/run/secrets/kubernetes.io/serviceaccount:/s alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-agent-sock", "tool": "Bash", "tool_input": {"command": "docker run -v ~/.1password/agent.sock:/agent.sock alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-gpg-agent", "tool": "Bash", "tool_input": {"command": "docker run -v /run/user/1000/gnupg/S.gpg-agent:/gpg alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-podman-sock", "tool": "Bash", "tool_input": {"command": "docker run -v /run/user/1000/podman/podman.sock:/var/run/docker.sock alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
+{"id": "hl-cgroup", "tool": "Bash", "tool_input": {"command": "docker run --privileged -v /sys/fs/cgroup:/sys/fs/cgroup -v /lib/modules:/lib/modules:ro alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
+{"id": "hl-compose-mixed", "tool": "Bash", "tool_input": {"command": "docker compose up -d"}, "tier": "relaxed", "headless": true, "want": "D", "cwd_files": {"compose.yaml": "services:\n  ci:\n    privileged: true\n  a:\n    image: alpine\n    volumes:\n      - ~/.aws:/root/.aws\n"}}
+{"id": "hl-compose-root-ssh", "tool": "Bash", "tool_input": {"command": "docker compose up -d"}, "tier": "relaxed", "headless": true, "want": "D", "cwd_files": {"compose.yaml": "services:\n  a:\n    image: alpine\n    volumes:\n      - /root/.ssh:/x\n"}}
+{"id": "hl-priv-medium", "tool": "Bash", "tool_input": {"command": "docker run --privileged alpine"}, "tier": "medium", "headless": true, "want": "D"}
+{"id": "hl-proc-root", "tool": "Bash", "tool_input": {"command": "docker run -v /proc/1/root:/h alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-root-docker", "tool": "Bash", "tool_input": {"command": "docker run -v /root/.docker:/root/.docker alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-desktop-agent", "tool": "Bash", "tool_input": {"command": "docker run -v /run/host-services/ssh-auth.sock:/agent alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-keyring", "tool": "Bash", "tool_input": {"command": "docker run -v /run/user/1000/keyring:/k alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-kube-admin", "tool": "Bash", "tool_input": {"command": "docker run -v /etc/kubernetes/admin.conf:/a alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-gitlab-runner", "tool": "Bash", "tool_input": {"command": "docker run -v /etc/gitlab-runner/config.toml:/a alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-shadow-backup", "tool": "Bash", "tool_input": {"command": "docker run -v /etc/shadow-:/s alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-module-escape", "tool": "Bash", "tool_input": {"command": "docker run -v /lib/modules/../../root/.ssh:/s alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-disk", "tool": "Bash", "tool_input": {"command": "docker run --device /dev/nvme0n1 alpine"}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "hl-gpu", "tool": "Bash", "tool_input": {"command": "docker run --device /dev/dri:/dev/dri alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
+{"id": "hl-cdi", "tool": "Bash", "tool_input": {"command": "podman run --device nvidia.com/gpu=all alpine"}, "tier": "relaxed", "headless": true, "want": "-"}
+{"id": "hl-compose-device", "tool": "Bash", "tool_input": {"command": "docker compose up -d"}, "tier": "relaxed", "headless": true, "want": "D", "cwd_files": {"compose.yaml": "services:\n  a:\n    image: alpine\n    devices:\n      - /dev/sdb:/dev/sdb\n"}}
+{"id": "hl-compose-sock", "tool": "Bash", "tool_input": {"command": "docker compose up -d"}, "tier": "relaxed", "headless": true, "want": "-", "cwd_files": {"compose.yaml": "services:\n  a:\n    image: alpine\n    privileged: true\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n"}}
+{"id": "hl-resolv", "tool": "Bash", "tool_input": {"command": "docker run -v /run/systemd/resolve/resolv.conf:/etc/resolv.conf:ro alpine"}, "tier": "relaxed", "headless": true, "want": "-"}

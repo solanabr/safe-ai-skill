@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::state::{self, PackKind, PackStatus, Reason, StoredFinding};
-use super::{grading, history, trust, PackReportLine, Verdict};
+use super::{grading, history, trust, PackReportLine, ScanState, Verdict};
 use crate::datadir::DataDir;
 use crate::gate;
 use crate::policy::tier::Tier;
@@ -119,6 +119,8 @@ pub fn check_dir_with(
         escapes: !walked.escaping.is_empty(),
         hash,
         grade: grading::grade(&report),
+        repin: false,
+        waits: false,
     };
     let mut t = state::decide(None, &obs, None);
     // The sweep records an unscanned pack `unreviewed` whatever it trusts, and denies it like a
@@ -154,6 +156,14 @@ pub fn check_dir_with(
         moved_to: None,
         origin: state::key_of(&canonical),
         not_moved: None,
+        // Off denies nothing: there the label says what the pack is.
+        denied: denied || t.state == PackStatus::Blocked,
+        scan: if unscanned {
+            ScanState::TooLarge
+        } else {
+            ScanState::Complete
+        },
+        repinned: false,
     };
     let mut lines = Vec::new();
     if t.state != PackStatus::Clean || !findings.is_empty() {
@@ -168,6 +178,7 @@ pub fn check_dir_with(
             tier: ctx.tier,
             installing: ctx.installing,
             display,
+            fix: super::combo_fix(display, &line.findings),
         }));
     }
     Ok(Check {
@@ -230,11 +241,14 @@ struct Action<'a> {
     tier: Tier,
     installing: bool,
     display: &'a str,
+    /// What frees it of a combination rule.
+    fix: String,
 }
 
 /// What the tier does with a reported pack, in the sweep's words.
 fn action_line(a: &Action) -> String {
     let shown = super::escape_for_report(a.display);
+    let cli = super::cli();
     let gates = if a.installing {
         "once swept, the gates would deny Skill, /command, Read and Bash access to it"
     } else {
@@ -242,25 +256,24 @@ fn action_line(a: &Action) -> String {
     };
     let what = match (a.state, a.denied) {
         // Approval never clears a combination rule.
-        (PackStatus::Blocked, true) if a.reason == Some(Reason::Combo) => format!(
-            "{gates}: a combination rule fires, which neither approval nor trust clears; fix or \
-             remove the pack"
-        ),
-        (PackStatus::Blocked, true) => format!(
-            "{gates} until approved; review it, then run `safe-ai-skill verify approve {shown}`"
-        ),
+        (PackStatus::Blocked, true) if a.reason == Some(Reason::Combo) => {
+            format!("{gates}: {}", a.fix)
+        }
+        (PackStatus::Blocked, true) => {
+            format!("{gates} until approved; review it, then run `{cli} verify approve {shown}`")
+        }
         (PackStatus::Unreviewed, true) if a.unscanned => {
             format!("{gates} until a sweep scans it in full, which a pack this large never fits")
         }
-        (PackStatus::Unreviewed, true) => format!(
-            "{gates} until trusted; review it, then run `safe-ai-skill verify trust {shown}`"
-        ),
+        (PackStatus::Unreviewed, true) => {
+            format!("{gates} until trusted; review it, then run `{cli} verify trust {shown}`")
+        }
         (_, true) => gates.to_string(),
         (PackStatus::Blocked, false) => {
             "reported only, the tier is off and nothing is denied".to_string()
         }
         (PackStatus::Unreviewed, false) => format!(
-            "reported only (tier high denies it until trusted with `safe-ai-skill verify trust \
+            "reported only (tier high denies it until trusted with `{cli} verify trust \
              {shown}`)"
         ),
         _ => "reported only".to_string(),
@@ -421,7 +434,9 @@ mod tests {
         );
         assert_eq!(c.verdict, Verdict::Block);
         assert!(
-            c.report.iter().any(|l| l.contains("fix or remove")),
+            c.report.iter().any(|l| {
+                l.contains("no approval clears a combination rule; remove or fix p/sub")
+            }),
             "{:?}",
             c.report
         );
@@ -469,6 +484,27 @@ mod tests {
             "{:?}",
             c.report
         );
+    }
+
+    #[test]
+    fn hints_name_the_plugin_shim_when_the_engine_runs_from_a_plugin() {
+        use crate::verify::{cli, plugin_layout, with_exe};
+        let d = pack(&[("SKILL.md", "# x\n"), ("load.sh", KEYPAIR_SCRIPT)]);
+        let plugin = Dir::new();
+        let exe = plugin_layout(&plugin.0);
+        let shim = format!("`{} verify ", with_exe(&exe, cli));
+        let mut stale = ctx(Tier::Relaxed);
+        stale.lock_pins.insert(state::key_of(&d.0), "0".repeat(64));
+        // Trust when denied (High) and when reported only (Relaxed), approval (lock mismatch).
+        for c in [ctx(Tier::High), ctx(Tier::Relaxed), stale] {
+            let report = || check_dir(&d.0, "p", &c).unwrap().report.join("\n");
+            let bare = report();
+            assert_eq!(bare.matches("`safe-ai-skill verify ").count(), 1, "{bare}");
+            assert_eq!(
+                with_exe(&exe, report),
+                bare.replace("`safe-ai-skill verify ", &shim)
+            );
+        }
     }
 
     #[test]

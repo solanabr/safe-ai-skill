@@ -24,6 +24,10 @@
 //!   line does not spell out, or runs an expansion as its program asks as a hard guard, and
 //!   is denied at High.
 //!
+//! Headless ([`crate::headless`]), an ask may give way only on a plain line ([`is_plain`]): on a
+//! localnet, devnet or testnet the command or `Anchor.toml` names, or, with `CONFIRM_MAINNET`, on
+//! what [`headless_class`] lists, SOL only within the spend caps.
+//!
 //! A command that names its own cluster (`-um`, `--url …`, `-C file`) is judged on it;
 //! otherwise `solana`/`spl-token` use [`Context::network`] and `anchor`
 //! [`Context::anchor_network`], unless the command changes directory or the CLI config's
@@ -33,16 +37,18 @@
 //! `-C` config file when one is named, and the spend ledger, which is read (not committed)
 //! here to predict a transfer decision; `main.rs` commits the debit on an actual allow.
 
-use std::path::Path;
+use std::borrow::Cow;
+use std::path::{Component, Path, PathBuf};
 
 use crate::context::shell::{self, Parsed, SimpleCommand};
 use crate::context::{self, Argv, Context, Network};
 use crate::gate::{GateMeta, Scope};
+use crate::headless::{self, Escape, Unattended};
 use crate::io::Decision;
 use crate::lists::{self, Verb, VerbCluster};
 use crate::policy::tier::Tier;
 use crate::policy::Policy;
-use crate::spend::{self, SpendLedger};
+use crate::spend::{self, SolMove, SpendLedger};
 
 /// Classify a bash command and decide.
 ///
@@ -52,7 +58,7 @@ pub fn decide(command: &str, ctx: &Context, policy: &Policy) -> (Decision, GateM
     if over_work_cap(command) {
         return over_cap(policy);
     }
-    let parsed = shell::parse(command);
+    let parsed = context::parse_line(command, command);
     match decide_parsed(command, &parsed, ctx, policy) {
         // An allow vouches for the whole tool call: only for direct (canonical) commands, never
         // one reached behind a wrapper, a quoted or path-qualified program word.
@@ -66,6 +72,24 @@ pub fn decide(command: &str, ctx: &Context, policy: &Policy) -> (Decision, GateM
         }
         other => other,
     }
+}
+
+/// [`decide`] for text this hook call does not run as a plain command: a decoded or recovered
+/// script, a git-nested command, shell code an MCP server runs. No on-chain ask gives way there
+/// in a headless run: how often and where the text runs is not its own say.
+pub fn decide_inner(command: &str, ctx: &Context, policy: &Policy) -> (Decision, GateMeta) {
+    if policy.runtime.headless {
+        decide(command, ctx, &strict(policy))
+    } else {
+        decide(command, ctx, policy)
+    }
+}
+
+/// `policy` with nothing let through in a headless run.
+fn strict(policy: &Policy) -> Policy {
+    let mut policy = policy.clone();
+    policy.runtime.strict = true;
+    policy
 }
 
 /// Longest command the gate parses; longer is a hard-guard ask (deny at High) without parsing.
@@ -148,7 +172,7 @@ pub fn may_concern(command: &str) -> bool {
     parsed.unparseable
         || parsed.opaque
         || parsed.write_then_run
-        || parsed.writes_family_text
+        || !parsed.scripts.is_empty()
         || parsed.commands.iter().any(|c| {
             let program = c.program();
             c.is_family()
@@ -250,7 +274,7 @@ fn char_class(p: &[char]) -> (Option<CharClass>, usize) {
 
 /// The replacement strings of `xargs -I R` / `-J R` / `--replace=R` / `-iR` in `command`: a
 /// program word containing one is whatever stdin holds.
-fn xargs_placeholders(command: &str) -> Vec<String> {
+pub(crate) fn xargs_placeholders(command: &str) -> Vec<String> {
     if !command.contains("xargs") {
         return Vec::new();
     }
@@ -309,12 +333,12 @@ pub fn indirection_prefilter(
     cwd: &Path,
     policy: &Policy,
 ) -> Option<(Decision, GateMeta)> {
-    // The parse is pure and fast; a substring pre-check would miss `$(echo sol)ana`.
-    let parsed = shell::parse(command);
+    // The parse is fast; a substring pre-check would miss `$(echo sol)ana`.
+    let parsed = context::parse_line(command, command);
     if !is_routed(&parsed) {
         return None;
     }
-    let ctx = Context::build(command, cwd);
+    let ctx = Context::build_gated(command, cwd, None, policy.solana());
     routed_decision(command, &parsed, &ctx, policy)
 }
 
@@ -324,7 +348,7 @@ pub fn indirection_prefilter_in(
     ctx: &Context,
     policy: &Policy,
 ) -> Option<(Decision, GateMeta)> {
-    let parsed = shell::parse(command);
+    let parsed = context::parse_line(command, command);
     if !is_routed(&parsed) {
         return None;
     }
@@ -403,13 +427,16 @@ fn decide_parsed_at(
     if parsed.substituted_code {
         return unreadable_at(ask_substituted(), tier);
     }
+    // Without the Solana rules ([`Policy::solana`]) no solana-family command is judged: only
+    // what no gate can read, above and below, is.
+    let solana = policy.solana();
     // A solana-family program named where the parser cannot follow: unparseable text, or an
     // opaque input (a `-c` script, `eval`, interpreter code, a pipe into a shell) that names
     // one. A command nested past the parser's depth limit is treated as unreadable regardless
     // of what it names, since a hidden family program could sit below the cut the parser made.
     // It could be any command at all: a hard-guard ask, whatever its words.
-    let named = shell::mentions_family(command);
-    if (parsed.unparseable && named) || parsed.opaque_mention {
+    let named = solana && shell::mentions_family(command);
+    if (parsed.unparseable && named) || (solana && parsed.opaque_mention) {
         return unreadable_at(ask_unparseable(), tier);
     }
     if parsed.too_deep {
@@ -423,19 +450,30 @@ fn decide_parsed_at(
     let mut gated = 0usize;
     let mut allows = 0usize;
     let mut hard_ask = false;
-    // A cluster change earlier in the line (`solana config set --url …`, a write onto the CLI
-    // config): the default for the commands after it.
-    let mut config: Option<(Network, String)> = None;
+    // The cluster changes earlier in the line (`solana config set --url …`, a write onto the CLI
+    // config), each with the command that makes it.
+    let mut changes: Vec<(usize, (Network, String))> = Vec::new();
     let placeholders = xargs_placeholders(command);
     // Directories an earlier `cd`/`pushd` names (lowercased), or `None` once one cannot be
     // placed: a relative write onto `config.yml` there may be the CLI config.
     let mut cd_dirs: Option<Vec<String>> = Some(Vec::new());
     // Ask components for a joined reason: (risk, description).
     let mut asks: Vec<(u8, String)> = Vec::new();
+    // The SOL an escape let through, per command.
+    let mut escaped: Vec<GateMeta> = Vec::new();
 
-    for cmd in &parsed.commands {
+    // A program in a variable the line sets is the program it names.
+    let commands = parsed.commands.iter().enumerate().flat_map(|(at, cmd)| {
+        match shell::spelled_commands(cmd, parsed) {
+            Some(commands) => commands.into_iter().map(|c| (at, Cow::Owned(c))).collect(),
+            None => vec![(at, Cow::Borrowed(cmd))],
+        }
+    });
+    for (at, cmd) in commands {
+        let cmd = cmd.as_ref();
+        let config = changed_config(&changes, at, cmd, parsed, ctx);
         track_cd(cmd, &mut cd_dirs);
-        let candidate = if cmd.is_family() {
+        let candidate = if solana && cmd.is_family() {
             family_decision(
                 command,
                 cmd,
@@ -446,24 +484,24 @@ fn decide_parsed_at(
                 &mut unvetted,
             )
         } else if let Some(verdict) =
-            dynamic_decision(command, cmd, parsed, ctx, tier, &placeholders)
+            dynamic_decision(command, cmd, parsed, ctx, policy, &placeholders)
         {
             verdict
         } else if let Some(verdict) = hidden_decision(command, cmd, parsed, ctx, policy, depth) {
             verdict
         } else {
             unvetted = true;
-            if let Some(change) = config_write(command, cmd, cd_dirs.as_deref()) {
-                config = Some(change);
-            }
+            let written = config_write(command, cmd, parsed, cd_dirs.as_deref());
+            changes.extend(written.map(|c| (at, c)));
             continue;
         };
         if let Decision::Ask { reason } = &candidate.0 {
             let net = segment_network(cmd, parsed, ctx, config.as_ref());
             asks.push(ask_component(reason, &candidate.1, net, cmd));
         }
-        if let Some(change) = config_set(cmd) {
-            config = Some(change);
+        changes.extend(config_set(cmd).map(|change| (at, change)));
+        if candidate.1.escaped && candidate.1.amount_sol.is_some() {
+            escaped.push(candidate.1.clone());
         }
         if candidate.0 != Decision::Defer {
             gated = gated.saturating_add(1);
@@ -495,8 +533,16 @@ fn decide_parsed_at(
     // transfers in one call are budgeted one by one: ask.
     if let Some((decision, meta)) = best.as_mut() {
         if allows > 1 && *decision == Decision::Allow {
-            *decision = Decision::Ask {
-                reason: "Several transfers in one call — approve to proceed".to_string(),
+            let reason = "Several transfers in one call — approve to proceed".to_string();
+            // Each is a within-cap transfer on a test cluster: routine, if it names that cluster.
+            let named = parsed.commands.iter().filter(|cmd| cmd.is_family());
+            let named = named
+                .map(|cmd| Argv::from_shell(&cmd.words))
+                .all(|argv| argv.network().is_some_and(is_test_cluster));
+            *decision = if named && is_plain(parsed) {
+                headless::ask(&policy.runtime, Unattended::TestCluster, reason)
+            } else {
+                Decision::Ask { reason }
             };
         }
         if matches!(decision, Decision::Ask { .. }) && (gated > 1 || hard_ask) {
@@ -509,8 +555,19 @@ fn decide_parsed_at(
         }
     }
 
+    // The caps were checked for one move.
+    if escaped.len() > 1 {
+        let ask = ask_one_by_one();
+        if best
+            .as_ref()
+            .is_none_or(|(d, _)| severity(d) < severity(&ask.0))
+        {
+            best = Some(ask);
+        }
+    }
+
     // Solana text written to a file, then a file or stdin run as code.
-    if parsed.write_then_run {
+    if solana && parsed.write_then_run {
         let unaccounted = unreadable_at(ask_unaccounted(), tier);
         let keep = best
             .as_ref()
@@ -523,6 +580,12 @@ fn decide_parsed_at(
     let Some((decision, mut meta)) = best else {
         return (Decision::Defer, GateMeta::unknown());
     };
+    // Whatever else is on the line, the call is debited for the SOL an escape let through.
+    if let Some(moved) = escaped.pop() {
+        if matches!(decision, Decision::Allow | Decision::Defer) {
+            return (Decision::Defer, moved);
+        }
+    }
     if !unvetted {
         return (decision, meta);
     }
@@ -551,20 +614,82 @@ fn family_decision(
 ) -> (Decision, GateMeta) {
     let tier = policy.tier();
     let program = cmd.program();
-    let argv = Argv::from_shell(&cmd.words);
+    let mut argv = Argv::from_shell(&cmd.words);
+    if words_before_verb(cmd, &argv, parsed) {
+        argv.uncertain_from = Some(0);
+    }
+    if prints_help_or_version(cmd, &argv) || prints_idl_instruction(cmd, &argv) {
+        return readonly(&program);
+    }
     let cluster = command_cluster(cmd, &argv, &program, ctx, parsed, config);
     let irreversible = match irreversible_match(&program, &argv) {
         Ok(found) => found,
         Err(_) => return unreadable_at(ask_lists_unavailable(&program), tier),
     };
-    if let Some(row) = irreversible {
-        return class_u(&row, &cluster, command, ctx);
+    // What is valid on any cluster is on none of the test ones.
+    let any_cluster = signs_for_any_cluster(&program, &argv);
+    let settled = match any_cluster {
+        true => Network::Unknown,
+        false => settled_network(cmd, &argv, &cluster, ctx, parsed),
+    };
+    if let Some(row) = irreversible.filter(|_| !closes_only_buffers(&program, &argv)) {
+        let (decision, meta) = class_u(&row, &cluster, command, ctx);
+        if tier <= Tier::Relaxed && made_again_for_free(&row, &argv, settled) {
+            // No allow in the same line vouches for it.
+            *unvetted = true;
+            return (Decision::Defer, meta);
+        }
+        let class = headless_class(&program, &argv, &meta, &cluster, parsed, ctx);
+        return unattended(decision, meta, class, SolMove::None, policy, unvetted);
     }
     let segment_ctx = Context {
         network: cluster.network,
         ..ctx.clone()
     };
+    if next_word_does_more(cmd, &argv, &segment_ctx, policy) {
+        argv.uncertain_from = Some(0);
+    }
     let (decision, meta) = classify(&program, &argv, &segment_ctx, policy);
+    // At Off and Relaxed, on a positively identified localnet, devnet or testnet, these have no
+    // opinion, the cluster rule of on-chain writes: an authority change, an account cleanup,
+    // another default signer, and a subcommand the gate does not recognise.
+    let free = tier <= Tier::Relaxed
+        && if is_unrecognized(&decision) {
+            let lenient = (cluster.network == Network::Unknown)
+                .then(|| lenient_cluster(cmd, &argv, &program, ctx, parsed, config));
+            let cluster = lenient.as_ref().unwrap_or(&cluster);
+            // A forced overwrite is local, and an expansion may be any subcommand.
+            !any_cluster
+                && !forces_overwrite(cmd)
+                && !verb_is_expansion(&argv)
+                && is_test_cluster(cluster.network)
+                && !cluster_file_in_doubt(cmd, &argv, cluster, parsed)
+        } else {
+            is_test_cluster(settled)
+                && (hands_over_or_cleans_up(&program, &argv, &meta)
+                    || sets_existing_signer(&program, &argv, ctx, parsed))
+        };
+    let decision = if free {
+        // No allow in the same line vouches for it.
+        *unvetted = true;
+        Decision::Defer
+    } else {
+        decision
+    };
+    let decision = if any_cluster
+        && is_test_cluster(cluster.network)
+        && meta.scope != Scope::Other
+        && matches!(decision, Decision::Allow | Decision::Defer)
+    {
+        Decision::Ask {
+            reason: format!(
+                "{program} signs this offline or over a blockhash or nonce you choose, so it is \
+                 valid on mainnet too, whatever cluster it names — approve to proceed"
+            ),
+        }
+    } else {
+        decision
+    };
     let decision = if cmd.writes_file && decision == Decision::Allow {
         // A redirection writes a file: never part of an allowed transfer.
         *unvetted = true;
@@ -579,6 +704,322 @@ fn family_decision(
         return unreadable_at((decision, meta), tier);
     }
     let decision = class_c_at(decision, &meta, &cluster, command, ctx, tier);
+    let decision = match decision {
+        // A headless run cannot say which cluster it meant: naming a test one is the way out.
+        Decision::Ask { reason }
+            if policy.runtime.headless && cluster.network == Network::Unknown =>
+        {
+            Decision::Ask {
+                reason: format!(
+                    "{}. If it is a test cluster, name it on the command, for example with \
+                     `--url devnet`.",
+                    headless::sentence(&reason)
+                ),
+            }
+        }
+        decision => decision,
+    };
+    let class = headless_class(&program, &argv, &meta, &cluster, parsed, ctx);
+    // An escape covers only SOL the spend caps can check.
+    let moved = sol_move(&program, &argv, &meta);
+    let class = match class {
+        Headless::May(Unattended::Confirm(_)) | Headless::OnlyAs(Unattended::Confirm(_), _)
+            if policy.runtime.headless
+                && !spend::escape_fits_caps(moved, &ctx.plugin_data, policy) =>
+        {
+            Headless::Hard
+        }
+        class => class,
+    };
+    unattended(decision, meta, class, moved, policy, unvetted)
+}
+
+/// The hard ask for a call that would move SOL more than once under an escape.
+fn ask_one_by_one() -> (Decision, GateMeta) {
+    let reason = format!(
+        "{}=1 covers one SOL transfer per call — run them one by one",
+        Escape::Mainnet.var()
+    );
+    (
+        Decision::Ask { reason },
+        GateMeta::new(Scope::Transfer, true),
+    )
+}
+
+/// Programs that may stand beside an on-chain command a headless run lets through: they print,
+/// filter or move about, and cannot change what that command runs, how often, or with what.
+const COMPANIONS: &[&str] = &[
+    "cd", "pwd", "true", "echo", "sleep", "date", "ls", "cat", "head", "tail", "grep", "rg", "cut",
+    "tr", "sort", "uniq", "wc", "jq", "tee",
+];
+
+/// Whether a headless run may let an on-chain ask on this line through at all: each `solana`,
+/// `spl-token` or `anchor` command stands at top level, spelled as such, with nothing beside it
+/// but [`COMPANIONS`], and nothing is assigned. A function, an alias, a trap, a loop, a wrapper,
+/// a variable or any other program could change what the command does.
+fn is_plain(parsed: &Parsed) -> bool {
+    parsed.assigned_values.is_empty()
+        && !parsed.env_changed
+        && parsed.commands.iter().all(|cmd| {
+            if cmd.is_family() {
+                cmd.canonical
+            } else {
+                is_companion(cmd)
+            }
+        })
+}
+
+/// Whether a command is one of [`COMPANIONS`], spelled out.
+pub fn is_companion(cmd: &SimpleCommand) -> bool {
+    let dynamic = cmd.words.first().is_none_or(|w| w.dynamic);
+    !dynamic && COMPANIONS.contains(&cmd.program().as_str())
+}
+
+/// Whether something a headless run can rely on names a command's test cluster: the command's
+/// own literal URL flag, or for `anchor` the project's `Anchor.toml`, when nothing on the line can
+/// change it first ([`runs_first`]; a `cd` leaves the cluster unresolved). The CLI's own config
+/// and a `-C` file can change between this check and the run.
+fn names_test_cluster(argv: &Argv, cluster: &Cluster, parsed: &Parsed, ctx: &Context) -> bool {
+    argv.network().is_some_and(is_test_cluster)
+        || (matches!(cluster.source, Source::AnchorDefault)
+            && context::network_from_anchor_toml(&ctx.project_dir).is_some_and(is_test_cluster)
+            && runs_first(parsed))
+}
+
+/// [`COMPANIONS`] that write no file: beside a command that reads its cluster from one, these only.
+const FILTERS: &[&str] = &[
+    "echo", "true", "cat", "head", "tail", "grep", "rg", "cut", "tr", "wc", "jq",
+];
+
+/// Whether a plain line's one on-chain command is the first thing it runs, but for an `echo`, with
+/// nothing but [`FILTERS`] beside it and no file or substitution on either side. Anything more
+/// could write a file that command reads, under whatever name, or hold it back while another call
+/// does. An `echo` with parentheses may run a command in zsh (`=(…)`, `${(e)…}`), and one with `@P`
+/// in bash.
+fn runs_first(parsed: &Parsed) -> bool {
+    let first = parsed.commands.iter().position(SimpleCommand::is_family);
+    let prints = |cmd: &SimpleCommand| {
+        let mut words = cmd.words.iter();
+        cmd.program() == "echo" && !words.any(|w| w.text.contains('(') || w.text.contains("@P"))
+    };
+    !parsed.substitution
+        && parsed.input_files.is_empty()
+        && parsed.output_files.iter().all(|file| file == "/dev/null")
+        && parsed.commands.iter().enumerate().all(|(i, cmd)| {
+            Some(i) == first
+                || match Some(i) < first {
+                    true => prints(cmd),
+                    false => FILTERS.contains(&cmd.program().as_str()),
+                }
+        })
+}
+
+/// Flags that make a transaction valid on another cluster than the one named: it is signed
+/// offline, or over a blockhash or nonce of the caller's choosing.
+const OFFLINE_FLAGS: &[&str] = &[
+    "--sign-only",
+    "--dump-transaction-message",
+    "--blockhash",
+    "--nonce",
+];
+
+/// Whether what a command signs is valid on any cluster: an offline or pre-built transaction
+/// ([`OFFLINE_FLAGS`]), or a message.
+fn signs_for_any_cluster(program: &str, argv: &Argv) -> bool {
+    (program, verb(argv, 0).as_str()) == ("solana", "sign-offchain-message")
+        || OFFLINE_FLAGS.iter().any(|flag| argv.has_flag(flag))
+}
+
+/// Unclassified commands `CONFIRM_MAINNET` covers: token setup, which moves no SOL but rent, and
+/// the project's own scripts. Nothing covers the others: one may move SOL (`spl-token wrap`).
+const SETUP_VERBS: &[(&str, &str)] = &[
+    ("anchor", "run"),
+    ("anchor", "r"),
+    ("anchor", "test"),
+    ("anchor", "t"),
+    ("spl-token", "create-token"),
+    ("spl-token", "create-account"),
+    ("spl-token", "mint"),
+];
+
+/// What a headless session does with an on-chain ask ([`crate::headless`]).
+#[derive(Clone, Copy)]
+enum Headless {
+    /// It may give way.
+    May(Unattended),
+    /// It would if the command were spelled as the text says.
+    OnlyAs(Unattended, &'static str),
+    /// It never does.
+    Hard,
+}
+
+/// [`Headless::OnlyAs`] texts.
+const AS_PLAIN: &str = "it passes only as a plain command of its own: no assignment, wrapper, \
+                        loop or function, and nothing beside it but output filters";
+const AS_NAMED: &str = "it passes only when the command names its test cluster itself, with \
+                        `--url devnet`, or `--provider.cluster devnet` for anchor";
+
+/// The [`Headless`] class of an on-chain ask.
+///
+/// - On a localnet, devnet or testnet it is routine, if the line is plain ([`is_plain`]) and
+///   names that cluster ([`names_test_cluster`]).
+/// - On mainnet or an unresolved cluster it is a confirm ask (`CONFIRM_MAINNET`) for a transfer,
+///   a deploy, an authority change and [`SETUP_VERBS`], on a plain line.
+/// - `solana config set` moves nothing: routine for the signer or a test cluster, a confirm ask
+///   for another cluster, which later commands fall back on.
+/// - Hard: an account close on mainnet, any other unclassified command there, a verb held in an
+///   expansion, a transaction made for another cluster ([`OFFLINE_FLAGS`]), a signed message,
+///   which no cluster binds, and a `config set` that names the file it writes.
+fn headless_class(
+    program: &str,
+    argv: &Argv,
+    meta: &GateMeta,
+    cluster: &Cluster,
+    parsed: &Parsed,
+    ctx: &Context,
+) -> Headless {
+    let confirm = Unattended::Confirm(Escape::Mainnet);
+    let confirmed = || {
+        if is_plain(parsed) {
+            Headless::May(confirm)
+        } else {
+            Headless::OnlyAs(confirm, AS_PLAIN)
+        }
+    };
+    if verb_is_expansion(argv) || signs_for_any_cluster(program, argv) {
+        return Headless::Hard;
+    }
+    let [first, second] = [0, 1].map(|i| verb(argv, i));
+    if (program, first.as_str(), second.as_str()) == ("solana", "config", "set") {
+        return match argv.network() {
+            _ if argv.has_flag("--config") => Headless::Hard,
+            Some(Network::Mainnet | Network::Unknown) => confirmed(),
+            _ => Headless::May(Unattended::TestCluster),
+        };
+    }
+    match cluster.network {
+        Network::Localnet | Network::Devnet | Network::Testnet => {
+            if !is_plain(parsed) {
+                Headless::OnlyAs(Unattended::TestCluster, AS_PLAIN)
+            } else if !names_test_cluster(argv, cluster, parsed, ctx) {
+                Headless::OnlyAs(Unattended::TestCluster, AS_NAMED)
+            } else {
+                Headless::May(Unattended::TestCluster)
+            }
+        }
+        Network::Mainnet | Network::Unknown => match meta.scope {
+            Scope::Transfer | Scope::Deploy | Scope::Authority => confirmed(),
+            Scope::Other if SETUP_VERBS.contains(&(program, first.as_str())) => confirmed(),
+            _ => Headless::Hard,
+        },
+    }
+}
+
+/// The words before the subcommand.
+fn before_verb<'a>(cmd: &'a SimpleCommand, argv: &Argv) -> &'a [shell::Word] {
+    let verb = argv.positionals.first().copied();
+    let mut words = cmd.words.iter();
+    let at = words.position(|w| Some(w.text.as_str()) == verb);
+    &cmd.words[..at.unwrap_or(cmd.words.len())]
+}
+
+/// Whether a variable before the subcommand may hold more than the one word an option takes: the next
+/// may be the subcommand.
+fn words_before_verb(cmd: &SimpleCommand, argv: &Argv, parsed: &Parsed) -> bool {
+    let held = variable_values(before_verb(cmd, argv), parsed);
+    let mut values = held.iter().flatten();
+    values.any(|value| value.split_whitespace().nth(1).is_some())
+}
+
+/// Whether a command does more when a variable before its subcommand is unset: the option takes the
+/// subcommand for its value, and the word after it is the subcommand (`solana -k $K balance transfer
+/// …`).
+fn next_word_does_more(cmd: &SimpleCommand, argv: &Argv, ctx: &Context, policy: &Policy) -> bool {
+    let mut next = Argv::from_shell(&cmd.words);
+    if next.positionals.len() < 2 || !before_verb(cmd, argv).iter().any(|w| w.dynamic && w.splits) {
+        return false;
+    }
+    next.positionals.remove(0);
+    next.uncertain_from = None;
+    let [now, then] = [argv, &next].map(|argv| classify(&cmd.program(), argv, ctx, policy).0);
+    !is_unrecognized(&then) && severity(&then) > severity(&now)
+}
+
+/// Whether an expansion may be the subcommand, or come before it.
+fn verb_is_expansion(argv: &Argv) -> bool {
+    let may_be = |idx: usize| match word(argv, idx) {
+        Word::At(word) => word.contains(['$', '`']),
+        Word::Ambiguous => true,
+        Word::Missing => false,
+    };
+    may_be(0) || (context::GROUPS.contains(&verb(argv, 0).as_str()) && may_be(1))
+}
+
+/// The word at `idx`, or nothing when it is missing or uncertain.
+fn verb(argv: &Argv, idx: usize) -> String {
+    match word(argv, idx) {
+        Word::At(word) => word,
+        Word::Missing | Word::Ambiguous => String::new(),
+    }
+}
+
+/// What a Solana CLI call moves, for an escape: a transfer its SOL; a withdrawal, or the funding
+/// of a new stake or nonce account, SOL nobody reads here; an `spl-token` transfer token units,
+/// which are SOL for wrapped SOL and may be for a mint nobody can read. The rest move none.
+fn sol_move(program: &str, argv: &Argv, meta: &GateMeta) -> SolMove {
+    let first = verb(argv, 0);
+    if first.starts_with("withdraw") || SOLANA_CREATE_VERBS.contains(&first.as_str()) {
+        return SolMove::Unknown;
+    }
+    match (program, meta.scope) {
+        ("solana", Scope::Transfer) => meta.amount_sol.map_or(SolMove::Unknown, SolMove::Sol),
+        ("spl-token", Scope::Transfer) => match argv.positionals.get(1) {
+            Some(mint) if argv.uncertain_from.is_none() && spend::WSOL_MINTS.contains(mint) => {
+                match parse_transfer(argv, program).0 {
+                    Amount::Value(sol) => SolMove::Sol(sol),
+                    Amount::All | Amount::Unclear => SolMove::Unknown,
+                }
+            }
+            Some(mint) if argv.uncertain_from.is_none() && looks_like_pubkey(mint) => SolMove::None,
+            _ => SolMove::Unknown,
+        },
+        _ => SolMove::None,
+    }
+}
+
+/// `class` applied to a decision: only an ask changes. The meta records what an escape let
+/// through, for the debit (`moved`). A line holding an ask let through is `unvetted`: no allow or
+/// grant vouches for it.
+fn unattended(
+    decision: Decision,
+    mut meta: GateMeta,
+    class: Headless,
+    moved: SolMove,
+    policy: &Policy,
+    unvetted: &mut bool,
+) -> (Decision, GateMeta) {
+    let runtime = &policy.runtime;
+    let Decision::Ask { reason } = decision else {
+        return (decision, meta);
+    };
+    let class = match class {
+        Headless::May(class) => class,
+        Headless::OnlyAs(class, how) if headless::may_give_way(runtime, class) => {
+            let reason = format!("{}. In a headless run {how}.", headless::sentence(&reason));
+            return (Decision::Ask { reason }, meta);
+        }
+        Headless::OnlyAs(..) | Headless::Hard => return (Decision::Ask { reason }, meta),
+    };
+    let decision = headless::ask(runtime, class, reason);
+    if decision == Decision::Defer {
+        *unvetted = true;
+        if matches!(class, Unattended::Confirm(_)) {
+            meta.escaped = true;
+            if let SolMove::Sol(sol) = moved {
+                meta.amount_sol = Some(sol);
+            }
+        }
+    }
     (decision, meta)
 }
 
@@ -592,9 +1033,13 @@ fn dynamic_decision(
     cmd: &SimpleCommand,
     parsed: &Parsed,
     ctx: &Context,
-    tier: Tier,
+    policy: &Policy,
     placeholders: &[String],
 ) -> Option<(Decision, GateMeta)> {
+    if !policy.solana() {
+        return None;
+    }
+    let tier = policy.tier();
     let first = cmd.words.first()?;
     let placeholder = placeholders.iter().any(|p| first.text.contains(p.as_str()));
     let glob = !first.dynamic && unresolved_program_word(first);
@@ -652,8 +1097,10 @@ enum Source {
     Flags(String),
     /// The command line sets a variable the CLIs read their config through.
     EnvChanged,
-    /// The command line changes directory before an `anchor` command.
+    /// `anchor` without a cluster flag, after the command line changes directory: `Anchor.toml`.
     CwdChanged,
+    /// An earlier command in the line (described) gives `Anchor.toml` another content.
+    TomlChanged(String),
     /// `anchor` without a cluster flag: `Anchor.toml`, else the CLI config.
     AnchorDefault,
     /// `solana`/`spl-token` without a cluster flag: the CLI config.
@@ -675,6 +1122,9 @@ impl Source {
                     .to_string()
             }
             Source::CwdChanged => "Anchor.toml, after the command line changes directory".into(),
+            Source::TomlChanged(what) => {
+                format!("Anchor.toml as an earlier `{what}` in this command line leaves it")
+            }
             Source::AnchorDefault => {
                 let toml = ctx
                     .project_dir
@@ -747,30 +1197,350 @@ fn command_cluster(
     config: Option<&(Network, String)>,
 ) -> Cluster {
     let base = (!parsed.cwd_changed).then_some(ctx.project_dir.as_path());
-    if let Some(network) = context::explicit_network(argv, base) {
+    let explicit = context::explicit_network(argv, base);
+    let cluster = cluster_from(explicit, cmd, program, ctx, parsed, config);
+    beside_variables(cluster, cmd, argv, parsed)
+}
+
+/// What each word that is made of unquoted variables may hold: what the line gives them, and what the
+/// environment does, since a setting on the line may not be there when the command runs.
+fn variable_values(words: &[shell::Word], parsed: &Parsed) -> Vec<Vec<String>> {
+    let mut taken = words.iter().filter(|w| w.dynamic && w.splits).peekable();
+    if taken.peek().is_none() {
+        return Vec::new();
+    }
+    let lists = shell::lists(parsed);
+    let given = |name: &str| {
+        let set = lists.iter().find(|(n, _)| n == name);
+        let mut values = set.map_or_else(Vec::new, |(_, values)| values.clone());
+        values.push(std::env::var(name).unwrap_or_default());
+        Some(values)
+    };
+    taken
+        .filter_map(|w| shell::expand_names(&w.text, &given))
+        .collect()
+}
+
+/// A command's cluster, with those that flags in its variables name (`ARGS="--url m"; solana program
+/// deploy x $ARGS`) counted beside it, unless a flag stands that they cannot change.
+fn beside_variables(
+    mut cluster: Cluster,
+    cmd: &SimpleCommand,
+    argv: &Argv,
+    parsed: &Parsed,
+) -> Cluster {
+    let held = variable_values(cmd.words.get(1..).unwrap_or_default(), parsed);
+    if held.is_empty() || argv.cluster_flag_stands() {
+        return cluster;
+    }
+    // `ARGS="$ARGS -um"` is no value spelled out.
+    let unspelled = parsed
+        .assigned_values
+        .iter()
+        .filter(|value| value.contains('$') && !value.starts_with("$(") && !value.starts_with('`'));
+    let values = held.iter().flatten().chain(unspelled);
+    cluster.network = values
+        .filter_map(|value| context::network_from_flags(&format!("solana x {value}")))
+        .fold(cluster.network, context::riskier);
+    cluster
+}
+
+/// [`command_cluster`] reading the command's flags past long flags the tables do not know
+/// ([`context::lenient_explicit_network`]): only for a subcommand the gate does not recognise.
+fn lenient_cluster(
+    cmd: &SimpleCommand,
+    argv: &Argv,
+    program: &str,
+    ctx: &Context,
+    parsed: &Parsed,
+    config: Option<&(Network, String)>,
+) -> Cluster {
+    let base = (!parsed.cwd_changed).then_some(ctx.project_dir.as_path());
+    let explicit = context::lenient_explicit_network(argv, base);
+    let cluster = cluster_from(explicit, cmd, program, ctx, parsed, config);
+    beside_variables(cluster, cmd, argv, parsed)
+}
+
+/// The cluster the command's flags name (`explicit`), else the default for its program.
+fn cluster_from(
+    explicit: Option<Network>,
+    cmd: &SimpleCommand,
+    program: &str,
+    ctx: &Context,
+    parsed: &Parsed,
+    config: Option<&(Network, String)>,
+) -> Cluster {
+    if let Some(named) = explicit {
+        let words = flag_words(cmd);
+        let mut network = named;
+        if program == "anchor" && named == Network::Localnet && !words.contains("://") {
+            // Anchor builds the URL of `localnet` itself.
+            let dirs = directories(cmd, parsed, &ctx.project_dir);
+            let dirs = dirs.map_or_else(Vec::new, |dirs| dirs.current);
+            network = dirs.iter().fold(named, |network, dir| {
+                context::riskier(network, context::anchor_localnet(dir))
+            });
+        }
         return Cluster {
             network,
-            source: Source::Flags(flag_words(cmd)),
+            source: Source::Flags(words),
         };
     }
-    let (network, source) = if parsed.env_changed {
+    // `anchor` takes its cluster from `Anchor.toml` and only sets `ANCHOR_PROVIDER_URL` for what
+    // it runs, and the other CLIs never read it: a literal one naming a test cluster changes no
+    // default. Any other value is a config change like the rest.
+    let elsewhere = |url: &String| !is_test_cluster(context::classify_url(url));
+    let (network, source) = if parsed.provider_urls.iter().any(elsewhere) {
+        (Network::Unknown, Source::EnvChanged)
+    } else if program == "anchor" {
+        let (network, source) = anchor_default(cmd, ctx, parsed);
+        match config {
+            // Anchor reads Anchor.toml first: the riskier of it and the changed CLI config.
+            Some((net, what)) => (
+                context::riskier(network, *net),
+                Source::ConfigChanged(what.clone()),
+            ),
+            None => (network, source),
+        }
+    } else if parsed.env_changed {
         (Network::Unknown, Source::EnvChanged)
     } else if let Some((net, what)) = config {
-        // Anchor reads Anchor.toml first: the riskier of it and the changed CLI config.
-        let net = if program == "anchor" {
-            context::riskier(ctx.anchor_network, *net)
-        } else {
-            *net
-        };
-        (net, Source::ConfigChanged(what.clone()))
-    } else if program == "anchor" && parsed.cwd_changed {
-        (Network::Unknown, Source::CwdChanged)
-    } else if program == "anchor" {
-        (ctx.anchor_network, Source::AnchorDefault)
+        (*net, Source::ConfigChanged(what.clone()))
     } else {
         (ctx.network, Source::CliDefault)
     };
     Cluster { network, source }
+}
+
+/// The cluster an `anchor` command that names none runs on: the one of the `Anchor.toml` it finds
+/// from where the line is by then, as the line leaves that file, else the CLI config's. Anchor reads
+/// the first from no variable, so a line that may set one leaves only the second in doubt.
+fn anchor_default(cmd: &SimpleCommand, ctx: &Context, parsed: &Parsed) -> (Network, Source) {
+    let Some(dirs) = directories(cmd, parsed, &ctx.project_dir) else {
+        return (Network::Unknown, Source::CwdChanged);
+    };
+    if let Some((network, what)) = rewritten_toml(cmd, &dirs.visited, parsed) {
+        return (network, Source::TomlChanged(what));
+    }
+    let of_project = |dir: &PathBuf| context::anchor_network(dir, || Network::Unknown);
+    if parsed.cwd_changed {
+        let mut networks: Vec<Network> = dirs.current.iter().map(of_project).collect();
+        if !dirs.certain || dirs.skippable {
+            let projects = dirs.visited.iter();
+            networks.extend(projects.filter_map(|dir| context::network_from_anchor_toml(dir)));
+        }
+        let network = networks.into_iter().reduce(context::riskier);
+        return (network.unwrap_or(Network::Unknown), Source::CwdChanged);
+    }
+    if !parsed.env_changed {
+        return (ctx.anchor_network, Source::AnchorDefault);
+    }
+    match of_project(&ctx.project_dir) {
+        Network::Unknown => (Network::Unknown, Source::EnvChanged),
+        network => (network, Source::AnchorDefault),
+    }
+}
+
+/// Where a command may run ([`directories`]).
+struct Directories {
+    /// The directory the line is in by then, or the ones it may be in.
+    current: Vec<PathBuf>,
+    /// Every directory the line has been in.
+    visited: Vec<PathBuf>,
+    /// Every `cd` is in the command's own shell, as far as the parser can tell: none is in a
+    /// subshell, which ends with the directory it changed to.
+    certain: bool,
+    /// A `cd` may not have run (`[ "$X" ] && cd x; …`).
+    skippable: bool,
+}
+
+/// Most directories followed.
+const MAX_DIRECTORIES: usize = 16;
+
+/// Where `cmd` may run, following the `cd`s before it on the line from `start`. `None` when one is
+/// not spelled out or leads to no directory there is, or something else changes it (`env -C`).
+fn directories(cmd: &SimpleCommand, parsed: &Parsed, start: &Path) -> Option<Directories> {
+    let mut dirs = Directories {
+        current: vec![start.to_path_buf()],
+        visited: vec![start.to_path_buf()],
+        certain: true,
+        skippable: false,
+    };
+    if !parsed.cwd_changed {
+        return Some(dirs);
+    }
+    let at = position(parsed, cmd);
+    let before = parsed.commands.iter().enumerate().take(at);
+    let mut moved = false;
+    for (i, c) in before.filter(|(_, c)| matches!(c.program().as_str(), "cd" | "pushd" | "popd")) {
+        moved = true;
+        dirs.skippable |= !parsed.ran_before(i, at);
+        dirs.certain &= !c.indirect;
+        let mut args = c.words.iter().skip(1);
+        let to = args.find(|w| !w.text.starts_with('-') || w.text == "-");
+        dirs.current = match to {
+            // Back to where the line was.
+            _ if c.program() == "popd" => dirs.visited.clone(),
+            Some(to) if to.text == "-" => dirs.visited.clone(),
+            Some(to) => {
+                let from = match dirs.certain {
+                    true => &dirs.current,
+                    false => &dirs.visited,
+                };
+                from.iter()
+                    .filter_map(|dir| context::named_file(&to.text, Some(dir)))
+                    .filter(|dir| crate::localfs::is_dir(dir))
+                    .map(|dir| without_dots(&dir))
+                    .collect()
+            }
+            None => return None,
+        };
+        for dir in &dirs.current {
+            if !dirs.visited.contains(dir) {
+                dirs.visited.push(dir.clone());
+            }
+        }
+        if dirs.current.is_empty() || dirs.visited.len() > MAX_DIRECTORIES {
+            return None;
+        }
+    }
+    if cmd.canonical && !dirs.certain {
+        dirs.current = dirs.visited.clone();
+    }
+    moved.then_some(dirs)
+}
+
+/// Where `cmd` stands among the line's commands; past the last one when it is none of them as written
+/// ([`shell::spelled_commands`]).
+fn position(parsed: &Parsed, cmd: &SimpleCommand) -> usize {
+    let mut commands = parsed.commands.iter();
+    let found = commands.position(|c| std::ptr::eq(c, cmd));
+    found.unwrap_or(parsed.commands.len())
+}
+
+/// `dir` without its `.` and `..` parts, the way a shell's `cd` follows them.
+fn without_dots(dir: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for part in dir.components() {
+        match part {
+            Component::ParentDir => {
+                plain.pop();
+            }
+            Component::CurDir => {}
+            part => plain.push(part),
+        }
+    }
+    plain
+}
+
+/// Programs that print what they make of a file, unless told to edit it in place.
+const EDITORS: &[&str] = &["sed", "gsed", "perl", "ruby", "awk"];
+
+/// The cluster the commands before `cmd` give `Anchor.toml`, and the program that does: the cluster
+/// of the file copied over it, mainnet when one that may edit it names mainnet, unknown when the line
+/// does not spell the new content out. `None` when none of them changes its cluster.
+fn rewritten_toml(
+    cmd: &SimpleCommand,
+    dirs: &[PathBuf],
+    parsed: &Parsed,
+) -> Option<(Network, String)> {
+    let is_toml = |w: &shell::Word| shell::base_name(&w.text) == "anchor.toml";
+    // Code in another language that names the file and mainnet.
+    let makes_mainnet = |code: &str| {
+        let code = code.to_ascii_lowercase();
+        code.contains("anchor.toml") && code.contains("mainnet")
+    };
+    // What the file is when it is made of `files`.
+    let made_of = |files: &[shell::Word]| {
+        let networks = files.iter().filter(|w| !w.text.starts_with('-')).map(|w| {
+            dirs.iter()
+                .filter_map(|dir| context::named_file(&w.text, Some(dir)))
+                .find(|file| crate::localfs::is_file(file))
+                .and_then(|file| context::anchor_toml_file_network(&file))
+                .unwrap_or(Network::Unknown)
+        });
+        networks
+            .reduce(context::riskier)
+            .unwrap_or(Network::Unknown)
+    };
+    let change = |(i, c): (usize, &SimpleCommand)| {
+        let program = c.program();
+        let args = c.words.get(1..).unwrap_or_default();
+        let redirected = parsed.streams_of(i).is_some_and(|streams| {
+            let mut onto = streams.redirections.iter().filter(|r| r.op.contains('>'));
+            onto.any(|r| r.target.as_ref().is_some_and(is_toml))
+        });
+        let network = match (program.as_str(), args) {
+            ("cat", files) if redirected => made_of(files),
+            _ if redirected => Network::Unknown,
+            ("tee", files) if files.iter().any(is_toml) => Network::Unknown,
+            ("cp" | "mv" | "ln" | "install", [files @ .., to])
+                if is_toml(to) || (to.text == "." && files.iter().any(is_toml)) =>
+            {
+                made_of(files)
+            }
+            (program, words)
+                if shell::is_interpreter(program)
+                    && (words.iter().any(|w| makes_mainnet(&w.text))
+                        || parsed.stdin_code.iter().any(|code| makes_mainnet(code))) =>
+            {
+                Network::Mainnet
+            }
+            (program, words) if words.iter().any(is_toml) => {
+                let texts: Vec<&str> = c.words.iter().map(|w| w.text.as_str()).collect();
+                let edits = super::creddump::edits_in_place(program, &texts);
+                let mut words = words.iter();
+                if WRITE_NOTHING.contains(&program) || (EDITORS.contains(&program) && !edits) {
+                    return None;
+                } else if words.any(|w| w.text.to_ascii_lowercase().contains("mainnet")) {
+                    Network::Mainnet
+                } else if edits && c.words.iter().any(|w| w.dynamic) {
+                    Network::Unknown
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        Some((network, program))
+    };
+    let at = position(parsed, cmd);
+    let mut changed: Option<(Network, String)> = None;
+    for (i, c) in parsed.commands.iter().enumerate().take(at) {
+        let Some((mut network, program)) = change((i, c)) else {
+            continue;
+        };
+        if !parsed.ran_before(i, at) {
+            // The file may have stayed as it is.
+            let projects = dirs.iter();
+            let now = projects.filter_map(|dir| context::network_from_anchor_toml(dir));
+            let now = changed.iter().map(|(network, _)| *network).chain(now);
+            network = now.fold(network, context::riskier);
+        }
+        changed = Some((network, program));
+    }
+    changed
+}
+
+/// The cluster the CLI config names by the time `cmd`, the line's command `at`, runs, and what changed it
+/// last: what the last of the `changes` that has surely run leaves, or what any after it may.
+fn changed_config(
+    changes: &[(usize, (Network, String))],
+    at: usize,
+    cmd: &SimpleCommand,
+    parsed: &Parsed,
+    ctx: &Context,
+) -> Option<(Network, String)> {
+    let sure = changes
+        .iter()
+        .rposition(|(change, _)| parsed.ran_before(*change, at));
+    let left = changes.get(sure.unwrap_or_default()..)?;
+    let (_, (_, what)) = left.last()?;
+    // `anchor` falls back on the config when its project names no cluster, which counts by itself.
+    let unchanged = (sure.is_none() && cmd.program() != "anchor").then_some(ctx.network);
+    let networks = left.iter().map(|(_, (network, _))| *network);
+    let network = networks.chain(unchanged).reduce(context::riskier)?;
+    Some((network, what.clone()))
 }
 
 /// The cluster a `solana config set` leaves for later commands: its `--url`/`-u` value, or
@@ -781,7 +1551,9 @@ fn config_set(cmd: &SimpleCommand) -> Option<(Network, String)> {
     }
     let argv = Argv::from_shell(&cmd.words);
     let positional = |i: usize| argv.positionals.get(i).map(|w| w.to_ascii_lowercase());
-    if positional(0).as_deref() != Some("config") || positional(1).as_deref() != Some("set") {
+    if !positional(0).as_deref().is_some_and(is_solana_config)
+        || positional(1).as_deref() != Some("set")
+    {
         return None;
     }
     let sets_url = argv.has_flag("--url") || argv.has_flag("--config");
@@ -796,11 +1568,12 @@ fn config_set(cmd: &SimpleCommand) -> Option<(Network, String)> {
     Some((net, "solana config set".to_string()))
 }
 
-/// A command that writes, copies, moves or edits a solana CLI config file: later commands'
-/// default cluster is unknown.
+/// A command that may change a solana CLI config file: it names the file, or code it runs does, and it
+/// is no plain read ([`only_reads`]). Later commands' default cluster is unknown.
 fn config_write(
     command: &str,
     cmd: &SimpleCommand,
+    parsed: &Parsed,
     cd_dirs: Option<&[String]>,
 ) -> Option<(Network, String)> {
     // After a `cd` into a `solana/cli` directory, or one the gate cannot place, a relative
@@ -808,24 +1581,67 @@ fn config_write(
     let in_cli_dir = cd_dirs.is_none_or(|dirs| dirs.iter().any(|d| d.contains("solana/cli")));
     let names_config = |t: &str| {
         let t = t.to_ascii_lowercase();
-        t.contains("solana/cli/")
+        t.contains("config/solana/cli")
+            || t.ends_with("solana/cli/")
             || t.ends_with("cli/config.yml")
             || (in_cli_dir && !t.starts_with(['/', '~', '$']) && t.ends_with("config.yml"))
     };
-    let program = cmd.program();
-    let edits = crate::gates::wallet::is_file_clobber(&program)
-        || matches!(
-            program.as_str(),
-            "sed" | "perl" | "ed" | "ex" | "awk" | "python" | "python3"
-        );
-    let by_words = edits && cmd.words.iter().skip(1).any(|w| names_config(&w.text));
-    let by_redirect = cmd.writes_file && {
-        let t = command.to_ascii_lowercase();
+    // Code may put the path together: `Path.home() / ".config" / "solana" / "cli" / "config.yml"`.
+    let holds_config = |t: &str| {
+        let t = t.to_ascii_lowercase();
+        let joined = || t.contains("\"cli\"") || t.contains("'cli'");
         t.contains("solana/cli/")
             || t.contains("cli/config.yml")
-            || (in_cli_dir && t.contains("config.yml"))
+            || (t.contains("config.yml") && (in_cli_dir || joined()))
     };
-    (by_words || by_redirect).then(|| (Network::Unknown, format!("{program} onto the CLI config")))
+    let program = cmd.program();
+    let args = cmd.words.get(1..).unwrap_or_default();
+    let in_variable = || {
+        let given = shell::lists(parsed)
+            .into_iter()
+            .flat_map(|(_, values)| values);
+        given
+            .chain(parsed.assigned_values.iter().cloned())
+            .any(|v| names_config(&v))
+    };
+    let by_words = || {
+        let named = args.iter().any(|w| names_config(&w.text));
+        (named || (args.iter().any(|w| w.dynamic) && in_variable())) && !only_reads(cmd)
+    };
+    let by_code = || {
+        let code = args.iter().map(|w| &w.text).chain(&parsed.stdin_code);
+        shell::interpreter_at(&cmd.words).is_some() && code.into_iter().any(|c| holds_config(c))
+    };
+    let by_redirect = cmd.writes_file && holds_config(command);
+    (by_redirect || by_words() || by_code())
+        .then(|| (Network::Unknown, format!("{program} onto the CLI config")))
+}
+
+/// Whether `cmd` leaves the files it names as they are: it prints them, or something about them.
+fn only_reads(cmd: &SimpleCommand) -> bool {
+    const LOOK: &[&str] = &[
+        "[[", "basename", "bat", "cmp", "declare", "diff", "dirname", "du", "egrep", "fgrep",
+        "file", "less", "local", "md5", "md5sum", "more", "nl", "readlink", "readonly", "realpath",
+        "shasum", "stat", "typeset",
+    ];
+    let program = cmd.program();
+    let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+    let any = |found: &[&str]| {
+        words
+            .iter()
+            .skip(1)
+            .any(|w| found.iter().any(|f| w.contains(f)))
+    };
+    match program.as_str() {
+        "awk" => !any(&[">", "|", "system"]) && !words.iter().any(|w| ["-i", "-f"].contains(w)),
+        "find" => !any(&["-exec", "-ok", "-delete", "-fprint", "-fls"]),
+        "sed" | "gsed" => !super::creddump::edits_in_place(&program, &words) && !any(&["w "]),
+        "yq" => {
+            let cluster = |w: &&str| w.starts_with('-') && !w.starts_with("--") && w.contains('i');
+            !words.iter().any(cluster) && !any(&["--in"])
+        }
+        p => WRITE_NOTHING.contains(&p) || LOOK.contains(&p),
+    }
 }
 
 /// Record a `cd`/`pushd` target (lowercased text) in `dirs`; one the gate cannot read (none,
@@ -908,12 +1724,17 @@ fn hidden_decision(
         if depth >= MAX_HIDDEN_DEPTH || over_work_cap(&script) {
             return Some(unreadable_at(ask_too_deep(), tier));
         }
-        let inner = shell::parse(&script);
+        let mut inner = context::parse_line(&script, command);
+        inner.nested = true;
+        inner.cwd_changed |= parsed.cwd_changed;
+        inner.env_changed |= parsed.env_changed;
+        // The script runs behind a wrapper: no ask in it gives way in a headless run.
+        let policy = &strict(policy);
         let (decision, meta) = decide_parsed_at(command, &inner, ctx, policy, depth + 1);
         return (decision != Decision::Defer).then_some((decision, meta));
     }
     let exec = find_exec(cmd)?;
-    dynamic_decision(command, &exec, parsed, ctx, tier, &["{}".to_string()])
+    dynamic_decision(command, &exec, parsed, ctx, policy, &["{}".to_string()])
 }
 
 /// The cluster a gated command was judged on, for ranking ask reasons (Unknown for a command
@@ -1053,6 +1874,101 @@ fn describe_row(row: &[&str], tokens: &[String]) -> String {
         at = at.saturating_add(1);
     }
     out.join(" ")
+}
+
+/// The cluster a command runs on whatever the commands before it on the line do: unknown when
+/// they may write the file it is read from ([`cluster_file_in_doubt`]), and after a `solana config
+/// set`, which may fail, the riskier of the one it sets and the one the config named before.
+fn settled_network(
+    cmd: &SimpleCommand,
+    argv: &Argv,
+    cluster: &Cluster,
+    ctx: &Context,
+    parsed: &Parsed,
+) -> Network {
+    if cluster_file_in_doubt(cmd, argv, cluster, parsed) {
+        return Network::Unknown;
+    }
+    let before = match cluster.source {
+        Source::ConfigChanged(_) if cmd.program() == "anchor" => ctx.anchor_network,
+        Source::ConfigChanged(_) => ctx.network,
+        _ => return cluster.network,
+    };
+    context::riskier(cluster.network, before)
+}
+
+/// Programs that change no file's content: they print, filter or wait, or set up the shell.
+const WRITE_NOTHING: &[&str] = &[
+    "echo", "printf", "true", ":", "cat", "head", "tail", "grep", "rg", "cut", "tr", "wc", "jq",
+    "ls", "pwd", "sleep", "date", "test", "[", "which", "type", "set", "export", "unset", "wait",
+    "mkdir", "cd", "pushd", "popd",
+];
+
+/// Whether the file a command takes its cluster from, `Anchor.toml` or a `-C` file, may be another
+/// one by the time it runs: the gate reads it before the line starts, and something other than a
+/// solana CLI or [`WRITE_NOTHING`] runs first, or writes a file.
+fn cluster_file_in_doubt(
+    cmd: &SimpleCommand,
+    argv: &Argv,
+    cluster: &Cluster,
+    parsed: &Parsed,
+) -> bool {
+    let from_file = match cluster.source {
+        Source::AnchorDefault | Source::CwdChanged | Source::TomlChanged(_) => true,
+        Source::Flags(_) => argv.has_flag("--config"),
+        _ => false,
+    };
+    let may_write = |c: &SimpleCommand| {
+        c.writes_file || !(c.is_family() || WRITE_NOTHING.contains(&c.program().as_str()))
+    };
+    let mut before = parsed.commands.iter().take(position(parsed, cmd));
+    from_file && (parsed.nested || before.any(may_write))
+}
+
+/// Whether what the Class U `row` destroys on `network` is made again for free: on a test cluster
+/// tokens, a token account, a mint or its authority (every `spl-token` row), and on localnet, where
+/// the ledger starts over, also a program made immutable. A close by address, an IDL's and a vote
+/// account are not among them, nor is a row whose words may be another flag's value.
+fn made_again_for_free(row: &str, argv: &Argv, network: Network) -> bool {
+    let mut words = row.split(' ');
+    let program = words.next();
+    let positionals = words.filter(|w| !w.starts_with("--")).count();
+    if argv.uncertain_from.is_some_and(|from| from < positionals) {
+        return false;
+    }
+    let immutable = || row.ends_with(" --final") || row == "solana program-v4 finalize";
+    match network {
+        Network::Devnet | Network::Testnet => program == Some("spl-token"),
+        Network::Localnet => program == Some("spl-token") || immutable(),
+        Network::Mainnet | Network::Unknown => false,
+    }
+}
+
+/// Whether a Class C ask costs nothing on a test cluster: an authority change, `spl-token gc`
+/// (it closes empty token accounts, less than the `spl-token close` of
+/// [`made_again_for_free`]), and [`closes_only_buffers`] unless `--recipient` sends the lamports
+/// elsewhere.
+fn hands_over_or_cleans_up(program: &str, argv: &Argv, meta: &GateMeta) -> bool {
+    match meta.scope {
+        Scope::Authority => true,
+        Scope::Destructive => {
+            program == "spl-token"
+                || (closes_only_buffers(program, argv) && !argv.has_flag("--recipient"))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the command is `solana program close --buffers` with no address: it closes every
+/// buffer of the authority and returns their lamports, and never a program. With an address the
+/// argv cannot tell a program from a buffer, and `anchor program close` has no such flag (without
+/// an address it closes the workspace's program).
+fn closes_only_buffers(program: &str, argv: &Argv) -> bool {
+    program == "solana"
+        && argv.uncertain_from.is_none()
+        && argv.has_flag("--buffers")
+        && matches!(argv.positionals.as_slice(), [group, action]
+            if group.eq_ignore_ascii_case("program") && action.eq_ignore_ascii_case("close"))
 }
 
 /// Longest command echoed in a reason.
@@ -1200,21 +2116,20 @@ fn classify_solana(argv: &Argv, ctx: &Context, policy: &Policy) -> (Decision, Ga
         Err(verdict) => return verdict,
     };
     match sub.as_str() {
-        "transfer" => transfer_decision(argv, "solana", ctx, policy),
+        // `pay` is the CLI's alias for it.
+        "transfer" | "pay" => transfer_decision(argv, "solana", ctx, policy),
         "program" => classify_program(argv, "solana", ctx),
-        "config" => match word_or_ask(argv, 1, "solana") {
+        s if is_solana_config(s) => match word_or_ask(argv, 1, "solana") {
             Ok(action) if action == "get" => readonly("solana"),
             // Pointing the CLI at a positively identified localnet/devnet/testnet changes no
             // state on any cluster, and each later command is judged by the cluster it resolves
-            // to. A mainnet or unidentified URL, and a new default signer, still ask.
+            // to. A mainnet or unidentified URL, a new default signer, and a file that is no
+            // Solana config still ask.
             Ok(action)
                 if action == "set"
                     && !argv.has_flag("--keypair")
-                    && !argv.has_flag("-k")
-                    && matches!(
-                        ctx.network,
-                        Network::Localnet | Network::Devnet | Network::Testnet
-                    ) =>
+                    && is_test_cluster(ctx.network)
+                    && writes_a_config(argv) =>
             {
                 readonly("solana")
             }
@@ -1224,6 +2139,12 @@ fn classify_solana(argv: &Argv, ctx: &Context, policy: &Policy) -> (Decision, Ga
         "close" => account_close_decision("solana", ctx),
         "program-v4" => match word_or_ask(argv, 1, "solana") {
             Ok(action) if action == "deploy" => deploy_decision("solana", ctx, argv),
+            Ok(action) if action == "show" || action == "download" => readonly("solana"),
+            Ok(_) => ask_unknown("solana"),
+            Err(verdict) => verdict,
+        },
+        "address-lookup-table" | "validator-info" => match word_or_ask(argv, 1, "solana") {
+            Ok(action) if action == "get" => readonly("solana"),
             Ok(_) => ask_unknown("solana"),
             Err(verdict) => verdict,
         },
@@ -1270,8 +2191,9 @@ fn classify_program(argv: &Argv, program: &str, ctx: &Context) -> (Decision, Gat
             "upgrade-authority change",
         ),
         "set-buffer-authority" => authority_decision(program, "set-buffer-authority", ctx, argv),
-        // `program close` in any form is Class U, decided before this (shared list); a hard
-        // guard here too in case the list is bypassed.
+        "close" if closes_only_buffers(program, argv) => buffers_close_decision(argv, ctx),
+        // `program close` in any other form is Class U, decided before this (shared list); a
+        // hard guard here too in case the list is bypassed.
         "close" => irreversible_decision(program, ctx, argv, Scope::Destructive, "program close"),
         // Read-only program subcommands.
         "show" | "dump" => readonly(program),
@@ -1324,16 +2246,19 @@ fn classify_anchor(argv: &Argv, ctx: &Context, _policy: &Policy) -> (Decision, G
     match sub.as_str() {
         "deploy" | "upgrade" | "migrate" => deploy_decision("anchor", ctx, argv),
         "program" => classify_program(argv, "anchor", ctx),
-        "idl" | "legacy-idl" => classify_anchor_idl(argv, &sub, ctx),
-        // Local/dev operations (`codama` generates clients from the local IDL).
-        "build" | "keys" | "verify" | "localnet" | "expand" | "new" | "init" | "codama" => {
-            readonly("anchor")
-        }
+        "idl" | "legacy-idl" => classify_anchor_idl(argv, ctx),
+        s if is_anchor_readonly(s) => readonly("anchor"),
+        // `config set` points `Anchor.toml` at another cluster or wallet.
+        "config" => match word_or_ask(argv, 1, "anchor") {
+            Ok(action) if action == "get" => readonly("anchor"),
+            Ok(_) => ask_unknown("anchor"),
+            Err(verdict) => verdict,
+        },
         // `test` deploys to the resolved cluster (usually its own local validator) and runs the
         // `Anchor.toml` test script; `run` runs another `Anchor.toml` script with that cluster as
         // its provider. No opinion on a positively identified localnet/devnet/testnet, an ask
         // anywhere else.
-        "test" | "run"
+        "test" | "t" | "run" | "r"
             if matches!(
                 ctx.network,
                 Network::Localnet | Network::Devnet | Network::Testnet
@@ -1341,15 +2266,20 @@ fn classify_anchor(argv: &Argv, ctx: &Context, _policy: &Policy) -> (Decision, G
         {
             readonly("anchor")
         }
-        "test" | "run" => ask_not_readonly("anchor", &sub),
+        "test" | "t" | "run" | "r" => ask_not_readonly("anchor", &sub),
+        "keygen" => match word_or_ask(argv, 1, "anchor") {
+            Ok(action) if action == "pubkey" || action == "verify" => readonly("anchor"),
+            Ok(_) => ask_unknown("anchor"),
+            Err(verdict) => verdict,
+        },
         _ => ask_unknown("anchor"),
     }
 }
 
 /// Classify `anchor idl|legacy-idl <action> ...`: authority changes and closes are
 /// irreversible, writes are judged by the resolved cluster like a deploy, and reads and local
-/// builds get no opinion. Anything else asks.
-fn classify_anchor_idl(argv: &Argv, sub: &str, ctx: &Context) -> (Decision, GateMeta) {
+/// builds get no opinion. Any other action is unrecognised ([`ask_unknown`]).
+fn classify_anchor_idl(argv: &Argv, ctx: &Context) -> (Decision, GateMeta) {
     let action = match word_or_ask(argv, 1, "anchor") {
         Ok(action) => action,
         Err(verdict) => return verdict,
@@ -1369,10 +2299,14 @@ fn classify_anchor_idl(argv: &Argv, sub: &str, ctx: &Context) -> (Decision, Gate
             irreversible_decision("anchor", ctx, argv, Scope::Destructive, "IDL account close")
         }
         // Writes the IDL, or a buffer for it, on-chain.
-        "init" | "upgrade" | "write-buffer" | "set-buffer" => deploy_decision("anchor", ctx, argv),
-        // Reads the on-chain IDL or its authority, or works on local files only.
-        "fetch" | "authority" | "build" | "parse" | "type" | "convert" => readonly("anchor"),
-        _ => ask_not_readonly("anchor", &format!("{sub} {action}")),
+        "init" | "upgrade" | "create-buffer" | "write-buffer" | "set-buffer" => {
+            deploy_decision("anchor", ctx, argv)
+        }
+        // Reads the on-chain IDL, its history or its authority, or works on local files only
+        // (`b` is `build`).
+        "fetch" | "fetch-historical" | "authority" | "build" | "b" | "parse" | "type"
+        | "convert" => readonly("anchor"),
+        _ => ask_unknown("anchor"),
     }
 }
 
@@ -1382,25 +2316,35 @@ fn classify_anchor_idl(argv: &Argv, sub: &str, ctx: &Context) -> (Decision, Gate
 /// Only a definite amount on a positively identified devnet/testnet/localnet can be allowed;
 /// mainnet or an unidentified network escalates to ask (a deny stays a deny). `ALL`, or an
 /// amount that cannot be identified unambiguously, asks as a hard guard: no grant can budget it.
+/// On a test cluster the amount spelled out after a recipient or signer that is a variable (`solana
+/// transfer $TO 1 -ud`) is identified well enough to have no opinion.
 fn transfer_decision(
     argv: &Argv,
     program: &str,
     ctx: &Context,
     policy: &Policy,
 ) -> (Decision, GateMeta) {
-    let (amount, destination) = parse_transfer(argv, program);
+    let (mut amount, destination) = parse_transfer(argv, program);
+    let after_expansion = argv.uncertain_from == Some(1) && is_test_cluster(ctx.network);
+    if let ([_, _, spelled], true) = (argv.positionals.as_slice(), after_expansion) {
+        amount = parse_amount(spelled);
+    }
 
-    let mut meta = GateMeta::new(Scope::Transfer, !matches!(amount, Amount::Value(_)));
+    let definite = matches!(amount, Amount::Value(_)) && !after_expansion;
+    let mut meta = GateMeta::new(Scope::Transfer, !definite);
     meta.program = Some(program.to_string());
     meta.destination = destination;
 
     let decision = match amount {
         Amount::Value(sol) => {
-            meta.amount_sol = Some(sol);
+            meta.amount_sol = definite.then_some(sol);
             // Predict the decision against the ledger WITHOUT committing — `main.rs`
             // debits via `spend::commit` only when the action is allowed.
             let ledger = SpendLedger::load(&ctx.plugin_data);
-            spend::verdict(sol, &ledger, policy, ctx.network).into()
+            match spend::verdict(sol, &ledger, policy, ctx.network).into() {
+                Decision::Allow if after_expansion => Decision::Defer,
+                decision => decision,
+            }
         }
         Amount::All => Decision::Ask {
             reason: format!("{program} transfer of ALL (the entire balance) — approve to proceed"),
@@ -1418,7 +2362,7 @@ fn transfer_decision(
 /// Build an `spl-token transfer` decision. Its amount is in TOKEN units: it never
 /// reaches the SOL caps or the ledger, and no SOL grant covers it (a hard guard with no
 /// `amount_sol`). A positively identified devnet, testnet or localnet gets no opinion; mainnet
-/// and an unidentified cluster ask, which is a deny headless and at High.
+/// and an unidentified cluster ask, and High denies.
 fn token_transfer_decision(argv: &Argv, ctx: &Context) -> (Decision, GateMeta) {
     let (amount, destination) = parse_transfer(argv, "spl-token");
     let mut meta = GateMeta::new(Scope::Transfer, true);
@@ -1605,6 +2549,33 @@ fn account_close_decision(program: &str, ctx: &Context) -> (Decision, GateMeta) 
     )
 }
 
+/// `solana program close --buffers` ([`closes_only_buffers`]): the lamports of the authority's
+/// buffers go to the configured keypair, or to `--recipient`. It moves value and destroys nothing
+/// a deploy cannot write again, so it is not Class U, whatever the shared list says of `program
+/// close`. A hard guard: no grant budgets it.
+fn buffers_close_decision(argv: &Argv, ctx: &Context) -> (Decision, GateMeta) {
+    let mut meta = GateMeta::new(Scope::Destructive, true);
+    meta.program = Some("solana".to_string());
+    let to = match argv.flag_value("--recipient") {
+        Some(recipient) => {
+            meta.destination = looks_like_pubkey(recipient).then(|| recipient.to_string());
+            format!("`{recipient}`")
+        }
+        None => "the configured keypair".to_string(),
+    };
+    (
+        Decision::Ask {
+            reason: format!(
+                "`solana program close --buffers` on {} closes every buffer account of the \
+                 authority and sends their lamports to {to}; no grant covers it — approve to \
+                 proceed",
+                cluster_label(ctx.network)
+            ),
+        },
+        meta,
+    )
+}
+
 /// A read-only fast-path command: no opinion, so the normal permission flow applies.
 fn readonly(program: &str) -> (Decision, GateMeta) {
     let mut meta = GateMeta::new(Scope::Other, false);
@@ -1624,16 +2595,85 @@ fn ask_not_readonly(program: &str, what: &str) -> (Decision, GateMeta) {
     )
 }
 
-/// An unclassified solana-family command: fail safe to `Ask`, never allow blindly.
+/// How [`ask_unknown`]'s reason begins: it marks a subcommand the gate does not recognise.
+const UNRECOGNIZED: &str = "Unrecognized ";
+
+/// An unclassified solana-family command: fail safe to `Ask`, never allow blindly. At Off and
+/// Relaxed it follows the cluster ([`family_decision`]).
 fn ask_unknown(program: &str) -> (Decision, GateMeta) {
     let mut meta = GateMeta::new(Scope::Other, false);
     meta.program = Some(program.to_string());
     (
         Decision::Ask {
-            reason: format!("Unrecognized {program} command — approve to proceed"),
+            reason: format!("{UNRECOGNIZED}{program} command — approve to proceed"),
         },
         meta,
     )
+}
+
+/// Whether `decision` is [`ask_unknown`]'s.
+fn is_unrecognized(decision: &Decision) -> bool {
+    matches!(decision, Decision::Ask { reason } if reason.starts_with(UNRECOGNIZED))
+}
+
+/// Whether `cmd` forces an overwrite before any `--`: `--force`, or `f` in a short cluster.
+/// What it overwrites is local (`anchor keygen new --force` replaces the default wallet), so its
+/// cluster says nothing about it.
+fn forces_overwrite(cmd: &SimpleCommand) -> bool {
+    cmd.words
+        .iter()
+        .skip(1)
+        .take_while(|w| w.text != "--")
+        .any(|w| {
+            w.text == "--force"
+                || w.text.starts_with("--force=")
+                || (w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains('f'))
+        })
+}
+
+/// Whether `network` is a positively identified localnet, devnet or testnet.
+fn is_test_cluster(network: Network) -> bool {
+    matches!(
+        network,
+        Network::Localnet | Network::Devnet | Network::Testnet
+    )
+}
+
+/// Whether the command is a `solana config set` to a signer file that exists: a switch between
+/// wallets, after which each command is judged on the cluster it resolves to. A relative path is
+/// the session directory's, so a `cd` before it on the line says nothing about it.
+fn sets_existing_signer(program: &str, argv: &Argv, ctx: &Context, parsed: &Parsed) -> bool {
+    let at = |idx: usize, is: fn(&str) -> bool| matches!(word(argv, idx), Word::At(w) if is(&w));
+    let base = (!parsed.cwd_changed).then_some(ctx.project_dir.as_path());
+    let exists = |file: &Option<&str>| {
+        file.and_then(|file| context::named_file(file, base))
+            .is_some_and(crate::localfs::is_file)
+    };
+    let signers = argv.flag_values("--keypair");
+    program == "solana"
+        && at(0, is_solana_config)
+        && at(1, |action| action == "set")
+        && writes_a_config(argv)
+        && !signers.is_empty()
+        && signers.iter().all(exists)
+}
+
+/// Whether the file a `solana config set` writes is a Solana config: the default one, or a
+/// `-C/--config` file spelled out and named like one (`.yml`, `.yaml`). The CLI replaces the whole
+/// file with its settings, so any other name, a shell profile say, is no change of config.
+fn writes_a_config(argv: &Argv) -> bool {
+    argv.flag_values("--config").iter().all(|file| {
+        file.is_some_and(|file| {
+            let file = file.to_ascii_lowercase();
+            (file.ends_with(".yml") || file.ends_with(".yaml"))
+                && !file.contains(['$', '`', '*', '?', '['])
+        })
+    })
+}
+
+/// Whether a `solana` subcommand is `config` or one of its aliases (`get`, `set`).
+fn is_solana_config(sub: &str) -> bool {
+    matches!(sub, "config" | "get" | "set")
 }
 
 /// The shared on-chain list failed to load: the gate cannot tell Class U from anything else, so
@@ -1740,37 +2780,96 @@ fn severity(decision: &Decision) -> u8 {
     }
 }
 
-/// Read-only `solana` subcommands (no opinion). `config` is handled separately: only
-/// `config get` is read-only.
+/// Words that make `solana` (clap 2), `spl-token` (clap 3) and `anchor` (clap 4) print their
+/// help or version and exit while parsing their arguments, before acting on any of them. No
+/// option of those CLIs takes a `-`-word as its value or redefines `-h` or `-V`.
+const HELP_VERSION_FLAGS: &[&str] = &["--help", "-h", "--version", "-V"];
+
+/// Whether `cmd` only prints its CLI's help or version: a [`HELP_VERSION_FLAGS`] word before
+/// any `--` (after it the words go to another program), or `help` as its subcommand. Every word
+/// must be read unambiguously and none may be an expansion, so the word cannot be a flag's value
+/// or follow something that changes what it means.
+fn prints_help_or_version(cmd: &SimpleCommand, argv: &Argv) -> bool {
+    let args = cmd.words.get(1..).unwrap_or_default();
+    if argv.uncertain_from.is_some()
+        || argv.is_ambiguous()
+        || args.iter().any(|w| w.dynamic || w.splits)
+    {
+        return false;
+    }
+    // Alone they print their help.
+    args.is_empty()
+        || matches!(word(argv, 0), Word::At(sub) if sub == "help")
+        || args
+            .iter()
+            .take_while(|w| w.text != "--")
+            .any(|w| HELP_VERSION_FLAGS.contains(&w.text.as_str()))
+}
+
+/// Whether `cmd` is an `anchor idl` or `legacy-idl` command that prints its instruction for a
+/// multisig to sign and sends nothing: `--print-only`, before any `--` and after no flag it could
+/// be the value of. An action that does not take the flag fails to parse, so whatever an
+/// expansion beside it holds, nothing is sent.
+fn prints_idl_instruction(cmd: &SimpleCommand, argv: &Argv) -> bool {
+    let idl = matches!(word(argv, 0), Word::At(group) if group == "idl" || group == "legacy-idl");
+    let words: Vec<&shell::Word> = cmd.words.iter().take_while(|w| w.text != "--").collect();
+    idl && cmd.program() == "anchor"
+        && words.windows(2).any(|pair| {
+            matches!(pair, [before, flag] if flag.text == "--print-only"
+                && (!before.text.starts_with('-') || before.text.contains('=')))
+        })
+}
+
+/// `solana` subcommands that only read from the cluster or work something out (no opinion). Those of
+/// a group with others (`config get`) are handled separately.
 pub(crate) fn is_solana_readonly(sub: &str) -> bool {
     matches!(
         sub,
-        "balance"
+        "account"
             | "address"
-            | "logs"
-            | "account"
             | "airdrop"
-            | "cluster-version"
-            | "epoch-info"
-            | "epoch"
-            | "slot"
-            | "rent"
-            | "decode-transaction"
-            | "confirm"
-            | "transaction-history"
+            | "balance"
             | "block"
             | "block-height"
+            | "block-production"
             | "block-time"
+            | "catchup"
+            | "cluster-date"
+            | "cluster-version"
+            | "completion"
+            | "confirm"
+            | "create-address-with-seed"
+            | "decode-transaction"
+            | "epoch"
+            | "epoch-info"
             | "fees"
+            | "find-program-derived-address"
+            | "first-available-block"
+            | "genesis-hash"
             | "gossip"
+            | "inflation"
+            | "largest-accounts"
             | "leader-schedule"
+            | "live-slots"
+            | "logs"
+            | "nonce"
+            | "nonce-account"
             | "ping"
+            | "recent-prioritization-fees"
+            | "rent"
+            | "resolve-signer"
+            | "slot"
+            | "stake-account"
+            | "stake-history"
+            | "stake-minimum-delegation"
             | "stakes"
             | "supply"
+            | "transaction-count"
+            | "transaction-history"
             | "validators"
-            | "stake-account"
+            | "verify-offchain-signature"
             | "vote-account"
-            | "nonce-account"
+            | "wait-for-max-stake"
     )
 }
 
@@ -1779,6 +2878,39 @@ pub(crate) fn is_spl_readonly(sub: &str) -> bool {
     matches!(
         sub,
         "balance" | "accounts" | "address" | "display" | "supply" | "account-info"
+    )
+}
+
+/// `anchor` subcommands that send no transaction (no opinion on any cluster): they work on local
+/// files (`b` is `build`, `codama` generates clients from the local IDL, `fuzz` and `coverage` run
+/// the program in-process), run a local validator, or only read from the cluster. `shell` and
+/// `debugger` are not among them: the code typed into the one, and the project's test script
+/// under the other, act on the configured cluster.
+fn is_anchor_readonly(sub: &str) -> bool {
+    matches!(
+        sub,
+        "build"
+            | "b"
+            | "clean"
+            | "keys"
+            | "verify"
+            | "localnet"
+            | "expand"
+            | "new"
+            | "init"
+            | "codama"
+            | "fuzz"
+            | "coverage"
+            | "completions"
+            | "cluster"
+            | "address"
+            | "airdrop"
+            | "account"
+            | "show-account"
+            | "balance"
+            | "epoch"
+            | "epoch-info"
+            | "logs"
     )
 }
 
@@ -1895,7 +3027,6 @@ fn looks_like_pubkey(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn a_dynamic_c_script_is_found_the_way_the_shell_finds_it() {
@@ -2042,7 +3173,7 @@ mod tests {
 
     #[test]
     fn set_upgrade_authority_asks_hard_guard() {
-        let ctx = ctx_with(Network::Devnet, "set_auth");
+        let ctx = ctx_with(Network::Mainnet, "set_auth");
         let (d, meta) = decide(
             &format!("solana program set-upgrade-authority PROG --new-upgrade-authority {DEST}"),
             &ctx,
@@ -2055,7 +3186,7 @@ mod tests {
 
     #[test]
     fn spl_authorize_asks_hard_guard() {
-        let ctx = ctx_with(Network::Devnet, "authorize");
+        let ctx = ctx_with(Network::Mainnet, "authorize");
         let (d, meta) = decide(
             &format!("spl-token authorize {DEST} mint {DEST}"),
             &ctx,
@@ -2068,7 +3199,7 @@ mod tests {
 
     #[test]
     fn solana_close_asks_hard_guard() {
-        let ctx = ctx_with(Network::Devnet, "close");
+        let ctx = ctx_with(Network::Mainnet, "close");
         for cmd in [format!("solana close {DEST}"), "spl-token gc".to_string()] {
             let (d, meta) = decide(&cmd, &ctx, &policy());
             assert!(matches!(d, Decision::Ask { .. }), "{cmd}: {d:?}");
@@ -2080,9 +3211,11 @@ mod tests {
 
     #[test]
     fn spl_burn_is_class_u() {
-        // Class U: a hard-guard ask on devnet, a deny on mainnet.
+        // Class U: from Medium a hard-guard ask on devnet, a deny on mainnet.
         let ctx = ctx_with(Network::Devnet, "burn");
-        let (d, meta) = decide(&format!("spl-token burn {DEST} 100"), &ctx, &policy());
+        let mut medium = policy();
+        medium.runtime.tier = Tier::Medium;
+        let (d, meta) = decide(&format!("spl-token burn {DEST} 100"), &ctx, &medium);
         assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
         assert!(meta.hard_guard, "Class U is never granted");
         assert_eq!(meta.scope, Scope::Destructive);
@@ -2111,11 +3244,21 @@ mod tests {
     }
 
     #[test]
-    fn spl_close_asks_hard_guard() {
+    fn spl_close_on_devnet_asks_from_medium() {
         let ctx = ctx_with(Network::Devnet, "spl_close");
-        let (d, meta) = decide(&format!("spl-token close {DEST}"), &ctx, &policy());
-        assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
-        assert!(meta.hard_guard);
+        let at = |tier: Tier| {
+            let mut p = policy();
+            p.runtime.tier = tier;
+            decide(&format!("spl-token close {DEST}"), &ctx, &p)
+        };
+        for tier in [Tier::Medium, Tier::High] {
+            let (d, meta) = at(tier);
+            assert!(matches!(d, Decision::Ask { .. }), "{tier:?}: {d:?}");
+            assert!(meta.hard_guard, "{tier:?}");
+        }
+        for tier in [Tier::Off, Tier::Relaxed] {
+            assert_eq!(at(tier).0, Decision::Defer, "{tier:?}");
+        }
     }
 
     #[test]
@@ -2145,7 +3288,7 @@ mod tests {
 
     #[test]
     fn pipeline_readonly_then_authority_takes_ask() {
-        let ctx = ctx_with(Network::Devnet, "pipe_auth");
+        let ctx = ctx_with(Network::Mainnet, "pipe_auth");
         let cmd = format!("solana balance && spl-token authorize {DEST} mint {DEST}");
         let (d, meta) = decide(&cmd, &ctx, &policy());
         assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
@@ -2161,10 +3304,26 @@ mod tests {
     }
 
     #[test]
-    fn unknown_solana_subcommand_asks() {
-        let ctx = ctx_with(Network::Devnet, "unknown_sub");
-        let (d, _) = decide("solana frobnicate something", &ctx, &policy());
-        assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
+    fn unknown_solana_subcommand_follows_the_cluster_at_relaxed_and_asks_above() {
+        let command = "solana frobnicate something";
+        let at = |network: Network, tier: Tier| {
+            let mut p = policy();
+            p.runtime.tier = tier;
+            decide(command, &ctx_with(network, "unknown_sub"), &p).0
+        };
+        assert_eq!(at(Network::Devnet, Tier::Relaxed), Decision::Defer);
+        for (network, tier) in [
+            (Network::Devnet, Tier::Medium),
+            (Network::Devnet, Tier::High),
+            (Network::Mainnet, Tier::Relaxed),
+            (Network::Unknown, Tier::Relaxed),
+        ] {
+            let d = at(network, tier);
+            assert!(
+                matches!(d, Decision::Ask { .. }),
+                "{network:?} {tier:?}: {d:?}"
+            );
+        }
     }
 
     #[test]

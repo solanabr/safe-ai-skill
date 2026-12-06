@@ -113,6 +113,7 @@ impl Layout {
                 "SAFE_AI_SKILL_DATA",
                 common::standalone_data(self.home.path()),
             )
+            .env(common::SOLANA_ENV, "on")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

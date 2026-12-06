@@ -392,7 +392,8 @@
     {
       "name": "gate-prompt-expansion: plugin slash command",
       "args": [
-        "gate-prompt-expansion"
+        "gate-prompt-expansion",
+        "expansion"
       ],
       "stdin": {
         "hook_event_name": "UserPromptExpansion",
@@ -494,6 +495,23 @@
       }
     },
     {
+      "name": "verify session: fork",
+      "args": [
+        "verify",
+        "session"
+      ],
+      "stdin": {
+        "hook_event_name": "SessionStart",
+        "session_id": "conf",
+        "cwd": "{cwd}",
+        "source": "fork"
+      },
+      "expect": {
+        "exit": 0,
+        "stdout": ""
+      }
+    },
+    {
       "name": "pending-notice: nothing pending",
       "args": [
         "pending-notice"
@@ -565,6 +583,23 @@
         "session_id": "conf",
         "cwd": "{cwd}",
         "source": "user_settings"
+      },
+      "expect": {
+        "exit": 0,
+        "stdout": ""
+      }
+    },
+    {
+      "name": "firewall-sync: a file another plugin watches",
+      "args": [
+        "firewall-sync"
+      ],
+      "stdin": {
+        "hook_event_name": "FileChanged",
+        "session_id": "conf",
+        "cwd": "{cwd}",
+        "event": "change",
+        "file_path": "/elsewhere/.envrc"
       },
       "expect": {
         "exit": 0,

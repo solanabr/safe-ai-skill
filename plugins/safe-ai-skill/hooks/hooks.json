@@ -25,7 +25,7 @@
       { "matcher": "Bash|Read|Grep|mcp__.*", "hooks": [
         { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill redact", "timeout": 10, "onFailure": "continue" }
       ]},
-      { "matcher": "Bash", "hooks": [
+      { "matcher": "Bash|Agent|Task", "hooks": [
         { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill pending-notice", "timeout": 10, "onFailure": "continue" }
       ]}
     ],
@@ -49,15 +49,20 @@
         { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-config", "timeout": 10, "onFailure": "continue" }
       ]}
     ],
+    "FileChanged": [
+      { "hooks": [
+        { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill firewall-sync", "timeout": 15, "onFailure": "continue" }
+      ]}
+    ],
     "UserPromptSubmit": [
       { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill prompt-guard", "timeout": 10, "onFailure": "continue" } ] },
       { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-prompt-expansion", "timeout": 10, "onFailure": "continue" } ] }
     ],
     "UserPromptExpansion": [
-      { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-prompt-expansion", "timeout": 10, "onFailure": "continue" } ] }
+      { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-prompt-expansion expansion", "timeout": 10, "onFailure": "continue" } ] }
     ],
     "SessionStart": [
-      { "matcher": "startup|resume|clear|compact", "hooks": [
+      { "matcher": "startup|resume|clear|compact|fork", "hooks": [
         { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill verify session", "timeout": 60, "onFailure": "continue" }
       ]}
     ]

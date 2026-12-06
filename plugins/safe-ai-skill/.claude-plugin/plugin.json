@@ -1,6 +1,6 @@
 {
   "name": "safe-ai-skill",
-  "version": "1.3.4",
+  "version": "1.3.5",
   "description": "Hook-based security firewall and supply-chain verifier for Claude Code skills, MCPs and agents. Gates destructive git, secret and credential reads, exfiltration, download-and-run, self-tampering and Solana on-chain actions; grades and pins skill packs.",
   "author": {
     "name": "Superteam Brazil"
@@ -15,5 +15,13 @@
     "ai",
     "solana"
   ],
+  "userConfig": {
+    "sandbox": {
+      "type": "string",
+      "title": "Manage Claude Code's sandbox",
+      "description": "ask: turn the sandbox on in every project, at every tier but off, unless a settings file turns it off. on: turn it on there too. off: turn it on nowhere; a sandbox safe-ai-skill already manages stays up until you pick No Sandbox in /sandbox there.",
+      "default": "ask"
+    }
+  },
   "hooks": "./hooks/hooks.json"
 }

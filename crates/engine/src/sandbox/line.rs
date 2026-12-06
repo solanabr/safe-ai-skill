@@ -1,0 +1,407 @@
+//! What a Bash line holds that can't work in Claude Code's sandbox.
+//!
+//! Claude Code takes a call out of its sandbox only when `sandbox.excludedCommands` covers every command in
+//! it (since 2.1.277), and never one with a redirect into a file, `$(…)` or a variable in front. So
+//! `gh pr checks 1 | head` stays inside, where `gh` can't reach its login and says that nobody is logged in.
+//! [`cannot_work`] names such commands ([`commands`](super::commands)) for the sentence after a failure
+//! ([`failure`](super::failure)). Nothing here changes where a call runs.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::path::PathBuf;
+
+use serde_json::Value;
+
+use super::failure::Kind;
+use super::{commands, Settings};
+use crate::context::shell::{self, Parsed, SimpleCommand, Word};
+use crate::gates::bash::MAX_PARSE_BYTES;
+use crate::policy::tier;
+
+/// A system that Claude Code has a sandbox for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Os {
+    /// macOS.
+    Mac,
+    /// Linux and WSL2.
+    Linux,
+}
+
+impl Os {
+    /// The one this runs on.
+    pub fn current() -> Option<Os> {
+        if cfg!(target_os = "macos") {
+            Some(Os::Mac)
+        } else if cfg!(target_os = "linux") {
+            Some(Os::Linux)
+        } else {
+            None
+        }
+    }
+}
+
+/// Where a call runs, and what decides whether a command can work in the sandbox there.
+#[derive(Debug, Clone)]
+pub struct Place {
+    /// The system.
+    pub os: Os,
+    /// The user's home folder.
+    pub home: Option<PathBuf>,
+    /// What the settings files say.
+    pub settings: Settings,
+    /// The environment.
+    pub env: fn(&str) -> Option<OsString>,
+    /// The session's working folder.
+    pub cwd: PathBuf,
+}
+
+impl Place {
+    /// Where a call of the session in `cwd` runs. `None` where the sandbox lets nothing out, so that there is
+    /// nothing to say about it.
+    pub fn of(cwd: &Path) -> Option<Place> {
+        let settings = Settings::read(&super::settings_files(&tier::session_root(cwd)));
+        Some(Place {
+            os: Os::current().filter(|_| !settings.strict)?,
+            home: crate::datadir::passwd_home(),
+            settings,
+            env: |name| std::env::var_os(name),
+            cwd: cwd.to_path_buf(),
+        })
+    }
+}
+
+/// A command that can't work in the sandbox.
+pub(super) struct Cannot {
+    /// What it is called (`gh`, `git push`).
+    pub(super) name: String,
+    /// What it can't reach there.
+    pub(super) kind: Kind,
+}
+
+/// What the commands of a line are called that can't work in the sandbox, each once, and what they can't
+/// reach there. None for a line that Claude Code takes out by itself.
+pub fn cannot_work(command: &str, place: &Place) -> Vec<(String, Kind)> {
+    let mut found: Vec<(String, Kind)> = Vec::new();
+    if let Some(line) = Line::read(command, place).filter(|line| !line.leaves_by_itself()) {
+        let commands = line.commands();
+        let cannot =
+            commands.flat_map(|cmd| line.cannot(cmd).into_iter().chain(line.switching(cmd)));
+        for Cannot { name, kind } in cannot {
+            if !found.iter().any(|(known, _)| *known == name) {
+                found.push((name, kind));
+            }
+        }
+    }
+    found
+}
+
+/// Whether a Bash call asks to run outside the sandbox.
+pub fn asks(input: &Value) -> bool {
+    input["dangerouslyDisableSandbox"] == Value::Bool(true)
+}
+
+/// What the model is told about a call that runs outside, when it names `$TMPDIR`: outside that is another
+/// folder.
+pub fn note(command: &str, place: &Place) -> Option<String> {
+    let set = |name| (place.env)(name).filter(|value| !value.is_empty());
+    let folder = set("TMPDIR").or_else(|| set("CLAUDE_CODE_TMPDIR"));
+    let folder = folder.unwrap_or_else(|| "/tmp".into());
+    command.contains("TMPDIR").then(|| {
+        format!(
+            "This call runs outside Claude Code's sandbox, where $TMPDIR is {}, not the folder it is inside.",
+            folder.to_string_lossy()
+        )
+    })
+}
+
+/// A line, as the parser reads it.
+pub(super) struct Line<'a> {
+    parsed: Parsed,
+    pub(super) place: &'a Place,
+}
+
+impl Line<'_> {
+    /// `None` for a line without anything that may not work inside, and for one too long to read.
+    fn read<'a>(command: &str, place: &'a Place) -> Option<Line<'a>> {
+        if command.len() > MAX_PARSE_BYTES || !commands::may_concern(command, &place.settings) {
+            return None;
+        }
+        Some(Line {
+            parsed: shell::parse(command),
+            place,
+        })
+    }
+
+    /// Its commands, without those that another one of them runs (`npx playwright`).
+    fn commands(&self) -> impl Iterator<Item = &SimpleCommand> {
+        let carried = |at: usize| self.parsed.streams_of(at).is_some_and(|s| s.carried);
+        let commands = self.parsed.commands.iter().enumerate();
+        commands
+            .filter(move |(at, _)| !carried(*at))
+            .map(|(_, cmd)| cmd)
+    }
+
+    /// The folder `cmd` runs in: the session's, after the `cd`s before it in the line that name a folder.
+    pub(super) fn folder_of(&self, cmd: &SimpleCommand) -> PathBuf {
+        let before = self.parsed.commands.iter();
+        let before = before.take_while(|other| !std::ptr::eq(*other, cmd));
+        let named = before.filter_map(|other| match other.words.as_slice() {
+            [cd, folder] if cd.text == "cd" && !folder.dynamic && !folder.text.starts_with('~') => {
+                Some(folder.text.as_str())
+            }
+            _ => None,
+        });
+        named.fold(self.place.cwd.clone(), |at, folder| at.join(folder))
+    }
+
+    /// Whether Claude Code takes the line out by the settings alone.
+    fn leaves_by_itself(&self) -> bool {
+        let parsed = &self.parsed;
+        let redirects = |at: usize| {
+            let streams = parsed.streams_of(at);
+            streams.is_some_and(|s| s.redirections.iter().any(|r| !r.op.ends_with('&')))
+        };
+        let mut commands = parsed.commands.iter().enumerate();
+        !parsed.substitution
+            && parsed.variables.is_empty()
+            && commands.all(|(at, cmd)| {
+                !cmd.indirect
+                    && !redirects(at)
+                    && self.place.settings.excludes(&spelled(&cmd.words))
+            })
+    }
+}
+
+/// The text of a command, with a space between its words.
+pub(super) fn spelled(words: &[Word]) -> String {
+    let words: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+    words.join(" ")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::names;
+    use super::*;
+
+    /// `sandbox.excludedCommands` of solana-ai-kit.
+    const KIT: &[&str] = &[
+        "surfpool *",
+        "anchor test*",
+        "git push *",
+        "git pull *",
+        "git fetch *",
+        "gh pr *",
+        "gh run *",
+        "gh issue *",
+    ];
+
+    fn place(os: Os, excluded: &[&str]) -> Place {
+        Place {
+            os,
+            home: Some("/home/u".into()),
+            settings: Settings {
+                excluded: excluded.iter().map(|e| e.to_string()).collect(),
+                ..Settings::default()
+            },
+            env: |name| matches!(name, "HOME" | "PATH" | "USER").then(|| "x".into()),
+            cwd: "/".into(),
+        }
+    }
+
+    fn names_in(line: &str, place: &Place) -> Vec<String> {
+        cannot_work(line, place)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    #[test]
+    fn the_commands_that_cannot_work_are_named() {
+        for (line, named) in [
+            ("npm test && git push", &["git push"][..]),
+            ("git push 2>&1 | tail -3", &["git push"]),
+            (
+                "cd app && git add a && git commit -m x && git push",
+                &["git commit", "git push"],
+            ),
+            ("cd app && npx playwright test", &["npx playwright"]),
+            ("gh auth status 2>&1 | head", &["gh"]),
+            ("gh pr checks 12 | head -40", &["gh"]),
+            (
+                "B=$(git branch --show-current); gh pr list --head \"$B\"",
+                &["gh"],
+            ),
+            ("timeout 60 gh pr checks 1 --watch", &["gh"]),
+            ("cd app && docker ps | head", &["docker"]),
+            ("lsof -ti:3000 | xargs kill", &["lsof", "kill"]),
+            ("python3 x.py && git config user.name x", &["git config"]),
+            ("git worktree add ../x", &["git worktree add"]),
+            ("git -C app branch -M main; make", &["git branch -M"]),
+            ("make && terraform apply", &["terraform"]),
+            (
+                "gh pr list; git push; gh run list | cat",
+                &["gh", "git push"],
+            ),
+            ("cd programs && anchor test", &["anchor test"]),
+            ("surfpool start | head", &["surfpool"]),
+            ("npm test", &[]),
+            ("git status && git log --oneline -3", &[]),
+            ("ls | head -3", &[]),
+        ] {
+            assert_eq!(names_in(line, &place(Os::Mac, KIT)), named, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_claude_code_takes_out_names_none() {
+        let kit = place(Os::Mac, KIT);
+        for line in [
+            "gh pr list",
+            "gh pr view 1 2>&1",
+            "git push",
+            "git push -u origin HEAD",
+            "git fetch && git pull",
+        ] {
+            assert!(names_in(line, &kit).is_empty(), "{line}");
+            assert!(!names_in(line, &place(Os::Mac, &[])).is_empty(), "{line}");
+        }
+        for line in [
+            "gh pr view 1 2>/dev/null",
+            "GIT_TERMINAL_PROMPT=0 git push",
+            "git push $(git remote | head -1)",
+            "time git push",
+        ] {
+            assert!(!names_in(line, &kit).is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn what_the_solana_data_lets_out_counts_as_well() {
+        let mac = place(Os::Mac, &[]);
+        for (line, named) in [
+            ("solana balance | head", &["solana"][..]),
+            ("spl-token accounts 2>&1 | tail -3", &["spl-token"]),
+            ("avm install 0.32.1 2>&1 | tail -3", &["avm"]),
+            (
+                "agave-install init 3.1.9 && solana --version",
+                &["agave-install", "solana"],
+            ),
+            (
+                "cargo install --locked x && x --version",
+                &["cargo install"],
+            ),
+            (
+                "anchor deploy --provider.cluster devnet | tail",
+                &["anchor deploy"],
+            ),
+            ("cd programs && anchor test", &["anchor test"]),
+            ("surfpool start | head", &["surfpool"]),
+            ("solana-keygen pubkey k.json | head", &[]),
+            ("cargo build-sbf | tail", &[]),
+        ] {
+            assert_eq!(names_in(line, &mac), named, "{line}");
+        }
+        let linux = place(Os::Linux, &[]);
+        assert_eq!(names_in("anchor deploy | tail", &linux), ["anchor deploy"]);
+        assert_eq!(names_in("avm use 0.32.1 | tail", &linux), ["avm"]);
+        for line in [
+            "anchor test | tail",
+            "anchor localnet | tail",
+            "surfpool start | head",
+        ] {
+            assert!(names_in(line, &linux).is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_works_inside_on_linux_is_none() {
+        let linux = place(Os::Linux, &[]);
+        for line in [
+            "git push | tail -3",
+            "git fetch -q && git status",
+            "anchor test | tail",
+        ] {
+            assert!(names_in(line, &linux).is_empty(), "{line}");
+        }
+        assert_eq!(names_in("docker ps | head", &linux), ["docker"]);
+        assert_eq!(
+            names_in("git push | tail -3", &place(Os::Linux, &["git push *"])),
+            ["git push"]
+        );
+    }
+
+    #[test]
+    fn an_entry_of_the_settings_names_commands_as_a_permission_rule_does() {
+        for (entry, command, fits_it) in [
+            ("git push *", "git push", true),
+            ("git push *", "git push origin main", true),
+            ("git push *", "git pushx", false),
+            ("git push:*", "git push origin main", true),
+            ("git push:*", "git pushx", false),
+            ("docker", "docker", true),
+            ("docker", "docker ps", false),
+            ("anchor test*", "anchor test", true),
+            ("anchor test*", "anchor test --skip-build", true),
+            ("anchor test*", "anchor build", false),
+            ("rsync *:*/*", "rsync -a host:/srv/ x", true),
+            ("rsync *:*/*", "rsync -a a b", false),
+            ("npm run * --ci", "npm run e2e --ci", true),
+            ("npm run * --ci", "npm run e2e", false),
+            (" git push * ", "git push", true),
+            ("*", "anything at all", true),
+            ("", "", false),
+            ("", "ls", false),
+        ] {
+            assert_eq!(names(entry, command), fits_it, "{entry}: {command}");
+        }
+    }
+
+    /// On Linux `gh` can't reach its login inside only where that is in a keyring.
+    #[test]
+    fn gh_cannot_work_on_linux_when_its_login_is_no_file() {
+        let home = std::env::temp_dir().join(format!("line_gh_{}", std::process::id()));
+        let hosts = home.join(".config/gh/hosts.yml");
+        std::fs::create_dir_all(hosts.parent().unwrap()).unwrap();
+        let line = "gh auth status | head -3";
+        let at = |env| Place {
+            home: Some(home.clone()),
+            env,
+            ..place(Os::Linux, &[])
+        };
+        // Nobody is logged in: it can't work outside either.
+        assert!(names_in(line, &at(|_| None)).is_empty());
+        let user = "github.com:\n    users:\n        u:\n";
+        std::fs::write(&hosts, format!("{user}    git_protocol: https\n")).unwrap();
+        assert_eq!(names_in(line, &at(|_| None)), ["gh"]);
+        let token = names_in(line, &at(|n| (n == "GH_TOKEN").then(|| "x".into())));
+        assert!(token.is_empty());
+        std::fs::write(&hosts, format!("{user}            oauth_token: x\n")).unwrap();
+        assert!(names_in(line, &at(|_| None)).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn aws_cannot_work_where_the_settings_close_its_folder() {
+        let line = "aws s3 ls | head -3";
+        for os in [Os::Mac, Os::Linux] {
+            let mut place = place(os, &[]);
+            assert!(names_in(line, &place).is_empty(), "{os:?}");
+            place.settings.closed = vec!["~/.ssh".into(), "~/.aws".into()];
+            assert_eq!(names_in(line, &place), ["aws"], "{os:?}");
+        }
+    }
+
+    #[test]
+    fn a_call_outside_that_names_tmpdir_is_told_where_that_is() {
+        let place = Place {
+            env: |name| (name == "TMPDIR").then(|| "/var/tmp/own".into()),
+            ..place(Os::Mac, &[])
+        };
+        let said = note("gh pr create --body-file \"$TMPDIR/body.md\"", &place);
+        assert_eq!(
+            said.as_deref(),
+            Some("This call runs outside Claude Code's sandbox, where $TMPDIR is /var/tmp/own, not the folder it is inside.")
+        );
+        assert_eq!(note("gh pr create --fill", &place), None);
+    }
+}

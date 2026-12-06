@@ -99,6 +99,30 @@ fn helius_get_asset_has_no_opinion() {
 }
 
 // ---------------------------------------------------------------------------------------
+// `send`, `sign`, `mint`, `upgrade`, `drain`, `burn` count only on wallet or payment tools
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn everyday_sends_and_signs_have_no_opinion_but_wallet_ones_ask() {
+    let text = serde_json::json!({ "to": "x", "text": "hello" });
+    for tool in [
+        "mcp__claude_ai_Slack__slack_send_message",
+        "mcp__claude_ai_Gmail__send_message",
+        "mcp__docusign__sign_envelope",
+        "mcp__npm__upgrade_package",
+    ] {
+        assert_eq!(gate_mcp(tool, text.clone()), "", "{tool}");
+    }
+    for tool in [
+        "mcp__claude_ai_Paybox__request_wallet_sign",
+        "mcp__claude_ai_Paybox__pay_x402",
+        "mcp__wallet__signandsend",
+    ] {
+        assert_eq!(gate_mcp(tool, text.clone()), "ask", "{tool}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // High-risk classes → ask
 // ---------------------------------------------------------------------------------------
 
@@ -118,6 +142,27 @@ fn phantom_sign_message_asks() {
         gate_mcp("mcp__phantom__signMessage", serde_json::json!({})),
         "ask"
     );
+}
+
+#[test]
+fn phantom_reads_have_no_opinion_and_its_value_tools_ask() {
+    // Relaxed, the default tier: reads and the session login pass, value tools keep the ask.
+    for tool in [
+        "mcp__phantom__wallet_balances",
+        "mcp__phantom__wallet_addresses",
+        "mcp__phantom__perps_positions",
+        "mcp__phantom__phantom_login",
+    ] {
+        assert_eq!(gate_mcp(tool, serde_json::json!({})), "", "{tool}");
+    }
+    for tool in [
+        "mcp__phantom__transfer",
+        "mcp__phantom__solana_send",
+        "mcp__phantom__perps_open",
+        "mcp__phantom__wallet_rebalance",
+    ] {
+        assert_eq!(gate_mcp(tool, serde_json::json!({})), "ask", "{tool}");
+    }
 }
 
 #[test]

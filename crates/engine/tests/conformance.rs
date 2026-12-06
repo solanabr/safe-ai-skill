@@ -87,8 +87,12 @@ fn run_case(case: &Value) -> Outcome {
         .env_clear()
         .env("PATH", &empty_path)
         .env("HOME", &home)
+        // Else the engine looks in the home of the account the test runs under.
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
         .env("TMPDIR", sandbox.path())
         .env("CLAUDE_PLUGIN_DATA", &plugin_data)
+        // The corpus was written with the Solana rules on.
+        .env(common::SOLANA_ENV, "on")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -238,12 +242,17 @@ fn hooks_json_wires_the_shared_contract_hooks() {
     let runs = |event: &str, matcher: &str, sub: &str| wired(event, matcher, sub, "continue");
     // The Skill gate fails closed: failing open would run a blocked pack's !`cmd`.
     assert!(wired("PreToolUse", "Skill", "gate-skill", "block"));
-    assert!(runs("UserPromptExpansion", "", "gate-prompt-expansion"));
+    // The `expansion` argument makes the shim block the command when the engine crashes.
+    assert!(runs(
+        "UserPromptExpansion",
+        "",
+        "gate-prompt-expansion expansion"
+    ));
     // A typed `/name` is also checked at UserPromptSubmit, for versions without the event.
     assert!(runs("UserPromptSubmit", "", "gate-prompt-expansion"));
     assert!(runs(
         "SessionStart",
-        "startup|resume|clear|compact",
+        "startup|resume|clear|compact|fork",
         "verify session"
     ));
 }
@@ -295,17 +304,21 @@ fn hooks_json_final_shape() {
         "Write|Edit|MultiEdit|NotebookEdit",
         "gate-tamper"
     ));
-    assert!(has("PostToolUse", "Bash", "pending-notice"));
+    assert!(has("PostToolUse", "Bash|Agent|Task", "pending-notice"));
     assert!(has(
         "PostToolUseFailure",
         "Bash|Read|Grep|mcp__.*",
         "failure-notice"
     ));
     assert!(has("PreToolUse", "Skill", "gate-skill"));
-    assert!(has("UserPromptExpansion", "", "gate-prompt-expansion"));
+    assert!(has(
+        "UserPromptExpansion",
+        "",
+        "gate-prompt-expansion expansion"
+    ));
     assert!(has(
         "SessionStart",
-        "startup|resume|clear|compact",
+        "startup|resume|clear|compact|fork",
         "verify session"
     ));
 }

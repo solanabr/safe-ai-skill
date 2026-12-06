@@ -51,7 +51,7 @@ shim and accepts its answers.
 
 | Codex call | Entry | Notes |
 |---|---|---|
-| `Bash` (shell and `exec_command`) | `gate-bash`, `gate-bash-secrets` | Same input as Claude Code (`tool_input.command`). A `tool_input.workdir`, if present, is where relative paths resolve. |
+| `Bash` (shell and `exec_command`) | `gate-bash`, `gate-bash-secrets` | Same input as Claude Code (`tool_input.command`). A `tool_input.workdir`, if present, is where relative paths resolve; the session's project (tier, `.env` rules) stays the payload's `cwd`. |
 | `apply_patch` tool | `gate-tamper` | Every file the patch adds, updates, deletes or moves to is checked. A patch touching more than 1000 files is denied unread. |
 | `apply_patch` run through the shell (heredoc, quoted argument, `$'…'`, piped) | `gate-bash-secrets` | Codex intercepts these and applies them as patches, so they get the same per-file checks. |
 | `mcp__<server>__<tool>` | `gate-mcp` | Receives the raw MCP arguments. |
@@ -60,7 +60,7 @@ shim and accepts its answers.
 
 **Which firewall checks reach Codex.** `gate-bash-secrets` carries the exfil tripwire, the tamper-content write checks, the download-and-run gate, the env-dump checks (`/proc/*/environ`, printing a secret-named variable, a dump piped elsewhere) and the encoded-command gate for Bash, and `gate-bash` the on-chain gates, so these run under Codex like under Claude Code (every `ask` is a `deny`). `gate-mcp` carries the MCP exfil, staking and token-transfer checks and, from Medium, the refusal of context-mode, Playwright and Cloudflare tools by name ([MCP calls](tiers.md#mcp-calls)). `gate-bash-secrets` also carries the [git and `gh` guard](tiers.md#git-and-gh-guard), the nested-`claude` checks and the High download-and-run rules, so they run under Codex with every `ask` a `deny`. The `ConfigChange` guard (`gate-config`) is a Claude Code hook event only: neither adapter has it, and Claude Code's settings are protected there by the write-time denies instead. There is **no `gate-webfetch` entry** (`CODEX_GATES` is `gate-bash`, `gate-bash-secrets`, `gate-tamper`, `gate-mcp`): Codex runs no hooks for its hosted tools (web search), so the `WebFetch` exfil check has nothing to attach to. A bare `printenv`/`env` dump passes with its secret values visible to the model unless the opt-in `redact` hook is on, because the value blanking is a redaction (PostToolUse) step.
 
-`gate-bash-secrets` also carries the [container privilege guard](tiers.md#container-privilege-guard) and the git-staging half of [key-file hygiene](tiers.md#key-file-hygiene), so `docker run --privileged` and `git add` of a key file are judged under Codex too (every `ask` a `deny`). The `PermissionRequest` hook (`gate-permission`) and the `session-end` hook have no Codex entry, so there is no permission re-check and no [session report](tiers.md#session-report) or recap. The session start runs the key-file notice.
+`gate-bash-secrets` also carries the [container privilege guard](tiers.md#container-privilege-guard), the git-staging half of [key-file hygiene](tiers.md#key-file-hygiene), [writes to `~/.ssh`](tiers.md#writes-to-ssh), [history reads](tiers.md#shell-and-repl-history), [catastrophic deletes](tiers.md#catastrophic-deletes), [container volume cleanup](tiers.md#container-volume-cleanup), [package publishes](tiers.md#package-publish) and [process kills](tiers.md#process-kill), so `docker run --privileged`, `git add` of a key file, `rm -rf ~`, `npm publish` and `kill -9 -1` are judged under Codex too (every `ask` a `deny`). An `apply_patch` that writes into `~/.ssh` is denied as the file tools are. The `PermissionRequest` hook (`gate-permission`) and the `session-end` hook have no Codex entry, so there is no permission re-check and no [session report](tiers.md#session-report) or recap. The session start runs the key-file notice.
 
 ### Self-protection
 
@@ -189,10 +189,11 @@ and of your passwd home:
   `SAFE_AI_SKILL_*`, `KIT_FIREWALL_*`, `CODEX_HOME` or `OPENCODE_CONFIG*` is denied, through
   file tools, patches and the shell, and so is a copy, move, link or download onto one (its
   content can't be seen). **Since the full-coverage work, the tamper gate (`gate-tamper` and
-  `gate-bash-secrets`) also denies every agent write to these rc files, an alias or prompt edit
-  included, at every tier**, because they run code on the next shell. This guard's finer
-  PATH-and-variable rule therefore only decides which reason text you see; edit these files
-  yourself.
+  `gate-bash-secrets`) also stops every agent write to these rc files, an alias or prompt edit
+  included, at every tier**, because they run code on the next shell: a line added to one, or
+  to another shell startup file, asks at Off and Relaxed, which these clients turn into a deny.
+  This guard's finer PATH-and-variable rule therefore only decides which reason text you see;
+  edit these files yourself.
 
 Reading or sourcing these files passes. Not seen: other files they `source`, a `PATH` line
 built so none of those words appear, terminal or launcher configs, and a directory another
@@ -389,7 +390,7 @@ call (`packages/opencode/src/plugin/index.ts` `trigger`, `src/session/tools.ts`)
 
 **Which firewall checks reach opencode.** The `bash` gates are `gate-bash` and `gate-bash-secrets`, so the exfil tripwire, tamper-content write checks, download-and-run, env-dump and encoded-command checks run on `bash` commands, and `gate-mcp` runs the MCP checks, as under Codex (`GATES` in `adapt_opencode.rs`). opencode's `webfetch` tool is **ungated** and there is no `gate-webfetch` entry, so a `WebFetch` URL to an exfil host is not seen (a `curl` through `bash` is). opencode has no output redaction, so a bare `printenv`/`env` dump reaches the model with its values. The [git and `gh` guard](tiers.md#git-and-gh-guard) and the nested-`claude` checks ride on `gate-bash-secrets`, and the MCP tool-name refusals on `gate-mcp`; `gate-config` (Claude Code's `ConfigChange` event) has no opencode counterpart.
 
-The [container privilege guard](tiers.md#container-privilege-guard) and the git-staging half of [key-file hygiene](tiers.md#key-file-hygiene) ride on `gate-bash-secrets`, so they reach `bash` commands. opencode has no `PermissionRequest` or `SessionEnd` counterpart and no SessionStart sweep, so there is no permission re-check, no [session report](tiers.md#session-report) or recap, and no key-file notice.
+The [container privilege guard](tiers.md#container-privilege-guard), the git-staging half of [key-file hygiene](tiers.md#key-file-hygiene), [writes to `~/.ssh`](tiers.md#writes-to-ssh), [history reads](tiers.md#shell-and-repl-history), [catastrophic deletes](tiers.md#catastrophic-deletes), [container volume cleanup](tiers.md#container-volume-cleanup), [package publishes](tiers.md#package-publish) and [process kills](tiers.md#process-kill) ride on `gate-bash-secrets`, so they reach `bash` commands; the `~/.ssh` and history rules reach opencode's file tools through `gate-tamper` and `gate-read`. opencode has no `PermissionRequest` or `SessionEnd` counterpart and no SessionStart sweep, so there is no permission re-check, no [session report](tiers.md#session-report) or recap, and no key-file notice.
 
 **`ask` becomes a block.** opencode's `tool.execute.before` either throws or returns; there is
 no ask. So every `ask` reaches opencode as a deny, and the reason says how to go ahead: run it

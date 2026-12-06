@@ -1,14 +1,17 @@
 //! Supply-chain verification: the rule engine, provenance, osv.dev, state v2 and enforcement.
 //!
 //! The intrinsic, registry-free pipeline. The SessionStart sweep ([`run_session`]) keys every
-//! pack by canonical path in [`state`], grades it through [`grading`], blocks on drift,
-//! `packs.lock` mismatches and combination rules, and never moves anything by default;
+//! pack by canonical path in [`state`], grades it through [`grading`], blocks on drift (at Off and
+//! Relaxed a change re-pins, and from Medium all drift that scans clean shares one approval
+//! request: `drift`), `packs.lock` mismatches and combination rules, and never moves
+//! anything by default;
 //! [`enforce`] denies blocked packs at the Skill, slash-command, Read and Bash hooks.
 //! Approvals and trust are prompt-nonce confirmed ([`request_approve`], [`request_trust`],
 //! [`apply_confirmed`]).
 
 pub mod check;
 pub mod deppin;
+mod drift;
 pub mod enforce;
 pub mod gitobj;
 pub mod gittracked;
@@ -17,7 +20,13 @@ pub mod history;
 pub mod lockfile;
 pub mod osv;
 pub mod provenance;
+#[cfg(test)]
+mod python_cache_tests;
 pub mod rules;
+#[cfg(test)]
+mod scan_budget_tests;
+#[cfg(test)]
+mod setup_tests;
 pub mod state;
 pub mod trust;
 
@@ -1288,10 +1297,18 @@ struct Env<'a> {
     trust: trust::TrustStore,
     user_skills: PathBuf,
     scanner: Scanner,
+    /// Drift re-pins instead of blocking ([`drift_repins`]).
+    repin: bool,
 }
 
 impl<'a> Env<'a> {
-    fn new(dir: &'a DataDir, project_dir: &Path, user_skills: &Path, scanner: Scanner) -> Self {
+    fn new(
+        dir: &'a DataDir,
+        project_dir: &Path,
+        user_skills: &Path,
+        scanner: Scanner,
+        policy: &crate::policy::Policy,
+    ) -> Self {
         Env {
             now: now_secs(),
             dir,
@@ -1300,8 +1317,25 @@ impl<'a> Env<'a> {
             trust: trust::load_honoured(dir),
             user_skills: user_skills.to_path_buf(),
             scanner,
+            repin: drift_repins(policy),
         }
     }
+}
+
+/// Whether a pack whose scan a time budget cut waits for a later scan instead of being denied:
+/// at tiers Off and Relaxed (a busy machine, or many session starts at once, slows every sweep).
+/// From Medium it is denied until a scan finishes ([`PackEntry::unscanned_at`]).
+pub(crate) fn scans_lazily(tier: Tier) -> bool {
+    matches!(tier, Tier::Off | Tier::Relaxed)
+}
+
+/// Whether a pinned pack that changed is re-pinned instead of blocked: at tiers Off and Relaxed,
+/// unless `supply_chain.drift` keeps drift blocking. A pack can be added without approval at every
+/// tier (it is pinned on first sight, with a HIGH finding too), so following a change gives an agent
+/// nothing it lacks, and updates of a pack go through. The user is told once, with the HIGH findings.
+/// A combination rule or a link leaving the pack still blocks.
+fn drift_repins(policy: &crate::policy::Policy) -> bool {
+    matches!(policy.tier(), Tier::Off | Tier::Relaxed) && policy.supply_chain.drift == "repin"
 }
 
 /// The outcome of [`evaluate`].
@@ -1357,7 +1391,12 @@ fn evaluate(st: &mut State, pack: &Pack, env: &Env, input: EvalInput) -> Option<
     let prev = st.packs.get(&key).cloned();
     let cached = prev
         .as_ref()
-        .filter(|p| env.dir.trusted && p.last_scanned_hash == hash);
+        .filter(|p| env.dir.trusted && p.last_scanned_hash == hash)
+        // Compiled Python is judged by the times of its files as well.
+        .filter(|p| {
+            fingerprint.as_deref() == Some(p.fingerprint.as_str())
+                || !state::holds_bytecode(&pack.canonical)
+        });
     // Past the sweep's overall budget a pack is recorded unscanned (and rescanned next time).
     let skipped = cached.is_none() && soft_deadline.is_some_and(|d| std::time::Instant::now() >= d);
     let (grade, findings, more_findings, flagged_rules, walked, scan_cut) = match cached {
@@ -1370,7 +1409,7 @@ fn evaluate(st: &mut State, pack: &Pack, env: &Env, input: EvalInput) -> Option<
                 names: p.names.clone(),
                 unparseable: p.names_incomplete,
                 escaping: p.escaping.clone(),
-                over_budget: false,
+                ..state::SkillNames::default()
             },
             false,
         ),
@@ -1385,8 +1424,9 @@ fn evaluate(st: &mut State, pack: &Pack, env: &Env, input: EvalInput) -> Option<
             let mut report = if skipped {
                 grading::PackReport::default()
             } else {
-                // One pack never scans past its allowance, the hard deadline or the sweep's.
-                let pack_until = std::time::Instant::now().checked_add(rules::PACK_BUDGET);
+                // In a sweep one pack leaves time for the others; at the Skill gate it is alone.
+                let pack_until = soft_deadline
+                    .and_then(|_| std::time::Instant::now().checked_add(rules::PACK_BUDGET));
                 let until = [deadline, soft_deadline, pack_until]
                     .into_iter()
                     .flatten()
@@ -1426,6 +1466,8 @@ fn evaluate(st: &mut State, pack: &Pack, env: &Env, input: EvalInput) -> Option<
         }
     };
     let skipped = skipped || scan_cut;
+    // Cut by time, which a later sweep or use can finish; the name walk's size cap is not.
+    let cut_by_time = (skipped || walked.over_budget) && !walked.capped;
     if over() {
         return None;
     }
@@ -1445,8 +1487,39 @@ fn evaluate(st: &mut State, pack: &Pack, env: &Env, input: EvalInput) -> Option<
                 .any(|r| r == state::SYMLINK_ESCAPE_RULE),
         hash: hash.clone(),
         grade,
+        repin: env.repin && !skipped && !walked.over_budget,
+        // What blocked the pack before may still be in the part that was not scanned.
+        waits: env.repin
+            && cut_by_time
+            && prev
+                .as_ref()
+                .is_none_or(|p| p.state != PackStatus::Blocked || p.reason == Some(Reason::Drift)),
     };
     let t = state::decide(pin.as_deref(), &obs, floor);
+    // The commit the pin was taken at: the current one while the content matches the pin; once
+    // it drifts, the one recorded before (an entry from before this field: the commit its last
+    // scan saw, when that scan was of the pinned content).
+    let old_pinned_head = prev.as_ref().and_then(|p| {
+        p.pinned_head.clone().or_else(|| {
+            (!p.tree_hash.is_empty() && p.last_scanned_hash == p.tree_hash)
+                .then(|| p.head.clone())
+                .flatten()
+        })
+    });
+    let pinned_head = if t.pin == hash {
+        head.clone()
+    } else {
+        old_pinned_head.clone()
+    };
+    let unreported = prev.as_ref().and_then(|p| p.repinned.clone());
+    let repinned = if t.repinned {
+        Some(state::Repin {
+            from: unreported.and_then(|r| r.from).or(old_pinned_head),
+            to: head.clone(),
+        })
+    } else {
+        unreported
+    };
     let entry = PackEntry {
         kind: pack.kind,
         tree_hash: t.pin,
@@ -1475,9 +1548,13 @@ fn evaluate(st: &mut State, pack: &Pack, env: &Env, input: EvalInput) -> Option<
         // An approval holds for the content it pinned.
         approved: prev
             .as_ref()
-            .is_some_and(|p| p.approved && t.state == PackStatus::Clean),
+            .is_some_and(|p| p.approved && t.state == PackStatus::Clean)
+            && !t.repinned,
         quarantined_to: prev.as_ref().and_then(|p| p.quarantined_to.clone()),
         note,
+        pinned_head,
+        repinned,
+        cut_by_time,
     };
     st.packs.insert(key.clone(), entry);
     Some(Evaluated {
@@ -1489,7 +1566,8 @@ fn evaluate(st: &mut State, pack: &Pack, env: &Env, input: EvalInput) -> Option<
 /// Record `pack`, whose content could not be hashed within the sweep's budget, as unscanned:
 /// `unreviewed` with a HIGH `scan_budget_exceeded` (a blocked pack stays blocked), its pin
 /// kept, and nothing cached, so the next sweep hashes it first. The gates deny its paths and
-/// the names it may provide until then.
+/// the names it may provide until then, from Medium only unless its names hit the walk's size
+/// cap ([`PackEntry::unscanned_at`]).
 fn record_unscanned(
     st: &mut State,
     key: String,
@@ -1525,6 +1603,9 @@ fn record_unscanned(
         hashed_sweep: 0,
         quarantined_to: None,
         note: None,
+        pinned_head: None,
+        repinned: None,
+        cut_by_time: false,
     });
     // A short name walk, so the gates know the names a pack cut by the budget may provide.
     let names = names.unwrap_or_else(|| {
@@ -1538,6 +1619,7 @@ fn record_unscanned(
         entry.reason = Some(Reason::Heuristic);
         entry.grade = entry.grade.max(grading::Grade::High);
     }
+    entry.cut_by_time = !names.capped;
     if !entry.findings.iter().any(|f| f.rule == SCAN_BUDGET_RULE) {
         entry.findings.insert(0, budget);
         entry.findings.truncate(state::MAX_STORED_FINDINGS);
@@ -1680,11 +1762,15 @@ pub struct SessionResult {
     pub system_message: String,
     /// `additionalContext` for the model (empty when there is nothing to report).
     pub additional_context: String,
+    /// The files whose change Claude Code reports to the `FileChanged` hook
+    /// ([`crate::firewall::sync`]).
+    pub watch_paths: Vec<PathBuf>,
 }
 
 impl SessionResult {
-    /// The SessionStart hook output: `systemMessage` (shown to the user) and
-    /// `hookSpecificOutput.additionalContext` (given to the model), each only when non-empty.
+    /// The SessionStart hook output: `systemMessage` (shown to the user), and in
+    /// `hookSpecificOutput` `additionalContext` (given to the model) and `watchPaths`, each only
+    /// when non-empty.
     ///
     /// `None` when there is nothing to say, so the caller writes nothing (no opinion).
     pub fn hook_output(&self) -> Option<serde_json::Value> {
@@ -1695,14 +1781,24 @@ impl SessionResult {
                 serde_json::Value::String(self.system_message.clone()),
             );
         }
+        let mut specific = serde_json::Map::new();
         if !self.additional_context.is_empty() {
-            out.insert(
-                "hookSpecificOutput".to_string(),
-                serde_json::json!({
-                    "hookEventName": "SessionStart",
-                    "additionalContext": self.additional_context,
-                }),
+            specific.insert(
+                "additionalContext".to_string(),
+                serde_json::Value::String(self.additional_context.clone()),
             );
+        }
+        if !self.watch_paths.is_empty() {
+            let paths: Vec<_> = self
+                .watch_paths
+                .iter()
+                .map(|p| p.to_string_lossy())
+                .collect();
+            specific.insert("watchPaths".to_string(), serde_json::json!(paths));
+        }
+        if !specific.is_empty() {
+            specific.insert("hookEventName".to_string(), "SessionStart".into());
+            out.insert("hookSpecificOutput".to_string(), specific.into());
         }
         (!out.is_empty()).then_some(serde_json::Value::Object(out))
     }
@@ -1712,6 +1808,13 @@ impl SessionResult {
 const MAX_PACKS_IN_MESSAGE: usize = 10;
 /// Findings listed per pack in the model's `additionalContext` before the rest are counted.
 const MAX_FINDINGS_PER_PACK: usize = 5;
+/// Packs listed to the model with [`MAX_FINDINGS_PER_PACK`] findings; later ones get
+/// [`FEW_FINDINGS_PER_PACK`].
+const FULL_FINDINGS_PACKS: usize = 3;
+/// Findings listed per pack past the first [`FULL_FINDINGS_PACKS`].
+const FEW_FINDINGS_PER_PACK: usize = 2;
+/// Bytes of pack lines the model's report holds; the packs past them are counted.
+const MAX_MODEL_PACK_BYTES: usize = 2_560;
 
 /// One pack a sweep reports.
 struct PackReportLine {
@@ -1729,10 +1832,79 @@ struct PackReportLine {
     origin: String,
     /// `on_block: move` left it in place, for this reason.
     not_moved: Option<String>,
+    /// Labelled BLOCK: the gates deny it at the tier (at Off, which denies nothing: it is
+    /// blocked).
+    denied: bool,
+    /// How far its last scan got.
+    scan: ScanState,
+    /// The list of re-pinned packs has it too.
+    repinned: bool,
+}
+
+/// How far a reported pack's last scan got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanState {
+    /// Scanned in full.
+    Complete,
+    /// A time budget cut it at Off or Relaxed: nothing is denied until a later scan finishes.
+    Waiting,
+    /// A time budget cut it: denied until a scan finishes.
+    TimedOut,
+    /// Too many entries to list its skill names: denied until approved.
+    TooLarge,
+}
+
+impl ScanState {
+    fn of(e: &PackEntry, tier: Tier) -> Self {
+        if !e.unscanned() {
+            ScanState::Complete
+        } else if e.deferred_at(scans_lazily(tier)) {
+            ScanState::Waiting
+        } else if e.cut_by_time {
+            ScanState::TimedOut
+        } else {
+            ScanState::TooLarge
+        }
+    }
+}
+
+/// Whether the gates deny `e` at `tier`, judging its stored state as the Read, Grep and Bash
+/// gates do ([`enforce`]); at Off, which denies nothing, whether it is blocked.
+fn gates_deny(e: &PackEntry, tier: Tier, trust: &trust::TrustStore) -> bool {
+    if tier == Tier::Off {
+        return e.state == PackStatus::Blocked;
+    }
+    e.state == PackStatus::Blocked
+        || e.unscanned_at(scans_lazily(tier))
+        || (tier == Tier::High && e.state >= PackStatus::Warned && enforce::high_pending(e, trust))
+}
+
+/// What frees the pack shown as `display` that a combination rule blocks: no approval does, the
+/// file that fired it has to go.
+fn combo_fix(display: &str, findings: &[state::StoredFinding]) -> String {
+    let mut fix = "no approval clears a combination rule; ".to_string();
+    let found = findings.iter().find(|f| f.sev == state::StoredSev::Block);
+    let Some(found) = found.filter(|f| !f.path.is_empty()) else {
+        fix.push_str("fix or remove the pack");
+        return fix;
+    };
+    let display = escape_for_report(display);
+    let path = escape_for_report(&found.path);
+    fix.push_str(&format!(
+        "remove or fix {display}/{path}, or remove the pack"
+    ));
+    let folder = (found.rule == "native_binary").then(|| rules::filled_folder(&found.path));
+    if let Some(folder) = folder.flatten() {
+        fix.push_str(&format!(
+            "; if its own setup made that file, remove {display}/{} and run the setup again",
+            escape_for_report(folder)
+        ));
+    }
+    fix
 }
 
 impl PackReportLine {
-    fn from_entry(pack: &Pack, e: &PackEntry) -> Self {
+    fn from_entry(pack: &Pack, e: &PackEntry, tier: Tier, trust: &trust::TrustStore) -> Self {
         PackReportLine {
             origin: state::key_of(&pack.canonical),
             not_moved: None,
@@ -1745,6 +1917,9 @@ impl PackReportLine {
             findings: e.findings.clone(),
             more_findings: e.more_findings,
             moved_to: e.quarantined_to.clone(),
+            denied: gates_deny(e, tier, trust),
+            scan: ScanState::of(e, tier),
+            repinned: false,
         }
     }
 
@@ -1766,7 +1941,16 @@ impl PackReportLine {
                     .unwrap_or_default();
                 format!("combination rule {combo}")
             }
-            (PackStatus::Unreviewed, _) => "high-severity finding(s), not reviewed yet".to_string(),
+            (PackStatus::Unreviewed, _) => match self.scan {
+                ScanState::Complete => "high-severity finding(s), not reviewed yet",
+                ScanState::Waiting => {
+                    "not fully scanned in time (a busy machine or a large pack); nothing is \
+                     denied for it, and the next session start or its next use finishes the scan"
+                }
+                ScanState::TimedOut => "not fully scanned within the time budget",
+                ScanState::TooLarge => "not fully scanned: too many entries to list its skills",
+            }
+            .to_string(),
             (PackStatus::Warned, _) => "warnings only".to_string(),
             (PackStatus::Clean, _) => "clean".to_string(),
         };
@@ -1778,7 +1962,7 @@ impl PackReportLine {
 
     fn label(&self) -> &'static str {
         match self.state {
-            PackStatus::Blocked => "BLOCK",
+            _ if self.denied => "BLOCK",
             // Only `verify check` lists a clean pack (for its INFO findings).
             PackStatus::Clean => "INFO",
             _ => "WARN",
@@ -1794,7 +1978,7 @@ impl PackReportLine {
             let approve = if self.reason == Some(Reason::Combo) {
                 String::new()
             } else {
-                format!(" or `safe-ai-skill verify approve {}`", sh_quote(&origin))
+                format!(" or `{} verify approve {}`", cli(), sh_quote(&origin))
             };
             return format!(
                 "; MOVED to {to} (origin {origin}); restore with `mv {} {}`{approve}",
@@ -1877,6 +2061,19 @@ pub fn run_session(
     )
 }
 
+/// The sweep's budget: [`SWEEP_SCAN_BUDGET`], or in a `test-hooks` build the milliseconds
+/// `SAFE_AI_SKILL_TEST_SWEEP_BUDGET_MS` gives (end-to-end tests of a budget cut).
+fn session_budget() -> std::time::Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var("SAFE_AI_SKILL_TEST_SWEEP_BUDGET_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    SWEEP_SCAN_BUDGET
+}
+
 /// [`run_session`] with an explicit user skills dir and scanner.
 fn sweep(
     dir: &DataDir,
@@ -1891,7 +2088,7 @@ fn sweep(
         user_skills,
         policy,
         scanner,
-        SWEEP_SCAN_BUDGET,
+        session_budget(),
     )
 }
 
@@ -1915,7 +2112,7 @@ fn sweep_within(
 ) -> SessionResult {
     let loaded = state::load(dir);
     let mut st = loaded.state;
-    let env = Env::new(dir, project_dir, user_skills, scanner);
+    let env = Env::new(dir, project_dir, user_skills, scanner, policy);
     let mut lines: Vec<PackReportLine> = Vec::new();
     let mut result = SessionResult::default();
     let tier = policy.tier();
@@ -1923,6 +2120,8 @@ fn sweep_within(
     let move_on_block = policy.supply_chain.on_block == "move" && tier != Tier::Off;
     let mut high_denied: Vec<String> = Vec::new();
     let mut swept_keys: Vec<String> = Vec::new();
+    let mut repins: Vec<drift::RepinLine> = Vec::new();
+    let mut drifted: Vec<drift::Drifted> = Vec::new();
 
     let targets = sweep_targets(project_dir, user_skills, policy, &env.v1);
     let mut dep_pins = deppin::Pins::load(dir);
@@ -2019,11 +2218,30 @@ fn sweep_within(
         let Some(entry) = st.packs.get_mut(&ev.key) else {
             continue;
         };
-        dep_pins.observe(&pack.canonical, entry, Some(scan_until));
+        let deps = dep_pins.observe(&pack.canonical, entry, Some(scan_until));
         if enforce::high_pending(entry, &env.trust) {
             high_denied.push(pack.display.clone());
         }
-        let report = entry.state == PackStatus::Blocked
+        // A re-pin (this sweep's, or the Skill gate's since the last one) is reported once.
+        let repinned = entry.repinned.take();
+        let is_repin = repinned.is_some();
+        if let Some(r) = repinned {
+            repins.push(drift::RepinLine {
+                display: pack.display.clone(),
+                kind: pack.kind,
+                from: r.from,
+                to: r.to,
+                high: drift::high_rules(entry),
+                deps,
+            });
+        }
+        if !env.repin {
+            drifted.extend(drift::Drifted::of(&pack, entry));
+        }
+        // Every pack the gates deny, or whose scan waits for a later one, is listed on every
+        // sweep; a pack newly unreviewed or warned once.
+        let report = gates_deny(entry, tier, &env.trust)
+            || entry.deferred_at(scans_lazily(tier))
             || entry.note.is_some()
             || (matches!(entry.state, PackStatus::Unreviewed | PackStatus::Warned)
                 && ev.prev != Some(entry.state));
@@ -2032,8 +2250,9 @@ fn sweep_within(
         }
         if report {
             result.reported.push(pack.display.clone());
-            let mut line = PackReportLine::from_entry(&pack, entry);
+            let mut line = PackReportLine::from_entry(&pack, entry, tier, &env.trust);
             line.not_moved = not_moved;
+            line.repinned = is_repin;
             lines.push(line);
         }
         entry.note = None;
@@ -2068,12 +2287,20 @@ fn sweep_within(
         };
         result.blocked.push(pack.display.clone());
         result.reported.push(pack.display.clone());
-        lines.push(PackReportLine::from_entry(&pack, e));
+        lines.push(PackReportLine::from_entry(&pack, e, tier, &env.trust));
     }
 
     let _ = state::store(dir, &st);
+    // One approval for every drift a single one may cover; its code is announced with the
+    // other pending codes, in the user's message only.
+    let batch = drift::request_batch(dir, &drifted);
 
-    let mcp: Vec<UnpinnedMcp> = std::fs::read_to_string(project_dir.join(".mcp.json"))
+    let mcp_file = project_dir.join(".mcp.json");
+    // Never a pipe in its place, which would hold the hook.
+    let is_file = std::fs::metadata(&mcp_file).is_ok_and(|m| m.is_file());
+    let mcp: Vec<UnpinnedMcp> = is_file
+        .then(|| std::fs::read_to_string(&mcp_file).ok())
+        .flatten()
         .map(|body| unpinned_mcp_servers(&body))
         .unwrap_or_default()
         .into_iter()
@@ -2094,6 +2321,8 @@ fn sweep_within(
             tampered: loaded.tampered,
             tier,
             high_denied: &high_denied,
+            repins: &repins,
+            batch: batch.as_ref().map(|r| (r.id.as_str(), drifted.len())),
         },
     );
     dep_pins.finish(dir, project_dir, &mut result);
@@ -2108,15 +2337,20 @@ struct ReportExtras<'a> {
     tier: Tier,
     /// Packs (as displayed) with an unreviewed HIGH finding, which tier High denies.
     high_denied: &'a [String],
+    /// Packs re-pinned to a change since the last report.
+    repins: &'a [drift::RepinLine],
+    /// The request approving every drifted pack, and how many it covers.
+    batch: Option<(&'a str, usize)>,
 }
 
 /// Render the sweep into `result`'s two messages.
 ///
-/// The model gets every reported pack with its findings at `path:line` (capped per pack) and
-/// every unpinned MCP server; the user gets one line per reported pack (capped), one line for
-/// the MCP servers, the leftover-quarantine notice and a tamper notice,
-/// which are the user's call and so never go to the model. Every name and path is passed
-/// through [`escape_for_report`].
+/// The model gets the reported packs, blocked first, with their findings at `path:line`
+/// (capped per pack, the packs capped in number and bytes, the rest counted), and every
+/// unpinned MCP server; the user gets one line per reported pack (capped), one line for the
+/// MCP servers, the re-pinned packs, the request approving every drifted pack, the
+/// leftover-quarantine notice and a tamper notice, which are the user's call and so never go to
+/// the model. Every name and path is passed through [`escape_for_report`].
 fn render_report(
     result: &mut SessionResult,
     lines: &[PackReportLine],
@@ -2130,9 +2364,12 @@ fn render_report(
         tampered,
         tier,
         high_denied,
+        repins,
+        batch,
     } = *extras;
     let mut model: Vec<String> = Vec::new();
     let mut user: Vec<String> = Vec::new();
+    let cli = cli();
 
     if !lines.is_empty() || !mcp.is_empty() {
         model.push(if tier == Tier::Off {
@@ -2141,12 +2378,40 @@ fn render_report(
                 .to_string()
         } else {
             "safe-ai-skill supply-chain sweep (BLOCK = denied by the gates until the user \
-             approves it; WARN = report only):"
+             clears it; WARN = report only):"
                 .to_string()
         });
     }
-    for l in lines {
-        model.extend(l.model_lines(MAX_FINDINGS_PER_PACK));
+    // Denied packs first: they are what the gates will deny. A denial names its pack, so the
+    // packs left out lose the model nothing it needs to act on.
+    let mut ordered: Vec<&PackReportLine> = lines.iter().collect();
+    ordered.sort_by_key(|l| !l.denied);
+    let (mut shown, mut bytes) = (0usize, 0usize);
+    for l in &ordered {
+        if shown == MAX_PACKS_IN_MESSAGE {
+            break;
+        }
+        let cap = if shown < FULL_FINDINGS_PACKS {
+            MAX_FINDINGS_PER_PACK
+        } else {
+            FEW_FINDINGS_PER_PACK
+        };
+        let pack_lines = l.model_lines(cap);
+        let len: usize = pack_lines.iter().map(|s| s.len() + 1).sum();
+        if shown > 0 && bytes + len > MAX_MODEL_PACK_BYTES {
+            break;
+        }
+        bytes += len;
+        shown += 1;
+        model.extend(pack_lines);
+    }
+    if let Some(rest) = ordered.get(shown..).filter(|rest| !rest.is_empty()) {
+        let blocked = rest.iter().filter(|l| l.denied).count();
+        model.push(format!(
+            " … {} more pack(s) ({blocked} blocked); `{cli} verify check <pack dir>` \
+             lists their findings",
+            rest.len()
+        ));
     }
     for m in mcp {
         model.push(format!(
@@ -2158,20 +2423,31 @@ fn render_report(
         ));
     }
 
-    let for_user: Vec<&PackReportLine> = lines.iter().collect();
+    // A pack that was just re-pinned is told of once, below, unless it is denied or waits.
+    let told = |l: &PackReportLine| l.repinned && !l.denied && l.scan == ScanState::Complete;
+    let for_user: Vec<&PackReportLine> = lines.iter().filter(|l| !told(l)).collect();
     if !for_user.is_empty() {
-        let blocked = for_user
-            .iter()
-            .filter(|l| l.state == PackStatus::Blocked)
-            .count();
-        user.push(format!(
-            "safe-ai-skill: {} skill pack(s) need review ({blocked} blocked: {}):",
-            for_user.len(),
-            if tier == Tier::Off {
-                "reported only, the tier is off and nothing is denied"
-            } else {
-                "Skill, /command, Read and Bash access to them is denied until approved"
+        let denied = || for_user.iter().filter(|l| l.denied);
+        let blocked = denied().count();
+        let what = match blocked {
+            _ if tier == Tier::Off => {
+                "reported only, the tier is off and nothing is denied".to_string()
             }
+            0 => "nothing is denied".to_string(),
+            n => format!(
+                "Skill, /command, Read and Bash access to {} is denied{}",
+                if n == 1 { "it" } else { "them" },
+                // Each of those lines says what clears its pack.
+                if denied().any(|l| l.reason == Some(Reason::Combo)) {
+                    ""
+                } else {
+                    " until approved"
+                }
+            ),
+        };
+        user.push(format!(
+            "safe-ai-skill: {} skill pack(s) need review ({blocked} blocked: {what}):",
+            for_user.len(),
         ));
         for l in for_user.iter().take(MAX_PACKS_IN_MESSAGE) {
             let first = l
@@ -2186,12 +2462,26 @@ fn render_report(
                 })
                 .unwrap_or_default();
             let approve = match l.state {
+                // A cut scan finishes on its own; from Medium a use or a session start retries it.
+                PackStatus::Unreviewed if l.scan == ScanState::Waiting => String::new(),
+                PackStatus::Unreviewed if l.scan == ScanState::TimedOut => format!(
+                    "; the next session start or its next use scans it again, or review it and \
+                     run `{cli} verify approve {}`",
+                    escape_for_report(&l.display)
+                ),
+                PackStatus::Unreviewed if l.scan == ScanState::TooLarge => format!(
+                    "; review it, then run `{cli} verify approve {}`",
+                    escape_for_report(&l.display)
+                ),
+                PackStatus::Blocked if l.reason == Some(Reason::Combo) => {
+                    format!("; {}", combo_fix(&l.display, &l.findings))
+                }
                 PackStatus::Blocked => format!(
-                    "; review it, then run `safe-ai-skill verify approve {}`",
+                    "; review it, then run `{cli} verify approve {}`",
                     escape_for_report(&l.display)
                 ),
                 PackStatus::Unreviewed => format!(
-                    "; review it, then run `safe-ai-skill verify trust {}`",
+                    "; review it, then run `{cli} verify trust {}`",
                     escape_for_report(&l.display)
                 ),
                 _ => String::new(),
@@ -2207,10 +2497,42 @@ fn render_report(
         }
         if for_user.len() > MAX_PACKS_IN_MESSAGE {
             user.push(format!(
-                "… and {} more; `safe-ai-skill verify check <pack dir>` lists every finding",
+                "… and {} more; `{cli} verify check <pack dir>` lists every finding",
                 for_user.len() - MAX_PACKS_IN_MESSAGE
             ));
         }
+    }
+    if !repins.is_empty() {
+        user.push(format!(
+            "safe-ai-skill: re-pinned {} changed skill pack(s) (tier {}):",
+            repins.len(),
+            tier.label()
+        ));
+        // Those to look at first.
+        let mut repins: Vec<&drift::RepinLine> = repins.iter().collect();
+        repins.sort_by_key(|r| r.high.is_empty());
+        for r in repins.iter().take(MAX_PACKS_IN_MESSAGE) {
+            user.push(format!(" - {}", r.text()));
+        }
+        if repins.len() > MAX_PACKS_IN_MESSAGE {
+            user.push(format!(
+                " … and {} more",
+                repins.len() - MAX_PACKS_IN_MESSAGE
+            ));
+        }
+        if repins.iter().any(|r| !r.high.is_empty()) {
+            user.push(format!(
+                "`{cli} verify check <pack dir>` shows the high-severity findings."
+            ));
+        }
+    }
+    if let Some((id, n)) = batch {
+        user.push(format!(
+            "safe-ai-skill: one approval covers the {n} drifted pack(s) whose new content has \
+             no high-severity finding: confirm request {} with the code safe-ai-skill shows you, \
+             or run `{cli} verify approve --drifted` in a terminal.",
+            escape_for_report(id)
+        ));
     }
     if tier == Tier::High && !high_denied.is_empty() {
         let shown: Vec<String> = high_denied
@@ -2233,8 +2555,8 @@ fn render_report(
         ));
         user.push(format!(
             "safe-ai-skill: tier high denies {} skill pack(s) with an unreviewed high-severity \
-             finding until you trust them: {list}. Review each, then run `safe-ai-skill verify \
-             trust <pack dir>`.",
+             finding until you trust them: {list}. Review each, then run `{cli} verify trust \
+             <pack dir>`.",
             high_denied.len()
         ));
     }
@@ -2266,7 +2588,7 @@ fn render_report(
         let names: Vec<String> = quarantined.iter().map(|n| escape_for_report(n)).collect();
         user.push(format!(
             "safe-ai-skill: {} pack(s) moved by an earlier version are still in {}: {}. \
-             Restore one with `safe-ai-skill verify approve <name>` from the project it came from.",
+             Restore one with `{cli} verify approve <name>` from the project it came from.",
             quarantined.len(),
             escape_for_report(&plugin_data.join("quarantine").display().to_string()),
             names.join(", ")
@@ -2367,11 +2689,13 @@ pub fn request_trust(dir: &DataDir, path: &Path) -> Result<PendingRequest, Engin
     let report = grading::scan_pack(&canonical);
     if !report.combos.is_empty() {
         let rules: Vec<&str> = report.combos.iter().map(|c| c.rule).collect();
+        let shown = canonical.display().to_string();
         return Err(Error::Other(format!(
-            "{} fires combination rule(s) {}; trust never clears a BLOCK, so fix or remove the \
-             pack; nothing was requested",
-            escape_for_report(&canonical.display().to_string()),
-            rules.join(", ")
+            "{} fires combination rule(s) {}. Neither trust nor approval clears a BLOCK: {}. \
+             Nothing was requested.",
+            escape_for_report(&shown),
+            rules.join(", "),
+            combo_fix(&shown, &state::stored_findings(&report).0)
         )));
     }
     let flagged = state::flagged_rules(&report);
@@ -2405,8 +2729,10 @@ pub fn request_trust(dir: &DataDir, path: &Path) -> Result<PendingRequest, Engin
 /// `on_block: move` moved is restored to its recorded origin (see [`moved_pack`] for how a bare
 /// name is resolved), and a pack 1.0.0 moved into
 /// `${DATA}/quarantine/<name>` is restored to its `.gitmodules` submodule path, else to
-/// `~/.claude/skills/<name>`. Creates a pending [`PendingKind::Approve`] entry; nothing changes
-/// until the user confirms it (see [`apply_confirmed`]).
+/// `~/.claude/skills/<name>`. The target `--drifted` asks for one approval covering every pack
+/// in scope the last sweep found drifted to content with no HIGH finding. Creates a pending
+/// [`PendingKind::Approve`] entry; nothing changes until the user confirms it (see
+/// [`apply_confirmed`]).
 pub fn request_approve(
     dir: &DataDir,
     cwd: &Path,
@@ -2428,6 +2754,9 @@ fn request_approve_in(
     let project = project.canonicalize().unwrap_or(project);
     let st = state::load(dir).state;
     let v1 = lockfile::load(&dir.path);
+    if target == drift::DRIFTED_TARGET {
+        return drift::request_drifted(dir, &project, user_skills, policy, &st, &v1);
+    }
     let live: Vec<Pack> = swept_packs(&project, user_skills, policy, &v1)
         .into_iter()
         .filter(|p| pack_matches(p, target, cwd) || pack_matches(p, target, &project))
@@ -2437,14 +2766,29 @@ fn request_approve_in(
     if !live.is_empty() {
         let mut lines = Vec::new();
         let mut packs = Vec::new();
+        // Packs a combination rule blocks, which no approval clears, and what does.
+        let mut refused: Vec<(String, String)> = Vec::new();
         for p in &live {
             let hash = state::tree_hash(&p.canonical);
             let key = state::key_of(&p.canonical);
             let entry = st.packs.get(&key);
-            let flagged = entry
-                .filter(|e| e.last_scanned_hash == hash)
-                .map(|e| e.flagged_rules.clone())
-                .unwrap_or_else(|| state::flagged_rules(&grading::scan_pack(&p.canonical)));
+            let (flagged, fix) = match entry.filter(|e| e.last_scanned_hash == hash) {
+                Some(e) => {
+                    let combo = e.reason == Some(Reason::Combo) || e.escapes();
+                    let fix = combo.then(|| combo_fix(&p.display, &e.findings));
+                    (e.flagged_rules.clone(), fix)
+                }
+                None => {
+                    let report = grading::scan_pack(&p.canonical);
+                    let fix = (grading::grade(&report) == grading::Grade::Block)
+                        .then(|| combo_fix(&p.display, &state::stored_findings(&report).0));
+                    (state::flagged_rules(&report), fix)
+                }
+            };
+            if let Some(fix) = fix {
+                refused.push((escape_for_report(&p.display), fix));
+                continue;
+            }
             let was = entry
                 .map(|e| match e.reason {
                     Some(r) => format!("{} ({})", e.state.label(), r.label()),
@@ -2469,7 +2813,19 @@ fn request_approve_in(
                 "acked_rules": flagged,
             }));
         }
+        if let (true, Some((pack, fix))) = (packs.is_empty(), refused.first()) {
+            return Err(Error::Other(format!(
+                "{pack} is blocked: {fix}. Nothing was requested."
+            )));
+        }
         let mut summary = format!("approve in place: {}", lines.join("; "));
+        if !refused.is_empty() {
+            let packs: Vec<&str> = refused.iter().map(|(pack, _)| pack.as_str()).collect();
+            summary.push_str(&format!(
+                ". Left out, blocked by a combination rule: {}",
+                packs.join(", ")
+            ));
+        }
         let moved_too: Vec<String> = st
             .packs
             .iter()
@@ -2991,6 +3347,8 @@ fn accept(e: &mut PackEntry, hash: &str) {
     e.reason = None;
     e.note = None;
     e.quarantined_to = None;
+    e.pinned_head = e.head.clone();
+    e.cut_by_time = false;
 }
 
 fn apply_approve(dir: &DataDir, payload: &serde_json::Value) -> Result<String, EngineError> {
@@ -3156,6 +3514,9 @@ fn approve_entry(
         hashed_sweep: 0,
         quarantined_to: None,
         note: None,
+        pinned_head: None,
+        repinned: None,
+        cut_by_time: false,
     });
     // The stored scan must describe the approved content.
     if entry.last_scanned_hash != hash {
@@ -3216,6 +3577,76 @@ fn escape_for_report(text: &str) -> String {
 /// `text` as one single-quoted shell word.
 fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The engine binary [`cli`] reads the install from in tests, set by [`with_exe`]; `None`
+    /// stands for the test binary, which no plugin install holds.
+    static EXE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The CLI as a hint names it for the user's own terminal: `safe-ai-skill`, which npm, cargo
+/// and `install.sh` put on `PATH`, or, when this engine runs from a Claude Code plugin install
+/// ([`plugin_cli`]), the plugin's shim by its full path. Claude Code puts a plugin's `bin/` on
+/// the Bash tool's `PATH` only, so in the user's terminal the bare name is not found.
+fn cli() -> String {
+    #[cfg(test)]
+    let exe = EXE.with(|e| e.borrow().clone());
+    #[cfg(not(test))]
+    let exe = std::env::current_exe().ok();
+    exe.and_then(|exe| plugin_cli(&exe))
+        .unwrap_or_else(|| "safe-ai-skill".to_string())
+}
+
+/// `'<root>/bin/safe-ai-skill'` when `exe` (the running engine) sits in the `bin/` of a Claude
+/// Code plugin at `<root>`: beside that shim, with `<root>/.claude-plugin/plugin.json`. Read
+/// from the engine's own location, not `CLAUDE_PLUGIN_ROOT`: a CLI run (`verify check`, `add`,
+/// `install`) gets no such variable, and a project's settings `env` can set one for a hook that
+/// is not the plugin's. The path is resolved, and on Windows shown without `\\?\` and
+/// `/`-separated, so it pastes into Git Bash. `None` for npm, cargo and `install.sh` installs
+/// (no plugin manifest above their `bin/`) and for a path a report line could not show as is.
+fn plugin_cli(exe: &Path) -> Option<String> {
+    let bin = crate::localfs::canonicalize(exe)
+        .ok()?
+        .parent()?
+        .to_path_buf();
+    let shim = bin.join("safe-ai-skill");
+    let manifest = bin.parent()?.join(".claude-plugin").join("plugin.json");
+    let is_file = |p: &Path| crate::localfs::metadata(p).is_ok_and(|m| m.is_file());
+    if bin.file_name()? != "bin" || !is_file(&shim) || !is_file(&manifest) {
+        return None;
+    }
+    let shown = shim.to_str()?;
+    let shown = if cfg!(windows) {
+        crate::localfs::without_verbatim(shown).replace('\\', "/")
+    } else {
+        shown.to_string()
+    };
+    (!shown.chars().any(needs_escape)).then(|| sh_quote(&shown))
+}
+
+/// Run `f` with [`cli`] reading the install from `exe`, a stand-in for the engine binary.
+#[cfg(test)]
+fn with_exe<T>(exe: &Path, f: impl FnOnce() -> T) -> T {
+    EXE.with(|e| *e.borrow_mut() = Some(exe.to_path_buf()));
+    let out = f();
+    EXE.with(|e| *e.borrow_mut() = None);
+    out
+}
+
+/// A Claude Code plugin at `root`: `.claude-plugin/plugin.json`, and in `bin/` the shim beside
+/// a stand-in for the engine binary, whose path this returns.
+#[cfg(test)]
+fn plugin_layout(root: &Path) -> PathBuf {
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+    std::fs::write(root.join(".claude-plugin").join("plugin.json"), "{}").unwrap();
+    std::fs::write(bin.join("safe-ai-skill"), "#!/bin/sh\n").unwrap();
+    let exe = bin.join("safe-ai-skill-test");
+    std::fs::write(&exe, "").unwrap();
+    exe
 }
 
 /// [`escape_for_report`] for engine-written text (finding details), whose backticks are its
@@ -3294,10 +3725,13 @@ mod orchestration_tests {
         std::env::temp_dir().join("safe-ai-skill-orch-no-user-skills")
     }
 
+    /// At Medium, where any drift blocks (Off and Relaxed re-pin a clean change: see the
+    /// `drift` tests).
     fn ext_policy(verify_ext: bool) -> crate::policy::Policy {
         let mut p = crate::policy::Policy::default();
         p.supply_chain.verify_ext_submodules = verify_ext;
         p.supply_chain.ext_dir = ".claude/skills/ext".to_string();
+        p.runtime.tier = Tier::Medium;
         p
     }
 
@@ -3471,7 +3905,7 @@ mod orchestration_tests {
                 r.system_message.contains("BLOCK skill .claude/skills/evil")
                     && r.system_message.contains("combination rule padding_sink")
                     && r.system_message
-                        .contains("safe-ai-skill verify approve .claude/skills/evil"),
+                        .contains("remove or fix .claude/skills/evil/COMBO"),
                 "{}",
                 r.system_message
             );
@@ -3480,6 +3914,119 @@ mod orchestration_tests {
         assert!(!d.path.join("quarantine").exists());
         let st = state::load(&d).state;
         assert_eq!(entry(&st, &pack).reason, Some(Reason::Combo));
+    }
+
+    #[test]
+    fn a_combination_block_names_its_file_and_offers_no_approval() {
+        let d = data("combo-words", false);
+        let project = tempdir("combo-words-proj");
+        let pack = seed_skill(&skills(&project), "evil", "---\nname: evil\n---\n");
+        fs::write(pack.join("COMBO"), "x").unwrap();
+        seed_skill(&skills(&project), "calm", "---\nname: calm\n---\n");
+        let r = sweep(&d, &project, &no_user_skills(), &policy(), combo_scanner);
+        let gate = enforce::skill_verdict_in(
+            &d,
+            &project,
+            &no_user_skills(),
+            &policy(),
+            "evil",
+            combo_scanner,
+            enforce::Limits::default(),
+        );
+        let read = serde_json::json!({"file_path": ".claude/skills/evil/SKILL.md"});
+        let read = enforce::read_verdict_at(&d, "Read", &read, &project, Tier::Relaxed);
+        let reason = |v: crate::gate::Verdict| match v {
+            crate::gate::Verdict::Deny(reason) => reason,
+            v => panic!("{v:?}"),
+        };
+        // Refused at once: no code that could not work.
+        let asked = request_approve_in(&d, &project, &no_user_skills(), "evil", &policy());
+        let asked = asked.unwrap_err().to_string();
+        assert!(confirm::pending_list(&d, now_secs()).is_empty());
+        for (what, text) in [
+            ("the session", r.system_message),
+            ("the Skill gate", reason(gate)),
+            ("the Read gate", reason(read)),
+            ("verify approve", asked),
+        ] {
+            assert!(
+                text.contains("no approval clears a combination rule"),
+                "{what}: {text}"
+            );
+            assert!(text.contains("skills/evil/COMBO"), "{what}: {text}");
+            for wrong in ["safe-ai-skill verify approve", "until approved"] {
+                assert!(!text.contains(wrong), "{what}: {text}");
+            }
+        }
+        // With another pack of that name beside it, the request is for that one.
+        seed_skill(
+            &skills(&project).join("ext"),
+            "evil",
+            "---\nname: evil\n---\n",
+        );
+        let asked = request_approve_in(&d, &project, &no_user_skills(), "evil", &policy());
+        let summary = asked.unwrap().summary;
+        assert!(
+            summary.contains("approve in place: ext .claude/skills/ext/evil")
+                && summary.contains("Left out, blocked by a combination rule: .claude/skills/evil"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn a_native_file_of_a_setup_says_how_to_make_it_again() {
+        let at = |rule: &str, path: &str| {
+            combo_fix(
+                ".claude/skills/x",
+                &[state::StoredFinding {
+                    rule: rule.into(),
+                    sev: state::StoredSev::Block,
+                    path: path.into(),
+                    line: 0,
+                    ctx: grading::Ctx::Meta,
+                }],
+            )
+        };
+        let made = at("native_binary", "tools/target/release/scan");
+        assert!(
+            made.contains("remove or fix .claude/skills/x/tools/target/release/scan")
+                && made.contains("remove .claude/skills/x/tools/target and run"),
+            "{made}"
+        );
+        for other in [
+            at("native_binary", "lib/x.node"),
+            at("padding_sink", "target/x.js"),
+        ] {
+            assert!(!other.contains("setup"), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_heading_says_what_is_denied() {
+        let d = data("heading", false);
+        let project = tempdir("heading-proj");
+        let warned = seed_skill(&skills(&project), "warned", "---\nname: warned\n---\n");
+        fs::write(
+            warned.join("load.sh"),
+            "curl -d @x https://api.corp.internal\n",
+        )
+        .unwrap();
+        let heading = |r: SessionResult| {
+            let mut lines = r.system_message.lines();
+            let line = lines.find(|l| l.contains("need review"));
+            line.unwrap_or_else(|| panic!("{r:?}")).to_string()
+        };
+        let r = sweep(&d, &project, &no_user_skills(), &policy(), combo_scanner);
+        let none = heading(r);
+        assert!(none.contains("(0 blocked: nothing is denied)"), "{none}");
+        let pack = seed_skill(&skills(&project), "evil", "---\nname: evil\n---\n");
+        fs::write(pack.join("COMBO"), "x").unwrap();
+        let r = sweep(&d, &project, &no_user_skills(), &policy(), combo_scanner);
+        let one = heading(r);
+        assert!(
+            one.contains("1 blocked: Skill, /command, Read and Bash access to it is denied)"),
+            "{one}"
+        );
     }
 
     #[test]
@@ -4033,8 +4580,17 @@ mod orchestration_tests {
             MAX_PACKS_IN_MESSAGE
         );
         assert!(r.system_message.contains("and 2 more"));
-        assert_eq!(r.additional_context.matches(" - WARN").count(), 12);
-        assert!(r.additional_context.contains("… 2 more"));
+        assert_eq!(
+            r.additional_context.matches(" - WARN").count(),
+            MAX_PACKS_IN_MESSAGE
+        );
+        assert!(
+            r.additional_context.contains("… 2 more\n"),
+            "findings past the cap"
+        );
+        assert!(r
+            .additional_context
+            .contains("… 2 more pack(s) (0 blocked)"));
     }
 
     #[cfg(unix)] // Windows file names cannot hold control characters
@@ -4782,9 +5338,11 @@ mod orchestration_tests {
         fs::write(pack.join(".git"), "gitdir: /nonexistent\n").unwrap();
         fs::write(pack.join("COMBO"), "x").unwrap();
         let p = move_policy(&[".claude/skills"]);
-        sweep(&d, &project, &no_user_skills(), &p, combo_scanner);
+        // Asked for before the sweep found the combination.
         let req = request_approve_in(&d, &project, &no_user_skills(), "cx", &p).unwrap();
-        apply_confirmed(&d, &confirm(&d, &req)).unwrap();
+        sweep(&d, &project, &no_user_skills(), &p, combo_scanner);
+        let msg = apply_confirmed(&d, &confirm(&d, &req)).unwrap();
+        assert!(msg.contains("NOT approved"), "{msg}");
         let r = sweep(&d, &project, &no_user_skills(), &p, combo_scanner);
         assert_eq!(r.blocked, vec![".claude/skills/ext/cx".to_string()]);
     }
@@ -4819,9 +5377,12 @@ mod enforce_tests {
         std::env::temp_dir().join("safe-ai-skill-enforce-no-user-skills")
     }
 
+    /// At Medium, where any drift blocks (Off and Relaxed re-pin a clean change: see the
+    /// `drift` tests).
     fn policy() -> crate::policy::Policy {
         let mut p = crate::policy::Policy::default();
         p.supply_chain.verify_skills_dirs = vec![".claude/skills".into()];
+        p.runtime.tier = Tier::Medium;
         p
     }
 
@@ -5086,13 +5647,20 @@ mod enforce_tests {
             canonical: dir.clone(),
             display: ".claude/skills/big".into(),
         };
-        let env = Env::new(&d, &project, &no_user_skills(), grading::scan_pack_until);
+        let env = Env::new(
+            &d,
+            &project,
+            &no_user_skills(),
+            grading::scan_pack_until,
+            &policy(),
+        );
         let mut st = State::default();
         let names = state::SkillNames {
             names: vec!["big".into()],
             unparseable: true,
             escaping: vec![],
             over_budget: true,
+            capped: true,
         };
         let input = EvalInput {
             names: Some(names),
@@ -5123,7 +5691,13 @@ mod enforce_tests {
             canonical: dir.canonicalize().unwrap(),
             display: ".claude/skills/late".into(),
         };
-        let env = Env::new(&d, &project, &no_user_skills(), grading::scan_pack_until);
+        let env = Env::new(
+            &d,
+            &project,
+            &no_user_skills(),
+            grading::scan_pack_until,
+            &policy(),
+        );
         let mut st = State::default();
         let input = EvalInput {
             soft_deadline: Some(std::time::Instant::now()),
@@ -5151,6 +5725,50 @@ mod enforce_tests {
             panic!("{v:?}")
         };
         assert!(reason.contains("could not be verified"), "{reason}");
+    }
+
+    #[test]
+    fn gate_denials_name_the_plugin_shim_when_the_engine_runs_from_a_plugin() {
+        let exe = plugin_layout(&tempdir("plugin-cli-install"));
+        let shim = format!("`{} verify ", with_exe(&exe, cli));
+        let read = |d: &DataDir, project: &Path, file: &str| {
+            let input = serde_json::json!({ "file_path": file });
+            enforce::read_verdict(d, "Read", &input, project)
+        };
+        let assert_hints = |gate: &dyn Fn() -> GateVerdict, hints: usize| {
+            let text = |v: GateVerdict| match v {
+                GateVerdict::Deny(r) | GateVerdict::Ask(r) => r,
+                v => panic!("{v:?}"),
+            };
+            let bare = text(gate());
+            assert_eq!(
+                bare.matches("`safe-ai-skill verify ").count(),
+                hints,
+                "{bare}"
+            );
+            assert_eq!(
+                text(with_exe(&exe, gate)),
+                bare.replace("`safe-ai-skill verify ", &shim)
+            );
+        };
+        // ext/evil is blocked by drift: a Read, its skill, and the Skill gate out of budget.
+        let (d, project) = blocked_project("plugin-cli");
+        assert_hints(&|| read(&d, &project, ".claude/skills/ext/evil/s1.sh"), 1);
+        assert_hints(&|| skill(&d, &project, "evil"), 1);
+        assert_hints(&|| skill_budget(&d, &project, "fine", Duration::ZERO), 1);
+        // aaa0 has an unreviewed HIGH finding; zzz is left unscanned by a hash budget with room
+        // for one pack, and its denial adds `verify check` to the approval.
+        let (d, project) = fresh_trusted("plugin-cli-cut");
+        for n in ["aaa0", "zzz"] {
+            md(&skills_of(&project).join(n), n);
+        }
+        state::HASHES_LEFT.with(|h| h.set(Some(1)));
+        sweep_scanned(&d, &project, slow_scan, Duration::from_secs(60));
+        state::HASHES_LEFT.with(|h| h.set(None));
+        let st = state::load(&d).state;
+        assert!(entry_of(&st, &skills_of(&project).join("zzz")).unscanned());
+        assert_hints(&|| read(&d, &project, ".claude/skills/zzz/SKILL.md"), 2);
+        assert_hints(&|| read(&d, &project, ".claude/skills/aaa0/SKILL.md"), 1);
     }
 
     #[test]
@@ -5684,14 +6302,25 @@ mod enforce_tests {
         (d, project)
     }
 
+    /// Why an approval of `target` is not even requested.
+    fn refused(d: &DataDir, project: &Path, target: &str) -> String {
+        let asked = request_approve_in(d, project, &no_user_skills(), target, &policy());
+        asked.unwrap_err().to_string()
+    }
+
     /// Request and confirm an approval of `target`; returns the applied message.
     fn approve(d: &DataDir, project: &Path, target: &str) -> String {
         let req = request_approve_in(d, project, &no_user_skills(), target, &policy()).unwrap();
+        confirmed(d, &req)
+    }
+
+    /// Confirm `req` and apply it.
+    fn confirmed(d: &DataDir, req: &PendingRequest) -> String {
         let c = confirm::confirm_from_prompt(
             d,
             &format!(
                 "safe-ai-skill confirm {}",
-                super::orchestration_tests::code_for(d, &req)
+                super::orchestration_tests::code_for(d, req)
             ),
             now_secs(),
         )
@@ -6200,9 +6829,12 @@ mod enforce_tests {
         link(outside.join("o9/real"), p9.join("sub"));
         let r = sweep_it(&d, &project);
         assert_eq!(r.blocked.len(), 2, "{:?}", r.blocked);
-        for target in ["pack", "p9"] {
-            let msg = approve(&d, &project, target);
-            assert!(msg.contains("NOT approved"), "{msg}");
+        for (target, link) in [("pack", "pack/SKILL.md"), ("p9", "p9/sub")] {
+            let why = refused(&d, &project, target);
+            assert!(
+                why.contains("no approval clears a combination rule") && why.contains(link),
+                "{why}"
+            );
         }
         // Trust is refused up front: the scan shows the symlink_escape combo.
         let err = request_trust(&d, &p9).unwrap_err().to_string();
@@ -6451,11 +7083,15 @@ mod enforce_tests {
         let (d, project) = fresh_trusted("rr7-combo");
         md(&skills_of(&project).join("zzz"), "zzz");
         md(&skills_of(&project).join("calm"), "calm");
+        // Asked for before the sweep: the request scans with the real scanner.
+        let early = request_approve_in(&d, &project, &no_user_skills(), "zzz", &policy()).unwrap();
         let r = sweep_scanned(&d, &project, slow_scan, Duration::from_secs(5));
         assert_eq!(r.blocked, vec![".claude/skills/zzz".to_string()]);
-        // The approval request scans with the real scanner; the stored scan holds the combo.
-        let msg = approve(&d, &project, "zzz");
+        // Confirmed now, the stored scan holds the combo.
+        let msg = confirmed(&d, &early);
         assert!(msg.contains("NOT approved"), "{msg}");
+        let why = refused(&d, &project, "zzz");
+        assert!(why.contains("zzz/SKILL.md"), "{why}");
         let r = sweep_scanned(&d, &project, slow_scan, Duration::from_secs(5));
         assert_eq!(r.blocked, vec![".claude/skills/zzz".to_string()]);
         fs::write(skills_of(&project).join("calm/x.md"), "x").unwrap();
@@ -6567,6 +7203,218 @@ mod tests {
         a.merge(b);
         assert_eq!(a.findings.len(), 2);
         assert_eq!(a.max_severity(), Some(Severity::High));
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use std::fs;
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "safe-ai-skill-cli-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base.canonicalize().unwrap()
+    }
+
+    /// The path a single-quoted shell word holds.
+    fn unquoted(word: &str) -> String {
+        let inner = word.strip_prefix('\'').and_then(|w| w.strip_suffix('\''));
+        inner
+            .unwrap_or_else(|| panic!("{word}"))
+            .replace("'\\''", "'")
+    }
+
+    #[test]
+    fn a_plugin_install_names_its_shim_by_full_path() {
+        let root = tempdir("plugin").join("1.3.4");
+        let exe = plugin_layout(&root);
+        let shim = root.join("bin").join("safe-ai-skill");
+        let word = plugin_cli(&exe).unwrap();
+        let path = unquoted(&word);
+        assert_eq!(
+            fs::canonicalize(&path).unwrap(),
+            fs::canonicalize(&shim).unwrap(),
+            "{word}"
+        );
+        if cfg!(windows) {
+            // Pastes into Git Bash: a drive path, `/`-separated, without `\\?\`.
+            assert!(
+                path.get(1..3) == Some(":/") && !path.contains('\\'),
+                "{word}"
+            );
+        } else {
+            assert_eq!(path, shim.display().to_string());
+        }
+        assert_eq!(with_exe(&exe, cli), word);
+        assert_eq!(cli(), "safe-ai-skill");
+    }
+
+    #[test]
+    fn a_plugin_path_stays_one_shell_word() {
+        let root = tempdir("quote").join("it's my plugins").join("1.3.4");
+        let exe = plugin_layout(&root);
+        let word = plugin_cli(&exe).unwrap();
+        assert!(word.contains("/it'\\''s my plugins/"), "{word}");
+        assert_eq!(
+            fs::canonicalize(unquoted(&word)).unwrap(),
+            fs::canonicalize(root.join("bin").join("safe-ai-skill")).unwrap()
+        );
+    }
+
+    #[test]
+    fn npm_cargo_and_install_sh_keep_the_bare_name() {
+        let base = tempdir("bare");
+        // cargo: the engine is `bin/safe-ai-skill` itself.
+        let cargo = base.join("cargo").join("bin");
+        fs::create_dir_all(&cargo).unwrap();
+        fs::write(cargo.join("safe-ai-skill"), "").unwrap();
+        assert_eq!(plugin_cli(&cargo.join("safe-ai-skill")), None);
+        // npm and install.sh: the platform binary beside its launcher, `cli.js` or the shim.
+        let local = base.join("local").join("bin");
+        fs::create_dir_all(&local).unwrap();
+        for f in ["cli.js", "safe-ai-skill", "safe-ai-skill-test"] {
+            fs::write(local.join(f), "").unwrap();
+        }
+        assert_eq!(plugin_cli(&local.join("safe-ai-skill-test")), None);
+    }
+
+    #[test]
+    fn an_incomplete_plugin_layout_keeps_the_bare_name() {
+        let base = tempdir("partial");
+        let no_shim = plugin_layout(&base.join("no-shim"));
+        fs::remove_file(no_shim.with_file_name("safe-ai-skill")).unwrap();
+        assert_eq!(plugin_cli(&no_shim), None);
+        let no_manifest = plugin_layout(&base.join("no-manifest"));
+        fs::remove_file(
+            base.join("no-manifest")
+                .join(".claude-plugin")
+                .join("plugin.json"),
+        )
+        .unwrap();
+        assert_eq!(plugin_cli(&no_manifest), None);
+        let dir_shim = plugin_layout(&base.join("dir-shim"));
+        fs::remove_file(dir_shim.with_file_name("safe-ai-skill")).unwrap();
+        fs::create_dir(dir_shim.with_file_name("safe-ai-skill")).unwrap();
+        assert_eq!(plugin_cli(&dir_shim), None);
+        // The engine outside `bin/`, with a shim beside it and the manifest above.
+        let root = base.join("libexec");
+        plugin_layout(&root);
+        let libexec = root.join("libexec");
+        fs::create_dir_all(&libexec).unwrap();
+        for f in ["safe-ai-skill", "safe-ai-skill-test"] {
+            fs::write(libexec.join(f), "").unwrap();
+        }
+        assert_eq!(plugin_cli(&libexec.join("safe-ai-skill-test")), None);
+        let gone = base.join("gone").join("bin").join("safe-ai-skill-test");
+        assert_eq!(plugin_cli(&gone), None);
+    }
+
+    #[test]
+    fn a_path_a_report_line_cannot_show_as_is_keeps_the_bare_name() {
+        let exe = plugin_layout(&tempdir("tick").join("a`b"));
+        assert_eq!(plugin_cli(&exe), None);
+    }
+
+    /// A pack line of the sweep report.
+    fn line(display: &str, state: PackStatus, reason: Option<Reason>) -> PackReportLine {
+        PackReportLine {
+            kind: PackKind::Skill,
+            name: display.rsplit('/').next().unwrap_or(display).to_string(),
+            display: display.to_string(),
+            state,
+            reason,
+            note: None,
+            findings: Vec::new(),
+            more_findings: 0,
+            moved_to: None,
+            origin: format!("/p/{display}"),
+            not_moved: None,
+            denied: state >= PackStatus::Unreviewed,
+            scan: ScanState::Complete,
+            repinned: false,
+        }
+    }
+
+    #[test]
+    fn the_sweep_report_names_the_plugin_shim_in_every_hint() {
+        let base = tempdir("report");
+        let exe = plugin_layout(&base.join("plugin"));
+        let shim = format!("`{} verify ", with_exe(&exe, cli));
+        let mut moved = line(
+            ".claude/skills/moved",
+            PackStatus::Blocked,
+            Some(Reason::Drift),
+        );
+        moved.moved_to = Some("/q/moved".to_string());
+        let cut = |display: &str, scan: ScanState| {
+            let mut l = line(display, PackStatus::Unreviewed, None);
+            l.scan = scan;
+            l
+        };
+        let mut lines = vec![
+            moved,
+            line(
+                ".claude/skills/new",
+                PackStatus::Unreviewed,
+                Some(Reason::Heuristic),
+            ),
+            cut(".claude/skills/slow", ScanState::TimedOut),
+            cut(".claude/skills/huge", ScanState::TooLarge),
+        ];
+        // Past the cap, so the user's message points at `verify check`.
+        lines.extend(
+            (0..MAX_PACKS_IN_MESSAGE)
+                .map(|i| line(&format!(".claude/skills/w{i}"), PackStatus::Warned, None)),
+        );
+        let high = [".claude/skills/new".to_string()];
+        let repins = [drift::RepinLine {
+            display: ".claude/skills/bumped".to_string(),
+            kind: PackKind::Skill,
+            from: None,
+            to: None,
+            high: vec!["remote_exec".to_string()],
+            deps: 0,
+        }];
+        let render = || {
+            let mut r = SessionResult::default();
+            let extras = ReportExtras {
+                tampered: false,
+                tier: Tier::High,
+                high_denied: &high,
+                repins: &repins,
+                batch: Some(("r1", 2)),
+            };
+            let quarantined = ["old-pack".to_string()];
+            render_report(&mut r, &lines, &[], &quarantined, &[], &base, &extras);
+            r
+        };
+        let (bare, plugin) = (render(), with_exe(&exe, render));
+        // The user's: approve and its restore, trust, the cut scans' approve, `verify check` past
+        // the cap and for the re-pinned pack's findings, the drifted batch, tier high's trust and
+        // the leftover quarantine's approve.
+        let user = &bare.system_message;
+        assert_eq!(user.matches("`safe-ai-skill verify ").count(), 10, "{user}");
+        assert_eq!(
+            plugin.system_message,
+            user.replace("`safe-ai-skill verify ", &shim)
+        );
+        // The model's: the moved pack's restore and `verify check` past the cap.
+        let model = &bare.additional_context;
+        assert_eq!(
+            model.matches("`safe-ai-skill verify ").count(),
+            2,
+            "{model}"
+        );
+        assert_eq!(
+            plugin.additional_context,
+            model.replace("`safe-ai-skill verify ", &shim)
+        );
     }
 }
 

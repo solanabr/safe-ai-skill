@@ -195,7 +195,7 @@ fn agent_write_refusal(args: &[String]) -> Option<String> {
 fn tier_for(dir: &Path) -> crate::policy::tier::Tier {
     let data = crate::datadir::data_dir_with_cwd(Some(dir))
         .unwrap_or_else(|_| crate::datadir::unresolved());
-    let root = crate::policy::tier::project_root(dir);
+    let root = crate::policy::tier::session_root(dir);
     let (policy, _) = crate::policy::load_runtime(
         dir,
         &data,

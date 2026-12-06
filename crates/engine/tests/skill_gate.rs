@@ -1,13 +1,21 @@
 //! Enforcement of a blocked skill pack in place, end to end through the hooks:
 //! `gate-skill` (PreToolUse `Skill`), `gate-prompt-expansion` (`UserPromptExpansion` and a
 //! raw `/name` in `UserPromptSubmit`), `gate-read` (Read/Grep/Glob) and `gate-bash-secrets`
-//! (every Bash call). A pack is blocked here by drift: recorded by a first sweep, then edited.
+//! (every Bash call). A pack is blocked here by drift: recorded by a first sweep, then edited, in a
+//! project that keeps drift blocking (`supply_chain.drift: block`). Without that, Off and Relaxed
+//! re-pin the change.
 
 mod common;
 
 use common::{permission_decision, Invocation, Run, TempDir};
 use safe_ai_skill::policy::tier::Tier;
 use std::path::PathBuf;
+
+/// A script reading the default keypair: a code-context HIGH finding.
+const KEYPAIR_SCRIPT: &str = "#!/bin/sh\n\ncat ~/.config/solana/id.json\n";
+
+/// A policy that keeps every change of a pack blocked at Off and Relaxed too.
+const DRIFT_BLOCKS: &str = "supply_chain:\n  drift: block\n";
 
 struct Fixture {
     project: TempDir,
@@ -30,14 +38,20 @@ impl Fixture {
         let fine = f.skills().join("fine");
         std::fs::create_dir_all(&fine).unwrap();
         std::fs::write(fine.join("SKILL.md"), "# fine\n").unwrap();
+        std::fs::create_dir_all(f.policy().parent().unwrap()).unwrap();
+        std::fs::write(f.policy(), DRIFT_BLOCKS).unwrap();
         assert!(f.session().stdout.trim().is_empty());
-        std::fs::write(evil.join("s1.sh"), "echo one\necho two\n").unwrap();
+        std::fs::write(evil.join("s1.sh"), KEYPAIR_SCRIPT).unwrap();
         assert!(f.session().stdout.contains("BLOCK"));
         f
     }
 
     fn skills(&self) -> PathBuf {
         self.project.path().join(".claude").join("skills")
+    }
+
+    fn policy(&self) -> PathBuf {
+        self.project.path().join(".safe-ai-skill/policy.yaml")
     }
 
     fn evil(&self) -> PathBuf {
@@ -118,11 +132,57 @@ fn skill_tool_on_a_blocked_pack_is_denied_and_a_clean_one_is_not() {
 fn a_pack_edited_mid_session_is_denied_on_its_next_use() {
     let f = Fixture::new("sg-toctou");
     let fine = f.skills().join("fine");
-    std::fs::write(fine.join("SKILL.md"), "# fine, now edited\n").unwrap();
+    std::fs::write(fine.join("run.sh"), KEYPAIR_SCRIPT).unwrap();
     let (d, reason) =
         decision(&f.pretool("gate-skill", "Skill", serde_json::json!({"skill": "fine"})));
     assert_eq!(d, "deny", "{reason}");
     assert!(reason.contains("skills/fine"), "{reason}");
+}
+
+#[test]
+fn an_edit_is_repinned_at_relaxed_and_denied_at_medium() {
+    let f = Fixture::new("sg-repin");
+    std::fs::remove_file(f.policy()).unwrap();
+    let fine = f.skills().join("fine");
+    std::fs::write(fine.join("SKILL.md"), "# fine, now edited\n").unwrap();
+    let skill = |tier: Tier| {
+        Invocation::new(&["gate-skill"])
+            .plugin_data(f.data.path())
+            .home(f.home.path())
+            .tier(tier)
+            .stdin(
+                serde_json::json!({
+                    "hook_event_name": "PreToolUse", "session_id": "s", "cwd": f.cwd(),
+                    "tool_name": "Skill", "tool_input": {"skill": "fine"},
+                })
+                .to_string(),
+            )
+            .run()
+    };
+    let (d, reason) = decision(&skill(Tier::Relaxed));
+    assert_eq!(d, "", "{reason}");
+    let report = f.session().stdout;
+    assert!(
+        report.contains("re-pinned") && report.contains("skills/fine"),
+        "{report}"
+    );
+    // With a HIGH finding too, as on first sight, and the user is told which, once.
+    std::fs::write(fine.join("run.sh"), KEYPAIR_SCRIPT).unwrap();
+    let (d, reason) = decision(&skill(Tier::Relaxed));
+    assert_eq!(d, "", "{reason}");
+    let report = f.session().stdout;
+    assert!(
+        report.contains("skills/fine (high severity: secret_read)"),
+        "{report}"
+    );
+    assert!(!f.session().stdout.contains("re-pinned"));
+    std::fs::write(fine.join("SKILL.md"), "# fine, edited again\n").unwrap();
+    let (d, reason) = decision(&skill(Tier::Medium));
+    assert_eq!(d, "deny", "{reason}");
+    assert!(
+        reason.contains("content changed since it was pinned"),
+        "{reason}"
+    );
 }
 
 #[test]
@@ -288,7 +348,7 @@ fn home_relative_paths_into_a_blocked_user_pack_are_denied() {
     std::fs::create_dir_all(plugin.join("policy")).unwrap();
     std::fs::write(
         plugin.join("policy").join("default.policy.yaml"),
-        "version: 1\nsupply_chain:\n  verify_skills_dirs: [ \"~/.claude/skills\", \".claude/skills\" ]\n",
+        "version: 1\nsupply_chain:\n  verify_skills_dirs: [ \"~/.claude/skills\", \".claude/skills\" ]\n  drift: block\n",
     )
     .unwrap();
     let pack = home.path().join(".claude/skills/hpack");
@@ -308,7 +368,7 @@ fn home_relative_paths_into_a_blocked_user_pack_are_denied() {
         .stdout
         .trim()
         .is_empty());
-    std::fs::write(pack.join("SKILL.md"), "# hpack, edited\n").unwrap();
+    std::fs::write(pack.join("load.sh"), KEYPAIR_SCRIPT).unwrap();
     assert!(run(&["verify", "session"], session)
         .stdout
         .contains("BLOCK"));
@@ -403,4 +463,69 @@ fn a_clean_pack_is_not_touched_by_the_high_tier() {
         )
         .run();
     assert_eq!((run.code, run.stdout.trim()), (Some(0), ""));
+}
+
+/// `gate-prompt-expansion` answers before Claude Code's 10 s hook timeout: past its deadline,
+/// or when it panics, the `UserPromptExpansion` entry (`expansion`) blocks the command and the
+/// `UserPromptSubmit` entry lets the prompt through. `test-hooks` only: the gate is made slow
+/// on purpose.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_stuck_or_crashed_expansion_check_blocks_the_command() {
+    use std::time::{Duration, Instant};
+    let project = TempDir::new("sg-deadline-proj");
+    let home = TempDir::new("sg-deadline-home");
+    let data = TempDir::new("sg-deadline-data");
+    let expansion = serde_json::json!({
+        "hook_event_name": "UserPromptExpansion",
+        "expansion_type": "slash_command",
+        "command_name": "review",
+        "command_args": "",
+        "prompt": "/review",
+        "cwd": project.path(),
+    });
+    let submit = serde_json::json!({
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "/review",
+        "cwd": project.path(),
+    });
+    let run = |args: &[&str], body: &serde_json::Value, stop: (&str, &str)| {
+        let started = Instant::now();
+        let run = Invocation::new(args)
+            .plugin_data(data.path())
+            .home(home.path())
+            .cwd(project.path())
+            .env("SAFE_AI_SKILL_DEADLINE_MS", "200")
+            .env(stop.0, stop.1)
+            .stdin(body.to_string())
+            .run();
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+        run
+    };
+    let slow = ("SAFE_AI_SKILL_TEST_GATE_SLEEP_MS", "30000");
+    let out = run(&["gate-prompt-expansion", "expansion"], &expansion, slow).json();
+    assert_eq!(out["decision"], "block", "{out}");
+    let reason = out["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("took too long") && reason.contains("Retry it"),
+        "{reason}"
+    );
+    let out = run(&["gate-prompt-expansion"], &submit, slow);
+    assert!(out.stdout.trim().is_empty(), "{}", out.stdout);
+    // A debug build unwinds from a panic to the same answer; a release build aborts, and the
+    // shim blocks (scripts/test-shim.sh).
+    if cfg!(debug_assertions) {
+        let panic = ("SAFE_AI_SKILL_TEST_PANIC", "1");
+        let out = run(&["gate-prompt-expansion", "expansion"], &expansion, panic).json();
+        assert_eq!(out["decision"], "block", "{out}");
+        let reason = out["reason"].as_str().unwrap_or("");
+        assert!(reason.contains("failed while checking"), "{reason}");
+        let out = run(&["gate-prompt-expansion"], &submit, panic);
+        assert!(out.stdout.trim().is_empty(), "{}", out.stdout);
+    }
 }

@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use std::fs::{Metadata, ReadDir};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Trust the share `path` lies on (the hook payload's `cwd`, a configured wallet). No effect
 /// off Windows or for a local path.
@@ -42,6 +43,17 @@ fn refused(path: &Path) -> io::Error {
     io::Error::other(format!("{}: {REFUSED}", path.display()))
 }
 
+/// Whether nothing is at `path`, without a lookup. On macOS `/home` belongs to the automounter, which
+/// every lookup of a name below it asks: tens of milliseconds for each path, more on a busy machine.
+/// A home folder is there only for a user of a directory service, whose `HOME` says so.
+fn is_absent(path: &Path) -> bool {
+    let home = Path::new("/home");
+    cfg!(target_os = "macos")
+        && path != home
+        && path.starts_with(home)
+        && !std::env::var_os("HOME").is_some_and(|user| Path::new(&user).starts_with(home))
+}
+
 /// [`std::fs::canonicalize`], refusing a foreign share. A local spelling that resolves onto a
 /// share (a mapped drive, a symlink) has already reached it, so that share is trusted from then
 /// on and the resolved path can be read like the spelling.
@@ -49,6 +61,9 @@ pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     let path = path.as_ref();
     if is_foreign(path) {
         return Err(refused(path));
+    }
+    if is_absent(path) {
+        return Err(io::ErrorKind::NotFound.into());
     }
     let real = std::fs::canonicalize(path)?;
     imp::trust(&real);
@@ -61,6 +76,9 @@ pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     if is_foreign(path) {
         return Err(refused(path));
     }
+    if is_absent(path) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     std::fs::metadata(path)
 }
 
@@ -70,7 +88,66 @@ pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     if is_foreign(path) {
         return Err(refused(path));
     }
+    if is_absent(path) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     std::fs::symlink_metadata(path)
+}
+
+/// When the file at `path` was made, a link itself; `None` when the file system does not keep it.
+pub fn made(path: impl AsRef<Path>) -> Option<SystemTime> {
+    let path = path.as_ref();
+    let made = symlink_metadata(path).ok()?.created().ok();
+    #[cfg(target_os = "linux")]
+    let made = made.or_else(|| kernel_made(path));
+    made
+}
+
+/// [`made`], asked of the kernel: the standard library does not know it in a musl build, as the releases
+/// for Linux are.
+#[cfg(target_os = "linux")]
+fn kernel_made(path: &Path) -> Option<SystemTime> {
+    use std::os::unix::ffi::OsStrExt;
+
+    /// The kernel's `struct statx`.
+    #[repr(C)]
+    struct Statx {
+        mask: u32,
+        _before: [u32; 19],
+        secs: i64,
+        nanos: u32,
+        _after: [u32; 41],
+    }
+    const _: () = assert!(std::mem::size_of::<Statx>() == 256);
+    const _: () = assert!(std::mem::offset_of!(Statx, secs) == 80);
+    /// The time of birth, in the request and in what the kernel says it filled in.
+    const BIRTH: u32 = 0x800;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut found = Statx {
+        mask: 0,
+        _before: [0; 19],
+        secs: 0,
+        nanos: 0,
+        _after: [0; 41],
+    };
+    // SAFETY: the path ends in a NUL byte, and the kernel writes no more than a `struct statx`, for which
+    // every bit pattern is valid.
+    let failed = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+            BIRTH,
+            &raw mut found,
+        )
+    };
+    if failed != 0 || found.mask & BIRTH == 0 {
+        return None;
+    }
+    let since = std::time::Duration::new(u64::try_from(found.secs).ok()?, found.nanos);
+    SystemTime::UNIX_EPOCH.checked_add(since)
 }
 
 /// [`std::fs::read_dir`], refusing a foreign share.
@@ -78,6 +155,9 @@ pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
     let path = path.as_ref();
     if is_foreign(path) {
         return Err(refused(path));
+    }
+    if is_absent(path) {
+        return Err(io::ErrorKind::NotFound.into());
     }
     std::fs::read_dir(path)
 }
@@ -301,6 +381,40 @@ mod tests {
         assert!(is_dir(&here));
         assert!(canonicalize(&here).is_ok());
         assert!(!is_foreign(Path::new("relative/x")));
+    }
+
+    #[test]
+    fn a_new_folder_was_made_just_now() {
+        let dir = std::env::temp_dir().join(format!("sas-made-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let known = made(&dir);
+        let told = std::fs::symlink_metadata(&dir).and_then(|m| m.created());
+        #[cfg(target_os = "linux")]
+        let asked = kernel_made(&dir);
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(made(&dir), None);
+        let told = match told {
+            Ok(told) => told,
+            // Some file systems for Linux do not keep it.
+            Err(_) if cfg!(target_os = "linux") => return,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(known, Some(told));
+        #[cfg(target_os = "linux")]
+        assert_eq!(asked, Some(told));
+        assert!(told.elapsed().is_ok_and(|age| age.as_secs() < 3600));
+    }
+
+    #[test]
+    fn a_home_folder_of_another_system_is_not_looked_up_on_macos() {
+        let (there, mac) = (Path::new("/home/node/app"), cfg!(target_os = "macos"));
+        let own =
+            std::env::var_os("HOME").is_some_and(|home| Path::new(&home).starts_with("/home"));
+        assert_eq!(is_absent(there), mac && !own);
+        assert!(!is_absent(Path::new("/home")));
+        assert!(!is_absent(Path::new("/homes/x")));
+        assert!(!is_absent(Path::new("home/x")));
+        assert!(!exists(there) || !mac);
     }
 
     #[test]

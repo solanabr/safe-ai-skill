@@ -6,11 +6,13 @@
 //! Bash gate can call it on every command. [`sniff`] is the bounded content check the read gate
 //! adds for files whose name alone does not decide.
 //!
-//! Matching is case-insensitive (`.ENV` opens `.env` on macOS and Windows), works on `/` and `\`
-//! separators, drops an NTFS `:stream` suffix and trailing dots/spaces from each component, and
-//! folds `.`/`..` lexically. Callers that can touch the filesystem also classify the resolved
+//! Matching is case-insensitive (`.ENV` opens `.env` on macOS and Windows), works on `/`
+//! separators and on `\` ones where they separate (Windows, or a drive or UNC prefix:
+//! [`separators`]), drops an NTFS `:stream` suffix and trailing dots/spaces from each component,
+//! and folds `.`/`..` lexically. Callers that can touch the filesystem also classify the resolved
 //! (symlink-free) path and keep the stricter verdict.
 
+use std::cell::RefCell;
 use std::io::Read;
 use std::path::Path;
 
@@ -75,8 +77,27 @@ pub fn classify_with_homes(path: &str, homes: &[String]) -> Class {
         &expand_config_dir_var(path),
         homes.first().map(String::as_str),
     );
+    match classify_in_command(path, homes) {
+        hard @ Class::HardDeny(_) => hard,
+        _ if crate::gates::history::is_history(&full, homes) => {
+            Class::HardDeny(crate::gates::history::CLASS)
+        }
+        class => class,
+    }
+}
+
+/// [`classify_with_homes`] for a path in a Bash command, where shell history is the history gate's: it
+/// knows which home and directory the line is in ([`crate::gates::history::decide_bash`]).
+pub fn classify_in_command(path: &str, homes: &[String]) -> Class {
+    let expanded = expand_config_dir_var(path);
+    let full = normalize(&expanded, homes.first().map(String::as_str));
     if crate::gates::credpaths::is_credential(Path::new(&full)) {
         return Class::HardDeny("credential store");
+    }
+    // Claude Code transcripts record hook `systemMessage`s, which carry safe-ai-skill's
+    // confirmation codes: the agent must not read them back.
+    if place_in(&full, &expanded) == Projects::Transcripts {
+        return Class::HardDeny("Claude Code transcripts");
     }
     if let Some(class) = tree_class(&full) {
         return class;
@@ -118,15 +139,271 @@ fn classify_name(base: &str) -> Class {
 }
 
 /// Hard-deny trees, matched as a component sequence anywhere in the path (another user's
-/// home is as secret as ours).
+/// home is as secret as ours). Claude Code's projects tree is [`Projects`].
 const HARD_TREES: &[&str] = &[
     ".config/solana",
     ".ssh",
     ".superstack",
     ".config/varlock",
     ".varlock",
-    ".claude/projects",
 ];
+
+/// Where a path stands in a Claude Code projects tree: `.claude/projects` anywhere, or
+/// `$CLAUDE_CONFIG_DIR/projects`. Ordered from the least to the most protected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Projects {
+    /// Outside every projects tree.
+    Outside,
+    /// A project's auto-memory ([`memory_rest`]): the `memory` directory or a path below it.
+    Memory,
+    /// A session's saved tool output ([`tool_output_rest`]): the `tool-results` directory or a
+    /// path below it.
+    ToolOutput,
+    /// The transcripts of the session's own project, while the gates may read them
+    /// ([`use_project_transcripts`]), and the folders they are in.
+    OwnTranscripts,
+    /// Anywhere else in the tree: the transcripts, and every other file Claude Code keeps
+    /// there.
+    Transcripts,
+}
+
+impl Projects {
+    /// Whether this is a part of a projects tree the agent may read.
+    pub fn is_readable_part(self) -> bool {
+        self > Projects::Outside && self < Projects::Transcripts
+    }
+}
+
+thread_local! {
+    /// The folder of the projects directory whose transcripts this thread's gates may read.
+    static OWN_PROJECT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Lets this thread's gates read the transcripts of the project whose session writes `transcript`: after
+/// a compaction Claude Code points the model to the session's own, and memory plugins look up what was
+/// said in earlier ones. A path that is no transcript opens nothing. A transcript records the
+/// confirmation codes only the user is shown, so the caller leaves them closed while one counts.
+pub fn use_project_transcripts(transcript: &str) {
+    let full = normalize(transcript, None);
+    let folder = full
+        .rsplit_once("/projects/")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .filter(|(folder, file)| {
+            !folder.is_empty() && file.strip_suffix(".jsonl").is_some_and(is_uuid)
+        });
+    OWN_PROJECT.set(folder.map(|(folder, _)| folder.to_string()));
+}
+
+/// `judge` with every transcript closed, the project's own too: for what would change the file.
+pub fn with_transcripts_closed<T>(judge: impl FnOnce() -> T) -> T {
+    let own = OWN_PROJECT.take();
+    let judged = judge();
+    OWN_PROJECT.set(own);
+    judged
+}
+
+/// [`Projects`] of `path` (`~` and `$CLAUDE_CONFIG_DIR` expanded as [`classify_with_homes`]
+/// does).
+pub fn projects_place(path: &str, homes: &[String]) -> Projects {
+    let expanded = expand_config_dir_var(path);
+    let full = normalize(&expanded, homes.first().map(String::as_str));
+    place_in(&full, &expanded)
+}
+
+/// [`Projects`] of `full` (normalised) that `typed` spells. A `..` step in `typed` keeps the
+/// tree's deny, even where it folds back into the tool output.
+fn place_in(full: &str, typed: &str) -> Projects {
+    match place_of(full) {
+        place if place.is_readable_part() && steps_up(typed) => Projects::Transcripts,
+        place => place,
+    }
+}
+
+/// Whether `typed` has a `..` component (or a longer run of dots only).
+fn steps_up(typed: &str) -> bool {
+    typed
+        .split(['/', '\\'])
+        .any(|c| c.len() > 1 && c.bytes().all(|b| b == b'.'))
+}
+
+/// [`Projects`] of the normalised `full`: judged after every projects directory in it (one may
+/// sit inside another), the strictest answer wins.
+fn place_of(full: &str) -> Projects {
+    let rooted = if full.starts_with('/') {
+        full.to_string()
+    } else {
+        format!("/{full}")
+    };
+    let mut rests: Vec<&str> = tree_rests(&rooted, ".claude/projects");
+    let config_dirs = config_dirs();
+    for dir in config_dirs.iter().map(|c| format!("{c}/projects")) {
+        if full == dir {
+            rests.push("");
+        } else if let Some(rest) = full.strip_prefix(&format!("{dir}/")) {
+            rests.push(rest);
+        }
+    }
+    rests
+        .iter()
+        .map(|rest| rest_place(rest))
+        .max()
+        .unwrap_or(Projects::Outside)
+}
+
+/// [`Projects`] of `rest`, the part of a path after a projects directory.
+fn rest_place(rest: &str) -> Projects {
+    if tool_output_rest(rest) {
+        Projects::ToolOutput
+    } else if memory_rest(rest) {
+        Projects::Memory
+    } else if OWN_PROJECT
+        .with_borrow(|own| own.as_deref().is_some_and(|p| transcript_rest(rest, p)))
+    {
+        Projects::OwnTranscripts
+    } else {
+        Projects::Transcripts
+    }
+}
+
+/// Whether `rest`, the part of a path after a projects directory, is a transcript (`*.jsonl`) or a file about
+/// one (`agent-….meta.json`) in the folder `project`, or that folder or one below it. Saved tool output and the memory have rules of
+/// their own, and a component that starts with a dot could name `..` (`.?` does in some shells).
+fn transcript_rest(rest: &str, project: &str) -> bool {
+    let mut parts = rest.split('/');
+    if parts.next() != Some(project) {
+        return false;
+    }
+    let below: Vec<&str> = parts.collect();
+    let other =
+        |c: &&str| c.is_empty() || c.starts_with('.') || ["tool-results", "memory"].contains(c);
+    !below.iter().any(other)
+        && below.last().is_none_or(|last| {
+            !last.contains('.') || last.ends_with(".jsonl") || last.ends_with(".json")
+        })
+}
+
+/// Whether `rest`, the part of a path after a projects directory, is a project's auto-memory:
+/// `<slug>/memory`, or a path or pattern below it. Those files are written through the agent's own
+/// tools, and Claude Code saves no hook output there.
+fn memory_rest(rest: &str) -> bool {
+    let parts: Vec<&str> = rest.split('/').collect();
+    let [slug, dir, below @ ..] = parts.as_slice() else {
+        return false;
+    };
+    *dir == "memory"
+        && is_plain_name(slug)
+        && below.iter().all(|c| is_plain_name(c) || is_pattern(c))
+}
+
+/// Whether a path component is a name, not a pattern.
+fn is_plain_name(component: &str) -> bool {
+    !component.is_empty() && !component.contains(['*', '?', '['])
+}
+
+/// Whether a path component is a pattern for names in its folder. One that starts with a dot could
+/// match `..` (`.?` does in some shells).
+fn is_pattern(component: &str) -> bool {
+    component.contains(['*', '?', '[']) && !component.starts_with('.')
+}
+
+/// Whether `rest`, the part of a path after a projects directory, is a session's saved tool
+/// output: the directory `<slug>/<session uuid>/tool-results`, or a file directly in it named as
+/// Claude Code names what it saves there for the model ([`is_tool_output_name`]), or a pattern, whose
+/// matches are judged one by one. It also saves
+/// a hook `systemMessage` over 10,000 characters there, which is for the user alone, so any
+/// other name stays out, as does a nested path and a slug with a glob character (it could name
+/// one of those).
+fn tool_output_rest(rest: &str) -> bool {
+    let parts: Vec<&str> = rest.split('/').collect();
+    let (slug, session, dir, file) = match parts.as_slice() {
+        [slug, session, dir] => (slug, session, dir, None),
+        [slug, session, dir, file] => (slug, session, dir, Some(file)),
+        _ => return false,
+    };
+    !slug.is_empty()
+        && !slug.contains(['*', '?', '['])
+        && is_uuid(session)
+        && *dir == "tool-results"
+        && file.is_none_or(|name| is_tool_output_name(name) || is_pattern(name))
+}
+
+/// Whether a (lowercased) name in a session's `tool-results` is one Claude Code saves there for
+/// the model, as 2.1.330 names them:
+/// - a tool result: letters, digits and `_`, then `.txt` or `.json` (`toolu_<id>.json`,
+///   `b2x9k4m1q.txt`);
+/// - a subagent report kept at compaction, `handback-<uuid>.txt`, or a long prompt the model
+///   reads from a file, `prompt-<uuid>.txt`;
+/// - hook output over 10,000 characters of a model-facing kind,
+///   `hook-<id>-<32 hex>-<additionalContext|stdout|initialUserMessage>.txt`, the id being
+///   `-`-separated letters and digits (`<uuid>-SessionStart`, `SessionStart-<uuid>`).
+///
+/// No name mentioning `systemmessage` counts: a hook `systemMessage` is for the user alone and
+/// can carry confirmation codes. Anything else, a name Claude Code may use later included, is
+/// not model-facing output.
+pub(crate) fn is_tool_output_name(name: &str) -> bool {
+    !name.contains("systemmessage")
+        && (is_tool_result_name(name) || is_saved_text_name(name) || is_hook_output_name(name))
+}
+
+/// `<letters, digits, _>.txt|json`.
+fn is_tool_result_name(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && matches!(ext, "txt" | "json")
+}
+
+/// `handback-<uuid>.txt` or `prompt-<uuid>.txt`.
+fn is_saved_text_name(name: &str) -> bool {
+    name.strip_suffix(".txt")
+        .and_then(|stem| {
+            stem.strip_prefix("handback-")
+                .or_else(|| stem.strip_prefix("prompt-"))
+        })
+        .is_some_and(is_uuid)
+}
+
+/// `hook-<id>-<32 hex>-<additionalcontext|stdout|initialusermessage>.txt`.
+fn is_hook_output_name(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("hook-")
+        .and_then(|rest| rest.strip_suffix(".txt"))
+    else {
+        return false;
+    };
+    let Some((rest, kind)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    let Some((id, hash)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    matches!(kind, "additionalcontext" | "stdout" | "initialusermessage")
+        && hash.len() == 32
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && id
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// A UUID in its 8-4-4-4-12 hex form (a Claude Code session id).
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// The Solana CLI's config, under any home.
+const CLI_CONFIG: &str = "/.config/solana/cli/config.yml";
+
+/// Whether `path` names the Solana CLI's config.
+pub(crate) fn is_cli_config(path: &str) -> bool {
+    let full = normalize(path, homes().first().map(String::as_str));
+    format!("/{full}").ends_with(CLI_CONFIG)
+}
 
 /// Rules for the Solana CLI tree, SSH identities, superstack and the varlock key store.
 /// `full` is normalised (absolute when the caller expanded `~` or joined a cwd).
@@ -136,7 +413,7 @@ fn tree_class(full: &str) -> Option<Class> {
     } else {
         format!("/{full}")
     };
-    if rooted.ends_with("/.config/solana/cli/config.yml") {
+    if rooted.ends_with(CLI_CONFIG) {
         return Some(Class::Env);
     }
     if let Some(rest) = tree_rest(&rooted, ".config/solana") {
@@ -153,11 +430,6 @@ fn tree_class(full: &str) -> Option<Class> {
     }
     if tree_rest(&rooted, ".config/varlock").is_some() || tree_rest(&rooted, ".varlock").is_some() {
         return Some(Class::HardDeny("varlock key store"));
-    }
-    // Claude Code transcripts record hook `systemMessage`s, which carry safe-ai-skill's
-    // confirmation codes: the agent must not read them back.
-    if tree_rest(&rooted, ".claude/projects").is_some() || under_config_dir(full, "projects") {
-        return Some(Class::HardDeny("Claude Code transcripts"));
     }
     // The state MAC key of a safe-ai-skill data dir.
     let data_key = tree_rest(&rooted, "plugins/data").is_some_and(|rest| {
@@ -179,19 +451,58 @@ fn tree_class(full: &str) -> Option<Class> {
     None
 }
 
-/// Whether `full` is `<config dir>/<entry>` or lies under it, for every spelling of
-/// `$CLAUDE_CONFIG_DIR` ([`config_dirs`]).
-fn under_config_dir(full: &str, entry: &str) -> bool {
-    config_dirs().iter().any(|c| {
-        let dir = format!("{c}/{entry}");
-        full == dir || full.starts_with(&format!("{dir}/"))
-    })
+/// The Claude Code config dirs, normalised: `$CLAUDE_CONFIG_DIR` as the hook process has it (it
+/// replaces `~/.claude`, which stays protected too) and its symlink-resolved form when that
+/// differs (neither when unset, blank or not absolute), then the place each home's `.claude`
+/// leads to when it is a link to a directory with another name (`~/.claude ->
+/// ~/dotfiles/claude`): a `.claude` component is matched by name everywhere, that place is not.
+pub fn config_dirs() -> Vec<String> {
+    let mut out = config_dir_var_forms();
+    for dir in linked_claude_dirs() {
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
 }
 
-/// `$CLAUDE_CONFIG_DIR` as the hook process has it (it replaces `~/.claude`, which stays
-/// protected too): normalised, plus its symlink-resolved form when that differs. Empty when
-/// unset, blank or not absolute.
-pub fn config_dirs() -> Vec<String> {
+/// The place each home's `.claude` ([`crate::gates::credpaths::home_dirs`]) leads to when it is
+/// a link to a directory not named `.claude`, normalised; cached by the homes.
+fn linked_claude_dirs() -> Vec<String> {
+    type Cache = Option<(Vec<std::path::PathBuf>, Vec<String>)>;
+    static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(None);
+    let homes = crate::gates::credpaths::home_dirs();
+    let resolve = |homes: &[std::path::PathBuf]| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for home in homes {
+            let Some(real) = crate::localfs::canonicalize(home.join(".claude"))
+                .ok()
+                .and_then(|p| p.to_str().map(|s| normalize(s, None)))
+            else {
+                continue;
+            };
+            let real = real.trim_end_matches('/').to_string();
+            if !real.is_empty() && !real.ends_with("/.claude") && !out.contains(&real) {
+                out.push(real);
+            }
+        }
+        out
+    };
+    let Ok(mut cache) = CACHE.lock() else {
+        return resolve(&homes);
+    };
+    match cache.as_ref() {
+        Some((key, dirs)) if *key == homes => dirs.clone(),
+        _ => {
+            let dirs = resolve(&homes);
+            *cache = Some((homes, dirs.clone()));
+            dirs
+        }
+    }
+}
+
+/// [`config_dirs`] for `$CLAUDE_CONFIG_DIR` alone; cached by its value.
+fn config_dir_var_forms() -> Vec<String> {
     static CACHE: std::sync::Mutex<Option<(String, Vec<String>)>> = std::sync::Mutex::new(None);
     let Some(raw) = std::env::var("CLAUDE_CONFIG_DIR")
         .ok()
@@ -295,15 +606,32 @@ fn tree_rest<'a>(rooted: &'a str, dir: &str) -> Option<&'a str> {
     rooted.ends_with(&format!("/{dir}")).then_some("")
 }
 
+/// The part of `rooted` after every `/<dir>/` component sequence in it, overlapping ones too
+/// (`""` when the path ends at `<dir>`).
+fn tree_rests<'a>(rooted: &'a str, dir: &str) -> Vec<&'a str> {
+    let needle = format!("/{dir}/");
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = rooted.get(from..).and_then(|r| r.find(&needle)) {
+        let at = from + i;
+        out.push(&rooted[at + needle.len()..]);
+        from = at + 1;
+    }
+    if rooted.ends_with(&format!("/{dir}")) {
+        out.push("");
+    }
+    out
+}
+
 /// Whether `dir` is, or lies inside, a hard-deny tree (`.config/solana`, `.ssh`,
 /// `.superstack`, the varlock key store, Claude Code transcripts under `~/.claude` or
 /// `$CLAUDE_CONFIG_DIR`). A directory search there cannot be made safe by excluding file names.
+/// A session's saved tool output is not one: the Grep tool does not follow links, and its
+/// exclusions leave out the hook output there ([`Projects::ToolOutput`]).
 pub fn is_hard_tree(dir: &str, homes: &[String]) -> bool {
-    let full = normalize(
-        &expand_config_dir_var(dir),
-        homes.first().map(String::as_str),
-    );
-    if under_config_dir(full.trim_end_matches('/'), "projects") {
+    let expanded = expand_config_dir_var(dir);
+    let full = normalize(&expanded, homes.first().map(String::as_str));
+    if place_in(full.trim_end_matches('/'), &expanded) == Projects::Transcripts {
         return true;
     }
     let rooted = if full.starts_with('/') {
@@ -316,26 +644,17 @@ pub fn is_hard_tree(dir: &str, homes: &[String]) -> bool {
         .any(|tree| tree_rest(&rooted, tree).is_some())
 }
 
-/// Whether `dir` is, or lies inside, a Claude Code transcript tree: `.claude/projects`
-/// anywhere, or `$CLAUDE_CONFIG_DIR/projects`.
+/// Whether `dir` is, or lies inside, a Claude Code projects tree: `.claude/projects` anywhere,
+/// or `$CLAUDE_CONFIG_DIR/projects`. A session's saved tool output counts: a recursive reader
+/// that follows links could leave it for the transcripts.
 pub fn is_transcript_tree(dir: &str, homes: &[String]) -> bool {
-    let full = normalize(
-        &expand_config_dir_var(dir),
-        homes.first().map(String::as_str),
-    );
-    let full = full.trim_end_matches('/');
-    let rooted = if full.starts_with('/') {
-        full.to_string()
-    } else {
-        format!("/{full}")
-    };
-    under_config_dir(full, "projects") || tree_rest(&rooted, ".claude/projects").is_some()
+    projects_place(dir, homes) != Projects::Outside
 }
 
-/// Whether `path` is Claude Code or safe-ai-skill secret state by path: inside a transcript
-/// tree ([`is_transcript_tree`]) or a data dir's state `key`.
+/// Whether `path` is Claude Code or safe-ai-skill secret state by path: in a projects tree but in
+/// no part the agent may read ([`Projects::Transcripts`]), or a data dir's state `key`.
 pub fn is_claude_secret(path: &str, homes: &[String]) -> bool {
-    is_transcript_tree(path, homes)
+    projects_place(path, homes) == Projects::Transcripts
         || classify_with_homes(path, homes) == Class::HardDeny("safe-ai-skill state key")
 }
 
@@ -426,16 +745,29 @@ pub fn homes() -> Vec<String> {
         .collect()
 }
 
-/// `$HOME` plus its canonical form, for classifying resolved paths.
+/// `$HOME` plus its canonical form, for classifying resolved paths; cached by its value.
 pub fn homes_resolved() -> Vec<String> {
+    static CACHE: std::sync::Mutex<Option<(String, Vec<String>)>> = std::sync::Mutex::new(None);
     let mut out = homes();
-    if let Some(real) = out
-        .first()
-        .and_then(|h| crate::localfs::canonicalize(h).ok())
-        .and_then(|p| p.to_str().map(str::to_string))
+    let Some(home) = out.first().cloned() else {
+        return out;
+    };
+    if let Some((_, known)) = CACHE
+        .lock()
+        .ok()
+        .and_then(|c| c.clone())
+        .filter(|(h, _)| *h == home)
     {
+        return known;
+    }
+    let real = crate::localfs::canonicalize(&home).ok();
+    if let Some(real) = real.and_then(|p| p.to_str().map(str::to_string)) {
         if !out.contains(&real) {
             out.push(real);
+        }
+        // A home that does not exist yet can appear later.
+        if let Ok(mut cache) = CACHE.lock() {
+            *cache = Some((home, out.clone()));
         }
     }
     out
@@ -443,21 +775,47 @@ pub fn homes_resolved() -> Vec<String> {
 
 /// Lowercased, `/`-separated, lexically folded form of `path` (without a Windows verbatim
 /// `\\?\` prefix) with a leading `~` expanded to `home`. Each component loses an NTFS `:stream` suffix (`.env::$DATA`) and trailing dots
-/// and spaces (Windows ignores them). A drive letter (`C:`) keeps its colon.
+/// and spaces (Windows ignores them). A drive letter (`C:`) keeps its colon. A `\` separates
+/// as [`separators`] says.
 pub fn normalize(path: &str, home: Option<&str>) -> String {
     fold(path, home).to_ascii_lowercase()
+}
+
+/// `path` with `\` read as a separator (turned into `/`) where it is one: on Windows, and in a
+/// path with a drive (`C:\`, `C:/`) or UNC (`\\server\share`) prefix or a component that starts
+/// with a cmd.exe variable (`%USERPROFILE%\`, also once a hook joined it to its cwd), which an
+/// MCP server on Windows reads as one. Elsewhere a backslash is part of a name, so a search
+/// pattern such as `a\|\.claude/projects` is not taken for a path.
+pub fn separators(path: &str) -> String {
+    let b = path.as_bytes();
+    let drive =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let variable = path.split('/').any(|component| {
+        component
+            .strip_prefix('%')
+            .and_then(|rest| rest.split_once('%'))
+            .is_some_and(|(name, rest)| {
+                !name.is_empty()
+                    && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    && rest.starts_with('\\')
+            })
+    });
+    if cfg!(windows) || drive || variable || path.starts_with(r"\\") {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    }
 }
 
 /// [`normalize`] without the lowercasing (for case-sensitive allow globs).
 pub fn fold(path: &str, home: Option<&str>) -> String {
     // Case-insensitive filesystems fold these compatibility letters to ASCII (`.ſsh`, `.\u{212A}ey`).
-    let text = crate::localfs::without_verbatim(path.trim())
-        .replace('\\', "/")
+    let text = separators(&crate::localfs::without_verbatim(path.trim()))
         .replace('\u{17F}', "s")
         .replace('\u{212A}', "k");
     let text = match (text.strip_prefix('~'), home) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
-            format!("{}{rest}", home.replace('\\', "/").trim_end_matches('/'))
+            format!("{}{rest}", separators(home).trim_end_matches('/'))
         }
         _ => text,
     };
@@ -631,7 +989,6 @@ mod tests {
     fn transcripts_and_the_state_key_are_hard_denies() {
         for p in [
             "/home/u/.claude/projects/-home-u-proj/abc.jsonl",
-            "~/.claude/projects/x/memory/MEMORY.md",
             "/home/u/.claude/plugins/data/safe-ai-skill-stbr/key",
             "~/.claude/plugins/data/safe-ai-skill-safe-ai-skill/key",
         ] {
@@ -645,6 +1002,169 @@ mod tests {
             assert!(!class(p).is_hard(), "{p}");
         }
         assert!(is_hard_tree("~/.claude/projects", &["/home/u".to_string()]));
+    }
+
+    const SESSION: &str = "0b6f2a3c-1d2e-4f5a-8b9c-0123456789ab";
+
+    #[test]
+    fn a_sessions_saved_tool_output_is_readable_and_the_rest_of_the_tree_is_not() {
+        let homes = [HOME.to_string()];
+        let tool = format!("/home/u/.claude/projects/-home-u-p/{SESSION}/tool-results");
+        for p in [
+            format!("{tool}/toolu_01AbC.txt"),
+            format!("{tool}/b2x9k4m1q.txt"),
+            format!("{tool}/toolu_01AbC.json"),
+            format!("{tool}/Mixed_Case_1.TXT"),
+            format!("~/.claude/projects/-home-u-p/{SESSION}/tool-results/x.txt"),
+            format!(
+                "/x/.CLAUDE/Projects/-p/{}/TOOL-RESULTS/x.txt",
+                SESSION.to_uppercase()
+            ),
+        ] {
+            assert_eq!(class(&p), Class::Plain, "{p}");
+            assert!(!is_claude_secret(&p, &homes), "{p}");
+        }
+        assert!(!is_hard_tree(&tool, &homes));
+        for p in [
+            // The transcripts and every other file Claude Code keeps there.
+            format!("/home/u/.claude/projects/-home-u-p/{SESSION}.jsonl"),
+            format!("/home/u/.claude/projects/-home-u-p/{SESSION}/subagents/agent-a.jsonl"),
+            format!("/home/u/.claude/projects/-home-u-p/{SESSION}/subagents/tool-results/x"),
+            format!("/home/u/.claude/projects/-home-u-p/{SESSION}/custom-title.json"),
+            "/home/u/.claude/projects/-home-u-p/sessions-index.json".to_string(),
+            // A tool-results directory at another depth, or below a non-session name.
+            "/home/u/.claude/projects/-home-u-p/tool-results/x.txt".to_string(),
+            "/home/u/.claude/projects/tool-results/x.txt".to_string(),
+            format!("/home/u/.claude/projects/-home-u-p/{SESSION}x/tool-results/x.txt"),
+            format!("/home/u/.claude/projects/{SESSION}/tool-results/x.txt"),
+            // Claude Code's persisted hook output (a `systemMessage` is the user's).
+            format!("{tool}/hook-{SESSION}-0-systemMessage.txt"),
+            format!("{tool}/HOOK-{SESSION}-0-SYSTEMMESSAGE.TXT"),
+            format!("{tool}/hoo\u{212A}-{SESSION}-0-additionalContext.txt"),
+            format!("{tool}/renamed_systemmessage.txt"),
+            format!("{tool}/sub/hook-x.txt"),
+            // A name Claude Code never writes there, or a nested path.
+            format!("{tool}/handback-x.txt"),
+            format!("{tool}/prompt-{SESSION}.md"),
+            format!("{tool}/notes.md"),
+            format!("{tool}/a.b.txt"),
+            format!("{tool}/x"),
+            format!("{tool}/.txt"),
+            format!("{tool}/x y.txt"),
+            format!("{tool}/sub/x.txt"),
+            // A `..` step, even one that stays inside.
+            format!("{tool}/../../{SESSION}.jsonl"),
+            format!("{tool}/../custom-title.json"),
+            format!("{tool}/../tool-results/x.txt"),
+            format!("{tool}/a/../x.txt"),
+            // This could name `..` in some shells.
+            format!("{tool}/.?/.?/{SESSION}.jsonl"),
+            format!("{tool}/.*"),
+            format!("/home/u/.claude/projects/*/{SESSION}/tool-results/x.txt"),
+            // Another projects tree below one.
+            format!("{tool}/.claude/projects/-q/{SESSION}.jsonl"),
+        ] {
+            assert!(class(&p).is_hard(), "{p}: {:?}", class(&p));
+            assert!(is_claude_secret(&p, &homes), "{p}");
+        }
+        for d in [
+            "/home/u/.claude/projects".to_string(),
+            "/home/u/.claude/projects/-home-u-p".to_string(),
+            format!("/home/u/.claude/projects/-home-u-p/{SESSION}"),
+            format!("/home/u/.claude/projects/-home-u-p/{SESSION}/subagents"),
+            format!("{tool}/sub"),
+        ] {
+            assert!(is_hard_tree(&d, &homes), "{d}");
+        }
+        // A recursive reader that follows links could leave a tool-results directory.
+        assert!(is_transcript_tree(&tool, &homes));
+        assert_eq!(projects_place(&tool, &homes), Projects::ToolOutput);
+        assert_eq!(projects_place("/home/u/proj", &homes), Projects::Outside);
+    }
+
+    #[test]
+    fn claude_codes_model_facing_saved_files_are_readable_and_a_system_message_is_not() {
+        let homes = [HOME.to_string()];
+        let tool = format!("/home/u/.claude/projects/-home-u-p/{SESSION}/tool-results");
+        // As Claude Code 2.1.330 names them: a subagent report kept at compaction, a long prompt
+        // read from a file, and model-facing hook output over 10,000 characters.
+        let msg = "7c1e2d3a-4b5c-4d6e-8f70-9a1b2c3d4e5f";
+        let hook = "6b164db3-f135-429d-9875-e88016f82638-SessionStart";
+        let hash = "9f87acde3d061a6d6911f1301569c318";
+        for name in [
+            format!("handback-{msg}.txt"),
+            format!("prompt-{msg}.txt"),
+            format!("hook-{hook}-{hash}-additionalContext.txt"),
+            format!("hook-SessionStart-{msg}-{hash}-additionalContext.txt"),
+            format!("hook-{hook}-late-2-{hash}-additionalContext.txt"),
+            format!("hook-{hook}-{hash}-stdout.txt"),
+            format!("hook-{hook}-{hash}-initialUserMessage.txt"),
+            format!("HANDBACK-{}.TXT", msg.to_uppercase()),
+        ] {
+            let p = format!("{tool}/{name}");
+            assert_eq!(class(&p), Class::Plain, "{p}");
+            assert!(!is_claude_secret(&p, &homes), "{p}");
+        }
+        for name in [
+            // A hook `systemMessage` is the user's, in any case and any shape.
+            format!("hook-{hook}-{hash}-systemMessage.txt"),
+            format!("hook-{hook}-{hash}-SYSTEMMESSAGE.txt"),
+            format!("hook-add-dir-{msg}-0-{hash}-systemMessage.txt"),
+            format!("handback-{msg}-systemmessage.txt"),
+            // Shapes Claude Code does not write.
+            format!("hook-{hook}-{hash}-other.txt"),
+            format!("hook-{hook}-9f87acde-stdout.txt"),
+            format!("hook-{hook}-{hash}x-stdout.txt"),
+            format!("hook--{hash}-stdout.txt"),
+            format!("hook-{hook}--{hash}-stdout.txt"),
+            format!("hook-{hash}-stdout.txt"),
+            format!("hook-{hook}-{hash}-stdout.txt.bak"),
+            format!("hook-{hook}-{hash}-stdout.json"),
+            format!("hook-{hook}.x-{hash}-stdout.txt"),
+            "handback-notauuid.txt".to_string(),
+            format!("handback-{msg}.json"),
+            format!("handback-{msg}-x.txt"),
+            format!("prompt-{msg}.md"),
+            format!("xprompt-{msg}.txt"),
+            format!("prompt-{}.txt", &msg[1..]),
+        ] {
+            let p = format!("{tool}/{name}");
+            assert!(class(&p).is_hard(), "{p}: {:?}", class(&p));
+            assert!(is_claude_secret(&p, &homes), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_projects_auto_memory_is_readable() {
+        let homes = [HOME.to_string()];
+        let memory = "/home/u/.claude/projects/-home-u-p/memory";
+        for p in [
+            format!("{memory}/MEMORY.md"),
+            format!("{memory}/feedback_testing.md"),
+            format!("{memory}/sub/x.md"),
+            format!("{memory}/tool-results/x.txt"),
+            "~/.claude/projects/x/memory/MEMORY.md".to_string(),
+            "/x/.CLAUDE/PROJECTS/-p/MEMORY/memory.MD".to_string(),
+        ] {
+            assert_eq!(class(&p), Class::Plain, "{p}");
+            assert!(!is_claude_secret(&p, &homes), "{p}");
+        }
+        assert!(!is_hard_tree(memory, &homes));
+        assert!(is_transcript_tree(memory, &homes));
+        assert_eq!(projects_place(memory, &homes), Projects::Memory);
+        for p in [
+            format!("{memory}/../{SESSION}.jsonl"),
+            format!("{memory}/../memory/MEMORY.md"),
+            format!("{memory}/.?/{SESSION}.jsonl"),
+            format!("{memory}/.*"),
+            "/home/u/.claude/projects/memory/MEMORY.md".to_string(),
+            format!("/home/u/.claude/projects/-home-u-p/{SESSION}/memory/MEMORY.md"),
+            format!("{memory}/.claude/projects/-q/{SESSION}.jsonl"),
+            format!("{memory}/x/{SESSION}.jsonl").replace("/memory/", "/memories/"),
+        ] {
+            assert!(class(&p).is_hard(), "{p}: {:?}", class(&p));
+            assert!(is_claude_secret(&p, &homes), "{p}");
+        }
     }
 
     #[test]
@@ -681,6 +1201,38 @@ mod tests {
         ] {
             assert_eq!(class(p), Class::Env, "{p}");
         }
+    }
+
+    #[test]
+    fn a_backslash_separates_on_windows_or_after_a_drive_or_unc_prefix() {
+        // Windows paths are recognised on every host.
+        assert_eq!(normalize(r"C:\P\.Env", None), "c:/p/.env");
+        assert_eq!(normalize(r"c:\a\..\.env", None), "c:/.env");
+        assert_eq!(normalize(r"\\srv\share\.env", None), "/srv/share/.env");
+        assert!(class(r"C:\Users\u\.ssh\id_rsa").is_hard());
+        assert!(class(r"D:\x\.claude\projects\-p\t.jsonl").is_hard());
+        assert!(class(r"%USERPROFILE%\.claude\projects\-p\t.jsonl").is_hard());
+        // As a hook joins it to its cwd.
+        assert!(class(r"/home/u/p/%USERPROFILE%\.aws\credentials").is_hard());
+        // A search pattern holding backslashes is not a path elsewhere.
+        let regex = r"transcript\|\.claude/projects\|memory";
+        let in_project = format!("/home/u/p/{regex}");
+        if cfg!(windows) {
+            assert!(class(&in_project).is_hard());
+        } else {
+            assert_eq!(normalize(regex, None), regex.to_ascii_lowercase());
+            assert_eq!(class(&in_project), Class::Plain);
+            assert_eq!(class(r"/home/u/p/\.ssh/id_rsa"), Class::Plain);
+            assert_eq!(normalize(r"a\..\b", None), r"a\..\b");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_backslash_separates_on_windows() {
+        assert_eq!(normalize(r"a\b\..\.env", None), "a/.env");
+        assert!(class(r"\Users\u\.claude\projects\-p\t.jsonl").is_hard());
+        assert!(class(r"\Users\u\.ssh\id_rsa").is_hard());
     }
 
     #[test]

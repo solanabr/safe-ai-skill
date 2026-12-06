@@ -120,7 +120,7 @@ pub fn prepare(gate: &str, raw: &[u8]) -> Prepared {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let arg = |k: &str| args.get(k).and_then(Value::as_str);
     // opencode's project dir is the session's project, wherever `workdir` points the command.
-    crate::gates::envread::set_session_dir(&directory);
+    crate::policy::tier::set_session_dir(&directory);
     let mut cwd = directory.clone();
     let (tool_name, tool_input) = match (gate, tool) {
         ("gate-bash" | "gate-bash-secrets", "bash") => {

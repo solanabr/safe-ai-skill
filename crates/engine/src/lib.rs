@@ -8,7 +8,8 @@
 //! - Foundation: [`io`], [`policy`], [`context`],
 //!   [`audit`], [`error`], [`gate`].
 //! - Runtime gates: [`gates`].
-//! - Output / prompt guards: [`redact`], [`promptguard`].
+//! - Output / prompt guards: [`redact`], [`promptguard`]; [`refusals`] (what the person is
+//!   told of a refusal they may not have seen).
 //! - Secrets CLI: [`env`] (`safe-ai-skill env keys|set|unset`).
 //! - Spend & swap: [`spend`], [`rugcheck`].
 //! - Relaxation layer: [`grants`], [`relax`], plus [`migrate`] (1.0 and 1.1.0 development
@@ -48,6 +49,7 @@ pub mod platform;
 pub mod policy;
 pub mod promptguard;
 pub mod redact;
+pub mod refusals;
 pub mod registry;
 pub mod relax;
 pub mod report;
@@ -59,4 +61,5 @@ pub mod spend;
 pub mod squads;
 pub mod statefile;
 pub mod tierstate;
+pub mod told;
 pub mod verify;

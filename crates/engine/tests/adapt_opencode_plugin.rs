@@ -58,6 +58,7 @@ fn plugin_fails_closed_under_node() {
     }
     let home = TempDir::new("oc-plugin-home");
     let tmp = TempDir::new("oc-plugin-tmp");
+    let data = TempDir::new("oc-plugin-data");
     let mut cmd = Command::new("node");
     cmd.arg("--test")
         .arg("--test-reporter=tap")
@@ -65,8 +66,10 @@ fn plugin_fails_closed_under_node() {
         .env("HOME", home.path())
         .env("TMPDIR", tmp.path())
         .env("SAFE_AI_SKILL_TEST_ENGINE", common::bin())
+        .env(common::SOLANA_ENV, "on")
         .env_remove("SAFE_AI_SKILL_ENGINE")
-        .env_remove("CLAUDE_PLUGIN_DATA")
+        // Else the engine finds the one in the home of the account the test runs under.
+        .env("CLAUDE_PLUGIN_DATA", data.path())
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("OPENCODE_CONFIG")
         .env_remove("OPENCODE_CONFIG_DIR")
@@ -85,5 +88,9 @@ fn plugin_fails_closed_under_node() {
     assert!(
         stdout.contains("# skipped 0"),
         "real-engine test skipped:\n{stdout}"
+    );
+    assert!(
+        data.path().join("audit.jsonl").exists(),
+        "the engine's state went elsewhere"
     );
 }

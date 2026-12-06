@@ -20,7 +20,7 @@ commands:
   revoke     drop every grant
   status     show the tier, grants, pending requests, spend and recent audit entries
   session    show session state, or create a session keypair
-  firewall   write, show or check safe-ai-skill's block in .claude/settings.local.json
+  firewall   turn on, show or check Claude Code's sandbox for this project
   env        list, set and unset keys of .env files without printing values
   verify     grade and pin the installed skill packs, or check one directory
   add        check a skill, MCP or repo source before you install it
@@ -104,24 +104,28 @@ const FIREWALL: &str = "usage:
   safe-ai-skill firewall show
   safe-ai-skill firewall check
 
-`apply` writes a safe-ai-skill-owned block of sandbox restrictions into the project's
-.claude/settings.local.json (--dry-run: report, write nothing). Naming a tier also sets your
-tier, as `tier <name>` does (--project: this repository only; it needs a tier name). Raising
-applies at once; lowering records a pending request that you confirm. `show` prints what
+`apply` turns Claude Code's sandbox on for the project: it writes a safe-ai-skill-owned block of
+sandbox restrictions into .claude/settings.local.json (--dry-run: report, write nothing), which
+a running session picks up within seconds. `apply off` takes it back and leaves your tier as it is
+(No Sandbox in /sandbox turns the sandbox off without the code). Naming another tier also sets your
+tier, as `tier <name>` does: for all projects, or with --project (which needs a tier name) for
+this repository. Raising applies at once; lowering records a pending request that you
+confirm. `show` prints what
 safe-ai-skill owns in the file; `check` compares it with the declared tier and exits non-zero
-on drift.
+on drift. The plugin's hooks keep the block up and in line with the tier.
 ";
 
 const VERIFY: &str = "usage:
   safe-ai-skill verify [session]
   safe-ai-skill verify check <dir>
-  safe-ai-skill verify approve <name|dir>
+  safe-ai-skill verify approve <name|dir>|--drifted
   safe-ai-skill verify trust <dir>
 
 `verify` (or `verify session`) is the sweep the SessionStart hook runs: it grades and pins the
 installed packs. `check` grades one directory as the sweep would at your tier and lists every
-finding; it pins nothing. `approve` re-pins a drifted pack you reviewed and `trust` trusts a
-pack dir; both record a pending request that you confirm. Output is JSON.
+finding; it pins nothing. `approve` re-pins a drifted pack you reviewed (--drifted: every one
+without a high-severity finding) and `trust` trusts a pack dir; both record a pending request
+that you confirm. Output is JSON.
 ";
 
 const ADD: &str = "usage: safe-ai-skill add skill|mcp|repo <source> [--yes] [--force] [--offline]
@@ -150,8 +154,9 @@ warnings; --force also takes packs the tier denies. Output is JSON.
 const REGISTRY: &str = "usage: safe-ai-skill registry [list|verify]
 
 `list` (the default) shows the project's skill-registry.json catalog (path from
-catalog.registry_path) with risk classes flagged; `verify` audits the installed entries against
-it. A missing registry file is an empty catalog. Output is JSON.
+catalog.registry_path) with risk classes flagged; `verify` also gives the decision that each
+high-risk entry gets, and writes one audit entry for it. Neither looks at what is installed. A
+missing registry file is an empty catalog. Output is JSON.
 ";
 
 const DOCTOR: &str = "usage:
@@ -199,6 +204,7 @@ const HOOKS: &[&str] = &[
     "gate-mcp",
     "gate-webfetch",
     "gate-config",
+    "firewall-sync",
     "gate-permission",
     "session-end",
     "gate-tamper",

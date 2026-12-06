@@ -21,7 +21,8 @@
 //! (not env-style files, which are routinely `0644`) that is group/world-readable, once per
 //! project and finding set. [`decide_bash`] gates `git add`, `git commit -a` /
 //! `git commit <paths>` that would stage such a file, and `git stash -u` / `--all` that would
-//! sweep an untracked one into a stash (a plain stash of tracked files stays local):
+//! sweep an untracked one into a stash (a plain stash of tracked files stays local).
+//! [`clean::loses_keys`] finds those that a `git clean -X` removes, for the git guard. Staging:
 //!
 //! | Tier | Off | Relaxed | Medium | High |
 //! |---|---|---|---|---|
@@ -36,16 +37,19 @@
 //! a non-default path, ignore rules git reads from elsewhere, and `cd` targets that are not
 //! literal words.
 
+pub mod clean;
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::context::shell::{self, SimpleCommand, Word};
+use crate::context::shell::{self, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
 use crate::gates::secretpath::{self, Class, Sniffed, Suspect};
 use crate::policy::tier::Tier;
 use crate::verify::gittracked::{self, IndexFile};
+use clean::Clean;
 
 // ---- patterns ----------------------------------------------------------------------------
 
@@ -315,9 +319,8 @@ fn find_root(start: &Path) -> Option<PathBuf> {
 }
 
 fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > cap {
+    let file = crate::policy::tier::open_regular(path).ok()?;
+    if file.metadata().ok()?.len() > cap {
         return None;
     }
     let mut buf = Vec::new();
@@ -325,23 +328,24 @@ fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// The git directory of the work tree at `root`: its `.git` directory, or the one its `.git`
+/// file names. `None` without one, or on a network share that is not looked up.
+pub(crate) fn git_dir(root: &Path) -> Option<PathBuf> {
+    let dot = root.join(".git");
+    if dot.is_dir() {
+        return Some(dot);
+    }
+    let bytes = read_capped(&dot, 4096)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    let git = root.join(target);
+    (!crate::localfs::is_foreign(&git)).then_some(git)
+}
+
 /// The common git directory of the work tree at `root`, where `info/exclude` lives (a
 /// worktree's `.git` file names its own git dir, whose `commondir` names the shared one).
-fn common_dir(root: &Path) -> Option<PathBuf> {
-    let dot = root.join(".git");
-    let git = if dot.is_dir() {
-        dot
-    } else {
-        let bytes = read_capped(&dot, 4096)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-        let target = Path::new(target);
-        if target.is_absolute() {
-            target.to_path_buf()
-        } else {
-            root.join(target)
-        }
-    };
+pub(crate) fn common_dir(root: &Path) -> Option<PathBuf> {
+    let git = git_dir(root)?;
     let common = read_capped(&git.join("commondir"), 4096)
         .map(|b| {
             let rel = String::from_utf8_lossy(&b).trim().to_string();
@@ -388,9 +392,15 @@ impl Repo {
             .find(|t| same_path(&t.path, rel))
     }
 
-    /// Whether `rel` (a file) is ignored: an ignored ancestor directory, or the last matching
-    /// rule along `.gitignore` files from the root down.
+    /// Whether `rel` (a file) is ignored.
     fn ignored(&self, rel: &str) -> bool {
+        self.ignored_at(rel, &[]).is_some()
+    }
+
+    /// The path at which git ignores the file `rel`: the outermost ignored directory around it, or its
+    /// own, by the last matching rule along `.gitignore` files from the root down. The rules in `first`
+    /// come before those.
+    fn ignored_at(&self, rel: &str, first: &[Rule]) -> Option<String> {
         let mut rules = self.base_rules.clone();
         let parts: Vec<&str> = rel.split('/').collect();
         let mut dir = String::new();
@@ -401,15 +411,16 @@ impl Repo {
                 format!("{dir}/{part}")
             };
             let last = i + 1 == parts.len();
-            if is_ignored(&rules, &here, !last) {
-                return true;
+            let matched = last_match(first, &here, !last);
+            if matched.unwrap_or_else(|| is_ignored(&rules, &here, !last)) {
+                return Some(here);
             }
             if !last {
                 load_rules(&self.root.join(&here).join(".gitignore"), &here, &mut rules);
             }
             dir = here;
         }
-        false
+        None
     }
 }
 
@@ -467,33 +478,41 @@ fn load_rules(path: &Path, base: &str, out: &mut Vec<Rule>) {
         return;
     };
     let text = String::from_utf8_lossy(&bytes);
-    for line in text.lines().take(MAX_RULES) {
-        let line = line.trim_end_matches(['\r', ' ']);
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (negate, line) = match line.strip_prefix('!') {
-            Some(rest) => (true, rest),
-            None => (false, line.strip_prefix('\\').unwrap_or(line)),
-        };
-        let dir_only = line.ends_with('/');
-        let line = line.trim_end_matches('/');
-        if line.is_empty() || line.len() > 512 {
-            continue;
-        }
-        let anchored = line.contains('/');
-        out.push(Rule {
-            base: base.to_string(),
-            pattern: line.trim_start_matches('/').to_string(),
-            negate,
-            dir_only,
-            anchored,
-        });
+    let lines = text.lines().take(MAX_RULES);
+    out.extend(lines.filter_map(|line| rule(line, base)));
+}
+
+/// The rule in a `line` of the ignore file in `base`.
+fn rule(line: &str, base: &str) -> Option<Rule> {
+    let line = line.trim_end_matches(['\r', ' ']);
+    if line.is_empty() || line.starts_with('#') {
+        return None;
     }
+    let (negate, line) = match line.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, line.strip_prefix('\\').unwrap_or(line)),
+    };
+    let dir_only = line.ends_with('/');
+    let line = line.trim_end_matches('/');
+    if line.is_empty() || line.len() > 512 {
+        return None;
+    }
+    Some(Rule {
+        base: base.to_string(),
+        pattern: line.trim_start_matches('/').to_string(),
+        negate,
+        dir_only,
+        anchored: line.contains('/'),
+    })
 }
 
 fn is_ignored(rules: &[Rule], rel: &str, is_dir: bool) -> bool {
-    let mut ignored = false;
+    last_match(rules, rel, is_dir) == Some(true)
+}
+
+/// What the last rule that matches `rel` says: ignored, or not (`!pattern`).
+fn last_match(rules: &[Rule], rel: &str, is_dir: bool) -> Option<bool> {
+    let mut ignored = None;
     for rule in rules {
         if rule.dir_only && !is_dir {
             continue;
@@ -516,7 +535,7 @@ fn is_ignored(rules: &[Rule], rel: &str, is_dir: bool) -> bool {
             glob(rule.pattern.as_bytes(), name.as_bytes(), true)
         };
         if hit {
-            ignored = !rule.negate;
+            ignored = Some(!rule.negate);
         }
     }
     ignored
@@ -643,7 +662,7 @@ pub struct Caps {
     pub time: Duration,
 }
 
-/// The SessionStart sweep's bounds.
+/// The bounds of the SessionStart sweep, and of the look before a `git clean -X`.
 pub const SESSION_CAPS: Caps = Caps {
     depth: 8,
     entries: 20_000,
@@ -682,6 +701,8 @@ struct Walk<'a> {
     sniffs: usize,
     /// Descend into ignored directories (`git stash --all`, `git add -f`).
     into_ignored: bool,
+    /// Skip what this `git clean` does.
+    clean: Option<&'a Clean<'a>>,
     out: Vec<Found>,
     capped: bool,
 }
@@ -703,6 +724,9 @@ impl Walk<'_> {
         } else {
             self.repo.root.join(rel)
         };
+        if self.clean.is_some_and(|clean| clean.skips(rel, &full)) {
+            return;
+        }
         let mark = rules.len();
         if !rel.is_empty() {
             load_rules(&full.join(".gitignore"), rel, rules);
@@ -777,7 +801,13 @@ fn group_or_world_readable(_path: &Path) -> bool {
 }
 
 /// The key files below `from`, and how many files' content the walk read.
-fn walk(repo: &Repo, from: &str, caps: Caps, into_ignored: bool) -> (Vec<Found>, usize) {
+fn walk(
+    repo: &Repo,
+    from: &str,
+    caps: Caps,
+    into_ignored: bool,
+    clean: Option<&Clean>,
+) -> (Vec<Found>, usize) {
     let mut w = Walk {
         repo,
         caps,
@@ -785,6 +815,7 @@ fn walk(repo: &Repo, from: &str, caps: Caps, into_ignored: bool) -> (Vec<Found>,
         entries: 0,
         sniffs: 0,
         into_ignored,
+        clean,
         out: Vec::new(),
         capped: false,
     };
@@ -835,7 +866,7 @@ fn sweep_project(cwd: &Path, caps: Caps) -> Option<(PathBuf, Vec<Found>)> {
         return None;
     }
     let repo = Repo::open(&root);
-    let (mut found, mut sniffs) = walk(&repo, "", caps, false);
+    let (mut found, mut sniffs) = walk(&repo, "", caps, false, None);
     if !in_repo {
         for f in &mut found {
             f.ignored = true;
@@ -1008,6 +1039,18 @@ struct Stage {
 /// Decide a Bash `command` that stages files with git (see the module docs). `None` when it
 /// stages no key file.
 pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
+    first_git(command, cwd, |dir, sub, rest| {
+        judge_git(dir, sub, rest, tier)
+    })
+}
+
+/// The first thing that `judge` says about a git command in `command`. It gets the directory git runs in,
+/// the subcommand and the words after it.
+fn first_git<T>(
+    command: &str,
+    cwd: &Path,
+    judge: impl Fn(&Path, &str, &[Word]) -> Option<T>,
+) -> Option<T> {
     if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
         return None;
     }
@@ -1021,8 +1064,10 @@ pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
                 }
             }
             "git" => {
-                if let Some(v) = judge_git(cmd, &dir, tier) {
-                    return Some(v);
+                let said =
+                    git_call(&cmd.words, &dir).and_then(|(dir, sub, rest)| judge(&dir, sub, rest));
+                if said.is_some() {
+                    return said;
                 }
             }
             _ => {}
@@ -1031,8 +1076,9 @@ pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
     None
 }
 
-fn judge_git(cmd: &SimpleCommand, cwd: &Path, tier: Tier) -> Option<Verdict> {
-    let words = &cmd.words;
+/// The directory that the git command `words` runs in, its subcommand and the words after it. `None` for
+/// another work tree or git dir and for a network share ([`crate::localfs`]), which are not read here.
+fn git_call<'a>(words: &'a [Word], cwd: &Path) -> Option<(PathBuf, &'a str, &'a [Word])> {
     let mut dir = cwd.to_path_buf();
     let mut i = 1;
     while let Some(w) = words.get(i) {
@@ -1057,21 +1103,23 @@ fn judge_git(cmd: &SimpleCommand, cwd: &Path, tier: Tier) -> Option<Verdict> {
             }
             dir = dir.join(&v.text);
         }
-        // Another work tree or git dir: not read here.
         if t.starts_with("--git-dir") || t.starts_with("--work-tree") {
             return None;
         }
         i += if takes { 2 } else { 1 };
     }
     let sub = words.get(i)?.text.as_str();
-    let rest = &words[i + 1..];
+    (!crate::localfs::is_foreign(&dir)).then_some((dir, sub, &words[i + 1..]))
+}
+
+fn judge_git(dir: &Path, sub: &str, rest: &[Word], tier: Tier) -> Option<Verdict> {
     let stage = match sub {
         "add" | "stage" => stage_add(rest)?,
         "commit" => stage_commit(rest)?,
         "stash" => stage_stash(rest)?,
         _ => return None,
     };
-    let hits = staged_keys(&stage, &dir);
+    let hits = staged_keys(&stage, dir);
     let first = hits.first()?;
     let tail = match hits.len() - 1 {
         0 => ", a key or secret file".to_string(),
@@ -1244,7 +1292,7 @@ fn repo_rel(root: &Path, dir: &Path, path: &str) -> Option<String> {
     };
     let mut parts: Vec<String> = Vec::new();
     let root_parts = root.components().count();
-    let joined = std::fs::canonicalize(&joined).unwrap_or(joined);
+    let joined = crate::localfs::canonicalize(&joined).unwrap_or(joined);
     for c in joined.components() {
         match c {
             std::path::Component::ParentDir => {
@@ -1264,6 +1312,59 @@ fn repo_rel(root: &Path, dir: &Path, path: &str) -> Option<String> {
     Some(parts[root_parts..].join("/"))
 }
 
+/// What a pathspec covers: a file or a directory, or what matches a glob below one.
+#[derive(Default)]
+struct Scope {
+    /// Repository-relative: the path, or the directory in front of the glob. Empty for the root.
+    rel: String,
+    glob: Option<String>,
+}
+
+impl Scope {
+    /// The scope of the pathspec `path` in the directory `base`. `None` outside the repository at `root`
+    /// and for pathspec magic other than `:/`.
+    fn of(root: &Path, base: &Path, path: &str) -> Option<Scope> {
+        if path.starts_with(':') && !path.starts_with(":/") {
+            return None;
+        }
+        let glob_at = path.find(['*', '?', '[']);
+        let literal = match glob_at {
+            Some(g) => path
+                .get(..g)
+                .and_then(|h| h.rsplit_once('/'))
+                .map_or("", |(d, _)| d),
+            None => path,
+        };
+        let literal = if literal.is_empty() { "." } else { literal };
+        let rel = repo_rel(root, base, literal)?;
+        let glob = glob_at.and_then(|_| {
+            let full = repo_rel(root, base, ".")?;
+            let spec = path.strip_prefix(":/").unwrap_or(path);
+            let spec = spec.trim_start_matches("./");
+            Some(if full.is_empty() || path.starts_with(":/") {
+                spec.to_string()
+            } else {
+                format!("{full}/{spec}")
+            })
+        });
+        Some(Scope { rel, glob })
+    }
+
+    /// Whether it covers the file `path`.
+    fn holds(&self, path: &str) -> bool {
+        match &self.glob {
+            Some(g) => glob(g.as_bytes(), path.as_bytes(), false),
+            None => self.rel.is_empty() || same_path(path, &self.rel) || inside(path, &self.rel),
+        }
+    }
+
+    /// Whether the directory `dir` lies around, at or below it.
+    fn touches(&self, dir: &str) -> bool {
+        let rel = self.rel.as_str();
+        rel.is_empty() || same_path(dir, rel) || inside(dir, rel) || inside(rel, dir)
+    }
+}
+
 /// The key files `stage` would stage, as (repository-relative path, what).
 fn staged_keys(stage: &Stage, dir: &Path) -> Vec<(String, &'static str)> {
     let base = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -1277,47 +1378,16 @@ fn staged_keys(stage: &Stage, dir: &Path) -> Vec<(String, &'static str)> {
             out.push((rel, what));
         }
     };
-    // Scopes: the whole tree, or each pathspec (a file, a directory, or a glob below a
-    // literal directory).
-    let mut scopes: Vec<(String, Option<String>)> = Vec::new();
+    let mut scopes = Vec::new();
     if stage.whole {
-        scopes.push((String::new(), None));
+        scopes.push(Scope::default());
     }
-    for p in &stage.paths {
-        if p.starts_with(':') && !p.starts_with(":/") {
-            continue;
-        }
-        let glob_at = p.find(['*', '?', '[']);
-        let literal = match glob_at {
-            Some(g) => p
-                .get(..g)
-                .and_then(|h| h.rsplit_once('/'))
-                .map_or("", |(d, _)| d),
-            None => p.as_str(),
-        };
-        let literal = if literal.is_empty() { "." } else { literal };
-        let Some(rel) = repo_rel(&root, &base, literal) else {
-            continue;
-        };
-        let pattern = glob_at.and_then(|_| {
-            let full = repo_rel(&root, &base, ".")?;
-            let spec = p.strip_prefix(":/").unwrap_or(p).trim_start_matches("./");
-            Some(if full.is_empty() || p.starts_with(":/") {
-                spec.to_string()
-            } else {
-                format!("{full}/{spec}")
-            })
-        });
-        scopes.push((rel, pattern));
-    }
+    let named = stage.paths.iter();
+    scopes.extend(named.filter_map(|p| Scope::of(&root, &base, p)));
     // Tracked files: staged when modified (a staging run of an unchanged file is a no-op).
     if let Some(tracked) = repo.tracked.as_ref().filter(|_| stage.tracked) {
         for t in tracked {
-            let in_scope = scopes.iter().any(|(rel, pattern)| match pattern {
-                Some(g) => glob(g.as_bytes(), t.path.as_bytes(), false),
-                None => rel.is_empty() || same_path(&t.path, rel) || inside(&t.path, rel),
-            });
-            if !in_scope {
+            if !scopes.iter().any(|scope| scope.holds(&t.path)) {
                 continue;
             }
             let full = root.join(&t.path);
@@ -1333,7 +1403,8 @@ fn staged_keys(stage: &Stage, dir: &Path) -> Vec<(String, &'static str)> {
     if !stage.untracked {
         return out;
     }
-    for (rel, pattern) in &scopes {
+    for scope in &scopes {
+        let rel = &scope.rel;
         let full = root.join(rel);
         let meta = std::fs::symlink_metadata(&full);
         if meta.as_ref().is_ok_and(|m| m.is_file()) {
@@ -1349,15 +1420,9 @@ fn staged_keys(stage: &Stage, dir: &Path) -> Vec<(String, &'static str)> {
         if !meta.is_ok_and(|m| m.is_dir()) {
             continue;
         }
-        let (found, _) = walk(&repo, rel, GATE_CAPS, stage.ignored);
+        let (found, _) = walk(&repo, &scope.rel, GATE_CAPS, stage.ignored, None);
         for f in found {
-            if f.tracked || (f.ignored && !stage.ignored) {
-                continue;
-            }
-            if pattern
-                .as_ref()
-                .is_some_and(|g| !glob(g.as_bytes(), f.rel.as_bytes(), false))
-            {
+            if f.tracked || (f.ignored && !stage.ignored) || !scope.holds(&f.rel) {
                 continue;
             }
             push(f.rel, f.what);
