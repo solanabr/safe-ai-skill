@@ -124,13 +124,24 @@ pub fn load<T: DeserializeOwned + Default>(dir: &DataDir, name: &str) -> Loaded<
 /// no index although the state key exists (nothing proves the file never existed). A file
 /// missing while this holds was deleted.
 pub fn was_stored(dir: &DataDir, name: &str) -> bool {
+    listed(dir, name).unwrap_or(true)
+}
+
+/// Whether the authenticated index lists `${dir}/{name}`; `None` when the index is gone or does not
+/// authenticate, so that nothing tells.
+pub fn listed(dir: &DataDir, name: &str) -> Option<bool> {
     if dir.is_unresolved() || !valid_name(name) {
-        return false;
+        return Some(false);
     }
     match read_envelope(&dir.path, GEN_INDEX) {
-        Envelope::Good { body, .. } => body.get(name).and_then(Value::as_u64).unwrap_or(0) > 0,
-        Envelope::Bad => true,
-        Envelope::Missing => std::fs::symlink_metadata(dir.path.join(KEY_FILE)).is_ok(),
+        Envelope::Good { body, .. } => {
+            Some(body.get(name).and_then(Value::as_u64).unwrap_or(0) > 0)
+        }
+        Envelope::Bad => None,
+        Envelope::Missing => {
+            let has_key = std::fs::symlink_metadata(dir.path.join(KEY_FILE)).is_ok();
+            (!has_key).then_some(false)
+        }
     }
 }
 
@@ -495,6 +506,37 @@ fn load_or_create_key(dir: &Path) -> Result<(Vec<u8>, bool), EngineError> {
     }
 }
 
+/// `Err` when Claude Code's sandbox keeps this process from reading the state in `dir`. Every file of
+/// it would count as forged then.
+pub fn check_readable(dir: &Path) -> Result<(), EngineError> {
+    #[cfg(unix)]
+    if let Err(e) = open_regular(&dir.join(KEY_FILE)) {
+        if let e @ Error::Other(_) = refused(e) {
+            return Err(e);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Why a state file could not be opened. Claude Code's sandbox, which marks what it runs, keeps
+/// commands from writing to `~/.claude`, and at High from reading there; the hooks run outside it, so
+/// only the command line meets that.
+#[cfg(unix)]
+fn refused(e: std::io::Error) -> EngineError {
+    let denied =
+        e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(libc::EROFS);
+    if denied && std::env::var_os("SANDBOX_RUNTIME").is_some() {
+        return Error::Other(
+            "Claude Code's sandbox keeps commands from safe-ai-skill's state; run this one on its own, \
+             outside the sandbox"
+                .to_string(),
+        );
+    }
+    e.into()
+}
+
 /// An exclusive lock on a lock file in the data dir, released on drop.
 pub(crate) struct FileLock {
     #[cfg(unix)]
@@ -518,7 +560,8 @@ impl FileLock {
             .mode(0o600)
             // O_NONBLOCK: a planted FIFO fails open() instead of hanging the hook.
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(dir.join(name))?;
+            .open(dir.join(name))
+            .map_err(refused)?;
         if !file.metadata()?.is_file() {
             return Err(Error::Other(format!("{name} is not a regular file")));
         }

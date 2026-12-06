@@ -1762,11 +1762,15 @@ pub struct SessionResult {
     pub system_message: String,
     /// `additionalContext` for the model (empty when there is nothing to report).
     pub additional_context: String,
+    /// The files whose change Claude Code reports to the `FileChanged` hook
+    /// ([`crate::firewall::sync`]).
+    pub watch_paths: Vec<PathBuf>,
 }
 
 impl SessionResult {
-    /// The SessionStart hook output: `systemMessage` (shown to the user) and
-    /// `hookSpecificOutput.additionalContext` (given to the model), each only when non-empty.
+    /// The SessionStart hook output: `systemMessage` (shown to the user), and in
+    /// `hookSpecificOutput` `additionalContext` (given to the model) and `watchPaths`, each only
+    /// when non-empty.
     ///
     /// `None` when there is nothing to say, so the caller writes nothing (no opinion).
     pub fn hook_output(&self) -> Option<serde_json::Value> {
@@ -1777,14 +1781,24 @@ impl SessionResult {
                 serde_json::Value::String(self.system_message.clone()),
             );
         }
+        let mut specific = serde_json::Map::new();
         if !self.additional_context.is_empty() {
-            out.insert(
-                "hookSpecificOutput".to_string(),
-                serde_json::json!({
-                    "hookEventName": "SessionStart",
-                    "additionalContext": self.additional_context,
-                }),
+            specific.insert(
+                "additionalContext".to_string(),
+                serde_json::Value::String(self.additional_context.clone()),
             );
+        }
+        if !self.watch_paths.is_empty() {
+            let paths: Vec<_> = self
+                .watch_paths
+                .iter()
+                .map(|p| p.to_string_lossy())
+                .collect();
+            specific.insert("watchPaths".to_string(), serde_json::json!(paths));
+        }
+        if !specific.is_empty() {
+            specific.insert("hookEventName".to_string(), "SessionStart".into());
+            out.insert("hookSpecificOutput".to_string(), specific.into());
         }
         (!out.is_empty()).then_some(serde_json::Value::Object(out))
     }
@@ -2281,7 +2295,12 @@ fn sweep_within(
     // other pending codes, in the user's message only.
     let batch = drift::request_batch(dir, &drifted);
 
-    let mcp: Vec<UnpinnedMcp> = std::fs::read_to_string(project_dir.join(".mcp.json"))
+    let mcp_file = project_dir.join(".mcp.json");
+    // Never a pipe in its place, which would hold the hook.
+    let is_file = std::fs::metadata(&mcp_file).is_ok_and(|m| m.is_file());
+    let mcp: Vec<UnpinnedMcp> = is_file
+        .then(|| std::fs::read_to_string(&mcp_file).ok())
+        .flatten()
         .map(|body| unpinned_mcp_servers(&body))
         .unwrap_or_default()
         .into_iter()

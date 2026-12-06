@@ -48,6 +48,7 @@ fn run_row(row: &Value) -> (String, Decision) {
         home: Some(home.clone()),
         config_dir: Some(home.join(".claude")),
         project_dir: Some(proj.clone()),
+        ..ConfigHomes::default()
     };
     let input = substitute(&row["tool_input"], &proj, &home);
     let verdict = if row["tool"] == "Bash" {
@@ -115,8 +116,7 @@ fn bash_writes_benchmark() {
     std::fs::write(proj.join(".claude/settings.json"), "{}").unwrap();
     let homes = ConfigHomes {
         home: Some(dir.join("home")),
-        config_dir: None,
-        project_dir: None,
+        ..ConfigHomes::default()
     };
     let commands: Vec<String> = FIXTURE
         .lines()

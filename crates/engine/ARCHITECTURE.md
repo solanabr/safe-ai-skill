@@ -21,6 +21,13 @@ cargo fmt --check
 All four must be green before a commit (`cargo clippy --all-targets -- -D warnings` and
 `cargo fmt --check` clean, `cargo test` passing).
 
+`python3 -I scripts/sandbox-check/check.py --engine crates/engine/target/debug/safe-ai-skill` runs commands in
+the sandbox Claude Code uses, with the block the engine writes at Relaxed. Installs, a build that watches its
+files and git have to work inside, the installs in an empty home folder too; logins, histories, startup files,
+other folders, other hosts and Solana's RPC hosts have to stay closed. It needs the network but no
+account. The `Sandbox` workflow runs it on Ubuntu and macOS when something it tests changes, and once a week.
+It is not a required check.
+
 Dependencies (`Cargo.toml`): `serde 1`, `serde_json 1` (`float_roundtrip`), `serde_yaml 0.9`,
 `sha2 0.10`, `glob 0.3`, `walkdir 2`, `bs58 0.5`, `ed25519-dalek 2` (`rand_core`), `rand_core
 0.6` (`getrandom`), `ureq 2` (`default-features = false, features = ["tls"]` → rustls),
@@ -109,7 +116,8 @@ contract:
     deadline is `{"decision":"block","reason":…}` with exit 0, so the command does not expand and a blocked
     pack's `` !`cmd` `` never runs unchecked; when the engine cannot run it continues, and strict
     mode exits 2. The `UserPromptSubmit` entry (no argument) sees every prompt and continues.
-  - `session-end` (`SessionEnd`): informational, always continues.
+  - `session-end` (`SessionEnd`) and `firewall-sync` (`FileChanged`): informational, always
+    continue.
 - **Verified-hash cache.** After a full sha256 match the shim records the binary's fingerprint (device, inode, size, mtime, ctime from `stat` at a fixed system path) beside the stamped hash in `$CLAUDE_PLUGIN_DATA/shim-verified-<platform>` (0600, owned by the binary's owner, not a symlink). A later call skips the hash and the executable-format probe only when that line equals the stamped hash plus the current fingerprint; anything else is a full check and only a pass is cached. A binary whose ctime does not predate the check is never cached. Off on Windows and when `CLAUDE_PLUGIN_DATA` is unset, relative or unwritable; `SAFE_AI_SKILL_SHIM_CACHE=0` turns it off from any source. See SECURITY.md for the residual.
 - **Tools come from fixed system directories.** `fixed_tool` resolves `uname`, `grep`, `od`, `tr`, `cut`, `stat` and `date` (and the sha256 tool) from `/usr/bin`, `/bin` and `/run/current-system/sw/bin`, never from `PATH`, which a repository's settings `env` can set. Under the test seam (a `.sha-tools-from-path` file beside the shim) they come from `PATH`. A host with no `uname` there is an environment failure (reported as `no uname in …`), not an unsupported-platform fail-open; a missing `grep`, `od`, `tr` or `cut` degrades only the helper that used it.
 - `SAFE_AI_SKILL_STRICT=1` turns every unusable case into exit 2. `SAFE_AI_SKILL_DISABLE=1`
@@ -124,7 +132,7 @@ contract:
   needs Claude Code 2.1.295 or newer; older versions ignore it, so a hook that can't start
   never blocks.
 
-`hooks.json` entries (matcher, subcommand, `onFailure`): `Bash` → `gate-bash` (block), `gate-bash-secrets`; `Write|Edit|MultiEdit|NotebookEdit` → `gate-tamper`; `Read|Grep|Glob` → `gate-read`; `WebFetch` → `gate-webfetch`; `mcp__.*` → `gate-mcp`; ConfigChange (`user_settings|project_settings|local_settings`) → `gate-config`; `Skill` → `gate-skill` (block); PermissionRequest → `gate-permission` (block); SessionEnd → `session-end`; PostToolUse `Bash|Read|Grep|mcp__.*` → `redact`, `Bash|Agent|Task` → `pending-notice`; PostToolUseFailure → `failure-notice`; UserPromptSubmit → `prompt-guard` and `gate-prompt-expansion`; UserPromptExpansion → `gate-prompt-expansion expansion`; SessionStart → `verify session`. Every entry other than `gate-bash`, `gate-skill` and `gate-permission` is `continue`. The Codex template (`adapters/codex/hooks.json`) wires `gate-bash`, `gate-bash-secrets`, `gate-tamper` (on `apply_patch`) and `gate-mcp` only; the opencode plugin wires those plus `gate-read`. Neither has `gate-webfetch`.
+`hooks.json` entries (matcher, subcommand, `onFailure`): `Bash` → `gate-bash` (block), `gate-bash-secrets`; `Write|Edit|MultiEdit|NotebookEdit` → `gate-tamper`; `Read|Grep|Glob` → `gate-read`; `WebFetch` → `gate-webfetch`; `mcp__.*` → `gate-mcp`; ConfigChange (`user_settings|project_settings|local_settings`) → `gate-config`; FileChanged (no matcher: the files SessionStart returns in `watchPaths`) → `firewall-sync`; `Skill` → `gate-skill` (block); PermissionRequest → `gate-permission` (block); SessionEnd → `session-end`; PostToolUse `Bash|Read|Grep|mcp__.*` → `redact`, `Bash|Agent|Task` → `pending-notice`; PostToolUseFailure → `failure-notice`; UserPromptSubmit → `prompt-guard` and `gate-prompt-expansion`; UserPromptExpansion → `gate-prompt-expansion expansion`; SessionStart → `verify session`. Every entry other than `gate-bash`, `gate-skill` and `gate-permission` is `continue`. The Codex template (`adapters/codex/hooks.json`) wires `gate-bash`, `gate-bash-secrets`, `gate-tamper` (on `apply_patch`) and `gate-mcp` only; the opencode plugin wires those plus `gate-read`. Neither has `gate-webfetch`.
 
 CLI subcommands (not hooks) run the engine with live output and keep its exit status; an environment failure exits 1 (2 under `SAFE_AI_SKILL_STRICT`).
 
@@ -191,21 +199,25 @@ passwd home and not inside the project or hook cwd (see `datadir` docs). Hooks r
 | `pending.json` | `confirm` | pending requests: id, payload, code **hash** once announced, failure count (authenticated) |
 | `migrated.json` | `migrate` | authenticated marker: 1.0 state was converted |
 | `reports/<sid>.json`, `reports/<sid>.start.json`, `reports/last-<project hash>.json` | `report` | session report written at SessionEnd, start marker written at SessionStart (time, project hash, spend and grant-budget snapshot), and the per-project pointer the next recap reads. The project is stored as a hash, never a path. Newest 200 reports kept, markers pruned after 30 days. Informational: nothing reads them to decide |
+| `firewall-<hash>.json` | `firewall::record` | the sandbox block written into one settings file, named by the hash of its path (authenticated); `firewall.json` of engines up to 1.3.5 held them all and is still read |
+| `configchange.json` | `gates::configchange` | per session the disabling switches that are on in it, and the ones it refused (authenticated). `unanswered/<hash>`: a change of the session got no noted answer; `next/<hash>`: which session goes on as the next one in a directory |
+| `told.json` | `told` | what became of a settings change, for the sessions that have not been shown it yet; 16 messages, a day (authenticated) |
 | `refusals.json` | `refusals` | refusals waiting to be told: session, project folder, the call (100 characters) and the reason (160), both scrubbed; told ones dropped after 10 minutes, the rest after 7 days, at most 200 (authenticated; trusted data dir only) |
-| `*.lock` | `statefile::FileLock` | `state.lock` (stores), `pending.lock`, `grants.lock`, `audit.lock` (rotation), `spend.lock` (the ledger's check and debit), `refusals.lock` |
+| `*.lock` | `statefile::FileLock` | `state.lock` (stores), `pending.lock`, `grants.lock`, `audit.lock` (rotation), `spend.lock` (the ledger's check and debit), `told.lock`, `refusals.lock`, `firewall-<hash>.lock` |
 
 ---
 
 ## Tiers, sandbox state, headless and shared lists
 
-The firewall takes a tier as an **input**; solana-ai-kit owns the sandbox, permission rules and tier selection UX. User-facing behaviour is in `docs/tiers.md`, whose per-gate table is checked against the code; this section maps the modules. Signatures are in the source (rustdoc).
+The firewall takes a tier as an **input**; solana-ai-kit owns permission rules and the project's tier, and this engine writes the sandbox settings for it ([`firewall`](#firewall)). User-facing behaviour is in `docs/tiers.md`, whose per-gate table is checked against the code; this section maps the modules. Signatures are in the source (rustdoc).
 
 | Module | Role |
 |---|---|
 | `policy/tier.rs` | `Tier {Off, Relaxed, Medium, High}` (`Ord`; aliases `strict`, `paranoid`, `autopilot`), `TierSource`, `session_root(cwd)` (the git toplevel of `CLAUDE_PROJECT_DIR`, else of `cwd`; fixed for the session), and `resolve(root, &DataDir, env, OtherProject) -> (Tier, EnvRead, Vec<Note>)`: `base` (`relaxed`), then the user value from `tier.json` (`projects[root]`, else `global`), then `max()` with the raise-only hints (kit `.claude/security.json` `tier`/`declared.tier`/`enforced.tier`, repo `policy.yaml` `tier`, env `SAFE_AI_SKILL_TIER`). In another checkout of the repository the session is rooted in (`is_worktree_of`), the session's checkout is a floor. A lower hint is ignored with a note. When `cwd` is in another project (a nested repository), that project's own resolution (its entry, else `global`, else base; its kit hint) raises only, without notes, as do the hints of another overlay `cwd` would use (`OtherProject`). The per-gate table in `docs/tiers.md` is checked against the table in this file. |
 | `policy/solana.rs` | The Solana switch, off by default. `resolve(roots, project, env) -> Option<Source>`: a kit `.claude/security.json` at the session's or the call's project root, `solana: on` in an overlay (`Policy::repo_solana`, taken out of the overlay by the ratchet), in `$HOME/.safe-ai-skill/policy.yaml` (only that key is read; `install.sh --solana` writes it), or `SAFE_AI_SKILL_SOLANA`; any one turns it on, none turns it off. `load_runtime` stores it in `TierContext::solana` (and `Resolution::solana`, which `status` and `tier` print); gates ask `Policy::solana()`. `TierContext::default()` has it on, so a policy built without `load_runtime` (unit tests) judges as 1.3.x did. Off: `gates/bash.rs` judges no family command, expansion program, opaque mention or written script (the substitution and depth asks stay), `Context::build_gated` resolves no cluster (no `solana config get`), `gates/mcp.rs` keeps every check but makes each value-moving ask a hard guard (no grant, no debit) and counts `names_token_authority` toward a wallet surface only with the switch on, `gates/fetchexec.rs` drops the mainnet script finding, and `firewall/rules.rs` leaves out `SOLANA_ONLY` (`firewall::Ctx::solana`, from the caller's policy; a parked lowering carries it in its payload). Key-file and wallet gates never ask it. `note_use` (from `gate-bash`) and `session_hint` (SessionStart) give one hint per project under `<data>/tips/`. |
 | `tierstate.rs` | The authenticated `tier.json` v1 under the statefile MAC and generation index; the writer behind `safe-ai-skill tier`. A raise applies at once; a lowering or an `env_read` loosening (`deny` < `tier`; a stored 1.1.0 `ask` loads as `tier` and is rewritten at SessionStart) becomes a `confirm::PendingKind::Tier` request. `mode.rs` stays as a deprecated alias. |
-| `sandbox.rs` | `state(root) -> {On, Off, Unknown}` from the first `sandbox.enabled` in managed, project-local, project, then user settings (passwd home, never env `HOME`; `$CLAUDE_CONFIG_DIR`). `On` also needs macOS or Linux with `bwrap` on a fixed path, never native Windows. Declared configuration, not a runtime proof. A test override exists only under `test-hooks`. |
+| `sandbox.rs` | `state(root) -> {On, Off, Unknown}` from the first `sandbox.enabled` in managed, project-local, project, then user settings (passwd home, never env `HOME`; `$CLAUDE_CONFIG_DIR`). `On` also needs macOS, or Linux/WSL2 with `bwrap` and `socat` (system directories or `PATH`, as Claude Code looks), never native Windows or WSL1; `missing_dependencies` names what is missing and the install command. Declared configuration, not a runtime proof. A test override exists only under `test-hooks`. |
+| `sandbox/failure.rs`, `sandbox/line.rs`, `sandbox/commands.rs`, `sandbox/solana.rs` | What Claude is told about the sandbox; nothing changes where a call runs. `line::cannot_work` names the commands of a Bash line that can't work inside (the lists in `firewall/rules.rs` and the Solana data's `sandbox.list`, `excludedCommands`, a commit git may sign; per system, Mac or Linux) and none for a line `excludedCommands` lets out as a whole. `failure::sentence` turns those whose output shows what the sandbox did (or, for `lsof`, `ps`, `pgrep`, an empty output or an error) into one sentence, for `failure-notice` (`PostToolUseFailure`) and `pending-notice` (`PostToolUse`, a pipe that ends with 0). `line::note` is `gate-bash-secrets`' `additionalContext` before a `dangerouslyDisableSandbox` call that names `$TMPDIR`. `solana.rs`, which moves to the kit's domain pack with the Solana data: `anchor` counts where it may switch the Solana version (the nearest `Anchor.toml` from the folder the line's `cd`s lead to names none under `[toolchain]`, or another than the active release's `version.yml` or, for a named channel, its `solana --version` within 2 s), and avm's and Anchor's words for a switch that failed are the signs. Claude Code only; nothing where the settings let nothing out. |
 | `headless.rs` | `detect`: the first signal decides (switches, CI markers, `CLAUDE_CODE_SESSION_ATTENDED`, `CLAUDE_CODE_ENTRYPOINT`). `rule_env` drops a marker or escape the project's own settings set; when that leaves nothing, a headless marker still counts and the run is `strict` (it lets nothing through). `ask`/`verdict` mark a routine or confirm ask (no opinion where a headless run lets it through); an unmarked ask is hard, and `main.rs` turns any ask left into a deny (`apply`). A grant confirmed earlier still allows below High. `nesting` and `in_nested_session` refuse an escape in a nested session. The on-chain classes are `headless_class` in `gates/bash.rs`. |
 | `lists.rs` | Parses the embedded `{credentials,exfil-hosts,onchain-verbs}.list` (`include_str!` from the crate's own copy in `crates/engine/policy/shared/`, so the published crate builds on its own; `scripts/check-shared-lists.sh` keeps it byte-identical to the canonical `policy/shared/`, and `tests/lists_shared.rs` pins the embedded bytes to the root files; `OnceLock`) and checks `MANIFEST` counts and sha256. Accessors for credentials, exfil hosts per tier, `irreversible()` and `recoverable()`. A parse failure is `ListsUnavailable`: the dependent gates answer a hard-guard `ask`. User or repo `secrets.exfil_hosts_extra` and `secrets.key_material_extra_globs` union in; nothing removes an entry. |
 | `gates/credpaths.rs`, `gates/creddump.rs` | Credential path classification and directory-Grep exclusion globs from `credentials.list`; the command-form readers (`gh auth token`, `git credential fill`, `security … -w`, `op read`, …) and any Bash word or `NAME=` prefix value naming a store (metadata-only programs excepted; an `ssh`/`scp`/`sftp` identity, `ssh-add`, `ssh-keygen -y`, `-l` and a key it makes exempt; what a command only writes to or lists is no read of a tree, `tree_hit`; a Solana CLI's keypair exempt, and at Off and Relaxed a test or script runner's wallet, `signer_uses`). Deny at every tier. `creddump/held.rs`: what a line does with a readable part of a projects tree that a variable or code holds: up from it, or a change to a transcript. |
@@ -514,8 +526,8 @@ pub fn gates::gitguard::decide_git_config_risk(command: &str, tier: Tier) -> Opt
 pub fn gates::gitguard::inner_commands(command: &str) -> Vec<String>;      // `submodule foreach` / `rebase --exec` strings, re-judged by every Bash gate
 pub fn gates::mcp::decide_name(tool_name: &str, tier: Tier) -> Option<Verdict>;   // NAME_RULES: refuse a tool by name from a tier up, before its arguments
 pub fn gates::tamper::decide_nested_claude_flags(command: &str, tier: Tier) -> Option<Verdict>; // weakening flags, `claude mcp add`, `setup-token`, `plugin disable`
-pub fn gates::configchange::decide(input: &Value) -> Option<Verdict>;      // ConfigChange: Deny only when the file adds a disabling switch its snapshot lacks
-pub fn gates::configchange::record_baseline(cwd: Option<&Path>, homes: &ConfigHomes, dir: &DataDir); // SessionStart: snapshot the switches the settings files hold
+pub fn gates::configchange::decide(input: &Value) -> Option<Judgement>;    // ConfigChange: block a change that brings a disabling switch, or while one the session refused is there; Judgement::remember notes it
+pub fn gates::configchange::record_baseline(session: Option<&str>, source: &str, cwd: Option<&Path>, homes: &ConfigHomes, dir: &DataDir); // SessionStart: note the switches the settings files hold
 pub fn gates::shellcmd::tier_verdict(command: &str, cwd: &Path, policy: &Policy, dir: &DataDir) -> Option<Verdict>; // the shared Bash-command gate list
 pub fn gates::encoded::expand(command: &str) -> Vec<String>;      // decoded payload texts
 pub fn gates::encoded::decide(command: &str) -> Option<Verdict>;  // undecodable payload → Ask
@@ -542,14 +554,32 @@ pub fn report::session_end(dir: &DataDir, raw: &[u8], now: u64) -> Option<Sessio
 > payloads take. Off acts as Relaxed. `mcp::decide_name` runs first in `gate-mcp`, as a hard
 > guard. `tamper` also owns the `Surface` table (code-on-next-build files, managed settings,
 > a project's `.safe-ai-skill/`, and at High the user-scope `~/.claude` policy surface), applied
-> by `decide_file_content_at` and `decide_bash_writes` with the tier. `gate-config` reads
-> the settings file named by the `ConfigChange` payload and compares the switches
-> `tamper::settings_disable_reasons` finds in it with a snapshot (`configchange.json`, MAC'd,
-> trusted data dir only, at most 64 paths) of what it held when a change was last let through;
-> it answers `{"decision":"block","reason":…}` only for a switch the snapshot lacks. The
-> snapshot is written on a let-through and by `configchange::record_baseline`, called from
-> `verify session` before the agent acts, and never on a block; with no snapshot every switch
-> is new. A switch that another settings file holds against its snapshot blocks too (`held_elsewhere`). It has no previous text, so it cannot see a removal. `fetchexec` reads
+> by `decide_file_content_at` and `decide_bash_writes` with the tier. `gate-config` compares the
+> switches `tamper::settings_disable_reasons` and `firewall::guard` find in the settings files with what
+> is on in the session (`configchange.json`, MAC'd, trusted data dir only, the last 128 sessions) and
+> answers `{"decision":"block",…}` when the changed file brings one, or when one this session refused is
+> still in any file, because Claude Code re-reads them all with the next change it accepts. What is new
+> in another file and was never refused came from Claude Code's own menus, which run no hook in their
+> session; only for a file that changed within the last 10 seconds is the answer of its own hook waited
+> for. The answer is written before anything takes a lock, at the latest after 8 seconds
+> (`Unfinished::Settings`), and one that could not be noted leaves the session strict
+> (`configchange::unanswered`). Claude Code discards the rest of a `ConfigChange` hook's answer, so what
+> the user has to know waits in `told.json` (`told::leave`) until `pending-notice` or `prompt-guard`,
+> which are shown, brings it (`told::take`), and is dropped when it is no longer so (`told::let_in`,
+> `told::turned_down`). A subagent's hooks are not shown, and take nothing. Nor is the message of a
+> `SessionStart` after `--continue`, `/resume` or `/branch` shown beside `additionalContext` (2.1.330): there
+> the next prompt brings it. When the process goes on with another session, `session-end` names the
+> ended one in a plain file (`configchange::goes_on`: it has little more than a second, and takes no lock),
+> and the next one takes over its note and messages (`configchange::record_baseline`, `told::adopt`). Else
+> what was undone and nobody saw is for the next session there (`told::end`). `record_baseline`, called
+> from `verify session` before the agent acts, gives a new process what is in the files, and
+> `configchange::settle` adds at each prompt what the user chose in a menu since. The shared file of a
+> worktree the session moved to (`Session::moved_to`) counts as changed, over what is on of the one at
+> the start. Without a note only the changed file is judged and every switch counts. It has no previous text, so it cannot see a removal, except from the sandbox block:
+> `firewall::guard::Managed` has the record of what that holds, for `gate-config`, which puts a loss
+> back (`Blocked::loss`), and for the content-aware checks of `tamper` (through
+> `ConfigHomes::session`). `firewall::client` reads a settings text as Claude Code does, and
+> `firewall::carveout` a path in the sandbox lists as its sandbox does. `fetchexec` reads
 > `Cargo.toml`/`Cargo.lock`, `go.mod` and the Python manifests for its High rules. `credpaths`
 > adds the stores that environment variables move (`ENV_STORES`, rebuilt only when one of
 > those variables changes) and a hard-link check by device and inode.
@@ -586,25 +616,125 @@ pub fn report::session_end(dir: &DataDir, raw: &[u8], now: u64) -> Option<Sessio
 ```rust
 pub fn firewall::run(cmd: &Command, ctx: &Ctx) -> Outcome;          // Ok | Drift | Park | Error
 pub fn firewall::parse_args(rest: &[String]) -> Result<Command, String>;
-pub fn firewall::session_note(ctx: &Ctx) -> Option<String>;          // SessionStart drift line
-pub fn firewall::session_resync(ctx: &Ctx) -> Option<String>;        // re-apply an older rule set or a lower enforced tier; never lowers
+pub fn firewall::asked_at(dir: &DataDir, cwd: &Path, home: Option<&Path>) -> Asked; // who asks for which tier; Asked::tier is the block's (Ctx::effective)
+pub fn firewall::apply_confirmed(dir: &DataDir, payload: &Value, home: Option<&Path>, now: u64) -> Result<String, String>;
+pub fn firewall::sync::run(input: &Input) -> sync::Outcome;          // what the hooks do: start, raise, restore, offer, park a lowering
+pub fn firewall::guard::Session::weakens(&self, path: &Path, before: &str, after: &str) -> Option<String>; // how a settings write weakens a block
+pub fn firewall::client::settings(text: &str) -> Result<Json, String>; // the settings in a file, or why Claude Code ignores it
+pub fn firewall::domain::load(root: &Path) -> Loaded;                // the domain exceptions in force, from the embedded baseline and the project's packs
+pub fn firewall::homedirs::make(home: &Path, macos: bool, is_installed: &dyn Fn(&str) -> bool); // the folders that tools can't make inside
 ```
-`safe-ai-skill firewall apply|show|check` writes the sandbox block and permission denies a
-plugin cannot ship into the project's `.claude/settings.local.json` (`target.rs` finds it, at the
-main checkout's root for a linked worktree). `rules.rs` holds the per-tier tables
-(`RULE_SET_VERSION`) ported from the kit; `merge.rs` adds and removes only the entries the record
-names and keeps user rules; `json.rs` edits the file preserving key order and indentation.
-It never writes `sandbox.enabled: false` (Off removes the key), writes atomically, and refuses a
-symlinked `.claude` or settings file. The record (tier, rule-set version, entries, scalars) is the
-MAC'd state file `firewall.json` in the data dir, never a key in the settings file. Raising applies
-at once; lowering parks a `PendingKind::Firewall` request for the confirmation code. Rule set 2
-writes the project root and the repository's `.git` as absolute paths (`MachineInputs`,
-`Target::git_dir`) and retires the relative `.git` entry (`RETIRED`, still owned until removed).
-`json.rs` reads a repeated key as its last occurrence, as Claude Code does; `apply` refuses a file
-that repeats a managed key (`duplicate_keys`) and `check` reports `duplicate-key` drift. `check`
-exits non-zero on drift. At High the output carries a caveat: Claude Code ignores repository
-`allowRead`/`allowWrite`, and counts `settings.local.json` as repository settings outside git or
-when tracked.
+The module writes the sandbox block and permission denies a plugin cannot ship into the project's
+`.claude/settings.local.json`. `rules.rs` holds the generic per-tier tables (`RULE_SET_VERSION`)
+ported from the kit; `domain.rs` reads the domain exceptions as data; `merge.rs` adds and removes
+only the entries the record names and keeps user rules; `json.rs` edits the file preserving key
+order and indentation.
+
+- **Where** (`target.rs`, `gitlink.rs`). The file is the one Claude Code reads (checked live on
+  2.1.330): at the repository root, for a linked worktree at the main checkout's, otherwise where the
+  session started. `.git` files and `commondir` are writable from the sandbox, so a git directory
+  outside the checkout counts only when it names the checkout back (a worktree's `gitdir`, a
+  submodule's `core.worktree`).
+- **Writing** (`mod.rs`). It never writes `sandbox.enabled: false` (Off removes the key), writes
+  atomically, and refuses a symlinked `.claude` or settings file. The text is read again just before
+  the rename, and merged anew when it changed. A file it creates is put into `info/exclude` first.
+- **The record** (`record.rs`): tier, rule-set version, entries, scalars, the hash of the generated
+  block, the directory it is about (`place`), the kit's tier at the time (`kit`), and `accepted`, the
+  tier the project's files asked for when the user confirmed a lower one. A `chosen` that a pre-release
+  build wrote is ignored: the block at Relaxed it kept `sandbox.enabled` out of is out of date by its
+  hash and gets the key at the next start. One MAC'd state file per
+  settings file, read and written under a lock of its own, never a key in the settings. While an
+  older block is replaced the record owns both blocks and has no hash, so that an interrupted write
+  is finished and a failed one put back. A block without a record is told by its content
+  (`recognised`): the highest tier most of whose own entries are there, apart from those the next tier
+  leaves out again.
+- **Which tier** (`asked.rs`). The user's choice in `tier.json`, the kit's tier file of the checkout
+  that holds the settings, the project's `policy.yaml`, and a linked worktree's own kit file. Not the
+  environment, and not the High the hooks fall back to without a readable `tier.json`: the block
+  outlives the session.
+- **The hooks** (`sync.rs`). `verify session` and the `FileChanged` hook (`firewall-sync`) call
+  `sync::run`, and so does `gate-config` after a block, to put back what was lost. A first block, and
+  taking over one without a record, need consent (`first_tier`): any tier but Off (`by_itself`) of the
+  checkout that holds the settings file, in any project. Neither while a settings file says
+  `sandbox.enabled: false` or the file is in git's index. The plugin option at `on`
+  (`CLAUDE_PLUGIN_OPTION_SANDBOX`) is consent at any tier, overrules both and gives way only to a kit file
+  that says Off where the user chose no tier; at `off` there is none. A block that doesn't own
+  `sandbox.enabled` has the guard judge no `sandbox.enabled: false` elsewhere (`Managed::turns_on`). Why
+  there is no block (`offer`), a first write that failed and a pack's notes are said
+  once per project (`tips/firewall-<hash>`, as `env`'s and `keyfiles`' tips are). What a first write
+  said in a session nobody reads (`claude -p`) waits in `told` for the next session in that folder.
+  Raising applies at once, up to
+  what the user chose and what the project's files ask for beyond `accepted` (a kit tier that rose is
+  a new ask). A lowering the kit's tier file asks for becomes a `PendingKind::Firewall` request, one
+  per interactive session, which waits a day for the user (a `FileChanged` message is only a brief
+  notification). A hook stores no tier and runs no process.
+- **Folders in the home** (`homedirs.rs`). The block opens what package managers keep there, but a tool
+  can't make such a folder inside: Linux opens only what exists when a command starts, and a Mac keeps a
+  folder from being made when it isn't open itself or holds a closed file. So after a sync, an `apply` and a
+  confirmed request `main.rs` makes the missing ones, for the programs on `PATH` (`sandbox::on_path`), below
+  `HOME`, which is what `~` in the settings is for Claude Code. The library takes the home from its caller,
+  since tests run it in their own process. A test keeps the list to folders the block opens, with nothing
+  closed in or around them but cargo's files on a Mac.
+- **Places held in the project** (`folders_in_place` in `rules.rs`, Linux and WSL2). While a command runs the
+  sandbox runtime puts something where a closed path doesn't exist: `/dev/null`, which git can't add, or an empty
+  folder when another closed path lies beneath. So the block closes one beneath each name that the runtime and
+  Claude Code (2.1.330) protect in the project. That is a rule of the runtime (0.0.83), not of the docs, and
+  `scripts/sandbox-check` watches it. `.claude/settings.json` is left out: Claude Code takes the end of a folder
+  there for a deletion, runs the `ConfigChange` hooks and reads the settings again. Relative entries count from
+  the folder the session was started in, the others from the project's root. Both checked live, as is that a
+  subagent's own worktree has the names protected too, where no entry reaches. A pattern in `info/exclude` can't
+  help the commands that remove folders (`git clean -d`, and `git stash -u` after it): one that hides the empty
+  `.idea` hides a real one, and a negated one undoes the user's own global ignore file.
+- **The guard** (`guard.rs`, `client.rs`). Records are looked up by the file that is written, not only
+  by where the session started, since Claude Code settles at its start which file it reads. A change
+  weakens a block when the file then lacks one of its restrictions, when Claude Code ignores the file
+  (`policy/settings-types.list` has the values it takes and `client/hooks.rs` the hooks, both compared
+  with `claude doctor` on random files), or when a settings file the session reads undoes the block
+  (`switches`; an `allowRead` counts over a credential store the block's tier closes, `rules::closed_reads`,
+  and a session notes what would count at a higher tier too, so that a raise makes none of it new).
+  Where a setting has more rules than that (`client::unclear`), an agent's new value asks.
+  Live on Claude Code 2.1.330: a settings file
+  rewritten mid-session re-configures the sandbox of the running session, a ConfigChange block stops
+  that until the next accepted change of any settings file, and the local file's `enabled: true`
+  outranks a `false` in the project's.
+- **Domain data** (`domain.rs`). `policy/builtin-solana/sandbox.list` is embedded and is the
+  baseline. A project pack (`.safe-ai-skill/packs/<id>/MANIFEST` and `sandbox.list`, pack format
+  1.0) adds denies, narrows the exceptions, and has any exception the baseline lacks held with a
+  note; an invalid pack is ignored whole, and so is one beyond 512 sandbox records in a project's packs
+  or 512 bytes in a record, each of which becomes a line of the settings file. That is the interim
+  rule until the pack loader can confirm a pack with the user.
+- **Relaxed alone** (`rules.rs`). `plan` opens there what fails inside on an ordinary machine: commands
+  that need a login, a daemon, a browser, other processes or a file the sandbox protects
+  (`excluded_at_relaxed`, and `[exclude-commands-at-relaxed]` of the domain data), the hosts an install and
+  a build load from (`OPEN_HOSTS`, GitHub's among them), and on macOS the trust service and Claude Code's temp
+  folder for Unix sockets (`MachineInputs::claude_temp`, from `CLAUDE_CODE_TMPDIR` as Claude Code hands it to hooks). Solana's mainnet
+  RPC hosts are closed at every tier, and devnet's and testnet's from Medium on (`[deny-domains]`, whose records may
+  name the tier they start at), so that a script fails before it sends instead of sending from inside, where no
+  gate reads it and web3.js 1 can report a landed transaction as failed; on a test cluster that costs nothing. Two settings stand at every tier: Node's use of the proxy
+  (`env.NODE_USE_ENV_PROXY`, the one scalar that is a text), and on macOS the service that tells of file
+  changes (`FILE_WATCHER`). A command that has a form which works inside is
+  listed by the forms that don't, since outside it goes through the permission prompts. Claude Code
+  (2.1.330) takes a call out only when the entries cover every command in it, and never one with a `cd`.
+  No entry may fit any command, or `guard.rs` would call the block a weakening of itself (a test checks
+  that). The scalars that restrict nothing (`OPENING_SCALARS`) are the user's to change: another value is
+  no drift, and nothing puts it back.
+- **`apply`, `show`, `check`.** Lowering parks a request too. `json.rs` reads a repeated key as its
+  last occurrence, as Claude Code does; `apply` refuses a file that repeats a managed key
+  (`duplicate_keys`). `check` exits non-zero on drift (`not-applied`, `tier`, `absent`,
+  `overridden`, `rule-set`, `record`, `duplicate-key`, `ignored`, `opened`). At High the output carries a caveat: Claude
+  Code ignores repository `allowRead`/`allowWrite`, and counts `settings.local.json` as repository
+  settings outside git or when tracked.
+- **Rule sets.** 2 writes the project root and the repository's `.git` as absolute paths
+  (`MachineInputs`, `Target::git_dir`) and retires the relative `.git` entry (`RETIRED`, still owned
+  until removed). 3 sets `sandbox.failIfUnavailable` at High, where the OS has a sandbox, closes
+  the logins of the cloud CLIs from Medium on (`SB_CLOUD_LOGINS`), takes the Solana exceptions from
+  data, opens what package managers keep in the home folder (`SB_TOOLCHAIN_WRITE`), retires `~/.cargo` for its
+  parts except on a Mac (`SB_CARGO_PARTS`), has folders hold the places of protected names on Linux, and has the
+  exceptions of Relaxed alone. It closes, at every tier and by name, where programs on the `PATH` come from
+  (`SB_ON_THE_PATH`; `~/.avm/bin` and Solana's `install` folder in the domain data's `[deny-write]`), and retires
+  the open `~/.avm` and `~/.local/share/solana`: `git push` and others leave the sandbox by themselves, and a
+  program put before them there would run outside. The installers leave at Relaxed (`DAILY`,
+  `[exclude-commands-at-relaxed]`).
 
 ### `redact` / `promptguard`
 ```rust
@@ -837,7 +967,7 @@ pub fn session::status(dir: &DataDir) -> error::Result<String>;
 ## Subcommands (`main.rs`, complete)
 
 `gate-bash` · `gate-bash-secrets` · `gate-read` · `gate-mcp` · `gate-webfetch` · `gate-tamper` · `gate-skill` · `gate-config` ·
-`gate-prompt-expansion` · `gate-permission` · `session-end` · `redact` · `failure-notice` · `prompt-guard` · `pending-notice` ·
+`firewall-sync` · `gate-prompt-expansion` · `gate-permission` · `session-end` · `redact` · `failure-notice` · `prompt-guard` · `pending-notice` ·
 `verify session|check|approve|trust` · `env keys|set|unset|init-schema` · `doctor` · `add skill|mcp|repo <source> [--yes] [--force] [--offline]` ·
 `install [--from <dir|tarball>] [--home <dir>] [--yes|--force]` · `registry [verify|list]` ·
 `session [init [--cap <SOL>]|status]` · `allow --scope --for --max-tx --budget --programs --to [--danger]` ·

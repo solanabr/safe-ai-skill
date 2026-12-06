@@ -1418,7 +1418,7 @@ fn normalize_pattern(raw: &str) -> String {
 }
 
 /// `*.x` matches any subdomain of `x` (not `x`); anything else matches exactly.
-fn host_matches(host: &str, pattern: &str) -> bool {
+pub(crate) fn host_matches(host: &str, pattern: &str) -> bool {
     if pattern.is_empty() {
         return false;
     }

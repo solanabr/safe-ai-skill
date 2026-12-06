@@ -1,6 +1,6 @@
 # Upgrading
 
-- [From 1.3.x to the next release](#from-13x-to-the-next-release)
+- [From 1.3.5 to the next version](#from-135-to-the-next-version)
 - [From 1.3.4 to 1.3.5](#from-134-to-135)
 - [From 1.3.3 to 1.3.4](#from-133-to-134)
 - [From 1.3.2 to 1.3.3](#from-132-to-133)
@@ -13,10 +13,18 @@
 
 The complete list of changes is in the [CHANGELOG](../CHANGELOG.md).
 
-## From 1.3.x to the next release
+## From 1.3.5 to the next version
 
-1. **The Solana rules are off unless something turns them on.** In 1.3.x they ran in every project. Now the on-chain gates (mainnet asks and denies, spend caps, grants, transfers allowed within the caps on devnet), the handling of the `solana`, `spl-token` and `anchor` CLIs and the mainnet Node script check run only when the switch is on. An MCP call that moves value still asks with the switch off, but no grant relaxes it then. A solana-ai-kit project turns it on by itself (its `.claude/security.json`). Elsewhere, add `solana: on` to `~/.safe-ai-skill/policy.yaml` for every project (`install.sh --solana` writes it), or to a repository's `.safe-ai-skill/policy.yaml` for that one; `SAFE_AI_SKILL_SOLANA=on` works too. A project that looks like Solana work (an `Anchor.toml`, or a `solana` or `anchor` command) while the switch is off hears this once, at session start. Key files are protected either way, the Solana wallet included. Grants you stored still apply once the switch is on. See [the Solana switch](tiers.md#the-solana-switch).
-2. **The sandbox block leaves out the Solana carve-outs while the switch is off** (`surfpool` and `anchor test` outside the sandbox, the Solana and Anchor folders in `allowWrite` and High's `allowRead`). A block applied by 1.3.x keeps them until you run `safe-ai-skill firewall apply` again.
+The plugin turns on Claude Code's sandbox at every tier but Off, and the Solana rules are off unless something turns them on.
+
+1. **The next session turns the sandbox on,** in every project, in `.claude/settings.local.json`, and says so: at your tier, or at solana-ai-kit's in a project that uses it, whichever is higher. Not where a settings file sets `sandbox.enabled` to false, and nowhere when "Manage Claude Code's sandbox" in `/config` is `off`. At High Claude Code needs a working sandbox (point 5).
+2. **At Relaxed, the default, most daily commands work as before.** [The table](tiers.md#your-commands-in-the-sandbox) says which of them run outside the sandbox, which hosts are open, and what can't work. Every host is open but those that take anybody's data and Solana's mainnet RPC hosts; devnet and testnet are open. At Medium and High every host asks at its first connection, the test clusters are closed too, and `docker` and others have to be run again outside.
+3. **A block that an earlier `firewall apply` wrote is kept up,** at any tier, and brought up to the current rules at the next start, and the session says so: at Relaxed many daily commands then run outside, hosts are open and Node uses the sandbox's network ([the table](tiers.md#your-commands-in-the-sandbox)); at Medium more logins close; at High Claude Code needs a working sandbox (point 5). Missing settings come back by themselves. At every tier Claude is told when [a command failed because of the sandbox](tiers.md#a-command-that-fails-in-the-sandbox).
+4. **To have it off in a project, pick No Sandbox in `/sandbox`.** The plugin leaves that alone and says no more about it, unless another session open in the project sees the change first. `safe-ai-skill firewall apply <tier> --project` and the code lower it, and `firewall apply off` takes the plugin's settings back. While the plugin keeps the sandbox up, an edit of the settings file that turns it down during a session is undone, and you are told.
+5. **High needs a working sandbox.** On Linux and WSL2 Claude Code doesn't start at High without `bubblewrap` and `socat`.
+6. **Before you uninstall the plugin or go back to an older version,** [take the sandbox back](tiers.md#taking-it-back) in each project.
+7. **The Solana rules are off unless something turns them on.** In 1.3.x they ran in every project. Now the on-chain gates (mainnet asks and denies, spend caps, grants, transfers allowed within the caps on devnet), the handling of the `solana`, `spl-token` and `anchor` CLIs and the mainnet Node script check run only when the switch is on. An MCP call that moves value still asks with the switch off, but no grant relaxes it then. A solana-ai-kit project turns it on by itself (its `.claude/security.json`). Elsewhere, add `solana: on` to `~/.safe-ai-skill/policy.yaml` for every project (`install.sh --solana` writes it), or to a repository's `.safe-ai-skill/policy.yaml` for that one; `SAFE_AI_SKILL_SOLANA=on` works too. A project that looks like Solana work (an `Anchor.toml`, or a `solana` or `anchor` command) while the switch is off hears this once, at session start. Key files are protected either way, the Solana wallet included. Grants you stored still apply once the switch is on. See [the Solana switch](tiers.md#the-solana-switch).
+8. **The sandbox leaves out the Solana exceptions while the switch is off:** `surfpool` and `anchor test` outside the sandbox, and at Relaxed `solana`, `spl-token` and `anchor deploy`, and the Solana and Anchor folders in `allowWrite` and High's `allowRead`. The closed RPC hosts and the default wallet's protection stay. A block written before is brought up to this at the next session start (point 3).
 
 ## From 1.3.4 to 1.3.5
 

@@ -319,9 +319,8 @@ fn find_root(start: &Path) -> Option<PathBuf> {
 }
 
 fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > cap {
+    let file = crate::policy::tier::open_regular(path).ok()?;
+    if file.metadata().ok()?.len() > cap {
         return None;
     }
     let mut buf = Vec::new();

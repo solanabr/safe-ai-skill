@@ -111,20 +111,32 @@ def reset_stub(s):
 
 # Check 8 ------------------------------------------------------------------------------------
 
+def first_start(c, o):
+    """A plain project's first session start: where the data dir is trusted and the OS has a
+    sandbox, the hooks turn it on and say so to the user and the model; elsewhere nothing."""
+    text = o.user_text().strip()
+    if not (c.trusted and sys.platform in ("darwin", "linux")):
+        return not text and not o.model
+    said = "turned on Claude Code's sandbox"
+    return said in text and said in o.model_text()
+
+
 def check8(c):
     s = c.sim()
     try:
         expect(8, "1", not os.path.exists(s.data), "no data dir before the first session")
         o = s.session_start("startup")
-        expect(8, "2", not o.user and not o.model,
-               "default SessionStart: user sees %r, model sees %r" % (o.user, o.model))
+        expect(8, "2", first_start(c, o),
+               "first SessionStart: user sees %r, model sees %r" % (o.user, o.model))
+        o = s.session_start("startup")
+        expect(8, "2b", not o.user and not o.model, "the next one is silent: %r" % (o.user,))
         expected = {
             ("PreToolUse", "Bash"): 2, ("PreToolUse", "Write"): 1, ("PreToolUse", "Edit"): 1,
             ("PreToolUse", "Read"): 1, ("PreToolUse", "Grep"): 1, ("PreToolUse", "Glob"): 1,
             ("PreToolUse", "mcp__x__y"): 1, ("PreToolUse", "Skill"): 1,
             ("PostToolUse", "Bash"): 2, ("PostToolUse", "Read"): 1,
             ("UserPromptSubmit", None): 2, ("UserPromptExpansion", "evil"): 1,
-            ("SessionStart", "startup"): 1, ("SessionStart", "resume"): 1,
+            ("FileChanged", None): 1, ("SessionStart", "startup"): 1, ("SessionStart", "resume"): 1,
             ("SessionStart", "clear"): 1, ("SessionStart", "compact"): 1, ("SessionStart", "fork"): 1,
         }
         bad = []

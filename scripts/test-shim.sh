@@ -839,11 +839,13 @@ matrix() {
     expect_rc 0
     expect_no_out
     expect_err_lines 1
-    t "$sc: session-end continues with one stderr line"
-    run session-end
-    expect_rc 0
-    expect_no_out
-    expect_err_lines 1
+    for args in session-end firewall-sync; do
+      t "$sc: $args continues with one stderr line"
+      run "$args"
+      expect_rc 0
+      expect_no_out
+      expect_err_lines 1
+    done
     t "$sc: gate-config lets the settings change through with one stderr line"
     run gate-config
     expect_rc 0
@@ -918,11 +920,13 @@ matrix() {
     expect_rc 0
     expect_config_block crashed
     expect_err_has 'blocked this settings change'
-    t "crash $sc: session-end continues"
-    run session-end
-    expect_rc 0
-    expect_no_out
-    expect_err_has crashed
+    for args in session-end firewall-sync; do
+      t "crash $sc: $args continues"
+      run "$args"
+      expect_rc 0
+      expect_no_out
+      expect_err_has crashed
+    done
     t "crash $sc: gate-read asks itself and drops the engine's allow"
     run gate-read
     expect_rc 0
@@ -1337,7 +1341,7 @@ matrix() {
   expect_rc 0
   expect_prompt_block sha256
   t "tamper: non-PreToolUse hooks continue with one stderr line"
-  for args in redact prompt-guard gate-prompt-expansion session-end; do
+  for args in redact prompt-guard gate-prompt-expansion session-end firewall-sync; do
     run "$args"
     expect_rc 0
     expect_no_out
@@ -1625,6 +1629,9 @@ for event, groups in cfg["hooks"].items():
             # The shim answers gate-config with ConfigChange's own block (decision: block).
             if (sub == "gate-config") != (event == "ConfigChange"):
                 problems.append(f"{event}: gate-config belongs on ConfigChange, and only it there")
+            # A matcher there names files in the cwd to watch; SessionStart's watchPaths do that.
+            if event == "FileChanged" and (sub != "firewall-sync" or "matcher" in group):
+                problems.append(f"{event}: must run firewall-sync without a matcher, runs {cmd!r}")
             # A crash blocks the expansion entry's command; on UserPromptSubmit that entry
             # would block every prompt, and a bare entry on UserPromptExpansion would continue.
             expansion = "gate-prompt-expansion expansion"

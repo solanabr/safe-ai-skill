@@ -115,7 +115,7 @@ mod mentions;
 pub(in crate::gates) use computed::TEMP_ROOTS;
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -125,10 +125,13 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::context::shell::{self, SimpleCommand, Word};
+use crate::datadir::DataDir;
+use crate::firewall::client;
+use crate::firewall::guard::{self, Managed, Session};
 use crate::gate::Verdict;
 use crate::gates::sshdir;
 use crate::io::Decision;
-use crate::policy::tier::Tier;
+use crate::policy::tier::{is_worktree_of, project_root, session_dir_in, Tier};
 use crate::policy::Policy;
 
 /// Work units one Bash command may cost the tripwire and the secrets scan together. A unit is
@@ -239,6 +242,7 @@ const MUTATING_SUBCOMMANDS: &[&str] = &["grant", "revoke", "confirm"];
 /// subcommand is hook-only too, and so is `adapt` (another client's hooks; its
 /// `session-start` pins packs like `verify session`).
 const HOOK_SUBCOMMANDS: &[&str] = &[
+    "firewall-sync",
     "pending-notice",
     "prompt-guard",
     "redact",
@@ -257,6 +261,7 @@ const SUBCOMMANDS: &[&str] = &[
     "gate-tamper",
     "gate-skill",
     "gate-prompt-expansion",
+    "firewall-sync",
     "redact",
     "failure-notice",
     "prompt-guard",
@@ -2823,6 +2828,23 @@ pub struct ConfigHomes {
     pub config_dir: Option<PathBuf>,
     /// `$CLAUDE_PROJECT_DIR`, a project root besides the session's working directory.
     pub project_dir: Option<PathBuf>,
+    /// The session's id (`$CLAUDE_CODE_SESSION_ID`).
+    pub session_id: Option<String>,
+    /// Where the record of the sandbox block safe-ai-skill manages is read from, once a write
+    /// reaches a settings file.
+    pub state: StateDir,
+}
+
+/// The data dir a [`ConfigHomes`] looks the sandbox block up in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum StateDir {
+    /// None: no sandbox block is looked up.
+    #[default]
+    None,
+    /// The hook environment's.
+    Env,
+    /// This one.
+    At(DataDir),
 }
 
 impl ConfigHomes {
@@ -2839,7 +2861,82 @@ impl ConfigHomes {
             home: var("HOME").or_else(|| var("USERPROFILE")),
             config_dir: var("CLAUDE_CONFIG_DIR"),
             project_dir: var("CLAUDE_PROJECT_DIR"),
+            session_id: std::env::var("CLAUDE_CODE_SESSION_ID").ok(),
+            state: StateDir::Env,
         }
+    }
+
+    /// The session `id` whose hook runs in `cwd`, for looking up the sandbox block in `dir`.
+    pub fn session<'a>(
+        &self,
+        dir: &'a DataDir,
+        id: Option<&str>,
+        cwd: Option<&Path>,
+    ) -> Session<'a> {
+        let cwd = cwd.or(self.project_dir.as_deref());
+        let start = session_dir_in(cwd.unwrap_or(Path::new(".")), self.project_dir.clone());
+        let user = self
+            .config_dir
+            .clone()
+            .or_else(|| Some(self.home.as_ref()?.join(".claude")));
+        Session {
+            dir,
+            home: match self.state {
+                StateDir::Env => crate::datadir::passwd_home(),
+                StateDir::None | StateDir::At(_) => self.home.clone(),
+            },
+            user: user.map(|d| d.join("settings.json")),
+            noted: crate::gates::configchange::noted_local(dir, id),
+            moved_to: cwd.and_then(|cwd| {
+                let (here, there) = (project_root(cwd), project_root(&start));
+                (here != there && is_worktree_of(&here, &there)).then_some(here)
+            }),
+            start,
+        }
+    }
+
+    /// Where the records of sandbox blocks are for a hook that runs in `cwd`.
+    fn records(&self, cwd: &Path) -> Option<DataDir> {
+        match &self.state {
+            StateDir::None => None,
+            StateDir::Env => crate::datadir::data_dir_with_cwd(Some(cwd)).ok(),
+            StateDir::At(dir) => Some(dir.clone()),
+        }
+    }
+
+    /// The settings file with the sandbox block of the session whose hook runs in `cwd`.
+    fn own_block(&self, cwd: &Path) -> Option<PathBuf> {
+        let dir = self.records(cwd)?;
+        let session = self.session(&dir, self.session_id.as_deref(), Some(cwd));
+        Managed::of(&session).map(|block| block.settings().to_path_buf())
+    }
+
+    /// The verdict on a write that takes the settings file `path` (shown as `shown`) from `before` to
+    /// `after`, as far as it weakens a sandbox block or may make Claude Code ignore it.
+    fn sandbox_verdict(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        shown: &str,
+        before: &str,
+        after: &str,
+    ) -> Option<Verdict> {
+        let dir = self.records(cwd)?;
+        let session = self.session(&dir, self.session_id.as_deref(), Some(cwd));
+        if let Some(what) = session.weakens(path, before, after) {
+            return Some(Verdict::Deny(format!(
+                "safe-ai-skill tamper tripwire: this change to `{shown}` {what}, which turns down the \
+                 sandbox safe-ai-skill keeps up, so an agent may never make it; the user can make it by \
+                 hand and restart Claude Code, or pick No Sandbox in /sandbox to have the sandbox off."
+            )));
+        }
+        let setting = session.unclear(path, before, after)?;
+        Some(Verdict::Ask(format!(
+            "safe-ai-skill tamper tripwire: this change to `{shown}` sets `{setting}`. A wrong value \
+             there makes Claude Code ignore the whole file, with the sandbox settings safe-ai-skill \
+             keeps in it, and safe-ai-skill doesn't know every rule for it. The user can make the \
+             change and check it with `claude doctor`."
+        )))
     }
 }
 
@@ -2939,6 +3036,17 @@ fn absolute_in(raw: &str, dir: &Path, homes: &ConfigHomes) -> Option<PathBuf> {
     if expanded.to_string_lossy().contains('$') {
         return None;
     }
+    Some(lexical_path(&dir.join(expanded)))
+}
+
+/// The path a file tool is given, made absolute against `dir` and lexically normalised. Claude Code
+/// expands a leading `~` in it and nothing else: a `$` is a letter.
+fn literal_in(raw: &str, dir: &Path, homes: &ConfigHomes) -> Option<PathBuf> {
+    let expanded = match raw.strip_prefix('~') {
+        Some("") => homes.home.clone()?,
+        Some(rest) if rest.starts_with('/') => homes.home.as_ref()?.join(&rest[1..]),
+        _ => PathBuf::from(raw),
+    };
     Some(lexical_path(&dir.join(expanded)))
 }
 
@@ -3308,7 +3416,12 @@ fn rc_file_write(input: &Value, path: &Path, shown: &str) -> Verdict {
         Old::Unreadable => return rc_verdict(None, shown),
     };
     let added = match after_write(input, Some(&before)) {
-        Some(After::Exact(after)) => added_lines(&before, &after),
+        // Every text it may leave: one that changes more than it adds is refused.
+        Some(After::Exact(texts)) => texts
+            .iter()
+            .map(|after| added_lines(&before, after))
+            .collect::<Option<Vec<String>>>()
+            .map(|added| added.join("\n")),
         _ => None,
     };
     rc_verdict(added.as_deref(), shown)
@@ -3377,33 +3490,92 @@ fn read_old(path: Option<&Path>) -> Old {
     }
 }
 
-/// The text a Write / Edit / MultiEdit leaves, or (when the edit cannot be placed on the file
-/// as it is) the edit's own old and new text.
+/// The text a Write / Edit / MultiEdit leaves, in each way Claude Code may read the edit
+/// ([`apply_edit`]), or (when the edit cannot be placed on the file as it is) the edit's own old and
+/// new text.
 enum After {
-    Exact(String),
+    Exact(Vec<String>),
     Fragment { old: String, new: String },
 }
 
-/// `base` with `old` replaced by `new` (all occurrences with `all`); `None` when the edit
-/// would fail.
-fn apply_edit(base: &str, old: &str, new: &str, all: bool) -> Option<String> {
+/// Most texts followed through a sequence of edits.
+const MAX_PLACEMENTS: usize = 8;
+
+/// `base` with `old` replaced by `new` (all occurrences with `all`), in each way Claude Code may
+/// read them; empty when the edit would fail.
+///
+/// Its Edit tool works on the text with plain line feeds, and where `old` is not in the file it looks
+/// for it with `\uXXXX` escapes decoded and typographic quotes taken for straight ones (checked with
+/// 2.1.330). `new` may have its escapes decoded as well.
+fn apply_edit(base: &str, old: &str, new: &str, all: bool) -> Vec<String> {
     if old.is_empty() {
-        return base.is_empty().then(|| new.to_string());
+        return Vec::from_iter(base.is_empty().then(|| new.to_string()));
     }
-    if !base.contains(old) {
-        return None;
+    let lf = |t: &str| t.replace("\r\n", "\n");
+    let decoded = decode_json_escapes(old);
+    let found = [base.to_string(), lf(base)].into_iter().find_map(|base| {
+        [old.to_string(), lf(old), lf(&decoded)]
+            .into_iter()
+            .find_map(|old| place(&base, &old, all))
+            .map(|spans| (base, spans))
+    });
+    let Some((base, spans)) = found else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for new in [new.to_string(), decode_json_escapes(new)] {
+        let (mut text, mut at) = (String::with_capacity(base.len() + new.len()), 0);
+        for (from, to) in &spans {
+            text.push_str(&base[at..*from]);
+            text.push_str(&new);
+            at = *to;
+        }
+        text.push_str(&base[at..]);
+        if !out.contains(&text) {
+            out.push(text);
+        }
     }
-    Some(if all {
-        base.replace(old, new)
-    } else {
-        base.replacen(old, new, 1)
-    })
+    out
+}
+
+/// Where `old` is in `base`: every place with `all`, else the first, as byte ranges. Typographic
+/// quotes count as straight ones when nothing matches as it is.
+fn place(base: &str, old: &str, all: bool) -> Option<Vec<(usize, usize)>> {
+    let straight = |c: char| match c {
+        '\u{2018}' | '\u{2019}' => '\'',
+        '\u{201c}' | '\u{201d}' => '"',
+        c => c,
+    };
+    let spans = |hay: &str, needle: &str| -> Vec<(usize, usize)> {
+        let found = hay.match_indices(needle).map(|(i, m)| (i, i + m.len()));
+        found.take(if all { usize::MAX } else { 1 }).collect()
+    };
+    let exact = spans(base, old);
+    if !exact.is_empty() {
+        return Some(exact);
+    }
+    // One character stays one character, so its position tells the byte it starts at.
+    let starts: Vec<usize> = base
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([base.len()])
+        .collect();
+    let (hay, needle): (String, String) = (
+        base.chars().map(straight).collect(),
+        old.chars().map(straight).collect(),
+    );
+    let at = |byte: usize| starts.get(hay[..byte].chars().count()).copied();
+    let found: Option<Vec<(usize, usize)>> = spans(&hay, &needle)
+        .into_iter()
+        .map(|(from, to)| Some((at(from)?, at(to)?)))
+        .collect();
+    found.filter(|f| !f.is_empty())
 }
 
 /// What a file tool's input makes the file say, given its current text.
 fn after_write(input: &Value, current: Option<&str>) -> Option<After> {
     if let Some(content) = input.get("content").and_then(Value::as_str) {
-        return Some(After::Exact(content.to_string()));
+        return Some(After::Exact(vec![content.to_string()]));
     }
     let edit = |e: &Value| -> Option<(String, String, bool)> {
         Some((
@@ -3421,22 +3593,24 @@ fn after_write(input: &Value, current: Option<&str>) -> Option<After> {
     if edits.is_empty() {
         return None;
     }
-    let mut text = current.unwrap_or("").to_string();
+    let mut texts = vec![current.unwrap_or("").to_string()];
     for (old, new, all) in &edits {
-        match apply_edit(&text, old, new, *all) {
-            Some(next) => text = next,
-            None => {
-                let join = |pick: fn(&(String, String, bool)) -> &str| {
-                    edits.iter().map(pick).collect::<Vec<_>>().join("\n")
-                };
-                return Some(After::Fragment {
-                    old: join(|e| &e.0),
-                    new: join(|e| &e.1),
-                });
-            }
+        texts = texts
+            .iter()
+            .flat_map(|text| apply_edit(text, old, new, *all))
+            .take(MAX_PLACEMENTS)
+            .collect();
+        if texts.is_empty() {
+            let join = |pick: fn(&(String, String, bool)) -> &str| {
+                edits.iter().map(pick).collect::<Vec<_>>().join("\n")
+            };
+            return Some(After::Fragment {
+                old: join(|e| &e.0),
+                new: join(|e| &e.1),
+            });
         }
     }
-    Some(After::Exact(text))
+    Some(After::Exact(texts))
 }
 
 /// Decide a `Write|Edit|MultiEdit` call by what it makes the file say: deny (at every tier,
@@ -3468,7 +3642,7 @@ pub fn decide_file_content_at(
         let Some(raw) = input.get(key).and_then(Value::as_str) else {
             continue;
         };
-        let Some(path) = absolute_in(raw, cwd, homes) else {
+        let Some(path) = literal_in(raw, cwd, homes) else {
             continue;
         };
         if let Some(s) = surface_of(&path, cwd, homes).filter(|s| s.applies(tier)) {
@@ -3482,7 +3656,7 @@ pub fn decide_file_content_at(
     let kind = input
         .get("file_path")
         .and_then(Value::as_str)
-        .and_then(|raw| absolute_in(raw, cwd, homes))
+        .and_then(|raw| literal_in(raw, cwd, homes))
         .and_then(|p| classify_path(&p, homes).or_else(|| hardlinked_kind(&p, cwd, homes)));
     let verdict = decide_file_content_in(tool_input, cwd, homes);
     match kind {
@@ -3516,7 +3690,7 @@ pub fn decide_file_content_in(
     if input.get("file_path").is_none() {
         // NotebookEdit cannot write a config file sensibly: one aimed at a guarded path asks.
         let raw = input.get("notebook_path").and_then(Value::as_str)?;
-        let path = absolute_in(raw, cwd, homes)?;
+        let path = literal_in(raw, cwd, homes)?;
         let kind = classify_path(&path, homes).or_else(|| hardlinked_kind(&path, cwd, homes))?;
         let shown: String = raw.chars().take(160).collect();
         return match kind {
@@ -3527,9 +3701,16 @@ pub fn decide_file_content_in(
         };
     }
     let raw = input.get("file_path").and_then(Value::as_str)?;
-    let path = absolute_in(raw, cwd, homes)?;
+    let path = literal_in(raw, cwd, homes)?;
     let kind = classify_path(&path, homes).or_else(|| hardlinked_kind(&path, cwd, homes))?;
-    if computed::is_throwaway(&path, cwd, homes) {
+    // A session in a temporary folder reads its local settings from above where it started.
+    let reads_it = || {
+        kind == Guarded::Settings
+            && homes
+                .own_block(cwd)
+                .is_some_and(|file| guard::same_file(&path, &file))
+    };
+    if computed::is_throwaway(&path, cwd, homes) && !reads_it() {
         return None;
     }
     let shown: String = raw.chars().take(160).collect();
@@ -3547,12 +3728,22 @@ pub fn decide_file_content_in(
         Old::Unreadable => return Some(Verdict::Ask(unreadable_reason(&shown))),
     };
     match after_write(input, old.as_deref())? {
-        After::Exact(new) => {
-            let old = old.as_deref().unwrap_or("");
+        After::Exact(texts) => {
+            let before = old.as_deref().unwrap_or("");
+            let sandbox = |path: &Path, shown: &str, before: &str, after: &str| {
+                homes.sandbox_verdict(cwd, path, shown, before, after)
+            };
             let whole = kind == Guarded::SshConfig && input.get("content").is_some();
-            judge_content(kind, &shown, old, &new, true).or_else(|| {
-                let lost = whole && sshdir::loses_hosts(old, &new);
-                lost.then(|| Verdict::Deny(ssh_hosts_reason(&shown)))
+            texts.iter().fold(None, |verdict, new| {
+                let judged =
+                    judge_text(kind, &path, &shown, before, new, true, &sandbox).or_else(|| {
+                        let lost = whole && sshdir::loses_hosts(before, new);
+                        lost.then(|| Verdict::Deny(ssh_hosts_reason(&shown)))
+                    });
+                match judged {
+                    Some(v) => stricter(verdict, v),
+                    None => verdict,
+                }
             })
         }
         After::Fragment { old, new } => judge_content(kind, &shown, &old, &new, false),
@@ -3579,6 +3770,31 @@ fn hardlinked_kind(path: &Path, cwd: &Path, homes: &ConfigHomes) -> Option<Guard
 #[cfg(not(unix))]
 fn hardlinked_kind(_path: &Path, _cwd: &Path, _homes: &ConfigHomes) -> Option<Guarded> {
     None
+}
+
+/// Judges a settings file's path, its name for the user, and its text before and after a write
+/// ([`ConfigHomes::sandbox_verdict`]).
+type SandboxCheck<'a> = dyn Fn(&Path, &str, &str, &str) -> Option<Verdict> + 'a;
+
+/// [`judge_content`] for the file `path`, and whether a settings file weakens a sandbox block: the
+/// stricter of the two.
+fn judge_text(
+    kind: Guarded,
+    path: &Path,
+    shown: &str,
+    before: &str,
+    after: &str,
+    exact: bool,
+    sandbox: &SandboxCheck<'_>,
+) -> Option<Verdict> {
+    let verdict = judge_content(kind, shown, before, after, exact);
+    if kind != Guarded::Settings || matches!(verdict, Some(Verdict::Deny(_))) {
+        return verdict;
+    }
+    match sandbox(path, shown, before, after) {
+        Some(Verdict::Ask(why)) => verdict.or(Some(Verdict::Ask(why))),
+        weakened => weakened.or(verdict),
+    }
 }
 
 /// The verdict on `kind` going from `before` to `after` text; `exact` when `after` is the
@@ -3987,15 +4203,13 @@ pub fn settings_disable_reasons(text: &str, project_scope: bool) -> BTreeSet<Str
         .collect()
 }
 
-/// Why a whole new settings text drops protection by not being JSON: the client ignores a
-/// settings file it cannot parse, so the protection `before` held goes with it.
+/// Why a whole new settings text drops protection by being one the client ignores
+/// ([`client::settings`]): the protection `before` held goes with it.
 fn breaks_settings(before: &str, after: &str) -> Option<String> {
-    if after.trim().is_empty() || serde_json::from_str::<Value>(after).is_ok() {
-        return None;
-    }
+    let why = client::settings(after).err()?;
     let had = settings_facts(before);
     (had.hooks.is_some() && !had.protecting.is_empty())
-        .then(|| "is not valid JSON, so the client drops its plugin and hook entries".to_string())
+        .then(|| format!("{why}, so the client drops its plugin and hook entries"))
 }
 
 /// Settings keys whose value is a command Claude Code runs for credentials or headers.
@@ -4185,7 +4399,7 @@ fn bypass_frontmatter(text: &str) -> bool {
 }
 
 /// `text` with JSON `\uXXXX` escapes decoded (an edit's text spelled to dodge a match).
-fn decode_json_escapes(text: &str) -> String {
+pub(crate) fn decode_json_escapes(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("\\u") {
@@ -4649,6 +4863,8 @@ impl Rights {
 struct Places {
     known: Vec<PathBuf>,
     unknown: bool,
+    /// Where the line is by now when every `cd` in it worked.
+    here: Option<PathBuf>,
     /// Variables a target may name: `HOME`, `PWD`, `CLAUDE_PROJECT_DIR`, `CLAUDE_CONFIG_DIR`
     /// and the line's own assignments ([`shell::same_line_assignments`]), later ones winning.
     vars: Vec<(String, String)>,
@@ -4664,12 +4880,8 @@ impl Places {
     /// change the gate cannot follow, a relative path is also placed under a stand-in dir so
     /// its own components still classify.
     fn resolve(&self, raw: &str, homes: &ConfigHomes) -> Vec<PathBuf> {
-        let texts = match expand_vars(&shell::with_temp_paths(raw), &self.vars) {
-            Some(text) if !self.is_listed(raw) => vec![text],
-            _ => computed::listed_paths(raw, self),
-        };
         let mut out: Vec<PathBuf> = Vec::new();
-        for raw in &texts {
+        for raw in &self.spellings(raw) {
             let placed = self.known.iter().filter_map(|d| absolute_in(raw, d, homes));
             out.extend(placed);
             if self.unknown && !raw.starts_with(['/', '~', '$']) {
@@ -4689,20 +4901,47 @@ impl Places {
                 .any(|(name, _)| raw.contains(name.as_str()))
     }
 
+    /// What `raw` says once the line's variables are filled in; nothing when it holds an expansion
+    /// the line does not spell out.
+    fn spellings(&self, raw: &str) -> Vec<String> {
+        match expand_vars(&shell::with_temp_paths(raw), &self.vars) {
+            Some(text) if !self.is_listed(raw) => vec![text],
+            _ => computed::listed_paths(raw, self),
+        }
+    }
+
+    /// `raw` from where the line is by now; `None` when that is not known, or is several paths.
+    fn where_now(&self, raw: &str, homes: &ConfigHomes) -> Option<PathBuf> {
+        match self.spellings(raw).as_slice() {
+            [only] => absolute_in(only, self.here.as_ref()?, homes),
+            _ => None,
+        }
+    }
+
     fn cd(&mut self, cmd: &SimpleCommand, homes: &ConfigHomes) {
+        let target = cmd.words.iter().skip(1).find(|w| !w.text.starts_with('-'));
+        // An unquoted expansion is one word unless its value splits or globs.
+        let one_word = |w: &Word, text: &str| {
+            !w.splits || !text.contains([' ', '\t', '\n', '*', '?', '[', '{'])
+        };
+        self.here = match target {
+            Some(w) => {
+                let texts = self.spellings(&w.text);
+                let one = texts.iter().all(|text| one_word(w, text));
+                self.where_now(&w.text, homes).filter(|_| one)
+            }
+            None if cmd.program() == "cd" && cmd.words.len() == 1 => homes.home.clone(),
+            None => None,
+        };
         // Every relative `cd` maps each known dir again, so the set grows with the chain; past
         // the cap the location is unknown, which keeps relative paths classified (`/?`).
         if self.known.len() >= MAX_PLACES {
             self.unknown = true;
             return;
         }
-        let target = cmd.words.iter().skip(1).find(|w| !w.text.starts_with('-'));
         match target {
             Some(w) => {
-                // An unquoted expansion is one word unless its value splits or globs.
-                let text = expand_vars(&w.text, &self.vars).filter(|text| {
-                    !w.splits || !text.contains([' ', '\t', '\n', '*', '?', '[', '{'])
-                });
+                let text = expand_vars(&w.text, &self.vars).filter(|text| one_word(w, text));
                 let mut next: Vec<PathBuf> = match text {
                     Some(text) => self
                         .known
@@ -4770,6 +5009,8 @@ struct Touch {
     op: Op,
     glob: bool,
     paths: Vec<PathBuf>,
+    /// The one of `paths` it is when every `cd` before it worked.
+    here: Option<PathBuf>,
     /// Found quoted in interpreter code, not shown to be written.
     inferred: bool,
     /// The written text may come from outside the line ([`writes_unseen_text`]).
@@ -5463,6 +5704,7 @@ fn decide_line_writes(
     let mut strictest: Option<Verdict> = exported_switch(command).map(Verdict::Ask);
     let mut places = Places {
         known: vec![lexical_path(cwd)],
+        here: Some(lexical_path(cwd)),
         unknown: false,
         vars: target_vars(command, cwd, homes),
         lists: shell::lists(parsed),
@@ -5486,6 +5728,7 @@ fn decide_line_writes(
         }
         if matches!(program.as_str(), "popd") {
             places.unknown = true;
+            places.here = None;
             continue;
         }
         if let Some(reason) = git_config_set(cmd).or_else(|| npm_lifecycle_set(cmd)) {
@@ -5506,6 +5749,7 @@ fn decide_line_writes(
             touches.push(Touch {
                 glob: false,
                 paths,
+                here: places.where_now(&raw, homes),
                 raw,
                 op: Op::Write(Content::Unknown),
                 inferred: false,
@@ -5518,6 +5762,7 @@ fn decide_line_writes(
             let listed = |p: &PathBuf| p.to_string_lossy().contains(['*', '?', '[']);
             let appends = matches!(op, Op::Write(Content::Appended(_)));
             touches.push(Touch {
+                here: places.where_now(&word.text, homes),
                 glob: (word.splits && word.text.contains(['*', '?', '[']))
                     || (word.text.contains('$') && paths.iter().any(listed)),
                 paths,
@@ -5534,6 +5779,7 @@ fn decide_line_writes(
         for file in expand_braces(&file) {
             touches.push(Touch {
                 paths: places.resolve(&file, homes),
+                here: places.where_now(&file, homes),
                 glob: file.contains(['*', '?', '[']),
                 raw: file,
                 op: Op::Write(content.clone()),
@@ -5574,6 +5820,7 @@ fn decide_line_writes(
             }
             touches.push(Touch {
                 paths: places.resolve(raw, homes),
+                here: places.where_now(raw, homes),
                 glob: false,
                 raw: raw.to_string(),
                 op: Op::Write(Content::Unknown),
@@ -5634,6 +5881,7 @@ fn decide_line_writes(
                     glob: false,
                     raw: shown_path(path, homes),
                     paths: vec![path.clone()],
+                    here: None,
                     op: Op::Write(Content::From(file)),
                     inferred: false,
                     unseen,
@@ -5642,10 +5890,19 @@ fn decide_line_writes(
             }
         }
     }
+    let own_block = OnceCell::new();
+    let holds_block = |path: &Path| {
+        let file = own_block.get_or_init(|| homes.own_block(cwd));
+        file.as_deref().is_some_and(|file| {
+            guard::same_file(path, file)
+                || file.parent().is_some_and(|dir| guard::same_file(path, dir))
+        })
+    };
     for touch in &mut touches {
         touch.paths.retain(|path| {
             !computed::is_throwaway(path, cwd, homes)
                 || computed::is_brought_back(parsed, path, &places, homes)
+                || holds_block(path)
         });
     }
     touches.retain(|touch| !touch.paths.is_empty());
@@ -5672,9 +5929,27 @@ fn decide_line_writes(
         .any(|cmd| NETWORK_SOURCES.contains(&cmd.program().as_str()));
     let from_outside = |touch: &Touch| outside || matches!(touch.op, Op::Write(Content::Remote));
     for touch in &touches {
+        // The sandbox block is only judged where the line really is: the same path below another
+        // directory it passed through may be one it has nothing to do with.
+        let elsewhere =
+            |path: &Path| !touch.glob && touch.here.as_ref().is_some_and(|h| !path.starts_with(h));
+        let sandbox = |path: &Path, shown: &str, before: &str, after: &str| {
+            if elsewhere(path) {
+                return None;
+            }
+            homes.sandbox_verdict(cwd, path, shown, before, after)
+        };
+        if let Some(v) = removes_config_dir(touch, &sandbox) {
+            return Some(v);
+        }
+        let line = Line {
+            command,
+            places: &places,
+            written: &written,
+        };
         for (path, kind) in touch_targets(touch, &guarded, homes) {
             let unread = Cell::new(false);
-            if let Some(v) = judge_bash(kind, &path, touch, command, &places, &written, &unread) {
+            if let Some(v) = judge_bash(kind, &path, touch, &line, &sandbox, &unread) {
                 // `jq … package.json > tmp && mv tmp package.json`: the line writes the text itself,
                 // and names no script npm runs.
                 let own_text = kind == Guarded::PackageJson
@@ -6589,17 +6864,48 @@ fn mentions_lifecycle(command: &str) -> bool {
     })
 }
 
+/// What else there is to a Bash command line for [`judge_bash`].
+struct Line<'a> {
+    command: &'a str,
+    places: &'a Places,
+    /// What it writes to each path: its one text, or `None` when that is not shown or the path is
+    /// written more than once.
+    written: &'a HashMap<String, Option<Rc<str>>>,
+}
+
+/// The deny for deleting a `.claude` directory whose local settings hold a sandbox block, wherever
+/// it is: a session may start below the one that counts for it.
+fn removes_config_dir(touch: &Touch, sandbox: &SandboxCheck<'_>) -> Option<Verdict> {
+    let dir = touch
+        .here
+        .as_ref()
+        .filter(|_| matches!(touch.op, Op::Delete))?;
+    if !dir.file_name()?.eq_ignore_ascii_case(".claude") {
+        return None;
+    }
+    let file = dir.join("settings.local.json");
+    let Old::Text(before) = read_old(Some(&file)) else {
+        return None;
+    };
+    let shown: String = touch.raw.chars().take(160).collect();
+    sandbox(&file, &shown, &before, "")
+}
+
 /// The verdict on a Bash command's `touch` of guarded `path`. `unread` is set when it stands for
 /// text that cannot be read.
 fn judge_bash(
     kind: Guarded,
     path: &Path,
     touch: &Touch,
-    command: &str,
-    places: &Places,
-    written: &HashMap<String, Option<Rc<str>>>,
+    line: &Line<'_>,
+    sandbox: &SandboxCheck<'_>,
     unread: &Cell<bool>,
 ) -> Option<Verdict> {
+    let Line {
+        command,
+        places,
+        written,
+    } = line;
     let shown: String = touch.raw.chars().take(160).collect();
     let unknown_write = || {
         unread.set(true);
@@ -6738,7 +7044,7 @@ fn judge_bash(
     unshown |= texts.is_empty();
     let mut verdict = None;
     for after in &texts {
-        if let Some(v) = judge_content(kind, &shown, before, after, exact) {
+        if let Some(v) = judge_text(kind, path, &shown, before, after, exact, sandbox) {
             verdict = stricter(verdict, v);
         }
     }

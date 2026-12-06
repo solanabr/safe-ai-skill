@@ -44,7 +44,8 @@
 //!
 //! Live entries are capped at [`MAX_PENDING`]; an announced entry is confirmable for
 //! [`TTL_SECS`] after its announcement, an unannounced one is dropped [`TTL_SECS`] after
-//! creation. Every read-modify-write of `pending.json` holds `pending.lock`.
+//! creation, or [`WAIT_SECS`] when a hook made it. Every read-modify-write of `pending.json` holds
+//! `pending.lock`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -60,6 +61,15 @@ pub const PENDING_FILE: &str = "pending.json";
 
 /// Seconds an announced entry stays confirmable (and an unannounced one is kept).
 pub const TTL_SECS: u64 = 600;
+
+/// Seconds an unannounced entry that a hook made is kept: the user did not run a command and may
+/// only come back later, and the code is made when it is shown.
+const WAIT_SECS: u64 = 24 * 3600;
+
+/// The payload key that says who made a request, and its value for a hook.
+pub const MADE_BY: &str = "by";
+/// See [`MADE_BY`].
+pub const A_HOOK: &str = "hook";
 
 /// Digits in a code.
 const NONCE_DIGITS: usize = 8;
@@ -382,12 +392,31 @@ pub fn pending_list(dir: &DataDir, now: u64) -> Vec<Value> {
                 "summary": e.summary,
                 "created_at": e.created_at,
                 "announced": e.announced_at.is_some(),
-                "expires_at": clock(e).saturating_add(TTL_SECS),
+                "expires_at": clock(e).saturating_add(kept_for(e)),
                 "session": e.session,
                 "how_to_confirm": how,
             })
         })
         .collect()
+}
+
+/// Drop the pending entries `drop` picks by kind and payload, announced or not: their codes no
+/// longer confirm anything. For a request that was settled another way.
+pub fn discard(dir: &DataDir, drop: &dyn Fn(PendingKind, &Value) -> bool) {
+    if dir.is_unresolved() || std::fs::symlink_metadata(dir.path.join(PENDING_FILE)).is_err() {
+        return;
+    }
+    let Ok(_lock) = FileLock::acquire(&dir.path, LOCK_FILE) else {
+        return;
+    };
+    let Loaded::Valid(mut pending) = statefile::load::<Pending>(dir, PENDING_FILE) else {
+        return;
+    };
+    let before = pending.entries.len();
+    pending.entries.retain(|e| !drop(e.kind, &e.payload));
+    if pending.entries.len() != before {
+        let _ = statefile::store(dir, PENDING_FILE, &pending);
+    }
 }
 
 /// Whether a request waits for its code, in any session.
@@ -678,9 +707,18 @@ fn clock(e: &Entry) -> u64 {
     e.announced_at.unwrap_or(e.created_at)
 }
 
-/// Older than [`TTL_SECS`] at `now`.
+/// How long an entry is kept on its [`clock`].
+fn kept_for(e: &Entry) -> u64 {
+    if e.announced_at.is_none() && e.payload[MADE_BY] == A_HOOK {
+        WAIT_SECS
+    } else {
+        TTL_SECS
+    }
+}
+
+/// Older than [`kept_for`] at `now`.
 fn is_expired(e: &Entry, now: u64) -> bool {
-    now.saturating_sub(clock(e)) > TTL_SECS
+    now.saturating_sub(clock(e)) > kept_for(e)
 }
 
 /// Confirmable at `now`: announced, not expired, not stamped in the future.
@@ -1043,6 +1081,26 @@ pub(crate) mod tests {
             confirm_from_prompt(&dir, &confirm_line(&n), now_secs()),
             None
         );
+        let _ = std::fs::remove_dir_all(&dir.path);
+    }
+
+    #[test]
+    fn a_hooks_request_waits_for_the_user_and_its_code_does_not() {
+        let dir = tmp_data("waits");
+        create_pending(
+            &dir,
+            PendingKind::Firewall,
+            "lower",
+            json!({MADE_BY: A_HOOK}),
+        )
+        .unwrap();
+        create_pending(&dir, PendingKind::Firewall, "asked", json!({})).unwrap();
+        let later = now_secs() + TTL_SECS + 2;
+        let shown = announce_pending(&dir, later);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].summary, "lower");
+        let line = confirm_line(&shown[0].code);
+        assert_eq!(confirm_from_prompt(&dir, &line, later + TTL_SECS + 2), None);
         let _ = std::fs::remove_dir_all(&dir.path);
     }
 

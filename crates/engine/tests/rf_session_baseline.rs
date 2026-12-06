@@ -41,6 +41,8 @@ impl World {
             .home(self.home.path())
             .cwd(self.proj.path())
             .env(safe_ai_skill::datadir::TEST_TRUST_ENV, "1")
+            // No sandbox block in the file these tests rewrite whole: that would take the block out.
+            .env(safe_ai_skill::firewall::sync::OPTION_ENV, "off")
             .stdin(stdin.to_string())
             .run()
     }

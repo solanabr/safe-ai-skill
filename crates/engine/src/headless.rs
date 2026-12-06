@@ -169,7 +169,11 @@ pub fn project_env_keys(dir: &std::path::Path) -> Option<Vec<String>> {
             if Some(&claude) == user.as_ref() || std::fs::symlink_metadata(&path).is_err() {
                 continue;
             }
-            let text = std::fs::read_to_string(&path).ok()?;
+            // A pipe in its place would hold the hook until Claude Code gives up on it.
+            let is_file = std::fs::metadata(&path).is_ok_and(|m| m.is_file());
+            let text = is_file
+                .then(|| std::fs::read_to_string(&path).ok())
+                .flatten()?;
             let value: serde_json::Value = serde_json::from_str(&text).ok()?;
             if let Some(env) = value.get("env").and_then(serde_json::Value::as_object) {
                 keys.extend(env.keys().cloned());

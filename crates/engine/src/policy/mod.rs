@@ -541,7 +541,7 @@ const MAX_OVERLAY_BYTES: u64 = 256 * 1024;
 
 /// The dir whose overlay applies for a session or call in `start`, inside the project at
 /// `root`: `start` itself when it holds one, else `root`.
-fn overlay_dir(start: &Path, root: &Path) -> std::path::PathBuf {
+pub(crate) fn overlay_dir(start: &Path, root: &Path) -> std::path::PathBuf {
     let start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
     let path = start.join(".safe-ai-skill").join("policy.yaml");
     if std::fs::symlink_metadata(path).is_ok() {
@@ -556,21 +556,11 @@ fn overlay_dir(start: &Path, root: &Path) -> std::path::PathBuf {
 /// instead of hanging the hook.
 fn project_overlay(dir: &Path) -> Result<Option<String>, ()> {
     use std::io::Read;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = match options.open(dir.join(".safe-ai-skill").join("policy.yaml")) {
+    let file = match tier::open_regular(&dir.join(".safe-ai-skill").join("policy.yaml")) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(()),
     };
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err(());
-    }
     let mut text = String::new();
     file.take(MAX_OVERLAY_BYTES + 1)
         .read_to_string(&mut text)

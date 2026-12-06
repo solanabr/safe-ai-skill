@@ -23,7 +23,7 @@ safe-ai-skill is a Claude Code plugin with a Rust engine. Before a tool call run
 curl -fsSL https://raw.githubusercontent.com/solanabr/safe-ai-skill/main/install.sh | sh
 ```
 
-This installs the `safe-ai-skill` CLI and, when `claude` is on your `PATH`, the Claude Code plugin that runs the hooks. Every Claude Code session is now protected, at the default `relaxed` tier, with no per-project setup. A clean session prints nothing at start, so to see it work, ask Claude to run `echo "$DEMO_API_KEY"`. It is denied, though no such variable exists: the name says that it would hold a secret. Other ways to install, and what the script does, are under [Install](#install).
+This installs the `safe-ai-skill` CLI and, when `claude` is on your `PATH`, the Claude Code plugin that runs the hooks. Every Claude Code session is now protected, at the default `relaxed` tier, with no per-project setup. A clean session starts in silence, apart from one line the first time, which offers [Claude Code's sandbox](#the-sandbox-firewall). To see the hooks work, ask Claude to run `echo "$DEMO_API_KEY"`. It is denied, though no such variable exists: the name says that it would hold a secret. Other ways to install, and what the script does, are under [Install](#install).
 
 Then try:
 
@@ -31,10 +31,10 @@ Then try:
 safe-ai-skill status                    # tier, live grants, spend caps, recent decisions
 safe-ai-skill doctor                    # check your Claude Code settings, print a denyRead snippet
 safe-ai-skill tier medium               # raise the user-scope tier for every project (--project: this repo only)
-safe-ai-skill firewall apply medium -n  # preview the sandbox block for a tier (-n: write nothing)
+safe-ai-skill firewall apply -n         # preview the sandbox settings for this project (-n: write nothing)
 ```
 
-`firewall apply <tier>` writes a safe-ai-skill-owned block of sandbox restrictions into the project's `.claude/settings.local.json` (at High also a permission deny), and it also sets the plugin tier, for every project unless you pass `--project`. Drop `-n` to write it; it takes effect at the next session. See [Settings manager](#settings-manager-firewall).
+Drop the `-n` to turn on Claude Code's sandbox for the project at your tier. A running session picks it up within seconds, and the plugin keeps it up from then on. See [The sandbox](#the-sandbox-firewall).
 
 ### What a block looks like
 
@@ -80,7 +80,7 @@ Per Claude Code's hooks documentation, the reason of a `deny` is shown to the mo
 | | [Privileged containers](docs/tiers.md#container-privilege-guard) and host mounts | Asks (denied at High) |
 | | [Process kill](docs/tiers.md#process-kill): `kill -9 -1`, `pkill -f claude`, `killall -u me` | Denied at every tier; killing one process or a worker by name is not gated |
 | **The firewall itself** | [Tamper](docs/tiers.md#tamper-settings-hooks-and-config-content): settings that turn it off (`disableAllHooks`, `bypassPermissions`, …), shell startup files, managed settings | Denied. Git hooks, `.mcp.json` servers, `package.json` lifecycle scripts and a new hook or plugin in a settings file ask |
-| | [Sandbox settings](docs/tiers.md#settings-manager) a plugin can't ship | `safe-ai-skill firewall apply` writes them |
+| | [Claude Code's sandbox](docs/tiers.md#settings-manager), whose settings a plugin can't ship | On at every tier but Off, turned on at session start; follows the tier, restores what goes missing, and an agent can't turn it down |
 | | [Session report](docs/tiers.md#session-report) | A summary at session end and a one-line recap at the next start |
 | **Supply chain** | [Skill packs](docs/tiers.md#supply-chain) in `.claude/skills` | Graded and pinned at session start; a risky pack is blocked in place, and a changed one is re-pinned at Relaxed |
 | | [New skills, MCPs and repos](#verify-skills-and-mcps-before-you-install-them) | `safe-ai-skill add` checks one before you install it |
@@ -155,6 +155,8 @@ The tier is an input to the gates: `off < relaxed < medium < high`, default `rel
 | `medium` | As Relaxed, plus any skill-pack drift denied until approved (one code covers every clean one), packs not fully scanned in time denied until scanned, project `.env` writes denied, MCP tool-name denies, force push and `gh pr merge` asks, `gh api` denied unless it only reads, and `git add` of key files denied |
 | `high` | As Medium, except that project `.env` writes are open again (the model can no longer read the file back). Project `.env` reads are denied; value-moving mainnet actions, MCP tools, force push and `gh pr merge` deny instead of ask; unreviewed-HIGH packs are denied; many other asks become denies; the engine never emits `allow` |
 
+**Switching tiers in a running session.** No restart needed. A higher tier applies at once. A lower one needs your confirmation code, then applies in the same session. Leaving High is the one exception: the file tools keep refusing reads outside the project until you restart Claude Code.
+
 The full per-gate table is in [docs/tiers.md](docs/tiers.md#behaviour-per-gate), and the gates it does not list are in [Tripwire gates by tier](docs/tiers.md#tripwire-gates-by-tier). Only a user-scope tier, written by `safe-ai-skill tier` and confirmed by you, can go below the default. A tier named by solana-ai-kit's `.claude/security.json`, a repo's `.safe-ai-skill/policy.yaml` or `SAFE_AI_SKILL_TIER` can only raise it. Without Claude Code's sandbox declared on, the label reads `relaxed (hooks only)`.
 
 ### Everyday commands
@@ -168,7 +170,7 @@ safe-ai-skill allow --scope transfer --for 30m --max-tx 1 --budget 5 [--to <addr
 safe-ai-skill revoke                     # drop every grant at once
 safe-ai-skill status                     # tier, grants, pending requests, spend, recent decisions
 safe-ai-skill doctor                     # settings check; --codex checks the Codex hooks
-safe-ai-skill firewall apply|show|check  # settings manager
+safe-ai-skill firewall apply|show|check  # Claude Code's sandbox for this project
 safe-ai-skill env keys|set|unset|init-schema   # work with .env files without printing values
 ```
 
@@ -184,9 +186,17 @@ Grant scopes are `transfer`, `swap` and `deploy`. `allow` refuses `authority` an
 
 Raw reads of the project's `.env` and `.env.*` follow the tier, so at Off, Relaxed and Medium the model sees the values. `safe-ai-skill env keys|set|unset` lets the agent work with keys and never values, and `env init-schema` writes a committed `.env.schema` it can read instead. `safe-ai-skill tier --env-read deny` denies project `.env` reads at every tier. The three ways to handle secrets are in [docs/cli.md](docs/cli.md#environment-files); the rules are in [docs/tiers.md](docs/tiers.md#project-env-files).
 
-### Settings manager (`firewall`)
+### The sandbox (`firewall`)
 
-`safe-ai-skill firewall apply|show|check` writes the sandbox block a plugin can't ship into `.claude/settings.local.json`, never writes `sandbox.enabled: false`, and leaves your own rules alone. Naming a tier also sets the plugin tier (see Quick start). Raising applies at once; lowering needs the confirmation code. Syntax and caveats (for example at High): [docs/cli.md](docs/cli.md#settings-manager) and [docs/tiers.md](docs/tiers.md#settings-manager). To force the plugin and the sandbox on for an organization, see [SECURITY.md](SECURITY.md#admin-lock-down).
+Claude Code's sandbox limits what a command can read, write and connect to once it runs, which no hook can. A plugin can't ship its settings, so safe-ai-skill writes them per project, into `.claude/settings.local.json` (kept out of your commits), and leaves your own rules there alone.
+
+- **At every tier but Off** the first session turns it on, in every project: at your tier, or at the kit's in a project that uses [solana-ai-kit](https://github.com/solanabr/ai-kit) (it has a `.claude/security.json`) when that is higher. Nothing is written where `sandbox.enabled` is false in the settings that count there, or into a settings file git tracks. "Manage Claude Code's sandbox" in `/config` set to `off` stops that first write everywhere; `on` writes also where a settings file turns the sandbox off.
+- **From then on** it follows the tier: a higher one applies at once, in the running session, and a lower one needs your confirmation code. Settings that go missing are put back, and you are told. To have it off in a project, pick No Sandbox in `/sandbox`: the plugin leaves that choice alone and says no more about it.
+- **At Relaxed most daily commands work as before in the sandbox,** in a headless run too. Installs, builds, scripts and dev servers run inside. `docker`, `git clone`, `gh`, `ssh` and others that need your logins or can't work inside run outside from the start, when nothing else is in their line; when one fails inside all the same, Claude is told that the sandbox caused it. Every host is open but those that take anybody's data and Solana's mainnet RPC hosts, so a script that sends a mainnet transaction runs outside, where the plugin's gates read it. Devnet and testnet are open; from Medium they are closed too. [The whole list, what can't work, and how to close one again](docs/tiers.md#your-commands-in-the-sandbox).
+- **On Linux and WSL2** it needs `bubblewrap` and `socat`; the session start names the install command when one is missing. At High, Claude Code doesn't start without a working sandbox. Native Windows has none.
+- **Before you uninstall the plugin,** run `safe-ai-skill firewall apply off --project` in each of these projects and confirm it: the settings stay otherwise ([why](docs/tiers.md#taking-it-back)).
+
+Naming a tier (`firewall apply high`) also sets the plugin tier, for every project unless you pass `--project`. Syntax and details: [docs/cli.md](docs/cli.md#settings-manager) and [docs/tiers.md](docs/tiers.md#settings-manager). To force the plugin and the sandbox on for an organization, see [SECURITY.md](SECURITY.md#admin-lock-down).
 
 ## Verify skills and MCPs before you install them
 
@@ -243,11 +253,11 @@ Key files are protected either way, the Solana wallet included. A project that l
 
 The kit's `stbr` marketplace installs this plugin. The kit pins a specific plugin commit (1.0.0, `2997280e`, as of kit 2.4.0), so a release here reaches kit users when the kit moves the pin. The two split the firewall by what each can enforce ([ai-kit#264](https://github.com/solanabr/ai-kit/issues/264), [ai-kit#265](https://github.com/solanabr/ai-kit/issues/265)):
 
-- **The kit owns:** the OS sandbox, permission rules, tier selection and regeneration (`/firewall`, `.claude/security.json`), and its own hooks for git, publish, fetch-and-execute and `gh`.
-- **This plugin owns:** the Solana gates (cluster, amounts, irreversible and authority actions, grants), secrets for plugin-only users, supply chain, the tier as an input, an exfil tripwire, and the tamper, git and `gh`, download-and-run, publish, env-dump, encoded-command, container, key-file and MCP tool-name gates. It carries hook-level counterparts of the kit's git, `gh`, fetch-and-execute, publish and MCP tool-name rules as defence in depth. It reads the kit's `.claude/security.json` as a raise-only tier hint, and its presence turns [the Solana rules](#the-solana-rules) on.
-- **Shared:** versioned list files in [`policy/shared/`](docs/tiers.md#shared-lists) and a conformance corpus.
+- **The kit owns:** permission rules, the project's tier (`/firewall`, `.claude/security.json`), and its own hooks for git, publish, fetch-and-execute and `gh`. Until the kit change lands it also writes sandbox settings into `.claude/settings.json`; Claude Code merges them with the ones this plugin writes.
+- **This plugin owns:** [the sandbox](#the-sandbox-firewall), the Solana gates (cluster, amounts, irreversible and authority actions, grants), secrets for plugin-only users, supply chain, the tier as an input, an exfil tripwire, and the tamper, git and `gh`, download-and-run, publish, env-dump, encoded-command, container, key-file and MCP tool-name gates. It carries hook-level counterparts of the kit's git, `gh`, fetch-and-execute, publish and MCP tool-name rules as defence in depth. The kit's `.claude/security.json` names the sandbox's tier, and can only raise the hooks' tier, and its presence turns [the Solana rules](#the-solana-rules) on.
+- **Shared:** versioned list files in [`policy/shared/`](docs/tiers.md#shared-lists), a conformance corpus, and the Solana exceptions the sandbox needs, which a kit pack can narrow ([docs/tiers.md](docs/tiers.md#settings-manager)).
 
-The kit's `/firewall` skill and this CLI's `safe-ai-skill firewall` are different things. Until the kit change lands, `/firewall` does not run `safe-ai-skill tier`; run `safe-ai-skill tier <t> --project` yourself. Both hook sets run on every Bash call.
+The kit's `/firewall` skill and this CLI's `safe-ai-skill firewall` are different things. `/firewall` sets the project's tier, and the plugin brings the sandbox in line with it in the running session. The hooks' own tier only goes up with it; to lower that, run `safe-ai-skill tier <t> --project`. Both hook sets run on every Bash call.
 
 ### Codex CLI and opencode (experimental)
 
@@ -257,7 +267,7 @@ The kit's `/firewall` skill and this CLI's `safe-ai-skill firewall` are differen
 
 safe-ai-skill protects against a careless model and prompt-injected instructions. Every gate decides from the text of a tool call, not from what the call does once it runs, so a determined or prompt-injected model can get past them. It is not a sandbox: code that runs unsandboxed as your user can rewrite the plugin's state, so the Claude Code sandbox is the hard boundary. State (grants, tier, spend ledger) is signed with a per-install key, which makes tampering evident, not impossible. Hard guards (authority changes, account closes, irreversible on-chain actions, key-material and credential-store reads) are not relaxed by any tier, grant, flag or repo policy.
 
-**Recommended setup.** A Claude Code plugin can't ship `sandbox` or `permissions` settings, so the plugin can't close the holes below by itself. Run [solana-ai-kit](https://github.com/solanabr/ai-kit) alongside it, at Relaxed or above: its OS sandbox and permission rules close most of them. Without the kit, turn on Claude Code's own sandbox with the `denyRead` and `deniedDomains` entries in [SECURITY.md](SECURITY.md#recommended-setup); `safe-ai-skill doctor` checks your settings and prints a `denyRead` snippet.
+**Recommended setup.** Hooks alone can't close the holes below; Claude Code's sandbox closes most of them. Let safe-ai-skill [turn it on](#the-sandbox-firewall), and run [solana-ai-kit](https://github.com/solanabr/ai-kit) alongside, at Relaxed or above, for its permission rules. To set the sandbox up yourself for every project instead, see [SECURITY.md](SECURITY.md#recommended-setup); `safe-ai-skill doctor` checks your settings and prints a `denyRead` snippet.
 
 ### Known holes
 
@@ -265,18 +275,18 @@ In short; the full table, with what closes each, is in [SECURITY.md](SECURITY.md
 
 - **Cross-call write-then-run:** a script written in one call and run in a later one.
 - **Encoded and indirect forms:** `base64 -d`, `$'…'`, variables, runtime-built paths, `python3 -c` one-liners. The encoded-command gate decodes literal payloads; one it can't decode asks (deny at High). A shell fed what a command substitution prints, through a pipe, a here-string or a process substitution, asks the same way, unless the substitution only prints a literal, which is read.
-- **Project `.env` values below High:** at Off, Relaxed and Medium the model can read `.env` and `.env.*`. A value it has seen can leave through channels the hooks can't fully gate (a `WebFetch` URL or MCP argument to a host the exfil list doesn't name, MCP servers, DNS). The control is the kit's sandbox `deniedDomains`, or Claude Code's sandbox; High, or `safe-ai-skill tier --env-read deny`, keeps the values out of the transcript. `.env.production` is denied from Relaxed, but not when reached through a glob, a differently named symlink or a directory Grep.
+- **Project `.env` values below High:** at Off, Relaxed and Medium the model can read `.env` and `.env.*`. A value it has seen can leave through channels the hooks can't fully gate (a `WebFetch` URL or MCP argument to a host the exfil list doesn't name, MCP servers, DNS). The control is the sandbox's `deniedDomains`; High, or `safe-ai-skill tier --env-read deny`, keeps the values out of the transcript. `.env.production` is denied from Relaxed, but not when reached through a glob, a differently named symlink or a directory Grep.
 - **Bash writes to `.env` the hooks can't follow** (a script written earlier, encoded or runtime-built commands): only the sandbox's `denyWrite` closes them.
 - **Any process running as you outside the sandbox:** test suites, `build.rs`, postinstall scripts, MCP server processes.
 - **Values already in context:** a secret that was read has reached the model provider and the transcripts; nothing recalls it.
 - **Failed tool calls are not redacted:** Claude Code gives the model their raw output and offers hooks no way to replace it.
-- **Egress:** the exfil tripwire does not stop a host that isn't on its list (a fresh tunnel domain), an IP literal that carries no secret-shaped data, redirects, DNS, `WebSearch`, a secret without a recognisable shape, a remote configured in an earlier call, or a command built at runtime. The kit's sandbox `deniedDomains`, or Claude Code's sandbox, closes what the hook can't see.
+- **Egress:** the exfil tripwire does not stop a host that isn't on its list (a fresh tunnel domain), an IP literal that carries no secret-shaped data, redirects, DNS, `WebSearch`, a secret without a recognisable shape, a remote configured in an earlier call, or a command built at runtime. The sandbox's `deniedDomains` closes what the hook can't see.
 - **Code run through an MCP executor** (for example context-mode's `ctx_execute`): shell code gets the Bash checks, but code in other languages gets only its string literals checked. Anything built at runtime gets through, as in Bash.
 - **Directory search through Bash `grep`/`rg`:** only a pattern nudge applies.
-- **Environment-dump and tamper limits:** a `/proc/<pid>/environ` path built at runtime, a secret printed by a tool other than `echo`/`printf`/`print`/`printenv`/`declare -p`, a write through an existing hard link, a base64-decoded write whose target never names a `.claude` path. A sandbox `denyWrite` on `.claude/settings*.json` is the control for tamper.
+- **Environment-dump and tamper limits:** a `/proc/<pid>/environ` path built at runtime, a secret printed by a tool other than `echo`/`printf`/`print`/`printenv`/`declare -p`, a write through an existing hard link, a base64-decoded write whose target never names a `.claude` path. The sandbox is the control for tamper: sandboxed commands can't write Claude Code's settings files.
 - **Engine crash or tampering by code running as you:** a crash never lets a tool call through (the on-chain, MCP and Skill gates block; the confidentiality gates ask, or deny in a headless run) and blocks a typed `/name` where Claude Code has the `UserPromptExpansion` hook, but output redaction and the prompt guard are skipped until it is fixed. The state's HMAC makes tampering evident, not impossible.
 
-The kit's sandbox and permission rules close most of these because they enforce file and network policy on every sandboxed process, not on command text. **Neither layer closes** values already in context, a `WebFetch` URL to a host neither list names [unverified for the kit's `deniedDomains`], DNS, MCP server processes, or commands the kit leads with `excludedCommands` (`anchor test*` and `surfpool *` run unsandboxed). Until the kit moves its plugin pin it still ships safe-ai-skill 1.0.0 ([ai-kit#264](https://github.com/solanabr/ai-kit/issues/264), [ai-kit#265](https://github.com/solanabr/ai-kit/issues/265)).
+The sandbox and the kit's permission rules close most of these because they enforce file and network policy on every sandboxed process, not on command text. **Neither layer closes** values already in context, a `WebFetch` URL to a host neither list names [unverified for `deniedDomains`], DNS, MCP server processes, or the commands that run outside the sandbox because they can't work in it (`anchor test*`, `surfpool *`, `git push` and the like, `gh pr` and the like, and at Relaxed [more](docs/tiers.md#your-commands-in-the-sandbox), `docker` and `ssh` among them). Until the kit moves its plugin pin it still ships safe-ai-skill 1.0.0 ([ai-kit#264](https://github.com/solanabr/ai-kit/issues/264), [ai-kit#265](https://github.com/solanabr/ai-kit/issues/265)).
 
 ### When the engine can't run
 

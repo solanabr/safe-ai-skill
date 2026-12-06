@@ -383,6 +383,21 @@ impl<'a> Invocation<'a> {
         }
         cmd.env_remove("ANCHOR_PROVIDER_URL");
         cmd.env_remove("SAFE_AI_SKILL_HOME");
+        // They move a tool's folder out of the fake home, where a session start makes it (CI sets some).
+        for var in [
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "GOPATH",
+            "BUN_INSTALL",
+            "PNPM_HOME",
+            "YARN_GLOBAL_FOLDER",
+            "npm_config_cache",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+        ] {
+            cmd.env_remove(var);
+        }
         cmd.env_remove(SOLANA_ENV);
         // The CLI resolves the hooks' data dir from these and HOME: never the real one.
         cmd.env_remove("CLAUDE_PLUGIN_DATA");

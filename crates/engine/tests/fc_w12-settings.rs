@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 
 use common::TempDir;
 use safe_ai_skill::datadir::DataDir;
-use safe_ai_skill::firewall::{self, json, rules, Command, Ctx, Outcome, RECORD_FILE};
+use safe_ai_skill::firewall::{
+    self, asked::Asked, domain, json, rules, sync, Command, Ctx, Outcome,
+};
 use safe_ai_skill::policy::tier::Tier;
-use safe_ai_skill::statefile;
+use safe_ai_skill::{sandbox, statefile};
 use serde_json::Value;
 
 struct Env {
@@ -53,6 +55,12 @@ impl Env {
         self.project.join(".claude/settings.local.json")
     }
 
+    /// The state file with this project's record.
+    fn record_file(&self) -> String {
+        let key = self.project.join(".claude").join("settings.local.json");
+        firewall::record_file(&key.to_string_lossy())
+    }
+
     fn text(&self) -> String {
         std::fs::read_to_string(self.settings()).unwrap_or_default()
     }
@@ -71,6 +79,25 @@ impl Env {
             &self.ctx(effective),
         )
     }
+}
+
+/// What the hooks do at the next session start in a project without the kit.
+fn next_session(ctx: Ctx<'_>) -> sync::Outcome {
+    sync::run(&sync::Input {
+        asked: Asked {
+            user: Some(ctx.effective),
+            ..Asked::default()
+        },
+        ctx,
+        option: sync::SandboxOption::Ask,
+        event: sync::Event::Resumed,
+        session: None,
+        sandbox_os: true,
+        missing: None,
+        declared: sandbox::Declared::Unset,
+        interactive: &|| true,
+        loss: None,
+    })
 }
 
 fn ok(o: Outcome) -> Value {
@@ -109,15 +136,29 @@ fn apply_relaxed_writes_sandbox_block() {
     );
     let deny_read = strings(&d, "sandbox.filesystem.denyRead");
     assert!(deny_read.contains(&"~/.ssh".to_string()));
-    assert!(!deny_read.contains(&"~/.npmrc".to_string()));
-    assert!(!deny_read.iter().any(|g| g.starts_with("~/.config/solana")));
+    // Every host is open at Relaxed, so the logins and the default wallet are closed there as well.
+    assert!(deny_read.contains(&"~/.npmrc".to_string()));
+    assert!(!deny_read.contains(&"~/.claude/history.jsonl".to_string()));
+    let wallet = deny_read
+        .iter()
+        .filter(|g| g.starts_with("~/.config/solana"));
+    assert_eq!(wallet.collect::<Vec<_>>(), ["~/.config/solana/id.json"]);
+    assert_eq!(
+        strings(&d, "sandbox.network.allowedDomains")
+            .first()
+            .map(String::as_str),
+        Some(rules::ALL_HOSTS)
+    );
     assert!(strings(&d, "sandbox.network.deniedDomains").contains(&"webhook.site".to_string()));
     assert!(!strings(&d, "sandbox.network.deniedDomains").contains(&"api.telegram.org".into()));
-    assert_eq!(
-        strings(&d, "sandbox.excludedCommands"),
-        rules::EXCLUDED_COMMANDS
-    );
-    assert!(strings(&d, "sandbox.filesystem.allowWrite").contains(&"~/.cargo".to_string()));
+    let mut excluded = rules::EXCLUDED_COMMANDS.to_vec();
+    let daily = rules::excluded_at_relaxed();
+    excluded.extend(daily.iter().map(String::as_str));
+    let solana = domain::builtin();
+    excluded.extend(solana.exclude_commands_at(Tier::Relaxed));
+    excluded.extend(solana.exclude_at_relaxed.iter().map(String::as_str));
+    assert_eq!(strings(&d, "sandbox.excludedCommands"), excluded);
+    assert!(strings(&d, "sandbox.filesystem.allowWrite").contains(&"~/.rustup".to_string()));
     assert!(strings(&d, "sandbox.filesystem.denyWrite").contains(&"~/.zshrc".to_string()));
 }
 
@@ -219,10 +260,10 @@ fn lowering_is_parked_and_writes_nothing() {
     let fresh = Env::new("lower-fresh");
     ok(fresh.apply(None, Tier::Relaxed));
     // The block names each project's root, so compare with the roots masked (as the JSON
-    // text spells them: a Windows `\` is written `\\`).
-    let masked = |env: &Env| {
+    // text spells them: a Windows `\` is written `\\`). Settings that came later stand further down.
+    let masked = |env: &Env| -> Value {
         let root = Value::String(env.project.to_string_lossy().into_owned()).to_string();
-        env.text().replace(&root, "\"<root>\"")
+        serde_json::from_str(&env.text().replace(root.trim_matches('"'), "<root>")).unwrap()
     };
     assert_eq!(masked(&e), masked(&fresh));
     let choice = safe_ai_skill::tierstate::user_choice(&e.data, &e.project);
@@ -233,12 +274,12 @@ fn lowering_is_parked_and_writes_nothing() {
 fn tampered_or_deleted_record_fails_closed() {
     let e = Env::new("tamper");
     ok(e.apply(None, Tier::Relaxed));
-    std::fs::remove_file(e.data.path.join(RECORD_FILE)).unwrap();
+    std::fs::remove_file(e.data.path.join(e.record_file())).unwrap();
     assert!(
         matches!(e.apply(None, Tier::Relaxed), Outcome::Park { .. }),
         "a deleted record counts as High"
     );
-    std::fs::write(e.data.path.join(RECORD_FILE), "{\"v\":1}").unwrap();
+    std::fs::write(e.data.path.join(e.record_file()), "{\"v\":1}").unwrap();
     assert!(matches!(e.apply(None, Tier::Medium), Outcome::Park { .. }));
     assert_eq!(ok(e.apply(None, Tier::High))["status"], "applied");
 }
@@ -267,9 +308,13 @@ fn live_file_sets_the_floor_without_a_record() {
         &ctx,
     );
     assert!(matches!(o, Outcome::Park { .. }), "{o:?}");
-    let doc = json::parse("{\"sandbox\":{\"enabled\":true}}").unwrap();
-    assert_eq!(firewall::inferred_tier(&doc), Some(Tier::Relaxed));
-    assert_eq!(firewall::inferred_tier(&json::Json::Obj(vec![])), None);
+    // A few settings of one's own are no block, so there is nothing to lower.
+    let e = Env::new("byhand");
+    let own = r#"{"permissions":{"blockReadsOutsideWorkingDirectories":true},"sandbox":{"enabled":true,"filesystem":{"denyRead":["~/","~/.npmrc"]}}}"#;
+    write(&e.settings(), own);
+    assert_eq!(ok(e.apply(None, Tier::Relaxed))["status"], "applied");
+    let reads = strings(&e.doc(), "sandbox.filesystem.denyRead");
+    assert_eq!(reads[..2], ["~/", "~/.npmrc"], "and they stay");
 }
 
 #[test]
@@ -325,7 +370,7 @@ fn dry_run_writes_nothing() {
     assert_eq!(v["status"], "dry-run");
     assert_eq!(v["needs_confirmation"], false);
     assert!(!e.settings().exists());
-    assert!(!statefile::was_stored(&e.data, RECORD_FILE));
+    assert!(!statefile::was_stored(&e.data, &e.record_file()));
 }
 
 #[cfg(unix)]
@@ -361,11 +406,9 @@ fn duplicated_keys_are_refused_and_reported() {
     assert!(err.contains("settings.local.json"), "{err}");
     assert_eq!(e.text(), text, "the file is left as it is");
     assert!(matches!(
-        statefile::load::<firewall::RecordFile>(&e.data, RECORD_FILE),
+        statefile::load::<firewall::RecordFile>(&e.data, &e.record_file()),
         statefile::Loaded::Missing
     ));
-    // What Claude Code reads (the last occurrence) is what the floor sees.
-    assert_eq!(firewall::inferred_tier(&e.doc()), None);
 
     // Applied first, then duplicated by hand: check reports it.
     let d = Env::new("dupkeys-after");
@@ -440,7 +483,7 @@ fn project_root_is_written_absolute_from_a_subdirectory_at_high() {
     let text = e.text().replace(&format!("        \"{root}\",\n"), "");
     assert!(!text.contains(&format!("\"{root}\"")), "{text}");
     std::fs::write(e.settings(), &text).unwrap();
-    let mut file: firewall::RecordFile = match statefile::load(&e.data, RECORD_FILE) {
+    let mut file: firewall::RecordFile = match statefile::load(&e.data, &e.record_file()) {
         statefile::Loaded::Valid(f) => f,
         _ => panic!(),
     };
@@ -450,8 +493,8 @@ fn project_root_is_written_absolute_from_a_subdirectory_at_high() {
             v.retain(|x| *x != root);
         }
     }
-    statefile::store(&e.data, RECORD_FILE, &file).unwrap();
-    assert!(firewall::session_resync(&ctx).is_some());
+    statefile::store(&e.data, &e.record_file(), &file).unwrap();
+    assert_eq!(next_session(ctx.clone()).applied, Some(Tier::High));
     let d = e.doc();
     for list in [
         "sandbox.filesystem.allowWrite",
@@ -495,7 +538,7 @@ fn repo_git_dir_is_written_absolute_from_a_subdirectory() {
     let mut text = e.text().replace(&format!("\"{abs}\""), "\".git\"");
     assert!(text.contains("\".git\""));
     std::fs::write(e.settings(), &text).unwrap();
-    let mut file: firewall::RecordFile = match statefile::load(&e.data, RECORD_FILE) {
+    let mut file: firewall::RecordFile = match statefile::load(&e.data, &e.record_file()) {
         statefile::Loaded::Valid(f) => f,
         _ => panic!(),
     };
@@ -509,8 +552,8 @@ fn repo_git_dir_is_written_absolute_from_a_subdirectory() {
             }
         }
     }
-    statefile::store(&e.data, RECORD_FILE, &file).unwrap();
-    assert!(firewall::session_resync(&ctx).is_some());
+    statefile::store(&e.data, &e.record_file(), &file).unwrap();
+    assert_eq!(next_session(ctx.clone()).applied, Some(Tier::Relaxed));
     text = e.text();
     let w = strings(&e.doc(), "sandbox.filesystem.allowWrite");
     assert!(w.contains(&abs), "{text}");
@@ -569,29 +612,34 @@ fn check_and_show_report_drift() {
 }
 
 #[test]
-fn session_resync_reapplies_an_older_rule_set_and_never_lowers() {
+fn the_next_session_brings_an_older_rule_set_up_to_date_and_never_lowers() {
     let e = Env::new("resync");
     ok(e.apply(None, Tier::High));
-    let mut file: firewall::RecordFile = match statefile::load(&e.data, RECORD_FILE) {
+    let mut file: firewall::RecordFile = match statefile::load(&e.data, &e.record_file()) {
         statefile::Loaded::Valid(f) => f,
         _ => panic!(),
     };
     for rec in file.targets.values_mut() {
         rec.rule_set_version = 0;
     }
-    statefile::store(&e.data, RECORD_FILE, &file).unwrap();
+    statefile::store(&e.data, &e.record_file(), &file).unwrap();
     assert!(firewall::session_note(&e.ctx(Tier::High))
         .unwrap()
         .contains("rule set 0"));
     let before = e.text();
-    let note = firewall::session_resync(&e.ctx(Tier::Relaxed)).unwrap();
-    assert!(note.contains("tier high"), "{note}");
+    let out = next_session(e.ctx(Tier::Relaxed));
     assert_eq!(e.text(), before, "same rules, same bytes");
-    assert!(firewall::session_resync(&e.ctx(Tier::Relaxed)).is_none());
+    assert_eq!((out.applied, out.lowering), (None, None));
+    let check = firewall::check(&e.ctx(Tier::High));
+    assert!(check.drift.is_empty(), "{check:?}");
+    assert_eq!(check.enforced.map(|r| r.tier), Some(Tier::High));
     // Raised declared tier is caught up.
     let m = Env::new("resync-raise");
     ok(m.apply(None, Tier::Relaxed));
-    assert!(firewall::session_resync(&m.ctx(Tier::Medium)).is_some());
+    assert_eq!(
+        next_session(m.ctx(Tier::Medium)).applied,
+        Some(Tier::Medium)
+    );
     assert!(strings(&m.doc(), "sandbox.filesystem.denyRead").contains(&"~/.npmrc".to_string()));
 }
 
@@ -664,5 +712,5 @@ fn the_solana_carve_outs_come_and_go_with_the_switch() {
     apply(false);
     assert!(!has("sandbox.excludedCommands", "anchor test*"));
     assert!(!has("sandbox.filesystem.allowWrite", "~/.config/solana"));
-    assert!(has("sandbox.filesystem.allowWrite", "~/.cargo"));
+    assert!(has("sandbox.excludedCommands", "git push *"));
 }

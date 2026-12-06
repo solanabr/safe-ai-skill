@@ -582,10 +582,10 @@ fn a_blocked_settings_change_is_told_at_the_next_prompt() {
     assert_eq!(output(&run)["decision"], "block", "{}", run.stdout);
     let msg = world.prompt("s1").expect("told at the next prompt");
     assert!(
-        msg.starts_with("safe-ai-skill blocked a settings change to `"),
+        msg.starts_with("safe-ai-skill kept a settings change out of this session: `"),
         "{msg}"
     );
-    assert!(msg.contains("which turns off protection"), "{msg}");
+    assert!(msg.contains("sets `disableAllHooks`"), "{msg}");
     assert_eq!(world.prompt("s1"), None);
 }
 
