@@ -18,6 +18,8 @@
 //!   at all: there it must not start without one (user decision 2026-12-02).
 //! - `deniedDomains` comes from the shared `policy/shared/exfil-hosts.list` (seeded from the
 //!   kit's `DOMAINS_*` groups, l.1638–1696) through [`crate::lists::exfil_hosts`].
+//! - At Relaxed every other host is open ([`ALL_HOSTS`]), and the host credentials that the shared
+//!   `credentials.list` closes from Medium are closed there too ([`closed_reads`]).
 
 use std::path::Path;
 
@@ -38,7 +40,9 @@ use crate::policy::tier::Tier;
 ///   ([`NODE_PROXY`]), on Linux and WSL2 cargo and git find nothing in their way ([`SB_CARGO_PARTS`],
 ///   `PROTECTED`), on a Mac programs see file changes ([`FILE_WATCHER`]), and at Relaxed daily commands that
 ///   can't work inside are let out or helped ([`excluded_at_relaxed`], [`OPEN_HOSTS`], [`OPENING_SCALARS`]).
-pub const RULE_SET_VERSION: u32 = 3;
+/// - 4: at Relaxed every host is open but the denied ones ([`ALL_HOSTS`]), and the logins of git, npm, cargo, `gh`,
+///   docker, kubectl and the cloud CLIs are closed as from Medium ([`closed_reads`]).
+pub const RULE_SET_VERSION: u32 = 4;
 
 /// Entries an earlier rule set wrote that no tier writes now, per list: still owned, so a
 /// record naming one removes it on the next apply. A Mac still has [`SB_CARGO`].
@@ -164,7 +168,12 @@ pub fn excluded_at_relaxed() -> Vec<String> {
 /// with the old page or does not start, and `--watch` sees nothing. It gives names of files, not what is in them.
 pub const FILE_WATCHER: &str = "com.apple.FSEvents";
 
-/// The hosts a command reaches at Relaxed without a question, which nobody could answer in a headless run:
+/// Every host, at Relaxed. Without it a host nobody named asks, and is refused in auto mode and where nobody can
+/// answer. Claude Code (2.1.330) takes it from `allowedDomains` in the local settings file and still refuses the hosts
+/// of `deniedDomains`: those that take anybody's data, and Solana's RPC hosts.
+pub const ALL_HOSTS: &str = "*";
+
+/// The hosts a command reaches at Relaxed by name as well, should a Claude Code take [`ALL_HOSTS`] no more:
 /// - what an install of packages talks to, downloads included: npm, Yarn, PyPI, crates.io and Go's modules;
 /// - Google's fonts, which the build of a new Next.js project loads;
 /// - the components of shadcn/ui;
@@ -225,8 +234,8 @@ pub const SB_HOST_CREDENTIALS: &[&str] = &[
     "~/.gem/credentials",
 ];
 
-/// The logins of the cloud and infrastructure CLIs, closed from Medium on as the shared list has it. At
-/// Relaxed there is no rule about them, so a folder the user opens for writing is open.
+/// The logins of the cloud and infrastructure CLIs. The shared list closes them from Medium on, this block at every
+/// tier, as [`SB_HOST_CREDENTIALS`].
 pub const SB_CLOUD_LOGINS: &[&str] = &[
     "~/.azure",
     "~/.config/doctl",
@@ -596,21 +605,14 @@ pub fn protected_reads() -> impl Iterator<Item = &'static str> {
     .copied()
 }
 
-/// The credential stores of [`protected_reads`] that `tier` closes to sandboxed reads: all of them from
-/// Medium on, and at Relaxed all but the host credentials and the cloud CLIs' logins.
+/// The credential stores of [`protected_reads`] that `tier` closes to sandboxed reads: all of them at every tier
+/// with a sandbox. The shared list closes the host credentials from Medium; Relaxed opens every host
+/// ([`ALL_HOSTS`]), so what is read inside could go anywhere.
 pub fn closed_reads(tier: Tier) -> Vec<&'static str> {
-    let lists: &[&[&'static str]] = match tier {
-        Tier::Off => &[],
-        Tier::Relaxed => &[SB_CREDENTIALS, SB_BROWSER_STORES, SB_HISTORY],
-        Tier::Medium | Tier::High => &[
-            SB_CREDENTIALS,
-            SB_HOST_CREDENTIALS,
-            SB_CLOUD_LOGINS,
-            SB_BROWSER_STORES,
-            SB_HISTORY,
-        ],
-    };
-    lists.iter().flat_map(|list| list.iter().copied()).collect()
+    match tier {
+        Tier::Off => Vec::new(),
+        Tier::Relaxed | Tier::Medium | Tier::High => protected_reads().collect(),
+    }
 }
 
 /// The index of `path` in [`LISTS`] (and so in [`Block::lists`]).
@@ -654,6 +656,7 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
     if relaxed {
         push_all(&mut lists[i].1, &excluded_at_relaxed());
         let j = idx("sandbox.network.allowedDomains");
+        push_all(&mut lists[j].1, &[ALL_HOSTS]);
         push_all(&mut lists[j].1, OPEN_HOSTS);
         push_all(&mut lists[j].1, &domain.allow_domains);
     }
@@ -677,9 +680,7 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
     let i = idx("sandbox.filesystem.denyWrite");
     push_all(&mut lists[i].1, &protected_paths().collect::<Vec<_>>());
     push_all(&mut lists[i].1, SB_PNPM_CLOSED);
-    if medium_up {
-        push_all(&mut lists[i].1, SB_CLOUD_LOGINS);
-    }
+    push_all(&mut lists[i].1, SB_CLOUD_LOGINS);
     push_all(&mut lists[i].1, &domain.deny_write_at(tier));
     if machine.sandbox_os && !machine.macos {
         let in_place = folders_in_place(machine.project_root.as_deref());
@@ -704,9 +705,9 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
     push_all(&mut lists[i].1, SB_CREDENTIALS);
     push_all(&mut lists[i].1, SB_BROWSER_STORES);
     push_all(&mut lists[i].1, SB_HISTORY);
+    push_all(&mut lists[i].1, SB_HOST_CREDENTIALS);
+    push_all(&mut lists[i].1, SB_CLOUD_LOGINS);
     if medium_up {
-        push_all(&mut lists[i].1, SB_HOST_CREDENTIALS);
-        push_all(&mut lists[i].1, SB_CLOUD_LOGINS);
         push_all(&mut lists[i].1, MEDIUM_DENY_READ_EXTRA);
     }
     push_all(&mut lists[i].1, &domain.deny_read_at(tier));
@@ -810,12 +811,19 @@ mod tests {
         assert!(!md
             .list("sandbox.filesystem.denyRead")
             .contains(&"~/".to_string()));
-        assert!(md
-            .list("sandbox.filesystem.denyRead")
-            .contains(&"~/.npmrc".to_string()));
+        for b in [&r, &md, &h] {
+            for login in ["~/.npmrc", "~/.config/gh/hosts.yml", "~/.config/gcloud"] {
+                assert!(b
+                    .list("sandbox.filesystem.denyRead")
+                    .contains(&login.to_string()));
+                assert!(b
+                    .list("sandbox.filesystem.denyWrite")
+                    .contains(&login.to_string()));
+            }
+        }
         assert!(!r
             .list("sandbox.filesystem.denyRead")
-            .contains(&"~/.npmrc".to_string()));
+            .contains(&"~/.claude/history.jsonl".to_string()));
         assert!(h
             .scalars
             .contains(&"permissions.blockReadsOutsideWorkingDirectories"));
@@ -834,14 +842,14 @@ mod tests {
         }
     }
 
-    /// The shared list names the lowest tier whose sandbox keeps commands from each store.
+    /// The shared list names the lowest tier whose sandbox keeps commands from each store. Relaxed keeps them from
+    /// the logins that the list closes from Medium as well: with every host open, a login read inside could go anywhere.
     #[test]
     fn the_shared_credential_stores_are_closed_from_their_tier_on() {
         let mut checked = 0;
         for store in crate::lists::credentials().unwrap() {
             let from = match store.sb {
-                SbTier::Relaxed => Tier::Relaxed,
-                SbTier::Medium => Tier::Medium,
+                SbTier::Relaxed | SbTier::Medium => Tier::Relaxed,
                 SbTier::High => Tier::High,
                 SbTier::Never => continue,
             };
@@ -1151,6 +1159,11 @@ mod tests {
             ] {
                 assert!(!has(COMMANDS, command), "{command}");
             }
+            // Every host, and by name what installs need, should a Claude Code take the first one no more.
+            assert_eq!(
+                relaxed.list(HOSTS).first().map(String::as_str),
+                Some(ALL_HOSTS)
+            );
             for host in [
                 "registry.npmjs.org",
                 "pypi.org",
@@ -1171,6 +1184,8 @@ mod tests {
                 for host in ["api.devnet.solana.com", "api.mainnet-beta.solana.com"] {
                     assert!(denied.iter().any(|h| h == host), "{host} at {tier:?}");
                 }
+                // Claude Code refuses a denied host also where every host is open.
+                assert!(denied.iter().any(|h| h == D[0]), "{tier:?}");
             }
             let trust = "sandbox.enableWeakerNetworkIsolation";
             assert_eq!(relaxed.scalars.contains(&trust), macos);

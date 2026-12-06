@@ -415,6 +415,13 @@ fn begin(
                 .iter()
                 .any(|(_, what)| guard::lets_out(what));
             let file = t.settings.display();
+            let hosts = match tier {
+                Tier::Relaxed => {
+                    "can't read your keys and logins, and reach any host but those that take \
+                     anybody's data"
+                }
+                _ => "and a host it doesn't know asks first",
+            };
             let tier = tier.label();
             let enabled = p.merged.doc.at("sandbox.enabled") == Some(&Json::Bool(true));
             // What is in the way otherwise was there before; a line below names it.
@@ -428,7 +435,7 @@ fn begin(
             };
             out.notes.push(said(&format!(
                 "{what}. Commands in the sandbox write only in the project and your tools' folders, \
-                 and a host it doesn't know asks first. To have it off here, pick No Sandbox in /sandbox"
+                 {hosts}. To have it off here, pick No Sandbox in /sandbox"
             )));
             out.notes.extend(p.warnings.iter().map(|w| said(w)));
             out.notes

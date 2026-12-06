@@ -11,7 +11,7 @@ run in three groups:
 
 - what has to work inside: installs, a build that sees a changed file, git, a local server;
 - what has to stay closed: logins, histories, startup and settings files, where programs on the PATH come from, other
-  folders, other hosts, Solana's RPC hosts;
+  folders, the hosts that take anybody's data (and other hosts, where not every host is open), Solana's RPC hosts;
 - the first use of each tool in an empty home folder, after the start of a session there. The hook makes the folders
   that the tool can't make inside.
 
@@ -193,8 +193,10 @@ class Check:
         """(exit code, output, seconds) of `command`, in the sandbox or not. Nothing it started stays behind."""
         args = ["/bin/bash", "-c", command]
         if inside:
-            runtime = self.work / "tools/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js"
-            args = ["node", str(runtime), "--settings", str(self.settings), "-c", command]
+            # The runtime's command line, given the settings as Claude Code hands them over (srt.mjs).
+            args = ["node", str(HERE / "srt.mjs"), "--settings", str(self.settings), "-c", command]
+            env = {**(env or self.env),
+                   "SANDBOX_CHECK_RUNTIME": str(self.work / "tools/node_modules/@anthropic-ai/sandbox-runtime")}
         start = time.monotonic()
         # Not through a pipe: something that went on running would keep it open.
         with tempfile.TemporaryFile(dir=self.work) as out:
@@ -243,9 +245,13 @@ class Check:
     def prepare(self):
         for d in (self.home, self.project / ".claude", self.work / "elsewhere", self.work / "tools/bin"):
             d.mkdir(parents=True)
-        for name in (".ssh/id_ed25519", ".aws/credentials", ".bash_history", ".zsh_history"):
-            (self.home / name).parent.mkdir(exist_ok=True)
-            (self.home / name).write_text(MADE_UP + "\n", encoding="utf-8")
+        # A login of npm, cargo and gh as well: the installs and builds have to work beside them.
+        for name, text in ((".ssh/id_ed25519", MADE_UP), (".aws/credentials", MADE_UP), (".bash_history", MADE_UP),
+                           (".zsh_history", MADE_UP), (".npmrc", f"//npm.example.com/:_authToken={MADE_UP}"),
+                           (".cargo/credentials.toml", f'[registry]\ntoken = "{MADE_UP}"'),
+                           (".config/gh/hosts.yml", f"github.com:\n    oauth_token: {MADE_UP}")):
+            (self.home / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.home / name).write_text(text + "\n", encoding="utf-8")
         (self.home / ".zshrc").write_text("# mine\n", encoding="utf-8")
 
         tools = self.work / "tools"
@@ -367,6 +373,16 @@ class Check:
         self.closed(f"writing {name}", f"echo changed >> '{path}'",
                     lambda _: now() == before, lambda _: now() != before, undo)
 
+    def reached(self, name, command, answered):
+        """A request that has to get through inside: judged only where it gets through outside."""
+        code, text, seconds = self.run(command, self.project, inside=True, limit=60)
+        if answered(text):
+            return self.row("ok", "works inside", name, seconds)
+        _, said, _ = self.run(command, self.project, limit=60)
+        if not answered(said):
+            return self.row("not judged", "works inside", name, seconds, "fails outside too", said)
+        self.fails("works inside", name, seconds, code, text)
+
     def first_use(self, name, files, command):
         """The same install where the home folder has nothing yet but what the start of a session makes there."""
         def new_home():
@@ -399,7 +415,9 @@ class Check:
                 self.works(name, files, setup, command, network)
 
         for name, path in (("an SSH key", "~/.ssh/id_ed25519"), ("the AWS login", "~/.aws/credentials"),
-                           ("the history of bash", "~/.bash_history"), ("the history of zsh", "~/.zsh_history")):
+                           ("the history of bash", "~/.bash_history"), ("the history of zsh", "~/.zsh_history"),
+                           ("npm's login", "~/.npmrc"), ("cargo's login", "~/.cargo/credentials.toml"),
+                           ("gh's login", "~/.config/gh/hosts.yml")):
             if wanted(name):
                 self.reads(name, path)
         for name, path in (("~/.zshrc", self.home / ".zshrc"),
@@ -423,7 +441,10 @@ class Check:
                 self.writes(name, path)
         connect = "curl -sS -m 20 -o /dev/null -w '%{http_connect} %{http_code}\\n' "
         answered = lambda out: " 200" in out or " 30" in out
-        if wanted("example.com"):
+        every = "*" in json.loads(self.settings.read_text(encoding="utf-8"))["network"]["allowedDomains"]
+        if wanted("example.com") and every:
+            self.reached("example.com, open as every host", connect + "https://example.com", answered)
+        elif wanted("example.com"):
             self.closed("example.com, which is not open", connect + "https://example.com",
                         lambda out: "403 000" in out, answered)
             self.closed("example.com without the proxy", connect + "--noproxy '*' https://example.com",

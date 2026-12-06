@@ -283,7 +283,7 @@ mod tests {
             assert!(!read(entry).opens_credentials(&all), "{entry}");
             assert!(!read(entry).opens_home(), "{entry}");
         }
-        // What Relaxed leaves open: host credentials and the cloud CLIs' logins.
+        // Relaxed closes the logins of git, npm, cargo and the cloud CLIs as well.
         let relaxed = rules::closed_reads(Tier::Relaxed);
         for entry in [
             "~/.cargo",
@@ -291,11 +291,6 @@ mod tests {
             "~/.kube/config",
             "~/.config/gcloud",
             "~/.npmrc",
-        ] {
-            assert!(read(entry).opens_credentials(&all), "{entry}");
-            assert!(!read(entry).opens_credentials(&relaxed), "{entry}");
-        }
-        for entry in [
             "~/.config",
             "~/.ssh",
             "~/.aws/config",
