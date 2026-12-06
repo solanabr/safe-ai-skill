@@ -99,9 +99,17 @@ pub const TEST_VECTORS: [&str; 24] = [
     "void come effort suffer camp survey warrior heavy shoot primary clutch crush open amazing screen patrol group space point ten exist slush involve unfold",
 ];
 
+/// The default mnemonics of local dev chains, printed in their docs and on every start:
+/// Hardhat and Foundry's Anvil (`test … junk`) and Truffle Develop (`candy maple …`). Public test
+/// data, like [`TEST_VECTORS`].
+pub const DEV_MNEMONICS: [&str; 2] = [
+    "test test test test test test test test test test test junk",
+    "candy maple cake sugar pudding cream honey rich smooth crumble sweet treat",
+];
+
 /// Whether the letter tokens of `text`, lowercased and joined by single spaces, are exactly
-/// one of [`TEST_VECTORS`].
-pub fn is_test_vector(text: &str) -> bool {
+/// one of the published mnemonics: [`TEST_VECTORS`] or [`DEV_MNEMONICS`].
+pub fn is_published_mnemonic(text: &str) -> bool {
     let mut normal = String::with_capacity(text.len());
     for word in text
         .split(|c: char| !c.is_ascii_alphabetic())
@@ -112,7 +120,7 @@ pub fn is_test_vector(text: &str) -> bool {
         }
         normal.push_str(&word.to_ascii_lowercase());
     }
-    TEST_VECTORS.contains(&normal.as_str())
+    TEST_VECTORS.contains(&normal.as_str()) || DEV_MNEMONICS.contains(&normal.as_str())
 }
 
 #[cfg(test)]
@@ -226,18 +234,29 @@ mod tests {
     }
 
     #[test]
-    fn is_test_vector_normalizes_but_matches_exactly() {
-        assert!(is_test_vector(
+    fn dev_mnemonics_are_valid_phrases() {
+        for phrase in DEV_MNEMONICS {
+            assert!(checksum_ok(&indices(phrase)), "{phrase}");
+            assert!(is_published_mnemonic(&phrase.to_uppercase()), "{phrase}");
+        }
+        assert!(!is_published_mnemonic(
+            "test test test test test test test test test test test test"
+        ));
+    }
+
+    #[test]
+    fn published_mnemonics_normalize_but_match_exactly() {
+        assert!(is_published_mnemonic(
             "Legal, winner \"thank\" year wave sausage worth useful legal winner thank yellow"
         ));
-        assert!(is_test_vector("1. scheme 2. spot 3. photo 4. card 5. baby 6. mountain 7. device 8. kick 9. cradle 10. pact 11. join 12. borrow"));
-        assert!(!is_test_vector(
+        assert!(is_published_mnemonic("1. scheme 2. spot 3. photo 4. card 5. baby 6. mountain 7. device 8. kick 9. cradle 10. pact 11. join 12. borrow"));
+        assert!(!is_published_mnemonic(
             "legal winner thank year wave sausage worth useful legal winner thank"
         ));
-        assert!(!is_test_vector(
+        assert!(!is_published_mnemonic(
             "my legal winner thank year wave sausage worth useful legal winner thank yellow"
         ));
-        assert!(!is_test_vector(
+        assert!(!is_published_mnemonic(
             "session twin stem shop glass chat dune switch upset such noble wave"
         ));
     }

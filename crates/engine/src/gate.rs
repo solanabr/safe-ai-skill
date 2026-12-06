@@ -72,6 +72,9 @@ pub struct GateMeta {
     pub destination: Option<String>,
     /// When `true`, this action is a hard guard and MUST NOT be relaxed by any profile or grant.
     pub hard_guard: bool,
+    /// An escape let this ask through a headless run ([`crate::headless`]): SOL it moves is
+    /// debited as an allowed transfer is ([`crate::spend::debit_escaped`]).
+    pub escaped: bool,
 }
 
 impl GateMeta {
@@ -84,6 +87,7 @@ impl GateMeta {
             program: None,
             destination: None,
             hard_guard,
+            escaped: false,
         }
     }
 

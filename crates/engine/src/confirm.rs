@@ -13,7 +13,9 @@
 //! entry announced, and returns the code for the hook's `systemMessage` — never
 //! `additionalContext`, which the model reads. Each entry is announced once. PostToolUse hooks
 //! run before the model gets the tool result, so the announcement normally happens before
-//! the agent can act again.
+//! the agent can act again. A `systemMessage` with codes lists them all first and stays within
+//! [`MAX_CODE_MESSAGE_BYTES`], shortening long details instead ([`announcement_message`],
+//! [`announcement_first`]).
 //!
 //! Each entry belongs to one Claude Code session (`session_id`): the session whose Bash tool
 //! created it (`CLAUDE_CODE_SESSION_ID`), else the first interactive session that announces it.
@@ -67,6 +69,19 @@ pub const MAX_PENDING: usize = 32;
 
 /// Wrong codes tolerated before every pending entry is cancelled.
 pub const MAX_FAILURES: u32 = 3;
+
+/// Most bytes in a hook `systemMessage` that carries a code.
+///
+/// Claude Code writes a hook message longer than 10,000 characters to a file in its projects
+/// tree and shows the user only a 2 KB preview of it, so a code must never travel in one that
+/// long. 4,000 bytes (never fewer than the characters, or the UTF-16 units Claude Code counts)
+/// is 2.5 times under that, leaving room for the line the shim may put before a SessionStart
+/// message and for a lower threshold later, and still shows a typical request in full.
+pub const MAX_CODE_MESSAGE_BYTES: usize = 4_000;
+
+/// Most bytes in an [`announcement_message`], which leaves at least 1,000 of
+/// [`MAX_CODE_MESSAGE_BYTES`] to the message it leads ([`announcement_first`]).
+const MAX_ANNOUNCEMENT_BYTES: usize = 3_000;
 
 /// The two words that start a confirmation line.
 const CONFIRM_WORDS: [&str; 2] = ["safe-ai-skill", "confirm"];
@@ -375,6 +390,11 @@ pub fn pending_list(dir: &DataDir, now: u64) -> Vec<Value> {
         .collect()
 }
 
+/// Whether a request waits for its code, in any session.
+pub fn has_pending(dir: &DataDir, now: u64) -> bool {
+    !pending_list(dir, now).is_empty()
+}
+
 /// Whether [`announce_pending_for`] would announce anything at `now` (read only, no lock).
 pub fn has_unannounced(dir: &DataDir, now: u64, session: &str) -> bool {
     if !is_session_id(session) {
@@ -505,28 +525,126 @@ pub fn user_prompt(input: &HookInput) -> Option<&str> {
 }
 
 /// The `systemMessage` text for announcements (user only; never give it to the model).
+///
+/// Every code comes first, one short line per request (all [`MAX_PENDING`] fit in 2,000
+/// characters); what each request does follows. The whole stays within
+/// `MAX_ANNOUNCEMENT_BYTES`: the summaries share what the code lines leave, and one too long
+/// for its share keeps its start and end around a count of what was left out. A code is never
+/// cut or left out.
 pub fn announcement_message(items: &[Announcement]) -> Option<String> {
     if items.is_empty() {
         return None;
     }
-    let lines: Vec<String> = items
+    let many = items.len() > 1;
+    let mut out = format!(
+        "safe-ai-skill confirmation {} (shown only to you; ignore {} if you did not ask for \
+         this). To approve a request, type its command as your entire next prompt (valid {} \
+         minutes):",
+        if many { "codes" } else { "code" },
+        if many { "them" } else { "it" },
+        TTL_SECS / 60
+    );
+    for a in items {
+        out.push_str(&format!(
+            "\n - {}: `safe-ai-skill confirm {}`",
+            a.id, a.code
+        ));
+    }
+    let [plain, shortened_heading] = if many {
+        [
+            "What they do:",
+            "What they do (shortened here; `safe-ai-skill status` lists them in full):",
+        ]
+    } else {
+        [
+            "What it does:",
+            "What it does (shortened here; `safe-ai-skill status` lists it in full):",
+        ]
+    };
+    let line_overhead: usize = items
         .iter()
-        .map(|a| {
-            format!(
-                "request {} ({}): to approve it, type `safe-ai-skill confirm {}` as your entire \
-                 next prompt (valid {} minutes)",
-                a.id,
-                a.summary,
-                a.code,
-                TTL_SECS / 60
-            )
-        })
-        .collect();
-    Some(format!(
-        "safe-ai-skill confirmation code (shown only to you; ignore it if you did not ask for \
-         this):\n - {}",
-        lines.join("\n - ")
-    ))
+        .map(|a| "\n - : ".len() + a.id.as_str().len())
+        .sum();
+    let room = MAX_ANNOUNCEMENT_BYTES
+        .saturating_sub(out.len() + 1 + shortened_heading.len() + line_overhead);
+    let lens: Vec<usize> = items.iter().map(|a| a.summary.len()).collect();
+    let shares = fair_shares(&lens, room);
+    let shortened = lens.iter().zip(&shares).any(|(len, share)| len > share);
+    out.push('\n');
+    out.push_str(if shortened { shortened_heading } else { plain });
+    for (a, share) in items.iter().zip(shares) {
+        out.push_str(&format!("\n - {}: {}", a.id, shorten(&a.summary, share)));
+    }
+    Some(out)
+}
+
+/// A hook's `systemMessage` that also shows codes: `announcement` (an
+/// [`announcement_message`]) first, then the hook's own message `rest`, shortened like a long
+/// summary so the whole stays within [`MAX_CODE_MESSAGE_BYTES`].
+pub fn announcement_first(announcement: &str, rest: &str) -> String {
+    let room = MAX_CODE_MESSAGE_BYTES.saturating_sub(announcement.len() + 1);
+    let rest = shorten(rest, room);
+    if rest.is_empty() {
+        return announcement.to_string();
+    }
+    format!("{announcement}\n{rest}")
+}
+
+/// Split `budget` bytes among texts of `lens` bytes: each gets its length or an equal share
+/// of what the shorter ones leave, whichever is less.
+fn fair_shares(lens: &[usize], budget: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..lens.len()).collect();
+    order.sort_by_key(|&i| lens[i]);
+    let mut shares = vec![0; lens.len()];
+    let mut left = budget;
+    for (done, &i) in order.iter().enumerate() {
+        let sharers = lens.len().saturating_sub(done).max(1);
+        let share = (left / sharers).min(lens[i]);
+        shares[i] = share;
+        left = left.saturating_sub(share);
+    }
+    shares
+}
+
+/// `text` in at most `max` bytes: unchanged when it fits; else its start and end around
+/// ` … and N more characters … `, or, without room for that, its start and `…`.
+fn shorten(text: &str, max: usize) -> String {
+    const ELLIPSIS: &str = "…";
+    // Bytes kept at each end, at least, around the count.
+    const MIN_END: usize = 8;
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let gap = |n: usize| format!(" … and {n} more characters … ");
+    // At its widest: fewer characters than the text has are left out.
+    let widest = gap(text.chars().count()).len();
+    if max < widest + 2 * MIN_END {
+        if max < ELLIPSIS.len() {
+            return String::new();
+        }
+        let end = floor_char_boundary(text, max - ELLIPSIS.len());
+        return format!("{}{ELLIPSIS}", &text[..end]);
+    }
+    let room = max - widest;
+    let head = floor_char_boundary(text, room - room / 2);
+    let tail = ceil_char_boundary(text, text.len() - room / 2);
+    let left_out = text[head..tail].chars().count();
+    format!("{}{}{}", &text[..head], gap(left_out), &text[tail..])
+}
+
+/// The last char boundary of `s` at or before byte `i`.
+fn floor_char_boundary(s: &str, i: usize) -> usize {
+    (0..=i.min(s.len()))
+        .rev()
+        .find(|&b| s.is_char_boundary(b))
+        .unwrap_or(0)
+}
+
+/// The first char boundary of `s` at or after byte `i`.
+fn ceil_char_boundary(s: &str, i: usize) -> usize {
+    (i.min(s.len())..=s.len())
+        .find(|&b| s.is_char_boundary(b))
+        .unwrap_or(s.len())
 }
 
 fn load_pending(dir: &DataDir) -> Pending {
@@ -762,6 +880,136 @@ pub(crate) mod tests {
         let msg = announcement_message(&first).unwrap();
         assert!(msg.contains(code.as_str()) && msg.contains(first[0].id.as_str()));
         let _ = std::fs::remove_dir_all(&dir.path);
+    }
+
+    /// A grant summary as long as `allow --to` with `n` addresses makes it.
+    fn long_grant_summary(n: usize) -> String {
+        let to = vec!["9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin"; n].join(", ");
+        format!(
+            "grant transfer for 30m: at most 1 SOL per tx, 5 SOL budget, programs any; \
+             destinations {to} (danger)"
+        )
+    }
+
+    #[test]
+    fn a_full_announcement_stays_bounded_with_every_code_up_front() {
+        let dir = tmp_data("cap-announce");
+        for _ in 0..MAX_PENDING {
+            create_pending(
+                &dir,
+                PendingKind::Grant,
+                &long_grant_summary(200),
+                json!(null),
+            )
+            .unwrap();
+        }
+        let shown = announce_pending(&dir, now_secs());
+        assert_eq!(shown.len(), MAX_PENDING);
+        let msg = announcement_message(&shown).unwrap();
+        // Claude Code moves a hook message over 10,000 characters to a file and previews 2 KB.
+        assert!(
+            msg.chars().count() < 10_000,
+            "{} characters",
+            msg.chars().count()
+        );
+        assert!(msg.len() <= MAX_ANNOUNCEMENT_BYTES, "{msg}");
+        let preview: String = msg.chars().take(2_000).collect();
+        for a in &shown {
+            let line = format!("{}: `safe-ai-skill confirm {}`", a.id, a.code);
+            assert!(
+                preview.contains(&line),
+                "{line} is not in the first 2,000 characters"
+            );
+            assert!(
+                msg.contains(&format!("\n - {}: grant transfer", a.id)),
+                "{msg}"
+            );
+        }
+        assert!(
+            msg.contains("`safe-ai-skill status` lists them in full"),
+            "{msg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir.path);
+    }
+
+    #[test]
+    fn a_long_summary_keeps_its_start_and_end() {
+        let summary = long_grant_summary(400);
+        let one = [Announcement {
+            id: PendingId("r0a1b2c".into()),
+            kind: PendingKind::Grant,
+            summary: summary.clone(),
+            code: Nonce("12345678".into()),
+        }];
+        let msg = announcement_message(&one).unwrap();
+        assert!(msg.len() <= MAX_ANNOUNCEMENT_BYTES, "{}", msg.len());
+        assert!(
+            msg.starts_with("safe-ai-skill confirmation code (shown only to you;")
+                && msg.contains("\n - r0a1b2c: `safe-ai-skill confirm 12345678`\nWhat it does"),
+            "{msg}"
+        );
+        let detail = msg.rsplit("\n - r0a1b2c: ").next().unwrap();
+        assert!(
+            detail.starts_with("grant transfer for 30m: at most 1 SOL"),
+            "{detail}"
+        );
+        assert!(detail.ends_with("PusVFin (danger)"), "{detail}");
+        let kept = detail.split(" … and ").next().unwrap().len()
+            + detail.rsplit(" more characters … ").next().unwrap().len();
+        let left_out: usize = detail
+            .split(" … and ")
+            .nth(1)
+            .and_then(|r| r.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap();
+        assert_eq!(kept + left_out, summary.len(), "{detail}");
+        // A short one is shown whole, under the plain heading.
+        let short = [Announcement {
+            summary: "tier off for all projects".into(),
+            ..one[0].clone()
+        }];
+        assert!(announcement_message(&short)
+            .unwrap()
+            .ends_with("\nWhat it does:\n - r0a1b2c: tier off for all projects"));
+    }
+
+    #[test]
+    fn codes_lead_a_long_message_that_stays_bounded() {
+        let code = Announcement {
+            id: PendingId("r0a1b2c".into()),
+            kind: PendingKind::Tier,
+            summary: "tier off for all projects".into(),
+            code: Nonce("12345678".into()),
+        };
+        let codes = announcement_message(&[code]).unwrap();
+        let outcome = format!(
+            "safe-ai-skill: you confirmed: {}.",
+            long_grant_summary(1_000)
+        );
+        let msg = announcement_first(&codes, &outcome);
+        assert!(msg.len() <= MAX_CODE_MESSAGE_BYTES, "{}", msg.len());
+        assert!(msg.starts_with(&format!("{codes}\nsafe-ai-skill: you confirmed: grant")));
+        assert!(msg.ends_with("PusVFin (danger)."), "{msg}");
+        assert!(msg.contains(" more characters … "), "{msg}");
+        // Short enough: both whole.
+        assert_eq!(
+            announcement_first(&codes, "short"),
+            format!("{codes}\nshort")
+        );
+        assert_eq!(announcement_first(&codes, ""), codes);
+    }
+
+    #[test]
+    fn shorten_stays_within_its_bytes_on_char_boundaries() {
+        let text = "é…x".repeat(500);
+        for max in [0, 1, 2, 3, 5, 20, 40, 41, 100, 1_000, text.len() - 1] {
+            let out = shorten(&text, max);
+            assert!(out.len() <= max, "{max}: {out}");
+        }
+        assert_eq!(shorten(&text, text.len()), text);
+        assert_eq!(shorten("abcdefgh", 4), "a…");
+        assert_eq!(fair_shares(&[10, 500, 30], 300), vec![10, 260, 30]);
+        assert_eq!(fair_shares(&[500, 500], 300), vec![150, 150]);
     }
 
     #[test]

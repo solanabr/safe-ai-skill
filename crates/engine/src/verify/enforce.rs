@@ -3,15 +3,19 @@
 //! - `Skill` (PreToolUse) and a typed `/name` (`UserPromptExpansion`, or a raw `/name` in
 //!   `UserPromptSubmit`): the name is mapped to every swept pack providing it (its directory
 //!   name or a `SKILL.md` name); a pack whose stat fingerprint changed since it was verified is
-//!   re-hashed and re-graded on the spot (a mid-session edit is drift), and the call is denied
+//!   re-hashed and re-graded on the spot (a mid-session edit is drift, which Off and Relaxed
+//!   re-pin), and the call is denied
 //!   when any of them is blocked or was never fully scanned. A typed `/name` never reaches the
-//!   Skill tool, so both prompt-time events are needed.
+//!   Skill tool, so both prompt-time events are needed. A pack whose names may be incomplete
+//!   may provide any name nothing else resolves, so such a name gets the verdict that pack
+//!   would earn if it did provide it (see [`skill_verdict_in`]).
 //! - Read: denied when the file resolves inside a blocked pack. Grep/Glob: denied when the
 //!   search root lies inside a blocked pack or contains one. A pack the sweep could not fully
-//!   scan in its budget counts as blocked here.
-//! - Verifying a skill's packs is bounded by [`SKILL_BUDGET`]; an overrun denies the names the
-//!   unverified packs may provide, and the Skill hook is wired `onFailure: block`, so a crash
-//!   or timeout never fails open.
+//!   scan in its budget counts as blocked here, from Medium only when time cut the scan.
+//! - Verifying a skill's packs is bounded by [`SKILL_BUDGET`]; from Medium an overrun denies the
+//!   names the unverified packs may provide, while Off and Relaxed judge those packs by their
+//!   stored record. The Skill hook is wired `onFailure: block`, so a crash or timeout never
+//!   fails open.
 //! - Bash (best effort): every word of every command segment is resolved against the hook
 //!   `cwd`, following each `cd`/`pushd` in order and expanding globs; denied when one lands
 //!   inside a blocked pack, or when a command runs with its working dir inside one.
@@ -23,8 +27,10 @@
 //! [`super::tier_action`] keeps at every tier but Off (Off only reports it). A **high** pack has
 //! a first-seen HIGH heuristic finding nobody reviewed (also when a committed `packs.lock`
 //! matches it): its verdict is `Ask`, a marker [`super::tier_action`] turns into a denial at
-//! High and drops below. The functions here never look at the tier; callers apply
-//! [`super::tier_action`].
+//! High and drops below. Callers apply [`super::tier_action`]; the tier only decides here
+//! whether a pack whose scan a time budget cut is hard (from Medium) or waits for a later scan
+//! (Off and Relaxed: [`state::PackEntry::unscanned_at`]), which the `_at` functions and the
+//! Skill gate take into account.
 
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -65,6 +71,8 @@ struct BlockedPack {
     shown: String,
     /// Why it is blocked.
     why: &'static str,
+    /// What frees it, when no approval does.
+    fix: Option<String>,
     class: Class,
 }
 
@@ -85,11 +93,15 @@ const HIGH_WHY: &str = "it has a high-severity finding nobody has reviewed";
 
 /// Every pack in `st` whose paths the gates deny: blocked packs, packs the sweep could not fully
 /// scan in its budget, and (as [`Class::High`]) packs with an unreviewed HIGH heuristic finding.
-fn blocked_packs(dir: &DataDir, st: &State) -> Vec<BlockedPack> {
+/// At a `lazy` tier (Off, Relaxed) a pack whose scan a time budget cut is left out until a scan
+/// finishes ([`PackEntry::deferred_at`]).
+fn blocked_packs(dir: &DataDir, st: &State, lazy: bool) -> Vec<BlockedPack> {
     let mut trust: Option<TrustStore> = None;
     st.packs
         .iter()
+        .filter(|(_, e)| !e.deferred_at(lazy))
         .filter_map(|(key, e)| {
+            let shown = shown_key(key);
             let (class, why) = if e.state == PackStatus::Blocked {
                 (Class::Hard, why_label(e.reason))
             } else if e.unscanned() {
@@ -116,7 +128,8 @@ fn blocked_packs(dir: &DataDir, st: &State) -> Vec<BlockedPack> {
             }
             Some(BlockedPack {
                 roots,
-                shown: shown_key(key),
+                fix: combo_fix(&shown, e),
+                shown,
                 why,
                 class,
             })
@@ -144,13 +157,22 @@ fn why_label(reason: Option<state::Reason>) -> &'static str {
     }
 }
 
-/// The verdict for `class`: `Deny` for a hard pack, the `Ask` marker for a high one.
-fn denial(subject: &str, shown: &str, why: &str, class: Class) -> Verdict {
+/// What frees `e`, shown as `shown`, when a combination rule blocks it.
+fn combo_fix(shown: &str, e: &PackEntry) -> Option<String> {
+    (e.state == PackStatus::Blocked && e.reason == Some(state::Reason::Combo))
+        .then(|| super::combo_fix(shown, &e.findings))
+}
+
+/// The verdict for `class`: `Deny` for a hard pack, the `Ask` marker for a high one. `fix` is what
+/// frees the pack when no approval does.
+fn denial(subject: &str, shown: &str, why: &str, fix: Option<&str>, class: Class) -> Verdict {
     match class {
         Class::Hard => Verdict::Deny(format!(
-            "safe-ai-skill: {subject} the skill pack {shown}, which is blocked ({why}). The user \
-             must review it and run `safe-ai-skill verify approve {shown}` in a terminal, then \
-             confirm it."
+            "safe-ai-skill: {subject} the skill pack {shown}, which is blocked ({why}). {}",
+            match fix {
+                Some(fix) => format!("The user must review it: {fix}."),
+                None => approve_hint(shown),
+            }
         )),
         Class::High => Verdict::Ask(format!(
             "safe-ai-skill: {subject} the skill pack {shown}, which tier high denies until it is \
@@ -161,7 +183,7 @@ fn denial(subject: &str, shown: &str, why: &str, class: Class) -> Verdict {
 }
 
 fn denial_of(subject: &str, b: &BlockedPack) -> Verdict {
-    denial(subject, &b.shown, b.why, b.class)
+    denial(subject, &b.shown, b.why, b.fix.as_deref(), b.class)
 }
 
 /// The directories a hook's packs are looked up under: the hook `cwd`, its repository root,
@@ -213,15 +235,24 @@ pub fn skill_verdict(dir: &DataDir, cwd: &Path, policy: &Policy, skill: &str) ->
 ///   the stored verdict and names stand, with no content hash, so a pack too large to hash in
 ///   the budget costs only its stat walk;
 /// - otherwise (changed, never verified, or left unscanned) the pack's names are walked and,
-///   when it may provide the name, it is hashed and re-graded on the spot. Running out of
-///   budget then denies the names that pack may provide (drift until the next sweep).
+///   when it may provide the name, it is hashed and re-graded on the spot. From Medium, running
+///   out of budget then denies the names that pack may provide (drift until the next sweep).
 ///
-/// A pack the stat walk itself cannot cover in time denies the names it may provide (its
-/// directory name and recorded names) and, since it may have gained a name, every name no
-/// verified pack resolves. When no pack resolves the name and a
-/// pack in scope has names that may be incomplete (an escaping link, unparseable frontmatter,
-/// a name walk out of budget), the name is denied, unless it is plugin-namespaced
-/// (`plugin:skill`), which a project pack cannot provide.
+/// From Medium, a pack the stat walk itself cannot cover in time denies the names it may
+/// provide (its directory name and recorded names) and, since it may have gained a name, every
+/// name no verified pack resolves. At Off and Relaxed a check the time budget cuts leaves the
+/// pack's stored record standing (none: no opinion); the name walk's size cap denies at every
+/// tier.
+///
+/// A pack whose names may be incomplete may provide any name: a link leaving the pack (its
+/// target can change at any time), frontmatter only Claude Code may parse (its `name` would
+/// add a command), or a name walk out of budget. A name no verified pack resolves is then
+/// judged as if that pack provided it: denied while the pack is blocked, unscanned, not
+/// verified as it is now (its walk cut or over budget, or changed in an untrusted data dir; in a
+/// trusted one a changed pack is hashed and re-graded once every pack is walked, as a provider
+/// would be), or holds a link leaving it; denied at tier High only while it has an unreviewed
+/// HIGH finding; left alone while its content is verified and allowed. A plugin-namespaced
+/// name (`plugin:skill`) is never matched, as no project pack provides it.
 pub(super) fn skill_verdict_in(
     dir: &DataDir,
     cwd: &Path,
@@ -237,25 +268,38 @@ pub(super) fn skill_verdict_in(
     }
     let is_wanted = |n: &str| wanted.iter().any(|w| w.eq_ignore_ascii_case(n));
     let plugin = skill.contains(':');
+    // At Off and Relaxed a check the time budget cuts leaves the pack's stored record standing.
+    let lazy = super::scans_lazily(policy.tier());
     let deadline = Instant::now() + limits.budget;
     let mut st = state::load(dir).state;
-    let mut seen: Vec<String> = Vec::new();
+    let mut found = Found::default();
     let mut evaluated = false;
-    let mut blocked: Option<(String, &'static str)> = None;
-    // A pack whose names may be incomplete (escaping link, unparseable frontmatter, a walk out
-    // of budget): it may provide a name no pack resolves.
-    let mut unsure: Option<String> = None;
-    // A pack that may provide the name but could not be verified in time (or was left
-    // unscanned by the sweep).
-    let mut unverified: Option<String> = None;
-    // A pack with an unreviewed HIGH heuristic finding: denied at tier High only.
-    let mut high: Option<String> = None;
+    // The stored record of the pack at `key` standing for it, as a provider of the name or not
+    // (`provides`): `Some` is the denial a link leaving it earns.
+    let from_record = |found: &mut Found,
+                       st: &State,
+                       key: &str,
+                       shown: &str,
+                       env: &Env,
+                       provides: bool|
+     -> Option<Verdict> {
+        let e = st.packs.get(key)?;
+        if let Some(name) = e.escaping.iter().find(|n| is_wanted(n)) {
+            return Some(escaping_denial(skill, name, shown));
+        }
+        let standing = standing(e, &env.trust, lock_mismatch(e, env, key), lazy);
+        found.stored(skill, key, shown, e, provides, standing);
+        None
+    };
     let projects = project_dirs(cwd);
     let envs: Vec<Env> = projects
         .iter()
-        .map(|p| Env::new(dir, p, user_skills, scanner))
+        .map(|p| Env::new(dir, p, user_skills, scanner, policy))
         .collect();
     let mut queue: Vec<(&Env, super::Pack)> = Vec::new();
+    // Changed packs whose frontmatter does not parse and that show no sign of the name: checked
+    // like a provider once every pack is walked, if no verified pack resolves the name by then.
+    let mut deferred: Vec<(&Env, super::Pack, state::SkillNames, String)> = Vec::new();
     for (project, env) in projects.iter().zip(&envs) {
         for pack in swept_packs(project, user_skills, policy, &env.v1) {
             queue.push((env, pack));
@@ -271,11 +315,11 @@ pub(super) fn skill_verdict_in(
     });
     for (env, pack) in queue {
         // A deny is settled: the packs that may provide the name came first.
-        if blocked.is_some() || unverified.is_some() {
+        if found.settled() {
             break;
         }
         let key = state::key_of(&pack.canonical);
-        if seen.contains(&key) {
+        if found.seen.contains(&key) {
             continue;
         }
         let stored = st.packs.get(&key);
@@ -287,51 +331,27 @@ pub(super) fn skill_verdict_in(
             state::stat_fingerprint_until(&pack.canonical, Some(deadline))
         };
         let Some(fingerprint) = fingerprint else {
-            if recorded {
-                unverified.get_or_insert_with(|| pack.display.clone());
+            if lazy {
+                if let Some(v) = from_record(&mut found, &st, &key, &pack.display, env, recorded) {
+                    return v;
+                }
+            } else if recorded {
+                found.unverified.get_or_insert_with(|| pack.display.clone());
             } else {
                 // Unwalked, it may have gained the name since it was verified (its stored
-                // names describe old content): unsure. A slower stat walk must never make the
-                // gate more permissive.
-                unsure.get_or_insert_with(|| pack.display.clone());
+                // names describe old content). From Medium a slower stat walk must never make
+                // the gate more permissive.
+                found
+                    .unknown
+                    .deny(|| unchecked_denial(skill, &pack.display));
             }
             continue;
         };
         let same = stored.filter(|e| !e.fingerprint.is_empty() && e.fingerprint == fingerprint);
         // Unchanged since it was verified: the stored verdict stands (trusted data dir, unix).
-        if let Some(e) = same.filter(|_| dir.trusted && state::FINGERPRINT_TRUSTED) {
-            if let Some(name) = e.escaping.iter().find(|n| is_wanted(n)) {
-                return escaping_denial(skill, name, &pack.display);
-            }
-            if !recorded {
-                if !e.approved && (e.names_incomplete || e.escapes()) {
-                    unsure.get_or_insert_with(|| pack.display.clone());
-                }
-                continue;
-            }
-            seen.push(key.clone());
-            // A packs.lock committed since the content was scanned can only tighten, unless the
-            // user approved or trusted exactly this content.
-            let cleared = e.approved
-                || super::trust::covers(&env.trust, &e.last_scanned_hash, &e.flagged_rules);
-            let lock_mismatch = !cleared
-                && env
-                    .lock_pins
-                    .get(&key)
-                    .is_some_and(|pin| *pin != e.last_scanned_hash);
-            if e.state == PackStatus::Blocked {
-                blocked.get_or_insert_with(|| (pack.display.clone(), why_label(e.reason)));
-            } else if lock_mismatch {
-                blocked.get_or_insert_with(|| {
-                    (
-                        pack.display.clone(),
-                        why_label(Some(state::Reason::LockMismatch)),
-                    )
-                });
-            } else if e.unscanned() {
-                unverified.get_or_insert_with(|| pack.display.clone());
-            } else if high_pending(e, &env.trust) {
-                high.get_or_insert_with(|| pack.display.clone());
+        if same.is_some() && dir.trusted && state::FINGERPRINT_TRUSTED {
+            if let Some(v) = from_record(&mut found, &st, &key, &pack.display, env, recorded) {
+                return v;
             }
             continue;
         }
@@ -350,26 +370,42 @@ pub(super) fn skill_verdict_in(
         }
         let provides = recorded || current.names.iter().any(|n| is_wanted(n));
         if current.over_budget {
-            let slot = if provides {
-                &mut unverified
+            // The walk's size cap is not lifted by time, so it denies at every tier.
+            if lazy && !current.capped {
+                if let Some(v) = from_record(&mut found, &st, &key, &pack.display, env, provides) {
+                    return v;
+                }
+            } else if provides {
+                found.unverified.get_or_insert_with(|| pack.display.clone());
             } else {
-                &mut unsure
-            };
-            slot.get_or_insert_with(|| pack.display.clone());
+                found.unknown.deny(|| unlisted_denial(skill, &pack.display));
+            }
             continue;
         }
         if !provides {
-            if current.unparseable || !current.escaping.is_empty() {
-                unsure.get_or_insert_with(|| pack.display.clone());
+            // Not verified as it is now: any name it may hold is unverified.
+            if !current.escaping.is_empty() {
+                found
+                    .unknown
+                    .deny(|| links_denial(skill, &pack.display, &current.escaping));
+            } else if current.unparseable && dir.trusted {
+                deferred.push((env, pack, current, fingerprint));
+            } else if current.unparseable {
+                found.unknown.deny(|| changed_denial(skill, &pack.display));
             }
             continue;
         }
         // Only a pack that may provide the name is hashed in full (TOCTOU).
         let Some(hash) = state::tree_hash_until(&pack.canonical, Some(deadline)) else {
-            unverified.get_or_insert_with(|| pack.display.clone());
+            if lazy {
+                if let Some(v) = from_record(&mut found, &st, &key, &pack.display, env, provides) {
+                    return v;
+                }
+            } else {
+                found.unverified.get_or_insert_with(|| pack.display.clone());
+            }
             continue;
         };
-        seen.push(key.clone());
         let input = super::EvalInput {
             deadline: Some(deadline),
             names: Some(current),
@@ -379,18 +415,59 @@ pub(super) fn skill_verdict_in(
             soft_deadline: None,
         };
         let Some(ev) = super::evaluate(&mut st, &pack, env, input) else {
-            unverified.get_or_insert_with(|| pack.display.clone());
+            if lazy {
+                if let Some(v) = from_record(&mut found, &st, &key, &pack.display, env, provides) {
+                    return v;
+                }
+            } else {
+                found.seen.push(key.clone());
+                found.unverified.get_or_insert_with(|| pack.display.clone());
+            }
             continue;
         };
         evaluated = true;
+        found.seen.push(key.clone());
         if let Some(e) = st.packs.get(&ev.key) {
-            if e.state == PackStatus::Blocked {
-                blocked.get_or_insert_with(|| (pack.display.clone(), why_label(e.reason)));
-            } else if e.unscanned() {
-                unverified.get_or_insert_with(|| pack.display.clone());
-            } else if high_pending(e, &env.trust) {
-                high.get_or_insert_with(|| pack.display.clone());
+            found.provider(&pack.display, e, standing(e, &env.trust, false, lazy));
+        }
+    }
+    if found.seen.is_empty() && !plugin && found.blocked.is_none() && found.unverified.is_none() {
+        for (env, pack, names, fingerprint) in deferred {
+            if found.unknown.hard.is_some() {
+                break;
             }
+            let key = state::key_of(&pack.canonical);
+            let input = super::EvalInput {
+                deadline: Some(deadline),
+                names: Some(names),
+                hash: state::tree_hash_until(&pack.canonical, Some(deadline)),
+                fingerprint: Some(fingerprint),
+                hash_on_trust: false,
+                soft_deadline: None,
+            };
+            let evaluated_now = input
+                .hash
+                .is_some()
+                .then(|| super::evaluate(&mut st, &pack, env, input))
+                .flatten();
+            let Some(e) = evaluated_now.and_then(|ev| st.packs.get(&ev.key)) else {
+                // At Off and Relaxed the stored record stands for a check the budget cut.
+                if lazy {
+                    if let Some(v) = from_record(&mut found, &st, &key, &pack.display, env, false) {
+                        return v;
+                    }
+                } else {
+                    found.unknown.deny(|| changed_denial(skill, &pack.display));
+                }
+                continue;
+            };
+            evaluated = true;
+            found.unknown.stored(
+                skill,
+                &pack.display,
+                e,
+                standing(e, &env.trust, false, lazy),
+            );
         }
     }
     if evaluated {
@@ -398,10 +475,10 @@ pub(super) fn skill_verdict_in(
     }
     // A pack `on_block: move` took out of scope is no longer on disk to be found above, but
     // its skill names stay denied.
-    if blocked.is_none() {
+    if found.blocked.is_none() {
         let user =
             crate::localfs::canonicalize(user_skills).unwrap_or_else(|_| user_skills.to_path_buf());
-        blocked = st
+        found.blocked = st
             .packs
             .iter()
             .filter(|(key, e)| {
@@ -416,40 +493,299 @@ pub(super) fn skill_verdict_in(
                             .any(|p| origin.starts_with(p))
                     }
             })
-            .map(|(key, e)| (shown_key(key), why_label(e.reason)))
+            .map(|(key, e)| {
+                let shown = shown_key(key);
+                let fix = combo_fix(&shown, e);
+                (shown, why_label(e.reason), fix)
+            })
             .next();
     }
-    if let Some((shown, why)) = blocked {
+    if let Some((shown, why, fix)) = found.blocked {
         return denial(
             &format!("skill `{skill}` comes from"),
             &shown,
             why,
+            fix.as_deref(),
             Class::Hard,
         );
     }
-    if let Some(shown) = unverified {
+    if let Some(shown) = found.unverified {
         return over_budget_pack(skill, &shown);
     }
-    if let Some(shown) = high {
+    if let Some(shown) = found.high {
         return denial(
             &format!("skill `{skill}` comes from"),
             &shown,
             HIGH_WHY,
+            None,
             Class::High,
         );
     }
-    if seen.is_empty() && !plugin {
-        if let Some(shown) = unsure {
-            return denial(
-                &format!("skill `{skill}` matches no verified pack, and it may come from"),
-                &shown,
-                "a SKILL.md links outside the pack, its frontmatter does not parse, or it is \
-                 too large to list its skills, so its skill names are unknown",
-                Class::Hard,
-            );
-        }
+    if found.seen.is_empty() && !plugin {
+        return found.unknown.verdict();
     }
     Verdict::NoOpinion
+}
+
+/// What the Skill gate found for a name so far.
+#[derive(Debug, Default)]
+struct Found {
+    /// Packs that resolve the name, verified or standing on their record.
+    seen: Vec<String>,
+    /// The pack, why it is blocked, and what frees it when no approval does.
+    blocked: Option<(String, &'static str, Option<String>)>,
+    /// A pack that may provide the name but could not be verified in time (or was left
+    /// unscanned by the sweep).
+    unverified: Option<String>,
+    /// A pack with an unreviewed HIGH heuristic finding: denied at tier High only.
+    high: Option<String>,
+    /// A pack whose names may be incomplete (escaping link, unparseable frontmatter, a walk out
+    /// of budget) may provide a name no pack resolves: the denial it would earn if it did.
+    unknown: UnknownNames,
+}
+
+impl Found {
+    /// A deny is settled.
+    fn settled(&self) -> bool {
+        self.blocked.is_some() || self.unverified.is_some()
+    }
+
+    /// What `standing` does to the name that `e`, shown as `shown`, provides.
+    fn provider(&mut self, shown: &str, e: &PackEntry, standing: Standing) {
+        match standing {
+            Standing::Blocked(reason) => {
+                self.blocked.get_or_insert_with(|| {
+                    (shown.to_string(), why_label(reason), combo_fix(shown, e))
+                });
+            }
+            Standing::Unscanned => {
+                self.unverified.get_or_insert_with(|| shown.to_string());
+            }
+            Standing::High => {
+                self.high.get_or_insert_with(|| shown.to_string());
+            }
+            Standing::Allowed => {}
+        }
+    }
+
+    /// `e`, the stored record of the pack at `key`, standing for it: a provider (`provides`)
+    /// earns its `standing`; otherwise names its record may lack are judged as if it provided
+    /// them.
+    fn stored(
+        &mut self,
+        skill: &str,
+        key: &str,
+        shown: &str,
+        e: &PackEntry,
+        provides: bool,
+        standing: Standing,
+    ) {
+        if provides {
+            self.seen.push(key.to_string());
+            self.provider(shown, e, standing);
+        } else if !e.approved && (e.names_incomplete || e.escapes()) {
+            self.unknown.stored(skill, shown, e, standing);
+        }
+    }
+}
+
+/// A `packs.lock` committed since `e`'s content was scanned pins other content, and nothing the
+/// user did (approving or trusting exactly this content) clears it. A record whose content was
+/// never scanned in full has nothing to compare.
+fn lock_mismatch(e: &PackEntry, env: &Env, key: &str) -> bool {
+    let cleared =
+        e.approved || super::trust::covers(&env.trust, &e.last_scanned_hash, &e.flagged_rules);
+    !cleared
+        && !e.last_scanned_hash.is_empty()
+        && env
+            .lock_pins
+            .get(key)
+            .is_some_and(|pin| *pin != e.last_scanned_hash)
+}
+
+/// What a pack's stored verdict does to a skill it provides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// Verified and allowed at every tier.
+    Allowed,
+    /// Blocked (combo, drift, `packs.lock` mismatch): denied.
+    Blocked(Option<state::Reason>),
+    /// Never fully scanned: denied.
+    Unscanned,
+    /// An unreviewed HIGH heuristic finding: denied at tier High only.
+    High,
+}
+
+/// The standing of `e` at a tier that is `lazy` or not ([`PackEntry::unscanned_at`]);
+/// `lock_mismatch` when a committed `packs.lock` pins other content and nothing the user did
+/// clears it.
+fn standing(e: &PackEntry, trust: &TrustStore, lock_mismatch: bool, lazy: bool) -> Standing {
+    if e.state == PackStatus::Blocked {
+        Standing::Blocked(e.reason)
+    } else if lock_mismatch {
+        Standing::Blocked(Some(state::Reason::LockMismatch))
+    } else if e.unscanned_at(lazy) {
+        Standing::Unscanned
+    } else if high_pending(e, trust) {
+        Standing::High
+    } else {
+        Standing::Allowed
+    }
+}
+
+/// The denial a pack whose names may be incomplete earns for a name no verified pack resolves:
+/// the first hard one, else the first one only tier High applies.
+#[derive(Debug, Default)]
+struct UnknownNames {
+    hard: Option<String>,
+    high: Option<String>,
+}
+
+impl UnknownNames {
+    fn deny(&mut self, reason: impl FnOnce() -> String) {
+        self.hard.get_or_insert_with(reason);
+    }
+
+    /// `e`, unchanged since it was verified and with names that may be incomplete, judged as if
+    /// it provided `skill`.
+    fn stored(&mut self, skill: &str, shown: &str, e: &PackEntry, standing: Standing) {
+        if e.escapes() {
+            // What a link leaving the pack reaches was never verified, whatever the pack's state.
+            let mut links: Vec<String> = Vec::new();
+            let flagged = e
+                .findings
+                .iter()
+                .filter(|f| f.rule == state::SYMLINK_ESCAPE_RULE)
+                .map(|f| &f.path);
+            for link in flagged.chain(&e.escaping) {
+                if !link.is_empty() && !links.contains(link) {
+                    links.push(link.clone());
+                }
+            }
+            self.deny(|| links_denial(skill, shown, &links));
+            return;
+        }
+        let names = if e.unscanned() {
+            "it was not fully scanned"
+        } else {
+            "a SKILL.md in it has frontmatter that does not parse"
+        };
+        match standing {
+            Standing::Allowed => {}
+            Standing::High => {
+                self.high.get_or_insert_with(|| {
+                    format!(
+                        "{}, whose skill names are not all known ({names}) and which tier high \
+                         denies until it is trusted ({HIGH_WHY}). The user must review it and \
+                         run `safe-ai-skill verify trust {shown}` in a terminal, then confirm \
+                         it.",
+                        may_come_from(skill, shown)
+                    )
+                });
+            }
+            Standing::Unscanned => self.deny(|| {
+                format!(
+                    "{}, which could not be fully scanned within the time budget, so its skill \
+                     names are not all known. {}",
+                    may_come_from(skill, shown),
+                    approve_hint(shown)
+                )
+            }),
+            Standing::Blocked(reason) => self.deny(|| {
+                let fix = match combo_fix(shown, e) {
+                    Some(fix) => format!("The user must review it: {fix}."),
+                    None => approve_hint(shown),
+                };
+                format!(
+                    "{}, whose skill names are not all known ({names}) and which is blocked \
+                     ({}). {fix}",
+                    may_come_from(skill, shown),
+                    why_label(reason)
+                )
+            }),
+        }
+    }
+
+    fn verdict(self) -> Verdict {
+        match (self.hard, self.high) {
+            (Some(reason), _) => Verdict::Deny(reason),
+            (None, Some(reason)) => Verdict::Ask(reason),
+            (None, None) => Verdict::NoOpinion,
+        }
+    }
+}
+
+/// The opening of a denial for `skill`, which no verified pack provides and `shown` may.
+fn may_come_from(skill: &str, shown: &str) -> String {
+    format!(
+        "safe-ai-skill: skill `{skill}` matches no verified pack, and it may come from the skill \
+         pack {shown}"
+    )
+}
+
+fn approve_hint(shown: &str) -> String {
+    format!(
+        "The user must review it and run `safe-ai-skill verify approve {shown}` in a terminal, \
+         then confirm it."
+    )
+}
+
+/// Links listed in a denial.
+const MAX_LINKS_SHOWN: usize = 3;
+
+/// `shown` holds links leaving the pack (`links`, pack-relative): whatever they reach may hold
+/// any skill name, and can change without the pack changing.
+fn links_denial(skill: &str, shown: &str, links: &[String]) -> String {
+    let mut listed: Vec<String> = links
+        .iter()
+        .take(MAX_LINKS_SHOWN)
+        .map(|l| format!("`{}`", super::escape_for_report(l)))
+        .collect();
+    if links.len() > MAX_LINKS_SHOWN {
+        listed.push(format!("{} more", links.len() - MAX_LINKS_SHOWN));
+    }
+    let (what, them) = match listed.as_slice() {
+        [] => ("a symlink in it leaves the pack".to_string(), "that link"),
+        [one] => (format!("its symlink {one} leaves the pack"), "that link"),
+        _ => (
+            format!("it has symlinks leaving the pack ({})", listed.join(", ")),
+            "those links",
+        ),
+    };
+    format!(
+        "{}: {what}, so its skill names cannot be known. Remove {them} or the pack: no approval \
+         clears a link leaving the pack.",
+        may_come_from(skill, shown)
+    )
+}
+
+/// `shown` could not be stat-walked within the budget: it may have changed and gained any name.
+fn unchecked_denial(skill: &str, shown: &str) -> String {
+    format!(
+        "{}, which could not be checked for changes within {} s, so its skill names are not \
+         known. Try again; if it keeps failing, the pack is too large to check on every call.",
+        may_come_from(skill, shown),
+        SKILL_BUDGET.as_secs()
+    )
+}
+
+/// `shown` has too many entries to list its skill names within the budget.
+fn unlisted_denial(skill: &str, shown: &str) -> String {
+    format!(
+        "{}, which has too many entries to list its skill names within the budget. {}",
+        may_come_from(skill, shown),
+        approve_hint(shown)
+    )
+}
+
+/// `shown` is not verified as it is now and has frontmatter that does not parse.
+fn changed_denial(skill: &str, shown: &str) -> String {
+    format!(
+        "{}, whose current content is not verified and which has a SKILL.md with frontmatter \
+         that does not parse, so its skill names are not all known. {}",
+        may_come_from(skill, shown),
+        approve_hint(shown)
+    )
 }
 
 /// The denial for a skill reached through a link leaving its pack.
@@ -568,7 +904,8 @@ pub fn unreadable_prompt_verdict(
             // User-level packs load in every project.
             let user = expand_home(USER_SKILLS_DIR);
             scope.push(crate::localfs::canonicalize(&user).unwrap_or(user));
-            let blocked = blocked_packs(dir, &st).into_iter().find(|b| {
+            let lazy = super::scans_lazily(tier);
+            let blocked = blocked_packs(dir, &st, lazy).into_iter().find(|b| {
                 (b.class == Class::Hard || tier == Tier::High)
                     && b.roots
                         .iter()
@@ -608,9 +945,40 @@ pub fn slash_skill_name(payload: &Value) -> Option<String> {
 /// Grep or Glob whose search root (`path`, else the hook `cwd`, narrowed by the literal prefix
 /// of a Glob `pattern` or a Grep `glob`) lies inside a blocked pack or contains one. A pack only
 /// tier High denies yields `Ask` (see the module docs); a hard pack anywhere in the call wins.
-pub fn read_verdict(dir: &DataDir, tool_name: &str, tool_input: &Value, cwd: &Path) -> Verdict {
+///
+/// Without the tier, a pack whose scan a time budget cut is denied as from Medium; a caller
+/// that knows the tier uses [`read_verdict_at`].
+#[cfg(test)]
+pub(crate) fn read_verdict(
+    dir: &DataDir,
+    tool_name: &str,
+    tool_input: &Value,
+    cwd: &Path,
+) -> Verdict {
+    read_verdict_in(dir, tool_name, tool_input, cwd, false)
+}
+
+/// [`read_verdict`] for a call at `tier`: at Off and Relaxed a pack whose scan a time budget cut
+/// is not denied until a scan finishes.
+pub fn read_verdict_at(
+    dir: &DataDir,
+    tool_name: &str,
+    tool_input: &Value,
+    cwd: &Path,
+    tier: Tier,
+) -> Verdict {
+    read_verdict_in(dir, tool_name, tool_input, cwd, super::scans_lazily(tier))
+}
+
+fn read_verdict_in(
+    dir: &DataDir,
+    tool_name: &str,
+    tool_input: &Value,
+    cwd: &Path,
+    lazy: bool,
+) -> Verdict {
     let st = state::load(dir).state;
-    let blocked = blocked_packs(dir, &st);
+    let blocked = blocked_packs(dir, &st, lazy);
     if blocked.is_empty() {
         return Verdict::NoOpinion;
     }
@@ -696,10 +1064,21 @@ fn first_hit(blocked: &[BlockedPack], hit: impl Fn(&BlockedPack) -> bool) -> Opt
 }
 
 /// Bash enforcement (best effort): deny when a word of the command resolves inside a blocked
-/// pack, or a command runs with its working dir inside one.
-pub fn bash_verdict(dir: &DataDir, command: &str, cwd: &Path) -> Verdict {
+/// pack, or a command runs with its working dir inside one. Without the tier, as
+/// [`read_verdict`]; a caller that knows it uses [`bash_verdict_at`].
+#[cfg(test)]
+pub(crate) fn bash_verdict(dir: &DataDir, command: &str, cwd: &Path) -> Verdict {
+    bash_verdict_in(dir, command, cwd, false)
+}
+
+/// [`bash_verdict`] for a call at `tier`, as [`read_verdict_at`].
+pub fn bash_verdict_at(dir: &DataDir, command: &str, cwd: &Path, tier: Tier) -> Verdict {
+    bash_verdict_in(dir, command, cwd, super::scans_lazily(tier))
+}
+
+fn bash_verdict_in(dir: &DataDir, command: &str, cwd: &Path, lazy: bool) -> Verdict {
     let st = state::load(dir).state;
-    let blocked = blocked_packs(dir, &st);
+    let blocked = blocked_packs(dir, &st, lazy);
     if blocked.is_empty() {
         return Verdict::NoOpinion;
     }
@@ -909,5 +1288,352 @@ pub(super) fn lenient_canonical(path: &Path) -> PathBuf {
             }
             _ => return path,
         }
+    }
+}
+
+/// Names no verified pack resolves while a pack in scope has names that may be incomplete.
+#[cfg(test)]
+mod unknown_name_tests {
+    use super::*;
+    use std::fs;
+
+    const PLUGIN_SKILL: &str = "superpowers:brainstorming";
+    /// Frontmatter serde_yaml rejects (`: ` inside a plain scalar); its `name` line still reads.
+    const ODD_SKILL_MD: &str =
+        "---\nname: odd-tool\ndescription: Use when: the user asks\n---\n# odd\n";
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "safe-ai-skill-unknown-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base.canonicalize().unwrap()
+    }
+
+    fn no_user_skills() -> PathBuf {
+        std::env::temp_dir().join("safe-ai-skill-unknown-no-user-skills")
+    }
+
+    /// At Medium, where any drift blocks (Relaxed re-pins a clean change).
+    fn policy() -> Policy {
+        let mut p = Policy::default();
+        p.supply_chain.verify_skills_dirs = vec![".claude/skills".into()];
+        p.runtime.tier = Tier::Medium;
+        p
+    }
+
+    /// A project with a `doctor` command file (a name no pack provides) and a data dir.
+    fn project(tag: &str, trusted: bool) -> (DataDir, PathBuf) {
+        let project = tempdir(tag);
+        let d = DataDir {
+            path: tempdir(&format!("{tag}-data")),
+            trusted,
+        };
+        fs::create_dir_all(project.join(".claude/skills")).unwrap();
+        fs::create_dir_all(project.join(".claude/commands")).unwrap();
+        fs::write(
+            project.join(".claude/commands/doctor.md"),
+            "Check the setup.\n",
+        )
+        .unwrap();
+        (d, project)
+    }
+
+    fn pack(project: &Path, name: &str, skill_md: &str) -> PathBuf {
+        let dir = project.join(".claude/skills").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), skill_md).unwrap();
+        dir
+    }
+
+    /// The real scanner, plus an unreviewed HIGH finding in any pack named `hot`.
+    fn hot_scan(path: &Path, deadline: Option<Instant>) -> grading::PackReport {
+        let mut report = grading::scan_pack_until(path, deadline);
+        if path.file_name().is_some_and(|n| n == "hot") {
+            report.findings.push(grading::Finding {
+                rule: "curl_pipe_sh",
+                sev: grading::Severity::High,
+                path: PathBuf::from("run.sh"),
+                line: Some(1),
+                ctx: grading::Ctx::Code,
+            });
+        }
+        report
+    }
+
+    fn sweep(d: &DataDir, project: &Path) -> Vec<String> {
+        crate::verify::sweep(d, project, &no_user_skills(), &policy(), hot_scan).blocked
+    }
+
+    fn gate_within(d: &DataDir, project: &Path, name: &str, budget: Duration) -> Verdict {
+        skill_verdict_in(
+            d,
+            project,
+            &no_user_skills(),
+            &policy(),
+            name,
+            hot_scan,
+            Limits {
+                budget,
+                ..Limits::default()
+            },
+        )
+    }
+
+    fn gate(d: &DataDir, project: &Path, name: &str) -> Verdict {
+        gate_within(d, project, name, SKILL_BUDGET)
+    }
+
+    fn entry(d: &DataDir, dir: &Path) -> PackEntry {
+        state::load(d).state.packs[&state::key_of(&dir.canonicalize().unwrap())].clone()
+    }
+
+    fn denied(v: &Verdict) -> &str {
+        match v {
+            Verdict::Deny(reason) => reason,
+            other => panic!("not denied: {other:?}"),
+        }
+    }
+
+    /// Request and confirm an approval of `target` as the user would.
+    fn approve(d: &DataDir, project: &Path, target: &str) -> String {
+        let req =
+            crate::verify::request_approve_in(d, project, &no_user_skills(), target, &policy())
+                .unwrap();
+        let code = crate::verify::orchestration_tests::code_for(d, &req);
+        let c = crate::confirm::confirm_from_prompt(
+            d,
+            &format!("safe-ai-skill confirm {code}"),
+            crate::verify::now_secs(),
+        )
+        .unwrap();
+        crate::verify::apply_confirmed(d, &c).unwrap()
+    }
+
+    #[cfg(unix)] // fingerprints stand in for hashes only on unix (FINGERPRINT_TRUSTED)
+    #[test]
+    fn a_verified_pack_with_unknown_names_leaves_other_names_alone() {
+        let (d, project) = project("clean", true);
+        let odd = pack(&project, "odd", ODD_SKILL_MD);
+        assert!(sweep(&d, &project).is_empty());
+        let e = entry(&d, &odd);
+        assert_eq!(e.state, PackStatus::Clean, "{e:?}");
+        assert!(e.names_incomplete && e.names.contains(&"odd-tool".to_string()));
+        // Whatever names it may hold run content that was verified and is allowed.
+        for name in [
+            "doctor",
+            "/doctor",
+            "absent",
+            "odd",
+            "odd-tool",
+            PLUGIN_SKILL,
+        ] {
+            assert_eq!(gate(&d, &project, name), Verdict::NoOpinion, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_blocked_pack_with_unknown_names_still_denies_names_nothing_verified_resolves() {
+        let (d, project) = project("drift", true);
+        let odd = pack(&project, "odd", ODD_SKILL_MD);
+        fs::write(odd.join("run.sh"), "echo a\n").unwrap();
+        pack(&project, "fine", "---\nname: fine\n---\n# fine\n");
+        sweep(&d, &project);
+        fs::write(odd.join("run.sh"), "echo b\n").unwrap();
+        assert_eq!(sweep(&d, &project), vec![".claude/skills/odd".to_string()]);
+        assert_eq!(entry(&d, &odd).reason, Some(state::Reason::Drift));
+        let v = gate(&d, &project, "doctor");
+        let reason = denied(&v);
+        for part in [
+            "skill `doctor` matches no verified pack",
+            "may come from the skill pack .claude/skills/odd",
+            "frontmatter",
+            "its content changed since it was pinned",
+            "safe-ai-skill verify approve .claude/skills/odd",
+        ] {
+            assert!(reason.contains(part), "{part}: {reason}");
+        }
+        // Its own names (directory and frontmatter) are denied as a blocked pack's.
+        for name in ["odd", "odd-tool", "absent"] {
+            denied(&gate(&d, &project, name));
+        }
+        // A verified pack resolving the name, and a plugin's skill, are not affected.
+        assert_eq!(gate(&d, &project, "fine"), Verdict::NoOpinion);
+        assert_eq!(gate(&d, &project, PLUGIN_SKILL), Verdict::NoOpinion);
+        assert!(approve(&d, &project, "odd").contains("safe-ai-skill: approved"));
+        for name in ["doctor", "odd", "odd-tool"] {
+            assert_eq!(gate(&d, &project, name), Verdict::NoOpinion, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreviewed_high_pack_with_unknown_names_denies_other_names_at_high_only() {
+        let (d, project) = project("high", true);
+        let hot = pack(&project, "hot", ODD_SKILL_MD);
+        sweep(&d, &project);
+        let e = entry(&d, &hot);
+        assert_eq!(e.state, PackStatus::Unreviewed, "{e:?}");
+        assert!(e.names_incomplete);
+        for name in ["doctor", "absent"] {
+            let v = gate(&d, &project, name);
+            let Verdict::Ask(reason) = &v else {
+                panic!("{name}: {v:?}")
+            };
+            assert!(
+                reason.contains("tier high") && reason.contains("verify trust .claude/skills/hot"),
+                "{reason}"
+            );
+            for (tier, deny) in [
+                (Tier::Off, false),
+                (Tier::Relaxed, false),
+                (Tier::Medium, false),
+                (Tier::High, true),
+            ] {
+                let acted = crate::verify::tier_action(v.clone(), tier);
+                assert_eq!(
+                    matches!(acted, Verdict::Deny(_)),
+                    deny,
+                    "{name} at {tier:?}"
+                );
+            }
+        }
+        // Its own name gets the same High-only verdict as before.
+        assert!(matches!(gate(&d, &project, "hot"), Verdict::Ask(_)));
+        assert_eq!(gate(&d, &project, PLUGIN_SKILL), Verdict::NoOpinion);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_leaving_a_pack_keeps_other_names_denied_and_says_what_to_remove() {
+        let outside = tempdir("links-out");
+        fs::write(outside.join("NOTICE"), "outside\n").unwrap();
+        let far = outside.join("far");
+        fs::create_dir_all(&far).unwrap();
+        fs::write(far.join("SKILL.md"), "---\nname: faraway\n---\n").unwrap();
+        for (tag, link, target) in [
+            ("file-link", "NOTICE", outside.join("NOTICE")),
+            ("dir-link", "sub", far.clone()),
+        ] {
+            let (d, project) = project(tag, true);
+            let linked = pack(&project, "linked", "---\nname: linked\n---\n# linked\n");
+            std::os::unix::fs::symlink(&target, linked.join(link)).unwrap();
+            assert_eq!(
+                sweep(&d, &project),
+                vec![".claude/skills/linked".to_string()]
+            );
+            assert!(entry(&d, &linked).escapes());
+            let v = gate(&d, &project, "doctor");
+            let reason = denied(&v);
+            for part in [
+                "may come from the skill pack .claude/skills/linked",
+                &format!("its symlink `{link}` leaves the pack"),
+                "Remove that link or the pack",
+            ] {
+                assert!(reason.contains(part), "{tag} {part}: {reason}");
+            }
+            for name in ["linked", "faraway", "absent"] {
+                denied(&gate(&d, &project, name));
+            }
+            assert_eq!(gate(&d, &project, PLUGIN_SKILL), Verdict::NoOpinion);
+            // No approval clears it, so none is requested.
+            let asked = crate::verify::request_approve_in(
+                &d,
+                &project,
+                &no_user_skills(),
+                "linked",
+                &policy(),
+            );
+            let why = asked.unwrap_err().to_string();
+            assert!(
+                why.contains("no approval clears a combination rule"),
+                "{why}"
+            );
+            denied(&gate(&d, &project, "doctor"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pack_with_unknown_names_not_verified_as_it_is_now_denies_other_names() {
+        let (d, project) = project("changed", true);
+        let odd = pack(&project, "odd", ODD_SKILL_MD);
+        sweep(&d, &project);
+        assert_eq!(gate(&d, &project, "doctor"), Verdict::NoOpinion);
+        // Edited after the sweep: whatever it holds now was not verified.
+        fs::write(odd.join("notes.md"), "new\n").unwrap();
+        let v = gate(&d, &project, "doctor");
+        let reason = denied(&v);
+        assert!(
+            reason.contains("may come from the skill pack .claude/skills/odd")
+                && reason.contains("verify approve .claude/skills/odd"),
+            "{reason}"
+        );
+        assert_eq!(gate(&d, &project, PLUGIN_SKILL), Verdict::NoOpinion);
+        // Back to the pinned content and swept: verified again.
+        fs::remove_file(odd.join("notes.md")).unwrap();
+        assert!(sweep(&d, &project).is_empty());
+        assert_eq!(gate(&d, &project, "doctor"), Verdict::NoOpinion);
+        // A stat walk cut by the budget cannot tell whether it changed again.
+        let v = gate_within(&d, &project, "doctor", Duration::ZERO);
+        assert!(denied(&v).contains("could not be checked"), "{v:?}");
+        denied(&gate_within(&d, &project, "odd", Duration::ZERO));
+        assert_eq!(
+            gate_within(&d, &project, PLUGIN_SKILL, Duration::ZERO),
+            Verdict::NoOpinion
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn at_relaxed_a_clean_change_to_a_pack_with_unknown_names_is_repinned_on_the_spot() {
+        let (d, project) = project("relaxed-change", true);
+        let odd = pack(&project, "odd", ODD_SKILL_MD);
+        sweep(&d, &project);
+        let mut relaxed = policy();
+        relaxed.runtime.tier = Tier::Relaxed;
+        let gate = |name: &str| {
+            skill_verdict_in(
+                &d,
+                &project,
+                &no_user_skills(),
+                &relaxed,
+                name,
+                hot_scan,
+                Limits::default(),
+            )
+        };
+        fs::write(odd.join("notes.md"), "new\n").unwrap();
+        assert_eq!(gate("doctor"), Verdict::NoOpinion);
+        let e = entry(&d, &odd);
+        assert_eq!(
+            (e.state, e.tree_hash.clone()),
+            (PackStatus::Clean, state::tree_hash(&odd))
+        );
+        // So is one to a pack with a HIGH finding, which High alone denies, as on first sight.
+        let hot = project.join(".claude/skills/hot");
+        fs::rename(&odd, &hot).unwrap();
+        sweep(&d, &project);
+        fs::write(hot.join("notes.md"), "newer\n").unwrap();
+        let v = gate("doctor");
+        assert!(
+            matches!(&v, Verdict::Ask(why) if why.contains("skills/hot")),
+            "{v:?}"
+        );
+        assert_eq!(entry(&d, &hot).tree_hash, state::tree_hash(&hot));
+    }
+
+    #[test]
+    fn an_untrusted_data_dir_never_relaxes_on_stored_names() {
+        let (d, project) = project("untrusted", false);
+        pack(&project, "odd", ODD_SKILL_MD);
+        sweep(&d, &project);
+        denied(&gate(&d, &project, "doctor"));
+        assert_eq!(gate(&d, &project, "odd"), Verdict::NoOpinion);
+        assert_eq!(gate(&d, &project, PLUGIN_SKILL), Verdict::NoOpinion);
     }
 }

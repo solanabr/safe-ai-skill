@@ -110,7 +110,7 @@ fn unparseable_or_opaque_command_naming_solana_asks() {
         "echo $(solana transfer".to_string(),
         format!("echo 'solana transfer -um {DEST} 1' | bash"),
         "eval \"$CMD solana\"".to_string(),
-        "S=solana; $S transfer x 1".to_string(),
+        "S=$(which solana); $S transfer x 1".to_string(),
         format!("python3 -c \"import os; os.system('solana transfer -um {DEST} 1')\""),
     ] {
         let (d, meta) = decide(&cmd, Network::Devnet);
@@ -177,19 +177,26 @@ fn newline_separates_commands() {
 #[test]
 fn shell_expansions_make_a_transfer_ambiguous() {
     for cmd in [
-        "solana transfer $D 0.5".to_string(),
+        "solana transfer $D 0.5 $EXTRA".to_string(),
         format!("solana transfer {DEST} 0.5 --with-memo $(echo x)"),
         format!("solana transfer {DEST} 0.5 $EXTRA"),
         format!("solana transfer {DEST} 0.5 *"),
         format!("solana transfer {DEST} {{0.5,500}}"),
-        format!("solana --keypair $K transfer {DEST} 0.5"),
+        format!("solana --keypair $K transfer {DEST} $AMOUNT"),
     ] {
         let (d, meta) = decide(&cmd, Network::Devnet);
         assert!(is_ask(&d), "{cmd}: {d:?}");
         assert!(meta.hard_guard, "{cmd}");
     }
+    // Only the recipient or the signer is one: the amount is spelled out, which is enough for test
+    // tokens.
+    let signer = format!("solana --keypair $K transfer {DEST} 0.5");
+    for cmd in ["solana transfer $D 0.5", signer.as_str()] {
+        assert_eq!(decide(cmd, Network::Devnet).0, Decision::Defer, "{cmd}");
+        assert!(is_ask(&decide(cmd, Network::Mainnet).0), "{cmd}");
+    }
     // An expansion before the subcommand hides it: ask even for a read-only-looking one.
-    let (d, _) = decide("solana --keypair $K balance", Network::Devnet);
+    let (d, _) = decide("solana --keypair $(cat k) balance", Network::Devnet);
     assert!(is_ask(&d), "{d:?}");
     // After a read-only subcommand it changes nothing.
     let (d, _) = decide("solana balance $ADDR", Network::Devnet);
@@ -204,8 +211,16 @@ fn shell_expansions_make_a_transfer_ambiguous() {
 
 #[test]
 fn expansion_hiding_flags_makes_a_deploy_ask() {
+    for cmd in [
+        "solana program deploy $(cat args)",
+        "ARGS='p.so -um'; solana program deploy $ARGS",
+    ] {
+        let (d, _) = decide(cmd, Network::Devnet);
+        assert!(is_ask(&d), "{cmd}: {d:?}");
+    }
+    // A variable the line gives no flags is a word.
     let (d, _) = decide("solana program deploy $SO", Network::Devnet);
-    assert!(is_ask(&d), "{d:?}");
+    assert_eq!(d, Decision::Defer);
 }
 
 #[test]
@@ -511,8 +526,153 @@ fn expansion_rows() -> Vec<String> {
         "X=solana; $X $Y".to_string(),
         "eval \"$CMD solana\"".to_string(),
         "echo \"unterminated solana".to_string(),
-        format!("S=transfer; solana $S -um {DEST} 1"),
+        format!("read S; solana $S -um {DEST} 1"),
     ]
+}
+
+/// What the line gives its variables is judged like the typed command: the same answer, and the same
+/// amount and destination for the spend caps.
+#[test]
+fn a_subcommand_in_a_variable_is_the_typed_one() {
+    for (typed, kept) in [
+        (
+            format!("solana transfer -um {DEST} 1"),
+            format!("S=transfer; solana $S -um {DEST} 1"),
+        ),
+        (
+            format!("solana transfer {DEST} 0.1 -ud"),
+            format!("S=transfer; solana \"$S\" {DEST} 0.1 -ud"),
+        ),
+        (
+            "solana program deploy x.so -um".to_string(),
+            "G=program; A=deploy; solana $G $A x.so -um".to_string(),
+        ),
+        (
+            format!("spl-token burn {DEST} 1 -um"),
+            format!("for c in burn; do spl-token $c {DEST} 1 -um; done"),
+        ),
+        (
+            "solana balance -um".to_string(),
+            "S=balance; solana $S -um".to_string(),
+        ),
+    ] {
+        let (answer, read) = decide(&typed, Network::Devnet);
+        let (kept_answer, kept_read) = decide(&kept, Network::Devnet);
+        let kind = std::mem::discriminant(&answer);
+        assert_eq!(kind, std::mem::discriminant(&kept_answer), "{kept}");
+        assert_eq!(read, kept_read, "{kept}");
+    }
+}
+
+/// An address that a substitution prints is one word, quoted or not: the same answer, and the same amount
+/// and destination for the spend caps, on every cluster.
+#[test]
+fn an_address_in_a_substitution_is_one_word() {
+    let commands = [
+        "solana transfer @ 0.2",
+        "solana transfer @ 0.2 --allow-unfunded-recipient -k payer.json",
+        "solana -k payer.json transfer @ 5",
+        "solana airdrop 2 @",
+        "solana balance @",
+        "solana program extend @ 20000",
+        "solana program deploy x.so --program-id @",
+        "solana program set-upgrade-authority x --new-upgrade-authority=@",
+        "spl-token mint @ 100",
+        "spl-token transfer @ 5 @ --fund-recipient",
+        "S=transfer; solana $S @ 0.2",
+        "S=solana; $S transfer @ 0.2",
+        "cd app && timeout 60 solana transfer @ 0.2",
+        "for i in 1 2; do solana transfer @ 0.2; done",
+        "bash -c 'solana transfer @ 0.2'",
+    ];
+    let one_word = [
+        "$(solana address)",
+        "$(solana address -k tests/bob.json)",
+        "$(solana address --keypair=tests/bob.json)",
+        "$(solana -k tests/bob.json address)",
+        "$(solana address -k ~/.config/solana/bob.json 2>/dev/null)",
+        "$(solana-keygen pubkey tests/bob.json 2> /dev/null)",
+        "$(solana-keygen pubkey)",
+        "$(solana-keygen pubkey ${KEYS}/bob.json)",
+        "$( ~/bin/solana-keygen pubkey $HOME/bob.json )",
+        "`solana address -k tests/bob.json`",
+    ];
+    let every_command = commands.map(|command| (command, one_word[1]));
+    let every_script = one_word.map(|script| (commands[0], script));
+    for (command, script) in every_command.into_iter().chain(every_script) {
+        let quoted = command.replace('@', &format!("\"{script}\""));
+        let plain = command.replace('@', script);
+        for network in [Network::Devnet, Network::Mainnet, Network::Unknown] {
+            let (answer, read) = decide(&quoted, network);
+            let (plain_answer, plain_read) = decide(&plain, network);
+            let kind = std::mem::discriminant(&answer);
+            assert_eq!(
+                kind,
+                std::mem::discriminant(&plain_answer),
+                "{network:?} {plain}: {plain_answer:?}"
+            );
+            assert_eq!(read, plain_read, "{network:?} {plain}");
+        }
+    }
+}
+
+/// A command that names a test cluster itself has no opinion with an open address, and keeps that where
+/// several plain transfers in one call would ask.
+#[test]
+fn several_transfers_to_printed_addresses_on_a_named_test_cluster_have_no_opinion() {
+    let to = |key: &str, rest: &str| format!("solana transfer $(solana address -k {key}) {rest}");
+    for command in [
+        format!("{}; {}", to("a.json", "0.2 -ud"), to("b.json", "0.2 -ud")),
+        format!(
+            "{} && {}",
+            to("a.json", "0.2 --url devnet --allow-unfunded-recipient"),
+            to("b.json", "0.2 --url localhost"),
+        ),
+        format!("solana airdrop 2 -ud; {}", to("a.json", "0.2 -ud")),
+    ] {
+        for network in [Network::Devnet, Network::Mainnet, Network::Unknown] {
+            let (answer, _) = decide(&command, network);
+            assert_eq!(answer, Decision::Defer, "{network:?} {command}");
+        }
+    }
+    // One that is too large is none of them.
+    let (answer, _) = decide(&to("a.json", "50 -ud"), Network::Devnet);
+    assert!(is_deny(&answer), "{answer:?}");
+}
+
+/// What may print more than one word, or none where the subcommand stands, leaves the command open.
+#[test]
+fn another_substitution_may_be_several_words() {
+    for command in [
+        "spl-token mint $(cat mint.txt) 100",
+        "solana transfer $(head -1 bob.txt) 0.2",
+        "solana transfer $(solana address -v -k bob.json) 0.2",
+        "solana transfer $(solana address -vk bob.json) 0.2",
+        "solana transfer $(solana address --help) 0.2",
+        "solana transfer $(solana address -k bob.json\n< words) 0.2",
+        "solana transfer $(solana address -k bob.json; < words) 0.2",
+        "solana transfer $(solana address -k bob.json; echo -um) 0.2",
+        "solana transfer $(solana address -k bob.json || cat bob.txt) 0.2",
+        "solana transfer $(solana address -k bob.json | cat - x) 0.2",
+        "solana transfer $(solana address -k bob.json 2>&1) 0.2",
+        "solana transfer $(solana address -k bob.json2>/dev/null) 0.2",
+        "solana transfer $(solana address -k $(cat f)) 0.2",
+        "solana transfer $(solana address -k bob.json)$(cat x) 0.2",
+        "solana transfer $(solana address -k bob.json) $(cat x)",
+        "solana transfer $(solana balance) 0.2",
+        "solana transfer $(solana-keygen pubkey bob.json -o x) 0.2",
+        "solana transfer $(solana-keygen recover) 0.2",
+        "solana transfer $(spl-token address) 0.2",
+        "K='bob.json -v'; solana transfer $(solana address -k $K) 0.2",
+        "solana-keygen() { cat words; }; solana transfer $(solana-keygen pubkey) 0.2",
+        "IFS=1; solana transfer $(solana address) 0.2",
+        // Nothing is printed when the file is not there, and the next word is the subcommand.
+        "solana $(solana address -k bob.json) transfer x 0.2",
+        "solana program $(solana address -k bob.json) deploy x.so",
+    ] {
+        let (answer, read) = decide(command, Network::Devnet);
+        assert!(is_ask(&answer) && read.hard_guard, "{command}: {answer:?}");
+    }
 }
 
 #[test]
@@ -528,7 +688,7 @@ fn expansion_built_family_commands_ask_as_hard_guard() {
     }
     // Two reasons: unparseable versus a family command the gate cannot fully see.
     let (unparsed, _) = decide("eval \"$CMD solana\"", Network::Devnet);
-    let (unseen, _) = decide("X=solana; $X $Y", Network::Devnet);
+    let (unseen, _) = decide("X=$(which solana); $X $Y", Network::Devnet);
     assert!(
         unparsed.reason().contains("Could not parse"),
         "{unparsed:?}"

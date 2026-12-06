@@ -43,22 +43,11 @@ pub(super) fn apply_project_overlay(policy: &mut Policy, base: &Yaml, text: &str
 
     // The tier belongs to the user: a project's `tier` (or legacy `active_profile`) is a
     // raise-only hint for the resolver (`tier::resolve`), never a policy field.
-    for (key, field) in [("tier", "tier"), ("active_profile", "active_profile")] {
-        if let Some(asked) = overlay.remove(key) {
-            policy.repo_tier_hints.push(RawHint {
-                field,
-                tier: asked.as_str().and_then(Tier::parse),
-            });
-        }
-    }
+    policy.repo_tier_hints.extend(take_tier_hints(&mut overlay));
     if overlay.remove("profiles").is_some() {
         policy.ignored_overrides.push(PROFILES_REMOVED.to_string());
     }
-    policy.repo_env_read = overlay
-        .get("secrets")
-        .and_then(|s| s.get("env_read"))
-        .and_then(Yaml::as_str)
-        .and_then(EnvRead::parse);
+    policy.repo_env_read = env_read_of(&overlay);
 
     for key in REMOVED_TOP_LEVEL {
         if overlay.remove(key).is_some() {
@@ -82,6 +71,37 @@ pub(super) fn apply_project_overlay(policy: &mut Policy, base: &Yaml, text: &str
             ));
         }
     }
+}
+
+/// The tier inputs of an overlay `text` alone: its raise-only tier hints and its own
+/// `secrets.env_read`. Nothing when it is not a YAML mapping.
+pub(super) fn overlay_tier_inputs(text: &str) -> (Vec<RawHint>, Option<EnvRead>) {
+    match serde_yaml::from_str::<Yaml>(text) {
+        Ok(Yaml::Mapping(mut overlay)) => (take_tier_hints(&mut overlay), env_read_of(&overlay)),
+        _ => (Vec::new(), None),
+    }
+}
+
+/// Remove the overlay's `tier` and legacy `active_profile`, as raise-only hints.
+fn take_tier_hints(overlay: &mut serde_yaml::Mapping) -> Vec<RawHint> {
+    [("tier", "tier"), ("active_profile", "active_profile")]
+        .into_iter()
+        .filter_map(|(key, field)| {
+            overlay.remove(key).map(|asked| RawHint {
+                field,
+                tier: asked.as_str().and_then(Tier::parse),
+            })
+        })
+        .collect()
+}
+
+/// The overlay's `secrets.env_read`, when it is a known word (raise-only).
+fn env_read_of(overlay: &serde_yaml::Mapping) -> Option<EnvRead> {
+    overlay
+        .get("secrets")
+        .and_then(|s| s.get("env_read"))
+        .and_then(Yaml::as_str)
+        .and_then(EnvRead::parse)
 }
 
 /// Tighten `policy` with every field of `asked` (the base deep-merged with the overlay)
@@ -239,6 +259,17 @@ fn ratchet(policy: &mut Policy, asked: &Policy) -> Vec<String> {
         &asked_chain.on_block,
         n,
     );
+    // A project may keep drift blocking at Off and Relaxed, never stop it blocking.
+    if asked_chain.drift != chain.drift {
+        if chain.drift == "repin" {
+            chain.drift = "block".to_string();
+        } else {
+            n.push(format!(
+                "supply_chain.drift: kept at {} (a project may only set block)",
+                chain.drift
+            ));
+        }
+    }
     keep_stricter(
         "supply_chain.exec_install_scripts",
         &mut chain.exec_install_scripts,

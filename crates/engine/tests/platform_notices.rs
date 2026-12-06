@@ -102,6 +102,12 @@ fn the_harness_reads_a_windows_session_as_unix_would() {
     let tipped = common::without_windows_notice(&emit(&format!("{quiet}\ntip"), &quiet));
     let v: serde_json::Value = serde_json::from_str(&tipped).unwrap();
     assert_eq!(v, serde_json::json!({"systemMessage": "tip"}));
+    // Reported to the user alone.
+    let repinned =
+        common::without_windows_notice(&emit(&format!("{tier}\npacks\n{notice}"), &quiet));
+    let v: serde_json::Value = serde_json::from_str(&repinned).unwrap();
+    assert_eq!(v["systemMessage"], format!("{tier}\npacks"));
+    assert_eq!(v["hookSpecificOutput"]["additionalContext"], tier);
     let busy = format!("{tier}\nBLOCK x\n{notice}");
     let v: serde_json::Value =
         serde_json::from_str(&common::without_windows_notice(&emit(&busy, &busy))).unwrap();

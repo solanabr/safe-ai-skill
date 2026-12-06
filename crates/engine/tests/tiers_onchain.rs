@@ -168,7 +168,6 @@ fn class_u_templates() -> Vec<String> {
         "solana program-v4 finalize P {c}".into(),
         "solana program close P --bypass-warning {c}".into(),
         "solana program close BUF {c}".into(),
-        "solana program close --buffers {c}".into(),
         "solana program close BUF --bypass-warning {c}".into(),
         "anchor program close BUF {c}".into(),
         format!("spl-token authorize {M} mint --disable {{c}}"),
@@ -225,8 +224,19 @@ fn class_u_on_a_mainnet_or_unknown_cli_default_denies() {
     }
 }
 
+/// What a Class U command gives on an identified test cluster, Off to High: no opinion below
+/// Medium where the loss costs nothing (`spl-token` rows; on localnet also an immutable program).
+fn on_a_test_cluster(cmd: &str, localnet: bool) -> [&'static str; 4] {
+    let immutable = cmd.contains("--final") || cmd.contains("finalize");
+    if cmd.contains("spl-token") || (localnet && immutable) {
+        ["", "", "ask", "ask"]
+    } else {
+        ["ask"; 4]
+    }
+}
+
 #[test]
-fn class_u_asks_on_identified_localnet_devnet_and_testnet_and_no_grant_relaxes_it() {
+fn class_u_on_an_identified_localnet_devnet_or_testnet_is_never_relaxed_by_a_grant() {
     for cluster in [
         "-ul",
         "-ud",
@@ -235,18 +245,87 @@ fn class_u_asks_on_identified_localnet_devnet_and_testnet_and_no_grant_relaxes_i
         "--url testnet",
         "--url http://127.0.0.1:8899",
     ] {
+        let localnet = cluster == "-ul" || cluster.contains("127.0.0.1");
         for cmd in class_u(cluster) {
-            assert_eq!(x4(&cmd, Setup::at), ["ask"; 4], "{cmd}");
-            assert_eq!(x4(&cmd, |t| Setup::at(t).grant()), ["ask"; 4], "{cmd}");
-            assert_eq!(x4(&cmd, |t| Setup::at(t).headless()), ["deny"; 4], "{cmd}");
+            let want = on_a_test_cluster(&cmd, localnet);
+            assert_eq!(x4(&cmd, Setup::at), want, "{cmd}");
+            assert_eq!(x4(&cmd, |t| Setup::at(t).grant()), want, "{cmd}");
+            // Headless, a plain command is routine: no opinion at Off and Relaxed, never an
+            // allow. A wrapped one is denied where it would ask.
+            let plain = class_u_templates()
+                .iter()
+                .any(|t| t.replace("{c}", cluster).trim_end() == cmd);
+            let headless = if plain {
+                ["", "", "deny", "deny"]
+            } else {
+                want.map(|l| if l == "ask" { "deny" } else { l })
+            };
+            assert_eq!(x4(&cmd, |t| Setup::at(t).headless()), headless, "{cmd}");
+            let granted = x4(&cmd, |t| Setup::at(t).grant().headless());
+            assert_eq!(granted, headless, "{cmd} with a grant");
         }
     }
     for default in [Network::Devnet, Network::Testnet, Network::Localnet] {
         for cmd in class_u("") {
             let got = x4(&cmd, |t| Setup::at(t).default_net(default).grant());
-            assert_eq!(got, ["ask"; 4], "{cmd} on {default:?}");
+            let want = on_a_test_cluster(&cmd, default == Network::Localnet);
+            assert_eq!(got, want, "{cmd} on {default:?}");
         }
     }
+}
+
+#[test]
+fn closing_every_buffer_has_no_opinion_on_a_test_cluster_below_medium() {
+    let rows = |cluster: &str| with_wrappers(&format!("solana program close --buffers{cluster}"));
+    for cluster in [" -ul", " -ud", " -ut", " --url http://127.0.0.1:8899"] {
+        for cmd in rows(cluster) {
+            let want = ["", "", "ask", "ask"];
+            assert_eq!(x4(&cmd, Setup::at), want, "{cmd}");
+            assert_eq!(x4(&cmd, |t| Setup::at(t).grant()), want, "{cmd}");
+            let headless = ["", "", "deny", "deny"];
+            assert_eq!(x4(&cmd, |t| Setup::at(t).headless()), headless, "{cmd}");
+        }
+    }
+}
+
+#[test]
+fn closing_every_buffer_elsewhere_is_a_value_move_no_grant_covers() {
+    let want = ["ask", "ask", "ask", "deny"];
+    for cluster in [
+        "-um",
+        "--url mainnet-beta",
+        "-C missing.yml",
+        "-u \"$URL\"",
+        "",
+    ] {
+        for cmd in [
+            format!("solana program close --buffers {cluster}"),
+            format!("solana program close --buffers --recipient {Q} {cluster}"),
+        ] {
+            for cmd in with_wrappers(cmd.trim_end()) {
+                assert_eq!(x4(&cmd, Setup::at), want, "{cmd}");
+                assert_eq!(x4(&cmd, |t| Setup::at(t).grant()), want, "{cmd}");
+                assert_eq!(x4(&cmd, |t| Setup::at(t).headless()), ["deny"; 4], "{cmd}");
+            }
+        }
+    }
+    // An expansion that may split into an address is judged as a close by address.
+    let cmd = "solana program close --buffers -u $URL";
+    assert_eq!(x4(cmd, Setup::at), ["deny"; 4]);
+    let cmd = "solana program close --buffers -um";
+    assert_eq!(x4(cmd, |t| Setup::at(t).mainnet_deny()), ["deny"; 4]);
+    // The reason names where the lamports go, and at High that it denies.
+    let d = run_lib(cmd, Setup::at(Tier::Relaxed));
+    let reason = d.reason();
+    assert!(
+        reason.contains("mainnet") && reason.contains("buffer") && !reason.contains("Irreversible"),
+        "{reason}"
+    );
+    let d = run_lib(&format!("{cmd} --recipient {Q}"), Setup::at(Tier::Relaxed));
+    assert!(d.reason().contains(Q), "{d:?}");
+    let d = run_lib(cmd, Setup::at(Tier::High));
+    assert!(d.reason().contains("denied at tier high"), "{d:?}");
+    assert!(!d.reason().contains("approve to proceed"), "{d:?}");
 }
 
 #[test]
@@ -298,7 +377,7 @@ fn class_u_deny_reasons_echo_the_command_and_the_cluster_source() {
     assert!(d.reason().contains("CLI config"), "{d:?}");
     assert!(d.reason().contains("unidentified"), "{d:?}");
     // Testnet is named as such in its ask.
-    let d = run_lib("spl-token close A -ut", Setup::at(Tier::Relaxed));
+    let d = run_lib("spl-token close A -ut", Setup::at(Tier::Medium));
     assert!(d.reason().contains("testnet"), "{d:?}");
 }
 
@@ -440,16 +519,17 @@ fn localnet_deploy_has_no_opinion() {
 }
 
 #[test]
-fn authority_changes_ask_on_devnet_and_deny_on_mainnet_at_high() {
+fn authority_changes_follow_the_cluster_and_no_grant_relaxes_them() {
     let rows = [
         format!("solana program set-upgrade-authority P --new-upgrade-authority {Q}"),
         format!("spl-token authorize {D} owner {Q}"),
     ];
     for row in &rows {
         let dev = format!("{row} -ud");
-        assert_eq!(x4(&dev, Setup::at), ["ask"; 4], "{dev}");
+        let want = ["", "", "ask", "ask"];
+        assert_eq!(x4(&dev, Setup::at), want, "{dev}");
         // A hard guard: no grant relaxes it.
-        assert_eq!(x4(&dev, |t| Setup::at(t).grant()), ["ask"; 4], "{dev}");
+        assert_eq!(x4(&dev, |t| Setup::at(t).grant()), want, "{dev}");
         let main = format!("{row} -um");
         assert_eq!(
             x4(&main, Setup::at),
@@ -495,12 +575,16 @@ struct World {
 
 impl World {
     fn new(tag: &str) -> World {
-        World {
+        let world = World {
             home: TempDir::new(&format!("{tag}-home")),
             proj: TempDir::new(&format!("{tag}-proj")),
             data: TempDir::new(&format!("{tag}-data")),
             path: TempDir::new(&format!("{tag}-path")),
-        }
+        };
+        // The default wallet is guarded where one exists.
+        std::fs::create_dir_all(world.home.join(".config/solana")).unwrap();
+        std::fs::write(world.wallet(), "[]").unwrap();
+        world
     }
 
     /// Put a stub `solana` on `PATH` printing `RPC URL: <url>` for `config get`.
@@ -634,33 +718,368 @@ fn e2e_class_u_wrapped_forms_deny_on_mainnet_and_unknown() {
 }
 
 #[test]
-fn e2e_class_u_asks_on_devnet_or_testnet_and_denies_headless() {
+fn e2e_class_u_on_devnet_or_testnet() {
     let w = World::new("onchain-u-dev");
     for cmd in class_u("-ud").into_iter().chain(class_u("-ut")) {
-        assert_eq!(w.bash(&cmd, Tier::Relaxed), "ask", "{cmd}");
+        let want = on_a_test_cluster(&cmd, false);
+        assert_eq!(w.bash(&cmd, Tier::Relaxed), want[1], "{cmd}");
     }
+    let headless = [("SAFE_AI_SKILL_HEADLESS", "1")];
     for tier in binary_tiers() {
+        let free = tier <= Tier::Relaxed;
+        for (cmd, free) in [
+            ("timeout 5 spl-token close A -ul", free),
+            ("timeout 5 solana program close P -ul", false),
+        ] {
+            assert_eq!(
+                w.bash(cmd, tier),
+                if free { "" } else { "ask" },
+                "{cmd} {tier:?}"
+            );
+            let want = if free { "" } else { "deny" };
+            assert_eq!(w.bash_env(cmd, tier, &headless), want, "{cmd} {tier:?}");
+        }
+        // Headless, a plain command on a cluster it names is routine below Medium.
+        let want = if free { "" } else { "deny" };
+        for cmd in ["solana program close P -ud", "spl-token close A -ud"] {
+            assert_eq!(w.bash_env(cmd, tier, &headless), want, "{cmd} {tier:?}");
+        }
+    }
+}
+
+/// A transaction signed offline, or over a blockhash or nonce of the caller's choosing, is valid
+/// on any cluster, whatever the command names: never allowed, and no test cluster's.
+#[test]
+fn e2e_a_transaction_for_any_cluster_asks() {
+    let w = World::new("onchain-offline");
+    let on_devnet = [
+        format!("solana transfer {D} 0.5 -ud"),
+        format!("spl-token transfer {M} 5 {D} -ud"),
+        format!("spl-token authorize {M} mint {Q} -ud"),
+        format!("spl-token burn {D} 1 -ud"),
+        "solana program deploy x.so -ud".to_string(),
+        format!("solana delegate-stake {D} {Q} -ud"),
+    ];
+    for cmd in &on_devnet {
+        assert_ne!(w.bash(cmd, Tier::Relaxed), "ask", "{cmd}");
+        for flags in [
+            format!("--sign-only --blockhash {D}"),
+            format!("--blockhash {D}"),
+            format!("--dump-transaction-message --blockhash {D}"),
+            format!("--nonce {D} --nonce-authority {D}"),
+        ] {
+            let cmd = format!("{cmd} {flags}");
+            assert_eq!(w.bash(&cmd, Tier::Relaxed), "ask", "{cmd}");
+            let headless = [("SAFE_AI_SKILL_HEADLESS", "1")];
+            assert_eq!(w.bash_env(&cmd, Tier::Relaxed, &headless), "deny", "{cmd}");
+        }
+    }
+    let message = "solana sign-offchain-message hello -ud";
+    assert_eq!(w.bash(message, Tier::Relaxed), "ask", "{message}");
+    // What signs nothing keeps its verdict.
+    for cmd in ["solana balance -ud", "solana block-height -um"] {
+        assert_eq!(w.bash(cmd, Tier::Relaxed), "", "{cmd}");
+    }
+}
+
+/// The cluster of a `-C` file, and a line that writes the file before the command reads it.
+#[test]
+fn e2e_a_config_file_written_on_the_same_line() {
+    let w = World::new("onchain-file");
+    let devnet = "json_rpc_url: https://api.devnet.solana.com\n";
+    std::fs::write(w.proj.join("dev.yml"), devnet).unwrap();
+    for cmd in [
+        format!("spl-token burn {D} 1 -C dev.yml"),
+        format!("spl-token authorize {M} mint {Q} -C dev.yml"),
+        "solana program close --buffers -C dev.yml".to_string(),
+        "spl-token create-token -C dev.yml".into(),
+    ] {
+        assert_eq!(w.bash(&cmd, Tier::Relaxed), "", "{cmd}");
+        for before in [
+            "cp main.yml dev.yml && ",
+            "echo 'json_rpc_url: https://api.mainnet-beta.solana.com' > dev.yml; ",
+            "python3 scripts/x.py; ",
+        ] {
+            let line = format!("{before}{cmd}");
+            assert_eq!(w.bash(&line, Tier::Relaxed), "ask", "{line}");
+        }
+    }
+}
+
+/// What names the CLI's config before an on-chain command may have rewritten it, unless it plainly reads.
+#[cfg(unix)]
+#[test]
+fn e2e_the_cli_config_rewritten_on_the_same_line() {
+    let w = World::new("onchain-config-edit");
+    w.cli_config("https://api.devnet.solana.com");
+    let deploy = "solana program deploy target/deploy/app.so";
+    let file = "~/.config/solana/cli/config.yml";
+    let python = |code: &str| format!("python3 - <<'EOF'\n{code}\nEOF\n");
+    for before in [
+        "yq -i '.json_rpc_url = \"https://api.mainnet-beta.solana.com\"' FILE && ".to_string(),
+        "yq -Pi '.json_rpc_url = strenv(U)' FILE; ".into(),
+        "cat main.yml | sponge FILE; ".into(),
+        "CFG=FILE; sed -i '' 's/devnet/mainnet-beta/' \"$CFG\"; ".into(),
+        "awk '{gsub(\"devnet\", \"mainnet-beta\"); print > FILENAME}' FILE; ".into(),
+        "sh -c \"yq -i '.json_rpc_url = 1' FILE\" && ".into(),
+        "use_main() { yq -i '.json_rpc_url = 1' FILE; }; use_main; ".into(),
+        "curl -so FILE https://example.com/main.yml; ".into(),
+        "scripts/use-mainnet.sh FILE; ".into(),
+        "sed -i '' 's/devnet/mainnet-beta/' FILE && ".into(),
+        python("import os\np = os.path.expanduser(\"FILE\")\ns = open(p).read()\nopen(p, \"w\").write(s.replace(\"devnet\", \"mainnet-beta\"))"),
+        python("from pathlib import Path\np = Path.home() / \".config/solana/cli/config.yml\"\np.write_text(\"x\")"),
+        format!("uv run {}", python("import os\nopen(os.path.expanduser(\"FILE\"), \"w\").write(\"x\")")),
+        python("from pathlib import Path\np = Path.home() / \".config\" / \"solana\" / \"cli\" / \"config.yml\"\np.write_text(\"x\")"),
+        "python3 -c 'import os;open(os.path.expanduser(\"FILE\"),\"w\").write(\"x\")' && ".into(),
+        "node -e 'const fs=require(\"fs\");fs.writeFileSync(process.env.HOME+\"/.config/solana/cli/config.yml\",\"x\")' && ".into(),
+        "ruby -e 'File.write(File.expand_path(\"FILE\"), \"x\")'; ".into(),
+        "perl -e 'open(F, \">\", \"$ENV{HOME}/.config/solana/cli/config.yml\")'; ".into(),
+    ] {
+        let line = format!("{}{deploy}", before.replace("FILE", file));
+        assert_eq!(w.bash(&line, Tier::Relaxed), "ask", "{line}");
+        // The command names its cluster.
+        let named = format!("{line} -u devnet");
+        assert_eq!(w.bash(&named, Tier::Relaxed), "", "{named}");
+    }
+    for before in [
+        "cat FILE && ",
+        "grep json_rpc_url FILE; ",
+        "head -5 FILE; ls -l FILE; ",
+        "test -f FILE && ",
+        "yq .json_rpc_url FILE; ",
+        "sed -n '1,3p' FILE; ",
+        "awk '/json_rpc_url/ {print $2}' FILE; ",
+        "CFG=FILE; cat \"$CFG\"; ",
+        "diff FILE /tmp/config.yml; ",
+        "if [ -f FILE ]; then echo \"see FILE\"; fi; ",
+        "mkdir -p ~/.config/solana/cli; ",
+        // The project's own file, and the source of the CLI itself.
+        "yq -i '.x = 1' config.yml; ",
+        "cargo build --manifest-path ~/src/solana/cli/Cargo.toml; ",
+        "solana config get && ",
+        "python3 scripts/x.py; ",
+        "",
+    ] {
+        let line = format!("{}{deploy}", before.replace("FILE", file));
+        assert_eq!(w.bash(&line, Tier::Relaxed), "", "{line}");
+    }
+}
+
+/// A CLI config on devnet, and the commands a token's setup and cleanup there run.
+#[cfg(unix)]
+#[test]
+fn e2e_token_cleanup_and_authority_changes_on_a_devnet_config() {
+    const P: &str = "Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS";
+    const T: &str = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
+    const A: &str = "3Lhk9mXzQx7rPmJZ9aTqvR2uGsYw5nEbKcHdF8tVoW1p";
+    const N: &str = "HN7cABqLq46Es1jh92dQQisAq662SmxELLLsHHe4YWrH";
+    let w = World::new("onchain-token-dev");
+    w.cli_config("https://api.devnet.solana.com");
+    let free = [
+        "solana program close --buffers".to_string(),
+        "solana program close --buffers -u devnet".into(),
+        "solana program deploy target/deploy/foo.so --final -u localhost".into(),
+        format!("spl-token burn {A} 10 --permissioned-burn-authority burn-authority.json"),
+        format!("spl-token burn {A} 5 -u devnet"),
+        format!("spl-token close --address {A} -u devnet"),
+        format!("spl-token close-mint {T} --recipient {N}"),
+        format!("spl-token authorize {T} mint --disable"),
+        format!("spl-token authorize {T} mint --disable --url devnet"),
+        format!("spl-token authorize {T} withheld-withdraw {N}"),
+        format!("spl-token authorize {T} transfer-hook-program-id {N}"),
+        format!("spl-token authorize {T} mint {N}"),
+        format!("solana program set-buffer-authority {A} --new-buffer-authority {N} --url devnet"),
+    ];
+    let asks = [
+        format!("solana program set-upgrade-authority {P} --final"),
+        format!("solana program close {P} --bypass-warning"),
+        format!("solana program close {P} --url devnet --bypass-warning"),
+        format!("solana program close {A} --recipient {N} -u devnet"),
+        format!("solana program-v4 finalize --program-id {P}"),
+        format!("solana program deploy foo.so --program-id {P} --url devnet --final"),
+    ];
+    let headless = [("SAFE_AI_SKILL_HEADLESS", "1")];
+    for cmd in &free {
+        assert_eq!(w.bash(cmd, Tier::Relaxed), "", "{cmd}");
+        assert_eq!(w.bash_env(cmd, Tier::Relaxed, &headless), "", "{cmd}");
+        assert_eq!(w.bash(cmd, Tier::Medium), "ask", "{cmd}");
+        assert_eq!(w.bash(cmd, Tier::High), "ask", "{cmd}");
+    }
+    for cmd in &asks {
+        assert_eq!(w.bash(cmd, Tier::Relaxed), "ask", "{cmd}");
+        // A headless run lets it through when the command names its test cluster itself.
+        let named = cmd.contains("-u") && cmd.contains("devnet");
+        let want = if named { "" } else { "deny" };
+        assert_eq!(w.bash_env(cmd, Tier::Relaxed, &headless), want, "{cmd}");
+    }
+}
+
+#[test]
+fn e2e_closing_every_buffer_on_devnet() {
+    let w = World::new("onchain-buffers");
+    for tier in binary_tiers() {
+        let want = if tier <= Tier::Relaxed { "" } else { "ask" };
+        for cmd in [
+            "solana program close --buffers -u devnet",
+            "solana program close --buffers --authority deployer.json -ul",
+        ] {
+            assert_eq!(w.bash(cmd, tier), want, "{cmd} {tier:?}");
+        }
+        let by_address = format!("solana program close {D} --recipient {Q} -u devnet");
+        assert_eq!(w.bash(&by_address, tier), "ask", "{tier:?}");
+    }
+    let headless = [("SAFE_AI_SKILL_HEADLESS", "1")];
+    let cmd = "solana program close --buffers -u devnet";
+    assert_eq!(w.bash_env(cmd, Tier::Relaxed, &headless), "");
+    assert_eq!(w.bash_env(cmd, Tier::Medium, &headless), "deny");
+    let mainnet = "solana program close --buffers -u mainnet-beta";
+    assert_eq!(w.bash(mainnet, Tier::Relaxed), "ask");
+    assert_eq!(w.bash(mainnet, Tier::High), "deny");
+    assert_eq!(w.bash_env(mainnet, Tier::Relaxed, &headless), "deny");
+}
+
+/// A subcommand the gate does not recognise, with flags it does not know and no cluster of its
+/// own, runs on the default one: the CLI config's, or `Anchor.toml`'s.
+#[cfg(unix)]
+#[test]
+fn e2e_an_unrecognised_subcommand_with_unknown_flags_uses_the_default_cluster() {
+    for (url, want) in [
+        ("https://api.devnet.solana.com", ""),
+        ("http://localhost:8899", ""),
+        ("https://api.mainnet-beta.solana.com", "ask"),
+        ("https://rpc.example.com", "ask"),
+    ] {
+        let w = World::new("onchain-unknown-flags");
+        w.cli_config(url);
+        std::fs::write(
+            w.proj.join("Anchor.toml"),
+            format!("[provider]\ncluster = \"{url}\"\n"),
+        )
+        .unwrap();
+        for cmd in [
+            "spl-token --program-2022 create-token --enable-freeze --default-account-state frozen",
+            "spl-token create-token --enable-metadata --enable-close",
+            "spl-token create-token --enable-metadata",
+            "anchor debugger --skip-run --gdb",
+        ] {
+            assert_eq!(w.bash(cmd, Tier::Relaxed), want, "{cmd} on {url}");
+            assert_eq!(w.bash(cmd, Tier::Medium), "ask", "{cmd} on {url}");
+        }
+        // A recognised command in the same doubt stays on an unknown cluster.
+        let burn = format!("spl-token burn {D} 1 --mystery --other");
+        assert_eq!(w.bash(&burn, Tier::Relaxed), "deny", "{url}");
+    }
+}
+
+/// Switching the default signer between wallets that exist.
+#[cfg(unix)]
+#[test]
+fn e2e_config_set_to_an_existing_signer() {
+    let world = |url: &str| {
+        let w = World::new("onchain-signer");
+        for (dir, file) in [
+            (w.home.join(".config/solana"), "devnet.json"),
+            (w.proj.join("keys"), "dev.json"),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), "[]").unwrap();
+        }
+        w.cli_config(url);
+        w
+    };
+    let headless = [("SAFE_AI_SKILL_HEADLESS", "1")];
+    let w = world("https://api.devnet.solana.com");
+    let absolute = w.proj.join("keys/dev.json").display().to_string();
+    let quiet = [
+        "solana config set -k ~/.config/solana/devnet.json".to_string(),
+        "solana config set -k $HOME/.config/solana/devnet.json".into(),
+        "solana config set --url devnet --keypair \"${HOME}/.config/solana/devnet.json\"".into(),
+        "solana config set --keypair ~/.config/solana/devnet.json -u localhost".into(),
+        "solana config set -k ./keys/dev.json".into(),
+        "solana config set -k keys/dev.json -C dev.yml -u devnet".into(),
+        format!("solana config set -k {absolute}"),
+    ];
+    for cmd in &quiet {
+        for tier in binary_tiers() {
+            let want = if tier <= Tier::Relaxed {
+                ["", ""]
+            } else {
+                ["ask", "deny"]
+            };
+            let got = [w.bash(cmd, tier), w.bash_env(cmd, tier, &headless)];
+            assert_eq!(got, want, "{cmd} {tier:?}");
+        }
+    }
+    for cmd in [
+        "solana config set -k ~/.config/solana/missing.json",
+        "solana config set -k ~/.config/solana",
+        "solana config set -k keys/dev.json -k missing.json",
+        "solana config set -k keys/dev.json -u mainnet-beta",
+        "solana config set -k keys/dev.json -u https://rpc.example.com",
+        "solana config set -k keys/dev.json -u devnet -C ~/.zshrc",
+        "cd app && solana config set -k keys/dev.json",
+        "HOME=/x solana config set -k keys/dev.json",
+        "solana config set -k usb://ledger",
+        "solana config set -k ASK",
+        "solana config set -k \"$KEY\"",
+        "solana config set -k keys/*.json",
+        "solana config set -k",
+    ] {
+        assert_eq!(w.bash(cmd, Tier::Relaxed), "ask", "{cmd}");
+    }
+    // It is never part of an allow.
+    let transfer = format!("solana transfer {D} 0.001 -ud");
+    assert_eq!(w.bash(&transfer, Tier::Relaxed), "allow");
+    let line = format!("solana config set -k keys/dev.json && {transfer}");
+    assert_eq!(w.bash(&line, Tier::Relaxed), "");
+    for url in [
+        "https://api.mainnet-beta.solana.com",
+        "https://rpc.example.com",
+    ] {
+        let w = world(url);
+        let cmd = "solana config set -k keys/dev.json";
+        assert_eq!(w.bash(cmd, Tier::Relaxed), "ask", "{url}");
+    }
+}
+
+/// `ANCHOR_PROVIDER_URL` on the line: the anchor CLI ignores it, a script reads it.
+#[test]
+fn e2e_an_inline_provider_url() {
+    let url = "ANCHOR_PROVIDER_URL=https://api.devnet.solana.com";
+    let deploy = format!("{url} anchor deploy");
+    let script = format!("{url} npx tsx scripts/init.ts");
+    let with_key =
+        "ANCHOR_PROVIDER_URL=\"https://devnet.helius-rpc.com/?api-key=$HELIUS_API_KEY\" \
+                    npx tsx scripts/init.ts";
+    let w = World::new("onchain-provider");
+    std::fs::write(
+        w.proj.join("package.json"),
+        "{\"name\":\"p\",\"devDependencies\":{\"tsx\":\"4.0.0\"}}",
+    )
+    .unwrap();
+    for (cluster, want) in [("devnet", ["", ""]), ("mainnet", ["ask", ""])] {
+        std::fs::write(
+            w.proj.join("Anchor.toml"),
+            format!("[provider]\ncluster = \"{cluster}\"\n"),
+        )
+        .unwrap();
+        let got = [&deploy, &script].map(|cmd| w.bash(cmd, Tier::Relaxed));
+        assert_eq!(got, want, "{cluster}");
+        assert_eq!(w.bash(with_key, Tier::Relaxed), "", "{cluster}");
+        let unset = w.bash("npx tsx scripts/init.ts", Tier::Relaxed);
         assert_eq!(
-            w.bash("timeout 5 spl-token close A -ul", tier),
-            "ask",
-            "{tier:?}"
+            unset,
+            if cluster == "mainnet" { "ask" } else { "" },
+            "{cluster}"
         );
     }
-    assert_eq!(
-        w.bash_env(
-            "env FOO=1 spl-token close A -ud",
-            Tier::Relaxed,
-            &[("SAFE_AI_SKILL_HEADLESS", "1")]
-        ),
-        "deny"
-    );
 }
 
 #[test]
 fn e2e_class_u_cluster_sources() {
     let w = World::new("onchain-u-src");
     // No `solana` on PATH: the CLI default is unknown.
-    assert_eq!(w.bash("spl-token close-mint M", Tier::Relaxed), "deny");
+    assert_eq!(w.bash("solana program close P", Tier::Relaxed), "deny");
     // CLI config devnet / testnet / localnet: ask; mainnet / unidentified: deny. (The `solana` stub is a
     // #!/bin/sh script, which Windows cannot exec.)
     let cli_urls = [
@@ -675,26 +1094,29 @@ fn e2e_class_u_cluster_sources() {
         let fresh = World::new("onchain-u-cli");
         fresh.cli_config(url);
         assert_eq!(
-            fresh.bash("spl-token close-mint M", Tier::Relaxed),
+            fresh.bash("solana program close P", Tier::Relaxed),
             want,
             "{url}"
         );
     }
-    let reason = w.reason("gate-bash", "spl-token close-mint M");
+    let reason = w.reason("gate-bash", "solana program close P");
     assert!(reason.contains("CLI config"), "{reason}");
-    assert!(reason.contains("spl-token close-mint M"), "{reason}");
+    assert!(reason.contains("solana program close P"), "{reason}");
     // A `-C` file: its json_rpc_url; a missing one is unknown.
     std::fs::write(
         w.proj.join("dev.yml"),
         "json_rpc_url: https://api.devnet.solana.com\n",
     )
     .unwrap();
-    assert_eq!(w.bash("spl-token close A -C dev.yml", Tier::Relaxed), "ask");
     assert_eq!(
-        w.bash("spl-token close A -C missing.yml", Tier::Relaxed),
+        w.bash("solana program close P -C dev.yml", Tier::Relaxed),
+        "ask"
+    );
+    assert_eq!(
+        w.bash("solana program close P -C missing.yml", Tier::Relaxed),
         "deny"
     );
-    let reason = w.reason("gate-bash", "spl-token close A -C missing.yml");
+    let reason = w.reason("gate-bash", "solana program close P -C missing.yml");
     assert!(reason.contains("missing.yml"), "{reason}");
     // Anchor.toml devnet: ask; ANCHOR_PROVIDER_URL may only make it riskier.
     std::fs::write(
@@ -729,10 +1151,13 @@ fn e2e_class_u_on_devnet_is_never_granted() {
     for tier in ALL_TIERS {
         for cmd in [
             "solana program close P --bypass-warning -ud",
-            "spl-token burn A 1 -ul",
+            "solana program close P -ul",
         ] {
             assert_eq!(w.bash(cmd, tier), "ask", "{cmd} {tier:?}");
         }
+        // Where the loss costs nothing it is no opinion, never an allow.
+        let want = if tier <= Tier::Relaxed { "" } else { "ask" };
+        assert_eq!(w.bash("spl-token burn A 1 -ul", tier), want, "{tier:?}");
         // A covered Class C mainnet transfer is allowed below High.
         let want = if tier == Tier::High { "deny" } else { "allow" };
         assert_eq!(
@@ -823,6 +1248,8 @@ fn e2e_wallet_writes_deny_at_every_tier() {
     let cli = w.home.join(".config/solana/cli");
     std::fs::create_dir_all(&cli).unwrap();
     let custom = w.home.join("keys/main.json");
+    std::fs::create_dir_all(w.home.join("keys")).unwrap();
+    std::fs::write(&custom, "[]").unwrap();
     std::fs::write(
         cli.join("config.yml"),
         format!(
@@ -1028,9 +1455,16 @@ fn a_grant_never_lifts_a_compound_holding_class_u_or_a_hard_guard() {
         x4(&reversed, |t| Setup::at(t).grant()),
         ["ask", "ask", "ask", "deny"]
     );
-    // Two within-cap devnet transfers are not one allow.
+    // Two within-cap devnet transfers are not one allow, headless or not.
     let two = format!("solana transfer {D} 0.5 -ud && solana transfer {D} 0.5 -ud");
     assert_eq!(x4(&two, Setup::at)[1], "ask");
+    assert_eq!(x4(&two, |t| Setup::at(t).headless())[1], "");
+    // Nor does an allowed transfer vouch for a routine ask a headless run lets through.
+    for beside in ["spl-token burn A 1 -ud", "eval \"spl-token burn A $N -ud\""] {
+        let cmd = format!("solana transfer {D} 0.5 -ud && {beside}");
+        let got = x4(&cmd, |t| Setup::at(t).headless())[1];
+        assert_ne!(got, "allow", "{cmd}");
+    }
     // A single grantable action is still lifted by its grant.
     assert_eq!(
         x4(
@@ -1086,6 +1520,14 @@ fn a_cluster_change_earlier_in_the_line_moves_later_commands() {
         x4("solana config set -ud && spl-token burn A 1 -um", main),
         ["deny"; 4]
     );
+    // The change may fail, and the burn then runs on the cluster set before: both have to be
+    // test clusters for it to have no opinion.
+    let burn = "solana config set -ul; spl-token burn A 1";
+    assert_eq!(x4(burn, main), ["ask"; 4]);
+    assert_eq!(x4(burn, dev), ["", "", "ask", "ask"]);
+    let handover = format!("solana config set -ul; spl-token authorize {M} mint {Q}");
+    assert_eq!(x4(&handover, main), ["ask"; 4]);
+    assert_eq!(x4(&handover, dev), ["", "", "ask", "ask"]);
 }
 
 #[test]
@@ -1169,6 +1611,8 @@ fn e2e_wallet_directories_globs_and_cd() {
     let cli = w.home.join(".config/solana/cli");
     std::fs::create_dir_all(&cli).unwrap();
     let custom = w.home.join("keys/main-wallet.json");
+    std::fs::create_dir_all(w.home.join("keys")).unwrap();
+    std::fs::write(&custom, "[]").unwrap();
     std::fs::write(
         cli.join("config.yml"),
         format!("keypair_path: {}\n", custom.display()),
@@ -1187,7 +1631,7 @@ fn e2e_wallet_directories_globs_and_cd() {
         "mv ~/.config/solana /tmp/old-solana".to_string(),
         "cd ~/.config/solana && solana-keygen new -o id.json --force".to_string(),
         "cd ~/.config/solana; solana-keygen new --force --outfile ./id.json".to_string(),
-        "cd $SOMEWHERE && rm -rf solana".to_string(),
+        "cd $SOMEWHERE/.config && rm -rf solana".to_string(),
         "(cd ~/.config/solana && rm id.json)".to_string(),
         format!("rm -rf {}", common::sh_path(&w.home.join("keys"))),
         format!("rm {}", common::sh_path(&custom)),
@@ -1205,6 +1649,7 @@ fn e2e_wallet_directories_globs_and_cd() {
         "rm -rf build",
         "mv build/x /tmp",
         "cd /tmp && rm id.json",
+        "cd $SOMEWHERE && rm -rf solana",
     ] {
         assert_eq!(w.bash(cmd, Tier::Relaxed), "", "{cmd}");
     }
@@ -1224,38 +1669,43 @@ fn e2e_wallet_directories_globs_and_cd() {
 // cd, joined reasons, unreadable High reason, size cap only when not ruled out.
 // ---------------------------------------------------------------------------------------
 
+/// Through both hook entries, as for a real Bash call: which of them reads a script that the shell puts
+/// together does not matter.
 #[test]
 fn dynamic_eval_and_shell_c_scripts_are_judged_like_the_unwrapped_form() {
-    for cmd in [
-        r#"eval "$S program close P --bypass-warning -um""#,
-        r#"eval "$(printf so)lana program close P --bypass-warning -um""#,
-        "eval $(echo c29sYW5h | base64 -d) program close P --bypass-warning -um",
-        r#"bash -c "$(printf 'so%sna' la) program close P --bypass-warning -um""#,
-        r#"sh -lc "$T burn A 1 -um""#,
-        r#"eval "$S program close P --bypass-warning""#,
-    ] {
-        assert!(bash::may_concern(cmd), "{cmd}");
-        assert_eq!(x4(cmd, Setup::at), ["deny"; 4], "{cmd}");
-        assert_eq!(
-            x4(cmd, |t| Setup::at(t).grant().headless()),
-            ["deny"; 4],
-            "{cmd}"
-        );
+    let w = World::new("onchain-eval");
+    // A live grant for every scope, which counts where the data dir is trusted (`test-hooks`).
+    let granted = World::new("onchain-eval-grant");
+    grant_everything(&trusted(granted.data.path()));
+    let headless = [("SAFE_AI_SKILL_HEADLESS", "1")];
+    for tier in binary_tiers() {
+        for cmd in [
+            r#"eval "$S program close P --bypass-warning -um""#,
+            r#"eval "$(printf so)lana program close P --bypass-warning -um""#,
+            "eval $(echo c29sYW5h | base64 -d) program close P --bypass-warning -um",
+            r#"bash -c "$(printf 'so%sna' la) program close P --bypass-warning -um""#,
+            r#"sh -lc "$T burn A 1 -um""#,
+            r#"eval "$S program close P --bypass-warning""#,
+        ] {
+            assert!(bash::may_concern(cmd), "{cmd}");
+            assert_eq!(w.bash(cmd, tier), "deny", "{cmd} {tier:?}");
+            let got = granted.bash_env(cmd, tier, &headless);
+            assert_eq!(got, "deny", "{cmd} {tier:?}, headless");
+        }
+        // On devnet or testnet: the expansion's ask, denied at High; headless still denies.
+        for cmd in [
+            r#"eval "$S program close P --bypass-warning -ud""#,
+            r#"sh -lc "$T burn A 1 -ut""#,
+        ] {
+            let want = if tier == Tier::High { "deny" } else { "ask" };
+            assert_eq!(w.bash(cmd, tier), want, "{cmd} {tier:?}");
+            let got = granted.bash_env(cmd, tier, &headless);
+            assert_eq!(got, "deny", "{cmd} {tier:?}, headless");
+        }
+        // A dynamic script with nothing solana-shaped keeps no opinion.
+        let cmd = r#"eval "$CMD --help""#;
+        assert_eq!(w.bash(cmd, tier), "", "{tier:?}");
     }
-    // On devnet or testnet: the expansion's ask, denied at High; headless still denies.
-    for cmd in [
-        r#"eval "$S program close P --bypass-warning -ud""#,
-        r#"sh -lc "$T burn A 1 -ut""#,
-    ] {
-        assert_eq!(x4(cmd, Setup::at), ["ask", "ask", "ask", "deny"], "{cmd}");
-        assert_eq!(
-            x4(cmd, |t| Setup::at(t).grant().headless()),
-            ["deny"; 4],
-            "{cmd}"
-        );
-    }
-    // A dynamic script with nothing solana-shaped keeps no opinion.
-    assert_eq!(x4(r#"eval "$CMD --help""#, Setup::at), ["", "", "", ""]);
 }
 
 /// A value-moving family command nested past the parser's depth limit, with the program reached
@@ -1338,13 +1788,15 @@ fn a_config_write_after_cd_makes_later_commands_unknown() {
         "cd ~/.config/solana/cli && cp ~/main.yml config.yml && spl-token burn A 1",
         "cd ~/.config/solana/cli; echo 'json_rpc_url: x' > config.yml; spl-token close A",
         "cd $D && cp ~/main.yml config.yml && spl-token burn A 1",
+        "cd ~/.config/solana/cli && yq -i '.json_rpc_url = 1' config.yml && spl-token burn A 1",
+        "cd ~/.config/solana/cli; python3 -c 'open(\"config.yml\", \"w\").write(\"x\")'; spl-token close A",
     ] {
         assert_eq!(x4(cmd, dev), ["deny"; 4], "{cmd}");
     }
     // A project config.yml elsewhere changes nothing.
     assert_eq!(
         x4("cd app && cp a.yml config.yml && spl-token burn A 1", dev),
-        ["ask"; 4]
+        ["", "", "ask", "ask"]
     );
 }
 

@@ -42,11 +42,13 @@ fn label(verdict: Option<Verdict>, headless_run: bool) -> (&'static str, String)
 
 #[test]
 fn fixture_cases() {
-    let policy = Policy::default();
+    let mut policy = Policy::default();
     let mut failures = Vec::new();
     for line in FIXTURE.lines().filter(|l| !l.trim().is_empty()) {
         let case: Value = serde_json::from_str(line).unwrap();
         let tier = Tier::parse(case["tier"].as_str().unwrap()).unwrap();
+        policy.runtime.tier = tier;
+        policy.runtime.headless = case["headless"].as_bool().unwrap_or(false);
         let tool = case["tool"].as_str().unwrap();
         let verdict = verdict_of(tool, &case["tool_input"], &policy, tier);
         let (got, reason) = label(verdict, case["headless"].as_bool().unwrap_or(false));

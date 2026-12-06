@@ -383,6 +383,7 @@ mod tests {
             program: None,
             destination: None,
             hard_guard,
+            escaped: false,
         }
     }
 

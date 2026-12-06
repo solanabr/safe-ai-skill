@@ -42,6 +42,17 @@ fn refused(path: &Path) -> io::Error {
     io::Error::other(format!("{}: {REFUSED}", path.display()))
 }
 
+/// Whether nothing is at `path`, without a lookup. On macOS `/home` belongs to the automounter, which
+/// every lookup of a name below it asks: tens of milliseconds for each path, more on a busy machine.
+/// A home folder is there only for a user of a directory service, whose `HOME` says so.
+fn is_absent(path: &Path) -> bool {
+    let home = Path::new("/home");
+    cfg!(target_os = "macos")
+        && path != home
+        && path.starts_with(home)
+        && !std::env::var_os("HOME").is_some_and(|user| Path::new(&user).starts_with(home))
+}
+
 /// [`std::fs::canonicalize`], refusing a foreign share. A local spelling that resolves onto a
 /// share (a mapped drive, a symlink) has already reached it, so that share is trusted from then
 /// on and the resolved path can be read like the spelling.
@@ -49,6 +60,9 @@ pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     let path = path.as_ref();
     if is_foreign(path) {
         return Err(refused(path));
+    }
+    if is_absent(path) {
+        return Err(io::ErrorKind::NotFound.into());
     }
     let real = std::fs::canonicalize(path)?;
     imp::trust(&real);
@@ -61,6 +75,9 @@ pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     if is_foreign(path) {
         return Err(refused(path));
     }
+    if is_absent(path) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     std::fs::metadata(path)
 }
 
@@ -70,6 +87,9 @@ pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     if is_foreign(path) {
         return Err(refused(path));
     }
+    if is_absent(path) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     std::fs::symlink_metadata(path)
 }
 
@@ -78,6 +98,9 @@ pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
     let path = path.as_ref();
     if is_foreign(path) {
         return Err(refused(path));
+    }
+    if is_absent(path) {
+        return Err(io::ErrorKind::NotFound.into());
     }
     std::fs::read_dir(path)
 }
@@ -301,6 +324,18 @@ mod tests {
         assert!(is_dir(&here));
         assert!(canonicalize(&here).is_ok());
         assert!(!is_foreign(Path::new("relative/x")));
+    }
+
+    #[test]
+    fn a_home_folder_of_another_system_is_not_looked_up_on_macos() {
+        let (there, mac) = (Path::new("/home/node/app"), cfg!(target_os = "macos"));
+        let own =
+            std::env::var_os("HOME").is_some_and(|home| Path::new(&home).starts_with("/home"));
+        assert_eq!(is_absent(there), mac && !own);
+        assert!(!is_absent(Path::new("/home")));
+        assert!(!is_absent(Path::new("/homes/x")));
+        assert!(!is_absent(Path::new("home/x")));
+        assert!(!exists(there) || !mac);
     }
 
     #[test]

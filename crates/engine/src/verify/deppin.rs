@@ -133,13 +133,14 @@ impl Pins {
     /// The snapshot runs until [`WALK_BUDGET`] from now or `sweep_until`, whichever is first.
     /// When the sweep's budget is already spent it is skipped (the last one is kept); when the
     /// deadline cuts it, the pack is recorded unscanned (see the module docs).
+    /// Returns how many of them changed under a pack that was re-pinned ([`PackEntry::repinned`]).
     pub fn observe(
         &mut self,
         canonical: &Path,
         entry: &mut PackEntry,
         sweep_until: Option<Instant>,
-    ) {
-        self.observe_within(canonical, entry, sweep_until, WALK_BUDGET);
+    ) -> usize {
+        self.observe_within(canonical, entry, sweep_until, WALK_BUDGET)
     }
 
     /// [`Self::observe`] with an explicit snapshot allowance (tests shrink it).
@@ -149,10 +150,10 @@ impl Pins {
         entry: &mut PackEntry,
         sweep_until: Option<Instant>,
         budget: Duration,
-    ) {
+    ) -> usize {
         let current = entry.last_scanned_hash.clone();
         if current.is_empty() {
-            return;
+            return 0;
         }
         let key = state::key_of(canonical);
         self.observed.insert(key.clone());
@@ -162,7 +163,7 @@ impl Pins {
             _ => {
                 let now = Instant::now();
                 if sweep_until.is_some_and(|d| now >= d) {
-                    return;
+                    return 0;
                 }
                 let mut deadline = now + budget;
                 if let Some(d) = sweep_until {
@@ -171,16 +172,29 @@ impl Pins {
                 match snapshot_until(canonical, deadline) {
                     Some(set) => set,
                     // Unchanged since its pin: keep its state, retry next sweep.
-                    None if entry.tree_hash == current => return,
+                    None if entry.tree_hash == current => return 0,
                     None => {
                         mark_unscanned(entry);
-                        return;
+                        return 0;
                     }
                 }
             }
         };
+        let mut repinned = 0;
         let mut next = prev.cloned().unwrap_or_default();
         if prev.map(|p| p.tree_pin.as_str()) != Some(entry.tree_hash.as_str()) {
+            // A pin that followed a change on its own still says what the dependency set did.
+            let old = prev
+                .and_then(|p| p.pinned.as_ref())
+                .filter(|old| entry.repinned.is_some() && old.fingerprint != seen.fingerprint);
+            if let Some(old) = old {
+                repinned = changes(old, &seen).len();
+                let diff = describe_change(old, &seen);
+                entry.note = Some(match entry.note.take() {
+                    Some(note) => format!("{note}; {diff}"),
+                    None => diff,
+                });
+            }
             next.tree_pin = entry.tree_hash.clone();
             next.pinned = (entry.tree_hash == current).then(|| seen.clone());
         }
@@ -199,6 +213,7 @@ impl Pins {
             self.data.packs.insert(key, next);
             self.dirty = true;
         }
+        repinned
     }
 
     /// Compare the project's `.mcp.json` launches with last session's, append a report line for
@@ -285,8 +300,8 @@ fn plain(path: &str) -> String {
     escape_for_report(path)
 }
 
-/// "dependency set differs from the pin: changed a, added b, removed c".
-fn describe_change(pinned: &DepSet, now: &DepSet) -> String {
+/// "changed a", "added b", "removed c", for each file that differs.
+fn changes(pinned: &DepSet, now: &DepSet) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     for (path, hash) in &now.files {
         match pinned.files.get(path) {
@@ -300,6 +315,12 @@ fn describe_change(pinned: &DepSet, now: &DepSet) -> String {
             parts.push(format!("removed {}", plain(path)));
         }
     }
+    parts
+}
+
+/// "dependency set differs from the pin: changed a, added b, removed c".
+fn describe_change(pinned: &DepSet, now: &DepSet) -> String {
+    let mut parts = changes(pinned, now);
     let total = parts.len();
     parts.truncate(MAX_NAMED);
     let mut text = "dependency set differs from the pin".to_string();
@@ -315,9 +336,9 @@ fn describe_change(pinned: &DepSet, now: &DepSet) -> String {
     text
 }
 
-/// Record `entry` as unscanned, like the sweep records a pack its budget cut: `unreviewed`
-/// with a HIGH `scan_budget_exceeded` (a blocked pack stays blocked), and nothing cached, so
-/// the next sweep evaluates it again.
+/// Record `entry` as unscanned, like the sweep records a pack its time budget cut:
+/// `unreviewed` with a HIGH `scan_budget_exceeded` (a blocked pack stays blocked), cut by time,
+/// and nothing cached, so the next sweep evaluates it again.
 fn mark_unscanned(entry: &mut PackEntry) {
     use super::grading::{Ctx, Grade};
     use state::{PackStatus, Reason, StoredFinding, StoredSev, SCAN_BUDGET_RULE};
@@ -345,6 +366,7 @@ fn mark_unscanned(entry: &mut PackEntry) {
     }
     entry.last_scanned_hash = String::new();
     entry.fingerprint = String::new();
+    entry.cut_by_time = true;
 }
 
 /// An audit line for a `deps.json` that could not be stored (the detail is lost, nothing else).
@@ -613,6 +635,9 @@ mod tests {
             hashed_sweep: 0,
             quarantined_to: None,
             note: None,
+            pinned_head: None,
+            repinned: None,
+            cut_by_time: false,
         };
         let mut pins = Pins {
             data: DepPins::default(),
@@ -635,7 +660,7 @@ mod tests {
         pins.observe_within(&d, &mut changed, None, Duration::ZERO);
         assert!(changed.unscanned());
         mark_unscanned(&mut entry);
-        assert!(entry.unscanned());
+        assert!(entry.unscanned() && entry.cut_by_time);
         assert!(entry.last_scanned_hash.is_empty());
         let _ = fs::remove_dir_all(&d);
     }

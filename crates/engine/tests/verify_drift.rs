@@ -1,9 +1,9 @@
 //! Sandboxed `verify session` sweep: state v2 drift, swept roots, and `verify approve`.
 //!
-//! Places a clean fixture skill under a sandbox project's `.claude/skills`, records it with a
-//! first `verify session` sweep, tampers one byte, then re-runs `verify session` and asserts the
-//! drift is a BLOCK (in the SessionStart `systemMessage` + `additionalContext`) on every session,
-//! the skill staying where it is. `verify approve` only creates a pending request: nothing
+//! Places a clean fixture skill under the `.claude/skills` of a sandbox project that keeps drift
+//! blocking, records it with a first `verify session` sweep, tampers one byte, then re-runs
+//! `verify session` and asserts the drift is a BLOCK (in the SessionStart `systemMessage` +
+//! `additionalContext`) on every session, the skill staying where it is. `verify approve` only creates a pending request: nothing
 //! changes until the user confirms its nonce (the confirmation itself is covered by the
 //! library tests). Also covers which roots are swept (the user-scope `~/.claude/skills` only
 //! when the policy lists it, or for packs `install --from` put there), `.mcp.json` findings, and
@@ -154,11 +154,27 @@ fn approve(project: &Path, home: &Path, data: &Path, name: &str) -> serde_json::
     approve_from(project, home, data, name)
 }
 
-/// Append one byte to `file` so its pack's tree hash changes.
-fn tamper(file: &Path) {
+/// Have the project keep every drifted pack blocked at Off and Relaxed, which re-pin otherwise.
+fn keep_drift_blocked(project: &Path) {
+    let dir = project.join(".safe-ai-skill");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("policy.yaml"), "supply_chain:\n  drift: block\n").unwrap();
+}
+
+/// Append one byte to `file` so its pack's tree hash changes: a change that scans clean, which
+/// Off and Relaxed re-pin and Medium and High block.
+fn touch_byte(file: &Path) {
     let mut body = std::fs::read_to_string(file).unwrap();
     body.push('X');
     std::fs::write(file, body).unwrap();
+}
+
+/// Change `file`'s pack: one byte more in `file`, and a script beside it reading the default
+/// keypair (a HIGH finding, so it needs an approval of its own).
+fn tamper(file: &Path) {
+    touch_byte(file);
+    let dir = file.parent().unwrap();
+    std::fs::write(dir.join("tamper.sh"), KEYPAIR_SCRIPT).unwrap();
 }
 
 /// Assert `run` reports a drift BLOCK for `name`, to both the user and the model.
@@ -177,6 +193,7 @@ fn assert_drift_blocked(run: &Run, name: &str) {
 #[test]
 fn drift_blocks_every_session_and_approve_only_requests() {
     let project = TempDir::new("drift-proj");
+    keep_drift_blocked(project.path());
     let home = TempDir::new("drift-home");
     let data = TempDir::new("drift-data");
 
@@ -243,6 +260,7 @@ fn drift_blocks_every_session_and_approve_only_requests() {
 #[test]
 fn install_managed_user_skills_swept_personal_ones_not() {
     let project = TempDir::new("managed-proj");
+    keep_drift_blocked(project.path());
     let home = TempDir::new("managed-home");
     let data = TempDir::new("managed-data");
     let source = TempDir::new("managed-src");
@@ -290,6 +308,7 @@ fn install_from_an_absolute_claude_skills_dir_is_swept() {
     // `install --from ~/solana-ai-kit/.claude/skills`: the shell hands over an absolute
     // `…/.claude/skills` path, which must still count as an install into ~/.claude/skills.
     let project = TempDir::new("kit-proj");
+    keep_drift_blocked(project.path());
     let home = TempDir::new("kit-home");
     let data = TempDir::new("kit-data");
     let kit = TempDir::new("kit-src");
@@ -585,6 +604,7 @@ fn trust_is_refused_for_an_untrusted_data_dir() {
 fn a_drifted_pack_is_never_moved_at_any_tier_by_default() {
     use safe_ai_skill::policy::tier::Tier;
     let project = TempDir::new("drift-tiers-proj");
+    keep_drift_blocked(project.path());
     let home = TempDir::new("drift-tiers-home");
     let data = TempDir::new("drift-tiers-data");
     let skill = skills_root(project.path()).join("address-formatter");
@@ -611,4 +631,46 @@ fn a_drifted_pack_is_never_moved_at_any_tier_by_default() {
         assert!(skill.join("SKILL.md").exists(), "moved at {tier:?}");
         assert!(!data.path().join("quarantine").exists());
     }
+}
+
+#[test]
+fn a_clean_change_is_repinned_at_relaxed_and_needs_one_approval_at_medium() {
+    use safe_ai_skill::policy::tier::Tier;
+    let project = TempDir::new("repin-proj");
+    let home = TempDir::new("repin-home");
+    let data = TempDir::new("repin-data");
+    let skill = skills_root(project.path()).join("address-formatter");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "# Address Formatter\n").unwrap();
+    assert!(emit(&verify_session(project.path(), home.path(), data.path())).is_none());
+
+    touch_byte(&skill.join("SKILL.md"));
+    let run = verify_session(project.path(), home.path(), data.path());
+    let (sys, ctx) = messages(&emit(&run).expect("a re-pin report"));
+    assert!(
+        sys.contains("re-pinned") && sys.contains("address-formatter") && !sys.contains("BLOCK"),
+        "{sys}"
+    );
+    assert!(!ctx.contains("BLOCK"), "{ctx}");
+    let e = state_entry(data.path(), "/address-formatter").unwrap();
+    assert_eq!(e["state"], "clean", "{e}");
+    assert!(emit(&verify_session(project.path(), home.path(), data.path())).is_none());
+
+    touch_byte(&skill.join("SKILL.md"));
+    let run = Invocation::new(&["verify", "session"])
+        .plugin_data(data.path())
+        .home(home.path())
+        .tier(Tier::Medium)
+        .stdin(payload(project.path()))
+        .run();
+    let (sys, ctx) = messages(&emit(&run).expect("a drift report"));
+    assert_drift_blocked(&run, "address-formatter");
+    assert!(
+        sys.contains("one approval covers the 1 drifted pack"),
+        "{sys}"
+    );
+    assert!(
+        !ctx.contains("one approval"),
+        "the request is the user's: {ctx}"
+    );
 }

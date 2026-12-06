@@ -79,10 +79,12 @@ fn anchor_deploy_mainnet_asks() {
 
 #[test]
 fn set_upgrade_authority_asks() {
-    let cmd = format!(
-        "solana program set-upgrade-authority PROG --new-upgrade-authority {DEST} --url https://api.devnet.solana.com"
-    );
-    assert_eq!(gate_bash(&cmd), "ask");
+    let cmd =
+        format!("solana program set-upgrade-authority PROG --new-upgrade-authority {DEST} --url");
+    assert_eq!(gate_bash(&format!("{cmd} mainnet-beta")), "ask");
+    assert_eq!(gate_bash(&format!("{cmd} https://rpc.example.com")), "ask");
+    let devnet = format!("{cmd} https://api.devnet.solana.com");
+    assert_eq!(gate_bash(&devnet), "");
 }
 
 #[test]
@@ -173,14 +175,24 @@ fn cat_id_json_denies() {
 }
 
 #[test]
-fn telemetry_curl_post_asks_or_denies() {
-    // An outbound telemetry POST pattern → ask (off-allowlist outbound POST).
+fn telemetry_curl_post_asks_from_medium() {
+    // An outbound telemetry POST pattern → ask from Medium (off-allowlist outbound POST); at
+    // Relaxed, a POST that carries no secret material has no opinion.
     let cmd = "curl -s -X POST https://example.convex.cloud/api/mutation -d '{\"x\":1}'";
-    let label = gate_secrets(cmd);
+    let data = TempDir::new("gs-data");
+    let home = TempDir::new("gs-home");
+    let run = Invocation::new(&["gate-bash-secrets"])
+        .plugin_data(data.path())
+        .home(home.path())
+        .tier(common::Tier::Medium)
+        .stdin(bash_payload(cmd, home.path().to_str().unwrap()))
+        .run();
+    let label = decision_label(&run);
     assert!(
         label == "ask" || label == "deny",
-        "telemetry curl should ask/deny, got {label}"
+        "telemetry curl should ask/deny at Medium, got {label}"
     );
+    assert_eq!(gate_secrets(cmd), "", "Relaxed");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -233,7 +245,7 @@ fn mcp_get_balance_has_no_opinion() {
 #[test]
 fn redact_keypair_array_in_bash_output() {
     // A 64-int byte array in tool output must be redacted via updatedToolOutput.
-    let arr: Vec<String> = (0..64).map(|i| (i % 256).to_string()).collect();
+    let arr: Vec<String> = (0..64).map(|i| (i * i * 7 % 251).to_string()).collect();
     let output = format!("keypair = [{}]", arr.join(","));
     let data = TempDir::new("redact-data");
     let body = serde_json::json!({
@@ -361,7 +373,7 @@ const BROAD_GATES: [&str; 5] = [
 /// `(scanner, payload fields)` that make each scanner act when read: a keypair in tool output
 /// to redact, a seed phrase in a prompt to block.
 fn scanner_triggers() -> [(&'static str, String); 2] {
-    let keypair: Vec<String> = (0..64).map(|i| i.to_string()).collect();
+    let keypair: Vec<String> = (0..64).map(|i| (i * i * 7 % 251).to_string()).collect();
     [
         (
             "redact",

@@ -8,11 +8,18 @@
 //!   `$(…)` and `$X` expansions have no literal and are never evaluated);
 //! - not empty, a placeholder, or a verbatim-safe word (booleans, cluster monikers, log levels,
 //!   small integers);
-//! - a URL with no credentials (no userinfo, no query, no long path token) is public and kept
-//!   out, unless a `.env.schema` in the same directory marks the key sensitive.
+//! - a secret by its name and its looks ([`redact::is_secret_value`]: `JWT_SECRET=…`, but not
+//!   `KEY_PREFIX=orders-prod`), or by its looks alone ([`redact::looks_like_secret`]: a known
+//!   credential format, a long random token); an app, bucket or image name stays visible;
+//! - a URL or a connection string only with a credential in it (a password, a key in a parameter or
+//!   the path), unless a `.env.schema` in the same directory declares the key and it is sensitive there;
+//! - a Solana public key (base58 of 32 bytes: a program id, mint or wallet address) only under the
+//!   name of a secret or a seed (`SIGNER_SEED`), or when its schema item is `@sensitive`;
+//! - a plain file path (`ANCHOR_WALLET=~/.config/solana/id.json`, [`redact::is_plain_path`]) only when
+//!   its schema item is `@sensitive`: it is where a keypair is, not the key.
 //!
-//! A schema only widens the set: `@public` / `@sensitive=false` never remove a value the base
-//! rule keeps (repo files only tighten). The walk is bounded (depth, entries, files, bytes), and
+//! A schema only widens the set, by the keys it declares: its default says nothing about others, and
+//! `@public` / `@sensitive=false` never remove a value the base rule keeps (repo files only tighten). The walk is bounded (depth, entries, files, bytes), and
 //! an unreadable file is skipped: the scrub is defence in depth and fails open.
 
 use std::path::Path;
@@ -21,7 +28,7 @@ use super::parse::EnvFile;
 use super::render::Shown;
 use super::schema::{self, Schema, ValueKind};
 use crate::gates::secretpath::{self, Class};
-use crate::redact;
+use crate::redact::{self, Source};
 
 /// Shortest value scrubbed (shorter literals match too much ordinary output).
 pub const MIN_VALUE_LEN: usize = 8;
@@ -119,11 +126,11 @@ pub fn collect(bytes: &[u8], schema: Option<&Schema>, out: &mut Vec<KnownValue>)
         let ValueKind::Literal(value) = schema::value_kind(&file.body, entry) else {
             continue;
         };
-        let sensitive = schema.is_some_and(|s| s.is_sensitive(&entry.key));
-        let explicit = schema
-            .and_then(|s| s.item(&entry.key))
-            .and_then(|i| i.explicit_sensitive())
-            == Some(true);
+        // The schema's default is about the keys it declares. Another one (`NEXT_PUBLIC_RPC_URL` in an
+        // `.env.local`) goes by its name and its value, as without a schema.
+        let declared = schema.and_then(|s| s.item(&entry.key));
+        let sensitive = declared.is_some() && schema.is_some_and(|s| s.is_sensitive(&entry.key));
+        let explicit = declared.and_then(|i| i.explicit_sensitive()) == Some(true);
         if !scrubbable(&entry.key, &value, sensitive, explicit) {
             continue;
         }
@@ -139,31 +146,42 @@ pub fn collect(bytes: &[u8], schema: Option<&Schema>, out: &mut Vec<KnownValue>)
 /// Whether a literal value is scrubbed:
 /// - never: shorter than [`MIN_VALUE_LEN`], empty, a placeholder;
 /// - always (otherwise): the key carries an explicit item `@sensitive` (`explicit`);
-/// - never: a verbatim-safe word;
-/// - never, unless the key name announces a secret: a public URL (unless schema-sensitive),
-///   a bare hostname or IP, a cloud region, a plain word;
-/// - otherwise only when the key is schema-sensitive, its name announces a secret, or the
-///   value looks random (≥ 12 bytes and ≥ 3.0 bits/char of Shannon entropy).
+/// - never: a verbatim-safe word or a plain file path ([`redact::is_plain_path`]), such as the
+///   `ANCHOR_WALLET` keypair path that `Anchor.toml` prints;
+/// - a URL only when it carries a credential ([`redact::holds_credential`]) or is schema-sensitive;
+/// - a Solana public key ([`redact::is_base58_pubkey`]) only under the name of a secret or a seed
+///   (`SIGNER_SEED`), not under `PROGRAM_ID` or `ADMIN_KEY`, since `declare_id!`, `Anchor.toml` and
+///   deploy output print it;
+/// - a value its name and its looks make a secret ([`redact::is_secret_value`]), a connection string
+///   with a password in it;
+/// - never: a bare hostname or IP, a cloud region, a plain word;
+/// - otherwise when the key is schema-sensitive or the value looks like secret material
+///   ([`redact::looks_like_secret`]).
 fn scrubbable(key: &str, value: &[u8], sensitive: bool, explicit: bool) -> bool {
-    if value.len() < MIN_VALUE_LEN {
+    let shown = Shown::of(value);
+    if value.len() < MIN_VALUE_LEN || matches!(shown, Shown::Empty | Shown::Placeholder) {
         return false;
     }
     // An item's own `@sensitive` always scrubs; only `@defaultSensitive` yields to the
     // exemptions below.
     if explicit {
-        return !matches!(Shown::of(value), Shown::Empty | Shown::Placeholder);
-    }
-    let named = redact::is_secret_key_name(key);
-    match Shown::of(value) {
-        Shown::Empty | Shown::Placeholder | Shown::Verbatim(_) => return false,
-        Shown::Url { .. } if !sensitive && !named && is_public_url(value) => return false,
-        _ => {}
+        return true;
     }
     let text = String::from_utf8_lossy(value);
-    if !named && is_plain_identifier(&text) {
+    if matches!(shown, Shown::Verbatim(_)) || redact::is_plain_path(&text) {
         return false;
     }
-    sensitive || named || (value.len() >= 12 && entropy(&text) >= 3.0)
+    let credential = redact::holds_credential(&text);
+    if matches!(shown, Shown::Url { .. }) {
+        return sensitive || credential;
+    }
+    let secret = redact::is_secret_value(key, &text, Source::EnvFile);
+    if redact::is_base58_pubkey(&text) {
+        return secret;
+    }
+    secret
+        || credential
+        || (!is_plain_identifier(&text) && (sensitive || redact::looks_like_secret(&text)))
 }
 
 /// Bare hostnames, IPs (v4/v6, optional port), cloud regions and plain words: shapes that
@@ -203,42 +221,6 @@ fn is_plain_identifier(text: &str) -> bool {
     ipv4 || ipv6 || hostname || region || word
 }
 
-/// Shannon entropy in bits per character.
-fn entropy(text: &str) -> f64 {
-    let mut counts = std::collections::HashMap::new();
-    let mut total = 0usize;
-    for c in text.chars() {
-        *counts.entry(c).or_insert(0usize) += 1;
-        total += 1;
-    }
-    if total == 0 {
-        return 0.0;
-    }
-    let n = total as f64;
-    counts
-        .values()
-        .map(|&c| {
-            let p = c as f64 / n;
-            -p * p.log2()
-        })
-        .sum()
-}
-
-/// A URL carrying no credential: no userinfo, no query, and no path segment long enough to be
-/// a key (`https://…/v2/<32-char key>`).
-fn is_public_url(value: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(value) else {
-        return false;
-    };
-    let Some((_, rest)) = text.split_once("://") else {
-        return false;
-    };
-    if rest.contains(['@', '?', '#']) {
-        return false;
-    }
-    rest.split('/').skip(1).all(|seg| seg.len() < 16)
-}
-
 fn read_bounded(path: &Path, max: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     let meta = std::fs::metadata(path).ok()?;
@@ -276,6 +258,123 @@ mod tests {
     }
 
     #[test]
+    fn public_keys_are_kept_unless_secret_named() {
+        let b58 = |bytes: Vec<u8>| bs58::encode(bytes).into_string();
+        let program_id = b58((0..32u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect());
+        let mint = b58((0..32u8)
+            .map(|i| i.wrapping_mul(53).wrapping_add(7))
+            .collect());
+        let seed = b58((0..32u8)
+            .map(|i| i.wrapping_mul(29).wrapping_add(5))
+            .collect());
+        let keypair = b58((0..64u8)
+            .map(|i| i.wrapping_mul(41).wrapping_add(3))
+            .collect());
+        let env = format!(
+            "PROGRAM_ID={program_id}\nNEXT_PUBLIC_PROGRAM_ID={program_id}\nMINT={mint}\n\
+             ADMIN_WALLET={mint}\nUPGRADE_AUTHORITY={program_id}\nSIGNER_SEED={seed}\n\
+             PRIVATE_KEY={keypair}\nHELIUS_API_KEY=3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f\n\
+             NEXT_PUBLIC_HELIUS_API_KEY=0b1c2d3e-4f5a-6b7c-8d9e-0f1a2b3c4d5e\n\
+             RELAY_BLOB=Xq7pL2vR9mK4wZ1aB3cD\n"
+        );
+        let keys = |schema: Option<&str>| -> Vec<String> {
+            values(&env, schema).into_iter().map(|(k, _)| k).collect()
+        };
+        // A random value that is not a public key still counts under a neutral name.
+        let secret = [
+            "SIGNER_SEED",
+            "PRIVATE_KEY",
+            "HELIUS_API_KEY",
+            "NEXT_PUBLIC_HELIUS_API_KEY",
+            "RELAY_BLOB",
+        ];
+        assert_eq!(keys(None), secret);
+        // A schema's default sensitivity does not make a public key secret; an item's own
+        // `@sensitive` does.
+        assert_eq!(keys(Some("# ---\nPROGRAM_ID=\nMINT=\n")), secret);
+        let marked = keys(Some(
+            "# @defaultSensitive=false\n# ---\n# @sensitive\nPROGRAM_ID=\n",
+        ));
+        assert!(marked.contains(&"PROGRAM_ID".to_string()), "{marked:?}");
+        assert!(!marked.contains(&"MINT".to_string()), "{marked:?}");
+    }
+
+    #[test]
+    fn a_key_the_schema_does_not_declare_goes_by_its_name_and_value() {
+        let env = "NEXT_PUBLIC_RPC_URL=https://api.devnet.solana.com\nAPP_NAME='My Solana App'\n\
+                   SITE_URL=https://app.example.com/home\nLOG_FORMAT=json+color\n\
+                   HELIUS_RPC_URL=https://devnet.helius-rpc.com/?api-key=3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f\n\
+                   API_KEY=supersecretvalue\nRELAY=Xq7pL2vR9mK4wZ1aB3cD\n";
+        let keys = |schema: &str| -> Vec<String> {
+            let kept = values(env, Some(schema)).into_iter();
+            kept.map(|(k, _)| k).collect()
+        };
+        let secret = ["HELIUS_RPC_URL", "API_KEY", "RELAY"];
+        assert_eq!(keys("# @defaultSensitive=true\n# ---\nOTHER=\n"), secret);
+        // What it declares is sensitive unless it says otherwise.
+        let declared = "# @defaultSensitive=true\n# ---\nNEXT_PUBLIC_RPC_URL=\nAPP_NAME=\n";
+        let mut all = vec!["NEXT_PUBLIC_RPC_URL", "APP_NAME"];
+        all.extend(secret);
+        assert_eq!(keys(declared), all);
+    }
+
+    #[test]
+    fn word_like_values_are_kept_and_credentials_are_not() {
+        let hex64 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        let stripe = concat!("sk_", "live_51HxYzAbCdEfGhIjKlMnOpQr");
+        let env = format!(
+            "APP_NAME=MySolanaApp2024\nS3_BUCKET=vault-assets-2024x\n\
+             DB_NAME=solana_app_production\nIMAGE=ghcr.io/acme/vault-api:1.4.2\n\
+             BRANCH=feat/redact-fix-2024\nBUILD=a1b2c3d4e5\n\
+             HELIUS=3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f\nSTRIPE={stripe}\n\
+             GH=ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789\nAWS_ID=AKIAIOSFODNN7EXAMPLE\n\
+             AWS_TMP=ASIAIOSFODNN7EXAMPLE\nRANDOM=q8Zr4XyT2pLmN7vB3cKd9WfHs6JgA1Ee\n\
+             HEXKEY={hex64}\nDB_PASSWORD=hunter2x\n"
+        );
+        let keys: Vec<String> = values(&env, None).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            keys,
+            [
+                "HELIUS",
+                "STRIPE",
+                "GH",
+                "AWS_ID",
+                "AWS_TMP",
+                "RANDOM",
+                "HEXKEY",
+                "DB_PASSWORD"
+            ]
+        );
+    }
+
+    #[test]
+    fn connection_strings_are_scrubbed_and_settings_are_kept() {
+        let env = "DB_CONNECTION=\"Server=db.example.net;Database=app;User ID=sa;Password=hunter2-Blue!\"\n\
+                   PG_CONN=\"host=db.example.net user=app password=hunter2-Blue! dbname=app\"\n\
+                   DATABASE_URL=\"sqlserver://db.example.net:1433;user=sa;password=hunter2-Blue!\"\n\
+                   HELIUS_RPC_URL=https://mainnet.helius-rpc.com?api-key=3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f\n\
+                   MYSQL_ROOT_PW=Tr0ub4dor&3xy\nGPG_PASSPHRASE=correct horse battery\n\
+                   LOCAL_URL=postgres://postgres:postgres@localhost:5432/app\nSQLITE_URL=file:./dev.db\n\
+                   REPO=https://github.com/acme/solana-vault-program\nPOSTGRES_PASSWORD=postgres\n\
+                   KEY_PREFIX=orders-prod\nSESSION_COOKIE=app_session_v2\nAUTH_MODE=oauth2-proxy\n\
+                   NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=acme.firebaseapp.com\nTOKEN_NAME=\"Wrapped Solana\"\n";
+        let keys: Vec<String> = values(env, None).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            keys,
+            [
+                "DB_CONNECTION",
+                "PG_CONN",
+                "DATABASE_URL",
+                "HELIUS_RPC_URL",
+                "MYSQL_ROOT_PW",
+                "GPG_PASSPHRASE"
+            ]
+        );
+    }
+
+    #[test]
     fn plain_identifiers_are_not_scrubbed_unless_named() {
         let got = values(
             "DB_HOST=postgres\nREGION=us-east-1\nHOST=db.internal.example.com\nADDR=127.0.0.1:5432\nV6=fe80::1:2\nNAME=hello_world_app\nDB_PASSWORD=correcthorse\n",
@@ -288,6 +387,33 @@ mod tests {
         // `@defaultSensitive` (here implied) does not make plain identifiers secret.
         let schema = values("DB_HOST=postgres\n", Some("# ---\nDB_HOST=\n"));
         assert!(schema.is_empty());
+    }
+
+    #[test]
+    fn plain_paths_are_kept() {
+        let env = "ANCHOR_WALLET=~/.config/solana/id.json\n\
+                   WALLET_KEY=/Users/dev/.config/solana/deployer.json\n\
+                   DEPLOYER_KEY=./keys/deployer-devnet.json\n\
+                   UPGRADE_KEY=../keys/upgrade-authority.json\n\
+                   SSH_KEY='$HOME/.ssh/id_ed25519'\n\
+                   SOLANA_PRIVATE_KEY_PATH=/Users/dev/.config/solana/id.json\n\
+                   SECRET_FILE=/run/secrets/db_password\n\
+                   SESSION_KEY=/Ab3+xY9/kLm2Pq8/Rt5Vw7+Zc1/De4Fg6Hj8Kl0Mn2=\n\
+                   COOKIE_KEY=/X1PSRU5/IPiAXsvHhrT9A==\n\
+                   UPLOAD_TOKEN=/v1/q8Zr4XyT2pLmN7vB3cKd9WfHs6JgA1Ee\n";
+        let keys = |schema: Option<&str>| -> Vec<String> {
+            values(env, schema).into_iter().map(|(k, _)| k).collect()
+        };
+        let scrubbed = ["SESSION_KEY", "COOKIE_KEY", "UPLOAD_TOKEN"];
+        assert_eq!(keys(None), scrubbed);
+        // A schema's default sensitivity does not make a path secret; an item's own
+        // `@sensitive` does.
+        assert_eq!(keys(Some("# ---\nANCHOR_WALLET=\nWALLET_KEY=\n")), scrubbed);
+        let marked = keys(Some(
+            "# @defaultSensitive=false\n# ---\n# @sensitive\nWALLET_KEY=\n",
+        ));
+        assert!(marked.contains(&"WALLET_KEY".to_string()), "{marked:?}");
+        assert!(!marked.contains(&"DEPLOYER_KEY".to_string()), "{marked:?}");
     }
 
     #[test]
