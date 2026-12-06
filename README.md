@@ -149,6 +149,8 @@ The tier is an input to the gates: `off < relaxed < medium < high`, default `rel
 | `medium` | As Relaxed, plus any skill-pack drift denied until approved (one code covers every clean one), packs not fully scanned in time denied until scanned, project `.env` writes denied, MCP tool-name denies, force push and `gh pr merge` asks, `gh api` denied unless it only reads, and `git add` of key files denied |
 | `high` | As Medium, except that project `.env` writes are open again (the model can no longer read the file back). Project `.env` reads are denied; value-moving mainnet actions, MCP tools, force push and `gh pr merge` deny instead of ask; unreviewed-HIGH packs are denied; many other asks become denies; the engine never emits `allow` |
 
+**Switching tiers in a running session.** No restart needed. A higher tier applies at once. A lower one needs your confirmation code, then applies in the same session. Leaving High is the one exception: the file tools keep refusing reads outside the project until you restart Claude Code.
+
 The full per-gate table is in [docs/tiers.md](docs/tiers.md#behaviour-per-gate), and the gates it does not list are in [Tripwire gates by tier](docs/tiers.md#tripwire-gates-by-tier). Only a user-scope tier, written by `safe-ai-skill tier` and confirmed by you, can go below the default. A tier named by solana-ai-kit's `.claude/security.json`, a repo's `.safe-ai-skill/policy.yaml` or `SAFE_AI_SKILL_TIER` can only raise it. Without Claude Code's sandbox declared on, the label reads `relaxed (hooks only)`.
 
 ### Everyday commands
