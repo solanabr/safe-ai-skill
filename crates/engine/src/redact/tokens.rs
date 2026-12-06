@@ -38,116 +38,126 @@ impl Chars {
 
 const ANY: usize = usize::MAX;
 
-/// Prefix, characters, and the fewest and the most of them after the prefix.
+/// Prefix, characters, and the fewest and the most of them after the prefix. Each prefix ends with a NUL
+/// that [`formats`] takes off: stored back to back, the prefixes would spell what secret scanners take
+/// for a key (`sk_live_sk_test_…`) in the engine's own binary.
 const FORMATS: &[(&str, Chars, usize, usize)] = &[
     // OpenAI, Anthropic, OpenRouter, DeepSeek and the services that copy them.
-    ("sk-", Word, 17, ANY),
+    ("sk-\0", Word, 17, ANY),
     // Groq, Perplexity, Hugging Face, Replicate, xAI.
-    ("gsk_", Alnum, 48, 60),
-    ("pplx-", Alnum, 48, 60),
-    ("hf_", Letters, 34, 34),
-    ("api_org_", Letters, 34, 34),
-    ("r8_", Alnum, 37, 37),
-    ("xai-", Alnum, 70, 90),
+    ("gsk_\0", Alnum, 48, 60),
+    ("pplx-\0", Alnum, 48, 60),
+    ("hf_\0", Letters, 34, 34),
+    ("api_org_\0", Letters, 34, 34),
+    ("r8_\0", Alnum, 37, 37),
+    ("xai-\0", Alnum, 70, 90),
     // Stripe and Clerk; the webhook secret of Stripe and Svix.
-    ("sk_live_", Word, 12, ANY),
-    ("sk_test_", Word, 12, ANY),
-    ("sk_prod_", Word, 12, ANY),
-    ("rk_live_", Word, 12, ANY),
-    ("rk_test_", Word, 12, ANY),
-    ("rk_prod_", Word, 12, ANY),
-    ("whsec_", Base64, 32, 128),
+    ("sk_live_\0", Word, 12, ANY),
+    ("sk_test_\0", Word, 12, ANY),
+    ("sk_prod_\0", Word, 12, ANY),
+    ("rk_live_\0", Word, 12, ANY),
+    ("rk_test_\0", Word, 12, ANY),
+    ("rk_prod_\0", Word, 12, ANY),
+    ("whsec_\0", Base64, 32, 128),
     // GitHub, GitLab, npm, PyPI, RubyGems, Docker Hub.
-    ("ghp_", Word, 26, ANY),
-    ("gho_", Word, 26, ANY),
-    ("ghs_", Word, 26, ANY),
-    ("ghu_", Alnum, 36, ANY),
-    ("ghr_", Alnum, 36, ANY),
-    ("github_pat_", Word, 19, ANY),
-    ("glpat-", Dotted, 20, 320),
-    ("gldt-", Word, 20, 64),
-    ("glrt-", Dotted, 20, 320),
-    ("glptt-", Hex, 40, 40),
-    ("glft-", Word, 20, 64),
-    ("glimt-", Word, 25, 25),
-    ("glagent-", Word, 50, 64),
-    ("gloas-", Word, 64, 64),
-    ("glsoat-", Word, 20, 64),
-    ("glffct-", Word, 20, 64),
-    ("glcbt-", Word, 20, 400),
-    ("npm_", Alnum, 36, 36),
-    ("pypi-AgE", Word, 50, 2000),
-    ("rubygems_", Hex, 48, 48),
-    ("dckr_pat_", Word, 27, 64),
-    ("dckr_oat_", Word, 27, 64),
+    ("ghp_\0", Word, 26, ANY),
+    ("gho_\0", Word, 26, ANY),
+    ("ghs_\0", Word, 26, ANY),
+    ("ghu_\0", Alnum, 36, ANY),
+    ("ghr_\0", Alnum, 36, ANY),
+    ("github_pat_\0", Word, 19, ANY),
+    ("glpat-\0", Dotted, 20, 320),
+    ("gldt-\0", Word, 20, 64),
+    ("glrt-\0", Dotted, 20, 320),
+    ("glptt-\0", Hex, 40, 40),
+    ("glft-\0", Word, 20, 64),
+    ("glimt-\0", Word, 25, 25),
+    ("glagent-\0", Word, 50, 64),
+    ("gloas-\0", Word, 64, 64),
+    ("glsoat-\0", Word, 20, 64),
+    ("glffct-\0", Word, 20, 64),
+    ("glcbt-\0", Word, 20, 400),
+    ("npm_\0", Alnum, 36, 36),
+    ("pypi-AgE\0", Word, 50, 2000),
+    ("rubygems_\0", Hex, 48, 48),
+    ("dckr_pat_\0", Word, 27, 64),
+    ("dckr_oat_\0", Word, 27, 64),
     // Slack.
-    ("xoxb-", Word, 15, ANY),
-    ("xoxp-", Word, 15, ANY),
-    ("xoxa-", Word, 15, ANY),
-    ("xoxr-", Word, 15, ANY),
-    ("xoxs-", Word, 15, ANY),
-    ("xoxo-", Word, 15, ANY),
-    ("xoxe-", Word, 100, ANY),
-    ("xoxe.xoxb-", Word, 100, ANY),
-    ("xoxe.xoxp-", Word, 100, ANY),
-    ("xapp-", Word, 40, 200),
+    ("xoxb-\0", Word, 15, ANY),
+    ("xoxp-\0", Word, 15, ANY),
+    ("xoxa-\0", Word, 15, ANY),
+    ("xoxr-\0", Word, 15, ANY),
+    ("xoxs-\0", Word, 15, ANY),
+    ("xoxo-\0", Word, 15, ANY),
+    ("xoxe-\0", Word, 100, ANY),
+    ("xoxe.xoxb-\0", Word, 100, ANY),
+    ("xoxe.xoxp-\0", Word, 100, ANY),
+    ("xapp-\0", Word, 40, 200),
     // AWS, Google, DigitalOcean, Fly.io, Heroku, Databricks.
-    ("AKIA", Upper, 16, 124),
-    ("ASIA", Upper, 16, 16),
-    ("ABIA", Upper, 16, 16),
-    ("ACCA", Upper, 16, 16),
-    ("AIza", Word, 31, ANY),
-    ("GOCSPX-", Word, 28, 28),
-    ("ya29.", Dotted, 40, 3000),
-    ("dop_v1_", Hex, 64, 64),
-    ("doo_v1_", Hex, 64, 64),
-    ("dor_v1_", Hex, 64, 64),
-    ("fo1_", Word, 43, 43),
-    ("fm1a_", Base64, 100, ANY),
-    ("fm1r_", Base64, 100, ANY),
-    ("fm2_", Base64, 100, ANY),
-    ("HRKU-AA", Word, 58, 58),
-    ("dapi", Hex, 32, 32),
+    ("AKIA\0", Upper, 16, 124),
+    ("ASIA\0", Upper, 16, 16),
+    ("ABIA\0", Upper, 16, 16),
+    ("ACCA\0", Upper, 16, 16),
+    ("AIza\0", Word, 31, ANY),
+    ("GOCSPX-\0", Word, 28, 28),
+    ("ya29.\0", Dotted, 40, 3000),
+    ("dop_v1_\0", Hex, 64, 64),
+    ("doo_v1_\0", Hex, 64, 64),
+    ("dor_v1_\0", Hex, 64, 64),
+    ("fo1_\0", Word, 43, 43),
+    ("fm1a_\0", Base64, 100, ANY),
+    ("fm1r_\0", Base64, 100, ANY),
+    ("fm2_\0", Base64, 100, ANY),
+    ("HRKU-AA\0", Word, 58, 58),
+    ("dapi\0", Hex, 32, 32),
     // Vault, Doppler, 1Password, Pulumi.
-    ("hvs.", Word, 24, 400),
-    ("hvb.", Word, 100, 400),
-    ("hvr.", Word, 24, 400),
-    ("dp.pt.", Word, 40, 80),
-    ("dp.ct.", Word, 40, 80),
-    ("dp.sa.", Word, 40, 80),
-    ("dp.st.", Dotted, 40, 120),
-    ("ops_eyJ", Base64, 100, ANY),
-    ("pul-", Hex, 40, 40),
+    ("hvs.\0", Word, 24, 400),
+    ("hvb.\0", Word, 100, 400),
+    ("hvr.\0", Word, 24, 400),
+    ("dp.pt.\0", Word, 40, 80),
+    ("dp.ct.\0", Word, 40, 80),
+    ("dp.sa.\0", Word, 40, 80),
+    ("dp.st.\0", Dotted, 40, 120),
+    ("ops_eyJ\0", Base64, 100, ANY),
+    ("pul-\0", Hex, 40, 40),
     // Supabase, PlanetScale.
-    ("sbp_", Hex, 40, 40),
-    ("sb_secret_", Word, 28, 64),
-    ("pscale_tkn_", Dotted, 32, 64),
-    ("pscale_oauth_", Dotted, 32, 64),
-    ("pscale_pw_", Dotted, 32, 64),
+    ("sbp_\0", Hex, 40, 40),
+    ("sb_secret_\0", Word, 28, 64),
+    ("pscale_tkn_\0", Dotted, 32, 64),
+    ("pscale_oauth_\0", Dotted, 32, 64),
+    ("pscale_pw_\0", Dotted, 32, 64),
     // SendGrid, Resend, Shopify, Square, Linear, Notion, Atlassian, Airtable, Postman.
-    ("SG.", Dotted, 66, 66),
-    ("re_", Word, 33, 33),
-    ("shpat_", Hex, 32, 32),
-    ("shpca_", Hex, 32, 32),
-    ("shppa_", Hex, 32, 32),
-    ("shpss_", Hex, 32, 32),
-    ("sq0atp-", Word, 22, 60),
-    ("sq0csp-", Word, 43, 43),
-    ("lin_api_", Alnum, 40, 48),
-    ("lin_oauth_", Hex, 64, 64),
-    ("ntn_", Alnum, 46, 50),
-    ("ATATT3", Base64, 150, 250),
-    ("pat", Dotted, 79, 79),
-    ("PMAK-", Word, 59, 59),
+    ("SG.\0", Dotted, 66, 66),
+    ("re_\0", Word, 33, 33),
+    ("shpat_\0", Hex, 32, 32),
+    ("shpca_\0", Hex, 32, 32),
+    ("shppa_\0", Hex, 32, 32),
+    ("shpss_\0", Hex, 32, 32),
+    ("sq0atp-\0", Word, 22, 60),
+    ("sq0csp-\0", Word, 43, 43),
+    ("lin_api_\0", Alnum, 40, 48),
+    ("lin_oauth_\0", Hex, 64, 64),
+    ("ntn_\0", Alnum, 46, 50),
+    ("ATATT3\0", Base64, 150, 250),
+    ("pat\0", Dotted, 79, 79),
+    ("PMAK-\0", Word, 59, 59),
     // Sentry, Grafana, New Relic.
-    ("sntryu_", Hex, 64, 64),
-    ("sntrys_eyJ", Base64, 60, 600),
-    ("glsa_", Word, 41, 41),
-    ("glc_eyJ", Base64, 29, 400),
-    ("NRAK-", Alnum, 27, 27),
+    ("sntryu_\0", Hex, 64, 64),
+    ("sntrys_eyJ\0", Base64, 60, 600),
+    ("glsa_\0", Word, 41, 41),
+    ("glc_eyJ\0", Base64, 29, 400),
+    ("NRAK-\0", Alnum, 27, 27),
     // age.
-    ("AGE-SECRET-KEY-", Word, 59, 2200),
+    ("AGE-SECRET-KEY-\0", Word, 59, 2200),
 ];
+
+/// [`FORMATS`], each prefix without its NUL.
+fn formats() -> impl Iterator<Item = (&'static str, Chars, usize, usize)> {
+    FORMATS.iter().map(|&(prefix, chars, fewest, most)| {
+        let prefix = prefix.strip_suffix('\0').unwrap_or(prefix);
+        (prefix, chars, fewest, most)
+    })
+}
 
 /// Whether the characters `body` after `prefix` have the parts that the format has.
 fn has_parts(prefix: &str, body: &str) -> bool {
@@ -197,7 +207,7 @@ fn starts_word(bytes: &[u8], at: usize) -> bool {
 /// (`sk_test_your_key_here`) is none.
 fn token_at(text: &str, at: usize) -> Option<usize> {
     let bytes = text.as_bytes();
-    FORMATS.iter().find_map(|&(prefix, chars, fewest, most)| {
+    formats().find_map(|(prefix, chars, fewest, most)| {
         if !bytes[at..].starts_with(prefix.as_bytes()) {
             return None;
         }
@@ -344,7 +354,7 @@ pub(super) fn starts(word: &str) -> bool {
 fn scan(text: &str, token: &mut dyn FnMut(usize, usize) -> bool) {
     let bytes = text.as_bytes();
     let mut first = [false; 256];
-    for (prefix, ..) in FORMATS {
+    for (prefix, ..) in formats() {
         first[usize::from(prefix.as_bytes()[0])] = true;
     }
     let mut at = 0;
@@ -397,8 +407,16 @@ mod tests {
     }
 
     #[test]
+    fn every_prefix_is_stored_with_its_nul() {
+        for (prefix, ..) in FORMATS {
+            let body = prefix.strip_suffix('\0');
+            assert!(body.is_some_and(|body| !body.contains('\0')), "{prefix:?}");
+        }
+    }
+
+    #[test]
     fn every_format_is_found_where_it_stands() {
-        for &(prefix, chars, fewest, most) in FORMATS {
+        for (prefix, chars, fewest, most) in formats() {
             for len in [fewest, most.min(fewest + 9)] {
                 let token = format!("{prefix}{}", shaped(prefix, chars, len));
                 assert!(starts(&token), "{token}");
@@ -425,8 +443,8 @@ mod tests {
     #[test]
     fn a_format_needs_its_prefix_characters_and_length() {
         // `xoxe.xoxb-…` holds another format.
-        let single = FORMATS.iter().filter(|format| !format.0.contains(".xox"));
-        for &(prefix, chars, fewest, most) in single {
+        let single = formats().filter(|format| !format.0.contains(".xox"));
+        for (prefix, chars, fewest, most) in single {
             let token = shaped(prefix, chars, fewest);
             let mut texts = vec![
                 format!("{prefix}{}", "x".repeat(fewest)),

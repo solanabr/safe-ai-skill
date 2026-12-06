@@ -30,7 +30,7 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 - **The `verify approve` and `verify trust` hints work in a plugin-only install.** Claude Code puts a plugin's `bin/` on the Bash tool's `PATH` only, so the hints name the plugin's shim by its full path; npm, cargo and `install.sh` installs keep `safe-ai-skill`.
 
-## [1.3.5] — unreleased
+## [1.3.5] — 2026-12-06
 
 ### Changed
 
