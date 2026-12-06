@@ -67,7 +67,10 @@
 //! - the installed plugin, `…/plugins/cache/<marketplace>/safe-ai-skill/…`;
 //! - the live plugin's `hooks/hooks.json` (`$CLAUDE_PLUGIN_ROOT`);
 //! - the state files of a project `.safe-ai-skill/` dir. Its `policy.yaml` stays editable because
-//!   the repo overlay can only tighten; a write or removal that takes its `solana: on` out asks.
+//!   the repo overlay can only tighten; a write or removal that leaves it less strict than before,
+//!   by the ratchet's own comparison (a tightening, its `solana: on` or a raise-only `tier` taken
+//!   out or loosened, the file emptied or removed), asks at every tier. Additions,
+//!   tightenings and comment edits stay open.
 //!
 //! A checkout named like the plugin (`safe-ai-skill-fork`) is not protected state: a component
 //! of the project root (`$CLAUDE_PROJECT_DIR` or the session's working directory) never counts as
@@ -2963,8 +2966,9 @@ enum Guarded {
     CargoConfig,
     /// The user's `~/.ssh/config`, or a file in a folder it commonly includes.
     SshConfig,
-    /// A project's `.safe-ai-skill/policy.yaml`, which may turn the Solana rules on.
-    SolanaSwitch,
+    /// A project's `.safe-ai-skill/policy.yaml`, which may only tighten the policy (and turn the
+    /// Solana rules on).
+    ProjectPolicy,
 }
 
 /// What a guarded file is, from its normalised (lowercase, `/`-separated, absolute) path.
@@ -2986,7 +2990,7 @@ fn classify(norm: &str, homes: &ConfigHomes) -> Option<Guarded> {
         return Some(Guarded::KitSecurity);
     }
     if parent == ".safe-ai-skill" && *name == "policy.yaml" {
-        return Some(Guarded::SolanaSwitch);
+        return Some(Guarded::ProjectPolicy);
     }
     if parent == ".cargo" && matches!(*name, "config.toml" | "config") {
         return Some(Guarded::CargoConfig);
@@ -3856,9 +3860,10 @@ fn judge_content(
                 ))
             })
         }
-        Guarded::SolanaSwitch => (crate::policy::solana::on_in_text(before)
-            && !crate::policy::solana::on_in_text(after))
-        .then(|| Verdict::Ask(solana_off_reason(shown))),
+        Guarded::ProjectPolicy => {
+            let lost = crate::policy::overlay_loosened(before, after);
+            (!lost.is_empty()).then(|| Verdict::Ask(policy_loosened_reason(shown, &lost)))
+        }
         Guarded::GitConfig => {
             let had = git_risky(before);
             git_risky(after)
@@ -4456,6 +4461,31 @@ fn string_values<'a>(text: &'a str, key: &str) -> Vec<&'a str> {
         out.push(&rest[..end]);
     }
     out
+}
+
+/// Why a write that gives up what a project's `policy.yaml` tightens asks. `lost` names the
+/// settings ([`crate::policy::overlay_loosened`]); the file's own text never goes in it. When the
+/// Solana switch alone goes, [`solana_off_reason`].
+fn policy_loosened_reason(shown: &str, lost: &[&str]) -> String {
+    let solana = crate::policy::solana::KEY;
+    let settings: Vec<String> = (lost.iter())
+        .filter(|s| **s != solana)
+        .map(|s| format!("`{s}`"))
+        .collect();
+    if settings.is_empty() {
+        return solana_off_reason(shown);
+    }
+    let and_solana = if lost.contains(&solana) {
+        ", and turns the Solana rules off (its `solana: on` goes)"
+    } else {
+        ""
+    };
+    format!(
+        "safe-ai-skill tamper tripwire: this takes back what `{shown}` tightens ({}){and_solana}; \
+         a project's policy may only tighten, and turning protection down is the user's call, so \
+         ask them to make the change.",
+        settings.join(", ")
+    )
 }
 
 /// Why a write that turns the Solana rules off in a project's `policy.yaml` asks.
@@ -6973,10 +7003,11 @@ fn judge_bash(
                 ))
             });
         }
-        (Op::Delete, Guarded::SolanaSwitch) => {
-            let on =
-                |old| matches!(old, Old::Text(text) if crate::policy::solana::on_in_text(&text));
-            return on(read_old(Some(path))).then(|| Verdict::Ask(solana_off_reason(&shown)));
+        (Op::Delete, Guarded::ProjectPolicy) => {
+            let Old::Text(before) = read_old(Some(path)) else {
+                return None;
+            };
+            return judge_content(kind, &shown, &before, "", true);
         }
         (Op::Delete, _) => return None,
         _ => {}
@@ -8905,11 +8936,200 @@ mod tests {
             bash("echo 'solana: off' > .safe-ai-skill/policy.yaml"),
             Some("ask")
         );
-        // Without the switch in it, the file stays the project's to change, and to remove.
+        // Without the switch or a tightening in it (`max_sol_per_tx` is no policy field), the
+        // file stays the project's to change, and to remove.
         std::fs::write(&file, "spend:\n  max_sol_per_tx: 1\n").unwrap();
         assert_eq!(write("spend:\n  max_sol_per_tx: 2\n"), None);
         assert_eq!(write("solana: on\n"), None);
         assert_eq!(bash("rm .safe-ai-skill/policy.yaml"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The kit's project policy: it denies install scripts and adds a read deny
+    /// (`**/*-keypair.json` the base policy denies already).
+    const KIT_POLICY: &str = "supply_chain:\n  exec_install_scripts: deny\nsecrets:\n  \
+                              deny_read_globs:\n    - \"**/*-keypair.json\"\n    - \"~/.ssh/**\"\n";
+
+    /// A project for the test `name` whose `.safe-ai-skill/policy.yaml` says `text`: its dir and
+    /// the file.
+    fn policy_project(name: &str, text: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tw_unit_{name}_{}", std::process::id()));
+        let file = dir.join(".safe-ai-skill/policy.yaml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, text).unwrap();
+        (dir, file)
+    }
+
+    /// The verdict on a file tool call on `file` with `input` at `tier`.
+    fn policy_write(dir: &Path, file: &Path, mut input: Value, tier: Tier) -> Option<Verdict> {
+        input["file_path"] = Value::from(file.to_string_lossy().to_string());
+        decide_file_content_at(Some(&input), dir, &ConfigHomes::default(), tier)
+    }
+
+    #[test]
+    fn a_project_policy_write_that_gives_up_a_tightening_asks() {
+        let (dir, file) = policy_project("policy_loosen", KIT_POLICY);
+        let at = |input: Value| shape(&policy_write(&dir, &file, input, Tier::Relaxed));
+        let write = |content: &str| at(serde_json::json!({ "content": content }));
+        let edit =
+            |old: &str, new: &str| at(serde_json::json!({ "old_string": old, "new_string": new }));
+        for tier in Tier::ALL {
+            let emptied = policy_write(&dir, &file, serde_json::json!({ "content": "" }), tier);
+            assert_eq!(shape(&emptied), Some("ask"), "{tier:?}");
+        }
+        assert_eq!(write("# moved to the kit\n"), Some("ask"));
+        assert_eq!(edit("    - \"~/.ssh/**\"\n", ""), Some("ask"));
+        assert_eq!(
+            edit("supply_chain:\n  exec_install_scripts: deny\n", ""),
+            Some("ask")
+        );
+        assert_eq!(
+            edit("exec_install_scripts: deny", "exec_install_scripts: ask"),
+            Some("ask")
+        );
+        // Text the loader ignores (not YAML, not a mapping) or fails closed on keeps none of it.
+        assert_eq!(write("supply_chain: [\n"), Some("ask"));
+        assert_eq!(write("- exec_install_scripts: deny\n"), Some("ask"));
+        let ill_typed = format!("{KIT_POLICY}spend:\n  per_tx_sol_max: lots\n");
+        assert_eq!(write(&ill_typed), Some("ask"));
+        for (before, after) in [
+            (
+                "spend:\n  per_tx_sol_max: 0.5\n",
+                "spend:\n  per_tx_sol_max: 0.75\n",
+            ),
+            (
+                "spend:\n  per_tx_sol_max: 0.5\n",
+                "spend:\n  per_tx_sol_max: 2\n",
+            ),
+            ("tier: high\n", "tier: medium\n"),
+            ("tier: high\n", "# tier: high\n"),
+            ("active_profile: paranoid\n", ""),
+            (
+                "secrets:\n  env_read: deny\n",
+                "secrets:\n  env_read: tier\n",
+            ),
+            ("network:\n  mainnet: deny\n", "network:\n  mainnet: ask\n"),
+            (
+                "supply_chain:\n  drift: block\n",
+                "supply_chain:\n  drift: repin\n",
+            ),
+            ("swap:\n  trusted_mints: []\n", "swap:\n  rugcheck: true\n"),
+            ("solana: on\n", "solana: off\n"),
+        ] {
+            std::fs::write(&file, before).unwrap();
+            assert_eq!(write(after), Some("ask"), "{before:?} -> {after:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_project_policy_write_that_adds_tightens_or_reformats_is_free() {
+        let (dir, file) = policy_project("policy_tighten", KIT_POLICY);
+        let at = |input: Value| shape(&policy_write(&dir, &file, input, Tier::Relaxed));
+        let write = |content: &str| at(serde_json::json!({ "content": content }));
+        let edit =
+            |old: &str, new: &str| at(serde_json::json!({ "old_string": old, "new_string": new }));
+        // A glob the base policy denies anyway is not the project's to give up.
+        assert_eq!(edit("    - \"**/*-keypair.json\"\n", ""), None);
+        assert_eq!(
+            edit(
+                "    - \"~/.ssh/**\"\n",
+                "    - \"~/.ssh/**\"\n    - \"~/.aws/**\"\n"
+            ),
+            None
+        );
+        let tighter =
+            format!("{KIT_POLICY}spend:\n  per_tx_sol_max: 0.5\ntier: high\nsolana: on\n");
+        assert_eq!(write(&tighter), None);
+        assert_eq!(
+            write(&format!("# the kit's policy\n{KIT_POLICY}\n\n")),
+            None
+        );
+        assert_eq!(write(&KIT_POLICY.replace("  ", "    ")), None);
+        assert_eq!(
+            edit(
+                "exec_install_scripts: deny",
+                "exec_install_scripts: deny # the kit's"
+            ),
+            None
+        );
+        std::fs::write(&file, "spend:\n  per_tx_sol_max: 0.5\n").unwrap();
+        assert_eq!(write("spend:\n  per_tx_sol_max: 0.25\n"), None);
+        assert_eq!(
+            write("spend:\n  per_tx_sol_max: 0.5\n  daily_sol_max: 2\n"),
+            None
+        );
+        // A file that tightens nothing, or that the loader ignores, is the project's to rewrite.
+        for before in [
+            "spend:\n  per_tx_sol_max: 5\n",
+            "supply_chain: [\n",
+            "- tier: high\n",
+            "# empty\n",
+        ] {
+            std::fs::write(&file, before).unwrap();
+            assert_eq!(write(""), None, "{before:?}");
+            assert_eq!(write("network:\n  mainnet: allow\n"), None, "{before:?}");
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(write("network:\n  mainnet: allow\n"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn removing_a_project_policy_asks_when_it_tightened() {
+        let (dir, file) = policy_project("policy_remove", KIT_POLICY);
+        let homes = ConfigHomes::default();
+        let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+        let removals = [
+            "rm .safe-ai-skill/policy.yaml",
+            "rm -f ./.safe-ai-skill/policy.yaml",
+            "> .safe-ai-skill/policy.yaml",
+            "mv .safe-ai-skill/policy.yaml policy.yaml.bak",
+        ];
+        for cmd in removals {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        assert_eq!(
+            bash("echo '# later' > .safe-ai-skill/policy.yaml"),
+            Some("ask")
+        );
+        for tier in Tier::ALL {
+            let v = decide_bash_writes_at(removals[0], &dir, &homes, tier);
+            assert_eq!(shape(&v), Some("ask"), "{tier:?}");
+        }
+        assert_eq!(bash("cp .safe-ai-skill/policy.yaml policy.yaml.bak"), None);
+        std::fs::write(&file, "# nothing yet\nspend:\n  per_tx_sol_max: 5\n").unwrap();
+        for cmd in removals {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_policy_ask_names_what_goes_and_keeps_the_solana_wording() {
+        let text = format!("solana: on\ntier: high\n{KIT_POLICY}");
+        let (dir, file) = policy_project("policy_reason", &text);
+        let shown: String = file.to_string_lossy().chars().take(160).collect();
+        let reason = |content: &str| {
+            let input = serde_json::json!({ "content": content });
+            match policy_write(&dir, &file, input, Tier::Relaxed) {
+                Some(Verdict::Ask(why)) => why,
+                other => panic!("{content:?}: {other:?}"),
+            }
+        };
+        let why = reason("");
+        for name in [
+            "`supply_chain.exec_install_scripts`",
+            "`secrets.deny_read_globs`",
+            "`tier`",
+            "Solana rules",
+        ] {
+            assert!(why.contains(name), "{name}: {why}");
+        }
+        assert!(!why.contains("~/.ssh"), "{why}");
+        // Only the switch goes: the wording it always had.
+        let kept = format!("tier: high\n{KIT_POLICY}");
+        assert_eq!(reason(&kept), solana_off_reason(&shown));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

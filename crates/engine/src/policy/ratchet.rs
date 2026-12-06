@@ -68,7 +68,7 @@ pub(super) fn apply_project_overlay(policy: &mut Policy, base: &Yaml, text: &str
 
     match serde_yaml::from_value::<Policy>(merge_yaml(base.clone(), Yaml::Mapping(overlay))) {
         Ok(asked) => {
-            let notes = ratchet(policy, &asked);
+            let notes = ratchet(policy, &asked).notes;
             policy.ignored_overrides.extend(notes);
         }
         Err(_) => {
@@ -80,6 +80,32 @@ pub(super) fn apply_project_overlay(policy: &mut Policy, base: &Yaml, text: &str
             ));
         }
     }
+}
+
+/// What rewriting a project overlay from `before` to `after` gives up, each text loaded over
+/// `base_src` as [`Policy::from_sources`] loads it (ignored when it is not a YAML mapping,
+/// failing closed when ill-typed): the fields `before` holds stricter, by [`ratchet`]'s own
+/// comparisons, then `solana`, `tier` and `secrets.env_read` where its switch and raise-only
+/// hints reach further. Names only, never the overlay's text; empty when nothing goes.
+pub(super) fn loosened(base_src: &str, before: &str, after: &str) -> Vec<&'static str> {
+    let old = Policy::from_sources(base_src, Some(before));
+    let new = Policy::from_sources(base_src, Some(after));
+    let mut lost = ratchet(&mut new.clone(), &old).tightened;
+    let floor = |p: &Policy| {
+        let hints = p.repo_tier_hints.iter().filter_map(|h| h.tier);
+        hints.max().unwrap_or(Tier::Off)
+    };
+    let env_read = |p: &Policy| p.repo_env_read.unwrap_or(EnvRead::Tier);
+    for (gone, name) in [
+        (old.repo_solana && !new.repo_solana, super::solana::KEY),
+        (floor(&old) > floor(&new), "tier"),
+        (env_read(&old) < env_read(&new), "secrets.env_read"),
+    ] {
+        if gone && !lost.contains(&name) {
+            lost.push(name);
+        }
+    }
+    lost
 }
 
 /// The tier inputs of an overlay `text` alone: its raise-only tier hints and its own
@@ -113,11 +139,19 @@ fn env_read_of(overlay: &serde_yaml::Mapping) -> Option<EnvRead> {
         .and_then(EnvRead::parse)
 }
 
+/// What [`ratchet`] did: a note per change it refused, and each field it tightened.
+#[derive(Default)]
+struct Ratcheted {
+    notes: Vec<String>,
+    tightened: Vec<&'static str>,
+}
+
 /// Tighten `policy` with every field of `asked` (the base deep-merged with the overlay)
-/// that tightens it. Returns a note per refused change. The tier is handled by the caller.
-fn ratchet(policy: &mut Policy, asked: &Policy) -> Vec<String> {
-    let mut notes = Vec::new();
-    let n = &mut notes;
+/// that tightens it. Returns a note per refused change and the fields it tightened. The tier
+/// is handled by the caller.
+fn ratchet(policy: &mut Policy, asked: &Policy) -> Ratcheted {
+    let mut out = Ratcheted::default();
+    let n = &mut out;
 
     keep_mainnet_default(
         "network.default",
@@ -272,8 +306,9 @@ fn ratchet(policy: &mut Policy, asked: &Policy) -> Vec<String> {
     if asked_chain.drift != chain.drift {
         if chain.drift == "repin" {
             chain.drift = "block".to_string();
+            n.tightened.push("supply_chain.drift");
         } else {
-            n.push(format!(
+            n.notes.push(format!(
                 "supply_chain.drift: kept at {} (a project may only set block)",
                 chain.drift
             ));
@@ -287,31 +322,38 @@ fn ratchet(policy: &mut Policy, asked: &Policy) -> Vec<String> {
     );
     policy.project_scan_dirs = added_dirs;
 
-    notes
+    out
 }
 
 /// Lower `current` to `asked` when that tightens it.
 fn keep_min<T: PartialOrd + Copy + Display>(
-    path: &str,
+    path: &'static str,
     current: &mut T,
     asked: T,
-    notes: &mut Vec<String>,
+    out: &mut Ratcheted,
 ) {
     match asked.partial_cmp(current) {
-        Some(Ordering::Less) => *current = asked,
+        Some(Ordering::Less) => {
+            *current = asked;
+            out.tightened.push(path);
+        }
         Some(Ordering::Equal) => {}
-        _ => notes.push(format!(
+        _ => out.notes.push(format!(
             "{path}: kept at {current} (a project may only lower it)"
         )),
     }
 }
 
 /// Turn `current` on when asked; refuse turning it off.
-fn keep_on(path: &str, current: &mut bool, asked: bool, notes: &mut Vec<String>) {
+fn keep_on(path: &'static str, current: &mut bool, asked: bool, out: &mut Ratcheted) {
     if asked {
+        if !*current {
+            out.tightened.push(path);
+        }
         *current = true;
     } else if *current {
-        notes.push(format!("{path}: kept on (a project may not turn it off)"));
+        out.notes
+            .push(format!("{path}: kept on (a project may not turn it off)"));
     }
 }
 
@@ -326,40 +368,61 @@ fn decision_rank(word: &str) -> Option<u8> {
 }
 
 /// Move the decision `current` toward `deny` when asked; refuse any other change.
-fn keep_stricter(path: &str, current: &mut String, asked: &str, notes: &mut Vec<String>) {
+fn keep_stricter(path: &'static str, current: &mut String, asked: &str, out: &mut Ratcheted) {
     if asked == current {
         return;
     }
     // Gates read an unknown word as `ask`.
     let rank = decision_rank(current).unwrap_or(1);
     match decision_rank(asked).map(|r| r.cmp(&rank)) {
-        Some(Ordering::Greater) => *current = asked.to_string(),
+        Some(Ordering::Greater) => {
+            *current = asked.to_string();
+            out.tightened.push(path);
+        }
         Some(Ordering::Equal) => {}
-        _ => notes.push(format!(
+        _ => out.notes.push(format!(
             "{path}: kept at {current} (a project may only move it toward deny)"
         )),
     }
 }
 
 /// Keep every entry of `current` and add the asked ones (deny-lists: more is tighter).
-fn keep_union(path: &str, current: &mut Vec<String>, asked: &[String], notes: &mut Vec<String>) {
-    note_dropped(path, current, asked, notes);
+fn keep_union(
+    path: &'static str,
+    current: &mut Vec<String>,
+    asked: &[String],
+    out: &mut Ratcheted,
+) {
+    note_dropped(path, current, asked, out);
+    let had = current.len();
     for entry in asked {
         if !current.contains(entry) {
             current.push(entry.clone());
         }
     }
+    if current.len() > had {
+        out.tightened.push(path);
+    }
 }
 
 /// Keep only the entries of `current` that `asked` also lists (allow-lists: fewer is
 /// tighter).
-fn keep_subset(path: &str, current: &mut Vec<String>, asked: &[String], notes: &mut Vec<String>) {
+fn keep_subset(
+    path: &'static str,
+    current: &mut Vec<String>,
+    asked: &[String],
+    out: &mut Ratcheted,
+) {
     if asked.iter().any(|e| !current.contains(e)) {
-        notes.push(format!(
+        out.notes.push(format!(
             "{path}: additions ignored (a project may only remove entries)"
         ));
     }
+    let had = current.len();
     current.retain(|e| asked.contains(e));
+    if current.len() < had {
+        out.tightened.push(path);
+    }
 }
 
 /// [`keep_union`] for skill scan dirs, except an added dir must stay inside the project:
@@ -367,12 +430,8 @@ fn keep_subset(path: &str, current: &mut Vec<String>, asked: &[String], notes: &
 /// The one exception is the user-scope [`USER_SKILLS_DIR`], which a project may opt in to.
 /// The project's order comes first, since `verify approve` restores into the first dir.
 /// Returns the added dirs; [`Policy::load`] re-checks them on disk.
-fn keep_scan_dirs(
-    current: &mut Vec<String>,
-    asked: &[String],
-    notes: &mut Vec<String>,
-) -> Vec<String> {
-    note_dropped(SCAN_DIRS, current, asked, notes);
+fn keep_scan_dirs(current: &mut Vec<String>, asked: &[String], out: &mut Ratcheted) -> Vec<String> {
+    note_dropped(SCAN_DIRS, current, asked, out);
     let mut dirs: Vec<String> = Vec::new();
     let mut added = Vec::new();
     let mut outside = false;
@@ -396,20 +455,23 @@ fn keep_scan_dirs(
     }
     *current = dirs;
     if outside {
-        notes.push(SCAN_DIRS_OUTSIDE.to_string());
+        out.notes.push(SCAN_DIRS_OUTSIDE.to_string());
+    }
+    if !added.is_empty() {
+        out.tightened.push(SCAN_DIRS);
     }
     added
 }
 
 /// Note the entries of `current` that `asked` leaves out; they stay.
-fn note_dropped(path: &str, current: &[String], asked: &[String], notes: &mut Vec<String>) {
+fn note_dropped(path: &str, current: &[String], asked: &[String], out: &mut Ratcheted) {
     let dropped: Vec<String> = current
         .iter()
         .filter(|e| !asked.contains(e))
         .map(|e| format!("`{e}`"))
         .collect();
     if !dropped.is_empty() {
-        notes.push(format!(
+        out.notes.push(format!(
             "{path}: kept {} (a project may only add entries)",
             dropped.join(", ")
         ));
@@ -434,21 +496,27 @@ fn is_inside_project(dir: &str) -> bool {
 }
 
 /// Move the assumed network only to mainnet: assuming mainnet asks more, never less.
-fn keep_mainnet_default(path: &str, current: &mut String, asked: &str, notes: &mut Vec<String>) {
+fn keep_mainnet_default(
+    path: &'static str,
+    current: &mut String,
+    asked: &str,
+    out: &mut Ratcheted,
+) {
     if asked == current {
         return;
     }
     if matches!(asked, "mainnet" | "mainnet-beta") {
         *current = asked.to_string();
+        out.tightened.push(path);
     } else {
-        notes.push(format!(
+        out.notes.push(format!(
             "{path}: kept at {current} (a project may only change it to mainnet)"
         ));
     }
 }
 
 /// [`keep_union`] over the alternatives of an `a|b|c` name pattern.
-fn keep_pattern(path: &str, current: &mut String, asked: &str, notes: &mut Vec<String>) {
+fn keep_pattern(path: &'static str, current: &mut String, asked: &str, out: &mut Ratcheted) {
     if asked == current {
         return;
     }
@@ -461,13 +529,14 @@ fn keep_pattern(path: &str, current: &mut String, asked: &str, notes: &mut Vec<S
             .collect()
     };
     let mut merged = alternatives(current);
-    keep_union(path, &mut merged, &alternatives(asked), notes);
+    keep_union(path, &mut merged, &alternatives(asked), out);
     *current = merged.join("|");
 }
 
 /// A field with no tighter direction: a project may not change it.
-fn keep_fixed<T: PartialEq>(path: &str, current: &T, asked: &T, notes: &mut Vec<String>) {
+fn keep_fixed<T: PartialEq>(path: &str, current: &T, asked: &T, out: &mut Ratcheted) {
     if asked != current {
-        notes.push(format!("{path}: a project may not change it"));
+        out.notes
+            .push(format!("{path}: a project may not change it"));
     }
 }
