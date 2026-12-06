@@ -1938,6 +1938,16 @@ fn cmd_verify_session() -> ExitCode {
     // next prompt brings the code.
     let unseen =
         input.agent_id.is_some() || matches!(input.source.as_deref(), Some("resume" | "fork"));
+    // A project that looks like Solana work while the Solana rules are off: how to turn them on,
+    // once. Not where the message is not shown, so that it is not spent there.
+    if !unseen && !effective.solana() {
+        if let Some(hint) = solana::session_hint(&dir, &root, &cwd) {
+            if !res.system_message.is_empty() {
+                res.system_message.push('\n');
+            }
+            res.system_message.push_str(&hint);
+        }
+    }
     // Refusals the user has not been told of: a headless run's, an earlier session's. Not where
     // the message is not shown: the next prompt brings them.
     if !unseen {
@@ -3055,6 +3065,8 @@ fn print_tier(cwd: &Path, dir: &DataDir, command: &str) -> ExitCode {
         "user": resolution.user.label(),
         "user_source": resolution.user_source.label(),
         "env_read": resolution.env_read.label(),
+        "solana": if effective.solana() { "on" } else { "off" },
+        "solana_source": resolution.solana.map(|s| s.label()),
         "sandbox": effective.runtime.sandbox.label(),
         "headless": effective.runtime.headless,
         "line": notice::tier_line(&resolution, &effective.runtime),
@@ -3163,6 +3175,8 @@ fn cmd_status() -> ExitCode {
         "tier_line": notice::tier_line(&resolution, &effective.runtime),
         "tier_notes": resolution.notes,
         "env_read": resolution.env_read.label(),
+        "solana": if effective.solana() { "on" } else { "off" },
+        "solana_source": resolution.solana.map(|s| s.label()),
         "sandbox": effective.runtime.sandbox.label(),
         "data_dir_trusted": dir.trusted,
         "other_state_dirs": datadir::other_state_dirs(&dir)
