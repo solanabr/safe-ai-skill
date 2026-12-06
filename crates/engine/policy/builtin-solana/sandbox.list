@@ -12,12 +12,14 @@
 #   [allow-write]       <tier> <path>: `sandbox.filesystem.allowWrite` from that tier up
 #   [deny-domains]      <host> or *.<host>: `sandbox.network.deniedDomains` at every tier
 #   [deny-read]         <tier> <path>: extra `sandbox.filesystem.denyRead`
+#   [deny-read-at-relaxed]  <path>: the same at Relaxed alone
 #   [deny-write]        <tier> <path>: extra `sandbox.filesystem.denyWrite`
 #   [exclude-commands]  <tier> <pattern…>: `sandbox.excludedCommands` from that tier up
 #   [exclude-commands-at-relaxed]  <pattern…>: the same at Relaxed alone
 #
-# The default wallet stays readable inside the sandbox, so sandboxed `solana` and `anchor` can
-# sign: it is in [deny-write] only. `surfpool` panics inside the sandbox on macOS and takes
+# From Medium on the default wallet stays readable inside the sandbox, so sandboxed `solana` and `anchor` can
+# sign. At Relaxed they sign outside it ([exclude-commands-at-relaxed]), and every host is open inside, so the wallet
+# is closed to reads there. `surfpool` panics inside the sandbox on macOS and takes
 # `anchor test`'s default path with it, so both run outside it.
 #
 # A verifiable build runs in Docker, whose socket is closed inside. These start `docker` themselves, so an
@@ -64,6 +66,9 @@ solana-devnet.g.alchemy.com
 solana-mainnet.core.chainstack.com
 solana-mainnet.g.alchemy.com
 solana.drpc.org
+
+[deny-read-at-relaxed]
+~/.config/solana/id.json
 
 [deny-write]
 relaxed ~/.avm/bin

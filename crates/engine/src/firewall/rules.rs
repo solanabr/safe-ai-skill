@@ -11,9 +11,10 @@
 //! - No domain's paths or tools are named here. The kit's Solana entries (the toolchain dirs,
 //!   `surfpool` and `anchor test` outside the sandbox, the default wallet) are data
 //!   ([`super::domain`]), added to these tables by [`plan`] through [`MachineInputs::domain`].
-//!   The data denies writes to the default wallet and never its reads, at any tier: the shared
-//!   contract's `credentials.list` marks `~/.config/solana/` `sb=never` ("sandboxed
-//!   solana/anchor must sign"). High's `~/` fence still covers it (kit behaviour).
+//!   The data denies writes to the default wallet at every tier, and its reads at Relaxed alone, where
+//!   `solana`, `spl-token` and the deploys of `anchor` sign outside the sandbox: above it the shared
+//!   contract's `credentials.list` marks `~/.config/solana/` `sb=never` ("sandboxed solana/anchor must
+//!   sign"). High's `~/` fence still covers it (kit behaviour).
 //! - `sandbox.failIfUnavailable` is written at High, where Claude Code has a sandbox for the OS
 //!   at all: there it must not start without one (user decision 2026-12-02).
 //! - `deniedDomains` comes from the shared `policy/shared/exfil-hosts.list` (seeded from the
@@ -711,6 +712,9 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
         push_all(&mut lists[i].1, MEDIUM_DENY_READ_EXTRA);
     }
     push_all(&mut lists[i].1, &domain.deny_read_at(tier));
+    if relaxed {
+        push_all(&mut lists[i].1, &domain.deny_read_at_relaxed);
+    }
     if high {
         push_all(&mut lists[i].1, HIGH_FENCE);
         let j = idx("sandbox.filesystem.allowRead");
@@ -830,12 +834,17 @@ mod tests {
         assert!(!md
             .scalars
             .contains(&"permissions.blockReadsOutsideWorkingDirectories"));
+        // Inside, `solana` and `anchor` sign from Medium on; at Relaxed they sign outside.
+        let wallet = |b: &Block| -> Vec<String> {
+            let dr = b.list("sandbox.filesystem.denyRead").iter();
+            dr.filter(|e| e.starts_with("~/.config/solana"))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(wallet(&r), ["~/.config/solana/id.json"]);
+        assert!(wallet(&md).is_empty());
+        assert!(wallet(&h).is_empty());
         for b in [&r, &md, &h] {
-            let dr = b.list("sandbox.filesystem.denyRead");
-            assert!(
-                !dr.iter().any(|e| e.starts_with("~/.config/solana")),
-                "{dr:?}"
-            );
             assert!(b
                 .list("sandbox.filesystem.denyWrite")
                 .contains(&"~/.config/solana/id.json".to_string()));

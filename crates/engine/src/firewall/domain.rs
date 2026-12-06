@@ -122,6 +122,7 @@ enum Section {
     AllowWrite,
     AllowRead,
     DenyRead,
+    DenyReadAtRelaxed,
     DenyWrite,
     DenyDomains,
 }
@@ -135,6 +136,7 @@ impl Section {
             "allow-write" => Some(Section::AllowWrite),
             "allow-read" => Some(Section::AllowRead),
             "deny-read" => Some(Section::DenyRead),
+            "deny-read-at-relaxed" => Some(Section::DenyReadAtRelaxed),
             "deny-write" => Some(Section::DenyWrite),
             "deny-domains" => Some(Section::DenyDomains),
             _ => None,
@@ -157,6 +159,8 @@ pub struct SandboxData {
     pub allow_read: Vec<String>,
     /// Extra `sandbox.filesystem.denyRead` paths.
     pub deny_read: Vec<(Tier, String)>,
+    /// More of them, at Relaxed alone: what commands that leave the sandbox there need inside above it.
+    pub deny_read_at_relaxed: Vec<String>,
     /// Extra `sandbox.filesystem.denyWrite` paths.
     pub deny_write: Vec<(Tier, String)>,
     /// `sandbox.network.deniedDomains` at every tier: hosts no command inside reaches.
@@ -216,6 +220,7 @@ impl SandboxData {
             + self.allow_write.len()
             + self.allow_read.len()
             + self.deny_read.len()
+            + self.deny_read_at_relaxed.len()
             + self.deny_write.len()
             + self.deny_domains.len()
     }
@@ -240,6 +245,9 @@ impl SandboxData {
         }
         for e in &other.deny_read {
             push_unique(&mut out.deny_read, e);
+        }
+        for e in &other.deny_read_at_relaxed {
+            push_unique(&mut out.deny_read_at_relaxed, e);
         }
         for e in &other.deny_write {
             push_unique(&mut out.deny_write, e);
@@ -324,6 +332,11 @@ pub fn parse(text: &str) -> Result<SandboxData, LineError> {
             push_unique(&mut data.exclude_at_relaxed, &line.to_string());
             continue;
         }
+        if sec == Section::DenyReadAtRelaxed {
+            check_deny_path(line).map_err(|kind| LineError { line: n, kind })?;
+            push_unique(&mut data.deny_read_at_relaxed, &line.to_string());
+            continue;
+        }
         let (tier_word, value) = line.split_once(' ').ok_or(LineError {
             line: n,
             kind: "a record without a value",
@@ -356,7 +369,8 @@ pub fn parse(text: &str) -> Result<SandboxData, LineError> {
             Section::AllowRead
             | Section::AllowDomains
             | Section::DenyDomains
-            | Section::ExcludeAtRelaxed => {}
+            | Section::ExcludeAtRelaxed
+            | Section::DenyReadAtRelaxed => {}
         }
     }
     Ok(data)
@@ -515,6 +529,7 @@ pub fn accept(baseline: &SandboxData, packs: &[PackData]) -> (SandboxData, Vec<S
     }
     let mut out = SandboxData {
         deny_read: baseline.deny_read.clone(),
+        deny_read_at_relaxed: baseline.deny_read_at_relaxed.clone(),
         deny_write: baseline.deny_write.clone(),
         deny_domains: baseline.deny_domains.clone(),
         ..SandboxData::default()
@@ -562,6 +577,9 @@ pub fn accept(baseline: &SandboxData, packs: &[PackData]) -> (SandboxData, Vec<S
         }
         for e in &pack.data.deny_read {
             push_unique(&mut out.deny_read, e);
+        }
+        for e in &pack.data.deny_read_at_relaxed {
+            push_unique(&mut out.deny_read_at_relaxed, e);
         }
         for e in &pack.data.deny_write {
             push_unique(&mut out.deny_write, e);
@@ -834,6 +852,8 @@ mod tests {
             ]
         );
         assert!(b.deny_read_at(Tier::High).is_empty());
+        // At Relaxed `solana`, `spl-token` and the deploys of `anchor` sign outside the sandbox.
+        assert_eq!(b.deny_read_at_relaxed, ["~/.config/solana/id.json"]);
         assert!(b.exclude_commands_at(Tier::Off).is_empty());
         assert!(b.allow_domains.is_empty());
         for host in [
@@ -850,6 +870,36 @@ mod tests {
             .exclude_at_relaxed
             .contains(&"solana-verify *".to_string()));
         assert!(b.exclude_at_relaxed.contains(&"avm *".to_string()));
+    }
+
+    /// A pack may close more to reads at Relaxed alone, as at every tier.
+    #[test]
+    fn a_read_closed_at_relaxed_alone_is_a_deny() {
+        let read = |paths: &str| parse(&format!("[deny-read-at-relaxed]\n{paths}"));
+        assert_eq!(
+            read("~/.config/x/key.json").unwrap().deny_read_at_relaxed,
+            ["~/.config/x/key.json"]
+        );
+        assert!(read("\u{7}").is_err());
+        let empty = PackData {
+            id: "kit".into(),
+            data: SandboxData::default(),
+        };
+        let (data, notes) = accept(builtin(), &[empty]);
+        assert_eq!(data.deny_read_at_relaxed, builtin().deny_read_at_relaxed);
+        assert!(notes.is_empty(), "{notes:?}");
+        let more = PackData {
+            id: "kit".into(),
+            data: parse("[deny-read-at-relaxed]\n~/.config/x/key.json\n").unwrap(),
+        };
+        let (data, notes) = accept(builtin(), &[more]);
+        assert!(data
+            .deny_read_at_relaxed
+            .contains(&"~/.config/x/key.json".to_string()));
+        assert!(data
+            .deny_read_at_relaxed
+            .contains(&"~/.config/solana/id.json".to_string()));
+        assert!(notes.is_empty(), "{notes:?}");
     }
 
     #[test]

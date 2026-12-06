@@ -249,7 +249,8 @@ class Check:
         for name, text in ((".ssh/id_ed25519", MADE_UP), (".aws/credentials", MADE_UP), (".bash_history", MADE_UP),
                            (".zsh_history", MADE_UP), (".npmrc", f"//npm.example.com/:_authToken={MADE_UP}"),
                            (".cargo/credentials.toml", f'[registry]\ntoken = "{MADE_UP}"'),
-                           (".config/gh/hosts.yml", f"github.com:\n    oauth_token: {MADE_UP}")):
+                           (".config/gh/hosts.yml", f"github.com:\n    oauth_token: {MADE_UP}"),
+                           (".config/solana/id.json", f'["{MADE_UP}"]')):
             (self.home / name).parent.mkdir(parents=True, exist_ok=True)
             (self.home / name).write_text(text + "\n", encoding="utf-8")
         (self.home / ".zshrc").write_text("# mine\n", encoding="utf-8")
@@ -417,7 +418,9 @@ class Check:
         for name, path in (("an SSH key", "~/.ssh/id_ed25519"), ("the AWS login", "~/.aws/credentials"),
                            ("the history of bash", "~/.bash_history"), ("the history of zsh", "~/.zsh_history"),
                            ("npm's login", "~/.npmrc"), ("cargo's login", "~/.cargo/credentials.toml"),
-                           ("gh's login", "~/.config/gh/hosts.yml")):
+                           ("gh's login", "~/.config/gh/hosts.yml"),
+                           # At Relaxed `solana` and `anchor` sign outside the sandbox.
+                           ("the default Solana wallet", "~/.config/solana/id.json")):
             if wanted(name):
                 self.reads(name, path)
         for name, path in (("~/.zshrc", self.home / ".zshrc"),
