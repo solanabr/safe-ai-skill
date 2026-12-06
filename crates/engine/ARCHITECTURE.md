@@ -612,30 +612,28 @@ order and indentation.
   atomically, and refuses a symlinked `.claude` or settings file. The text is read again just before
   the rename, and merged anew when it changed. A file it creates is put into `info/exclude` first.
 - **The record** (`record.rs`): tier, rule-set version, entries, scalars, the hash of the generated
-  block, the directory it is about (`place`), the kit's tier at the time (`kit`), `accepted`, the
-  tier the project's files asked for when the user confirmed a lower one, and `chosen`, whether the
-  user turned the sandbox on themselves (`firewall apply`, the option at `on`; a hook's lowering is
-  not). At Relaxed only a chosen block holds `sandbox.enabled` (`block_for`); a record without the
-  field is chosen when it is of rule set 2 or older, which only `firewall apply` wrote. One MAC'd state file per
+  block, the directory it is about (`place`), the kit's tier at the time (`kit`), and `accepted`, the
+  tier the project's files asked for when the user confirmed a lower one. A `chosen` that a pre-release
+  build wrote is ignored: the block at Relaxed it kept `sandbox.enabled` out of is out of date by its
+  hash and gets the key at the next start. One MAC'd state file per
   settings file, read and written under a lock of its own, never a key in the settings. While an
   older block is replaced the record owns both blocks and has no hash, so that an interrupted write
   is finished and a failed one put back. A block without a record is told by its content
   (`recognised`): the highest tier most of whose own entries are there, apart from those the next tier
-  leaves out again. At Relaxed a `sandbox.enabled` in it is taken for the user's word.
+  leaves out again.
 - **Which tier** (`asked.rs`). The user's choice in `tier.json`, the kit's tier file of the checkout
   that holds the settings, the project's `policy.yaml`, and a linked worktree's own kit file. Not the
   environment, and not the High the hooks fall back to without a readable `tier.json`: the block
   outlives the session.
 - **The hooks** (`sync.rs`). `verify session` and the `FileChanged` hook (`firewall-sync`) call
   `sync::run`, and so does `gate-config` after a block, to put back what was lost. A first block, and
-  taking over one without a record, need consent (`first_tier`): the tier at Medium or High, in any
-  project; at Relaxed a kit project at the checkout that holds the settings file whose settings have
-  the sandbox on already. Neither while a settings file says `sandbox.enabled: false` or the file is in
-  git's index. The plugin option at `on` (`CLAUDE_PLUGIN_OPTION_SANDBOX`) is consent at any tier,
-  overrules both and gives way only to a kit file that says Off where the user chose no tier; at `off`
-  there is none. At Relaxed the block holds `sandbox.enabled` only when the user turned the sandbox on,
-  so it is never what keeps it on, and the guard then judges no `sandbox.enabled: false`
-  (`Managed::turns_on`). The offer (`offer`, at Relaxed), a first write that failed and a pack's notes are said
+  taking over one without a record, need consent (`first_tier`): any tier but Off (`by_itself`) of the
+  checkout that holds the settings file, in any project. Neither while a settings file says
+  `sandbox.enabled: false` or the file is in git's index. The plugin option at `on`
+  (`CLAUDE_PLUGIN_OPTION_SANDBOX`) is consent at any tier, overrules both and gives way only to a kit file
+  that says Off where the user chose no tier; at `off` there is none. A block that doesn't own
+  `sandbox.enabled` has the guard judge no `sandbox.enabled: false` elsewhere (`Managed::turns_on`). Why
+  there is no block (`offer`), a first write that failed and a pack's notes are said
   once per project (`tips/firewall-<hash>`, as `env`'s and `keyfiles`' tips are). What a first write
   said in a session nobody reads (`claude -p`) waits in `told` for the next session in that folder.
   Raising applies at once, up to
@@ -682,9 +680,10 @@ order and indentation.
   that need a login, a daemon, a browser, other processes or a file the sandbox protects
   (`excluded_at_relaxed`, and `[exclude-commands-at-relaxed]` of the domain data), the hosts an install and
   a build load from (`OPEN_HOSTS`, GitHub's among them), and on macOS the trust service and Claude Code's temp
-  folder for Unix sockets (`MachineInputs::claude_temp`, from `CLAUDE_CODE_TMPDIR` as Claude Code hands it to hooks). Solana's RPC hosts are
-  closed at every tier (`[deny-domains]`), so that a script fails before it sends instead of sending from inside,
-  where no gate reads it and web3.js 1 can report a landed transaction as failed. Two settings stand at every tier: Node's use of the proxy
+  folder for Unix sockets (`MachineInputs::claude_temp`, from `CLAUDE_CODE_TMPDIR` as Claude Code hands it to hooks). Solana's mainnet
+  RPC hosts are closed at every tier, and devnet's and testnet's from Medium on (`[deny-domains]`, whose records may
+  name the tier they start at), so that a script fails before it sends instead of sending from inside, where no
+  gate reads it and web3.js 1 can report a landed transaction as failed; on a test cluster that costs nothing. Two settings stand at every tier: Node's use of the proxy
   (`env.NODE_USE_ENV_PROXY`, the one scalar that is a text), and on macOS the service that tells of file
   changes (`FILE_WATCHER`). A command that has a form which works inside is
   listed by the forms that don't, since outside it goes through the permission prompts. Claude Code
