@@ -1,5 +1,6 @@
 # Upgrading
 
+- [From 1.3.x to the next release](#from-13x-to-the-next-release)
 - [From 1.3.4 to 1.3.5](#from-134-to-135)
 - [From 1.3.3 to 1.3.4](#from-133-to-134)
 - [From 1.3.2 to 1.3.3](#from-132-to-133)
@@ -11,6 +12,11 @@
 - [Moving from `safe-ai-skill@stbr`](#moving-from-safe-ai-skillstbr)
 
 The complete list of changes is in the [CHANGELOG](../CHANGELOG.md).
+
+## From 1.3.x to the next release
+
+1. **The Solana rules are off unless something turns them on.** In 1.3.x they ran in every project. Now the on-chain gates (mainnet asks and denies, spend caps, grants, transfers allowed within the caps on devnet), the handling of the `solana`, `spl-token` and `anchor` CLIs, the MCP value-moving checks and the mainnet Node script check run only when the switch is on. A solana-ai-kit project turns it on by itself (its `.claude/security.json`). Elsewhere, add `solana: on` to `~/.safe-ai-skill/policy.yaml` for every project (`install.sh --solana` writes it), or to a repository's `.safe-ai-skill/policy.yaml` for that one; `SAFE_AI_SKILL_SOLANA=on` works too. A project that looks like Solana work (an `Anchor.toml`, or a `solana` or `anchor` command) while the switch is off hears this once, at session start. Key files are protected either way, the Solana wallet included. Grants you stored still apply once the switch is on. See [the Solana switch](tiers.md#the-solana-switch).
+2. **The sandbox block leaves out the Solana carve-outs while the switch is off** (`surfpool` and `anchor test` outside the sandbox, the Solana and Anchor folders in `allowWrite` and High's `allowRead`). A block applied by 1.3.x keeps them until you run `safe-ai-skill firewall apply` again.
 
 ## From 1.3.4 to 1.3.5
 

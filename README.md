@@ -13,7 +13,7 @@
 
 A hook-based security firewall and supply-chain verifier for Claude Code skills, MCPs and agents.
 
-safe-ai-skill is a Claude Code plugin with a Rust engine. Before a tool call runs, it checks the call's text against a policy: destructive git commands, secret and credential reads, data leaving for known exfiltration hosts, download-and-run, tampering with its own settings, and, for Solana work, irreversible or value-moving on-chain actions. At session start it grades and pins the project's skill packs. It works with any skills, MCPs or agents. [solana-ai-kit](https://github.com/solanabr/ai-kit) is the reference integration for the Solana gates.
+safe-ai-skill is a Claude Code plugin with a Rust engine. Before a tool call runs, it checks the call's text against a policy: destructive git commands, secret and credential reads, data leaving for known exfiltration hosts, download-and-run, tampering with its own settings, and, for Solana work, irreversible or value-moving on-chain actions. At session start it grades and pins the project's skill packs. It works with any skills, MCPs or agents. The Solana rules are off until you turn them on ([below](#the-solana-rules)); [solana-ai-kit](https://github.com/solanabr/ai-kit) turns them on in its projects and is the reference integration for them.
 
 ## Quick start
 
@@ -60,7 +60,7 @@ Per Claude Code's hooks documentation, the reason of a `deny` is shown to the mo
 
 | Area | Guard | What happens |
 |---|---|---|
-| **On-chain (Solana)** | [Irreversible actions](docs/tiers.md#on-chain-unrecoverable-vs-counterparty): `program close`, `spl-token close-mint` and `burn`, `authorize --disable`, `anchor idl close`, `--final` | Denied on mainnet or an unknown cluster. On localnet, devnet or testnet it asks, except below Medium where the loss costs nothing (test tokens; `--final` on localnet). No grant relaxes it |
+| **On-chain (Solana)**, [when on](#the-solana-rules) | [Irreversible actions](docs/tiers.md#on-chain-unrecoverable-vs-counterparty): `program close`, `spl-token close-mint` and `burn`, `authorize --disable`, `anchor idl close`, `--final` | Denied on mainnet or an unknown cluster. On localnet, devnet or testnet it asks, except below Medium where the loss costs nothing (test tokens; `--final` on localnet). No grant relaxes it |
 | | Transfers, swaps, deploys and authority changes (`solana`, `spl-token`, `anchor`) | Asks on mainnet or an unknown cluster (denied at High), with spend caps and time-boxed grants for transfers, swaps and deploys. On localnet, devnet or testnet, deploys pass, transfers pass within the caps, and authority changes pass below Medium |
 | | [MCP tools that move value](docs/tiers.md#mcp-calls) (`transfer`, `swap`, `stake`, `withdraw`, …) | Asks on any connected MCP (denied at High) |
 | **Secrets** | [Keys and credential stores](docs/tiers.md#key-material-and-home-credential-stores): `~/.ssh`, `~/.aws`, keychains, wallets, Solana keypairs, other projects' transcripts | Read denied at every tier |
@@ -102,7 +102,7 @@ curl -fsSL https://raw.githubusercontent.com/solanabr/safe-ai-skill/main/install
 1. It downloads the prebuilt binary for your platform and checks its SHA-256 against the release's `SHA256SUMS`; on a mismatch it installs nothing. On macOS and Linux it also installs the shim as `safe-ai-skill`, with the binary beside it as `safe-ai-skill-<platform>`. The shim checks the binary's sha256 and is the entry point the [Codex hooks](docs/adapters.md) need.
 2. When `claude` is on `PATH`, it installs the plugin with the same two commands as [Plugin only](#plugin-only). If a copy is already installed (for example `safe-ai-skill@stbr` from solana-ai-kit), it leaves that copy alone, because only one copy's hooks run.
 
-`SAFE_AI_SKILL_BIN_DIR` sets the location (default `~/.local/bin`), `SAFE_AI_SKILL_VERSION` the release, and `SAFE_AI_SKILL_PLUGIN=0` skips the plugin. It runs on macOS, Linux and Git Bash on Windows.
+`SAFE_AI_SKILL_BIN_DIR` sets the location (default `~/.local/bin`), `SAFE_AI_SKILL_VERSION` the release, and `SAFE_AI_SKILL_PLUGIN=0` skips the plugin. `--solana` turns on [the Solana rules](#the-solana-rules) for every project (`curl -fsSL …/install.sh | sh -s -- --solana`). It runs on macOS, Linux and Git Bash on Windows.
 
 ### Plugin only
 
@@ -213,6 +213,7 @@ A repository can tighten the policy with `.safe-ai-skill/policy.yaml`. A setting
 ```yaml
 version: 1
 tier: high                       # may only raise the tier
+solana: on                       # turn on the Solana rules (below) for this repository
 spend:
   per_tx_sol_max: 0.5            # caps take the lower value
 secrets:
@@ -226,6 +227,16 @@ A project may also commit `.safe-ai-skill/packs.lock` to pin skill-pack contents
 
 Environment variables are listed in [docs/cli.md](docs/cli.md#environment-variables). `supply_chain.on_block: move` (quarantine instead of deny in place) is a user opt-in that a repo policy cannot set.
 
+### The Solana rules
+
+The Solana rules are off by default: the on-chain gates (mainnet asks and denies, spend caps, grants, transfers allowed within the caps on devnet), the handling of the `solana`, `spl-token` and `anchor` CLIs, the MCP value-moving checks, the mainnet Node script check and the Solana carve-outs in the [sandbox block](#settings-manager-firewall). Any one of these turns them on, and nothing turns them off once one does:
+
+- a solana-ai-kit project (its `.claude/security.json`), with no step of yours;
+- `solana: on` in `~/.safe-ai-skill/policy.yaml` (every project; `install.sh --solana` writes it) or in a repository's `.safe-ai-skill/policy.yaml`;
+- `SAFE_AI_SKILL_SOLANA=on` in the environment.
+
+Key files are protected either way, the Solana wallet included. A project that looks like Solana work (an `Anchor.toml`, or a `solana` or `anchor` command) while the rules are off gets one line at the next session start saying how to turn them on, once. `safe-ai-skill status` shows `solana` and where it was turned on. Details: [docs/tiers.md](docs/tiers.md#the-solana-switch).
+
 ## Integrations
 
 ### solana-ai-kit
@@ -233,7 +244,7 @@ Environment variables are listed in [docs/cli.md](docs/cli.md#environment-variab
 The kit's `stbr` marketplace installs this plugin. The kit pins a specific plugin commit (1.0.0, `2997280e`, as of kit 2.4.0), so a release here reaches kit users when the kit moves the pin. The two split the firewall by what each can enforce ([ai-kit#264](https://github.com/solanabr/ai-kit/issues/264), [ai-kit#265](https://github.com/solanabr/ai-kit/issues/265)):
 
 - **The kit owns:** the OS sandbox, permission rules, tier selection and regeneration (`/firewall`, `.claude/security.json`), and its own hooks for git, publish, fetch-and-execute and `gh`.
-- **This plugin owns:** the Solana gates (cluster, amounts, irreversible and authority actions, grants), secrets for plugin-only users, supply chain, the tier as an input, an exfil tripwire, and the tamper, git and `gh`, download-and-run, publish, env-dump, encoded-command, container, key-file and MCP tool-name gates. It carries hook-level counterparts of the kit's git, `gh`, fetch-and-execute, publish and MCP tool-name rules as defence in depth. It reads the kit's `.claude/security.json` as a raise-only tier hint.
+- **This plugin owns:** the Solana gates (cluster, amounts, irreversible and authority actions, grants), secrets for plugin-only users, supply chain, the tier as an input, an exfil tripwire, and the tamper, git and `gh`, download-and-run, publish, env-dump, encoded-command, container, key-file and MCP tool-name gates. It carries hook-level counterparts of the kit's git, `gh`, fetch-and-execute, publish and MCP tool-name rules as defence in depth. It reads the kit's `.claude/security.json` as a raise-only tier hint, and its presence turns [the Solana rules](#the-solana-rules) on.
 - **Shared:** versioned list files in [`policy/shared/`](docs/tiers.md#shared-lists) and a conformance corpus.
 
 The kit's `/firewall` skill and this CLI's `safe-ai-skill firewall` are different things. Until the kit change lands, `/firewall` does not run `safe-ai-skill tier`; run `safe-ai-skill tier <t> --project` yourself. Both hook sets run on every Bash call.
