@@ -616,7 +616,7 @@ pub fn record_baseline(
     if source != "compact" {
         unanswered(&id);
     }
-    let _lock = lock(dir);
+    let _lock = lock_within(dir, START_WAIT);
     let mut state = load(dir);
     if let Some(before) = &before {
         state.sessions.remove(before);
@@ -851,11 +851,22 @@ pub fn session_key(id: Option<&str>) -> String {
 
 /// The lock on the state. Without one, where it can't be had, a change made meanwhile may get lost.
 fn lock(dir: &DataDir) -> Option<FileLock> {
+    lock_within(dir, statefile::LOCK_WAIT)
+}
+
+/// [`lock`], waited for as long as `wait`.
+fn lock_within(dir: &DataDir, wait: Duration) -> Option<FileLock> {
     let usable = dir.trusted && statefile::create_dir_private(&dir.path).is_ok();
     usable
-        .then(|| FileLock::acquire(&dir.path, LOCK_FILE).ok())
+        .then(|| FileLock::acquire_within(&dir.path, LOCK_FILE, wait).ok())
         .flatten()
 }
+
+/// How long a session start waits for the lock. Sessions that start together note theirs one after
+/// the other, and each turn writes two files and syncs them, which on Windows can take a good part of a
+/// second: past [`statefile::LOCK_WAIT`] the last of 16 would note theirs unlocked, over the others'. A
+/// session start has a minute; a settings change's hook has seconds, so it keeps the shorter wait.
+const START_WAIT: Duration = Duration::from_secs(30);
 
 /// The state, when the data dir is trusted and the file verifies; else none (every switch then
 /// counts).
