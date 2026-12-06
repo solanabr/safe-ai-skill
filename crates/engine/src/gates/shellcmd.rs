@@ -259,7 +259,11 @@ fn verdicts(
         Level::Flat => all.push(encoded_at_tier(command, tier)),
         Level::Inner => {}
     }
-    all.push(gitguard::decide(command, cwd, policy, tier));
+    // Only a line the agent typed runs in `cwd` for sure.
+    all.push(match origin {
+        Origin::Line => gitguard::decide_line(command, cwd, policy, tier),
+        Origin::Part | Origin::Script => gitguard::decide(command, cwd, policy, tier),
+    });
     if level == Level::Top {
         for inner in gitguard::inner_commands(command) {
             all.push(inner_verdict(&inner, cwd, policy, dir));

@@ -10,7 +10,7 @@
 //! | E6 | `rebase` (not `--abort/--continue/…`), `filter-branch/-repo`, `commit --amend`, `stash drop/clear`, `branch/tag -d`, `branch -D/-f` | – | – | ask |
 //! | E8 | `reflog expire/delete/drop`, `prune`, `push --mirror` | deny | deny | deny |
 //! | E8 | `gc --prune*` | ask | deny | deny |
-//! | E8 | a discard over the whole tree: `clean` (not `-n`/`--dry-run`, `-X` or one limited to build-output dirs; `-X` when it removes an env file or key, [`loses_keys`]), `restore` or `checkout --` of `.` or of a path not below the root, `checkout -f`, `switch -f`/`--discard-changes`, `reset --ha*`/`--merge`/`--keep` | ask, in CI no opinion | deny | deny |
+//! | E8 | a discard over the whole tree: `clean` (not `-n`/`--dry-run`, `-X` or one limited to build-output dirs; `-X` when it removes an env file or key, [`loses_keys`]), `restore` or `checkout --` of `.` or of a path not below the root, `checkout -f`, `switch -f`/`--discard-changes`, `reset --ha*`/`--merge`/`--keep` | ask; on a line the agent typed, no opinion when it loses nothing ([`losing_nothing`]); in CI no opinion | deny | deny |
 //! | E8 | `restore <paths>`, `checkout [<rev>] -- <paths>`, every path below the root | – | deny | deny |
 //! | E10 | `git --config-env`, `git --exec-path=<dir>`, `GIT_CONFIG_COUNT/KEY_n/VALUE_n`, `GIT_CONFIG_PARAMETERS`, `GIT_EXEC_PATH` | deny | deny | deny |
 //! | E11 | `GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_PROXY_COMMAND`, `GIT_EXTERNAL_DIFF`, `GIT_ASKPASS` | – | – | ask |
@@ -40,6 +40,7 @@ use crate::context::shell::{self, base_name, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
 use crate::gates::keyfiles::clean::{loses_keys, Clean};
+use crate::gates::keyfiles::discard::losing_nothing;
 use crate::gates::shellcmd;
 use crate::headless::{self, Unattended};
 use crate::policy::tier::{Tier, TierContext};
@@ -75,6 +76,22 @@ enum Mode {
 /// Decide a Bash `command` against the git and gh gates (see the module docs). `None` when no
 /// gate has an opinion.
 pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict> {
+    decide_in(command, cwd, policy, tier, false)
+}
+
+/// [`decide`] for a command line the agent typed, which runs in `cwd`: at Off and Relaxed, outside
+/// CI, a discard over the whole tree that loses nothing has no opinion ([`losing_nothing`]).
+pub fn decide_line(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict> {
+    decide_in(command, cwd, policy, tier, true)
+}
+
+fn decide_in(
+    command: &str,
+    cwd: &Path,
+    policy: &Policy,
+    tier: Tier,
+    line: bool,
+) -> Option<Verdict> {
     if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
         return None;
     }
@@ -83,6 +100,9 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         discard(Reach::Tree, &what, effective(tier), &mut out);
     }
     scan(command, effective(tier), 0, Mode::All, &mut out);
+    if line && tier < Tier::Medium && !policy.runtime.ci {
+        spare_lossless(command, cwd, &mut out);
+    }
     let dispatches = out.iter().any(|f| matches!(f, Finding::Routine(_)));
     let runtime = TierContext {
         tier,
@@ -544,6 +564,27 @@ fn discard(reach: Reach, what: &str, tier: Tier, out: &mut Vec<Finding>) {
             "safe-ai-skill git guard: this {what}; confirm that no uncommitted work is lost \
              before approving."
         )));
+    }
+}
+
+/// Drop the discard ask of each top-level git command that loses nothing ([`losing_nothing`]),
+/// one finding per command: an ask from a discard the check did not cover stays.
+fn spare_lossless(command: &str, cwd: &Path, out: &mut Vec<Finding>) {
+    if !out.iter().any(|f| matches!(f, Finding::Discard(_))) {
+        return;
+    }
+    let parsed = shell::parse(command);
+    for at in losing_nothing(command, cwd) {
+        let Some(walk) = parsed.commands.get(at).and_then(|c| git_walk(&c.words)) else {
+            continue;
+        };
+        let mut own = Vec::new();
+        git_findings(&walk, Tier::Relaxed, &mut own);
+        for found in own.into_iter().filter(|f| matches!(f, Finding::Discard(_))) {
+            if let Some(i) = out.iter().position(|f| *f == found) {
+                out.remove(i);
+            }
+        }
     }
 }
 
