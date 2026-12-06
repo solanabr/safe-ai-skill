@@ -530,9 +530,14 @@ pub fn protections() -> &'static SandboxData {
     static ONLY: OnceLock<SandboxData> = OnceLock::new();
     ONLY.get_or_init(|| {
         let all = builtin();
+        // What is closed to reads at Relaxed alone stays open above it only for the commands the list
+        // lets out there, which sign with it. Off, nothing does: it is closed at every tier, as a key is.
+        let relaxed = all
+            .deny_read_at_relaxed
+            .iter()
+            .map(|p| (Tier::Relaxed, p.clone()));
         SandboxData {
-            deny_read: all.deny_read.clone(),
-            deny_read_at_relaxed: all.deny_read_at_relaxed.clone(),
+            deny_read: all.deny_read.iter().cloned().chain(relaxed).collect(),
             deny_write: all.deny_write.clone(),
             deny_domains: all.deny_domains.clone(),
             ..SandboxData::default()
@@ -864,6 +869,20 @@ fn read_regular(path: &Path, cap: u64) -> Result<Vec<u8>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_the_switch_off_the_wallet_is_closed_at_every_tier() {
+        let off = protections();
+        let wallet = "~/.config/solana/id.json";
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            assert!(at(&off.deny_read, tier).contains(&wallet), "{tier:?}");
+            assert!(at(&off.deny_write, tier).contains(&wallet), "{tier:?}");
+        }
+        // On, it stays readable from Medium, where sandboxed commands sign with it.
+        assert!(!at(&builtin().deny_read, Tier::Medium).contains(&wallet));
+        assert!(off.exclude_commands.is_empty() && off.exclude_at_relaxed.is_empty());
+        assert!(off.allow_write.is_empty() && off.allow_read.is_empty());
+    }
 
     #[test]
     fn builtin_parses_and_holds_the_solana_carve_outs() {

@@ -19,7 +19,7 @@
 #   [exclude-commands-at-relaxed]  <pattern…>: the same at Relaxed alone
 #
 # From Medium on the default wallet stays readable inside the sandbox, so sandboxed `solana` and `anchor` can
-# sign. At Relaxed they sign outside it ([exclude-commands-at-relaxed]), and every host is open inside, so the wallet
+# sign; with the Solana rules off it is closed to reads at every tier. At Relaxed they sign outside it ([exclude-commands-at-relaxed]), and every host is open inside, so the wallet
 # is closed to reads there. `surfpool` panics inside the sandbox on macOS and takes
 # `anchor test`'s default path with it, so both run outside it.
 #
