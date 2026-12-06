@@ -210,7 +210,11 @@ fn bash_call(
         let (d, meta) = bash::over_cap(policy);
         found.meta(d, &meta);
     } else if bash::may_concern(command) {
-        let (d, meta) = bash::decide(command, &Context::build_in(command, cwd, dir), policy);
+        let (d, meta) = bash::decide(
+            command,
+            &Context::build_gated(command, cwd, Some(dir), policy.solana()),
+            policy,
+        );
         // A command found inside another one joins as a tier verdict (no grant lifts it).
         match origin {
             Origin::Line => found.meta(d, &meta),

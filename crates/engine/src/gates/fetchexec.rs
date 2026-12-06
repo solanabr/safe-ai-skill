@@ -311,6 +311,8 @@ fn finding_verdict(
 ) -> Option<Verdict> {
     let deny = tier == Tier::High || (matches!(finding, Finding::FetchRun(_)) && install == "deny");
     let (reason, mainnet) = match finding {
+        // A mainnet script is a Solana rule ([`Policy::solana`]).
+        Finding::Mainnet(_) if !policy.solana() => return None,
         Finding::Mainnet(r) => (r, true),
         Finding::FetchRun(r) | Finding::Unpinned(r) => (r, false),
     };

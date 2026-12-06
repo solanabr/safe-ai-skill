@@ -27,7 +27,7 @@ use safe_ai_skill::gates::shellcmd::{self, strictest};
 use safe_ai_skill::gates::{envwrite, exfil, mcpexec, read, secretpath, tamper, wallet};
 use safe_ai_skill::io::{self, Decision, HookInput, Unreadable};
 use safe_ai_skill::policy::tier::{self, EnvRead, Tier};
-use safe_ai_skill::policy::{self, Policy};
+use safe_ai_skill::policy::{self, solana, Policy};
 use safe_ai_skill::spend::{self, SpendLedger};
 use safe_ai_skill::statefile::Loaded;
 use safe_ai_skill::tierstate::{self, Plan};
@@ -857,12 +857,16 @@ fn cmd_gate_bash() -> ExitCode {
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
     let effective = load_read_policy(&input, &cwd, &dir);
+    // A Solana command while the Solana rules are off: the next session says how to turn them on.
+    if !effective.solana() && solana::runs_family(command) {
+        solana::note_use(&dir, &tier::session_root(&cwd));
+    }
     // Too large or nested to parse in budget: a hard-guard ask, never the watchdog's.
     if safe_ai_skill::gates::bash::over_work_cap(command) {
         let (decision, meta) = safe_ai_skill::gates::bash::over_cap(&effective);
         return finish_pretooluse(decision, &meta, &effective, &dir, &input, &raw);
     }
-    let ctx = Context::build(command, &cwd);
+    let ctx = Context::build_gated(command, &cwd, None, effective.solana());
     let (decision, meta) = safe_ai_skill::gates::bash::decide(command, &ctx, &effective);
     // Default-wallet destruction is joined here too, so the commands the fast path passes on
     // (keygen, file-clobbering programs, redirections) get it from this `onFailure: block`

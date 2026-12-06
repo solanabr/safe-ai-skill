@@ -231,7 +231,7 @@ fn verdicts(
     let tier = policy.tier();
     let mut all = Vec::with_capacity(16);
     if level == Level::Inner {
-        let ctx = Context::build_in(command, cwd, dir);
+        let ctx = Context::build_gated(command, cwd, Some(dir), policy.solana());
         all.push(decision_verdict(
             bash::decide_inner(command, &ctx, policy).0,
         ));

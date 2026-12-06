@@ -114,7 +114,7 @@ fn shell_verdict(
         return bash::over_cap(policy);
     }
     if bash::may_concern(command) {
-        let ctx = Context::build_in(command, cwd, dir);
+        let ctx = Context::build_gated(command, cwd, Some(dir), policy.solana());
         best = stricter(best, bash::decide_inner(command, &ctx, policy));
     }
     let tier_verdict = shellcmd::strictest([

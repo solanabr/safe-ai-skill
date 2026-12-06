@@ -161,6 +161,10 @@ pub fn decide(
             return (decision, GateMeta::new(Scope::Other, false));
         }
     }
+    // What follows, the value-moving checks with their caps and grants, is a Solana rule.
+    if !policy.solana() {
+        return (Decision::Defer, GateMeta::unknown());
+    }
 
     // Routed tools (Helius `heliusWrite`, …) carry the verb in `tool_input.action`, not the
     // tool name, possibly nested under `params`/`args` (depth ≤ 3). Classify from the tool
