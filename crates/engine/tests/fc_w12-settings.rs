@@ -135,8 +135,19 @@ fn apply_relaxed_writes_sandbox_block() {
     );
     let deny_read = strings(&d, "sandbox.filesystem.denyRead");
     assert!(deny_read.contains(&"~/.ssh".to_string()));
-    assert!(!deny_read.contains(&"~/.npmrc".to_string()));
-    assert!(!deny_read.iter().any(|g| g.starts_with("~/.config/solana")));
+    // Every host is open at Relaxed, so the logins and the default wallet are closed there as well.
+    assert!(deny_read.contains(&"~/.npmrc".to_string()));
+    assert!(!deny_read.contains(&"~/.claude/history.jsonl".to_string()));
+    let wallet = deny_read
+        .iter()
+        .filter(|g| g.starts_with("~/.config/solana"));
+    assert_eq!(wallet.collect::<Vec<_>>(), ["~/.config/solana/id.json"]);
+    assert_eq!(
+        strings(&d, "sandbox.network.allowedDomains")
+            .first()
+            .map(String::as_str),
+        Some(rules::ALL_HOSTS)
+    );
     assert!(strings(&d, "sandbox.network.deniedDomains").contains(&"webhook.site".to_string()));
     assert!(!strings(&d, "sandbox.network.deniedDomains").contains(&"api.telegram.org".into()));
     let mut excluded = rules::EXCLUDED_COMMANDS.to_vec();

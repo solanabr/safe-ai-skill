@@ -244,7 +244,12 @@ fn assert_block_of(e: &Env, tier: Tier) {
         "{tier:?}"
     );
     assert!(has("~/.ssh"), "{tier:?}");
-    assert_eq!(has("~/.npmrc"), tier >= Tier::Medium, "{tier:?}");
+    assert!(has("~/.npmrc"), "{tier:?}");
+    assert_eq!(
+        has("~/.claude/history.jsonl"),
+        tier >= Tier::Medium,
+        "{tier:?}"
+    );
     assert_eq!(has("~/"), tier == Tier::High, "{tier:?}");
     assert_eq!(
         !e.list("permissions.deny").is_empty(),
@@ -1429,15 +1434,21 @@ fn carve_outs_are_data_not_code() {
     }
 }
 
+/// From Medium sandboxed `solana` and `anchor` sign; at Relaxed they sign outside, and every host is open inside.
 #[test]
-fn the_default_wallet_stays_readable_in_the_sandbox_and_write_protected() {
+fn the_default_wallet_is_readable_where_solana_signs_inside_and_write_protected() {
     for tier in ON {
         let e = Env::applied("wallet", tier);
         let reads = e.list("sandbox.filesystem.denyRead");
-        assert!(
-            !reads.iter().any(|g| g.starts_with("~/.config/solana")),
-            "{tier:?}: {reads:?}"
-        );
+        let wallet: Vec<&String> = reads
+            .iter()
+            .filter(|g| g.starts_with("~/.config/solana"))
+            .collect();
+        let closed: &[&str] = match tier {
+            Tier::Relaxed => &["~/.config/solana/id.json"],
+            _ => &[],
+        };
+        assert_eq!(wallet, closed, "{tier:?}");
         assert!(
             e.list("sandbox.filesystem.denyWrite")
                 .contains(&"~/.config/solana/id.json".to_string()),
@@ -1456,7 +1467,7 @@ fn a_kit_pack_changes_the_block_within_the_baseline() {
         let out = e.sync(Event::FileChanged);
         assert_eq!(out.applied, Some(tier), "{tier:?}: {out:?}");
         assert!(out.lowering.is_none());
-        // From Medium the pack hides the keypairs; at Relaxed the wallet stays readable.
+        // From Medium the pack hides the keypairs as well.
         assert_eq!(
             e.list("sandbox.filesystem.denyRead")
                 .contains(&KEYPAIRS.to_string()),
@@ -1701,13 +1712,13 @@ fn a_settings_change_from_anywhere_cannot_weaken_the_managed_sandbox() {
     }
 }
 
-/// Relaxed leaves the host logins and the cloud CLIs' folders open, so opening one to reads takes nothing back there.
+/// Every tier closes the host logins and the cloud CLIs' folders, so opening one to reads takes something back at each.
 #[test]
 fn a_read_opened_counts_only_over_what_the_tier_closes() {
     let opens = |entry: &str| j!({"sandbox": {"filesystem": {"allowRead": [entry]}}}).to_string();
     for (entry, closed_from) in [
-        ("~/.cargo", Tier::Medium),
-        ("~/.kube", Tier::Medium),
+        ("~/.cargo", Tier::Relaxed),
+        ("~/.kube", Tier::Relaxed),
         ("~/.ssh", Tier::Relaxed),
     ] {
         for tier in ON {

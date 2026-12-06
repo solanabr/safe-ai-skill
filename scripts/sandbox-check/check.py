@@ -55,7 +55,9 @@ CLAUDE_CODES_OWN = [".mcp.json", *(f".claude/{name}" for name in (
     "settings.json", "settings.local.json", "skills", "workflows"))]
 
 # What can't work inside, and why.
-KNOWN = {("an empty home", "uvx"): "only the lock in its folder is open, since installed programs are there too"}
+KNOWN = {("an empty home", "uvx"): "only the lock in its folder is open, since installed programs are there too",
+         # npm, pnpm, bun and Yarn 4 go on without it.
+         ("works inside", "Yarn 1"): "it ends when it can't read ~/.npmrc, a login that Relaxed closes"}
 if LINUX:
     # The sandbox shows a protected name that doesn't exist as a device. The block makes folders of them all but this.
     KNOWN["works inside", "git add -A, without shared settings"] = (

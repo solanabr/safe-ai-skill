@@ -1185,7 +1185,7 @@ fn taking_over_a_block_keeps_its_tier_and_the_users_own_rules() {
         let pristine = text(&local(&p));
         // Some rules of the tiers above, added by hand, and one of their own.
         let mine: &[&str] = match tier {
-            Tier::Relaxed => &["~/.kube/config", "~/.docker/config.json", "~/.netrc", "~/x"],
+            Tier::Relaxed => &["~/.claude/history.jsonl", "~/x"],
             _ => &["~/x"],
         };
         let with_mine = changed_text(&p, |d| {
@@ -1206,7 +1206,7 @@ fn taking_over_a_block_keeps_its_tier_and_the_users_own_rules() {
             assert!(has(&p, DENY_READ, entry), "{tier:?}: {entry}");
         }
         assert_eq!(
-            has(&p, DENY_READ, "~/.npmrc"),
+            has(&p, DENY_READ, "~/.claude/projects/**/*.jsonl"),
             tier >= Tier::Medium,
             "{tier:?}"
         );
@@ -1919,9 +1919,13 @@ fn a_packs_own_denies_make_no_apply_a_lowering() {
     let w = World::new("packdeny");
     let p = w.dir("proj");
     kit(&p, Tier::Relaxed);
-    pack(&p, "tokens", "[deny-read]\nrelaxed ~/.npmrc\n");
+    pack(
+        &p,
+        "tokens",
+        "[deny-read]\nrelaxed ~/.config/mytool/token\n",
+    );
     w.session(&p).first(Tier::Relaxed);
-    assert!(has(&p, DENY_READ, "~/.npmrc"));
+    assert!(has(&p, DENY_READ, "~/.config/mytool/token"));
     let v = w.cli(&p, &["apply"]);
     assert_eq!(v["status"], "unchanged", "{v}");
 }
