@@ -54,7 +54,7 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 - **A hook no longer waits on a named pipe** in the place of a settings file, `.mcp.json`, `.git` or a key file.
 - **The kit's older tier name `maintainer` reads as `relaxed`,** without a note that it is not a tier.
 
-## [1.3.5] — unreleased
+## [1.3.5] — 2026-12-06
 
 ### Changed
 
