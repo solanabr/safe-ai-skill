@@ -1,10 +1,10 @@
 # Safe AI Skill comprehensive feature report
 
-**Version:** 1.3.5  
-**As of:** 4 December 2026  
-**Source:** upstream commit [`449c339355bacdca3311ca717923ec050b3edd0e`][snapshot]
+**Version:** 1.3.6  
+**As of:** 6 December 2026  
+**Source:** upstream commit [`07f4aeca1a8c612bf5efe046059c18e8833c2d1b`][snapshot], with the fixes [`26e61ab`][fix-notices] and [`19b0d8e`][fix-lock] on top
 
-Safe AI Skill is a local security engine for AI development tools. Its main product is a Claude Code plugin backed by a Rust CLI. It inspects tool calls, protects credentials, controls risky operations, scans installed skill packs, records trust decisions, and helps configure Claude Code's sandbox. It works with general skills, MCP servers and agents; Solana transaction protection is one specialized part of the product.
+Safe AI Skill is a local security engine for AI development tools. Its main product is a Claude Code plugin backed by a Rust CLI. It inspects tool calls, protects credentials, controls risky operations, scans installed skill packs, records trust decisions, and turns on and keeps up Claude Code's sandbox. It works with general skills, MCP servers and agents; Solana transaction protection is one specialized part of the product, off unless a Solana project or setting turns it on.
 
 This report covers the shipped feature surface: runtime gates, scanner rules, verification and installation workflows, settings, commands, state, reporting, integrations, distribution and material limitations. **Active**, **experimental**, and **implemented but not connected** capabilities are distinguished throughout. Hook inspection is a policy layer; operating-system isolation remains a separate control.
 
@@ -24,7 +24,7 @@ This report uses immutable links to the source, so every statement can be checke
 10. [Outbound-data checks](#10-outbound-data-checks)
 11. [Downloaded code and encoded commands](#11-downloaded-code-and-encoded-commands)
 12. [Git, GitHub CLI and key-file hygiene](#12-git-github-cli-and-key-file-hygiene)
-13. [Container privilege checks](#13-container-privilege-checks)
+13. [Containers, deletes and kills](#13-containers-deletes-and-kills)
 14. [Settings and self-protection](#14-settings-and-self-protection)
 15. [Human confirmation, grants and headless operation](#15-human-confirmation-grants-and-headless-operation)
 16. [Skill-pack scanner](#16-skill-pack-scanner)
@@ -49,9 +49,10 @@ This report uses immutable links to the source, so every statement can be checke
 | Claude Code plugin | Automatic tool, prompt, configuration and session hooks | Primary integration |
 | Platform shim | Engine selection, release-hash verification, optional verification cache and event-specific failure responses | Active |
 | Management CLI | Tiers, grants, status, diagnostics, sandbox settings, env-file tools and supply-chain workflows | Active |
-| Runtime firewall | Solana, credentials, outbound data, downloaded code, Git, containers and tamper checks | Active |
+| Runtime firewall | Credentials, outbound data, downloaded code, Git, containers, deletes, kills, publishes and tamper checks; Solana checks | Active; Solana checks off unless switched on |
+| Sandbox settings manager | Claude Code's sandbox block in the project's `.claude/settings.local.json`, written and kept up by the hooks from Relaxed upward | Active |
 | Supply-chain verifier | Static rules, dependency inventory, Git-history inspection, content pins, trust and pack access controls | Active |
-| Shared policy lists | Versioned credential paths, outbound destinations and on-chain verbs | Active; contract 1.2.0 in this snapshot |
+| Shared policy lists | Versioned credential paths, outbound destinations and on-chain verbs | Active; contract 1.2.1 in this snapshot |
 | Codex adapter | Selected shell, patch and MCP gates; optional result withholding/redaction | Experimental |
 | opencode plugin | Selected shell, read, edit, patch and MCP gates | Experimental |
 | Session key generator | Local Ed25519 keypair and cap metadata | Active CLI; no runtime cap enforcement |
@@ -74,7 +75,8 @@ flowchart TD
     State --> Gate
     Human[Human confirmation prompt] --> Trust[Grant, tier or pack approval]
     Trust --> State
-    Settings[Firewall settings CLI] --> Sandbox[Claude Code sandbox configuration]
+    Start --> Sandbox[Claude Code sandbox block]
+    Settings[Firewall settings CLI] --> Sandbox
 ```
 
 ## 2. Hook lifecycle and decisions
@@ -90,13 +92,14 @@ flowchart TD
 | `PreToolUse` | `mcp__.*` | `gate-mcp` checks names, actions, arguments and executable content |
 | `PreToolUse` | `Skill` | `gate-skill` checks the providing pack |
 | `PostToolUse` | Bash, Read, Grep, MCP | `redact` scrubs successful results |
-| `PostToolUse` | Bash, Agent, Task | `pending-notice` displays pending confirmation codes and the refusals the user has not been told of |
-| `PostToolUseFailure` | Bash, Read, Grep, MCP | `failure-notice` warns when failed output contains recognizable secrets |
+| `PostToolUse` | Bash, Agent, Task | `pending-notice` displays pending confirmation codes, the refusals and settings changes the user has not been told of, and why a Bash command failed in the sandbox when a pipe hid the failure |
+| `PostToolUseFailure` | Bash, Read, Grep, MCP | `failure-notice` warns when failed output contains recognizable secrets, and tells Claude when the sandbox caused a Bash failure |
 | `PermissionRequest` | Bash, file tools, WebFetch, MCP | `gate-permission` rechecks hard guards before approval |
-| `ConfigChange` | User, project and local settings | `gate-config` detects newly introduced disabling settings |
+| `ConfigChange` | User, project and local settings | `gate-config` keeps out newly introduced disabling settings and changes that undo the sandbox block |
+| `FileChanged` | The files SessionStart returns to watch: the kit's `.claude/security.json`, the project's `.safe-ai-skill/policy.yaml` and the packs | `firewall-sync` brings the sandbox block in line with the tier and the Solana switch in the running session |
 | `UserPromptSubmit` | Every prompt | `prompt-guard` checks pasted secrets and confirmations; `gate-prompt-expansion` checks slash skills |
 | `UserPromptExpansion` | Expanded prompts | `gate-prompt-expansion` enforces blocked slash-skill providers; a check that crashes or runs out of time blocks the expansion |
-| `SessionStart` | Startup, resume, clear, compact, fork | `verify session` performs scanning, migration, state checks and notices |
+| `SessionStart` | Startup, resume, clear, compact, fork | `verify session` performs scanning, migration, state checks and notices, and writes or restores the sandbox block |
 | `SessionEnd` | Session termination | `session-end` writes a bounded activity report |
 
 `Glob` normally lists names without reading their contents, so it is not a general credential-content deny. Pack enforcement and event handling remain separate from that distinction. The manifest is the authoritative list of registered tools; arbitrary new host tools are not automatically covered. [Hook manifest][hooks]
@@ -111,6 +114,20 @@ flowchart TD
 
 At High, the engine never emits allow. In a headless run, an ask about routine work gives way to no opinion at Off and Relaxed, and a mainnet ask does so below High with `CONFIRM_MAINNET`; every remaining ask becomes deny (section 15). Gate failure, a deliberate deny, and no opinion are different outcomes. [Dispatcher][main] · [Decision flow][architecture]
 
+### Refusals told to the user
+
+A deny's reason goes to Claude; what the user sees of it depends on where it happened. So the user is told of every refusal once, in one line, at the first hook whose message Claude Code shows:
+
+| Where it was refused | What the plugin adds |
+|---|---|
+| A tool call in the main conversation | One line beside Claude Code's error: ``safe-ai-skill refused the command `cat id.json`: …`` |
+| A tool call in a subagent or a background agent | A line when the subagent returns, after the next Bash call, or at the next prompt |
+| A permission request `gate-permission` denies, a settings change `gate-config` blocks | A line after the next Bash call or at the next prompt |
+| A headless run (`claude -p`) | The line in the run's own output, and again when the next interactive session on the machine starts, with how long ago |
+| A session that ended before it could tell | The next interactive session |
+
+Several refusals come as one message, at most five lines and then a count, with the audit log named; the same call refused again in a session within 10 minutes is not told again. A settings change that a headless run or an ended session kept out is told when the next session starts in that project. Waiting refusals are stored only in a trusted data directory; elsewhere only the main-conversation line is shown. A gate that misses its deadline or crashes answers without the line, and Codex and opencode get none of this. [Refusal notices][refusals] · [Settings notices][told] · [Refusal rules][tiers]
+
 ### Input and failure handling
 
 PreToolUse input is bounded to 1 MiB. Malformed or oversized input receives a non-relaxable ask, or deny when headless. The seven PreToolUse handlers, `gate-permission` and `gate-prompt-expansion` have an 8-second engine deadline, shorten-able to no less than 2 seconds. A deadline preserves a deny already reached; otherwise a PreToolUse handler asks, or denies when headless, `gate-permission` treats the call as a hard-guard ask, and a prompt expansion is blocked. Shell parsing also limits command size and nested expansion work.
@@ -123,7 +140,7 @@ The four tiers are ordered **Off < Relaxed < Medium < High**. Relaxed is the def
 
 | Behavior | Off | Relaxed | Medium | High |
 |---|---|---|---|---|
-| Credential/key reads and default-wallet destruction | Deny | Deny | Deny | Deny |
+| Credential, key and shell-history reads, and default-wallet destruction | Deny | Deny | Deny | Deny |
 | Irreversible on-chain action on mainnet or unknown cluster | Deny | Deny | Deny | Deny |
 | Irreversible action on a positively identified test cluster where the loss costs nothing (SPL-token burn, close, close-mint and authority disable; on localnet also program finalization) | No opinion | No opinion | Ask | Ask |
 | Other irreversible action on a positively identified test cluster | Ask | Ask | Ask | Ask |
@@ -142,15 +159,17 @@ The four tiers are ordered **Off < Relaxed < Medium < High**. Relaxed is the def
 | Listed-host outbound controls | List inactive | Active | Expanded | Expanded |
 | Prompt guard, redaction and tamper controls | Active | Active | Active | Active |
 
-This is a summary, not a rule that every ask becomes deny at High. Some outbound-data and configuration-change asks remain asks there. Off and Relaxed keep prompts for considerable risks: a `curl` or `wget` POST without secret material, a one-shot runner of an undeclared package, host networking alone and undoing an edit on named files are gated from Medium. Project env writes deliberately reopen at High because raw reads are denied; host editing requirements still apply. `env_read: deny` overrides the ordinary project-env and the Solana CLI configuration read rows at every tier. [Tier behavior][tiers]
+The on-chain rows hold with the Solana switch on (section 4); with it off they have no opinion. This is a summary, not a rule that every ask becomes deny at High. Some outbound-data and configuration-change asks remain asks there. Off and Relaxed keep prompts for considerable risks: a `curl` or `wget` POST without secret material, a one-shot runner of an undeclared package, host networking alone and undoing an edit on named files are gated from Medium. Project env writes deliberately reopen at High because raw reads are denied; host editing requirements still apply. `env_read: deny` overrides the ordinary project-env and the Solana CLI configuration read rows at every tier. [Tier behavior][tiers]
 
 Tier resolution starts with Relaxed, then uses the authenticated user choice for the canonical root of the session's project or the global choice. That project is the one the session started in: after a `cd` into a subdirectory, a nested repository or a worktree its tier, kit file and repository policy still apply, and what applies there can only raise the tier or tighten env reads. Three inputs can only raise it: the kit's `.claude/security.json`, the project's `.safe-ai-skill/policy.yaml`, and `SAFE_AI_SKILL_TIER`. Lower hints are ignored and reported. Only authenticated user state can select below the base tier, and lowering requires confirmation.
 
 Repository policy is a tightening overlay, read from the directory the session started in or, when it has none, from the Git toplevel: it can reduce caps, add deny entries, remove readable exceptions, raise the tier, stop changed packs from being re-pinned (`supply_chain.drift: block`) and add permitted scan roots. It cannot disable audit/redaction, replace catalog classifications, loosen grants, or redirect scanning arbitrarily. Invalid YAML, and anything but a regular UTF-8 file of at most 256 KiB, is ignored with a notice; ill-typed values apply a conservative tightening fallback. A tier state that fails authentication, or disappears despite its generation record, raises the effective posture to High. [Tier resolver][tier-source] · [Policy ratchet][ratchet]
 
-Legacy names remain input aliases: `strict` and `autopilot` mean Relaxed; `paranoid` means High. `mode` is a deprecated alias for `tier`, not a separate profile system.
+Legacy names remain input aliases: `strict` and `autopilot` mean Relaxed; `paranoid` means High; the kit's older `maintainer` reads as Relaxed. `mode` is a deprecated alias for `tier`, not a separate profile system.
 
 ## 4. Solana commands and wallet protection
+
+The rules in this section and the next run only with the Solana switch on ([below](#the-solana-switch)); with it off the on-chain gate has no opinion. The wallet guard and the protection of keypairs do not depend on the switch.
 
 The on-chain gate covers recognizable `solana`, `spl-token` and `anchor` command forms, including common wrappers, quoting, composition, global options and nested executable text. A command behind a package runner, an environment wrapper or a toolchain manager (`pnpm exec`, `dotenvx run`, `mise exec`), or kept in a variable, a list or a function that the line then runs, is judged as the plain command. Inline code that starts programs, and a script that the line writes and runs, ask (deny at High) when they hold a value-moving command that names no test network. Text that only names one of these programs is no command. A fast path avoids loading policy and state for clearly unrelated commands.
 
@@ -171,7 +190,20 @@ The on-chain gate covers recognizable `solana`, `spl-token` and `anchor` command
 
 Network detection combines explicit command flags/config selection, relevant Anchor configuration and a cached Solana CLI configuration. Exact recognized hosts determine known networks, among them the devnet endpoints of Helius, Alchemy, QuickNode, Triton, Chainstack and dRPC; unresolved or ambiguous destinations are Unknown. A `cd`, a replaced or edited `Anchor.toml` and a `solana config set` earlier on the line are followed: where one may not run, the riskier network counts, and where one cannot be read, the network is Unknown. A switch made by another program (`make use-mainnet`, `git checkout`) is not seen. `localnet` is a test network only while its validator listens on this machine. Anchor environment settings can increase apparent risk, not turn a recognized mainnet operation into a safe test-network action.
 
-The wallet guard protects the configured default wallet against recognized filesystem destruction and forced key-generation/recovery replacement. Where no wallet exists yet, `solana-keygen` may make one. It is not a blanket ban on all filesystem deletion. The engine neither signs nor submits the transactions it inspects. [On-chain gate][bash-gate] · [Wallet guard][wallet] · [Network context][context]
+The wallet guard protects the configured default wallet against recognized filesystem destruction and forced key-generation/recovery replacement. Where no wallet exists yet, `solana-keygen` may make one. It is not a blanket ban on all filesystem deletion; recursive deletes of what nothing brings back are a gate of their own (section 13). The engine neither signs nor submits the transactions it inspects. [On-chain gate][bash-gate] · [Wallet guard][wallet] · [Network context][context]
+
+### The Solana switch
+
+The Solana rules are off by default. They are the on-chain gates (mainnet asks and denies, `network.mainnet`, spend caps, grants, the allow of a transfer within the caps on a test cluster), the reading of the `solana`, `spl-token` and `anchor` CLIs and their cluster, the grants for MCP value moves and the Solana token-authority names there (section 6), the mainnet Node script check (section 11) and the Solana exceptions of the sandbox block (section 20). With the switch off, no hook runs `solana config get`.
+
+Any one of these turns it on, and nothing turns it off once one does:
+
+- a solana-ai-kit project: a `.claude/security.json` at the session's project root, or at the root of the project a call stands in;
+- `solana: on` in a repository's `.safe-ai-skill/policy.yaml`;
+- `solana: on` in `~/.safe-ai-skill/policy.yaml`, for every project; only this key is read from that file, and `install.sh --solana` writes it;
+- `SAFE_AI_SKILL_SOLANA=on` (or `true`, `yes`, `1`). A repository's `.claude/settings.json` can set it, which is why it can only turn the rules on.
+
+An agent's write that takes `solana: on` out of a repository's `policy.yaml` asks. Key material and credential stores, the Solana wallet and keypairs included, default-wallet destruction, the redaction of keys and seed phrases, the prompt guard and MCP calls that move value or sign stay on for everyone, and so do the Solana carve-outs of other gates (reading the Solana CLI's config, a keypair given to a test runner). A project that looks like Solana work while the switch is off (an `Anchor.toml`, or a `solana`, `spl-token` or `anchor` command that `gate-bash` saw) gets one line at the next session start saying how to turn it on, once. `status` and `tier` print `solana` and `solana_source`. [Switch resolver][solana-switch] · [Policy file guard][tamper-fix] · [Switch rules][tiers]
 
 ## 5. Spend accounting
 
@@ -183,7 +215,7 @@ The shipped policy has three SOL thresholds:
 | `spend.hard_tx_sol_max` | 10 SOL | Above the threshold, deny |
 | `spend.daily_sol_max` | 5 SOL | A transfer exceeding the projected daily total asks |
 
-The ledger uses UTC days. A within-cap transfer explicitly allows only on a positively identified test network below High; mainnet and Unknown still ask. A repository can lower these thresholds.
+The ledger uses UTC days. A within-cap transfer explicitly allows only on a positively identified test network below High; mainnet and Unknown still ask. A repository can lower these thresholds. Like the rest of section 4, the spend checker runs only with the Solana switch on.
 
 `spend.json` is authenticated. Missing or invalid state after initialization is treated as today's budget exhausted. Numeric processing guards against negative, non-finite and corrupt values. Grants have their own per-transaction and total budgets.
 
@@ -205,7 +237,9 @@ deploy close unstake deactivate
 
 Verbs that are everyday words elsewhere (`send`, `sign`, `mint`, `upgrade`, `drain`, `burn`, `deposit`, `execute`, `submit`, `authority`, `launch`, `deploy` and `close`) require wallet, on-chain or payment context in the server, tool or action name, so a chat or mail tool's `send_message` has no opinion. The others, and a change of a mint, freeze or upgrade authority, count on any tool. Read-prefixed routed actions are treated differently from value-moving verbs. Payloads can independently reveal transfer amounts, destinations, mint/token units, authority changes or opaque transactions.
 
-Calls generally ask and are denied at High. Staking/delegation, token transfers, authority/destructive operations, MCP deploy/upgrade, opaque prebuilt transactions, send-all forms, unreadable SOL amounts and conflicting amount representations are non-relaxable. SOL and token units are not interchangeable. Only eligible, unambiguous scopes can match a confirmed grant. [MCP gate][mcp]
+Calls generally ask and are denied at High. Staking/delegation, token transfers, authority/destructive operations, MCP deploy/upgrade, opaque prebuilt transactions, send-all forms, unreadable SOL amounts and conflicting amount representations are non-relaxable. SOL and token units are not interchangeable. Only eligible, unambiguous scopes can match a confirmed grant.
+
+A wallet or payment surface of any chain is general, so these checks also apply with the Solana switch off, and a call asks as it does with it on. Two parts depend on the switch: a grant relaxes a plain SOL send only with it on (off, every value-moving call is a hard guard and nothing is debited), and an authority name that only a Solana token or program has (`setMintAuthority`) makes a tool a wallet surface only with it on. [MCP gate][mcp]
 
 ### High-risk server classes
 
@@ -236,9 +270,13 @@ Coverage includes direct reads, file searches, directory-search exclusions, reco
 
 Path handling considers the typed and resolved path, symlinks and relevant single-file hard links, whatever the letter case. Text that only names a path, such as a search pattern or a commit message, is not a read. Recursive MCP readers are checked against protected roots and immediate linked children. Credential-printing commands for GitHub, Git, cloud CLIs, system keychains and password managers are separately classified.
 
-Usability exceptions distinguish **using** a credential from displaying it: recognized SSH identity arguments, `ssh-add`, fingerprints and public-key derivation, and Solana signer keypair arguments, remain subject to their respective action gates. `ssh-keygen` can make a new key, and at Off and Relaxed the project's own tests and scripts can be given a Solana keypair to sign with. Public SSH keys, selected SSH metadata and metadata-only filesystem commands can remain readable. Unpacking an archive into the home folder, copying into it and listing it do not count as reads of the stores there; copying a folder into `~/.ssh` or another key folder is denied, and so is `rsync --delete` into the home folder.
+Usability exceptions distinguish **using** a credential from displaying it: recognized SSH identity arguments, `ssh-add`, fingerprints and public-key derivation, and Solana signer keypair arguments, remain subject to their respective action gates. At Off and Relaxed `ssh-keygen` can make a new key in `~/.ssh`, which from Medium denies every new file (section 14), and at Off and Relaxed the project's own tests and scripts can be given a Solana keypair to sign with. Public SSH keys, selected SSH metadata and metadata-only filesystem commands can remain readable. Unpacking an archive into the home folder, copying into it and listing it do not count as reads of the stores there; copying a folder into `~/.ssh` or another key folder is denied, and so is `rsync --delete` into the home folder.
 
 Claude Code's transcript tree is read-denied apart from saved tool output and auto-memory, readable at every tier, and the project's own transcripts, readable at Off and Relaxed unless a confirmation code is waiting. [Credential paths][credpaths] · [Credential command inspection][creddump] · [Shared credentials][credentials]
+
+### Shell and REPL history
+
+Shell and REPL history files keep commands as they were typed, secrets included, so they are a read class of their own, denied at every tier through Read, Grep, MCP path arguments and any Bash command that names one: the shells' files (`.bash_history`, `.zsh_history`, fish's, PowerShell's), those of REPLs and database clients (`.python_history`, `.node_repl_history`, `.psql_history`, …), macOS Terminal's session folders and the file `HISTFILE` names. A name counts where its tool keeps it, in a home or below one of its dot folders; the same name in a project is a fixture, except R's and gdb's. Metadata commands and counts pass, and so do `history` and `fc` unless the line loads the file. Clearing one, copying it and sending it to another machine are denied like any other command that names it. A name built at run time, a copy under another name and a process that reads the file are not seen. [History gate][history-gate]
 
 ### Environment-file classes
 
@@ -308,6 +346,7 @@ The outbound-data gate inspects Bash networking commands, interpreter snippets, 
 | Detection | Behavior |
 |---|---|
 | Destination on the tier's shared exfiltration list | Deny, except plain reads from designated paste/file-drop services ask |
+| Request to an ngrok or Cloudflare quick tunnel (`*.ngrok-free.app`, `*.ngrok.app`, `*.ngrok.io`, `*.trycloudflare.com`) | No opinion at Off; ask at Relaxed, so a user can reach their own; deny from Medium. Secret-shaped data sent to one, and the other tunnel services on the list, stay denied |
 | Recognizable secret-shaped URL/body data, or a seed phrase or base58 Solana keypair in a header, to a non-exempt destination | Deny at every tier |
 | Large encoded data sent to a non-exempt destination | Ask; a `curl` or `wget` POST follows its own rows below |
 | Git push to a visible new or inline non-developer destination | Ask; listed destination denies |
@@ -325,7 +364,11 @@ Secret material is a secret-named variable in the body, an environment dump, a v
 
 An inline JSON-RPC body to a recognized Solana RPC host has no opinion below High and asks at High; one with a secret in it asks at every tier. File uploads and ambiguous destination/configuration forms do not receive that exemption. Developer-service exceptions apply to some data-shape rules; they are not blanket approval of every operation to those services.
 
-The gate does not observe every network connection, redirect, DNS request or server-side MCP action. `WebSearch` is not registered. Some outbound asks remain asks even at High. The settings manager can additionally install domain restrictions into the host sandbox. [Outbound gate][exfil] · [Bash secrets gate][secrets] · [Destination list][exfil-list]
+The gate does not observe every network connection, redirect, DNS request or server-side MCP action. `WebSearch` is not registered. Some outbound asks remain asks even at High. The sandbox block also closes the destination list, with Solana's mainnet RPC hosts, to sandboxed commands at the network level (section 20). [Outbound gate][exfil] · [Bash secrets gate][secrets] · [Destination list][exfil-list]
+
+### Package publishes
+
+A registry keeps what it publishes, and it is a host every other check lets through. So a publish asks at Off and Relaxed and is denied from Medium, as solana-ai-kit's own guard does: `npm`, `pnpm`, `yarn` and `bun publish`, `npm unpublish`, `cargo publish`, `twine upload`, release tools such as `semantic-release`, `changeset publish` and `release-it`, and the other registry uploads (`poetry publish`, `gem push`, `dotnet nuget push`, `vsce publish`, …). The publisher is found behind options, wrappers and package runners, and a `package.json` script that publishes counts (`npm run release`, with its `pre` and `post` scripts). A headless run denies it. A dry run passes, and so does an upload to a registry on this machine. A publish inside a Makefile target or a script file, one held in a variable and an upload by `curl` are not seen. [Publish gate][publish]
 
 ## 11. Downloaded code and encoded commands
 
@@ -335,7 +378,7 @@ The engine recognizes visible download-and-execute flows, including a downloaded
 
 It also checks one-shot package runners: `npx`, `npm exec`, `pnpm dlx`, `pnpx`, `yarn dlx`, `bunx`, `uvx`, `uv tool run` and `pipx run`. At Off and Relaxed only a package from a repository, a URL or an alias asks; from Medium, so does one from another registry or one that the project's manifests and lockfiles do not declare. Shipped package, organization, installer-host and official-installer exceptions reduce prompts for selected developer tooling.
 
-Additional cases include non-allowlisted Git-backed Cargo installation and Node-family scripts invoked with visible mainnet context. At High, undeclared registry Cargo installs, versioned Go install/run targets and `uv run --with` dependencies receive additional restrictions. Most of these findings ask below High and deny at High/headless, but `CONFIRM_MAINNET=1` lets a mainnet script through in a headless run below High, and named shell installer forms also pass through the separate install-script policy. It is not accurate to say every download-and-run form has one identical tier rule. [Fetch-and-execute gate][fetchexec] · [Tier details][tiers]
+Additional cases include non-allowlisted Git-backed Cargo installation and, with the Solana switch on, Node-family scripts invoked with visible mainnet context. At High, undeclared registry Cargo installs, versioned Go install/run targets and `uv run --with` dependencies receive additional restrictions. Most of these findings ask below High and deny at High/headless, but `CONFIRM_MAINNET=1` lets a mainnet script through in a headless run below High, and named shell installer forms also pass through the separate install-script policy. It is not accurate to say every download-and-run form has one identical tier rule. [Fetch-and-execute gate][fetchexec] · [Tier details][tiers]
 
 ### Encoded and nested executable text
 
@@ -349,20 +392,23 @@ The parser understands common wrappers, package runners, environment loaders, co
 
 | Operation family | Off / Relaxed | Medium | High |
 |---|---|---|---|
-| Reflog deletion, aggressive pruning and mirror pushes | Deny | Deny | Deny |
+| Reflog deletion, `prune` and mirror pushes | Deny | Deny | Deny |
+| `gc --prune`, which deletes the objects a dropped stash or branch is recovered from | Ask | Deny | Deny |
 | Discarding uncommitted work over the whole tree (`reset --hard`, `clean`) | Ask; no opinion in CI | Deny | Deny |
 | Undoing an edit on named files (`restore <file>`) | No opinion | Deny | Deny |
 | Force push, remote branch/tag deletion, `gh pr merge` | No opinion | Ask | Deny |
 | Rebase, amend, history rewriting and local branch/tag/stash deletion | No opinion | No opinion | Ask |
 | Selected Git transport/execution environment overrides | Deny | Deny | Deny |
-| Git configuration, or a template directory, that invokes another program | Ask | Deny | Deny |
+| `git config`, `git -c` or `git clone -c` of a key that names a program git runs (`core.hooksPath`, `core.sshCommand`, a `!` alias, an unknown pager or editor, a `credential.helper` that starts with `!` or holds a path), a template directory, or `config --edit` | Deny | Deny | Deny |
+| The same of an alias that names a git command (`alias.co checkout`), or of an installed credential helper (`store`) | Ask | Deny | Deny |
 | Selected credential/transport helper environment settings | No opinion | No opinion | Ask |
-| `gh secret set`, `gh variable set` and the same through `gh api`, repository/issue deletion and alias changes | Deny | Deny | Deny |
+| `gh secret set`, `gh variable set` | Ask | Deny | Deny |
+| `gh api` writes to secrets or variables, repository/issue deletion and alias changes | Deny | Deny | Deny |
 | `gh api` writes to workflows, deployments or environments | Ask | Deny | Deny |
 | `gh api` calls that plainly only read | No opinion | No opinion | Deny |
 | Other `gh api` calls | No opinion | Deny | Deny |
 
-Routine status, diff, log, ordinary commit/push/pull/fetch, non-forced branch switching, unstaging, dry-run cleanup and cleanup of build output generally remain silent. `git clean -X` counts as a discard only when an env file or a key would go, and the message names the options that keep it. Other guards can still apply to their file arguments. Shell strings executed by Git, such as submodule iteration or rebase execution hooks, are checked as commands. [Git guard][gitguard]
+A one-shot `git -c core.hooksPath=/dev/null`, which turns hooks off for that command only, is not a program setting. Routine status, diff, log, ordinary commit/push/pull/fetch, non-forced branch switching, unstaging, dry-run cleanup and cleanup of build output generally remain silent. `git clean -X` counts as a discard only when an env file or a key would go, and the message names the options that keep it. Other guards can still apply to their file arguments. Shell strings executed by Git, such as submodule iteration or rebase execution hooks, are checked as commands. [Git guard][gitguard]
 
 ### Key-file hygiene
 
@@ -372,13 +418,41 @@ The staging gate checks `git add`, commits that stage files, and stash operation
 
 Git tracking and ignore information are read locally without invoking Git. The startup sweep is limited to depth 8, 20,000 entries, 64 content checks and approximately 250 ms. Ecosystem-specific key formats have an extension slot, but the shipped `DOMAIN_PACKS` slot is empty. Existing committed secrets are reported, not automatically removed. [Key-file hygiene][keyfiles]
 
-## 13. Container privilege checks
+## 13. Containers, deletes and kills
+
+### Container privileges
 
 The container guard covers recognizable `docker`, `podman`, `nerdctl` and `finch` run/create/exec commands, plus supported Compose up/run/create forms. Compose files are read under a 512 KiB bound.
 
 It detects privileged mode, extra capabilities, confinement-disabling options, host namespaces, host devices and sensitive bind mounts: host root/system directories, home, credential stores, runtime sockets and runtime state. These ask at Off/Relaxed/Medium and deny at High or headless, with two exceptions at Off and Relaxed. Host networking alone has no opinion. Nor, in a headless run, has what CI builds use: privileged mode, disabled confinement, capabilities, host namespaces, the runtime's socket, devices that are no disk and a few system mounts.
 
-Ordinary port publishing, named volumes, project mounts and common system-support mounts remain usable. Build, list, logs and pull commands do not receive this privilege decision merely for being container commands. The guard does not fully interpret all Compose indirection or Kubernetes manifests, and cleanup/destruction is a separate uncovered area. [Container guard][containers]
+Ordinary port publishing, named volumes, project mounts and common system-support mounts remain usable. Build, list, logs and pull commands do not receive this privilege decision merely for being container commands. The guard does not fully interpret all Compose indirection or Kubernetes manifests. [Container guard][containers]
+
+### Volume cleanup
+
+Deleting container volumes deletes the data in them, with no undo.
+
+| What | Off / Relaxed | Medium | High |
+|---|---|---|---|
+| Named volumes of every project: `volume prune --all`, `volume rm $(docker volume ls -q)`, `podman system reset` and the like | Deny; no opinion in CI | Deny | Deny |
+| One project's or named volumes, and anonymous ones: `compose down -v`, `volume rm <name>`, `volume prune`, `system prune --volumes` | No opinion | Ask | Deny |
+| No volumes: `system prune` without `--volumes`, `image prune`, `rm`, `rmi` | No opinion | No opinion | No opinion |
+
+It covers `docker`, `podman`, `nerdctl` and `finch`, their `compose` subcommand, `docker-compose` and `podman-compose`, behind global options and wrappers. A subcommand or flag in a variable, a script file and the Docker API used directly are not seen. [Volume guard][volumes]
+
+### Unrecoverable deletes
+
+A recursive `rm`, a `find … -delete` that no test narrows, or an `rsync --delete` is denied at every tier when its target is something nothing brings back. The reason names the target and what it is.
+
+- `/` and system directories; a home, or a directory above one; a folder directly in a home that holds documents, keys, settings or repositories (`~/Documents`, `~/.ssh`, `~/.claude`), and any other folder directly in a home or at the top level.
+- The project root or a directory above it, in any spelling (`.`, its absolute path, `$(pwd)`), and the `.git` of a repository with work of its own.
+- Everything in the project but its `.git` (`rm -rf *`), unless the same line commits or stashes all of it first, or the run is CI at Off or Relaxed.
+
+What the session can make again is not gated: a target that does not exist yet, temporary folders, build output and caches, worktrees, fresh clones, a folder made within the last day, and a tool's own dot folder in a home. Everything below the project root and everything deeper in a home pass. The line is followed in the order it runs (`cd`, variables, `for` words), and a variable nothing sets reads as empty, so `rm -rf "$BUILD/usr"` is `/usr`. Targets on standard input (`xargs rm -rf`), a path built at run time, a script file, an interpreter's recursive delete and `git clean` (the Git guard's) are not seen. [Delete gate][wipe]
+
+### Kills of many processes
+
+Denied at every tier, as solana-ai-kit's own guard does: `kill` of PID -1 (`kill -9 -1`) and `killall5`; a `pkill` or `killall` that names a coding agent (`claude`, `codex`, `opencode`, `orca`, or an install name such as `claude-code`), and `kill` of the PIDs a `pgrep` substitution finds for one; and a `pkill` or `killall` of every process (a match-anything pattern, `pkill -v`, a whole user, group, session or terminal). Killing one process, or a worker by its name (`pkill -f vitest`, `killall node`), is not gated. A PID or pattern in a variable, PIDs piped into `xargs kill`, a script file, and a `pkill -f` pattern that reaches an agent without spelling its name (`[c]laude`) are not seen. [Kill gate][kill]
 
 ## 14. Settings and self-protection
 
@@ -386,15 +460,28 @@ Ordinary port publishing, named volumes, project mounts and common system-suppor
 
 The tamper gate checks both destinations and content. File edits are applied in memory where possible so the resulting settings can be compared with the existing file. Bash writes receive analogous inspection when their targets/content are visible. A copied folder counts by the guarded files it brings, such as a `.zshrc` or Claude Code settings.
 
-Always-protected changes include disabling the plugin, disabling guard hooks, introducing recognized permission-bypass settings, presetting `CONFIRM_MAINNET` for headless runs, weakening an agent definition, changing authenticated state, or modifying the installed protection machinery. Shell startup files, the user's own Cargo and Git configuration, login persistence locations and administrator-managed Claude settings have dedicated protections. The project `.safe-ai-skill/` directory is protected except its tightening-only `policy.yaml`.
+Always-protected changes include disabling the plugin, disabling guard hooks, introducing recognized permission-bypass settings, presetting `CONFIRM_MAINNET` for headless runs, weakening an agent definition, changing authenticated state, or modifying the installed protection machinery. Shell startup files, the user's own Cargo and Git configuration, login persistence locations and administrator-managed Claude settings are denied at every tier whatever the write says, with one exception: at Off and Relaxed, lines added to a shell startup file (`~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.zlogin`, `~/.bashrc`, `~/.bash_profile`, `~/.profile`, fish's `config.fish` and `conf.d/`) that the call shows, such as an installer's `PATH` line, ask; a line that names safe-ai-skill, the kit's firewall or Claude Code, and any other change, stay denied. The project `.safe-ai-skill/` directory is protected except its tightening-only `policy.yaml`, where a write that takes `solana: on` out asks.
 
-Risky changes to Git hooks/configuration, MCP server definitions, package lifecycle scripts, kit hooks/tier selection and security environment exports ask. So do a Claude Code settings change that adds or changes a hook, another command, a plugin, a marketplace or an approved MCP server, and a project Cargo configuration that sets a program such as a `runner` or `linker`; these two are denied from Medium. High additionally protects broad user-scope Claude configuration and extension directories. Recognized nested Claude invocations that weaken protection are denied; other automation/nested-session forms can ask.
+While the plugin keeps the sandbox up (section 20), turning it down another way counts as turning protection off, and is denied at every tier: removing one of the block's restrictions or making Claude Code ignore its file; `sandbox.enabled: false`, or `sandbox.filesystem.disabled` in the user settings; an `excludedCommands` pattern that lets every command out (`*`, `bash *`); and an `allowRead` over a credential store the block closes, or over the whole home. In the block's file, a new value for a setting with more rules than the plugin knows (`sandbox.credentials`, `pluginConfigs`) asks, and is denied from Medium, since a wrong one makes Claude Code ignore the whole file. The way down is No Sandbox in `/sandbox`, or the CLI and its confirmation code.
 
-Trust-changing CLI actions and internal hook commands cannot be invoked freely by the agent through Bash. Read-only diagnostics and commands that merely create a pending human request remain available. [Tamper gate][tamper]
+Git hooks and a `.git/config` that makes git run a program (the `git config` and `git -c` forms are the Git guard's, section 12), MCP server definitions, package lifecycle scripts, kit hooks/tier selection and security environment exports ask. So do a Claude Code settings change that adds or changes a hook, another command, a plugin, a marketplace or an approved MCP server, and a project Cargo configuration that sets a program such as a `runner` or `linker`; these two are denied from Medium. High additionally protects broad user-scope Claude configuration and extension directories. Recognized nested Claude invocations that weaken protection are denied; other automation/nested-session forms can ask.
+
+Trust-changing CLI actions and internal hook commands cannot be invoked freely by the agent through Bash. Read-only diagnostics and commands that merely create a pending human request remain available. [Tamper gate][tamper] · [Sandbox guard][fw-guard]
+
+### Writes to `~/.ssh`
+
+| What the write changes | Off / Relaxed | Medium / High |
+|---|---|---|
+| `authorized_keys`, `rc`, `environment`; a key or other file that exists; `config` deleted or moved away | Deny | Deny |
+| `config`: a setting that runs a program (`ProxyCommand`, `LocalCommand`, `Match … exec`, an `Include` from outside `~/.ssh`), text the command does not show, or a rewrite that keeps none of its hosts | Deny | Deny |
+| `config`: other text, such as a plain `Host` entry; a new file | No opinion | Deny |
+| `known_hosts` | No opinion | No opinion |
+
+It covers the file tools and Bash writes by position (redirects, `tee`, `cp`, `mv`, `rm`, `sed -i`, `ssh-keygen -f`, downloads, interpreter code that writes there). A path built at run time, a script file, a program that changes the directory on its own (`ssh-copy-id` to this machine) and a hard link made before the session are not seen. [`~/.ssh` gate][sshdir]
 
 ### Configuration-change event
 
-`gate-config` uses an authenticated baseline of disabling switches and blocks newly introduced switches on user/project/local settings events. Existing baseline settings are not repeatedly treated as new changes. While a blocked switch stands in one file, changes to the others are blocked too. It cannot reconstruct every removal from an event that provides only the current file. This event is specific to Claude Code. [ConfigChange implementation][configchange]
+`gate-config` keeps a change out of the running session when it brings a disabling switch that was not on in it, and, where the plugin keeps the sandbox up, a change that undoes the block (above); it puts back what the change took out of the block. While a refused change stands in its file, every other settings change is kept out too, since Claude Code reads all the files again with the next one. What is on and what was refused is noted per session, also over `/clear`, a compaction, `/resume` and `/branch`; what the user chooses in Claude Code's own menus keeps nothing out. The shared settings of a worktree the session moves to count like a change. The hook answers within 8 seconds, and a change it could not check in that time stays out. Claude Code shows nobody what this hook says, so the next hook it does show tells the user which file changed, what it held, and whether the change was undone or kept out. Apart from the sandbox block, whose record it has, the guard cannot reconstruct a removal from an event that provides only the current file. This event is specific to Claude Code. [ConfigChange implementation][configchange]
 
 ### Permission recheck
 
@@ -404,9 +491,9 @@ Trust-changing CLI actions and internal hook commands cannot be invoked freely b
 
 ### Human confirmation
 
-Relaxing a tier, loosening env-read policy, granting a scope, lowering applied sandbox settings or approving/trusting a pack creates a pending request. The CLI prints an id and summary, not a confirmation code. Where changed packs are blocked, the session start also files one request that covers every such pack without a HIGH finding.
+Relaxing a tier, loosening env-read policy, granting a scope, lowering applied sandbox settings or approving/trusting a pack creates a pending request. The CLI prints an id and summary, not a confirmation code. Where changed packs are blocked, the session start also files one request that covers every such pack without a HIGH finding, and when the kit's tier drops below the sandbox block's, the hooks file one to lower the block.
 
-An eligible interactive Claude Code hook displays an **8-digit code to the user**, outside model context. The entire next prompt must be `safe-ai-skill confirm <code>`. Requests last 10 minutes, are single-use and become bound to a session. Three incorrect codes cancel that session's pending requests. Payloads are validated again before application. The code of a request made by a subagent waits for the main conversation, and after a session is resumed or branched a waiting code is shown at the next prompt.
+An eligible interactive Claude Code hook displays an **8-digit code to the user**, outside model context. The entire next prompt must be `safe-ai-skill confirm <code>`. Requests last 10 minutes after their code is shown, or after they were made while it is not; one that a hook made waits a day to be shown. They are single-use and become bound to a session. Three incorrect codes cancel that session's pending requests. Payloads are validated again before application. The code of a request made by a subagent waits for the main conversation, and after a session is resumed or branched a waiting code is shown at the next prompt.
 
 Confirmation requires readable process ancestry and an eligible top-level interactive Claude Code session. It is unavailable in headless, print-mode or nested CLI sessions, in the experimental adapters, and on native Windows where the required ancestry check is unavailable. A terminal-created request can be picked up by an eligible Claude Code session using the same state. `confirm` is **not a terminal subcommand**. [Confirmation implementation][confirm] · [Confirmation rules][tiers]
 
@@ -427,7 +514,9 @@ The first of these signals that decides wins: `SAFE_AI_SKILL_HEADLESS`, then `KI
 | Routine: a container run with privileges that CI builds use, a plain page from a paste host, a `gh api` workflow dispatch or deployment whose line shows what it sends, and in CI a Git discard over the whole tree | No opinion | Deny | Deny |
 | On-chain, on a test cluster that a plain command or, for Anchor, the project's `Anchor.toml` names | No opinion | Deny; no opinion with `CONFIRM_MAINNET` | Deny |
 | Mainnet or unresolved cluster: transfer, deploy, authority change, token setup, project script, tool that signs with a stored keypair, or `solana config set` | Deny; no opinion with `CONFIRM_MAINNET` | Deny; no opinion with `CONFIRM_MAINNET` | Deny |
-| Any other, such as an MCP call that moves value, fetched code or a gate failure | Deny | Deny | Deny |
+| Any other, such as an MCP call that moves value, fetched code, a package publish, a line added to a shell startup file, `git gc --prune`, `gh secret set`, a request to a quick tunnel or a gate failure | Deny | Deny | Deny |
+
+In CI at Off and Relaxed, two denies have no opinion as well: a delete of everything in the project but its `.git`, and the removal of every project's named container volumes. A runner's checkout holds nobody's work; a `claude -p` run elsewhere keeps the deny. The on-chain rows hold with the Solana switch on.
 
 `CONFIRM_MAINNET=1` counts only in the run's own environment, and not in a nested session or where the process ancestry cannot be read. It lifts no spend cap: one SOL transfer per call passes within the caps and is debited from the ledger, and SOL whose amount cannot be read is denied. An ask that gives way keeps its reason in the audit log. Any headless signal makes new confirmation unavailable; a suitable grant confirmed earlier can still work below High. [Headless implementation][headless] · [Headless rule][tiers]
 
@@ -594,28 +683,53 @@ For local grading, clean content proceeds; warning/unreviewed results below High
 
 ## 20. Sandbox settings manager and diagnostics
 
-### `firewall apply`, `show` and `check`
+### Which projects get the sandbox
 
-The settings manager installs restrictions that a plugin cannot supply through hooks alone. It owns a recorded set of entries in project `.claude/settings.local.json`; linked worktrees use the main checkout's target.
+Claude Code's sandbox limits what a command does once it runs. A plugin cannot ship `sandbox` or `permissions` settings, so the hooks write them into the project's `.claude/settings.local.json`, and `firewall apply` does so from the command line. At its first session at any tier but Off, a project gets a block at the user's tier, at the kit's in a project that uses solana-ai-kit, or at a repository policy's, whichever is highest. Nothing is written where a settings file sets `sandbox.enabled` to false, nor for a session in the home directory, from an untrusted data directory, under another client, where Claude Code has no sandbox for the OS (native Windows, WSL1), or into a settings file git tracks; the session says why, once per project. The plugin option "Manage Claude Code's sandbox" (`ask`, the default, `on` or `off`) at `off` stops the first write everywhere, and at `on` writes also where the project's shared settings or the user's turn the sandbox off. What a `claude -p` run turned on is said at the start of the next session in that folder.
+
+The block goes where Claude Code reads the local settings file: at the repository root, for a linked worktree at the main checkout's root, else in the directory the session started in. In a git repository the file is kept out of commits with a line in `.git/info/exclude`. On Linux and WSL2 the sandbox needs `bubblewrap` and `socat`; `firewall apply` and the session start name the install command when one is missing.
+
+### What is written
 
 | Level | Main managed settings |
 |---|---|
-| Relaxed | Enable supported sandboxing; credential/browser/history/persistence restrictions; shared denied domains; required usability allowances |
-| Medium | Additional host-credential and transcript restrictions |
-| High | Home read fence and project/temp/toolchain allowances; `permissions.blockReadsOutsideWorkingDirectories`; an additional shell permission deny |
-| Off | Remove previously owned restrictions as applicable; never write `sandbox.enabled: false` |
+| Relaxed and up | `sandbox.enabled: true`; read denies for credential stores, the logins of git, npm, cargo, `gh`, docker, kubectl and the cloud CLIs, browser stores, shell histories and persistence files; the exfiltration list and Solana's mainnet RPC hosts as `sandbox.network.deniedDomains`; where programs on the `PATH` come from (`~/.cargo/bin`, `~/.avm/bin`, Solana's `install` folder) closed to writes; `env.NODE_USE_ENV_PROXY`, so that Node uses the sandbox's network; on a Mac the system's file watcher, so that dev servers see a change; on Linux and WSL2 empty folders beneath the names Claude Code protects, so that `git add -A` works; usability allowances, the repository's git directory among them; `git push`, `pull` and `fetch`, `gh pr`, `run` and `issue` and the plugin's state commands outside the sandbox |
+| Relaxed only | Commands that cannot work inside run outside from the start when nothing else is in their line: `docker`, `gh`, `ssh`, `scp`, `brew`, `kubectl`, the cloud CLIs, `playwright`, `vercel`, the process tools, the parts of `git` that write `.git/config` or need a login, and more. Every host is open but the denied ones (`allowedDomains: ["*"]`), devnet's and testnet's RPC hosts among them. The default Solana wallet is closed to reads. On a Mac, `enableWeakerNetworkIsolation` lets programs written in Go check TLS, and Claude Code's temp folder is open to Unix sockets |
+| Medium | Claude transcripts and the RPC hosts of devnet and testnet closed too; none of Relaxed's exceptions, so a host the block does not name asks |
+| High | A `~/` read fence with allowances for the project, temp and toolchain folders; `permissions.blockReadsOutsideWorkingDirectories`; a `Bash(bash -c *)` permission deny; `sandbox.failIfUnavailable`, so that Claude Code does not start without a working sandbox, where it has one for the OS |
+| Off | Remove previously owned settings; never write `sandbox.enabled: false` |
 
-Naming a tier also sets the plugin's user tier, globally unless `--project` is supplied. Omitting the tier uses the effective one. `--dry-run` / `-n` previews without writing. Raising applies immediately; lowering requires confirmation.
+Solana's mainnet RPC hosts are closed at every tier: Solana's own, those of QuickNode, Alchemy, Chainstack and dRPC, and every host of Helius, Triton, Syndica and extrnode, whose names serve mainnet and the test clusters alike. Inside, web3.js 1 and Anchor's client can see a transaction land and still report that it failed, and a second try sends it again. Closed, a script that sends to mainnet fails before it sends anything, and runs outside, where the plugin's gates read it.
 
-The manager preserves user-owned rules, records ownership in authenticated `firewall.json`, writes atomically, refuses symlinked targets and rejects duplicate keys on managed JSON paths. `firewall check` reports drift and exits non-zero. SessionStart can report drift and reapply an older rule set or a stricter declared tier; it never lowers automatically. Rule set 2 uses absolute project/Git paths as well as appropriate relative entries to support sessions started in subdirectories. Below High the default Solana wallet is not in `denyRead`, so sandboxed `solana` and `anchor` commands can sign with it. At High the home read fence covers it, and signing has to run outside the sandbox.
+With the Solana switch on, the block adds the exceptions Solana work needs: the toolchain folders, `surfpool` and `anchor test` outside the sandbox, and at Relaxed also `solana`, `spl-token`, `anchor deploy`, `anchor upgrade` and the builds in Docker. They are data, an embedded `sandbox.list` in the pack format, not the engine's code. A kit can ship its own under `.safe-ai-skill/packs/<id>/`: it can add denies and leave exceptions out, and an exception the embedded list doesn't have is not applied. A project's packs may hold 512 sandbox records together, of up to 512 bytes. With the switch off the block keeps only what the list closes: the RPC hosts, the default wallet (closed to reads and writes at every tier then), and the Solana folders on the `PATH`. The block follows the switch of the project that holds it, also within a session.
 
-Sandbox status is declared configuration, not proof that a particular process is confined. Managed settings can outrank project settings; unsupported platforms and repository-setting restrictions can limit allowances. The tool reports relevant caveats. [Settings manager][firewall] · [Sandbox detection][sandbox]
+The default wallet is closed to sandboxed writes at every tier. At Relaxed it is closed to reads as well, since every host is open there; with the switch on, `solana`, `spl-token` and `anchor deploy` run outside to sign. At Medium, with the switch on, it is not in `denyRead`, so sandboxed `solana` and `anchor` can sign with it; with the switch off nothing inside signs, and it is closed to reads there too. At High the home read fence covers it, and signing has to run outside the sandbox. The hooks deny the agent's own reads of it at every tier.
+
+At every session start, and in `firewall apply`, the empty folders that installed tools cannot make from inside the sandbox are made in the home (`~/.cargo`, `~/go/pkg`, pnpm's store and the like), unless a variable moves them.
+
+### Following the tier and keeping it up
+
+A higher tier, the user's or the kit's, applies at once, in the running session too when `.claude/security.json` changes (the `FileChanged` hook). A lower one never applies by itself: when the kit's tier drops below the block's, the hooks file a request for the user's code, and a lowering the user confirmed stays until they raise their tier or the kit's file names a higher one than before. A tier in one session's environment raises that session's hooks, not the block. A linked worktree can raise the block it shares with the main checkout, never lower it.
+
+At every session start and after a `FileChanged`, settings of the block that went missing are put back, and an older block is brought up to the current rule set, 4. A value set by hand over one of the block's before the session is left alone and reported. A block without a record (a reinstall, a copied or renamed project) is taken over where a first block would be written, at the tier most of its settings belong to; rules the user added stay theirs. Claude Code re-reads its settings files within seconds, so a change counts in the running session; `failIfUnavailable` is checked when Claude Code starts, and a session keeps `blockReadsOutsideWorkingDirectories` until it restarts.
+
+### `firewall apply`, `show` and `check`
+
+Naming a tier also sets the plugin's user tier, globally unless `--project` is supplied. Omitting the tier uses the effective one. `--dry-run` / `-n` previews without writing. Raising applies immediately; lowering requires confirmation. `firewall apply off` takes the block back, leaves the plugin's own checks at their tier, and names another settings file that still turns the sandbox on. An uninstall deletes the record of what is the plugin's, and 1.3.5 and older do not read it, so after either the block stays where it is; the guide says to take it back first in each project.
+
+The manager preserves user-owned rules, records ownership in an authenticated state file per project, writes atomically, keeps line endings and a byte order mark, merges with a change another program makes at the same moment, refuses a symlinked `.claude` directory and a settings file that is a symlink or read-only, and rejects duplicate keys on managed JSON paths. A settings file git tracks is written only by `firewall apply`. `firewall check` reports drift and exits non-zero, also for a value set by hand over the block's (`overridden`), a file Claude Code ignores (`ignored`), and a setting in any file a session reads that takes back what the block does (`opened`, such as `excludedCommands: ["*"]` in the project's shared settings); `firewall apply`, `doctor` and the session start name the last two as well. Absolute project and Git paths beside the relative entries support sessions started in subdirectories; a Git directory outside the checkout is opened to sandboxed writes only when it names the checkout, as a worktree's or a submodule's does.
+
+Sandbox status is declared configuration, not proof that a particular process is confined. Managed settings can outrank project settings; at High Claude Code ignores `allowRead` and `allowWrite` from repository settings, and counts the local file as one outside a git repository or when git tracks it. A command that runs outside the sandbox has the user's full access and goes through Claude Code's permission prompts and this plugin's gates. At Relaxed a script inside can send what it can read, but not the closed logins, keys, wallet or histories, to a host that is not denied; the plugin's checks read command lines, not a script's requests. [Settings manager][firewall] · [Hook sync][fw-sync] · [Solana list][fw-list] · [Sandbox detection][sandbox] · [Settings manager rules][tiers]
+
+### A command that fails in the sandbox
+
+When the sandbox is on and a command that can't work there fails inside (`gh` that can't reach its login, `git push` without the user's key, `docker` without its daemon, a signed commit, `lsof` or `ps` that see nothing, `anchor` that can't switch the Solana version, `solana` or `spl-token` that can't reach an RPC host the sandbox closes), Claude is told in one sentence that the sandbox caused it, so that it does not take "nobody is logged in" for the truth. That holds at every tier, also after a pipe that ends with 0, and never after a failure with another cause. Before a call that Claude sends outside and that names `$TMPDIR`, it is told that `$TMPDIR` is another folder there. Nothing is taken out of the sandbox: Claude Code's permission rules decide the call that runs again. Codex and opencode, whose commands Claude Code's sandbox does not wrap, get none of this. [Failure notes][sb-failure]
 
 ### Diagnostics and startup notices
 
-`doctor` reads configuration, reports sandbox declaration and missing recommended read denies, and prints a suggested configuration snippet. It does not read env values or keys, and it does not apply changes. It always exits zero.
+`doctor` reads configuration and reports the sandbox. For a block the plugin keeps up, it names the tier and what is in its way; otherwise it reports the declaration and missing recommended read denies, and prints a suggested configuration snippet. It reads the local settings file where Claude Code does, also from a worktree or a subdirectory. It does not read env values or keys, and it does not apply changes. It always exits zero.
 
-`doctor --codex` instead checks the configured Codex hooks, launcher/shim and expected response behavior, and exits non-zero on failure. SessionStart separately reports significant state: ignored hints, active relaxations, invalid state, blocked, unreviewed and re-pinned packs, migrations, duplicate plugin installations, detectable unsupported host versions, inactive protection, alternate state directories, key-file hygiene and previous-session activity. A clean default session is intentionally quiet. [Doctor][doctor] · [Codex diagnostics][codex-doctor] · [Notices][notice]
+`doctor --codex` instead checks the configured Codex hooks, launcher/shim and expected response behavior, and exits non-zero on failure. SessionStart separately reports significant state: ignored hints, active relaxations, invalid state, blocked, unreviewed and re-pinned packs, migrations, duplicate plugin installations, detectable unsupported host versions, inactive protection, alternate state directories, key-file hygiene and previous-session activity, what became of the sandbox block (written, put back, or why there is none), waiting refusals and settings changes, and the one-time Solana switch hint. A clean default session is intentionally quiet. [Doctor][doctor] · [Codex diagnostics][codex-doctor] · [Notices][notice]
 
 ## 21. State, audit and session reports
 
@@ -632,14 +746,15 @@ Security state uses HMAC-SHA256 envelopes and per-file generations, with a priva
 | `key`, `generations.json` | Authentication key and generation tracking |
 | `tier.json` | Global/project user tier and env-read preference |
 | `grants.json`, `pending.json` | Confirmed grants and pending requests |
+| `refusals.json`, `told.json` | Refusals the user has not been told of (call and reason shortened and scrubbed; at most 200, dropped 10 minutes after the user was told or after 7 days), and what the settings guard and sandbox hooks still have to tell (kept a day) |
 | `spend.json` | UTC-day SOL approval ledger |
 | `netcache.json` | Authenticated short-lived Solana configuration cache |
 | `state.json` | Pack pins, grades, findings and names |
 | `trust.json` | Content-hash trust and acknowledged rules |
 | `deps.json` | Dependency fingerprints and project MCP launch inventory |
 | `lockfile.json` | Legacy pin carry-over and installation compatibility |
-| `firewall.json` | Owned sandbox/settings entries and applied rule set |
-| `configchange.json` | Configuration-disable baseline |
+| `firewall-<hash>.json`, `firewall.json` | Owned sandbox/settings entries and applied rule set, one file per settings file; the single file of earlier versions is still read |
+| `configchange.json` | What is on in each session and what the `ConfigChange` guard refused there, for the last 128 sessions |
 | `sessions.json`, `session/<id>.json` | Session-key metadata and plain Solana-format keypairs; private files use restrictive permissions |
 | `migrated.json`, `tips/` | Migration and notice-suppression markers |
 | `audit.jsonl`, `audit.jsonl.1` | Append-only activity log, and the generation kept when it last rotated |
@@ -651,7 +766,7 @@ Security state uses HMAC-SHA256 envelopes and per-file generations, with a priva
 
 Audit records include time, session id, tool, classification, decision, reason and an input SHA-256. They fingerprint the hook payload rather than storing the complete raw input. Management actions, confirmations and relevant state faults are also audited. Append-only describes write behavior, not cryptographic log immutability. At 16 MiB the log is renamed to `audit.jsonl.1`, which replaces the generation kept before, so up to about 32 MiB of the latest records are kept. An ask that a headless run lets through is recorded with its reason.
 
-`status` reports tier/source, sandbox state, ignored inputs, live/inert grants, pending request metadata without codes, spend/caps, env-read setting, recent audit entries and data location. It does not list pack pins; verification commands expose pack state. [Audit][audit] · [Status command][cli]
+`status` reports tier/source, sandbox state, the Solana switch and its source, ignored inputs, live/inert grants, pending request metadata without codes, spend/caps, env-read setting, recent audit entries and data location. It does not list pack pins; verification commands expose pack state. [Audit][audit] · [Status command][cli]
 
 ### Session reports
 
@@ -669,16 +784,16 @@ The public command surface in the dispatcher is below. Internal hook commands ar
 |---|---|---|
 | `--version` | None | Version string |
 | `--help`, `-h`, `help` | Optional command after `help` | General or command-specific help |
-| `tier` | No args; tier name; `--project`; `--env-read deny\|tier`; `--clear` | Show/set/clear user posture; lowering is pending |
+| `tier` | No args; tier name; `--project`; `--env-read deny\|tier`; `--clear` | Show/set/clear user posture, with the Solana switch; lowering is pending |
 | `mode` | Tier-compatible arguments | Deprecated tier alias |
 | `allow` | `--scope transfer\|swap\|deploy --for <duration>`; `--max-tx`; `--budget`; `--programs`; `--to`; `--danger` | Pending scoped grant |
 | `revoke` | None | Remove all grants |
 | `status` | None | Current protection/state summary |
 | `session` | No action, or an action other than `init` | Session-key status |
-| `session init` | `--cap <SOL>` | Generate local session keypair and metadata; a missing/unreadable cap becomes zero |
-| `firewall apply` | Optional tier; `--project`; `--dry-run` / `-n` | Preview/apply owned sandbox settings; a named tier also sets posture |
+| `session init` | `--cap <SOL>` | Generate local session keypair and metadata; a missing/unreadable cap becomes zero; an error when the key could not be made |
+| `firewall apply` | Optional tier; `--project`; `--dry-run` / `-n` | Preview/apply owned sandbox settings; a named tier also sets posture; `off` takes the block back |
 | `firewall show` | None | Show managed settings ownership |
-| `firewall check` | None | Check settings drift |
+| `firewall check` | None | Check settings drift, values set by hand over the block's, an ignored file and settings elsewhere that open what the block closes |
 | `env keys` | `[FILE]`; `--json`; `--require K1,K2` | Masked key/schema inventory |
 | `env set` | `FILE KEY`; `--multiline`; `--all`; value on stdin | Atomic env-value edit |
 | `env unset` | `FILE KEY` | Remove an env assignment |
@@ -709,6 +824,7 @@ The bundled YAML mirrors the embedded defaults. A project uses `.safe-ai-skill/p
 |---|---|
 | `version` | Policy schema version 1 |
 | `tier` | `relaxed`; repository value is a floor |
+| `solana` | Absent, so the Solana rules are off; `on` (or `true`, `yes`, `1`) turns them on for the repository, and in `~/.safe-ai-skill/policy.yaml`, where only this key is read, for every project; another value in a repository's file is ignored with a note |
 | `network.default` | `devnet` in the schema; does not replace conservative Unknown handling for ambiguous commands |
 | `network.mainnet` | `ask`; can be tightened |
 | `spend.per_tx_sol_max`, `hard_tx_sol_max`, `daily_sol_max` | 1, 10 and 5 SOL |
@@ -737,6 +853,7 @@ Removed profile/gate configuration is reported as ignored rather than silently r
 |---|---|
 | `SAFE_AI_SKILL_TIER` | Raise-only tier hint |
 | `SAFE_AI_SKILL_PROFILE` | Legacy name for the tier hint |
+| `SAFE_AI_SKILL_SOLANA` | `on`, `true`, `yes` or `1` turns the Solana rules on; it cannot turn them off |
 | `SAFE_AI_SKILL_HEADLESS`, `KIT_FIREWALL_HEADLESS` | `1`, `true` or `yes` makes the run headless, `0`, `false` or `no` interactive; read before the signals below |
 | `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `JENKINS_URL`, `TEAMCITY_VERSION`, `CIRCLECI`, `BITBUCKET_BUILD_NUMBER`, `DRONE`, `CODEBUILD_BUILD_ID` | CI signals: any value but `0` or `false` makes the run headless |
 | `CLAUDE_CODE_SESSION_ATTENDED`, `CLAUDE_CODE_ENTRYPOINT` | Set by Claude Code and read when nothing above decides; they make a `claude -p` run headless |
@@ -752,13 +869,14 @@ Removed profile/gate configuration is reported as ignored rather than silently r
 | `SAFE_AI_SKILL_HOME` | Hub installation root |
 | `SAFE_AI_SKILL_ENGINE` | opencode engine selection |
 | `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA` | Plugin installation/runtime locations |
+| `CLAUDE_PLUGIN_OPTION_SANDBOX` | Set by Claude Code from the plugin option "Manage Claude Code's sandbox" in `/config`: `ask` (the default), `on` or `off`; any other value counts as `ask` (section 20) |
 | `CLAUDE_CONFIG_DIR`, `CLAUDE_PROJECT_DIR`, `CLAUDE_CODE_SESSION_ID` | Host configuration, project and session context |
 
 A headless signal or `CONFIRM_MAINNET` that the project's own `.claude/settings.json` or `.claude/settings.local.json` sets is ignored. When that leaves nothing to decide by, a signal that says headless still counts, and the run lets no ask through. Platform data-directory variables and supported credential-store relocation variables also affect path resolution. Test-only environment seams are compiled behind `test-hooks`; they are not release controls. [CLI environment reference][cli] · [Data directories][datadir]
 
 ### Shared lists
 
-Contract 1.2.0 contains **66 credential records, 84 outbound-host records and 43 on-chain verb records**, with counts and SHA-256 values in `MANIFEST`. These are list records, not a claim of that many independent protection mechanisms. The engine embeds crate-local copies; repository CI checks them against the canonical `policy/shared` files. Dependent gates conservatively ask when shared-list integrity/parsing fails. Kit pin disagreement is reported, not used to lower policy. [Shared manifest][manifest] · [List loader][lists]
+Contract 1.2.1 contains **66 credential records, 84 outbound-host records and 43 on-chain verb records**, with counts and SHA-256 values in `MANIFEST`. These are list records, not a claim of that many independent protection mechanisms. The engine embeds crate-local copies; repository CI checks them against the canonical `policy/shared` files. Dependent gates conservatively ask when shared-list integrity/parsing fails. Kit pin disagreement is reported, not used to lower policy. [Shared manifest][manifest] · [List loader][lists]
 
 ## 24. Host integrations
 
@@ -777,6 +895,8 @@ Contract 1.2.0 contains **66 credential records, 84 outbound-host records and 43
 | Automatic skill-pack sweep | Yes | No native Codex skill/MCP sweep | No SessionStart sweep |
 | Native Skill/slash enforcement | Yes | Not mapped | Not mapped |
 | ConfigChange / PermissionRequest events | Yes | No | No |
+| Refusals told to the user later | Yes | No; nothing added to an answer | No; the deny's reason is shown |
+| Sandbox block and failure notes | Yes, Claude Code's sandbox | No | No |
 | Key-file staging protection | Yes | Yes | Yes |
 | Key-file startup notice | Yes | Yes | No startup mapping |
 | Session report and recap | Yes | No | No |
@@ -799,7 +919,7 @@ There is no output redaction, prompt guard, skill sweep, native web-fetch protec
 
 ### solana-ai-kit
 
-The kit is a reference integration and distributor, not a required dependency. The projects share conformance cases and headless conventions. The credential, destination and on-chain lists in `policy/shared/` are meant for both; the kit writes its rules from lists of its own. The kit supplies its own sandbox and policy UX; Safe AI Skill adds semantic gates and supply-chain inspection. Kit `.claude/security.json` is a raise-only input. Do not assume the kit's `/firewall` command automatically updates authenticated plugin state unless that integration is present in the installed kit. [Integration ownership][tiers]
+The kit is a reference integration and distributor, not a required dependency. The projects share conformance cases and headless conventions. The credential, destination and on-chain lists in `policy/shared/` are meant for both; the kit writes its rules from lists of its own. The kit owns permission rules, the project's tier and its own guard hooks; Safe AI Skill owns Claude Code's sandbox settings in `.claude/settings.local.json`, the semantic gates and supply-chain inspection. Until the kit stops doing so, it also writes sandbox settings into `.claude/settings.json`, which Claude Code merges with the plugin's. Kit `.claude/security.json` is a raise-only input for the hooks, turns the Solana switch on, and the sandbox block follows it both ways, down only with the user's code. Do not assume the kit's `/firewall` command automatically updates authenticated plugin state unless that integration is present in the installed kit. [Integration ownership][tiers]
 
 ## 25. Installation, platforms and upgrades
 
@@ -808,7 +928,7 @@ The kit is a reference integration and distributor, not a required dependency. T
 | Route | What it installs |
 |---|---|
 | Claude marketplace | Runtime plugin and bundled platform engines |
-| `install.sh` | CLI; macOS/Linux shim plus engine; also the Claude plugin when `claude` is available, unless opted out |
+| `install.sh` | CLI; macOS/Linux shim plus engine; also the Claude plugin when `claude` is available, unless opted out; `--solana` writes `solana: on` to `~/.safe-ai-skill/policy.yaml` |
 | npm `@stbr/safe-ai-skill` | Node launcher and downloaded platform engine; no hooks or POSIX shim by itself |
 | Cargo | Compiled engine/CLI; no hooks or POSIX shim by itself |
 
@@ -826,7 +946,7 @@ Moving an old `@stbr` installation requires checking which repository owns that 
 
 ### State migration
 
-Migration converts older profiles/state into the authenticated tier model, with one-time notices. It does not silently migrate a weaker-than-default posture. Unexpired legacy grants become pending requests; an old spend ledger is treated as exhausted for the current UTC day. Existing denied env-read choices remain denied, while removed `env_read: ask` choices become the tier-following model with notice. Legacy quarantine/pin data have compatibility handling. An upgrade from 1.3.2 or later needs no migration.
+Migration converts older profiles/state into the authenticated tier model, with one-time notices. It does not silently migrate a weaker-than-default posture. Unexpired legacy grants become pending requests; an old spend ledger is treated as exhausted for the current UTC day. Existing denied env-read choices remain denied, while removed `env_read: ask` choices become the tier-following model with notice. Legacy quarantine/pin data have compatibility handling. An upgrade from 1.3.2 or later needs no state migration. From 1.3.5, the next session turns the sandbox on in every project at every tier but Off, and the Solana rules are off until something turns them on; stored grants apply again once it does.
 
 Version 1.3.0 bundled the previously unreleased 1.0.1/1.1.0/1.2.0 work. Older README claims about profiles, remote installation, universal first-start scanning or automatic Rugcheck enforcement should not be used as the current feature contract. [Migration implementation][migrate] · [Changelog][changelog]
 
@@ -843,10 +963,11 @@ Supporting tooling includes:
 - Version consistency, binary-version and shared-list integrity checks.
 - Upgrade rehearsals and bounded-latency tooling.
 - Adapter protocol tests and opencode plugin tests using controlled engines.
+- A sandbox check that gives the block the hooks write to Anthropic's sandbox runtime on Ubuntu and macOS: daily commands have to work inside, and logins, startup files, other folders and other hosts have to stay closed (`scripts/sandbox-check`).
 - Cargo formatting/lint/package checks, npm packaging/end-to-end checks and platform build/test jobs.
 - Release asset construction, build-provenance attestation, checksum stamping and workflows for release/distribution verification.
 
-The workflows present at this revision are `ci.yml`, `release.yml`, `npm-e2e.yml`, `cc-conformance.yml`, `corpus.yml` and `claude-code-review.yml`, an advisory review of each pull request. Their presence establishes available automation, not that a particular remote run passed. No new runtime/conformance campaign was run to produce this report. [Tests][tests] · [Scripts][scripts] · [Workflows][workflows] · [Release guide][releasing]
+The workflows present at this revision are `ci.yml`, `release.yml`, `npm-e2e.yml`, `cc-conformance.yml`, `corpus.yml`, `sandbox.yml`, which runs the sandbox check and is not a required check, and `claude-code-review.yml`, an advisory review of each pull request. Their presence establishes available automation, not that a particular remote run passed. No new runtime/conformance campaign was run to produce this report. [Tests][tests] · [Scripts][scripts] · [Workflows][workflows] · [Release guide][releasing]
 
 ## 27. Partial features and coverage boundaries
 
@@ -859,9 +980,10 @@ The workflows present at this revision are `ci.yml`, `release.yml`, `npm-e2e.yml
 | Remote `add` | Source identity/resolution and npm advisories; not remote content scanning or installation |
 | Dependency security | Static metadata/fingerprints; no full transitive resolution or online lockfile advisory sweep |
 | Pack review | Rules and pins reduce risk; they do not establish author identity, license suitability or absence of arbitrary malicious behavior |
-| Process isolation | Hook-level inspection plus optional settings generation; no independent OS sandbox or general process/network monitor |
+| Process isolation | Hook-level inspection plus Claude Code's own sandbox, which the plugin turns on and keeps up from Relaxed; no sandbox of its own and no general process/network monitor; at Relaxed many commands run outside it and every host but the denied ones is open |
 | Output confidentiality | Successful supported results only, with bounds and host-specific behavior; failed output/transcripts cannot be recalled |
-| General destructive operations | No comprehensive filesystem destruction, process-kill, system-shutdown, publish or container-cleanup gate |
+| General destructive operations | Recursive deletes of what nothing brings back, kills of every process or a coding agent, package publishes and container volume cleanup are gated on what the command line shows; other system commands (shutdown, `mkfs`, `dd` onto a device), interpreter deletes and commands in script files are not |
+| Solana rules | Off unless a kit file, a policy file or `SAFE_AI_SKILL_SOLANA` turns them on; without them a Solana CLI command gets no on-chain verdict, while key files, the wallet and MCP value moves stay protected |
 | Same-user attackers | Authentication and tripwires are tamper-evident controls, not isolation from unrestricted same-user/root processes |
 | Experimental hosts | Selected gate reuse, with the feature gaps in section 24; no parity claim |
 | Proposed features | No Lighthouse transaction assertions, Turnkey integration, `verify deps --online`, automatic dependency build/install approval workflow or complete dual-install repair command |
@@ -897,88 +1019,113 @@ Compared with 1.3.2, this version includes:
 8. Changed skill packs are re-pinned and listed at Off and Relaxed; from Medium, one approval can cover every changed pack without a HIGH finding.
 9. A gate that crashes or runs out of time asks, denies or blocks.
 
-These changes refine existing features. They do not introduce a new tier model, activate the Rugcheck/Squads helpers or eliminate the host and static-analysis boundaries described above. [Changelog][changelog]
+**From 1.3.6**
 
-[snapshot]: https://github.com/solanabr/safe-ai-skill/commit/449c339355bacdca3311ca717923ec050b3edd0e
-[architecture]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/ARCHITECTURE.md
-[cli]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/docs/cli.md
-[hooks]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/plugins/safe-ai-skill/hooks/hooks.json
-[main]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/main.rs
-[shim]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/plugins/safe-ai-skill/bin/safe-ai-skill
-[tiers]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/docs/tiers.md
-[tier-source]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/policy/tier.rs
-[ratchet]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/policy/ratchet.rs
-[bash-gate]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/bash.rs
-[wallet]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/wallet.rs
-[context]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/context.rs
-[spend]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/spend.rs
-[mcp]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/mcp.rs
-[mcpexec]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/mcpexec.rs
-[shellcmd]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/shellcmd.rs
-[credpaths]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/credpaths.rs
-[creddump]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/creddump.rs
-[credentials]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/policy/shared/credentials.list
-[secretpath]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/secretpath.rs
-[redact]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/redact.rs
-[env-values]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/env/values.rs
-[envread]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/envread.rs
-[promptguard]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/promptguard.rs
-[bip39]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/bip39.rs
-[env]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/env/mod.rs
-[env-schema]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/env/schema.rs
-[exfil]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/exfil.rs
-[secrets]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/secrets.rs
-[exfil-list]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/policy/shared/exfil-hosts.list
-[fetchexec]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/fetchexec.rs
-[encoded]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/encoded.rs
-[shell-parser]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/context/shell.rs
-[gitguard]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/gitguard.rs
-[keyfiles]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/keyfiles.rs
-[containers]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/containers.rs
-[tamper]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/tamper.rs
-[configchange]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/configchange.rs
-[permreq]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/gates/permreq.rs
-[confirm]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/confirm.rs
-[grants]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/grants.rs
-[relax]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/relax.rs
-[headless]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/headless.rs
-[rules]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/verify/rules/mod.rs
-[scanner]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/docs/scanner-coverage.md
-[verify-state]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/verify/state.rs
-[deps]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/verify/rules/deps/mod.rs
-[deppin]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/verify/deppin.rs
-[history]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/verify/history.rs
-[gitobj]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/verify/gitobj.rs
-[verify]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/verify/mod.rs
-[enforce]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/verify/enforce.rs
-[trust]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/verify/trust.rs
-[verify-check]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/verify/check.rs
-[provenance]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/verify/provenance.rs
-[osv]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/verify/osv.rs
-[registry]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/registry.rs
-[firewall]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/firewall/mod.rs
-[sandbox]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/sandbox.rs
-[doctor]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/doctor.rs
-[codex-doctor]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/adapt/codex_doctor.rs
-[notice]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/notice.rs
-[datadir]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/datadir.rs
-[statefile]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/statefile.rs
-[audit]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/audit.rs
-[report]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/report.rs
-[policy]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/plugins/safe-ai-skill/policy/default.policy.yaml
-[manifest]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/policy/shared/MANIFEST
-[lists]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/lists.rs
-[adapters]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/docs/adapters.md
-[codex-hooks]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/adapters/codex/hooks.json
-[opencode-plugin]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/adapters/opencode/safe-ai-skill.js
-[readme]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/README.md
-[installer]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/install.sh
-[localfs]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/localfs.rs
-[upgrading]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/docs/upgrading.md
-[migrate]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/src/migrate.rs
-[changelog]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/CHANGELOG.md
-[tests]: https://github.com/solanabr/safe-ai-skill/tree/449c339355bacdca3311ca717923ec050b3edd0e/crates/engine/tests
-[scripts]: https://github.com/solanabr/safe-ai-skill/tree/449c339355bacdca3311ca717923ec050b3edd0e/scripts
-[workflows]: https://github.com/solanabr/safe-ai-skill/tree/449c339355bacdca3311ca717923ec050b3edd0e/.github/workflows
-[releasing]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/docs/RELEASING.md
-[security]: https://github.com/solanabr/safe-ai-skill/blob/449c339355bacdca3311ca717923ec050b3edd0e/SECURITY.md
+1. The plugin turns on Claude Code's sandbox at every tier but Off and keeps it up: a block in the project's `.claude/settings.local.json` that follows the tier, is put back when settings go missing, and is guarded against being turned down behind the user's back. Relaxed gets a light sandbox that leaves most daily commands alone.
+2. The Solana rules are off unless a solana-ai-kit project, `solana: on` in a policy file or `SAFE_AI_SKILL_SOLANA` turns them on; the sandbox's Solana exceptions are data in an embedded `sandbox.list`, and Solana's mainnet RPC hosts are closed in the sandbox at every tier.
+3. Every refusal reaches the user once, also from a subagent, a background agent, a permission request, a settings change or a headless run, and so does what became of a blocked settings change.
+4. New gates: package publishes ask (denied from Medium), kills of every process or a coding agent and unrecoverable deletes are denied, shell and REPL histories are unreadable, writes to `~/.ssh` and the removal of every project's container volumes are denied.
+5. A `git config` or `git -c` key that runs a program is denied at every tier. Four refusals ask at Off and Relaxed instead: a line added to a shell startup file, `gh secret set` and `gh variable set`, a request to a quick tunnel, and `git gc --prune`.
+6. Claude is told when a command failed because of the sandbox.
+
+Most of these changes refine existing features. The sandbox is Claude Code's own, which the plugin now configures by itself. They do not introduce a new tier model, activate the Rugcheck/Squads helpers or eliminate the host and static-analysis boundaries described above. [Changelog][changelog]
+
+[snapshot]: https://github.com/solanabr/safe-ai-skill/commit/07f4aeca1a8c612bf5efe046059c18e8833c2d1b
+[fix-notices]: https://github.com/solanabr/safe-ai-skill/commit/26e61aba21c89aebc9a61af8a28865285be0e13a
+[fix-lock]: https://github.com/solanabr/safe-ai-skill/commit/19b0d8e1cf5bbebaa1a9c4bfc41d9298cd36c2bb
+[architecture]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/ARCHITECTURE.md
+[cli]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/docs/cli.md
+[hooks]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/plugins/safe-ai-skill/hooks/hooks.json
+[main]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/main.rs
+[shim]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/plugins/safe-ai-skill/bin/safe-ai-skill
+[tiers]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/docs/tiers.md
+[tier-source]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/policy/tier.rs
+[ratchet]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/policy/ratchet.rs
+[bash-gate]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/bash.rs
+[wallet]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/wallet.rs
+[context]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/context.rs
+[solana-switch]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/policy/solana.rs
+[tamper-fix]: https://github.com/solanabr/safe-ai-skill/blob/26e61aba21c89aebc9a61af8a28865285be0e13a/crates/engine/src/gates/tamper.rs
+[spend]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/spend.rs
+[mcp]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/mcp.rs
+[mcpexec]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/mcpexec.rs
+[shellcmd]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/shellcmd.rs
+[credpaths]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/credpaths.rs
+[creddump]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/creddump.rs
+[credentials]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/policy/shared/credentials.list
+[secretpath]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/secretpath.rs
+[history-gate]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/history.rs
+[redact]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/redact.rs
+[env-values]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/env/values.rs
+[envread]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/envread.rs
+[promptguard]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/promptguard.rs
+[bip39]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/bip39.rs
+[env]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/env/mod.rs
+[env-schema]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/env/schema.rs
+[exfil]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/exfil.rs
+[secrets]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/secrets.rs
+[exfil-list]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/policy/shared/exfil-hosts.list
+[publish]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/publish.rs
+[fetchexec]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/fetchexec.rs
+[encoded]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/encoded.rs
+[shell-parser]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/context/shell.rs
+[gitguard]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/gitguard.rs
+[keyfiles]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/keyfiles.rs
+[containers]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/containers.rs
+[volumes]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/volumes.rs
+[wipe]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/wipe.rs
+[kill]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/kill.rs
+[tamper]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/tamper.rs
+[sshdir]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/sshdir.rs
+[fw-guard]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/firewall/guard.rs
+[configchange]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/configchange.rs
+[refusals]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/refusals.rs
+[told]: https://github.com/solanabr/safe-ai-skill/blob/26e61aba21c89aebc9a61af8a28865285be0e13a/crates/engine/src/told.rs
+[permreq]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/gates/permreq.rs
+[confirm]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/confirm.rs
+[grants]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/grants.rs
+[relax]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/relax.rs
+[headless]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/headless.rs
+[rules]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/verify/rules/mod.rs
+[scanner]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/docs/scanner-coverage.md
+[verify-state]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/verify/state.rs
+[deps]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/verify/rules/deps/mod.rs
+[deppin]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/verify/deppin.rs
+[history]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/verify/history.rs
+[gitobj]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/verify/gitobj.rs
+[verify]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/verify/mod.rs
+[enforce]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/verify/enforce.rs
+[trust]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/verify/trust.rs
+[verify-check]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/verify/check.rs
+[provenance]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/verify/provenance.rs
+[osv]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/verify/osv.rs
+[registry]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/registry.rs
+[firewall]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/firewall/mod.rs
+[fw-sync]: https://github.com/solanabr/safe-ai-skill/blob/26e61aba21c89aebc9a61af8a28865285be0e13a/crates/engine/src/firewall/sync.rs
+[fw-list]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/policy/builtin-solana/sandbox.list
+[sandbox]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/sandbox.rs
+[sb-failure]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/sandbox/failure.rs
+[doctor]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/doctor.rs
+[codex-doctor]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/adapt/codex_doctor.rs
+[notice]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/notice.rs
+[datadir]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/datadir.rs
+[statefile]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/statefile.rs
+[audit]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/audit.rs
+[report]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/report.rs
+[policy]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/plugins/safe-ai-skill/policy/default.policy.yaml
+[manifest]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/policy/shared/MANIFEST
+[lists]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/lists.rs
+[adapters]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/docs/adapters.md
+[codex-hooks]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/adapters/codex/hooks.json
+[opencode-plugin]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/adapters/opencode/safe-ai-skill.js
+[readme]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/README.md
+[installer]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/install.sh
+[localfs]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/localfs.rs
+[upgrading]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/docs/upgrading.md
+[migrate]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/src/migrate.rs
+[changelog]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/CHANGELOG.md
+[tests]: https://github.com/solanabr/safe-ai-skill/tree/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/crates/engine/tests
+[scripts]: https://github.com/solanabr/safe-ai-skill/tree/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/scripts
+[workflows]: https://github.com/solanabr/safe-ai-skill/tree/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/.github/workflows
+[releasing]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/docs/RELEASING.md
+[security]: https://github.com/solanabr/safe-ai-skill/blob/07f4aeca1a8c612bf5efe046059c18e8833c2d1b/SECURITY.md
