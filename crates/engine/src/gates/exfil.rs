@@ -14,7 +14,8 @@
 //!   crate, which is not a dependency: a host still non-ASCII after folding is compared as is
 //!   (every listed host is ASCII, so a homoglyph names a different domain anyway).
 //! - **Verdicts.** A listed host denies; a GET from a paste or file-drop host ([`PASTE_HOSTS`])
-//!   asks, since the request carries no body. Secret-shaped data ([`crate::redact`] detectors,
+//!   asks, since the request carries no body, and so does any request to an ngrok or Cloudflare
+//!   quick tunnel below Medium ([`TUNNEL_HOSTS`]), where developers serve their own work. Secret-shaped data ([`crate::redact`] detectors,
 //!   also after base64, hex or percent decoding, at most [`MAX_DECODE_DEPTH`] levels and
 //!   [`MAX_DECODE_BYTES`]) in the URL or body to a host off [`DEV_HOSTS`] denies, and so does a
 //!   seed phrase whose checksum holds (a published test phrase passes) or a Solana keypair, also
@@ -82,6 +83,20 @@ const PASTE_HOSTS: &[&str] = &[
     "transfer.sh",
     "uguu.se",
     "x0.at",
+];
+
+/// Tunnel hosts on the shared list where a developer serves their own work (ngrok, Cloudflare
+/// quick tunnels): below Medium a request to one asks instead of being denied, unless the user
+/// lists the host in `secrets.exfil_hosts_extra`.
+const TUNNEL_HOSTS: &[&str] = &[
+    "*.ngrok-free.app",
+    "*.ngrok.app",
+    "*.ngrok.io",
+    "*.trycloudflare.com",
+    "ngrok-free.app",
+    "ngrok.app",
+    "ngrok.io",
+    "trycloudflare.com",
 ];
 
 /// Developer services where encoded payloads are routine (registries, code hosts, Solana docs
@@ -484,6 +499,7 @@ fn judge(request: &Request, policy: &Policy, tier: Tier, budget: &mut usize) -> 
             .collect()
     };
     let mut held: Option<Verdict> = None;
+    let mut tunnel: Option<Verdict> = None;
     for dest in &request.dests {
         let hit = listed
             .iter()
@@ -509,6 +525,18 @@ fn judge(request: &Request, policy: &Policy, tier: Tier, budget: &mut usize) -> 
             }
             continue;
         }
+        let listed_by_user = extra.iter().any(|p| host_matches(&dest.host, p));
+        if tier < Tier::Medium && !listed_by_user && TUNNEL_HOSTS.contains(&pattern) {
+            tunnel.get_or_insert_with(|| {
+                Verdict::Ask(format!(
+                    "safe-ai-skill exfil tripwire: this request goes to `{}`, an ngrok or \
+                     Cloudflare tunnel that anyone can open, so what it sends leaves the machine; \
+                     approve only if it is the user's own tunnel.",
+                    dest.host
+                ))
+            });
+            continue;
+        }
         return Some(Verdict::Deny(format!(
             "safe-ai-skill blocks network calls to `{}`, a known exfiltration, tunnel or paste \
              host; use a different endpoint.",
@@ -516,7 +544,7 @@ fn judge(request: &Request, policy: &Policy, tier: Tier, budget: &mut usize) -> 
         )));
     }
     if request.listed_only {
-        return None;
+        return tunnel;
     }
     let outside: Vec<&Dest> = request
         .dests
@@ -524,7 +552,7 @@ fn judge(request: &Request, policy: &Policy, tier: Tier, budget: &mut usize) -> 
         .filter(|d| !is_dev_host(&d.host))
         .collect();
     let Some(first) = outside.first() else {
-        return held;
+        return held.or(tunnel);
     };
     let host = first.host.clone();
     let mut level = Level::None;
@@ -564,7 +592,7 @@ fn judge(request: &Request, policy: &Policy, tier: Tier, budget: &mut usize) -> 
              user asked for it."
         )));
     }
-    held
+    held.or(tunnel)
 }
 
 fn strictest(verdicts: impl IntoIterator<Item = Option<Verdict>>) -> Option<Verdict> {

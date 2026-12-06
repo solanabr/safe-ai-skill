@@ -61,6 +61,8 @@ pub struct HookInput {
     pub error: Option<String>,
     /// The subagent whose hook this is, `None` in the main conversation.
     pub agent_id: Option<String>,
+    /// The tool call (PreToolUse, PostToolUse): the hooks of one call share it.
+    pub tool_use_id: Option<String>,
 }
 
 impl HookInput {
@@ -198,6 +200,27 @@ pub fn render_pretooluse_for(d: &Decision, client: crate::adapt::Client) -> Opti
 /// Emit a PreToolUse permission decision to stdout and flush; a `Defer` writes nothing.
 pub fn emit_pretooluse(d: &Decision) -> std::io::Result<()> {
     write_opinion(render_pretooluse(d))
+}
+
+/// [`render_pretooluse_for`] with `told` for the person (`systemMessage`) beside a deny. Claude
+/// Code shows that message in the main conversation; Codex rejects an output with a field it
+/// does not know, so no other client gets one.
+pub fn render_pretooluse_told(
+    d: &Decision,
+    client: crate::adapt::Client,
+    told: Option<String>,
+) -> Option<Value> {
+    let mut out = render_pretooluse_for(d, client)?;
+    let deny = out["hookSpecificOutput"]["permissionDecision"] == "deny";
+    if let Some(told) = told.filter(|_| deny && client == crate::adapt::Client::ClaudeCode) {
+        out["systemMessage"] = Value::String(told);
+    }
+    Some(out)
+}
+
+/// Emit a PreToolUse decision with a message for the person ([`render_pretooluse_told`]).
+pub fn emit_pretooluse_told(d: &Decision, told: Option<String>) -> std::io::Result<()> {
+    write_opinion(render_pretooluse_told(d, crate::adapt::current(), told))
 }
 
 /// Build a PreToolUse input rewrite with no permission decision (no I/O):
@@ -435,6 +458,38 @@ mod tests {
         let inner = &v["hookSpecificOutput"];
         assert_eq!(inner["permissionDecision"], "deny");
         assert_eq!(inner["permissionDecisionReason"], "secret read");
+    }
+
+    #[test]
+    fn the_person_is_told_of_a_deny_under_claude_code_only() {
+        use crate::adapt::Client;
+        let deny = Decision::Deny {
+            reason: "secret read".into(),
+        };
+        let told = || Some("safe-ai-skill refused x.".to_string());
+        let v = render_pretooluse_told(&deny, Client::ClaudeCode, told()).expect("deny renders");
+        assert_eq!(v["systemMessage"], "safe-ai-skill refused x.");
+        assert_eq!(
+            v["hookSpecificOutput"]["permissionDecisionReason"],
+            "secret read"
+        );
+        // Codex rejects an output with a field it does not know; opencode reads the reason.
+        for client in [Client::Codex, Client::OpenCode] {
+            let v = render_pretooluse_told(&deny, client, told()).expect("deny renders");
+            assert!(v.get("systemMessage").is_none(), "{client:?}: {v}");
+        }
+        // Nothing is said beside a call that runs or asks.
+        let ask = Decision::Ask { reason: "r".into() };
+        let v = render_pretooluse_told(&ask, Client::ClaudeCode, told()).expect("ask renders");
+        assert!(v.get("systemMessage").is_none(), "{v}");
+        assert_eq!(
+            render_pretooluse_told(&Decision::Defer, Client::ClaudeCode, told()),
+            None
+        );
+        assert_eq!(
+            render_pretooluse_told(&deny, Client::ClaudeCode, None),
+            render_pretooluse(&deny)
+        );
     }
 
     #[test]

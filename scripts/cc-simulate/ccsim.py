@@ -300,6 +300,8 @@ class Sim:
             "SHELL": "/bin/bash",
             "CLAUDECODE": "1",
             "CLAUDE_CODE_ENTRYPOINT": "sdk-cli" if self.headless else "cli",
+            # The checks were written with the Solana rules on (a session's own environment).
+            "SAFE_AI_SKILL_SOLANA": "on",
         }
         if self.trust_override:
             env["SAFE_AI_SKILL_TEST_TRUST_DATA_DIR"] = "1"

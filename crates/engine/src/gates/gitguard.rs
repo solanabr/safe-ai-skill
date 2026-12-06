@@ -8,18 +8,21 @@
 //! |---|---|---|---|---|
 //! | E5 | force push (`--force*`, `-f` clusters, `+refspec`, not `--dry-run`), `gh pr merge` | – | ask | deny |
 //! | E6 | `rebase` (not `--abort/--continue/…`), `filter-branch/-repo`, `commit --amend`, `stash drop/clear`, `branch/tag -d`, `branch -D/-f` | – | – | ask |
-//! | E8 | `reflog expire/delete/drop`, `prune`, `gc --prune*`, `push --mirror` | deny | deny | deny |
+//! | E8 | `reflog expire/delete/drop`, `prune`, `push --mirror` | deny | deny | deny |
+//! | E8 | `gc --prune*` | ask | deny | deny |
 //! | E8 | a discard over the whole tree: `clean` (not `-n`/`--dry-run`, `-X` or one limited to build-output dirs; `-X` when it removes an env file or key, [`loses_keys`]), `restore` or `checkout --` of `.` or of a path not below the root, `checkout -f`, `switch -f`/`--discard-changes`, `reset --ha*`/`--merge`/`--keep` | ask, in CI no opinion | deny | deny |
 //! | E8 | `restore <paths>`, `checkout [<rev>] -- <paths>`, every path below the root | – | deny | deny |
 //! | E10 | `git --config-env`, `git --exec-path=<dir>`, `GIT_CONFIG_COUNT/KEY_n/VALUE_n`, `GIT_CONFIG_PARAMETERS`, `GIT_EXEC_PATH` | deny | deny | deny |
 //! | E11 | `GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_PROXY_COMMAND`, `GIT_EXTERNAL_DIFF`, `GIT_ASKPASS` | – | – | ask |
 //! | E12 | `--receive-pack`/`--exec` on push, `--upload-pack` on pull/fetch/clone/ls-remote (+ `clone -u`, `archive --exec`) | deny | deny | deny |
-//! | E13 | `gh secret set`, `gh variable set`, `gh api` writes to secrets/variables | deny | deny | deny |
+//! | E13 | `gh secret set`, `gh variable set` | ask | deny | deny |
+//! | E13 | `gh api` writes to secrets/variables | deny | deny | deny |
 //! | E14 | `gh api` writes to workflow dispatches, deployments, environments | ask | deny | deny |
 //! | E15 | `gh api` (any other), unless it plainly only reads | – | deny | deny |
 //! | E15 | `gh api` that plainly only reads: `GET`, or a GraphQL query spelled out, from the usual host | – | – | deny |
 //! | E15 | `gh repo delete`, `gh issue delete`, `gh alias`, `gh api -X DELETE repos/O/R` | deny | deny | deny |
-//! | E7 | `git config` / `git -c` / `git clone -c` keys that run a program, a template directory (`init.templateDir`, `--template`, `GIT_TEMPLATE_DIR`), `config --edit` ([`decide_git_config_risk`]) | ask | deny | deny |
+//! | E7 | `git config` / `git -c` / `git clone -c` keys that name a program git runs (`core.hooksPath`, `core.sshCommand`, a `!` alias, …), a template directory (`init.templateDir`, `--template`, `GIT_TEMPLATE_DIR`), `config --edit`, a `--rename-section` onto their sections ([`decide_git_config_risk`]) | deny | deny | deny |
+//! | E7 | `git config` / `git -c` of an `alias.*` that names a git command, or a `credential.helper` that names an installed helper | ask | deny | deny |
 //!
 //! Positions are read from [`shell::parse`], so a commit message or an issue body naming any of
 //! these is data. Strings git itself runs as shell code (`git submodule foreach CMD`, `git
@@ -37,6 +40,7 @@ use crate::context::shell::{self, base_name, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
 use crate::gates::keyfiles::clean::{loses_keys, Clean};
+use crate::gates::shellcmd;
 use crate::headless::{self, Unattended};
 use crate::policy::tier::{Tier, TierContext};
 use crate::policy::Policy;
@@ -89,17 +93,19 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
 }
 
 /// E7 alignment: a `git config` write (or a one-shot `git -c key=value`, or a `git clone -c
-/// key=value`, which writes the new clone's config) of a key that makes git run a program is
-/// denied from Medium up and asked at Relaxed and Off. Keys: the kit's
-/// `GITEXEC` set (`alias.*`, `core.pager`, `core.editor`, `core.hooksPath`, `sequence.editor`,
-/// `credential.helper`, `diff.external`, any value, plus `git config --edit` and a
-/// `--rename-section` onto one of their sections), the viewer and browser commands `git help`
-/// runs (`man.viewer`, `man.<tool>.cmd|path`, `web.browser`, `browser.<tool>.cmd|path`), and the
-/// tamper gate's wider set (fsmonitor, sshCommand, gpg programs, filter and merge drivers,
-/// include paths, …), and a template directory (`init.templateDir`, `git clone` or `git init
-/// --template`), whose hooks git installs in the new repository. A one-shot `-c
-/// core.hooksPath=/dev/null`, a `core.fsmonitor` git reads as a boolean and an empty template
-/// directory name no program and pass.
+/// key=value`, which writes the new clone's config) of a key that makes git run something. A key
+/// whose value names a program is denied at every tier: the tamper gate's set (`core.hooksPath`,
+/// `core.sshCommand`, an `alias.*` starting with `!`, fsmonitor, gpg programs, filter and merge
+/// drivers, include paths, …), the program keys of the kit's `GITEXEC` set (`core.pager`,
+/// `core.editor`, `sequence.editor`, `diff.external`), the viewer and browser commands `git help`
+/// runs (`man.viewer`, `man.<tool>.cmd|path`, `web.browser`, `browser.<tool>.cmd|path`), a
+/// template directory (`init.templateDir`, `git clone` or `git init --template`), whose hooks git
+/// installs in the new repository, and `git config --edit` or a `--rename-section` onto a
+/// `GITEXEC` section, whose values the command line does not show. The rest of `GITEXEC`, an
+/// `alias.*` that names a git command and a `credential.helper` that names an installed helper, is
+/// denied from Medium up and asked at Relaxed and Off. A one-shot `-c core.hooksPath=/dev/null`, a
+/// `core.fsmonitor` git reads as a boolean and an empty template directory name no program and
+/// pass.
 pub fn decide_git_config_risk(command: &str, tier: Tier) -> Option<Verdict> {
     if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
         return None;
@@ -214,7 +220,7 @@ fn scan(text: &str, tier: Tier, depth: usize, mode: Mode, out: &mut Vec<Finding>
     // wrapper option the parser misreads can swallow the program word itself.
     let mut peeled: Vec<SimpleCommand> = Vec::new();
     for cmd in &parsed.commands {
-        if !matches!(cmd.program().as_str(), "git" | "gh") {
+        if !is_git(&cmd.program()) {
             peeled.extend(peel(&cmd.words));
         }
     }
@@ -231,7 +237,7 @@ fn scan(text: &str, tier: Tier, depth: usize, mode: Mode, out: &mut Vec<Finding>
             .collect();
         if words
             .first()
-            .is_some_and(|w| RUNNERS.contains(&base_name(&w.text).as_str()))
+            .is_some_and(|w| shellcmd::is_runner(&base_name(&w.text)))
         {
             peeled.extend(peel(&words));
         }
@@ -239,6 +245,21 @@ fn scan(text: &str, tier: Tier, depth: usize, mode: Mode, out: &mut Vec<Finding>
     for cmd in parsed.commands.iter().chain(&peeled) {
         judge(cmd, tier, depth, mode, out);
     }
+}
+
+fn is_git(program: &str) -> bool {
+    matches!(program, "git" | "gh")
+}
+
+/// The git or gh command a chain of runners runs ([`shellcmd::peel`]).
+fn peel(words: &[Word]) -> Option<SimpleCommand> {
+    let at = shellcmd::peel(words, is_git)?;
+    Some(SimpleCommand {
+        words: words[at..].to_vec(),
+        indirect: true,
+        writes_file: false,
+        canonical: false,
+    })
 }
 
 /// Judge one simple command whose program may be git or gh.
@@ -251,18 +272,17 @@ fn judge(cmd: &SimpleCommand, tier: Tier, depth: usize, mode: Mode, out: &mut Ve
             if mode == Mode::All {
                 git_findings(&walk, tier, out);
             }
-            if let Some(why) = config_risk(&walk) {
-                out.push(if tier >= Tier::Medium {
-                    Finding::Deny(format!(
-                        "safe-ai-skill git guard: this {why}; the {} tier denies it, so ask the user to \
-                         set the key themselves.",
-                        tier.label()
-                    ))
-                } else {
-                    Finding::Ask(format!(
-                        "safe-ai-skill git guard: this {why}; confirm the key and the program \
-                         before approving."
-                    ))
+            if let Some((runs, why)) = config_risk(&walk) {
+                out.push(match runs {
+                    Runs::Program => {
+                        deny_every_tier(&why, "ask the user to set the key themselves")
+                    }
+                    Runs::Helper => ask_below_medium(
+                        "git guard",
+                        &why,
+                        "confirm the key and what it runs before approving",
+                        tier,
+                    ),
                 });
             }
         }
@@ -272,113 +292,6 @@ fn judge(cmd: &SimpleCommand, tier: Tier, depth: usize, mode: Mode, out: &mut Ve
     for code in git_code_strings(cmd) {
         scan(&code, tier, depth + 1, mode, out);
     }
-}
-
-/// Prefix programs that run the rest of their argv as a command.
-const RUNNERS: &[&str] = &[
-    "env",
-    "sudo",
-    "doas",
-    "nice",
-    "nohup",
-    "time",
-    "timeout",
-    "stdbuf",
-    "ionice",
-    "chrt",
-    "taskset",
-    "numactl",
-    "arch",
-    "xargs",
-    "setsid",
-    "unbuffer",
-    "chronic",
-    "caffeinate",
-    "command",
-    "builtin",
-    "exec",
-    "noglob",
-    "nocorrect",
-    "watch",
-    "flock",
-    "chroot",
-    "prlimit",
-    "cpulimit",
-    "trickle",
-    "nsenter",
-    "unshare",
-    "runuser",
-    "pkexec",
-    "sg",
-    "faketime",
-    "firejail",
-    "systemd-run",
-    "proxychains",
-    "proxychains4",
-    "torsocks",
-    "tsocks",
-    "strace",
-    "ltrace",
-    "valgrind",
-    "catchsegv",
-    "rlwrap",
-    "xvfb-run",
-    "dbus-run-session",
-    "ssh-agent",
-];
-
-/// Prefix programs whose first positional is not the command (`chroot DIR cmd`, `flock FILE cmd`).
-const POSITIONAL_RUNNERS: &[&str] = &["chroot", "flock", "sg", "runuser", "timeout", "taskset"];
-
-/// The git or gh command a chain of [`RUNNERS`] runs, if `words` is one: every word before it
-/// is a runner, an option, an option's value, a number or mask (`5`, `0x1`), an assignment or a
-/// runner's positional operand. `None` when a word in between is another program.
-fn peel(words: &[Word]) -> Option<SimpleCommand> {
-    let first = base_name(&words.first()?.text);
-    let leftover = |t: &str| t.starts_with('-') || is_number(t);
-    if !RUNNERS.contains(&first.as_str()) && !leftover(&words[0].text) {
-        return None;
-    }
-    let mut prev_runner = Some(first);
-    let mut prev_option = false;
-    for (i, w) in words.iter().enumerate().skip(1) {
-        let t = w.text.as_str();
-        let base = base_name(t);
-        if matches!(base.as_str(), "git" | "gh") {
-            return Some(SimpleCommand {
-                words: words[i..].to_vec(),
-                indirect: true,
-                writes_file: false,
-                canonical: false,
-            });
-        }
-        let positional = prev_runner
-            .as_deref()
-            .is_some_and(|r| POSITIONAL_RUNNERS.contains(&r));
-        let assignment = t.split_once('=').is_some_and(|(n, _)| {
-            !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        });
-        let runner = RUNNERS.contains(&base.as_str());
-        if !(t.starts_with('-')
-            || is_number(t)
-            || assignment
-            || runner
-            || prev_option
-            || positional)
-        {
-            return None;
-        }
-        prev_option = t.starts_with('-') && !t.contains('=');
-        prev_runner = runner.then_some(base);
-    }
-    None
-}
-
-/// A count, priority, duration or CPU mask: `5`, `0x1`, `1.5s`, `0-3,7`.
-fn is_number(t: &str) -> bool {
-    t.starts_with(|c: char| c.is_ascii_digit())
-        && t.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ',' | '-' | ':'))
 }
 
 // ---- git ---------------------------------------------------------------------------------
@@ -469,6 +382,18 @@ fn deny_every_tier(what: &str, fix: &str) -> Finding {
     Finding::Deny(format!(
         "safe-ai-skill git guard: this {what}, which is denied at every tier; {fix}."
     ))
+}
+
+/// The `guard`'s ask below Medium, with `check` for the user; from Medium a deny.
+fn ask_below_medium(guard: &str, what: &str, check: &str, tier: Tier) -> Finding {
+    if tier >= Tier::Medium {
+        return Finding::Deny(format!(
+            "safe-ai-skill {guard}: this {what}, which the {} tier denies; if the user wants it, \
+             they run it themselves.",
+            tier.label()
+        ));
+    }
+    Finding::Ask(format!("safe-ai-skill {guard}: this {what}; {check}."))
 }
 
 /// The ladder for remote rewrites (E5): silent at Relaxed, ask at Medium, deny at High.
@@ -718,10 +643,12 @@ fn git_findings(walk: &GitWalk<'_>, tier: Tier, out: &mut Vec<Finding>) {
              recovered from",
             FIX_RUN,
         )),
-        "gc" if any(&|t| t.starts_with("--prune")) => out.push(deny_every_tier(
+        "gc" if any(&|t| t.starts_with("--prune")) => out.push(ask_below_medium(
+            "git guard",
             "runs git gc --prune, deleting the unreachable objects a dropped stash or branch is \
              recovered from",
-            FIX_RUN,
+            "confirm that nothing needs recovering before approving",
+            tier,
         )),
         "reflog" if matches!(first, Some("expire" | "delete" | "drop")) => {
             out.push(deny_every_tier(
@@ -917,36 +844,78 @@ fn shell_quote(text: &str) -> String {
 
 // ---- git config keys (E7) ------------------------------------------------------------------
 
-/// Why a git invocation's config write or `-c` makes git run a program, if it does.
-fn config_risk(walk: &GitWalk<'_>) -> Option<String> {
+/// What a git config key makes git run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Runs {
+    /// A program its value names, or may name: `--edit` and a section renamed onto a `GITEXEC`
+    /// one set keys the command line does not show.
+    Program,
+    /// A git command under another name (an alias without `!`) or an installed credential
+    /// helper (`store`, `osxkeychain`): the `GITEXEC` keys whose value names no program.
+    Helper,
+}
+
+impl Runs {
+    /// How a reason describes a key of this kind.
+    fn what(self) -> &'static str {
+        match self {
+            Runs::Program => "a key that names a program git runs",
+            Runs::Helper => "a key whose value git runs as a git command or a credential helper",
+        }
+    }
+}
+
+/// What a git invocation's config write or `-c` makes git run, and why, if anything. A key that
+/// names a program outranks one that does not.
+fn config_risk(walk: &GitWalk<'_>) -> Option<(Runs, String)> {
+    let mut found: Vec<(Runs, String)> = Vec::new();
     for kv in &walk.dash_c {
         if let Some((key, value)) = kv.split_once('=') {
             if hooks_off_once(key, value) {
                 continue;
             }
-            if exec_key(key, value) {
-                return Some(format!(
-                    "runs git with -c {}, a key that names a program git runs",
-                    key.to_ascii_lowercase()
+            if let Some(runs) = exec_key(key, value) {
+                found.push((
+                    runs,
+                    format!(
+                        "runs git with -c {}, {}",
+                        key.to_ascii_lowercase(),
+                        runs.what()
+                    ),
                 ));
             }
         }
     }
+    found.extend(config_write(walk));
+    found.into_iter().min_by_key(|(runs, _)| *runs)
+}
+
+/// What a `git config` write, or a `git clone` or `git init` that writes the new repository's
+/// config or copies a template directory, makes git run, and why, if anything.
+fn config_write(walk: &GitWalk<'_>) -> Option<(Runs, String)> {
     if let Some(sub) = walk.sub.filter(|s| matches!(*s, "clone" | "init")) {
         if has_template(walk.rest) {
-            return Some(format!(
-                "runs git {sub} --template, whose hooks git installs in the new repository"
+            return Some((
+                Runs::Program,
+                format!(
+                    "runs git {sub} --template, whose hooks git installs in the new repository"
+                ),
             ));
         }
     }
     if walk.sub == Some("clone") {
         return clone_configs(walk.rest)
             .into_iter()
-            .find(|(key, value)| exec_key(key, value))
-            .map(|(key, _)| {
-                format!(
-                    "writes git config {} into the new clone, a key that names a program git runs",
-                    key.to_ascii_lowercase()
+            .filter_map(|(key, value)| Some((exec_key(key, value)?, key)))
+            .min_by_key(|(runs, _)| *runs)
+            .map(|(runs, key)| {
+                (
+                    runs,
+                    format!(
+                        "writes git config {} into the new clone, {}",
+                        key.to_ascii_lowercase(),
+                        runs.what()
+                    ),
                 )
             });
     }
@@ -1015,12 +984,20 @@ fn config_risk(walk: &GitWalk<'_>) -> Option<String> {
         }
     }
     match mode {
-        M::Edit => Some("runs git config --edit, which opens an editor on the git config".into()),
+        M::Edit => Some((
+            Runs::Program,
+            "runs git config --edit, an editor on the git config".into(),
+        )),
         M::Rename => {
             let to = ops.get(j + 1)?;
             let section = to.split('.').next().unwrap_or("").to_ascii_lowercase();
             EXEC_SECTIONS.contains(&section.as_str()).then(|| {
-                format!("renames a git config section onto {to}, where its keys would run programs")
+                (
+                    Runs::Program,
+                    format!(
+                        "renames a git config section onto {to}, where its keys would run programs"
+                    ),
+                )
             })
         }
         M::Plain | M::Write => {
@@ -1031,10 +1008,14 @@ fn config_risk(walk: &GitWalk<'_>) -> Option<String> {
                 None if mode == M::Plain => return None,
                 None => "",
             };
-            exec_key(key, value).then(|| {
-                format!(
-                    "writes git config {}, a key that names a program git runs",
-                    key.to_ascii_lowercase()
+            exec_key(key, value).map(|runs| {
+                (
+                    runs,
+                    format!(
+                        "writes git config {}, {}",
+                        key.to_ascii_lowercase(),
+                        runs.what()
+                    ),
                 )
             })
         }
@@ -1127,14 +1108,16 @@ fn has_template(rest: &[Word]) -> bool {
 /// The sections of the kit's `GITEXEC` keys and of `init.templateDir`, for `--rename-section`.
 const EXEC_SECTIONS: &[&str] = &["alias", "core", "sequence", "credential", "diff", "init"];
 
-/// Whether git key `key` set to `value` names a program git runs: the kit's `GITEXEC` set (any
-/// value), the tamper gate's set or a template directory (`init.templateDir`, not empty), whose
-/// hooks git clone and git init install; but for a value that names no program
-/// ([`names_no_program`]).
-fn exec_key(key: &str, value: &str) -> bool {
+/// What git key `key` set to `value` makes git run: [`Runs::Program`] for the tamper gate's set,
+/// the program keys of the kit's `GITEXEC` set, the viewer and browser commands and a template
+/// directory (`init.templateDir`, not empty), whose hooks git clone and git init install, and
+/// [`Runs::Helper`] for the rest of `GITEXEC` (`alias.*` and `credential.helper`, any value).
+/// `None` for a key that runs nothing, for a known editor or pager, and for a value that names no
+/// program ([`names_no_program`]).
+fn exec_key(key: &str, value: &str) -> Option<Runs> {
     let k = key.to_ascii_lowercase();
     if names_no_program(&k, value) {
-        return false;
+        return None;
     }
     let first = k.split('.').next().unwrap_or("");
     let last = k.rsplit('.').next().unwrap_or("");
@@ -1143,22 +1126,27 @@ fn exec_key(key: &str, value: &str) -> bool {
         ("core", "pager" | "editor") | ("sequence", "editor")
     ) || first == "pager";
     if tool_key && crate::gates::tamper::is_known_editor_or_pager(value) {
-        return false;
+        return None;
     }
-    let kit = k.contains('.')
-        && (first == "alias"
-            || matches!(
-                (first, last),
-                ("core", "pager" | "editor" | "hookspath")
-                    | ("sequence", "editor")
-                    | ("credential", "helper")
-                    | ("diff", "external")
-                    | ("man", "viewer" | "cmd" | "path")
-                    | ("web", "browser")
-                    | ("browser", "cmd" | "path")
-            ));
-    kit || (k == "init.templatedir" && !value.is_empty())
-        || crate::gates::tamper::risky_git_key(&k, value)
+    let dotted = k.contains('.');
+    let program = dotted
+        && matches!(
+            (first, last),
+            ("core", "pager" | "editor" | "hookspath")
+                | ("sequence", "editor")
+                | ("diff", "external")
+                | ("man", "viewer" | "cmd" | "path")
+                | ("web", "browser")
+                | ("browser", "cmd" | "path")
+        );
+    let template = k == "init.templatedir" && !value.is_empty();
+    if program || template || crate::gates::tamper::risky_git_key(&k, value) {
+        Some(Runs::Program)
+    } else if dotted && (first == "alias" || (first, last) == ("credential", "helper")) {
+        Some(Runs::Helper)
+    } else {
+        None
+    }
 }
 
 /// Whether git key `key` (lowercase) set to `value` names no program, though the key can: a
@@ -1199,9 +1187,11 @@ fn gh_findings(cmd: &SimpleCommand, tier: Tier, out: &mut Vec<Finding>) {
             "defines or runs a gh alias, which expands inside gh where no gate sees it",
             "the user manages gh aliases themselves",
         )),
-        (Some(s @ ("secret" | "variable")), Some("set")) => out.push(gh_deny(
+        (Some(s @ ("secret" | "variable")), Some("set")) => out.push(ask_below_medium(
+            "gh guard",
             &format!("stores a CI {s} that every later workflow run reads"),
-            "if the user wants the value set, they set it themselves",
+            "confirm the name, the repository and where the value comes from before approving",
+            tier,
         )),
         (Some(s @ ("repo" | "issue")), Some("delete")) => out.push(gh_deny(
             &format!("deletes a GitHub {s}, which GitHub cannot undo"),
@@ -1924,20 +1914,11 @@ fn env_scan(text: &str, tier: Tier, depth: usize, out: &mut Vec<Finding>) {
         }
     }
     if template {
-        let what = "sets GIT_TEMPLATE_DIR, a template directory whose hooks git clone and git \
-                    init install in the new repository";
-        out.push(if tier >= Tier::Medium {
-            Finding::Deny(format!(
-                "safe-ai-skill git guard: this {what}; the {} tier denies it, so ask the user to \
-                 set it themselves.",
-                tier.label()
-            ))
-        } else {
-            Finding::Ask(format!(
-                "safe-ai-skill git guard: this {what}; confirm the directory and its hooks before \
-                 approving."
-            ))
-        });
+        out.push(deny_every_tier(
+            "sets GIT_TEMPLATE_DIR, a template directory whose hooks git clone and git init \
+             install in the new repository",
+            "if the user needs it set, they set it themselves",
+        ));
     }
     for code in codes {
         env_scan(&code, tier, depth + 1, out);
@@ -2022,7 +2003,6 @@ mod tests {
         for cmd in [
             "git reflog expire --all",
             "git prune",
-            "git gc --prune=now",
             "git push --mirror",
             "git fetch --upload-pack=/tmp/x.sh .",
             "git push --receive-pack=/tmp/x origin",
@@ -2033,8 +2013,6 @@ mod tests {
             "export GIT_CONFIG_PARAMETERS=\"'core.pager=x'\"; git log",
             "env -u X GIT_EXEC_PATH=/tmp git status",
             "sh -c 'GIT_CONFIG_COUNT=1 git log'",
-            "gh secret set TOKEN < t",
-            "gh variable set X --body y",
             "gh repo delete o/r --yes",
             "gh issue delete 4",
             "gh alias set co 'pr checkout'",
@@ -2046,6 +2024,27 @@ mod tests {
         row("git gc --no-prune", ["-", "-", "-", "-"]);
         row("git reflog show", ["-", "-", "-", "-"]);
         row("git --exec-path", ["-", "-", "-", "-"]);
+    }
+
+    #[test]
+    fn ci_values_and_a_gc_prune_ask_below_medium() {
+        for cmd in [
+            "git gc --prune=now",
+            "git gc --aggressive --prune",
+            "git -C app gc --prune=now --quiet",
+            "gh secret set TOKEN < t",
+            "gh secret set API_KEY --env prod --body x",
+            "gh variable set X --body y",
+            "gh variable set X -R o/r --body y",
+        ] {
+            row(cmd, ["A", "A", "D", "D"]);
+        }
+        // The same values through the API, and the other unrecoverable git, stay denied.
+        row(
+            "gh api -X PUT repos/o/r/actions/variables/X -f value=y",
+            ["D", "D", "D", "D"],
+        );
+        row("git gc --prune=now && git prune", ["D", "D", "D", "D"]);
     }
 
     #[test]
@@ -2279,16 +2278,33 @@ mod tests {
     }
 
     #[test]
-    fn config_risk_denies_from_medium() {
+    fn config_keys_naming_a_program_deny_at_every_tier() {
         let v = |c: &str, t: Tier| decide_git_config_risk(c, t).map(|v| v.label());
         for cmd in [
             "git config core.hooksPath .h",
-            "git config --global alias.co checkout",
+            "git config --global core.sshCommand 'ssh -i k'",
+            "git config alias.st '!sh -c id'",
             "git config set core.pager /tmp/p",
+            "git config credential.helper '!gh auth git-credential'",
             "git config --edit",
             "git -c core.fsmonitor=/tmp/x status",
+            "git -c alias.co=checkout -c core.pager=/tmp/p log",
+            "git -c alias.co=checkout config core.hooksPath .h",
             "git config --rename-section foo core",
         ] {
+            for tier in Tier::ALL {
+                assert_eq!(v(cmd, tier), Some("deny"), "{cmd} at {tier:?}");
+            }
+            assert_eq!(d(cmd, Tier::Relaxed), "D", "{cmd}");
+        }
+        // An alias naming a git command and an installed credential helper ask below Medium.
+        for cmd in [
+            "git config --global alias.co checkout",
+            "git config aLiAs.co checkout",
+            "git config credential.helper store",
+            "git -c alias.co=checkout co main",
+        ] {
+            assert_eq!(v(cmd, Tier::Off), Some("ask"), "{cmd}");
             assert_eq!(v(cmd, Tier::Relaxed), Some("ask"), "{cmd}");
             assert_eq!(v(cmd, Tier::Medium), Some("deny"), "{cmd}");
             assert_eq!(d(cmd, Tier::High), "D", "{cmd}");
@@ -2332,8 +2348,8 @@ mod tests {
             }
         }
         // A persistent `/dev/null` turns off the hooks of every later command, so it keeps its
-        // verdict, asked below Medium and denied from it; so do a look-alike, an expansion, an
-        // empty hooks path (git then looks in `/`) and the values that name a program.
+        // deny; so do a look-alike, an expansion, an empty hooks path (git then looks in `/`) and
+        // the values that name a program.
         for cmd in [
             "git config core.hooksPath /dev/null",
             "git config --local core.hooksPath /dev/null",
@@ -2372,10 +2388,9 @@ mod tests {
             "git config core.hooksPath .githooks",
             "git -c core.fsmonitor=./fsm.sh status",
         ] {
-            assert_eq!(v(cmd, Tier::Off), Some("ask"), "{cmd}");
-            assert_eq!(v(cmd, Tier::Relaxed), Some("ask"), "{cmd}");
-            assert_eq!(v(cmd, Tier::Medium), Some("deny"), "{cmd}");
-            assert_eq!(v(cmd, Tier::High), Some("deny"), "{cmd}");
+            for tier in Tier::ALL {
+                assert_eq!(v(cmd, tier), Some("deny"), "{cmd} at {tier:?}");
+            }
         }
     }
 
@@ -2396,18 +2411,21 @@ mod tests {
             format!("git clone {url} d -c core.hooksPath=.evil"),
             format!("git clone -c user.name=x -c core.fsmonitor=/tmp/x {url} d"),
             format!("git clone --depth 1 -c alias.st='!sh -c id' {url} d"),
-            format!("git clone -c alias.co=checkout {url} d"),
             format!("git clone -c CORE.HOOKSPATH=.evil {url} d"),
             format!("git clone -c core.hooksPath {url} d"),
             format!("git clone -c core.hooksPath=/dev/null {url} d"),
             format!("git -C /tmp clone -c core.pager=/tmp/p {url} d"),
             format!("git -c core.hooksPath=/dev/null clone -c core.hooksPath=.evil {url} d"),
+            format!("git clone -c alias.co=checkout -c core.pager=/tmp/p {url} d"),
         ] {
-            assert_eq!(v(&cmd, Tier::Off), Some("ask"), "{cmd}");
-            assert_eq!(v(&cmd, Tier::Relaxed), Some("ask"), "{cmd}");
-            assert_eq!(v(&cmd, Tier::Medium), Some("deny"), "{cmd}");
-            assert_eq!(v(&cmd, Tier::High), Some("deny"), "{cmd}");
+            for tier in Tier::ALL {
+                assert_eq!(v(&cmd, tier), Some("deny"), "{cmd} at {tier:?}");
+            }
         }
+        row(
+            &format!("git clone -c alias.co=checkout {url} d"),
+            ["A", "A", "D", "D"],
+        );
         for cmd in [
             format!("git clone -c core.fsmonitor=false {url} d"),
             format!("git clone -c core.fsmonitor {url} d"),
@@ -2446,10 +2464,9 @@ mod tests {
             "git init --t=/tmp/t x".to_string(),
             "git init --bare --template /tmp/t x.git".to_string(),
         ] {
-            assert_eq!(v(&cmd, Tier::Off), Some("ask"), "{cmd}");
-            assert_eq!(v(&cmd, Tier::Relaxed), Some("ask"), "{cmd}");
-            assert_eq!(v(&cmd, Tier::Medium), Some("deny"), "{cmd}");
-            assert_eq!(v(&cmd, Tier::High), Some("deny"), "{cmd}");
+            for tier in Tier::ALL {
+                assert_eq!(v(&cmd, tier), Some("deny"), "{cmd} at {tier:?}");
+            }
         }
         for cmd in [
             format!("GIT_TEMPLATE_DIR=/tmp/t git clone {url} d"),
@@ -2458,7 +2475,7 @@ mod tests {
             "sh -c 'GIT_TEMPLATE_DIR=/tmp/t git init x'".to_string(),
             "GIT_TEMPLATE_DIR=$T git init x".to_string(),
         ] {
-            row(&cmd, ["A", "A", "D", "D"]);
+            row(&cmd, ["D", "D", "D", "D"]);
         }
         // An empty template directory installs nothing; other `init` keys name no program.
         for cmd in [

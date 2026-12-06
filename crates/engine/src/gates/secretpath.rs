@@ -73,6 +73,22 @@ pub fn classify(path: &str) -> Class {
 /// Classify `path`, treating each of `homes` as the home directory (callers pass the
 /// canonical home too, since resolved paths go through symlinked homes).
 pub fn classify_with_homes(path: &str, homes: &[String]) -> Class {
+    let full = normalize(
+        &expand_config_dir_var(path),
+        homes.first().map(String::as_str),
+    );
+    match classify_in_command(path, homes) {
+        hard @ Class::HardDeny(_) => hard,
+        _ if crate::gates::history::is_history(&full, homes) => {
+            Class::HardDeny(crate::gates::history::CLASS)
+        }
+        class => class,
+    }
+}
+
+/// [`classify_with_homes`] for a path in a Bash command, where shell history is the history gate's: it
+/// knows which home and directory the line is in ([`crate::gates::history::decide_bash`]).
+pub fn classify_in_command(path: &str, homes: &[String]) -> Class {
     let expanded = expand_config_dir_var(path);
     let full = normalize(&expanded, homes.first().map(String::as_str));
     if crate::gates::credpaths::is_credential(Path::new(&full)) {

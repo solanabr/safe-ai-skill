@@ -70,7 +70,7 @@ struct BlockedPack {
     /// Shown in the denial.
     shown: String,
     /// Why it is blocked.
-    why: &'static str,
+    why: String,
     /// What frees it, when no approval does.
     fix: Option<String>,
     class: Class,
@@ -97,23 +97,27 @@ const HIGH_WHY: &str = "it has a high-severity finding nobody has reviewed";
 /// finishes ([`PackEntry::deferred_at`]).
 fn blocked_packs(dir: &DataDir, st: &State, lazy: bool) -> Vec<BlockedPack> {
     let mut trust: Option<TrustStore> = None;
+    let mut cli: Option<String> = None;
     st.packs
         .iter()
         .filter(|(_, e)| !e.deferred_at(lazy))
         .filter_map(|(key, e)| {
             let shown = shown_key(key);
             let (class, why) = if e.state == PackStatus::Blocked {
-                (Class::Hard, why_label(e.reason))
+                (Class::Hard, why_label(e.reason).to_string())
             } else if e.unscanned() {
+                let cli = cli.get_or_insert_with(super::cli);
                 (
                     Class::Hard,
-                    "it could not be fully scanned within the time budget; `safe-ai-skill verify \
-                     check <dir>` scans it",
+                    format!(
+                        "it could not be fully scanned within the time budget; `{cli} verify \
+                         check <dir>` scans it"
+                    ),
                 )
             } else if e.state >= PackStatus::Warned
                 && high_pending(e, trust.get_or_insert_with(|| trust::load_honoured(dir)))
             {
-                (Class::High, HIGH_WHY)
+                (Class::High, HIGH_WHY.to_string())
             } else {
                 return None;
             };
@@ -176,14 +180,14 @@ fn denial(subject: &str, shown: &str, why: &str, fix: Option<&str>, class: Class
         )),
         Class::High => Verdict::Ask(format!(
             "safe-ai-skill: {subject} the skill pack {shown}, which tier high denies until it is \
-             trusted ({why}). The user must review it and run `safe-ai-skill verify trust \
-             {shown}` in a terminal, then confirm it."
+             trusted ({why}). {}",
+            trust_hint(shown)
         )),
     }
 }
 
 fn denial_of(subject: &str, b: &BlockedPack) -> Verdict {
-    denial(subject, &b.shown, b.why, b.fix.as_deref(), b.class)
+    denial(subject, &b.shown, &b.why, b.fix.as_deref(), b.class)
 }
 
 /// The directories a hook's packs are looked up under: the hook `cwd`, its repository root,
@@ -676,10 +680,9 @@ impl UnknownNames {
                 self.high.get_or_insert_with(|| {
                     format!(
                         "{}, whose skill names are not all known ({names}) and which tier high \
-                         denies until it is trusted ({HIGH_WHY}). The user must review it and \
-                         run `safe-ai-skill verify trust {shown}` in a terminal, then confirm \
-                         it.",
-                        may_come_from(skill, shown)
+                         denies until it is trusted ({HIGH_WHY}). {}",
+                        may_come_from(skill, shown),
+                        trust_hint(shown)
                     )
                 });
             }
@@ -725,8 +728,17 @@ fn may_come_from(skill: &str, shown: &str) -> String {
 
 fn approve_hint(shown: &str) -> String {
     format!(
-        "The user must review it and run `safe-ai-skill verify approve {shown}` in a terminal, \
-         then confirm it."
+        "The user must review it and run `{} verify approve {shown}` in a terminal, then confirm \
+         it.",
+        super::cli()
+    )
+}
+
+fn trust_hint(shown: &str) -> String {
+    format!(
+        "The user must review it and run `{} verify trust {shown}` in a terminal, then confirm \
+         it.",
+        super::cli()
     )
 }
 
@@ -819,8 +831,9 @@ fn over_budget_pack(skill: &str, shown: &str) -> Verdict {
     Verdict::Deny(format!(
         "safe-ai-skill: skill `{skill}` may come from the skill pack {shown}, which could not be \
          verified within {} s (too large or too slow to list its skills); review it and run \
-         `safe-ai-skill verify approve {shown}`.",
-        SKILL_BUDGET.as_secs()
+         `{} verify approve {shown}`.",
+        SKILL_BUDGET.as_secs(),
+        super::cli()
     ))
 }
 

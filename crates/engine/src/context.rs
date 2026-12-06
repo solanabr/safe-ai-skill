@@ -96,6 +96,21 @@ impl Context {
         Self::build_with(command, cwd, Some(dir))
     }
 
+    /// [`Context::build_in`] (or [`Context::build`] without `dir`) when the Solana rules run
+    /// (`solana`, [`crate::policy::Policy::solana`]); without them no default cluster is
+    /// resolved, so no `solana config get` runs and no `Anchor.toml` is read.
+    pub fn build_gated(command: &str, cwd: &Path, dir: Option<&DataDir>, solana: bool) -> Context {
+        if solana {
+            return Self::build_with(command, cwd, dir);
+        }
+        Context {
+            network: Network::Unknown,
+            anchor_network: Network::Unknown,
+            plugin_data: dir.map_or_else(plugin_data_dir, |d| d.path.clone()),
+            project_dir: project_dir(cwd),
+        }
+    }
+
     fn build_with(command: &str, cwd: &Path, dir: Option<&DataDir>) -> Context {
         let parsed = parse_line(command, command);
         let cli = OnceCell::new();

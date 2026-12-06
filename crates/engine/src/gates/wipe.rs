@@ -1,0 +1,1477 @@
+//! Catastrophic deletes: a recursive delete of what nothing brings back, denied at every tier,
+//! Off included.
+//!
+//! A recursive delete is `rm` (or `srm`) with `-r`/`-R`/`--recursive` in any spelling, a
+//! `find … -delete` or `find … -exec rm …` with no test before the action that narrows it
+//! ([`narrowed`]), and an `rsync --delete…` onto a destination. Its target is catastrophic when it is:
+//! - `/`, or a directory of the system (`/usr`, `/etc`, `/Users`, `/usr/lib`, …);
+//! - a home (`~`, `$HOME`, `~user`, `/home/<u>`, `/Users/<u>`, `/root`), a directory above one, or
+//!   a folder directly in one that holds documents, keys or settings ([`holds_stores`]:
+//!   `~/Documents`, `~/.ssh`, `~/.config`, `~/Library`) or repositories with work in them
+//!   ([`holds_work`]: `~/code`);
+//! - the project root or a directory above it, in any spelling (`*` there, its absolute path,
+//!   `$(pwd)`, `$(git rev-parse --show-toplevel)`), and in a linked worktree the main checkout;
+//! - a `.git` directory, `.git/objects` or `.git/refs` of a repository with work of its own
+//!   ([`has_own_work`]);
+//! - all the entries of one of these (`/*`, `~/.*`, `./*`, `*/`): a pattern that leaves nothing
+//!   out. Another one (`*.log`, `build*`) is matched on disk and each match judged.
+//!
+//! That includes one other folder directly in a home or at the top level (`~/test-app`, `/data`), and
+//! a delete that empties the project but leaves its `.git` (`rm -rf *`, a `find` or an `rsync
+//! --delete` that excludes `.git`), which loses what is not committed. After a commit or stash of all
+//! of it on the line that one loses nothing ([`Kept`]), and in CI it is routine work below Medium
+//! ([`Hit::is_routine_in_ci`]), as the git guard's discards over the whole tree are.
+//!
+//! What the session can make again is never stopped: a target that does not exist yet (the line
+//! clones or makes it first) or lies in a temporary folder, and, for the folder of a home or the top
+//! level that is no store and no system directory and for the `.git` of another repository, one made
+//! within the last day, a clone nothing was committed to, a linked worktree and a build folder
+//! ([`Places::is_own`]). The project, the homes and what is above them are exempt from none.
+//!
+//! Each command is judged with the directory and the variables it sees ([`targets::walk`]), also in
+//! a script the line hands a shell. A variable nothing sets reads as empty (`rm -rf "$BUILD/usr"` is
+//! `/usr`), and the reason then names `${BUILD:?}`, which stops the command when the variable is
+//! empty. A word that cannot be known (`${V:?}`, a command substitution, a `read` variable) is no
+//! target, and of several it may stand for the worst counts.
+//!
+//! Not seen: targets read from standard input (`xargs rm -rf`), a path built at run time, a
+//! script file, an interpreter's recursive delete (`shutil.rmtree`), and `git clean`, which is
+//! the git guard's.
+
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use crate::context::shell::{self, SimpleCommand, Word};
+use crate::gate::Verdict;
+use crate::gates::bash::{dynamic_script, MAX_PARSE_BYTES};
+use crate::gates::keyfiles::clean::BUILD_DIRS;
+use crate::gates::targets::{self, Scope, Text};
+use crate::headless::{self, Unattended};
+use crate::lists::{self, CredClass};
+use crate::policy::tier::{Tier, TierContext};
+use crate::policy::Policy;
+
+/// Folders a system or a cloud client keeps a user's documents in (lowercase). `Downloads` is one of the
+/// user's other folders: most of it can be had again.
+const DOCUMENT_DIRS: &[&str] = &[
+    "documents",
+    "desktop",
+    "pictures",
+    "movies",
+    "videos",
+    "music",
+    "public",
+    "onedrive",
+    "dropbox",
+    "icloud drive",
+    "google drive",
+];
+
+/// Top-level directories a system has (lowercase).
+const SYSTEM_DIRS: &[&str] = &[
+    "bin",
+    "boot",
+    "dev",
+    "etc",
+    "home",
+    "lib",
+    "lib32",
+    "lib64",
+    "media",
+    "mnt",
+    "opt",
+    "proc",
+    "root",
+    "run",
+    "sbin",
+    "srv",
+    "sys",
+    "usr",
+    "var",
+    // macOS.
+    "applications",
+    "library",
+    "private",
+    "system",
+    "users",
+    "volumes",
+    // Windows, and Git Bash's own root there.
+    "cmd",
+    "mingw32",
+    "mingw64",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "windows",
+];
+
+/// `find` tests that narrow a delete to names a pattern spells.
+const NAME_TESTS: &[&str] = &[
+    "-name",
+    "-iname",
+    "-path",
+    "-ipath",
+    "-wholename",
+    "-iwholename",
+    "-regex",
+    "-iregex",
+    "-lname",
+    "-ilname",
+];
+
+/// `find` tests of a file's age.
+const AGE_TESTS: &[&str] = &["-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin"];
+
+/// How long what the session made counts as its own.
+const RECENT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Most entries of a folder looked at for repositories.
+const MAX_ENTRIES: usize = 512;
+
+/// Most logs of a repository looked at, of its worktrees and of its branches each.
+const MAX_LOGS: usize = 128;
+
+/// How much of a repository's log is read.
+const MAX_LOG_BYTES: u64 = 1024 * 1024;
+
+/// What a catastrophic target is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Root,
+    System,
+    TopLevel,
+    AboveHome,
+    Home,
+    HomeStore,
+    HomeFolder,
+    Work,
+    Project,
+    AboveProject,
+    MainCheckout,
+    Git,
+}
+
+impl Kind {
+    fn what(self) -> &'static str {
+        match self {
+            Kind::Root => "the filesystem root",
+            Kind::System => "a directory of the system",
+            Kind::TopLevel => "a top-level directory",
+            Kind::AboveHome => "a directory that holds the home directory",
+            Kind::Home => "a home directory",
+            Kind::HomeStore => {
+                "a folder of the home directory that holds documents, keys or settings"
+            }
+            Kind::HomeFolder => "a folder directly in the home directory",
+            Kind::Work => "a folder that holds repositories with work in them",
+            Kind::Project => "the project",
+            Kind::AboveProject => "a directory that holds the project",
+            Kind::MainCheckout => "the main checkout of this worktree's repository",
+            Kind::Git => "the history of a repository with work in it",
+        }
+    }
+
+    /// Whether it is one folder of the user's among others.
+    fn is_one_folder(self) -> bool {
+        matches!(self, Kind::HomeFolder | Kind::TopLevel)
+    }
+}
+
+/// A target found catastrophic.
+struct Hit {
+    shown: String,
+    kind: Kind,
+    all: bool,
+    /// The variable that read as empty and the path it made, when one did.
+    empty: Option<(String, String)>,
+    /// The project's `.git` is left out.
+    keeps_git: bool,
+}
+
+impl Hit {
+    /// Whether it empties the project but for its `.git`: what is not committed is lost.
+    fn is_discard(&self) -> bool {
+        self.kind == Kind::Project && self.keeps_git
+    }
+
+    /// Whether a CI run may do it below Medium: it empties the project but for its `.git`, and a
+    /// runner's checkout holds nobody's work. Never with a variable that read as empty.
+    fn is_routine_in_ci(&self) -> bool {
+        self.empty.is_none() && self.is_discard()
+    }
+
+    /// Its place among several, the worst first.
+    fn rank(&self) -> (bool, bool) {
+        (self.is_routine_in_ci(), self.kind.is_one_folder())
+    }
+}
+
+/// What a command line is judged against.
+#[derive(Debug, Clone)]
+pub struct Session {
+    /// The directory it runs in.
+    pub cwd: PathBuf,
+    /// The session's project root.
+    pub root: Option<PathBuf>,
+    /// The home directories, as given and resolved.
+    pub homes: Vec<PathBuf>,
+    /// The time of the call.
+    pub now: SystemTime,
+    /// The command is a part of another one, whose variables it may use.
+    pub part: bool,
+}
+
+/// Decide a Bash `command` (see the module docs), which is a `part` of another one or not.
+pub fn decide(
+    command: &str,
+    cwd: &Path,
+    policy: &Policy,
+    tier: Tier,
+    part: bool,
+) -> Option<Verdict> {
+    if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
+        return None;
+    }
+    // The project root costs a walk up the tree: only for a line that may delete.
+    let parsed = shell::parse(command);
+    let mut commands = parsed.commands.iter();
+    if parsed.opaque_shell_scripts.is_empty()
+        && !commands.any(|c| deleter(c).is_some() || dynamic_script(c).is_some())
+    {
+        return None;
+    }
+    decide_in(
+        command,
+        &Session {
+            cwd: cwd.to_path_buf(),
+            root: crate::gates::envread::session_root(cwd),
+            homes: targets::session_homes(),
+            now: SystemTime::now(),
+            part,
+        },
+        &TierContext {
+            tier,
+            ..policy.runtime
+        },
+    )
+}
+
+/// [`decide`] with the session given.
+pub fn decide_in(command: &str, session: &Session, runtime: &TierContext) -> Option<Verdict> {
+    if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
+        return None;
+    }
+    let tier = runtime.tier;
+    let env = |k: &str| std::env::var(k).ok();
+    let home = session.homes.first().map(PathBuf::as_path);
+    let root = session.root.as_deref();
+    let start = Scope::new(&env, home, root, &session.cwd, session.part);
+    let places = Places::new(session);
+    let mut found: Vec<(Hit, How)> = Vec::new();
+    let mut kept = Kept::default();
+    targets::walk(&shell::parse(command), start, &mut |cmd, _, scope| {
+        kept.after(cmd);
+        let Some((how, args)) = deleter(cmd) else {
+            return;
+        };
+        let hit = match how {
+            How::Rm => rm(args, scope, &places),
+            How::Find => find(args, scope, &places),
+            How::Rsync => rsync(args, scope, &places),
+        };
+        let lost = hit.filter(|hit| !(hit.is_discard() && kept.all && tier < Tier::Medium));
+        found.extend(lost.map(|hit| (hit, how)));
+    });
+    let (hit, how) = found.into_iter().min_by_key(|(hit, _)| hit.rank())?;
+    let reason = refusal(&hit, how);
+    // A runner's checkout holds nobody's work, as for a git discard over the whole tree.
+    let routine = tier < Tier::Medium && runtime.ci && hit.is_routine_in_ci();
+    if routine
+        && headless::verdict(runtime, Unattended::Routine, reason.clone()) == Verdict::NoOpinion
+    {
+        return None;
+    }
+    Some(Verdict::Deny(reason))
+}
+
+/// What the line has put into git by then.
+#[derive(Default)]
+struct Kept {
+    added: bool,
+    /// All there is in the work tree, but what git ignores.
+    all: bool,
+}
+
+impl Kept {
+    fn after(&mut self, cmd: &SimpleCommand) {
+        let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+        let flag = |names: &[&str]| words.iter().any(|w| names.contains(w));
+        match words[..] {
+            ["git", "add", ..] => self.added |= flag(&["-A", "--all", ".", ":/"]),
+            ["git", "commit", ..] => self.all |= self.added,
+            ["git", "stash", ..] => {
+                self.all |= flag(&["-u", "--include-untracked", "-a", "--all"]);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// How `cmd` deletes, when its program can do so recursively, and that program's arguments.
+fn deleter(cmd: &SimpleCommand) -> Option<(How, &[Word])> {
+    let words = match cmd.program().as_str() {
+        "busybox" | "toybox" => cmd.words.get(1..)?,
+        _ => &cmd.words[..],
+    };
+    let (first, args) = words.split_first()?;
+    let how = match shell::base_name(&first.text).as_str() {
+        "rm" | "grm" | "srm" => How::Rm,
+        "find" | "gfind" => How::Find,
+        "rsync" => How::Rsync,
+        _ => return None,
+    };
+    Some((how, args))
+}
+
+/// Whether `command` may delete recursively at all (lowercase needles).
+fn may_concern(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    ["rm", "find", "rsync", "$'"]
+        .iter()
+        .any(|n| lower.contains(n))
+}
+
+/// The catastrophic places of a session.
+struct Places {
+    homes: Vec<PathBuf>,
+    root: Option<PathBuf>,
+    /// The folder `TMPDIR` names, when it is one of its own.
+    temp: Option<PathBuf>,
+    /// In a linked worktree: the main checkout and its common `.git`.
+    main: Option<(PathBuf, PathBuf)>,
+    now: SystemTime,
+}
+
+impl Places {
+    fn new(session: &Session) -> Places {
+        let temp = std::env::var_os("TMPDIR").map(PathBuf::from);
+        let deep = |p: &PathBuf| p.has_root() && p.components().count() > 2;
+        let holds = |p: &PathBuf| {
+            let mut kept = session.homes.iter().chain(&session.root);
+            kept.any(|inner| within(inner, p))
+        };
+        Places {
+            main: session.root.as_deref().and_then(main_checkout),
+            root: session.root.clone(),
+            homes: session.homes.clone(),
+            temp: temp.filter(|p| deep(p) && !holds(p)),
+            now: session.now,
+        }
+    }
+
+    /// Whether `path` is a temporary folder or in one.
+    fn is_temp(&self, path: &Path) -> bool {
+        targets::is_temp(path) || self.temp.as_ref().is_some_and(|t| within(path, t))
+    }
+
+    /// What `path` (absolute, lexical) is, as given and with its directory resolved: `rm` removes
+    /// a symlink, not what it points to, so the last part is kept, unless what is deleted is
+    /// `below` it.
+    fn classify(&self, path: &Path, below: bool) -> Option<Kind> {
+        let mut forms = vec![path.to_path_buf()];
+        let resolved = match (path.parent(), path.file_name()) {
+            _ if below => crate::localfs::canonicalize(path).ok(),
+            (Some(parent), Some(name)) => crate::localfs::canonicalize(parent)
+                .ok()
+                .map(|p| p.join(name)),
+            _ => None,
+        };
+        if let Some(real) = resolved.filter(|r| r != path) {
+            forms.push(real);
+        }
+        // A link into another place is judged by the stricter reading: the project in `/tmp` is
+        // at `/private/tmp` on macOS.
+        forms.iter().find_map(|p| self.classify_one(p, below))
+    }
+
+    fn classify_one(&self, path: &Path, below: bool) -> Option<Kind> {
+        let parts: Vec<String> = path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()),
+                _ => None,
+            })
+            .collect();
+        let Some((name, above)) = parts.split_last() else {
+            return Some(Kind::Root);
+        };
+        if targets::is_home(path, &self.homes) {
+            return Some(Kind::Home);
+        }
+        let folded = targets::folded(path);
+        let folded = folded.trim_end_matches('/');
+        // `Some(false)` when `inner` is `path`, `Some(true)` when it is below it.
+        let holds = |inner: &Path| {
+            let inner = targets::folded(inner);
+            let rest = inner.trim_end_matches('/').strip_prefix(folded)?;
+            (rest.is_empty() || rest.starts_with('/')).then_some(!rest.is_empty())
+        };
+        if self.homes.iter().any(|h| holds(h).is_some()) {
+            return Some(Kind::AboveHome);
+        }
+        match self.root.as_deref().and_then(holds) {
+            Some(false) => return Some(Kind::Project),
+            Some(true) => return Some(Kind::AboveProject),
+            None => {}
+        }
+        if let Some((main, _)) = &self.main {
+            if holds(main).is_some() {
+                return Some(Kind::MainCheckout);
+            }
+        }
+        let git = match (name.as_str(), above.last().map(String::as_str)) {
+            (".git", _) => Some(path),
+            ("objects" | "refs", Some(".git")) => path.parent(),
+            _ => None,
+        };
+        if let Some(git) = git {
+            let project = self.root.as_ref().map(|r| r.join(".git"));
+            let common = self.main.as_ref().map(|(_, common)| common.clone());
+            let sessions = project
+                .into_iter()
+                .chain(common)
+                .any(|g| targets::same(&g, git));
+            let kept = sessions || !(self.is_temp(path) || self.is_recent(git));
+            return (kept && has_own_work(git)).then_some(Kind::Git);
+        }
+        if path
+            .parent()
+            .is_some_and(|p| targets::is_home(p, &self.homes))
+        {
+            return self.home_child(path, name, below);
+        }
+        match above {
+            _ if self.is_temp(path) => None,
+            [] => self.top_level(path, name),
+            [top] if top == "usr" || (top == "var" && name == "lib") => self.system(path),
+            _ => None,
+        }
+    }
+
+    /// What `path`, the entry `name` of a home, is: a folder that holds documents, keys or
+    /// settings, or another one of the user's. A link is none, but what is `below` it counts.
+    fn home_child(&self, path: &Path, name: &str, below: bool) -> Option<Kind> {
+        let meta = match below {
+            true => crate::localfs::metadata(path),
+            false => crate::localfs::symlink_metadata(path),
+        };
+        if !meta.is_ok_and(|m| m.is_dir()) {
+            return None;
+        }
+        // Where the home is the project (a container's), what is not hidden is the project's.
+        let home = path.parent().unwrap_or(path);
+        if self
+            .root
+            .as_deref()
+            .is_some_and(|root| targets::same(root, home))
+            && !name.starts_with('.')
+        {
+            return None;
+        }
+        if holds_stores(name) {
+            return Some(Kind::HomeStore);
+        }
+        // A tool keeps its own files in a dot folder; one under git may be the user's dotfiles.
+        let tools = name.starts_with('.') && !crate::localfs::exists(path.join(".git"));
+        if tools || self.is_own(path, name) {
+            return None;
+        }
+        Some(if holds_work(path) {
+            Kind::Work
+        } else {
+            Kind::HomeFolder
+        })
+    }
+
+    /// What `path`, a directory at the root named `name`, is: one of the system's or the user's.
+    fn top_level(&self, path: &Path, name: &str) -> Option<Kind> {
+        if SYSTEM_DIRS.contains(&name) {
+            return self.system(path);
+        }
+        if in_git_bash(path) || !crate::localfs::exists(path) || self.is_own(path, name) {
+            return None;
+        }
+        Some(if holds_work(path) {
+            Kind::Work
+        } else {
+            Kind::TopLevel
+        })
+    }
+
+    /// A directory of the system, when it is there.
+    fn system(&self, path: &Path) -> Option<Kind> {
+        (in_git_bash(path) || crate::localfs::exists(path)).then_some(Kind::System)
+    }
+
+    /// Whether the folder `path` named `name` is one the session can make again: made within the
+    /// last day, a build folder, a clone nothing was committed to, or a linked worktree.
+    fn is_own(&self, path: &Path, name: &str) -> bool {
+        if BUILD_DIRS.contains(&name) || self.is_recent(path) {
+            return true;
+        }
+        let git = path.join(".git");
+        match crate::localfs::symlink_metadata(&git) {
+            Ok(meta) => !meta.is_dir() || !has_own_work(&git),
+            Err(_) => false,
+        }
+    }
+
+    /// Whether `path` was made within the last day; `false` where the file system does not keep that.
+    fn is_recent(&self, path: &Path) -> bool {
+        crate::localfs::made(path).is_some_and(|made| {
+            self.now
+                .duration_since(made)
+                .map_or(true, |age| age < RECENT)
+        })
+    }
+
+    /// The worst hit of what `word` stands for.
+    fn target(&self, word: &Word, scope: &Scope) -> Option<Hit> {
+        let dir = scope.dir.as_deref();
+        let texts = scope.texts(word);
+        let hits = texts.iter().filter_map(|t| self.hit(&word.text, t, dir));
+        hits.min_by_key(Hit::rank)
+    }
+
+    /// The hit of one `text`, spelled `shown`, in a command running in `dir`.
+    fn hit(&self, shown: &str, text: &Text, dir: Option<&Path>) -> Option<Hit> {
+        let trimmed = text.text.trim_end_matches('/');
+        // With a slash behind it, a link is what it points to.
+        let follows = trimmed.len() < text.text.len();
+        let hit = |path: &Path, all: bool, keeps_git: bool| -> Option<Hit> {
+            let kind = self.classify(path, all || follows)?;
+            let path = path.to_string_lossy().into_owned();
+            Some(Hit {
+                shown: shown.to_string(),
+                kind,
+                all,
+                empty: text.empty.first().map(|name| (name.clone(), path)),
+                keeps_git: keeps_git && self.has_git(),
+            })
+        };
+        if !(text.pattern && targets::is_pattern(trimmed)) {
+            let path = if follows && trimmed.is_empty() {
+                "/"
+            } else {
+                trimmed
+            };
+            return hit(&targets::absolute(path, dir)?, false, false);
+        }
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        let first = parts.iter().position(|p| targets::is_pattern(p))?;
+        let (base, rest) = parts.split_at(first);
+        if rest.iter().all(|p| leaves_nothing_out(p)) {
+            let base = match base {
+                [] => ".".to_string(),
+                [""] => "/".to_string(),
+                _ => base.join("/"),
+            };
+            // `*` matches no dot name.
+            let keeps_git = !rest.iter().any(|p| p.starts_with('.'));
+            return hit(&targets::absolute(&base, dir)?, true, keeps_git);
+        }
+        let found = targets::matches(trimmed, dir);
+        let hits = found.iter().filter_map(|path| hit(path, false, false));
+        hits.min_by_key(Hit::rank)
+    }
+
+    /// The repository that a `find` with `expr`, started at `word`, finds by its name and deletes: the
+    /// one there, or the project's when that is below.
+    fn git_found(&self, word: &Word, expr: &[&str], scope: &Scope) -> Option<Hit> {
+        if !names_git(expr) || leaves_git_out(expr) {
+            return None;
+        }
+        // `-mindepth 2` leaves out the one at the start.
+        let deeper = expr
+            .windows(2)
+            .any(|w| w[0] == "-mindepth" && w[1].parse().is_ok_and(|n: usize| n > 1));
+        let mut found = scope.paths(word).into_iter().flat_map(|start| {
+            let below = self
+                .root
+                .clone()
+                .filter(|root| within(root, &start) && (!deeper || !targets::same(root, &start)));
+            let here = (!deeper).then_some(start);
+            here.into_iter().chain(below).collect::<Vec<_>>()
+        });
+        found.find_map(|dir| {
+            let git = dir.join(".git");
+            let kind = self.classify(&git, false)?;
+            (kind == Kind::Git).then(|| Hit {
+                shown: git.to_string_lossy().into_owned(),
+                kind,
+                all: false,
+                empty: None,
+                keeps_git: false,
+            })
+        })
+    }
+
+    /// Whether the project is a git repository.
+    fn has_git(&self) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|root| crate::localfs::exists(root.join(".git")))
+    }
+}
+
+/// Whether `path` is in Git Bash's own installation, which the hook does not look up.
+fn in_git_bash(path: &Path) -> bool {
+    cfg!(windows) && !matches!(path.components().next(), Some(Component::Prefix(_)))
+}
+
+/// Whether `inner` is `outer` or below it. Not [`Path::starts_with`]: what resolving a path gives on
+/// Windows (`\\?\C:\…`) starts with no path that a command spells.
+fn within(inner: &Path, outer: &Path) -> bool {
+    let (inner, outer) = (targets::folded(inner), targets::folded(outer));
+    let rest = inner
+        .trim_end_matches('/')
+        .strip_prefix(outer.trim_end_matches('/'));
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether the folder `name` (lowercase) directly in a home holds documents, or keys, a vault, a
+/// wallet or a browser profile by `credentials.list`. A folder with no more than a host's token
+/// (`~/.docker`, `~/.cargo`) does not: a login makes another.
+fn holds_stores(name: &str) -> bool {
+    if DOCUMENT_DIRS
+        .iter()
+        .any(|d| name == *d || name.strip_prefix(d).is_some_and(|r| r.starts_with(" -")))
+    {
+        return true;
+    }
+    let Ok(all) = lists::lists() else {
+        return name.starts_with('.');
+    };
+    all.credentials
+        .iter()
+        .filter(|c| !c.exception && c.class != CredClass::HostToken)
+        .filter_map(|c| c.glob.strip_prefix("~/"))
+        .any(|rest| {
+            rest.split('/')
+                .next()
+                .is_some_and(|top| top.eq_ignore_ascii_case(name))
+        })
+}
+
+/// Whether the folder `path` holds a repository with work of its own ([`has_own_work`]), directly or
+/// one folder down (`~/code/org/repo`). At most [`MAX_ENTRIES`] entries are looked at.
+fn holds_work(path: &Path) -> bool {
+    let direct = folders(path, MAX_ENTRIES);
+    let nested = direct.iter().flat_map(|dir| folders(dir, MAX_ENTRIES));
+    let mut all = direct.iter().cloned().chain(nested).take(MAX_ENTRIES);
+    all.any(|dir| has_own_work(&dir.join(".git")))
+}
+
+/// Whether the repository whose git directory is `git` holds work no clone would bring back: a stash,
+/// or a log with a commit made here ([`MADE_HERE`]), not only a clone, checkouts, resets and pulls; its
+/// own log, a worktree's or a branch's. Without a log, it has a branch. A repository nothing was
+/// committed to has none, and neither does the `.git` file of a linked worktree or a submodule.
+fn has_own_work(git: &Path) -> bool {
+    if crate::localfs::exists(git.join("refs/stash")) {
+        return true;
+    }
+    let log = git.join("logs/HEAD");
+    if !crate::localfs::is_file(&log) {
+        return crate::localfs::exists(git.join("packed-refs"))
+            || crate::localfs::read_dir(git.join("refs/heads"))
+                .is_ok_and(|mut entries| entries.next().is_some());
+    }
+    let worktrees = folders(&git.join("worktrees"), MAX_LOGS);
+    let logs = worktrees.iter().map(|dir| dir.join("logs/HEAD"));
+    let branches = files(&git.join("logs/refs/heads"), MAX_LOGS);
+    let mut logs = std::iter::once(log).chain(logs).chain(branches);
+    // A log too long to read is not a clone's.
+    logs.any(|log| {
+        let text = crate::policy::tier::read_bounded(&log, MAX_LOG_BYTES);
+        crate::localfs::is_file(&log) && text.is_none_or(|text| is_made_here(&text))
+    })
+}
+
+/// Whether a log of git's has a commit made here.
+fn is_made_here(log: &str) -> bool {
+    let mut entries = log.lines().filter_map(|line| line.split_once('\t'));
+    entries.any(|(_, what)| {
+        what.contains("Merge made") || MADE_HERE.iter().any(|how| what.starts_with(how))
+    })
+}
+
+/// At most `most` folders in `dir`.
+fn folders(dir: &Path, most: usize) -> Vec<PathBuf> {
+    let Ok(entries) = crate::localfs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let entries = entries.filter_map(Result::ok).take(most);
+    let folders = entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+    folders.map(|e| e.path()).collect()
+}
+
+/// At most `most` files in `dir` and the folders below it.
+fn files(dir: &Path, most: usize) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut left = vec![dir.to_path_buf()];
+    while let Some(dir) = left.pop() {
+        let Ok(entries) = crate::localfs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            if found.len() + left.len() >= most {
+                return found;
+            }
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => left.push(entry.path()),
+                _ => found.push(entry.path()),
+            }
+        }
+    }
+    found
+}
+
+/// How git's log names what makes a commit.
+const MADE_HERE: &[&str] = &["commit", "cherry-pick", "revert", "am", "rebase", "filter-"];
+
+/// Whether a glob part matches every name, or every dot name: `*`, `.*`, `**`, `.[!.]*`, `..?*`.
+fn leaves_nothing_out(part: &str) -> bool {
+    let mut rest = part;
+    loop {
+        match rest.find('[') {
+            Some(0) if rest[1..].starts_with(['!', '^']) => match rest.find(']') {
+                Some(end) => rest = &rest[end + 1..],
+                None => return false,
+            },
+            Some(0) => return false,
+            at => {
+                let (plain, next) = rest.split_at(at.unwrap_or(rest.len()));
+                if !plain.chars().all(|c| matches!(c, '*' | '?' | '.')) {
+                    return false;
+                }
+                rest = next;
+            }
+        }
+        if rest.is_empty() {
+            return part.contains('*');
+        }
+    }
+}
+
+/// The main checkout and common `.git` of the linked worktree at `root`, from its `.git` file
+/// (`gitdir: …`) and that directory's `commondir`.
+fn main_checkout(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let marker = root.join(".git");
+    let meta = crate::localfs::symlink_metadata(&marker).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let text = std::fs::read_to_string(&marker).ok()?;
+    let gitdir = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
+    let gitdir = targets::lexical(&root.join(gitdir));
+    let common = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let common = targets::lexical(&gitdir.join(common.trim()));
+    let main =
+        (common.file_name()? == ".git").then(|| common.parent().map(Path::to_path_buf))??;
+    Some((main, common))
+}
+
+/// Why a delete is refused, in one sentence.
+fn refusal(hit: &Hit, how: How) -> String {
+    let what = if hit.all {
+        format!("everything in {}", hit.kind.what())
+    } else {
+        hit.kind.what().to_string()
+    };
+    let shown = &hit.shown;
+    if let Some((name, path)) = &hit.empty {
+        return format!(
+            "safe-ai-skill delete guard: this deletes `{shown}` recursively, and with `${name}` \
+             unset that is `{path}`, {what}; write `${{{name}:?}}` so an unset variable stops \
+             the command, or use the literal path."
+        );
+    }
+    match how {
+        How::Rsync if hit.is_discard() => format!(
+            "safe-ai-skill delete guard: this mirrors onto `{shown}` with `--delete`, removing \
+             whatever the source lacks from the project but its git history, so what is not \
+             committed would be lost; mirror into a specific path, or ask the user to run it."
+        ),
+        _ if hit.is_discard() => format!(
+            "safe-ai-skill delete guard: this deletes `{shown}`, everything in the project but its \
+             git history, so what is not committed would be lost; delete specific paths, or ask \
+             the user to run it."
+        ),
+        How::Rm if hit.kind.is_one_folder() => format!(
+            "safe-ai-skill delete guard: this deletes `{shown}` recursively, {what}, which nothing \
+             brings back, so an agent may not run it; ask the user to delete it if it should go."
+        ),
+        How::Find if hit.kind != Kind::Git => format!(
+            "safe-ai-skill delete guard: this deletes everything `find` reaches under `{shown}`, \
+             {what}, with no name test to narrow it; add a `-name` test, or ask the user to run \
+             it."
+        ),
+        How::Rsync => format!(
+            "safe-ai-skill delete guard: this mirrors onto `{shown}` with `--delete`, removing \
+             whatever the source lacks from {what}; mirror into a specific path inside it, or \
+             ask the user to run it."
+        ),
+        // A `find` that looks for `.git` has a name test.
+        How::Rm | How::Find => format!(
+            "safe-ai-skill delete guard: this deletes `{shown}` recursively, {what}, which cannot \
+             be undone; delete a specific path inside it, or ask the user to run it."
+        ),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum How {
+    Rm,
+    Find,
+    Rsync,
+}
+
+/// `rm` with `args`: its targets, when recursive.
+fn rm(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
+    let mut recursive = false;
+    let mut operands: Vec<&Word> = Vec::new();
+    let mut after_dd = false;
+    for word in args {
+        let t = word.text.as_str();
+        if after_dd || !t.starts_with('-') || t == "-" {
+            operands.push(word);
+            continue;
+        }
+        if t == "--" {
+            after_dd = true;
+            continue;
+        }
+        if t == "--recursive"
+            || (!t.starts_with("--") && t[1..].chars().any(|c| matches!(c, 'r' | 'R')))
+        {
+            recursive = true;
+        }
+    }
+    if !recursive {
+        return None;
+    }
+    let hits = operands.iter().filter_map(|w| places.target(w, scope));
+    hits.min_by_key(Hit::rank)
+}
+
+/// `find` with `args`: its start points when it deletes all it finds there, and the `.git` it finds by
+/// name.
+fn find(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        match w.text.as_str() {
+            "-D" => i += 2,
+            "--" => i += 1,
+            t if t.starts_with("-O") => i += 1,
+            // BSD's are one letter each (`-E`, `-x`).
+            t if t.strip_prefix('-').is_some_and(is_find_option) => i += 1,
+            _ => break,
+        }
+    }
+    let starts: Vec<&Word> = args[i.min(args.len())..]
+        .iter()
+        .take_while(|w| {
+            let t = w.text.as_str();
+            !(t.starts_with('-') || matches!(t, "(" | "!" | "," | "\\(" | "\\!"))
+        })
+        .collect();
+    let expr: Vec<&str> = args[(i + starts.len()).min(args.len())..]
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect();
+    if !deletes(&expr) {
+        return None;
+    }
+    let dot = Word {
+        text: ".".into(),
+        ..Word::default()
+    };
+    let starts = match starts.is_empty() {
+        true => vec![&dot],
+        false => starts,
+    };
+    if narrowed(&expr) {
+        let mut hits = starts
+            .iter()
+            .filter_map(|w| places.git_found(w, &expr, scope));
+        return hits.next();
+    }
+    // One that deletes by age keeps what is new: a log or backup rotation.
+    let by_age = expr
+        .windows(2)
+        .any(|w| AGE_TESTS.contains(&w[0]) && w[1].starts_with('+'));
+    starts
+        .iter()
+        .filter_map(|word| places.target(word, scope))
+        .filter(|hit| !(by_age && hit.kind.is_one_folder()))
+        .map(|hit| Hit {
+            keeps_git: leaves_git_out(&expr) && places.has_git(),
+            ..hit
+        })
+        .min_by_key(Hit::rank)
+}
+
+/// Whether `letters` are options a `find` takes before its start points.
+fn is_find_option(letters: &str) -> bool {
+    !letters.is_empty() && letters.chars().all(|c| "EHLPXdsx".contains(c))
+}
+
+/// Whether a `find` expression leaves `.git` out: a name test for it that is negated (`! -path
+/// './.git/*'`) or pruned (`-name .git -prune -o …`).
+fn leaves_git_out(expr: &[&str]) -> bool {
+    expr.iter().enumerate().any(|(i, test)| {
+        let git = NAME_TESTS.contains(test)
+            && expr.get(i + 1).is_some_and(|p| {
+                let mut parts = p.split('/').map(|part| part.trim_matches('*'));
+                parts.any(|part| part == ".git")
+            });
+        let negated = i > 0 && matches!(expr[i - 1], "!" | "-not" | "\\!");
+        git && (negated || expr.get(i + 2) == Some(&"-prune"))
+    })
+}
+
+/// Whether the names a `find` expression looks for are those of git directories, or all they hold
+/// (`-name .git`, `-path '*/.git/*'`).
+fn names_git(expr: &[&str]) -> bool {
+    let is_git = |part: &str| {
+        part.contains("git") && glob::Pattern::new(part).is_ok_and(|p| p.matches(".git"))
+    };
+    let only_files = expr.windows(2).any(|w| w[0] == "-type" && w[1] != "d");
+    !only_files
+        && expr.windows(2).any(|w| {
+            let parts: Vec<&str> = w[1].split('/').collect();
+            let at = parts.iter().position(|part| is_git(part));
+            let rest = at.and_then(|at| parts.get(at + 1..));
+            NAME_TESTS.contains(&w[0])
+                && rest.is_some_and(|rest| rest.iter().all(|p| leaves_nothing_out(p)))
+        })
+}
+
+/// Whether a `find` expression deletes: `-delete`, or a program that does ([`removes`]).
+fn deletes(expr: &[&str]) -> bool {
+    (0..expr.len()).any(|i| deletes_at(expr, i))
+}
+
+/// Whether the action at `i` of a `find` expression deletes, itself or through a shell's script.
+fn deletes_at(expr: &[&str], i: usize) -> bool {
+    let rest = expr.get(i + 1..).unwrap_or_default();
+    let run = || {
+        rest.iter()
+            .take_while(|t| !matches!(**t, ";" | "\\;" | "+"))
+    };
+    match expr.get(i) {
+        Some(&"-delete") => true,
+        Some(t) if is_exec(t) => rest.first().is_some_and(|program| {
+            let script = |t: &&str| t.contains(' ') && deletes_in(t);
+            removes(program) || run().any(script)
+        }),
+        _ => false,
+    }
+}
+
+/// Whether the script `text` runs a program that deletes.
+fn deletes_in(text: &str) -> bool {
+    let commands = shell::parse(text).commands;
+    commands.iter().any(|c| removes(&c.program()))
+}
+
+fn is_exec(t: &str) -> bool {
+    matches!(t, "-exec" | "-execdir" | "-ok" | "-okdir")
+}
+
+fn removes(program: &str) -> bool {
+    matches!(
+        shell::base_name(program).as_str(),
+        "rm" | "unlink" | "shred" | "srm" | "grm"
+    )
+}
+
+/// Programs a `find` runs as a test of its own (`-exec grep -q x {} \; -delete`).
+const TESTERS: &[&str] = &[
+    "grep", "egrep", "fgrep", "rg", "test", "[", "sh", "bash", "zsh", "cmp", "diff", "git", "awk",
+    "jq", "perl", "python", "python3",
+];
+
+/// Whether something narrows every alternative of a `find` expression that deletes, before it does:
+/// a name test with a part of its own, `-empty`, `-size 0`, `-inum`, links, pipes or sockets only, or a
+/// program that tests ([`TESTERS`]).
+fn narrowed(expr: &[&str]) -> bool {
+    alternatives(expr)
+        .iter()
+        .filter(|alt| deletes(alt) || alt.iter().any(|t| is_open(t)))
+        .all(|alt| alternative_narrowed(alt))
+}
+
+fn is_open(t: &str) -> bool {
+    matches!(t, "(" | "\\(")
+}
+
+fn is_close(t: &str) -> bool {
+    matches!(t, ")" | "\\)")
+}
+
+/// The top-level `-o`/`-or` alternatives of an expression.
+fn alternatives<'a>(expr: &[&'a str]) -> Vec<Vec<&'a str>> {
+    let mut out = vec![Vec::new()];
+    let mut depth = 0usize;
+    for t in expr {
+        if is_open(t) {
+            depth += 1;
+        } else if is_close(t) {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && matches!(*t, "-o" | "-or") {
+            out.push(Vec::new());
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            last.push(*t);
+        }
+    }
+    out
+}
+
+/// Whether one alternative is narrowed before it deletes: by a test of its own that is not negated, or
+/// by a parenthesised group whose alternatives all are.
+fn alternative_narrowed(alt: &[&str]) -> bool {
+    let mut i = 0;
+    let mut negated = false;
+    while let Some(t) = alt.get(i) {
+        let value = alt.get(i + 1).copied().unwrap_or("");
+        if matches!(*t, "!" | "-not" | "\\!") {
+            negated = true;
+            i += 1;
+            continue;
+        }
+        if is_open(t) {
+            let mut depth = 0usize;
+            let mut j = i;
+            while let Some(u) = alt.get(j) {
+                if is_open(u) {
+                    depth += 1;
+                } else if is_close(u) {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            let group = &alt[i + 1..j.min(alt.len())];
+            if !negated && alternatives(group).iter().all(|g| alternative_narrowed(g)) {
+                return true;
+            }
+            if deletes(group) {
+                return false;
+            }
+            negated = false;
+            i = j + 1;
+            continue;
+        }
+        if deletes_at(alt, i) {
+            return false;
+        }
+        if is_exec(t) {
+            if TESTERS.contains(&shell::base_name(value).as_str()) {
+                return true;
+            }
+            let end = alt[i..]
+                .iter()
+                .position(|t| matches!(*t, ";" | "\\;" | "+"));
+            i += end.unwrap_or(alt.len()) + 1;
+            negated = false;
+            continue;
+        }
+        // Empty files, and links: what they point to stays.
+        let narrows = match *t {
+            t if NAME_TESTS.contains(&t) => has_part(value),
+            "-empty" | "-inum" | "-samefile" => true,
+            "-size" => matches!(value, "0" | "0c" | "0b" | "0k"),
+            "-type" | "-xtype" => matches!(value, "l" | "p" | "s"),
+            _ => false,
+        };
+        if narrows && !negated {
+            return true;
+        }
+        i += if NAME_TESTS.contains(t) { 2 } else { 1 };
+        negated = false;
+    }
+    false
+}
+
+/// Whether a part of the pattern of a name test leaves something out (`*~`, `*.[oa]`, `*/src/*`).
+fn has_part(pattern: &str) -> bool {
+    pattern
+        .split('/')
+        .any(|part| !matches!(part, "" | "." | "..") && !leaves_nothing_out(part))
+}
+
+/// `rsync` with `args`: its destination, when a `--delete…` flag is given.
+fn rsync(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
+    let dry = |t: &str| t == "--dry-run" || (short_cluster(t) && t.contains('n'));
+    let deletes = |t: &str| t == "--del" || t.starts_with("--delete");
+    if !args.iter().any(|w| deletes(&w.text)) || args.iter().any(|w| dry(&w.text)) {
+        return None;
+    }
+    let value_flags = [
+        "-e",
+        "--rsh",
+        "-f",
+        "--filter",
+        "--exclude",
+        "--include",
+        "--exclude-from",
+        "--include-from",
+        "--files-from",
+        "-T",
+        "--temp-dir",
+        "--partial-dir",
+        "--backup-dir",
+        "--log-file",
+        "--chmod",
+        "--chown",
+        "--rsync-path",
+        "-B",
+        "--compare-dest",
+        "--copy-dest",
+        "--link-dest",
+        "--password-file",
+        "--port",
+        "--timeout",
+        "--bwlimit",
+    ];
+    let mut operands: Vec<&Word> = Vec::new();
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        let t = w.text.as_str();
+        if t.starts_with('-') && t != "-" {
+            i += if value_flags.contains(&t) { 2 } else { 1 };
+            continue;
+        }
+        operands.push(w);
+        i += 1;
+    }
+    if operands.len() < 2 {
+        return None;
+    }
+    let dest = operands.last()?;
+    let remote = dest
+        .text
+        .split_once(':')
+        .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'));
+    if remote {
+        return None;
+    }
+    // `--exclude .git`, `--exclude={.git,dist}`, `--filter='P .git'`, and `-C`, which knows it.
+    let excludes_git = args.iter().enumerate().any(|(i, w)| {
+        let value = match w.text.as_str() {
+            "--exclude" | "--filter" | "-f" => args.get(i + 1).map(|v| v.text.as_str()),
+            "--cvs-exclude" => Some(".git"),
+            t if short_cluster(t) && t.contains('C') => Some(".git"),
+            t => t
+                .strip_prefix("--exclude=")
+                .or_else(|| t.strip_prefix("--filter=")),
+        };
+        let mut parts = value
+            .into_iter()
+            .flat_map(|v| v.split(|c: char| c.is_whitespace() || "{},".contains(c)));
+        parts.any(|part| part.trim_matches('/') == ".git")
+    });
+    // It mirrors into what a link points to. One folder is an ordinary place for it.
+    let whole = Word {
+        splits: false,
+        ..(*dest).clone()
+    };
+    let texts = scope.texts(&whole).into_iter().map(|text| Text {
+        text: format!("{}/", text.text.trim_end_matches('/')),
+        ..text
+    });
+    texts
+        .filter_map(|text| places.hit(&dest.text, &text, scope.dir.as_deref()))
+        .filter(|hit| !hit.kind.is_one_folder())
+        .map(|hit| Hit {
+            keeps_git: excludes_git && places.has_git(),
+            ..hit
+        })
+        .min_by_key(Hit::rank)
+}
+
+/// Whether `text` is a cluster of one-letter options (`-avn`).
+fn short_cluster(text: &str) -> bool {
+    text.strip_prefix('-')
+        .is_some_and(|c| !c.is_empty() && c.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_narrowing() {
+        let n = |e: &str| narrowed(&e.split_whitespace().collect::<Vec<_>>());
+        assert!(n("-name *.pyc -delete"));
+        assert!(n("-type d -name node_modules -prune -exec rm -rf {} +"));
+        assert!(n("( -name a -o -name b ) -delete"));
+        assert!(n("-type d -empty -delete"));
+        assert!(n("-xtype l -delete"));
+        assert!(n("-type s -delete"));
+        assert!(n("-type l ! -exec test -e {} ; -delete"));
+        assert!(n("-type f -size 0 -delete"));
+        assert!(n("-name *~ -delete"));
+        assert!(n("-name ._* -delete"));
+        assert!(n("-name *.[oa] -delete"));
+        assert!(n("-path */src/* -delete"));
+        assert!(n("-inum 123 -exec rm -i {} ;"));
+        assert!(n("-type f -exec grep -q AUTOGENERATED {} ; -delete"));
+        assert!(!n("-type f -exec ls {} ; -delete"));
+        assert!(!narrowed(&[
+            "-exec",
+            "sh",
+            "-c",
+            "rm -rf \"$@\"",
+            "_",
+            "{}",
+            "+"
+        ]));
+        assert!(narrowed(&[
+            "-name",
+            "dist",
+            "-exec",
+            "sh",
+            "-c",
+            "rm -rf \"$@\"",
+            "_",
+            "{}",
+            "+"
+        ]));
+        assert!(!n("-delete -name *.log"));
+        assert!(!n("-exec rm {} ; -name *.log"));
+        assert!(!n("-path ./* -delete"));
+        assert!(!n("-path */.* -delete"));
+        assert!(!n("-type f -size +10M -delete"));
+        assert!(!n("! -type l -delete"));
+        assert!(!n("-delete"));
+        assert!(!n("-type f -delete"));
+        assert!(!n("-not -name .git -delete"));
+        assert!(!n("-name * -delete"));
+        assert!(!n("-name keep -prune -o -delete"));
+        assert!(!n("( -name a -o -type f ) -delete"));
+    }
+
+    #[test]
+    fn a_path_within_another() {
+        let is = |inner: &str, outer: &str| within(Path::new(inner), Path::new(outer));
+        assert!(is("/a/b", "/a") && is("/a", "/a/") && is("/a", "/"));
+        assert!(!is("/ab", "/a") && !is("/a", "/a/b"));
+        assert!(is("C:/Users/me/app", "C:/Users/me"));
+        // As resolved, and as a command spells it.
+        #[cfg(windows)]
+        assert!(is(r"\\?\C:\Users\me\app", "C:/Users/me"));
+    }
+
+    #[test]
+    fn expressions_that_leave_git_out() {
+        let n = |e: &str| leaves_git_out(&e.split_whitespace().collect::<Vec<_>>());
+        for out in [
+            "-type f -not -path ./.git/* -delete",
+            "! -path */.git/* -delete",
+            "-name .git -prune -o -type f -delete",
+            "-path ./.git -prune -o -delete",
+        ] {
+            assert!(n(out), "{out}");
+        }
+        for not in [
+            "-delete",
+            "-name .git -delete",
+            "-not -name .github -delete",
+        ] {
+            assert!(!n(not), "{not}");
+        }
+    }
+
+    #[test]
+    fn git_directories_by_name() {
+        let n = |e: &str| names_git(&e.split_whitespace().collect::<Vec<_>>());
+        for git in [
+            "-type d -name .git -exec rm -rf {} +",
+            "-name .git* -delete",
+            "-path */.git/* -delete",
+            "-path ./.git -prune -exec rm -rf {} +",
+        ] {
+            assert!(n(git), "{git}");
+        }
+        for not in [
+            "-name .gitignore -delete",
+            "-name .git -type f -delete",
+            "-path ./.git/index.lock -delete",
+            "-name *.lock -delete",
+            "-name * -delete",
+        ] {
+            assert!(!n(not), "{not}");
+        }
+    }
+
+    #[test]
+    fn patterns_that_leave_nothing_out() {
+        for all in ["*", "**", ".*", ".[!.]*", "..?*", ".??*", "*.*"] {
+            assert!(leaves_nothing_out(all), "{all}");
+        }
+        for some in ["*.log", "build*", "[a-c]*", "?", "{a,b}*", "node_modules"] {
+            assert!(!leaves_nothing_out(some), "{some}");
+        }
+    }
+
+    #[test]
+    fn folders_of_a_home_by_what_they_hold() {
+        for store in [
+            "documents",
+            "desktop",
+            "library",
+            "onedrive - contoso",
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".config",
+            ".local",
+            ".claude",
+            ".password-store",
+        ] {
+            assert!(holds_stores(store), "{store}");
+        }
+        // A host's token is made again by a login.
+        for other in [
+            ".docker",
+            ".cargo",
+            ".npm",
+            ".cache",
+            ".toolx",
+            "work",
+            "downloads",
+            "documents-old",
+        ] {
+            assert!(!holds_stores(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn places_by_kind() {
+        let places = Places {
+            homes: vec![PathBuf::from("/home/u")],
+            root: Some(PathBuf::from("/home/u/dev/proj")),
+            main: Some((PathBuf::from("/srv/main"), PathBuf::from("/srv/main/.git"))),
+            temp: Some(PathBuf::from("/home/u/scratch")),
+            now: SystemTime::now(),
+        };
+        let kind = |p: &str| places.classify_one(Path::new(p), false);
+        assert_eq!(kind("/"), Some(Kind::Root));
+        for system in ["/usr", "/usr/lib", "/usr/bin"] {
+            assert_eq!(kind(system), Some(Kind::System), "{system}");
+        }
+        assert_eq!(kind("/home"), Some(Kind::AboveHome));
+        assert_eq!(kind("/home/u"), Some(Kind::Home));
+        assert_eq!(kind("/home/v"), Some(Kind::Home));
+        assert_eq!(kind("/home/u/dev"), Some(Kind::AboveProject));
+        assert_eq!(kind("/home/u/dev/proj"), Some(Kind::Project));
+        assert_eq!(kind("/srv/main"), Some(Kind::MainCheckout));
+        // Nothing is there to lose.
+        for none in [
+            "/no-such-directory",
+            "/home/u/.config",
+            "/home/u/.cache",
+            "/home/u/dev/proj/target",
+            "/home/u/dev/proj/.git",
+            "/home/u/dev/other/.git",
+            "/home/u/dev/other",
+            "/tmp",
+            "/tmp/x",
+            "/home/u/scratch",
+            "/home/u/scratch/x",
+            "/usr/lib/no-such-directory",
+        ] {
+            assert_eq!(kind(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn folders_that_hold_work() {
+        let base = std::env::temp_dir().join(format!("wipe-work-{}", std::process::id()));
+        let branch = |repo: &str| {
+            let heads = base.join(repo).join(".git/refs/heads");
+            std::fs::create_dir_all(&heads).unwrap();
+            std::fs::write(heads.join("main"), "x").unwrap();
+        };
+        std::fs::create_dir_all(base.join("app/src")).unwrap();
+        assert!(!holds_work(&base));
+        branch("app/src/deep");
+        assert!(!holds_work(&base), "three folders down");
+        assert!(holds_work(&base.join("app")));
+        branch("org/repo");
+        assert!(holds_work(&base));
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(!holds_work(&base), "nothing there");
+    }
+
+    #[test]
+    fn work_that_no_clone_brings_back() {
+        let git = std::env::temp_dir().join(format!("wipe-git-{}", std::process::id()));
+        let log = |text: &str| {
+            std::fs::create_dir_all(git.join("logs")).unwrap();
+            std::fs::write(git.join("logs/HEAD"), text).unwrap();
+            has_own_work(&git)
+        };
+        assert!(!has_own_work(&git), "no repository");
+        std::fs::create_dir_all(git.join("refs/heads")).unwrap();
+        assert!(!has_own_work(&git), "nothing committed");
+        std::fs::write(git.join("refs/heads/main"), "x").unwrap();
+        assert!(has_own_work(&git), "a branch and no log");
+        let clone = "0 1 D <d@x> 1 +0000\tclone: from https://h/x\n";
+        assert!(!log(clone));
+        assert!(!log(&format!(
+            "{clone}1 2 D <d@x> 2 +0000\tcheckout: moving from main to dev\n\
+             2 3 D <d@x> 3 +0000\tpull: Fast-forward\n\
+             3 2 D <d@x> 4 +0000\treset: moving to v1.2\n"
+        )));
+        assert!(log(&format!("{clone}1 2 D <d@x> 2 +0000\tcommit: x\n")));
+        assert!(!log(clone));
+        // Made on a branch, or in a linked worktree.
+        for other in ["logs/refs/heads/feat/x", "worktrees/w/logs/HEAD"] {
+            let file = git.join(other);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "1 2 D <d@x> 2 +0000\tbranch: Created from main\n").unwrap();
+            assert!(!has_own_work(&git), "{other}");
+            std::fs::write(&file, "1 2 D <d@x> 2 +0000\tcommit (amend): x\n").unwrap();
+            assert!(has_own_work(&git), "{other}");
+            std::fs::remove_file(&file).unwrap();
+        }
+        std::fs::write(git.join("refs/stash"), "x").unwrap();
+        assert!(has_own_work(&git), "a stash");
+        let _ = std::fs::remove_dir_all(&git);
+    }
+
+    #[test]
+    fn linked_worktree_main_checkout() {
+        let base = std::env::temp_dir().join(format!("wipe-wt-{}", std::process::id()));
+        let main = base.join("main");
+        let wt = base.join("wt");
+        std::fs::create_dir_all(main.join(".git/worktrees/wt")).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", main.join(".git/worktrees/wt").display()),
+        )
+        .unwrap();
+        std::fs::write(main.join(".git/worktrees/wt/commondir"), "../..\n").unwrap();
+        let found = main_checkout(&wt);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(found, Some((main.clone(), main.join(".git"))));
+    }
+}

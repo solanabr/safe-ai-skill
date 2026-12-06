@@ -45,6 +45,7 @@ impl Env {
             effective,
             home: None,
             now: 1_000,
+            solana: true,
         }
     }
 
@@ -417,6 +418,7 @@ fn project_root_is_written_absolute_from_a_subdirectory_at_high() {
         effective: Tier::High,
         home: None,
         now: 1_000,
+        solana: true,
     };
     let apply = Command::Apply {
         tier: None,
@@ -476,6 +478,7 @@ fn repo_git_dir_is_written_absolute_from_a_subdirectory() {
         effective: Tier::Relaxed,
         home: None,
         now: 1_000,
+        solana: true,
     };
     let apply = Command::Apply {
         tier: None,
@@ -625,4 +628,41 @@ fn bench_session_note() {
     }
     let per = start.elapsed() / n;
     println!("session_note: {per:?} per call over {n} calls");
+}
+
+#[test]
+fn the_solana_carve_outs_come_and_go_with_the_switch() {
+    let e = Env::new("solana-switch");
+    let apply = |solana: bool| {
+        let ctx = Ctx {
+            solana,
+            ..e.ctx(Tier::Relaxed)
+        };
+        let command = Command::Apply {
+            tier: None,
+            project: false,
+            dry_run: false,
+        };
+        ok(firewall::run(&command, &ctx));
+    };
+    let has = |path: &str, entry: &str| strings(&e.doc(), path).iter().any(|s| s == entry);
+
+    apply(false);
+    assert!(!has("sandbox.excludedCommands", "anchor test*"));
+    assert!(!has("sandbox.filesystem.allowWrite", "~/.config/solana"));
+    assert!(has("sandbox.excludedCommands", "git push *"));
+    assert!(has(
+        "sandbox.filesystem.denyWrite",
+        "~/.config/solana/id.json"
+    ));
+
+    apply(true);
+    assert!(has("sandbox.excludedCommands", "anchor test*"));
+    assert!(has("sandbox.filesystem.allowWrite", "~/.config/solana"));
+
+    // Turned off again, the next apply takes them out: they stay owned.
+    apply(false);
+    assert!(!has("sandbox.excludedCommands", "anchor test*"));
+    assert!(!has("sandbox.filesystem.allowWrite", "~/.config/solana"));
+    assert!(has("sandbox.filesystem.allowWrite", "~/.cargo"));
 }

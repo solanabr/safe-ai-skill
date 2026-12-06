@@ -17,7 +17,7 @@ use crate::gates::gitguard::below_root;
 use crate::verify::gittracked;
 
 /// Build-output directories projects keep git-ignored, which `git clean` may empty.
-const BUILD_DIRS: &[&str] = &[
+pub(crate) const BUILD_DIRS: &[&str] = &[
     "target",
     "node_modules",
     "dist",

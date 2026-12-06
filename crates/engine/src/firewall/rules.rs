@@ -201,6 +201,24 @@ pub const SB_TOOLCHAIN_READ: &[&str] = &[
     "~/.config/solana/cli/**",
 ];
 
+/// The entries above only Solana work needs: written only while the Solana rules are on
+/// ([`MachineInputs::solana`], [`crate::policy::Policy::solana`]). `denyWrite` keeps the wallet.
+pub const SOLANA_ONLY: &[&str] = &[
+    "surfpool *",
+    "anchor test*",
+    "~/.cache/solana",
+    "~/.cache/solana/**",
+    "~/.local/share/solana",
+    "~/.local/share/solana/**",
+    "~/.avm",
+    "~/.avm/**",
+    "~/.anchor",
+    "~/.anchor/**",
+    "~/.config/solana",
+    "~/.config/solana/cli",
+    "~/.config/solana/cli/**",
+];
+
 /// The Medium `denyRead` extras (l.1851–1858) minus `~/.config/solana/*.json` (module docs).
 pub const MEDIUM_DENY_READ_EXTRA: &[&str] =
     &["~/.claude/projects/**/*.jsonl", "~/.claude/history.jsonl"];
@@ -258,6 +276,9 @@ pub struct MachineInputs {
     /// beside it: it is the session's own working directory, which for a linked worktree
     /// outside the main checkout is not under this root.
     pub project_root: Option<String>,
+    /// Whether the Solana rules are on for the project ([`crate::policy::Policy::solana`]):
+    /// without them the [`SOLANA_ONLY`] entries are left out.
+    pub solana: bool,
 }
 
 /// The index of `path` in [`LISTS`] (and so in [`Block::lists`]).
@@ -346,6 +367,12 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
         push_all(&mut lists[j].1, SB_TOOLCHAIN_READ);
     }
 
+    if !machine.solana {
+        for (_, entries) in &mut lists {
+            entries.retain(|e| !SOLANA_ONLY.contains(&e.as_str()));
+        }
+    }
+
     let mut scalars = vec!["sandbox.enabled", "sandbox.network.allowLocalBinding"];
     if high {
         scalars.push("permissions.blockReadsOutsideWorkingDirectories");
@@ -356,6 +383,11 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
 /// Every string some tier can write into `path` on this machine (the ownership test for a
 /// recorded entry: a record names an entry, and only an entry some tier emits is removed).
 pub fn emittable(path: &str, domains_high: &[&str], machine: &MachineInputs) -> Vec<String> {
+    // The Solana entries stay owned while the rules are off, so turning them off removes them.
+    let machine = &MachineInputs {
+        solana: true,
+        ..machine.clone()
+    };
     let mut out = Vec::new();
     for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
         for e in plan(tier, domains_high, machine).list(path) {
@@ -431,6 +463,7 @@ mod tests {
             git_common_outside: None,
             git_dir: Some("/repo/.git".into()),
             project_root: Some("/repo".into()),
+            solana: false,
         };
         let h = plan(Tier::High, D, &m);
         for list in [
@@ -454,10 +487,75 @@ mod tests {
             git_common_outside: Some("/repo/.git".into()),
             git_dir: None,
             project_root: None,
+            solana: false,
         };
         let b = plan(Tier::Relaxed, D, &m);
         assert!(b
             .list("sandbox.filesystem.allowWrite")
             .contains(&"/repo/.git".to_string()));
+    }
+
+    #[test]
+    fn the_solana_carve_outs_follow_the_switch() {
+        let off = MachineInputs::default();
+        let on = MachineInputs {
+            solana: true,
+            ..MachineInputs::default()
+        };
+        let has = |m: &MachineInputs, tier: Tier, path: &str, entry: &str| {
+            plan(tier, D, m).list(path).iter().any(|e| e == entry)
+        };
+        for (tier, path, entry) in [
+            (Tier::Relaxed, "sandbox.excludedCommands", "anchor test*"),
+            (Tier::Relaxed, "sandbox.excludedCommands", "surfpool *"),
+            (
+                Tier::Relaxed,
+                "sandbox.filesystem.allowWrite",
+                "~/.config/solana",
+            ),
+            (Tier::Relaxed, "sandbox.filesystem.allowWrite", "~/.anchor"),
+            (
+                Tier::High,
+                "sandbox.filesystem.allowRead",
+                "~/.cache/solana/**",
+            ),
+            (Tier::High, "sandbox.filesystem.allowRead", "~/.avm"),
+        ] {
+            assert!(has(&on, tier, path, entry), "{path}: {entry}");
+            assert!(!has(&off, tier, path, entry), "{path}: {entry}");
+            assert!(
+                emittable(path, D, &off).iter().any(|e| e == entry),
+                "{entry}"
+            );
+        }
+        // The rest stays, and the wallet keeps its write deny either way.
+        for m in [&off, &on] {
+            assert!(has(
+                m,
+                Tier::Relaxed,
+                "sandbox.excludedCommands",
+                "git push *"
+            ));
+            assert!(has(
+                m,
+                Tier::Relaxed,
+                "sandbox.filesystem.allowWrite",
+                "~/.cargo"
+            ));
+            assert!(has(
+                m,
+                Tier::High,
+                "sandbox.filesystem.allowRead",
+                "~/.rustup"
+            ));
+            for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+                assert!(has(
+                    m,
+                    tier,
+                    "sandbox.filesystem.denyWrite",
+                    "~/.config/solana/id.json"
+                ));
+            }
+        }
     }
 }

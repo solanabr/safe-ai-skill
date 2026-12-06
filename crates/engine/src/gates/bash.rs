@@ -338,7 +338,7 @@ pub fn indirection_prefilter(
     if !is_routed(&parsed) {
         return None;
     }
-    let ctx = Context::build(command, cwd);
+    let ctx = Context::build_gated(command, cwd, None, policy.solana());
     routed_decision(command, &parsed, &ctx, policy)
 }
 
@@ -427,13 +427,16 @@ fn decide_parsed_at(
     if parsed.substituted_code {
         return unreadable_at(ask_substituted(), tier);
     }
+    // Without the Solana rules ([`Policy::solana`]) no solana-family command is judged: only
+    // what no gate can read, above and below, is.
+    let solana = policy.solana();
     // A solana-family program named where the parser cannot follow: unparseable text, or an
     // opaque input (a `-c` script, `eval`, interpreter code, a pipe into a shell) that names
     // one. A command nested past the parser's depth limit is treated as unreadable regardless
     // of what it names, since a hidden family program could sit below the cut the parser made.
     // It could be any command at all: a hard-guard ask, whatever its words.
-    let named = shell::mentions_family(command);
-    if (parsed.unparseable && named) || parsed.opaque_mention {
+    let named = solana && shell::mentions_family(command);
+    if (parsed.unparseable && named) || (solana && parsed.opaque_mention) {
         return unreadable_at(ask_unparseable(), tier);
     }
     if parsed.too_deep {
@@ -470,7 +473,7 @@ fn decide_parsed_at(
         let cmd = cmd.as_ref();
         let config = changed_config(&changes, at, cmd, parsed, ctx);
         track_cd(cmd, &mut cd_dirs);
-        let candidate = if cmd.is_family() {
+        let candidate = if solana && cmd.is_family() {
             family_decision(
                 command,
                 cmd,
@@ -481,7 +484,7 @@ fn decide_parsed_at(
                 &mut unvetted,
             )
         } else if let Some(verdict) =
-            dynamic_decision(command, cmd, parsed, ctx, tier, &placeholders)
+            dynamic_decision(command, cmd, parsed, ctx, policy, &placeholders)
         {
             verdict
         } else if let Some(verdict) = hidden_decision(command, cmd, parsed, ctx, policy, depth) {
@@ -564,7 +567,7 @@ fn decide_parsed_at(
     }
 
     // Solana text written to a file, then a file or stdin run as code.
-    if parsed.write_then_run {
+    if solana && parsed.write_then_run {
         let unaccounted = unreadable_at(ask_unaccounted(), tier);
         let keep = best
             .as_ref()
@@ -1030,9 +1033,13 @@ fn dynamic_decision(
     cmd: &SimpleCommand,
     parsed: &Parsed,
     ctx: &Context,
-    tier: Tier,
+    policy: &Policy,
     placeholders: &[String],
 ) -> Option<(Decision, GateMeta)> {
+    if !policy.solana() {
+        return None;
+    }
+    let tier = policy.tier();
     let first = cmd.words.first()?;
     let placeholder = placeholders.iter().any(|p| first.text.contains(p.as_str()));
     let glob = !first.dynamic && unresolved_program_word(first);
@@ -1727,7 +1734,7 @@ fn hidden_decision(
         return (decision != Decision::Defer).then_some((decision, meta));
     }
     let exec = find_exec(cmd)?;
-    dynamic_decision(command, &exec, parsed, ctx, tier, &["{}".to_string()])
+    dynamic_decision(command, &exec, parsed, ctx, policy, &["{}".to_string()])
 }
 
 /// The cluster a gated command was judged on, for ranking ask reasons (Unknown for a command

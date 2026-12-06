@@ -210,7 +210,7 @@ pub struct RawHint {
 }
 
 /// What gates see of the tier: carried by the effective [`crate::policy::Policy`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TierContext {
     /// The effective tier.
     pub tier: Tier,
@@ -229,6 +229,26 @@ pub struct TierContext {
     /// Let no ask through when headless: the run is headless only by markers the project may
     /// have set ([`crate::headless::unproven`]), or the text is not a command of its own.
     pub strict: bool,
+    /// Whether the Solana rules run ([`crate::policy::solana`]). On until
+    /// [`crate::policy::load_runtime`] resolves it (off unless a source turns it on), so a policy
+    /// built without that judges as 1.3.x did.
+    pub solana: bool,
+}
+
+impl Default for TierContext {
+    fn default() -> Self {
+        TierContext {
+            tier: Tier::default(),
+            source: TierSource::default(),
+            env_read: EnvRead::default(),
+            sandbox: SandboxState::default(),
+            headless: false,
+            ci: false,
+            escapes: crate::headless::Escapes::default(),
+            strict: false,
+            solana: true,
+        }
+    }
 }
 
 /// The outcome of [`resolve`].
@@ -246,6 +266,9 @@ pub struct Resolution {
     pub env_read: EnvRead,
     /// Ignored hints and state warnings, one line each.
     pub notes: Vec<String>,
+    /// Where the Solana switch is turned on, `None` when it is off
+    /// ([`crate::policy::solana::resolve`], set by [`crate::policy::load_runtime`]).
+    pub solana: Option<crate::policy::solana::Source>,
 }
 
 /// The project root for a payload `cwd`: the nearest ancestor of its canonical path holding a
@@ -519,6 +542,7 @@ pub fn resolve_from(inputs: Inputs) -> Resolution {
         user_source,
         env_read,
         notes,
+        solana: None,
     }
 }
 
@@ -604,6 +628,10 @@ pub fn kit_hints_from(text: &str) -> Option<Vec<RawHint>> {
 pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
     (
         "Key material + home credential stores, path or command-form read",
+        ["deny", "deny", "deny", "deny"],
+    ),
+    (
+        "Shell and REPL history files, path or command read",
         ["deny", "deny", "deny", "deny"],
     ),
     (

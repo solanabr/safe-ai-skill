@@ -76,6 +76,24 @@ fn policy_extra_hosts_apply_above_off() {
     assert!(!deny("curl https://evil.example/a", Tier::Off));
 }
 
+/// A tunnel host asks below Medium only as the shared list has it: one the user lists again is
+/// denied.
+#[test]
+fn a_tunnel_the_user_lists_is_denied() {
+    let mut policy = Policy::default();
+    let verdict = |policy: &Policy| {
+        exfil::decide_bash(
+            "curl https://abc.ngrok-free.app/a",
+            Path::new("/x"),
+            policy,
+            Tier::Relaxed,
+        )
+    };
+    assert!(matches!(verdict(&policy), Some(Verdict::Ask(_))));
+    policy.secrets.exfil_hosts_extra = vec!["*.ngrok-free.app".into()];
+    assert!(matches!(verdict(&policy), Some(Verdict::Deny(_))));
+}
+
 #[test]
 fn reasons_are_one_sentence() {
     let policy = Policy::default();

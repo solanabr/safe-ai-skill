@@ -342,7 +342,7 @@ pub(super) fn listed_paths(raw: &str, places: &Places) -> Vec<String> {
 }
 
 /// Folders whose projects are thrown away.
-const TEMP_ROOTS: &[&str] = &[
+pub(in crate::gates) const TEMP_ROOTS: &[&str] = &[
     "/tmp/",
     "/private/tmp/",
     "/var/tmp/",

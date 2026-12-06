@@ -25,7 +25,7 @@
       { "matcher": "Bash|Read|Grep|mcp__.*", "hooks": [
         { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill redact", "timeout": 10, "onFailure": "continue" }
       ]},
-      { "matcher": "Bash", "hooks": [
+      { "matcher": "Bash|Agent|Task", "hooks": [
         { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill pending-notice", "timeout": 10, "onFailure": "continue" }
       ]}
     ],

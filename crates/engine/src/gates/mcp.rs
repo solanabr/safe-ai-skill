@@ -161,7 +161,6 @@ pub fn decide(
             return (decision, GateMeta::new(Scope::Other, false));
         }
     }
-
     // Routed tools (Helius `heliusWrite`, …) carry the verb in `tool_input.action`, not the
     // tool name, possibly nested under `params`/`args` (depth ≤ 3). Classify from the tool
     // name AND the action together, using token-boundary matching so `display`/`design`/
@@ -174,9 +173,13 @@ pub fn decide(
     let mut class_tokens = name_tokens(tool_name);
     class_tokens.extend(action_tokens.iter().cloned());
     let tool_tokens = name_tokens(short_name(tool_name));
+    // A wallet or payment surface of any chain gates for everyone; the authority names only a
+    // Solana token or program has are a Solana rule ([`Policy::solana`]).
+    let solana = policy.solana();
     let wallet_ctx = is_wallet_context(&class_tokens)
-        || names_token_authority(&without_read_prefix(tool_tokens.clone()))
-        || names_token_authority(&action_tokens);
+        || (solana
+            && (names_token_authority(&without_read_prefix(tool_tokens.clone()))
+                || names_token_authority(&action_tokens)));
 
     let name_sensitive = tokens_match_sensitive(
         &class_tokens,
@@ -256,6 +259,7 @@ pub fn decide(
     // delegation; token transfers; a pre-built transaction; and any value-moving call
     // whose SOL amount cannot be read (an unknown field, `transfer_all`, a non-numeric value)
     // or is given twice with different values.
+    // Grants and the SOL budget they carry are a Solana rule: without it nothing relaxes the ask.
     if guarded
         || staking
         || token_units
@@ -263,6 +267,7 @@ pub fn decide(
         || kinds.send_all
         || signal.as_ref().is_some_and(|s| s.ambiguous)
         || (amount.is_none() && matches!(scope, Scope::Transfer | Scope::Swap))
+        || !solana
     {
         meta.hard_guard = true;
     }
@@ -1382,6 +1387,81 @@ mod tests {
 
     fn ctx() -> Context {
         Context::build("", Path::new("."))
+    }
+
+    fn solana(on: bool) -> Policy {
+        let mut policy = Policy::default();
+        policy.runtime.solana = on;
+        policy
+    }
+
+    #[test]
+    fn value_moves_ask_with_the_solana_rules_off_and_no_grant_relaxes_them() {
+        let dest = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+        let calls = [
+            (
+                "mcp__wallet__sendSol",
+                json!({ "destination": dest, "amount": 0.5 }),
+            ),
+            (
+                "mcp__acme_payments__send_payment",
+                json!({ "to": dest, "amount": 0.5 }),
+            ),
+            (
+                "mcp__payments__send_payout",
+                json!({ "to": dest, "amount": 0.5 }),
+            ),
+            (
+                "mcp__evm__transfer_native",
+                json!({ "to": dest, "amount": 0.5 }),
+            ),
+            (
+                "mcp__helius__heliusWrite",
+                json!({ "action": "stake", "amount": 1 }),
+            ),
+        ];
+        for (tool, payload) in &calls {
+            let (on, on_meta) = decide(tool, Some(payload), &ctx(), &solana(true));
+            let (off, off_meta) = decide(tool, Some(payload), &ctx(), &solana(false));
+            assert!(matches!(on, Decision::Ask { .. }), "{tool}: {on:?}");
+            assert_eq!(off, on, "{tool}");
+            assert_eq!(off_meta.scope, on_meta.scope, "{tool}");
+            assert!(
+                off_meta.hard_guard,
+                "{tool}: no grant relaxes it with the switch off"
+            );
+        }
+        // A plain SOL send is grantable only with the switch on.
+        let (_, meta) = decide(
+            "mcp__wallet__sendSol",
+            Some(&calls[0].1),
+            &ctx(),
+            &solana(true),
+        );
+        assert!(!meta.hard_guard);
+        assert_eq!(meta.amount_sol, Some(0.5));
+    }
+
+    #[test]
+    fn a_solana_token_authority_name_counts_only_with_the_solana_rules_on() {
+        let tool = "mcp__tokenkit__setMintAuthority";
+        let (on, meta) = decide(tool, None, &ctx(), &solana(true));
+        assert!(matches!(on, Decision::Ask { .. }), "{on:?}");
+        assert_eq!(meta.scope, Scope::Authority);
+        assert_eq!(
+            decide(tool, None, &ctx(), &solana(false)).0,
+            Decision::Defer
+        );
+        // Everyday names stay quiet either way.
+        for on in [true, false] {
+            let (d, _) = decide(
+                "mcp__claude_ai_Slack__slack_send_message",
+                Some(&json!({ "to": "x", "text": "hi" })),
+                &ctx(),
+                &solana(on),
+            );
+            assert_eq!(d, Decision::Defer);
+        }
     }
 
     #[test]

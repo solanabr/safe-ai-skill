@@ -492,15 +492,16 @@ jobs:
       - name: scripts/test-shim.sh
         run: sh scripts/test-shim.sh
 
-  # ── Windows (1.1.0 tier: Git Bash) — build + engine tests ────────────────
-  # The full run builds as release.yml ships safe-ai-skill-windows-x64.exe (+crt-static, /Brepro),
-  # checks the hard guards with a gate smoke, and runs the whole engine suite. Any failing test not
-  # listed in crates/engine/tests/windows-known-failures.txt fails the job. The quick run checks the
-  # guards on a test build and runs the unit tests.
-  windows:
-    name: ${{ needs.plan.outputs.full == 'true' && 'Windows / x86_64-pc-windows-msvc' || 'Quick tests / windows-x64' }}
+  # ── Windows (1.1.0 tier: Git Bash) ────────────────────────────────────────
+  # The full run builds as release.yml ships safe-ai-skill-windows-x64.exe (+crt-static, /Brepro)
+  # and checks the hard guards with a gate smoke, in one job, and runs the default build's engine
+  # suite in three nextest shards (`slice`, as Linux). Every test must pass:
+  # crates/engine/tests/windows-known-failures.txt is for scripts/windows-test-gate.py, run by hand.
+  # The quick run checks the guards on a test build and runs the unit tests, in one job.
+  windows-build:
+    name: ${{ needs.plan.outputs.full == 'true' && 'Windows build / release + gate smoke' || 'Windows build / unit tests + gate smoke' }}
     needs: plan
-    timeout-minutes: 60
+    timeout-minutes: 45
     runs-on: windows-2025
     defaults:
       run:
@@ -539,6 +540,7 @@ jobs:
       # The engine suite reports any state in the default standalone data dir as "another data
       # dir holds state". Fail here, naming the culprit, instead of in 20 unrelated tests.
       - name: No stray engine state before the suite
+        if: needs.plan.outputs.full != 'true'
         run: |
           stray="$(cygpath -u "$LOCALAPPDATA")/safe-ai-skill-data"
           if [ -e "$stray/key" ]; then
@@ -547,12 +549,92 @@ jobs:
             exit 1
           fi
 
-      - name: Engine suite (fails on any failure not in the known-failures list)
+      - name: Unit tests
+        if: needs.plan.outputs.full != 'true'
+        run: cargo test --manifest-path "$MANIFEST" --lib --no-fail-fast
+
+  windows-tests:
+    name: Windows tests / default build ${{ matrix.shard }} of 3
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    timeout-minutes: 45
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static -C link-arg=/Brepro
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (${{ env.RUST_TOOLCHAIN }})
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/engine -> target
+          shared-key: windows-default
+          cache-bin: false   # cargo-nextest has its own cache, keyed by its version
+          save-if: ${{ matrix.shard == 1 }}
+
+      - name: Cache cargo-nextest
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-nextest.exe
+          key: cargo-nextest-${{ runner.os }}-${{ runner.arch }}-${{ env.NEXTEST_VERSION }}
+
+      # The release build, checked against a pinned sha256; nothing when the cache restored it.
+      - name: Install cargo-nextest (${{ env.NEXTEST_VERSION }})
+        run: sh scripts/ci-install-nextest.sh
+
+      - name: No stray engine state before the suite
         run: |
-          if [ "$FULL" = true ]; then
-            python -I scripts/windows-test-gate.py
-          else
-            python -I scripts/windows-test-gate.py -- --lib
+          stray="$(cygpath -u "$LOCALAPPDATA")/safe-ai-skill-data"
+          if [ -e "$stray/key" ]; then
+            echo "::error::$stray holds state before the engine suite ran; an earlier step wrote outside its isolated data dir"
+            ls -la "$stray"
+            exit 1
+          fi
+
+      - name: nextest (default build), shard ${{ matrix.shard }} of 3
+        run: >-
+          cargo nextest run --manifest-path "$MANIFEST" --no-fail-fast
+          --partition slice:${{ matrix.shard }}/3
+
+      - name: doctests (default)
+        if: matrix.shard == 1
+        run: cargo test --manifest-path "$MANIFEST" --doc --no-fail-fast
+
+  # The required check for Windows in the full run, green when the build and the three shards are;
+  # in the quick run it reports the build job's unit tests and smoke, under the quick name (see
+  # `linux`).
+  windows:
+    name: ${{ needs.plan.outputs.full == 'true' && 'Windows / x86_64-pc-windows-msvc' || 'Quick tests / windows-x64' }}
+    needs: [plan, windows-build, windows-tests]
+    if: always()
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          FULL: ${{ needs.plan.outputs.full }}
+          PLAN: ${{ needs.plan.result }}
+          BUILD: ${{ needs.windows-build.result }}
+          TESTS: ${{ needs.windows-tests.result }}
+        run: |
+          echo "plan: $PLAN, build: $BUILD, tests: $TESTS (full: $FULL)"
+          if [ "$PLAN" != success ] || [ "$BUILD" != success ]; then
+            echo "::error::a Windows job did not pass"
+            exit 1
+          fi
+          if [ "$FULL" = true ] && [ "$TESTS" != success ]; then
+            echo "::error::a Windows test shard did not pass"
+            exit 1
           fi
 
   # ── latency budget (cold gate < 50 ms, sweep <= 2x baseline) ──────────────

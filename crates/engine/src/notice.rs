@@ -302,6 +302,7 @@ mod tests {
             user_source: TierSource::Base,
             env_read: EnvRead::Tier,
             notes: Vec::new(),
+            solana: None,
         };
         let mut ctx = TierContext {
             sandbox: SandboxState::Off,
@@ -312,7 +313,7 @@ mod tests {
             line.starts_with("safe-ai-skill tier: relaxed (hooks only) (default); sandbox: off"),
             "{line}"
         );
-        assert!(line.contains("lists: contract 1.2.0 "), "{line}");
+        assert!(line.contains("lists: contract 1.2.1 "), "{line}");
         ctx.sandbox = SandboxState::On;
         assert!(tier_line(&resolution, &ctx).contains("tier: relaxed (default); sandbox: on"));
     }
