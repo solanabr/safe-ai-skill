@@ -447,7 +447,10 @@ class Check:
         answered = lambda out: " 200" in out or " 30" in out
         every = "*" in json.loads(self.settings.read_text(encoding="utf-8"))["network"]["allowedDomains"]
         if wanted("example.com") and every:
-            self.reached("example.com, open as every host", connect + "https://example.com", answered)
+            # The proxy's answer is what this row is about: it let the host through (CONNECT 200). On some
+            # runners curl's own certificate check then fails inside, which is no matter of the host list.
+            through = lambda out: out.lstrip().startswith("200 ") or answered(out)
+            self.reached("example.com, open as every host", connect + "https://example.com", through)
         elif wanted("example.com"):
             self.closed("example.com, which is not open", connect + "https://example.com",
                         lambda out: "403 000" in out, answered)
