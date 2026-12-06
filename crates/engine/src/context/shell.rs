@@ -868,57 +868,133 @@ const RESERVED: &[&str] = &[
 /// The short flags of GNU and BSD `xargs` that take a value.
 const XARGS_VALUES: &str = "ILnPsdEaJRS";
 
-/// Wrappers: `(name, value-taking short flags, value-taking long flags, positionals before
-/// the command)`. Unknown flags of a wrapper are taken as boolean.
+/// Wrappers: `(name, value-taking short flags, long options, positionals before the command)`.
+/// The long options are all of the wrapper's, so that an abbreviation reads as getopt_long reads
+/// it ([`long_option`]); one ending in `=` takes the next word as its value (one whose value is
+/// optional takes it only after `=`). Unknown flags of a wrapper are taken as boolean.
 const WRAPPERS: &[(&str, &str, &[&str], usize)] = &[
-    ("env", "uCSP", &["--unset", "--chdir", "--split-string"], 0),
     (
-        "sudo",
-        "ughpCDrtUTR",
+        "env",
+        "uCSP",
         &[
-            "--user",
-            "--group",
-            "--host",
-            "--prompt",
-            "--close-from",
-            "--chdir",
-            "--role",
-            "--type",
-            "--other-user",
-            "--command-timeout",
+            "--unset=",
+            "--chdir=",
+            "--split-string=",
+            "--ignore-environment",
+            "--null",
+            "--debug",
+            "--block-signal",
+            "--default-signal",
+            "--ignore-signal",
+            "--list-signal-handling",
+            "--help",
+            "--version",
         ],
         0,
     ),
-    ("doas", "uC", &[], 0),
-    ("nohup", "", &[], 0),
-    ("nice", "n", &["--adjustment"], 0),
-    ("time", "fo", &["--format", "--output"], 0),
-    ("gtime", "fo", &["--format", "--output"], 0),
+    (
+        "sudo",
+        // `-h` takes a host only when it is attached (`-hHOST`); alone it is `--help`.
+        "aCcDgpRrTtUu",
+        &[
+            "--askpass",
+            "--auth-type=",
+            "--background",
+            "--bell",
+            "--close-from=",
+            "--login-class=",
+            "--chdir=",
+            "--preserve-env",
+            "--edit",
+            "--group=",
+            "--set-home",
+            "--help",
+            "--host=",
+            "--login",
+            "--remove-timestamp",
+            "--reset-timestamp",
+            "--list",
+            "--no-update",
+            "--non-interactive",
+            "--preserve-groups",
+            "--prompt=",
+            "--chroot=",
+            "--role=",
+            "--stdin",
+            "--shell",
+            "--type=",
+            "--command-timeout=",
+            "--other-user=",
+            "--user=",
+            "--version",
+            "--validate",
+        ],
+        0,
+    ),
+    ("doas", "aCu", &[], 0),
+    ("nohup", "", &["--help", "--version"], 0),
+    ("nice", "n", &["--adjustment=", "--help", "--version"], 0),
+    ("time", "fo", TIME_LONGS, 0),
+    ("gtime", "fo", TIME_LONGS, 0),
     ("command", "", &[], 0),
     ("builtin", "", &[], 0),
     ("exec", "a", &[], 0),
-    ("timeout", "sk", &["--signal", "--kill-after"], 1),
-    ("gtimeout", "sk", &["--signal", "--kill-after"], 1),
-    ("stdbuf", "ioe", &["--input", "--output", "--error"], 0),
+    ("timeout", "sk", TIMEOUT_LONGS, 1),
+    ("gtimeout", "sk", TIMEOUT_LONGS, 1),
+    (
+        "stdbuf",
+        "ioe",
+        &["--input=", "--output=", "--error=", "--help", "--version"],
+        0,
+    ),
     (
         "xargs",
         XARGS_VALUES,
         &[
-            "--arg-file",
-            "--delimiter",
-            "--max-args",
-            "--max-procs",
-            "--max-chars",
+            "--arg-file=",
+            "--delimiter=",
+            "--max-args=",
+            "--max-procs=",
+            "--max-chars=",
+            "--process-slot-var=",
             "--replace",
             "--max-lines",
             "--eof",
+            "--null",
+            "--open-tty",
+            "--interactive",
+            "--no-run-if-empty",
+            "--show-limits",
+            "--verbose",
+            "--exit",
+            "--help",
+            "--version",
         ],
         0,
     ),
-    ("setsid", "", &[], 0),
+    (
+        "setsid",
+        "",
+        &["--ctty", "--fork", "--wait", "--help", "--version"],
+        0,
+    ),
     ("unbuffer", "", &[], 0),
     ("chronic", "", &[], 0),
-    ("ionice", "cnp", &["--class", "--classdata", "--pid"], 0),
+    (
+        "ionice",
+        "cnpPu",
+        &[
+            "--class=",
+            "--classdata=",
+            "--pid=",
+            "--pgid=",
+            "--uid=",
+            "--ignore",
+            "--help",
+            "--version",
+        ],
+        0,
+    ),
     ("caffeinate", "tw", &[], 0),
     ("coproc", "", &[], 0),
     // zsh precommand modifiers.
@@ -926,6 +1002,49 @@ const WRAPPERS: &[(&str, &str, &[&str], usize)] = &[
     ("nocorrect", "", &[], 0),
     ("repeat", "", &[], 1),
 ];
+
+/// GNU `time`'s long options ([`WRAPPERS`]).
+const TIME_LONGS: &[&str] = &[
+    "--format=",
+    "--output=",
+    "--append",
+    "--portability",
+    "--quiet",
+    "--verbose",
+    "--help",
+    "--version",
+];
+
+/// GNU `timeout`'s long options ([`WRAPPERS`]).
+const TIMEOUT_LONGS: &[&str] = &[
+    "--signal=",
+    "--kill-after=",
+    "--foreground",
+    "--preserve-status",
+    "--verbose",
+    "--help",
+    "--version",
+];
+
+/// The long option `text` (`--name` or `--name=value`) is among `longs` (spelled as in
+/// [`WRAPPERS`]), as getopt_long reads it: the one it spells, else the only one it begins; with
+/// whether that one takes the next word as its value. `None` for none, or for several, which
+/// getopt_long refuses.
+fn long_option<'a>(text: &str, longs: &[&'a str]) -> Option<(&'a str, bool)> {
+    let name = text.split_once('=').map_or(text, |(name, _)| name);
+    if name.len() < 3 {
+        return None;
+    }
+    let bare = |long: &&'a str| long.strip_suffix('=').unwrap_or(long);
+    if let Some(exact) = longs.iter().find(|long| bare(long) == name) {
+        return Some((bare(exact), exact.ends_with('=')));
+    }
+    let mut begun = longs.iter().filter(|long| bare(long).starts_with(name));
+    match (begun.next(), begun.next()) {
+        (Some(only), None) => Some((bare(only), only.ends_with('='))),
+        _ => None,
+    }
+}
 
 /// One shell word after quote removal.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1657,6 +1776,9 @@ struct Lexer<'p> {
     fuel: usize,
     /// Where the reading is among this level's lists and compound commands.
     place: Place,
+    /// Just past the `)` of the last process substitution: its word goes on there, so a `#` right
+    /// after it starts no comment (`cat <(true)#; cmd` runs `cmd`).
+    procsub_end: Option<usize>,
     out: &'p mut Parsed,
 }
 
@@ -1682,6 +1804,7 @@ impl<'p> Lexer<'p> {
             reads: Reads::Data,
             subs: Vec::new(),
             place: Place::new(&out.order),
+            procsub_end: None,
             out,
         }
     }
@@ -1694,6 +1817,12 @@ impl Lexer<'_> {
 
     fn peek_at(&self, offset: usize) -> Option<char> {
         self.chars.get(self.i + offset).copied()
+    }
+
+    /// Whether the `#` at `self.i` starts a comment: it begins a word, and no process substitution's
+    /// word goes on there.
+    fn at_comment(&self) -> bool {
+        cmd_word_boundary(&self.chars, self.i) && self.procsub_end != Some(self.i)
     }
 
     /// Lex the whole script.
@@ -1716,7 +1845,7 @@ impl Lexer<'_> {
                 break;
             };
             match c {
-                '#' if cmd_word_boundary(&self.chars, self.i) => self.skip_comment(),
+                '#' if self.at_comment() => self.skip_comment(),
                 '\n' => {
                     self.i += 1;
                     for doc in heredocs.drain(..) {
@@ -1874,11 +2003,20 @@ impl Lexer<'_> {
                     if reserved && word.text == "esac" {
                         self.cases = self.cases.saturating_sub(1);
                     }
-                    // `2>file`: an all-digit word glued to a redirection is a descriptor.
+                    // `2>file`: an all-digit word glued to a redirection is a descriptor; so is a
+                    // `{name}` (bash 4.1+ and zsh: `{fd}>file` opens one and names it).
+                    let named = word
+                        .text
+                        .strip_prefix('{')
+                        .and_then(|rest| rest.strip_suffix('}'))
+                        .is_some_and(|name| {
+                            name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        });
                     let glued = matches!(self.peek(), Some('<' | '>'))
                         && !word.quoted
                         && !word.text.is_empty()
-                        && word.text.chars().all(|c| c.is_ascii_digit())
+                        && (word.text.chars().all(|c| c.is_ascii_digit()) || named)
                         && self.i > start;
                     let lone_brace = word.text == "{" && !word.quoted && !word.splits;
                     let body_begins = is_head(&cmd.words) && !is_function_name(&cmd.words);
@@ -2272,7 +2410,7 @@ impl Lexer<'_> {
             self.skip_blanks();
             match self.peek() {
                 Some('\n') => self.i += 1,
-                Some('#') if cmd_word_boundary(&self.chars, self.i) => self.skip_comment(),
+                Some('#') if self.at_comment() => self.skip_comment(),
                 _ => return,
             }
         }
@@ -2298,6 +2436,7 @@ impl Lexer<'_> {
             self.i += 1;
             match self.matching_paren() {
                 Some(body) => {
+                    self.procsub_end = Some(self.i);
                     self.out.substitution = true;
                     self.out.subshell = true;
                     let text = format!("{first}({body})");
@@ -2371,6 +2510,7 @@ impl Lexer<'_> {
                 self.out.unparseable = true;
                 return;
             };
+            self.procsub_end = Some(self.i);
             self.out.substitution = true;
             self.out.subshell = true;
             let script = parse_perhaps(&body, self.depth + 1, self.out);
@@ -2530,7 +2670,7 @@ impl Lexer<'_> {
             let start = inner.i;
             match inner.peek() {
                 None => return,
-                Some('#') if cmd_word_boundary(&inner.chars, inner.i) => inner.skip_comment(),
+                Some('#') if inner.at_comment() => inner.skip_comment(),
                 Some('<' | '>') if inner.peek_at(1) == Some('(') => {
                     inner.redirection(&mut sink, &mut Vec::new());
                 }
@@ -3500,10 +3640,10 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                 words.extend(rest);
                 continue;
             }
-            out.cwd_changed |= words
-                .iter()
-                .take(skip)
-                .any(|w| w.text.starts_with("-C") || w.text.starts_with("--chdir"));
+            out.cwd_changed |= words.iter().take(skip).any(|w| {
+                let long = long_option(&w.text, longs).is_some_and(|(name, _)| name == "--chdir");
+                w.text.starts_with("-C") || (w.text.starts_with("--") && long)
+            });
         }
         let runs_shell = program == "sudo"
             && words.len() <= skip
@@ -3683,6 +3823,19 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             }
             if script.dynamic {
                 shown = Some((words.len() - args.len(), args.len(), code));
+            }
+        }
+        "trap" => {
+            // `trap [--] CODE SIGNAL…`: the shell runs CODE when a signal comes or it exits. One
+            // operand alone, `-` and `''` reset or ignore; `-p` and `-l` list.
+            let operands = match args {
+                [dashes, rest @ ..] if dashes.text == "--" => rest,
+                rest => rest,
+            };
+            if let [code, _signal, ..] = operands {
+                if !matches!(code.text.as_str(), "-" | "") && !code.text.starts_with('-') {
+                    run_line(out, code, &subs, depth);
+                }
             }
         }
         p if SHELLS.contains(&p) => {
@@ -4101,13 +4254,23 @@ fn shell_script(args: &[Word]) -> ShellInput<'_> {
 
 /// The value of `env -S`/`--split-string`, if given, and the index of the word after it.
 fn env_split_string(words: &[Word]) -> Option<(String, usize)> {
+    let longs = WRAPPERS
+        .iter()
+        .find(|(name, ..)| *name == "env")
+        .map(|w| w.2)?;
     let (at, attached) = words.iter().enumerate().skip(1).find_map(|(i, word)| {
         let text = word.text.as_str();
+        let long = text.starts_with("--")
+            && long_option(text, longs).is_some_and(|(name, _)| name == "--split-string");
         match text {
-            "-S" | "--split-string" => Some((i, None)),
+            "-S" => Some((i, None)),
+            _ if long => match text.split_once('=') {
+                Some((_, value)) => Some((i, Some(value.to_string()))),
+                None => Some((i, None)),
+            },
             _ => text
-                .strip_prefix("--split-string=")
-                .or_else(|| text.strip_prefix("-S"))
+                .strip_prefix("-S")
+                .filter(|_| !text.starts_with("--"))
                 .map(|value| (i, Some(value.to_string()))),
         }
     })?;
@@ -4117,9 +4280,10 @@ fn env_split_string(words: &[Word]) -> Option<(String, usize)> {
     }
 }
 
-/// Whether `text` spells xargs's `--arg-file` as getopt accepts it: any prefix from `--arg`.
+/// Whether `text` spells xargs's `--arg-file` as getopt accepts it: any prefix from `--a`, the
+/// only one of its long options that begins so.
 fn is_xargs_arg_file(text: &str) -> bool {
-    text.len() >= "--arg".len() && "--arg-file".starts_with(text)
+    text.len() >= "--a".len() && "--arg-file".starts_with(text)
 }
 
 /// The `-a F`, `-aF`, `--arg-file F` and `--arg-file=F` values (long form abbreviated down to
@@ -4173,8 +4337,8 @@ fn wrapper_len(words: &[Word], shorts: &str, longs: &[&str], positionals: usize)
         }
         i += 1;
         if text.starts_with("--") {
-            let xargs_file = longs.contains(&"--arg-file") && is_xargs_arg_file(text);
-            if !text.contains('=') && (longs.contains(&text) || xargs_file) {
+            let valued = long_option(text, longs).is_some_and(|(_, valued)| valued);
+            if !text.contains('=') && valued {
                 i += 1;
             }
             continue;
@@ -4218,14 +4382,9 @@ fn launch(
 ) -> Reads {
     let subs = carried(Vec::new()).subs;
     if matches!(program, "su" | "runuser") {
-        // `su -c 'cmd'`: a script.
-        if let Some(pos) = args
-            .iter()
-            .position(|w| w.text == "-c" || w.text == "--command")
-        {
-            if let Some(script) = args.get(pos + 1) {
-                run_line(out, script, &subs, depth);
-            }
+        // `su -c 'cmd'`, `su -lc 'cmd'`, `su --comm='cmd'`: a script.
+        for script in su_scripts(args) {
+            run_line(out, &script, &subs, depth);
         }
         return Reads::Data;
     }
@@ -4249,9 +4408,37 @@ fn launch(
     if let Some(file) = launched_file(args, program) {
         executed(out, By::Itself, Some(&file.text));
     }
-    let Some(start) = launched(args, program) else {
+    let start = launched(args, program);
+    if program == "find" {
+        // Each `-exec`, `-execdir`, `-ok` and `-okdir` runs the command its words spell, whatever
+        // it is.
+        let clauses = args
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"));
+        let starts: Vec<usize> = clauses.map(|(at, _)| at + 1).collect();
+        for clause in starts {
+            if Some(clause) != start && args.get(clause).is_some() {
+                launched_command(args, clause, program, carried, depth, out);
+            }
+        }
+    }
+    let Some(start) = start else {
         return Reads::Data;
     };
+    launched_command(args, start, program, carried, depth, out)
+}
+
+/// Record the command a launcher runs from `args[start]` on (to `;` or `+` for `find`). Returns what
+/// it reads from the standard input `carried` gives it.
+fn launched_command(
+    args: &[Word],
+    start: usize,
+    program: &str,
+    carried: &dyn Fn(Vec<Word>) -> Pending,
+    depth: usize,
+    out: &mut Parsed,
+) -> Reads {
     let mut words: Vec<Word> = args
         .iter()
         .skip(start)
@@ -4300,6 +4487,75 @@ fn launched_file<'w>(args: &'w [Word], program: &str) -> Option<&'w Word> {
         w.text.contains('/') && !w.text.starts_with('-') && !w.text.contains(' ') && is_command(*at)
     });
     file.map(|(_, word)| word)
+}
+
+/// The long options of util-linux `su` and `runuser` ([`long_option`]).
+const SU_LONGS: &[&str] = &[
+    "--command=",
+    "--session-command=",
+    "--group=",
+    "--supp-group=",
+    "--shell=",
+    "--whitelist-environment=",
+    "--user=",
+    "--login",
+    "--preserve-environment",
+    "--pty",
+    "--fast",
+    "--help",
+    "--version",
+];
+
+/// The scripts `su` or `runuser` hands its shell: the value of `-c` in a cluster of its short
+/// options (`-c CMD`, `-lc CMD`, `-cCMD`), of `--command` or `--session-command` however
+/// abbreviated, anywhere on its line (what follows `--` is the shell's, which reads `-c` too).
+fn su_scripts(args: &[Word]) -> Vec<Word> {
+    const VALUES: &str = "cgGswu";
+    let mut scripts = Vec::new();
+    let mut i = 0;
+    while let Some(word) = args.get(i) {
+        i += 1;
+        let text = word.text.as_str();
+        if text.starts_with("--") && text.len() > 2 {
+            let Some((name, valued)) = long_option(text, SU_LONGS) else {
+                continue;
+            };
+            let script = matches!(name, "--command" | "--session-command");
+            let value = match text.split_once('=') {
+                Some((_, value)) => Some(Word {
+                    text: value.to_string(),
+                    ..word.clone()
+                }),
+                None if valued => {
+                    i += 1;
+                    args.get(i - 1).cloned()
+                }
+                None => None,
+            };
+            scripts.extend(value.filter(|_| script));
+            continue;
+        }
+        let Some(cluster) = text.strip_prefix('-').filter(|c| !c.is_empty()) else {
+            continue;
+        };
+        if let Some(at) = cluster.find(|c| VALUES.contains(c)) {
+            let rest = &cluster[at + 1..];
+            let value = match rest.is_empty() {
+                true => {
+                    i += 1;
+                    args.get(i - 1).cloned()
+                }
+                false => Some(Word {
+                    text: rest.to_string(),
+                    ..word.clone()
+                }),
+            };
+            if cluster[at..].starts_with('c') {
+                scripts.extend(value);
+            }
+        }
+    }
+    scripts
 }
 
 /// Where the command that a launcher runs may start: behind `-exec` and the like for `find`.
@@ -4720,12 +4976,44 @@ mod tests {
             "nice -n 5 timeout -s KILL 10 solana transfer X 1",
             "! solana transfer X 1",
             "if solana transfer X 1; then echo; fi",
+            // GNU long options, abbreviated as getopt_long takes them, with their values.
+            "nice --adj 5 solana transfer X 1",
+            "nice --adjustment 5 solana transfer X 1",
+            "nice --adjustment=5 solana transfer X 1",
+            "timeout --sig KILL 5 solana transfer X 1",
+            "timeout --k 9 --foreground 5 solana transfer X 1",
+            "timeout --preserve 5 solana transfer X 1",
+            "stdbuf --out 0 --err=0 solana transfer X 1",
+            "env --u HOME --ch /tmp solana transfer X 1",
+            "env --ignore-environment solana transfer X 1",
+            "ionice --classd 3 --class 2 solana transfer X 1",
+            "ionice -P 1 solana transfer X 1",
+            "time --format %e --app solana transfer X 1",
+            "sudo --us root --pre solana transfer X 1",
+            "sudo -c class -a type solana transfer X 1",
+            "sudo -h solana transfer X 1",
+            "doas -a style solana transfer X 1",
+            "caffeinate -t 5 solana transfer X 1",
         ] {
             let found = family(command);
             assert_eq!(found.len(), 1, "{command}: {found:?}");
             assert_eq!(
                 found[0].0,
                 v(&["solana", "transfer", "X", "1"]),
+                "{command}"
+            );
+        }
+        // GNU xargs's `--replace`, `--max-lines` and `--eof` take a value only after `=`.
+        for command in [
+            "xargs --replace solana transfer X 1",
+            "xargs --max-lines --eof=x solana transfer X 1",
+            "xargs --process-slot-var V solana transfer X 1",
+        ] {
+            let found = family(command);
+            assert_eq!(found.len(), 1, "{command}: {found:?}");
+            assert_eq!(
+                found[0].0,
+                v(&["solana", "transfer", "X", "1", "$XARGS"]),
                 "{command}"
             );
         }
@@ -4758,6 +5046,11 @@ mod tests {
             "x=${Y:-$(solana transfer X 1)}",
             "busybox sh -c 'solana transfer X 1'",
             "su -c 'solana transfer X 1' root",
+            "su -lc 'solana transfer X 1'",
+            "su - root -c'solana transfer X 1'",
+            "su -s /bin/sh --comm='solana transfer X 1' root",
+            "su root --session-command 'solana transfer X 1'",
+            "runuser -l u -c 'solana transfer X 1'",
         ] {
             let found = family(command);
             assert!(
@@ -4767,6 +5060,26 @@ mod tests {
                 "{command}: {found:?}"
             );
         }
+    }
+
+    #[test]
+    fn every_command_find_runs_is_recorded() {
+        let found = cmds("find . -name package.json -execdir npm publish \\; -print");
+        assert!(
+            found.contains(&v(&["npm", "publish", "$LAUNCHER"])),
+            "{found:?}"
+        );
+        let found = cmds("find . -exec grep -l x {} + -ok rm {} \\;");
+        assert!(
+            found.contains(&v(&["grep", "-l", "x", "{}", "$LAUNCHER"])),
+            "{found:?}"
+        );
+        assert!(found.contains(&v(&["rm", "{}", "$LAUNCHER"])), "{found:?}");
+        // A find that runs nothing records nothing more.
+        assert_eq!(
+            cmds("find . -name '*.rs' -print"),
+            vec![v(&["find", ".", "-name", "*.rs", "-print"])]
+        );
     }
 
     #[test]
@@ -5273,6 +5586,71 @@ mod tests {
             vec![v(&["solana", "balance"])]
         );
         assert_eq!(cmds("echo a#b"), vec![v(&["echo", "a#b"])]);
+        // A `#` right after a process substitution goes on with its word, as in bash and zsh.
+        for c in [
+            "cat <(true)#; solana program deploy p.so -um",
+            "cat >(true)#; solana program deploy p.so -um",
+            "cat < <(true)#; solana program deploy p.so -um",
+            "echo > >(true)#; solana program deploy p.so -um",
+            "echo a<(true)<(true)#x; solana program deploy p.so -um",
+            "a=(<(true)#x); solana program deploy p.so -um",
+        ] {
+            let programs: Vec<String> = parse(c).commands.iter().map(|c| c.program()).collect();
+            assert!(
+                programs.contains(&"solana".to_string()),
+                "{c}: {programs:?}"
+            );
+        }
+        // After a subshell or a `case` pattern it starts a comment.
+        assert_eq!(cmds("(true)#; solana transfer X 1"), vec![v(&["true"])]);
+        assert!(!parse("case x in x)#; solana transfer X 1\n;; esac")
+            .commands
+            .iter()
+            .any(|c| c.is_family()));
+    }
+
+    #[test]
+    fn a_named_descriptor_glued_to_a_redirection_is_no_word() {
+        assert_eq!(
+            cmds("git {fd}>/dev/null -c 'alias.x=!y' x"),
+            vec![v(&["git", "-c", "alias.x=!y", "x"])]
+        );
+        assert_eq!(
+            cmds("exec {lock}<>f.lock {_x9}>&2 true"),
+            vec![v(&["true"])]
+        );
+        // Not one: quoted, spaced, glued to another word, or no name.
+        assert_eq!(cmds("echo \"{fd}\">/dev/null"), vec![v(&["echo", "{fd}"])]);
+        assert_eq!(cmds("echo {fd} >/dev/null"), vec![v(&["echo", "{fd}"])]);
+        assert_eq!(cmds("echo x{fd}>/dev/null"), vec![v(&["echo", "x{fd}"])]);
+        assert_eq!(cmds("echo {1x}>/dev/null"), vec![v(&["echo", "{1x}"])]);
+    }
+
+    #[test]
+    fn the_command_a_trap_sets_is_read() {
+        for c in [
+            "trap 'solana transfer X 1 -um' EXIT",
+            "trap -- 'solana transfer X 1 -um' INT TERM",
+            "trap \"solana transfer X 1 -um\" 0",
+            "true; trap 'echo a; solana transfer X 1 -um' EXIT; true",
+        ] {
+            assert!(
+                family(c)
+                    .iter()
+                    .any(|(w, _)| w.first().is_some_and(|p| p == "solana")),
+                "{c}"
+            );
+        }
+        // Resetting, ignoring and listing set no command.
+        for c in [
+            "trap - EXIT",
+            "trap '' INT",
+            "trap -p",
+            "trap -l",
+            "trap EXIT",
+        ] {
+            assert_eq!(cmds(c).len(), 1, "{c}");
+        }
     }
 
     #[test]

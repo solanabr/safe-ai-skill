@@ -364,15 +364,17 @@ pub(crate) fn is_runner(program: &str) -> bool {
 
 /// Where the command a chain of [`RUNNERS`] in `words` runs starts: at the first word whose base
 /// name `is_target` takes. Every word before it is a runner, an option, an option's value, a number
-/// or mask (`5`, `0x1`), an assignment or a runner's positional operand; `None` when a word in
-/// between is another program.
+/// or mask (`5`, `0x1`), an assignment or a runner's positional operand, which may come after its
+/// options and their values (`flock -w 5 FILE cmd`); `None` when a word in between is another
+/// program.
 pub(crate) fn peel(words: &[Word], is_target: impl Fn(&str) -> bool) -> Option<usize> {
     let first = base_name(&words.first()?.text);
     let leftover = |t: &str| t.starts_with('-') || is_number(t);
     if !RUNNERS.contains(&first.as_str()) && !leftover(&words[0].text) {
         return None;
     }
-    let mut prev_runner = Some(first);
+    // The last runner still takes its operand.
+    let mut operand = POSITIONAL_RUNNERS.contains(&first.as_str());
     let mut prev_option = false;
     for (i, w) in words.iter().enumerate().skip(1) {
         let t = w.text.as_str();
@@ -380,24 +382,21 @@ pub(crate) fn peel(words: &[Word], is_target: impl Fn(&str) -> bool) -> Option<u
         if is_target(&base) {
             return Some(i);
         }
-        let positional = prev_runner
-            .as_deref()
-            .is_some_and(|r| POSITIONAL_RUNNERS.contains(&r));
         let assignment = t.split_once('=').is_some_and(|(n, _)| {
             !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         });
-        let runner = RUNNERS.contains(&base.as_str());
-        if !(t.starts_with('-')
-            || is_number(t)
-            || assignment
-            || runner
-            || prev_option
-            || positional)
-        {
+        if RUNNERS.contains(&base.as_str()) {
+            operand = POSITIONAL_RUNNERS.contains(&base.as_str());
+            prev_option = false;
+        } else if t.starts_with('-') {
+            prev_option = !t.contains('=');
+        } else if is_number(t) || assignment || prev_option {
+            prev_option = false;
+        } else if operand {
+            operand = false;
+        } else {
             return None;
         }
-        prev_option = t.starts_with('-') && !t.contains('=');
-        prev_runner = runner.then_some(base);
     }
     None
 }
