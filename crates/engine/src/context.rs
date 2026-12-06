@@ -699,12 +699,39 @@ pub fn named_file(file: &str, base: Option<&Path>) -> Option<PathBuf> {
 
 /// The cluster a CLI config file's text names: its one top-level `json_rpc_url`.
 ///
+/// The CLI loads the file into its config, whose fields are all required but `address_labels` (a
+/// map) and `commitment`; a file it cannot load leaves it on its defaults, mainnet-beta
+/// ([`Network::Mainnet`]): one that misses `websocket_url` or `keypair_path`, or gives a field
+/// the wrong shape.
+///
 /// The CLI reads the file as YAML, so a line scan alone can be fooled (a `json_rpc_url:` line
 /// inside a block scalar or a nested map). The file must parse as one YAML mapping whose
 /// `json_rpc_url` is a string, and exactly one unindented line may spell that key, with the
 /// same plain or quoted value. Anything else (duplicate, flow, anchor or alias syntax, a
 /// second document, a parse error) is [`Network::Unknown`].
 fn config_text_network(text: &str) -> Network {
+    let Ok(parsed) = serde_yaml::from_str::<serde_yaml::Value>(text) else {
+        return Network::Unknown;
+    };
+    let serde_yaml::Value::Mapping(map) = parsed else {
+        return Network::Mainnet;
+    };
+    let scalar = |v: &serde_yaml::Value| {
+        use serde_yaml::Value::{Bool, Null, Number, String};
+        matches!(v, Null | Bool(_) | Number(_) | String(_))
+    };
+    let required = ["json_rpc_url", "websocket_url", "keypair_path"];
+    let labels = map.get("address_labels").is_none_or(|labels| {
+        labels
+            .as_mapping()
+            .is_some_and(|labels| labels.iter().all(|(k, v)| scalar(k) && scalar(v)))
+    });
+    let loads = required.iter().all(|key| map.get(key).is_some_and(scalar))
+        && map.get("commitment").is_none_or(scalar)
+        && labels;
+    if !loads {
+        return Network::Mainnet;
+    }
     let mut top_level = text
         .lines()
         .filter_map(|line| line.strip_prefix("json_rpc_url:"));
@@ -712,10 +739,6 @@ fn config_text_network(text: &str) -> Network {
         return Network::Unknown;
     };
     let spelled = spelled.trim();
-    let Ok(serde_yaml::Value::Mapping(map)) = serde_yaml::from_str::<serde_yaml::Value>(text)
-    else {
-        return Network::Unknown;
-    };
     let Some(serde_yaml::Value::String(parsed)) = map.get("json_rpc_url") else {
         return Network::Unknown;
     };
@@ -1770,6 +1793,38 @@ mod tests {
     fn tokenize_keeps_empty_quoted_words() {
         assert_eq!(tokenize(r#"a "" '' b"#), vec!["a", "", "", "b"]);
         assert_eq!(tokenize("a  b "), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn a_config_file_the_cli_cannot_load_is_its_default_mainnet() {
+        // The CLI loads every field but two or none at all, and then runs on mainnet-beta.
+        let full =
+            "json_rpc_url: https://api.devnet.solana.com\nwebsocket_url: ''\nkeypair_path: /k\n";
+        assert_eq!(config_text_network(full), Network::Devnet);
+        for text in [
+            "json_rpc_url: https://api.devnet.solana.com\n",
+            "json_rpc_url: https://api.devnet.solana.com\nwebsocket_url: ''\n",
+            "json_rpc_url: https://api.devnet.solana.com\nkeypair_path: /k\n",
+            "websocket_url: ''\nkeypair_path: /k\n",
+            "",
+            "- a\n",
+            &format!("{full}address_labels: 5\n"),
+            &format!("{full}address_labels: ~\n"),
+            &format!("{full}address_labels:\n  a: [1]\n"),
+            &format!("{full}commitment: {{}}\n"),
+            "json_rpc_url: https://api.devnet.solana.com\nwebsocket_url: [x]\nkeypair_path: /k\n",
+            "Json_rpc_url: https://api.devnet.solana.com\nwebsocket_url: ''\nkeypair_path: /k\n",
+        ] {
+            assert_eq!(config_text_network(text), Network::Mainnet, "{text:?}");
+        }
+        // What it loads, it reads as it does.
+        for text in [
+            format!("{full}address_labels:\n  1: b\ncommitment: confirmed\nother: x\n"),
+            "json_rpc_url: https://api.devnet.solana.com\nwebsocket_url: 5\nkeypair_path: ~\n"
+                .to_string(),
+        ] {
+            assert_eq!(config_text_network(&text), Network::Devnet, "{text:?}");
+        }
     }
 
     #[test]

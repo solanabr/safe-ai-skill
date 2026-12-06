@@ -274,6 +274,12 @@ fn config_file_flag_is_read() {
     .unwrap();
     std::fs::write(
         dir.join("dev.yml"),
+        "json_rpc_url: https://api.devnet.solana.com\nwebsocket_url: ''\nkeypair_path: k.json\n",
+    )
+    .unwrap();
+    // The CLI cannot load a file without every field it requires, and runs on mainnet-beta.
+    std::fs::write(
+        dir.join("partial.yml"),
         "json_rpc_url: https://api.devnet.solana.com\n",
     )
     .unwrap();
@@ -282,6 +288,7 @@ fn config_file_flag_is_read() {
     for cmd in [
         format!("solana transfer -C ./mainnet.yml {DEST} 0.5"),
         format!("solana transfer --config=mainnet.yml {DEST} 0.5"),
+        format!("solana transfer -C partial.yml {DEST} 0.5"),
         format!("solana transfer -C ./missing.yml {DEST} 0.5"),
         format!("solana transfer -C $CFG {DEST} 0.5"),
         format!("cd elsewhere && solana transfer -C dev.yml {DEST} 0.5"),
