@@ -145,6 +145,9 @@ pub struct Ctx<'a> {
     pub home: Option<&'a Path>,
     /// Unix seconds.
     pub now: u64,
+    /// Whether the Solana rules are on for the project ([`crate::policy::Policy::solana`]): the
+    /// Solana carve-outs ([`rules::SOLANA_ONLY`]) are written only then.
+    pub solana: bool,
 }
 
 /// The result of a command.
@@ -310,7 +313,7 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
     let needs_confirm = lowering_block || lowering_tier;
 
     if dry_run || needs_confirm {
-        let preview = match compute(&t, tier, &prior) {
+        let preview = match compute(&t, tier, &prior, ctx.solana) {
             Ok(p) => p,
             Err(e) => return Outcome::Error(e),
         };
@@ -334,6 +337,7 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
             "named": named.is_some(),
             "cwd": ctx.cwd.to_string_lossy(),
             "settings": t.key(),
+            "solana": ctx.solana,
         });
         return Outcome::Park { summary, payload };
     }
@@ -343,7 +347,7 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
             return Outcome::Error(format!("could not record the tier: {e}"));
         }
     }
-    match write(ctx.dir, &t, tier, &prior, ctx.now) {
+    match write(ctx.dir, &t, tier, &prior, ctx.now, ctx.solana) {
         Ok(applied) => Outcome::Ok(applied),
         Err(e) => Outcome::Error(e),
     }
@@ -382,7 +386,12 @@ pub fn apply_confirmed(
         tierstate::apply(dir, &change, now).map_err(|e| format!("could not store it: {e}"))?;
     }
     let p = prior(dir, &t.key());
-    write(dir, &t, tier, &p, now)?;
+    // The switch as it was previewed; a request parked before it existed keeps the carve-outs.
+    let solana = payload
+        .get("solana")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    write(dir, &t, tier, &p, now, solana)?;
     Ok(format!(
         "firewall {} applied to {}; it takes effect in the next session",
         tier.label(),
@@ -430,7 +439,7 @@ fn domains(tier: Tier) -> Result<Vec<&'static str>, String> {
     crate::lists::exfil_hosts(tier).map_err(|e| e.to_string())
 }
 
-fn machine(t: &Target) -> MachineInputs {
+fn machine(t: &Target, solana: bool) -> MachineInputs {
     MachineInputs {
         git_common_outside: t
             .git_common_outside
@@ -438,10 +447,11 @@ fn machine(t: &Target) -> MachineInputs {
             .map(|p| p.to_string_lossy().into_owned()),
         git_dir: t.git_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
         project_root: Some(t.dir.to_string_lossy().into_owned()),
+        solana,
     }
 }
 
-fn compute(t: &Target, tier: Tier, prior: &Prior) -> Result<Preview, String> {
+fn compute(t: &Target, tier: Tier, prior: &Prior, solana: bool) -> Result<Preview, String> {
     let original = target::read_settings(&t.settings)?;
     let doc = match &original {
         Some(text) if !text.trim().is_empty() => json::parse(text).map_err(|e| {
@@ -462,7 +472,7 @@ fn compute(t: &Target, tier: Tier, prior: &Prior) -> Result<Preview, String> {
     if !dups.is_empty() {
         return Err(duplicate_message(t, &dups));
     }
-    let m = machine(t);
+    let m = machine(t, solana);
     let block = rules::plan(tier, &domains(tier)?, &m);
     let high = domains(Tier::High)?;
     let emit = |path: &str| rules::emittable(path, &high, &m);
@@ -547,8 +557,15 @@ fn fingerprint(tier: Tier, block: &Block) -> String {
 /// Compute, record and write `tier` for `t`. The record is stored first, so a failed file write
 /// leaves a record that only names entries the next apply will not find (reported as drift),
 /// never a written entry the record does not name.
-fn write(dir: &DataDir, t: &Target, tier: Tier, prior: &Prior, now: u64) -> Result<Value, String> {
-    let preview = compute(t, tier, prior)?;
+fn write(
+    dir: &DataDir,
+    t: &Target,
+    tier: Tier,
+    prior: &Prior,
+    now: u64,
+    solana: bool,
+) -> Result<Value, String> {
+    let preview = compute(t, tier, prior, solana)?;
     let record = Record {
         tier,
         rule_set_version: RULE_SET_VERSION,
@@ -736,7 +753,7 @@ pub fn show(ctx: &Ctx<'_>) -> Value {
     let mut v = report.to_json();
     v["action"] = Value::String("show".to_string());
     v["absent_entries"] = j!(report.absent);
-    let m = machine(&target::locate(ctx.cwd, ctx.home));
+    let m = machine(&target::locate(ctx.cwd, ctx.home), ctx.solana);
     if let Ok(d) = domains(ctx.effective) {
         let block = rules::plan(ctx.effective, &d, &m);
         let counts: BTreeMap<&str, usize> =
@@ -777,7 +794,7 @@ pub fn session_resync(ctx: &Ctx<'_>) -> Option<String> {
         return None;
     }
     target::check_writable(&t).ok()?;
-    match write(ctx.dir, &t, tier, &p, ctx.now) {
+    match write(ctx.dir, &t, tier, &p, ctx.now, ctx.solana) {
         Ok(_) => Some(format!(
             "safe-ai-skill firewall: re-applied tier {} (rule set {}) to {}; it takes effect in \
              the next session.",

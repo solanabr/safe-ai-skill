@@ -1876,6 +1876,7 @@ fn cmd_verify_session() -> ExitCode {
             effective: resolution.tier,
             home: home.as_deref(),
             now,
+            solana: effective.solana(),
         };
         let fw_notes = [
             safe_ai_skill::firewall::session_resync(&fw),
@@ -3013,7 +3014,7 @@ fn cmd_firewall(rest: &[String]) -> ExitCode {
     let Some(dir) = cli_state_dir("firewall", &cwd) else {
         return ExitCode::FAILURE;
     };
-    let (_, resolution) = load_runtime(&cwd, &dir);
+    let (effective, resolution) = load_runtime(&cwd, &dir);
     let home = datadir::passwd_home();
     let ctx = safe_ai_skill::firewall::Ctx {
         dir: &dir,
@@ -3021,6 +3022,7 @@ fn cmd_firewall(rest: &[String]) -> ExitCode {
         effective: resolution.tier,
         home: home.as_deref(),
         now: now_secs(),
+        solana: effective.solana(),
     };
     match safe_ai_skill::firewall::run(&cmd, &ctx) {
         safe_ai_skill::firewall::Outcome::Ok(v) => {
