@@ -328,6 +328,35 @@ fn killall_why(args: &[Word]) -> Option<String> {
                 }
                 continue;
             }
+            // A cluster of short options (`-qc claude`, BSD's `-cclaude`): a value letter takes
+            // the rest of the word, or the next word.
+            _ if !t.starts_with("--") && t.len() > 2 => {
+                let cluster = &t[1..];
+                for (k, c) in cluster.char_indices() {
+                    let rest = &cluster[k + c.len_utf8()..];
+                    match c {
+                        'l' | 'd' => return None,
+                        'r' | 'm' => regex = true,
+                        'c' => {
+                            names.extend(cluster_value(rest, args, &mut i));
+                            break;
+                        }
+                        's' => {
+                            if cluster_value(rest, args, &mut i) == Some("0") {
+                                return None;
+                            }
+                            break;
+                        }
+                        'u' | 't' | 'o' | 'y' | 'n' | 'Z' => {
+                            user |= matches!(c, 'u' | 't');
+                            cluster_value(rest, args, &mut i);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
             _ => {}
         }
         if KILLALL_VALUE.contains(&o) && !t.contains('=') {
@@ -345,6 +374,16 @@ fn killall_why(args: &[Word]) -> Option<String> {
             .then(|| "runs killall on every process of a user or terminal".into());
     }
     broad_pattern("killall", &names, user)
+}
+
+/// The value of a short option that ends a cluster: the `rest` of its word, else the next word
+/// (`args[*i]`, which it takes).
+fn cluster_value<'a>(rest: &'a str, args: &'a [Word], i: &mut usize) -> Option<&'a str> {
+    if !rest.is_empty() {
+        return Some(rest);
+    }
+    *i += 1;
+    args.get(*i - 1).map(|w| w.text.as_str())
 }
 
 /// Why a `pkill` or `killall` selection is broad, if it is: a pattern naming a coding agent, a
@@ -549,6 +588,12 @@ mod tests {
             "killall -9 opencode",
             "killall -s KILL codex",
             "killall -c claude",
+            "killall -cclaude",
+            "killall -qcclaude",
+            "killall -v -cCodex",
+            "killall -s KILL -copencode",
+            "find /tmp -maxdepth 0 -exec killall claude \\;",
+            "trap 'pkill claude' EXIT",
             "pkill -u me -f orca",
             "kill -9 $(pgrep -f claude)",
             "kill $(pidof codex)",
@@ -582,6 +627,9 @@ mod tests {
             "pkill -0 claude",
             "killall node",
             "killall -9 solana-test-validator",
+            "killall -cnode",
+            "killall -qcnode",
+            "killall -KILL node",
             "killall -l",
             "pgrep -f claude",
             "pidof codex",
