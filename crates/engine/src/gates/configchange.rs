@@ -144,6 +144,18 @@ impl Blocked {
         )
     }
 
+    /// What to tell the user in a later session when nobody saw [`Blocked::kept_out`] in `place` (a
+    /// session that ended first, a headless run): a block leaves the change in its file.
+    pub fn kept_out_unseen(&self, place: &str) -> String {
+        format!(
+            "safe-ai-skill kept a settings change out of {place}: `{}` {}. A block does not take it out \
+             of the file, so a session that starts with it there has it on. Take it out unless it was you \
+             who wanted it.",
+            shown(&self.file),
+            self.what
+        )
+    }
+
     /// What to tell the user when the session went on in a worktree with it, which Claude Code reads
     /// there with the next settings change, its own included.
     pub fn moved_into(&self) -> String {

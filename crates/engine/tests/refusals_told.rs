@@ -667,3 +667,60 @@ fn what_a_session_ended_without_saying_is_for_the_next_one() {
         "{msg}"
     );
 }
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_blocked_settings_change_nobody_saw_is_told_in_the_next_session() {
+    for headless in [false, true] {
+        let world = World::new(if headless {
+            "rf-config-h"
+        } else {
+            "rf-config-end"
+        });
+        let file = world.proj.join(".claude/settings.local.json");
+        std::fs::write(&file, r#"{"disableAllHooks": true}"#).unwrap();
+        let change = json!({
+            "session_id": "s1",
+            "hook_event_name": "ConfigChange",
+            "source": "local_settings",
+            "file_path": file,
+            "cwd": world.proj.path(),
+        });
+        let run = world.run(&["gate-config"], change, headless);
+        assert_eq!(output(&run)["decision"], "block", "{}", run.stdout);
+        let end = json!({
+            "session_id": "s1",
+            "hook_event_name": "SessionEnd",
+            "reason": "prompt_input_exit",
+            "cwd": world.proj.path(),
+        });
+        world.run(&["session-end"], end, headless);
+        // The next session someone reads, in the same project.
+        let start = json!({
+            "session_id": "s2",
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "cwd": world.proj.path(),
+        });
+        let run = Invocation::new(&["verify", "session"])
+            .plugin_data(world.data.path())
+            .home(world.home.path())
+            .cwd(world.proj.path())
+            .env(safe_ai_skill::datadir::TEST_TRUST_ENV, "1")
+            .env("SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF", "1")
+            .headless(false)
+            .stdin(start.to_string())
+            .run();
+        let msg = told(&output(&run)).expect("told as the next session starts");
+        let place = if headless {
+            "a headless run"
+        } else {
+            "an earlier session"
+        };
+        let said = format!("safe-ai-skill kept a settings change out of {place}: `");
+        assert!(msg.contains(&said), "{msg}");
+        assert!(msg.contains("sets `disableAllHooks`"), "{msg}");
+        assert!(msg.contains("starts with it there has it on"), "{msg}");
+        assert_eq!(world.prompt("s2"), None, "told once");
+    }
+}

@@ -184,7 +184,7 @@ impl Env {
     }
 
     fn confirm(&self, payload: &Value) {
-        firewall::apply_confirmed(&self.data, payload, Some(&self.home), 2_000).unwrap();
+        firewall::apply_confirmed(&self.data, payload, Some(&self.home), true, 2_000).unwrap();
     }
 
     /// The gates' view of this project: its home, its project dir and its data dir.
@@ -526,8 +526,10 @@ fn a_lower_tier_the_user_confirmed_is_kept_until_the_kits_rises() {
 fn the_hooks_watch_the_kits_tier_file_and_the_packs() {
     let e = Env::applied("watch", Tier::Relaxed);
     let security = e.project.join(tier::KIT_SECURITY);
+    // The project's policy file may turn the Solana rules on too.
+    let overlay = e.project.join(".safe-ai-skill").join("policy.yaml");
     let first = e.sync(Event::Resumed).watch;
-    assert_eq!(first, std::slice::from_ref(&security));
+    assert_eq!(first, [security.clone(), overlay]);
     pack(&e, "relaxed", "");
     let watch = e.sync(Event::Resumed).watch;
     for file in [
@@ -2144,5 +2146,41 @@ mod hooks {
             });
             assert_eq!(label(w.run(&["gate-bash-secrets"], rm, &[])), "deny");
         }
+    }
+}
+
+#[test]
+fn a_confirmed_lowering_takes_the_solana_switch_as_it_is_then() {
+    let cases = [
+        (Some(true), true, true),
+        (Some(true), false, false),
+        (Some(false), true, false),
+        // Parked before the field existed: as the switch is.
+        (None, true, true),
+        (None, false, false),
+    ];
+    for (i, (previewed, now, opened)) in cases.into_iter().enumerate() {
+        let e = Env::applied(&format!("confirm-switch-{i}"), Tier::Medium);
+        e.kit_tier(Tier::Relaxed);
+        let mut payload = e
+            .sync(Event::FileChanged)
+            .lowering
+            .expect("a lowering")
+            .payload;
+        match previewed {
+            Some(on) => payload["solana"] = j!(on),
+            None => {
+                payload.as_object_mut().unwrap().remove("solana");
+            }
+        }
+        firewall::apply_confirmed(&e.data, &payload, Some(&e.home), now, 2_000).unwrap();
+        let case = format!("previewed {previewed:?}, now {now}");
+        assert!(e.text().contains("\"sandbox\""), "{case}: {}", e.text());
+        assert_eq!(
+            e.text().contains("surfpool"),
+            opened,
+            "{case}: {}",
+            e.text()
+        );
     }
 }

@@ -143,7 +143,8 @@ pub struct Ctx<'a> {
     /// Unix seconds.
     pub now: u64,
     /// Whether the Solana rules are on for the project ([`crate::policy::Policy::solana`]): the
-    /// Solana carve-outs ([`rules::SOLANA_ONLY`]) are written only then.
+    /// built-in Solana list is written whole only then, else only what it closes
+    /// ([`domain::protections`]).
     pub solana: bool,
 }
 
@@ -387,12 +388,28 @@ fn request(ctx: &Ctx<'_>, t: &Target, tier: Tier) -> Value {
     })
 }
 
+/// Whether the Solana rules are on now where the parked request `payload` was made, by the process's
+/// environment ([`crate::policy::load_runtime`]): for [`apply_confirmed`].
+pub fn solana_at(dir: &DataDir, payload: &Value) -> bool {
+    let Some(cwd) = payload.get("cwd").and_then(Value::as_str) else {
+        return false;
+    };
+    let env = |k: &str| std::env::var(k).ok();
+    let off = crate::sandbox::SandboxState::Off;
+    crate::policy::load_runtime(Path::new(cwd), dir, &env, off, false)
+        .0
+        .solana()
+}
+
 /// Perform a confirmed `firewall apply` (the `PendingKind::Firewall` activation): record the
-/// named tier (as `tier` would) and write the block. Returns the summary for the user.
+/// named tier (as `tier` would) and write the block, with the Solana list whole only while the
+/// switch is on now (`solana_now`, [`solana_at`]) and was when the change was previewed. Returns the
+/// summary for the user.
 pub fn apply_confirmed(
     dir: &DataDir,
     payload: &Value,
     home: Option<&Path>,
+    solana_now: bool,
     now: u64,
 ) -> Result<String, String> {
     let bad = || "the pending firewall change is invalid".to_string();
@@ -409,11 +426,10 @@ pub fn apply_confirmed(
     target::check_writable(&t)?;
     let held = record::lock(dir, &t)?;
     let prior = prior(dir, &t);
-    // The switch as it was previewed; a request parked before it existed keeps the carve-outs.
-    let solana = payload
-        .get("solana")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    // The switch as it is now, and as it was previewed: a confirmation never writes carve-outs the
+    // switch no longer allows. A request parked before the field existed takes it as it is.
+    let previewed = payload.get("solana").and_then(Value::as_bool);
+    let solana = solana_now && previewed.unwrap_or(true);
     let scopes = payload.get("projects").and_then(Value::as_array);
     let changes: Vec<tierstate::Change> = scopes
         .into_iter()

@@ -2548,7 +2548,7 @@ fn a_message_waits_until_it_can_be_seen() {
     let told = s.prompt("next");
     assert!(message(&told).contains("turned on"), "{told}");
     assert_eq!(s.prompt("and now"), Value::Null);
-    // What was only kept out is in with the next start, so there is nothing to say.
+    // What was only kept out is in with the next start, which is told so, once.
     let s = w.session(&p).id("fresher");
     put(
         &local(&p),
@@ -2557,6 +2557,13 @@ fn a_message_waits_until_it_can_be_seen() {
     assert!(s.blocks("local_settings", &local(&p)));
     s.end("prompt_input_exit");
     let out = w.session(&p).id("last").start();
+    let said = message(&out);
+    assert!(
+        said.contains("kept a settings change out of an earlier session"),
+        "{out}"
+    );
+    assert!(said.contains("has it on"), "{out}");
+    let out = w.session(&p).id("after-last").start();
     assert!(!message(&out).contains("kept"), "{out}");
 }
 

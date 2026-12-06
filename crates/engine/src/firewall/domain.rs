@@ -547,8 +547,9 @@ pub fn load(root: &Path, solana: bool) -> Loaded {
     let mut watch = Vec::new();
     let packs = read_packs(root, &mut notes, &mut watch);
     let baseline = if solana { builtin() } else { protections() };
-    let (data, held) = accept(baseline, &packs);
-    notes.extend(held);
+    let (data, _) = accept(baseline, &packs);
+    // What waits for a confirmation is told; what waits for the switch is not held for that reason.
+    notes.extend(accept(builtin(), &packs).1);
     Loaded { data, notes, watch }
 }
 

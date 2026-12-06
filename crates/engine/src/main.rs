@@ -1143,7 +1143,9 @@ fn cmd_gate_webfetch() -> ExitCode {
 ///
 /// A block only keeps the change out of the running session: what the change took out of
 /// safe-ai-skill's sandbox block is put back in the file. Claude Code shows nobody any of this, so
-/// the next hook that is shown tells the user ([`told`]), in every session that reads the file.
+/// the next hook that is shown tells the user ([`told`]), in every session that reads the file. What
+/// a headless run or a session that ended first kept out is told in the next session to begin there,
+/// which starts with the change on.
 ///
 /// The answer comes first: what follows takes locks, and a hook that takes too long lets the change in.
 fn cmd_gate_config() -> ExitCode {
@@ -1184,9 +1186,18 @@ fn cmd_gate_config() -> ExitCode {
         left = after.and_then(|after| after.blocked);
     }
     if let Some(left) = left {
-        let text = format!("{notes}\n{}", left.kept_out());
-        let about = (About::KeptOut, left.file.as_path());
-        told::leave(&dir, &own, about, text.trim_start(), now_secs());
+        let file = left.file.as_path();
+        if headless::detect() {
+            // Nobody reads this session: the next one to begin here is told.
+            let unseen = left.kept_out_unseen("a headless run");
+            let start = tier::session_dir(&cwd);
+            told::leave_later(&dir, (About::News, file), &unseen, &start, now_secs());
+        } else {
+            let text = format!("{notes}\n{}", left.kept_out());
+            let unseen = left.kept_out_unseen("an earlier session");
+            let texts = (text.trim_start(), unseen.as_str());
+            told::leave_kept_out(&dir, &own, file, texts, now_secs());
+        }
     }
     ExitCode::SUCCESS
 }
@@ -1253,7 +1264,8 @@ fn firewall_sync(
             effective: asked.tier(),
             home: home.as_deref(),
             now: now_secs(),
-            solana: load_effective_policy(cwd, dir).solana(),
+            // The switch of the project that holds the block, not of where the hook stands.
+            solana: load_effective_policy(&start, dir).solana(),
         },
         asked,
         option: sync::SandboxOption::parse(std::env::var(sync::OPTION_ENV).ok().as_deref()),

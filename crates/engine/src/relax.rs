@@ -251,6 +251,7 @@ fn activate(dir: &DataDir, confirmed: &confirm::Confirmed, now: u64) -> ConfirmO
             dir,
             payload,
             crate::datadir::passwd_home().as_deref(),
+            crate::firewall::solana_at(dir, payload),
             now,
         ),
         // `verify trust` / `verify approve`: performed (and audited) by the supply-chain state.
