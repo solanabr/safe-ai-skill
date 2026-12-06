@@ -230,7 +230,7 @@ The plugin registers these hooks (`plugins/safe-ai-skill/hooks/hooks.json`). Eac
 | PermissionRequest | Bash, file tools, WebFetch, `mcp__.*` | `gate-permission` | block |
 | SessionEnd | all | `session-end` | continue |
 | ConfigChange | user, project and local settings | `gate-config` | continue |
-| FileChanged | the files SessionStart returns in `watchPaths`: `.claude/security.json` and the project's packs | `firewall-sync` | continue |
+| FileChanged | the files SessionStart returns in `watchPaths`: `.claude/security.json`, `.safe-ai-skill/policy.yaml` and the project's packs | `firewall-sync` | continue |
 | UserPromptSubmit | all | `prompt-guard`, `gate-prompt-expansion` | continue |
 | UserPromptExpansion | all | `gate-prompt-expansion expansion` | continue |
 | SessionStart | startup, resume, clear, compact, fork | `verify session` | continue |
