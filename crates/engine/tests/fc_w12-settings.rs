@@ -712,5 +712,5 @@ fn the_solana_carve_outs_come_and_go_with_the_switch() {
     apply(false);
     assert!(!has("sandbox.excludedCommands", "anchor test*"));
     assert!(!has("sandbox.filesystem.allowWrite", "~/.config/solana"));
-    assert!(has("sandbox.filesystem.allowWrite", "~/.cargo"));
+    assert!(has("sandbox.excludedCommands", "git push *"));
 }
