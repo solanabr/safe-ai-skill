@@ -79,7 +79,7 @@ Some commands can't work in Claude Code's sandbox. On a Mac `gh` can't reach its
 
 When the sandbox is on, at every tier, and such a command fails inside, the plugin tells Claude why in one sentence after the call, for instance:
 
-> The sandbox caused this failure: `gh` can't reach the user's login inside Claude Code's sandbox, so this says nothing about whether the user is logged in or has access; it works outside the sandbox.
+> Sandbox blocked the login for `gh`; not a login problem, it works outside the sandbox.
 
 Claude then usually runs the command again outside. That call goes through Claude Code's permission rules as without a sandbox: where nobody can answer, it runs only when your allow rules cover every command in it (`Bash(git push *)`, `Bash(gh *)`). The price is one failed call.
 

@@ -21,8 +21,8 @@ const TMPDIR: &str = "/var/tmp/own";
 const NO_SOCKET: &str = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock.";
 
 /// What the model is told after `docker` failed inside.
-const DOCKER: &str = "The sandbox caused this failure: `docker` can't reach the Docker daemon inside Claude \
-                      Code's sandbox, so this says nothing about whether Docker runs; it works outside the sandbox.";
+const DOCKER: &str =
+    "Sandbox blocked the Docker daemon for `docker`; Docker may be running, it works outside the sandbox.";
 
 /// What avm 1.x prints inside where the project names another Solana version than the active one.
 const AVM: &str =
@@ -30,8 +30,8 @@ const AVM: &str =
                    Caused by:\n    Failed to activate Solana 3.1.9 with `agave-install`";
 
 /// What the model is told after that.
-const ANCHOR: &str = "The sandbox caused this failure: `anchor` can't switch to the Solana version the project needs \
-                      inside Claude Code's sandbox, so this says nothing about the project or its code; it works \
+const ANCHOR: &str =
+    "Sandbox blocked `anchor` from switching the Solana version; the project is fine, it works \
                       outside the sandbox.";
 
 struct World {
@@ -184,8 +184,9 @@ fn a_build_that_needs_another_solana_version_is_explained() {
 fn a_quiet_command_that_found_nothing_is_explained() {
     let w = World::new("sentence-quiet");
     let input = json!({ "command": "lsof -ti:3000 | head" });
-    let said = "`lsof` sees only what the same command started inside Claude Code's sandbox, so this says \
-                nothing about other processes or ports; it works outside the sandbox.";
+    let said =
+        "Sandbox shows `lsof` only this command's own processes; others may be running, it works \
+                outside the sandbox.";
     assert_eq!(
         w.after(RELAXED, input.clone(), "", false),
         told("PostToolUse", said)

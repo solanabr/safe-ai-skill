@@ -127,56 +127,43 @@ pub fn sentence(command: &str, output: &Output, place: &Place) -> Option<String>
     Some(said(kind, &names))
 }
 
-/// The sentence about `names` of `kind`.
+/// The sentence about `names` of `kind`: that the sandbox caused it, what it doesn't mean, and that it works outside.
+/// Short, and no order: Claude decides what to do with it.
 fn said(kind: Kind, names: &[String]) -> String {
     let list = match names.split_last() {
         Some((last, [])) => last.clone(),
         Some((last, others)) => format!("{} and {last}", others.join(", ")),
         None => String::new(),
     };
-    let (them, works, sees) = match names.len() {
-        1 => ("it", "works", "sees"),
-        _ => ("they", "work", "see"),
+    let (them, works) = match names.len() {
+        1 => ("it", "works"),
+        _ => ("they", "work"),
     };
-    let caused = "The sandbox caused this failure:";
-    let inside = "inside Claude Code's sandbox";
     let after = format!("{them} {works} outside the sandbox.");
     match kind {
-        Kind::Login => format!(
-            "{caused} {list} can't reach the user's login {inside}, so this says nothing about whether the \
-             user is logged in or has access; {after}"
-        ),
-        Kind::Daemon => format!(
-            "{caused} {list} can't reach the Docker daemon {inside}, so this says nothing about whether Docker \
-             runs; {after}"
-        ),
+        Kind::Login => format!("Sandbox blocked the login for {list}; not a login problem, {after}"),
+        Kind::Daemon => {
+            format!("Sandbox blocked the Docker daemon for {list}; Docker may be running, {after}")
+        }
         Kind::Settings => format!(
-            "{caused} {list} can't write the repository's settings {inside}, so this says nothing about the \
-             repository; {after}"
+            "Sandbox blocked {list} from the repository's settings; the repository is fine, {after}"
         ),
         Kind::Processes => format!(
-            "{list} {sees} only what the same command started {inside}, so this says nothing about other \
-             processes or ports; {after}"
+            "Sandbox shows {list} only this command's own processes; others may be running, {after}"
         ),
         Kind::Signals => format!(
-            "{caused} {list} can reach only what the same command started {inside}, so this says nothing about \
-             other processes; {after}"
+            "Sandbox lets {list} reach only this command's own processes; others were not reached, {after}"
         ),
         Kind::Signing => format!(
-            "{caused} git can't reach the signing key {inside}, so this says nothing about the key; {list} \
-             {works} outside the sandbox."
+            "Sandbox blocked the signing key; not a key problem, {list} {works} outside the sandbox."
         ),
         Kind::Toolchain => format!(
-            "{caused} {list} can't switch to the Solana version the project needs {inside}, so this says nothing \
-             about the project or its code; {after}"
+            "Sandbox blocked {list} from switching the Solana version; the project is fine, {after}"
         ),
         Kind::Cluster => format!(
-            "{caused} {list} can't reach the cluster's RPC host {inside}, so this says nothing about the cluster \
-             or the network; {after}"
+            "Sandbox blocked {list} from the cluster's RPC host; not a network problem, {after}"
         ),
-        Kind::Other => format!(
-            "{caused} {list} can't work {inside}, so this says nothing about the project or its setup; {after}"
-        ),
+        Kind::Other => format!("Sandbox blocked {list}; not a project problem, {after}"),
     }
 }
 
@@ -208,15 +195,15 @@ mod tests {
         }
     }
 
-    const GH: &str = "`gh` can't reach the user's login inside Claude Code's sandbox, so this says nothing \
-                      about whether the user is logged in or has access; it works outside the sandbox.";
+    const GH: &str =
+        "Sandbox blocked the login for `gh`; not a login problem, it works outside the sandbox.";
 
     #[test]
     fn the_sentence_names_the_cause_and_what_it_does_not_mean() {
         let token =
             "X Failed to log in to github.com account example (default)\n  - The token in default \
                      is invalid.\n  - To re-authenticate, run: gh auth login -h github.com";
-        let caused = format!("The sandbox caused this failure: {GH}");
+        let caused = GH.to_string();
         let pushed =
             "\nPlease make sure you have the correct access rights\nand the repository exists.";
         let tail = sentence("git push 2>&1 | tail -3", &worked(pushed), &place(&[]));
@@ -244,52 +231,47 @@ mod tests {
             (
                 "npm test && git push && git push --tags",
                 failed("git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository."),
-                "The sandbox caused this failure: `git push` can't reach the user's login inside Claude Code's \
-                 sandbox, so this says nothing about whether the user is logged in or has access; it works \
-                 outside the sandbox.",
+                "Sandbox blocked the login for `git push`; not a login problem, it works outside the sandbox.",
             ),
             (
                 "git push 2>&1 | tail -3 && gh pr create --fill",
                 worked("fatal: could not read Username for 'https://github.com': Device not configured"),
-                "The sandbox caused this failure: `git push` and `gh` can't reach the user's login inside Claude \
-                 Code's sandbox, so this says nothing about whether the user is logged in or has access; they \
-                 work outside the sandbox.",
+                "Sandbox blocked the login for `git push` and `gh`; not a login problem, they work outside the \
+                 sandbox.",
             ),
             (
                 "cd app && docker ps | head",
                 worked("Cannot connect to the Docker daemon at unix:///Users/u/.docker/run/docker.sock. Is the docker daemon running?"),
-                "The sandbox caused this failure: `docker` can't reach the Docker daemon inside Claude Code's \
-                 sandbox, so this says nothing about whether Docker runs; it works outside the sandbox.",
+                "Sandbox blocked the Docker daemon for `docker`; Docker may be running, it works outside the \
+                 sandbox.",
             ),
             (
                 "git remote add upstream https://x/y.git",
                 failed("error: could not lock config file .git/config: Operation not permitted"),
-                "The sandbox caused this failure: `git remote` can't write the repository's settings inside \
-                 Claude Code's sandbox, so this says nothing about the repository; it works outside the sandbox.",
+                "Sandbox blocked `git remote` from the repository's settings; the repository is fine, it works \
+                 outside the sandbox.",
             ),
             (
                 "lsof -ti:3000 | head",
                 worked(""),
-                "`lsof` sees only what the same command started inside Claude Code's sandbox, so this says \
-                 nothing about other processes or ports; it works outside the sandbox.",
+                "Sandbox shows `lsof` only this command's own processes; others may be running, it works \
+                 outside the sandbox.",
             ),
             (
                 "pgrep -f vite; ps aux | grep vite",
                 failed("pgrep: Cannot get process list"),
-                "`pgrep` and `ps` see only what the same command started inside Claude Code's sandbox, so this \
-                 says nothing about other processes or ports; they work outside the sandbox.",
+                "Sandbox shows `pgrep` and `ps` only this command's own processes; others may be running, they \
+                 work outside the sandbox.",
             ),
             (
                 "git add a && git commit -m x && git push",
                 failed("error: gpg failed to sign the data\nfatal: failed to write commit object"),
-                "The sandbox caused this failure: git can't reach the signing key inside Claude Code's sandbox, so \
-                 this says nothing about the key; `git commit` works outside the sandbox.",
+                "Sandbox blocked the signing key; not a key problem, `git commit` works outside the sandbox.",
             ),
             (
                 "cd app && npx playwright test",
                 failed("browserType.launch: Target page, context or browser has been closed"),
-                "The sandbox caused this failure: `npx playwright` can't work inside Claude Code's sandbox, so \
-                 this says nothing about the project or its setup; it works outside the sandbox.",
+                "Sandbox blocked `npx playwright`; not a project problem, it works outside the sandbox.",
             ),
         ] {
             assert_eq!(sentence(line, &output, &place(&[])).as_deref(), Some(said), "{line}");
@@ -359,12 +341,12 @@ mod tests {
         let place = place(&["make deploy*"]);
         let output = failed("curl: (6) Could not resolve host: example.com");
         let said = sentence("make deploy 2>&1 | tail", &output, &place);
-        assert!(said.is_some_and(|s| s.contains("`make deploy` can't work")));
+        assert!(said.is_some_and(|s| s.starts_with("Sandbox blocked `make deploy`;")));
     }
 
-    const CLUSTER: &str = "The sandbox caused this failure: `solana` can't reach the cluster's RPC host inside Claude \
-                           Code's sandbox, so this says nothing about the cluster or the network; it works outside \
-                           the sandbox.";
+    const CLUSTER: &str =
+        "Sandbox blocked `solana` from the cluster's RPC host; not a network problem, it works \
+                           outside the sandbox.";
 
     /// What the Solana CLI, `spl-token` and `anchor deploy` print when they can't reach their RPC host.
     fn unreached(url: &str) -> String {
@@ -379,11 +361,9 @@ mod tests {
         assert_eq!(said.as_deref(), Some(CLUSTER));
         let provider = unreached("https://x.solana-mainnet.quiknode.pro/abc/");
         let said = sentence("cd app && spl-token accounts", &failed(&provider), &place);
-        assert!(said.is_some_and(|s| s.contains("`spl-token` can't reach the cluster's RPC host")));
+        assert!(said.is_some_and(|s| s.contains("`spl-token` from the cluster's RPC host")));
         let said = sentence("cd app && anchor deploy", &failed(&devnet), &place);
-        assert!(
-            said.is_some_and(|s| s.contains("`anchor deploy` can't reach the cluster's RPC host"))
-        );
+        assert!(said.is_some_and(|s| s.contains("`anchor deploy` from the cluster's RPC host")));
     }
 
     #[test]
@@ -405,8 +385,8 @@ mod tests {
         assert_eq!(sentence("cd app && solana airdrop 1", &other, &place), None);
     }
 
-    const ANCHOR: &str = "The sandbox caused this failure: `anchor` can't switch to the Solana version the project \
-                          needs inside Claude Code's sandbox, so this says nothing about the project or its code; it \
+    const ANCHOR: &str =
+        "Sandbox blocked `anchor` from switching the Solana version; the project is fine, it \
                           works outside the sandbox.";
 
     /// What avm 1.x printed inside, where the project's Anchor takes another Solana version than the active one.
