@@ -505,13 +505,13 @@ fn is_repository(git: &Path, common: &Path) -> bool {
 
 /// Whether the `.gitignore` at `path` may be read otherwise by git than by the parent's reader: a
 /// symbolic link (which git leaves unread inside the work tree), a backslash escape, or more
-/// lines than that reader keeps rules.
+/// than that reader takes in (bytes or lines).
 fn ignore_in_doubt(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => true,
         Ok(meta) if !meta.is_file() => true,
-        Ok(_) => read_capped(path, 1024 * 1024).is_none_or(|bytes| {
+        Ok(_) => read_capped(path, super::MAX_IGNORE_FILE).is_none_or(|bytes| {
             bytes.contains(&b'\\') || bytes.split(|b| *b == b'\n').count() > super::MAX_RULES
         }),
     }
@@ -1228,6 +1228,18 @@ mod tests {
         repo.write("*.txt", "x\n", 100);
         repo.write(".gitignore", "\\*.txt\n", 100);
         repo.git(&["add", ".gitignore"]);
+        repo.git(&["commit", "-q", "-m", "i"]);
+        repo.expect(ASKS, &["git clean -fd"]);
+        let repo = Fixture::new("ignore-big");
+        repo.write(".gitignore", "*.txt\n", 100);
+        let long = format!("#{}\n", "x".repeat(30 * 1024));
+        repo.write(
+            "sub/.gitignore",
+            &format!("{}!keep.txt\n", long.repeat(10)),
+            100,
+        );
+        repo.write("sub/keep.txt", "x\n", 100);
+        repo.git(&["add", ".gitignore", "sub/.gitignore"]);
         repo.git(&["commit", "-q", "-m", "i"]);
         repo.expect(ASKS, &["git clean -fd"]);
 
