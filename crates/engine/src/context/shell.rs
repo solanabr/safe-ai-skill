@@ -4489,32 +4489,47 @@ fn shell_script(args: &[Word]) -> ShellInput<'_> {
     }
 }
 
-/// The value of `env -S`/`--split-string`, if given, and the index of the word after it.
+/// The value of `env -S`/`--split-string`, if given, and the index of the word after it. `words` are
+/// `env` and its options ([`wrapper_len`]), read as getopt reads them: in a cluster (`-iS`, `-uX`) the
+/// first short that takes a value takes the rest of the word, or the next word.
 fn env_split_string(words: &[Word]) -> Option<(String, usize)> {
-    let longs = WRAPPERS
-        .iter()
-        .find(|(name, ..)| *name == "env")
-        .map(|w| w.2)?;
-    let (at, attached) = words.iter().enumerate().skip(1).find_map(|(i, word)| {
+    let &(_, shorts, longs, _) = WRAPPERS.iter().find(|(name, ..)| *name == "env")?;
+    let mut i = 1;
+    while let Some(word) = words.get(i) {
         let text = word.text.as_str();
-        let long = text.starts_with("--")
-            && long_option(text, longs).is_some_and(|(name, _)| name == "--split-string");
-        match text {
-            "-S" => Some((i, None)),
-            _ if long => match text.split_once('=') {
-                Some((_, value)) => Some((i, Some(value.to_string()))),
-                None => Some((i, None)),
-            },
-            _ => text
-                .strip_prefix("-S")
-                .filter(|_| !text.starts_with("--"))
-                .map(|value| (i, Some(value.to_string()))),
+        i += 1;
+        let (split, value) = if text.starts_with("--") {
+            let Some((name, valued)) = long_option(text, longs) else {
+                continue;
+            };
+            let attached = text.split_once('=').map(|(_, value)| value);
+            if !valued || (attached.is_none() && name != "--split-string") {
+                continue;
+            }
+            (name == "--split-string", attached)
+        } else {
+            let cluster = text.strip_prefix('-').unwrap_or_default();
+            let Some(at) = cluster.find(|c| shorts.contains(c)) else {
+                continue;
+            };
+            let rest = &cluster[at + 1..];
+            (
+                cluster[at..].starts_with('S'),
+                Some(rest).filter(|r| !r.is_empty()),
+            )
+        };
+        let value = match value {
+            Some(value) => value.to_string(),
+            None => {
+                i += 1;
+                words.get(i - 1)?.text.clone()
+            }
+        };
+        if split {
+            return Some((value, i));
         }
-    })?;
-    match attached {
-        Some(value) => Some((value, at + 1)),
-        None => Some((words.get(at + 1)?.text.clone(), at + 2)),
     }
+    None
 }
 
 /// Whether `text` spells xargs's `--arg-file` as getopt accepts it: any prefix from `--a`, the
