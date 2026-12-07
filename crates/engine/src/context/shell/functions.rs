@@ -43,6 +43,9 @@ pub(super) struct Body {
     noted: usize,
     /// How many arguments it has taken off so far.
     shifted: usize,
+    /// The positional parameters of the commands around it, which its own are not: set aside while
+    /// it is read.
+    outer: Option<Vec<Word>>,
 }
 
 impl Body {
@@ -57,7 +60,13 @@ impl Body {
             },
             noted: commands.len(),
             shifted: 0,
+            outer: None,
         }
+    }
+
+    /// Keep the positional parameters of the commands around it until it ends.
+    pub(super) fn set_aside(&mut self, outer: Option<Vec<Word>>) {
+        self.outer = outer;
     }
 
     /// Note the line's `commands` read in it since the last time.
@@ -92,6 +101,7 @@ impl Body {
     /// Record the function, whose body is `script`.
     pub(super) fn ends(mut self, script: Script, out: &mut Parsed) {
         self.reads(&out.commands);
+        out.positional = self.outer.take();
         self.function.output = script.output;
         self.function.reads = script.reads;
         out.functions.push(self.function);

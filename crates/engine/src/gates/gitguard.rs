@@ -2189,9 +2189,23 @@ mod tests {
             "chroot --userspec u:g / git push --force",
             "find . -maxdepth 0 -exec git push --force \\;",
             "trap 'git push --force' EXIT",
+            // Behind positional parameters and lookups.
+            "bash -c '\"$@\"' _ git push --force origin main",
+            "sh -c 'exec \"$@\"' sh git push --force origin main",
+            "set -- git push --force; \"$@\"",
+            "set -- push --force; git \"$@\"",
+            "- git push --force",
+            "\"$(which env)\" git push --force",
+            "$(command -v git) push --force",
+            "printf -v c 'git push --force'; eval \"$c\"",
         ] {
             row(cmd, ["-", "-", "A", "D"]);
         }
+        row(
+            "sh -c 'git \"$@\"' _ -c core.pager=/tmp/x log",
+            ["D", "D", "D", "D"],
+        );
+        row("sh -c 'git \"$@\"' _ status", ["-", "-", "-", "-"]);
         row("git push --force --dry-run", ["-", "-", "-", "-"]);
     }
 
