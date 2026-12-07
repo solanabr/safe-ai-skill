@@ -1060,10 +1060,102 @@ fn decide_command(
         for tok in tokens {
             spend_matches(tok)?;
         }
-        return Ok(decide_http_exfil(tokens, policy, http));
+        let curl = program == "curl";
+        let assigned = assignments.iter().find_map(|a| {
+            let (name, value) = a.split_once('=')?;
+            startup_file(name, value, curl)
+        });
+        let file = assigned.or_else(|| line_startup_file(http.command, curl));
+        let tokens = with_startup_file(tokens, file.as_deref(), curl);
+        return Ok(decide_http_exfil(&tokens, policy, http));
     }
 
     Ok(Decision::Defer)
+}
+
+/// The startup file curl (`curl`) or wget reads with the variable `name` set to `value`: curl's
+/// `.curlrc` in `CURL_HOME` or `HOME`, or `curlrc` in `XDG_CONFIG_HOME`; wget's `WGETRC`, or `.wgetrc`
+/// in `HOME`.
+fn startup_file(name: &str, value: &str, curl: bool) -> Option<String> {
+    let dir = value.trim_end_matches('/');
+    let file = match (curl, name) {
+        (true, "CURL_HOME" | "HOME") => format!("{dir}/.curlrc"),
+        (true, "XDG_CONFIG_HOME") => format!("{dir}/curlrc"),
+        (false, "WGETRC") => value.to_string(),
+        (false, "HOME") => format!("{dir}/.wgetrc"),
+        _ => return None,
+    };
+    Some(file)
+}
+
+/// A startup file a curl (`curl`) or wget request on `command` may read although its own words name
+/// none: one the line writes (`> ~/.curlrc`, `tee .wgetrc`, `cp f ~/.curlrc`), or the one under a
+/// home the line exports ([`startup_file`]).
+fn line_startup_file(command: &str, curl: bool) -> Option<String> {
+    let names: &[&str] = match curl {
+        true => &[".curlrc", "_curlrc", "curlrc"],
+        false => &[".wgetrc", "wgetrc"],
+    };
+    if !names.iter().any(|name| command.contains(name)) && !command.contains("export") {
+        return None;
+    }
+    let is_startup = |path: &str| {
+        let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        names.contains(&base.to_ascii_lowercase().as_str())
+    };
+    let parsed = crate::context::shell::parse(command);
+    for (at, cmd) in parsed.commands.iter().enumerate() {
+        let redirected = parsed
+            .streams_of(at)
+            .into_iter()
+            .flat_map(|s| &s.redirections);
+        let redirected = redirected
+            .filter(|r| r.op.contains('>'))
+            .filter_map(|r| r.target.as_ref().map(|w| w.text.as_str()));
+        let program = cmd.program();
+        let words = cmd.words.get(1..).unwrap_or_default().iter();
+        let words = words.map(|w| w.text.as_str());
+        let named: Vec<&str> = match program.as_str() {
+            "tee" | "cp" | "mv" | "install" | "ln" | "rsync" | "ditto" | "sed" | "perl"
+            | "truncate" => words.collect(),
+            "dd" => words.filter_map(|w| w.strip_prefix("of=")).collect(),
+            _ => Vec::new(),
+        };
+        if let Some(file) = redirected.chain(named).find(|file| is_startup(file)) {
+            return Some(file.to_string());
+        }
+        if program == "export" {
+            let exported = cmd.words.get(1..).unwrap_or_default().iter();
+            let mut exported = exported.filter_map(|w| w.text.split_once('='));
+            if let Some(file) = exported.find_map(|(name, value)| startup_file(name, value, curl)) {
+                return Some(file);
+            }
+        }
+    }
+    None
+}
+
+/// `tokens` of a curl or wget request, told to read its options from `file` (`-K`, `--config`) when
+/// one is given, as the request reads them from there; unless it skips its startup file (curl's `-q`
+/// first, wget's `--no-config`).
+fn with_startup_file(tokens: &[String], file: Option<&str>, curl: bool) -> Vec<String> {
+    let skips = match curl {
+        true => tokens
+            .get(1)
+            .is_some_and(|t| matches!(t.as_str(), "-q" | "--disable")),
+        false => tokens.iter().any(|t| t == "--no-config"),
+    };
+    let (Some(file), false) = (file, skips) else {
+        return tokens.to_vec();
+    };
+    let option = match curl {
+        true => vec!["-K".to_string(), file.to_string()],
+        false => vec![format!("--config={file}")],
+    };
+    let mut out = tokens[..1].to_vec();
+    out.extend(option);
+    out.extend_from_slice(&tokens[1..]);
+    out
 }
 
 /// Leading `NAME=VALUE` assignments and wrapper commands (`sudo`, `env -i`, `command`, …)
