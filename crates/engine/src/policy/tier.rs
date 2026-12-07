@@ -231,7 +231,7 @@ pub struct TierContext {
     pub strict: bool,
     /// Whether the Solana rules run ([`crate::policy::solana`]). On until
     /// [`crate::policy::load_runtime`] resolves it (off unless a source turns it on), so a policy
-    /// built without that judges as 1.3.x did.
+    /// built without that judges as 1.3.5 did.
     pub solana: bool,
 }
 
