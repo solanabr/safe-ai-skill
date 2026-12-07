@@ -74,11 +74,14 @@ enum Change {
 /// Largest ssh config file read for the commands it runs.
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
+/// Most config files read for one `-F`, the files it includes with it: ssh's own depth limit.
+const MAX_CONFIG_FILES: usize = 16;
+
 /// The command lines a config file that `ssh`, `scp` or `sftp` is given with `-F` has this machine
 /// run, for the Bash gates to judge as commands: its `ProxyCommand`, `LocalCommand` and
-/// `KnownHostsCommand` lines and each `Match … exec` command. The file is read as it is when the
-/// hook runs (a regular file of at most 256 KiB, relative to `cwd`); one the same line writes first
-/// is not seen.
+/// `KnownHostsCommand` lines and each `Match … exec` command, and those of the files it includes. The
+/// file is read as it is when the hook runs (a regular file of at most 256 KiB, relative to `cwd`);
+/// one the same line writes first is not seen.
 pub(crate) fn config_commands(command: &str, cwd: &Path) -> Vec<String> {
     let lower = command.to_ascii_lowercase();
     if command.len() > MAX_PARSE_BYTES
@@ -87,6 +90,8 @@ pub(crate) fn config_commands(command: &str, cwd: &Path) -> Vec<String> {
     {
         return Vec::new();
     }
+    let homes = targets::session_homes();
+    let home = homes.first().map(PathBuf::as_path);
     let mut out = Vec::new();
     for cmd in &shell::parse(command).commands {
         let program = cmd.program();
@@ -95,10 +100,67 @@ pub(crate) fn config_commands(command: &str, cwd: &Path) -> Vec<String> {
             let Some(path) = crate::context::named_file(&file, Some(cwd)) else {
                 continue;
             };
-            let small = crate::localfs::metadata(&path)
-                .is_ok_and(|m| m.is_file() && m.len() <= MAX_CONFIG_BYTES);
-            let text = small.then(|| std::fs::read_to_string(&path).ok()).flatten();
-            out.extend(text.iter().flat_map(|text| config_text_commands(text)));
+            let mut left = MAX_CONFIG_FILES;
+            config_file_commands(&path, home, &mut left, &mut out);
+        }
+    }
+    out
+}
+
+/// The command lines of the config file at `path` and of those it includes, reading at most `left`
+/// more files. An included path is in `~/.ssh` unless it starts with `/` or `~`, as ssh takes it in a
+/// user's config; a pattern in it is expanded.
+fn config_file_commands(path: &Path, home: Option<&Path>, left: &mut usize, out: &mut Vec<String>) {
+    let Some(rest) = left.checked_sub(1) else {
+        return;
+    };
+    *left = rest;
+    let small =
+        crate::localfs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_CONFIG_BYTES);
+    let Some(text) = small.then(|| std::fs::read_to_string(path).ok()).flatten() else {
+        return;
+    };
+    out.extend(config_text_commands(&text));
+    for included in config_includes(&text) {
+        let full = match included.strip_prefix("~/") {
+            Some(rest) => home.map(|home| home.join(rest)),
+            None if Path::new(&included).is_absolute() => Some(PathBuf::from(&included)),
+            None => home.map(|home| home.join(".ssh").join(&included)),
+        };
+        let Some(full) = full else {
+            continue;
+        };
+        let found = glob::glob(&full.to_string_lossy())
+            .into_iter()
+            .flatten()
+            .flatten();
+        for file in found.take(*left).collect::<Vec<_>>() {
+            config_file_commands(&file, home, left, out);
+        }
+    }
+}
+
+/// The paths the `Include` lines of an ssh config text name, as written: several to a line,
+/// each quoted or not.
+fn config_includes(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim) {
+        let end = line.find(['=', ' ', '\t']).unwrap_or(line.len());
+        let (key, rest) = line.split_at(end);
+        if !key.eq_ignore_ascii_case("include") {
+            continue;
+        }
+        let rest = rest.trim_start_matches([' ', '\t']);
+        let mut rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+        while !rest.is_empty() {
+            let (word, after) = match rest.strip_prefix('"') {
+                Some(quoted) => quoted.split_once('"').unwrap_or((quoted, "")),
+                None => rest.split_once([' ', '\t']).unwrap_or((rest, "")),
+            };
+            if !word.is_empty() {
+                out.push(word.to_string());
+            }
+            rest = after.trim_start();
         }
     }
     out

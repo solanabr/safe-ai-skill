@@ -4209,12 +4209,15 @@ fn looked_up(text: &str) -> Option<String> {
 /// `ssh`'s short options that take a value.
 const SSH_VALUES: &str = "BbcDEeFIiJLlmOopQRSWw";
 
+/// rsync's short options that take a value.
+const RSYNC_VALUES: &str = "BefMT@";
+
 /// The ssh settings whose value is a command line this machine runs with a shell.
 const SSH_RUNS: &[&str] = &["proxycommand", "localcommand", "knownhostscommand"];
 
 /// The options of `program` (`ssh`, `scp` or `sftp`) that take a value, with it, read up to the first
 /// operand as their getopt does: (`o`, `ProxyCommand=…`) for `-o ProxyCommand=…`, `-oProxyCommand=…`
-/// or `-qo …`.
+/// or `-qo …`. ssh reads its options after the host too, up to the remote command.
 fn ssh_options(program: &str, args: &[Word]) -> Vec<(char, Word)> {
     let values = match program {
         "ssh" => SSH_VALUES,
@@ -4224,11 +4227,18 @@ fn ssh_options(program: &str, args: &[Word]) -> Vec<(char, Word)> {
     };
     let mut options = Vec::new();
     let mut i = 0;
+    let mut host = program != "ssh";
     while let Some(word) = args.get(i) {
         i += 1;
         let text = word.text.as_str();
-        if text == "--" || !text.starts_with('-') || text == "-" {
+        if text == "--" || text == "-" {
             break;
+        }
+        if !text.starts_with('-') {
+            if std::mem::replace(&mut host, true) {
+                break;
+            }
+            continue;
         }
         let cluster = text.get(1..).unwrap_or_default();
         let Some((at, letter)) = cluster.char_indices().find(|(_, c)| values.contains(*c)) else {
@@ -4281,12 +4291,29 @@ fn local_commands(program: &str, args: &[Word]) -> Vec<Word> {
     if program == "rsync" {
         let mut lines = Vec::new();
         for (i, word) in args.iter().enumerate() {
-            match word.text.strip_prefix("--rsh=") {
-                Some(value) => lines.push(line(word, value)),
-                None if matches!(word.text.as_str(), "-e" | "--rsh") => {
-                    lines.extend(args.get(i + 1).cloned());
-                }
-                None => {}
+            let text = word.text.as_str();
+            if let Some(value) = text.strip_prefix("--rsh=") {
+                lines.push(line(word, value));
+                continue;
+            }
+            if text == "--rsh" {
+                lines.extend(args.get(i + 1).cloned());
+                continue;
+            }
+            // `-e cmd`, `-avze cmd`, `-ecmd`: the first letter that takes a value takes the rest of
+            // the word, or the next word.
+            let Some(cluster) = text.strip_prefix('-').filter(|c| !c.starts_with('-')) else {
+                continue;
+            };
+            let Some(at) = cluster.find(|c| RSYNC_VALUES.contains(c)) else {
+                continue;
+            };
+            if !cluster[at..].starts_with('e') {
+                continue;
+            }
+            match &cluster[at + 1..] {
+                "" => lines.extend(args.get(i + 1).cloned()),
+                value => lines.push(line(word, value)),
             }
         }
         return lines;
