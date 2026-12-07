@@ -23,6 +23,7 @@
 //! | E15 | `gh repo delete`, `gh issue delete`, `gh alias`, `gh api -X DELETE repos/O/R` | deny | deny | deny |
 //! | E7 | `git config` / `git -c` / `git clone -c` keys that name a program git runs (`core.hooksPath`, `core.sshCommand`, a `!` alias, …), a template directory (`init.templateDir`, `--template`, `GIT_TEMPLATE_DIR`), `config --edit`, a `--rename-section` onto their sections ([`decide_git_config_risk`]) | deny | deny | deny |
 //! | E7 | `git config` / `git -c` of an `alias.*` that names a git command, or a `credential.helper` that names an installed helper | ask | deny | deny |
+//! | E7 | a `git -c` the line does not spell out: a brace expansion, `"$@"`, a variable or substitution whose value the line does not give where the subcommand stands or that spells `-c` as an option's value, a `-c` key that is an expansion | deny | deny | deny |
 //!
 //! Positions are read from [`shell::parse`], so a commit message or an issue body naming any of
 //! these is data. Strings git itself runs as shell code (`git submodule foreach CMD`, `git
