@@ -4,6 +4,12 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **`firewall apply` asks for the confirmation code before it adds the sandbox's Solana exceptions to a block written without them,** unless a file turns the Solana switch on: a solana-ai-kit project, or `solana: on` in a policy file. Confirmed where the switch is off, the block is written without them, and the answer says so.
+
 ## [1.3.6] — 2026-12-07
 
 ### Added

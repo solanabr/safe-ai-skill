@@ -17,7 +17,9 @@
 //! - It owns only what it recorded writing ([`merge`]); every user-authored rule and key is
 //!   left as it is, in its place.
 //! - Raising applies at once; lowering below the tier last applied (or the user tier, when a
-//!   tier is named) is parked for the user's confirmation code, like `safe-ai-skill tier`.
+//!   tier is named) is parked for the user's confirmation code, like `safe-ai-skill tier`. So is
+//!   adding the Solana exceptions to a block written without them, when no file turns the switch
+//!   on ([`switch_on_file`]).
 //! - The write is atomic, keeps the file's key order, indentation and line endings, never loses a
 //!   change another process makes at the same time, and refuses a symlinked `.claude` dir or
 //!   settings file.
@@ -278,15 +280,27 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
     let changes = named.map_or_else(Vec::new, |n| tier_changes(ctx, &t, n, project));
     let prior = prior(ctx.dir, &t);
     // Without a record the file itself says what is in force.
-    let floor = match &prior {
-        Prior::Applied(r) => Some(r.tier),
-        other => other.floor().max(
-            live_doc(&t)
-                .and_then(|doc| record::recognised(&doc, &t, &data))
-                .map(|r| r.tier),
+    let in_file = match &prior {
+        Prior::Applied(_) => None,
+        _ => live_doc(&t).and_then(|doc| record::recognised(&doc, &t, &data)),
+    };
+    let (floor, in_force) = match &prior {
+        Prior::Applied(r) => (Some(r.tier), Some(r)),
+        other => (
+            other.floor().max(in_file.as_ref().map(|r| r.tier)),
+            in_file.as_ref(),
         ),
     };
-    let lowering_block = floor.is_some_and(|f| tier < f);
+    // A switch that only the command's environment turns on opens a block written with it off only
+    // with the code.
+    let by_switch = match ctx.solana && !switch_on_file(ctx, &t) {
+        true => match written_with_switch_off(&t, &data, in_force) {
+            Ok(off) => off,
+            Err(e) => return Outcome::Error(e),
+        },
+        false => false,
+    };
+    let lowering_block = floor.is_some_and(|f| tier < f) || by_switch;
     let lowering_tier = changes
         .iter()
         .any(|c| tierstate::plan(ctx.dir, c) == tierstate::Plan::NeedsConfirm);
@@ -326,10 +340,11 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
             true => ", and as your tier for all projects",
             false => FOR_THIS_PROJECT,
         };
-        return Outcome::Park {
-            summary: summary(&t, tier, scope),
-            payload,
-        };
+        let mut summary = summary(&t, tier, scope);
+        if by_switch {
+            summary.push_str(", with the sandbox's Solana exceptions");
+        }
+        return Outcome::Park { summary, payload };
     }
 
     for c in &changes {
@@ -363,6 +378,64 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
         }
         Err(e) => Outcome::Error(e),
     }
+}
+
+/// Whether a file turns the Solana switch on for the block of `t`: a kit project, or `solana: on` in
+/// a project's policy file, in the checkout `ctx.cwd` is in or in the one that holds the settings
+/// file; or `solana: on` in the config under `ctx.home`, the account's own home. The command's
+/// environment (`SAFE_AI_SKILL_SOLANA`, `HOME`, `CLAUDE_PROJECT_DIR`) is set by whoever runs it, for
+/// that command alone, so it counts for nothing here.
+fn switch_on_file(ctx: &Ctx<'_>, t: &Target) -> bool {
+    let here = ptier::project_root(ctx.cwd);
+    let overlays = [crate::policy::overlay_dir(ctx.cwd, &here), t.dir.clone()];
+    let project = overlays
+        .iter()
+        .any(|dir| crate::policy::project_overlay_solana(dir));
+    let home = ctx.home.map(|home| home.to_string_lossy().into_owned());
+    let env = |key: &str| home.clone().filter(|_| key == "HOME");
+    crate::policy::solana::resolve(&[&here, &t.dir], project, &env).is_some()
+}
+
+/// The exceptions the Solana switch adds to the block at `tier` for `t`: the entries of the lists
+/// that open (the others are [`rules::RESTRICTING_LISTS`]) that the block with the switch on (`data`)
+/// holds and the one with it off does not.
+fn switch_exceptions(
+    t: &Target,
+    tier: Tier,
+    data: &SandboxData,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let on = block_for(t, tier, data)?;
+    let off = block_for(t, tier, &domain_of(t, false).data)?;
+    let mut out = Vec::new();
+    for path in rules::LISTS {
+        if rules::RESTRICTING_LISTS.contains(path) {
+            continue;
+        }
+        let added = on.list(path).iter().filter(|e| !off.list(path).contains(e));
+        out.extend(added.map(|e| (*path, e.clone())));
+    }
+    Ok(out)
+}
+
+/// Whether the block in force was written with the Solana switch off: at its tier the switch adds
+/// exceptions ([`switch_exceptions`]), and it holds none of them. Without a block nothing is in force
+/// to compare with: a first block is no lowering, whatever exceptions it has.
+fn written_with_switch_off(
+    t: &Target,
+    data: &SandboxData,
+    in_force: Option<&Record>,
+) -> Result<bool, String> {
+    let Some(record) = in_force else {
+        return Ok(false);
+    };
+    let added = switch_exceptions(t, record.tier, data)?;
+    let holds = |(path, entry): &(&str, String)| {
+        record
+            .rule_ids
+            .get(*path)
+            .is_some_and(|ids| ids.contains(entry))
+    };
+    Ok(!added.is_empty() && !added.iter().any(holds))
 }
 
 /// The scope of a request about one project's block, for [`summary`].
@@ -482,6 +555,11 @@ pub fn apply_confirmed(
         // Claude Code keeps that one in a running session.
         said.push_str(
             ", but the file tools keep refusing reads outside the project until you restart it",
+        );
+    }
+    if previewed == Some(true) && !solana && tier != Tier::Off {
+        said.push_str(
+            ". The sandbox's Solana exceptions are left out: the Solana rules are off here",
         );
     }
     if tier == Tier::Off {

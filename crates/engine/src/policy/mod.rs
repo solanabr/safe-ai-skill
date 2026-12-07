@@ -582,7 +582,7 @@ fn project_overlay_tier_inputs(dir: &Path) -> (Vec<RawHint>, Option<EnvRead>) {
 }
 
 /// Whether the overlay in `dir` says `solana: on`.
-fn project_overlay_solana(dir: &Path) -> bool {
+pub(crate) fn project_overlay_solana(dir: &Path) -> bool {
     project_overlay(dir)
         .ok()
         .flatten()
