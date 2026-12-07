@@ -72,6 +72,10 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 - **The `verify approve` and `verify trust` hints work in a plugin-only install.** Claude Code puts a plugin's `bin/` on the Bash tool's `PATH` only, so the hints name the plugin's shim by its full path; npm, cargo and `install.sh` installs keep `safe-ai-skill`.
 
+### Tooling & CI
+
+- **The musl builds get through an Ubuntu mirror outage.** CI's and the release's `musl-tools` installs, and the packages of CI's sandbox check, go through `scripts/apt-install.sh`. It installs from the runner's own mirror as before. If that install fails, it tries once more from MIT's mirror (`mirrors.mit.edu`), outside Canonical's domain, which apt still checks against the Ubuntu archive keyring. On 2026-11-11 Canonical's DNS failed for about three hours, and with it every `musl-tools` install on the arm64 runners, which know only `ports.ubuntu.com`; that held up 1.3.4.
+
 ## [1.3.5] — 2026-12-06
 
 ### Changed

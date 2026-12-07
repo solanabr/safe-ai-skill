@@ -90,8 +90,7 @@ jobs:
       - name: What the sandbox needs on Linux
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap socat ripgrep
+          sudo sh scripts/apt-install.sh bubblewrap socat ripgrep
           sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
           abi <abi/4.0>,
           include <tunables/global>
