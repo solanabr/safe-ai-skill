@@ -1316,7 +1316,7 @@ impl EnvToNetwork<'_> {
             word.dynamic
                 && !in_place.contains(&i)
                 && (word.text.contains("${!")
-                    || names.any(|name| crate::redact::is_secret_env_name(&name)))
+                    || names.any(|name| envread::is_secret_variable(&name)))
         })
     }
 

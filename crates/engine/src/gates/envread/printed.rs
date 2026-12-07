@@ -39,20 +39,39 @@ thread_local! {
     static PROJECT: RefCell<Option<(PathBuf, Option<Rc<Names>>)>> = const { RefCell::new(None) };
 }
 
-/// While it lives, [`is_secret_variable`] also reads the env files of the project at `cwd`.
-pub(super) struct Project(Option<(PathBuf, Option<Rc<Names>>)>);
+/// While it lives, [`is_secret_variable`] also reads the env files of the project the hook's `cwd`
+/// is in: those under the session's root ([`super::session_root`]) and under `cwd`. Entered again
+/// for the same `cwd`, it keeps what was read.
+pub(crate) struct Project(Option<Option<(PathBuf, Option<Rc<Names>>)>>);
 
 impl Project {
-    pub(super) fn enter(cwd: &Path) -> Project {
-        Project(PROJECT.with(|p| p.replace(Some((cwd.to_path_buf(), None)))))
+    pub(crate) fn enter(cwd: &Path) -> Project {
+        PROJECT.with(|p| {
+            let same = p.borrow().as_ref().is_some_and(|(dir, _)| dir == cwd);
+            match same {
+                true => Project(None),
+                false => Project(Some(p.replace(Some((cwd.to_path_buf(), None))))),
+            }
+        })
     }
 }
 
 impl Drop for Project {
     fn drop(&mut self) {
-        let before = self.0.take();
-        PROJECT.with(|p| *p.borrow_mut() = before);
+        if let Some(before) = self.0.take() {
+            PROJECT.with(|p| *p.borrow_mut() = before);
+        }
     }
+}
+
+/// The keys of the project's env files whose value holds a credential: under the session's root
+/// and under `cwd`.
+fn project_keyed_keys(cwd: &Path) -> Names {
+    let mut keys = crate::env::values::keyed_url_keys(cwd);
+    if let Some(root) = super::session_root(cwd).filter(|root| root != cwd) {
+        keys.extend(crate::env::values::keyed_url_keys(&root));
+    }
+    keys
 }
 
 /// Whether the variable `name` holds a secret: by its name ([`is_secret_env_name`]), or by its
@@ -61,9 +80,13 @@ impl Drop for Project {
 /// it or the env files of the [`Project`] set it ([`crate::env::values::keyed_url_keys`]). A value
 /// the line or a script gives it at run time is not seen.
 pub(crate) fn is_secret_variable(name: &str) -> bool {
-    if is_secret_env_name(name) {
-        return true;
-    }
+    is_secret_env_name(name) || holds_keyed_value(name)
+}
+
+/// Whether the variable `name` holds a URL or a connection string with a credential in it, as the
+/// hook's own environment has it or the env files of the [`Project`] set it: the value half of
+/// [`is_secret_variable`], for a check whose names are its own (`names_no_account`).
+pub(crate) fn holds_keyed_value(name: &str) -> bool {
     if std::env::var(name).is_ok_and(|value| redact::holds_credential(&value)) {
         return true;
     }
@@ -72,7 +95,7 @@ pub(crate) fn is_secret_variable(name: &str) -> bool {
         let Some((cwd, keys)) = p.as_mut() else {
             return false;
         };
-        let keys = keys.get_or_insert_with(|| Rc::new(crate::env::values::keyed_url_keys(cwd)));
+        let keys = keys.get_or_insert_with(|| Rc::new(project_keyed_keys(cwd)));
         keys.contains(name)
     })
 }

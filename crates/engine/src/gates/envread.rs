@@ -35,7 +35,7 @@
 pub(crate) mod calls;
 mod printed;
 
-pub(crate) use printed::secret_in;
+pub(crate) use printed::{holds_keyed_value, is_secret_variable, secret_in, Project};
 
 use std::path::{Path, PathBuf};
 

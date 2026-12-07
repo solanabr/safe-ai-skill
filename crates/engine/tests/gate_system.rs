@@ -288,6 +288,93 @@ fn container_and_image_removal_is_refused_at_medium_and_high() {
 }
 
 /// `gate-bash-secrets` on `command` at `tier`.
+/// Spellings the shell parser resolves reach the guard: no text prefilter drops them.
+#[test]
+fn spellings_the_parser_resolves_are_judged() {
+    check(
+        &[
+            "x=s; ${x}udo id",
+            "s$()udo id",
+            "s``udo id",
+            "r$()eboot",
+            "d$()d if=x of=/dev/disk2",
+            "c=$(printf 'cr%sntab' o); $c jobs.txt",
+            "l=$(printf 'launc%sctl' h); $l load x.plist",
+        ],
+        ["D"; 4],
+        x4,
+    );
+    check(&["k$()illall node"], ["-", "-", "D", "D"], x4);
+}
+
+/// Other spellings of the guard's rows.
+#[test]
+fn more_spellings_of_the_guarded_actions() {
+    check(
+        &[
+            "sudoedit /etc/sudoers",
+            "systemctl --message x reboot",
+            "systemctl -H host reboot",
+            "systemctl -M m poweroff",
+            "systemctl --host=h reboot",
+            "launchctl asuser 501 sudo launchctl load x.plist",
+            "dd if=x > /dev/disk2",
+            "dd if=x of=//dev/disk2",
+            "dd if=x of=/dev/./disk2",
+            "cd /dev && dd if=x of=disk2",
+            "d=/dev/disk2; dd if=x of=$d",
+        ],
+        ["D"; 4],
+        x4,
+    );
+    check(
+        &[
+            "kill -09 123",
+            "kill -+9 123",
+            "kill -s 09 123",
+            "kill -n 09 123",
+            "/bin/kill -09 123",
+            "pkill -l node",
+            "pkill -9 -l node",
+            "pkill -s 0 node",
+        ],
+        ["-", "-", "D", "D"],
+        x4,
+    );
+    check(
+        &[
+            "kill -l",
+            "killall -l",
+            "kill -0 123",
+            "kill -015 123",
+            "pkill -0 node",
+            "pkill --signal 0 node",
+            "dd if=/dev/disk2 of=disk.img",
+            "dd if=x of=disk.img",
+            "dd if=x > out.img",
+            "dd if=x > /dev/null",
+            "cd build && dd if=/dev/zero of=img bs=1M count=1",
+            "systemctl --user restart app",
+            "systemctl -H host status",
+            "systemctl --message hi status app",
+            "launchctl asuser 501 launchctl list",
+        ],
+        ["-"; 4],
+        x4,
+    );
+    check(
+        &[
+            "docker compose rm -f",
+            "docker-compose rm -f",
+            "docker compose down --rmi all",
+            "docker compose down --rmi local",
+            "podman pod rm -f mypod",
+        ],
+        ["-", "-", "D", "D"],
+        volumes_x4,
+    );
+}
+
 fn gate(command: &str, tier: common::Tier) -> String {
     let data = TempDir::new("system-data");
     let home = TempDir::new("system-home");
