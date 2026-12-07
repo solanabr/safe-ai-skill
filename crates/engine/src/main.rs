@@ -165,24 +165,31 @@ impl Unfinished {
 type Handler = fn(&[String]) -> ExitCode;
 
 /// The subcommand registry. A new subcommand is one line here plus its entry in [`help`]. Names
-/// not listed exit 3 ([`cmd_unknown`]).
+/// not listed exit 3 ([`cmd_unknown`]). A hook runs through [`hook`], which says what it does at
+/// tier Off.
 const SUBCOMMANDS: &[(&str, Handler)] = &[
-    ("gate-bash", |_| cmd_gate_bash()),
-    ("gate-bash-secrets", |_| cmd_gate_bash_secrets()),
-    ("gate-read", |_| cmd_gate_read()),
-    ("gate-mcp", |_| cmd_gate_mcp()),
-    ("gate-webfetch", |_| cmd_gate_webfetch()),
-    ("gate-config", |_| cmd_gate_config()),
-    ("firewall-sync", |_| cmd_firewall_sync()),
-    ("gate-permission", |_| cmd_gate_permission()),
+    ("gate-bash", |_| hook(cmd_gate_bash, quiet)),
+    ("gate-bash-secrets", |_| hook(cmd_gate_bash_secrets, quiet)),
+    ("gate-read", |_| hook(cmd_gate_read, quiet)),
+    ("gate-mcp", |_| hook(cmd_gate_mcp, quiet)),
+    ("gate-webfetch", |_| hook(cmd_gate_webfetch, quiet)),
+    ("gate-config", |_| hook(cmd_gate_config, quiet)),
+    ("firewall-sync", |_| hook(cmd_firewall_sync, quiet)),
+    ("gate-permission", |_| hook(cmd_gate_permission, quiet)),
     ("session-end", |_| cmd_session_end()),
-    ("gate-tamper", |_| cmd_gate_tamper()),
-    ("gate-skill", |_| cmd_gate_skill()),
-    ("gate-prompt-expansion", |_| cmd_gate_prompt_expansion()),
-    ("redact", |_| cmd_redact()),
-    ("failure-notice", |_| cmd_failure_notice()),
-    ("prompt-guard", |_| cmd_prompt_guard()),
-    ("pending-notice", |_| cmd_pending_notice()),
+    ("gate-tamper", |_| hook(cmd_gate_tamper, quiet)),
+    ("gate-skill", |_| hook(cmd_gate_skill, quiet)),
+    ("gate-prompt-expansion", |_| {
+        hook(cmd_gate_prompt_expansion, quiet)
+    }),
+    ("redact", |_| hook(cmd_redact, quiet)),
+    ("failure-notice", |_| hook(cmd_failure_notice, quiet)),
+    ("prompt-guard", |_| {
+        hook(cmd_prompt_guard, |_| prompt_guard(false))
+    }),
+    ("pending-notice", |_| {
+        hook(cmd_pending_notice, |_| pending_notice(false))
+    }),
     ("verify", cmd_verify),
     ("add", cmd_add),
     ("install", cmd_install),
@@ -420,15 +427,144 @@ fn cmd_unknown(sub: &str) -> ExitCode {
 /// payload, never sent by Claude Code) is no opinion except on `gate-bash`. The scanners
 /// (`redact`, `prompt-guard`) have no opinion on any of them.
 fn read_input() -> (Vec<u8>, Result<HookInput, Unreadable>) {
-    if let Some(translated) = TRANSLATED_INPUT.get() {
-        return io::read_payload(translated.as_slice());
-    }
-    io::read_payload(std::io::stdin())
+    io::read_payload(payload_bytes())
 }
 
 /// The Claude-shaped payload an adapter built from another client's stdin; [`read_input`]
 /// reads it in place of stdin.
 static TRANSLATED_INPUT: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// The bytes on stdin, read once: [`hook`] reads the payload before its handler does.
+static STDIN: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// The hook payload: the adapter's translation ([`TRANSLATED_INPUT`]), else stdin, read once up
+/// to one byte past the largest bound any hook reads ([`redact::MAX_SCAN_BYTES`]), so every reader
+/// still tells an oversized payload by its own bound.
+fn payload_bytes() -> &'static [u8] {
+    if let Some(translated) = TRANSLATED_INPUT.get() {
+        return translated;
+    }
+    STDIN.get_or_init(|| {
+        use std::io::Read;
+        let max = u64::try_from(redact::MAX_SCAN_BYTES).unwrap_or(u64::MAX);
+        let mut bytes = Vec::new();
+        // A read error keeps the bytes that arrived; the payload readers classify them.
+        let _ = std::io::stdin()
+            .take(max.saturating_add(1))
+            .read_to_end(&mut bytes);
+        bytes
+    })
+}
+
+/// Where a hook runs at tier Off ([`off_here`]).
+struct Off {
+    input: HookInput,
+    cwd: PathBuf,
+    dir: DataDir,
+    resolution: tier::Resolution,
+}
+
+/// Run a hook's `handler`, unless the effective tier where it runs is Off: then `at_off` runs in
+/// its place. Off is `SAFE_AI_SKILL_DISABLE=1` for the hooks: no gate has an opinion, nothing is
+/// redacted, blocked or written into the settings. What stays is the user's own channel: the
+/// confirmation codes and `safe-ai-skill confirm` ([`prompt_guard`], [`pending_notice`]), and
+/// SessionStart's line that says so ([`off_session`]).
+fn hook(handler: impl FnOnce() -> ExitCode, at_off: impl FnOnce(&Off) -> ExitCode) -> ExitCode {
+    match off_here() {
+        Some(off) => at_off(&off),
+        None => handler(),
+    }
+}
+
+/// What a guarding hook does at tier Off: nothing.
+fn quiet(_: &Off) -> ExitCode {
+    ExitCode::SUCCESS
+}
+
+/// The hook's payload and where it runs, when the effective tier there is Off (a payload that
+/// can't be read is judged where the hook process runs). The tier is resolved as every gate
+/// resolves it ([`load_runtime`]): for the session's project, raised by the kit, repo and env
+/// hints and by the project the call stands in. Only the user's own `tier.json` choice can be Off
+/// (the base is never below relaxed, and every other source only raises), so without one nothing
+/// more is read.
+fn off_here() -> Option<Off> {
+    let input = read_input().1.unwrap_or_default();
+    let cwd = cwd_of(&input);
+    let dir = state_dir(&cwd);
+    let resolution = off_at(&cwd, &dir)?;
+    Some(Off {
+        input,
+        cwd,
+        dir,
+        resolution,
+    })
+}
+
+/// The tier's resolution for a call in `cwd` when it is Off ([`off_here`]).
+fn off_at(cwd: &Path, dir: &DataDir) -> Option<tier::Resolution> {
+    let user = tierstate::user_choice(dir, &tier::session_root(cwd)).tier;
+    if !matches!(user, Some((Tier::Off, _))) {
+        return None;
+    }
+    let (_, resolution) = load_runtime(cwd, dir);
+    (resolution.tier == Tier::Off).then_some(resolution)
+}
+
+/// SessionStart at tier Off ([`hook`]): one line saying that safe-ai-skill is off, and the
+/// plugin's sandbox block taken back where it is still in force ([`take_back_at_off`]). No
+/// supply-chain sweep, sandbox sync, migration or notice runs; the confirmation codes that wait
+/// for the user still come.
+fn off_session(off: &Off) -> ExitCode {
+    let Off {
+        input,
+        cwd,
+        dir,
+        resolution,
+    } = off;
+    let now = now_secs();
+    let is_main = input.agent_id.is_none();
+    let is_shown = is_main && !matches!(input.source.as_deref(), Some("resume" | "fork"));
+    let line = notice::off_line(resolution);
+    let mut res = verify::SessionResult {
+        system_message: line.clone(),
+        additional_context: line,
+        ..verify::SessionResult::default()
+    };
+    let start = tier::session_dir(cwd);
+    if let Some(back) = is_main.then(|| take_back_at_off(dir, &start)).flatten() {
+        if is_shown {
+            res.system_message.push('\n');
+            res.system_message.push_str(&back);
+        } else {
+            let own = configchange::session_key(input.session_id.as_deref());
+            told::leave(dir, &[own], (About::News, cwd.as_path()), &back, now);
+        }
+        res.additional_context.push('\n');
+        res.additional_context.push_str(&back);
+    }
+    if !adapt::is_codex() && is_shown {
+        if let Some(codes) = relax::announce(dir, now, hook_session(input).as_deref()) {
+            res.system_message = confirm::announcement_first(&codes, &res.system_message);
+        }
+    }
+    if let Some(out) = res.hook_output() {
+        print_json(&out);
+    }
+    ExitCode::SUCCESS
+}
+
+/// Take the plugin's sandbox block back for the session started in `start`, whose tier is Off
+/// ([`firewall::take_back`]): what to tell the user. `None` under another client, which has a
+/// sandbox of its own, or when no block of the plugin's is in force there.
+fn take_back_at_off(dir: &DataDir, start: &Path) -> Option<String> {
+    if adapt::is_foreign() {
+        return None;
+    }
+    let home = datadir::passwd_home();
+    let said = firewall::take_back(dir, start, home.as_deref(), now_secs())?;
+    audit_event(&dir.path, "tier_set", "firewall", "firewall off (tier off)");
+    Some(said)
+}
 
 /// Emit the fail-closed `ask` for a PreToolUse payload the engine could not inspect.
 ///
@@ -1570,8 +1706,8 @@ fn cmd_adapt(rest: &[String]) -> ExitCode {
                 Vec::new(),
             )
         }
-        Route::SessionStart => cmd_verify_session(),
-        Route::RedactBlock => cmd_redact(),
+        Route::SessionStart => hook(cmd_verify_session, off_session),
+        Route::RedactBlock => hook(cmd_redact, quiet),
     }
 }
 
@@ -1582,7 +1718,7 @@ fn cmd_adapt_opencode(rest: &[String]) -> ExitCode {
     let gate = rest.first().map(String::as_str).unwrap_or("");
     let (raw, parsed) = read_input();
     if let Err(why @ (Unreadable::Oversized | Unreadable::Empty)) = parsed {
-        return ask_unreadable(why, &HookInput::default(), &raw);
+        return hook(|| ask_unreadable(why, &HookInput::default(), &raw), quiet);
     }
     let handler = SUBCOMMANDS
         .iter()
@@ -1594,19 +1730,26 @@ fn cmd_adapt_opencode(rest: &[String]) -> ExitCode {
             handler(&[])
         }
         (adapt_opencode::Prepared::Deny { reason, payload }, _) => {
-            let input: HookInput = serde_json::from_slice(&payload).unwrap_or_default();
-            let cwd = cwd_of(&input);
-            let dir = state_dir(&cwd);
-            let effective = load_effective_policy(&cwd, &dir);
-            let decision = Decision::Deny { reason };
-            record_decision(&decision);
-            write_audit(&effective, &dir.path, &input, &raw, "tamper", &decision);
-            let _ = io::emit_pretooluse(&decision);
-            ExitCode::SUCCESS
+            let _ = TRANSLATED_INPUT.set(payload);
+            let deny = || {
+                let input = read_input().1.unwrap_or_default();
+                let cwd = cwd_of(&input);
+                let dir = state_dir(&cwd);
+                let effective = load_effective_policy(&cwd, &dir);
+                let decision = Decision::Deny { reason };
+                record_decision(&decision);
+                write_audit(&effective, &dir.path, &input, &raw, "tamper", &decision);
+                let _ = io::emit_pretooluse(&decision);
+                ExitCode::SUCCESS
+            };
+            hook(deny, quiet)
         }
         (adapt_opencode::Prepared::Malformed(why), _) => {
             let _ = writeln!(std::io::stderr(), "safe-ai-skill: adapt opencode: {why}");
-            ask_unreadable(Unreadable::Malformed, &HookInput::default(), &raw)
+            hook(
+                || ask_unreadable(Unreadable::Malformed, &HookInput::default(), &raw),
+                quiet,
+            )
         }
         (_, None) => ExitCode::from(EXIT_USAGE),
     }
@@ -1654,7 +1797,7 @@ fn cmd_gate_tamper() -> ExitCode {
 fn cmd_redact() -> ExitCode {
     // Fails open: an unreadable or oversized payload passes unchanged, except under
     // the opt-in Codex route, where a result that cannot be scanned is withheld.
-    let Ok(input) = io::read_payload_bounded(std::io::stdin(), redact::MAX_SCAN_BYTES).1 else {
+    let Ok(input) = io::read_payload_bounded(payload_bytes(), redact::MAX_SCAN_BYTES).1 else {
         if adapt::is_codex() {
             let _ = io::emit_value(Some(adapt::codex::withheld()));
         }
@@ -1687,7 +1830,7 @@ fn cmd_redact() -> ExitCode {
 /// a value. After a Bash call the model is also told when its command failed because of Claude Code's
 /// sandbox ([`sandbox_failure`]). Otherwise, or on anything unreadable, no output.
 fn cmd_failure_notice() -> ExitCode {
-    let input = match io::read_payload_bounded(std::io::stdin(), redact::MAX_SCAN_BYTES).1 {
+    let input = match io::read_payload_bounded(payload_bytes(), redact::MAX_SCAN_BYTES).1 {
         Ok(input) => input,
         // Too large to scan: the model is told to treat it as possibly secret (this hook is
         // wired to PostToolUseFailure only).
@@ -1756,11 +1899,17 @@ fn cmd_failure_notice() -> ExitCode {
 /// handle a `safe-ai-skill confirm <nonce>` prompt. The nonce is read from the
 /// UserPromptSubmit `prompt` alone ([`confirm::user_prompt`]).
 fn cmd_prompt_guard() -> ExitCode {
+    prompt_guard(true)
+}
+
+/// [`cmd_prompt_guard`]; without `guard` (tier Off) a prompt carrying a secret goes through, and
+/// only the confirmation channel is left: a `safe-ai-skill confirm` prompt is still answered.
+fn prompt_guard(guard: bool) -> ExitCode {
     let Ok(input) = read_input().1 else {
         return ExitCode::SUCCESS;
     };
     let prompt = input.prompt.clone().unwrap_or_default();
-    if let Some(block) = promptguard::check(&prompt) {
+    if let Some(block) = promptguard::check(&prompt).filter(|_| guard) {
         let _ = io::emit_userpromptsubmit(Some(&block));
         return ExitCode::SUCCESS;
     }
@@ -1773,11 +1922,18 @@ fn cmd_prompt_guard() -> ExitCode {
     let session = hook_session(&input);
     settle_menu_choices(&input, &cwd, &dir, now);
     let outcome = relax::confirm_prompt(&dir, user_prompt, now, session.as_deref());
-    if outcome.is_some() {
-        // It may have been for a sandbox block.
-        make_home_dirs(&dir, &tier::session_dir(&cwd));
-    }
+    let confirmed = outcome.is_some();
     let mut out = outcome.map_or_else(|| serde_json::json!({}), |o| o.hook_output());
+    if confirmed {
+        // It may have been for a sandbox block, or have put the tier at Off.
+        let start = tier::session_dir(&cwd);
+        let off = off_at(&cwd, &dir).and_then(|_| take_back_at_off(&dir, &start));
+        if let Some(back) = off {
+            let said = out["systemMessage"].as_str().unwrap_or_default();
+            out["systemMessage"] = format!("{said}\n{back}").trim_start().into();
+        }
+        make_home_dirs(&dir, &start);
+    }
     let answer = out["systemMessage"].as_str().map(str::to_string);
     let told = for_the_user(&dir, now, session.as_deref(), answer);
     // Refusals the user has not been told of come last.
@@ -1842,6 +1998,12 @@ fn hook_session(input: &HookInput) -> Option<String> {
 /// told why when a command has failed in Claude Code's sandbox though the line ended with 0
 /// ([`sandbox_failure`]). Anything but such a payload gets nothing.
 fn cmd_pending_notice() -> ExitCode {
+    pending_notice(true)
+}
+
+/// [`cmd_pending_notice`]; without `sandbox` (tier Off) the model is told nothing, and only the
+/// confirmation channel is left: the user's codes and what waited for them.
+fn pending_notice(sandbox: bool) -> ExitCode {
     let Ok(input) = read_input().1 else {
         return ExitCode::SUCCESS;
     };
@@ -1863,7 +2025,8 @@ fn cmd_pending_notice() -> ExitCode {
         let message = joined([told, waiting_refusals(&input, &dir)]);
         out.extend(message.map(|message| ("systemMessage".to_string(), message.into())));
     }
-    if let Some(response) = input.tool_response.as_ref().filter(|_| tool == "Bash") {
+    let bash = tool == "Bash" && sandbox;
+    if let Some(response) = input.tool_response.as_ref().filter(|_| bash) {
         let stream = |name: &str| response[name].as_str().unwrap_or_default().trim();
         let printed = match response.as_str() {
             Some(text) => text.to_string(),
@@ -1891,7 +2054,7 @@ fn cmd_verify(rest: &[String]) -> ExitCode {
     let action = rest.first().map(String::as_str).unwrap_or("session");
     let arg = rest.get(1).map(String::as_str).unwrap_or("");
     match action {
-        "session" => cmd_verify_session(),
+        "session" => hook(cmd_verify_session, off_session),
         "approve" => cmd_verify_request("approve", arg),
         "trust" => cmd_verify_request("trust", arg),
         "check" => cmd_verify_check(arg),

@@ -2,9 +2,10 @@
 //!
 //! Every finding type of the `deps` rule family on a fixture pack, at each tier: the pack is
 //! reported (WARN, with the rule id at `path:line`) and never denied, at High included. A
-//! changed dependency set is drift: denied below Off, reported at Off, with the report naming
+//! changed dependency set is drift: re-pinned at Relaxed, denied above, with the report naming
 //! the dependency files that moved. The project `.mcp.json`: floating launches are listed
 //! (uvx, docker, git, not only npx), a changed launch is reported once, and nothing is denied.
+//! At Off the hooks are off: nothing is reported, pinned or denied.
 //! Hostile manifests (huge, malformed, deeply nested) finish the sweep, panic-free and bounded.
 //! Hermetic: temp HOME and data dir, no network, no package manager ever runs. Tier Off through
 //! the binary needs `--features test-hooks`.
@@ -268,7 +269,10 @@ fn every_dependency_finding_is_reported_and_never_denied_at_any_tier() {
         }
         let (sys, ctx) = w.report(tier);
         for (name, rule, at, _) in fixtures() {
-            if rule.is_empty() {
+            if tier == Tier::Off {
+                // Off turns the hooks off: no sweep, nothing reported.
+                assert!(!ctx.contains(name) && !sys.contains(name), "{name}: {sys}");
+            } else if rule.is_empty() {
                 assert!(
                     !ctx.contains(&format!("`{name}`")),
                     "{name} at {tier:?}: {ctx}"
@@ -312,9 +316,15 @@ fn a_changed_dependency_set_is_drift_named_in_the_report() {
         let (sys, ctx) = w.report(tier);
         let note =
             "dependency set differs from the pin: added Cargo.lock, changed package-lock.json";
-        assert!(ctx.contains(note), "{ctx}");
-        // The change scans with warnings only: re-pinned at Off and Relaxed, blocked above.
-        if matches!(tier, Tier::Off | Tier::Relaxed) {
+        // Off turns the hooks off: nothing is pinned, swept or reported.
+        if tier == Tier::Off {
+            assert!(!ctx.contains("drifty") && !sys.contains("drifty"), "{sys}");
+            assert_eq!(w.reach("drifty", tier), open(), "{tier:?}");
+        } else {
+            assert!(ctx.contains(note), "{ctx}");
+        }
+        // The change scans with warnings only: re-pinned at Relaxed, blocked above.
+        if tier == Tier::Relaxed {
             assert!(
                 sys.contains("re-pinned") && sys.contains("drifty (2 dependency files changed)"),
                 "{sys}"
@@ -322,7 +332,7 @@ fn a_changed_dependency_set_is_drift_named_in_the_report() {
             assert!(!sys.contains(note), "{sys}");
             assert_eq!(w.reach("drifty", tier), open(), "{tier:?}");
             assert!(!w.report(tier).0.contains("drifty"), "said once");
-        } else {
+        } else if tier > Tier::Relaxed {
             assert!(sys.contains(note), "{sys}");
             assert!(sys.contains("BLOCK skill .claude/skills/drifty"), "{sys}");
             assert_eq!(w.reach("drifty", tier), denied(), "{tier:?}");
@@ -353,16 +363,24 @@ fn project_mcp_launches_float_are_listed_changes_reported_once_and_nothing_denie
         );
         std::fs::write(w.project.join(".mcp.json"), &first).unwrap();
         let (sys, ctx) = w.report(tier);
-        assert!(
-            sys.contains("2 MCP server(s) use an unpinned package spec"),
-            "{tier:?}: {sys}"
-        );
-        assert!(ctx.contains("mcp `git` (.mcp.json:3)"), "{ctx}");
-        assert!(ctx.contains("mcp `gh` (.mcp.json:4)"), "{ctx}");
-        assert!(
-            !ctx.contains("mcp `helius`") && !ctx.contains("mcp `pinned`"),
-            "{ctx}"
-        );
+        // Off turns the hooks off: nothing is listed or reported.
+        if tier == Tier::Off {
+            assert!(
+                !sys.contains("MCP") && !ctx.contains("mcp `"),
+                "{sys}\n{ctx}"
+            );
+        } else {
+            assert!(
+                sys.contains("2 MCP server(s) use an unpinned package spec"),
+                "{tier:?}: {sys}"
+            );
+            assert!(ctx.contains("mcp `git` (.mcp.json:3)"), "{ctx}");
+            assert!(ctx.contains("mcp `gh` (.mcp.json:4)"), "{ctx}");
+            assert!(
+                !ctx.contains("mcp `helius`") && !ctx.contains("mcp `pinned`"),
+                "{ctx}"
+            );
+        }
         assert!(
             !sys.contains("launch changed"),
             "first sight is silent: {sys}"
@@ -376,6 +394,10 @@ fn project_mcp_launches_float_are_listed_changes_reported_once_and_nothing_denie
         std::fs::write(w.project.join(".mcp.json"), second).unwrap();
         let (sys, ctx) = w.report(tier);
         for text in [&sys, &ctx] {
+            if tier == Tier::Off {
+                assert!(!text.contains("launch changed"), "{text}");
+                continue;
+            }
             assert!(
                 text.contains("server launch changed since the last session"),
                 "{text}"
@@ -540,7 +562,12 @@ fn upgrade_rehearsal_pinned_packs_without_deps_json_deny_nothing_and_get_recorde
         for name in names {
             assert_eq!(w.reach(name, tier), open(), "{name} at {tier:?}");
         }
-        assert!(deps.exists(), "recorded afresh at {tier:?}");
+        // Off turns the hooks off: nothing is recorded there (Off runs first).
+        assert_eq!(
+            deps.exists(),
+            tier != Tier::Off,
+            "recorded afresh at {tier:?}"
+        );
     }
     // A tampered deps.json is the same: recorded afresh, nothing denied for unchanged packs.
     std::fs::write(&deps, "{\"v\":1,\"gen\":1,\"mac\":\"00\",\"body\":{}}").unwrap();

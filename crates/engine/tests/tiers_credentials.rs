@@ -1,7 +1,8 @@
 //! Home credential stores and command-form credential readers.
 //!
-//! Every row denies at every tier (Off too, with `--features test-hooks`: Off is not DISABLE).
-//! Paths use a temp HOME; commands are only ever fed to the hook as strings.
+//! Every row denies at every tier from Relaxed up. At Off (with `--features test-hooks`) the hooks
+//! are off: no opinion on any row. Paths use a temp HOME; commands are only ever fed to the hook as
+//! strings.
 
 mod common;
 
@@ -15,6 +16,15 @@ fn tiers() -> Vec<Tier> {
         all.insert(0, Tier::Off);
     }
     all
+}
+
+/// `want` at `tier`, or no opinion at Off: Off turns the hooks off.
+fn unless_off(tier: Tier, want: &str) -> &str {
+    if tier == Tier::Off {
+        ""
+    } else {
+        want
+    }
 }
 
 struct World {
@@ -105,13 +115,14 @@ const READ_READABLE: &[&str] = &[
 fn reads_of_home_credential_stores_deny_at_every_tier() {
     let w = World::new("cp-read");
     for tier in tiers() {
+        let want = unless_off(tier, "deny");
         for path in READ_DENIED {
-            assert_eq!(w.read(tier, path), "deny", "{tier:?} {path}");
+            assert_eq!(w.read(tier, path), want, "{tier:?} {path}");
         }
         let absolute = w.home.join(".aws/credentials");
         assert_eq!(
             w.read(tier, absolute.to_str().unwrap()),
-            "deny",
+            want,
             "{tier:?} absolute"
         );
     }
@@ -137,14 +148,15 @@ fn a_symlink_to_a_credential_store_denies() {
     {
         std::os::unix::fs::symlink(w.home.join(".aws/credentials"), w.proj.join("k")).unwrap();
         for tier in tiers() {
-            assert_eq!(w.read(tier, "k"), "deny", "{tier:?}");
+            let want = unless_off(tier, "deny");
+            assert_eq!(w.read(tier, "k"), want, "{tier:?}");
             let run = w.pre(
                 tier,
                 "gate-mcp",
                 "mcp__fs__read",
                 json!({ "file": w.proj.join("k") }),
             );
-            assert_eq!(decision_label(&run), "deny", "{tier:?} mcp");
+            assert_eq!(decision_label(&run), want, "{tier:?} mcp");
         }
     }
 }
@@ -162,7 +174,8 @@ fn mcp_path_arguments_naming_a_credential_store_deny() {
             ),
         ] {
             let run = w.pre(tier, "gate-mcp", tool, input.clone());
-            assert_eq!(decision_label(&run), "deny", "{tier:?} {tool} {input}");
+            let want = unless_off(tier, "deny");
+            assert_eq!(decision_label(&run), want, "{tier:?} {tool} {input}");
         }
     }
 }
@@ -327,6 +340,7 @@ fn a_sentence_in_an_mcp_argument_is_no_path() {
     let mut wrong = Vec::new();
     for tier in tiers() {
         for (want, cases) in [("", &quiet[..]), ("deny", &closed[..])] {
+            let want = unless_off(tier, want);
             for (tool, input) in cases {
                 let run = w.pre(tier, "gate-mcp", tool, input.clone());
                 if decision_label(&run) != want {
@@ -580,8 +594,9 @@ const BASH_QUIET: &[&str] = &[
 fn command_form_and_path_readers_deny_at_every_tier() {
     let w = World::new("cp-bash");
     for tier in tiers() {
+        let want = unless_off(tier, "deny");
         for cmd in BASH_DENIED {
-            assert_eq!(w.bash(tier, cmd), "deny", "{tier:?} {cmd}");
+            assert_eq!(w.bash(tier, cmd), want, "{tier:?} {cmd}");
         }
     }
 }
@@ -640,6 +655,11 @@ fn grep_rooted_at_home_gets_every_credential_glob_and_no_decision() {
     for tier in tiers() {
         for path in ["~", "~/", "~/.config", "~/Library"] {
             let run = grep(&w, tier, json!({ "pattern": "token", "path": path }));
+            // Off turns the hooks off: no decision and no glob either.
+            if tier == Tier::Off {
+                assert_eq!(run.stdout, "", "{path}");
+                continue;
+            }
             let v = run.json();
             let out = &v["hookSpecificOutput"];
             assert!(out.get("permissionDecision").is_none(), "{path}: {v}");
@@ -681,7 +701,8 @@ fn grep_inside_a_credential_store_denies() {
     for tier in tiers() {
         for path in ["~/.aws", "~/.ssh", "~/.config/solana", "~/.gnupg"] {
             let run = grep(&w, tier, json!({ "pattern": "x", "path": path }));
-            assert_eq!(decision_label(&run), "deny", "{tier:?} {path}");
+            let want = unless_off(tier, "deny");
+            assert_eq!(decision_label(&run), want, "{tier:?} {path}");
         }
     }
 }
@@ -693,6 +714,11 @@ fn grep_in_a_project_keeps_the_short_exclusion_list() {
     std::fs::create_dir_all(w.proj.join("src")).unwrap();
     for tier in tiers() {
         let run = grep(&w, tier, json!({ "pattern": "fn", "path": "src" }));
+        // Off turns the hooks off: no glob.
+        if tier == Tier::Off {
+            assert_eq!(run.stdout, "");
+            continue;
+        }
         let v = run.json();
         let glob = v["hookSpecificOutput"]["updatedInput"]["glob"]
             .as_str()
@@ -736,10 +762,11 @@ fn bash_readers_follow_symlinks_the_cwd_and_a_preceding_cd() {
     std::os::unix::fs::symlink(w.home.join(".aws/credentials"), w.proj.join("k")).unwrap();
     std::os::unix::fs::symlink(w.home.join(".aws"), w.proj.join("d")).unwrap();
     for tier in tiers() {
+        let deny = unless_off(tier, "deny");
         for cmd in ["cat k", "cat d/credentials", "cat ./k", "base64 k", "vim k"] {
             assert_eq!(
                 bash_in(&w, tier, w.proj.path(), cmd),
-                "deny",
+                deny,
                 "{tier:?} {cmd}"
             );
         }
@@ -754,7 +781,7 @@ fn bash_readers_follow_symlinks_the_cwd_and_a_preceding_cd() {
         ] {
             assert_eq!(
                 bash_in(&w, tier, w.home.path(), cmd),
-                "deny",
+                deny,
                 "{tier:?} cwd=HOME {cmd}"
             );
         }
@@ -765,7 +792,7 @@ fn bash_readers_follow_symlinks_the_cwd_and_a_preceding_cd() {
         ] {
             assert_eq!(
                 bash_in(&w, tier, w.proj.path(), cmd),
-                "deny",
+                deny,
                 "{tier:?} {cmd}"
             );
         }
@@ -786,7 +813,7 @@ fn bash_readers_follow_symlinks_the_cwd_and_a_preceding_cd() {
         );
         assert_eq!(
             bash_in(&w, tier, w.home.join(".aws").as_path(), "cat credentials"),
-            "deny",
+            deny,
             "{tier:?}"
         );
     }
@@ -803,7 +830,8 @@ fn mcp_home_spellings_deny() {
             "$USERPROFILE/.netrc",
         ] {
             let run = w.pre(tier, "gate-mcp", "mcp__fs__read", json!({ "p": p }));
-            assert_eq!(decision_label(&run), "deny", "{tier:?} {p}");
+            let want = unless_off(tier, "deny");
+            assert_eq!(decision_label(&run), want, "{tier:?} {p}");
         }
     }
 }
@@ -823,7 +851,7 @@ fn exemptions_follow_symlinks_out_of_their_tree() {
         ] {
             assert_eq!(
                 bash_in(&w, tier, w.proj.path(), cmd),
-                "deny",
+                unless_off(tier, "deny"),
                 "{tier:?} {cmd}"
             );
         }
@@ -851,13 +879,14 @@ fn credential_denies_hold_through_every_share_spelling() {
     for share in SHARES {
         let sh = share.replace('\\', "/");
         for tier in tiers() {
+            let deny = unless_off(tier, "deny");
             for rel in [
                 "home/me/.config/solana/id.json",
                 "proj/deploy-keypair.json",
                 "home/me/.ssh/id_ed25519",
             ] {
                 let path = format!("{share}\\{}", rel.replace('/', "\\"));
-                assert_eq!(w.read(tier, &path), "deny", "{tier:?} {path}");
+                assert_eq!(w.read(tier, &path), deny, "{tier:?} {path}");
             }
             if tier != Tier::Off {
                 let want = if tier == Tier::High { "deny" } else { "ask" };
@@ -865,19 +894,24 @@ fn credential_denies_hold_through_every_share_spelling() {
                 assert_eq!(w.read(tier, &path), want, "{tier:?} {path}");
             }
             let run = grep(&w, tier, json!({ "pattern": "PRIVATE KEY", "path": share }));
-            let v = run.json();
-            let glob = v["hookSpecificOutput"]["updatedInput"]["glob"]
-                .as_str()
-                .unwrap_or_else(|| panic!("{share}: {v}"));
-            for want in ["**/.env", "**/*-keypair.json", ".aws", ".config/solana"] {
-                assert!(glob.contains(&ci(want)), "{share}: missing {want}");
+            // Off turns the hooks off: no glob.
+            if tier == Tier::Off {
+                assert_eq!(run.stdout, "", "{share}");
+            } else {
+                let v = run.json();
+                let glob = v["hookSpecificOutput"]["updatedInput"]["glob"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{share}: {v}"));
+                for want in ["**/.env", "**/*-keypair.json", ".aws", ".config/solana"] {
+                    assert!(glob.contains(&ci(want)), "{share}: missing {want}");
+                }
             }
             for command in [
                 format!("cat {sh}/home/me/.config/sol*/id.json"),
                 format!("cat {sh}/proj/deploy-k*.json"),
                 format!("cat {sh}/home/me/.ssh/id_*"),
             ] {
-                assert_eq!(w.bash(tier, &command), "deny", "{tier:?} {command}");
+                assert_eq!(w.bash(tier, &command), deny, "{tier:?} {command}");
             }
         }
     }
@@ -908,7 +942,8 @@ fn loopback_shares_are_read_like_the_drive() {
         }
         ran += 1;
         for tier in tiers() {
-            assert_eq!(w.read(tier, &path), "deny", "{tier:?} {path}");
+            let want = unless_off(tier, "deny");
+            assert_eq!(w.read(tier, &path), want, "{tier:?} {path}");
         }
     }
     // CI's Windows runners are admin with `C$` shared: there the test must not skip it all.

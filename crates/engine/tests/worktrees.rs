@@ -164,9 +164,11 @@ fn another_projects_env_files_stay_denied_below_the_root() {
     let admin = other_git.join("worktrees/x");
     link_worktree(&other_git, &foreign, "x", &admin.to_string_lossy());
     for tier in tiers() {
+        // Off turns the hooks off.
+        let want = if tier == Tier::Off { "" } else { "deny" };
         for dir in [&nested, &sub, &foreign] {
             for (what, got) in w.env_reads(tier, dir, &root) {
-                assert_eq!(got, "deny", "{what}");
+                assert_eq!(got, want, "{what}");
             }
         }
     }

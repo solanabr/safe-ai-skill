@@ -154,7 +154,9 @@ fn what_the_home_folder_holds_stays_closed() {
     ] {
         for tier in tiers() {
             let got = w.verdict(tier, command);
-            if got != "deny" {
+            // Off turns the hooks off.
+            let want = if tier == Tier::Off { "" } else { "deny" };
+            if got != want {
                 wrong.push(format!("{tier:?} {got:?}: {command}"));
             }
         }
@@ -223,6 +225,8 @@ fn a_copied_folder_is_judged_by_what_it_brings() {
     ] {
         for tier in tiers() {
             let got = w.verdict(tier, command);
+            // Off turns the hooks off.
+            let want = if tier == Tier::Off { "" } else { want };
             if got != want {
                 wrong.push(format!("{tier:?} want {want:?}, got {got:?}: {command}"));
             }
@@ -231,7 +235,12 @@ fn a_copied_folder_is_judged_by_what_it_brings() {
     for command in ["cp -r full/.claude ~/", "rsync -a full/.claude/ .claude/"] {
         for tier in tiers() {
             let got = w.verdict(tier, command);
-            let want = if tier <= Tier::Relaxed { "ask" } else { "deny" };
+            let want = match tier {
+                // Off turns the hooks off.
+                Tier::Off => "",
+                Tier::Relaxed => "ask",
+                _ => "deny",
+            };
             if got != want {
                 wrong.push(format!("{tier:?} want {want:?}, got {got:?}: {command}"));
             }

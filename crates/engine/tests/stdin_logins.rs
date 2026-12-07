@@ -98,6 +98,8 @@ fn a_login_that_reads_its_password_from_standard_input_shows_nothing() {
 fn a_secret_shown_or_kept_on_the_way_stays_denied() {
     let w = World::new("sl-shown");
     for tier in tiers() {
+        // Off turns the hooks off.
+        let want = if tier == Tier::Off { "" } else { "deny" };
         for command in [
             "echo \"$GITHUB_TOKEN\"",
             "echo \"$GITHUB_TOKEN\" | cat",
@@ -118,7 +120,7 @@ fn a_secret_shown_or_kept_on_the_way_stays_denied() {
             "cat <<< \"$GITHUB_TOKEN\"",
             "docker login -u me --password-stdin <<< \"$A_TOKEN\"; cat <<< \"$B_TOKEN\"",
         ] {
-            assert_eq!(w.bash(tier, command), "deny", "{tier:?} {command}");
+            assert_eq!(w.bash(tier, command), want, "{tier:?} {command}");
         }
     }
 }

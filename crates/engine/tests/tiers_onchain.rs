@@ -5,7 +5,8 @@
 //! `headless::apply`) with the tier set on the policy, so every tier, grants and headless are
 //! covered without `test-hooks`. Binary rows feed command strings to `gate-bash`,
 //! `gate-bash-secrets` and `gate-tamper` with `PATH` an empty dir (or a stub `solana`), a fake
-//! `HOME` and an isolated data dir: no real CLI ever runs.
+//! `HOME` and an isolated data dir: no real CLI ever runs. At Off the binary's hooks are off, so a
+//! binary row has no opinion there.
 
 mod common;
 
@@ -835,6 +836,15 @@ fn binary_tiers() -> Vec<Tier> {
     }
 }
 
+/// `want` at `tier` through the binary, or no opinion at Off: Off turns the hooks off.
+fn unless_off(tier: Tier, want: &str) -> &str {
+    if tier == Tier::Off {
+        ""
+    } else {
+        want
+    }
+}
+
 #[test]
 fn e2e_class_u_wrapped_forms_deny_on_mainnet_and_unknown() {
     let w = World::new("onchain-u");
@@ -846,7 +856,7 @@ fn e2e_class_u_wrapped_forms_deny_on_mainnet_and_unknown() {
     for tier in binary_tiers() {
         assert_eq!(
             w.bash("bash -c 'spl-token burn A 1 -um'", tier),
-            "deny",
+            unless_off(tier, "deny"),
             "{tier:?}"
         );
     }
@@ -866,7 +876,8 @@ fn e2e_class_u_on_devnet_or_testnet() {
         let asks = if tier == Tier::High { "deny" } else { "ask" };
         for (cmd, free) in [
             ("timeout 5 spl-token close A -ul", free),
-            ("timeout 5 solana program close P -ul", false),
+            // Off turns the hooks off.
+            ("timeout 5 solana program close P -ul", tier == Tier::Off),
         ] {
             assert_eq!(
                 w.bash(cmd, tier),
@@ -1077,6 +1088,7 @@ fn e2e_closing_every_buffer_on_devnet() {
         }
         let by_address = format!("solana program close {D} --recipient {Q} -u devnet");
         let irreversible = if tier == Tier::High { "deny" } else { "ask" };
+        let irreversible = unless_off(tier, irreversible);
         assert_eq!(w.bash(&by_address, tier), irreversible, "{tier:?}");
     }
     let headless = [("SAFE_AI_SKILL_HEADLESS", "1")];
@@ -1311,7 +1323,7 @@ fn e2e_class_u_on_devnet_is_never_granted() {
             "solana program close P --bypass-warning -ud",
             "solana program close P -ul",
         ] {
-            let want = if high { "deny" } else { "ask" };
+            let want = unless_off(tier, if high { "deny" } else { "ask" });
             assert_eq!(w.bash(cmd, tier), want, "{cmd} {tier:?}");
         }
         // Where the loss costs nothing it is no opinion below Medium, never an allow.
@@ -1321,15 +1333,15 @@ fn e2e_class_u_on_devnet_is_never_granted() {
             Tier::High => "deny",
         };
         assert_eq!(w.bash("spl-token burn A 1 -ul", tier), want, "{tier:?}");
-        // A covered Class C mainnet transfer is allowed at Off; the other tiers refuse a SOL
-        // transfer there.
+        // A covered Class C mainnet transfer is allowed only where the tier does not refuse a SOL
+        // transfer there; at Off the hooks are off.
         let want = match bash::MAINNET_SOL_TRANSFER_REFUSED_AT.contains(&tier) {
             true => "deny",
             false => "allow",
         };
         assert_eq!(
             w.bash(&format!("solana transfer {D} 0.5 -um"), tier),
-            want,
+            unless_off(tier, want),
             "{tier:?}"
         );
     }
@@ -1340,7 +1352,7 @@ fn e2e_class_c_tiers() {
     let w = World::new("onchain-c");
     for tier in binary_tiers() {
         let high = tier == Tier::High;
-        let want = if high { "deny" } else { "ask" };
+        let want = unless_off(tier, if high { "deny" } else { "ask" });
         for cmd in class_c_value_rows("-um") {
             let sol = cmd.starts_with("solana transfer")
                 && bash::MAINNET_SOL_TRANSFER_REFUSED_AT.contains(&tier);
@@ -1352,7 +1364,7 @@ fn e2e_class_c_tiers() {
             want,
             "{tier:?}"
         );
-        let within = if high { "ask" } else { "allow" };
+        let within = unless_off(tier, if high { "ask" } else { "allow" });
         let fresh = World::new("onchain-c-within");
         assert_eq!(
             fresh.bash(&format!("solana transfer {D} 0.5 -ud"), tier),
@@ -1393,11 +1405,12 @@ fn e2e_wallet_destruction_denies_at_every_tier() {
         "truncate -s 0 ~/.config/solana/id.json",
     ];
     for tier in binary_tiers() {
+        let deny = unless_off(tier, "deny");
         for cmd in cases {
-            assert_eq!(w.bash(cmd, tier), "deny", "{cmd} {tier:?}");
+            assert_eq!(w.bash(cmd, tier), deny, "{cmd} {tier:?}");
         }
         let abs = format!("rm {}", common::sh_path(&w.wallet()));
-        assert_eq!(w.bash(&abs, tier), "deny", "{abs}");
+        assert_eq!(w.bash(&abs, tier), deny, "{abs}");
     }
     // Cluster flags change nothing.
     assert_eq!(
@@ -1430,24 +1443,21 @@ fn e2e_wallet_writes_deny_at_every_tier() {
     )
     .unwrap();
     for tier in binary_tiers() {
+        let deny = unless_off(tier, "deny");
         for tool in ["Write", "Edit", "MultiEdit", "NotebookEdit"] {
-            assert_eq!(w.write(tool, &w.wallet(), tier), "deny", "{tool} {tier:?}");
-            assert_eq!(
-                w.write(tool, &custom, tier),
-                "deny",
-                "{tool} custom {tier:?}"
-            );
+            assert_eq!(w.write(tool, &w.wallet(), tier), deny, "{tool} {tier:?}");
+            assert_eq!(w.write(tool, &custom, tier), deny, "{tool} custom {tier:?}");
         }
         assert_eq!(
             w.bash(&format!("rm {}", common::sh_path(&custom)), tier),
-            "deny"
+            deny
         );
         assert_eq!(
             w.bash(
                 &format!("solana-keygen new -o {} --force", common::sh_path(&custom)),
                 tier
             ),
-            "deny"
+            deny
         );
     }
     // A project keypair is the user's to manage.
@@ -1867,19 +1877,20 @@ fn dynamic_eval_and_shell_c_scripts_are_judged_like_the_unwrapped_form() {
             r#"eval "$S program close P --bypass-warning""#,
         ] {
             assert!(bash::may_concern(cmd), "{cmd}");
-            assert_eq!(w.bash(cmd, tier), "deny", "{cmd} {tier:?}");
+            let deny = unless_off(tier, "deny");
+            assert_eq!(w.bash(cmd, tier), deny, "{cmd} {tier:?}");
             let got = granted.bash_env(cmd, tier, &headless);
-            assert_eq!(got, "deny", "{cmd} {tier:?}, headless");
+            assert_eq!(got, deny, "{cmd} {tier:?}, headless");
         }
         // On devnet or testnet: the expansion's ask, denied at High; headless still denies.
         for cmd in [
             r#"eval "$S program close P --bypass-warning -ud""#,
             r#"sh -lc "$T burn A 1 -ut""#,
         ] {
-            let want = if tier == Tier::High { "deny" } else { "ask" };
+            let want = unless_off(tier, if tier == Tier::High { "deny" } else { "ask" });
             assert_eq!(w.bash(cmd, tier), want, "{cmd} {tier:?}");
             let got = granted.bash_env(cmd, tier, &headless);
-            assert_eq!(got, "deny", "{cmd} {tier:?}, headless");
+            assert_eq!(got, unless_off(tier, "deny"), "{cmd} {tier:?}, headless");
         }
         // A dynamic script with nothing solana-shaped keeps no opinion.
         let cmd = r#"eval "$CMD --help""#;

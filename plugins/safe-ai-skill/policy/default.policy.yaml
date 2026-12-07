@@ -8,7 +8,7 @@ version: 1
 # Base tier (off < relaxed < medium < high). Your own choice lives in the authenticated
 # tier.json (`safe-ai-skill tier <t> [--project]`; lowering needs your prompt confirmation).
 # A project's `tier:` here, the kit's .claude/security.json and SAFE_AI_SKILL_TIER may only
-# raise it. Off is not "disabled": every deny still holds (SAFE_AI_SKILL_DISABLE=1 is the switch).
+# raise it. Off turns the hooks off, as SAFE_AI_SKILL_DISABLE=1 does; only you can choose it.
 tier: relaxed
 network:
   default: devnet

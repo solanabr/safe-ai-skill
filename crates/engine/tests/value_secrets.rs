@@ -91,10 +91,12 @@ impl World {
 fn a_keyed_url_in_the_environment_is_not_printed() {
     let w = World::new("");
     for tier in tiers() {
+        // Off turns the hooks off.
+        let deny = if tier == Tier::Off { "" } else { "deny" };
         for name in NAMES {
             for command in printers(name) {
                 let label = w.bash(tier, &command, &[(name, KEYED)]);
-                assert_eq!(label, "deny", "{tier:?} {command}");
+                assert_eq!(label, deny, "{tier:?} {command}");
             }
         }
     }
@@ -104,8 +106,10 @@ fn a_keyed_url_in_the_environment_is_not_printed() {
 fn a_keyed_url_only_in_the_project_env_file_is_not_printed() {
     let w = World::new(&format!("CLUSTER=devnet\nRPC_URL={KEYED}\n"));
     for tier in tiers() {
+        // Off turns the hooks off.
+        let deny = if tier == Tier::Off { "" } else { "deny" };
         for command in printers("RPC_URL") {
-            assert_eq!(w.bash(tier, &command, &[]), "deny", "{tier:?} {command}");
+            assert_eq!(w.bash(tier, &command, &[]), deny, "{tier:?} {command}");
         }
     }
     // Loaded by the line itself, where the tier lets the file be loaded.

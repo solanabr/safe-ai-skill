@@ -129,6 +129,8 @@ fn documented_one_liners_have_no_opinion_at_every_tier() {
         let secrets = if command.contains("sudo") { "deny" } else { "" };
         for tier in tiers() {
             let got = w.decisions(tier, false, command);
+            // Off turns the hooks off.
+            let secrets = if tier == Tier::Off { "" } else { secrets };
             assert_eq!(got, ["", secrets], "{command} at {tier:?}");
         }
         let got = w.decisions(Tier::Relaxed, true, command);
@@ -148,10 +150,16 @@ fn any_other_script_asks_and_is_denied_at_high() {
     for command in UNKNOWN {
         for tier in tiers() {
             let [_, secrets] = w.decisions(tier, false, command);
-            let want = if tier == Tier::High { "deny" } else { "ask" };
+            // Off turns the hooks off.
+            let want = match tier {
+                Tier::Off => "",
+                Tier::High => "deny",
+                _ => "ask",
+            };
             assert_eq!(secrets, want, "{command} at {tier:?}");
             let [_, headless] = w.decisions(tier, true, command);
-            assert_eq!(headless, "deny", "{command} at {tier:?}, headless");
+            let want = if tier == Tier::Off { "" } else { "deny" };
+            assert_eq!(headless, want, "{command} at {tier:?}, headless");
         }
     }
 }

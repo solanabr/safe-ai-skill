@@ -103,27 +103,29 @@ fn the_directory_a_linked_claude_dir_leads_to_is_protected_at_every_tier() {
     let w = World::new("lcd-deny");
     let transcript = w.real(&format!("projects/-p/{SESSION}.jsonl"));
     for tier in tiers() {
+        // Off turns the hooks off.
+        let deny = if tier == Tier::Off { "" } else { "deny" };
         for path in [
             transcript.clone(),
             w.real(".credentials.json"),
             w.real("plugins/data/safe-ai-skill-x/key"),
         ] {
             let read = w.pre(tier, "gate-read", "Read", json!({ "file_path": path }));
-            assert_eq!(decision_label(&read), "deny", "{tier:?} Read {path}");
+            assert_eq!(decision_label(&read), deny, "{tier:?} Read {path}");
             let grep = w.pre(
                 tier,
                 "gate-read",
                 "Grep",
                 json!({"pattern": "x", "path": path}),
             );
-            assert_eq!(decision_label(&grep), "deny", "{tier:?} Grep {path}");
+            assert_eq!(decision_label(&grep), deny, "{tier:?} Grep {path}");
             let mcp = w.pre(
                 tier,
                 "gate-mcp",
                 "mcp__filesystem__read_file",
                 json!({ "path": path }),
             );
-            assert_eq!(decision_label(&mcp), "deny", "{tier:?} MCP {path}");
+            assert_eq!(decision_label(&mcp), deny, "{tier:?} MCP {path}");
         }
         for root in [w.real("projects"), w.real("projects/-p")] {
             let grep = w.pre(
@@ -132,7 +134,7 @@ fn the_directory_a_linked_claude_dir_leads_to_is_protected_at_every_tier() {
                 "Grep",
                 json!({"pattern": "confirm", "path": root}),
             );
-            assert_eq!(decision_label(&grep), "deny", "{tier:?} Grep root {root}");
+            assert_eq!(decision_label(&grep), deny, "{tier:?} Grep root {root}");
         }
         let mcp_dir = w.pre(
             tier,
@@ -140,7 +142,7 @@ fn the_directory_a_linked_claude_dir_leads_to_is_protected_at_every_tier() {
             "mcp__filesystem__search_files",
             json!({"path": w.real(""), "pattern": "confirm"}),
         );
-        assert_eq!(decision_label(&mcp_dir), "deny", "{tier:?} MCP dir");
+        assert_eq!(decision_label(&mcp_dir), deny, "{tier:?} MCP dir");
         for command in [
             format!("cat ~/dotfiles/claude/projects/-p/{SESSION}.jsonl"),
             format!("cat {transcript}"),
@@ -154,7 +156,7 @@ fn the_directory_a_linked_claude_dir_leads_to_is_protected_at_every_tier() {
                 "Bash",
                 json!({ "command": command }),
             );
-            assert_eq!(decision_label(&bash), "deny", "{tier:?} {command}");
+            assert_eq!(decision_label(&bash), deny, "{tier:?} {command}");
         }
     }
 }

@@ -1,7 +1,8 @@
 //! Reading the Solana CLI's config, in Bash (`cat ~/.config/solana/cli/config.yml`), by Read or by a Grep in
 //! it, has no opinion at Off and Relaxed: it says which cluster and wallet the CLI uses. Medium and High deny
 //! it, as they deny every env file outside the project, and so does `env_read: deny`. What is next to it, the
-//! file given to an MCP server, and the file sent to another machine stay denied at every tier.
+//! file given to an MCP server, and the file sent to another machine stay denied at every tier
+//! but Off, which has no opinion on any of it.
 
 mod common;
 
@@ -70,6 +71,8 @@ fn the_cli_config_is_readable_below_medium() {
     );
     for tier in tiers() {
         let want = if tier <= Tier::Relaxed { "" } else { "deny" };
+        // Off turns the hooks off.
+        let deny = if tier == Tier::Off { "" } else { "deny" };
         for command in [
             "cat ~/.config/solana/cli/config.yml",
             "cat $HOME/.config/solana/cli/config.yml",
@@ -88,7 +91,7 @@ fn the_cli_config_is_readable_below_medium() {
             // The user's `env_read` can only be set through the test hooks.
             if TEST_HOOKS {
                 let denied = w.bash(tier, EnvRead::Deny, command);
-                assert_eq!(denied, "deny", "{tier:?} {command}");
+                assert_eq!(denied, deny, "{tier:?} {command}");
             }
         }
         for command in [
@@ -101,7 +104,7 @@ fn the_cli_config_is_readable_below_medium() {
         ] {
             assert_eq!(
                 w.bash(tier, EnvRead::Tier, command),
-                "deny",
+                deny,
                 "{tier:?} {command}"
             );
         }
@@ -121,17 +124,19 @@ fn read_and_grep_are_a_command_there() {
     };
     for tier in tiers() {
         let want = if tier <= Tier::Relaxed { "" } else { "deny" };
+        // Off turns the hooks off.
+        let deny = if tier == Tier::Off { "" } else { "deny" };
         for (gate, tool, input) in calls(&config) {
             let got = w.hook(gate, tool, input.clone(), tier, EnvRead::Tier);
             assert_eq!(got, want, "{tier:?} {tool}");
             if TEST_HOOKS {
                 let denied = w.hook(gate, tool, input, tier, EnvRead::Deny);
-                assert_eq!(denied, "deny", "{tier:?} {tool}");
+                assert_eq!(denied, deny, "{tier:?} {tool}");
             }
         }
         for (gate, tool, input) in calls(&key) {
             let got = w.hook(gate, tool, input, tier, EnvRead::Tier);
-            assert_eq!(got, "deny", "{tier:?} {tool}");
+            assert_eq!(got, deny, "{tier:?} {tool}");
         }
         let given = json!({ "path": config });
         let mcp = w.hook(
@@ -141,7 +146,7 @@ fn read_and_grep_are_a_command_there() {
             tier,
             EnvRead::Tier,
         );
-        assert_eq!(mcp, "deny", "{tier:?}");
+        assert_eq!(mcp, deny, "{tier:?}");
     }
 }
 
