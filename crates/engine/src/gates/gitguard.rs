@@ -23,7 +23,7 @@
 //! | E15 | `gh repo delete`, `gh issue delete`, `gh alias`, `gh api -X DELETE repos/O/R` | deny | deny | deny |
 //! | E7 | `git config` / `git -c` / `git clone -c` keys that name a program git runs (`core.hooksPath`, `core.sshCommand`, a `!` alias, …), a template directory (`init.templateDir`, `--template`, `GIT_TEMPLATE_DIR`), `config --edit`, a `--rename-section` onto their sections ([`decide_git_config_risk`]) | deny | deny | deny |
 //! | E7 | `git config` / `git -c` of an `alias.*` that names a git command, or a `credential.helper` that names an installed helper | ask | deny | deny |
-//! | E7 | a `git -c` the line does not spell out: a brace expansion, `"$@"`, a variable or substitution whose value the line does not give where the subcommand stands or that spells `-c` as an option's value, a `-c` key that is an expansion | deny | deny | deny |
+//! | E7 | a `git -c` the line does not spell out: a brace expansion, `"$@"`, a variable or substitution whose value the line does not give where the subcommand stands or that spells `-c` as an option's value, a `-c` key that is an expansion | – | ask | deny |
 //!
 //! Positions are read from [`shell::parse`], so a commit message or an issue body naming any of
 //! these is data. Strings git itself runs as shell code (`git submodule foreach CMD`, `git
@@ -385,13 +385,7 @@ fn judge(
     match cmd.program().as_str() {
         "git" => {
             if let Some(why) = hidden_dash_c(&cmd.words, given, called) {
-                out.push(deny_every_tier(
-                    &format!(
-                        "runs git with a -c the command line does not spell out ({why}), whose \
-                         key may name a program git runs"
-                    ),
-                    "spell the -c key and value out, or ask the user to run it",
-                ));
+                out.extend(hidden_dash_c_finding(&why, tier));
             }
             let Some(walk) = git_walk(&cmd.words) else {
                 return;
@@ -719,6 +713,26 @@ fn git_walk(words: &[Word]) -> Option<GitWalk<'_>> {
         walk.rest = &words[i + 1..];
     }
     Some(walk)
+}
+
+/// A `git -c` the line does not spell out ([`hidden_dash_c`]): no opinion at Off and Relaxed, an
+/// ask at Medium (a deny when headless), a deny at High.
+fn hidden_dash_c_finding(why: &str, tier: Tier) -> Option<Finding> {
+    let what = format!(
+        "runs git with a -c the command line does not spell out ({why}), whose key may name a \
+         program git runs"
+    );
+    match tier {
+        Tier::High => Some(Finding::Deny(format!(
+            "safe-ai-skill git guard: this {what}; the high tier denies it, so spell the -c key \
+             and value out, or ask the user to run it."
+        ))),
+        Tier::Medium => Some(Finding::Ask(format!(
+            "safe-ai-skill git guard: this {what}; check what it expands to before approving, or \
+             spell the -c key and value out."
+        ))),
+        _ => None,
+    }
 }
 
 fn deny_every_tier(what: &str, fix: &str) -> Finding {
@@ -2370,9 +2384,8 @@ mod tests {
     }
 
     #[test]
-    fn a_dash_c_the_line_does_not_spell_out_is_denied_everywhere() {
+    fn a_dash_c_the_line_does_not_spell_out_asks_at_medium_and_is_denied_at_high() {
         for cmd in [
-            "git {fd}>/dev/null -c 'alias.zz=!echo PWNED' zz",
             "git {-c,core.pager=/tmp/x.sh} log",
             "git -c core.fsmonitor=false {-c,core.pager=/tmp/x.sh} log",
             "git -C {.,-c,alias.zz=!cmd} zz",
@@ -2384,19 +2397,27 @@ mod tests {
             "git -C $(echo . -c alias.zz=x) zz",
             "git -c \"$K=x\" log",
             "git -c \"$KV\" log",
-            "set -- -c core.pager=/tmp/x; git \"$@\" log",
-            // A function's arguments are judged where it is called.
-            "f() { git \"$@\"; }; f -c core.pager=/tmp/x log",
-            "g() { git -C x -c user.name=t \"$@\"; }; g status; g -c alias.x='!y' x",
-            "f() { git $1 core.pager=/tmp/x log; }; f -c",
             "f() { git \"$@\"; }; f \"$X\" log",
-            // Splits the line makes at other characters, zsh's split forms, `shift`.
+            // Splits the line makes at other characters, zsh's split forms.
             "IFS=:; v='.:-c:alias.zz=!echo PWNED'; git -C $v zz",
             "IFS=$X; v='.:-c:alias.zz=!echo PWNED'; git -C $v zz",
             "v='. -c alias.zz=!date'; git -C ${=v} zz",
             "v='. -c alias.zz=!date'; git -C $=v zz",
             "v='-c alias.zz=!date'; git $=v zz",
             "v='.:-c:alias.zz=!date'; git -C ${v//:/ } zz",
+            "for p in a b; do args+=(-c \"submodule.$p.url=x\"); done; git \"${args[@]}\" submodule update",
+        ] {
+            row(cmd, ["-", "-", "A", "D"]);
+        }
+        // Spelled out on the line, through a named descriptor, `set --` or a call's arguments (also
+        // after a `shift`), a key that names a program is denied at every tier.
+        for cmd in [
+            "git -c core.pager=/tmp/x log",
+            "git {fd}>/dev/null -c 'alias.zz=!echo PWNED' zz",
+            "set -- -c core.pager=/tmp/x; git \"$@\" log",
+            "f() { git \"$@\"; }; f -c core.pager=/tmp/x log",
+            "g() { git -C x -c user.name=t \"$@\"; }; g status; g -c alias.x='!y' x",
+            "f() { git $1 core.pager=/tmp/x log; }; f -c",
             "f() { shift; git \"$@\"; }; f x -c alias.zz=!date zz",
             "f() { shift 2; git \"$@\"; }; f x y -c alias.zz=!date zz",
             "f() { [ \"$1\" = x ] && shift; git \"$@\"; }; f x -c alias.zz=!date zz",

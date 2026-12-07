@@ -303,6 +303,25 @@ fn the_mainnet_escape_covers_test_clusters_at_medium() {
     assert_eq!(decision_label(&medium.tier(Tier::Medium).run()), "deny");
 }
 
+/// A `git -c` the line does not spell out asks at Medium, so a headless run denies it there; at
+/// Relaxed it has no opinion.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_hidden_git_dash_c_is_denied_headless_from_medium() {
+    let w = World::new("headless-hidden-c");
+    let at = |tier: Tier| {
+        let g = w.gate(
+            "gate-bash-secrets",
+            &w.home,
+            "G=-c; git $G core.pager=/tmp/x log",
+        );
+        decision_label(&g.env("CI", "true").tier(tier).run())
+    };
+    assert_eq!(at(Tier::Relaxed), "");
+    assert_eq!(at(Tier::Medium), "deny");
+    assert_eq!(at(Tier::High), "deny");
+}
+
 /// An ask a headless run lets through gets no opinion, but the audit log keeps its reason.
 #[test]
 fn an_ask_let_through_stays_in_the_audit_log() {
