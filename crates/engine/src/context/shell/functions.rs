@@ -17,6 +17,13 @@ pub struct Function {
     acts: bool,
 }
 
+impl Function {
+    /// Its name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 /// The arguments a function runs, by the index of the first one: those before it are taken off
 /// (`shift`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

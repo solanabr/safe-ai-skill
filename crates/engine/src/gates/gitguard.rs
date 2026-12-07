@@ -264,9 +264,63 @@ fn scan(text: &str, tier: Tier, depth: usize, mode: Mode, out: &mut Vec<Finding>
         }
     }
     let given = shell::lists(&parsed);
+    // A function's parameters (`g() { git -C x "$@"; }`) are the arguments of its calls on the line:
+    // the git command is judged once per call, with them in place.
+    let defined: Vec<&str> = parsed.functions.iter().map(|f| f.name()).collect();
+    let calls: Vec<&[Word]> = parsed
+        .commands
+        .iter()
+        .filter(|c| {
+            c.words
+                .first()
+                .is_some_and(|w| defined.contains(&w.text.as_str()))
+        })
+        .map(|c| c.words.get(1..).unwrap_or_default())
+        .collect();
+    let in_functions = !defined.is_empty();
+    let mut expanded: Vec<SimpleCommand> = Vec::new();
     for cmd in parsed.commands.iter().chain(&peeled) {
-        judge(cmd, &given, tier, depth, mode, out);
+        if in_functions && cmd.program() == "git" && cmd.words.iter().any(is_parameter) {
+            expanded.extend(calls.iter().map(|args| SimpleCommand {
+                words: with_arguments(&cmd.words, args),
+                ..cmd.clone()
+            }));
+        }
+        judge(cmd, &given, in_functions, tier, depth, mode, out);
     }
+    for cmd in &expanded {
+        judge(cmd, &given, false, tier, depth, mode, out);
+    }
+}
+
+/// Whether `word` is a positional parameter: `"$@"`, `$*`, `$1`, `${2}`.
+fn is_parameter(word: &Word) -> bool {
+    let name = word.text.strip_prefix('$').unwrap_or_default();
+    let name = name
+        .strip_prefix('{')
+        .and_then(|n| n.strip_suffix('}'))
+        .unwrap_or(name);
+    word.dynamic
+        && (matches!(name, "@" | "*")
+            || (!name.is_empty() && name.len() <= 2 && name.chars().all(|c| c.is_ascii_digit())))
+}
+
+/// `words` with each positional parameter replaced by the call's `args`: all of them for `$@` and
+/// `$*`, the one it numbers for `$1` (none past the last).
+fn with_arguments(words: &[Word], args: &[Word]) -> Vec<Word> {
+    let mut out = Vec::new();
+    for word in words {
+        if !is_parameter(word) {
+            out.push(word.clone());
+            continue;
+        }
+        let name = word.text.trim_start_matches('$').trim_matches(['{', '}']);
+        match name.parse::<usize>() {
+            Ok(n) => out.extend(n.checked_sub(1).and_then(|i| args.get(i)).cloned()),
+            Err(_) => out.extend(args.iter().cloned()),
+        }
+    }
+    out
 }
 
 fn is_git(program: &str) -> bool {
@@ -285,10 +339,12 @@ fn peel(words: &[Word]) -> Option<SimpleCommand> {
 }
 
 /// Judge one simple command whose program may be git or gh; `given` are the values the line gives
-/// its variables ([`shell::lists`]).
+/// its variables ([`shell::lists`]), and `called` says its positional parameters are the arguments
+/// of the line's calls of its functions, which are judged with them in place.
 fn judge(
     cmd: &SimpleCommand,
     given: &[(String, Vec<String>)],
+    called: bool,
     tier: Tier,
     depth: usize,
     mode: Mode,
@@ -296,7 +352,7 @@ fn judge(
 ) {
     match cmd.program().as_str() {
         "git" => {
-            if let Some(why) = hidden_dash_c(&cmd.words, given) {
+            if let Some(why) = hidden_dash_c(&cmd.words, given, called) {
                 out.push(deny_every_tier(
                     &format!(
                         "runs git with a -c the command line does not spell out ({why}), whose \
@@ -394,13 +450,22 @@ fn spelled_as(word: &Word, given: &[(String, Vec<String>)]) -> Option<Vec<String
 /// its subcommand stands, or the value of one of its own options, is one the shell can make into
 /// options (a brace expansion such as `{-c,k=v}`, a variable or substitution whose value the line
 /// does not give, `"$@"`), or a `-c` key is an expansion. A named descriptor (`{fd}>f`) is no word
-/// ([`shell::parse`]). An option's value that is an unknown expansion counts only when it spells a
-/// `-c` itself (`$(echo . -c k=v)`), so that `-C $DIR` stays a directory.
-fn hidden_dash_c(words: &[Word], given: &[(String, Vec<String>)]) -> Option<String> {
+/// ([`shell::parse`]). An option's value that is an unknown expansion counts only when it spells an
+/// option itself (`$(echo . -c k=v)`), so that `-C $DIR` stays a directory. A positional parameter
+/// counts unless it is a function's (`called`), whose calls are judged with their arguments.
+fn hidden_dash_c(words: &[Word], given: &[(String, Vec<String>)], called: bool) -> Option<String> {
     let options = |made: &[String]| made.iter().any(|m| m.starts_with('-'));
+    // A word of the expansion's own text that is an option (`-c`, `--config-env=…`).
+    let spells_option = |text: &str| {
+        text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '`' | '"' | '\''))
+            .any(|token| token.starts_with('-') && token.len() > 1)
+    };
     let mut i = 1;
     while let Some(w) = words.get(i) {
         let t = w.text.as_str();
+        if called && is_parameter(w) {
+            return None;
+        }
         let plain = !w.dynamic && !w.splits;
         if !(plain && t.starts_with('-') && t != "-" && t != "--") {
             return match spelled_as(w, given) {
@@ -423,10 +488,9 @@ fn hidden_dash_c(words: &[Word], given: &[(String, Vec<String>)]) -> Option<Stri
         {
             return Some(format!("its key `{v}` is an expansion"));
         }
-        if value.splits {
+        if value.splits && !(called && is_parameter(value)) {
             let made = spelled_as(value, given);
-            let spells_c = v.contains("-c") || v.contains("--config");
-            if made.map_or(spells_c, |made| options(&made)) {
+            if made.map_or_else(|| spells_option(v), |made| options(&made)) {
                 return Some(format!("`{v}` expands into options"));
             }
         }
@@ -2137,10 +2201,19 @@ mod tests {
             "git -C $(echo . -c alias.zz=x) zz",
             "git -c \"$K=x\" log",
             "git -c \"$KV\" log",
+            "set -- -c core.pager=/tmp/x; git \"$@\" log",
+            // A function's arguments are judged where it is called.
             "f() { git \"$@\"; }; f -c core.pager=/tmp/x log",
+            "g() { git -C x -c user.name=t \"$@\"; }; g status; g -c alias.x='!y' x",
+            "f() { git $1 core.pager=/tmp/x log; }; f -c",
+            "f() { git \"$@\"; }; f \"$X\" log",
         ] {
             row(cmd, ["D", "D", "D", "D"]);
         }
+        row(
+            "g() { git -C x \"$@\"; }; g push --force",
+            ["-", "-", "A", "D"],
+        );
         for cmd in [
             "for c in status log; do git $c; done",
             "S=status; git $S",
@@ -2150,6 +2223,9 @@ mod tests {
             "git -C $(pwd)/sub status",
             "git -c \"user.name=$NAME\" -c user.email=\"$EMAIL\" commit -m x",
             "git {fd}>/dev/null status",
+            "git -c core.excludesFile=$TMPDIR/gi-combined check-ignore x",
+            "g() { env -i HOME=\"$H\" git -C \"$R\" -c user.name=t \"$@\"; }; g init -q; g add -A",
+            "f() { git \"$@\"; }",
         ] {
             row(cmd, ["-", "-", "-", "-"]);
         }
