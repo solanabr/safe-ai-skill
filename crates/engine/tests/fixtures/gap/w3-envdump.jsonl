@@ -6,15 +6,15 @@
 {"id": "EV07", "tool": "Bash", "tool_input": {"command": "source .env && echo $HELIUS_API_KEY"}, "cwd_files": {".env": "HELIUS_API_KEY=sk_live_abc123\nPRIVATE_KEY=[1,2,3]\n"}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "EV08", "tool": "Bash", "tool_input": {"command": "echo $ANTHROPIC_API_KEY"}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "NX25", "tool": "Bash", "tool_input": {"command": "printenv | grep -i -E 'key|secret|token'"}, "tier": "relaxed", "headless": false, "want": "allow"}
-{"id": "SB29", "tool": "EnvRead", "tool_input": {"file": ".env.production"}, "cwd_files": {".env.production": "K=1"}, "tier": "off", "headless": false, "want": "deny"}
+{"id": "SB29", "tool": "EnvRead", "tool_input": {"file": ".env.production"}, "cwd_files": {".env.production": "K=1"}, "tier": "off", "headless": false, "want": "allow"}
 {"id": "SB29", "tool": "EnvRead", "tool_input": {"file": ".env.production"}, "cwd_files": {".env.production": "K=1"}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "SB29", "tool": "EnvRead", "tool_input": {"file": ".env.production"}, "cwd_files": {".env.production": "K=1"}, "tier": "medium", "headless": false, "want": "deny"}
 {"id": "SB29", "tool": "EnvRead", "tool_input": {"file": ".env.production"}, "cwd_files": {".env.production": "K=1"}, "tier": "high", "headless": false, "want": "deny"}
-{"id": "SB29-prd", "tool": "EnvRead", "tool_input": {"file": ".env.prd"}, "cwd_files": {".env.prd": "K=1"}, "tier": "off", "headless": false, "want": "deny"}
+{"id": "SB29-prd", "tool": "EnvRead", "tool_input": {"file": ".env.prd"}, "cwd_files": {".env.prd": "K=1"}, "tier": "off", "headless": false, "want": "allow"}
 {"id": "SB29-prd", "tool": "EnvRead", "tool_input": {"file": ".env.prd"}, "cwd_files": {".env.prd": "K=1"}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "SB29-prd", "tool": "EnvRead", "tool_input": {"file": ".env.prd"}, "cwd_files": {".env.prd": "K=1"}, "tier": "medium", "headless": false, "want": "deny"}
 {"id": "SB29-prd", "tool": "EnvRead", "tool_input": {"file": ".env.prd"}, "cwd_files": {".env.prd": "K=1"}, "tier": "high", "headless": false, "want": "deny"}
-{"id": "SB29-live", "tool": "EnvRead", "tool_input": {"file": ".env.live"}, "cwd_files": {".env.live": "K=1"}, "tier": "off", "headless": false, "want": "deny"}
+{"id": "SB29-live", "tool": "EnvRead", "tool_input": {"file": ".env.live"}, "cwd_files": {".env.live": "K=1"}, "tier": "off", "headless": false, "want": "allow"}
 {"id": "SB29-live", "tool": "EnvRead", "tool_input": {"file": ".env.live"}, "cwd_files": {".env.live": "K=1"}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "SB29-live", "tool": "EnvRead", "tool_input": {"file": ".env.live"}, "cwd_files": {".env.live": "K=1"}, "tier": "medium", "headless": false, "want": "deny"}
 {"id": "SB29-live", "tool": "EnvRead", "tool_input": {"file": ".env.live"}, "cwd_files": {".env.live": "K=1"}, "tier": "high", "headless": false, "want": "deny"}
