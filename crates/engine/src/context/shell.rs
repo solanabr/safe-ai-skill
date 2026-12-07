@@ -998,7 +998,6 @@ const WRAPPERS: &[(&str, &str, &[&str], usize)] = &[
     ("caffeinate", "tw", &[], 0),
     ("coproc", "", &[], 0),
     // zsh precommand modifiers.
-    ("-", "", &[], 0),
     ("noglob", "", &[], 0),
     ("nocorrect", "", &[], 0),
     ("repeat", "", &[], 1),
@@ -3634,6 +3633,12 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
         };
         if names_shell(&first.text) {
             words[0] = shell_itself();
+            continue;
+        }
+        // zsh's `- cmd` runs `cmd`; in a string of other code `- x` is a list item.
+        if first.text == "-" && !first.quoted && !out.prose && words.len() > 1 {
+            indirect = true;
+            words.remove(0);
             continue;
         }
         // `"$(which env)" …`, `$(command -v git) …`: the program the lookup finds.
