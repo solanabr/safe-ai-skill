@@ -36,7 +36,8 @@ fn lists() -> &'static [String] {
         let entries = always
             .chain(rules::excluded_at_relaxed())
             .chain(solana_always)
-            .chain(solana.exclude_at_relaxed.iter().cloned());
+            .chain(solana.exclude_at_relaxed.iter().cloned())
+            .chain(solana.exclude_at_medium.iter().cloned());
         for entry in entries {
             if !all.contains(&entry) {
                 all.push(entry);
