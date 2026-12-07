@@ -327,6 +327,12 @@ pub(crate) struct IndexEntry<'a> {
     pub mode: u32,
     /// Modification time in seconds, truncated to 32 bits as git stores it.
     pub mtime: u32,
+    /// The nanoseconds of the modification time, the change time (seconds and nanoseconds) and
+    /// the inode number, as git stores them.
+    pub mtime_ns: u32,
+    pub ctime: u32,
+    pub ctime_ns: u32,
+    pub ino: u32,
     /// File size, truncated to 32 bits as git stores it.
     pub size: u32,
     /// The flags: assume-valid (`0x8000`), extended (`0x4000`), the stage (`0x3000`) and the
@@ -375,7 +381,11 @@ fn walk_index_ext(
     let mut work = 0usize;
     for _ in 0..count {
         let start = cursor;
+        let ctime = be32(bytes, start).ok_or(())?;
+        let ctime_ns = be32(bytes, at(start, 4)?).ok_or(())?;
         let mtime = be32(bytes, at(start, 8)?).ok_or(())?;
+        let mtime_ns = be32(bytes, at(start, 12)?).ok_or(())?;
+        let ino = be32(bytes, at(start, 20)?).ok_or(())?;
         let mode = be32(bytes, at(start, 24)?).ok_or(())?;
         let size = be32(bytes, at(start, 36)?).ok_or(())?;
         let flag_bytes = bytes.get(at(start, 60)?..at(start, 62)?).ok_or(())?;
@@ -423,6 +433,10 @@ fn walk_index_ext(
             name: &name,
             mode,
             mtime,
+            mtime_ns,
+            ctime,
+            ctime_ns,
+            ino,
             size,
             flags,
             extended,
@@ -507,6 +521,10 @@ pub(crate) struct IndexStat {
     pub flags: u16,
     pub extended: u16,
     pub mtime: u32,
+    pub mtime_ns: u32,
+    pub ctime: u32,
+    pub ctime_ns: u32,
+    pub ino: u32,
     pub size: u32,
 }
 
@@ -552,6 +570,10 @@ pub(crate) fn index_snapshot(root: &Path, max_entries: usize) -> Option<IndexSna
                 flags: entry.flags,
                 extended: entry.extended,
                 mtime: entry.mtime,
+                mtime_ns: entry.mtime_ns,
+                ctime: entry.ctime,
+                ctime_ns: entry.ctime_ns,
+                ino: entry.ino,
                 size: entry.size,
             });
             (0, false)

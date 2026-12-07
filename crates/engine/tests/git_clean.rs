@@ -289,6 +289,10 @@ fn a_repository_in_the_tree_counts_for_a_lossless_clean_only_when_forced_twice()
     let repo = Repo::new("nested-lossless");
     repo.write("vendor/lib/a.txt", "x\n");
     repo.write("vendor/lib/.git/HEAD", "ref: refs/heads/main\n");
+    // Without objects and refs it is no repository to git, which removes what is in it.
+    repo.expect_line(ASKS, &["git clean -fd"]);
+    std::fs::create_dir_all(repo.0.join("vendor/lib/.git/objects")).unwrap();
+    std::fs::create_dir_all(repo.0.join("vendor/lib/.git/refs")).unwrap();
     repo.expect_line(SPARED, &["git clean -fd"]);
     repo.expect_line(ASKS, &["git clean -ffd", "git clean -f -f -d"]);
 }

@@ -89,6 +89,9 @@ pub(crate) fn losing_nothing(command: &str, cwd: &Path) -> Vec<usize> {
     }
     let deadline = Instant::now() + SESSION_CAPS.time;
     let mut dir = cwd.to_path_buf();
+    // The `cd`s on the way: each must have surely run by the time a discard does, whatever came
+    // before it (`ls x && cd b`, `printf '%d' y && cd b`).
+    let mut moves: Vec<usize> = Vec::new();
     // In the order the shell runs them, inside the script the line itself is; a subshell, a
     // substitution, an assignment or a script of its own ends the walk.
     let mut entered = false;
@@ -114,6 +117,7 @@ pub(crate) fn losing_nothing(command: &str, cwd: &Path) -> Vec<usize> {
             Some("cd" | "pushd") if !piped => match cd(&dir, cmd) {
                 Some(to) => {
                     dir = to;
+                    moves.push(at);
                     Seen::Inert
                 }
                 None => Seen::Other,
@@ -122,10 +126,12 @@ pub(crate) fn losing_nothing(command: &str, cwd: &Path) -> Vec<usize> {
             Some(program) if INERT.contains(&program) => Seen::Inert,
             _ => Seen::Other,
         };
+        // `ls nothere && cd ../b; git checkout .` runs in the first directory.
+        let moved = moves.iter().all(|&m| parsed.ran_before_strictly(m, at));
         match seen {
             Seen::Inert => {}
-            Seen::Lossless => spared.push(at),
-            Seen::Other => break,
+            Seen::Lossless if moved => spared.push(at),
+            Seen::Lossless | Seen::Other => break,
         }
     }
     spared
@@ -183,6 +189,14 @@ fn judge(dir: &Path, words: &[Word], deadline: Instant) -> Seen {
         return Seen::Other;
     };
     if rest.iter().any(|w| w.dynamic || w.splits) {
+        return Seen::Other;
+    }
+    // A fetch onto a local branch (`other:main`, `-u`) may move the one checked out.
+    let updates = |w: &Word| {
+        let t = w.text.as_str();
+        t.contains(':') || matches!(t, "-u" | "--update-head-ok") || t.starts_with("--update-h")
+    };
+    if sub == "fetch" && rest.iter().any(updates) {
         return Seen::Other;
     }
     let lossless = match sub {
@@ -405,6 +419,10 @@ fn open(dir: &Path) -> Option<(PathBuf, PathBuf, IndexSnapshot)> {
     }
     let root = find_root(&base)?;
     let (git, common) = (git_dir(&root)?, common_dir(&root)?);
+    // A `.git` that is no repository is passed over by git, which works on another one.
+    if !is_repository(&git, &common) {
+        return None;
+    }
     let configs = [
         git.join("config"),
         git.join("config.worktree"),
@@ -444,21 +462,59 @@ fn config_has(path: &Path, line: impl Fn(&str) -> bool) -> bool {
     })
 }
 
-/// Whether git may read other global ignore rules than the parent's: a global config names its
-/// own `core.excludesFile` while the default file, which the parent reads, is there.
+/// Whether git may read other global ignore rules than the parent's: a global or system config
+/// names its own `core.excludesFile` (while the default file, which the parent reads, is there,
+/// for a global one), or includes another config, whose lines this module does not read.
 fn other_global_ignore() -> bool {
+    let doubt = |line: &str| line.starts_with("excludesfile=") || line.starts_with("[include");
+    let system = [
+        "/etc/gitconfig",
+        "/usr/local/etc/gitconfig",
+        "/opt/homebrew/etc/gitconfig",
+        "/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig",
+        "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig",
+    ];
+    if system.iter().any(|c| config_has(Path::new(c), doubt)) {
+        return true;
+    }
     let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
         return false;
     };
-    let home = PathBuf::from(home);
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|x| !x.is_empty())
-        .map_or_else(|| home.join(".config"), PathBuf::from);
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty());
+    global_ignore_in(Path::new(&home), xdg.as_deref().map(Path::new))
+}
+
+/// [`other_global_ignore`] for the global configs below `home` (and `xdg`, `$XDG_CONFIG_HOME`).
+fn global_ignore_in(home: &Path, xdg: Option<&Path>) -> bool {
+    let config = xdg.map_or_else(|| home.join(".config"), Path::to_path_buf);
+    let globals = [home.join(".gitconfig"), config.join("git/config")];
+    let includes = |line: &str| line.starts_with("[include");
     let names = |line: &str| line.starts_with("excludesfile=");
-    config.join("git/ignore").exists()
-        && [home.join(".gitconfig"), config.join("git/config")]
-            .iter()
-            .any(|c| config_has(c, names))
+    globals.iter().any(|c| config_has(c, includes))
+        || (config.join("git/ignore").exists() && globals.iter().any(|c| config_has(c, names)))
+}
+
+/// Whether the git directory `git` (and its common one) is a repository git works on: it has
+/// `HEAD`, objects and refs. An empty `.git` folder or one a `.git` file names wrongly is not.
+fn is_repository(git: &Path, common: &Path) -> bool {
+    let regular = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+    regular(&git.join("HEAD"))
+        && crate::localfs::is_dir(common.join("objects"))
+        && crate::localfs::is_dir(common.join("refs"))
+}
+
+/// Whether the `.gitignore` at `path` may be read otherwise by git than by the parent's reader: a
+/// symbolic link (which git leaves unread inside the work tree), a backslash escape, or more
+/// lines than that reader keeps rules.
+fn ignore_in_doubt(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+        Ok(meta) if !meta.is_file() => true,
+        Ok(_) => read_capped(path, 1024 * 1024).is_none_or(|bytes| {
+            bytes.contains(&b'\\') || bytes.split(|b| *b == b'\n').count() > super::MAX_RULES
+        }),
+    }
 }
 
 /// Whether a discard that writes the work tree from `source` loses nothing in the repository
@@ -497,8 +553,9 @@ fn matches_entry(root: &Path, entry: &IndexStat, written: u64) -> bool {
         return false;
     }
     let kind = entry.mode & 0o170000;
+    // A submodule: git may recurse into its work tree (`submodule.recurse` in any config).
     if kind == 0o160000 {
-        return true;
+        return false;
     }
     let Some(rel) = rel_path(&entry.path) else {
         return false;
@@ -521,6 +578,24 @@ fn matches_entry(root: &Path, entry: &IndexStat, written: u64) -> bool {
         && meta.len() as u32 == entry.size
         && mtime == Some(entry.mtime)
         && entry.mtime < written as u32
+        && same_change(entry, &meta)
+}
+
+/// The change time, the nanoseconds of the modification time and the inode git recorded match:
+/// a write whose modification time is put back (`touch -t`, `cp -p`) still changes the first, a
+/// file put in place the last.
+#[cfg(unix)]
+fn same_change(entry: &IndexStat, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.ctime() as u32 == entry.ctime
+        && meta.ctime_nsec() as u32 == entry.ctime_ns
+        && meta.mtime_nsec() as u32 == entry.mtime_ns
+        && meta.ino() as u32 == entry.ino
+}
+
+#[cfg(not(unix))]
+fn same_change(_entry: &IndexStat, _meta: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// `path` to join onto the root. `None` for a component git refuses (empty, `.`, `..`, `.git`)
@@ -644,6 +719,9 @@ fn cleans_nothing(clean: &Clean, dir: &Path, deadline: Instant) -> bool {
         deadline,
         entries: 0,
     };
+    if ignore_in_doubt(&root.join(".gitignore")) {
+        return false;
+    }
     let rules = Repo::open(&root).base_rules;
     scopes.iter().all(|scope| walk.scope(&rules, &scope.rel))
 }
@@ -685,7 +763,9 @@ impl Untracked<'_> {
             {
                 return true;
             }
-            if std::fs::symlink_metadata(full.join(".git")).is_ok() {
+            if std::fs::symlink_metadata(full.join(".git")).is_ok()
+                || ignore_in_doubt(&full.join(".gitignore"))
+            {
                 return false;
             }
             if !last {
@@ -710,6 +790,9 @@ impl Untracked<'_> {
         };
         let mark = rules.len();
         if !rel.is_empty() {
+            if ignore_in_doubt(&full.join(".gitignore")) {
+                return false;
+            }
             load_rules(&full.join(".gitignore"), rel, rules);
         }
         let Ok(read) = std::fs::read_dir(&full) else {
@@ -749,7 +832,13 @@ impl Untracked<'_> {
                 continue;
             }
             if std::fs::symlink_metadata(entry.path().join(".git")).is_ok() {
-                if self.nested {
+                // git passes over a repository in the tree (without `-ff`), not a `.git` that is
+                // none: what is in that folder goes.
+                let nested = entry.path();
+                let real = super::git_dir(&nested)
+                    .zip(super::common_dir(&nested))
+                    .is_some_and(|(git, common)| is_repository(&git, &common));
+                if self.nested || !real {
                     return false;
                 }
                 continue;
@@ -971,6 +1060,97 @@ mod tests {
         );
         // Nothing after a step the check does not know is covered.
         repo.expect(ASKS, &["touch new; git checkout . && git reset --hard"]);
+    }
+
+    #[test]
+    fn what_the_check_cannot_be_sure_of_keeps_the_ask() {
+        // A submodule: git may recurse into it (`submodule.recurse`, which any config may set).
+        let repo = Fixture::new("gitlink");
+        let sub = repo.base.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let sha = repo.git_out(&["rev-parse", "HEAD"]);
+        repo.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sha},sub"),
+        ]);
+        repo.git(&["commit", "-q", "-m", "s"]);
+        repo.expect(
+            ASKS,
+            &["git reset --hard", "git checkout -f", "git checkout ."],
+        );
+
+        // A `cd` that may not have run (`&&` after a command that can fail).
+        let repo = Fixture::new("maybe-cd");
+        fs::create_dir_all(repo.root.join("other")).unwrap();
+        repo.expect(
+            ASKS,
+            &[
+                "ls nothere && cd src; git checkout .",
+                "printf '%d' x && cd src; git checkout -f",
+                "ls nothere && pushd src; git restore .",
+            ],
+        );
+        repo.expect(SILENT, &["cd src; git checkout ."]);
+
+        // A same-size edit whose modification time is put back: its change time and inode say so.
+        let repo = Fixture::new("mtime-back");
+        let path = repo.root.join("src/lib.rs");
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, "pub fn y() {}\n").unwrap();
+        set_mtime(&path, before);
+        repo.expect(ASKS, &["git reset --hard", "git checkout ."]);
+
+        // A `.git` that is no repository is not where git works.
+        let repo = Fixture::new("fake-git");
+        fs::create_dir_all(repo.root.join("src/.git")).unwrap();
+        repo.expect(ASKS, &["cd src && git checkout ."]);
+
+        // Ignore rules this module may read otherwise than git: a symlinked `.gitignore`, an
+        // escaped pattern, a global config that includes another.
+        let repo = Fixture::new("ignore-link");
+        repo.write("ignored.txt", "x\n", 100);
+        repo.write("rules", "ignored.txt\n", 100);
+        std::os::unix::fs::symlink("rules", repo.root.join(".gitignore")).unwrap();
+        repo.expect(ASKS, &["git clean -fd"]);
+        let repo = Fixture::new("ignore-escape");
+        repo.write("*.txt", "x\n", 100);
+        repo.write(".gitignore", "\\*.txt\n", 100);
+        repo.git(&["add", ".gitignore"]);
+        repo.git(&["commit", "-q", "-m", "i"]);
+        repo.expect(ASKS, &["git clean -fd"]);
+
+        // A fetch that may move the branch checked out.
+        let repo = Fixture::new("fetch-u");
+        repo.expect(
+            ASKS,
+            &[
+                "git fetch -u . other:main; git reset --hard",
+                "git fetch . other:main && git checkout -f",
+            ],
+        );
+        repo.expect(SILENT, &["git fetch origin && git reset --hard"]);
+    }
+
+    #[test]
+    fn a_global_config_that_includes_another_is_not_read_through() {
+        let base = std::env::temp_dir().join(format!("sas-discard-gi-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join(".config/git")).unwrap();
+        fs::write(base.join(".config/git/ignore"), "u.txt\n").unwrap();
+        fs::write(base.join(".gitconfig"), "[user]\n\tname = t\n").unwrap();
+        assert!(!super::global_ignore_in(&base, None));
+        fs::write(base.join(".gitconfig"), "[include]\n\tpath = more\n").unwrap();
+        assert!(super::global_ignore_in(&base, None));
+        fs::write(base.join(".gitconfig"), "").unwrap();
+        fs::write(
+            base.join(".config/git/config"),
+            "[includeIf \"gitdir:~/\"]\n",
+        )
+        .unwrap();
+        assert!(super::global_ignore_in(&base, None));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
