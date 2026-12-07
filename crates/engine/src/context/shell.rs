@@ -1137,6 +1137,9 @@ pub struct Parsed {
     /// script is reached through command words instead ([`crate::gates::bash::dynamic_script`]),
     /// so it is not duplicated here. See [`opaque_script`].
     pub opaque_shell_scripts: Vec<String>,
+    /// The wrappers stripped from the head of a command (`sudo`, `env`, `nohup`, …), by name, in
+    /// the order they were met: [`SimpleCommand::words`] no longer shows them.
+    pub wrappers: Vec<String>,
     /// A shell or `source` runs, through a pipe, a here-string or a process substitution, code
     /// that holds the output of a command substitution the parser cannot resolve (#50): code no
     /// gate can read. A substitution that only prints a literal (`echo`, `printf`) is read in its
@@ -3490,6 +3493,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             break;
         };
         indirect = true;
+        out.wrappers.push(program.clone());
         behind_env = program == "env";
         let skip = wrapper_len(&words, shorts, longs, positionals);
         if program == "env" {

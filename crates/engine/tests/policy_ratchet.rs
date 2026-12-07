@@ -665,11 +665,12 @@ fn repo_tier_off_and_legacy_autopilot_change_nothing() {
 
 #[test]
 fn repo_or_env_high_raises_to_high() {
-    // High never allows: the within-cap transfer gets no opinion.
+    // High never allows: the within-cap transfer on a test cluster asks, as every on-chain write
+    // there does at High.
     let proj = project("tier: high\n");
-    assert_eq!(bash(proj.path(), &devnet_transfer("0.5"), &[]), "");
+    assert_eq!(bash(proj.path(), &devnet_transfer("0.5"), &[]), "ask");
     let proj = project("active_profile: paranoid\n");
-    assert_eq!(bash(proj.path(), &devnet_transfer("0.5"), &[]), "");
+    assert_eq!(bash(proj.path(), &devnet_transfer("0.5"), &[]), "ask");
     let proj = project("");
     for env in [
         ("SAFE_AI_SKILL_TIER", "high"),
@@ -677,7 +678,7 @@ fn repo_or_env_high_raises_to_high() {
     ] {
         assert_eq!(
             bash(proj.path(), &devnet_transfer("0.5"), &[env]),
-            "",
+            "ask",
             "{env:?}"
         );
     }

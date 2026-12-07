@@ -370,7 +370,7 @@ fn nothing_is_said_when_nothing_is_refused() {
         "s1",
         None,
         "toolu_2",
-        "solana transfer 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin 1 --url mainnet-beta",
+        "solana program deploy x.so --url mainnet-beta",
     );
     assert_eq!(decision(&ask), "ask", "{ask}");
     assert!(told(&ask).is_none(), "{ask}");

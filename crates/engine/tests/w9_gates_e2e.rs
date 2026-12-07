@@ -163,12 +163,12 @@ fn cases() -> Vec<(&'static str, Value, [&'static str; 4])> {
         (
             "Bash",
             json!({"command": "docker system prune -af --volumes"}),
-            ["", "", "ask", "deny"],
+            ["", "", "deny", "deny"],
         ),
         (
             "Bash",
             json!({"command": "docker compose down -v"}),
-            ["", "", "ask", "deny"],
+            ["", "", "deny", "deny"],
         ),
     ]
 }

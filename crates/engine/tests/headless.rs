@@ -125,10 +125,11 @@ impl Class {
         }
     }
 
-    /// What an interactive session gets: an ask, except the High denies.
+    /// What an interactive session gets: an ask, except at High, which denies all three (an
+    /// irreversible action on a test cluster too).
     fn interactive(self, tier: Tier) -> &'static str {
-        match (self, tier) {
-            (Class::Confirm | Class::Hard, Tier::High) => "deny",
+        match tier {
+            Tier::High => "deny",
             _ => "ask",
         }
     }

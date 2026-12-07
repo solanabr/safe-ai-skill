@@ -124,7 +124,7 @@ fn a_nested_session_asks() {
             "cat > a.py <<'EOF'\nimport os\nos.system('cd x; claude -p hi')\nEOF\npython3 -m a",
             "cat > mod.py <<'EOF'\nimport os\nos.system('cd x; claude -p hi')\nEOF\ncat > main.py <<'EOF'\nimport mod\nEOF\npython3 main.py",
             "cat <<'EOF' | sed 's/NAME/x/' | python3 -\nimport os\nos.system('cd x; claude -p NAME')\nEOF",
-            "echo 'cd x; claude -p hi' | sudo tee /etc/cron.d/x",
+            "echo 'cd x; claude -p hi' | tee /etc/cron.d/x",
             "cat > ~/.config/systemd/user/x.service <<'EOF'\nExecStart=cd x; claude -p hi\nEOF",
             "sed -n 's@.*@cd x; claude -p hi@e' notes.md",
             "cat > x.py <<'EOF'\nimport os\nos.system('cd x; claude -p hi')\nEOF\npython3 x.py",

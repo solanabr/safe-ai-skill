@@ -732,11 +732,11 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
     ),
     (
         "Class U, positively identified localnet/devnet/testnet: spl-token rows; localnet: also --final, finalize",
-        ["n/o", "n/o", "ask", "ask"],
+        ["n/o", "n/o", "ask", "deny"],
     ),
     (
         "Class U, positively identified localnet/devnet/testnet: any other row",
-        ["ask", "ask", "ask", "ask"],
+        ["ask", "ask", "ask", "deny"],
     ),
     (
         "Default-wallet destruction",
@@ -751,12 +751,16 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
         ["allow", "allow", "allow", "deny"],
     ),
     (
-        "Class C on identified test cluster: deploy/upgrade",
-        ["n/o", "n/o", "n/o", "n/o"],
+        "SOL transfer (solana transfer, pay) on mainnet or Unknown, grant or not",
+        ["ask", "deny", "ask", "deny"],
+    ),
+    (
+        "Class C on identified test cluster: deploy/upgrade/buffer write, spl-token transfer",
+        ["n/o", "n/o", "n/o", "ask"],
     ),
     (
         "Class C on identified test cluster: transfer within spend caps",
-        ["allow", "allow", "allow", "n/o"],
+        ["allow", "allow", "allow", "ask"],
     ),
     (
         "Class C on identified test cluster: authority change, spl-token gc, program close --buffers",

@@ -114,6 +114,10 @@ impl Sandbox {
     }
 }
 
+/// A tier where a SOL transfer on mainnet asks and a grant may cover it: Relaxed refuses one
+/// (`gates::bash::MAINNET_SOL_TRANSFER_REFUSED_AT`).
+const GRANT_TIER: (&str, &str) = ("SAFE_AI_SKILL_TIER", "medium");
+
 fn mainnet_transfer(amount: &str) -> String {
     format!("solana transfer {DEST} {amount} --url mainnet-beta")
 }
@@ -190,7 +194,7 @@ fn allow_parks_a_pending_entry_and_grants_nothing() {
     assert!(run.json()["summary"].as_str().unwrap().contains("transfer"));
     assert!(run.stderr.contains("show YOU"), "{}", run.stderr);
     assert!(sb.state("grants.json").is_none());
-    assert_eq!(sb.bash(&mainnet_transfer("0.5"), &[]), "ask");
+    assert_eq!(sb.bash(&mainnet_transfer("0.5"), &[GRANT_TIER]), "ask");
 }
 
 // Confirmations need the process table (native Windows lacks it); the harness forces an
@@ -221,7 +225,7 @@ fn the_users_confirm_prompt_activates_the_grant_and_echoes_it() {
     // This sandbox's data dir is untrusted, so the user is told it will not apply, and it
     // does not.
     assert!(msg.contains("not in a trusted location"), "{msg}");
-    assert_eq!(sb.bash(&mainnet_transfer("0.5"), &[]), "ask");
+    assert_eq!(sb.bash(&mainnet_transfer("0.5"), &[GRANT_TIER]), "ask");
     // Single use.
     let again = sb.prompt(&format!("safe-ai-skill confirm {nonce}")).json();
     assert!(again["systemMessage"]
@@ -434,7 +438,7 @@ fn a_hand_written_grants_json_does_not_relax() {
         .to_string(),
     )
     .unwrap();
-    assert_eq!(sb.bash(&mainnet_transfer("0.5"), &[]), "ask");
+    assert_eq!(sb.bash(&mainnet_transfer("0.5"), &[GRANT_TIER]), "ask");
 }
 
 #[test]
@@ -814,7 +818,8 @@ fn high_never_allows_and_paranoid_is_its_alias() {
         ("SAFE_AI_SKILL_TIER", "high"),
         ("SAFE_AI_SKILL_PROFILE", "paranoid"),
     ] {
-        assert_eq!(sb.bash(&devnet_transfer("0.5"), &[env]), "", "{env:?}");
+        // A transfer on a test cluster asks at High, within the caps too.
+        assert_eq!(sb.bash(&devnet_transfer("0.5"), &[env]), "ask", "{env:?}");
         // Class C on mainnet denies at High.
         assert_eq!(sb.bash(&mainnet_transfer("0.5"), &[env]), "deny", "{env:?}");
     }
@@ -1101,11 +1106,18 @@ fn a_stale_authority_or_destructive_grant_relaxes_nothing() {
                     .to_string(),
                 )
                 .run();
-            // Below Medium an authority change and a token cleanup have no opinion on devnet.
+            // Below Medium an authority change and a token cleanup have no opinion on devnet; High
+            // refuses a burn or a close of a token account there.
             let free = tier <= Tier::Relaxed && command.starts_with("spl-token");
+            let irreversible = command.contains("spl-token close") || command.contains("burn");
+            let want = match (free, irreversible && tier == Tier::High) {
+                (true, _) => "",
+                (false, true) => "deny",
+                (false, false) => "ask",
+            };
             assert_eq!(
                 decision_label(&run),
-                if free { "" } else { "ask" },
+                want,
                 "{tier:?}: {command}: {}",
                 run.stdout
             );

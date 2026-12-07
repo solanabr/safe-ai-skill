@@ -104,7 +104,10 @@ impl World {
 /// Bash rows the Solana rules decide, with their verdict at the default tier when on.
 fn solana_rows() -> Vec<(String, &'static str)> {
     vec![
-        (format!("solana transfer {D} 1 --url mainnet-beta"), "ask"),
+        (
+            format!("solana transfer {D} 1 --url mainnet-beta"),
+            common::mainnet_sol(common::Tier::Relaxed),
+        ),
         (
             "solana program deploy x.so --url mainnet-beta".into(),
             "ask",
@@ -225,12 +228,12 @@ fn what_no_gate_can_read_still_asks_with_the_switch_off() {
 
 #[test]
 fn each_source_turns_the_rules_on() {
-    let command = format!("solana transfer {D} 1 --url mainnet-beta");
+    let command = "solana program deploy x.so --url mainnet-beta";
 
     let kit = World::new("sw-kit");
     std::fs::create_dir_all(kit.proj.join(".claude")).unwrap();
     std::fs::write(kit.proj.join(".claude/security.json"), "{}").unwrap();
-    assert_eq!(kit.bash(false, &command), "ask");
+    assert_eq!(kit.bash(false, command), "ask");
     assert_eq!(
         kit.status(false)["solana_source"],
         "kit .claude/security.json"
@@ -239,7 +242,7 @@ fn each_source_turns_the_rules_on() {
     let repo = World::new("sw-repo");
     std::fs::create_dir_all(repo.proj.join(".safe-ai-skill")).unwrap();
     std::fs::write(repo.proj.join(".safe-ai-skill/policy.yaml"), "solana: on\n").unwrap();
-    assert_eq!(repo.bash(false, &command), "ask");
+    assert_eq!(repo.bash(false, command), "ask");
     assert_eq!(
         repo.status(false)["solana_source"],
         "repo .safe-ai-skill/policy.yaml"
@@ -248,7 +251,7 @@ fn each_source_turns_the_rules_on() {
     let user = World::new("sw-user");
     std::fs::create_dir_all(user.home.join(".safe-ai-skill")).unwrap();
     std::fs::write(user.home.join(".safe-ai-skill/policy.yaml"), "solana: on\n").unwrap();
-    assert_eq!(user.bash(false, &command), "ask");
+    assert_eq!(user.bash(false, command), "ask");
     assert_eq!(
         user.status(false)["solana_source"],
         "user ~/.safe-ai-skill/policy.yaml"
@@ -261,7 +264,7 @@ fn each_source_turns_the_rules_on() {
         "solana: off\n",
     )
     .unwrap();
-    assert_eq!(user.bash(false, &command), "ask");
+    assert_eq!(user.bash(false, command), "ask");
 }
 
 fn has_hint(message: &str) -> bool {

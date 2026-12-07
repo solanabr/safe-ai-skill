@@ -492,7 +492,7 @@ fn a_command_gets_its_own_verdict_wherever_it_runs() {
         ("cat ~/.ssh/id_rsa".to_string(), "deny"),
         (
             format!("solana transfer {DEST} 1 --url mainnet-beta"),
-            "ask",
+            common::mainnet_sol(common::Tier::Relaxed),
         ),
     ] {
         assert_eq!(verdict(&command), expected, "{command}");

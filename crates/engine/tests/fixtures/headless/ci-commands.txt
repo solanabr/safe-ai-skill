@@ -257,7 +257,7 @@ curl -s http://localhost:8899 -X POST -H 'Content-Type: application/json' -d '{"
 curl -X POST http://localhost:3000/api/test -d '{"a":1}'
 curl -fsS https://example.com/health
 curl -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/o/r
-sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+apt-get update && apt-get install -y libssl-dev pkg-config
 brew install jq
 make build test
 make -j4 ci

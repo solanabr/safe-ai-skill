@@ -758,10 +758,11 @@ fn class_u(cluster: &str) -> Vec<String> {
 fn class_u_on_a_test_cluster(cmd: &str) -> [&'static str; 4] {
     let localnet = cmd.contains("-ul");
     let immutable = cmd.contains("--final") || cmd.contains("finalize");
+    // High refuses irreversible actions on a test cluster too.
     if cmd.contains("spl-token") || (localnet && immutable) {
-        NO_BELOW_MEDIUM
+        ["", "", "ask", "deny"]
     } else {
-        ASK4
+        ASK_HIGH_DENY
     }
 }
 
@@ -896,12 +897,19 @@ fn f3_class_c_on_mainnet_or_unknown() {
             format!("solana program deploy x.so {cluster}"),
         ] {
             let cmd = cmd.trim_end();
-            check(cmd, w.x4("Bash", &bash(cmd)), ASK_HIGH_DENY);
+            // Relaxed refuses a SOL transfer there, whatever grant covers it.
+            let sol = cmd.starts_with("solana transfer");
+            let relaxed = |l: &'static str| if sol { "deny" } else { l };
+            check(
+                cmd,
+                w.x4("Bash", &bash(cmd)),
+                ["ask", relaxed("ask"), "ask", "deny"],
+            );
             // A token amount is never covered by a SOL grant.
             let granted_want = if cmd.starts_with("spl-token transfer") {
                 ASK_HIGH_DENY
             } else {
-                ["allow", "allow", "allow", "deny"]
+                ["allow", relaxed("allow"), "allow", "deny"]
             };
             check(
                 &format!("granted {cmd}"),
@@ -921,15 +929,16 @@ fn f3_class_c_on_mainnet_or_unknown() {
 
 #[test]
 fn f3_class_c_on_devnet_and_localnet() {
-    // Within cap on devnet: allow below High, no opinion at High. A fresh ledger per tier.
+    // Within cap on devnet: allow below High, an ask at High, where every write on a test cluster
+    // asks. A fresh ledger per tier.
     let within = format!("solana transfer {D} 0.5 -ud");
     let got = TIERS.map(|t| World::new("f3-c-cap").pre(Setup::at(t), "Bash", &bash(&within)));
-    check(&within, got, ["allow", "allow", "allow", ""]);
+    check(&within, got, ["allow", "allow", "allow", "ask"]);
     let w = World::new("f3-c-dev");
     check(
         "localnet deploy",
         w.x4("Bash", &bash("solana program deploy x.so -ul")),
-        NO4,
+        ["", "", "", "ask"],
     );
     for row in [
         format!("solana program set-upgrade-authority P --new-upgrade-authority {Q}"),
@@ -1075,7 +1084,8 @@ fn mcp_executor_code_gets_the_bash_checks() {
             exec,
             &json!({ "code": format!("solana transfer {D} 0.5 -um") }),
         ),
-        ASK_MEDIUM_UP_DENY,
+        // Relaxed refuses a SOL transfer on mainnet.
+        ["ask", "deny", "deny", "deny"],
     );
     check(
         "ctx_execute python solana",
@@ -1780,11 +1790,17 @@ fn i21_rows(tag: &str, commands: &[&str], want: [&str; 4]) {
     let w = World::new(tag);
     for cmd in commands {
         for spelling in I21_SPELLINGS {
-            if want == NO4 && spelling.contains("xargs") {
+            if want[0].is_empty() && spelling.contains("xargs") {
                 // xargs may append a cluster flag the line does not show: never quiet.
                 continue;
             }
             let row = spelling.replace("{c}", cmd);
+            // `sudo` is refused at every tier, whatever it runs.
+            let want = if spelling.starts_with("sudo ") {
+                DENY4
+            } else {
+                want
+            };
             check(&row, w.x4("Bash", &bash(&row)), want);
         }
     }
@@ -1830,10 +1846,12 @@ fn i21_final_authority_spellings_deny_at_every_tier() {
 #[test]
 fn i21_localnet_and_read_only_spellings_have_no_opinion() {
     // The keyword and wrapper handling classifies the command; it does not ask on every one.
+    i21_rows("i21-no", &["solana balance -ud"], NO4);
+    // A deploy on a test cluster asks at High alone.
     i21_rows(
-        "i21-no",
-        &["solana program deploy -ul ./t.so", "solana balance -ud"],
-        NO4,
+        "i21-deploy",
+        &["solana program deploy -ul ./t.so"],
+        ["", "", "", "ask"],
     );
 }
 
@@ -2055,7 +2073,13 @@ fn i22_env_reads_behind_keywords_and_wrappers_follow_the_tier() {
                 continue;
             }
             let row = spelling.replace("{c}", cmd);
-            check(&row, w.x4("Bash", &bash(&row)), ENV_READ);
+            // `sudo` is refused at every tier, whatever it runs.
+            let want = if spelling.starts_with("sudo ") {
+                DENY4
+            } else {
+                ENV_READ
+            };
+            check(&row, w.x4("Bash", &bash(&row)), want);
         }
     }
 }

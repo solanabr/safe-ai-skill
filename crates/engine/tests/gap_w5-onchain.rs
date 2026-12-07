@@ -370,8 +370,13 @@ fn a_glob_before_the_url_path_stays_uncertain() {
         format!("solana transfer {PK} 0.5 --url api.devnet.solana.com/?x"),
     ] {
         let (d, _, _) = pipeline(&cmd, Network::Devnet, Tier::Relaxed, false, false);
-        assert!(matches!(d, Decision::Ask { .. }), "{cmd}: {d:?}");
+        assert!(stops(&d), "{cmd}: {d:?}");
     }
+}
+
+/// An ask, or the deny Relaxed gives a SOL transfer on mainnet or an unidentified cluster.
+fn stops(d: &Decision) -> bool {
+    matches!(d, Decision::Ask { .. }) || common::refused_sol(d)
 }
 
 /// Micro-benchmark of `bash::decide` over the difftest Bash payloads (a JSON list of command
@@ -441,7 +446,7 @@ fn r1_a_backslash_ends_the_url_authority() {
             format!("spl-token transfer {MINT} 1000 {PK} --url {url}"),
         ] {
             let d = decide_in(&cmd, Network::Devnet, &[]);
-            assert!(matches!(d, Decision::Ask { .. }), "{cmd}: {d:?}");
+            assert!(stops(&d), "{cmd}: {d:?}");
         }
     }
     // The plain host, with userinfo, keeps its cluster.
@@ -474,7 +479,7 @@ fn r2_only_a_single_top_level_json_rpc_url_counts() {
             format!("spl-token -C c.yml transfer {MINT} 1000000 {PK}"),
         ] {
             let d = decide_in(&cmd, Network::Devnet, &[("c.yml", body)]);
-            assert!(matches!(d, Decision::Ask { .. }), "{body:?} {cmd}: {d:?}");
+            assert!(stops(&d), "{body:?} {cmd}: {d:?}");
         }
     }
     // A config as the CLI writes it keeps its cluster.
