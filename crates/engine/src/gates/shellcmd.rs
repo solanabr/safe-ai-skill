@@ -265,7 +265,12 @@ fn verdicts(
         Origin::Part | Origin::Script => gitguard::decide(command, cwd, policy, tier),
     });
     if level == Level::Top {
-        for inner in gitguard::inner_commands(command) {
+        // What git runs as shell code, and what an ssh config file named with `-F` runs.
+        let inners = gitguard::inner_commands(command);
+        let inners = inners
+            .into_iter()
+            .chain(sshdir::config_commands(command, cwd));
+        for inner in inners {
             all.push(inner_verdict(&inner, cwd, policy, dir));
         }
     }

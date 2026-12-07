@@ -71,6 +71,70 @@ enum Change {
     Remove,
 }
 
+/// Largest ssh config file read for the commands it runs.
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+
+/// The command lines a config file that `ssh`, `scp` or `sftp` is given with `-F` has this machine
+/// run, for the Bash gates to judge as commands: its `ProxyCommand`, `LocalCommand` and
+/// `KnownHostsCommand` lines and each `Match … exec` command. The file is read as it is when the
+/// hook runs (a regular file of at most 256 KiB, relative to `cwd`); one the same line writes first
+/// is not seen.
+pub(crate) fn config_commands(command: &str, cwd: &Path) -> Vec<String> {
+    let lower = command.to_ascii_lowercase();
+    if command.len() > MAX_PARSE_BYTES
+        || !command.contains('F')
+        || !["ssh", "scp", "sftp"].iter().any(|p| lower.contains(p))
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for cmd in &shell::parse(command).commands {
+        let program = cmd.program();
+        let args = cmd.words.get(1..).unwrap_or_default();
+        for file in shell::ssh_config_files(&program, args) {
+            let Some(path) = crate::context::named_file(&file, Some(cwd)) else {
+                continue;
+            };
+            let small = crate::localfs::metadata(&path)
+                .is_ok_and(|m| m.is_file() && m.len() <= MAX_CONFIG_BYTES);
+            let text = small.then(|| std::fs::read_to_string(&path).ok()).flatten();
+            out.extend(text.iter().flat_map(|text| config_text_commands(text)));
+        }
+    }
+    out
+}
+
+/// The command lines of an ssh config text ([`config_commands`]).
+fn config_text_commands(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(command) = shell::ssh_setting_command(line) {
+            out.push(command.to_string());
+            continue;
+        }
+        // `Match host x exec "cmd"`: the criterion runs its command.
+        let lower = line.to_ascii_lowercase();
+        if !lower.starts_with("match") {
+            continue;
+        }
+        let Some(at) = lower.find(" exec ").or_else(|| lower.find("\texec ")) else {
+            continue;
+        };
+        let rest = line[at + " exec ".len()..].trim_start();
+        let command = match rest.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next().unwrap_or_default(),
+            None => rest.split_whitespace().next().unwrap_or_default(),
+        };
+        if !command.is_empty() {
+            out.push(command.to_string());
+        }
+    }
+    out
+}
+
 /// The verdict on a file-tool write (`file_path`, or a notebook's `notebook_path`) that lands in
 /// `~/.ssh` (see the module docs).
 pub fn decide_file(
