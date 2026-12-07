@@ -450,15 +450,24 @@ fn spelled_as(word: &Word, given: &[(String, Vec<String>)]) -> Option<Vec<String
 /// its subcommand stands, or the value of one of its own options, is one the shell can make into
 /// options (a brace expansion such as `{-c,k=v}`, a variable or substitution whose value the line
 /// does not give, `"$@"`), or a `-c` key is an expansion. A named descriptor (`{fd}>f`) is no word
-/// ([`shell::parse`]). An option's value that is an unknown expansion counts only when it spells an
-/// option itself (`$(echo . -c k=v)`), so that `-C $DIR` stays a directory. A positional parameter
-/// counts unless it is a function's (`called`), whose calls are judged with their arguments.
+/// ([`shell::parse`]). An option's value that is an unknown expansion counts only when a
+/// substitution in it prints an option (`$(echo . -c k=v)`), so that `-C $DIR` and `-C $(ls -d */)`
+/// stay directories. A positional parameter counts unless it is a function's (`called`), whose
+/// calls are judged with their arguments.
 fn hidden_dash_c(words: &[Word], given: &[(String, Vec<String>)], called: bool) -> Option<String> {
     let options = |made: &[String]| made.iter().any(|m| m.starts_with('-'));
-    // A word of the expansion's own text that is an option (`-c`, `--config-env=…`).
+    // `echo`, `printf` or `print` in a substitution printing an option (`-c`, `--config-env=…`).
     let spells_option = |text: &str| {
-        text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '`' | '"' | '\''))
-            .any(|token| token.starts_with('-') && token.len() > 1)
+        text.split(['(', '`']).skip(1).any(|inner| {
+            let mut printed = inner
+                .split_whitespace()
+                .map(|w| w.trim_matches(['"', '\'']));
+            matches!(printed.next(), Some("echo" | "printf" | "print"))
+                && printed
+                    .skip_while(|w| matches!(*w, "-n" | "-e" | "-E"))
+                    .take_while(|w| !w.contains([')', '`', '|', ';']))
+                    .any(|w| w.starts_with('-') && w.len() > 1)
+        })
     };
     let mut i = 1;
     while let Some(w) = words.get(i) {
@@ -2224,6 +2233,8 @@ mod tests {
             "git -c \"user.name=$NAME\" -c user.email=\"$EMAIL\" commit -m x",
             "git {fd}>/dev/null status",
             "git -c core.excludesFile=$TMPDIR/gi-combined check-ignore x",
+            "git -C $(ls -d */ | head -1) tag",
+            "git -C $(echo -n sub) status",
             "g() { env -i HOME=\"$H\" git -C \"$R\" -c user.name=t \"$@\"; }; g init -q; g add -A",
             "f() { git \"$@\"; }",
         ] {
