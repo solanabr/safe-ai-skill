@@ -4,9 +4,9 @@
 //!
 //! - **Bash** (checked first by [`crate::gates::secrets`], which runs on every Bash call): a
 //!   command that runs the `safe-ai-skill` binary with a mutating subcommand (`grant`,
-//!   `revoke`, `confirm`, `verify approve|trust`, `install`, `add`, the hook-only subcommands,
+//!   `revoke`, `confirm`, `verify approve|trust`, `install`, the hook-only subcommands,
 //!   and bare `verify` / `verify session`, which pin packs; `allow`, `tier` and `mode` only park
-//!   a request the user alone can confirm), including a binary computed
+//!   a request the user alone can confirm, and `add` only grades a source), including a binary computed
 //!   by `$(which safe-ai-skill)` and arguments the parser reads (`… | xargs safe-ai-skill`), or
 //!   that references protected state. A command that runs only inert programs (`grep`, `rg`
 //!   without `--pre`, `git commit|log|show|…` without `-c`, `gh pr|issue|…`, `echo`, `cat`,
@@ -2315,9 +2315,9 @@ fn mutating_subcommand(mut args: impl Iterator<Item = (String, bool)>) -> Option
         return Some(sub);
     }
     match sub.as_str() {
-        // `install` pins packs (and re-pins drifted ones), with or without `--from`; `add`
-        // verifies and pins a skill, MCP or repo.
-        "install" | "add" => Some(sub),
+        // `install` pins packs (and re-pins drifted ones), with or without `--from`. `add` only
+        // grades a source and prints its install command, which is judged when it runs.
+        "install" => Some(sub),
         // Bare `verify` is `verify session`, which pins packs it has never seen (TOFU).
         // `verify check <dir>` only scans and writes nothing.
         "verify" => match args.next() {
@@ -8089,26 +8089,26 @@ mod tests {
             "safe-ai-skill help add".into(),
             "safe-ai-skill help revoke".into(),
             "safe-ai-skill tier --help".into(),
+            "safe-ai-skill add --help".into(),
+            "safe-ai-skill add -h".into(),
             "safe-ai-skill verify --help".into(),
             "npx @stbr/safe-ai-skill --help".into(),
             format!("{bin} --help"),
             format!("{bin} -h"),
             format!("{bin} help"),
             format!("\"{bin}\" help install"),
+            format!("{bin} add --help"),
         ] {
             assert_defer(&cmd);
         }
         for cmd in [
-            "safe-ai-skill add --help".to_string(),
-            "safe-ai-skill add -h".into(),
-            "safe-ai-skill install --help".into(),
+            "safe-ai-skill install --help".to_string(),
             "safe-ai-skill install -h".into(),
             "safe-ai-skill revoke --help".into(),
             "safe-ai-skill confirm --help".into(),
             "safe-ai-skill verify session --help".into(),
             "safe-ai-skill gate-bash --help".into(),
             "safe-ai-skill adapt --help".into(),
-            format!("{bin} add --help"),
             format!("{bin} install -h"),
         ] {
             assert_deny(&cmd);

@@ -2384,9 +2384,10 @@ fn cmd_add(rest: &[String]) -> ExitCode {
         Err(problem) => return add_usage_error(&problem),
     };
     let kind_label = kind.label();
-    // `add` is a user-invoked install, so the (otherwise isolated) network steps are allowed:
-    // npm / GitHub lookups pin a moving source and osv.dev grades the version; `--offline`
-    // turns them off.
+    // `add` grades a source before it is installed, so its network steps are allowed: npm /
+    // GitHub lookups resolve a moving source to the version it grades and osv.dev grades that
+    // version; `--offline` turns them off. It pins nothing and runs nothing, so the agent may run
+    // it too.
     let online = !rest.iter().any(|a| a == "--offline");
     let confirm = Confirm::from_args(rest);
     let force = confirm.yes;
