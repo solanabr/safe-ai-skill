@@ -186,6 +186,17 @@ fn a_project_file_the_line_changes_in_ways_it_does_not_spell_out_is_unknown() {
             "sed -i 's/localnet/…/' Anchor.toml && anchor deploy",
             "sed -i 's/localnet/\\1é/' Anchor.toml && anchor deploy",
             "sed -i 's§localnet§x§' Anchor.toml && anchor deploy",
+            // More than one script, or one the gate does not see whole.
+            "sed -i '' -e 's/x/devnet/' -e 's/\"devnet\"/\"m\"/' Anchor.toml && anchor deploy",
+            "sed -i -e 's/localnet/devnet/' -e 's/devnet/m/' Anchor.toml && anchor deploy",
+            "sed -i -e 's/localnet/devnet/' --expression=s/devnet/m/ Anchor.toml && anchor deploy",
+            "sed -i 's/localnet/devnet/' 's/devnet/m/' Anchor.toml && anchor deploy",
+            "sed -i s/x/devnet/ -e s/devnet/m/ Anchor.toml && anchor deploy",
+            "sed -i -e 's/localnet/devnet/' -f more.sed Anchor.toml && anchor deploy",
+            "sed -i -es/localnet/devnet/ -es/devnet/m/ Anchor.toml && anchor deploy",
+            "perl -pi -e 's/localnet/devnet/' -e 's/devnet/m/' Anchor.toml && anchor deploy",
+            "perl -pi -MEdit -e 's/localnet/devnet/' Anchor.toml && anchor deploy",
+            "perl -pie 's/localnet/devnet/' Anchor.toml && anchor deploy",
         ],
     );
     assert_free(
@@ -240,6 +251,12 @@ fn a_project_file_the_line_replaces_names_the_new_cluster() {
             "cat Anchor.devnet.toml > Anchor.toml && anchor deploy",
             "sed -i 's/localnet/devnet/' Anchor.toml && anchor deploy",
             "sed -i '' 's/cluster = .*/cluster = \"devnet\"/' Anchor.toml && anchor deploy",
+            "sed -i -e 's/localnet/devnet/' Anchor.toml && anchor deploy",
+            "sed -i.bak 's/localnet/devnet/' Anchor.toml && anchor deploy",
+            "sed -i -- 's/localnet/devnet/' Anchor.toml && anchor deploy",
+            "sed -i .bak -E 's/(cluster = ).*/\\1\"devnet\"/' Anchor.toml && anchor deploy",
+            "perl -pi -e 's/localnet/devnet/' Anchor.toml && anchor deploy",
+            "perl -0777 -pi.bak -e 's/localnet/devnet/g' Anchor.toml && anchor deploy",
             // Nothing here gives it another cluster.
             "cp Anchor.toml Anchor.toml.bak && anchor deploy",
             "cat Anchor.toml; anchor deploy",

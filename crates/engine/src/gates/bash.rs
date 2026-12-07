@@ -1483,14 +1483,11 @@ fn restores_files(texts: &[&str]) -> bool {
 /// writes: its one substitution's replacement is the cluster's name and what stands around it
 /// (`s/localnet/devnet/`, `s/cluster = .*/cluster = "devnet"/`). What it does not touch is read from
 /// the file.
-fn leaves_test_cluster(texts: &[&str]) -> bool {
-    let Some(script) = texts.iter().skip(1).find_map(|w| {
-        let w = w.to_ascii_lowercase();
-        let delimiter = w.strip_prefix('s')?.chars().next()?;
-        (!delimiter.is_ascii_alphanumeric() && !matches!(delimiter, ' ' | '\\')).then_some(w)
-    }) else {
+fn leaves_test_cluster(program: &str, texts: &[&str]) -> bool {
+    let Some(script) = edit_script(program, texts) else {
         return false;
     };
+    let script = script.to_ascii_lowercase();
     let delimiter = script.chars().nth(1).unwrap_or('/');
     let parts: Vec<&str> = script[1 + delimiter.len_utf8()..]
         .split(delimiter)
@@ -1524,6 +1521,103 @@ fn leaves_test_cluster(texts: &[&str]) -> bool {
     }
     let name = name.trim_matches(['"', '\'']);
     matches!(name, "devnet" | "testnet" | "localnet")
+}
+
+/// Whether `word` reads as a substitution (`s/a/b/`, `s|a|b|`).
+fn substitution(word: &str) -> bool {
+    let mut chars = word.chars();
+    chars.next() == Some('s')
+        && chars
+            .next()
+            .is_some_and(|d| !d.is_ascii_alphanumeric() && !matches!(d, ' ' | '\\'))
+}
+
+/// The one script the in-place edit `texts` (`texts[0]` is `program`) runs, when the line spells
+/// exactly one out: sed's `-e` value or first operand, perl's `-e` value. `None` for more than one,
+/// a script file (`-f`, perl's program file), a module (`-M`), or a line where more than one word
+/// reads as a substitution: BSD sed takes the word after `-i` as a suffix, GNU sed as the script.
+fn edit_script<'a>(program: &str, texts: &[&'a str]) -> Option<&'a str> {
+    if texts.iter().skip(1).filter(|w| substitution(w)).count() != 1 {
+        return None;
+    }
+    let sed = matches!(program, "sed" | "gsed");
+    if !sed && program != "perl" {
+        return None;
+    }
+    let mut scripts: Vec<&str> = Vec::new();
+    let mut operands: Vec<&str> = Vec::new();
+    let mut words = texts.iter().skip(1).copied();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            operands.extend(words.by_ref());
+            break;
+        }
+        if !word.starts_with('-') || word == "-" {
+            operands.push(word);
+            continue;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(n, v)| (n, Some(v)));
+            let names = |full: &str| name.len() >= 2 && full.starts_with(name);
+            match () {
+                _ if !sed => return None,
+                _ if names("expression") => scripts.push(value.or_else(|| words.next())?),
+                _ if names("file") => return None,
+                _ if names("line-length") && value.is_none() => {
+                    words.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let flags = word.get(1..).unwrap_or_default();
+        for (at, flag) in flags.char_indices() {
+            let rest = flags.get(at + flag.len_utf8()..).unwrap_or_default();
+            match flag {
+                'e' | 'E' if flag == 'e' || !sed => {
+                    scripts.push(if rest.is_empty() { words.next()? } else { rest });
+                    break;
+                }
+                'f' if sed => return None,
+                'M' | 'm' | 'x' if !sed => return None,
+                // `-i[SUFFIX]`; BSD sed's `-i ''` or `-i .bak` gives it as the next word.
+                'i' | 'I' => {
+                    if sed && rest.is_empty() && flag == 'i' {
+                        let mut ahead = words.clone();
+                        if ahead
+                            .next()
+                            .is_some_and(|n| n.is_empty() || n.starts_with('.'))
+                        {
+                            words.next();
+                        }
+                    } else if rest.is_empty() && flag == 'I' {
+                        words.next();
+                    }
+                    break;
+                }
+                'l' if sed => {
+                    if rest.is_empty() {
+                        words.next();
+                    }
+                    break;
+                }
+                '0' | 'l' | 'F' | 'C' | 'd' | 'D' if !sed => break,
+                _ => {}
+            }
+        }
+    }
+    if scripts.is_empty() {
+        if !sed {
+            return None;
+        }
+        scripts.extend(operands.first());
+    }
+    match scripts.as_slice() {
+        [one] if substitution(one) => Some(one),
+        _ => None,
+    }
 }
 
 /// The cluster the commands before `cmd` give `Anchor.toml`, and the program that does: the cluster
@@ -1597,7 +1691,7 @@ fn rewritten_toml(
                     return None;
                 } else if words.any(|w| w.text.to_ascii_lowercase().contains("mainnet")) {
                     Network::Mainnet
-                } else if (edits && !leaves_test_cluster(&texts))
+                } else if (edits && !leaves_test_cluster(program, &texts))
                     || (program == "git" && restores_files(&texts))
                     || REPLACERS.contains(&program)
                 {
