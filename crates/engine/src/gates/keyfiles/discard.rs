@@ -1,0 +1,1137 @@
+//! Whether a git discard over the whole tree loses anything, read from the repository files.
+//!
+//! The git guard asks before a discard of uncommitted work at Off and Relaxed. [`losing_nothing`]
+//! names the discards of a command line that lose nothing, which have no opinion there instead:
+//!
+//! - the work tree matches the index: every file the index tracks has the size, modification
+//!   second and executable bit the index records, and none is racily clean (modified in the
+//!   second the index was written or later, where git would compare content);
+//! - for the forms that also reset the index (`reset --hard/--merge/--keep`, `checkout -f`,
+//!   `switch -f`/`--discard-changes`, `restore --staged --worktree`, a source of `HEAD`), the
+//!   index matches `HEAD`: its cache tree is valid over every entry and names `HEAD`'s tree;
+//! - a `git clean` finds no untracked file in its scope that git does not ignore (any untracked
+//!   one with `-x`), and no repository in the tree when `-f` is given twice.
+//!
+//! Git is never run: a repository's config can name programs git runs (an fsmonitor, a clean
+//! filter). The index comes from [`gittracked::index_snapshot`], `HEAD`'s tree from [`gitobj`],
+//! the ignore rules from this module's parent.
+//!
+//! Every doubt keeps the ask: a commit or branch other than `HEAD` (its files may land on
+//! untracked ones), an option or a git-level option not read here (`--recurse-submodules`,
+//! `-c`), a directory the line does not spell out (an expansion, `cd -`, a subshell, a wrapper,
+//! `GIT_*` variables), a step before the discard that may change files (anything but `cd`,
+//! `echo`-like commands, read-only git and discards that lose nothing), an entry this module does
+//! not judge (unmerged, skip-worktree, intent-to-add, a sparse directory), a split or sparse
+//! index, `core.worktree`, an include or SHA-256 objects in the repository config, replaced
+//! objects, and every cap.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, UNIX_EPOCH};
+
+use super::clean::Clean;
+use super::{
+    common_dir, find_root, git_dir, is_ignored, load_rules, read_capped, Repo, Rule, Scope,
+    SESSION_CAPS,
+};
+use crate::context::shell::{self, SimpleCommand, Step, Word};
+use crate::verify::gitobj;
+use crate::verify::gittracked::{self, IndexSnapshot, IndexStat};
+
+/// Most index entries read; a larger index keeps the ask.
+const MAX_ENTRIES: usize = 200_000;
+/// Deepest folder level walked below a `git clean` scope.
+const MAX_DEPTH: usize = 32;
+/// Environment variables that move git to another repository, work tree or index.
+const GIT_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+];
+/// Git subcommands that change no file (`--output` aside).
+const READ_ONLY: &[&str] = &[
+    "status",
+    "diff",
+    "log",
+    "show",
+    "fetch",
+    "rev-parse",
+    "ls-files",
+    "describe",
+];
+/// Programs that change no file without a redirect.
+const INERT: &[&str] = &["echo", "printf", "pwd", "true", "ls"];
+
+/// What a command of the line is to the check.
+enum Seen {
+    /// It changes no file.
+    Inert,
+    /// A discard that loses nothing, and so changes no file either.
+    Lossless,
+    /// Anything else: what runs after it is not judged.
+    Other,
+}
+
+/// The top-level git commands of the line `command`, typed in `cwd`, that discard nothing, by
+/// index into [`shell::parse`]'s commands: each a discard that loses nothing (see the module
+/// docs), with only `cd` and commands that change no file before it.
+pub(crate) fn losing_nothing(command: &str, cwd: &Path) -> Vec<usize> {
+    let mut spared = Vec::new();
+    let moved = GIT_VARS.iter().any(|v| std::env::var_os(v).is_some());
+    if moved || command.contains("GIT_") {
+        return spared;
+    }
+    let parsed = shell::parse(command);
+    if parsed.unparseable || !parsed.functions.is_empty() {
+        return spared;
+    }
+    let deadline = Instant::now() + SESSION_CAPS.time;
+    let mut dir = cwd.to_path_buf();
+    // In the order the shell runs them, inside the script the line itself is; a subshell, a
+    // substitution, an assignment or a script of its own ends the walk.
+    let mut entered = false;
+    for step in &parsed.steps {
+        let at = match *step {
+            Step::Enter { .. } if !entered => {
+                entered = true;
+                continue;
+            }
+            Step::Run(at) if entered => at,
+            _ => break,
+        };
+        let Some(cmd) = parsed.commands.get(at) else {
+            break;
+        };
+        if cmd.indirect || cmd.writes_file {
+            break;
+        }
+        let piped = parsed
+            .streams_of(at)
+            .is_some_and(|s| s.pipes_in || s.pipes_out);
+        let seen = match cmd.words.first().map(|w| w.text.as_str()) {
+            Some("cd" | "pushd") if !piped => match cd(&dir, cmd) {
+                Some(to) => {
+                    dir = to;
+                    Seen::Inert
+                }
+                None => Seen::Other,
+            },
+            Some("git") => judge(&dir, &cmd.words, deadline),
+            Some(program) if INERT.contains(&program) => Seen::Inert,
+            _ => Seen::Other,
+        };
+        match seen {
+            Seen::Inert => {}
+            Seen::Lossless => spared.push(at),
+            Seen::Other => break,
+        }
+    }
+    spared
+}
+
+/// Where `cd DIR` (or `pushd DIR`) in `dir` goes. `None` for any other form, a target that is
+/// not a literal word, one `CDPATH` may send elsewhere, and one that is no directory (the `cd`
+/// fails, and after a `;` the rest runs where it was).
+fn cd(dir: &Path, cmd: &SimpleCommand) -> Option<PathBuf> {
+    let [_, to] = cmd.words.as_slice() else {
+        return None;
+    };
+    let t = to.text.as_str();
+    if to.dynamic || to.splits || t.is_empty() || t.starts_with(['-', '~']) {
+        return None;
+    }
+    let explicit = t == "." || t == ".." || t.starts_with(['/']) || t.starts_with("./");
+    let explicit = explicit || t.starts_with("../");
+    if !explicit && std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let to = dir.join(t);
+    crate::localfs::is_dir(&to).then_some(to)
+}
+
+/// The directory the git command `words` runs in from `dir`, its subcommand and the words after
+/// it. `None` behind a git-level option other than `-C` with a literal directory and those that
+/// change neither the repository nor how it is read.
+fn git_at<'a>(dir: &Path, words: &'a [Word]) -> Option<(PathBuf, &'a str, &'a [Word])> {
+    let mut dir = dir.to_path_buf();
+    let mut i = 1;
+    loop {
+        let w = words.get(i)?;
+        let t = w.text.as_str();
+        match t {
+            "-C" => {
+                let to = words.get(i + 1)?;
+                let text = to.text.as_str();
+                if to.dynamic || to.splits || text.is_empty() || text.starts_with('~') {
+                    return None;
+                }
+                dir = dir.join(text);
+                i += 2;
+            }
+            "--no-pager" | "-P" | "-p" | "--paginate" | "--no-optional-locks" => i += 1,
+            _ if w.dynamic || w.splits || t.starts_with('-') => return None,
+            _ => return Some((dir, t, &words[i + 1..])),
+        }
+    }
+}
+
+/// What the git command `words`, run in `dir`, is to the check.
+fn judge(dir: &Path, words: &[Word], deadline: Instant) -> Seen {
+    let Some((dir, sub, rest)) = git_at(dir, words) else {
+        return Seen::Other;
+    };
+    if rest.iter().any(|w| w.dynamic || w.splits) {
+        return Seen::Other;
+    }
+    let lossless = match sub {
+        _ if READ_ONLY.contains(&sub) => {
+            return match rest.iter().any(|w| w.text.starts_with("--output")) {
+                true => Seen::Other,
+                false => Seen::Inert,
+            };
+        }
+        "clean" => {
+            let clean = Clean::parse(rest);
+            if clean.dry {
+                return Seen::Inert;
+            }
+            !clean.spares() && cleans_nothing(&clean, &dir, deadline)
+        }
+        "reset" => reset_source(rest).is_some_and(|s| restores_nothing(&dir, s, deadline)),
+        "checkout" => checkout_source(rest).is_some_and(|s| restores_nothing(&dir, s, deadline)),
+        "switch" => switch_source(rest).is_some_and(|s| restores_nothing(&dir, s, deadline)),
+        "restore" => restore_source(rest).is_some_and(|s| restores_nothing(&dir, s, deadline)),
+        _ => false,
+    };
+    match lossless {
+        true => Seen::Lossless,
+        false => Seen::Other,
+    }
+}
+
+// ---- the forms ---------------------------------------------------------------------------
+
+/// Where a discard takes the files it writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source<'a> {
+    /// The index: unstaged edits go.
+    Index,
+    /// `HEAD`: staged changes go too.
+    Head,
+    /// The commit of this branch, which must be the one checked out.
+    Branch(&'a str),
+}
+
+/// `t` is the long option `name` or an abbreviation git takes (at least `min` bytes).
+fn long(t: &str, name: &str, min: usize) -> bool {
+    t.len() >= min && name.starts_with(t)
+}
+
+fn is_head(t: &str) -> bool {
+    matches!(t, "HEAD" | "@")
+}
+
+/// A cluster of the short options in `flags` (`-fq`).
+fn cluster(t: &str, flags: &str) -> bool {
+    let short = t
+        .strip_prefix('-')
+        .filter(|s| !s.is_empty() && !s.starts_with('-'));
+    short.is_some_and(|s| s.chars().all(|c| flags.contains(c)))
+}
+
+/// `git reset --hard`, `--merge` or `--keep`, onto `HEAD` or no commit named.
+fn reset_source(rest: &[Word]) -> Option<Source<'_>> {
+    let (mut discards, mut named) = (false, false);
+    for t in rest.iter().map(|w| w.text.as_str()) {
+        if long(t, "--hard", 4) || long(t, "--merge", 4) || long(t, "--keep", 3) {
+            discards = true;
+        } else if is_head(t) && !named {
+            named = true;
+        } else if !matches!(
+            t,
+            "-q" | "--quiet" | "--no-recurse-submodules" | "--refresh" | "--no-refresh"
+        ) {
+            return None;
+        }
+    }
+    discards.then_some(Source::Head)
+}
+
+/// `git checkout` of paths from the index or `HEAD` (`.`, `-- <paths>`, `HEAD -- <paths>`), or
+/// `-f` back to `HEAD` or onto the branch it names.
+fn checkout_source(rest: &[Word]) -> Option<Source<'_>> {
+    let (mut force, mut paths) = (false, false);
+    let mut named: Vec<&str> = Vec::new();
+    let mut end = false;
+    for t in rest.iter().map(|w| w.text.as_str()) {
+        if end {
+            continue;
+        }
+        match t {
+            "--" => end = true,
+            "-q"
+            | "--quiet"
+            | "--no-recurse-submodules"
+            | "--overlay"
+            | "--no-overlay"
+            | "--progress"
+            | "--no-progress"
+            | "--pathspec-file-nul" => {}
+            _ if t.starts_with("--pathspec-from-file=") => paths = true,
+            _ if long(t, "--force", 5) || cluster(t, "fq") => force |= t.contains('f'),
+            _ if t.starts_with('-') => return None,
+            _ => named.push(t),
+        }
+    }
+    if end || paths {
+        return match named.as_slice() {
+            [] => Some(Source::Index),
+            [rev] if is_head(rev) => Some(Source::Head),
+            _ => None,
+        };
+    }
+    match named.as_slice() {
+        [] if force => Some(Source::Head),
+        // `.` is no commit: every word is a path.
+        [".", ..] => Some(Source::Index),
+        [rev] if is_head(rev) => force.then_some(Source::Head),
+        [rev, ..] if is_head(rev) => Some(Source::Head),
+        [branch] if force => Some(Source::Branch(branch)),
+        _ => None,
+    }
+}
+
+/// `git switch -f` / `--discard-changes` onto the branch checked out, or onto a new branch
+/// (`-c`/`-C`) made at `HEAD`.
+fn switch_source(rest: &[Word]) -> Option<Source<'_>> {
+    let (mut force, mut create) = (false, false);
+    let mut named: Vec<&str> = Vec::new();
+    let mut words = rest.iter().map(|w| w.text.as_str());
+    while let Some(t) = words.next() {
+        match t {
+            "-q"
+            | "--quiet"
+            | "--no-recurse-submodules"
+            | "--progress"
+            | "--no-progress"
+            | "--no-guess" => {}
+            "-c" | "-C" | "--create" | "--force-create" => {
+                words.next()?;
+                create = true;
+            }
+            _ if t.starts_with("--create=") || t.starts_with("--force-create=") => create = true,
+            _ if long(t, "--force", 5) || long(t, "--discard-changes", 4) => force = true,
+            _ if cluster(t, "fq") => force |= t.contains('f'),
+            _ if t.starts_with('-') => return None,
+            _ => named.push(t),
+        }
+    }
+    match (force, create, named.as_slice()) {
+        (true, true, []) => Some(Source::Head),
+        (true, false, [branch]) => Some(Source::Branch(branch)),
+        _ => None,
+    }
+}
+
+/// `git restore` of the work tree, from the index or from `HEAD` (`--staged --worktree`,
+/// `--source=HEAD`). Unstaging alone changes the index, so it is not covered.
+fn restore_source(rest: &[Word]) -> Option<Source<'_>> {
+    let (mut staged, mut worktree) = (false, false);
+    let mut source: Option<&str> = None;
+    let mut words = rest.iter().map(|w| w.text.as_str());
+    let mut end = false;
+    while let Some(t) = words.next() {
+        if end || !t.starts_with('-') || t == "-" {
+            continue;
+        }
+        match t {
+            "--" => end = true,
+            "--staged" => staged = true,
+            "--worktree" => worktree = true,
+            "-q"
+            | "--quiet"
+            | "--no-recurse-submodules"
+            | "--overlay"
+            | "--no-overlay"
+            | "--progress"
+            | "--no-progress"
+            | "--pathspec-file-nul" => {}
+            "--source" => source = Some(words.next()?),
+            _ if t.starts_with("--source=") => source = Some(&t["--source=".len()..]),
+            _ if t.starts_with("--pathspec-from-file=") => {}
+            _ if t.starts_with("--") => return None,
+            _ => {
+                for (k, c) in t.char_indices().skip(1) {
+                    match c {
+                        'S' => staged = true,
+                        'W' => worktree = true,
+                        'q' => {}
+                        's' => {
+                            let glued = &t[k + 1..];
+                            source = Some(if glued.is_empty() {
+                                words.next()?
+                            } else {
+                                glued
+                            });
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+    }
+    if staged && !worktree {
+        return None;
+    }
+    match source {
+        None if staged => Some(Source::Head),
+        None => Some(Source::Index),
+        Some(rev) if is_head(rev) => Some(Source::Head),
+        Some(_) => None,
+    }
+}
+
+// ---- the repository ----------------------------------------------------------------------
+
+/// The work tree a git command in `dir` works on, `dir` resolved, and the index, when this
+/// module can read them whole.
+fn open(dir: &Path) -> Option<(PathBuf, PathBuf, IndexSnapshot)> {
+    let base = crate::localfs::canonicalize(dir).ok()?;
+    if crate::localfs::is_foreign(&base) {
+        return None;
+    }
+    let root = find_root(&base)?;
+    let (git, common) = (git_dir(&root)?, common_dir(&root)?);
+    let configs = [
+        git.join("config"),
+        git.join("config.worktree"),
+        common.join("config"),
+    ];
+    // Another work tree, files included (which may name one), SHA-256 objects (whose index this
+    // module does not read), or ignore rules other than the ones the parent reads.
+    let unread = |line: &str| {
+        line.starts_with("worktree=")
+            || line.starts_with("[include")
+            || line == "objectformat=sha256"
+            || line.starts_with("excludesfile=")
+            || (super::FOLDS_CASE && line == "ignorecase=false")
+    };
+    if configs.iter().any(|c| config_has(c, unread)) || other_global_ignore() {
+        return None;
+    }
+    let index = gittracked::index_snapshot(&root, MAX_ENTRIES)?;
+    let sparse = index.entries.iter().any(|e| e.mode & 0o170000 == 0o040000);
+    (!index.required && !sparse).then_some((root, base, index))
+}
+
+/// Whether a line of the git config at `path`, lowercased and without blanks, is one `line`
+/// accepts. One that is there but cannot be read counts.
+fn config_has(path: &Path, line: impl Fn(&str) -> bool) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+        Ok(_) => {}
+    }
+    let Some(bytes) = read_capped(path, 1024 * 1024) else {
+        return true;
+    };
+    String::from_utf8_lossy(&bytes).lines().any(|text| {
+        let text: String = text.split_whitespace().collect();
+        line(&text.to_ascii_lowercase())
+    })
+}
+
+/// Whether git may read other global ignore rules than the parent's: a global config names its
+/// own `core.excludesFile` while the default file, which the parent reads, is there.
+fn other_global_ignore() -> bool {
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let home = PathBuf::from(home);
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|x| !x.is_empty())
+        .map_or_else(|| home.join(".config"), PathBuf::from);
+    let names = |line: &str| line.starts_with("excludesfile=");
+    config.join("git/ignore").exists()
+        && [home.join(".gitconfig"), config.join("git/config")]
+            .iter()
+            .any(|c| config_has(c, names))
+}
+
+/// Whether a discard that writes the work tree from `source` loses nothing in the repository
+/// at `dir`.
+fn restores_nothing(dir: &Path, source: Source<'_>, deadline: Instant) -> bool {
+    let Some((root, _, index)) = open(dir) else {
+        return false;
+    };
+    if !tree_matches(&root, &index, deadline) {
+        return false;
+    }
+    match source {
+        Source::Index => true,
+        Source::Head => index_is_head(&root, &index, deadline),
+        Source::Branch(name) => on_branch(&root, name) && index_is_head(&root, &index, deadline),
+    }
+}
+
+/// Whether every file the index tracks in the work tree at `root` is as the index records it,
+/// as far as git's own stat check tells without reading content.
+fn tree_matches(root: &Path, index: &IndexSnapshot, deadline: Instant) -> bool {
+    let Some(written) = index.written else {
+        return index.entries.is_empty();
+    };
+    let in_time = |n: usize| !n.is_multiple_of(256) || Instant::now() < deadline;
+    let mut entries = index.entries.iter().enumerate();
+    entries.all(|(n, e)| in_time(n) && matches_entry(root, e, written))
+}
+
+/// Whether the work-tree file of `entry` matches it: same type, executable bit, size and
+/// modification second, and not racily clean (modified in the second the index was `written`,
+/// or later). A submodule's own work tree is not touched by these discards.
+fn matches_entry(root: &Path, entry: &IndexStat, written: u64) -> bool {
+    // Unmerged, or skip-worktree / intent-to-add.
+    if entry.flags & 0x3000 != 0 || entry.extended != 0 {
+        return false;
+    }
+    let kind = entry.mode & 0o170000;
+    if kind == 0o160000 {
+        return true;
+    }
+    let Some(rel) = rel_path(&entry.path) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(root.join(rel)) else {
+        return false;
+    };
+    let typed = match kind {
+        0o100000 => meta.is_file() && same_exec(entry.mode, &meta),
+        0o120000 => meta.file_type().is_symlink(),
+        _ => false,
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as u32);
+    // The index keeps both as 32-bit fields (truncated), so compare truncated values.
+    typed
+        && meta.len() as u32 == entry.size
+        && mtime == Some(entry.mtime)
+        && entry.mtime < written as u32
+}
+
+/// `path` to join onto the root. `None` for a component git refuses (empty, `.`, `..`, `.git`)
+/// or bytes this platform cannot name.
+fn rel_path(path: &[u8]) -> Option<PathBuf> {
+    let refused =
+        |c: &[u8]| c.is_empty() || c == b"." || c == b".." || c.eq_ignore_ascii_case(b".git");
+    if path.split(|b| *b == b'/').any(refused) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(path).ok().map(PathBuf::from)
+    }
+}
+
+/// The executable bit git records (the owner's) matches.
+#[cfg(unix)]
+fn same_exec(mode: u32, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    (meta.permissions().mode() & 0o100 != 0) == (mode & 0o100 != 0)
+}
+
+#[cfg(not(unix))]
+fn same_exec(_mode: u32, _meta: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Whether the index holds exactly `HEAD`'s tree: its cache tree is valid over every entry and
+/// names the tree of `HEAD`'s commit, read from the object store. Replaced objects, which git
+/// would read instead, are not followed.
+fn index_is_head(root: &Path, index: &IndexSnapshot, deadline: Instant) -> bool {
+    let Some((count, Some(tree))) = index.cache_tree else {
+        return false;
+    };
+    if usize::try_from(count).ok() != Some(index.entries.len()) {
+        return false;
+    }
+    let (Some(git), Some(common)) = (git_dir(root), common_dir(root)) else {
+        return false;
+    };
+    let packed = common.join("packed-refs");
+    let replaced = match std::fs::symlink_metadata(&packed) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        _ => read_capped(&packed, 16 * 1024 * 1024)
+            .is_none_or(|bytes| bytes.windows(13).any(|w| w == b"refs/replace/")),
+    };
+    if replaced || common.join("refs/replace").exists() {
+        return false;
+    }
+    let repo = gitobj::Repo {
+        git_dir: git,
+        common_dir: common,
+        notes: Vec::new(),
+    };
+    let Some(head) = repo.head() else {
+        return false;
+    };
+    let mut budget = gitobj::Budget::new(gitobj::Limits {
+        max_bytes: 64 * 1024 * 1024,
+        max_objects: 300_000,
+        max_object: 1024 * 1024,
+        deadline: Some(deadline),
+    });
+    let mut store = gitobj::Store::open(&repo, &mut budget);
+    store.read(&head, &mut budget).is_ok_and(|commit| {
+        commit.kind == gitobj::Kind::Commit
+            && gitobj::parse_commit(&commit.data).is_ok_and(|c| c.tree == tree)
+    })
+}
+
+/// Whether `HEAD` of the work tree at `root` is the branch `name`.
+fn on_branch(root: &Path, name: &str) -> bool {
+    let head = git_dir(root).and_then(|git| gitobj::read_regular(&git.join("HEAD"), 4096));
+    head.is_some_and(|h| {
+        String::from_utf8_lossy(&h)
+            .trim()
+            .strip_prefix("ref: refs/heads/")
+            == Some(name)
+    })
+}
+
+// ---- git clean ---------------------------------------------------------------------------
+
+/// Whether `clean`, run in `dir`, finds no file to remove: no untracked file in its scope that
+/// git does not ignore (any untracked one with `-x`), and no repository in the tree when `-f` is
+/// given twice. Untracked folders are walked whole, `-d` or not, and `-e` patterns are not read,
+/// so the check may find more than git removes, never less.
+fn cleans_nothing(clean: &Clean, dir: &Path, deadline: Instant) -> bool {
+    let Some((root, base, index)) = open(dir) else {
+        return false;
+    };
+    let specs: Vec<&str> = match clean.paths.is_empty() {
+        true => vec!["."],
+        false => clean.paths.iter().map(|w| w.text.as_str()).collect(),
+    };
+    let Some(scopes) = specs
+        .iter()
+        .map(|spec| Scope::of(&root, &base, spec))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let gitlink = |e: &&IndexStat| e.mode & 0o170000 == 0o160000;
+    let mut walk = Untracked {
+        root: &root,
+        tracked: index.entries.iter().map(|e| e.path.as_slice()).collect(),
+        gitlinks: index
+            .entries
+            .iter()
+            .filter(gitlink)
+            .map(|e| e.path.as_slice())
+            .collect(),
+        all: clean.ignored_too,
+        nested: clean.forced >= 2,
+        deadline,
+        entries: 0,
+    };
+    let rules = Repo::open(&root).base_rules;
+    scopes.iter().all(|scope| walk.scope(&rules, &scope.rel))
+}
+
+/// A bounded walk for a file `git clean` removes.
+struct Untracked<'a> {
+    root: &'a Path,
+    tracked: HashSet<&'a [u8]>,
+    gitlinks: HashSet<&'a [u8]>,
+    /// `-x`: ignored files go too.
+    all: bool,
+    /// `-ff`: repositories in the tree go too.
+    nested: bool,
+    deadline: Instant,
+    entries: usize,
+}
+
+impl Untracked<'_> {
+    /// Whether the scope at `rel` (repository-relative, `""` for the root) holds no file the
+    /// clean removes. A repository on the way to it is not followed.
+    fn scope(&mut self, base: &[Rule], rel: &str) -> bool {
+        let mut rules = base.to_vec();
+        let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+        let mut at = String::new();
+        for (i, part) in parts.iter().enumerate() {
+            at = match at.is_empty() {
+                true => part.to_string(),
+                false => format!("{at}/{part}"),
+            };
+            let full = self.root.join(&at);
+            let Ok(meta) = std::fs::symlink_metadata(&full) else {
+                return true;
+            };
+            let last = i + 1 == parts.len();
+            if !meta.is_dir() {
+                return last && self.keeps(&at, &rules);
+            }
+            if self.gitlinks.contains(at.as_bytes()) || (!self.all && is_ignored(&rules, &at, true))
+            {
+                return true;
+            }
+            if std::fs::symlink_metadata(full.join(".git")).is_ok() {
+                return false;
+            }
+            if !last {
+                load_rules(&full.join(".gitignore"), &at, &mut rules);
+            }
+        }
+        self.dir(&at, 0, &mut rules)
+    }
+
+    /// Whether the clean leaves the file `rel`: tracked, or ignored without `-x`.
+    fn keeps(&self, rel: &str, rules: &[Rule]) -> bool {
+        self.tracked.contains(rel.as_bytes()) || (!self.all && is_ignored(rules, rel, false))
+    }
+
+    fn dir(&mut self, rel: &str, depth: usize, rules: &mut Vec<Rule>) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        let full = match rel.is_empty() {
+            true => self.root.to_path_buf(),
+            false => self.root.join(rel),
+        };
+        let mark = rules.len();
+        if !rel.is_empty() {
+            load_rules(&full.join(".gitignore"), rel, rules);
+        }
+        let Ok(read) = std::fs::read_dir(&full) else {
+            return false;
+        };
+        let mut subdirs = Vec::new();
+        for entry in read {
+            self.entries += 1;
+            let late = self.entries.is_multiple_of(64) && Instant::now() > self.deadline;
+            if self.entries > SESSION_CAPS.entries || late {
+                return false;
+            }
+            let Ok(entry) = entry else { return false };
+            let Ok(kind) = entry.file_type() else {
+                return false;
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return false;
+            };
+            if name == ".git" {
+                continue;
+            }
+            let child = match rel.is_empty() {
+                true => name.to_string(),
+                false => format!("{rel}/{name}"),
+            };
+            if !kind.is_dir() {
+                if !self.keeps(&child, rules) {
+                    return false;
+                }
+                continue;
+            }
+            if self.gitlinks.contains(child.as_bytes())
+                || (!self.all && is_ignored(rules, &child, true))
+            {
+                continue;
+            }
+            if std::fs::symlink_metadata(entry.path().join(".git")).is_ok() {
+                if self.nested {
+                    return false;
+                }
+                continue;
+            }
+            subdirs.push(child);
+        }
+        subdirs.sort();
+        for sub in subdirs {
+            if !self.dir(&sub, depth + 1, rules) {
+                return false;
+            }
+        }
+        rules.truncate(mark);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, SystemTime};
+
+    use crate::gate::Verdict;
+    use crate::gates::gitguard::{decide, decide_line};
+    use crate::policy::tier::Tier;
+    use crate::policy::Policy;
+
+    const SILENT: [&str; 4] = ["-", "-", "D", "D"];
+    const ASKS: [&str; 4] = ["A", "A", "D", "D"];
+
+    /// A repository on `main` with two committed files whose times lie in the past, so that no
+    /// entry is racily clean. Git runs with an empty home.
+    struct Fixture {
+        base: PathBuf,
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Fixture {
+            let base = std::env::temp_dir().join(format!(
+                "sas-discard-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(base.join("repo")).unwrap();
+            fs::create_dir_all(base.join("home")).unwrap();
+            let base = base.canonicalize().unwrap();
+            let fixture = Fixture {
+                root: base.join("repo"),
+                base,
+            };
+            fixture.git(&["init", "-q", "-b", "main"]);
+            fixture.write("src/lib.rs", "pub fn x() {}\n", 100);
+            fixture.write("README.md", "# r\n", 100);
+            fixture.git(&["add", "-A"]);
+            fixture.git(&["commit", "-q", "-m", "x"]);
+            fixture
+        }
+
+        fn command(&self, args: &[&str]) -> Command {
+            let mut git = Command::new("git");
+            git.args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&self.root)
+                .env("HOME", self.base.join("home"))
+                .env("XDG_CONFIG_HOME", self.base.join("home/.config"))
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            git
+        }
+
+        fn git(&self, args: &[&str]) {
+            let out = self.command(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        }
+
+        fn git_in(&self, args: &[&str], input: &str) {
+            let mut child = self.command(args).stdin(Stdio::piped()).spawn().unwrap();
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            assert!(child.wait().unwrap().success(), "git {args:?}");
+        }
+
+        fn git_out(&self, args: &[&str]) -> String {
+            let out = self.command(args).output().unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        }
+
+        /// Write `rel`, modified `ago` seconds back (0: now).
+        fn write(&self, rel: &str, text: &str, ago: u64) {
+            let path = self.root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            if ago > 0 {
+                set_mtime(&path, SystemTime::now() - Duration::from_secs(ago));
+            }
+        }
+
+        fn verdicts(&self, command: &str) -> [&'static str; 4] {
+            verdicts_in(&self.root, command)
+        }
+
+        fn expect(&self, want: [&str; 4], commands: &[&str]) {
+            for command in commands {
+                assert_eq!(self.verdicts(command), want, "{command}");
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn set_mtime(path: &Path, when: SystemTime) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(when).unwrap();
+    }
+
+    fn verdicts_in(dir: &Path, command: &str) -> [&'static str; 4] {
+        Tier::ALL.map(
+            |tier| match decide_line(command, dir, &Policy::default(), tier) {
+                Some(Verdict::Deny(_)) => "D",
+                Some(Verdict::Ask(_)) => "A",
+                _ => "-",
+            },
+        )
+    }
+
+    #[test]
+    fn a_clean_tree_loses_nothing_to_a_discard_at_off_and_relaxed() {
+        let repo = Fixture::new("clean");
+        repo.expect(
+            SILENT,
+            &[
+                "git reset --hard",
+                "git reset --hard HEAD",
+                "git reset --ha -q",
+                "git reset --merge",
+                "git reset --keep @",
+                "git checkout .",
+                "git checkout -- .",
+                "git checkout -f",
+                "git checkout -fq",
+                "git checkout HEAD -- .",
+                "git checkout -f main",
+                "git checkout -- src/ '*.md'",
+                "git restore .",
+                "git restore -SW .",
+                "git restore --source=HEAD .",
+                "git restore -s HEAD -- :/",
+                "git switch -f main",
+                "git switch --discard-changes main",
+                "git switch --discard-changes -c topic",
+                "git --no-pager reset --hard",
+                "git -C src restore .",
+                "cd src && git checkout .",
+                "git status && git diff && git reset --hard",
+                "git reset --hard && git checkout . && git status",
+                "git reset --hard; echo done",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_discard_the_check_cannot_follow_keeps_its_ask() {
+        let repo = Fixture::new("unsure");
+        repo.git(&["branch", "other"]);
+        repo.expect(
+            ASKS,
+            &[
+                // Another commit or branch: untracked files in the way go too.
+                "git reset --hard HEAD~1",
+                "git reset --hard origin/main",
+                "git reset --hard other",
+                "git switch -f other",
+                "git checkout -f other",
+                "git checkout other -- .",
+                "git restore --source=other .",
+                "git switch --discard-changes -c topic other",
+                // Options the check does not read.
+                "git reset --hard --recurse-submodules",
+                "git checkout --recurse-submodules -f",
+                "git -c core.worktree=/tmp reset --hard",
+                "git --git-dir=.git reset --hard",
+                // A directory or environment the line does not spell out.
+                "cd \"$D\" && git reset --hard",
+                "cd - && git reset --hard",
+                "git -C \"$D\" reset --hard",
+                "GIT_DIR=.git git reset --hard",
+                "GIT_WORK_TREE=/tmp git checkout .",
+                "(cd src && git checkout .)",
+                "sh -c 'git reset --hard'",
+                "bash -c 'cd src && git checkout .'",
+                "env -C src git checkout .",
+                "sudo git reset --hard",
+                "true\ngit reset --hard",
+                "f() { git reset --hard; }; f",
+                // Something before it may change the files.
+                "git add -A && git reset --hard",
+                "git stash pop && git checkout .",
+                "echo x > src/new.rs && git reset --hard",
+                "touch new && git reset --hard",
+                "git restore --staged . && git checkout .",
+                "x=$(touch new) && git reset --hard",
+                // Git runs these strings, somewhere the line does not say.
+                "git submodule foreach 'git reset --hard'",
+                "git rebase -x 'git reset --hard' main",
+            ],
+        );
+        // Nothing after a step the check does not know is covered.
+        repo.expect(ASKS, &["touch new; git checkout . && git reset --hard"]);
+    }
+
+    #[test]
+    fn a_changed_tracked_file_asks() {
+        let repo = Fixture::new("modified");
+        repo.write("README.md", "# changed\n", 0);
+        let discards = ["git reset --hard", "git checkout .", "git restore ."];
+        repo.expect(ASKS, &discards);
+        // The same size, another second.
+        repo.write("README.md", "# r\n", 30);
+        repo.expect(ASKS, &discards);
+        fs::remove_file(repo.root.join("README.md")).unwrap();
+        repo.expect(ASKS, &discards);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_executable_bit_asks() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = Fixture::new("mode");
+        let path = repo.root.join("README.md");
+        let when = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        set_mtime(&path, when);
+        repo.expect(ASKS, &["git checkout ."]);
+    }
+
+    #[test]
+    fn a_staged_change_asks_only_where_the_index_is_reset() {
+        let repo = Fixture::new("staged");
+        repo.write("README.md", "# staged\n", 50);
+        repo.git(&["add", "README.md"]);
+        // The work tree matches the index: undoing unstaged edits loses nothing.
+        repo.expect(
+            SILENT,
+            &["git checkout .", "git restore .", "git checkout -- ."],
+        );
+        // Back to HEAD: the staged change goes.
+        repo.expect(
+            ASKS,
+            &[
+                "git reset --hard",
+                "git reset --merge",
+                "git checkout -f",
+                "git checkout HEAD -- .",
+                "git restore -SW .",
+                "git restore --source=HEAD .",
+                "git switch -f main",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_racily_clean_entry_asks() {
+        let repo = Fixture::new("racy");
+        let entry = fs::metadata(repo.root.join("README.md"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        // The index written in the same second as the file: git would compare content.
+        set_mtime(&repo.root.join(".git/index"), entry);
+        repo.expect(ASKS, &["git checkout .", "git reset --hard"]);
+    }
+
+    #[test]
+    fn an_unmerged_or_flagged_entry_asks() {
+        let repo = Fixture::new("unmerged");
+        let blob = repo.git_out(&["hash-object", "-w", "README.md"]);
+        let zero = "0".repeat(40);
+        repo.git_in(
+            &["update-index", "--index-info"],
+            &format!(
+                "0 {zero}\tREADME.md\n100644 {blob} 1\tREADME.md\n100644 {blob} 2\tREADME.md\n"
+            ),
+        );
+        repo.expect(ASKS, &["git checkout .", "git restore ."]);
+
+        let repo = Fixture::new("skip-worktree");
+        repo.git(&["update-index", "--skip-worktree", "README.md"]);
+        repo.expect(ASKS, &["git checkout ."]);
+    }
+
+    #[test]
+    fn a_reset_in_a_repository_without_a_commit_asks() {
+        let repo = Fixture::new("unborn");
+        fs::remove_dir_all(repo.root.join(".git")).unwrap();
+        repo.git(&["init", "-q", "-b", "main"]);
+        repo.git(&["add", "-A"]);
+        repo.expect(ASKS, &["git reset --hard", "git checkout -f"]);
+        // Undoing unstaged edits takes from the index, which holds the work.
+        repo.expect(SILENT, &["git checkout ."]);
+    }
+
+    #[test]
+    fn a_worktree_is_read_through_its_git_file() {
+        let repo = Fixture::new("worktree");
+        let tree = repo.base.join("wt");
+        repo.git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            tree.to_str().unwrap(),
+        ]);
+        for rel in ["src/lib.rs", "README.md"] {
+            set_mtime(
+                &tree.join(rel),
+                SystemTime::now() - Duration::from_secs(100),
+            );
+        }
+        // The checkout wrote the index after the files; refresh it with their new times.
+        Command::new("git")
+            .args(["update-index", "--refresh", "-q"])
+            .current_dir(&tree)
+            .env("HOME", repo.base.join("home"))
+            .output()
+            .unwrap();
+        assert!(tree.join(".git").is_file());
+        assert_eq!(verdicts_in(&tree, "git reset --hard"), SILENT);
+        assert_eq!(verdicts_in(&tree, "git switch -f side"), SILENT);
+        assert_eq!(verdicts_in(&tree, "git switch -f main"), ASKS);
+        fs::write(tree.join("README.md"), "# changed\n").unwrap();
+        assert_eq!(verdicts_in(&tree, "git reset --hard"), ASKS);
+    }
+
+    #[test]
+    fn a_nested_text_and_ci_keep_what_they_said() {
+        let repo = Fixture::new("nested");
+        // A text found in another command runs in a directory the line does not say.
+        let ask = decide(
+            "git reset --hard",
+            &repo.root,
+            &Policy::default(),
+            Tier::Relaxed,
+        );
+        assert!(matches!(ask, Some(Verdict::Ask(_))), "{ask:?}");
+        repo.write("README.md", "# changed\n", 0);
+        let mut ci = Policy::default();
+        ci.runtime.ci = true;
+        for tier in Tier::ALL {
+            assert_eq!(
+                decide_line("git reset --hard", &repo.root, &ci, tier),
+                decide("git reset --hard", &repo.root, &ci, tier),
+                "{tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_check_never_runs_git() {
+        let repo = Fixture::new("noexec");
+        let marker = repo.base.join("RAN");
+        let config = repo.root.join(".git/config");
+        let mut body = fs::read_to_string(&config).unwrap();
+        body.push_str(&format!(
+            "[core]\n\tfsmonitor = touch {}\n",
+            marker.display()
+        ));
+        fs::write(&config, body).unwrap();
+        repo.expect(SILENT, &["git reset --hard"]);
+        assert!(!marker.exists());
+    }
+}

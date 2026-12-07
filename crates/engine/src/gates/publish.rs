@@ -15,7 +15,7 @@
 //! Positions come from [`shell::parse`], so a commit message or a changelog line naming
 //! `npm publish` is data. A publisher is also found behind a package runner the parser reads
 //! through (`npx`, `pnpm dlx`, `uvx`, `yarn workspaces foreach`, …), a runner it does not strip
-//! ([`shellcmd::peel`]: `flock`, `taskset`, …), `python -m twine`, and a `yarn`, `pnpm` or `bun`
+//! ([`shellcmd::peel`]: `flock`, `taskset`, …), what `find -exec` and `su -c` run, `python -m twine`, and a `yarn`, `pnpm` or `bun`
 //! that runs a publisher's own binary (`pnpm changeset publish`). A `package.json` script that
 //! publishes is a publish too, with its `pre` and `post` scripts (`npm run release`,
 //! `pnpm release`).
@@ -412,6 +412,13 @@ mod tests {
             "timeout 600 cargo publish",
             "flock /tmp/l npm publish",
             "flock /tmp/l npx lerna publish",
+            "flock -w 5 /tmp/l npm publish",
+            "nice --adj 5 cargo publish",
+            "find . -name package.json -execdir npm publish \\;",
+            "find . -maxdepth 1 -name Cargo.toml -exec cargo publish --manifest-path {} \\;",
+            "su -lc 'npm publish'",
+            "su -c'cargo publish' ci",
+            "trap 'npm publish' EXIT",
             "taskset 0x1 cargo publish",
             "arch -arm64 npm publish",
             "\"npm\" pub\"l\"ish",

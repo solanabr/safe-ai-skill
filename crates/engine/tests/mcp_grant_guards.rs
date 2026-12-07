@@ -371,9 +371,11 @@ fn a_transfer_grant_does_not_cover_code_a_headless_run_lets_through() {
 fn a_transfer_grant_does_not_cover_shell_code_in_the_same_call() {
     let sb = Sandbox::with_transfer_grant("mcp-tie");
     for tier in [Tier::Off, Tier::Relaxed, Tier::Medium] {
+        // A program the executor cannot read, which may be a solana CLI (a lookup such as
+        // `$(which solana) balance` is read as the program it finds).
         for script in [
             "X=$(which solana); $X balance",
-            "eval \"$(which solana) balance\"",
+            "eval \"$SOLANA_CMD balance\"",
         ] {
             let input = json!({"to": DEST, "amount": 0.01, "script": script});
             assert_eq!(

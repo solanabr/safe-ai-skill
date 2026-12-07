@@ -31,7 +31,8 @@ impl World {
         std::fs::create_dir_all(w.proj.join(".git")).unwrap();
         std::fs::write(w.home.join(".config/solana/id.json"), "[]").unwrap();
         if let Some(url) = solana {
-            let text = format!("---\njson_rpc_url: {url}\nkeypair_path: {KEY}\n");
+            let text =
+                format!("---\njson_rpc_url: {url}\nwebsocket_url: ''\nkeypair_path: {KEY}\n");
             std::fs::write(w.home.join(".config/solana/cli/config.yml"), text).unwrap();
         }
         if let Some(url) = mplx {

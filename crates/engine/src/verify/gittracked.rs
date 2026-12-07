@@ -9,6 +9,7 @@
 
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 /// Largest index or `.gitmodules` read (an oversized one counts as tracked).
 const MAX_READ: u64 = 64 * 1024 * 1024;
@@ -147,6 +148,11 @@ fn safe_open_flags() -> i32 {
 /// opened without blocking and its type is taken from the open handle, so nothing swapped in
 /// after a check can stall the sweep, and the caller treats it as tracked.
 fn read_bounded(path: &Path) -> Slurp {
+    read_bounded_at(path).0
+}
+
+/// [`read_bounded`], with the modification time of the file it read (from the open handle).
+fn read_bounded_at(path: &Path) -> (Slurp, Option<SystemTime>) {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -156,17 +162,17 @@ fn read_bounded(path: &Path) -> Slurp {
     }
     let file = match options.open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Slurp::Missing,
-        Err(_) => return Slurp::Unreadable,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Slurp::Missing, None),
+        Err(_) => return (Slurp::Unreadable, None),
     };
-    match file.metadata() {
-        Ok(m) if m.is_file() && m.len() <= MAX_READ => {}
-        _ => return Slurp::Unreadable,
-    }
+    let modified = match file.metadata() {
+        Ok(m) if m.is_file() && m.len() <= MAX_READ => m.modified().ok(),
+        _ => return (Slurp::Unreadable, None),
+    };
     let mut bytes = Vec::new();
     match file.take(MAX_READ + 1).read_to_end(&mut bytes) {
-        Ok(n) if (n as u64) <= MAX_READ => Slurp::Data(bytes),
-        _ => Slurp::Unreadable,
+        Ok(n) if (n as u64) <= MAX_READ => (Slurp::Data(bytes), modified),
+        _ => (Slurp::Unreadable, None),
     }
 }
 
@@ -323,6 +329,12 @@ pub(crate) struct IndexEntry<'a> {
     pub mtime: u32,
     /// File size, truncated to 32 bits as git stores it.
     pub size: u32,
+    /// The flags: assume-valid (`0x8000`), extended (`0x4000`), the stage (`0x3000`) and the
+    /// name length.
+    pub flags: u16,
+    /// The extended flags of version 3 and up (skip-worktree `0x4000`, intent-to-add
+    /// `0x2000`), `0` without.
+    pub extended: u16,
 }
 
 /// Visit every entry of an index (versions 2 to 4). `visit` returns the work it did (charged
@@ -334,7 +346,17 @@ pub(crate) struct IndexEntry<'a> {
 /// previous path truncated, the new suffix appended).
 fn walk_index(
     bytes: &[u8],
+    visit: impl FnMut(&IndexEntry<'_>) -> (usize, bool),
+) -> Result<(bool, usize), ()> {
+    walk_index_ext(bytes, visit, |_, _| {})
+}
+
+/// [`walk_index`], handing `extension` the signature of each extension after the entries and
+/// its data (`None` when its size runs past the end).
+fn walk_index_ext(
+    bytes: &[u8],
     mut visit: impl FnMut(&IndexEntry<'_>) -> (usize, bool),
+    mut extension: impl FnMut(&[u8], Option<&[u8]>),
 ) -> Result<(bool, usize), ()> {
     if bytes.get(..4) != Some(b"DIRC") {
         return Err(());
@@ -359,7 +381,10 @@ fn walk_index(
         let flag_bytes = bytes.get(at(start, 60)?..at(start, 62)?).ok_or(())?;
         let flags = u16::from_be_bytes([flag_bytes[0], flag_bytes[1]]);
         let mut name_at = at(start, ENTRY_FIXED)?;
+        let mut extended = 0;
         if version >= 3 && flags & 0x4000 != 0 {
+            let more = bytes.get(name_at..at(name_at, 2)?).ok_or(())?;
+            extended = u16::from_be_bytes([more[0], more[1]]);
             name_at = at(name_at, 2)?;
         }
         if version == 4 {
@@ -399,6 +424,8 @@ fn walk_index(
             mode,
             mtime,
             size,
+            flags,
+            extended,
         });
         // The entry's bytes read, the name copied (at most what was read) and the visitor's
         // own work.
@@ -413,15 +440,18 @@ fn walk_index(
             return Ok((true, work));
         }
     }
-    // Extensions follow the entries. A split index keeps its entries in another file.
+    // Extensions follow the entries (`sdir` has no data). A split index keeps its entries in
+    // another file.
     let mut ext = cursor;
-    while bytes.len().saturating_sub(ext) > 20 + 8 {
+    while bytes.len().saturating_sub(ext) >= 20 + 8 {
         let sig = bytes.get(ext..at(ext, 4)?).ok_or(())?;
         if sig == b"link" {
             return Err(());
         }
         let size = be32(bytes, at(ext, 4)?).ok_or(())? as usize;
-        ext = at(at(ext, 8)?, size)?;
+        let data = at(ext, 8)?;
+        extension(sig, bytes.get(data..data.saturating_add(size)));
+        ext = at(data, size)?;
     }
     Ok((false, work))
 }
@@ -466,6 +496,95 @@ pub(crate) fn index_files(
     })
     .ok()?;
     Some(out)
+}
+
+/// One index entry as [`index_snapshot`] keeps it: every field git's stat check reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IndexStat {
+    /// Repository-relative, `/`-separated, the bytes git stores.
+    pub path: Vec<u8>,
+    pub mode: u32,
+    pub flags: u16,
+    pub extended: u16,
+    pub mtime: u32,
+    pub size: u32,
+}
+
+/// The index of a work tree, every entry with its stat fields, and what its extensions say.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct IndexSnapshot {
+    pub entries: Vec<IndexStat>,
+    /// When the index file was last written, in whole seconds; `None` without an index file.
+    pub written: Option<u64>,
+    /// The root of the cache tree (`TREE`): its entry count, `-1` once git invalidated it, and
+    /// the tree id it records while valid.
+    pub cache_tree: Option<(i64, Option<[u8; 20]>)>,
+    /// Holds an extension a reader must understand (a signature not starting `A`..`Z`, such as
+    /// a sparse index's `sdir`), or one whose size runs past the end.
+    pub required: bool,
+}
+
+/// The whole index of the work tree at `root` ([`index_files`] says where it is read from),
+/// without running git. An empty snapshot when there is no index yet; `None` when it cannot be
+/// resolved, read or parsed, or holds more than `max_entries` entries.
+pub(crate) fn index_snapshot(root: &Path, max_entries: usize) -> Option<IndexSnapshot> {
+    let index = index_path(&root.join(".git"), root)?;
+    let (bytes, modified) = match read_bounded_at(&index) {
+        (Slurp::Missing, _) => return Some(IndexSnapshot::default()),
+        (Slurp::Unreadable, _) => return None,
+        (Slurp::Data(bytes), modified) => (bytes, modified?),
+    };
+    if be32(&bytes, 8).is_none_or(|count| count as usize > max_entries) {
+        return None;
+    }
+    let written = modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let mut entries = Vec::new();
+    let (mut cache_tree, mut required) = (None, false);
+    walk_index_ext(
+        &bytes,
+        |entry| {
+            entries.push(IndexStat {
+                path: entry.name.to_vec(),
+                mode: entry.mode,
+                flags: entry.flags,
+                extended: entry.extended,
+                mtime: entry.mtime,
+                size: entry.size,
+            });
+            (0, false)
+        },
+        |sig, data| match (sig, data) {
+            (_, None) => required = true,
+            (b"TREE", Some(data)) => cache_tree = cache_tree_root(data),
+            ([first, ..], _) if !first.is_ascii_uppercase() => required = true,
+            _ => {}
+        },
+    )
+    .ok()?;
+    Some(IndexSnapshot {
+        entries,
+        written: Some(written),
+        cache_tree,
+        required,
+    })
+}
+
+/// The root entry of a `TREE` extension: its path is empty, then `<entries> <subtrees>\n`, then
+/// the tree id while the entry count is not negative.
+fn cache_tree_root(data: &[u8]) -> Option<(i64, Option<[u8; 20]>)> {
+    let rest = data.strip_prefix(&[0])?;
+    let end = rest.iter().take(48).position(|b| *b == b'\n')?;
+    let (count, subtrees) = std::str::from_utf8(&rest[..end]).ok()?.split_once(' ')?;
+    let count: i64 = count.parse().ok()?;
+    subtrees.parse::<u64>().ok()?;
+    if count < 0 {
+        return Some((count, None));
+    }
+    let id = rest.get(end + 1..end + 21)?.try_into().ok()?;
+    Some((count, Some(id)))
 }
 
 #[cfg(test)]
@@ -908,5 +1027,115 @@ mod tests {
         assert_eq!(index_files(&temp("index-files-none"), |_| true), None);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&fresh);
+    }
+
+    fn git_out(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").args(args).current_dir(dir).output();
+        String::from_utf8(out.unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn a_snapshot_has_every_entry_and_the_cache_tree_root() {
+        let dir = temp("snapshot");
+        git(&dir, &["init", "-q"]);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "x").unwrap();
+        fs::write(dir.join("run.sh"), "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git(&dir, &["add", "."]);
+        // Nothing commits a tree yet: no cache tree.
+        let staged = index_snapshot(&dir, 100).unwrap();
+        assert_eq!(staged.entries.len(), 2);
+        assert!(staged.written.is_some() && !staged.required);
+        assert!(staged.cache_tree.is_none_or(|(n, _)| n < 0));
+        git(&dir, &["commit", "-q", "-m", "x"]);
+        let snap = index_snapshot(&dir, 100).unwrap();
+        let tree = parse_hex_id(&git_out(&dir, &["rev-parse", "HEAD^{tree}"]));
+        assert_eq!(snap.cache_tree, Some((2, Some(tree))));
+        let run = snap.entries.iter().find(|e| e.path == b"run.sh").unwrap();
+        #[cfg(unix)]
+        assert_eq!(run.mode, 0o100755);
+        assert_eq!((run.size, run.flags & 0x3000, run.extended), (10, 0, 0));
+        // An entry changed after the commit invalidates the root.
+        fs::write(dir.join("src/lib.rs"), "yy").unwrap();
+        git(&dir, &["add", "src/lib.rs"]);
+        let changed = index_snapshot(&dir, 100).unwrap();
+        assert_eq!(changed.cache_tree.map(|(n, _)| n), Some(-1));
+        // Skip-worktree is an extended flag (git moves the index to version 3 for it).
+        git(&dir, &["update-index", "--skip-worktree", "run.sh"]);
+        let skipped = index_snapshot(&dir, 100).unwrap();
+        let run = skipped
+            .entries
+            .iter()
+            .find(|e| e.path == b"run.sh")
+            .unwrap();
+        assert_eq!(run.extended & 0x4000, 0x4000);
+        assert!(index_snapshot(&dir, 1).is_none());
+        let fresh = temp("snapshot-fresh");
+        git(&fresh, &["init", "-q"]);
+        let empty = index_snapshot(&fresh, 100).unwrap();
+        assert!(empty.entries.is_empty() && empty.written.is_none());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&fresh);
+    }
+
+    /// A version-4 index of one entry, an extension `sig` of `size` bytes holding `data`, and
+    /// the checksum.
+    fn with_extension(sig: &[u8; 4], size: u32, data: &[u8]) -> Vec<u8> {
+        let mut idx = v4_index(&[(0, b"a".to_vec(), 0o100644)]);
+        idx.truncate(idx.len() - 20);
+        idx.extend_from_slice(sig);
+        idx.extend_from_slice(&size.to_be_bytes());
+        idx.extend_from_slice(data);
+        idx.extend_from_slice(&[0u8; 20]);
+        idx
+    }
+
+    #[test]
+    fn an_extension_a_reader_must_understand_or_one_cut_short_is_required() {
+        let dir = temp("required");
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        let required = |idx: Vec<u8>| {
+            fs::write(dir.join(".git/index"), idx).unwrap();
+            index_snapshot(&dir, 10).unwrap().required
+        };
+        assert!(required(with_extension(b"sdir", 0, b"")));
+        assert!(required(with_extension(b"UNTR", 64, b"")));
+        assert!(!required(with_extension(b"UNTR", 2, b"ab")));
+        let mut tree = b"\x001 0\n".to_vec();
+        tree.extend_from_slice(&[9u8; 20]);
+        fs::write(dir.join(".git/index"), with_extension(b"TREE", 26, &tree)).unwrap();
+        let snap = index_snapshot(&dir, 10).unwrap();
+        assert_eq!(
+            (snap.cache_tree, snap.required),
+            (Some((1, Some([9u8; 20]))), false)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cache_tree_root_reads_its_count_and_id() {
+        let mut valid = b"\x003 1\n".to_vec();
+        valid.extend_from_slice(&[7u8; 20]);
+        valid.extend_from_slice(b"src\x001 0\n");
+        assert_eq!(cache_tree_root(&valid), Some((3, Some([7u8; 20]))));
+        assert_eq!(cache_tree_root(b"\x00-1 0\n"), Some((-1, None)));
+        assert_eq!(cache_tree_root(b"src\x001 0\n"), None);
+        assert_eq!(cache_tree_root(b"\x003 1\n\x01\x02"), None);
+    }
+
+    fn parse_hex_id(hex: &str) -> [u8; 20] {
+        let mut id = [0u8; 20];
+        for (i, byte) in id.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+        }
+        id
     }
 }

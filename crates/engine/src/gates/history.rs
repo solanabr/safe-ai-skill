@@ -759,7 +759,8 @@ mod tests {
     fn what_a_reader_starts_from() {
         let roots = |command: &str| -> Option<String> {
             let parsed = shell::parse(command);
-            let cmd = &parsed.commands[0];
+            // The command itself comes after those it runs (`find … -exec cat {} +`).
+            let cmd = parsed.commands.last()?;
             let roots = tree_roots(&cmd.program(), &cmd.words[1..])?;
             Some(
                 roots

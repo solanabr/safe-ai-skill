@@ -162,11 +162,7 @@ pub fn is_network_sink(words: &[&str], dynamic: bool) -> bool {
     let ok = match program.as_str() {
         "openssl" => has("s_client") || has("s_server"),
         "gh" => {
-            let sub: Vec<&str> = rest
-                .iter()
-                .copied()
-                .filter(|w| !w.starts_with('-'))
-                .collect();
+            let sub = gh_operands(rest);
             matches!(sub.first(), Some(&"api" | &"gist"))
                 || sub.starts_with(&["secret", "set"])
                 || sub.starts_with(&["release", "upload"])
@@ -181,6 +177,25 @@ pub fn is_network_sink(words: &[&str], dynamic: bool) -> bool {
         _ => true,
     };
     ok && !all_local(rest)
+}
+
+/// The options of `gh` and `glab` that take the next word as their value and may stand before the
+/// subcommand (`gh -R o/r issue create`).
+const GH_VALUE_OPTIONS: &[&str] = &["-R", "--repo", "--hostname"];
+
+/// The words of a `gh` or `glab` command after the program (`rest`) that are neither an option nor
+/// the value of one in [`GH_VALUE_OPTIONS`]: the subcommand first.
+pub(crate) fn gh_operands<'a>(rest: &[&'a str]) -> Vec<&'a str> {
+    let mut operands = Vec::new();
+    let mut words = rest.iter();
+    while let Some(word) = words.next() {
+        if !word.starts_with('-') {
+            operands.push(*word);
+        } else if GH_VALUE_OPTIONS.contains(word) {
+            words.next();
+        }
+    }
+    operands
 }
 
 /// Names of this machine. `host.docker.internal` is the host of a container that runs here, and

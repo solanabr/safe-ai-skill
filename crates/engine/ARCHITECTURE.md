@@ -450,8 +450,9 @@ sees.
 
 It does not follow:
 
-- positional parameters outside a function of the line (`set -- cmd; "$@"`, `bash -c '"$@"' _ cmd`),
-  `printf -v`, `${c:-cmd}`, associative arrays, aliases and `trap`;
+- positional parameters that nothing on the line gives (a script's own `"$@"`), `${c:-cmd}`, associative
+  arrays and aliases (`set -- cmd; "$@"`, `bash -c '"$@"' _ cmd`, `printf -v`, `trap 'cmd' EXIT` and a
+  lookup in the program word, `$(which env) cmd`, are read);
 - a function called before the line defines it, or one that keeps its arguments in a list first;
 - a pipe into a shell when the line spells out only a part of what it carries;
 - a here-document whose body starts after the subshell that opens it has closed: the body is read as
@@ -459,7 +460,9 @@ It does not follow:
 - what an interpreter's own code does with its input (`python3 -c 'os.system(sys.stdin.read())'`);
 - a list that is filled from standard input (`mapfile -t cmds`);
 - the directory a here-document runs in (`pnpm --filter app exec bash <<EOF`);
-- in zsh `- cmd`, `$=X`, `=(cmd)`, the `(e)` flag, and short forms after `))` and `]]`;
+- in zsh `$=X`, `=(cmd)`, the `(e)` flag, and short forms after `))` and `]]`;
+- an ssh config file that the line writes before `ssh -F` reads it, and what a config pulls in with
+  `Include`;
 - a brace list that is a whole command (`{solana,balance}`), a process substitution inside `${…}`, and
   `env -vS`.
 

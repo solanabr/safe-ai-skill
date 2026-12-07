@@ -1387,11 +1387,17 @@ fn directories(cmd: &SimpleCommand, parsed: &Parsed, start: &Path) -> Option<Dir
     let before = parsed.commands.iter().enumerate().take(at);
     let mut moved = false;
     for (i, c) in before.filter(|(_, c)| matches!(c.program().as_str(), "cd" | "pushd" | "popd")) {
+        // Back to where the shell was before the line, which the line does not say.
+        let first = !moved;
         moved = true;
         dirs.skippable |= !parsed.ran_before(i, at);
         dirs.certain &= !c.indirect;
         let mut args = c.words.iter().skip(1);
         let to = args.find(|w| !w.text.starts_with('-') || w.text == "-");
+        let back = c.program() == "popd" || to.is_some_and(|to| to.text == "-");
+        if back && first {
+            return None;
+        }
         dirs.current = match to {
             // Back to where the line was.
             _ if c.program() == "popd" => dirs.visited.clone(),
@@ -1450,6 +1456,76 @@ fn without_dots(dir: &Path) -> PathBuf {
 /// Programs that print what they make of a file, unless told to edit it in place.
 const EDITORS: &[&str] = &["sed", "gsed", "perl", "ruby", "awk"];
 
+/// Programs that remove, move away or rewrite each file they name.
+const REPLACERS: &[&str] = &[
+    "mv", "rm", "unlink", "patch", "ed", "ex", "truncate", "sponge",
+];
+
+/// Whether a git command (`texts[0]` is `git`) gives the files it names another content: `checkout`,
+/// `restore`, `reset`, `switch`, `stash`, `apply`, `mv`, `rm`.
+fn restores_files(texts: &[&str]) -> bool {
+    let mut words = texts.iter().skip(1);
+    while let Some(word) = words.next() {
+        if !word.starts_with('-') {
+            return matches!(
+                *word,
+                "checkout" | "restore" | "reset" | "switch" | "stash" | "apply" | "mv" | "rm"
+            );
+        }
+        if super::gitguard::git_optarg(word) {
+            words.next();
+        }
+    }
+    false
+}
+
+/// Whether an in-place edit (`texts[0]` is the editor) can only leave a test cluster where it
+/// writes: its one substitution's replacement is the cluster's name and what stands around it
+/// (`s/localnet/devnet/`, `s/cluster = .*/cluster = "devnet"/`). What it does not touch is read from
+/// the file.
+fn leaves_test_cluster(texts: &[&str]) -> bool {
+    let Some(script) = texts.iter().skip(1).find_map(|w| {
+        let w = w.to_ascii_lowercase();
+        let delimiter = w.strip_prefix('s')?.chars().next()?;
+        (!delimiter.is_ascii_alphanumeric() && !matches!(delimiter, ' ' | '\\')).then_some(w)
+    }) else {
+        return false;
+    };
+    let delimiter = script.chars().nth(1).unwrap_or('/');
+    let parts: Vec<&str> = script[1 + delimiter.len_utf8()..]
+        .split(delimiter)
+        .collect();
+    let [_, replacement, flags] = parts.as_slice() else {
+        return false;
+    };
+    if !flags
+        .chars()
+        .all(|c| c == 'g' || c == 'i' || c.is_ascii_digit())
+    {
+        return false;
+    }
+    let backref = |t: &str| {
+        t.strip_prefix('\\')
+            .is_some_and(|d| d.len() == 1 && d.chars().all(|c| c.is_ascii_digit()))
+    };
+    let mut name = *replacement;
+    if name.get(..2).is_some_and(backref) {
+        name = name.get(2..).unwrap_or_default();
+    }
+    let end = name.len().saturating_sub(2);
+    if name.get(end..).is_some_and(backref) {
+        name = name.get(..end).unwrap_or_default();
+    }
+    if let Some(rest) = name.strip_prefix("cluster") {
+        name = rest
+            .trim_start()
+            .strip_prefix('=')
+            .map_or(name, str::trim_start);
+    }
+    let name = name.trim_matches(['"', '\'']);
+    matches!(name, "devnet" | "testnet" | "localnet")
+}
+
 /// The cluster the commands before `cmd` give `Anchor.toml`, and the program that does: the cluster
 /// of the file copied over it, mainnet when one that may edit it names mainnet, unknown when the line
 /// does not spell the new content out. `None` when none of them changes its cluster.
@@ -1458,7 +1534,20 @@ fn rewritten_toml(
     dirs: &[PathBuf],
     parsed: &Parsed,
 ) -> Option<(Network, String)> {
-    let is_toml = |w: &shell::Word| shell::base_name(&w.text) == "anchor.toml";
+    // The file a word names, also through a variable the line sets (`F=Anchor.toml; … $F`).
+    let given = shell::lists(parsed);
+    let lookup = |name: &str| {
+        given
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    };
+    let is_toml = |w: &shell::Word| {
+        let named = |text: &str| shell::base_name(text) == "anchor.toml";
+        named(&w.text)
+            || w.dynamic
+                && shell::expand_names(&w.text, &lookup).is_some_and(|v| v.iter().any(|t| named(t)))
+    };
     // Code in another language that names the file and mainnet.
     let makes_mainnet = |code: &str| {
         let code = code.to_ascii_lowercase();
@@ -1508,7 +1597,10 @@ fn rewritten_toml(
                     return None;
                 } else if words.any(|w| w.text.to_ascii_lowercase().contains("mainnet")) {
                     Network::Mainnet
-                } else if edits && c.words.iter().any(|w| w.dynamic) {
+                } else if (edits && !leaves_test_cluster(&texts))
+                    || (program == "git" && restores_files(&texts))
+                    || REPLACERS.contains(&program)
+                {
                     Network::Unknown
                 } else {
                     return None;

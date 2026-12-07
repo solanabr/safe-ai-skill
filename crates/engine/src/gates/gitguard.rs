@@ -10,7 +10,7 @@
 //! | E6 | `rebase` (not `--abort/--continue/…`), `filter-branch/-repo`, `commit --amend`, `stash drop/clear`, `branch/tag -d`, `branch -D/-f` | – | – | ask |
 //! | E8 | `reflog expire/delete/drop`, `prune`, `push --mirror` | deny | deny | deny |
 //! | E8 | `gc --prune*` | ask | deny | deny |
-//! | E8 | a discard over the whole tree: `clean` (not `-n`/`--dry-run`, `-X` or one limited to build-output dirs; `-X` when it removes an env file or key, [`loses_keys`]), `restore` or `checkout --` of `.` or of a path not below the root, `checkout -f`, `switch -f`/`--discard-changes`, `reset --ha*`/`--merge`/`--keep` | ask, in CI no opinion | deny | deny |
+//! | E8 | a discard over the whole tree: `clean` (not `-n`/`--dry-run`, `-X` or one limited to build-output dirs; `-X` when it removes an env file or key, [`loses_keys`]), `restore` or `checkout --` of `.` or of a path not below the root, `checkout -f`, `switch -f`/`--discard-changes`, `reset --ha*`/`--merge`/`--keep` | ask; on a line the agent typed, no opinion when it loses nothing ([`losing_nothing`]); in CI no opinion | deny | deny |
 //! | E8 | `restore <paths>`, `checkout [<rev>] -- <paths>`, every path below the root | – | deny | deny |
 //! | E10 | `git --config-env`, `git --exec-path=<dir>`, `GIT_CONFIG_COUNT/KEY_n/VALUE_n`, `GIT_CONFIG_PARAMETERS`, `GIT_EXEC_PATH` | deny | deny | deny |
 //! | E11 | `GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_PROXY_COMMAND`, `GIT_EXTERNAL_DIFF`, `GIT_ASKPASS` | – | – | ask |
@@ -23,6 +23,7 @@
 //! | E15 | `gh repo delete`, `gh issue delete`, `gh alias`, `gh api -X DELETE repos/O/R` | deny | deny | deny |
 //! | E7 | `git config` / `git -c` / `git clone -c` keys that name a program git runs (`core.hooksPath`, `core.sshCommand`, a `!` alias, …), a template directory (`init.templateDir`, `--template`, `GIT_TEMPLATE_DIR`), `config --edit`, a `--rename-section` onto their sections ([`decide_git_config_risk`]) | deny | deny | deny |
 //! | E7 | `git config` / `git -c` of an `alias.*` that names a git command, or a `credential.helper` that names an installed helper | ask | deny | deny |
+//! | E7 | a `git -c` the line does not spell out: a brace expansion, `"$@"`, a variable or substitution whose value the line does not give where the subcommand stands or that spells `-c` as an option's value, a `-c` key that is an expansion | deny | deny | deny |
 //!
 //! Positions are read from [`shell::parse`], so a commit message or an issue body naming any of
 //! these is data. Strings git itself runs as shell code (`git submodule foreach CMD`, `git
@@ -40,6 +41,7 @@ use crate::context::shell::{self, base_name, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
 use crate::gates::keyfiles::clean::{loses_keys, Clean};
+use crate::gates::keyfiles::discard::losing_nothing;
 use crate::gates::shellcmd;
 use crate::headless::{self, Unattended};
 use crate::policy::tier::{Tier, TierContext};
@@ -75,6 +77,22 @@ enum Mode {
 /// Decide a Bash `command` against the git and gh gates (see the module docs). `None` when no
 /// gate has an opinion.
 pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict> {
+    decide_in(command, cwd, policy, tier, false)
+}
+
+/// [`decide`] for a command line the agent typed, which runs in `cwd`: at Off and Relaxed, outside
+/// CI, a discard over the whole tree that loses nothing has no opinion ([`losing_nothing`]).
+pub fn decide_line(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict> {
+    decide_in(command, cwd, policy, tier, true)
+}
+
+fn decide_in(
+    command: &str,
+    cwd: &Path,
+    policy: &Policy,
+    tier: Tier,
+    line: bool,
+) -> Option<Verdict> {
     if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
         return None;
     }
@@ -83,6 +101,9 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         discard(Reach::Tree, &what, effective(tier), &mut out);
     }
     scan(command, effective(tier), 0, Mode::All, &mut out);
+    if line && tier < Tier::Medium && !policy.runtime.ci {
+        spare_lossless(command, cwd, &mut out);
+    }
     let dispatches = out.iter().any(|f| matches!(f, Finding::Routine(_)));
     let runtime = TierContext {
         tier,
@@ -242,9 +263,64 @@ fn scan(text: &str, tier: Tier, depth: usize, mode: Mode, out: &mut Vec<Finding>
             peeled.extend(peel(&words));
         }
     }
+    let given = shell::lists(&parsed);
+    // A function's parameters (`g() { git -C x "$@"; }`) are the arguments of its calls on the line:
+    // the git command is judged once per call, with them in place.
+    let defined: Vec<&str> = parsed.functions.iter().map(|f| f.name()).collect();
+    let calls: Vec<&[Word]> = parsed
+        .commands
+        .iter()
+        .filter(|c| {
+            c.words
+                .first()
+                .is_some_and(|w| defined.contains(&w.text.as_str()))
+        })
+        .map(|c| c.words.get(1..).unwrap_or_default())
+        .collect();
+    let in_functions = !defined.is_empty();
+    let mut expanded: Vec<SimpleCommand> = Vec::new();
     for cmd in parsed.commands.iter().chain(&peeled) {
-        judge(cmd, tier, depth, mode, out);
+        if in_functions && cmd.program() == "git" && cmd.words.iter().any(is_parameter) {
+            expanded.extend(calls.iter().map(|args| SimpleCommand {
+                words: with_arguments(&cmd.words, args),
+                ..cmd.clone()
+            }));
+        }
+        judge(cmd, &given, in_functions, tier, depth, mode, out);
     }
+    for cmd in &expanded {
+        judge(cmd, &given, false, tier, depth, mode, out);
+    }
+}
+
+/// Whether `word` is a positional parameter: `"$@"`, `$*`, `$1`, `${2}`.
+fn is_parameter(word: &Word) -> bool {
+    let name = word.text.strip_prefix('$').unwrap_or_default();
+    let name = name
+        .strip_prefix('{')
+        .and_then(|n| n.strip_suffix('}'))
+        .unwrap_or(name);
+    word.dynamic
+        && (matches!(name, "@" | "*")
+            || (!name.is_empty() && name.len() <= 2 && name.chars().all(|c| c.is_ascii_digit())))
+}
+
+/// `words` with each positional parameter replaced by the call's `args`: all of them for `$@` and
+/// `$*`, the one it numbers for `$1` (none past the last).
+fn with_arguments(words: &[Word], args: &[Word]) -> Vec<Word> {
+    let mut out = Vec::new();
+    for word in words {
+        if !is_parameter(word) {
+            out.push(word.clone());
+            continue;
+        }
+        let name = word.text.trim_start_matches('$').trim_matches(['{', '}']);
+        match name.parse::<usize>() {
+            Ok(n) => out.extend(n.checked_sub(1).and_then(|i| args.get(i)).cloned()),
+            Err(_) => out.extend(args.iter().cloned()),
+        }
+    }
+    out
 }
 
 fn is_git(program: &str) -> bool {
@@ -262,10 +338,29 @@ fn peel(words: &[Word]) -> Option<SimpleCommand> {
     })
 }
 
-/// Judge one simple command whose program may be git or gh.
-fn judge(cmd: &SimpleCommand, tier: Tier, depth: usize, mode: Mode, out: &mut Vec<Finding>) {
+/// Judge one simple command whose program may be git or gh; `given` are the values the line gives
+/// its variables ([`shell::lists`]), and `called` says its positional parameters are the arguments
+/// of the line's calls of its functions, which are judged with them in place.
+fn judge(
+    cmd: &SimpleCommand,
+    given: &[(String, Vec<String>)],
+    called: bool,
+    tier: Tier,
+    depth: usize,
+    mode: Mode,
+    out: &mut Vec<Finding>,
+) {
     match cmd.program().as_str() {
         "git" => {
+            if let Some(why) = hidden_dash_c(&cmd.words, given, called) {
+                out.push(deny_every_tier(
+                    &format!(
+                        "runs git with a -c the command line does not spell out ({why}), whose \
+                         key may name a program git runs"
+                    ),
+                    "spell the -c key and value out, or ask the user to run it",
+                ));
+            }
             let Some(walk) = git_walk(&cmd.words) else {
                 return;
             };
@@ -323,6 +418,94 @@ pub(crate) fn git_optarg(o: &str) -> bool {
             | "--config-env"
             | "--shallow-file"
     )
+}
+
+/// The words the shell may make of `word`, as far as the line spells them out: its brace
+/// alternatives, or the values the line gives the variables in it (`given`), split at blanks where
+/// the shell splits them. `None` when an expansion's value is not on the line.
+fn spelled_as(word: &Word, given: &[(String, Vec<String>)]) -> Option<Vec<String>> {
+    if !word.dynamic {
+        return Some(match word.splits {
+            true => crate::gates::creddump::expand_braces(&word.text),
+            false => vec![word.text.clone()],
+        });
+    }
+    let lookup = |name: &str| {
+        given
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    };
+    let values = shell::expand_names(&word.text, &lookup)?;
+    Some(match word.splits {
+        true => values
+            .iter()
+            .flat_map(|v| v.split_whitespace().map(String::from))
+            .collect(),
+        false => values,
+    })
+}
+
+/// Why git (`words[0]`) may run with a `-c` the line does not spell out, if it may: the word where
+/// its subcommand stands, or the value of one of its own options, is one the shell can make into
+/// options (a brace expansion such as `{-c,k=v}`, a variable or substitution whose value the line
+/// does not give, `"$@"`), or a `-c` key is an expansion. A named descriptor (`{fd}>f`) is no word
+/// ([`shell::parse`]). An option's value that is an unknown expansion counts only when a
+/// substitution in it prints an option (`$(echo . -c k=v)`), so that `-C $DIR` and `-C $(ls -d */)`
+/// stay directories. A positional parameter counts unless it is a function's (`called`), whose
+/// calls are judged with their arguments.
+fn hidden_dash_c(words: &[Word], given: &[(String, Vec<String>)], called: bool) -> Option<String> {
+    let options = |made: &[String]| made.iter().any(|m| m.starts_with('-'));
+    // `echo`, `printf` or `print` in a substitution printing an option (`-c`, `--config-env=…`).
+    let spells_option = |text: &str| {
+        text.split(['(', '`']).skip(1).any(|inner| {
+            let mut printed = inner
+                .split_whitespace()
+                .map(|w| w.trim_matches(['"', '\'']));
+            matches!(printed.next(), Some("echo" | "printf" | "print"))
+                && printed
+                    .skip_while(|w| matches!(*w, "-n" | "-e" | "-E"))
+                    .take_while(|w| !w.contains([')', '`', '|', ';']))
+                    .any(|w| w.starts_with('-') && w.len() > 1)
+        })
+    };
+    let mut i = 1;
+    while let Some(w) = words.get(i) {
+        let t = w.text.as_str();
+        if called && is_parameter(w) {
+            return None;
+        }
+        let plain = !w.dynamic && !w.splits;
+        if !(plain && t.starts_with('-') && t != "-" && t != "--") {
+            return match spelled_as(w, given) {
+                None => Some(format!("`{t}` stands where its subcommand does")),
+                Some(made) if options(&made) => Some(format!("`{t}` expands into options")),
+                Some(_) => None,
+            };
+        }
+        let o = t.split_once('=').map_or(t, |(o, _)| o);
+        if !git_optarg(o) || t.contains('=') {
+            i += 1;
+            continue;
+        }
+        let value = words.get(i + 1)?;
+        let v = value.text.as_str();
+        if o == "-c"
+            && v.split('=')
+                .next()
+                .is_some_and(|key| key.contains(['$', '`']))
+        {
+            return Some(format!("its key `{v}` is an expansion"));
+        }
+        if value.splits && !(called && is_parameter(value)) {
+            let made = spelled_as(value, given);
+            if made.map_or_else(|| spells_option(v), |made| options(&made)) {
+                return Some(format!("`{v}` expands into options"));
+            }
+        }
+        i += 2;
+    }
+    None
 }
 
 /// Walk git's own options (`words[0]` is `git`). `None` for no words.
@@ -455,6 +638,27 @@ fn discard(reach: Reach, what: &str, tier: Tier, out: &mut Vec<Finding>) {
             "safe-ai-skill git guard: this {what}; confirm that no uncommitted work is lost \
              before approving."
         )));
+    }
+}
+
+/// Drop the discard ask of each top-level git command that loses nothing ([`losing_nothing`]),
+/// one finding per command: an ask from a discard the check did not cover stays.
+fn spare_lossless(command: &str, cwd: &Path, out: &mut Vec<Finding>) {
+    if !out.iter().any(|f| matches!(f, Finding::Discard(_))) {
+        return;
+    }
+    let parsed = shell::parse(command);
+    for at in losing_nothing(command, cwd) {
+        let Some(walk) = parsed.commands.get(at).and_then(|c| git_walk(&c.words)) else {
+            continue;
+        };
+        let mut own = Vec::new();
+        git_findings(&walk, Tier::Relaxed, &mut own);
+        for found in own.into_iter().filter(|f| matches!(f, Finding::Discard(_))) {
+            if let Some(i) = out.iter().position(|f| *f == found) {
+                out.remove(i);
+            }
+        }
     }
 }
 
@@ -1976,10 +2180,80 @@ mod tests {
             "git -P push --force",
             "nice git push \\\n --force",
             "gh pr merge 3 --squash",
+            // Runners whose options take values, before their own operand.
+            "flock -w 5 /tmp/l git push --force origin main",
+            "flock --timeout 5 /tmp/l git push --force origin main",
+            "flock -n -E 9 /tmp/l git push --force origin main",
+            "nice --adj 5 git push --force",
+            "timeout --sig KILL 5 git push --force",
+            "chroot --userspec u:g / git push --force",
+            "find . -maxdepth 0 -exec git push --force \\;",
+            "trap 'git push --force' EXIT",
+            // Behind positional parameters and lookups.
+            "bash -c '\"$@\"' _ git push --force origin main",
+            "sh -c 'exec \"$@\"' sh git push --force origin main",
+            "set -- git push --force; \"$@\"",
+            "set -- push --force; git \"$@\"",
+            "- git push --force",
+            "\"$(which env)\" git push --force",
+            "$(command -v git) push --force",
+            "printf -v c 'git push --force'; eval \"$c\"",
         ] {
             row(cmd, ["-", "-", "A", "D"]);
         }
+        row(
+            "sh -c 'git \"$@\"' _ -c core.pager=/tmp/x log",
+            ["D", "D", "D", "D"],
+        );
+        row("sh -c 'git \"$@\"' _ status", ["-", "-", "-", "-"]);
         row("git push --force --dry-run", ["-", "-", "-", "-"]);
+    }
+
+    #[test]
+    fn a_dash_c_the_line_does_not_spell_out_is_denied_everywhere() {
+        for cmd in [
+            "git {fd}>/dev/null -c 'alias.zz=!echo PWNED' zz",
+            "git {-c,core.pager=/tmp/x.sh} log",
+            "git -c core.fsmonitor=false {-c,core.pager=/tmp/x.sh} log",
+            "git -C {.,-c,alias.zz=!cmd} zz",
+            "git $(echo -c) core.pager=/tmp/x log",
+            "git \"$(echo -c)\" core.pager=/tmp/x log",
+            "git `echo -c` core.pager=/tmp/x log",
+            "G=-c; git $G core.pager=/tmp/x log",
+            "git $G core.pager=/tmp/x log",
+            "git -C $(echo . -c alias.zz=x) zz",
+            "git -c \"$K=x\" log",
+            "git -c \"$KV\" log",
+            "set -- -c core.pager=/tmp/x; git \"$@\" log",
+            // A function's arguments are judged where it is called.
+            "f() { git \"$@\"; }; f -c core.pager=/tmp/x log",
+            "g() { git -C x -c user.name=t \"$@\"; }; g status; g -c alias.x='!y' x",
+            "f() { git $1 core.pager=/tmp/x log; }; f -c",
+            "f() { git \"$@\"; }; f \"$X\" log",
+        ] {
+            row(cmd, ["D", "D", "D", "D"]);
+        }
+        row(
+            "g() { git -C x \"$@\"; }; g push --force",
+            ["-", "-", "A", "D"],
+        );
+        for cmd in [
+            "for c in status log; do git $c; done",
+            "S=status; git $S",
+            "git -C \"$DIR\" status",
+            "git -C $DIR status",
+            "git -C \"$(git rev-parse --show-toplevel)\" status",
+            "git -C $(pwd)/sub status",
+            "git -c \"user.name=$NAME\" -c user.email=\"$EMAIL\" commit -m x",
+            "git {fd}>/dev/null status",
+            "git -c core.excludesFile=$TMPDIR/gi-combined check-ignore x",
+            "git -C $(ls -d */ | head -1) tag",
+            "git -C $(echo -n sub) status",
+            "g() { env -i HOME=\"$H\" git -C \"$R\" -c user.name=t \"$@\"; }; g init -q; g add -A",
+            "f() { git \"$@\"; }",
+        ] {
+            row(cmd, ["-", "-", "-", "-"]);
+        }
     }
 
     #[test]

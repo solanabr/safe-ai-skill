@@ -346,7 +346,7 @@ fn the_keypair_option_of_a_solana_tool_has_no_opinion_at_off_and_relaxed() {
     for (file, text) in [
         (
             ".config/solana/cli/config.yml",
-            format!("json_rpc_url: {url}\n"),
+            format!("json_rpc_url: {url}\nwebsocket_url: ''\nkeypair_path: k.json\n"),
         ),
         (
             ".config/mplx/config.json",

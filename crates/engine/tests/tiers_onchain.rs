@@ -923,7 +923,8 @@ fn e2e_a_transaction_for_any_cluster_asks() {
 #[test]
 fn e2e_a_config_file_written_on_the_same_line() {
     let w = World::new("onchain-file");
-    let devnet = "json_rpc_url: https://api.devnet.solana.com\n";
+    let devnet =
+        "json_rpc_url: https://api.devnet.solana.com\nwebsocket_url: ''\nkeypair_path: k.json\n";
     std::fs::write(w.proj.join("dev.yml"), devnet).unwrap();
     for cmd in [
         format!("spl-token burn {D} 1 -C dev.yml"),
@@ -1261,7 +1262,7 @@ fn e2e_class_u_cluster_sources() {
     // A `-C` file: its json_rpc_url; a missing one is unknown.
     std::fs::write(
         w.proj.join("dev.yml"),
-        "json_rpc_url: https://api.devnet.solana.com\n",
+        "json_rpc_url: https://api.devnet.solana.com\nwebsocket_url: ''\nkeypair_path: k.json\n",
     )
     .unwrap();
     assert_eq!(
