@@ -222,7 +222,7 @@ fn user_rules_keys_and_layout_survive() {
     let Outcome::Park { payload, .. } = parked else {
         panic!("lowering must park: {parked:?}")
     };
-    firewall::apply_confirmed(&e.data, &payload, None, 2_000).unwrap();
+    firewall::apply_confirmed(&e.data, &payload, None, true, 2_000).unwrap();
     assert_eq!(e.text(), original);
 }
 
@@ -255,7 +255,7 @@ fn lowering_is_parked_and_writes_nothing() {
     let Outcome::Park { payload, .. } = e.apply(Some(Tier::Relaxed), Tier::High) else {
         panic!()
     };
-    let done = firewall::apply_confirmed(&e.data, &payload, None, 3_000).unwrap();
+    let done = firewall::apply_confirmed(&e.data, &payload, None, true, 3_000).unwrap();
     assert!(done.contains("relaxed"), "{done}");
     let fresh = Env::new("lower-fresh");
     ok(fresh.apply(None, Tier::Relaxed));
@@ -337,7 +337,7 @@ fn sandbox_enabled_is_never_written_false() {
     let Outcome::Park { payload, .. } = e.apply(Some(Tier::Off), Tier::Relaxed) else {
         panic!()
     };
-    firewall::apply_confirmed(&e.data, &payload, None, 2_000).unwrap();
+    firewall::apply_confirmed(&e.data, &payload, None, true, 2_000).unwrap();
     assert!(!e.text().contains("false"), "{}", e.text());
     assert!(e.doc().at("sandbox").is_none());
 

@@ -67,7 +67,7 @@
 //! - the installed plugin, `…/plugins/cache/<marketplace>/safe-ai-skill/…`;
 //! - the live plugin's `hooks/hooks.json` (`$CLAUDE_PLUGIN_ROOT`);
 //! - the state files of a project `.safe-ai-skill/` dir. Its `policy.yaml` stays editable because
-//!   the repo overlay can only tighten.
+//!   the repo overlay can only tighten; a write or removal that takes its `solana: on` out asks.
 //!
 //! A checkout named like the plugin (`safe-ai-skill-fork`) is not protected state: a component
 //! of the project root (`$CLAUDE_PROJECT_DIR` or the session's working directory) never counts as
@@ -2963,6 +2963,8 @@ enum Guarded {
     CargoConfig,
     /// The user's `~/.ssh/config`, or a file in a folder it commonly includes.
     SshConfig,
+    /// A project's `.safe-ai-skill/policy.yaml`, which may turn the Solana rules on.
+    SolanaSwitch,
 }
 
 /// What a guarded file is, from its normalised (lowercase, `/`-separated, absolute) path.
@@ -2982,6 +2984,9 @@ fn classify(norm: &str, homes: &ConfigHomes) -> Option<Guarded> {
     }
     if parent == ".claude" && *name == "security.json" {
         return Some(Guarded::KitSecurity);
+    }
+    if parent == ".safe-ai-skill" && *name == "policy.yaml" {
+        return Some(Guarded::SolanaSwitch);
     }
     if parent == ".cargo" && matches!(*name, "config.toml" | "config") {
         return Some(Guarded::CargoConfig);
@@ -3851,6 +3856,9 @@ fn judge_content(
                 ))
             })
         }
+        Guarded::SolanaSwitch => (crate::policy::solana::on_in_text(before)
+            && !crate::policy::solana::on_in_text(after))
+        .then(|| Verdict::Ask(solana_off_reason(shown))),
         Guarded::GitConfig => {
             let had = git_risky(before);
             git_risky(after)
@@ -4448,6 +4456,15 @@ fn string_values<'a>(text: &'a str, key: &str) -> Vec<&'a str> {
         out.push(&rest[..end]);
     }
     out
+}
+
+/// Why a write that turns the Solana rules off in a project's `policy.yaml` asks.
+fn solana_off_reason(shown: &str) -> String {
+    format!(
+        "safe-ai-skill tamper tripwire: this turns the Solana rules off in `{shown}` (its `solana: on` \
+         goes), and with them the on-chain checks; turning protection down is the user's call, so ask \
+         them to make the change."
+    )
 }
 
 /// The kit tier a `security.json` text asks for: the highest of its tier fields, Relaxed (the
@@ -6733,6 +6750,7 @@ fn guarded_paths(cwd: &Path, homes: &ConfigHomes) -> Vec<PathBuf> {
             ".git/config",
             ".cargo/config.toml",
             ".cargo/config",
+            ".safe-ai-skill/policy.yaml",
         ] {
             out.push(root.join(rel));
         }
@@ -6954,6 +6972,11 @@ fn judge_bash(
                      file; ask the user to remove it themselves if that is wanted."
                 ))
             });
+        }
+        (Op::Delete, Guarded::SolanaSwitch) => {
+            let on =
+                |old| matches!(old, Old::Text(text) if crate::policy::solana::on_in_text(&text));
+            return on(read_old(Some(path))).then(|| Verdict::Ask(solana_off_reason(&shown)));
         }
         (Op::Delete, _) => return None,
         _ => {}
@@ -8853,6 +8876,40 @@ mod tests {
                 assert_eq!(bash(cmd), None, "{tier:?}: {cmd}");
             }
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn turning_the_solana_rules_off_in_a_project_policy_asks() {
+        let dir = std::env::temp_dir().join(format!("tw_unit_solana_{}", std::process::id()));
+        let file = dir.join(".safe-ai-skill/policy.yaml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let homes = ConfigHomes::default();
+        let write = |content: &str| {
+            let input =
+                serde_json::json!({ "file_path": file.to_string_lossy(), "content": content });
+            shape(&decide_file_content_at(
+                Some(&input),
+                &dir,
+                &homes,
+                Tier::Relaxed,
+            ))
+        };
+        let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+        std::fs::write(&file, "solana: on\nspend:\n  max_sol_per_tx: 1\n").unwrap();
+        assert_eq!(write("solana: off\n"), Some("ask"));
+        assert_eq!(write("spend:\n  max_sol_per_tx: 1\n"), Some("ask"));
+        assert_eq!(write("solana: on\nspend:\n  max_sol_per_tx: 0.5\n"), None);
+        assert_eq!(bash("rm .safe-ai-skill/policy.yaml"), Some("ask"));
+        assert_eq!(
+            bash("echo 'solana: off' > .safe-ai-skill/policy.yaml"),
+            Some("ask")
+        );
+        // Without the switch in it, the file stays the project's to change, and to remove.
+        std::fs::write(&file, "spend:\n  max_sol_per_tx: 1\n").unwrap();
+        assert_eq!(write("spend:\n  max_sol_per_tx: 2\n"), None);
+        assert_eq!(write("solana: on\n"), None);
+        assert_eq!(bash("rm .safe-ai-skill/policy.yaml"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

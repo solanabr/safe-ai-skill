@@ -368,11 +368,15 @@ fn warned(input: &Input<'_>, t: &Target, apply: &Apply<'_>, warnings: &[String])
     warnings.iter().filter_map(say).collect()
 }
 
-/// The files to watch: the kit's tier files, and the packs' files.
+/// The files to watch: the kit's tier files and the projects' policy files, either of which may turn
+/// the Solana rules on, and the packs' files.
 fn watch(t: &Target, dir: &Path, packs: Vec<PathBuf>) -> Vec<PathBuf> {
     roots(t, dir)
         .into_iter()
-        .map(|root| root.join(ptier::KIT_SECURITY))
+        .flat_map(|root| {
+            let overlay = root.join(".safe-ai-skill").join("policy.yaml");
+            [root.join(ptier::KIT_SECURITY), overlay]
+        })
         .chain(packs)
         .collect()
 }

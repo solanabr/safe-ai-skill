@@ -549,8 +549,17 @@ impl FileLock {
     /// `flock(LOCK_EX)` on `dir/name`, retried for [`LOCK_WAIT`]. The kernel drops the lock
     /// when the process exits, so a crash leaves no stale lock. Locks are taken in a fixed
     /// order (a specific lock such as `pending.lock`, then [`STATE_LOCK`]), never reentrantly.
-    #[cfg(unix)]
     pub(crate) fn acquire(dir: &Path, name: &str) -> Result<FileLock, EngineError> {
+        Self::acquire_within(dir, name, LOCK_WAIT)
+    }
+
+    /// [`FileLock::acquire`], retried for `wait`.
+    #[cfg(unix)]
+    pub(crate) fn acquire_within(
+        dir: &Path,
+        name: &str,
+        wait: std::time::Duration,
+    ) -> Result<FileLock, EngineError> {
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
         let file = std::fs::OpenOptions::new()
@@ -565,7 +574,7 @@ impl FileLock {
         if !file.metadata()?.is_file() {
             return Err(Error::Other(format!("{name} is not a regular file")));
         }
-        let deadline = std::time::Instant::now() + LOCK_WAIT;
+        let deadline = std::time::Instant::now() + wait;
         loop {
             // SAFETY: the fd is open for the lifetime of `file`.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -581,9 +590,13 @@ impl FileLock {
     /// An `O_EXCL` lock file, removed on drop; one older than [`STALE_LOCK_AGE`] is taken as
     /// stale and broken with [`break_stale`] (rename aside, then remove).
     #[cfg(not(unix))]
-    pub(crate) fn acquire(dir: &Path, name: &str) -> Result<FileLock, EngineError> {
+    pub(crate) fn acquire_within(
+        dir: &Path,
+        name: &str,
+        wait: std::time::Duration,
+    ) -> Result<FileLock, EngineError> {
         let path = dir.join(name);
-        let deadline = std::time::Instant::now() + LOCK_WAIT;
+        let deadline = std::time::Instant::now() + wait;
         loop {
             match open_new_private(&path) {
                 Ok(_) => return Ok(FileLock { path }),

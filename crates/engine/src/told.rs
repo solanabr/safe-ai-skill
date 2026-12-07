@@ -47,6 +47,10 @@ struct Message {
     /// Whether some session was told.
     #[serde(default)]
     seen: bool,
+    /// For what was kept out: what the next session to begin is told when none of these saw it
+    /// ([`end`]). The change stays in its file, so that session starts with it.
+    #[serde(default)]
+    after: Option<String>,
 }
 
 impl Message {
@@ -74,6 +78,35 @@ pub fn leave(
     text: &str,
     now: u64,
 ) {
+    put(dir, sessions, (about, file), (text, None), now);
+}
+
+/// Leave `text` on a change of the settings file `file` that is kept out of `sessions`, and `after`, what
+/// the next session to begin where one of them began is told when none of them saw it.
+pub fn leave_kept_out(
+    dir: &DataDir,
+    sessions: &[String],
+    file: &Path,
+    (text, after): (&str, &str),
+    now: u64,
+) {
+    put(
+        dir,
+        sessions,
+        (About::KeptOut, file),
+        (text, Some(after)),
+        now,
+    );
+}
+
+fn put(
+    dir: &DataDir,
+    sessions: &[String],
+    (about, file): (About, &Path),
+    (text, after): (&str, Option<&str>),
+    now: u64,
+) {
+    let after = after.map(str::to_string);
     let nothing = sessions.is_empty() || text.is_empty();
     if nothing || !dir.trusted || statefile::create_dir_private(&dir.path).is_err() {
         return;
@@ -91,6 +124,7 @@ pub fn leave(
             Some(same) => {
                 same.at = now;
                 same.seen = false;
+                same.after = after;
                 for session in sessions {
                     if !same.is_for(session) {
                         same.sessions.push(session.clone());
@@ -105,6 +139,7 @@ pub fn leave(
                 sessions: sessions.to_vec(),
                 later: None,
                 seen: false,
+                after,
             }),
         }
         let extra = messages.len().saturating_sub(MAX_MESSAGES);
@@ -143,6 +178,7 @@ pub fn leave_later(
                 sessions: Vec::new(),
                 later,
                 seen: false,
+                after: None,
             }),
         }
         let extra = messages.len().saturating_sub(MAX_MESSAGES);
@@ -194,14 +230,28 @@ pub fn adopt(dir: &DataDir, session: &str, before: Option<&str>, start: Option<&
 }
 
 /// `session`, which was started in `start`, is over for good. What was undone is still of interest to
-/// the next one there, unless the user has seen it in another session.
+/// the next one there, unless the user has seen it in another session. So is a change kept out of it
+/// that nobody saw: it stays in its file, and the next session starts with it ([`leave_kept_out`]).
 pub fn end(dir: &DataDir, session: &str, start: &Path, now: u64) {
     if waits(dir, |m| m.is_for(session)) {
+        let start = start.to_string_lossy().into_owned();
         change(dir, now, |messages| {
             for message in messages.iter_mut().filter(|m| m.is_for(session)) {
                 message.drop_session(session);
-                if message.about == About::Undone && !message.seen {
-                    message.later = Some(start.to_string_lossy().into_owned());
+                if message.seen {
+                    continue;
+                }
+                match message.about {
+                    About::Undone => message.later = Some(start.clone()),
+                    // Told as news: what a later change lets in no longer takes it back.
+                    About::KeptOut if message.sessions.is_empty() => {
+                        if let Some(after) = message.after.take() {
+                            message.about = About::News;
+                            message.text = after;
+                            message.later = Some(start.clone());
+                        }
+                    }
+                    _ => {}
                 }
             }
         });
@@ -355,17 +405,35 @@ mod tests {
         assert_eq!(take(&dir, "a", 3), None);
         assert_eq!(take(&dir, "new", 3).as_deref(), Some("undone\nkept out"));
         assert_eq!(begins("newer", p), None);
-        // Over for good: what was kept out is in with the next start, what was undone is not. The same
-        // again is something new to see.
+        // Over for good: what was kept out is in with the next start, and what was undone is not; both
+        // are told there, what was kept out in its words for later. The same again is something new to
+        // see.
         for _ in 0..2 {
             leave(&dir, &both[..1], undone(), "undone", 4);
-            leave(&dir, &both[..1], kept_out(), "kept out", 4);
+            leave_kept_out(
+                &dir,
+                &both[..1],
+                FILE.as_ref(),
+                ("kept out", "kept out then"),
+                4,
+            );
             end(&dir, "a", p, 5);
             assert_eq!(begins("new", q), None);
             assert_eq!(take(&dir, "new", 6), None, "it did not begin");
-            assert_eq!(begins("new", p).as_deref(), Some("undone"));
+            let told = begins("new", p);
+            assert_eq!(told.as_deref(), Some("undone\nkept out then"));
             assert_eq!(begins("newer", p), None);
         }
+        // Without words for later, or seen, or still for another session that goes on, it is not.
+        leave(&dir, &both[..1], kept_out(), "kept out", 7);
+        end(&dir, "a", p, 7);
+        assert_eq!(begins("new", p), None);
+        leave_kept_out(&dir, &both, FILE.as_ref(), ("kept out", "kept out then"), 7);
+        end(&dir, "a", p, 7);
+        assert_eq!(begins("new", p), None, "b goes on with it");
+        assert_eq!(take(&dir, "b", 7).as_deref(), Some("kept out"));
+        end(&dir, "b", p, 7);
+        assert_eq!(begins("new", p), None, "b saw it");
         // The user saw it in another session, before that end or after it.
         for first in ["b", "a"] {
             leave(&dir, &both, undone(), "undone", 8);
