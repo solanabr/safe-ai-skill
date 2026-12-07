@@ -692,7 +692,12 @@ fn nested_claude_launches_get_the_plain_forms_verdict() {
             "cd /tmp\nclaude -p hi",
             "~/.local/share/claude/versions/2.1.286 -p hi",
         ] {
-            assert_eq!(at(cmd, tier), plain, "{tier}: {cmd}");
+            // The system guard refuses starting a launchd job, whatever it runs.
+            let want = match cmd.starts_with("launchctl ") {
+                true => [deny.clone(), plain[1].clone()],
+                false => plain.clone(),
+            };
+            assert_eq!(at(cmd, tier), want, "{tier}: {cmd}");
         }
         for cmd in [
             "claude --dangerously-skip-permissions",

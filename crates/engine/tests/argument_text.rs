@@ -201,7 +201,7 @@ fn a_path_with_blanks_is_still_one() {
     let w = World::new("at-blank");
     for tier in tiers() {
         // A project env file: the raw-read row.
-        let project = if tier == Tier::High { "deny" } else { "" };
+        let project = if tier >= Tier::Medium { "deny" } else { "" };
         for command in [
             "cat \"My App/.env\"",
             "vim \"My App/.env\"",

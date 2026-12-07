@@ -1,18 +1,19 @@
-//! Container volume cleanup: deleting a volume deletes the data in it (a local database, a
-//! ledger), with no undo.
+//! Container cleanup: deleting a volume deletes the data in it (a local database, a ledger), with
+//! no undo, and removing a container or an image removes what was made in it.
 //!
 //! | What | Off | Relaxed | Medium | High |
 //! |---|---|---|---|---|
 //! | Named volumes of every project: `volume prune --all`, `volume rm` of every name `volume ls` prints, `podman system prune --volumes`, `podman volume prune`, `podman system reset` | deny | deny | deny | deny |
-//! | One project's or named volumes: `compose down -v`/`--volumes`, `compose rm -v`, `volume rm <names>`, names a listing is filtered to; anonymous volumes: `volume prune`, `system prune --volumes` | n/o | n/o | ask | deny |
-//! | No volumes: `system prune` without `--volumes`, `container`/`image`/`builder`/`network prune`, `rm`, `rmi` | n/o | n/o | n/o | n/o |
+//! | One project's or named volumes: `compose down -v`/`--volumes`, `compose rm -v`, `volume rm <names>`, names a listing is filtered to; anonymous volumes: `volume prune`, `system prune --volumes` | n/o | n/o | deny | deny |
+//! | Containers and images: `rm`, `rmi`, `container rm`/`prune`, `image rm`/`prune`, `system prune` without `--volumes` | n/o | n/o | deny | deny |
+//! | `builder prune`, `network prune`, `compose down` without `-v` | n/o | n/o | n/o | n/o |
 //!
 //! `docker volume prune` and `docker system prune --volumes` remove anonymous volumes only, since
 //! Docker 23 and in nerdctl; a container made them without a name, so no later one mounts them.
 //! `--all` adds the named ones no container uses, the data of every other project's stopped
 //! stack. Podman's `system prune --volumes` removes those too, and so does `volume prune` before
 //! Podman 6. The runtime's own prompt is skipped by `-f`, which an agent always passes. Below
-//! Medium a CI run may do it ([`headless`]): a job cleans its runner this way.
+//! Medium a CI run may do it ([`headless::ci_waives`]): a job cleans its runner this way.
 //!
 //! Covers `docker`, `podman`, `nerdctl` and `finch`, their `compose` subcommand, and
 //! `docker-compose` and `podman-compose`, behind global options and wrappers. Positions come
@@ -24,7 +25,7 @@ use std::path::Path;
 use crate::context::shell::{self, Parsed, SimpleCommand, Step, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
-use crate::headless::{self, Unattended};
+use crate::headless;
 use crate::policy::tier::{Tier, TierContext};
 use crate::policy::Policy;
 
@@ -84,6 +85,8 @@ enum Removal {
     MachineWide(String),
     /// One project's or named volumes, or anonymous ones.
     Targeted(String),
+    /// Containers or images, no volume.
+    Containers(String),
 }
 
 /// Decide a Bash `command` (see the module docs); `None` when it removes no volume.
@@ -204,24 +207,22 @@ fn verdict(removal: &Removal, runtime: &TierContext) -> Option<Verdict> {
                  remove one project's volumes instead, or ask the user to run it."
             );
             // A CI job cleans its runner.
-            let waived = || {
-                headless::verdict(runtime, Unattended::Routine, reason.clone())
-                    == Verdict::NoOpinion
-            };
-            if runtime.ci && tier <= Tier::Relaxed && waived() {
+            if headless::ci_waives(runtime, reason.clone()) {
                 return None;
             }
             Some(Verdict::Deny(reason))
         }
-        (Removal::Targeted(_), Tier::Off | Tier::Relaxed) => None,
-        (Removal::Targeted(what), Tier::Medium) => Some(Verdict::Ask(format!(
+        (Removal::Targeted(_) | Removal::Containers(_), Tier::Off | Tier::Relaxed) => None,
+        (Removal::Targeted(what), Tier::Medium | Tier::High) => Some(Verdict::Deny(format!(
             "safe-ai-skill volume guard: `{what}` deletes container volumes and the data in \
-             them, with no undo; approve it if that data can go."
+             them, which tier {} leaves to the user; if the user wants it, they run it \
+             themselves.",
+            tier.label()
         ))),
-        (Removal::Targeted(what), Tier::High) => Some(Verdict::Deny(format!(
-            "safe-ai-skill volume guard: `{what}` deletes container volumes and the data in \
-             them, which tier high leaves to the user; if the user wants it, they run it \
-             themselves."
+        (Removal::Containers(what), Tier::Medium | Tier::High) => Some(Verdict::Deny(format!(
+            "safe-ai-skill volume guard: `{what}` removes containers or images, which tier {} \
+             leaves to the user; if the user wants it, they run it themselves.",
+            tier.label()
         ))),
     }
 }
@@ -229,7 +230,7 @@ fn verdict(removal: &Removal, runtime: &TierContext) -> Option<Verdict> {
 /// Whether `command` may remove volumes at all (lowercase needles).
 fn may_concern(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
-    ["prune", "volume", "down", "reset", " rm"]
+    ["prune", "volume", "down", "reset", "rm", "remove"]
         .iter()
         .any(|n| lower.contains(n))
 }
@@ -294,6 +295,19 @@ fn removal(parsed: &Parsed, at: usize) -> Option<Removal> {
     let label = |parts: &[&str]| format!("{program} {}", parts.join(" "));
     match sub {
         "compose" => compose(after(pos[0]), &format!("{program} compose")),
+        "rm" | "rmi" => Some(Removal::Containers(label(&[sub]))),
+        "container" | "image" => {
+            let args = after(pos[0]);
+            match positionals(args, &["--filter"])
+                .first()
+                .map(|w| w.text.as_str())
+            {
+                Some(verb @ ("rm" | "remove" | "prune")) => {
+                    Some(Removal::Containers(label(&[sub, verb])))
+                }
+                _ => None,
+            }
+        }
         "system" => {
             let args = after(pos[0]);
             match positionals(args, &[]).first().map(|w| w.text.as_str()) {
@@ -308,6 +322,7 @@ fn removal(parsed: &Parsed, at: usize) -> Option<Removal> {
                 Some("reset") if program == "podman" => {
                     Some(Removal::MachineWide(label(&["system", "reset"])))
                 }
+                Some("prune") => Some(Removal::Containers(label(&["system", "prune"]))),
                 _ => None,
             }
         }
@@ -429,8 +444,20 @@ mod tests {
         ] {
             assert!(matches!(kind(some), Some(Removal::Targeted(_))), "{some}");
         }
-        for none in [
+        for containers in [
             "docker system prune -af",
+            "docker rm -f web",
+            "docker rmi app",
+            "docker container prune -f",
+            "docker image rm app",
+        ] {
+            assert!(
+                matches!(kind(containers), Some(Removal::Containers(_))),
+                "{containers}"
+            );
+        }
+        for none in [
+            "docker builder prune -af",
             "docker compose down",
             "docker volume create a",
             "docker volume ls",
@@ -466,7 +493,9 @@ mod tests {
                 .collect()
         };
         assert_eq!(labels(&wide, false, false), ["D", "D", "D", "D"]);
-        assert_eq!(labels(&one, false, false), ["-", "-", "A", "D"]);
+        assert_eq!(labels(&one, false, false), ["-", "-", "D", "D"]);
+        let removal = Removal::Containers("docker rm web".into());
+        assert_eq!(labels(&removal, false, false), ["-", "-", "D", "D"]);
         // A CI job cleans its runner.
         assert_eq!(labels(&wide, true, false), ["D", "D", "D", "D"]);
         assert_eq!(labels(&wide, true, true), ["-", "-", "D", "D"]);

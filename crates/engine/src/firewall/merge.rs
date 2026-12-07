@@ -295,10 +295,9 @@ mod tests {
         )
         .unwrap();
         let m = run(&doc, Tier::High, &Owned::default());
-        assert_eq!(
-            m.doc.at("permissions.deny").unwrap().strings(),
-            ["Read(./secret)", "Bash(bash -c *)"]
-        );
+        let mut deny = vec!["Read(./secret)", "Bash(bash -c *)"];
+        deny.extend(crate::firewall::rules::HIGH_DENY_EDITS);
+        assert_eq!(m.doc.at("permissions.deny").unwrap().strings(), deny);
         assert_eq!(
             m.doc.at("permissions.allow").unwrap().strings(),
             ["Bash(ls)"]

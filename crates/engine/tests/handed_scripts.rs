@@ -10,9 +10,10 @@ use common::{BashWorld, Tier};
 
 const TO: &str = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
 
-/// Commands with the decision each has when it is typed.
+/// Commands with the decision each has when it is typed at Relaxed, which refuses a SOL transfer
+/// on mainnet ([`refused_at_relaxed`]).
 const PLAIN: &[(&str, &str)] = &[
-    ("solana transfer TO 5 -um", "ask"),
+    ("solana transfer TO 5 -um", "deny"),
     ("spl-token burn TO 1 -um", "deny"),
     ("cat ~/.ssh/id_rsa", "deny"),
     ("gh repo delete o/r --yes", "deny"),
@@ -50,10 +51,16 @@ fn same_as_plain(tag: &str, forms: &[&str]) {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
-/// Judges each command at Relaxed, with `TO` for an address.
+/// Judges each command at Relaxed, with `TO` for an address. Where an ask is wanted, a SOL
+/// transfer on mainnet that the line plainly runs is refused instead.
 fn expect(tag: &str, want: &str, commands: &[&str]) {
     let commands: Vec<String> = commands.iter().map(|c| c.replace("TO", TO)).collect();
-    world(tag).expect(Tier::Relaxed, want, &commands);
+    world(tag).expect_or_sol(Tier::Relaxed, want, &commands);
+}
+
+#[test]
+fn refused_at_relaxed() {
+    assert_eq!(common::mainnet_sol(Tier::Relaxed), PLAIN[0].1);
 }
 
 #[test]
@@ -71,8 +78,6 @@ fn a_command_is_judged_however_its_shell_or_its_starter_is_written() {
             "/usr/bin/env -S bash -c 'CMD'",
             "env -S 'A=1 CMD'",
             "env -S 'nice -n' 5 CMD",
-            "sudo -s <<'EOF'\nCMD\nEOF",
-            "echo 'CMD' | sudo -i",
             "gtime -v CMD",
             "perl -e 'alarm shift; exec @ARGV' 30 CMD",
             "perl -e 'alarm(shift); exec(@ARGV) or die' 30 CMD",
@@ -96,11 +101,20 @@ fn a_command_is_judged_however_its_shell_or_its_starter_is_written() {
         "ask",
         &["cat > x.sh <<'EOF'\nsolana transfer TO 5 -um\nEOF\nbash -euo pipefail x.sh"],
     );
+    // `sudo` is refused at every tier, whatever it runs.
+    expect(
+        "options-sudo",
+        "deny",
+        &[
+            "sudo -s",
+            "sudo -s <<'EOF'\nnpm test\nEOF",
+            "echo 'npm test' | sudo -i",
+        ],
+    );
     expect(
         "options-silent",
         "",
         &[
-            "sudo -s",
             "perl -e 'print \"@ARGV\"' solana transfer TO 5 -um",
             "perl -ne 'print if /solana/' x.txt",
             "$SHELL --version",

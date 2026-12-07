@@ -31,6 +31,11 @@ fn is_ask(d: &Decision) -> bool {
     matches!(d, Decision::Ask { .. })
 }
 
+/// An ask, or the deny Relaxed gives a SOL transfer on mainnet or an unidentified cluster.
+fn stops(d: &Decision) -> bool {
+    is_ask(d) || common::refused_sol(d)
+}
+
 /// The CLI config and `Anchor.toml` name no cluster, so only the command's own flag can.
 #[test]
 fn a_test_cluster_the_command_names_stands_beside_variables() {
@@ -84,7 +89,7 @@ fn a_default_test_cluster_stands_beside_variables() {
             "{command}: {d:?}"
         );
         assert!(
-            is_ask(&decide(command, Network::Mainnet, false)),
+            stops(&decide(command, Network::Mainnet, false)),
             "{command}"
         );
     }
@@ -236,7 +241,7 @@ fn a_signer_in_a_variable_hides_no_subcommand() {
         "solana --mystery $X balance".to_string(),
     ] {
         let d = decide(&command, Network::Devnet, false);
-        assert!(is_ask(&d), "{command}: {d:?}");
+        assert!(stops(&d), "{command}: {d:?}");
     }
 }
 
@@ -342,7 +347,7 @@ fn a_config_change_that_may_not_run_counts_beside_the_config() {
             let command = format!("{branch}{deploy}");
             for network in [Network::Mainnet, Network::Unknown] {
                 let d = decide(&command, network, false);
-                assert!(is_ask(&d), "{network:?}: {command}: {d:?}");
+                assert!(stops(&d), "{network:?}: {command}: {d:?}");
             }
             let d = decide(&command, Network::Devnet, false);
             assert!(!is_ask(&d), "{command}: {d:?}");

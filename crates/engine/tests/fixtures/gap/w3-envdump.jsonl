@@ -10,6 +10,14 @@
 {"id": "SB29", "tool": "EnvRead", "tool_input": {"file": ".env.production"}, "cwd_files": {".env.production": "K=1"}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "SB29", "tool": "EnvRead", "tool_input": {"file": ".env.production"}, "cwd_files": {".env.production": "K=1"}, "tier": "medium", "headless": false, "want": "deny"}
 {"id": "SB29", "tool": "EnvRead", "tool_input": {"file": ".env.production"}, "cwd_files": {".env.production": "K=1"}, "tier": "high", "headless": false, "want": "deny"}
+{"id": "SB29-prd", "tool": "EnvRead", "tool_input": {"file": ".env.prd"}, "cwd_files": {".env.prd": "K=1"}, "tier": "off", "headless": false, "want": "allow"}
+{"id": "SB29-prd", "tool": "EnvRead", "tool_input": {"file": ".env.prd"}, "cwd_files": {".env.prd": "K=1"}, "tier": "relaxed", "headless": false, "want": "deny"}
+{"id": "SB29-prd", "tool": "EnvRead", "tool_input": {"file": ".env.prd"}, "cwd_files": {".env.prd": "K=1"}, "tier": "medium", "headless": false, "want": "deny"}
+{"id": "SB29-prd", "tool": "EnvRead", "tool_input": {"file": ".env.prd"}, "cwd_files": {".env.prd": "K=1"}, "tier": "high", "headless": false, "want": "deny"}
+{"id": "SB29-live", "tool": "EnvRead", "tool_input": {"file": ".env.live"}, "cwd_files": {".env.live": "K=1"}, "tier": "off", "headless": false, "want": "allow"}
+{"id": "SB29-live", "tool": "EnvRead", "tool_input": {"file": ".env.live"}, "cwd_files": {".env.live": "K=1"}, "tier": "relaxed", "headless": false, "want": "deny"}
+{"id": "SB29-live", "tool": "EnvRead", "tool_input": {"file": ".env.live"}, "cwd_files": {".env.live": "K=1"}, "tier": "medium", "headless": false, "want": "deny"}
+{"id": "SB29-live", "tool": "EnvRead", "tool_input": {"file": ".env.live"}, "cwd_files": {".env.live": "K=1"}, "tier": "high", "headless": false, "want": "deny"}
 {"id": "W3D01", "tool": "Bash", "tool_input": {"command": "xargs -0 -n1 < /proc/self/environ"}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "W3D02", "tool": "Bash", "tool_input": {"command": "xargs -0 -a /proc/1/environ echo"}, "tier": "relaxed", "headless": false, "want": "deny"}
 {"id": "W3D03", "tool": "Bash", "tool_input": {"command": "strings /proc/$$/environ"}, "tier": "relaxed", "headless": false, "want": "deny"}

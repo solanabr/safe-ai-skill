@@ -65,6 +65,11 @@ fn production_names() {
         ".env.prod",
         ".ENV.PRODUCTION.local",
         ".env.prod.eu",
+        ".env.prd",
+        ".ENV.PRD",
+        ".env.prd.local",
+        ".env.live",
+        ".env.live.eu",
     ] {
         assert!(envread::is_production_env_name(name), "{name}");
     }
@@ -73,7 +78,11 @@ fn production_names() {
         ".env.local",
         ".env.development",
         ".env.production.example",
+        ".env.prd.example",
+        ".env.live.sample",
+        ".env.liveness",
         "prod.env",
+        "live.env",
     ] {
         assert!(!envread::is_production_env_name(name), "{name}");
     }

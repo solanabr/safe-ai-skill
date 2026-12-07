@@ -29,6 +29,7 @@ pub mod secrets;
 pub mod shellcmd;
 pub mod skill;
 pub mod sshdir;
+pub mod system;
 pub mod tamper;
 pub(crate) mod targets;
 pub mod volumes;

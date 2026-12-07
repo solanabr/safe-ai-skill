@@ -221,10 +221,9 @@ fn user_rules_keys_and_layout_survive() {
     assert!(text.starts_with("{\n    \"model\": \"opus\""), "{text}");
     let d = e.doc();
     assert_eq!(strings(&d, "permissions.allow"), ["Bash(ls *)"]);
-    assert_eq!(
-        strings(&d, "permissions.deny"),
-        ["Read(./private/**)", "Bash(bash -c *)"]
-    );
+    let mut deny = vec!["Read(./private/**)", "Bash(bash -c *)"];
+    deny.extend(safe_ai_skill::firewall::rules::HIGH_DENY_EDITS);
+    assert_eq!(strings(&d, "permissions.deny"), deny);
     assert_eq!(strings(&d, "sandbox.filesystem.denyRead")[0], "~/mine");
     assert!(d.get("hooks").is_some());
 

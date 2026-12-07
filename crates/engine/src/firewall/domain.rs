@@ -3,7 +3,7 @@
 //! The generic block ([`super::rules`]) names no domain's paths or tools. A domain's carve-outs
 //! (Solana's toolchain caches, `surfpool` and `anchor test` outside the sandbox, write
 //! protection for the default wallet, the RPC hosts closed inside) come from the `sandbox.list` section of a domain pack, in
-//! the pack format 1.0 grammar (the shared-list grammar: `#` comments, `[section]` headers, one
+//! the pack format 1.1 grammar (the shared-list grammar: `#` comments, `[section]` headers, one
 //! whitespace-separated record per line):
 //! - the embedded `builtin-solana` pack ([`BUILTIN`]), the baseline;
 //! - project packs at `<root>/.safe-ai-skill/packs/<id>/` ([`PACKS_DIR`]): a `MANIFEST` and the
@@ -13,9 +13,9 @@
 //! as the baseline goes ([`accept`]):
 //! - its deny entries (`deny-read`, `deny-write`, `deny-domains`) apply, since they only tighten,
 //!   and the baseline's deny entries stay;
-//! - a carve-out (`exclude-commands`, `exclude-commands-at-relaxed`, `allow-write`, `allow-read`,
-//!   `allow-domains`) applies only when the baseline has the same entry, of one with a tier at that or
-//!   a lower one. Any other is held, with a note;
+//! - a carve-out (`exclude-commands`, `exclude-commands-at-relaxed`, `exclude-commands-at-medium`,
+//!   `allow-write`, `allow-read`, `allow-domains`) applies only when the baseline has the same entry, of
+//!   one with a tier at that or a lower one. Any other is held, with a note;
 //! - once a valid project pack carries a `sandbox.list`, a baseline carve-out it leaves out is
 //!   dropped, which tightens.
 //!
@@ -41,8 +41,8 @@ pub const MANIFEST_FILE: &str = "MANIFEST";
 /// The sandbox section's file.
 pub const SANDBOX_FILE: &str = "sandbox.list";
 
-/// The pack format this reader supports.
-const FORMAT: (u64, u64) = (1, 0);
+/// The pack format this reader supports. 1.1 adds `[exclude-commands-at-medium]`.
+const FORMAT: (u64, u64) = (1, 1);
 
 /// Most project packs read; the rest are ignored with a note.
 const MAX_PACKS: usize = 16;
@@ -118,6 +118,7 @@ const FORBIDDEN_PROGRAMS: &[&str] = &[
 enum Section {
     ExcludeCommands,
     ExcludeAtRelaxed,
+    ExcludeAtMedium,
     AllowDomains,
     AllowWrite,
     AllowRead,
@@ -132,6 +133,7 @@ impl Section {
         match header {
             "exclude-commands" => Some(Section::ExcludeCommands),
             "exclude-commands-at-relaxed" => Some(Section::ExcludeAtRelaxed),
+            "exclude-commands-at-medium" => Some(Section::ExcludeAtMedium),
             "allow-domains" => Some(Section::AllowDomains),
             "allow-write" => Some(Section::AllowWrite),
             "allow-read" => Some(Section::AllowRead),
@@ -151,6 +153,8 @@ pub struct SandboxData {
     pub exclude_commands: Vec<(Tier, String)>,
     /// More of them, at Relaxed alone.
     pub exclude_at_relaxed: Vec<String>,
+    /// More of them, at Medium alone: what signs with the wallet that Medium closes inside.
+    pub exclude_at_medium: Vec<String>,
     /// `sandbox.network.allowedDomains` at Relaxed: hosts a command reaches without a question.
     pub allow_domains: Vec<String>,
     /// `sandbox.filesystem.allowWrite` paths.
@@ -222,6 +226,7 @@ impl SandboxData {
     fn len(&self) -> usize {
         self.exclude_commands.len()
             + self.exclude_at_relaxed.len()
+            + self.exclude_at_medium.len()
             + self.allow_domains.len()
             + self.allow_write.len()
             + self.allow_read.len()
@@ -239,6 +244,9 @@ impl SandboxData {
         }
         for e in &other.exclude_at_relaxed {
             push_unique(&mut out.exclude_at_relaxed, e);
+        }
+        for e in &other.exclude_at_medium {
+            push_unique(&mut out.exclude_at_medium, e);
         }
         for e in &other.allow_domains {
             push_unique(&mut out.allow_domains, e);
@@ -342,6 +350,11 @@ pub fn parse(text: &str) -> Result<SandboxData, LineError> {
             push_unique(&mut data.exclude_at_relaxed, &line.to_string());
             continue;
         }
+        if sec == Section::ExcludeAtMedium {
+            check_command(line).map_err(|kind| LineError { line: n, kind })?;
+            push_unique(&mut data.exclude_at_medium, &line.to_string());
+            continue;
+        }
         if sec == Section::DenyReadAtRelaxed {
             check_deny_path(line).map_err(|kind| LineError { line: n, kind })?;
             push_unique(&mut data.deny_read_at_relaxed, &line.to_string());
@@ -370,6 +383,7 @@ pub fn parse(text: &str) -> Result<SandboxData, LineError> {
             | Section::AllowDomains
             | Section::DenyDomains
             | Section::ExcludeAtRelaxed
+            | Section::ExcludeAtMedium
             | Section::DenyReadAtRelaxed => {}
         }
     }
@@ -587,6 +601,13 @@ pub fn accept(baseline: &SandboxData, packs: &[PackData]) -> (SandboxData, Vec<S
         for e in &pack.data.exclude_at_relaxed {
             if baseline.exclude_at_relaxed.contains(e) {
                 push_unique(&mut out.exclude_at_relaxed, e);
+            } else {
+                held += 1;
+            }
+        }
+        for e in &pack.data.exclude_at_medium {
+            if baseline.exclude_at_medium.contains(e) {
+                push_unique(&mut out.exclude_at_medium, e);
             } else {
                 held += 1;
             }
@@ -878,9 +899,10 @@ mod tests {
             assert!(at(&off.deny_read, tier).contains(&wallet), "{tier:?}");
             assert!(at(&off.deny_write, tier).contains(&wallet), "{tier:?}");
         }
-        // On, it stays readable from Medium, where sandboxed commands sign with it.
-        assert!(!at(&builtin().deny_read, Tier::Medium).contains(&wallet));
+        // On, it is closed too: what signs with it runs outside up to Medium.
+        assert!(at(&builtin().deny_read, Tier::Medium).contains(&wallet));
         assert!(off.exclude_commands.is_empty() && off.exclude_at_relaxed.is_empty());
+        assert!(off.exclude_at_medium.is_empty());
         assert!(off.allow_write.is_empty() && off.allow_read.is_empty());
     }
 
@@ -902,9 +924,50 @@ mod tests {
                 "~/.local/share/solana/install",
             ]
         );
-        assert!(b.deny_read_at(Tier::High).is_empty());
-        // At Relaxed `solana`, `spl-token` and the deploys of `anchor` sign outside the sandbox.
+        // At Relaxed and Medium `solana`, `spl-token` and the deploys of `anchor` sign outside the
+        // sandbox: the wallet is closed inside, and from Medium every keypair file beside it, not
+        // the CLI's config.
         assert_eq!(b.deny_read_at_relaxed, ["~/.config/solana/id.json"]);
+        assert!(b.deny_read_at(Tier::Relaxed).is_empty());
+        let keypairs = ["~/.config/solana/*.json", "~/.config/solana/id.json"];
+        assert_eq!(b.deny_read_at(Tier::Medium), keypairs);
+        assert_eq!(b.deny_read_at(Tier::High), keypairs);
+        let idl = [
+            "anchor idl close*",
+            "anchor idl erase-authority*",
+            "anchor idl init*",
+            "anchor idl set-authority*",
+            "anchor idl set-buffer*",
+            "anchor idl upgrade*",
+            "anchor idl write-buffer*",
+        ];
+        let mut signers = vec!["anchor deploy*"];
+        signers.extend(idl);
+        signers.extend(["anchor upgrade*", "solana *", "spl-token *"]);
+        assert_eq!(b.exclude_at_medium, signers);
+        for signer in &b.exclude_at_medium {
+            assert!(b.exclude_at_relaxed.contains(signer), "{signer}");
+        }
+        // Not what compiles (build scripts would run outside with the wallet readable) nor the
+        // project's own migration script.
+        let out = |command: &str| {
+            let lists = [&b.exclude_at_relaxed, &b.exclude_at_medium];
+            lists
+                .iter()
+                .flat_map(|l| l.iter())
+                .any(|p| match p.strip_suffix('*') {
+                    Some(start) => command.starts_with(start),
+                    None => command == p,
+                })
+        };
+        for kept in [
+            "anchor idl build",
+            "anchor idl build -o x.json",
+            "anchor migrate",
+        ] {
+            assert!(!out(kept), "{kept}");
+        }
+        assert!(out("anchor idl init -f target/idl/p.json P"));
         assert!(b.exclude_commands_at(Tier::Off).is_empty());
         assert!(b.allow_domains.is_empty());
         // Mainnet's RPC hosts are closed at every tier; the test clusters' are open at Relaxed.
@@ -941,6 +1004,25 @@ mod tests {
     }
 
     /// A pack may close more to reads at Relaxed alone, as at every tier.
+    #[test]
+    fn commands_let_out_at_medium_alone_are_checked_and_confirmed_like_the_others() {
+        let data = parse("[exclude-commands-at-medium]\nsolana *\n").unwrap();
+        assert_eq!(data.exclude_at_medium, ["solana *"]);
+        assert!(data.exclude_commands_at(Tier::High).is_empty());
+        for bad in ["bash -c *", "*", "env solana *"] {
+            let text = format!("[exclude-commands-at-medium]\n{bad}\n");
+            assert!(parse(&text).is_err(), "{bad}");
+        }
+        // A pack's entry applies only where the baseline has it.
+        let pack = PackData {
+            id: "kit".to_string(),
+            data: parse("[exclude-commands-at-medium]\nsolana *\nmytool *\n").unwrap(),
+        };
+        let (out, notes) = accept(builtin(), &[pack]);
+        assert_eq!(out.exclude_at_medium, ["solana *"]);
+        assert_eq!(notes.len(), 1);
+    }
+
     #[test]
     fn a_read_closed_at_relaxed_alone_is_a_deny() {
         let read = |paths: &str| parse(&format!("[deny-read-at-relaxed]\n{paths}"));
@@ -1233,7 +1315,9 @@ mod tests {
         assert!(parse_manifest("solana", "format 2.0\npack solana 1.0.0\n")
             .unwrap_err()
             .contains("newer"));
-        assert!(parse_manifest("solana", "format 1.1\npack solana 1.0.0\n").is_err());
+        // 1.1 adds a section; a later minor version is newer than this engine.
+        assert!(parse_manifest("solana", "format 1.1\npack solana 1.0.0\n").is_ok());
+        assert!(parse_manifest("solana", "format 1.2\npack solana 1.0.0\n").is_err());
         assert!(parse_manifest("solana", "format 1.0\npack other 1.0.0\n").is_err());
         assert!(parse_manifest(
             "solana",

@@ -36,7 +36,7 @@ const UNREACHED: &str = "error sending request for url (";
 
 /// Whether `output` (in lowercase) shows a request that didn't reach one of the RPC hosts the Solana data closes
 /// inside. A host it leaves open, such as a local validator, may be down instead. The commands that print it run
-/// inside from Medium on, where every one of them is closed.
+/// inside at High, where every one of them is closed, and at Medium when a line does not leave the sandbox whole.
 pub(super) fn names_a_closed_host(output: &str) -> bool {
     let closed = domain::builtin().deny_domains_at(Tier::High);
     output.match_indices(UNREACHED).any(|(at, _)| {

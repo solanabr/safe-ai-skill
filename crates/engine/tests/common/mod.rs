@@ -20,6 +20,22 @@ pub use safe_ai_skill::policy::tier::{EnvRead, Tier};
 /// The env var that turns the Solana rules on ([`Invocation::solana`]).
 pub const SOLANA_ENV: &str = safe_ai_skill::policy::solana::ENV;
 
+/// The label a `solana transfer` on mainnet or an unidentified cluster gets at `tier` where it
+/// would otherwise ask: `deny` at the tiers that refuse it
+/// (`gates::bash::MAINNET_SOL_TRANSFER_REFUSED_AT`), else `ask`.
+pub fn mainnet_sol(tier: Tier) -> &'static str {
+    match safe_ai_skill::gates::bash::MAINNET_SOL_TRANSFER_REFUSED_AT.contains(&tier) {
+        true => "deny",
+        false => "ask",
+    }
+}
+
+/// Whether `d` is the deny of a SOL transfer on mainnet or an unidentified cluster at a tier that
+/// refuses one ([`mainnet_sol`]).
+pub fn refused_sol(d: &safe_ai_skill::io::Decision) -> bool {
+    matches!(d, safe_ai_skill::io::Decision::Deny { reason } if reason.starts_with("SOL transfer on "))
+}
+
 /// Whether these tests (and the binary under test) were built with `--features test-hooks`,
 /// which honours the trusted-data-dir and sandbox overrides [`Invocation`] sets.
 pub const TEST_HOOKS: bool = cfg!(feature = "test-hooks");
@@ -601,6 +617,41 @@ impl BashWorld {
             .find(|d| decisions.iter().any(|got| got == d))
             .unwrap_or_default()
             .to_string()
+    }
+
+    /// Whether a Bash hook denies `command` at `tier` as a SOL transfer on mainnet or an
+    /// unidentified cluster ([`mainnet_sol`]).
+    pub fn refuses_sol(&self, tier: Tier, command: &str) -> bool {
+        let input = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": self.proj.path(),
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+        });
+        ["gate-bash", "gate-bash-secrets"].iter().any(|sub| {
+            let run = Invocation::new(&[sub])
+                .plugin_data(self.data.path())
+                .home(self.home.path())
+                .tier(tier)
+                .stdin(input.to_string())
+                .run();
+            decision_label(&run) == "deny" && run.stdout.contains("SOL transfer on ")
+        })
+    }
+
+    /// [`BashWorld::expect`], where a wanted `ask` may be the deny of a SOL transfer on mainnet or an
+    /// unidentified cluster ([`BashWorld::refuses_sol`]): the line runs one the gate can read.
+    pub fn expect_or_sol<S: AsRef<str>>(&self, tier: Tier, want: &str, commands: &[S]) {
+        let wrong: Vec<String> = commands
+            .iter()
+            .map(AsRef::as_ref)
+            .filter_map(|command| {
+                let got = self.verdict(tier, command);
+                let refused = want == "ask" && got == "deny" && self.refuses_sol(tier, command);
+                (got != want && !refused).then(|| format!("want {want:?}, got {got:?}: {command}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 
     /// Fails with every command whose decision at `tier` is not `want`.

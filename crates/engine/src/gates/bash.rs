@@ -12,14 +12,17 @@
 //!
 //! - **Class U** (the shared list's `irreversible net` rows, [`lists::irreversible`]): denied
 //!   with the command echoed on mainnet and any cluster not positively identified (Unknown), a
-//!   hard-guard ask on identified localnet/devnet/testnet; at every tier, never granted.
+//!   hard-guard ask on identified localnet/devnet/testnet below High and a deny there at High;
+//!   never granted.
 //! - **Class C** (transfers, deploys, authority changes, withdraws): on mainnet
 //!   or Unknown an ask below High (a grantable one unless it is an authority change, an
-//!   account close or an unbudgetable amount) and a deny at High. `Allow` comes only from a
-//!   within-cap SOL transfer on a positively identified devnet/testnet/localnet, and only when
-//!   every command is a direct solana-family command; deploys there get no opinion. An
-//!   `spl-token transfer` amount is in tokens: never budgeted or granted as SOL, no
-//!   opinion on identified devnet/testnet/localnet, a hard-guard ask anywhere else.
+//!   account close or an unbudgetable amount) and a deny at High; a SOL transfer there is a deny
+//!   at [`MAINNET_SOL_TRANSFER_REFUSED_AT`]. `Allow` comes only from a within-cap SOL transfer
+//!   on a positively identified devnet/testnet/localnet below High, and only when every command
+//!   is a direct solana-family command; deploys there get no opinion below High. At High every
+//!   such write on a test cluster asks. An `spl-token transfer` amount is in tokens: never
+//!   budgeted or granted as SOL, no opinion on identified devnet/testnet/localnet below High, a
+//!   hard-guard ask anywhere else.
 //! - A command naming a solana-family program that cannot be parsed, runs code the command
 //!   line does not spell out, or runs an expansion as its program asks as a hard guard, and
 //!   is denied at High.
@@ -633,7 +636,7 @@ fn family_decision(
         false => settled_network(cmd, &argv, &cluster, ctx, parsed),
     };
     if let Some(row) = irreversible.filter(|_| !closes_only_buffers(&program, &argv)) {
-        let (decision, meta) = class_u(&row, &cluster, command, ctx);
+        let (decision, meta) = class_u(&row, &cluster, command, ctx, tier);
         if tier <= Tier::Relaxed && made_again_for_free(&row, &argv, settled) {
             // No allow in the same line vouches for it.
             *unvetted = true;
@@ -667,7 +670,7 @@ fn family_decision(
         } else {
             is_test_cluster(settled)
                 && (hands_over_or_cleans_up(&program, &argv, &meta)
-                    || sets_existing_signer(&program, &argv, ctx, parsed))
+                    || switches_signer(&program, &argv, ctx, parsed))
         };
     let decision = if free {
         // No allow in the same line vouches for it.
@@ -704,6 +707,8 @@ fn family_decision(
         return unreadable_at((decision, meta), tier);
     }
     let decision = class_c_at(decision, &meta, &cluster, command, ctx, tier);
+    let refused = refuses_sol_transfer(&program, &argv, &cluster, tier);
+    let decision = test_cluster_write_at(decision, &program, &argv, &meta, &cluster, ctx, tier);
     let decision = match decision {
         // A headless run cannot say which cluster it meant: naming a test one is the way out.
         Decision::Ask { reason }
@@ -723,6 +728,8 @@ fn family_decision(
     // An escape covers only SOL the spend caps can check.
     let moved = sol_move(&program, &argv, &meta);
     let class = match class {
+        // No escape lifts a refused SOL transfer.
+        _ if refused => Headless::Hard,
         Headless::May(Unattended::Confirm(_)) | Headless::OnlyAs(Unattended::Confirm(_), _)
             if policy.runtime.headless
                 && !spend::escape_fits_caps(moved, &ctx.plugin_data, policy) =>
@@ -731,7 +738,14 @@ fn family_decision(
         }
         class => class,
     };
-    unattended(decision, meta, class, moved, policy, unvetted)
+    let (decision, meta) = unattended(decision, meta, class, moved, policy, unvetted);
+    match refused {
+        true => (
+            refused_sol_transfer(decision, &cluster, command, ctx, tier),
+            meta,
+        ),
+        false => (decision, meta),
+    }
 }
 
 /// The hard ask for a call that would move SOL more than once under an escape.
@@ -1077,7 +1091,7 @@ fn dynamic_decision(
             source: Source::Expansion,
         },
     };
-    let class_u = class_u(&row, &cluster, command, ctx);
+    let class_u = class_u(&row, &cluster, command, ctx, tier);
     Some(if severity(&expansion.0) > severity(&class_u.0) {
         expansion
     } else {
@@ -1994,10 +2008,16 @@ fn cluster_label(network: Network) -> &'static str {
     }
 }
 
-/// The Class U decision for `row` on `cluster`: a hard-guard ask on positively
-/// identified localnet/devnet, a deny everywhere else. Never granted: the meta is a hard
-/// guard, and the deny echoes `command` for the user to run themselves.
-fn class_u(row: &str, cluster: &Cluster, command: &str, ctx: &Context) -> (Decision, GateMeta) {
+/// The Class U decision for `row` on `cluster`: a hard-guard ask on a positively identified
+/// localnet, devnet or testnet below High, a deny everywhere else. Never granted: the meta is a
+/// hard guard, and the deny echoes `command` for the user to run themselves.
+fn class_u(
+    row: &str,
+    cluster: &Cluster,
+    command: &str,
+    ctx: &Context,
+    tier: Tier,
+) -> (Decision, GateMeta) {
     let scope = if ["authority", "authorize"].iter().any(|w| row.contains(w)) {
         Scope::Authority
     } else if ["deploy", "upgrade", "write-buffer", "finalize", "--final"]
@@ -2013,6 +2033,17 @@ fn class_u(row: &str, cluster: &Cluster, command: &str, ctx: &Context) -> (Decis
     let net = cluster_label(cluster.network);
     let source = cluster.source.describe(ctx);
     let decision = match cluster.network {
+        Network::Localnet | Network::Devnet | Network::Testnet if tier == Tier::High => {
+            Decision::Deny {
+                reason: format!(
+                    "Irreversible on-chain action `{row}` on {net} (cluster from {source}): it \
+                     destroys the capability even for its owner, and tier high refuses that on \
+                     a test cluster too. Run it yourself outside the agent if you intend it: \
+                     `{}`",
+                    echo(command)
+                ),
+            }
+        }
         Network::Localnet | Network::Devnet | Network::Testnet => Decision::Ask {
             reason: format!(
                 "Irreversible on-chain action `{row}` on {net} (cluster from {source}): it \
@@ -2060,6 +2091,88 @@ fn class_c_at(
             ),
         },
         other => other,
+    }
+}
+
+/// The tiers that refuse a `solana transfer` (or `pay`) on mainnet or an unidentified cluster,
+/// whatever its amount, grant or escape (`CONFIRM_MAINNET`). Off asks there instead, with the caps,
+/// grants and the escape; High denies every Class C action there anyway ([`class_c_at`]).
+pub const MAINNET_SOL_TRANSFER_REFUSED_AT: &[Tier] = &[Tier::Relaxed, Tier::Medium, Tier::High];
+
+/// Whether [`MAINNET_SOL_TRANSFER_REFUSED_AT`] refuses this command: a SOL transfer on mainnet or
+/// an unidentified cluster, which may be mainnet (a private RPC's URL names none), at those tiers.
+fn refuses_sol_transfer(program: &str, argv: &Argv, cluster: &Cluster, tier: Tier) -> bool {
+    let transfer = program == "solana" && matches!(verb(argv, 0).as_str(), "transfer" | "pay");
+    let risky = matches!(cluster.network, Network::Mainnet | Network::Unknown);
+    transfer && risky && MAINNET_SOL_TRANSFER_REFUSED_AT.contains(&tier)
+}
+
+/// The deny of a transfer [`refuses_sol_transfer`] refuses, whatever ask, grant or escape it had
+/// (a deny it already had keeps its reason).
+fn refused_sol_transfer(
+    decision: Decision,
+    cluster: &Cluster,
+    command: &str,
+    ctx: &Context,
+    tier: Tier,
+) -> Decision {
+    match decision {
+        deny @ Decision::Deny { .. } => deny,
+        Decision::Ask { .. } | Decision::Allow | Decision::Defer => {
+            let test_cluster = match cluster.network {
+                Network::Unknown => {
+                    " If it is a test cluster, name it on the command, for example with \
+                     `--url devnet`."
+                }
+                _ => "",
+            };
+            Decision::Deny {
+                reason: format!(
+                    "SOL transfer on {} (cluster from {}): refused at tier {}. Run it yourself \
+                     outside the agent if you intend it: `{}`.{test_cluster}",
+                    cluster_label(cluster.network),
+                    cluster.source.describe(ctx),
+                    tier.label(),
+                    echo(command)
+                ),
+            }
+        }
+    }
+}
+
+/// At High, an on-chain write on a positively identified localnet, devnet or testnet asks: a
+/// deploy, upgrade or buffer write, a transfer, an authority change or a close. Below High these
+/// keep their cluster rules (no opinion for a deploy, an allow within the caps).
+fn test_cluster_write_at(
+    decision: Decision,
+    program: &str,
+    argv: &Argv,
+    meta: &GateMeta,
+    cluster: &Cluster,
+    ctx: &Context,
+    tier: Tier,
+) -> Decision {
+    let write = matches!(
+        meta.scope,
+        Scope::Transfer | Scope::Deploy | Scope::Authority | Scope::Destructive
+    );
+    let quiet = matches!(decision, Decision::Allow | Decision::Defer);
+    if tier != Tier::High || !write || !quiet || !is_test_cluster(cluster.network) {
+        return decision;
+    }
+    let what = [verb(argv, 0), verb(argv, 1)];
+    let what = match what[0].as_str() {
+        "program" | "program-v4" | "idl" | "legacy-idl" => what.join(" "),
+        _ => what[0].clone(),
+    };
+    Decision::Ask {
+        reason: format!(
+            "On-chain write `{program} {}` on {} (cluster from {}): at tier high every on-chain \
+             write asks, on a test cluster too — approve to proceed",
+            what.trim_end(),
+            cluster_label(cluster.network),
+            cluster.source.describe(ctx)
+        ),
     }
 }
 
@@ -2123,8 +2236,9 @@ fn classify_solana(argv: &Argv, ctx: &Context, policy: &Policy) -> (Decision, Ga
             Ok(action) if action == "get" => readonly("solana"),
             // Pointing the CLI at a positively identified localnet/devnet/testnet changes no
             // state on any cluster, and each later command is judged by the cluster it resolves
-            // to. A mainnet or unidentified URL, a new default signer, and a file that is no
-            // Solana config still ask.
+            // to. A mainnet or unidentified URL, a new default signer (no opinion at Off and
+            // Relaxed on a test cluster, [`switches_signer`]), and a file that is no Solana
+            // config still ask.
             Ok(action)
                 if action == "set"
                     && !argv.has_flag("--keypair")
@@ -2639,15 +2753,20 @@ fn is_test_cluster(network: Network) -> bool {
     )
 }
 
-/// Whether the command is a `solana config set` to a signer file that exists: a switch between
-/// wallets, after which each command is judged on the cluster it resolves to. A relative path is
-/// the session directory's, so a `cd` before it on the line says nothing about it.
-fn sets_existing_signer(program: &str, argv: &Argv, ctx: &Context, parsed: &Parsed) -> bool {
+/// Whether the command is a `solana config set` to a signer file: a switch between wallets, after
+/// which each command is judged on the cluster it resolves to (decision 23). The file need not
+/// exist yet (a later command then fails); it is spelled out (no other expansion, no glob), no
+/// directory, and no other signer source (`usb://…`, `prompt://`, `stdin`, `ASK`). A relative path
+/// is the session directory's, so a `cd` before it on the line leaves it unread.
+fn switches_signer(program: &str, argv: &Argv, ctx: &Context, parsed: &Parsed) -> bool {
     let at = |idx: usize, is: fn(&str) -> bool| matches!(word(argv, idx), Word::At(w) if is(&w));
     let base = (!parsed.cwd_changed).then_some(ctx.project_dir.as_path());
-    let exists = |file: &Option<&str>| {
-        file.and_then(|file| context::named_file(file, base))
-            .is_some_and(crate::localfs::is_file)
+    let file = |value: &Option<&str>| {
+        value.is_some_and(|value| {
+            !value.contains(':')
+                && !matches!(value, "ASK" | "stdin")
+                && context::named_file(value, base).is_some_and(|path| !path.is_dir())
+        })
     };
     let signers = argv.flag_values("--keypair");
     program == "solana"
@@ -2655,7 +2774,7 @@ fn sets_existing_signer(program: &str, argv: &Argv, ctx: &Context, parsed: &Pars
         && at(1, |action| action == "set")
         && writes_a_config(argv)
         && !signers.is_empty()
-        && signers.iter().all(exists)
+        && signers.iter().all(file)
 }
 
 /// Whether the file a `solana config set` writes is a Solana config: the default one, or a
@@ -3105,10 +3224,17 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_transfer_under_cap_still_asks() {
+    fn mainnet_transfer_under_cap_still_asks_where_it_is_not_refused() {
         let ctx = ctx_with(Network::Mainnet, "mainnet_xfer");
-        let (d, _) = decide(&format!("solana transfer {DEST} 0.1"), &ctx, &policy());
-        assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
+        let at = |tier: Tier| {
+            let mut p = policy();
+            p.runtime.tier = tier;
+            decide(&format!("solana transfer {DEST} 0.1"), &ctx, &p).0
+        };
+        assert!(matches!(at(Tier::Off), Decision::Ask { .. }));
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            assert!(matches!(at(tier), Decision::Deny { .. }), "{tier:?}");
+        }
     }
 
     #[test]
@@ -3251,11 +3377,13 @@ mod tests {
             p.runtime.tier = tier;
             decide(&format!("spl-token close {DEST}"), &ctx, &p)
         };
-        for tier in [Tier::Medium, Tier::High] {
-            let (d, meta) = at(tier);
-            assert!(matches!(d, Decision::Ask { .. }), "{tier:?}: {d:?}");
-            assert!(meta.hard_guard, "{tier:?}");
-        }
+        let (d, meta) = at(Tier::Medium);
+        assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
+        assert!(meta.hard_guard);
+        // High refuses it on a test cluster too.
+        let (d, meta) = at(Tier::High);
+        assert!(matches!(d, Decision::Deny { .. }), "{d:?}");
+        assert!(meta.hard_guard);
         for tier in [Tier::Off, Tier::Relaxed] {
             assert_eq!(at(tier).0, Decision::Defer, "{tier:?}");
         }
@@ -3440,12 +3568,17 @@ mod tests {
     }
 
     #[test]
-    fn class_u_at_high_is_still_an_ask_on_devnet() {
+    fn class_u_at_high_is_a_deny_on_devnet_too() {
         let ctx = ctx_with(Network::Devnet, "u_high");
         let mut p = policy();
         p.runtime.tier = Tier::High;
         let (d, meta) = decide("spl-token close-mint M", &ctx, &p);
-        assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
+        assert!(matches!(d, Decision::Deny { .. }), "{d:?}");
+        assert!(d.reason().contains("tier high"), "{d:?}");
+        assert!(d.reason().contains("spl-token close-mint M"), "{d:?}");
         assert!(meta.hard_guard);
+        p.runtime.tier = Tier::Medium;
+        let (d, _) = decide("spl-token close-mint M", &ctx, &p);
+        assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
     }
 }

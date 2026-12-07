@@ -1,5 +1,6 @@
-//! Project env files by tier (solana-ai-kit's model, #7, #16): raw reads (Read, Grep, Bash
-//! readers, varlock printers) open at Off, Relaxed and Medium and denied at High; the user's
+//! Project env files by tier (solana-ai-kit's model, #7, #16, stricter at Medium): raw reads
+//! (Read, Grep, Bash readers, varlock printers) open at Off and Relaxed and denied from Medium; the
+//! user's
 //! `env_read: deny` denies them at every tier; other env files (`.envrc`, `*.env`, files
 //! outside the project) stay denied; writes (Write/Edit/MultiEdit, agent `env set|unset`, Bash
 //! writes) denied at Medium only; an env read in a command line that reaches the network denied
@@ -33,8 +34,8 @@ fn tiers() -> Vec<Tier> {
 const HELIUS: &str = "hk7Qw2Lp9Xz4Rt6Yb1Nc8Vd3Fg5Hj0Ks";
 const DB_URL: &str = "postgres://app:pw_5f4e3d2c1b0a9988@db.internal:5432/app";
 
-/// The project raw-read row: open below High.
-const READ_ROW: [&str; 4] = ["", "", "", "deny"];
+/// The project raw-read row: open at Off and Relaxed, denied from Medium.
+const READ_ROW: [&str; 4] = ["", "", "deny", "deny"];
 /// The project write row: denied at Medium only.
 const WRITE_ROW: [&str; 4] = ["", "", "deny", ""];
 /// A command that both reads and writes a project env file: the stricter of the two rows.
@@ -385,7 +386,7 @@ fn headless_changes_nothing_for_env_reads() {
     let p = Proj::new();
     for (tier, want) in [
         (Tier::Relaxed, ""),
-        (Tier::Medium, ""),
+        (Tier::Medium, "deny"),
         (Tier::High, "deny"),
     ] {
         let run = Invocation::new(&["gate-read"])
@@ -477,8 +478,8 @@ fn env_reads_that_reach_the_network_deny_at_every_tier() {
         ] {
             let run = p.bash(Setup::at(tier), cmd);
             assert_eq!(decision_label(&run), "deny", "{cmd} at {}", tier.label());
-            // At High the read alone denies first.
-            if tier != Tier::High {
+            // From Medium the read alone denies first.
+            if tier < Tier::Medium {
                 assert!(reason(&run).contains("network"), "{cmd}: {}", reason(&run));
             }
         }
@@ -784,8 +785,14 @@ fn reading_code_is_not_a_write_at_medium() {
         "python3 -c \"print('w', open('.env').read())\"",
         "python3 -c \"import json;print(json.dumps({'a':1}));print(open('.env').read())\"",
     ] {
+        // From Medium it is denied as a read, not as a write.
         let run = p.bash(Setup::at(Tier::Medium), cmd);
-        assert_eq!(decision_label(&run), "", "{cmd}: {}", run.stdout);
+        assert_eq!(decision_label(&run), "deny", "{cmd}: {}", run.stdout);
+        assert!(
+            run.stdout.contains("denies raw reads of project env files"),
+            "{cmd}: {}",
+            run.stdout
+        );
     }
 }
 
@@ -1281,8 +1288,8 @@ fn a_permitted_env_read_response_is_never_rewritten() {
     let env = p.project.join(".env");
     for tier in tiers() {
         let run = env_read_post(&p, Setup::at(tier), &env);
-        if tier == Tier::High {
-            assert_scrubbed(&run, "high");
+        if cell(READ_ROW, tier) == "deny" {
+            assert_scrubbed(&run, tier.label());
         } else {
             assert!(run.stdout.trim().is_empty(), "{tier:?}: {}", run.stdout);
         }
@@ -1354,7 +1361,10 @@ fn a_permitted_env_read_still_gets_pattern_redaction() {
         &format!("HELIUS_KEY={HELIUS}\n{wallet}\nMNEMONIC=\"{words}\"\n"),
     );
     let env = p.project.join(".env");
-    for tier in tiers().into_iter().filter(|t| *t != Tier::High) {
+    for tier in tiers()
+        .into_iter()
+        .filter(|t| cell(READ_ROW, *t).is_empty())
+    {
         let out = updated(&env_read_post(&p, Setup::at(tier), &env));
         let content = out["file"]["content"].as_str().unwrap();
         assert!(
@@ -1392,9 +1402,8 @@ fn apply_edit(file: &Path, old: &str, new: &str) {
     std::fs::write(file, text.replacen(old, new, 1)).unwrap();
 }
 
-/// The Read → Edit round trip at `tier` (Off, Relaxed or Medium): the read reaches the model
-/// value-unscrubbed, so nothing the model writes back clobbers a real value. At Medium the
-/// writes themselves are denied, so the file is untouched.
+/// The Read → Edit round trip at `tier` (Off or Relaxed, where the read is open): the read reaches
+/// the model value-unscrubbed, so nothing the model writes back clobbers a real value.
 fn read_then_edit_keeps_the_real_values(tier: Tier) {
     let p = Proj::new();
     let wallet = format!("WALLET_SECRET={}", bs58_secret());
@@ -1483,9 +1492,19 @@ fn read_then_edit_keeps_the_real_values_at_relaxed() {
     read_then_edit_keeps_the_real_values(Tier::Relaxed);
 }
 
+/// At Medium the read itself is denied, and so is the write.
 #[test]
-fn read_then_edit_keeps_the_real_values_at_medium() {
-    read_then_edit_keeps_the_real_values(Tier::Medium);
+fn medium_denies_the_read_and_the_edit() {
+    let p = Proj::new();
+    let setup = Setup::at(Tier::Medium);
+    assert_eq!(decision_label(&p.read(setup, ".env")), "deny");
+    let env = p.project.join(".env");
+    let run = p.tamper(
+        setup,
+        "Edit",
+        json!({ "file_path": env, "old_string": "CLUSTER", "new_string": "CLUSTER2" }),
+    );
+    assert_eq!(decision_label(&run), "deny");
 }
 
 #[test]
@@ -1546,7 +1565,10 @@ fn a_permitted_grep_glob_keeps_the_key_material_exclusion() {
             json!({ "pattern": "1", "path": p.project.path(), "glob": "{.env,*-keypair.json}" }),
         )
     };
-    for tier in tiers().into_iter().filter(|t| *t != Tier::High) {
+    for tier in tiers()
+        .into_iter()
+        .filter(|t| cell(READ_ROW, *t).is_empty())
+    {
         let run = grep(tier);
         let glob = run.json()["hookSpecificOutput"]["updatedInput"]["glob"]
             .as_str()
