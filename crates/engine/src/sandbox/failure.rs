@@ -27,6 +27,9 @@ pub enum Kind {
     Toolchain,
     /// A Solana RPC host that the Solana data closes inside.
     Cluster,
+    /// The files Claude Code protects in the project (`.claude/settings.json`, `.mcp.json` and the like),
+    /// which git can't replace inside when it changes branches or applies changes.
+    Protected,
     /// Something else outside.
     Other,
 }
@@ -57,6 +60,8 @@ impl Kind {
             Kind::Signing => &["failed to sign", "failed to write commit object"],
             Kind::Toolchain => solana::STOPPED,
             Kind::Cluster => &[],
+            // git goes on, and may end with 0.
+            Kind::Protected => &[UNLINKED],
             Kind::Other => &["browsertype.launch", "x509: ", "could not resolve host"],
         }
     }
@@ -70,7 +75,7 @@ impl Kind {
         };
         // A hook of the repository may have stopped the commit, and a build that doesn't switch anything.
         let any = match self {
-            Kind::Signing | Kind::Toolchain => &[][..],
+            Kind::Signing | Kind::Toolchain | Kind::Protected => &[][..],
             _ => ANY,
         };
         let after_failure = match self {
@@ -104,6 +109,7 @@ pub fn may_show(output: &Output) -> bool {
         Kind::Signing,
         Kind::Toolchain,
         Kind::Cluster,
+        Kind::Protected,
         Kind::Other,
     ];
     kinds.iter().any(|kind| kind.shown(&text, output.failed))
@@ -124,17 +130,46 @@ pub fn sentence(command: &str, output: &Output, place: &Place) -> Option<String>
             .filter(|(_, k)| *k == kind)
             .map(|(n, _)| format!("`{n}`")),
     );
-    Some(said(kind, &names))
+    let files = match kind {
+        Kind::Protected => unlinked(output.text),
+        _ => Vec::new(),
+    };
+    Some(said(kind, &names, &files))
+}
+
+/// What git prints for a file it could not replace: `error: unable to unlink old '<file>': …`.
+const UNLINKED: &str = "unable to unlink old '";
+
+/// The files git says it could not replace, each once, as it names them.
+fn unlinked(text: &str) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for (at, _) in text.match_indices(UNLINKED) {
+        let rest = &text[at + UNLINKED.len()..];
+        let file = rest.split('\'').next().unwrap_or_default();
+        if !file.is_empty() && rest.contains('\'') && !files.iter().any(|f| f == file) {
+            files.push(file.to_string());
+        }
+    }
+    files
+}
+
+/// `items` as a list in a sentence: the first `most` of them, then how many more.
+fn listed(items: &[String], most: usize) -> String {
+    let more = items.len().saturating_sub(most);
+    let shown = &items[..items.len().min(most)];
+    match (shown.split_last(), more) {
+        (Some((last, [])), 0) => last.clone(),
+        (Some((last, others)), 0) => format!("{} and {last}", others.join(", ")),
+        (Some(_), more) => format!("{} and {more} more", shown.join(", ")),
+        (None, _) => String::new(),
+    }
 }
 
 /// The sentence about `names` of `kind`: that the sandbox caused it, what it doesn't mean, and that it works outside.
-/// Short, and no order: Claude decides what to do with it.
-fn said(kind: Kind, names: &[String]) -> String {
-    let list = match names.split_last() {
-        Some((last, [])) => last.clone(),
-        Some((last, others)) => format!("{} and {last}", others.join(", ")),
-        None => String::new(),
-    };
+/// Short, and no order: Claude decides what to do with it. `files` are those git could not replace, which can run
+/// code: running the command outside is left to the user, as Claude Code's own warning has it.
+fn said(kind: Kind, names: &[String], files: &[String]) -> String {
+    let list = listed(names, usize::MAX);
     let (them, works) = match names.len() {
         1 => ("it", "works"),
         _ => ("they", "work"),
@@ -163,6 +198,19 @@ fn said(kind: Kind, names: &[String]) -> String {
         Kind::Cluster => format!(
             "Sandbox blocked {list} from the cluster's RPC host; not a network problem, {after}"
         ),
+        Kind::Protected => {
+            let shown: Vec<String> = files.iter().map(|f| format!("`{f}`")).collect();
+            let (what, held) = match shown.len() {
+                0 => ("files Claude Code protects".to_string(), "they still hold"),
+                1 => (format!("{}, a file Claude Code protects", shown[0]), "it still holds"),
+                _ => (format!("{}, files Claude Code protects", listed(&shown, 3)), "they still hold"),
+            };
+            format!(
+                "Sandbox blocked {list} from replacing {what}; {held} what was there before, which \
+                 `git commit -a` would take along. Claude Code protects these files since they can \
+                 run code, so running {list} outside the sandbox is the user's call."
+            )
+        }
         Kind::Other => format!("Sandbox blocked {list}; not a project problem, {after}"),
     }
 }
@@ -473,6 +521,66 @@ mod tests {
             assert_eq!(sentence(line, &failed(AVM), &at_root), None, "{line}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What git prints inside where the branches differ in a file that Claude Code protects.
+    fn unlink(files: &[&str]) -> String {
+        let lines = files
+            .iter()
+            .map(|f| format!("error: unable to unlink old '{f}': Operation not permitted"));
+        lines.collect::<Vec<_>>().join("\n") + "\nSwitched to branch 'feature'"
+    }
+
+    #[test]
+    fn git_that_cannot_replace_a_protected_file_is_explained() {
+        let place = place(&[]);
+        let one = unlink(&[".claude/settings.json"]);
+        let said = sentence("git switch feature", &worked(&one), &place);
+        assert_eq!(
+            said.as_deref(),
+            Some(
+                "Sandbox blocked `git switch` from replacing `.claude/settings.json`, a file Claude \
+                 Code protects; it still holds what was there before, which `git commit -a` would \
+                 take along. Claude Code protects these files since they can run code, so running \
+                 `git switch` outside the sandbox is the user's call."
+            )
+        );
+        let two = unlink(&[".mcp.json", ".claude/skills/x/SKILL.md", ".mcp.json"]);
+        let said = sentence("git checkout main && git pull", &failed(&two), &place);
+        assert!(
+            said.as_deref().is_some_and(|s| s.contains(
+                "from replacing `.mcp.json` and `.claude/skills/x/SKILL.md`, files Claude Code \
+                 protects; they still hold"
+            )),
+            "{said:?}"
+        );
+        let many = unlink(&["a", "b", "c", "d", "e"]);
+        let said = sentence("git -C app stash pop", &failed(&many), &place);
+        assert!(
+            said.as_deref()
+                .is_some_and(|s| s.contains("`a`, `b`, `c` and 2 more")),
+            "{said:?}"
+        );
+        // A merge is told this, not the signing key.
+        let said = sentence("git merge feature", &failed(&one), &place);
+        assert!(
+            said.as_deref()
+                .is_some_and(|s| s.starts_with("Sandbox blocked `git merge` from replacing")),
+            "{said:?}"
+        );
+        assert!(may_show(&worked(&one)));
+        for (line, output) in [
+            ("git switch feature", worked("Switched to branch 'feature'")),
+            (
+                "git checkout x",
+                failed("error: pathspec 'x' did not match any file(s) known to git"),
+            ),
+            // No git that writes the work tree.
+            ("rm -rf .claude", failed(&one)),
+            ("git status", worked(&one)),
+        ] {
+            assert_eq!(sentence(line, &output, &place), None, "{line}");
+        }
     }
 
     #[test]

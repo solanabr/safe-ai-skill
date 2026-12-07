@@ -1,6 +1,7 @@
 //! Whether one command of a line can't work in the sandbox ([`Line::cannot`]): the settings files exclude it,
 //! it is in the lists of [`rules`] or of the Solana data ([`domain::builtin`]) and its entry holds for it on this
-//! system, or git makes a commit or a tag with it, which can't be signed inside.
+//! system, or git makes a commit or a tag with it, which can't be signed inside. Git that writes the work tree
+//! can't replace the files Claude Code protects there ([`Line::checking_out`]).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -22,6 +23,22 @@ const SIGNED: &[&str] = &[
     "rebase",
     "revert",
     "tag",
+];
+
+/// What git does that writes the files of the work tree.
+const CHECKS_OUT: &[&str] = &[
+    "am",
+    "apply",
+    "checkout",
+    "cherry-pick",
+    "merge",
+    "pull",
+    "rebase",
+    "reset",
+    "restore",
+    "revert",
+    "stash",
+    "switch",
 ];
 
 /// The lists of what can't work inside, as entries of `sandbox.excludedCommands`: the generic ones and the Solana
@@ -118,6 +135,19 @@ impl Line<'_> {
         (anchor && solana::may_switch(self.place, &self.folder_of(cmd))).then(|| Cannot {
             name: "anchor".to_string(),
             kind: Kind::Toolchain,
+        })
+    }
+
+    /// `cmd`, when git writes the files of the work tree with it: inside, it can't replace those that Claude Code
+    /// protects in the project (`.claude/settings.json`, `.mcp.json` and the like).
+    pub(super) fn checking_out(&self, cmd: &SimpleCommand) -> Option<Cannot> {
+        if plain_program(cmd)? != "git" {
+            return None;
+        }
+        let git = Git::of(&cmd.words)?;
+        CHECKS_OUT.contains(&git.sub).then(|| Cannot {
+            name: format!("git {}", git.sub),
+            kind: Kind::Protected,
         })
     }
 

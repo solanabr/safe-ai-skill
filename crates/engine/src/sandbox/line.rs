@@ -84,10 +84,16 @@ pub fn cannot_work(command: &str, place: &Place) -> Vec<(String, Kind)> {
     let mut found: Vec<(String, Kind)> = Vec::new();
     if let Some(line) = Line::read(command, place).filter(|line| !line.leaves_by_itself()) {
         let commands = line.commands();
-        let cannot =
-            commands.flat_map(|cmd| line.cannot(cmd).into_iter().chain(line.switching(cmd)));
+        let cannot = commands.flat_map(|cmd| {
+            let checking_out = line.checking_out(cmd);
+            line.cannot(cmd)
+                .into_iter()
+                .chain(line.switching(cmd))
+                .chain(checking_out)
+        });
+        // `git merge` may fail at the signing key or at a file that Claude Code protects.
         for Cannot { name, kind } in cannot {
-            if !found.iter().any(|(known, _)| *known == name) {
+            if !found.iter().any(|(known, k)| *known == name && *k == kind) {
                 found.push((name, kind));
             }
         }

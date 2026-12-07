@@ -11,6 +11,10 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 - **`firewall apply` asks for the confirmation code before it adds the sandbox's Solana exceptions to a block written without them,** unless a file turns the Solana switch on: a solana-ai-kit project, or `solana: on` in a policy file. Confirmed where the switch is off, the block is written without them, and the answer says so.
 - **The folders that hold the installed plugin and its data, and Claude Code's list of installed plugins while it names the plugin, are protected like the plugin's own folder,** at every tier. Reading them stays open, and so do folders that hold no part of it.
 
+### Changed
+
+- **Claude hears why git left a file as it was in the sandbox.** Inside, `git switch`, `checkout`, `merge` and the other commands that write the work tree can't replace the files Claude Code protects (`.claude/settings.json`, `.mcp.json` and the like); they print `unable to unlink old` and may end with 0. Claude is now told which files still hold what was there before, that `git commit -a` would take that along, and that running the command outside the sandbox is the user's call, since those files can run code.
+
 ## [1.3.6] — 2026-12-07
 
 ### Added
