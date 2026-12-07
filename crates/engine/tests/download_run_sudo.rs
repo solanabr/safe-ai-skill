@@ -124,8 +124,8 @@ fn a_download_run_through_sudo_gets_the_verdict_of_the_plain_form() {
         let check = fetchexec_label(tier, plain);
         for command in forms {
             assert_eq!(fetchexec_label(tier, command), check, "{tier:?} {command}");
-            // `sudo` is refused at every tier; `doas` gets the plain verdict.
-            let end_to_end = if command.contains("sudo") {
+            // `sudo` and `doas` are refused at every tier, by the system guard.
+            let end_to_end = if command.contains("sudo") || command.contains("doas") {
                 "deny"
             } else {
                 want.as_str()

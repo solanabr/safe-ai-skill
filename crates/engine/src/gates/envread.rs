@@ -13,7 +13,7 @@
 //! |-------------------------------------------------------|------|---------|--------|------|
 //! | project env file (`env_read: tier`, the default)      | n/o  | n/o     | deny   | deny |
 //! | project env file, the user's `env_read: deny`         | deny | deny    | deny   | deny |
-//! | production project env file (`.env.production`, `.env.prod*`, `.env.prd`, `.env.live`, [`production_verdict`]) | n/o | deny | deny | deny |
+//! | production project env file (`.env.production`, `.env.prod*`, `.env.prd`, `.env.live`, [`production_verdict`]) | deny | deny | deny | deny |
 //! | other env files (`.envrc`, `*.env`, `.dev.vars`, any env file outside the project) | deny | deny | deny | deny |
 //! | the Solana CLI config, read in Bash ([`opens_cli_config`]); other reads of it are in the row above | n/o | n/o | deny | deny |
 //! | the text of an env file, whole or several lines, flowing into a network sink (`creddump::env_to_network`) | deny | deny | deny | deny |
@@ -436,7 +436,7 @@ pub fn decision(policy: &Policy, project: bool, reason: String) -> Decision {
 
 /// Whether a file name is a production env file (`.env.production`, `.env.prod`, `.env.prod*`,
 /// `.env.prd`, `.env.live`, and those two with more after a dot, case-insensitive, not a template):
-/// a project env file name whose raw read counts as a secret from tier Relaxed up
+/// a project env file name whose raw read counts as a secret at every tier
 /// ([`production_verdict`]).
 pub fn is_production_env_name(name: &str) -> bool {
     const TEMPLATES: &[&str] = &[".example", ".sample", ".template", ".dist", ".schema"];
@@ -454,7 +454,7 @@ pub fn is_production_env_name(name: &str) -> bool {
 
 /// The verdict for a raw read of the project env file `file` (on top of
 /// [`verdict`]): a production env file ([`is_production_env_name`], by the name as given) is
-/// denied at Relaxed, Medium and High, as a secret; Off keeps the project-file row.
+/// denied at every tier, as a secret, as the Bash readers deny it.
 pub fn production_verdict(
     tier: Tier,
     env_read: EnvRead,
@@ -466,10 +466,10 @@ pub fn production_verdict(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if project && env_read == EnvRead::Tier && tier != Tier::Off && is_production_env_name(&name) {
+    if project && env_read == EnvRead::Tier && is_production_env_name(&name) {
         let reason = with_env_commands(reason);
         return Some(Verdict::Deny(format!(
-            "safe-ai-skill: `{name}` holds production secrets, so its raw read is denied from tier relaxed up. {reason}"
+            "safe-ai-skill: `{name}` holds production secrets, so its raw read is denied at every tier. {reason}"
         )));
     }
     verdict(tier, env_read, project, reason)

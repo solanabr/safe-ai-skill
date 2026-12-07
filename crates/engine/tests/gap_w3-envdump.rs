@@ -99,7 +99,8 @@ fn production_names() {
     assert_eq!(v(Tier::Off, EnvRead::Deny, true), "deny");
     assert_eq!(v(Tier::Off, EnvRead::Tier, false), "deny");
     assert_eq!(v(Tier::Relaxed, EnvRead::Tier, true), "deny");
-    assert_eq!(v(Tier::Off, EnvRead::Tier, true), "allow");
+    // Off too, as the Bash readers deny it there.
+    assert_eq!(v(Tier::Off, EnvRead::Tier, true), "deny");
 }
 
 #[test]

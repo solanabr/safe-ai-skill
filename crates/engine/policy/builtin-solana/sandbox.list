@@ -20,7 +20,8 @@
 #   [exclude-commands-at-medium]   <pattern…>: the same at Medium alone (pack format 1.1)
 #
 # The default wallet is closed to sandboxed reads at every tier. At Relaxed and Medium the commands that sign with it
-# run outside the sandbox ([exclude-commands-at-relaxed], [exclude-commands-at-medium]); at Relaxed the file itself is
+# run outside the sandbox ([exclude-commands-at-relaxed], [exclude-commands-at-medium]): `solana`, `spl-token`, the deploys
+# of `anchor` and its IDL writes, but not `anchor idl build`, which compiles, nor `anchor migrate`, the project's script; at Relaxed the file itself is
 # closed, from Medium every keypair file beside it (`~/.config/solana/*.json`, as solana-ai-kit closes them), and
 # `cli/config.yml` stays readable. At High the `~/` fence closes it too, and signing runs outside the sandbox only by
 # your approval. With the Solana rules off nothing is let out for it. `surfpool` panics inside the sandbox on macOS and
@@ -92,6 +93,13 @@ relaxed surfpool *
 
 [exclude-commands-at-medium]
 anchor deploy*
+anchor idl close*
+anchor idl erase-authority*
+anchor idl init*
+anchor idl set-authority*
+anchor idl set-buffer*
+anchor idl upgrade*
+anchor idl write-buffer*
 anchor upgrade*
 solana *
 spl-token *
@@ -100,6 +108,13 @@ spl-token *
 agave-install *
 anchor build *--verifiable*
 anchor deploy*
+anchor idl close*
+anchor idl erase-authority*
+anchor idl init*
+anchor idl set-authority*
+anchor idl set-buffer*
+anchor idl upgrade*
+anchor idl write-buffer*
 anchor localnet*
 anchor upgrade*
 anchor verify *

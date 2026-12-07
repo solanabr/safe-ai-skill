@@ -2,12 +2,13 @@
 //!
 //! | What | Off | Relaxed | Medium | High |
 //! |---|---|---|---|---|
-//! | `sudo`, wherever a command starts (behind wrappers, in `sh -c` strings) | deny | deny | deny | deny |
+//! | `sudo`, `doas`, `pkexec`, `run0`, `su`, wherever a command starts (behind wrappers, in `sh -c` strings) | deny | deny | deny | deny |
+//! | … `sudo` in a CI run ([`headless::ci_waives`]: the hook's own CI marker, a session no other one started) | n/o | n/o | deny | deny |
 //! | A crontab installed, edited or removed: `crontab FILE`, `crontab -`, `-e`, `-r` (`crontab -l` lists it and passes) | deny | deny | deny | deny |
 //! | A launchd job started: `launchctl load`, `bootstrap`, `submit` | deny | deny | deny | deny |
 //! | `dd` (or `gdd`) onto a device: `of=/dev/…`, other than `/dev/null`, `/dev/zero`, `/dev/stdout`, `/dev/stderr`, `/dev/tty` and `/dev/fd/N` | deny | deny | deny | deny |
-//! | A file system made: `mkfs`, `mkfs.*`, `newfs`, `newfs_*` | deny | deny | deny | deny |
-//! | The machine turned off or restarted: `shutdown`, `reboot`, `halt`, `poweroff`, `systemctl poweroff\|reboot\|halt\|kexec\|soft-reboot` | deny | deny | deny | deny |
+//! | A file system made or a disk erased: `mkfs`, `mkfs.*`, `newfs`, `newfs_*`, `diskutil eraseDisk\|eraseVolume\|zeroDisk\|randomDisk\|secureErase\|partitionDisk` | deny | deny | deny | deny |
+//! | The machine turned off or restarted: `shutdown`, `reboot`, `halt`, `poweroff`, `systemctl poweroff\|reboot\|halt\|kexec\|soft-reboot`, `init 0`, `init 6` | deny | deny | deny | deny |
 //! | SIGKILL from `kill` (`-9`, `-KILL`, `-SIGKILL`, `-s KILL`, `-n 9`, `--signal=KILL`), and `killall` or `pkill` with any signal but 0 | n/o | n/o | deny | deny |
 //!
 //! A program named by a relative path (`./scripts/reboot`) is the project's own and is left alone.
@@ -16,7 +17,7 @@
 //! Positions come from the shell parser, so a commit message naming `sudo` is data.
 //!
 //! Not seen: a program held in a variable (`$SUDO`), a script file, and the same action through
-//! another tool (`diskutil eraseDisk`, `init 0`).
+//! another tool (`telinit 0`, `diskutil apfs eraseVolume`).
 
 use std::path::Path;
 
@@ -24,12 +25,19 @@ use crate::context::shell::{self, base_name, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
 use crate::gates::shellcmd;
-use crate::policy::tier::Tier;
+use crate::headless;
+use crate::policy::tier::{Tier, TierContext};
 use crate::policy::Policy;
 
 /// Words whose presence sends a command to the full check (lowercase).
 const NEEDLES: &[&str] = &[
     "sudo",
+    "doas",
+    "pkexec",
+    "run0",
+    "su",
+    "diskutil",
+    "init",
     "crontab",
     "launchctl",
     "dd",
@@ -45,6 +53,13 @@ const NEEDLES: &[&str] = &[
 
 /// The programs this guard judges, other than `mkfs.*` and `newfs_*`.
 const PROGRAMS: &[&str] = &[
+    "sudo",
+    "doas",
+    "pkexec",
+    "run0",
+    "su",
+    "diskutil",
+    "init",
     "crontab",
     "launchctl",
     "dd",
@@ -71,6 +86,22 @@ const HARMLESS_DEVICES: &[&str] = &[
 /// `systemctl` verbs that turn the machine off or restart it.
 const POWER_VERBS: &[&str] = &["poweroff", "reboot", "halt", "kexec", "soft-reboot"];
 
+/// Programs that run a command as another user, root above all.
+const PRIVILEGE: &[&str] = &["sudo", "doas", "pkexec", "run0", "su"];
+
+/// `diskutil` verbs that erase a disk or a volume (lowercase: diskutil takes them in any case).
+const ERASE_VERBS: &[&str] = &[
+    "erasedisk",
+    "erasevolume",
+    "zerodisk",
+    "randomdisk",
+    "secureerase",
+    "partitiondisk",
+];
+
+/// `init` runlevels that turn the machine off (0) or restart it (6).
+const POWER_RUNLEVELS: &[&str] = &["0", "6"];
+
 /// `launchctl` subcommands that start a job.
 const LAUNCH_VERBS: &[&str] = &["load", "bootstrap", "submit"];
 
@@ -82,27 +113,39 @@ fn is_judged(program: &str) -> bool {
 struct Finding {
     from: Tier,
     reason: String,
+    /// Whether it is `sudo` itself, which a CI run waives below Medium.
+    sudo: bool,
 }
 
 /// Decide a Bash `command` against the system guard (see the module docs). `None` when it does
 /// none of these at `tier`.
-pub fn decide(command: &str, _cwd: &Path, _policy: &Policy, tier: Tier) -> Option<Verdict> {
+pub fn decide(command: &str, _cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict> {
     if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
         return None;
     }
     let parsed = shell::parse(command);
-    if parsed.wrappers.iter().any(|w| w == "sudo") {
-        return Some(Verdict::Deny(
-            "safe-ai-skill system guard: `sudo` is refused at every tier. If it is needed, run it \
-             yourself."
-                .to_string(),
-        ));
+    let runtime = TierContext {
+        tier,
+        ..policy.runtime
+    };
+    // A CI job may run `sudo` on its runner below Medium; what it runs keeps its own verdicts.
+    let ci = std::cell::OnceCell::new();
+    let waived = |tool: &str| {
+        tool == "sudo" && *ci.get_or_init(|| headless::ci_waives(&runtime, privilege(tool)))
+    };
+    // The parser strips `sudo` and `doas` off the command they run.
+    if let Some(tool) = parsed
+        .wrappers
+        .iter()
+        .find(|w| PRIVILEGE.contains(&w.as_str()) && !waived(w))
+    {
+        return Some(Verdict::Deny(privilege(tool)));
     }
     parsed
         .commands
         .iter()
         .filter_map(judge)
-        .find(|f| tier >= f.from)
+        .find(|f| tier >= f.from && !(f.sudo && waived("sudo")))
         .map(|f| Verdict::Deny(f.reason))
 }
 
@@ -138,8 +181,27 @@ fn judge(cmd: &SimpleCommand) -> Option<Finding> {
     let always = |reason: String| Finding {
         from: Tier::Off,
         reason,
+        sudo: false,
     };
     match program.as_str() {
+        p if PRIVILEGE.contains(&p) => Some(Finding {
+            sudo: p == "sudo",
+            ..always(privilege(p))
+        }),
+        "diskutil" => args
+            .iter()
+            .find(|w| !w.text.starts_with('-'))
+            .filter(|verb| ERASE_VERBS.contains(&verb.text.to_ascii_lowercase().as_str()))
+            .map(|verb| {
+                always(format!(
+                    "safe-ai-skill system guard: `diskutil {}` erases the disk or volume it is \
+                     given, and that is refused at every tier. If you want it, run it yourself.",
+                    verb.text
+                ))
+            }),
+        "init" => first_positional(args)
+            .filter(|level| POWER_RUNLEVELS.contains(&level.as_str()))
+            .map(|level| always(power(&format!("init {level}")))),
         "crontab" if installs_crontab(args) => Some(always(format!(
             "safe-ai-skill system guard: `crontab {}` changes the user's crontab, whose jobs run \
              later outside this session, and that is refused at every tier. If you want it, run it \
@@ -184,6 +246,13 @@ fn shown(args: &[Word]) -> String {
     }
 }
 
+fn privilege(tool: &str) -> String {
+    format!(
+        "safe-ai-skill system guard: `{tool}` is refused at every tier. If it is needed, run it \
+         yourself."
+    )
+}
+
 fn power(what: &str) -> String {
     format!(
         "safe-ai-skill system guard: `{what}` turns this machine off or restarts it, and that is \
@@ -193,6 +262,7 @@ fn power(what: &str) -> String {
 
 fn kill_finding(what: &str) -> Finding {
     Finding {
+        sudo: false,
         from: Tier::Medium,
         reason: format!(
             "safe-ai-skill system guard: `{what}` kills processes with no chance to clean up or \

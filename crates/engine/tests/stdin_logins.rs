@@ -61,8 +61,9 @@ fn a_login_that_reads_its_password_from_standard_input_shows_nothing() {
             "echo $CR_PAT | docker login ghcr.io -u USERNAME --password-stdin",
             "echo -n \"$TOKEN\" | docker login -u me --password-stdin",
             "printf '%s' \"$REGISTRY_PASSWORD\" | docker login -u me --password-stdin r.example.com",
-            // Behind a wrapper (`sudo` itself is refused at every tier, by the system guard).
-            "echo \"$TOKEN\" | doas docker login ghcr.io -u me --password-stdin",
+            // Behind a wrapper (`sudo` and `doas` themselves are refused at every tier, by the
+            // system guard).
+            "echo \"$TOKEN\" | nice docker login ghcr.io -u me --password-stdin",
             "echo \"$TOKEN\" | /usr/local/bin/docker login ghcr.io -u me --password-stdin",
             "echo \"$TOKEN\" | docker login -u \"$(whoami)\" --password-stdin ghcr.io",
             "docker login ghcr.io -u me --password-stdin <<< \"$GITHUB_TOKEN\"",

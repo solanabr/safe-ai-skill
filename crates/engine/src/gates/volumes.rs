@@ -13,7 +13,7 @@
 //! `--all` adds the named ones no container uses, the data of every other project's stopped
 //! stack. Podman's `system prune --volumes` removes those too, and so does `volume prune` before
 //! Podman 6. The runtime's own prompt is skipped by `-f`, which an agent always passes. Below
-//! Medium a CI run may do it ([`headless`]): a job cleans its runner this way.
+//! Medium a CI run may do it ([`headless::ci_waives`]): a job cleans its runner this way.
 //!
 //! Covers `docker`, `podman`, `nerdctl` and `finch`, their `compose` subcommand, and
 //! `docker-compose` and `podman-compose`, behind global options and wrappers. Positions come
@@ -25,7 +25,7 @@ use std::path::Path;
 use crate::context::shell::{self, Parsed, SimpleCommand, Step, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
-use crate::headless::{self, Unattended};
+use crate::headless;
 use crate::policy::tier::{Tier, TierContext};
 use crate::policy::Policy;
 
@@ -207,11 +207,7 @@ fn verdict(removal: &Removal, runtime: &TierContext) -> Option<Verdict> {
                  remove one project's volumes instead, or ask the user to run it."
             );
             // A CI job cleans its runner.
-            let waived = || {
-                headless::verdict(runtime, Unattended::Routine, reason.clone())
-                    == Verdict::NoOpinion
-            };
-            if runtime.ci && tier <= Tier::Relaxed && waived() {
+            if headless::ci_waives(runtime, reason.clone()) {
                 return None;
             }
             Some(Verdict::Deny(reason))

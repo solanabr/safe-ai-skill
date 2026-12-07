@@ -916,9 +916,27 @@ mod tests {
             "spl-token *",
             "anchor deploy*",
             "anchor upgrade*",
+            "anchor idl init*",
+            "anchor idl upgrade*",
+            "anchor idl write-buffer*",
+            "anchor idl set-buffer*",
+            "anchor idl set-authority*",
+            "anchor idl close*",
+            "anchor idl erase-authority*",
         ] {
             assert!(out(&r, signer) && out(&md, signer), "{signer}");
             assert!(!out(&h, signer), "{signer}");
+        }
+        // `anchor idl build` compiles and `anchor migrate` runs the project's script: inside.
+        for b in [&r, &md, &h] {
+            let excluded = b.list("sandbox.excludedCommands");
+            for kept in ["anchor idl build", "anchor migrate"] {
+                let lets_out = excluded.iter().any(|p| match p.strip_suffix('*') {
+                    Some(start) => kept.starts_with(start),
+                    None => kept == p,
+                });
+                assert!(!lets_out, "{kept}");
+            }
         }
         // What Relaxed alone lets out stays inside at Medium.
         for daily in ["avm *", "anchor localnet*", "docker *"] {

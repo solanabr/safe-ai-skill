@@ -728,6 +728,8 @@ fn family_decision(
     // An escape covers only SOL the spend caps can check.
     let moved = sol_move(&program, &argv, &meta);
     let class = match class {
+        // No escape lifts a refused SOL transfer.
+        _ if refused => Headless::Hard,
         Headless::May(Unattended::Confirm(_)) | Headless::OnlyAs(Unattended::Confirm(_), _)
             if policy.runtime.headless
                 && !spend::escape_fits_caps(moved, &ctx.plugin_data, policy) =>
@@ -2093,9 +2095,8 @@ fn class_c_at(
 }
 
 /// The tiers that refuse a `solana transfer` (or `pay`) on mainnet or an unidentified cluster,
-/// whatever its amount or grant; a headless run's `CONFIRM_MAINNET` still lets one through within
-/// the spend caps below High. Off asks there instead (with the caps and grants); High denies every
-/// Class C action there anyway ([`class_c_at`]).
+/// whatever its amount, grant or escape (`CONFIRM_MAINNET`). Off asks there instead, with the caps,
+/// grants and the escape; High denies every Class C action there anyway ([`class_c_at`]).
 pub const MAINNET_SOL_TRANSFER_REFUSED_AT: &[Tier] = &[Tier::Relaxed, Tier::Medium, Tier::High];
 
 /// Whether [`MAINNET_SOL_TRANSFER_REFUSED_AT`] refuses this command: a SOL transfer on mainnet or
@@ -2106,9 +2107,8 @@ fn refuses_sol_transfer(program: &str, argv: &Argv, cluster: &Cluster, tier: Tie
     transfer && risky && MAINNET_SOL_TRANSFER_REFUSED_AT.contains(&tier)
 }
 
-/// The deny of a transfer [`refuses_sol_transfer`] refuses, whatever ask or grant it had. What a
-/// headless run's `CONFIRM_MAINNET` let through within the caps (no opinion) passes, as in
-/// solana-ai-kit, whose rule this is.
+/// The deny of a transfer [`refuses_sol_transfer`] refuses, whatever ask, grant or escape it had
+/// (a deny it already had keeps its reason).
 fn refused_sol_transfer(
     decision: Decision,
     cluster: &Cluster,
@@ -2117,8 +2117,8 @@ fn refused_sol_transfer(
     tier: Tier,
 ) -> Decision {
     match decision {
-        keep @ (Decision::Deny { .. } | Decision::Defer) => keep,
-        Decision::Ask { .. } | Decision::Allow => {
+        deny @ Decision::Deny { .. } => deny,
+        Decision::Ask { .. } | Decision::Allow | Decision::Defer => {
             let test_cluster = match cluster.network {
                 Network::Unknown => {
                     " If it is a test cluster, name it on the command, for example with \

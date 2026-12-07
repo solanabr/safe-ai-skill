@@ -74,6 +74,12 @@ impl World {
         self.bash_at(None, command, env)
     }
 
+    /// `command` at Off, the one tier where `CONFIRM_MAINNET` lifts a mainnet `solana transfer`.
+    #[cfg(feature = "test-hooks")]
+    fn bash_off(&self, command: &str, env: &[(&str, &str)]) -> (String, String) {
+        self.bash_at(Some(Tier::Off), command, env)
+    }
+
     /// `command` at `tier` (`None`: the default, Relaxed) with `env`.
     fn bash_at(&self, tier: Option<Tier>, command: &str, env: &[(&str, &str)]) -> (String, String) {
         let no_tools = TempDir::new("headless-path");
@@ -800,13 +806,13 @@ fn an_escaped_mainnet_transfer_stays_within_the_caps_and_is_debited() {
     let spent = || SpendLedger::load(w.data.path()).total_sol;
     // Within both caps: no opinion, and it counts toward the day.
     for _ in 0..5 {
-        assert_eq!(w.bash(&transfer("0.9"), &ESCAPED).0, "");
+        assert_eq!(w.bash_off(&transfer("0.9"), &ESCAPED).0, "");
     }
     assert!((spent() - 4.5).abs() < 1e-9, "{}", spent());
     // Over the daily cap (0.9 more), over the per-transaction cap, over the hard cap, or an
     // amount nobody can read.
     for amount in ["0.9", "2", "11", "ALL"] {
-        let (label, reason) = w.bash(&transfer(amount), &ESCAPED);
+        let (label, reason) = w.bash_off(&transfer(amount), &ESCAPED);
         assert_eq!(label, "deny", "{amount}: {reason}");
     }
     // A withdrawal's amount is not read, so it never passes; a token transfer moves no SOL.
@@ -820,9 +826,34 @@ fn an_escaped_mainnet_transfer_stays_within_the_caps_and_is_debited() {
             "",
         ),
     ] {
-        assert_eq!(w.bash(&command, &ESCAPED).0, want, "{command}");
+        assert_eq!(w.bash_off(&command, &ESCAPED).0, want, "{command}");
     }
     assert!((spent() - 4.5).abs() < 1e-9, "{}", spent());
+}
+
+/// From Relaxed up a mainnet `solana transfer` or `pay` is refused, and `CONFIRM_MAINNET` does not
+/// lift it; a wrapped-SOL transfer within the caps still passes.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn the_escape_does_not_lift_a_refused_sol_transfer() {
+    use safe_ai_skill::spend::SpendLedger;
+    let w = World::new("headless-refused");
+    for tier in [Tier::Relaxed, Tier::Medium] {
+        for command in [
+            format!("solana transfer {DEST} 0.5 --url mainnet-beta"),
+            format!("solana pay {DEST} 0.5 -um"),
+        ] {
+            let (label, reason) = w.bash_at(Some(tier), &command, &ESCAPED);
+            assert_eq!(label, "deny", "{tier:?} {command}");
+            assert!(
+                reason.contains("refused at tier"),
+                "{tier:?} {command}: {reason}"
+            );
+        }
+        let wsol = format!("spl-token transfer {WSOL} 0.1 {DEST} -um");
+        assert_eq!(w.bash_at(Some(tier), &wsol, &ESCAPED).0, "", "{tier:?}");
+    }
+    assert!((SpendLedger::load(w.data.path()).total_sol - 0.2).abs() < 1e-9);
 }
 
 /// The escape never covers SOL by an amount the caps cannot check, an account close, a signature
@@ -853,7 +884,7 @@ fn an_escape_covers_no_sol_the_caps_cannot_check() {
         format!("spl-token transfer \"$MINT\" 50 {DEST} -um"),
     ] {
         for env in [&ESCAPED[..], &[("CI", "true")]] {
-            let (label, reason) = w.bash(&command, env);
+            let (label, reason) = w.bash_off(&command, env);
             assert_eq!(label, "deny", "{command}");
             assert!(!reason.contains("CONFIRM_MAINNET"), "{command}: {reason}");
         }
@@ -861,11 +892,11 @@ fn an_escape_covers_no_sol_the_caps_cannot_check() {
     assert_eq!(spent(), 0.0);
     // Within the caps, one wrapped-SOL transfer or `pay` passes and is debited.
     let send = format!("spl-token transfer {WSOL} 0.5 {DEST} -um");
-    assert_eq!(w.bash(&send, &ESCAPED).0, "");
+    assert_eq!(w.bash_off(&send, &ESCAPED).0, "");
     assert!((spent() - 0.5).abs() < 1e-9, "{}", spent());
-    assert_eq!(w.bash(&format!("{send} && {send}"), &ESCAPED).0, "deny");
+    assert_eq!(w.bash_off(&format!("{send} && {send}"), &ESCAPED).0, "deny");
     let pay = format!("solana pay {DEST} 0.5 -um");
-    assert_eq!(w.bash(&pay, &ESCAPED).0, "");
+    assert_eq!(w.bash_off(&pay, &ESCAPED).0, "");
     assert!((spent() - 1.0).abs() < 1e-9, "{}", spent());
     // What moves no SOL but rent.
     for command in [
@@ -876,7 +907,7 @@ fn an_escape_covers_no_sol_the_caps_cannot_check() {
         "anchor run migrate --provider.cluster mainnet",
         "solana config set --url mainnet-beta",
     ] {
-        assert_eq!(w.bash(command, &ESCAPED).0, "", "{command}");
+        assert_eq!(w.bash_off(command, &ESCAPED).0, "", "{command}");
     }
     assert!((spent() - 1.0).abs() < 1e-9, "{}", spent());
 }
@@ -991,7 +1022,7 @@ fn an_escape_covers_one_plain_transfer_per_call() {
         format!("HOME=/x; {send}"),
         format!("echo c29sYW5h | base64 -d | sh; {send}"),
     ] {
-        let (label, reason) = w.bash(&command, &ESCAPED);
+        let (label, reason) = w.bash_off(&command, &ESCAPED);
         assert_eq!(label, "deny", "{command}: {reason}");
     }
     assert_eq!(SpendLedger::load(w.data.path()).total_sol, 0.0);
@@ -1004,7 +1035,7 @@ fn an_escape_covers_one_plain_transfer_per_call() {
         format!("solana transfer {DEST} 0 -ud; {send}"),
     ] {
         let before = SpendLedger::load(w.data.path()).total_sol;
-        assert_eq!(w.bash(&command, &ESCAPED).0, "", "{command}");
+        assert_eq!(w.bash_off(&command, &ESCAPED).0, "", "{command}");
         let after = SpendLedger::load(w.data.path()).total_sol;
         assert!(
             (after - before - 0.5).abs() < 1e-9,
@@ -1021,10 +1052,10 @@ fn parallel_escaped_transfers_cannot_outrun_the_daily_cap() {
     let w = World::new("headless-race");
     let send = format!("solana transfer {DEST} 0.9 --url mainnet-beta");
     // Create the state first, so the calls race only on the ledger.
-    assert_eq!(w.bash(&send, &ESCAPED).0, "");
+    assert_eq!(w.bash_off(&send, &ESCAPED).0, "");
     let labels: Vec<String> = std::thread::scope(|s| {
         let runs: Vec<_> = (0..12)
-            .map(|_| s.spawn(|| w.bash(&send, &ESCAPED).0))
+            .map(|_| s.spawn(|| w.bash_off(&send, &ESCAPED).0))
             .collect();
         runs.into_iter().map(|r| r.join().unwrap()).collect()
     });
@@ -1171,7 +1202,7 @@ fn a_variable_of_one_word_leaves_the_amount_readable() {
     let run = |command: &str, to: &str| {
         let mut env = ESCAPED.to_vec();
         env.push(("TO", to));
-        w.bash(command, &env).0
+        w.bash_off(command, &env).0
     };
     let transfer = "solana transfer $TO 0.5 --url mainnet-beta";
     assert_eq!(run(transfer, DEST), "");

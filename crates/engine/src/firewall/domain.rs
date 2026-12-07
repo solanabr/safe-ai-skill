@@ -932,18 +932,42 @@ mod tests {
         let keypairs = ["~/.config/solana/*.json", "~/.config/solana/id.json"];
         assert_eq!(b.deny_read_at(Tier::Medium), keypairs);
         assert_eq!(b.deny_read_at(Tier::High), keypairs);
-        assert_eq!(
-            b.exclude_at_medium,
-            [
-                "anchor deploy*",
-                "anchor upgrade*",
-                "solana *",
-                "spl-token *"
-            ]
-        );
+        let idl = [
+            "anchor idl close*",
+            "anchor idl erase-authority*",
+            "anchor idl init*",
+            "anchor idl set-authority*",
+            "anchor idl set-buffer*",
+            "anchor idl upgrade*",
+            "anchor idl write-buffer*",
+        ];
+        let mut signers = vec!["anchor deploy*"];
+        signers.extend(idl);
+        signers.extend(["anchor upgrade*", "solana *", "spl-token *"]);
+        assert_eq!(b.exclude_at_medium, signers);
         for signer in &b.exclude_at_medium {
             assert!(b.exclude_at_relaxed.contains(signer), "{signer}");
         }
+        // Not what compiles (build scripts would run outside with the wallet readable) nor the
+        // project's own migration script.
+        let out = |command: &str| {
+            let lists = [&b.exclude_at_relaxed, &b.exclude_at_medium];
+            lists
+                .iter()
+                .flat_map(|l| l.iter())
+                .any(|p| match p.strip_suffix('*') {
+                    Some(start) => command.starts_with(start),
+                    None => command == p,
+                })
+        };
+        for kept in [
+            "anchor idl build",
+            "anchor idl build -o x.json",
+            "anchor migrate",
+        ] {
+            assert!(!out(kept), "{kept}");
+        }
+        assert!(out("anchor idl init -f target/idl/p.json P"));
         assert!(b.exclude_commands_at(Tier::Off).is_empty());
         assert!(b.allow_domains.is_empty());
         // Mainnet's RPC hosts are closed at every tier; the test clusters' are open at Relaxed.
