@@ -23,7 +23,7 @@ const MAINNET_TRANSFER: &str =
 
 /// A home, a data dir and a project (a git checkout).
 struct World {
-    _root: TempDir,
+    _root: std::rc::Rc<TempDir>,
     base: PathBuf,
     home: PathBuf,
     data: PathBuf,
@@ -45,10 +45,23 @@ impl World {
             put(&base.join("bin").join(program), "");
         }
         World {
-            _root: root,
+            _root: std::rc::Rc::new(root),
             base,
             home,
             data,
+            proj,
+        }
+    }
+
+    /// Another project of the same user: same home and data dir.
+    fn sibling(&self, name: &str) -> World {
+        let proj = self.base.join(name);
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        World {
+            _root: self._root.clone(),
+            base: self.base.clone(),
+            home: self.home.clone(),
+            data: self.data.clone(),
             proj,
         }
     }
@@ -455,6 +468,48 @@ fn confirming_tier_off_takes_the_block_out_at_once() {
     assert_eq!(w.enforced(), "off");
     let r = tierstate::user_choice(&w.dir(), &tier::project_root(&w.proj));
     assert_eq!(r.tier.map(|(t, _)| t), Some(Tier::Off));
+}
+
+#[test]
+fn a_session_at_off_takes_out_only_its_own_projects_block() {
+    let a = World::new("own-a");
+    let b = a.sibling("proj-b");
+    a.set_tier(Tier::Relaxed, false);
+    a.start();
+    b.start();
+    assert_eq!(
+        (a.enforced(), b.enforced()),
+        ("relaxed".into(), "relaxed".into())
+    );
+    let b_settings = std::fs::read_to_string(b.settings()).unwrap();
+
+    // Off for all projects, confirmed in A: only A's block comes out.
+    let v = a.cli(&["tier", "off"]);
+    assert_eq!(v["status"], "pending", "{v}");
+    let shown = code(message(&a.after_bash())).expect("a code");
+    let done = message(&a.prompt(&format!("safe-ai-skill confirm {shown}"))).to_string();
+    assert!(
+        done.contains("took safe-ai-skill's sandbox block out of"),
+        "{done}"
+    );
+    assert!(done.contains(&a.settings().display().to_string()), "{done}");
+    assert!(
+        !done.contains(&b.settings().display().to_string()),
+        "{done}"
+    );
+    assert_eq!(a.enforced(), "off");
+    // A's next session start leaves B alone too.
+    a.start();
+    assert_eq!(b.enforced(), "relaxed");
+    assert_eq!(std::fs::read_to_string(b.settings()).unwrap(), b_settings);
+
+    // B's own session start at Off takes B's out.
+    let said = message(&b.start()).to_string();
+    assert!(
+        said.contains("took safe-ai-skill's sandbox block out of"),
+        "{said}"
+    );
+    assert_eq!(b.enforced(), "off");
 }
 
 #[test]

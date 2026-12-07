@@ -563,7 +563,8 @@ pub fn apply_confirmed(
 }
 
 /// Take the plugin's block back for the session started in `cwd`, whose tier is now Off: write it
-/// at Off, as a confirmed `firewall apply off` does, and say so. Nothing is recorded as accepted,
+/// at Off, as a confirmed `firewall apply off` does, and say so. Only the settings file that
+/// session reads ([`target::locate`]) is touched, never another project's. Nothing is recorded as accepted,
 /// so a session start at a higher tier brings the block back ([`sync`]). `None` when no block of
 /// the plugin's is in force there, or the data dir is untrusted (its record proves nothing).
 pub fn take_back(dir: &DataDir, cwd: &Path, home: Option<&Path>, now: u64) -> Option<String> {
