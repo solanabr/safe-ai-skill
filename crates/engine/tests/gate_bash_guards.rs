@@ -987,8 +987,10 @@ fn trimmed_commands_are_off_the_fast_path() {
         "anchor idl erase-authority --program-id PROG",
         "solana config set --url mainnet-beta",
         "solana config set --url $RPC",
-        "solana config set --url devnet --keypair other.json",
-        "solana config set -k other.json",
+        // A new default signer off a test cluster, or into a file that is no Solana config (on
+        // one, the switch has no opinion at Off and Relaxed: `tiers_onchain`).
+        "solana config set --url mainnet-beta --keypair other.json",
+        "solana config set -k other.json -C ~/.zshrc",
     ] {
         let (d, _) = decide(cmd, Network::Devnet);
         assert!(is_ask(&d), "{cmd}: {d:?}");
@@ -1354,7 +1356,7 @@ fn recognized_risky_commands_keep_their_rules_at_every_tier() {
             format!("spl-token authorize {MINT} mint {DEST} --mystery -ud"),
             format!("spl-token transfer --mystery -ud {MINT} 1 {DEST}"),
             // `solana get` and `solana set` are aliases of `solana config`.
-            "solana set set -k other.json".into(),
+            "solana set set -k other.json -C ~/.zshrc".into(),
             "solana get set --url mainnet-beta".into(),
         ] {
             let d = decide_at(&cmd, Network::Devnet, tier);

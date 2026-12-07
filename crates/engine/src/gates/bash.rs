@@ -670,7 +670,7 @@ fn family_decision(
         } else {
             is_test_cluster(settled)
                 && (hands_over_or_cleans_up(&program, &argv, &meta)
-                    || sets_existing_signer(&program, &argv, ctx, parsed))
+                    || switches_signer(&program, &argv, ctx, parsed))
         };
     let decision = if free {
         // No allow in the same line vouches for it.
@@ -2236,8 +2236,9 @@ fn classify_solana(argv: &Argv, ctx: &Context, policy: &Policy) -> (Decision, Ga
             Ok(action) if action == "get" => readonly("solana"),
             // Pointing the CLI at a positively identified localnet/devnet/testnet changes no
             // state on any cluster, and each later command is judged by the cluster it resolves
-            // to. A mainnet or unidentified URL, a new default signer, and a file that is no
-            // Solana config still ask.
+            // to. A mainnet or unidentified URL, a new default signer (no opinion at Off and
+            // Relaxed on a test cluster, [`switches_signer`]), and a file that is no Solana
+            // config still ask.
             Ok(action)
                 if action == "set"
                     && !argv.has_flag("--keypair")
@@ -2752,15 +2753,20 @@ fn is_test_cluster(network: Network) -> bool {
     )
 }
 
-/// Whether the command is a `solana config set` to a signer file that exists: a switch between
-/// wallets, after which each command is judged on the cluster it resolves to. A relative path is
-/// the session directory's, so a `cd` before it on the line says nothing about it.
-fn sets_existing_signer(program: &str, argv: &Argv, ctx: &Context, parsed: &Parsed) -> bool {
+/// Whether the command is a `solana config set` to a signer file: a switch between wallets, after
+/// which each command is judged on the cluster it resolves to (decision 23). The file need not
+/// exist yet (a later command then fails); it is spelled out (no other expansion, no glob), no
+/// directory, and no other signer source (`usb://…`, `prompt://`, `stdin`, `ASK`). A relative path
+/// is the session directory's, so a `cd` before it on the line leaves it unread.
+fn switches_signer(program: &str, argv: &Argv, ctx: &Context, parsed: &Parsed) -> bool {
     let at = |idx: usize, is: fn(&str) -> bool| matches!(word(argv, idx), Word::At(w) if is(&w));
     let base = (!parsed.cwd_changed).then_some(ctx.project_dir.as_path());
-    let exists = |file: &Option<&str>| {
-        file.and_then(|file| context::named_file(file, base))
-            .is_some_and(crate::localfs::is_file)
+    let file = |value: &Option<&str>| {
+        value.is_some_and(|value| {
+            !value.contains(':')
+                && !matches!(value, "ASK" | "stdin")
+                && context::named_file(value, base).is_some_and(|path| !path.is_dir())
+        })
     };
     let signers = argv.flag_values("--keypair");
     program == "solana"
@@ -2768,7 +2774,7 @@ fn sets_existing_signer(program: &str, argv: &Argv, ctx: &Context, parsed: &Pars
         && at(1, |action| action == "set")
         && writes_a_config(argv)
         && !signers.is_empty()
-        && signers.iter().all(exists)
+        && signers.iter().all(file)
 }
 
 /// Whether the file a `solana config set` writes is a Solana config: the default one, or a

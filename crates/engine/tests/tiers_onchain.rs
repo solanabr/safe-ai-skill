@@ -1121,10 +1121,11 @@ fn e2e_an_unrecognised_subcommand_with_unknown_flags_uses_the_default_cluster() 
     }
 }
 
-/// Switching the default signer between wallets that exist.
+/// Switching the default signer to a wallet file on a test cluster (decision 23): no opinion at Off
+/// and Relaxed, whether or not the file exists yet; an ask from Medium.
 #[cfg(unix)]
 #[test]
-fn e2e_config_set_to_an_existing_signer() {
+fn e2e_config_set_to_a_signer_file() {
     let world = |url: &str| {
         let w = World::new("onchain-signer");
         for (dir, file) in [
@@ -1148,6 +1149,11 @@ fn e2e_config_set_to_an_existing_signer() {
         "solana config set -k ./keys/dev.json".into(),
         "solana config set -k keys/dev.json -C dev.yml -u devnet".into(),
         format!("solana config set -k {absolute}"),
+        // Files that do not exist yet: each later command still goes by its cluster.
+        "solana config set -k ~/.config/solana/missing.json".into(),
+        "solana config set -k keys/dev.json -k missing.json".into(),
+        "solana config set --keypair ./dev.json --url devnet".into(),
+        "solana-keygen new -o keys/new.json && solana config set -k keys/new.json".into(),
     ];
     for cmd in &quiet {
         for tier in binary_tiers() {
@@ -1161,9 +1167,7 @@ fn e2e_config_set_to_an_existing_signer() {
         }
     }
     for cmd in [
-        "solana config set -k ~/.config/solana/missing.json",
         "solana config set -k ~/.config/solana",
-        "solana config set -k keys/dev.json -k missing.json",
         "solana config set -k keys/dev.json -u mainnet-beta",
         "solana config set -k keys/dev.json -u https://rpc.example.com",
         "solana config set -k keys/dev.json -u devnet -C ~/.zshrc",
@@ -1171,6 +1175,8 @@ fn e2e_config_set_to_an_existing_signer() {
         "HOME=/x solana config set -k keys/dev.json",
         "solana config set -k usb://ledger",
         "solana config set -k ASK",
+        "solana config set -k stdin",
+        "solana config set -k prompt://",
         "solana config set -k \"$KEY\"",
         "solana config set -k keys/*.json",
         "solana config set -k",
