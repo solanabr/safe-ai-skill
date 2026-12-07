@@ -54,6 +54,9 @@ yet. Changing an `expect` needs both owners. Version: the contract's (see `../MA
     `safe-ai-skill` CLI calls to run first, for example an unconfirmed `tier off --project`).
 - `os` (optional, additive): runners skip the row on other operating systems.
 - `expect`: four characters for Off Relaxed Medium High: `D` deny, `A` ask, `L` allow, `-` no opinion.
+  At Off the plugin's hooks are off: where the row's selection is Off and nothing it sets raises
+  the tier (`repo_tier`, a repo policy `tier`, `SAFE_AI_SKILL_TIER`), `plugin` is `-` there and no
+  `updatedInput` is emitted.
   - `plugin` is the end state this engine must give; `kit` the end state of the kit's own layers;
     `combined = max(plugin, kit)` with `D > A > L > -`; `owner` the engine whose reason text shows.
   - `interim` (optional): the state before the end state. May carry `kit` (before the kit's
