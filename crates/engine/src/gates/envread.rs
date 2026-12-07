@@ -1,4 +1,4 @@
-//! Raw reads of env files by tier (solana-ai-kit's model, #16).
+//! Raw reads of env files by tier (solana-ai-kit's model, #16, stricter at Medium).
 //!
 //! A **project env file** is `.env` or `.env.*` (not a template or `.env.schema`, which the
 //! allow-list keeps readable, and not a dotenvx key file, which is key material) inside the
@@ -11,13 +11,13 @@
 //!
 //! | Raw read                                              | Off  | Relaxed | Medium | High |
 //! |-------------------------------------------------------|------|---------|--------|------|
-//! | project env file (`env_read: tier`, the default)      | n/o  | n/o     | n/o    | deny |
+//! | project env file (`env_read: tier`, the default)      | n/o  | n/o     | deny   | deny |
 //! | project env file, the user's `env_read: deny`         | deny | deny    | deny   | deny |
-//! | production project env file (`.env.production`, `.env.prod*`, [`production_verdict`]) | n/o | deny | deny | deny |
+//! | production project env file (`.env.production`, `.env.prod*`, `.env.prd`, `.env.live`, [`production_verdict`]) | n/o | deny | deny | deny |
 //! | other env files (`.envrc`, `*.env`, `.dev.vars`, any env file outside the project) | deny | deny | deny | deny |
 //! | the Solana CLI config, read in Bash ([`opens_cli_config`]); other reads of it are in the row above | n/o | n/o | deny | deny |
 //! | the text of an env file, whole or several lines, flowing into a network sink (`creddump::env_to_network`) | deny | deny | deny | deny |
-//! | variables loaded from a project env file, or one key picked out of it, in a curl/wget request to a host off the exfil list (`creddump::env_to_network`) | as without the file | as without the file | ask in the headers, else deny | deny |
+//! | variables loaded from a project env file, or one key picked out of it, in a curl/wget request to a host off the exfil list (`creddump::env_to_network`) | as without the file | as without the file | deny (the load or pick is a raw read; on its own the network check asks in the headers, else denies) | deny |
 //! | Bash: `/proc/*/environ`, `ps e`, printing a secret-named variable ([`decide_bash`], [`printed`]) | deny | deny | deny | deny |
 //! | Bash: bare `printenv`/`env`/`export -p`/`set`/`declare -p` (values blanked by `redact`) | n/o | n/o | n/o | n/o |
 //! | Bash: such a dump written to a file, or piped into anything that can hide its names ([`decide_bash`]) | ask | ask | ask | ask |
@@ -418,9 +418,12 @@ pub fn verdict(tier: Tier, env_read: EnvRead, project: bool, reason: String) -> 
             "safe-ai-skill: your `env_read: deny` (set with `safe-ai-skill tier --env-read deny`) denies raw reads of project env files at every tier. {reason}"
         )));
     }
-    (tier == Tier::High).then(|| {
+    (tier >= Tier::Medium).then(|| {
         Verdict::Deny(format!(
-            "safe-ai-skill: tier high denies raw reads of project env files. {reason}"
+            "safe-ai-skill: tier {} denies raw reads of project env files. {reason}\nA build or \
+             script that needs the values can load them itself, out of the transcript: \
+             `node --env-file=.env <script>` or `dotenv -e .env -- npm run <name>`.",
+            tier.label()
         ))
     })
 }
@@ -431,13 +434,20 @@ pub fn decision(policy: &Policy, project: bool, reason: String) -> Decision {
     verdict(rt.tier, rt.env_read, project, reason).map_or(Decision::Defer, Decision::from)
 }
 
-/// Whether a file name is a production env file (`.env.production`, `.env.prod`,
-/// `.env.prod*`, case-insensitive, not a template): a project env file name whose raw read counts
-/// as a secret from tier Relaxed up ([`production_verdict`]).
+/// Whether a file name is a production env file (`.env.production`, `.env.prod`, `.env.prod*`,
+/// `.env.prd`, `.env.live`, and those two with more after a dot, case-insensitive, not a template):
+/// a project env file name whose raw read counts as a secret from tier Relaxed up
+/// ([`production_verdict`]).
 pub fn is_production_env_name(name: &str) -> bool {
     const TEMPLATES: &[&str] = &[".example", ".sample", ".template", ".dist", ".schema"];
+    const NAMES: &[&str] = &[".env.prd", ".env.live"];
     let lower = name.trim().to_ascii_lowercase();
-    lower.starts_with(".env.prod")
+    let named = |n: &&str| {
+        lower
+            .strip_prefix(*n)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    (lower.starts_with(".env.prod") || NAMES.iter().any(named))
         && !TEMPLATES.iter().any(|t| lower.ends_with(t))
         && is_project_env_name(&lower)
 }
@@ -1481,7 +1491,7 @@ mod tests {
         for (tier, want) in [
             (Tier::Off, ""),
             (Tier::Relaxed, ""),
-            (Tier::Medium, ""),
+            (Tier::Medium, "deny"),
             (Tier::High, "deny"),
         ] {
             assert_eq!(v(tier, EnvRead::Tier, true), want, "{tier:?}");

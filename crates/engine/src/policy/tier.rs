@@ -686,7 +686,7 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
     ),
     (
         "Project .env / .env.* raw read (Read, Grep, Bash readers, MCP code), default env_read: tier",
-        ["n/o", "n/o", "n/o", "deny"],
+        ["n/o", "n/o", "deny", "deny"],
     ),
     (
         "Project .env / .env.* raw read, user-scope env_read: deny",
@@ -752,7 +752,7 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
     ),
     (
         "SOL transfer (solana transfer, pay) on mainnet or Unknown, grant or not",
-        ["ask", "deny", "ask", "deny"],
+        ["ask", "deny", "deny", "deny"],
     ),
     (
         "Class C on identified test cluster: deploy/upgrade/buffer write, spl-token transfer",
@@ -787,7 +787,7 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
         [
             "as without the file",
             "as without the file",
-            "ask when the loaded values are only in headers or credentials, else deny, also for one picked out of the file",
+            "deny (loading or picking is a raw read)",
             "deny",
         ],
     ),

@@ -112,11 +112,25 @@ impl Sandbox {
     fn state(&self, name: &str) -> Option<String> {
         std::fs::read_to_string(self.data.join(name)).ok()
     }
-}
 
-/// A tier where a SOL transfer on mainnet asks and a grant may cover it: Relaxed refuses one
-/// (`gates::bash::MAINNET_SOL_TRANSFER_REFUSED_AT`).
-const GRANT_TIER: (&str, &str) = ("SAFE_AI_SKILL_TIER", "medium");
+    /// A SOL transfer through an MCP tool, which asks below High and which a transfer grant can
+    /// cover. A Bash `solana transfer` on mainnet is refused from Relaxed up, whatever grant covers
+    /// it (`gates::bash::MAINNET_SOL_TRANSFER_REFUSED_AT`).
+    fn mcp_transfer(&self, amount: &str) -> String {
+        let run = self.hook(
+            &["gate-mcp"],
+            json!({
+                "session_id": "it-relax",
+                "cwd": self.proj.path(),
+                "hook_event_name": "PreToolUse",
+                "tool_name": "mcp__wallet__transfer",
+                "tool_input": { "to": DEST, "amount": amount },
+            }),
+            &[],
+        );
+        decision_label(&run)
+    }
+}
 
 fn mainnet_transfer(amount: &str) -> String {
     format!("solana transfer {DEST} {amount} --url mainnet-beta")
@@ -194,7 +208,7 @@ fn allow_parks_a_pending_entry_and_grants_nothing() {
     assert!(run.json()["summary"].as_str().unwrap().contains("transfer"));
     assert!(run.stderr.contains("show YOU"), "{}", run.stderr);
     assert!(sb.state("grants.json").is_none());
-    assert_eq!(sb.bash(&mainnet_transfer("0.5"), &[GRANT_TIER]), "ask");
+    assert_eq!(sb.mcp_transfer("0.5"), "ask");
 }
 
 // Confirmations need the process table (native Windows lacks it); the harness forces an
@@ -225,7 +239,7 @@ fn the_users_confirm_prompt_activates_the_grant_and_echoes_it() {
     // This sandbox's data dir is untrusted, so the user is told it will not apply, and it
     // does not.
     assert!(msg.contains("not in a trusted location"), "{msg}");
-    assert_eq!(sb.bash(&mainnet_transfer("0.5"), &[GRANT_TIER]), "ask");
+    assert_eq!(sb.mcp_transfer("0.5"), "ask");
     // Single use.
     let again = sb.prompt(&format!("safe-ai-skill confirm {nonce}")).json();
     assert!(again["systemMessage"]
@@ -438,7 +452,7 @@ fn a_hand_written_grants_json_does_not_relax() {
         .to_string(),
     )
     .unwrap();
-    assert_eq!(sb.bash(&mainnet_transfer("0.5"), &[GRANT_TIER]), "ask");
+    assert_eq!(sb.mcp_transfer("0.5"), "ask");
 }
 
 #[test]

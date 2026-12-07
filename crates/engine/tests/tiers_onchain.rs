@@ -153,6 +153,18 @@ fn x4(command: &str, setup: impl Fn(Tier) -> Setup) -> [&'static str; 4] {
     ALL_TIERS.map(|t| lib(command, setup(t)))
 }
 
+/// `otherwise` for a SOL transfer on mainnet or an unidentified cluster, with a deny at the tiers
+/// that refuse one (`bash::MAINNET_SOL_TRANSFER_REFUSED_AT`).
+fn mainnet_sol(otherwise: [&'static str; 4]) -> [&'static str; 4] {
+    let mut out = otherwise;
+    for (i, tier) in ALL_TIERS.iter().enumerate() {
+        if bash::MAINNET_SOL_TRANSFER_REFUSED_AT.contains(tier) {
+            out[i] = "deny";
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------------------
 // Class U
 // ---------------------------------------------------------------------------------------
@@ -443,18 +455,19 @@ fn class_c_on_mainnet_or_unknown_asks_below_high_and_denies_at_high() {
     for cluster in ["-um", "-C missing.yml", "-u $URL", ""] {
         for cmd in class_c_value_rows(cluster) {
             let cmd = cmd.trim_end();
-            // A SOL transfer there is refused at Relaxed, whatever grant covers it.
+            // A SOL transfer there is refused from Relaxed up, whatever grant covers it.
             let sol = cmd.starts_with("solana transfer");
-            let relaxed = if sol { "deny" } else { "ask" };
-            assert_eq!(x4(cmd, Setup::at), ["ask", relaxed, "ask", "deny"], "{cmd}");
+            let asks = ["ask", "ask", "ask", "deny"];
+            let want = if sol { mainnet_sol(asks) } else { asks };
+            assert_eq!(x4(cmd, Setup::at), want, "{cmd}");
             // `$URL` may split into more words: a transfer's amount is then unclear, which no
             // grant can budget. A token amount is never covered by a SOL grant.
             let granted = if (cluster.contains('$') && cmd.contains("transfer"))
                 || cmd.starts_with("spl-token transfer")
             {
-                ["ask", relaxed, "ask", "deny"]
+                want
             } else if sol {
-                ["allow", "deny", "allow", "deny"]
+                mainnet_sol(["allow", "allow", "allow", "deny"])
             } else {
                 ["allow", "allow", "allow", "deny"]
             };
@@ -584,11 +597,14 @@ fn a_write_on_a_test_cluster_asks_at_high_only() {
 }
 
 /// The tiers that refuse a SOL transfer on mainnet or an unidentified cluster are one constant:
-/// Relaxed, by the user's decision for 1.3.7. Off and Medium ask (with grants and the caps), High
-/// denies every Class C action there.
+/// Relaxed, Medium and High, by the user's decision for 1.3.7 (decision 61). Off asks, with grants
+/// and the caps.
 #[test]
-fn a_mainnet_sol_transfer_is_refused_at_relaxed() {
-    assert_eq!(bash::MAINNET_SOL_TRANSFER_REFUSED_AT, [Tier::Relaxed]);
+fn a_mainnet_sol_transfer_is_refused_from_relaxed_up() {
+    assert_eq!(
+        bash::MAINNET_SOL_TRANSFER_REFUSED_AT,
+        [Tier::Relaxed, Tier::Medium, Tier::High]
+    );
     for cmd in [
         format!("solana transfer {D} 0.5 -um"),
         format!("solana pay {D} 0.5 --url mainnet-beta"),
@@ -596,16 +612,20 @@ fn a_mainnet_sol_transfer_is_refused_at_relaxed() {
         format!("solana transfer {D} 0.5 -u https://my-node.example.com"),
         format!("solana transfer {D} ALL -um"),
     ] {
-        assert_eq!(x4(&cmd, Setup::at), ["ask", "deny", "ask", "deny"], "{cmd}");
+        assert_eq!(
+            x4(&cmd, Setup::at),
+            ["ask", "deny", "deny", "deny"],
+            "{cmd}"
+        );
         let granted = x4(&cmd, |t| Setup::at(t).grant());
         let off = if cmd.contains("ALL") { "ask" } else { "allow" };
-        assert_eq!(granted, [off, "deny", off, "deny"], "{cmd} with a grant");
+        assert_eq!(granted, [off, "deny", "deny", "deny"], "{cmd} with a grant");
         assert_eq!(x4(&cmd, |t| Setup::at(t).headless()), ["deny"; 4], "{cmd}");
     }
     // A mainnet default counts as the command's cluster.
     let cmd = format!("solana transfer {D} 0.5");
     let got = x4(&cmd, |t| Setup::at(t).default_net(Network::Mainnet));
-    assert_eq!(got, ["ask", "deny", "ask", "deny"]);
+    assert_eq!(got, ["ask", "deny", "deny", "deny"]);
     // The reason names the cluster and the tier, and echoes the command.
     let d = run_lib(
         &format!("solana transfer {D} 0.5 -um"),
@@ -1294,11 +1314,11 @@ fn e2e_class_u_on_devnet_is_never_granted() {
             Tier::High => "deny",
         };
         assert_eq!(w.bash("spl-token burn A 1 -ul", tier), want, "{tier:?}");
-        // A covered Class C mainnet transfer is allowed at Off and Medium; Relaxed refuses a SOL
+        // A covered Class C mainnet transfer is allowed at Off; the other tiers refuse a SOL
         // transfer there.
-        let want = match tier {
-            Tier::High | Tier::Relaxed => "deny",
-            Tier::Off | Tier::Medium => "allow",
+        let want = match bash::MAINNET_SOL_TRANSFER_REFUSED_AT.contains(&tier) {
+            true => "deny",
+            false => "allow",
         };
         assert_eq!(
             w.bash(&format!("solana transfer {D} 0.5 -um"), tier),
@@ -1315,7 +1335,8 @@ fn e2e_class_c_tiers() {
         let high = tier == Tier::High;
         let want = if high { "deny" } else { "ask" };
         for cmd in class_c_value_rows("-um") {
-            let sol = cmd.starts_with("solana transfer") && tier == Tier::Relaxed;
+            let sol = cmd.starts_with("solana transfer")
+                && bash::MAINNET_SOL_TRANSFER_REFUSED_AT.contains(&tier);
             let want = if sol { "deny" } else { want };
             assert_eq!(w.bash(&cmd, tier), want, "{cmd} {tier:?}");
         }
@@ -1580,17 +1601,14 @@ fn a_grant_never_lifts_a_compound_holding_class_u_or_a_hard_guard() {
     ];
     for cmd in &rows {
         let at = |t| Setup::at(t).default_net(Network::Devnet);
-        // A mainnet SOL transfer is refused at Relaxed.
-        let relaxed = match cmd.contains("solana transfer") {
-            true => "deny",
-            false => "ask",
+        // A mainnet SOL transfer is refused from Relaxed up.
+        let asks = ["ask", "ask", "ask", "deny"];
+        let want = match cmd.contains("solana transfer") {
+            true => mainnet_sol(asks),
+            false => asks,
         };
-        assert_eq!(x4(cmd, at), ["ask", relaxed, "ask", "deny"], "{cmd}");
-        assert_eq!(
-            x4(cmd, |t| at(t).grant()),
-            ["ask", relaxed, "ask", "deny"],
-            "{cmd} grant"
-        );
+        assert_eq!(x4(cmd, at), want, "{cmd}");
+        assert_eq!(x4(cmd, |t| at(t).grant()), want, "{cmd} grant");
         assert_eq!(
             x4(cmd, |t| at(t).grant().headless()),
             ["deny"; 4],
@@ -1601,7 +1619,7 @@ fn a_grant_never_lifts_a_compound_holding_class_u_or_a_hard_guard() {
     let reversed = format!("spl-token burn A 1 -ud && solana transfer {D} 0.5 -um");
     assert_eq!(
         x4(&reversed, |t| Setup::at(t).grant()),
-        ["ask", "deny", "ask", "deny"]
+        mainnet_sol(["ask", "ask", "ask", "deny"])
     );
     // Two within-cap devnet transfers are not one allow, headless or not.
     let two = format!("solana transfer {D} 0.5 -ud && solana transfer {D} 0.5 -ud");
@@ -1619,7 +1637,7 @@ fn a_grant_never_lifts_a_compound_holding_class_u_or_a_hard_guard() {
             &format!("solana transfer {D} 0.5 -um && solana balance"),
             |t| Setup::at(t).grant()
         ),
-        ["allow", "deny", "allow", "deny"]
+        mainnet_sol(["allow", "allow", "allow", "deny"])
     );
     assert_eq!(
         x4("solana program deploy x.so -um && solana balance", |t| {
@@ -1957,14 +1975,14 @@ fn a_config_write_after_cd_makes_later_commands_unknown() {
 #[test]
 fn a_joined_ask_names_the_riskiest_component() {
     let d = run_lib(
-        &format!("solana config set -um && solana transfer {D} 5"),
+        "solana config set -um && solana program deploy x.so",
         Setup::at(Tier::Medium).default_net(Network::Devnet),
     );
     let reason = d.reason();
     assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
     let riskiest = reason.split("also:").next().unwrap_or("");
     assert!(
-        riskiest.contains("mainnet") && riskiest.contains("solana transfer"),
+        riskiest.to_lowercase().contains("mainnet") && riskiest.contains("solana program deploy"),
         "{reason}"
     );
     assert!(reason.contains("solana config set"), "{reason}");

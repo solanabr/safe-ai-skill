@@ -107,8 +107,8 @@ pub fn markers(text: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 /// The PostToolUse redact decision for one hook payload: [`scrub_response`], except that the
-/// response of a raw env Read the tier permits (a project `.env`/`.env.*` at Off, Relaxed or
-/// Medium, [`crate::gates::envread`]) skips the value scrub, since a value-scrubbed copy would
+/// response of a raw env Read the tier permits (a project `.env`/`.env.*` at Off or Relaxed,
+/// [`crate::gates::envread`]) skips the value scrub, since a value-scrubbed copy would
 /// be written back over the real values by the next Edit or Write.
 /// Pattern redaction (keys, seeds, PEM, vendor tokens) still applies to it at every tier; the
 /// write gate refuses to write a redaction marker back into an env file. The exemption is

@@ -8,7 +8,7 @@
 //! 1. hard-deny class or key-material content: `deny`, never relaxed by any glob or setting;
 //! 2. `allow_read_globs` match: readable (a `.env.schema` still passes its content guard);
 //! 3. env class (`.env`, `.env.*`, templates and schemas not allow-listed, …): the tier rule of
-//!    [`envread`] (project `.env`/`.env.*` open below High; other env files and `env_read: deny`
+//!    [`envread`] (project `.env`/`.env.*` open at Off and Relaxed; other env files and `env_read: deny`
 //!    denied, with the `safe-ai-skill env` commands);
 //! 4. `deny_read_globs` match: `deny`;
 //! 5. `id.json` / `*.pem` / `*.key` that cannot be read (or a `*.pem`/`*.key` too large to scan):
@@ -1261,7 +1261,11 @@ mod tests {
         let mut p = policy();
         for tier in [Tier::Off, Tier::Relaxed, Tier::Medium] {
             p.runtime.tier = tier;
-            assert_eq!(decide_path(".env", &dir, &p), Decision::Defer, "{tier:?}");
+            // From Medium a raw read of a project env file is denied.
+            let want_deny = tier == Tier::Medium;
+            let got = decide_path(".env", &dir, &p);
+            assert_eq!(matches!(got, Decision::Deny { .. }), want_deny, "{tier:?}");
+            assert!(want_deny || got == Decision::Defer, "{tier:?}");
             assert!(matches!(
                 decide_path(".envrc", &dir, &p),
                 Decision::Deny { .. }

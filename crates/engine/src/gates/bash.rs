@@ -2094,9 +2094,9 @@ fn class_c_at(
 
 /// The tiers that refuse a `solana transfer` (or `pay`) on mainnet or an unidentified cluster,
 /// whatever its amount or grant; a headless run's `CONFIRM_MAINNET` still lets one through within
-/// the spend caps. Off and Medium ask there instead (with the caps and grants), and High denies
-/// every Class C action there already ([`class_c_at`]).
-pub const MAINNET_SOL_TRANSFER_REFUSED_AT: &[Tier] = &[Tier::Relaxed];
+/// the spend caps below High. Off asks there instead (with the caps and grants); High denies every
+/// Class C action there anyway ([`class_c_at`]).
+pub const MAINNET_SOL_TRANSFER_REFUSED_AT: &[Tier] = &[Tier::Relaxed, Tier::Medium, Tier::High];
 
 /// Whether [`MAINNET_SOL_TRANSFER_REFUSED_AT`] refuses this command: a SOL transfer on mainnet or
 /// an unidentified cluster, which may be mainnet (a private RPC's URL names none), at those tiers.
@@ -3225,10 +3225,8 @@ mod tests {
             p.runtime.tier = tier;
             decide(&format!("solana transfer {DEST} 0.1"), &ctx, &p).0
         };
-        for tier in [Tier::Off, Tier::Medium] {
-            assert!(matches!(at(tier), Decision::Ask { .. }), "{tier:?}");
-        }
-        for tier in [Tier::Relaxed, Tier::High] {
+        assert!(matches!(at(Tier::Off), Decision::Ask { .. }));
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
             assert!(matches!(at(tier), Decision::Deny { .. }), "{tier:?}");
         }
     }

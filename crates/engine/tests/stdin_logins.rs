@@ -85,9 +85,11 @@ fn a_login_that_reads_its_password_from_standard_input_shows_nothing() {
             assert_eq!(w.bash(tier, command), "", "{tier:?} {command}");
         }
     }
-    for tier in tiers().into_iter().filter(|tier| *tier < Tier::High) {
+    // From Medium loading the project's env file is a raw read of it.
+    for tier in tiers() {
         let command = "source .env && echo \"$GITHUB_TOKEN\" | docker login -u me --password-stdin";
-        assert_eq!(w.bash(tier, command), "", "{tier:?} {command}");
+        let want = if tier >= Tier::Medium { "deny" } else { "" };
+        assert_eq!(w.bash(tier, command), want, "{tier:?} {command}");
     }
 }
 

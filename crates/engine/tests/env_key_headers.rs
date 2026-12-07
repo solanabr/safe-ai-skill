@@ -1,10 +1,10 @@
 //! Loading the project's `.env` first is the ordinary way to call an API. At Off and Relaxed it
 //! changes nothing: `source .env && curl …` gets the verdict the same request has when the shell
 //! already holds the variables, and one key picked out of the file (`$(grep ^API_KEY= .env | cut
-//! -d= -f2)`) counts as that variable. From Medium, a key in the headers or credentials of a
-//! request asks (a deny at High), and one in the URL or the body is denied. At every tier the
-//! file's text, a dump of the environment after loading it, a host on the exfil list and a
-//! secret given to any other network command are denied.
+//! -d= -f2)`) counts as that variable. From Medium the load or the pick is itself a raw read of the
+//! file, which `gates::envread` denies there. At every tier the file's text, a dump of the
+//! environment after loading it, a host on the exfil list and a secret given to any other network
+//! command are denied.
 
 mod common;
 
@@ -74,10 +74,10 @@ fn a_key_from_env_in_request_headers_follows_the_tier() {
          https://api.example.com/v1/items -d '{\"name\":\"x\"}'",
     ] {
         for tier in tiers() {
+            // From Medium loading the file is a raw read of it.
             let want = match tier {
                 Tier::Off | Tier::Relaxed => "",
-                Tier::Medium => "ask",
-                Tier::High => "deny",
+                Tier::Medium | Tier::High => "deny",
             };
             assert_eq!(w.bash(tier, command), want, "{tier:?} {command}");
         }
@@ -247,8 +247,9 @@ fn a_copy_of_env_is_followed_to_the_request_that_sends_it() {
             assert_eq!(w.bash(tier, command), want, "{tier:?} {command}");
         }
     }
-    // A request that only has letters of the copy's name in its words.
-    for tier in tiers().into_iter().filter(|tier| *tier < Tier::High) {
+    // A request that only has letters of the copy's name in its words (from Medium the copy is a
+    // raw read of the file).
+    for tier in tiers().into_iter().filter(|tier| *tier < Tier::Medium) {
         for command in [
             "cat .env > x; curl -s https://example.com/health",
             "grep -v '^#' .env > e; curl -s https://example.com/health",
@@ -578,8 +579,8 @@ fn a_request_to_this_machine_carries_nothing_away() {
         "host.docker.internal:3000",
     ];
     for tier in tiers() {
-        // High denies the raw read of the file itself.
-        let read = if tier == Tier::High { "deny" } else { "" };
+        // From Medium the raw read of the file itself is denied.
+        let read = if tier >= Tier::Medium { "deny" } else { "" };
         for host in hosts {
             for (command, want) in [
                 ("curl -X POST \"http://HOST/x\" -d \"k=$API_KEY\"", ""),
@@ -708,7 +709,8 @@ fn a_function_called_after_env_is_loaded_is_judged_where_it_is_defined() {
             format!("{post}\nsource .env\npost /v1/items '{{\"name\":\"x\"}}'"),
             format!("{get}; set -a; . ./.env; set +a; get https://api.example.com/v1/me | jq ."),
         ] {
-            let want = if tier == Tier::Relaxed { "" } else { "ask" };
+            // From Medium loading the file is a raw read of it.
+            let want = if tier == Tier::Relaxed { "" } else { "deny" };
             let verdict = w.bash(tier, &command);
             assert!(
                 verdict.is_empty() || verdict == want,

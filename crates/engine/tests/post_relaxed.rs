@@ -203,8 +203,8 @@ fn a_post_carrying_secret_material_keeps_its_ask_at_every_tier() {
     for tier in tiers() {
         for command in &carried {
             let got = w.bash(tier, command);
-            if tier == Tier::High && command.starts_with("cp .env") {
-                // High denies the raw read of the project env file itself.
+            if tier >= Tier::Medium && command.starts_with("cp .env") {
+                // From Medium the raw read of the project env file itself is denied.
                 assert_eq!(got, "deny", "{tier:?} {command}");
             } else {
                 assert_eq!(got, "ask", "{tier:?} {command}");

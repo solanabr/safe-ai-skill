@@ -517,8 +517,8 @@ fn raw_env_reads() -> Vec<(&'static str, Value)> {
     ]
 }
 
-/// Project env raw reads: open below High.
-const ENV_READ: [&str; 4] = ["", "", "", "deny"];
+/// Project env raw reads: open at Off and Relaxed, denied from Medium.
+const ENV_READ: [&str; 4] = ["", "", "deny", "deny"];
 
 #[test]
 fn f2_project_env_reads_follow_the_tier() {
@@ -897,19 +897,19 @@ fn f3_class_c_on_mainnet_or_unknown() {
             format!("solana program deploy x.so {cluster}"),
         ] {
             let cmd = cmd.trim_end();
-            // Relaxed refuses a SOL transfer there, whatever grant covers it.
+            // A SOL transfer there is refused from Relaxed up, whatever grant covers it.
             let sol = cmd.starts_with("solana transfer");
-            let relaxed = |l: &'static str| if sol { "deny" } else { l };
+            let refused = |l: &'static str| if sol { "deny" } else { l };
             check(
                 cmd,
                 w.x4("Bash", &bash(cmd)),
-                ["ask", relaxed("ask"), "ask", "deny"],
+                ["ask", refused("ask"), refused("ask"), "deny"],
             );
             // A token amount is never covered by a SOL grant.
             let granted_want = if cmd.starts_with("spl-token transfer") {
                 ASK_HIGH_DENY
             } else {
-                ["allow", relaxed("allow"), "allow", "deny"]
+                ["allow", refused("allow"), refused("allow"), "deny"]
             };
             check(
                 &format!("granted {cmd}"),
@@ -1084,7 +1084,7 @@ fn mcp_executor_code_gets_the_bash_checks() {
             exec,
             &json!({ "code": format!("solana transfer {D} 0.5 -um") }),
         ),
-        // Relaxed refuses a SOL transfer on mainnet.
+        // A SOL transfer on mainnet is refused from Relaxed up.
         ["ask", "deny", "deny", "deny"],
     );
     check(
@@ -1331,12 +1331,13 @@ fn only_allow_listed_loaders_may_name_an_env_file() {
     ] {
         check(cmd, w.x4("Bash", &bash(cmd)), DENY4);
     }
-    // A package the project does not declare has the verdict of the plain command too.
+    // A package the project does not declare has the verdict of the plain command too, and it
+    // is no loader: from Medium naming the file is a raw read of it.
     for fetched in [
         "dotenv -e .env -- pnpm dlx printenv",
         "dotenvx run --env-file=.env -- npm exec -- printenv",
     ] {
-        let want = ["", "", "ask", "deny"];
+        let want = ["", "", "deny", "deny"];
         check(fetched, w.x4("Bash", &bash(fetched)), want);
     }
 }
