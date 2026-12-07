@@ -173,6 +173,8 @@ const OTHERS: &[&str] = &[
 
 #[test]
 fn other_fixtures_denials_stay_denied_when_unattended() {
+    // Outside any repository: a git discard's verdict there does not hang on what a checkout holds.
+    let cwd = common::TempDir::outside_home("ex-g7-cwd");
     let mut missed = Vec::new();
     let mut checked = 0;
     for text in OTHERS {
@@ -196,7 +198,7 @@ fn other_fixtures_denials_stay_denied_when_unattended() {
                 tool,
                 Some(&case["tool_input"]),
                 Some("auto"),
-                Path::new("."),
+                cwd.path(),
                 &policy(tier, headless),
                 &datadir::unresolved(),
             );
