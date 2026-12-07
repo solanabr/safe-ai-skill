@@ -164,8 +164,21 @@ fn is_secret_parameter(name: &str, value: &str) -> bool {
     !filled && value.len() >= 3 && !is_dummy(value) && is_secret_value(name, value, source)
 }
 
+/// Whether a segment of a URL's path is a hex key: at least [`HEX_KEY_MIN`] hex digits, letters and
+/// digits both. QuickNode, Ankr, GetBlock and Chainstack put one in the path, and one can read as
+/// words by chance (`abcdef0123456789…`), which the random-token test then lets through.
+fn is_hex_key(segment: &str) -> bool {
+    segment.len() >= HEX_KEY_MIN
+        && segment.bytes().all(|b| b.is_ascii_hexdigit())
+        && segment.bytes().any(|b| b.is_ascii_digit())
+        && segment.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// Shortest hex key in a path ([`is_hex_key`]): the providers' are 32, 40 or 64 digits.
+const HEX_KEY_MIN: usize = 32;
+
 /// Add the keys in the path of the URL that fills `text[vs..ve]`: its segments that look like one
-/// (`/v2/<key>`, `/<token>/`).
+/// (`/v2/<key>`, `/<token>/`, a hex key).
 pub(super) fn collect_path_keys(
     text: &str,
     (vs, ve): (usize, usize),
@@ -182,7 +195,7 @@ pub(super) fn collect_path_keys(
         let file = segment.rsplit_once('.').is_some_and(|(_, extension)| {
             (1..=5).contains(&extension.len()) && extension.bytes().all(|b| b.is_ascii_lowercase())
         });
-        if !file && looks_like_secret(segment) {
+        if !file && (looks_like_secret(segment) || is_hex_key(segment)) {
             spans.push((at, at + segment.len()));
         }
         at += segment.len() + 1;
@@ -195,7 +208,10 @@ pub(crate) fn holds_credential(value: &str) -> bool {
     collect_userinfo(value, false, &mut spans);
     collect_parameters(value, VALUE, &mut spans);
     let key = |segment: &str| {
-        segment.len() >= 16 && !is_identifier(segment) && !super::literal::is_word_like(segment)
+        is_hex_key(segment)
+            || (segment.len() >= 16
+                && !is_identifier(segment)
+                && !super::literal::is_word_like(segment))
     };
     let path = value.split_once("://").map(|(_, rest)| {
         let path = rest.split(['?', '#']).next().unwrap_or(rest);
@@ -287,6 +303,14 @@ mod tests {
             assert_eq!(shown(&text), want, "{text}");
             assert!(holds_credential(&text), "{text}");
         }
+        // A hex key in the path, also one that reads as words.
+        for text in [
+            "https://x.solana-mainnet.quiknode.pro/abcdef0123456789abcdef0123456789/",
+            "https://go.getblock.io/4e8f2a9c1b7d4e6f8a0c2b5d7e9f1a3c",
+            "https://rpc.ankr.com/solana/0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+        ] {
+            assert!(holds_credential(text), "{text}");
+        }
     }
 
     #[test]
@@ -306,6 +330,9 @@ mod tests {
             "ssh://git@github.com/acme/app.git",
             "https://api.example.com:8080/users/@me",
             "file:./dev.db",
+            "https://rpc.ankr.com/solana",
+            "https://example.com/v1/solana/rpc",
+            "https://example.com/deadbeefcafe0123456789",
         ] {
             assert_eq!(shown(text), text);
             assert!(!holds_credential(text), "{text}");

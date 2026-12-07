@@ -128,6 +128,76 @@ fn a_public_endpoint_with_no_key_is_printed() {
     }
 }
 
+/// RPC endpoints that put the key in the path, one per common Solana provider shape.
+const PATH_KEYED: [&str; 10] = [
+    // QuickNode: a hex token, also one that reads as words.
+    "https://x.solana-mainnet.quiknode.pro/abcdef0123456789abcdef0123456789/",
+    "https://example.solana-mainnet.quiknode.pro/3f9c2a7e1b4d8c6f0a5e9d2b7c4f1a8e3d6b9c0f/",
+    // Triton
+    "https://acme-mainnet.rpcpool.com/9a8b7c6d-5e4f-3a2b-1c0d-ef9876543210",
+    "https://acme.rpcpool.com/aBcD3fGh1jKlMn0pQrStUvWx",
+    // Ankr
+    "https://rpc.ankr.com/solana/0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+    // GetBlock
+    "https://go.getblock.io/4e8f2a9c1b7d4e6f8a0c2b5d7e9f1a3c",
+    // Chainstack
+    "https://solana-mainnet.core.chainstack.com/7c1f9e3a5b8d2c4e6f0a1b3d5e7f9a2c",
+    // Syndica
+    "https://solana-mainnet.api.syndica.io/api-key/2xYk9QpLm4NvB7cRt3WsZ8hJ6fGd1KaE",
+    // Alchemy
+    "https://solana-mainnet.g.alchemy.com/v2/Xk3pQ9vLm2NbR7tWc4YzH8sJd6Fg1AeU",
+    // A WebSocket endpoint with the token in its path.
+    "wss://x.solana-mainnet.quiknode.pro/abcdef0123456789abcdef0123456789",
+];
+
+/// Endpoints and other URLs whose path holds no key.
+const PATH_KEYLESS: [&str; 9] = [
+    "https://rpc.ankr.com/solana",
+    "https://api.mainnet-beta.solana.com/v1/rpc",
+    "https://example.com/rpc",
+    "https://example.com/v1/solana",
+    "https://solana-mainnet.g.alchemy.com/v2/",
+    "https://explorer.solana.com/tx/inspector",
+    "https://github.com/solana-labs/solana/releases/download/v1.18.26/solana-release.tar.bz2",
+    "https://registry.npmjs.org/@solana/web3.js/-/web3.js-1.95.3.tgz",
+    "http://localhost:8899/",
+];
+
+#[test]
+fn a_key_in_the_path_of_the_url_is_not_printed() {
+    let w = World::new("");
+    let mut wrong = Vec::new();
+    let mut check = |got: String, want: &str, what: String| {
+        if got != want {
+            wrong.push(format!("want {want:?}, got {got:?}: {what}"));
+        }
+    };
+    for url in PATH_KEYED {
+        for command in ["echo $SOLANA_RPC_URL", "printenv SOLANA_RPC_URL"] {
+            let got = w.bash(Tier::Relaxed, command, &[("SOLANA_RPC_URL", url)]);
+            check(got, "deny", format!("{url} {command}"));
+        }
+        let w = World::new(&format!("RPC_URL={url}\n"));
+        let got = w.bash(Tier::Relaxed, "echo \"$RPC_URL\"", &[]);
+        check(got, "deny", format!("{url} in .env"));
+    }
+    for url in PATH_KEYLESS {
+        let got = w.bash(
+            Tier::Relaxed,
+            "echo $SOLANA_RPC_URL",
+            &[("SOLANA_RPC_URL", url)],
+        );
+        check(got, "", url.to_string());
+        let w = World::new(&format!("RPC_URL={url}\n"));
+        check(
+            w.bash(Tier::Relaxed, "echo $RPC_URL", &[]),
+            "",
+            format!("{url} in .env"),
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn the_name_still_counts_and_the_line_can_set_its_own_value() {
     let w = World::new("");
@@ -152,32 +222,36 @@ fn the_name_still_counts_and_the_line_can_set_its_own_value() {
 /// value) or only in the environment (the key in the URL).
 #[test]
 fn a_dump_filtered_by_grep_shows_no_key() {
-    for dotenv in [format!("RPC_URL={KEYED}\n"), String::new()] {
-        let w = World::new(&dotenv);
-        for command in ["env | grep RPC", "printenv | grep RPC_URL"] {
-            assert_eq!(
-                w.bash(Tier::Relaxed, command, &[("RPC_URL", KEYED)]),
-                "",
-                "{command}"
-            );
-            let payload = json!({"hook_event_name": "PostToolUse", "session_id": "value-secrets",
-                                 "cwd": w.dir.join("proj"), "tool_name": "Bash",
-                                 "tool_input": {"command": command},
-                                 "tool_response": {"stdout": format!("RPC_URL={KEYED}\n"),
-                                                   "stderr": "", "interrupted": false,
-                                                   "isImage": false}});
-            let run = Invocation::new(&["redact"])
-                .plugin_data(&w.dir.join("data"))
-                .home(&w.dir.join("home"))
-                .cwd(&w.dir.join("proj"))
-                .stdin(payload.to_string())
-                .run();
-            let out = &run.stdout;
-            assert!(
-                out.contains("updatedToolOutput"),
-                "{dotenv:?} {command}: {out}"
-            );
-            assert!(!out.contains(KEY), "{dotenv:?} {command}: {out}");
+    let quicknode = PATH_KEYED[0];
+    let token = "abcdef0123456789abcdef0123456789";
+    for (url, key) in [(KEYED, KEY), (quicknode, token)] {
+        for dotenv in [format!("RPC_URL={url}\n"), String::new()] {
+            let w = World::new(&dotenv);
+            for command in ["env | grep RPC", "printenv | grep RPC_URL"] {
+                assert_eq!(
+                    w.bash(Tier::Relaxed, command, &[("RPC_URL", url)]),
+                    "",
+                    "{command}"
+                );
+                let payload = json!({"hook_event_name": "PostToolUse", "session_id": "value-secrets",
+                                     "cwd": w.dir.join("proj"), "tool_name": "Bash",
+                                     "tool_input": {"command": command},
+                                     "tool_response": {"stdout": format!("RPC_URL={url}\n"),
+                                                       "stderr": "", "interrupted": false,
+                                                       "isImage": false}});
+                let run = Invocation::new(&["redact"])
+                    .plugin_data(&w.dir.join("data"))
+                    .home(&w.dir.join("home"))
+                    .cwd(&w.dir.join("proj"))
+                    .stdin(payload.to_string())
+                    .run();
+                let out = &run.stdout;
+                assert!(
+                    out.contains("updatedToolOutput"),
+                    "{url} {dotenv:?} {command}: {out}"
+                );
+                assert!(!out.contains(key), "{url} {dotenv:?} {command}: {out}");
+            }
         }
     }
 }
