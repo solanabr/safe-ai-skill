@@ -263,7 +263,11 @@ fn scan(text: &str, tier: Tier, depth: usize, mode: Mode, out: &mut Vec<Finding>
             peeled.extend(peel(&words));
         }
     }
-    let given = shell::lists(&parsed);
+    let mut given = shell::lists(&parsed);
+    // An `IFS` the line sets to a value it does not spell out may split a value at any character.
+    if text.contains("IFS") && !given.iter().any(|(name, _)| name == "IFS") {
+        given.push(("IFS".to_string(), vec![ANY_FIELD_END.to_string()]));
+    }
     // A function's parameters (`g() { git -C x "$@"; }`) are the arguments of its calls on the line:
     // the git command is judged once per call, with them in place.
     let defined: Vec<&str> = parsed.functions.iter().map(|f| f.name()).collect();
@@ -279,12 +283,32 @@ fn scan(text: &str, tier: Tier, depth: usize, mode: Mode, out: &mut Vec<Finding>
         .collect();
     let in_functions = !defined.is_empty();
     let mut expanded: Vec<SimpleCommand> = Vec::new();
-    for cmd in parsed.commands.iter().chain(&peeled) {
+    let found = parsed
+        .commands
+        .iter()
+        .enumerate()
+        .map(|(at, c)| (Some(at), c));
+    for (at, cmd) in found.chain(peeled.iter().map(|c| (None, c))) {
         if in_functions && cmd.program() == "git" && cmd.words.iter().any(is_parameter) {
-            expanded.extend(calls.iter().map(|args| SimpleCommand {
-                words: with_arguments(&cmd.words, args),
-                ..cmd.clone()
-            }));
+            // A `shift` before it in its function's body takes arguments off, perhaps not each
+            // one run: every count up to it is judged.
+            let shifted = at.and_then(|at| {
+                let mut functions = parsed.functions.iter();
+                functions.find_map(|f| f.shifted_before(at))
+            });
+            for args in &calls {
+                let most = match shifted {
+                    Some(Some(n)) => n,
+                    Some(None) => args.len(),
+                    None => 0,
+                };
+                for off in 0..=most.min(args.len()).min(MAX_SHIFTS) {
+                    expanded.push(SimpleCommand {
+                        words: with_arguments(&cmd.words, &args[off..]),
+                        ..cmd.clone()
+                    });
+                }
+            }
         }
         judge(cmd, &given, in_functions, tier, depth, mode, out);
     }
@@ -292,6 +316,14 @@ fn scan(text: &str, tier: Tier, depth: usize, mode: Mode, out: &mut Vec<Finding>
         judge(cmd, &given, false, tier, depth, mode, out);
     }
 }
+
+/// The most arguments a function's `shift`s are taken to remove when its git command is judged with
+/// each call's arguments.
+const MAX_SHIFTS: usize = 16;
+
+/// What splits a value into words where the line sets `IFS` to a value it does not spell out: any
+/// character that is not a letter, a digit or `-`.
+const ANY_FIELD_END: &str = "\u{0}any";
 
 /// Whether `word` is a positional parameter: `"$@"`, `$*`, `$1`, `${2}`.
 fn is_parameter(word: &Word) -> bool {
@@ -421,13 +453,22 @@ pub(crate) fn git_optarg(o: &str) -> bool {
 }
 
 /// The words the shell may make of `word`, as far as the line spells them out: its brace
-/// alternatives, or the values the line gives the variables in it (`given`), split at blanks where
-/// the shell splits them. `None` when an expansion's value is not on the line.
+/// alternatives, the values the line gives the variables in it (`given`), split where the shell
+/// splits them (blanks, and what the line sets `IFS` to), or the words an `echo` or `printf` in a
+/// substitution prints when they are all the line's own text (`$(echo log)`). zsh's `$=v` and
+/// `${=v}` split `v` as an unquoted `$v` does in sh. A variable the line gives that is expanded in a
+/// way not followed here (`${v//:/ }`, `${(s.:.)v}`) may split at any character that is not a
+/// letter, a digit or `-`. `None` when an expansion's value is not on the line.
 fn spelled_as(word: &Word, given: &[(String, Vec<String>)]) -> Option<Vec<String>> {
-    if !word.dynamic {
-        return Some(match word.splits {
-            true => crate::gates::creddump::expand_braces(&word.text),
-            false => vec![word.text.clone()],
+    let zsh = zsh_split(&word.text);
+    let (text, dynamic, splits) = match &zsh {
+        Some(text) => (text.as_str(), true, true),
+        None => (word.text.as_str(), word.dynamic, word.splits),
+    };
+    if !dynamic {
+        return Some(match splits {
+            true => crate::gates::creddump::expand_braces(text),
+            false => vec![text.to_string()],
         });
     }
     let lookup = |name: &str| {
@@ -436,14 +477,133 @@ fn spelled_as(word: &Word, given: &[(String, Vec<String>)]) -> Option<Vec<String
             .find(|(n, _)| n == name)
             .map(|(_, v)| v.clone())
     };
-    let values = shell::expand_names(&word.text, &lookup)?;
-    Some(match word.splits {
+    let ifs: String = lookup("IFS").unwrap_or_default().concat();
+    let fields = |values: Vec<String>| match splits {
+        true => values.iter().flat_map(|v| split_fields(v, &ifs)).collect(),
+        false => values,
+    };
+    if let Some(values) = shell::expand_names(text, &lookup) {
+        return Some(fields(values));
+    }
+    if let Some(printed) = printed_words(text) {
+        return Some(match splits {
+            true => printed,
+            false => vec![printed.join(" ")],
+        });
+    }
+    let names = expanded_names(text)?;
+    let values: Vec<String> = names
+        .iter()
+        .map(|name| lookup(name))
+        .collect::<Option<Vec<_>>>()?
+        .concat();
+    Some(match splits {
         true => values
             .iter()
-            .flat_map(|v| v.split_whitespace().map(String::from))
+            .flat_map(|v| split_fields(v, ANY_FIELD_END))
             .collect(),
         false => values,
     })
+}
+
+/// `value` split into the words an unquoted expansion makes of it: at blanks and at each character
+/// of `ifs` ([`ANY_FIELD_END`]: at any that is not a letter, a digit or `-`).
+fn split_fields(value: &str, ifs: &str) -> Vec<String> {
+    let ends = |c: char| match ifs == ANY_FIELD_END {
+        true => !c.is_alphanumeric() && c != '-',
+        false => c.is_whitespace() || ifs.contains(c),
+    };
+    value
+        .split(ends)
+        .filter(|w| !w.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// zsh's `$=v` and `${=v…}` as sh spells them (`$v`, `${v…}`); `None` when `text` has neither.
+fn zsh_split(text: &str) -> Option<String> {
+    let starts_name = |rest: &str| rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+    let mut out = String::with_capacity(text.len());
+    let mut found = false;
+    let mut rest = text;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        if let Some(name) = after.strip_prefix('=').filter(|n| starts_name(n)) {
+            out.push('$');
+            rest = name;
+            found = true;
+        } else if let Some(inner) = after.strip_prefix("{=").filter(|n| starts_name(n)) {
+            out.push_str("${");
+            rest = inner;
+            found = true;
+        } else {
+            out.push('$');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    found.then_some(out)
+}
+
+/// The words of an `echo`, `print` or `printf` that a substitution making up all of `text` runs,
+/// when each is plain text of the line (`$(echo log)`, `` `printf status` ``): what it prints.
+fn printed_words(text: &str) -> Option<Vec<String>> {
+    let inner = text
+        .strip_prefix("$(")
+        .and_then(|t| t.strip_suffix(')'))
+        .or_else(|| text.strip_prefix('`').and_then(|t| t.strip_suffix('`')))?;
+    let mut words = inner.split_whitespace();
+    let program = words.next()?;
+    let plain = |w: &str| {
+        !w.is_empty()
+            && w.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '/' | '_' | ':' | '=')
+            })
+    };
+    let words: Vec<&str> = words.collect();
+    let printed = match program {
+        "echo" | "print" => {
+            let skip = words
+                .iter()
+                .take_while(|w| matches!(**w, "-n" | "-e" | "-E"))
+                .count();
+            &words[skip..]
+        }
+        "printf" if words.len() == 1 && !words[0].contains(['%', '\\']) => &words[..],
+        _ => return None,
+    };
+    (!printed.is_empty() && printed.iter().all(|w| plain(w) && !w.starts_with('-')))
+        .then(|| printed.iter().map(|w| w.to_string()).collect())
+}
+
+/// The variables `text` expands, each by a name (`$v`, `${v//:/ }`, `${(s.:.)v}`); `None` for any
+/// other expansion (a substitution, `${!v}`, a positional parameter).
+fn expanded_names(text: &str) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(['$', '`']) {
+        if rest[at..].starts_with('`') {
+            return None;
+        }
+        let mut after = &rest[at + 1..];
+        if let Some(inner) = after.strip_prefix('{') {
+            after = inner.trim_start_matches(['=', '#', '^', '~']);
+            if let Some(flags) = after.strip_prefix('(') {
+                after = flags.split_once(')')?.1;
+            }
+        }
+        let len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        let name = &after[..len];
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+            return None;
+        }
+        names.push(name.to_string());
+        rest = &after[len..];
+    }
+    (!names.is_empty()).then_some(names)
 }
 
 /// Why git (`words[0]`) may run with a `-c` the line does not spell out, if it may: the word where
@@ -497,7 +657,7 @@ fn hidden_dash_c(words: &[Word], given: &[(String, Vec<String>)], called: bool) 
         {
             return Some(format!("its key `{v}` is an expansion"));
         }
-        if value.splits && !(called && is_parameter(value)) {
+        if (value.splits || zsh_split(v).is_some()) && !(called && is_parameter(value)) {
             let made = spelled_as(value, given);
             if made.map_or_else(|| spells_option(v), |made| options(&made)) {
                 return Some(format!("`{v}` expands into options"));
@@ -2230,6 +2390,18 @@ mod tests {
             "g() { git -C x -c user.name=t \"$@\"; }; g status; g -c alias.x='!y' x",
             "f() { git $1 core.pager=/tmp/x log; }; f -c",
             "f() { git \"$@\"; }; f \"$X\" log",
+            // Splits the line makes at other characters, zsh's split forms, `shift`.
+            "IFS=:; v='.:-c:alias.zz=!echo PWNED'; git -C $v zz",
+            "IFS=$X; v='.:-c:alias.zz=!echo PWNED'; git -C $v zz",
+            "v='. -c alias.zz=!date'; git -C ${=v} zz",
+            "v='. -c alias.zz=!date'; git -C $=v zz",
+            "v='-c alias.zz=!date'; git $=v zz",
+            "v='.:-c:alias.zz=!date'; git -C ${v//:/ } zz",
+            "f() { shift; git \"$@\"; }; f x -c alias.zz=!date zz",
+            "f() { shift 2; git \"$@\"; }; f x y -c alias.zz=!date zz",
+            "f() { [ \"$1\" = x ] && shift; git \"$@\"; }; f x -c alias.zz=!date zz",
+            "f() { shift $N; git \"$@\"; }; f x -c alias.zz=!date zz",
+            "f() { shift; git $1 core.pager=/tmp/x log; }; f x -c",
         ] {
             row(cmd, ["D", "D", "D", "D"]);
         }
@@ -2251,6 +2423,13 @@ mod tests {
             "git -C $(echo -n sub) status",
             "g() { env -i HOME=\"$H\" git -C \"$R\" -c user.name=t \"$@\"; }; g init -q; g add -A",
             "f() { git \"$@\"; }",
+            // What `echo` prints is the text the line gives it.
+            "git $(echo log) -1",
+            "git \"$(echo log)\" -1",
+            "git `echo status`",
+            "IFS=:; v='a:b'; git -C $v status",
+            "v=my-dir; git -C ${v%/} status",
+            "f() { shift; git \"$@\"; }; f x status",
         ] {
             row(cmd, ["-", "-", "-", "-"]);
         }
