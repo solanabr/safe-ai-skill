@@ -95,8 +95,6 @@
 //!   `Path.home() / '.safe-ai-skill' / 'grants.json'`,
 //!   `os.environ['CLAUDE_PLUGIN_ROOT'] + '/hooks/hooks.json'`;
 //! - a script written with Write and run later;
-//! - removing or renaming an ancestor (`rm -rf ~/.claude/plugins`), or the marketplace dir that
-//!   hosts the plugin (`rm -rf ~/.claude/plugins/cache/stbr`);
 //! - relative paths whose directory cannot be followed: a `cd` to a computed path
 //!   (`cd "$(…)"`), `cd -`, `popd`, a subshell's `cd` read as lasting, or a shell an earlier call
 //!   left in a protected dir when the session cwd does not show it; and a custom
@@ -2817,6 +2815,7 @@ const BASH_NEEDLES: &[&str] = &[
     "launchdaemons",
     "managed-settings",
     "claude_config_dir",
+    "plugins",
 ];
 
 /// Where the user-level Claude Code settings live, taken from the hook environment.
@@ -3074,14 +3073,24 @@ enum Surface {
     UserPolicy,
     /// A project's `.safe-ai-skill/` dir other than its `policy.yaml`.
     PolicyDir,
+    /// A folder of the user's Claude Code config that holds the installed plugin or its data dir
+    /// ([`plugin_surface`]): removed, moved or locked, never written into.
+    PluginFolders,
+    /// The config's `plugins/installed_plugins.json` while it lists safe-ai-skill.
+    PluginList,
 }
 
 impl Surface {
-    /// Every tier for the first two, as the kit's static denies; High only for the third.
+    /// Every tier for the first two, as the kit's static denies; High only for the third. The
+    /// plugin's own folders are denied at every tier, so are those that hold them.
     fn applies(self, tier: Tier) -> bool {
         match self {
             Surface::UserPolicy => tier == Tier::High,
-            Surface::NextBuild | Surface::Managed | Surface::PolicyDir => true,
+            Surface::NextBuild
+            | Surface::Managed
+            | Surface::PolicyDir
+            | Surface::PluginFolders
+            | Surface::PluginList => true,
         }
     }
 
@@ -3103,15 +3112,22 @@ impl Surface {
                 "is in the project's safe-ai-skill policy dir, where only `policy.yaml` (which \
                  can only tighten) is open to agents"
             }
+            Surface::PluginFolders => "holds the installed safe-ai-skill plugin or its data",
+            Surface::PluginList => {
+                "is Claude Code's list of installed plugins, which names safe-ai-skill"
+            }
         };
         let fix = match self {
             Surface::Managed => "ask your administrator to make the change",
             _ => "ask the user to make the change themselves",
         };
+        let act = match self {
+            Surface::PluginFolders => "remove, move or lock it",
+            _ => "write it",
+        };
         if certain {
             format!(
-                "safe-ai-skill tamper tripwire: `{shown}` {what}, so an agent may not write it; \
-                 {fix}."
+                "safe-ai-skill tamper tripwire: `{shown}` {what}, so an agent may not {act}; {fix}."
             )
         } else {
             format!(
@@ -3237,6 +3253,9 @@ fn surface(norm: &str, cwd: &Path, homes: &ConfigHomes) -> Option<Surface> {
         .chain(homes.config_dir.clone());
     for root in roots {
         if let Some(rel) = rel_to(norm, &root) {
+            if let Some(s) = plugin_surface(rel, &root) {
+                return Some(s);
+            }
             if USER_POLICY_FILES.contains(&rel) || USER_POLICY_DIRS.iter().any(|d| is_under(rel, d))
             {
                 return Some(Surface::UserPolicy);
@@ -3244,6 +3263,52 @@ fn surface(norm: &str, cwd: &Path, homes: &ConfigHomes) -> Option<Surface> {
         }
     }
     None
+}
+
+/// Which of the places above safe-ai-skill's own folders `rel` (lowercase, relative to the user's
+/// Claude Code config dir `root`) is: `plugins`, `plugins/cache` and the marketplace dir in it
+/// that hold the installed plugin, `plugins/data` that holds its data dir
+/// ([`Surface::PluginFolders`]), and a `plugins/installed_plugins.json` that lists it
+/// ([`Surface::PluginList`]). Read from the files: a folder that holds neither is none.
+fn plugin_surface(rel: &str, root: &Path) -> Option<Surface> {
+    let plugins = root.join("plugins");
+    // The entries of `dir` whose lowercase name `keep` takes.
+    let entries = |dir: &Path, keep: &dyn Fn(&str) -> bool| -> Vec<PathBuf> {
+        let listed = crate::localfs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten();
+        listed
+            .filter(|e| keep(&e.file_name().to_string_lossy().to_lowercase()))
+            .map(|e| e.path())
+            .collect()
+    };
+    let holds_plugin = |marketplace: &Path| crate::localfs::exists(marketplace.join(BINARY));
+    let marketplaces = |keep: &dyn Fn(&str) -> bool| {
+        let found = entries(&plugins.join("cache"), keep);
+        found.into_iter().any(|m| holds_plugin(&m))
+    };
+    let in_cache = || marketplaces(&|_| true);
+    let data = || !entries(&plugins.join("data"), &|name| name.starts_with(BINARY)).is_empty();
+    let folders = match rel {
+        "plugins" => in_cache() || data(),
+        "plugins/cache" => in_cache(),
+        "plugins/data" => data(),
+        "plugins/installed_plugins.json" => {
+            let file = plugins.join("installed_plugins.json");
+            let text = crate::policy::tier::read_bounded(&file, MAX_CONFIG_READ);
+            return text
+                .is_some_and(|t| t.to_ascii_lowercase().contains(BINARY))
+                .then_some(Surface::PluginList);
+        }
+        _ => match rel.strip_prefix("plugins/cache/") {
+            Some(name) if !name.is_empty() && !name.contains('/') => {
+                marketplaces(&|entry| entry == name)
+            }
+            _ => false,
+        },
+    };
+    folders.then_some(Surface::PluginFolders)
 }
 
 /// Whether normalised `norm` is a `.cargo/config.toml` or `.cargo/config` inside a project root
@@ -3298,9 +3363,23 @@ fn surface_paths(cwd: &Path, homes: &ConfigHomes) -> Vec<PathBuf> {
     for root in roots {
         out.extend(USER_POLICY_DIRS.iter().map(|d| root.join(d)));
         out.extend(USER_POLICY_FILES.iter().map(|f| root.join(f)));
+        out.extend(PLUGIN_PLACES.iter().map(|p| root.join(p)));
+        let marketplaces = crate::localfs::read_dir(root.join("plugins/cache"));
+        let marketplaces = marketplaces.into_iter().flatten().flatten();
+        out.extend(marketplaces.take(MAX_MARKETPLACES).map(|e| e.path()));
     }
     out
 }
+
+/// The places of [`plugin_surface`] below a Claude Code config dir, besides the marketplace dirs.
+const PLUGIN_PLACES: &[&str] = &[
+    "plugins/cache",
+    "plugins/data",
+    "plugins/installed_plugins.json",
+];
+
+/// The most marketplace dirs looked at for a glob or a delete above them.
+const MAX_MARKETPLACES: usize = 64;
 
 /// The surfaces `touch` reaches: its own paths, glob matches against `known`, and for a delete
 /// the existing surfaces below it.
@@ -3345,6 +3424,14 @@ fn surface_targets(
 /// The verdict on a Bash `touch` of a surface at `tier`.
 fn surface_verdict(s: Surface, touch: &Touch, tier: Tier) -> Option<Verdict> {
     if !s.applies(tier) {
+        return None;
+    }
+    // What is put into a folder that holds the plugin leaves the plugin as it is.
+    let ends = matches!(
+        touch.op,
+        Op::Delete | Op::Find(_) | Op::Mode(Rights::Taken | Rights::Unknown)
+    );
+    if s == Surface::PluginFolders && !ends {
         return None;
     }
     let shown: String = touch.raw.chars().take(160).collect();

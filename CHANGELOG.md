@@ -9,6 +9,7 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 ### Fixed
 
 - **`firewall apply` asks for the confirmation code before it adds the sandbox's Solana exceptions to a block written without them,** unless a file turns the Solana switch on: a solana-ai-kit project, or `solana: on` in a policy file. Confirmed where the switch is off, the block is written without them, and the answer says so.
+- **The folders that hold the installed plugin and its data, and Claude Code's list of installed plugins while it names the plugin, are protected like the plugin's own folder,** at every tier. Reading them stays open, and so do folders that hold no part of it.
 
 ## [1.3.6] — 2026-12-07
 
