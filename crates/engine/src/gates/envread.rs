@@ -546,7 +546,9 @@ const ENV_DUMP_PREFILTER: &[&str] = &[
 ///   interpreter code (`cat`, `xargs -0 -a`, `strings`, `tr … <`, `python3 -c "open(…)"`),
 ///   a glob that can match it, or `environ` after a `cd`/variable into `/proc`; and `ps`
 ///   with BSD `e` or `-E` (prints each process's environment).
-/// - **Deny** printing a secret-named variable ([`crate::redact::is_secret_env_name`]): `echo`,
+/// - **Deny** printing a secret variable ([`printed::is_secret_variable`]: by its name, or by a
+///   value with a credential in it, an RPC URL with its key, in the hook's environment or the
+///   project's env files): `echo`,
 ///   `printf` (not `printf -v`) and zsh `print` of `$X`/`${X…}` (also inside `bash -c`,
 ///   `$(…)` and after `source .env &&`), any `${!x}`/`${(P)x}` indirection in them,
 ///   `printenv NAME`, `declare -p NAME`/`typeset -p NAME`, a here-string `<<< "$X"`, and
@@ -568,6 +570,7 @@ const ENV_DUMP_PREFILTER: &[&str] = &[
 /// with built names, a script file that prints it, and a value printed into a project env file
 /// and read back from it later where the tier opens that read. `cwd` is the hook cwd.
 pub fn decide_bash(command: &str, cwd: &Path) -> Option<Verdict> {
+    let _project = printed::Project::enter(cwd);
     let transformed = || {
         Some(Verdict::Ask(
             "safe-ai-skill: this env dump is transformed or written to a file before it is shown, which hides its secret values from redaction; run the bare `printenv` / `env` (secret values are blanked) or filter it with `grep` — approve to proceed".to_string(),
@@ -821,7 +824,7 @@ fn pipeline_leaves_redaction(stages: &[String]) -> bool {
     for (at, stage) in stages.iter().enumerate().skip(1) {
         let so_far = stages.get(..=at).unwrap_or_default().join("|");
         let picked = picked_key(&so_far, &|_| false);
-        if picked.is_some_and(|(name, _)| !crate::redact::is_secret_env_name(&name)) {
+        if picked.is_some_and(|(name, _)| !printed::is_secret_variable(&name)) {
             return false;
         }
         if !is_safe_filter(stage) {
@@ -1005,8 +1008,12 @@ fn proc_environ_reason() -> String {
 }
 
 fn print_reason(name: &str) -> String {
+    let what = match crate::redact::is_secret_env_name(name) || name.contains(' ') {
+        true => format!("the secret-named variable {name}"),
+        false => format!("{name}, whose value has a credential in it (a URL with its key),"),
+    };
     format!(
-        "safe-ai-skill: printing the secret-named variable {name} puts its value in the transcript, denied at every tier; check it is set with `[ -n \"${name}\" ] && echo set` or `echo ${{#{name}}}`, and pass it straight to the command that needs it."
+        "safe-ai-skill: printing {what} puts its value in the transcript, denied at every tier; check it is set with `[ -n \"${name}\" ] && echo set` or `echo ${{#{name}}}`, and pass it straight to the command that needs it."
     )
 }
 

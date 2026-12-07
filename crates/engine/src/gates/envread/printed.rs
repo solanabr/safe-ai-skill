@@ -1,6 +1,7 @@
-//! Which secret-named variables a command line prints ([`super::decide_bash`]).
+//! Which secret variables a command line prints ([`super::decide_bash`]).
 //!
-//! `echo "$API_KEY"` puts a secret in the transcript. A use of such a name does not when
+//! `echo "$API_KEY"` puts a secret in the transcript, and so does `echo "$RPC_URL"` when its value is
+//! an endpoint with its key in it ([`is_secret_variable`]). A use of such a variable does not when
 //!
 //! - the line itself sets the variable, each time to something that is no secret ([`own_names`]):
 //!   `for token in USDC SOL; do echo "$token"; done`;
@@ -13,7 +14,9 @@
 //! - the command or the code only asks whether it is set, or how long it is:
 //!   `echo "set: $([ -n "$API_KEY" ] && echo yes)"`, `console.log(!!process.env.API_KEY)`.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::context::shell::{self, Parsed, Redirection, SimpleCommand, Word};
@@ -29,6 +32,50 @@ use crate::redact::{self, is_secret_env_name};
 
 /// Names of variables.
 type Names = BTreeSet<String>;
+
+thread_local! {
+    /// The project of the line being judged ([`Project`]), and the keys of its env files that hold
+    /// a keyed URL, read when first needed.
+    static PROJECT: RefCell<Option<(PathBuf, Option<Rc<Names>>)>> = const { RefCell::new(None) };
+}
+
+/// While it lives, [`is_secret_variable`] also reads the env files of the project at `cwd`.
+pub(super) struct Project(Option<(PathBuf, Option<Rc<Names>>)>);
+
+impl Project {
+    pub(super) fn enter(cwd: &Path) -> Project {
+        Project(PROJECT.with(|p| p.replace(Some((cwd.to_path_buf(), None)))))
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        PROJECT.with(|p| *p.borrow_mut() = before);
+    }
+}
+
+/// Whether the variable `name` holds a secret: by its name ([`is_secret_env_name`]), or by its
+/// value, a URL or a connection string with a credential in it ([`redact::holds_credential`]: an
+/// RPC endpoint with its key, `RPC_URL=https://…?api-key=…`), as the hook's own environment has
+/// it or the env files of the [`Project`] set it ([`crate::env::values::keyed_url_keys`]). A value
+/// the line or a script gives it at run time is not seen.
+pub(crate) fn is_secret_variable(name: &str) -> bool {
+    if is_secret_env_name(name) {
+        return true;
+    }
+    if std::env::var(name).is_ok_and(|value| redact::holds_credential(&value)) {
+        return true;
+    }
+    PROJECT.with(|p| {
+        let mut p = p.borrow_mut();
+        let Some((cwd, keys)) = p.as_mut() else {
+            return false;
+        };
+        let keys = keys.get_or_insert_with(|| Rc::new(crate::env::values::keyed_url_keys(cwd)));
+        keys.contains(name)
+    })
+}
 
 /// Programs that print their arguments.
 pub(super) const ECHOERS: &[&str] = &["echo", "printf", "print"];
@@ -107,7 +154,7 @@ fn printed_secret(cmd: &SimpleCommand, own: &Names) -> Option<String> {
         "printenv" => args
             .iter()
             .filter(|w| !w.text.starts_with('-'))
-            .find(|w| is_secret_env_name(&w.text) || w.dynamic)
+            .find(|w| is_secret_variable(&w.text) || w.dynamic)
             .and_then(|w| {
                 if w.dynamic {
                     secret_reference(&w.text, own)
@@ -122,7 +169,7 @@ fn printed_secret(cmd: &SimpleCommand, own: &Names) -> Option<String> {
         {
             args.iter()
                 .filter(|w| !w.text.starts_with('-'))
-                .find(|w| is_secret_env_name(&w.text))
+                .find(|w| is_secret_variable(&w.text))
                 .map(|w| w.text.clone())
         }
         _ => None,
@@ -199,7 +246,7 @@ fn shown_in(text: &str, own: &Names) -> Option<String> {
 /// `${!prefix*}`/`${!arr[@]}` (names, not values) print no value, nor do the variables in `own`.
 fn secret_reference(text: &str, own: &Names) -> Option<String> {
     let bytes = text.as_bytes();
-    let is_secret = |name: &str| is_secret_env_name(name) && !own.contains(name);
+    let is_secret = |name: &str| is_secret_variable(name) && !own.contains(name);
     let only_if_set = |rest: &str| rest.starts_with(":+") || rest.starts_with('+');
     let name_end = |text: &str| {
         text.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -992,7 +1039,7 @@ fn own_names(command: &str) -> Names {
     let used = secrets::expanded_names(command);
     let count = |names: &[&str], name: &str| names.iter().filter(|used| **used == name).count();
     let read: Vec<&str> = own.uses.iter().map(String::as_str).collect();
-    let named = own.set.iter().filter(|name| is_secret_env_name(name));
+    let named = own.set.iter().filter(|name| is_secret_variable(name));
     let missed = named.filter(|name| count(&used, name) != count(&read, name));
     let missed: Vec<String> = missed.cloned().collect();
     own.secret.extend(missed);
@@ -1186,7 +1233,7 @@ impl Own {
                 let refers = words.iter().any(|w| w == "-n") && builtin != "read";
                 for (name, value) in sets(stage) {
                     // Another name says nothing of what its value may be.
-                    let named = is_secret_env_name(&name);
+                    let named = is_secret_variable(&name);
                     let harmless = match &value {
                         Some(value) => {
                             let parts = cut_substitutions(value, true);
@@ -1244,7 +1291,7 @@ impl Own {
         let added = words
             .iter()
             .filter_map(|w| w.split_once("+=").map(|(name, _)| name));
-        for name in used.filter(|name| is_secret_env_name(name)) {
+        for name in used.filter(|name| is_secret_variable(name)) {
             match set.contains(name) {
                 true => self.uses.push(name.to_string()),
                 false => self.secret.extend([name.to_string()]),
@@ -1362,7 +1409,7 @@ impl Own {
         if self.lost {
             return Names::new();
         }
-        let elsewhere = |name: &str| is_secret_env_name(name) && !self.set.contains(name);
+        let elsewhere = |name: &str| is_secret_variable(name) && !self.set.contains(name);
         let used = self.made_of.iter().map(|(_, used)| used);
         self.secret
             .extend(used.filter(|used| elsewhere(used)).cloned());
@@ -1495,7 +1542,7 @@ fn arithmetic(script: &str) -> Option<bool> {
     let only_math = inner
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || "_$ +-*/%()<>=!&|^~,?:#".contains(c));
-    only_math.then(|| words.any(is_secret_env_name))
+    only_math.then(|| words.any(is_secret_variable))
 }
 
 /// Whether the variables a stage sets ([`sets`]) are the shell's from there on: it runs nothing
@@ -1651,7 +1698,7 @@ fn env_reads(code: &str) -> impl Iterator<Item = EnvRead<'_>> {
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .unwrap_or(code.len() - name_at);
             let name = &code[name_at..name_at + length];
-            if !is_secret_env_name(name) {
+            if !is_secret_variable(name) {
                 return None;
             }
             let close = match read.chars().next_back() {
