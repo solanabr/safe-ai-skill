@@ -5782,14 +5782,22 @@ pub fn decide_bash_writes_at(
     homes: &ConfigHomes,
     tier: Tier,
 ) -> Option<Verdict> {
-    // Lowercased once: each needle is then one std substring search, not a windowed compare.
-    let lower = command.to_ascii_lowercase();
-    let names = |needle: &str| lower.contains(needle);
-    let git_cmd = names("git") && (names("config") || names("core."));
-    let env_cmd = names("launchctl") || names("set-environment");
-    let named = git_cmd || env_cmd || BASH_NEEDLES.iter().any(|n| names(n));
+    // As written, or as the parser spells the line's words ([`shell::either_spelling`]).
+    let named = shell::either_spelling(command, |text| {
+        // Lowercased once: each needle is then one std substring search, not a windowed compare.
+        let lower = text.to_ascii_lowercase();
+        let names = |needle: &str| lower.contains(needle);
+        let git_cmd = names("git") && (names("config") || names("core."));
+        let env_cmd = names("launchctl") || names("set-environment");
+        git_cmd || env_cmd || BASH_NEEDLES.iter().any(|n| names(n))
+    });
     // A folder can bring a guarded file that the line doesn't name.
-    let copies = ["cp", "ditto", "mv", "rsync"].iter().any(|n| names(n));
+    let copies = shell::either_spelling(command, |text| {
+        let lower = text.to_ascii_lowercase();
+        ["cp", "ditto", "mv", "rsync"]
+            .iter()
+            .any(|n| lower.contains(n))
+    });
     if !named && !copies {
         return None;
     }

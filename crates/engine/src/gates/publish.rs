@@ -83,7 +83,7 @@ fn is_publisher(program: &str) -> bool {
 /// Decide a Bash `command` that runs in `cwd` against the publish gate (see the module docs).
 /// `None` when it publishes nothing. Off asks as Relaxed does.
 pub fn decide(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> Option<Verdict> {
-    if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
+    if command.len() > MAX_PARSE_BYTES || !shell::either_spelling(command, may_concern) {
         return None;
     }
     let found = publish_in(command, cwd, 0)?;

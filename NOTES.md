@@ -7,6 +7,8 @@ For `## [Unreleased]` → `### Fixed`. Each one extends an entry already there (
 - [extends "Commands that ssh settings have this machine run are judged as commands"] ssh's options after the host (`ssh host -o ProxyCommand=…`), rsync's `-e` inside a cluster (`-avze '…'`, `-e…`), and the files a config named with `-F` includes (`Include`, with `~`, paths in `~/.ssh` and patterns) count too.
 - [extends "Env files published through `gh` or told to `sftp` are judged as their upload"] An upload told with sftp's batch prefixes (`-put`, `@put`), ftp's `send` and `append`, or after lftp's `&&` and `||` counts too.
 
+- **A gate's quick text check reads a program name as the shell reader resolves it**, so a spelling the reader resolves in the program word (an `env -S` value glued to its option, quotes inside the name, an empty substitution or a variable the line sets) gets the verdict the plain name gets: in the git and gh guard, the key-file, container, volume, publish, kill, history and fetch-and-run checks, the upload check for sftp, ftp and lftp, and the tamper write check.
+
 For `### Changed` (decision 68):
 
 - **The agent may run `safe-ai-skill add`** (`add skill`, `add mcp`, `add repo`, with their options), at every tier. It grades a source and prints the command that installs it; it pins nothing and runs nothing, and that command is judged when it runs (`claude mcp add` stays denied to the agent). `install`, `verify approve|trust`, `confirm` and `revoke` stay the user's.

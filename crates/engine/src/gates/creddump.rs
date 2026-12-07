@@ -856,7 +856,9 @@ const UPLOADS: &[&str] = &["put", "mput", "reput", "send", "append"];
 /// and `-c` commands. A command may take sftp's batch prefix (`-put`, `@put`) and follow lftp's
 /// `&&` or `||`.
 fn told_upload(command: &str, cwd: &Path, policy: &Policy) -> Option<String> {
-    if !TOLD.iter().any(|program| command.contains(program)) {
+    if !shell::either_spelling(command, |text| {
+        TOLD.iter().any(|program| text.contains(program))
+    }) {
         return None;
     }
     let homes = secretpath::homes_resolved();

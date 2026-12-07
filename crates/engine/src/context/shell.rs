@@ -1377,6 +1377,67 @@ pub fn parse(command: &str) -> Parsed {
     parsed
 }
 
+thread_local! {
+    /// The last line [`resolved_text`] read on this thread and what it gave: every gate's text
+    /// prefilter asks it of the same line.
+    static LAST_RESOLVED: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+}
+
+/// The words of every command the parser reads in `command`, as it resolved them, lowercased and
+/// joined by spaces, with the wrappers it stripped, its assignments and redirection targets: quotes
+/// and backslashes removed, an `env -S` string split, and in a program word a variable the line sets
+/// and an empty substitution filled in. Empty when the line holds nothing the parser could spell
+/// otherwise than the text does. Kept for the next call with the same line.
+pub fn resolved_text(command: &str) -> String {
+    // `-S`, also inside a cluster (`-iSgh`), or `--split-string` and its abbreviations.
+    let splits = command
+        .split_whitespace()
+        .any(|w| w.starts_with("--s") || (w.starts_with('-') && w.contains('S')));
+    let resolvable = splits
+        || command
+            .bytes()
+            .any(|b| matches!(b, b'$' | b'`' | b'{' | b'\'' | b'"' | b'\\'));
+    if !resolvable || command.len() > crate::gates::bash::MAX_PARSE_BYTES {
+        return String::new();
+    }
+    let hit = LAST_RESOLVED.with(|last| match &*last.borrow() {
+        Some((text, resolved)) if text == command => Some(resolved.clone()),
+        _ => None,
+    });
+    if let Some(resolved) = hit {
+        return resolved;
+    }
+    let parsed = parse(command);
+    let words = parsed.commands.iter().flat_map(|c| &c.words);
+    let streams = parsed.streams.iter();
+    let around = streams.flat_map(|s| {
+        let targets = s.redirections.iter().filter_map(|r| r.target.as_ref());
+        s.assignments.iter().chain(targets)
+    });
+    let mut out = String::new();
+    for wrapper in &parsed.wrappers {
+        out.push_str(&wrapper.to_lowercase());
+        out.push(' ');
+    }
+    for word in words.chain(around) {
+        out.push_str(&word.text.to_lowercase());
+        out.push(' ');
+    }
+    LAST_RESOLVED.with(|last| *last.borrow_mut() = Some((command.to_string(), out.clone())));
+    out
+}
+
+/// Whether a gate's text prefilter `test` holds for `command` as written, or for its words as the
+/// parser resolves them ([`resolved_text`]): a spelling the parser reads as a command the gate judges
+/// (`env -Sgh`, `g''h`, `g$()h`, `x=g; ${x}h`) is then no way past the prefilter.
+pub fn either_spelling(command: &str, test: impl Fn(&str) -> bool) -> bool {
+    if test(command) {
+        return true;
+    }
+    let resolved = resolved_text(command);
+    !resolved.is_empty() && test(&resolved)
+}
+
 fn parse_uncached(command: &str) -> Parsed {
     let mut out = Parsed::default();
     parse_into(command, 0, false, &mut out);
