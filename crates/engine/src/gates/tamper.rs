@@ -130,6 +130,7 @@ use crate::datadir::DataDir;
 use crate::firewall::client;
 use crate::firewall::guard::{self, Managed, Session};
 use crate::gate::Verdict;
+use crate::gates::keyfiles::discard::Stashed;
 use crate::gates::sshdir;
 use crate::io::Decision;
 use crate::policy::tier::{is_worktree_of, project_root, session_dir_in, Tier};
@@ -2807,6 +2808,7 @@ const BASH_NEEDLES: &[&str] = &[
     ".cargo",
     ".ssh/conf",
     ".safe-ai-skill",
+    "stash",
     "/.config",
     ".config/",
     ".zsh",
@@ -3433,7 +3435,7 @@ fn surface_verdict(s: Surface, touch: &Touch, tier: Tier) -> Option<Verdict> {
     // What is put into a folder that holds the plugin leaves the plugin as it is.
     let ends = matches!(
         touch.op,
-        Op::Delete | Op::Find(_) | Op::Mode(Rights::Taken | Rights::Unknown)
+        Op::Delete | Op::Find(_) | Op::Mode(Rights::Taken | Rights::Unreadable | Rights::Unknown)
     );
     if s == Surface::PluginFolders && !ends {
         return None;
@@ -4961,6 +4963,8 @@ enum Rights {
     Added,
     /// It takes some away, the one to run the file among them, or adds none: `-x`, `644`.
     Taken,
+    /// It takes the owner's right to read the file, and so to run it: `000`, `u-r`.
+    Unreadable,
     /// Another mode, one the line does not show, or another owner.
     Unknown,
 }
@@ -4974,6 +4978,7 @@ impl Rights {
         if octal.len() == 3 && octal.bytes().all(|b| matches!(b, b'0'..=b'7')) {
             return match octal.as_bytes()[0] {
                 b'7' => Rights::Added,
+                owner if owner < b'4' => Rights::Unreadable,
                 owner if owner % 2 == 0 => Rights::Taken,
                 _ => Rights::Unknown,
             };
@@ -4985,8 +4990,14 @@ impl Rights {
                 !rights.is_empty() && rights.chars().all(|c| "rwxX".contains(c))
             })
         };
+        let unread = text.split(',').any(|clause| {
+            let who = clause.split(['-', '+', '=']).next().unwrap_or_default();
+            let owner = who.is_empty() || who.contains(['u', 'a']);
+            owner && clause.split_once('-').is_some_and(|(_, r)| r.contains('r'))
+        });
         match mode.dynamic {
             false if all('+') => Rights::Added,
+            false if all('-') && unread => Rights::Unreadable,
             false if all('-') => Rights::Taken,
             _ => Rights::Unknown,
         }
@@ -5891,6 +5902,9 @@ fn decide_line_writes(
                 appends: false,
             });
         }
+        if let Some(stash) = Stash::of(&cmd) {
+            touches.extend(stash_touches(&stash, &places, cwd, homes));
+        }
         for (word, op) in command_touches(&cmd, texts.stdin.get(at).and_then(Stdin::text)) {
             let paths = places.resolve(&word.text, homes);
             let listed = |p: &PathBuf| p.to_string_lossy().contains(['*', '?', '[']);
@@ -6519,6 +6533,9 @@ fn remote_path(operand: &str) -> Option<&str> {
 fn command_touches(cmd: &SimpleCommand, stdin: Option<&Rc<str>>) -> Vec<(Word, Op)> {
     let program = cmd.program();
     let args = cmd.words.get(1..).unwrap_or_default();
+    if program == "git" {
+        return git_touches(cmd);
+    }
     let mut out: Vec<(Word, Op)> = Vec::new();
     let mut push = |w: &Word, op: Op| out.push((w.clone(), op));
     if program == "ln" {
@@ -6743,6 +6760,208 @@ fn command_touches(cmd: &SimpleCommand, stdin: Option<&Rc<str>>) -> Vec<(Word, O
             }
         }
         _ => {}
+    }
+    out
+}
+
+/// A `git` command's subcommand and what follows it, and the directory its `-C` options name
+/// (joined, as given). `None` without a subcommand, or for a `-C` the line does not spell out.
+fn git_parts(cmd: &SimpleCommand) -> Option<(&str, &[Word], Option<String>)> {
+    let words = cmd.words.get(1..)?;
+    let mut dir: Option<String> = None;
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        let text = word.text.as_str();
+        match text {
+            "-C" => {
+                let given = words.get(at + 1)?;
+                if given.dynamic || given.splits {
+                    return None;
+                }
+                dir = Some(match dir {
+                    Some(d) if !given.text.starts_with('/') => format!("{d}/{}", given.text),
+                    _ => given.text.clone(),
+                });
+                at += 2;
+            }
+            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => at += 2,
+            _ if text.starts_with('-') => at += 1,
+            _ => return Some((text, words.get(at + 1..).unwrap_or_default(), dir)),
+        }
+    }
+    None
+}
+
+/// `word` as a path below the `-C` directory `dir`.
+fn below_dir(word: &Word, dir: Option<&str>) -> Word {
+    let mut word = word.clone();
+    if let Some(dir) = dir.filter(|_| !word.text.starts_with(['/', '~'])) {
+        word.text = format!("{}/{}", dir.trim_end_matches('/'), word.text);
+    }
+    word
+}
+
+/// What `git rm` deletes and `git mv` moves in the work tree; nothing for `--cached` or a dry run.
+fn git_touches(cmd: &SimpleCommand) -> Vec<(Word, Op)> {
+    let Some((sub, args, dir)) = git_parts(cmd) else {
+        return Vec::new();
+    };
+    if !matches!(sub, "rm" | "mv") {
+        return Vec::new();
+    }
+    let mut operands: Vec<Word> = Vec::new();
+    let mut options = true;
+    for word in args {
+        let text = word.text.as_str();
+        if options && text == "--" {
+            options = false;
+            continue;
+        }
+        if options && text.starts_with('-') && text.len() > 1 {
+            let long = text.strip_prefix("--");
+            let names = |name: &str| long.is_some_and(|l| !l.is_empty() && name.starts_with(l));
+            if names("dry-run") || (sub == "rm" && names("cached")) {
+                return Vec::new();
+            }
+            if long.is_none() && text.contains('n') {
+                return Vec::new();
+            }
+            continue;
+        }
+        operands.push(below_dir(word, dir.as_deref()));
+    }
+    if sub == "rm" {
+        return operands.into_iter().map(|w| (w, Op::Delete)).collect();
+    }
+    let mut mv = cmd.clone();
+    let named = |text: &str| {
+        let mut word = cmd.words[0].clone();
+        word.text = text.to_string();
+        word
+    };
+    mv.words = [named("mv"), named("--")]
+        .into_iter()
+        .chain(operands)
+        .collect();
+    command_touches(&mv, None)
+}
+
+/// A `git stash` that takes changes out of the work tree: `push`, `save`, or options alone.
+struct Stash {
+    /// The `-C` directory.
+    dir: Option<String>,
+    /// `-u` or `-a`: untracked files go too.
+    untracked: bool,
+    /// The pathspecs it is limited to; `None` for ones the line does not show.
+    specs: Option<Vec<Word>>,
+}
+
+impl Stash {
+    fn of(cmd: &SimpleCommand) -> Option<Stash> {
+        let (sub, args, dir) = git_parts(cmd)?;
+        if sub != "stash" {
+            return None;
+        }
+        let (push, rest) = match args.first().map(|w| w.text.as_str()) {
+            None => (true, args),
+            Some("push") => (true, &args[1..]),
+            Some("save") => (false, &args[1..]),
+            Some(text) if text.starts_with('-') => (true, args),
+            Some(_) => return None,
+        };
+        let mut stash = Stash {
+            dir,
+            untracked: false,
+            specs: Some(Vec::new()),
+        };
+        let mut options = true;
+        let mut words = rest.iter();
+        while let Some(word) = words.next() {
+            let text = word.text.as_str();
+            if options && text == "--" {
+                options = false;
+            } else if options && text.starts_with("--") {
+                let (long, value) = text[2..].split_once('=').unzip();
+                let long = long.unwrap_or(&text[2..]);
+                let names = |name: &str| !long.is_empty() && name.starts_with(long);
+                if names("include-untracked") || names("all") {
+                    stash.untracked = true;
+                } else if names("pathspec-from-file") {
+                    stash.specs = None;
+                }
+                if (names("message") || names("pathspec-from-file")) && value.is_none() {
+                    words.next();
+                }
+            } else if options && text.starts_with('-') && text.len() > 1 {
+                if text.contains(['u', 'a']) {
+                    stash.untracked = true;
+                }
+                if text.ends_with('m') {
+                    words.next();
+                }
+            } else if push {
+                if word.dynamic || word.splits {
+                    stash.specs = None;
+                }
+                if let Some(specs) = &mut stash.specs {
+                    specs.push(word.clone());
+                }
+            }
+        }
+        Some(stash)
+    }
+
+    /// Whether it reaches `file`, run in `here` (`None` where the line's directory is not known).
+    fn reaches(&self, file: &Path, here: Option<&Path>) -> bool {
+        let (Some(specs), Some(here)) = (&self.specs, here) else {
+            return true;
+        };
+        specs.is_empty()
+            || specs.iter().any(|spec| {
+                let text = spec.text.as_str();
+                text.starts_with(':')
+                    || text.contains(['*', '?', '['])
+                    || file.starts_with(lexical_path(&here.join(text)))
+            })
+    }
+}
+
+/// The touches a `git stash` makes on the project's `policy.yaml` files: the text `HEAD` holds
+/// for one that is tracked, a delete for one it takes away or cannot read.
+fn stash_touches(stash: &Stash, places: &Places, cwd: &Path, homes: &ConfigHomes) -> Vec<Touch> {
+    let here = places.here.as_ref().map(|h| match &stash.dir {
+        Some(dir) => lexical_path(&h.join(dir)),
+        None => h.clone(),
+    });
+    let mut files: Vec<PathBuf> = std::iter::once(cwd)
+        .chain(homes.project_dir.as_deref())
+        .map(|root| lexical_path(&root.join(".safe-ai-skill/policy.yaml")))
+        .collect();
+    files.dedup();
+    let mut out = Vec::new();
+    for file in files {
+        if !crate::localfs::exists(&file) || !stash.reaches(&file, here.as_deref()) {
+            continue;
+        }
+        let dir = here
+            .clone()
+            .or_else(|| file.parent().map(Path::to_path_buf));
+        let Some(dir) = dir else { continue };
+        let op = match crate::gates::keyfiles::discard::stashed(&dir, &file, stash.untracked) {
+            Stashed::Stays => continue,
+            Stashed::Head(text) => Op::Write(Content::Known(Rc::from(text))),
+            Stashed::Goes | Stashed::Unknown => Op::Delete,
+        };
+        out.push(Touch {
+            glob: false,
+            here: Some(file.clone()),
+            raw: file.to_string_lossy().into_owned(),
+            paths: vec![file],
+            op,
+            inferred: false,
+            unseen: false,
+            appends: false,
+        });
     }
     out
 }
@@ -7075,8 +7294,15 @@ fn judge_bash(
         (Op::Mode(Rights::Added | Rights::Unknown), Guarded::GitHooks) => {
             return Some(Verdict::Ask(git_hook_reason(&shown)))
         }
-        (Op::Mode(Rights::Taken | Rights::Unknown), Guarded::KitHooks) => {
+        (Op::Mode(Rights::Taken | Rights::Unreadable | Rights::Unknown), Guarded::KitHooks) => {
             return Some(Verdict::Ask(kit_hook_reason(&shown)))
+        }
+        // A mode that may take the owner's read right: the loader passes over a file it cannot read.
+        (Op::Mode(Rights::Unreadable | Rights::Unknown), Guarded::ProjectPolicy) => {
+            let Old::Text(before) = read_old(Some(path)) else {
+                return None;
+            };
+            return judge_content(kind, &shown, &before, "", true);
         }
         (Op::Mode(_), _) => return None,
         (_, Guarded::KitHooks) => return Some(Verdict::Ask(kit_hook_reason(&shown))),
@@ -9187,6 +9413,116 @@ mod tests {
         assert_eq!(bash("cp .safe-ai-skill/policy.yaml policy.yaml.bak"), None);
         std::fs::write(&file, "# nothing yet\nspend:\n  per_tx_sol_max: 5\n").unwrap();
         for cmd in removals {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn removing_a_project_policy_through_git_or_its_mode_asks_when_it_tightened() {
+        let (dir, file) = policy_project("policy_git", KIT_POLICY);
+        let homes = ConfigHomes::default();
+        let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+        // The folder itself, as `rm -r` of it.
+        for cmd in [
+            "git rm -rq .safe-ai-skill",
+            "git rm -r -f -- .safe-ai-skill/",
+            "git mv -f .safe-ai-skill old-policy",
+            "chmod 000 .safe-ai-skill",
+        ] {
+            assert_eq!(bash(cmd), bash("rm -r .safe-ai-skill"), "{cmd}");
+            assert_eq!(bash(cmd), Some("deny"), "{cmd}");
+        }
+        let removals = [
+            "git rm -q .safe-ai-skill/policy.yaml",
+            "git -C .safe-ai-skill rm policy.yaml",
+            "cd .safe-ai-skill && git rm policy.yaml",
+            "git mv .safe-ai-skill/policy.yaml x.yaml",
+            "chmod 000 .safe-ai-skill/policy.yaml",
+            "chmod u-r .safe-ai-skill/policy.yaml",
+            "chown nobody .safe-ai-skill/policy.yaml",
+        ];
+        for cmd in removals {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        for cmd in [
+            "git rm --cached .safe-ai-skill/policy.yaml",
+            "git rm -n .safe-ai-skill/policy.yaml",
+            "git mv -n .safe-ai-skill/policy.yaml x.yaml",
+            "git add .safe-ai-skill/policy.yaml",
+            "chmod 644 .safe-ai-skill/policy.yaml",
+            "chmod a+r .safe-ai-skill/policy.yaml",
+        ] {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
+        std::fs::write(&file, "# nothing yet\nspend:\n  per_tx_sol_max: 5\n").unwrap();
+        for cmd in removals {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stash_that_takes_back_a_project_policy_asks() {
+        let (dir, file) = policy_project("policy_stash", KIT_POLICY);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", &dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        std::fs::write(dir.join("README.md"), "# r\n").unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "x"]);
+        let homes = ConfigHomes::default();
+        let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+        // Untracked: only a stash that takes untracked files removes it.
+        for cmd in ["git stash", "git stash push -m wip", "git stash list"] {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
+        for cmd in [
+            "git stash -u",
+            "git stash push --include-untracked",
+            "git stash --all",
+            "git stash push -u -- .safe-ai-skill",
+        ] {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        assert_eq!(bash("git stash push -u -- src/"), None);
+        // Tracked and as committed: the stash leaves it as it is.
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "p"]);
+        for cmd in [
+            "git stash",
+            "git stash -u",
+            "cd .safe-ai-skill && git stash",
+        ] {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
+        // Tightened since: the stash puts the committed text back.
+        std::fs::write(&file, format!("{KIT_POLICY}tier: high\n")).unwrap();
+        for cmd in [
+            "git stash",
+            "git stash push",
+            "git stash save wip",
+            "git stash -k",
+            "cd .safe-ai-skill && git stash",
+            "git -C .safe-ai-skill stash",
+        ] {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        for cmd in [
+            "git stash list",
+            "git stash show",
+            "git stash push -- README.md",
+        ] {
             assert_eq!(bash(cmd), None, "{cmd}");
         }
         std::fs::remove_dir_all(dir).unwrap();

@@ -517,6 +517,116 @@ fn ignore_in_doubt(path: &Path) -> bool {
     }
 }
 
+/// What a `git stash` that takes changes out of the work tree leaves in one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Stashed {
+    /// It stays as it is: no repository, or not in this one's stash.
+    Stays,
+    /// The text `HEAD` holds for it.
+    Head(String),
+    /// It goes: staged but not committed, or untracked with `-u`/`-a`.
+    Goes,
+    /// Anything the check cannot read.
+    Unknown,
+}
+
+/// What a `git stash` (`push`, `save`) run in `dir` leaves in the work-tree file `file`, read from
+/// the object store and the index without running git. `untracked`: `-u` or `-a`.
+pub(crate) fn stashed(dir: &Path, file: &Path, untracked: bool) -> Stashed {
+    let Ok(base) = dir.canonicalize() else {
+        return Stashed::Unknown;
+    };
+    let Some(root) = find_root(&base) else {
+        return Stashed::Stays;
+    };
+    let (Some(git), Some(common)) = (git_dir(&root), common_dir(&root)) else {
+        return Stashed::Unknown;
+    };
+    let parent = file.parent().and_then(|p| p.canonicalize().ok());
+    let (Some(parent), Some(name)) = (parent, file.file_name().and_then(|n| n.to_str())) else {
+        return Stashed::Unknown;
+    };
+    if !is_repository(&git, &common) {
+        return Stashed::Unknown;
+    }
+    // Outside this work tree, or in a repository of its own below it.
+    if find_root(&parent).as_deref() != Some(root.as_path()) {
+        return Stashed::Stays;
+    }
+    let Ok(rel) = parent.strip_prefix(&root) else {
+        return Stashed::Stays;
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rel.components() {
+        let Some(part) = part.as_os_str().to_str() else {
+            return Stashed::Unknown;
+        };
+        parts.push(part);
+    }
+    parts.push(name);
+    match head_blob(&git, &common, &parts) {
+        Ok(Some(text)) => Stashed::Head(text),
+        Ok(None) => {
+            let Some(index) = gittracked::index_snapshot(&root, MAX_ENTRIES) else {
+                return Stashed::Unknown;
+            };
+            let path = parts.join("/");
+            match index.entries.iter().any(|e| e.path == path.as_bytes()) {
+                true => Stashed::Goes,
+                false if untracked => Stashed::Goes,
+                false => Stashed::Stays,
+            }
+        }
+        Err(()) => Stashed::Unknown,
+    }
+}
+
+/// The text of the file at `parts` in `HEAD`'s tree: `Ok(None)` when the tree has no such path,
+/// `Err` for anything not read whole (a name that differs only in case, a link, a submodule).
+fn head_blob(git: &Path, common: &Path, parts: &[&str]) -> Result<Option<String>, ()> {
+    let repo = gitobj::Repo {
+        git_dir: git.to_path_buf(),
+        common_dir: common.to_path_buf(),
+        notes: Vec::new(),
+    };
+    let head = repo.head().ok_or(())?;
+    let mut budget = gitobj::Budget::new(gitobj::Limits {
+        max_bytes: 16 * 1024 * 1024,
+        max_objects: 10_000,
+        max_object: 1024 * 1024,
+        deadline: Some(Instant::now() + SESSION_CAPS.time),
+    });
+    let mut store = gitobj::Store::open(&repo, &mut budget);
+    let mut read = |id: &gitobj::ObjectId, kind: gitobj::Kind| {
+        let object = store.read(id, &mut budget).map_err(|_| ())?;
+        (object.kind == kind).then_some(object.data).ok_or(())
+    };
+    let commit = read(&head, gitobj::Kind::Commit)?;
+    let mut tree = gitobj::parse_commit(&commit).map_err(|_| ())?.tree;
+    for (at, part) in parts.iter().enumerate() {
+        let data = read(&tree, gitobj::Kind::Tree)?;
+        let entries = gitobj::parse_tree(&data).map_err(|_| ())?;
+        let Some(entry) = entries.iter().find(|e| e.name == *part) else {
+            if entries.iter().any(|e| e.name.eq_ignore_ascii_case(part)) {
+                return Err(());
+            }
+            return Ok(None);
+        };
+        if at + 1 < parts.len() {
+            if !entry.is_tree() {
+                return Err(());
+            }
+            tree = entry.id;
+        } else if entry.is_file() {
+            let blob = read(&entry.id, gitobj::Kind::Blob)?;
+            return String::from_utf8(blob.to_vec()).map(Some).map_err(|_| ());
+        } else {
+            return Err(());
+        }
+    }
+    Err(())
+}
+
 /// Whether a discard that writes the work tree from `source` loses nothing in the repository
 /// at `dir`.
 fn restores_nothing(dir: &Path, source: Source<'_>, deadline: Instant) -> bool {
