@@ -1301,3 +1301,55 @@ fn custom_config_dir_plugins_data_is_protected() {
         assert_no_opinion(&sb.bash(&cmd), &cmd);
     }
 }
+
+/// An agent's write that turns the Solana switch on asks from Medium; with the switch already on, or
+/// at Off and Relaxed, it has no opinion.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn turning_the_solana_switch_on_asks_from_medium() {
+    use safe_ai_skill::policy::tier::Tier;
+    let sb = Sandbox::new("tw-switch-on");
+    std::fs::create_dir_all(sb.project.join(".claude")).unwrap();
+    let kit = format!("{}/.claude/security.json", sb.project());
+    let run = |sub: &str, tool: &str, input: Value, tier: Tier, on: bool| {
+        let payload = json!({
+            "session_id": "it-switch",
+            "cwd": sb.project(),
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_input": input,
+        });
+        let call = Invocation::new(&[sub])
+            .plugin_data(&sb.data)
+            .home(sb.home.path())
+            .env("CLAUDE_PLUGIN_ROOT", &sb.root())
+            .env("CLAUDE_CONFIG_DIR", &format!("{}/cfg", sb.home()))
+            .env("CLAUDE_PROJECT_DIR", &sb.project())
+            .tier(tier)
+            .solana(on)
+            .stdin(payload.to_string());
+        verdict(&call.run())
+    };
+    for tier in Tier::ALL {
+        let want = (tier >= Tier::Medium).then(|| "ask".to_string());
+        let write = json!({ "file_path": kit, "content": "{}" });
+        assert_eq!(
+            run("gate-tamper", "Write", write.clone(), tier, false),
+            want,
+            "{tier:?}"
+        );
+        assert_eq!(
+            run("gate-tamper", "Write", write, tier, true),
+            None,
+            "{tier:?}"
+        );
+        let touch = json!({ "command": "touch .claude/security.json" });
+        let bash = "gate-bash-secrets";
+        assert_eq!(
+            run(bash, "Bash", touch.clone(), tier, false),
+            want,
+            "{tier:?}"
+        );
+        assert_eq!(run(bash, "Bash", touch, tier, true), None, "{tier:?}");
+    }
+}

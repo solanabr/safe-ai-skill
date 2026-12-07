@@ -70,7 +70,8 @@
 //!   the repo overlay can only tighten; a write or removal that leaves it less strict than before,
 //!   by the ratchet's own comparison (a tightening, its `solana: on` or a raise-only `tier` taken
 //!   out or loosened, the file emptied or removed), asks at every tier. Additions,
-//!   tightenings and comment edits stay open.
+//!   tightenings and comment edits stay open, except that with the Solana switch off a write
+//!   adding `solana: on`, like one creating `.claude/security.json`, asks from Medium.
 //!
 //! A checkout named like the plugin (`safe-ai-skill-fork`) is not protected state: a component
 //! of the project root (`$CLAUDE_PROJECT_DIR` or the session's working directory) never counts as
@@ -3722,8 +3723,83 @@ pub fn decide_file_content(
     policy: &Policy,
     tier: Tier,
 ) -> Option<Verdict> {
-    let _ = policy;
-    decide_file_content_at(tool_input, cwd, &ConfigHomes::from_env(), tier)
+    let homes = ConfigHomes::from_env();
+    decide_file_content_with(tool_input, cwd, &homes, tier, policy.solana())
+}
+
+/// [`decide_file_content_at`], and with the Solana switch off (`solana` false) from Medium up an
+/// ask when the write turns it on ([`switch_on_by_file`]).
+pub fn decide_file_content_with(
+    tool_input: Option<&Value>,
+    cwd: &Path,
+    homes: &ConfigHomes,
+    tier: Tier,
+    solana: bool,
+) -> Option<Verdict> {
+    let verdict = decide_file_content_at(tool_input, cwd, homes, tier);
+    if solana || tier < Tier::Medium {
+        return verdict;
+    }
+    match tool_input.and_then(|input| switch_on_by_file(input, cwd, homes)) {
+        Some(shown) => stricter(verdict, Verdict::Ask(switch_on_reason(&shown, tier))),
+        None => verdict,
+    }
+}
+
+/// The file a file tool's write turns the Solana switch on with, as given: a `.claude/security.json`
+/// it creates (the switch reads its presence), or a `policy.yaml` whose new text says `solana: on`
+/// where the old one did not.
+fn switch_on_by_file(input: &Value, cwd: &Path, homes: &ConfigHomes) -> Option<String> {
+    let raw = input.get("file_path").and_then(Value::as_str)?;
+    let path = literal_in(raw, cwd, homes)?;
+    let shown: String = raw.chars().take(160).collect();
+    match classify_path(&path, homes)? {
+        Guarded::KitSecurity => {
+            let creates =
+                input.get("content").is_some() && !crate::localfs::symlink_metadata(&path).is_ok();
+            creates.then_some(shown)
+        }
+        Guarded::ProjectPolicy => {
+            let old = match read_old(Some(&path)) {
+                Old::Text(text) => Some(text),
+                Old::Missing => None,
+                Old::Unreadable => return None,
+            };
+            if says_solana_on(old.as_deref().unwrap_or("")) {
+                return None;
+            }
+            let on = match after_write(input, old.as_deref())? {
+                After::Exact(texts) => texts.iter().any(|text| says_solana_on(text)),
+                After::Fragment { old, new } => says_solana_on(&new) && !says_solana_on(&old),
+            };
+            on.then_some(shown)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a policy text, or a fragment of one, turns the Solana switch on: as loaded, or a
+/// top-level `solana:` line with a true value.
+fn says_solana_on(text: &str) -> bool {
+    crate::policy::solana::on_in_text(text)
+        || text.lines().any(|line| {
+            line.split_once(':').is_some_and(|(key, value)| {
+                let value = value.split('#').next().unwrap_or_default().trim();
+                let value = value.trim_matches(['"', '\'']).to_ascii_lowercase();
+                key == crate::policy::solana::KEY
+                    && matches!(value.as_str(), "on" | "true" | "yes" | "1")
+            })
+        })
+}
+
+/// Why a write that turns the Solana switch on asks at `tier`.
+fn switch_on_reason(shown: &str, tier: Tier) -> String {
+    format!(
+        "safe-ai-skill tamper tripwire: this turns the Solana rules on (`{shown}`), and with them \
+         the Solana sandbox exceptions; at the {} tier turning them on is the user's call, so \
+         approve only if this project is Solana work.",
+        tier.label()
+    )
 }
 
 /// [`decide_file_content`] with the settings locations and the tier given: a write to a
@@ -5772,12 +5848,12 @@ pub fn decide_bash_writes(
     policy: &Policy,
     tier: Tier,
 ) -> Option<Verdict> {
-    let _ = policy;
     let nested = decide_nested_claude_flags(command, tier);
     if matches!(nested, Some(Verdict::Deny(_))) {
         return nested;
     }
-    decide_bash_writes_at(command, cwd, &ConfigHomes::from_env(), tier)
+    let homes = ConfigHomes::from_env();
+    decide_bash_writes_with(command, cwd, &homes, tier, policy.solana())
 }
 
 /// [`decide_bash_writes`] with the settings locations given, at tier relaxed.
@@ -5793,6 +5869,20 @@ pub fn decide_bash_writes_at(
     homes: &ConfigHomes,
     tier: Tier,
 ) -> Option<Verdict> {
+    decide_bash_writes_with(command, cwd, homes, tier, true)
+}
+
+/// [`decide_bash_writes_at`], and with the Solana switch off (`solana` false) from Medium up an ask
+/// when the line turns it on: it creates a `.claude/security.json` or writes `solana: on` into a
+/// `policy.yaml` that did not say it ([`turns_switch_on`]).
+pub fn decide_bash_writes_with(
+    command: &str,
+    cwd: &Path,
+    homes: &ConfigHomes,
+    tier: Tier,
+    solana: bool,
+) -> Option<Verdict> {
+    let switching = !solana && tier >= Tier::Medium;
     // Lowercased once: each needle is then one std substring search, not a windowed compare.
     let lower = command.to_ascii_lowercase();
     let names = |needle: &str| lower.contains(needle);
@@ -5809,7 +5899,7 @@ pub fn decide_bash_writes_at(
         return None;
     }
     let decide = |text: &str, parsed: &shell::Parsed| {
-        decide_line_writes(text, parsed, named, cwd, homes, tier)
+        decide_line_writes(text, parsed, named, cwd, homes, tier, switching)
     };
     let verdict = decide(command, &parsed);
     if matches!(verdict, Some(Verdict::Deny(_))) {
@@ -5842,6 +5932,7 @@ fn decide_line_writes(
     cwd: &Path,
     homes: &ConfigHomes,
     tier: Tier,
+    switching: bool,
 ) -> Option<Verdict> {
     let guarded = guarded_paths(cwd, homes);
     let surfaces = surface_paths(cwd, homes);
@@ -5880,6 +5971,18 @@ fn decide_line_writes(
             strictest = stricter(strictest, Verdict::Ask(reason));
         }
         let cmd = with_braces_expanded(cmd, &mut budget);
+        // `touch` makes a missing file, and the switch reads `security.json`'s presence.
+        if switching && program == "touch" {
+            for word in operands(cmd.words.get(1..).unwrap_or_default()) {
+                for path in places.resolve(&word.text, homes) {
+                    let kit = classify_path(&path, homes) == Some(Guarded::KitSecurity);
+                    if kit && !crate::localfs::symlink_metadata(&path).is_ok() {
+                        let reason = switch_on_reason(&shown_path(&path, homes), tier);
+                        strictest = stricter(strictest, Verdict::Ask(reason));
+                    }
+                }
+            }
+        }
         let resolve = |word: &str| places.resolve(word, homes);
         copies.extend(folders::copied(&cmd, dots, &resolve, &holds));
         if !named {
@@ -6096,6 +6199,10 @@ fn decide_line_writes(
             written: &written,
         };
         for (path, kind) in touch_targets(touch, &guarded, homes) {
+            if switching && turns_switch_on(kind, &path, touch, &line) {
+                let reason = switch_on_reason(&shown_path(&path, homes), tier);
+                strictest = stricter(strictest, Verdict::Ask(reason));
+            }
             let unread = Cell::new(false);
             if let Some(v) = judge_bash(kind, &path, touch, &line, &sandbox, &unread) {
                 // `jq … package.json > tmp && mv tmp package.json`: the line writes the text itself,
@@ -6123,6 +6230,49 @@ fn decide_line_writes(
         }
     }
     strictest
+}
+
+/// Whether a Bash `touch` of the guarded `path` turns the Solana switch on: a write that makes a
+/// missing `.claude/security.json`, or one that leaves a `policy.yaml` saying `solana: on` where it
+/// did not, by text the line shows (a write it does not show asks anyway).
+fn turns_switch_on(kind: Guarded, path: &Path, touch: &Touch, line: &Line<'_>) -> bool {
+    let Op::Write(content) = &touch.op else {
+        return false;
+    };
+    match kind {
+        Guarded::KitSecurity => !crate::localfs::symlink_metadata(path).is_ok(),
+        Guarded::ProjectPolicy => {
+            let before = match read_old(Some(path)) {
+                Old::Text(text) => text,
+                Old::Missing => String::new(),
+                Old::Unreadable => return false,
+            };
+            if says_solana_on(&before) {
+                return false;
+            }
+            let texts: Vec<String> = match content {
+                Content::Known(text) => vec![text.to_string()],
+                Content::Appended(text) => vec![format!("{before}{text}"), text.to_string()],
+                Content::Sed(script) => emulate_sed(script, &before).into_iter().collect(),
+                Content::From(source) => {
+                    let homes = ConfigHomes::default();
+                    let sources = line.places.resolve(&source.to_string_lossy(), &homes);
+                    sources
+                        .iter()
+                        .filter_map(|p| {
+                            match line.written.get(&normalize_path(&p.to_string_lossy())) {
+                                Some(text) => text.as_deref().map(str::to_string),
+                                None => crate::policy::tier::read_bounded(p, MAX_CONFIG_READ),
+                            }
+                        })
+                        .collect()
+                }
+                Content::Remote | Content::Unknown => Vec::new(),
+            };
+            texts.iter().any(|text| says_solana_on(text))
+        }
+        _ => false,
+    }
 }
 
 /// Whether a touch copies or moves a file that the line writes with text it does not show.
@@ -9459,6 +9609,84 @@ mod tests {
         for cmd in removals {
             assert_eq!(bash(cmd), None, "{cmd}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn turning_the_solana_switch_on_asks_from_medium() {
+        let (dir, file) = policy_project("switch_on", "# project\n");
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(dir.join("kit.json"), "{}\n").unwrap();
+        let kit = dir.join(".claude/security.json");
+        let homes = ConfigHomes::default();
+        let file_at = |input: &Value, tier: Tier, solana: bool| {
+            shape(&decide_file_content_with(
+                Some(input),
+                &dir,
+                &homes,
+                tier,
+                solana,
+            ))
+        };
+        let bash_at = |cmd: &str, tier: Tier, solana: bool| {
+            shape(&decide_bash_writes_with(cmd, &dir, &homes, tier, solana))
+        };
+        let path = |p: &Path| p.to_string_lossy().to_string();
+        let writes = [
+            serde_json::json!({ "file_path": path(&file), "content": "# project\nsolana: on\n" }),
+            serde_json::json!({
+                "file_path": path(&file),
+                "old_string": "# project\n",
+                "new_string": "# project\nsolana: true\n",
+            }),
+            serde_json::json!({ "file_path": path(&kit), "content": "{}" }),
+        ];
+        let lines = [
+            "echo 'solana: on' >> .safe-ai-skill/policy.yaml",
+            "printf '# project\\nsolana: yes\\n' > .safe-ai-skill/policy.yaml",
+            "echo 'solana: 1' | tee -a .safe-ai-skill/policy.yaml",
+            "echo '{}' > .claude/security.json",
+            "touch .claude/security.json",
+            "cd .claude && touch security.json",
+            "cp kit.json .claude/security.json",
+        ];
+        for tier in Tier::ALL {
+            let want = (tier >= Tier::Medium).then_some("ask");
+            for input in &writes {
+                assert_eq!(file_at(input, tier, false), want, "{tier:?} {input}");
+                assert_eq!(file_at(input, tier, true), None, "on: {tier:?} {input}");
+            }
+            for cmd in lines {
+                assert_eq!(bash_at(cmd, tier, false), want, "{tier:?} {cmd}");
+                assert_eq!(bash_at(cmd, tier, true), None, "on: {tier:?} {cmd}");
+            }
+        }
+        // An in-place edit of the policy asks at every tier anyway (its text is not read whole).
+        let sed = "sed -i 's/# project/solana: on/' .safe-ai-skill/policy.yaml";
+        assert_eq!(bash_at(sed, Tier::Relaxed, false), Some("ask"));
+        assert_eq!(bash_at(sed, Tier::High, false), Some("ask"));
+        // A write that leaves the switch as it was.
+        let other =
+            serde_json::json!({ "file_path": path(&file), "content": "# p\nsolana: off\n" });
+        assert_eq!(file_at(&other, Tier::High, false), None);
+        assert_eq!(
+            bash_at(
+                "echo '# p' >> .safe-ai-skill/policy.yaml",
+                Tier::High,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            bash_at("cat .claude/security.json", Tier::High, false),
+            None
+        );
+        std::fs::write(&kit, "{}").unwrap();
+        assert_eq!(file_at(&writes[2], Tier::High, false), None);
+        assert_eq!(
+            bash_at("touch .claude/security.json", Tier::High, false),
+            None
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
