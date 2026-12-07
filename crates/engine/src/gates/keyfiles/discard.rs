@@ -191,10 +191,15 @@ fn judge(dir: &Path, words: &[Word], deadline: Instant) -> Seen {
     if rest.iter().any(|w| w.dynamic || w.splits) {
         return Seen::Other;
     }
-    // A fetch onto a local branch (`other:main`, `-u`) may move the one checked out.
+    // A fetch onto a local branch (`other:main`, `-u`) may move the one checked out. A repository
+    // URL (`https://…`, `git@host:path`) is no refspec.
+    let url =
+        |t: &str| t.contains("://") || t.split_once(':').is_some_and(|(at, _)| at.contains('@'));
     let updates = |w: &Word| {
         let t = w.text.as_str();
-        t.contains(':') || matches!(t, "-u" | "--update-head-ok") || t.starts_with("--update-h")
+        (t.contains(':') && !url(t))
+            || matches!(t, "-u" | "--update-head-ok")
+            || t.starts_with("--update-h")
     };
     if sub == "fetch" && rest.iter().any(updates) {
         return Seen::Other;
@@ -1252,7 +1257,15 @@ mod tests {
                 "git fetch . other:main && git checkout -f",
             ],
         );
-        repo.expect(SILENT, &["git fetch origin && git reset --hard"]);
+        repo.expect(
+            SILENT,
+            &[
+                "git fetch origin && git reset --hard",
+                "git fetch https://example.com/r.git && git reset --hard",
+                "git fetch git@example.com:r.git; git checkout .",
+                "git fetch --depth 1 origin main && git checkout .",
+            ],
+        );
     }
 
     #[test]
