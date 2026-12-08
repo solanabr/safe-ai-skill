@@ -2809,7 +2809,6 @@ const BASH_NEEDLES: &[&str] = &[
     ".cargo",
     ".ssh/conf",
     ".safe-ai-skill",
-    "stash",
     "/.config",
     ".config/",
     ".zsh",
@@ -5891,11 +5890,13 @@ pub fn decide_bash_writes_with(
     let named = git_cmd || env_cmd || BASH_NEEDLES.iter().any(|n| names(n));
     // A folder can bring a guarded file that the line doesn't name.
     let copies = ["cp", "ditto", "mv", "rsync"].iter().any(|n| names(n));
-    if !named && !copies {
+    // A `git stash` may put back or take away a project's `policy.yaml` ([`stash_touches`]).
+    let stash = names("stash");
+    if !named && !copies && !stash {
         return None;
     }
     let parsed = shell::parse(command);
-    if !named && !folders::on_line(&parsed) {
+    if !named && !stash && !folders::on_line(&parsed) {
         return None;
     }
     let decide = |text: &str, parsed: &shell::Parsed| {
@@ -5971,6 +5972,9 @@ fn decide_line_writes(
             strictest = stricter(strictest, Verdict::Ask(reason));
         }
         let cmd = with_braces_expanded(cmd, &mut budget);
+        if let Some(stash) = Stash::of(&cmd) {
+            touches.extend(stash_touches(&stash, &places, cwd, homes));
+        }
         // `touch` makes a missing file, and the switch reads `security.json`'s presence.
         if switching && program == "touch" {
             for word in operands(cmd.words.get(1..).unwrap_or_default()) {
@@ -6004,9 +6008,6 @@ fn decide_line_writes(
                 unseen,
                 appends: false,
             });
-        }
-        if let Some(stash) = Stash::of(&cmd) {
-            touches.extend(stash_touches(&stash, &places, cwd, homes));
         }
         for (word, op) in command_touches(&cmd, texts.stdin.get(at).and_then(Stdin::text)) {
             let paths = places.resolve(&word.text, homes);
@@ -9731,6 +9732,7 @@ mod tests {
             "git stash",
             "git stash -u",
             "cd .safe-ai-skill && git stash",
+            "git stash -u && rm -rf ./*",
         ] {
             assert_eq!(bash(cmd), None, "{cmd}");
         }
