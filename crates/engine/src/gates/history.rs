@@ -1,5 +1,5 @@
-//! Shell and REPL history files: reading one is denied at every tier, Off included, as for the
-//! credential stores. A history file keeps commands as they were typed, secrets included
+//! Shell and REPL history files: reading one is denied at every tier the hooks act at (Relaxed to
+//! High), as for the credential stores. A history file keeps commands as they were typed, secrets included
 //! (`export API_KEY=…`, `mysql -p…`, a token in a `curl -H`), and no credential rule covers it.
 //!
 //! [`is_history`] matches a normalised path (lowercase, `/`-separated):
