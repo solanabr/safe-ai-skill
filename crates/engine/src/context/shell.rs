@@ -1204,6 +1204,9 @@ pub struct Parsed {
     pub env_changed: bool,
     /// May set variables whose names the line does not show (`source .env`, `export $(cat .env)`).
     pub sets_unseen: bool,
+    /// Runs a command in the background or in a subshell, whose assignments do not reach the rest of
+    /// the line (`x=1 &`, `( x=1 )`).
+    pub forks: bool,
     /// The literal values the command line assigns to `ANCHOR_PROVIDER_URL`, in source order.
     pub provider_urls: Vec<String>,
     /// Changes directory (`cd`, `pushd`, `popd`, `env -C`) before a later command.
@@ -1389,15 +1392,7 @@ thread_local! {
 /// and an empty substitution filled in. Empty when the line holds nothing the parser could spell
 /// otherwise than the text does. Kept for the next call with the same line.
 pub fn resolved_text(command: &str) -> String {
-    // `-S`, also inside a cluster (`-iSgh`), or `--split-string` and its abbreviations.
-    let splits = command
-        .split_whitespace()
-        .any(|w| w.starts_with("--s") || (w.starts_with('-') && w.contains('S')));
-    let resolvable = splits
-        || command
-            .bytes()
-            .any(|b| matches!(b, b'$' | b'`' | b'{' | b'\'' | b'"' | b'\\'));
-    if !resolvable || command.len() > crate::gates::bash::MAX_PARSE_BYTES {
+    if !resolvable(command) {
         return String::new();
     }
     let hit = LAST_RESOLVED.with(|last| match &*last.borrow() {
@@ -1424,6 +1419,46 @@ pub fn resolved_text(command: &str) -> String {
         out.push(' ');
     }
     LAST_RESOLVED.with(|last| *last.borrow_mut() = Some((command.to_string(), out.clone())));
+    out
+}
+
+/// Whether the parser may spell `command` otherwise than its text does: it holds an expansion, a
+/// quote, a backslash or a brace, or an `env -S` (also inside a cluster, `-iSgh`, or as
+/// `--split-string` and its abbreviations). Not one over the parse cap.
+fn resolvable(command: &str) -> bool {
+    let splits = command
+        .split_whitespace()
+        .any(|w| w.starts_with("--s") || (w.starts_with('-') && w.contains('S')));
+    let resolvable = splits
+        || command
+            .bytes()
+            .any(|b| matches!(b, b'$' | b'`' | b'{' | b'\'' | b'"' | b'\\'));
+    resolvable && command.len() <= crate::gates::bash::MAX_PARSE_BYTES
+}
+
+/// `command` as the parser reads it, for a check that reads a command line's text itself: each
+/// command it records, in order, its words as it resolved them ([`resolved_text`]) and quoted where
+/// the shell would read them otherwise, then ` | ` when its output is piped on, else ` ; `. Empty
+/// when the line holds nothing the parser could spell otherwise.
+pub fn respelled(command: &str) -> String {
+    if !resolvable(command) {
+        return String::new();
+    }
+    let parsed = parse(command);
+    let piped = |at: usize| parsed.streams_of(at).is_some_and(|s| s.pipes_out);
+    let quoted = |text: &str| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:=@%+,~".contains(c);
+        match !text.is_empty() && text.chars().all(plain) {
+            true => text.to_string(),
+            false => format!("'{}'", text.replace('\'', "'\\''")),
+        }
+    };
+    let mut out = String::new();
+    for (at, cmd) in parsed.commands.iter().enumerate() {
+        let words: Vec<String> = cmd.words.iter().map(|w| quoted(&w.text)).collect();
+        out.push_str(&words.join(" "));
+        out.push_str(if piped(at) { " | " } else { " ; " });
+    }
     out
 }
 
@@ -1976,6 +2011,7 @@ impl Lexer<'_> {
                     }
                     _ => {
                         self.i += 1;
+                        self.out.forks = true;
                         line_reads =
                             line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
                         self.chained = false;
@@ -2035,6 +2071,7 @@ impl Lexer<'_> {
                             let here = self.out.order.here();
                             self.place.command(&mut self.out.order);
                             self.out.subshell = true;
+                            self.out.forks = true;
                             let script = parse_given(&body, given, depth, true, self.out);
                             self.out.order.back(here);
                             match self.head.take() {
@@ -4182,6 +4219,31 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
     }
 
     let indirect = indirect || depth > 0;
+    // An argument or a redirect target counts as the program word does: with what the line spells
+    // out for it. A variable this command assigns itself (`D=a show $D`) is expanded before that, and
+    // one in a script another shell runs is that shell's.
+    let own: Vec<&str> = assignments.iter().filter_map(assignment_name).collect();
+    let line = Spelling {
+        subs: &subs,
+        own: &own,
+        variables: depth == 0,
+    };
+    for word in words.iter_mut().skip(1) {
+        if let Some(spelled) = spelled_out(word, &line, out) {
+            *word = spelled;
+        }
+    }
+    let mut redirections = redirections;
+    for target in redirections.iter_mut().filter_map(|r| r.target.as_mut()) {
+        if let Some(spelled) = spelled_out(target, &line, out) {
+            for files in [&mut out.output_files, &mut out.input_files] {
+                if let Some(file) = files.iter_mut().rev().find(|f| **f == target.text) {
+                    file.clone_from(&spelled.text);
+                }
+            }
+            *target = spelled;
+        }
+    }
     out.streams.push(Streams {
         command: out.commands.len(),
         redirections,
@@ -4201,6 +4263,58 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
     out.commands.push(command);
     out.order.recorded(out.commands.len());
     reads
+}
+
+/// What [`spelled_out`] may fill in a word of one command.
+struct Spelling<'a> {
+    /// The command's substitutions, with what each prints.
+    subs: &'a [(String, Output)],
+    /// The variables the command assigns itself, before its program.
+    own: &'a [&'a str],
+    /// Whether the variables the line sets count: not in a script another shell runs.
+    variables: bool,
+}
+
+/// `word` with what the line spells out for it in place, when that is all of it: nothing for each of
+/// its empty command substitutions (`$()`, an empty backquote), and the one value of each variable
+/// the line sets. `None` for a word that keeps an open part (a substitution that prints something, a
+/// variable the line does not set, gives several values or that the command assigns itself), and for
+/// an unquoted word that would split or vanish.
+fn spelled_out(word: &Word, line: &Spelling<'_>, parsed: &Parsed) -> Option<Word> {
+    if !word.dynamic {
+        return None;
+    }
+    let mut text = word.text.replace("``", "");
+    let held: Vec<&(String, Output)> = line
+        .subs
+        .iter()
+        .filter(|(spelling, _)| text.contains(spelling.as_str()))
+        .collect();
+    if held.iter().any(|(_, output)| *output != Output::Nothing) {
+        return None;
+    }
+    for (spelling, _) in held {
+        text = text.replace(spelling.as_str(), "");
+    }
+    if text.contains(['$', '`']) {
+        let named = |name: &&str| {
+            text.contains(&format!("${name}")) || text.contains(&format!("${{{name}"))
+        };
+        if !line.variables || line.own.iter().any(named) {
+            return None;
+        }
+        text = variables::definite(parsed, &text)?;
+    }
+    let splits = !word.quoted && (text.is_empty() || text.contains(char::is_whitespace));
+    if splits || text.contains(['$', '`']) {
+        return None;
+    }
+    Some(Word {
+        splits: !word.quoted && text.contains(['*', '?', '[']),
+        text,
+        dynamic: false,
+        quoted: word.quoted,
+    })
 }
 
 /// Whether `text` is the user's own shell (`$SHELL`, `${SHELL:-bash}`).

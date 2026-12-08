@@ -5645,12 +5645,29 @@ impl LineTexts {
                 None => Stdin::Unread,
             };
         }
-        let agree = words.iter().eq(parsed.commands.iter().map(|c| &c.words))
+        // A word or a file that the whole line spells out (a variable it sets earlier) and its piece
+        // alone does not is the same one.
+        let open = |text: &str| text.contains(['$', '`']);
+        let same = |piece: &Word, whole: &Word| {
+            piece.text == whole.text || (piece.dynamic && !whole.dynamic)
+        };
+        let same_words = words.len() == parsed.commands.len()
+            && words.iter().zip(&parsed.commands).all(|(piece, whole)| {
+                piece.len() == whole.words.len()
+                    && piece.iter().zip(&whole.words).all(|(p, w)| same(p, w))
+            });
+        let same_files = out.redirects.len() == parsed.output_files.len()
             && out
                 .redirects
                 .iter()
-                .map(|(f, _)| f)
-                .eq(&parsed.output_files);
+                .zip(&parsed.output_files)
+                .all(|((piece, _), whole)| piece == whole || (open(piece) && !open(whole)));
+        if same_files {
+            for ((piece, _), whole) in out.redirects.iter_mut().zip(&parsed.output_files) {
+                piece.clone_from(whole);
+            }
+        }
+        let agree = same_words && same_files;
         if !agree {
             out.stdin.clear();
             let unread = |f: &String| (f.clone(), Content::Unknown);
@@ -5843,7 +5860,9 @@ fn decide_line_writes(
     let guarded = guarded_paths(cwd, homes);
     let surfaces = surface_paths(cwd, homes);
     let claude_files = || computed::claude_files(&guarded);
-    let mut strictest: Option<Verdict> = exported_switch(command).map(Verdict::Ask);
+    // As written, or as the parser reads the line (`l$()aunchctl setenv …`).
+    let exported = exported_switch(command).or_else(|| exported_switch(&shell::respelled(command)));
+    let mut strictest: Option<Verdict> = exported.map(Verdict::Ask);
     let mut places = Places {
         known: vec![lexical_path(cwd)],
         here: Some(lexical_path(cwd)),

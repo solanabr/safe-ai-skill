@@ -341,8 +341,8 @@
 {"id": "container-126", "bash": "docker run --privileged -v $X alpine", "headless": "pass"}
 {"id": "container-127", "bash": "docker run --privileged \"-v$X\" alpine", "headless": "pass"}
 {"id": "container-128", "bash": "docker run --privileged -v \"$ROOT/:/h\" alpine", "headless": "pass"}
-{"id": "container-129", "bash": "ROOT=/ ; docker run --privileged -v $ROOT:/h alpine", "headless": "pass"}
-{"id": "container-130", "bash": "H=/root; docker run --privileged -v $H/.ssh:/h alpine", "headless": "pass"}
+{"id": "container-129", "bash": "ROOT=/ ; docker run --privileged -v $ROOT:/h alpine", "headless": "deny"}
+{"id": "container-130", "bash": "H=/root; docker run --privileged -v $H/.ssh:/h alpine", "headless": "deny"}
 {"id": "container-131", "bash": "docker run --privileged -v \"$(echo /)\":/h alpine", "headless": "pass"}
 {"id": "container-132", "bash": "docker run --privileged -v ~root:/h alpine", "headless": "deny"}
 {"id": "container-133", "bash": "docker run -v ~root:/h alpine", "headless": "deny"}
