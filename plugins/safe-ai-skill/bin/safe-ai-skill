@@ -69,11 +69,11 @@ set -fu
 
 # sha256 of each prebuilt, stamped by scripts/stamp-shim.sh when release.yml vendors the
 # binaries. Empty: this release ships no prebuilt for that platform.
-sha256_darwin_arm64=bc73e18c2bb43803f312b57b32bb441e88d370ac6542b351387b4049cb9ea988
-sha256_darwin_x64=fd536e66f62874bc406c1085c201b4803f72b11404dbf4f6645750e4d53d9474
-sha256_linux_x64=2c831739dc9aba01593454a8accbe6cba401e58d82ec675a43a9c470dcb4bddd
-sha256_linux_arm64=351f1a33c30e637e69f97df4193f422b381680785382996dce0310dbf89382bf
-sha256_windows_x64=91d335bd6db1f671c337f853a6cd4b003cd69fb56fb70153a3a90e3151cbb8ed
+sha256_darwin_arm64=840132389e7391a99fdaa7ba4ee11a860d86b754ae21d2e8e3db58a4bfd53e5e
+sha256_darwin_x64=9e181d5bb3edf49c00244059a85d19b69775f1c642e6803fc61e5f9549b04ffc
+sha256_linux_x64=beddc8d955d14888458a0703b7244b40aa88b936ddb395550bd702a721d91e92
+sha256_linux_arm64=18996fa4582163f1184dbbb4379c511d9d6dc15e9808e5a9982e9ba2f14312e8
+sha256_windows_x64=6b45e544045057c13b7ebe760a4c56e36130255db2bce961eaf04fcc6b9af985
 
 case $0 in
   */*) self_dir=${0%/*} ;;
