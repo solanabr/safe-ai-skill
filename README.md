@@ -56,7 +56,7 @@ Per Claude Code's hooks documentation, the reason of a `deny` is shown to the mo
 
 ## Features
 
-"Asks" means Claude Code shows you a permission prompt. Each link goes to the per-tier rules in [docs/tiers.md](docs/tiers.md#tripwire-gates-by-tier).
+"Asks" means Claude Code shows you a permission prompt. "At every tier" means Relaxed to High: the tier [`off`](#firewall-tiers) turns the hooks off, but for safe-ai-skill guarding its own files. Each link goes to the per-tier rules in [docs/tiers.md](docs/tiers.md#tripwire-gates-by-tier).
 
 | Area | Guard | What happens |
 |---|---|---|
@@ -73,7 +73,7 @@ Per Claude Code's hooks documentation, the reason of a `deny` is shown to the mo
 | **Repo and machine** | [Destructive git](docs/tiers.md#git-and-gh-guard): `push --mirror`, `reflog expire`, `prune`; discarding uncommitted work (`reset --hard`, `checkout .`, `git clean`) | History loss is denied at every tier, as is a `git config` key that names a program (`core.hooksPath`, `core.sshCommand`, `!` aliases). A discard over the whole tree asks (denied from Medium, not asked in CI); undoing an edit on named files (`git restore <file>`) is not gated below Medium. Force push and `gh pr merge` ask from Medium (denied at High) |
 | | [Catastrophic deletes](docs/tiers.md#catastrophic-deletes): `rm -rf` of `/`, `~`, `~/Documents`, the project or its `.git`; `find ~ -delete` | Denied at every tier, `rm -rf *` in the project (not in CI) and one other folder in your home included. Build folders, caches, temporary folders and fresh clones are not gated |
 | | [Writes to `~/.ssh`](docs/tiers.md#writes-to-ssh): `authorized_keys`, `rc`, an existing key | Denied at every tier, and so is a program set in `config`; from Medium every write but to `known_hosts` is denied |
-| | [Container volumes](docs/tiers.md#container-volume-cleanup): the named ones of every project (`docker volume prune --all`) | Denied (not in CI at Off and Relaxed); one project's `compose down -v` asks only at Medium (denied at High) |
+| | [Container volumes](docs/tiers.md#container-volume-cleanup): the named ones of every project (`docker volume prune --all`) | Denied (not in CI at Relaxed); one project's `compose down -v` asks only at Medium (denied at High) |
 | | [Download-and-run](docs/tiers.md#download-and-run): `curl \| sh`; from Medium, a one-shot `npx` or `uvx` of an undeclared package | Asks (denied at High) |
 | | [Package publish](docs/tiers.md#package-publish): `npm publish`, `cargo publish`, `twine upload`, … | Asks (denied from Medium); a dry run passes |
 | | [Encoded commands](docs/tiers.md#encoded-commands): `base64 -d \| sh`, hex `printf`, `$'…'` | Decoded and judged like the plain command; one that can't be decoded asks |
@@ -146,12 +146,12 @@ cargo install --locked --path crates/engine
 
 ### Firewall tiers
 
-The tier is an input to the gates: `off < relaxed < medium < high`, default `relaxed`. `off` is not `SAFE_AI_SKILL_DISABLE=1`: every row that denies at Off still denies.
+The tier is an input to the gates: `off < relaxed < medium < high`, default `relaxed`. `off` turns the hooks off, as `SAFE_AI_SKILL_DISABLE=1` does, except that safe-ai-skill still guards its own files ([details](docs/tiers.md#names-order-and-off)).
 
 | Tier | What it does (not cumulative; see the notes) |
 |---|---|
-| `off` | Every row that denies at Off still denies: credential stores, key material, irreversible mainnet actions, default-wallet destruction, the tamper tripwire, the prompt guard, and redaction. Supply-chain problems are reported, not denied, and the exfil host list is empty |
-| `relaxed` (default) | As Off, plus blocked skill packs denied in place (a changed pack is re-pinned, and a scan a busy machine cuts short is finished later), the exfil host list, and `.env.production` reads denied. Value-moving mainnet actions ask |
+| `off` | The hooks are off: nothing is denied, asked, redacted or checked at session start, and the plugin takes its sandbox block out of the project. One protection stays: the agent can't read or write the plugin's own files (its data dir with the state key, grants and tier, and the installed plugin). Only you can choose it, with a confirmation code. A tier from solana-ai-kit's `.claude/security.json`, a repo's policy or `SAFE_AI_SKILL_TIER` still raises it, and the hooks act at that tier there |
+| `relaxed` (default) | Credential stores, key material, irreversible mainnet actions, default-wallet destruction and `.env.production` reads denied; the tamper tripwire, the prompt guard and redaction on; blocked skill packs denied in place (a changed pack is re-pinned, and a scan a busy machine cuts short is finished later); the exfil host list. Value-moving mainnet actions ask |
 | `medium` | As Relaxed, plus any skill-pack drift denied until approved (one code covers every clean one), packs not fully scanned in time denied until scanned, project `.env` writes denied, MCP tool-name denies, force push and `gh pr merge` asks, `gh api` denied unless it only reads, and `git add` of key files denied |
 | `high` | As Medium, except that project `.env` writes are open again (the model can no longer read the file back). Project `.env` reads are denied; value-moving mainnet actions, MCP tools, force push and `gh pr merge` deny instead of ask; unreviewed-HIGH packs are denied; many other asks become denies; the engine never emits `allow` |
 
@@ -180,11 +180,11 @@ Grant scopes are `transfer`, `swap` and `deploy`. `allow` refuses `authority` an
 
 ### Confirming a relaxation and headless runs
 
-`allow`, a `tier` lowering and an `--env-read` loosening only record a request; Claude Code shows **you** a code that never enters the agent's context, and the change takes effect when your next prompt is exactly `safe-ai-skill confirm <code>`. Rules, including where confirmation is unavailable: [docs/cli.md](docs/cli.md#confirming-a-relaxation). A headless run (CI, a headless switch, or `claude -p`) confirms nothing. At Off and Relaxed a routine `ask` gives way to Claude Code's own permissions. Below High, a mainnet action passes only with `CONFIRM_MAINNET=1` in the run's environment (never from the project's own settings), and SOL only within the spend caps. Every other `ask` is a `deny`. Rule: [docs/tiers.md](docs/tiers.md#headless).
+`allow`, a `tier` lowering and an `--env-read` loosening only record a request; Claude Code shows **you** a code that never enters the agent's context, and the change takes effect when your next prompt is exactly `safe-ai-skill confirm <code>`. Rules, including where confirmation is unavailable: [docs/cli.md](docs/cli.md#confirming-a-relaxation). A headless run (CI, a headless switch, or `claude -p`) confirms nothing. At Relaxed a routine `ask` gives way to Claude Code's own permissions. At Relaxed and Medium, a mainnet action passes only with `CONFIRM_MAINNET=1` in the run's environment (never from the project's own settings), and SOL only within the spend caps. Every other `ask` is a `deny`. At Off the hooks are off in a headless run too. Rule: [docs/tiers.md](docs/tiers.md#headless).
 
 ### Working with secrets
 
-Raw reads of the project's `.env` and `.env.*` follow the tier, so at Off, Relaxed and Medium the model sees the values. `safe-ai-skill env keys|set|unset` lets the agent work with keys and never values, and `env init-schema` writes a committed `.env.schema` it can read instead. `safe-ai-skill tier --env-read deny` denies project `.env` reads at every tier. The three ways to handle secrets are in [docs/cli.md](docs/cli.md#environment-files); the rules are in [docs/tiers.md](docs/tiers.md#project-env-files).
+Raw reads of the project's `.env` and `.env.*` follow the tier, so at Relaxed, and at Off, the model sees the values. `safe-ai-skill env keys|set|unset` lets the agent work with keys and never values, and `env init-schema` writes a committed `.env.schema` it can read instead. `safe-ai-skill tier --env-read deny` denies project `.env` reads at every tier. The three ways to handle secrets are in [docs/cli.md](docs/cli.md#environment-files); the rules are in [docs/tiers.md](docs/tiers.md#project-env-files).
 
 ### The sandbox (`firewall`)
 
@@ -192,6 +192,7 @@ Claude Code's sandbox limits what a command can read, write and connect to once 
 
 - **At every tier but Off** the first session turns it on, in every project: at your tier, or at the kit's in a project that uses [solana-ai-kit](https://github.com/solanabr/ai-kit) (it has a `.claude/security.json`) when that is higher. Nothing is written where `sandbox.enabled` is false in the settings that count there, or into a settings file git tracks. "Manage Claude Code's sandbox" in `/config` set to `off` stops that first write everywhere; `on` writes also where a settings file turns the sandbox off.
 - **From then on** it follows the tier: a higher one applies at once, in the running session, and a lower one needs your confirmation code. Settings that go missing are put back, and you are told. To have it off in a project, pick No Sandbox in `/sandbox`: the plugin leaves that choice alone and says no more about it.
+- **At Off** the plugin neither writes nor keeps up its block. Confirming Off takes the block out of the session's project at once, and a session start at Off takes its own project's block out when it is still there, saying so each time; no session touches another project's settings. Raise the tier again and the next session start puts it back.
 - **At Relaxed most daily commands work as before in the sandbox,** in a headless run too. Installs, builds, scripts and dev servers run inside. `docker`, `git clone`, `gh`, `ssh` and others that need your logins or can't work inside run outside from the start, when nothing else is in their line; when one fails inside all the same, Claude is told that the sandbox caused it. Every host is open but those that take anybody's data and Solana's mainnet RPC hosts, so a script that sends a mainnet transaction runs outside, where the plugin's gates read it. Devnet and testnet are open; from Medium they are closed too. [The whole list, what can't work, and how to close one again](docs/tiers.md#your-commands-in-the-sandbox).
 - **On Linux and WSL2** it needs `bubblewrap` and `socat`; the session start names the install command when one is missing. At High, Claude Code doesn't start without a working sandbox. Native Windows has none.
 - **Before you uninstall the plugin,** run `safe-ai-skill firewall apply off --project` in each of these projects and confirm it: the settings stay otherwise ([why](docs/tiers.md#taking-it-back)).
@@ -228,7 +229,7 @@ spend:
   per_tx_sol_max: 0.5            # caps take the lower value
 secrets:
   env_read: deny                 # project .env reads denied at every tier
-  exfil_hosts_extra: []          # extra hosts for the exfil tripwire (ignored at Off)
+  exfil_hosts_extra: []          # extra hosts for the exfil tripwire
 supply_chain:
   verify_skills_dirs: [ ".claude/skills", "~/.claude/skills" ]   # the only dir outside the project a repo may add
 ```
@@ -265,7 +266,7 @@ The kit's `/firewall` skill and this CLI's `safe-ai-skill firewall` are differen
 
 ## Security model and limitations
 
-safe-ai-skill protects against a careless model and prompt-injected instructions. Every gate decides from the text of a tool call, not from what the call does once it runs, so a determined or prompt-injected model can get past them. It is not a sandbox: code that runs unsandboxed as your user can rewrite the plugin's state, so the Claude Code sandbox is the hard boundary. State (grants, tier, spend ledger) is signed with a per-install key, which makes tampering evident, not impossible. Hard guards (authority changes, account closes, irreversible on-chain actions, key-material and credential-store reads) are not relaxed by any tier, grant, flag or repo policy.
+safe-ai-skill protects against a careless model and prompt-injected instructions. Every gate decides from the text of a tool call, not from what the call does once it runs, so a determined or prompt-injected model can get past them. It is not a sandbox: code that runs unsandboxed as your user can rewrite the plugin's state, so the Claude Code sandbox is the hard boundary. State (grants, tier, spend ledger) is signed with a per-install key, which makes tampering evident, not impossible. Hard guards (authority changes, account closes, irreversible on-chain actions, key-material and credential-store reads) are not relaxed by any tier above Off, grant, flag or repo policy; the tier `off` turns every hook off but the one that guards safe-ai-skill's own files.
 
 **Recommended setup.** Hooks alone can't close the holes below; Claude Code's sandbox closes most of them. Let safe-ai-skill [turn it on](#the-sandbox-firewall), and run [solana-ai-kit](https://github.com/solanabr/ai-kit) alongside, at Relaxed or above, for its permission rules. To set the sandbox up yourself for every project instead, see [SECURITY.md](SECURITY.md#recommended-setup); `safe-ai-skill doctor` checks your settings and prints a `denyRead` snippet.
 
@@ -275,7 +276,7 @@ In short; the full table, with what closes each, is in [SECURITY.md](SECURITY.md
 
 - **Cross-call write-then-run:** a script written in one call and run in a later one.
 - **Encoded and indirect forms:** `base64 -d`, `$'…'`, variables, runtime-built paths, `python3 -c` one-liners. The encoded-command gate decodes literal payloads; one it can't decode asks (deny at High). A shell fed what a command substitution prints, through a pipe, a here-string or a process substitution, asks the same way, unless the substitution only prints a literal, which is read.
-- **Project `.env` values below High:** at Off, Relaxed and Medium the model can read `.env` and `.env.*`. A value it has seen can leave through channels the hooks can't fully gate (a `WebFetch` URL or MCP argument to a host the exfil list doesn't name, MCP servers, DNS). The control is the sandbox's `deniedDomains`; High, or `safe-ai-skill tier --env-read deny`, keeps the values out of the transcript. `.env.production` is denied from Relaxed, but not when reached through a glob, a differently named symlink or a directory Grep.
+- **Project `.env` values below Medium:** at Relaxed, and at Off, the model can read `.env` and `.env.*`. A value it has seen can leave through channels the hooks can't fully gate (a `WebFetch` URL or MCP argument to a host the exfil list doesn't name, MCP servers, DNS). The control is the sandbox's `deniedDomains`; Medium or High, or `safe-ai-skill tier --env-read deny`, keeps the values out of the transcript. `.env.production` is denied from Relaxed, but not when reached through a glob, a differently named symlink or a directory Grep.
 - **Bash writes to `.env` the hooks can't follow** (a script written earlier, encoded or runtime-built commands): only the sandbox's `denyWrite` closes them.
 - **Any process running as you outside the sandbox:** test suites, `build.rs`, postinstall scripts, MCP server processes.
 - **Values already in context:** a secret that was read has reached the model provider and the transcripts; nothing recalls it.
@@ -290,7 +291,7 @@ The sandbox and the kit's permission rules close most of these because they enfo
 
 ### When the engine can't run
 
-If it has no binary for the platform, a wrong executable format or an exec failure (exit 126/127), the hooks fail open with a one-line notice, and SessionStart reports the firewall INACTIVE. That SessionStart message is the only place you see it, because Claude Code keeps an exit-0 hook's stderr in its debug log. `solana`, `spl-token` and `anchor` commands still ask. An engine crash is different: it blocks every Bash call, MCP call and Skill call, and every `/name` skill or command you type, until fixed. `SAFE_AI_SKILL_STRICT=1` turns the fail-open cases into blocks. `SAFE_AI_SKILL_DISABLE=1` switches the hooks off; it is ignored in strict mode, or when the project's committed `.claude/settings.json` mentions it or can't be read. Read [SECURITY.md](SECURITY.md) for the threat model and guarantees.
+If it has no binary for the platform, a wrong executable format or an exec failure (exit 126/127), the hooks fail open with a one-line notice, and SessionStart reports the firewall INACTIVE. That SessionStart message is the only place you see it, because Claude Code keeps an exit-0 hook's stderr in its debug log. `solana`, `spl-token` and `anchor` commands still ask. An engine crash is different: it blocks every Bash call, MCP call and Skill call, and every `/name` skill or command you type, until fixed. `SAFE_AI_SKILL_STRICT=1` turns the fail-open cases into blocks. `SAFE_AI_SKILL_DISABLE=1` switches the hooks off; it is ignored in strict mode, or when the project's committed `.claude/settings.json` mentions it or can't be read. The tier `off` switches them off too, all but the check that guards safe-ai-skill's own files, for one project or for all, and only with your confirmation code. Read [SECURITY.md](SECURITY.md) for the threat model and guarantees.
 
 To report a vulnerability, follow [SECURITY.md](SECURITY.md#vulnerability-reporting).
 

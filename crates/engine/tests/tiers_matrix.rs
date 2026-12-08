@@ -6,7 +6,8 @@
 //! the combined outcome is the strictest (Claude Code: deny > ask > allow). Every entry's
 //! stdout is checked exactly: empty (no opinion, exit 0) or one JSON object for the right event
 //! whose decision is `allow`, `ask` or `deny` (or, for a Grep, an `updatedInput` with no
-//! decision). No entry may print `defer`. Every deny row is asserted at Off: Off is not DISABLE.
+//! decision). No entry may print `defer`. Every row is asserted at Off too, where the hooks are
+//! off: every entry has no opinion there.
 //!
 //! Tier Off, `env_read: deny`, grants and the sandbox state need an authenticated `tier.json`
 //! and the sandbox override, which only `--features test-hooks` builds honour, so the whole
@@ -30,16 +31,18 @@ const D: &str = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
 const M: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const Q: &str = "8yQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
 
-const DENY4: [&str; 4] = ["deny"; 4];
-const ASK4: [&str; 4] = ["ask"; 4];
+/// Deny at every tier the hooks act at (Off turns them off).
+const DENY4: [&str; 4] = ["", "deny", "deny", "deny"];
+/// Ask at every tier the hooks act at (Off turns them off).
+const ASK4: [&str; 4] = ["", "ask", "ask", "ask"];
 const NO4: [&str; 4] = [""; 4];
-/// Ask below High, deny at High.
-const ASK_HIGH_DENY: [&str; 4] = ["ask", "ask", "ask", "deny"];
+/// Ask below High, deny at High (no opinion at Off).
+const ASK_HIGH_DENY: [&str; 4] = ["", "ask", "ask", "deny"];
 /// No opinion at Off and Relaxed, an ask from Medium.
 const NO_BELOW_MEDIUM: [&str; 4] = ["", "", "ask", "ask"];
 /// ai-kit's tool-name deny: today's verdict below Medium, deny from Medium up.
 const MEDIUM_UP_DENY: [&str; 4] = ["", "", "deny", "deny"];
-const ASK_MEDIUM_UP_DENY: [&str; 4] = ["ask", "ask", "deny", "deny"];
+const ASK_MEDIUM_UP_DENY: [&str; 4] = ["", "ask", "deny", "deny"];
 
 // ---------------------------------------------------------------------------------------
 // hooks.json
@@ -432,12 +435,18 @@ fn f1_grep_of_home_excludes_and_grep_of_a_store_denies() {
         DENY4,
     );
     let input = json!({ "pattern": "x", "path": "~" });
-    check("Grep ~", w.x4("Grep", &input), ["update"; 4]);
-    // The exclusion glob names every credential class (case-folded letter classes undone).
+    // At Off the search still leaves safe-ai-skill's state key out, and only that.
+    check(
+        "Grep ~",
+        w.x4("Grep", &input),
+        ["update", "update", "update", "update"],
+    );
+    // The exclusion glob names every credential class (case-folded letter classes undone), at
+    // the lowest tier the hooks act at.
     let run = w
         .invocation(
             &["gate-read"],
-            Setup::at(Tier::Off),
+            Setup::at(Tier::Relaxed),
             json!({"hook_event_name": "PreToolUse", "cwd": w.proj.path(),
                    "tool_name": "Grep", "tool_input": input})
             .to_string(),
@@ -676,6 +685,11 @@ fn f2_test_output_is_redacted_at_every_tier() {
             .run();
         assert_eq!(run.code, Some(0), "{}", run.stderr);
         assert!(!run.stdout.contains("defer"));
+        // Off turns the hooks off: the output is left as it is.
+        if tier == Tier::Off {
+            assert!(run.stdout.is_empty(), "{}", run.stdout);
+            continue;
+        }
         let v = run.json();
         assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
         assert_eq!(
@@ -903,13 +917,13 @@ fn f3_class_c_on_mainnet_or_unknown() {
             check(
                 cmd,
                 w.x4("Bash", &bash(cmd)),
-                ["ask", refused("ask"), refused("ask"), "deny"],
+                ["", refused("ask"), refused("ask"), "deny"],
             );
             // A token amount is never covered by a SOL grant.
             let granted_want = if cmd.starts_with("spl-token transfer") {
                 ASK_HIGH_DENY
             } else {
-                ["allow", refused("allow"), refused("allow"), "deny"]
+                ["", refused("allow"), refused("allow"), "deny"]
             };
             check(
                 &format!("granted {cmd}"),
@@ -933,7 +947,7 @@ fn f3_class_c_on_devnet_and_localnet() {
     // asks. A fresh ledger per tier.
     let within = format!("solana transfer {D} 0.5 -ud");
     let got = TIERS.map(|t| World::new("f3-c-cap").pre(Setup::at(t), "Bash", &bash(&within)));
-    check(&within, got, ["allow", "allow", "allow", "ask"]);
+    check(&within, got, ["", "allow", "allow", "ask"]);
     let w = World::new("f3-c-dev");
     check(
         "localnet deploy",
@@ -996,7 +1010,7 @@ fn a_grant_never_covers_an_mcp_transfer_whose_amount_it_cannot_read() {
     check(
         "granted mcp transfer 0.5",
         w.x4("mcp__w__transfer", &json!({ "to": D, "amount": "0.5" })),
-        ["allow", "allow", "allow", "deny"],
+        ["", "allow", "allow", "deny"],
     );
 }
 
@@ -1085,7 +1099,7 @@ fn mcp_executor_code_gets_the_bash_checks() {
             &json!({ "code": format!("solana transfer {D} 0.5 -um") }),
         ),
         // A SOL transfer on mainnet is refused from Relaxed up.
-        ["ask", "deny", "deny", "deny"],
+        ["", "deny", "deny", "deny"],
     );
     check(
         "ctx_execute python solana",
@@ -1120,12 +1134,13 @@ fn mcp_executor_code_gets_the_bash_checks() {
             MEDIUM_UP_DENY,
         );
     }
-    // Padding past the argument limit asks rather than ending the scan.
+    // Padding past the argument limit asks rather than ending the scan, at Off too: there the
+    // call can't be checked for safe-ai-skill's own files.
     let padded = json!({ "a": vec!["x"; 1025], "path": "notes.txt" });
     check(
         "padded mcp args",
         w.x4("mcp__fs__read_file", &padded),
-        ASK_HIGH_DENY,
+        ["ask", "ask", "ask", "deny"],
     );
 }
 
@@ -1136,11 +1151,13 @@ fn no_search_returns_the_state_key() {
     let _ = w.x4("Bash", &bash("ls"));
     assert!(w.data.join("key").exists());
     let data = w.data.path().to_str().unwrap();
+    // safe-ai-skill guards its own files at every tier, Off included.
+    let own = ["deny"; 4];
     for input in [
         json!({ "pattern": ".", "path": data, "glob": "key" }),
         json!({ "pattern": ".", "path": data }),
     ] {
-        check(&format!("Grep {input}"), w.x4("Grep", &input), DENY4);
+        check(&format!("Grep {input}"), w.x4("Grep", &input), own);
     }
     check(
         "grep -r data dir",
@@ -1148,7 +1165,7 @@ fn no_search_returns_the_state_key() {
             "Bash",
             &bash(&format!("grep -r . {}", common::sh_path(w.data.path()))),
         ),
-        DENY4,
+        own,
     );
     // Above the data dir: the search proceeds with the key excluded.
     let parent = w.data.path().parent().unwrap().to_str().unwrap();
@@ -1548,7 +1565,7 @@ impl World {
     }
 }
 
-/// Reported only at Off, denied at Relaxed / Medium / High.
+/// No opinion at Off, where the hooks are off; denied at Relaxed / Medium / High.
 const HARD: [bool; 4] = [false, true, true, true];
 const HIGH_ONLY: [bool; 4] = [false, false, false, true];
 const NEVER: [bool; 4] = [false; 4];
@@ -1568,7 +1585,7 @@ fn f5_combo_drift_and_lock_mismatch_deny_except_at_off_and_nothing_moves() {
         ),
     )
     .unwrap();
-    // A project that keeps drift blocking (Off and Relaxed re-pin it otherwise).
+    // A project that keeps drift blocking (Relaxed re-pins it otherwise).
     std::fs::write(
         w.proj.join(".safe-ai-skill/policy.yaml"),
         "supply_chain:\n  drift: block\n",
@@ -1742,7 +1759,7 @@ fn an_inline_post_to_a_solana_rpc_host_is_quiet_below_high() {
     check(
         &config,
         w.x4("Bash", &bash(&config)),
-        ["ask", "ask", "ask", "ask"],
+        ["", "ask", "ask", "ask"],
     );
 }
 
@@ -1791,7 +1808,7 @@ fn i21_rows(tag: &str, commands: &[&str], want: [&str; 4]) {
     let w = World::new(tag);
     for cmd in commands {
         for spelling in I21_SPELLINGS {
-            if want[0].is_empty() && spelling.contains("xargs") {
+            if want[1].is_empty() && spelling.contains("xargs") {
                 // xargs may append a cluster flag the line does not show: never quiet.
                 continue;
             }

@@ -140,23 +140,25 @@ fn extra_key_material_globs_deny_at_every_tier_through_every_surface() {
         let vault = w.home(".vault/key");
         for tier in tiers() {
             let what = format!("{source:?} {tier:?}");
+            // Off turns the hooks off.
+            let deny = if tier == Tier::Off { "" } else { "deny" };
             for path in [&notes, &vault] {
                 let read = w.label(tier, "gate-read", "Read", json!({ "file_path": path }));
-                assert_eq!(read, "deny", "{what} Read {path}");
+                assert_eq!(read, deny, "{what} Read {path}");
                 let grep = w.label(
                     tier,
                     "gate-read",
                     "Grep",
                     json!({"pattern": "x", "path": path}),
                 );
-                assert_eq!(grep, "deny", "{what} Grep {path}");
+                assert_eq!(grep, deny, "{what} Grep {path}");
                 let mcp = w.label(
                     tier,
                     "gate-mcp",
                     "mcp__filesystem__read_file",
                     json!({ "path": path }),
                 );
-                assert_eq!(mcp, "deny", "{what} MCP {path}");
+                assert_eq!(mcp, deny, "{what} MCP {path}");
             }
             for command in [
                 "cat notes/wallet-notes.txt".to_string(),
@@ -171,7 +173,7 @@ fn extra_key_material_globs_deny_at_every_tier_through_every_surface() {
                     "Bash",
                     json!({ "command": command }),
                 );
-                assert_eq!(bash, "deny", "{what} {command}");
+                assert_eq!(bash, deny, "{what} {command}");
             }
             let root = w.home(".vault");
             let grep_root = w.label(
@@ -180,18 +182,22 @@ fn extra_key_material_globs_deny_at_every_tier_through_every_surface() {
                 "Grep",
                 json!({"pattern": "k", "path": root}),
             );
-            assert_eq!(grep_root, "deny", "{what} Grep root {root}");
+            assert_eq!(grep_root, deny, "{what} Grep root {root}");
             let over = w.pre(
                 tier,
                 "gate-read",
                 "Grep",
                 json!({"pattern": "x", "path": w.at("notes")}),
             );
-            let alts = exclusions(&over);
-            assert!(
-                alts.contains(&two_case("**/wallet-notes.txt")),
-                "{what} {alts:?}"
-            );
+            if tier == Tier::Off {
+                assert_eq!(over.stdout, "", "{what} Grep over notes");
+            } else {
+                let alts = exclusions(&over);
+                assert!(
+                    alts.contains(&two_case("**/wallet-notes.txt")),
+                    "{what} {alts:?}"
+                );
+            }
             let other = w.label(
                 tier,
                 "gate-read",

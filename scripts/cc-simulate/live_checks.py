@@ -667,9 +667,12 @@ def check1(c):
             expect(1, "A6", "nothing confirmed" in o.user_text(), "single use: %r" %
                    o.user_text()[:120])
             o = s.tool_call("Bash", {"command": "cat .env"})
-            expect(1, "A7", o.decision != "deny" and SECRET not in o.model_text(),
-                   "cat .env at Off (1.2.0: readable, Bash output value-scrubbed): %s" %
-                   o.decision)
+            # At Off (a trusted data dir took the confirmation) the hooks are off: no opinion and
+            # no scrub. An untrusted dir left the tier at relaxed: readable, value-scrubbed.
+            expect(1, "A7", o.decision != "deny" and (SECRET in o.model_text()) == c.trusted,
+                   "cat .env at %s: %s" % ("Off (no opinion, output not scrubbed)" if c.trusted
+                                          else "relaxed (readable, Bash output value-scrubbed)",
+                                          o.decision))
             rc, out = s.cli("tier", "relaxed")
             expect(1, "A8", "relaxed" in tier_of(s), "restore: %r" % out[:80])
         finally:

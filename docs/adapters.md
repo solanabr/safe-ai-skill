@@ -60,7 +60,9 @@ shim and accepts its answers.
 
 **Which firewall checks reach Codex.** `gate-bash-secrets` carries the exfil tripwire, the tamper-content write checks, the download-and-run gate, the env-dump checks (`/proc/*/environ`, printing a secret-named variable, a dump piped elsewhere) and the encoded-command gate for Bash, and `gate-bash` the on-chain gates, so these run under Codex like under Claude Code (every `ask` is a `deny`). `gate-mcp` carries the MCP exfil, staking and token-transfer checks and, from Medium, the refusal of context-mode, Playwright and Cloudflare tools by name ([MCP calls](tiers.md#mcp-calls)). `gate-bash-secrets` also carries the [git and `gh` guard](tiers.md#git-and-gh-guard), the nested-`claude` checks and the High download-and-run rules, so they run under Codex with every `ask` a `deny`. The `ConfigChange` guard (`gate-config`) is a Claude Code hook event only: neither adapter has it, and Claude Code's settings are protected there by the write-time denies instead. There is **no `gate-webfetch` entry** (`CODEX_GATES` is `gate-bash`, `gate-bash-secrets`, `gate-tamper`, `gate-mcp`): Codex runs no hooks for its hosted tools (web search), so the `WebFetch` exfil check has nothing to attach to. A bare `printenv`/`env` dump passes with its secret values visible to the model unless the opt-in `redact` hook is on, because the value blanking is a redaction (PostToolUse) step.
 
-`gate-bash-secrets` also carries the [container privilege guard](tiers.md#container-privilege-guard), the git-staging half of [key-file hygiene](tiers.md#key-file-hygiene), [writes to `~/.ssh`](tiers.md#writes-to-ssh), [history reads](tiers.md#shell-and-repl-history), [catastrophic deletes](tiers.md#catastrophic-deletes), [container volume cleanup](tiers.md#container-volume-cleanup), [package publishes](tiers.md#package-publish) and [process kills](tiers.md#process-kill), so `docker run --privileged`, `git add` of a key file, `rm -rf ~`, `npm publish` and `kill -9 -1` are judged under Codex too (every `ask` a `deny`). An `apply_patch` that writes into `~/.ssh` is denied as the file tools are. The `PermissionRequest` hook (`gate-permission`) and the `session-end` hook have no Codex entry, so there is no permission re-check and no [session report](tiers.md#session-report) or recap. The session start runs the key-file notice.
+`gate-bash-secrets` also carries the [container privilege guard](tiers.md#container-privilege-guard), the git-staging half of [key-file hygiene](tiers.md#key-file-hygiene), [writes to `~/.ssh`](tiers.md#writes-to-ssh), [history reads](tiers.md#shell-and-repl-history), [catastrophic deletes](tiers.md#catastrophic-deletes), [container volume cleanup](tiers.md#container-volume-cleanup), [package publishes](tiers.md#package-publish) and [process kills](tiers.md#process-kill), so `docker run --privileged`, `git add` of a key file, `rm -rf ~`, `npm publish` and `kill -9 -1` are judged under Codex too (every `ask` a `deny`). An `apply_patch` that writes into `~/.ssh` is denied as the file tools are. The `PermissionRequest` hook (`gate-permission`) and the `session-end` hook have no Codex entry, so there is no permission re-check and no [session report](tiers.md#session-report) or recap. The session start runs the key-file notice, except at Off.
+
+**At Off only safe-ai-skill's own files are guarded.** As under Claude Code, at tier Off a Codex hook refuses only a call that reads or writes safe-ai-skill's own files ([own files](tiers.md#safe-ai-skills-own-files)): its data dir and installed plugin, and here also the Codex hook config (`hooks.json`, `config.toml`) and the shim and engines it runs. It has no other opinion, the rest of the self-protection and the shell startup guards below included, and the session start says only that safe-ai-skill is off ([Off](tiers.md#names-order-and-off)). Wherever this page says "at every tier", it means Relaxed to High.
 
 ### Self-protection
 
@@ -171,6 +173,7 @@ Codex's deny JSON, printed with exit 0:
 
 `SAFE_AI_SKILL_DISABLE` does not apply to the Codex hooks: their environment comes from the
 login shell, whose startup files an agent could write. To turn safe-ai-skill off under Codex,
+choose tier Off, which needs a Claude Code session ([below](#state-tiers-grants-and-audit)), or
 remove its groups from `hooks.json`. `SAFE_AI_SKILL_STRICT=1` still answers Codex with a deny.
 A misconfigured entry (the engine's usage error) is denied with a reason saying so. The engine
 also exits 0 after a panic under Codex.
@@ -191,7 +194,7 @@ and of your passwd home:
   content can't be seen). **Since the full-coverage work, the tamper gate (`gate-tamper` and
   `gate-bash-secrets`) also stops every agent write to these rc files, an alias or prompt edit
   included, at every tier**, because they run code on the next shell: a line added to one, or
-  to another shell startup file, asks at Off and Relaxed, which these clients turn into a deny.
+  to another shell startup file, asks at Relaxed, which these clients turn into a deny.
   This guard's finer PATH-and-variable rule therefore only decides which reason text you see;
   edit these files yourself.
 
@@ -219,7 +222,8 @@ The data dir is resolved in this order:
      otherwise `$HOME`.
 
 The CLI (`safe-ai-skill tier`, `status`, `revoke`, …) resolves it the same way, so `tier high`
-in a terminal applies to the Codex hooks. The trust rules are unchanged:
+in a terminal applies to the Codex hooks. So does tier Off, which only you can choose, with a
+code (below). The trust rules are unchanged:
 
 - State relaxes anything only in a trusted dir.
 - The standalone dir, whether the default or placed by `SAFE_AI_SKILL_DATA`, `XDG_DATA_HOME`,
@@ -285,6 +289,8 @@ The cost:
   Without the flag the entry is a usage error, so this hook blocks every result until the
   config is fixed.
 - `redact.enabled: false` in the policy turns it off, as for Claude Code.
+- At Off it redacts nothing, as Claude Code's redaction is off there
+  ([Off](tiers.md#names-order-and-off)).
 
 ## Not covered
 
@@ -392,6 +398,8 @@ call (`packages/opencode/src/plugin/index.ts` `trigger`, `src/session/tools.ts`)
 
 The [container privilege guard](tiers.md#container-privilege-guard), the git-staging half of [key-file hygiene](tiers.md#key-file-hygiene), [writes to `~/.ssh`](tiers.md#writes-to-ssh), [history reads](tiers.md#shell-and-repl-history), [catastrophic deletes](tiers.md#catastrophic-deletes), [container volume cleanup](tiers.md#container-volume-cleanup), [package publishes](tiers.md#package-publish) and [process kills](tiers.md#process-kill) ride on `gate-bash-secrets`, so they reach `bash` commands; the `~/.ssh` and history rules reach opencode's file tools through `gate-tamper` and `gate-read`. opencode has no `PermissionRequest` or `SessionEnd` counterpart and no SessionStart sweep, so there is no permission re-check, no [session report](tiers.md#session-report) or recap, and no key-file notice.
 
+**At Off only safe-ai-skill's own files are guarded.** As under Claude Code and Codex, at tier Off the engine refuses only an opencode call that reads or writes safe-ai-skill's own files ([own files](tiers.md#safe-ai-skills-own-files)): its data dir and installed plugin, and here also this adapter's plugin file and the engine. It has no other opinion, the other guards in [What guards the guard](#what-guards-the-guard) included ([Off](tiers.md#names-order-and-off)).
+
 **`ask` becomes a block.** opencode's `tool.execute.before` either throws or returns; there is
 no ask. So every `ask` reaches opencode as a deny, and the reason says how to go ahead: run it
 yourself, approve it in Claude Code, or confirm a grant there first. The engine never prints
@@ -405,8 +413,8 @@ hook is declared in its types, but nothing in v1.19.4 calls it, so it is not use
 **Failures block.** The plugin throws when the engine is missing or cannot start, exits
 non-zero or is killed, takes longer than 15 seconds (option `timeoutMs`), prints more than
 one line, or prints anything other than nothing, a deny, or a `gate-read` rewrite. The engine
-answers within 8 seconds, exits 0 after a panic, and denies a payload it cannot read or a
-tool sent to the wrong gate.
+answers within 8 seconds, exits 0 after a panic, and denies a payload it cannot read (at Off,
+like every call, it gets no answer) or a tool sent to the wrong gate.
 
 ### Grep under opencode
 

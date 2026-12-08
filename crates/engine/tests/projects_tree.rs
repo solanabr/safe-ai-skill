@@ -367,6 +367,11 @@ fn a_sessions_saved_tool_output_is_readable_at_every_tier() {
         // A directory Grep there searches the tool output and the model-facing files beside
         // it, never a hook `systemMessage` or a name Claude Code does not write as model-facing.
         let run = t.grep(tier, dir);
+        // Off turns the hooks off.
+        if tier == Tier::Off {
+            assert_eq!(run.stdout, "", "{tier:?} Grep {dir}");
+            continue;
+        }
         let alts = exclusions(&run);
         assert!(
             alts.contains(&two_case("**/*systemmessage*")),
@@ -400,6 +405,8 @@ fn a_sessions_saved_tool_output_is_readable_at_every_tier() {
 fn claude_codes_model_facing_saved_files_are_readable_at_every_tier() {
     let t = Tree::new("ptree-facing");
     for tier in tiers() {
+        // Off turns the hooks off.
+        let deny = if tier == Tier::Off { "" } else { "deny" };
         for name in model_facing_names() {
             let path = t.tool(&name);
             assert_eq!(t.read(tier, &path), "", "{tier:?} Read {path}");
@@ -420,10 +427,10 @@ fn claude_codes_model_facing_saved_files_are_readable_at_every_tier() {
             format!("prompt-{MSG}.md"),
         ] {
             let path = t.tool(&name);
-            assert_eq!(t.read(tier, &path), "deny", "{tier:?} Read {path}");
+            assert_eq!(t.read(tier, &path), deny, "{tier:?} Read {path}");
             assert_eq!(
                 t.bash(tier, &format!("cat {path}")),
-                "deny",
+                deny,
                 "{tier:?} cat {path}"
             );
         }
@@ -474,16 +481,18 @@ fn the_rest_of_the_projects_tree_stays_denied_at_every_tier() {
         t.tool("sub"),
     ];
     for tier in tiers() {
+        // Off turns the hooks off.
+        let deny = if tier == Tier::Off { "" } else { "deny" };
         for path in &denied_reads {
-            assert_eq!(t.read(tier, path), "deny", "{tier:?} Read {path}");
+            assert_eq!(t.read(tier, path), deny, "{tier:?} Read {path}");
             assert_eq!(
                 decision_label(&t.grep(tier, path)),
-                "deny",
+                deny,
                 "{tier:?} Grep {path}"
             );
             assert_eq!(
                 t.bash(tier, &format!("cat {path}")),
-                "deny",
+                deny,
                 "{tier:?} cat {path}"
             );
         }
@@ -491,7 +500,7 @@ fn the_rest_of_the_projects_tree_stays_denied_at_every_tier() {
             let dir = dir.trim_end_matches('/');
             assert_eq!(
                 decision_label(&t.grep(tier, dir)),
-                "deny",
+                deny,
                 "{tier:?} Grep {dir}"
             );
         }
@@ -504,7 +513,7 @@ fn the_rest_of_the_projects_tree_stays_denied_at_every_tier() {
             format!("cd {tool} && cat hook-{SESSION}-0-systemMessage.txt"),
             format!("cd {tool} && grep -r confirm ."),
         ] {
-            assert_eq!(t.bash(tier, &command), "deny", "{tier:?} {command}");
+            assert_eq!(t.bash(tier, &command), deny, "{tier:?} {command}");
         }
         let mcp = t.pre(
             tier,
@@ -512,7 +521,7 @@ fn the_rest_of_the_projects_tree_stays_denied_at_every_tier() {
             "mcp__filesystem__search_files",
             json!({"path": tool, "pattern": "confirm"}),
         );
-        assert_eq!(decision_label(&mcp), "deny", "{tier:?} {}", mcp.stdout);
+        assert_eq!(decision_label(&mcp), deny, "{tier:?} {}", mcp.stdout);
     }
 }
 
@@ -541,22 +550,24 @@ fn links_out_of_the_tool_output_or_into_a_transcript_are_judged_by_where_they_le
     )
     .unwrap();
     for tier in tiers() {
+        // Off turns the hooks off.
+        let deny = if tier == Tier::Off { "" } else { "deny" };
         for path in [
             t.tool("t.txt"),
             t.tool("k.txt"),
             t.tool("up/custom-title.json"),
             common::sh_path(&t.proj.join("in.txt")),
         ] {
-            assert_eq!(t.read(tier, &path), "deny", "{tier:?} Read {path}");
+            assert_eq!(t.read(tier, &path), deny, "{tier:?} Read {path}");
             assert_eq!(
                 t.bash(tier, &format!("cat {path}")),
-                "deny",
+                deny,
                 "{tier:?} cat {path}"
             );
         }
         assert_eq!(
             decision_label(&t.grep(tier, &t.tool("up"))),
-            "deny",
+            deny,
             "{tier:?} Grep up"
         );
         // A recursive reader follows a link it is given.
@@ -564,7 +575,7 @@ fn links_out_of_the_tool_output_or_into_a_transcript_are_judged_by_where_they_le
             format!("rg confirm {}", t.tool("t.txt")),
             format!("grep -rn confirm {}", t.tool("up")),
         ] {
-            assert_eq!(t.bash(tier, &command), "deny", "{tier:?} {command}");
+            assert_eq!(t.bash(tier, &command), deny, "{tier:?} {command}");
         }
         let out = common::sh_path(&t.proj.join("out.txt"));
         assert_eq!(t.read(tier, &out), "", "{tier:?} Read {out}");
@@ -577,6 +588,8 @@ fn a_projects_auto_memory_is_readable_at_every_tier() {
     let memory = t.slug("memory");
     let memory = memory.trim_end_matches('/');
     for tier in tiers() {
+        // Off turns the hooks off.
+        let deny = if tier == Tier::Off { "" } else { "deny" };
         for path in [t.slug("memory/MEMORY.md"), t.slug("memory/feedback.md")] {
             assert_eq!(t.read(tier, &path), "", "{tier:?} Read {path}");
             let grep = t.grep(tier, &path);
@@ -590,16 +603,21 @@ fn a_projects_auto_memory_is_readable_at_every_tier() {
                 assert_eq!(t.bash(tier, &command), "", "{tier:?} {command}");
             }
         }
-        let alts = exclusions(&t.grep(tier, memory));
-        assert!(
-            !alts.contains(&two_case("**/.claude/projects/**")),
-            "{tier:?} {alts:?}"
-        );
+        let run = t.grep(tier, memory);
+        if tier == Tier::Off {
+            assert_eq!(run.stdout, "", "{tier:?} Grep {memory}");
+        } else {
+            let alts = exclusions(&run);
+            assert!(
+                !alts.contains(&two_case("**/.claude/projects/**")),
+                "{tier:?} {alts:?}"
+            );
+        }
         let climbs = format!("cat {memory}/../{SESSION}.jsonl");
-        assert_eq!(t.bash(tier, &climbs), "deny", "{tier:?} {climbs}");
+        assert_eq!(t.bash(tier, &climbs), deny, "{tier:?} {climbs}");
         assert_eq!(
             t.read(tier, &format!("{memory}/../sessions-index.json")),
-            "deny",
+            deny,
             "{tier:?}"
         );
         let search = || {
@@ -613,8 +631,8 @@ fn a_projects_auto_memory_is_readable_at_every_tier() {
             let link = t.home.join(".claude/projects/-p/memory/out");
             std::os::unix::fs::symlink(t.home.path(), &link).unwrap();
             let recursive = format!("grep -rn suite {memory}");
-            assert_eq!(t.bash(tier, &recursive), "deny", "{tier:?} {recursive}");
-            assert_eq!(search(), "deny", "{tier:?}");
+            assert_eq!(t.bash(tier, &recursive), deny, "{tier:?} {recursive}");
+            assert_eq!(search(), deny, "{tier:?}");
             std::fs::remove_file(&link).unwrap();
         }
     }
@@ -700,6 +718,8 @@ fn a_projects_transcripts_are_readable_at_off_and_relaxed() {
     ];
     for tier in tiers() {
         let want = if tier <= Tier::Relaxed { "" } else { "deny" };
+        // Off turns the hooks off.
+        let deny = if tier == Tier::Off { "" } else { "deny" };
         let call = |sub: &str, tool: &str, input: Value, transcript: &str| {
             decision_label(&t.session(tier, sub, tool, input, transcript))
         };
@@ -728,11 +748,13 @@ fn a_projects_transcripts_are_readable_at_off_and_relaxed() {
             assert_eq!(bash(command), want, "{tier:?} {command}");
         }
         for command in &stays {
-            assert_eq!(bash(command), "deny", "{tier:?} {command}");
+            assert_eq!(bash(command), deny, "{tier:?} {command}");
         }
         let input = json!({"pattern": "error", "path": folder});
         let run = t.session(tier, "gate-read", "Grep", input, &own);
-        if tier <= Tier::Relaxed {
+        if tier == Tier::Off {
+            assert_eq!(run.stdout, "", "{tier:?} Grep {folder}");
+        } else if tier <= Tier::Relaxed {
             let alts = exclusions(&run);
             assert!(alts.contains(&two_case("**/*systemmessage*")), "{alts:?}");
             assert!(
@@ -742,18 +764,14 @@ fn a_projects_transcripts_are_readable_at_off_and_relaxed() {
         } else {
             assert_eq!(decision_label(&run), "deny", "{tier:?} Grep {folder}");
         }
-        assert_eq!(
-            read(&other, &own),
-            "deny",
-            "{tier:?} Read another project's"
-        );
+        assert_eq!(read(&other, &own), deny, "{tier:?} Read another project's");
         // Only a transcript in a projects folder names the project.
         let index = t.slug("sessions-index.json");
-        assert_eq!(read(&index, &index), "deny", "{tier:?} no transcript");
+        assert_eq!(read(&index, &index), deny, "{tier:?} no transcript");
         std::fs::create_dir_all(t.home.join(".ssh")).unwrap();
         std::fs::write(t.home.join(format!(".ssh/{SESSION}.jsonl")), "k").unwrap();
         let key = format!("{home}/.ssh/{SESSION}.jsonl");
-        assert_eq!(read(&key, &key), "deny", "{tier:?} a credential store");
+        assert_eq!(read(&key, &key), deny, "{tier:?} a credential store");
     }
 }
 
@@ -946,6 +964,8 @@ fn the_readable_parts_are_read_as_agents_do() {
     std::fs::write(t.home.join(".ssh/id_ed25519"), "k\n").unwrap();
     let mut wrong = Vec::new();
     for tier in tiers() {
+        // Off turns the hooks off.
+        let deny = if tier == Tier::Off { "" } else { "deny" };
         let mut expect = |want: &str, command: &str| {
             let input = json!({ "command": command });
             let run = t.session(tier, "gate-bash-secrets", "Bash", input, &own);
@@ -964,7 +984,7 @@ fn the_readable_parts_are_read_as_agents_do() {
             expect("", command);
         }
         for command in &stays {
-            expect("deny", command);
+            expect(deny, command);
         }
         for command in &own_ones {
             expect(if tier <= Tier::Relaxed { "" } else { "deny" }, command);

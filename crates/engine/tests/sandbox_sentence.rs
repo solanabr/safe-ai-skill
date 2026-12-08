@@ -142,15 +142,16 @@ fn after_a_failure_inside_the_model_hears_why_at_every_tier() {
                 mode,
                 ..RELAXED
             };
+            // Off turns the hooks off.
+            let want = |event: &str| match tier {
+                Tier::Off => Value::Null,
+                _ => told(event, DOCKER),
+            };
             let failed = w.after(session, input.clone(), NO_SOCKET, true);
-            assert_eq!(
-                failed,
-                told("PostToolUseFailure", DOCKER),
-                "{tier:?} {mode}"
-            );
+            assert_eq!(failed, want("PostToolUseFailure"), "{tier:?} {mode}");
             // The pipe ends with 0.
             let piped = w.after(session, input.clone(), NO_SOCKET, false);
-            assert_eq!(piped, told("PostToolUse", DOCKER), "{tier:?} {mode}");
+            assert_eq!(piped, want("PostToolUse"), "{tier:?} {mode}");
         }
     }
 }

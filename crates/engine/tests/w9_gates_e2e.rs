@@ -1,10 +1,10 @@
 //! End to end through the built binary, a few cases per gate of `~/.ssh` writes, history reads,
-//! catastrophic deletes and container volume cleanup, and of the refusals that ask at Off and
-//! Relaxed, run the way `hooks.json` runs them: Bash through `gate-bash` and `gate-bash-secrets`
+//! catastrophic deletes and container volume cleanup, and of the refusals that ask at Relaxed, run
+//! the way `hooks.json` runs them: Bash through `gate-bash` and `gate-bash-secrets`
 //! (strictest wins), the file tools through `gate-tamper`, Read and Grep through `gate-read`,
 //! WebFetch through `gate-webfetch`, and one `PermissionRequest`. Each
-//! case runs at every tier (Off only in a `test-hooks` build), again headless and again in CI, in a
-//! fresh home and project.
+//! case runs at every tier (Off, where the hooks have no opinion, only in a `test-hooks` build),
+//! again headless and again in CI, in a fresh home and project.
 
 mod common;
 
@@ -97,7 +97,8 @@ impl World {
 
 /// `(tool, input, [off, relaxed, medium, high])`: `deny`, `ask` or `` (no opinion).
 fn cases() -> Vec<(&'static str, Value, [&'static str; 4])> {
-    let deny = ["deny"; 4];
+    // Off turns the hooks off.
+    let deny = ["", "deny", "deny", "deny"];
     let none = [""; 4];
     let strict = ["", "", "deny", "deny"];
     vec![
@@ -209,12 +210,11 @@ fn every_case_at_every_tier_and_headless() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Refusals that ask at Off and Relaxed instead: a line added to a shell startup file, a CI
-/// secret or variable, a request to an ngrok or Cloudflare tunnel (no opinion at Off, where no
-/// host is listed), and `git gc --prune`. Headless and in CI each is a deny.
+/// Refusals that ask at Relaxed instead: a line added to a shell startup file, a CI secret or
+/// variable, a request to an ngrok or Cloudflare tunnel, and `git gc --prune`. Headless and in CI
+/// each is a deny. Off has no opinion on any of them.
 fn questions() -> Vec<(&'static str, Value, [&'static str; 4])> {
-    let ask = ["ask", "ask", "deny", "deny"];
-    let listed = ["", "ask", "deny", "deny"];
+    let ask = ["", "ask", "deny", "deny"];
     vec![
         (
             "Bash",
@@ -254,12 +254,12 @@ fn questions() -> Vec<(&'static str, Value, [&'static str; 4])> {
         (
             "Bash",
             json!({"command": "curl -s https://abc123.ngrok-free.app/api/health"}),
-            listed,
+            ask,
         ),
         (
             "WebFetch",
             json!({"url": "https://abc.trycloudflare.com/health", "prompt": "Summarise"}),
-            listed,
+            ask,
         ),
     ]
 }

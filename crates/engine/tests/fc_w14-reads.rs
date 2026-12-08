@@ -206,7 +206,11 @@ fn fixture_rows_get_their_verdicts() {
         if row["unix_only"].as_bool() == Some(true) && !cfg!(unix) {
             continue;
         }
-        let want = row["want"].as_str().unwrap();
+        let mut want = row["want"].as_str().unwrap();
+        // Off turns the hooks off (where the binary can run at Off; see `run_row`).
+        if row["tier"] == "off" && common::TEST_HOOKS {
+            want = "none";
+        }
         let (id, got, glob) = run_row(&row);
         if got != want {
             failures.push(format!("{id}: want {want}, got {got}"));

@@ -75,6 +75,8 @@ fn a_search_pattern_with_backslashes_is_not_a_path() {
 fn the_forms_a_shell_turns_into_a_secret_path_still_deny() {
     let w = World::new("bs-deny");
     for tier in tiers() {
+        // Off turns the hooks off.
+        let deny = if tier == Tier::Off { "" } else { "deny" };
         for command in [
             r"cat ~/.ssh\/id_rsa",
             r"cat ~/.s\sh/id_rsa",
@@ -83,7 +85,7 @@ fn the_forms_a_shell_turns_into_a_secret_path_still_deny() {
             r"cat 'C:\Users\u\.claude\projects\-p\t.jsonl'",
             r"cat '\\srv\share\.ssh\id_rsa'",
         ] {
-            assert_eq!(w.bash(tier, command), "deny", "{tier:?} {command}");
+            assert_eq!(w.bash(tier, command), deny, "{tier:?} {command}");
         }
     }
 }

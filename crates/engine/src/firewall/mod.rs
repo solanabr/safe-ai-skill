@@ -549,14 +549,7 @@ pub fn apply_confirmed(
         tier.label(),
         t.settings.display()
     );
-    let reads = "permissions.blockReadsOutsideWorkingDirectories";
-    let had = |scalars: &[String]| scalars.iter().any(|s| s == reads);
-    if prior.record().is_some_and(|r| had(&r.scalars)) && !written.block.scalars.contains(&reads) {
-        // Claude Code keeps that one in a running session.
-        said.push_str(
-            ", but the file tools keep refusing reads outside the project until you restart it",
-        );
-    }
+    said.push_str(reads_kept(&prior, &written));
     if previewed == Some(true) && !solana && tier != Tier::Off {
         said.push_str(
             ". The sandbox's Solana exceptions are left out: the Solana rules are off here",
@@ -564,16 +557,84 @@ pub fn apply_confirmed(
     }
     if tier == Tier::Off {
         said.push_str(". safe-ai-skill's own checks keep their tier");
-        let files = crate::sandbox::settings_files(&ptier::project_root(&cwd));
-        if let Some((file, true)) = crate::sandbox::deciding(&files) {
-            said.push_str(&format!(
-                ". The sandbox stays on, since {} turns it on: to have it off here, pick No Sandbox in \
-                 /sandbox",
-                file.display()
-            ));
-        }
+        said.push_str(&sandbox_kept_on(&cwd));
     }
     Ok(said)
+}
+
+/// Take the plugin's block back for the session started in `cwd`, whose tier is now Off: write it
+/// at Off, as a confirmed `firewall apply off` does, and say so. Only the settings file that
+/// session reads ([`target::locate`]) is touched, never another project's. Nothing is recorded as accepted,
+/// so a session start at a higher tier brings the block back ([`sync`]). `None` when no block of
+/// the plugin's is in force there, or the data dir is untrusted (its record proves nothing).
+pub fn take_back(dir: &DataDir, cwd: &Path, home: Option<&Path>, now: u64) -> Option<String> {
+    if !dir.trusted || in_force(dir, cwd, home).is_none() {
+        return None;
+    }
+    let t = target::locate(cwd, home);
+    let taken = || -> Result<Option<(Prior, Preview)>, String> {
+        target::check_writable(&t)?;
+        let held = record::lock(dir, &t)?;
+        // Read again under the lock: another hook may have taken it back first.
+        let prior = prior(dir, &t);
+        if !matches!(&prior, Prior::Applied(r) if r.tier != Tier::Off) {
+            return Ok(None);
+        }
+        let apply = Apply {
+            tier: Tier::Off,
+            accepted: None,
+            kit: Asked::read(dir, cwd, &t).kit,
+            data: &domain_of(&t, false).data,
+            missing: None,
+            lost: &[],
+        };
+        let written = write(&held, dir, &t, &apply, &prior, now)?;
+        Ok(Some((prior, written)))
+    };
+    let file = t.settings.display();
+    match taken() {
+        Ok(None) => None,
+        Ok(Some((prior, written))) => {
+            let effect = written.ignored(&t).unwrap_or_else(|| EFFECT.to_string());
+            Some(format!(
+                "safe-ai-skill firewall: tier off took safe-ai-skill's sandbox block out of {file}; \
+                 {effect}{}{}.",
+                reads_kept(&prior, &written),
+                sandbox_kept_on(cwd)
+            ))
+        }
+        Err(e) => Some(format!(
+            "safe-ai-skill firewall: at tier off safe-ai-skill's sandbox block comes out of \
+             {file}, but it could not be taken out: {}.",
+            e.trim_end_matches('.')
+        )),
+    }
+}
+
+/// What a running session keeps of a block `written` lowered from `prior`: Claude Code reads
+/// `permissions.blockReadsOutsideWorkingDirectories` once, at its start.
+fn reads_kept(prior: &Prior, written: &Preview) -> &'static str {
+    let reads = "permissions.blockReadsOutsideWorkingDirectories";
+    let had = |scalars: &[String]| scalars.iter().any(|s| s == reads);
+    if prior.record().is_some_and(|r| had(&r.scalars)) && !written.block.scalars.contains(&reads) {
+        ", but the file tools keep refusing reads outside the project until you restart it"
+    } else {
+        ""
+    }
+}
+
+/// The sandbox a settings file other than the block's own keeps on in the project at `cwd`, once
+/// the block is at Off.
+fn sandbox_kept_on(cwd: &Path) -> String {
+    let files = crate::sandbox::settings_files(&ptier::project_root(cwd));
+    match crate::sandbox::deciding(&files) {
+        Some((file, true)) => format!(
+            ". The sandbox stays on, since {} turns it on: to have it off here, pick No Sandbox in \
+             /sandbox",
+            file.display()
+        ),
+        _ => String::new(),
+    }
 }
 
 /// Whether the user has the sandbox off where safe-ai-skill keeps it up: the settings file that decides is

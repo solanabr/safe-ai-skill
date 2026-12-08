@@ -138,7 +138,12 @@ fn a_pipe_inside_a_compound_command_gets_the_verdict_of_the_pipe_alone() {
         for (first, second) in PIPES {
             let pipe = format!("{first} | {second}");
             let want = w.bash(tier, &pipe, false);
-            assert_ne!(want, "", "{tier:?} {pipe}");
+            if tier == Tier::Off {
+                // Off turns the hooks off.
+                assert_eq!(want, "", "{tier:?} {pipe}");
+            } else {
+                assert_ne!(want, "", "{tier:?} {pipe}");
+            }
             for around in AROUND.iter().chain(&["bash -c '@'", "eval '@'"]) {
                 let command = around.replace('@', &pipe);
                 assert_eq!(w.bash(tier, &command, false), want, "{tier:?} {command}");

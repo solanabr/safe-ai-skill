@@ -87,8 +87,13 @@ pub enum Prepared {
     /// Run the gate on this Claude-shaped payload.
     Gate(Vec<u8>),
     /// Deny without running the gate (a write to a [`Targets`] location); the payload is the
-    /// translated one, for the audit.
-    Deny { reason: String, payload: Vec<u8> },
+    /// translated one, for the audit. `own`: the location is safe-ai-skill's own ([`Targets::own`]),
+    /// which tier Off still guards.
+    Deny {
+        reason: String,
+        payload: Vec<u8>,
+        own: bool,
+    },
     /// The payload cannot be read, or names a tool this gate does not handle.
     Malformed(String),
 }
@@ -208,8 +213,7 @@ pub fn prepare(gate: &str, raw: &[u8]) -> Prepared {
         return Prepared::Malformed("the payload could not be translated".into());
     };
     let plugin = text("pluginPath");
-    let targets = || Targets::from_env(&directory, plugin);
-    let reason = match tool {
+    let judge = |targets: &dyn Fn() -> Targets| match tool {
         "write" | "edit" => arg("filePath").and_then(|p| {
             let added = arg("content").or(arg("newString")).unwrap_or("");
             let targets = targets();
@@ -231,10 +235,11 @@ pub fn prepare(gate: &str, raw: &[u8]) -> Prepared {
         }
         _ => None,
     };
-    match reason {
+    match judge(&|| Targets::from_env(&directory, plugin)) {
         Some(reason) => Prepared::Deny {
             reason,
             payload: bytes,
+            own: judge(&|| Targets::own(plugin)).is_some(),
         },
         None => Prepared::Gate(bytes),
     }
@@ -651,6 +656,9 @@ pub struct Targets {
     existing: Vec<PathBuf>,
     /// Shell startup files ([`crate::adapt::shellrc`]), shared with the Codex adapter.
     shell: ShellStartup,
+    /// Only safe-ai-skill's own files ([`Targets::own`]): no opencode config, Claude Code
+    /// settings or shell startup file.
+    own_only: bool,
 }
 
 /// opencode's cache dir, where it installs npm plugins: `$XDG_CACHE_HOME/opencode`, else
@@ -662,6 +670,30 @@ fn cache_dir() -> Option<PathBuf> {
 }
 
 impl Targets {
+    /// safe-ai-skill's own files among them, what tier Off still guards: this plugin's file
+    /// (`plugin`, from the payload) and the engine (this executable and `safe-ai-skill` in every
+    /// `PATH` directory).
+    pub fn own(plugin: Option<&str>) -> Self {
+        let mut t = Targets {
+            home: home(),
+            own_only: true,
+            ..Targets::default()
+        };
+        if let Some(p) = plugin.map(PathBuf::from).filter(|p| p.is_absolute()) {
+            push_spellings(&mut t.files, p);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            push_spellings(&mut t.files, exe);
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            for d in std::env::split_paths(&path).filter(|d| d.is_absolute()) {
+                push_spellings(&mut t.files, d.join("safe-ai-skill"));
+            }
+        }
+        t.existing = t.files.iter().filter(|f| f.is_file()).cloned().collect();
+        t
+    }
+
     /// Read `HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `OPENCODE_CONFIG`,
     /// `OPENCODE_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`, `PATH`, the current executable and the
     /// opencode config's `plugin` entries; `plugin` is this plugin's own file (from the
@@ -769,7 +801,7 @@ impl Targets {
                 .is_some_and(|f| f == "opencode.json" || f == "opencode.jsonc");
             let in_dir = comps.iter().any(|c| c == ".opencode")
                 || self.dirs.iter().any(|d| starts_with(&comps, d));
-            if config_name || in_dir {
+            if (config_name || in_dir) && !self.own_only {
                 return Some(format!(
                     "safe-ai-skill: `{target}` is opencode config, plugin or tool code, which \
                      opencode loads without a trust check and which runs safe-ai-skill's gates; \
@@ -798,7 +830,7 @@ impl Targets {
                 .claude_dirs
                 .iter()
                 .any(|c| starts_with(&comps, &c.join("plugins")));
-            if settings || claude_plugins {
+            if (settings || claude_plugins) && !self.own_only {
                 return Some(format!(
                     "safe-ai-skill: `{target}` is Claude Code settings or plugin code, which runs \
                      safe-ai-skill's Claude Code hooks; an opencode session may not change it. \
@@ -836,9 +868,12 @@ impl Targets {
             .collect();
         let lower = flat.to_ascii_lowercase();
         let segments = segments(&flat);
-        let mut needles: Vec<String> = [".opencode", "opencode.json", ".config/opencode"]
-            .map(String::from)
-            .to_vec();
+        let mut needles: Vec<String> = match self.own_only {
+            true => Vec::new(),
+            false => [".opencode", "opencode.json", ".config/opencode"]
+                .map(String::from)
+                .to_vec(),
+        };
         for p in self.dirs.iter().chain(self.files.iter()) {
             needles.push(p.to_string_lossy().to_ascii_lowercase());
         }
@@ -908,13 +943,14 @@ impl Targets {
         // scanner's (`clobber_of`): only a component with a literal character names a file.
         // Under `.config`, though, `*` can expand to the existing `opencode` dir.
         let literal = |c: &str| c.chars().any(|ch| !matches!(ch, '*' | '?'));
-        let named = comps.iter().enumerate().any(|(i, c)| {
-            let name = literal(c)
-                && [".opencode", "opencode.json", "opencode.jsonc"]
-                    .iter()
-                    .any(|n| matches(c, n));
-            name || (i > 0 && matches(comps[i - 1], ".config") && matches(c, "opencode"))
-        });
+        let named = !self.own_only
+            && comps.iter().enumerate().any(|(i, c)| {
+                let name = literal(c)
+                    && [".opencode", "opencode.json", "opencode.jsonc"]
+                        .iter()
+                        .any(|n| matches(c, n));
+                name || (i > 0 && matches(comps[i - 1], ".config") && matches(c, "opencode"))
+            });
         if named {
             return true;
         }
@@ -1043,6 +1079,7 @@ mod tests {
                 &[PathBuf::from("/home/u")],
                 None,
             ),
+            own_only: false,
         }
     }
 

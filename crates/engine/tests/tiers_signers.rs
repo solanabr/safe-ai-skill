@@ -3,7 +3,7 @@
 //! `ANCHOR_WALLET=`- or `SOLANA_KEYPAIR=`-style assignment, inline or exported, that feeds it, a
 //! `--keypair`, `--wallet` or `-k` argument, or a plain argument of the script or binary. The credential-path check gives it no
 //! opinion at Off and Relaxed and keeps its deny at Medium and High. Anything that prints,
-//! copies or sends the key keeps the deny at every tier.
+//! copies or sends the key keeps the deny at every tier but Off, where the hooks are off.
 //!
 //! Paths use a temp HOME holding a throwaway key file; commands are only ever fed to the hook
 //! as strings.
@@ -362,10 +362,11 @@ fn the_keypair_option_of_a_solana_tool_has_no_opinion_at_off_and_relaxed() {
         for command in commands {
             let command = command.replace("KEY", key);
             for tier in tiers() {
-                let want = if tier <= Tier::Relaxed {
-                    relaxed
-                } else {
-                    "deny"
+                // Off turns the hooks off.
+                let want = match tier {
+                    Tier::Off => "",
+                    Tier::Relaxed => relaxed,
+                    _ => "deny",
                 };
                 let got = w.hook("gate-bash-secrets", tier, false, &command);
                 assert_eq!(got, want, "{command} at {tier:?}");
@@ -540,8 +541,10 @@ fn plain_commands_may_stand_beside_an_exported_wallet() {
     ] {
         let command = command.replace("WALLET;", &format!("{wallet};"));
         for tier in tiers() {
+            // Off turns the hooks off.
+            let want = if tier == Tier::Off { "" } else { "deny" };
             let got = w.hook("gate-bash-secrets", tier, false, &command);
-            assert_eq!(got, "deny", "{command} at {tier:?}");
+            assert_eq!(got, want, "{command} at {tier:?}");
         }
     }
 }
@@ -553,8 +556,10 @@ fn anything_else_naming_the_key_denies_at_every_tier() {
     let here = |command: &&&str| cfg!(unix) || !command.contains("link.json");
     for command in STILL_DENIED.iter().filter(here) {
         for tier in tiers() {
+            // Off turns the hooks off.
+            let want = if tier == Tier::Off { "" } else { "deny" };
             let got = w.hook("gate-bash-secrets", tier, false, command);
-            assert_eq!(got, "deny", "{command} at {tier:?}");
+            assert_eq!(got, want, "{command} at {tier:?}");
         }
     }
 }

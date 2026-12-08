@@ -35,6 +35,8 @@ fn each(want: &str, commands: &[String]) {
     let own = format!("{}/", common::sh_path(home.path()));
     let mut wrong = Vec::new();
     for tier in tiers() {
+        // Off turns the hooks off.
+        let want = if tier == Tier::Off { "" } else { want };
         for command in commands {
             // `/home/x` is the home.
             let command = command.replace("/home/x/", &own);

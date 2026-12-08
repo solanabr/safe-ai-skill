@@ -57,13 +57,13 @@ string around a placeholder, stays WARN.
 Trust rests on the artifact itself, not on a hash allowlist someone has to maintain:
 
 1. **Rule-based scan.** Every file of a pack is classified as code, documentation or pack metadata, and the detectors run in that context (strings and comments are data, interpolations are code). Findings in docs cap at WARN, a single code signal is HIGH (the pack is *unreviewed*: reported, not blocked), and only combinations of signals (an exfiltrating `` !`cmd` ``, padding plus a sink, `eval` plus a decoder, a symlink leaving the pack, and so on) BLOCK.
-2. **Per-pack pinning.** Each skill pack and `ext/` submodule is pinned on first sight by content (`ext/` submodules also by commit SHA). Later drift is re-pinned at Off and Relaxed and listed at the next session start. From Medium it blocks the pack, in place, until you approve it with `safe-ai-skill verify approve <name>` and confirm the code safe-ai-skill shows you. The `__pycache__` files Python ties to the time and size of a source beside them are not part of that content, so running a pack's script is no drift. A pack that holds compiled files is scanned again whenever its files are touched.
+2. **Per-pack pinning.** Each skill pack and `ext/` submodule is pinned on first sight by content (`ext/` submodules also by commit SHA). Later drift is re-pinned at Relaxed and listed at the next session start. From Medium it blocks the pack, in place, until you approve it with `safe-ai-skill verify approve <name>` and confirm the code safe-ai-skill shows you. The `__pycache__` files Python ties to the time and size of a source beside them are not part of that content, so running a pack's script is no drift. A pack that holds compiled files is scanned again whenever its files are touched.
 3. **Catalog gating.** Entries in a project's `skill-registry.json` are classified by risk class (`wallet_signing`, `key_custody`, `installer_script`, `standard`). Installing a high-risk class needs explicit approval (`add ... --yes`); `add` matches an entry by its id or by the npm package or GitHub repository it names, however the source spells it. The three shipped classes all `ask`, and a repo cannot change catalog classes.
 4. **Provenance check.** `add` classifies the source by its structure (a GitHub repository by its exact host or the `owner/repo` shorthand, an npm package by a valid name, or a local directory) and fetches no content. A local directory is graded by the rule scan. A GitHub source passes when it names a full 40-hex commit; any other ref, the default branch included, is a MEDIUM `unpinned_ref` finding. An npm source passes when it names an exact `major.minor.patch` version; otherwise it is a MEDIUM `unpinned_version` finding, and a name within edit distance 2 of a popular package is a HIGH `typosquat` finding that blocks. Either unpinned finding holds the add until you pass `--yes`, even online, where `add` resolves a moving GitHub ref to its commit (GitHub API) and a missing npm version or dist-tag to the exact version (npm registry) and prints a command pinned to it, so `--yes` installs what was graded. Any other source (a non-GitHub URL, a tarball or a remote MCP server) is a MEDIUM `unrecognised_source` finding and holds too. `add` writes no pin. `@latest` entries in `.mcp.json` are flagged as informational.
 5. **CVE lookup.** `add` queries osv.dev for an npm source's exact version: the one you named, or the one the registry resolved, which the printed command installs. A range is not resolved or looked up. No API key is needed. These lookups are the only network steps: the session sweep and the gates make no network calls, and `--offline` turns them off (a LOW `osv_skipped`). A CVSS 7 or higher advisory (or a HIGH or CRITICAL label, or no severity) is HIGH and blocks; 4 to 7 is MEDIUM and holds the add until `--yes`. `add` follows osv.dev's result pages, up to 5. When osv.dev cannot answer (an HTTP error, unreachable, a timeout, a malformed reply) or the answer is still unfinished after 5 pages, `add` records a MEDIUM `osv_unavailable` finding and holds until `--yes`. `install` makes no CVE lookup.
 6. **Local state.** Per-pack state (`state.json`, authenticated) records the pin, grade and findings. A project may commit `.safe-ai-skill/packs.lock` to pin pack contents for everyone: a mismatch blocks, and a match can't clear a block.
 
-At SessionStart: block on a combination rule and from Medium on drift, report a HIGH as unreviewed, warn on documentation findings, pin a clean pack. `add` blocks an npm version with a known high-severity advisory and holds one osv.dev could not check (see item 5); `install` does no CVE lookup.
+At SessionStart: block on a combination rule and from Medium on drift, report a HIGH as unreviewed, warn on documentation findings, pin a clean pack. At tier Off the session start runs no sweep, so nothing is pinned, re-pinned, reported or blocked, and no gate denies a pack ([Off](tiers.md#names-order-and-off)); `verify check`, `add` and `install` still grade packs. Wherever this page says "at every tier", it means Relaxed to High. `add` blocks an npm version with a known high-severity advisory and holds one osv.dev could not check (see item 5); `install` does no CVE lookup.
 
 How `add` and `install` use the grade, and what `--yes` and `--force` let through, is in [docs/cli.md](cli.md#verify-add-and-install).
 
@@ -271,7 +271,7 @@ SessionStart must stay fast, so a crafted pack cannot stall it:
   graded with the findings and combos found so far. A payload found before the cut still
   blocks.
 * **In the SessionStart sweep** (the verify state machine, `verify/state.rs`, stores one entry per
-  pack in `state.json`):
+  pack in `state.json`; at Off there is no sweep):
   * Each pack's **content hash runs before its scan**, under the same deadlines. A pinned pack is
     therefore judged for drift on its full hash; an equal-size, equal-name payload swap is drift
     whatever the scan budget. There is no metadata-only shape shortcut.
@@ -283,7 +283,7 @@ SessionStart must stay fast, so a crafted pack cannot stall it:
   * **From Medium, unscanned packs are denied like blocked ones** until a scan finishes: Read,
     Grep and Bash access inside them, and the Skill / slash names they may provide. A pack seen
     only for a first-sight HIGH finding is `unreviewed` and warned, not denied.
-  * **At Off and Relaxed a time budget cut denies nothing** (a busy machine, or many session
+  * **At Relaxed a time budget cut denies nothing** (a busy machine, or many session
     starts at once, slows every sweep): the entry records that time cut it
     (`cut_by_time`), the gates leave the pack alone, and the session start lists it as not fully
     scanned on every sweep until a scan finishes. The tier of the call decides, not the tier of
@@ -293,7 +293,7 @@ SessionStart must stay fast, so a crafted pack cannot stall it:
     `packs.lock` does not pin, stay blocked.
   * A pack the sweep has not reached yet (new mid-session), or left unscanned, is hashed and
     graded on the spot the first time the Skill or slash gate needs it, within that gate's 5 s
-    budget. There it is alone, so the 2 s for each pack do not apply. Out of budget, the names it may provide are denied from Medium; at Off and Relaxed
+    budget. There it is alone, so the 2 s for each pack do not apply. Out of budget, the names it may provide are denied from Medium; at Relaxed
     its stored record stands (no record: no opinion).
   * The session start labels BLOCK, and counts as blocked, exactly the packs the gates deny at
     its tier. It says when the next session start or the pack's next use finishes a cut scan,
@@ -301,8 +301,8 @@ SessionStart must stay fast, so a crafted pack cannot stall it:
   * The content hash checks the deadline inside each file too, so one huge or sparse file cannot
     hold a sweep or the Skill gate past it.
   * **Limit.** A pack whose hash or scan never fits its allowance stays unscanned: denied from
-    Medium until the user approves it (`verify approve`); at Off and Relaxed listed on every
-    session start and never denied, so its combination rules go unchecked at those tiers.
+    Medium until the user approves it (`verify approve`); at Relaxed listed on every
+    session start and never denied, so its combination rules go unchecked at that tier.
 
 `tests/rules_perf.rs` replays 23 crafted performance probes, at 16 MiB each in
 release builds and 256 KiB in debug builds. Each must return within the pack budget plus 3 s of

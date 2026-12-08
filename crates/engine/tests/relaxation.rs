@@ -1066,7 +1066,8 @@ fn an_unreadable_process_table_shows_and_confirms_nothing() {
 
 /// A `grants.json` written by 1.3.0 may hold `authority` or `destructive` grants. In a trusted
 /// data dir they still load and are listed, but every authority change, close and burn asks at
-/// every tier, nothing is debited, and the session notice says they relax nothing.
+/// every tier the hooks act at, nothing is debited, and the session notice says they relax
+/// nothing.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn a_stale_authority_or_destructive_grant_relaxes_nothing() {
@@ -1122,7 +1123,9 @@ fn a_stale_authority_or_destructive_grant_relaxes_nothing() {
                 .run();
             // Below Medium an authority change and a token cleanup have no opinion on devnet; High
             // refuses a burn or a close of a token account there.
-            let free = tier <= Tier::Relaxed && command.starts_with("spl-token");
+            // Off turns the hooks off.
+            let free =
+                tier == Tier::Off || (tier <= Tier::Relaxed && command.starts_with("spl-token"));
             let irreversible = command.contains("spl-token close") || command.contains("burn");
             let want = match (free, irreversible && tier == Tier::High) {
                 (true, _) => "",

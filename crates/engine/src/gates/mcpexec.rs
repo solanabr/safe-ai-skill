@@ -98,6 +98,21 @@ pub fn decide(
     best
 }
 
+/// The code in an MCP payload as [`decide`] finds it: each shell command, and the string literals
+/// of code in another language; `false` when the walk was cut short.
+pub fn code_parts(payload: &Value) -> (Vec<&str>, Vec<&str>, bool) {
+    let mut codes = Vec::new();
+    let complete = collect(payload, 0, &mut codes);
+    let (mut shell, mut literals) = (Vec::new(), Vec::new());
+    for code in codes {
+        match code {
+            Code::Shell(command) => shell.push(command),
+            Code::Other(_, text) => literals.extend(string_literals(text)),
+        }
+    }
+    (shell, literals, complete)
+}
+
 /// The Bash entries' decisions for one shell `command` (strictest; an allow counts as none).
 fn shell_verdict(
     command: &str,
