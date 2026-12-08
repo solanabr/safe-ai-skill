@@ -1467,9 +1467,10 @@ fn carve_outs_are_data_not_code() {
     }
 }
 
-/// From Medium sandboxed `solana` and `anchor` sign; at Relaxed they sign outside, and every host is open inside.
+/// At Relaxed and Medium `solana` and the deploys of `anchor` sign outside the sandbox, which closes the wallet (from
+/// Medium every keypair file beside it); High's fence closes it too. Writes are closed at every tier.
 #[test]
-fn the_default_wallet_is_readable_where_solana_signs_inside_and_write_protected() {
+fn the_default_wallet_is_closed_inside_and_what_signs_runs_outside() {
     for tier in ON {
         let e = Env::applied("wallet", tier);
         let reads = e.list("sandbox.filesystem.denyRead");
@@ -1479,9 +1480,15 @@ fn the_default_wallet_is_readable_where_solana_signs_inside_and_write_protected(
             .collect();
         let closed: &[&str] = match tier {
             Tier::Relaxed => &["~/.config/solana/id.json"],
-            _ => &[],
+            _ => &["~/.config/solana/*.json", "~/.config/solana/id.json"],
         };
         assert_eq!(wallet, closed, "{tier:?}");
+        let out = e.list("sandbox.excludedCommands");
+        assert_eq!(
+            out.contains(&"solana *".to_string()),
+            tier != Tier::High,
+            "{tier:?}"
+        );
         assert!(
             e.list("sandbox.filesystem.denyWrite")
                 .contains(&"~/.config/solana/id.json".to_string()),

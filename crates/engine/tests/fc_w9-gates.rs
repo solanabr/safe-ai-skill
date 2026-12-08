@@ -344,7 +344,11 @@ fn every_row_holds_at_every_tier_and_headless() {
             let want = labels("want").unwrap();
             let denied = |w: &String| if w == "-" { "-" } else { "D" }.to_string();
             let headless: Vec<String> = want.iter().map(denied).collect();
-            let ci = labels("ci").unwrap_or_else(|| headless.clone());
+            // The volume guard's CI waiver needs the process table, which Windows does not give.
+            let ci = match cfg!(windows) && *name == "w9-volumes" {
+                true => headless.clone(),
+                false => labels("ci").unwrap_or_else(|| headless.clone()),
+            };
             for (run, want) in [
                 (Run::Interactive, want),
                 (Run::Headless, headless),

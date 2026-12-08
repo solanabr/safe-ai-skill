@@ -173,6 +173,8 @@ const OTHERS: &[&str] = &[
 
 #[test]
 fn other_fixtures_denials_stay_denied_when_unattended() {
+    // Outside any repository: a git discard's verdict there does not hang on what a checkout holds.
+    let cwd = common::TempDir::outside_home("ex-g7-cwd");
     let mut missed = Vec::new();
     let mut checked = 0;
     for text in OTHERS {
@@ -181,7 +183,9 @@ fn other_fixtures_denials_stay_denied_when_unattended() {
             let self_contained = case.get("cwd_files").is_none_or(|f| f == &Value::Null)
                 && !line.contains("{CWD}")
                 && !line.contains("{HOME}")
-                && case.get("env").is_none();
+                && case.get("env").is_none()
+                // On Windows this cwd lies in the checkout, whose state the discard rows would read.
+                && !(cfg!(windows) && case["id"].as_str().is_some_and(|id| id.starts_with("E8-")));
             let tool = case["tool"].as_str().unwrap_or("");
             let wants_deny = matches!(case["want"].as_str(), Some("D" | "deny"));
             let Some(tier) = case["tier"].as_str().and_then(Tier::parse) else {
@@ -196,7 +200,7 @@ fn other_fixtures_denials_stay_denied_when_unattended() {
                 tool,
                 Some(&case["tool_input"]),
                 Some("auto"),
-                Path::new("."),
+                cwd.path(),
                 &policy(tier, headless),
                 &datadir::unresolved(),
             );

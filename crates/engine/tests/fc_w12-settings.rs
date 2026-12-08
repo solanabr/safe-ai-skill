@@ -21,8 +21,19 @@ struct Env {
     data: DataDir,
 }
 
+/// The project's policy file, which turns the Solana switch on.
+const SWITCH_FILE: &str = ".safe-ai-skill/policy.yaml";
+
 impl Env {
+    /// A project whose policy file turns the Solana switch on, as [`Env::ctx`] says it is.
     fn new(tag: &str) -> Env {
+        let e = Env::without_switch_file(tag);
+        write(&e.project.join(SWITCH_FILE), "solana: on\n");
+        e
+    }
+
+    /// A project where no file turns the Solana switch on: only the environment can.
+    fn without_switch_file(tag: &str) -> Env {
         let root = TempDir::outside_home(&format!("w12-{tag}"));
         // Spelled as the firewall spells it (no Windows verbatim prefix).
         let project =
@@ -210,10 +221,9 @@ fn user_rules_keys_and_layout_survive() {
     assert!(text.starts_with("{\n    \"model\": \"opus\""), "{text}");
     let d = e.doc();
     assert_eq!(strings(&d, "permissions.allow"), ["Bash(ls *)"]);
-    assert_eq!(
-        strings(&d, "permissions.deny"),
-        ["Read(./private/**)", "Bash(bash -c *)"]
-    );
+    let mut deny = vec!["Read(./private/**)", "Bash(bash -c *)"];
+    deny.extend(safe_ai_skill::firewall::rules::HIGH_DENY_EDITS);
+    assert_eq!(strings(&d, "permissions.deny"), deny);
     assert_eq!(strings(&d, "sandbox.filesystem.denyRead")[0], "~/mine");
     assert!(d.get("hooks").is_some());
 
@@ -713,4 +723,105 @@ fn the_solana_carve_outs_come_and_go_with_the_switch() {
     assert!(!has("sandbox.excludedCommands", "anchor test*"));
     assert!(!has("sandbox.filesystem.allowWrite", "~/.config/solana"));
     assert!(has("sandbox.excludedCommands", "git push *"));
+}
+
+fn apply_as_asked(dry_run: bool) -> Command {
+    Command::Apply {
+        tier: None,
+        project: false,
+        dry_run,
+    }
+}
+
+#[test]
+fn the_solana_exceptions_wait_for_the_code_when_only_the_environment_turns_the_switch_on() {
+    for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+        let e = Env::without_switch_file(&format!("switch-env-{}", tier.label()));
+        let has = |path: &str, entry: &str| strings(&e.doc(), path).iter().any(|s| s == entry);
+        let off = Ctx {
+            solana: false,
+            ..e.ctx(tier)
+        };
+        let on = e.ctx(tier);
+        ok(firewall::run(&apply_as_asked(false), &off));
+        let before = e.text();
+
+        let dry = ok(firewall::run(&apply_as_asked(true), &on));
+        assert_eq!(dry["needs_confirmation"], true, "{tier:?}");
+        let Outcome::Park { summary, payload } = firewall::run(&apply_as_asked(false), &on) else {
+            panic!("{tier:?}: the exceptions must wait for the code")
+        };
+        assert!(summary.contains("Solana"), "{summary}");
+        assert_eq!(
+            e.text(),
+            before,
+            "{tier:?}: nothing is written before the code"
+        );
+        if tier == Tier::Relaxed {
+            assert!(!has("sandbox.excludedCommands", "anchor test*"));
+            // Confirmed where the switch is off, they are left out, and that is said.
+            let said = firewall::apply_confirmed(&e.data, &payload, None, false, 2_000).unwrap();
+            assert!(said.contains("Solana exceptions are left out"), "{said}");
+            assert!(!has("sandbox.excludedCommands", "anchor test*"));
+        }
+
+        firewall::apply_confirmed(&e.data, &payload, None, true, 2_000).unwrap();
+        assert_ne!(e.text(), before, "{tier:?}");
+        if tier == Tier::Relaxed {
+            assert!(has("sandbox.excludedCommands", "anchor test*"));
+        }
+        // What the block has already takes no code.
+        let again = ok(firewall::run(&apply_as_asked(false), &on));
+        assert_eq!(again["status"], "unchanged", "{tier:?}");
+    }
+}
+
+#[test]
+fn the_solana_exceptions_need_no_code_when_a_file_turns_the_switch_on() {
+    for source in ["kit", "project", "user"] {
+        let e = Env::without_switch_file(&format!("switch-file-{source}"));
+        let home = e.project.with_file_name("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let has = |path: &str, entry: &str| strings(&e.doc(), path).iter().any(|s| s == entry);
+        let off = Ctx {
+            solana: false,
+            ..e.ctx(Tier::Relaxed)
+        };
+        ok(firewall::run(&apply_as_asked(false), &off));
+        assert!(!has("sandbox.excludedCommands", "anchor test*"));
+
+        match source {
+            "kit" => write(
+                &e.project.join(".claude/security.json"),
+                r#"{"tier":"relaxed"}"#,
+            ),
+            "project" => write(&e.project.join(SWITCH_FILE), "solana: on\n"),
+            _ => write(&home.join(".safe-ai-skill/policy.yaml"), "solana: on\n"),
+        }
+        let on = Ctx {
+            home: Some(&home),
+            ..e.ctx(Tier::Relaxed)
+        };
+        let v = ok(firewall::run(&apply_as_asked(false), &on));
+        assert_eq!(v["status"], "applied", "{source}");
+        assert!(has("sandbox.excludedCommands", "anchor test*"), "{source}");
+        assert!(
+            has("sandbox.filesystem.allowWrite", "~/.config/solana"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn a_first_block_and_a_raise_over_the_solana_exceptions_need_no_code() {
+    let e = Env::without_switch_file("switch-env-first");
+    let has = |path: &str, entry: &str| strings(&e.doc(), path).iter().any(|s| s == entry);
+    // Nothing is in force yet, so nothing is lowered.
+    let v = ok(firewall::run(&apply_as_asked(false), &e.ctx(Tier::Relaxed)));
+    assert_eq!(v["status"], "applied");
+    assert!(has("sandbox.excludedCommands", "anchor test*"));
+    // The block in force has them already: a higher tier with its own takes no code either.
+    let v = ok(e.apply(Some(Tier::High), Tier::Relaxed));
+    assert_eq!(v["status"], "applied");
+    assert!(has("sandbox.filesystem.allowRead", "~/.anchor"));
 }

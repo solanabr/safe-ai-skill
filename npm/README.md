@@ -6,11 +6,14 @@ a policy: destructive git commands, secret and credential reads, data leaving fo
 known exfiltration hosts, download-and-run, tampering with its own settings, and,
 for Solana work, irreversible or value-moving on-chain actions (irreversible ones
 such as `--final`, `program close` and `spl-token close|burn` are denied on
-mainnet or any cluster not identified as localnet, devnet or testnet). Credential
-stores and keypairs are read-denied at every tier; project `.env` reads follow the
-tier (denied at High; `.env.production` is denied from Relaxed). The firewall
-takes a tier (`off < relaxed < medium < high`) as an input. A supply-chain
-verifier runs at every session start: it grades and pins the project's skill
+mainnet or any cluster not identified as localnet, devnet or testnet, and so is a
+SOL transfer there). Credential stores and keypairs are read-denied at every tier;
+the agent's raw reads of project `.env` files are denied from Medium
+(`.env.production` from Relaxed), and commands that act on the machine (`sudo`,
+`crontab`, `shutdown`, `mkfs`) are refused. The firewall takes a tier
+(`off < relaxed < medium < high`) as an input; `off` turns the hooks off but for
+the guard of the plugin's own files. A supply-chain verifier runs at every session
+start above Off: it grades and pins the project's skill
 packs, and blocks a pack that drifted (in place, never moved) until you approve
 it.
 

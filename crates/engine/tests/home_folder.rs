@@ -102,6 +102,12 @@ fn ordinary_work_in_the_home_folder_has_no_opinion() {
 fn what_the_home_folder_holds_stays_closed() {
     let w = world();
     let mut wrong = Vec::new();
+    // These reach safe-ai-skill's own files too, which Off still guards.
+    let own = [
+        "rm -rf ~/.*",
+        "ls -d ~/.* | xargs rm -rf",
+        "for f in ~/.s*; do rm -rf \"$f\"; done",
+    ];
     for command in [
         "rm -rf ~/.*",
         "ls -d ~/.* | xargs rm -rf",
@@ -154,7 +160,13 @@ fn what_the_home_folder_holds_stays_closed() {
     ] {
         for tier in tiers() {
             let got = w.verdict(tier, command);
-            if got != "deny" {
+            // Off turns the other hooks off.
+            let want = if tier == Tier::Off && !own.contains(&command) {
+                ""
+            } else {
+                "deny"
+            };
+            if got != want {
                 wrong.push(format!("{tier:?} {got:?}: {command}"));
             }
         }
@@ -223,6 +235,8 @@ fn a_copied_folder_is_judged_by_what_it_brings() {
     ] {
         for tier in tiers() {
             let got = w.verdict(tier, command);
+            // Off turns the hooks off.
+            let want = if tier == Tier::Off { "" } else { want };
             if got != want {
                 wrong.push(format!("{tier:?} want {want:?}, got {got:?}: {command}"));
             }
@@ -231,7 +245,12 @@ fn a_copied_folder_is_judged_by_what_it_brings() {
     for command in ["cp -r full/.claude ~/", "rsync -a full/.claude/ .claude/"] {
         for tier in tiers() {
             let got = w.verdict(tier, command);
-            let want = if tier <= Tier::Relaxed { "ask" } else { "deny" };
+            let want = match tier {
+                // Off turns the hooks off.
+                Tier::Off => "",
+                Tier::Relaxed => "ask",
+                _ => "deny",
+            };
             if got != want {
                 wrong.push(format!("{tier:?} want {want:?}, got {got:?}: {command}"));
             }

@@ -62,7 +62,9 @@ fn same_as_plain(tag: &str, forms: &[String]) {
                 .replace("OCT", &octal)
                 .replace("REV", &reversed);
             let got = w.verdict(Tier::Relaxed, &line);
-            if got != *want {
+            // Relaxed refuses a SOL transfer on mainnet where the decoded line can be read.
+            let refused = *want == "ask" && got == "deny" && w.refuses_sol(Tier::Relaxed, &line);
+            if got != *want && !refused {
                 wrong.push(format!("want {want:?}, got {got:?}: {command}: {form}"));
             }
         }

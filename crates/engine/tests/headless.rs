@@ -1,9 +1,9 @@
 //! The headless rule end to end. Detection: switches, CI markers, then Claude Code's attended
 //! flag and entrypoint, first match wins. What a headless session does with an ask depends on
-//! its class and the tier: a routine ask gives way at Off and Relaxed, a confirm ask (mainnet)
-//! is denied unless `CONFIRM_MAINNET` is set in a session that is not nested, and every other
-//! ask is denied. No headless row emits `ask`, and only a grant the user confirmed beforehand
-//! still passes a denied ask (below High).
+//! its class and the tier: a routine ask gives way at Relaxed, a confirm ask (mainnet) is denied
+//! unless `CONFIRM_MAINNET` is set in a session that is not nested, and every other ask is
+//! denied. No headless row emits `ask`, and only a grant the user confirmed beforehand still
+//! passes a denied ask (below High). At Off the hooks have no opinion at all.
 
 mod common;
 
@@ -74,6 +74,21 @@ impl World {
         self.bash_at(None, command, env)
     }
 
+    /// `command` at Off, where the hooks have no opinion: no escape, cap or debit applies.
+    #[cfg(feature = "test-hooks")]
+    fn bash_off(&self, command: &str, env: &[(&str, &str)]) -> (String, String) {
+        self.bash_at(Some(Tier::Off), command, env)
+    }
+
+    /// [`World::bash_off`] at the tier a call before it stored, without writing it again: calls
+    /// in parallel would contend for the tier file's lock.
+    #[cfg(feature = "test-hooks")]
+    fn bash_off_stored(&self, command: &str, env: &[(&str, &str)]) -> (String, String) {
+        let mut env = env.to_vec();
+        env.push((safe_ai_skill::datadir::TEST_TRUST_ENV, "1"));
+        self.bash_at(None, command, &env)
+    }
+
     /// `command` at `tier` (`None`: the default, Relaxed) with `env`.
     fn bash_at(&self, tier: Option<Tier>, command: &str, env: &[(&str, &str)]) -> (String, String) {
         let no_tools = TempDir::new("headless-path");
@@ -125,16 +140,23 @@ impl Class {
         }
     }
 
-    /// What an interactive session gets: an ask, except the High denies.
+    /// What an interactive session gets: an ask, except at High, which denies all three (an
+    /// irreversible action on a test cluster too), and at Off, which has no opinion.
     fn interactive(self, tier: Tier) -> &'static str {
-        match (self, tier) {
-            (Class::Confirm | Class::Hard, Tier::High) => "deny",
+        match tier {
+            // Off turns the hooks off.
+            Tier::Off => "",
+            Tier::High => "deny",
             _ => "ask",
         }
     }
 
     /// What a headless session gets, given whether an honoured escape is set.
     fn headless(self, tier: Tier, escaped: bool) -> &'static str {
+        // Off turns the hooks off.
+        if tier == Tier::Off {
+            return "";
+        }
         if self.interactive(tier) == "deny" {
             return "deny";
         }
@@ -294,6 +316,21 @@ fn the_mainnet_escape_covers_test_clusters_at_medium() {
         medium = medium.env(k, v);
     }
     assert_eq!(decision_label(&medium.tier(Tier::Medium).run()), "deny");
+}
+
+/// A `git -c` the line does not spell out asks at Medium, so a headless run denies it there; at
+/// Relaxed it has no opinion.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_hidden_git_dash_c_is_denied_headless_from_medium() {
+    let w = World::new("headless-hidden-c");
+    let at = |tier: Tier| {
+        let g = w.gate("gate-bash-secrets", &w.home, "git $G core.pager=/tmp/x log");
+        decision_label(&g.env("CI", "true").tier(tier).run())
+    };
+    assert_eq!(at(Tier::Relaxed), "");
+    assert_eq!(at(Tier::Medium), "deny");
+    assert_eq!(at(Tier::High), "deny");
 }
 
 /// An ask a headless run lets through gets no opinion, but the audit log keeps its reason.
@@ -788,8 +825,8 @@ fn a_repo_cannot_set_the_escape() {
     }
 }
 
-/// `CONFIRM_MAINNET` lifts no spend cap: a mainnet SOL transfer passes a headless run only within
-/// the per-transaction, daily and hard caps, and it is debited. An unreadable amount never passes.
+/// At Off an escaped mainnet SOL transfer in a headless run gets no opinion and is not debited,
+/// within the per-transaction, daily and hard caps or over them, or by an amount nobody can read.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn an_escaped_mainnet_transfer_stays_within_the_caps_and_is_debited() {
@@ -797,36 +834,61 @@ fn an_escaped_mainnet_transfer_stays_within_the_caps_and_is_debited() {
     let w = World::new("headless-caps");
     let transfer = |amount: &str| format!("solana transfer {DEST} {amount} --url mainnet-beta");
     let spent = || SpendLedger::load(w.data.path()).total_sol;
-    // Within both caps: no opinion, and it counts toward the day.
+    // Within both caps: no opinion, and nothing counts toward the day.
     for _ in 0..5 {
-        assert_eq!(w.bash(&transfer("0.9"), &ESCAPED).0, "");
+        assert_eq!(w.bash_off(&transfer("0.9"), &ESCAPED).0, "");
     }
-    assert!((spent() - 4.5).abs() < 1e-9, "{}", spent());
-    // Over the daily cap (0.9 more), over the per-transaction cap, over the hard cap, or an
-    // amount nobody can read.
+    assert_eq!(spent(), 0.0);
+    // Past the daily cap (0.9 more), over the per-transaction cap, over the hard cap, or an
+    // amount nobody can read: no opinion either.
     for amount in ["0.9", "2", "11", "ALL"] {
-        let (label, reason) = w.bash(&transfer(amount), &ESCAPED);
-        assert_eq!(label, "deny", "{amount}: {reason}");
+        let (label, reason) = w.bash_off(&transfer(amount), &ESCAPED);
+        assert_eq!(label, "", "{amount}: {reason}");
     }
-    // A withdrawal's amount is not read, so it never passes; a token transfer moves no SOL.
+    // A withdrawal, whose amount is not read, and a token transfer, which moves no SOL.
     for (command, want) in [
         (
             format!("solana withdraw-stake STAKE {DEST} 0.5 --url mainnet-beta"),
-            "deny",
+            "",
         ),
         (
             format!("spl-token transfer {USDC} 5 {DEST} --url mainnet-beta"),
             "",
         ),
     ] {
-        assert_eq!(w.bash(&command, &ESCAPED).0, want, "{command}");
+        assert_eq!(w.bash_off(&command, &ESCAPED).0, want, "{command}");
     }
-    assert!((spent() - 4.5).abs() < 1e-9, "{}", spent());
+    assert_eq!(spent(), 0.0);
 }
 
-/// The escape never covers SOL by an amount the caps cannot check, an account close, a signature
-/// for elsewhere or a command the gate does not know, and the deny does not suggest it. Wrapped
-/// SOL counts as SOL, and `pay` is a transfer.
+/// From Relaxed up a mainnet `solana transfer` or `pay` is refused, and `CONFIRM_MAINNET` does not
+/// lift it; a wrapped-SOL transfer within the caps still passes.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn the_escape_does_not_lift_a_refused_sol_transfer() {
+    use safe_ai_skill::spend::SpendLedger;
+    let w = World::new("headless-refused");
+    for tier in [Tier::Relaxed, Tier::Medium] {
+        for command in [
+            format!("solana transfer {DEST} 0.5 --url mainnet-beta"),
+            format!("solana pay {DEST} 0.5 -um"),
+        ] {
+            let (label, reason) = w.bash_at(Some(tier), &command, &ESCAPED);
+            assert_eq!(label, "deny", "{tier:?} {command}");
+            assert!(
+                reason.contains("refused at tier"),
+                "{tier:?} {command}: {reason}"
+            );
+        }
+        let wsol = format!("spl-token transfer {WSOL} 0.1 {DEST} -um");
+        assert_eq!(w.bash_at(Some(tier), &wsol, &ESCAPED).0, "", "{tier:?}");
+    }
+    assert!((SpendLedger::load(w.data.path()).total_sol - 0.2).abs() < 1e-9);
+}
+
+/// At Off SOL by an amount the caps cannot check, an account close, a signature for elsewhere or
+/// a command the gate does not know gets no opinion in a headless run, escaped or not, and
+/// neither does wrapped SOL or `pay`; nothing is debited.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn an_escape_covers_no_sol_the_caps_cannot_check() {
@@ -852,20 +914,20 @@ fn an_escape_covers_no_sol_the_caps_cannot_check() {
         format!("spl-token transfer \"$MINT\" 50 {DEST} -um"),
     ] {
         for env in [&ESCAPED[..], &[("CI", "true")]] {
-            let (label, reason) = w.bash(&command, env);
-            assert_eq!(label, "deny", "{command}");
+            let (label, reason) = w.bash_off(&command, env);
+            assert_eq!(label, "", "{command}");
             assert!(!reason.contains("CONFIRM_MAINNET"), "{command}: {reason}");
         }
     }
     assert_eq!(spent(), 0.0);
-    // Within the caps, one wrapped-SOL transfer or `pay` passes and is debited.
+    // Within the caps, one wrapped-SOL transfer or `pay` gets no opinion and is not debited.
     let send = format!("spl-token transfer {WSOL} 0.5 {DEST} -um");
-    assert_eq!(w.bash(&send, &ESCAPED).0, "");
-    assert!((spent() - 0.5).abs() < 1e-9, "{}", spent());
-    assert_eq!(w.bash(&format!("{send} && {send}"), &ESCAPED).0, "deny");
+    assert_eq!(w.bash_off(&send, &ESCAPED).0, "");
+    assert_eq!(spent(), 0.0);
+    assert_eq!(w.bash_off(&format!("{send} && {send}"), &ESCAPED).0, "");
     let pay = format!("solana pay {DEST} 0.5 -um");
-    assert_eq!(w.bash(&pay, &ESCAPED).0, "");
-    assert!((spent() - 1.0).abs() < 1e-9, "{}", spent());
+    assert_eq!(w.bash_off(&pay, &ESCAPED).0, "");
+    assert_eq!(spent(), 0.0);
     // What moves no SOL but rent.
     for command in [
         "solana program deploy x.so -um --use-rpc",
@@ -875,9 +937,9 @@ fn an_escape_covers_no_sol_the_caps_cannot_check() {
         "anchor run migrate --provider.cluster mainnet",
         "solana config set --url mainnet-beta",
     ] {
-        assert_eq!(w.bash(command, &ESCAPED).0, "", "{command}");
+        assert_eq!(w.bash_off(command, &ESCAPED).0, "", "{command}");
     }
-    assert!((spent() - 1.0).abs() < 1e-9, "{}", spent());
+    assert_eq!(spent(), 0.0);
 }
 
 /// A script run on mainnet is a confirm ask, and the escape that lets it through covers nothing
@@ -963,9 +1025,9 @@ fn an_escape_covers_no_mcp_call() {
     }
 }
 
-/// The caps are checked for one transfer, so the escape covers one plain `solana transfer` per
-/// call: a second one, a loop, a function or a wrapper could move more. The debit does not
-/// depend on what else is on the line.
+/// At Off an escaped mainnet `solana transfer` gets no opinion, one plain one per call or more (a
+/// second one, a loop, a function or a wrapper), and nothing is debited, whatever else is on the
+/// line.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn an_escape_covers_one_plain_transfer_per_call() {
@@ -990,8 +1052,8 @@ fn an_escape_covers_one_plain_transfer_per_call() {
         format!("HOME=/x; {send}"),
         format!("echo c29sYW5h | base64 -d | sh; {send}"),
     ] {
-        let (label, reason) = w.bash(&command, &ESCAPED);
-        assert_eq!(label, "deny", "{command}: {reason}");
+        let (label, reason) = w.bash_off(&command, &ESCAPED);
+        assert_eq!(label, "", "{command}: {reason}");
     }
     assert_eq!(SpendLedger::load(w.data.path()).total_sol, 0.0);
     for command in [
@@ -999,44 +1061,35 @@ fn an_escape_covers_one_plain_transfer_per_call() {
         format!("solana balance --url mainnet-beta && {send}"),
         format!("{send} && solana balance --url mainnet-beta"),
         format!("cd . && {send} 2>&1 | tail -3"),
-        // An allowed devnet transfer beside it does not hide the debit.
         format!("solana transfer {DEST} 0 -ud; {send}"),
     ] {
         let before = SpendLedger::load(w.data.path()).total_sol;
-        assert_eq!(w.bash(&command, &ESCAPED).0, "", "{command}");
+        assert_eq!(w.bash_off(&command, &ESCAPED).0, "", "{command}");
         let after = SpendLedger::load(w.data.path()).total_sol;
-        assert!(
-            (after - before - 0.5).abs() < 1e-9,
-            "{command}: {before} {after}"
-        );
+        assert_eq!(after, before, "{command}");
     }
 }
 
-/// Parallel calls share the daily cap: each one is checked and debited under one lock.
+/// At Off parallel escaped transfers all get no opinion, past the daily cap too, and none is
+/// debited.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn parallel_escaped_transfers_cannot_outrun_the_daily_cap() {
     use safe_ai_skill::spend::SpendLedger;
     let w = World::new("headless-race");
     let send = format!("solana transfer {DEST} 0.9 --url mainnet-beta");
-    // Create the state first, so the calls race only on the ledger.
-    assert_eq!(w.bash(&send, &ESCAPED).0, "");
+    // Create the state first (the tier too), so the calls race only on the ledger.
+    assert_eq!(w.bash_off(&send, &ESCAPED).0, "");
     let labels: Vec<String> = std::thread::scope(|s| {
         let runs: Vec<_> = (0..12)
-            .map(|_| s.spawn(|| w.bash(&send, &ESCAPED).0))
+            .map(|_| s.spawn(|| w.bash_off_stored(&send, &ESCAPED).0))
             .collect();
         runs.into_iter().map(|r| r.join().unwrap()).collect()
     });
     let passed = 1 + labels.iter().filter(|l| l.is_empty()).count();
-    assert!(
-        passed <= 5,
-        "{passed} transfers of 0.9 SOL passed a 5 SOL cap"
-    );
+    assert_eq!(passed, 13, "{labels:?}");
     let spent = SpendLedger::load(w.data.path()).total_sol;
-    assert!(
-        (spent - passed as f64 * 0.9).abs() < 1e-9,
-        "{spent} for {passed}"
-    );
+    assert_eq!(spent, 0.0, "{spent} for {passed}");
 }
 
 /// Shell code an MCP server runs is no plain transfer: nothing would debit it.
@@ -1161,8 +1214,8 @@ fn an_rpc_url_in_the_environment_names_its_cluster() {
     }
 }
 
-/// An amount after an unquoted variable is certain when the environment gives it one word: the escape
-/// covers it within the caps. Any other value leaves it unread.
+/// At Off an escaped transfer whose amount follows an unquoted variable gets no opinion, whether
+/// the environment gives it one word or any other value.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn a_variable_of_one_word_leaves_the_amount_readable() {
@@ -1170,16 +1223,16 @@ fn a_variable_of_one_word_leaves_the_amount_readable() {
     let run = |command: &str, to: &str| {
         let mut env = ESCAPED.to_vec();
         env.push(("TO", to));
-        w.bash(command, &env).0
+        w.bash_off(command, &env).0
     };
     let transfer = "solana transfer $TO 0.5 --url mainnet-beta";
     assert_eq!(run(transfer, DEST), "");
     let two_words = format!("{DEST} 5");
     for to in [two_words.as_str(), "-um", "", "*"] {
-        assert_eq!(run(transfer, to), "deny", "{to:?}");
+        assert_eq!(run(transfer, to), "", "{to:?}");
     }
     let set = format!("TO='{DEST} 5'; {transfer}");
-    assert_eq!(run(&set, DEST), "deny");
+    assert_eq!(run(&set, DEST), "");
 }
 
 /// A runner's checkout is thrown away, so what a git command discards there is nobody's work. Any other
@@ -1233,7 +1286,9 @@ fn a_discard_over_the_tree_is_routine_in_ci_alone() {
             }
             for env in elsewhere {
                 let got = git(tier, command, env);
-                assert_eq!(got, "deny", "{tier:?} with {env:?}: {command}");
+                // Off turns the hooks off.
+                let want = if tier == Tier::Off { "" } else { "deny" };
+                assert_eq!(got, want, "{tier:?} with {env:?}: {command}");
             }
         }
     }

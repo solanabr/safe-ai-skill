@@ -1,4 +1,4 @@
-# sandbox.list — the sandbox carve-outs of the embedded builtin-solana pack (pack format 1.0).
+# sandbox.list — the sandbox carve-outs of the embedded builtin-solana pack (pack format 1.1).
 #
 # `firewall apply` and the session sync write these into the project's
 # `.claude/settings.local.json` beside the generic block (`src/firewall/rules.rs`). This file
@@ -12,16 +12,20 @@
 #   [allow-write]       <tier> <path>: `sandbox.filesystem.allowWrite` from that tier up
 #   [deny-domains]      [<tier>] <host> or *.<host>: `sandbox.network.deniedDomains` from that tier up, at every
 #                       tier without one
-#   [deny-read]         <tier> <path>: extra `sandbox.filesystem.denyRead`
+#   [deny-read]         <tier> <path>: extra `sandbox.filesystem.denyRead` from that tier up
 #   [deny-read-at-relaxed]  <path>: the same at Relaxed alone
 #   [deny-write]        <tier> <path>: extra `sandbox.filesystem.denyWrite`
 #   [exclude-commands]  <tier> <pattern…>: `sandbox.excludedCommands` from that tier up
 #   [exclude-commands-at-relaxed]  <pattern…>: the same at Relaxed alone
+#   [exclude-commands-at-medium]   <pattern…>: the same at Medium alone (pack format 1.1)
 #
-# From Medium on the default wallet stays readable inside the sandbox, so sandboxed `solana` and `anchor` can
-# sign; with the Solana rules off it is closed to reads at every tier. At Relaxed they sign outside it ([exclude-commands-at-relaxed]), and every host is open inside, so the wallet
-# is closed to reads there. `surfpool` panics inside the sandbox on macOS and takes
-# `anchor test`'s default path with it, so both run outside it.
+# The default wallet is closed to sandboxed reads at every tier. At Relaxed and Medium the commands that sign with it
+# run outside the sandbox ([exclude-commands-at-relaxed], [exclude-commands-at-medium]): `solana`, `spl-token`, the deploys
+# of `anchor` and its IDL writes, but not `anchor idl build`, which compiles, nor `anchor migrate`, the project's script; at Relaxed the file itself is
+# closed, from Medium every keypair file beside it (`~/.config/solana/*.json`, as solana-ai-kit closes them), and
+# `cli/config.yml` stays readable. At High the `~/` fence closes it too, and signing runs outside the sandbox only by
+# your approval. With the Solana rules off nothing is let out for it. `surfpool` panics inside the sandbox on macOS and
+# takes `anchor test`'s default path with it, so both run outside it.
 #
 # A verifiable build runs in Docker, whose socket is closed inside. These start `docker` themselves, so an
 # entry for `docker` does not cover them. `anchor localnet` starts surfpool unless it is told otherwise.
@@ -70,6 +74,10 @@ solana-mainnet.core.chainstack.com
 solana-mainnet.g.alchemy.com
 solana.drpc.org
 
+[deny-read]
+medium ~/.config/solana/*.json
+medium ~/.config/solana/id.json
+
 [deny-read-at-relaxed]
 ~/.config/solana/id.json
 
@@ -83,10 +91,30 @@ relaxed ~/.local/share/solana/install
 relaxed anchor test*
 relaxed surfpool *
 
+[exclude-commands-at-medium]
+anchor deploy*
+anchor idl close*
+anchor idl erase-authority*
+anchor idl init*
+anchor idl set-authority*
+anchor idl set-buffer*
+anchor idl upgrade*
+anchor idl write-buffer*
+anchor upgrade*
+solana *
+spl-token *
+
 [exclude-commands-at-relaxed]
 agave-install *
 anchor build *--verifiable*
 anchor deploy*
+anchor idl close*
+anchor idl erase-authority*
+anchor idl init*
+anchor idl set-authority*
+anchor idl set-buffer*
+anchor idl upgrade*
+anchor idl write-buffer*
 anchor localnet*
 anchor upgrade*
 anchor verify *

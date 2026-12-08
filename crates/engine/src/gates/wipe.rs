@@ -1,5 +1,5 @@
-//! Catastrophic deletes: a recursive delete of what nothing brings back, denied at every tier,
-//! Off included.
+//! Catastrophic deletes: a recursive delete of what nothing brings back, denied at every tier the
+//! hooks act at (Relaxed to High).
 //!
 //! A recursive delete is `rm` (or `srm`) with `-r`/`-R`/`--recursive` in any spelling, a
 //! `find … -delete` or `find … -exec rm …` with no test before the action that narrows it

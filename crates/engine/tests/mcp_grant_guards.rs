@@ -1,7 +1,7 @@
 //! A confirmed `transfer` grant relaxes plain SOL transfers made through an MCP tool, and
 //! nothing else: an MCP call that is really an authority change, an approval, a freeze, a
-//! close or a burn, or that moves SPL tokens, stays an ask at every tier below High however
-//! its tool is named, and nothing is debited.
+//! close or a burn, or that moves SPL tokens, stays an ask at Relaxed and Medium however its
+//! tool is named, and nothing is debited. At Off the hooks are off: no opinion, no debit.
 #![cfg(feature = "test-hooks")]
 
 mod common;
@@ -285,10 +285,12 @@ fn sol_transfers() -> Vec<(&'static str, Value)> {
 fn a_transfer_grant_relaxes_no_guarded_mcp_call() {
     let sb = Sandbox::with_transfer_grant("mcp-guards");
     for tier in [Tier::Off, Tier::Relaxed, Tier::Medium] {
+        // Off turns the hooks off.
+        let want = if tier == Tier::Off { "" } else { "ask" };
         for (tool, input) in guarded_calls() {
             assert_eq!(
                 sb.gate(tier, tool, &input),
-                "ask",
+                want,
                 "{tier:?}: {tool} {input}"
             );
         }
@@ -309,13 +311,17 @@ fn a_transfer_grant_still_relaxes_plain_sol_transfers() {
     let sb = Sandbox::with_transfer_grant("mcp-sol");
     let mut expected = 0.0;
     for tier in [Tier::Off, Tier::Relaxed, Tier::Medium] {
+        // Off turns the hooks off: no allow, and no debit.
+        let off = tier == Tier::Off;
         for (tool, input) in sol_transfers() {
             assert_eq!(
                 sb.gate(tier, tool, &input),
-                "allow",
+                if off { "" } else { "allow" },
                 "{tier:?}: {tool} {input}"
             );
-            expected += 0.01;
+            if !off {
+                expected += 0.01;
+            }
         }
     }
     assert!(
@@ -371,14 +377,18 @@ fn a_transfer_grant_does_not_cover_code_a_headless_run_lets_through() {
 fn a_transfer_grant_does_not_cover_shell_code_in_the_same_call() {
     let sb = Sandbox::with_transfer_grant("mcp-tie");
     for tier in [Tier::Off, Tier::Relaxed, Tier::Medium] {
+        // Off turns the hooks off.
+        let want = if tier == Tier::Off { "" } else { "ask" };
+        // A program the executor cannot read, which may be a solana CLI (a lookup such as
+        // `$(which solana) balance` is read as the program it finds).
         for script in [
             "X=$(which solana); $X balance",
-            "eval \"$(which solana) balance\"",
+            "eval \"$SOLANA_CMD balance\"",
         ] {
             let input = json!({"to": DEST, "amount": 0.01, "script": script});
             assert_eq!(
                 sb.gate(tier, "mcp__tokenkit__transferSol", &input),
-                "ask",
+                want,
                 "{tier:?}: {script}"
             );
         }

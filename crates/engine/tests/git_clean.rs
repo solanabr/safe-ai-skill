@@ -228,3 +228,71 @@ fn pem() -> String {
         "PRIVATE"
     )
 }
+
+/// What each tier says, from Off to High, on a line the agent typed whose clean removes no file.
+const SPARED: [&str; 4] = ["", "", "deny", "deny"];
+
+impl Repo {
+    /// [`Repo::expect`] for a line the agent typed, judged where it runs.
+    fn expect_line(&self, want: [&str; 4], commands: &[&str]) {
+        for command in commands {
+            let got = Tier::ALL.map(|tier| {
+                match gitguard::decide_line(command, &self.0, &Policy::default(), tier) {
+                    Some(Verdict::Ask(_)) => "ask",
+                    Some(Verdict::Deny(_)) => "deny",
+                    _ => "",
+                }
+            });
+            assert_eq!(got, want, "{command}");
+        }
+    }
+}
+
+#[test]
+fn a_clean_that_removes_no_file_has_no_opinion_below_medium() {
+    let repo = Repo::new("lossless");
+    // Besides the tracked files, only ignored ones.
+    repo.expect_line(
+        SPARED,
+        &[
+            "git clean -fd",
+            "git clean -f",
+            "git clean -ffd",
+            "git clean -fd src/",
+            "git clean -fd -- '*.rs'",
+            "cd src && git clean -fd",
+            "git -C src clean -fd",
+            "git status && git clean -fd",
+        ],
+    );
+    // `-x` takes the ignored ones too.
+    repo.expect_line(ASKS, &["git clean -fdx", "git clean -fx -- debug.log"]);
+    // The same text found in another command, whose directory is not known, keeps its ask.
+    repo.expect(ASKS, &["git clean -fd"]);
+    repo.write("notes.txt", "mine\n");
+    repo.expect_line(
+        ASKS,
+        &[
+            "git clean -fd",
+            "git clean -f",
+            "git clean -fd -- notes.txt",
+            "git clean -fd :/",
+            "cd src && git clean -fd ..",
+        ],
+    );
+    // Out of the clean's reach.
+    repo.expect_line(SPARED, &["git clean -fd src/", "cd src && git clean -fd"]);
+}
+
+#[test]
+fn a_repository_in_the_tree_counts_for_a_lossless_clean_only_when_forced_twice() {
+    let repo = Repo::new("nested-lossless");
+    repo.write("vendor/lib/a.txt", "x\n");
+    repo.write("vendor/lib/.git/HEAD", "ref: refs/heads/main\n");
+    // Without objects and refs it is no repository to git, which removes what is in it.
+    repo.expect_line(ASKS, &["git clean -fd"]);
+    std::fs::create_dir_all(repo.0.join("vendor/lib/.git/objects")).unwrap();
+    std::fs::create_dir_all(repo.0.join("vendor/lib/.git/refs")).unwrap();
+    repo.expect_line(SPARED, &["git clean -fd"]);
+    repo.expect_line(ASKS, &["git clean -ffd", "git clean -f -f -d"]);
+}

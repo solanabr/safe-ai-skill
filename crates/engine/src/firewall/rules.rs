@@ -11,10 +11,14 @@
 //! - No domain's paths or tools are named here. The kit's Solana entries (the toolchain dirs,
 //!   `surfpool` and `anchor test` outside the sandbox, the default wallet) are data
 //!   ([`super::domain`]), added to these tables by [`plan`] through [`MachineInputs::domain`].
-//!   The data denies writes to the default wallet at every tier, and its reads at Relaxed alone, where
-//!   `solana`, `spl-token` and the deploys of `anchor` sign outside the sandbox: above it the shared
-//!   contract's `credentials.list` marks `~/.config/solana/` `sb=never` ("sandboxed solana/anchor must
-//!   sign"). High's `~/` fence still covers it (kit behaviour).
+//!   The data denies writes to the default wallet at every tier, and its reads at Relaxed and Medium,
+//!   where `solana`, `spl-token` and the deploys of `anchor` sign outside the sandbox (from Medium every
+//!   keypair file beside it, as the kit closes them). The shared contract's `credentials.list` still marks
+//!   `~/.config/solana/` `sb=never`. High's `~/` fence covers it too (kit behaviour).
+//! - High writes the kit's `ASK_HIGH` (the Workflow tool, a Bash call with `dangerouslyDisableSandbox`)
+//!   as `permissions.ask`, its project half of `DENY_SELF_PROTECTION` (the project's Claude Code settings,
+//!   `.claude/security.json`, `.mcp.json`) as `Edit` denies, and closes the project's env files to
+//!   sandboxed reads as the kit's `DENY_ENV_READ` does (user decisions for 1.3.7).
 //! - `sandbox.failIfUnavailable` is written at High, where Claude Code has a sandbox for the OS
 //!   at all: there it must not start without one (user decision 2026-12-02).
 //! - `deniedDomains` comes from the shared `policy/shared/exfil-hosts.list` (seeded from the
@@ -43,7 +47,11 @@ use crate::policy::tier::Tier;
 ///   can't work inside are let out or helped ([`excluded_at_relaxed`], [`OPEN_HOSTS`], [`OPENING_SCALARS`]).
 /// - 4: at Relaxed every host is open but the denied ones ([`ALL_HOSTS`]), and the logins of git, npm, cargo, `gh`,
 ///   docker, kubectl and the cloud CLIs are closed as from Medium ([`closed_reads`]).
-pub const RULE_SET_VERSION: u32 = 4;
+/// - 5: with the Solana rules on, Medium closes the wallet's keypair files and lets what signs with them out (the
+///   Solana data); High asks before the Workflow tool and a Bash call outside the sandbox ([`HIGH_ASK`]), denies edits
+///   of the project's Claude Code settings ([`HIGH_DENY_EDITS`]) and closes the project's env files
+///   ([`SB_PROJECT_ENV`]).
+pub const RULE_SET_VERSION: u32 = 5;
 
 /// Entries an earlier rule set wrote that no tier writes now, per list: still owned, so a
 /// record naming one removes it on the next apply. A Mac still has [`SB_CARGO`].
@@ -65,6 +73,43 @@ pub fn retired(path: &str) -> impl Iterator<Item = &'static str> + '_ {
 /// `DENY_BASH_C` (l.1032–1034), written at High only (the kit: Medium and High, l.1747): a
 /// skill's set-up line reaches Claude Code's permission rules only, never a hook.
 pub const DENY_BASH_C: &[&str] = &["Bash(bash -c *)"];
+
+/// The kit's `ASK_HIGH` (l.680), written at High only: a workflow can start many agents at once, and a
+/// command the sandbox stopped can be retried outside it. Claude Code asks for a matching ask rule in every
+/// permission mode, and before a matching allow rule.
+pub const HIGH_ASK: &[&str] = &["Workflow", "Bash(dangerouslyDisableSandbox:true)"];
+
+/// The project half of the kit's `DENY_SELF_PROTECTION` (l.617), written at High only: the agent may not
+/// rewrite the settings that constrain it. The tamper gate reads the content of such an edit at every tier;
+/// at High none passes, a new `permissions.allow` rule included.
+pub const HIGH_DENY_EDITS: &[&str] = &[
+    "Edit(/.claude/settings.json)",
+    "Edit(/.claude/settings.local.json)",
+    "Edit(/.claude/settings.*.json)",
+    "Edit(/.claude/security.json)",
+    "Edit(/.mcp.json)",
+];
+
+/// The project env files the kit's `DENY_ENV_READ` (l.747) names, closed to sandboxed reads at High: a build
+/// there does not load them (High is for a repository whose own scripts should not see them). Templates and
+/// `.env.schema` stay readable.
+pub const SB_PROJECT_ENV: &[&str] = &[
+    ".env",
+    ".env.local",
+    ".env.*.local",
+    ".env.development",
+    ".env.production",
+    ".env.staging",
+    ".env.test",
+];
+
+/// [`SB_PROJECT_ENV`] in the folder `dir` and every folder below it.
+fn project_env(dir: &str) -> impl Iterator<Item = String> + '_ {
+    let dir = dir.trim_end_matches('/');
+    SB_PROJECT_ENV
+        .iter()
+        .flat_map(move |name| [format!("{dir}/{name}"), format!("{dir}/**/{name}")])
+}
 
 /// The generic part of `EXCLUDED_COMMANDS` (l.1393–1402), Relaxed and up (l.1777): git and gh
 /// cannot authenticate inside the sandbox. This engine's own commands that use the state it keeps
@@ -465,6 +510,7 @@ pub const HIGH_FENCE: &[&str] = &["~/"];
 /// The list settings this writer manages, in write order.
 pub const LISTS: &[&str] = &[
     "permissions.deny",
+    "permissions.ask",
     "sandbox.excludedCommands",
     "sandbox.network.allowedDomains",
     "sandbox.network.allowMachLookup",
@@ -479,6 +525,7 @@ pub const LISTS: &[&str] = &[
 /// The [`LISTS`] whose entries restrict; the entries of the others are carve-outs.
 pub const RESTRICTING_LISTS: &[&str] = &[
     "permissions.deny",
+    "permissions.ask",
     "sandbox.network.deniedDomains",
     "sandbox.filesystem.denyRead",
     "sandbox.filesystem.denyWrite",
@@ -649,6 +696,9 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
     let i = idx("permissions.deny");
     if high {
         push_all(&mut lists[i].1, DENY_BASH_C);
+        push_all(&mut lists[i].1, HIGH_DENY_EDITS);
+        let j = idx("permissions.ask");
+        push_all(&mut lists[j].1, HIGH_ASK);
     }
 
     let domain = &machine.domain;
@@ -672,6 +722,9 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
     push_all(&mut lists[i].1, &domain.exclude_commands_at(tier));
     if relaxed {
         push_all(&mut lists[i].1, &domain.exclude_at_relaxed);
+    }
+    if tier == Tier::Medium {
+        push_all(&mut lists[i].1, &domain.exclude_at_medium);
     }
 
     let i = idx("sandbox.network.deniedDomains");
@@ -717,6 +770,9 @@ pub fn plan(tier: Tier, domains: &[&str], machine: &MachineInputs) -> Block {
     }
     if high {
         push_all(&mut lists[i].1, HIGH_FENCE);
+        let dirs = std::iter::once(".").chain(machine.project_root.as_deref());
+        let env: Vec<String> = dirs.flat_map(project_env).collect();
+        push_all(&mut lists[i].1, &env);
         let j = idx("sandbox.filesystem.allowRead");
         push_all(&mut lists[j].1, &["."]);
         push_all(&mut lists[j].1, machine.project_root.as_slice());
@@ -807,7 +863,15 @@ mod tests {
         let h = plan(Tier::High, D, &m);
         assert!(r.list("permissions.deny").is_empty());
         assert!(md.list("permissions.deny").is_empty());
-        assert_eq!(h.list("permissions.deny"), ["Bash(bash -c *)"]);
+        let mut deny = vec!["Bash(bash -c *)"];
+        deny.extend(HIGH_DENY_EDITS);
+        assert_eq!(h.list("permissions.deny"), deny);
+        // High asks before a workflow and before a command outside the sandbox.
+        assert!(r.list("permissions.ask").is_empty() && md.list("permissions.ask").is_empty());
+        assert_eq!(
+            h.list("permissions.ask"),
+            ["Workflow", "Bash(dangerouslyDisableSandbox:true)"]
+        );
         assert!(r.list("sandbox.filesystem.allowRead").is_empty());
         assert!(h
             .list("sandbox.filesystem.denyRead")
@@ -834,7 +898,8 @@ mod tests {
         assert!(!md
             .scalars
             .contains(&"permissions.blockReadsOutsideWorkingDirectories"));
-        // Inside, `solana` and `anchor` sign from Medium on; at Relaxed they sign outside.
+        // At Relaxed and Medium `solana` and `anchor` sign outside the sandbox, which closes the
+        // wallet, and from Medium every keypair file beside it; High's fence closes it too.
         let wallet = |b: &Block| -> Vec<String> {
             let dr = b.list("sandbox.filesystem.denyRead").iter();
             dr.filter(|e| e.starts_with("~/.config/solana"))
@@ -842,8 +907,57 @@ mod tests {
                 .collect()
         };
         assert_eq!(wallet(&r), ["~/.config/solana/id.json"]);
-        assert!(wallet(&md).is_empty());
-        assert!(wallet(&h).is_empty());
+        let keypairs = ["~/.config/solana/*.json", "~/.config/solana/id.json"];
+        assert_eq!(wallet(&md), keypairs);
+        assert_eq!(wallet(&h), keypairs);
+        let out = |b: &Block, c: &str| b.list("sandbox.excludedCommands").iter().any(|e| e == c);
+        for signer in [
+            "solana *",
+            "spl-token *",
+            "anchor deploy*",
+            "anchor upgrade*",
+            "anchor idl init*",
+            "anchor idl upgrade*",
+            "anchor idl write-buffer*",
+            "anchor idl set-buffer*",
+            "anchor idl set-authority*",
+            "anchor idl close*",
+            "anchor idl erase-authority*",
+        ] {
+            assert!(out(&r, signer) && out(&md, signer), "{signer}");
+            assert!(!out(&h, signer), "{signer}");
+        }
+        // `anchor idl build` compiles and `anchor migrate` runs the project's script: inside.
+        for b in [&r, &md, &h] {
+            let excluded = b.list("sandbox.excludedCommands");
+            for kept in ["anchor idl build", "anchor migrate"] {
+                let lets_out = excluded.iter().any(|p| match p.strip_suffix('*') {
+                    Some(start) => kept.starts_with(start),
+                    None => kept == p,
+                });
+                assert!(!lets_out, "{kept}");
+            }
+        }
+        // What Relaxed alone lets out stays inside at Medium.
+        for daily in ["avm *", "anchor localnet*", "docker *"] {
+            assert!(out(&r, daily) && !out(&md, daily), "{daily}");
+        }
+        // High closes the project's env files to sandboxed reads, here and below, in the session's
+        // folder and at the root; templates stay open.
+        let rooted = MachineInputs {
+            project_root: Some("/w/app".to_string()),
+            ..m.clone()
+        };
+        let high = plan(Tier::High, D, &rooted);
+        let read = high.list("sandbox.filesystem.denyRead");
+        for env in ["./.env", "./**/.env", "/w/app/.env", "/w/app/**/.env.local"] {
+            assert!(read.iter().any(|e| e == env), "{env}");
+        }
+        assert!(!read.iter().any(|e| e.contains(".env.example")));
+        for b in [&r, &md] {
+            let read = b.list("sandbox.filesystem.denyRead");
+            assert!(!read.iter().any(|e| e.contains(".env")));
+        }
         for b in [&r, &md, &h] {
             assert!(b
                 .list("sandbox.filesystem.denyWrite")
@@ -1205,8 +1319,12 @@ mod tests {
                 let block = plan(tier, D, &m);
                 assert!(block.list(HOSTS).is_empty(), "{tier:?}");
                 let more = excluded_at_relaxed();
-                let alone =
-                    |c: &&String| more.contains(c) || m.domain.exclude_at_relaxed.contains(c);
+                // What signs with the wallet runs outside at Medium too.
+                let signs =
+                    |c: &String| tier == Tier::Medium && m.domain.exclude_at_medium.contains(c);
+                let alone = |c: &&String| {
+                    (more.contains(c) || m.domain.exclude_at_relaxed.contains(c)) && !signs(c)
+                };
                 assert_eq!(block.list(COMMANDS).iter().filter(alone).count(), 0);
                 assert!(!block.scalars.contains(&trust), "{tier:?}");
             }

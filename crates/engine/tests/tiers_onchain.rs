@@ -5,13 +5,14 @@
 //! `headless::apply`) with the tier set on the policy, so every tier, grants and headless are
 //! covered without `test-hooks`. Binary rows feed command strings to `gate-bash`,
 //! `gate-bash-secrets` and `gate-tamper` with `PATH` an empty dir (or a stub `solana`), a fake
-//! `HOME` and an isolated data dir: no real CLI ever runs.
+//! `HOME` and an isolated data dir: no real CLI ever runs. At Off the binary's hooks are off, so a
+//! binary row has no opinion there.
 
 mod common;
 
 use std::path::Path;
 
-use common::{decision_label, Invocation, Run, TempDir, Tier};
+use common::{decision_label, Invocation, Run, TempDir, Tier, TEST_HOOKS};
 use safe_ai_skill::context::{Context, Network};
 use safe_ai_skill::datadir::DataDir;
 use safe_ai_skill::gate::Scope;
@@ -153,6 +154,18 @@ fn x4(command: &str, setup: impl Fn(Tier) -> Setup) -> [&'static str; 4] {
     ALL_TIERS.map(|t| lib(command, setup(t)))
 }
 
+/// `otherwise` for a SOL transfer on mainnet or an unidentified cluster, with a deny at the tiers
+/// that refuse one (`bash::MAINNET_SOL_TRANSFER_REFUSED_AT`).
+fn mainnet_sol(otherwise: [&'static str; 4]) -> [&'static str; 4] {
+    let mut out = otherwise;
+    for (i, tier) in ALL_TIERS.iter().enumerate() {
+        if bash::MAINNET_SOL_TRANSFER_REFUSED_AT.contains(tier) {
+            out[i] = "deny";
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------------------
 // Class U
 // ---------------------------------------------------------------------------------------
@@ -225,13 +238,14 @@ fn class_u_on_a_mainnet_or_unknown_cli_default_denies() {
 }
 
 /// What a Class U command gives on an identified test cluster, Off to High: no opinion below
-/// Medium where the loss costs nothing (`spl-token` rows; on localnet also an immutable program).
+/// Medium where the loss costs nothing (`spl-token` rows; on localnet also an immutable program),
+/// and a deny at High, which refuses irreversible actions on every cluster.
 fn on_a_test_cluster(cmd: &str, localnet: bool) -> [&'static str; 4] {
     let immutable = cmd.contains("--final") || cmd.contains("finalize");
     if cmd.contains("spl-token") || (localnet && immutable) {
-        ["", "", "ask", "ask"]
+        ["", "", "ask", "deny"]
     } else {
-        ["ask"; 4]
+        ["ask", "ask", "ask", "deny"]
     }
 }
 
@@ -442,13 +456,19 @@ fn class_c_on_mainnet_or_unknown_asks_below_high_and_denies_at_high() {
     for cluster in ["-um", "-C missing.yml", "-u $URL", ""] {
         for cmd in class_c_value_rows(cluster) {
             let cmd = cmd.trim_end();
-            assert_eq!(x4(cmd, Setup::at), ["ask", "ask", "ask", "deny"], "{cmd}");
+            // A SOL transfer there is refused from Relaxed up, whatever grant covers it.
+            let sol = cmd.starts_with("solana transfer");
+            let asks = ["ask", "ask", "ask", "deny"];
+            let want = if sol { mainnet_sol(asks) } else { asks };
+            assert_eq!(x4(cmd, Setup::at), want, "{cmd}");
             // `$URL` may split into more words: a transfer's amount is then unclear, which no
             // grant can budget. A token amount is never covered by a SOL grant.
             let granted = if (cluster.contains('$') && cmd.contains("transfer"))
                 || cmd.starts_with("spl-token transfer")
             {
-                ["ask", "ask", "ask", "deny"]
+                want
+            } else if sol {
+                mainnet_sol(["allow", "allow", "allow", "deny"])
             } else {
                 ["allow", "allow", "allow", "deny"]
             };
@@ -499,23 +519,170 @@ fn class_c_high_deny_reason_names_the_tier_and_the_cluster() {
 }
 
 #[test]
-fn devnet_transfer_within_cap_allows_below_high_only() {
+fn devnet_transfer_within_cap_allows_below_high_and_asks_at_high() {
     assert_eq!(
         x4(&format!("solana transfer {D} 0.5 -ud"), Setup::at),
-        ["allow", "allow", "allow", ""]
+        ["allow", "allow", "allow", "ask"]
     );
 }
 
 #[test]
-fn localnet_deploy_has_no_opinion() {
+fn localnet_deploy_has_no_opinion_below_high() {
     assert_eq!(
         x4("solana program deploy x.so -ul", Setup::at),
-        ["", "", "", ""]
+        ["", "", "", "ask"]
     );
     assert_eq!(
         x4("anchor deploy --provider.cluster localnet", Setup::at),
-        ["", "", "", ""]
+        ["", "", "", "ask"]
     );
+}
+
+/// The deploy commands of PR #68 (`network.ask_test_cluster_deploys`), whose list and cluster
+/// cases this test takes over: at High a write on a test cluster asks, below High it keeps its
+/// cluster rule.
+const TEST_CLUSTER_DEPLOYS: [&str; 8] = [
+    "solana program deploy ./p.so",
+    "solana program write-buffer ./p.so",
+    "solana program upgrade buf.json prog.json",
+    "solana program extend prog.json 1000",
+    "solana program-v4 deploy ./p.so",
+    "anchor deploy",
+    "anchor upgrade target/deploy/p.so --program-id prog.json",
+    "anchor program deploy",
+];
+
+#[test]
+fn a_write_on_a_test_cluster_asks_at_high_only() {
+    for net in [Network::Devnet, Network::Testnet, Network::Localnet] {
+        let on = |t| Setup::at(t).default_net(net);
+        for cmd in TEST_CLUSTER_DEPLOYS {
+            assert_eq!(x4(cmd, on), ["", "", "", "ask"], "{cmd} on {net:?}");
+            // No grant answers it at High, and a headless run cannot.
+            assert_eq!(x4(cmd, |t| on(t).grant()), ["", "", "", "ask"], "{cmd}");
+            assert_eq!(x4(cmd, |t| on(t).headless())[3], "deny", "{cmd}");
+        }
+        // Moves of SOL and tokens.
+        let sol = format!("solana transfer {D} 0.1");
+        assert_eq!(x4(&sol, on), ["allow", "allow", "allow", "ask"], "{net:?}");
+        let token = format!("spl-token transfer {M} 1 {D}");
+        assert_eq!(x4(&token, on), ["", "", "", "ask"], "{net:?}");
+        // What asked at Medium and High still asks; read-only and local commands stay quiet.
+        let authority = format!("spl-token authorize {D} owner {Q}");
+        assert_eq!(x4(&authority, on), ["", "", "ask", "ask"], "{net:?}");
+        for cmd in ["solana program show prog", "anchor build", "solana balance"] {
+            assert_eq!(x4(cmd, on), ["", "", "", ""], "{cmd} on {net:?}");
+        }
+    }
+    // `anchor test` deploys to the cluster and runs the tests there: a write on devnet and testnet.
+    // On localnet it starts a validator of its own, which holds nothing.
+    for net in [Network::Devnet, Network::Testnet] {
+        let on = |t| Setup::at(t).default_net(net);
+        for cmd in [
+            "anchor test",
+            "anchor test --skip-local-validator",
+            "anchor t",
+        ] {
+            assert_eq!(x4(cmd, on), ["", "", "", "ask"], "{cmd} on {net:?}");
+        }
+    }
+    for cmd in [
+        "anchor test --provider.cluster devnet",
+        "anchor test --skip-local-validator --provider.cluster testnet",
+    ] {
+        let on = |t| Setup::at(t).default_net(Network::Localnet);
+        assert_eq!(x4(cmd, on), ["", "", "", "ask"], "{cmd}");
+    }
+    let local = |t| Setup::at(t).default_net(Network::Localnet);
+    assert_eq!(x4("anchor test", local), ["", "", "", ""]);
+    // The cluster a command names wins over the default.
+    let cmd = "solana program deploy ./p.so -ud";
+    assert_eq!(
+        x4(cmd, |t| Setup::at(t).default_net(Network::Mainnet)),
+        ["", "", "", "ask"]
+    );
+    // Mainnet and an unidentified cluster keep their own rows.
+    for net in [Network::Mainnet, Network::Unknown] {
+        let got = x4("solana program deploy ./p.so", |t| {
+            Setup::at(t).default_net(net)
+        });
+        assert_eq!(got, ["ask", "ask", "ask", "deny"], "{net:?}");
+    }
+    // The reason says why a test cluster asks.
+    let d = run_lib("solana program deploy ./p.so -ud", Setup::at(Tier::High));
+    let reason = d.reason();
+    assert!(
+        reason.contains("devnet") && reason.contains("tier high"),
+        "{reason}"
+    );
+    assert!(reason.contains("solana program deploy"), "{reason}");
+}
+
+/// The tiers that refuse a SOL transfer on mainnet or an unidentified cluster are one constant:
+/// Relaxed, Medium and High, by the user's decision for 1.3.7 (decision 61). Off asks, with grants
+/// and the caps.
+#[test]
+fn a_mainnet_sol_transfer_is_refused_from_relaxed_up() {
+    assert_eq!(
+        bash::MAINNET_SOL_TRANSFER_REFUSED_AT,
+        [Tier::Relaxed, Tier::Medium, Tier::High]
+    );
+    for cmd in [
+        format!("solana transfer {D} 0.5 -um"),
+        format!("solana pay {D} 0.5 --url mainnet-beta"),
+        format!("solana -um transfer {D} 0.5"),
+        format!("solana transfer {D} 0.5 -u https://my-node.example.com"),
+        format!("solana transfer {D} ALL -um"),
+    ] {
+        assert_eq!(
+            x4(&cmd, Setup::at),
+            ["ask", "deny", "deny", "deny"],
+            "{cmd}"
+        );
+        let granted = x4(&cmd, |t| Setup::at(t).grant());
+        let off = if cmd.contains("ALL") { "ask" } else { "allow" };
+        assert_eq!(granted, [off, "deny", "deny", "deny"], "{cmd} with a grant");
+        assert_eq!(x4(&cmd, |t| Setup::at(t).headless()), ["deny"; 4], "{cmd}");
+    }
+    // A mainnet default counts as the command's cluster.
+    let cmd = format!("solana transfer {D} 0.5");
+    let got = x4(&cmd, |t| Setup::at(t).default_net(Network::Mainnet));
+    assert_eq!(got, ["ask", "deny", "deny", "deny"]);
+    // The reason names the cluster and the tier, and echoes the command.
+    let d = run_lib(
+        &format!("solana transfer {D} 0.5 -um"),
+        Setup::at(Tier::Relaxed),
+    );
+    let reason = d.reason();
+    assert!(matches!(d, Decision::Deny { .. }), "{d:?}");
+    assert!(
+        reason.contains("mainnet") && reason.contains("relaxed"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("yourself") && reason.contains(D),
+        "{reason}"
+    );
+    // On an unidentified cluster it says how to name a test one.
+    let d = run_lib(
+        &format!("solana transfer {D} 0.5 -u https://my-node.example.com"),
+        Setup::at(Tier::Relaxed),
+    );
+    let reason = d.reason();
+    assert!(
+        reason.contains("--url devnet") && reason.contains("unidentified"),
+        "{reason}"
+    );
+    // Other value moves keep their asks there; a test cluster keeps its caps.
+    for cmd in [
+        format!("spl-token transfer {M} 1 {D} -um"),
+        "solana withdraw-stake S R 1 -um".to_string(),
+        "solana program deploy x.so -um".to_string(),
+    ] {
+        assert_eq!(lib(&cmd, Setup::at(Tier::Relaxed)), "ask", "{cmd}");
+    }
+    let devnet = format!("solana transfer {D} 0.5 -ud");
+    assert_eq!(lib(&devnet, Setup::at(Tier::Relaxed)), "allow");
 }
 
 #[test]
@@ -700,6 +867,15 @@ fn binary_tiers() -> Vec<Tier> {
     }
 }
 
+/// `want` at `tier` through the binary, or no opinion at Off: Off turns the hooks off.
+fn unless_off(tier: Tier, want: &str) -> &str {
+    if tier == Tier::Off {
+        ""
+    } else {
+        want
+    }
+}
+
 #[test]
 fn e2e_class_u_wrapped_forms_deny_on_mainnet_and_unknown() {
     let w = World::new("onchain-u");
@@ -711,7 +887,7 @@ fn e2e_class_u_wrapped_forms_deny_on_mainnet_and_unknown() {
     for tier in binary_tiers() {
         assert_eq!(
             w.bash("bash -c 'spl-token burn A 1 -um'", tier),
-            "deny",
+            unless_off(tier, "deny"),
             "{tier:?}"
         );
     }
@@ -727,13 +903,16 @@ fn e2e_class_u_on_devnet_or_testnet() {
     let headless = [("SAFE_AI_SKILL_HEADLESS", "1")];
     for tier in binary_tiers() {
         let free = tier <= Tier::Relaxed;
+        // High refuses irreversible actions on a test cluster too.
+        let asks = if tier == Tier::High { "deny" } else { "ask" };
         for (cmd, free) in [
             ("timeout 5 spl-token close A -ul", free),
-            ("timeout 5 solana program close P -ul", false),
+            // Off turns the hooks off.
+            ("timeout 5 solana program close P -ul", tier == Tier::Off),
         ] {
             assert_eq!(
                 w.bash(cmd, tier),
-                if free { "" } else { "ask" },
+                if free { "" } else { asks },
                 "{cmd} {tier:?}"
             );
             let want = if free { "" } else { "deny" };
@@ -776,6 +955,23 @@ fn e2e_a_transaction_for_any_cluster_asks() {
     }
     let message = "solana sign-offchain-message hello -ud";
     assert_eq!(w.bash(message, Tier::Relaxed), "ask", "{message}");
+    // A SOL transfer signed for mainnet or an unidentified cluster is refused from Relaxed up, as
+    // a sent one is: the signature authorizes it. At Off the hooks are off.
+    for cmd in [
+        format!("solana -um transfer {D} 0.5 --sign-only --blockhash {D}"),
+        format!("solana transfer {D} 0.5 -um --blockhash {D}"),
+        format!("solana pay {D} 0.5 -um --sign-only --blockhash {D}"),
+        format!(
+            "solana transfer {D} 0.5 -u https://my-node.example.com --sign-only --blockhash {D}"
+        ),
+    ] {
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            assert_eq!(w.bash(&cmd, tier), "deny", "{cmd} at {tier:?}");
+        }
+        if TEST_HOOKS {
+            assert_eq!(w.bash(&cmd, Tier::Off), "", "{cmd} at Off");
+        }
+    }
     // What signs nothing keeps its verdict.
     for cmd in ["solana balance -ud", "solana block-height -um"] {
         assert_eq!(w.bash(cmd, Tier::Relaxed), "", "{cmd}");
@@ -786,7 +982,8 @@ fn e2e_a_transaction_for_any_cluster_asks() {
 #[test]
 fn e2e_a_config_file_written_on_the_same_line() {
     let w = World::new("onchain-file");
-    let devnet = "json_rpc_url: https://api.devnet.solana.com\n";
+    let devnet =
+        "json_rpc_url: https://api.devnet.solana.com\nwebsocket_url: ''\nkeypair_path: k.json\n";
     std::fs::write(w.proj.join("dev.yml"), devnet).unwrap();
     for cmd in [
         format!("spl-token burn {D} 1 -C dev.yml"),
@@ -903,7 +1100,19 @@ fn e2e_token_cleanup_and_authority_changes_on_a_devnet_config() {
         assert_eq!(w.bash(cmd, Tier::Relaxed), "", "{cmd}");
         assert_eq!(w.bash_env(cmd, Tier::Relaxed, &headless), "", "{cmd}");
         assert_eq!(w.bash(cmd, Tier::Medium), "ask", "{cmd}");
-        assert_eq!(w.bash(cmd, Tier::High), "ask", "{cmd}");
+        // High refuses the irreversible ones on a test cluster too.
+        let irreversible = [
+            "burn",
+            "close-mint",
+            "close --address",
+            "--disable",
+            "--final",
+        ];
+        let high = match irreversible.iter().any(|w| cmd.contains(w)) {
+            true => "deny",
+            false => "ask",
+        };
+        assert_eq!(w.bash(cmd, Tier::High), high, "{cmd}");
     }
     for cmd in &asks {
         assert_eq!(w.bash(cmd, Tier::Relaxed), "ask", "{cmd}");
@@ -926,7 +1135,9 @@ fn e2e_closing_every_buffer_on_devnet() {
             assert_eq!(w.bash(cmd, tier), want, "{cmd} {tier:?}");
         }
         let by_address = format!("solana program close {D} --recipient {Q} -u devnet");
-        assert_eq!(w.bash(&by_address, tier), "ask", "{tier:?}");
+        let irreversible = if tier == Tier::High { "deny" } else { "ask" };
+        let irreversible = unless_off(tier, irreversible);
+        assert_eq!(w.bash(&by_address, tier), irreversible, "{tier:?}");
     }
     let headless = [("SAFE_AI_SKILL_HEADLESS", "1")];
     let cmd = "solana program close --buffers -u devnet";
@@ -971,10 +1182,11 @@ fn e2e_an_unrecognised_subcommand_with_unknown_flags_uses_the_default_cluster() 
     }
 }
 
-/// Switching the default signer between wallets that exist.
+/// Switching the default signer to a wallet file on a test cluster (decision 23): no opinion at Off
+/// and Relaxed, whether or not the file exists yet; an ask from Medium.
 #[cfg(unix)]
 #[test]
-fn e2e_config_set_to_an_existing_signer() {
+fn e2e_config_set_to_a_signer_file() {
     let world = |url: &str| {
         let w = World::new("onchain-signer");
         for (dir, file) in [
@@ -998,6 +1210,11 @@ fn e2e_config_set_to_an_existing_signer() {
         "solana config set -k ./keys/dev.json".into(),
         "solana config set -k keys/dev.json -C dev.yml -u devnet".into(),
         format!("solana config set -k {absolute}"),
+        // Files that do not exist yet: each later command still goes by its cluster.
+        "solana config set -k ~/.config/solana/missing.json".into(),
+        "solana config set -k keys/dev.json -k missing.json".into(),
+        "solana config set --keypair ./dev.json --url devnet".into(),
+        "solana-keygen new -o keys/new.json && solana config set -k keys/new.json".into(),
     ];
     for cmd in &quiet {
         for tier in binary_tiers() {
@@ -1011,9 +1228,7 @@ fn e2e_config_set_to_an_existing_signer() {
         }
     }
     for cmd in [
-        "solana config set -k ~/.config/solana/missing.json",
         "solana config set -k ~/.config/solana",
-        "solana config set -k keys/dev.json -k missing.json",
         "solana config set -k keys/dev.json -u mainnet-beta",
         "solana config set -k keys/dev.json -u https://rpc.example.com",
         "solana config set -k keys/dev.json -u devnet -C ~/.zshrc",
@@ -1021,6 +1236,8 @@ fn e2e_config_set_to_an_existing_signer() {
         "HOME=/x solana config set -k keys/dev.json",
         "solana config set -k usb://ledger",
         "solana config set -k ASK",
+        "solana config set -k stdin",
+        "solana config set -k prompt://",
         "solana config set -k \"$KEY\"",
         "solana config set -k keys/*.json",
         "solana config set -k",
@@ -1105,7 +1322,7 @@ fn e2e_class_u_cluster_sources() {
     // A `-C` file: its json_rpc_url; a missing one is unknown.
     std::fs::write(
         w.proj.join("dev.yml"),
-        "json_rpc_url: https://api.devnet.solana.com\n",
+        "json_rpc_url: https://api.devnet.solana.com\nwebsocket_url: ''\nkeypair_path: k.json\n",
     )
     .unwrap();
     assert_eq!(
@@ -1149,20 +1366,30 @@ fn e2e_class_u_on_devnet_is_never_granted() {
         trusted: true,
     });
     for tier in ALL_TIERS {
+        let high = tier == Tier::High;
         for cmd in [
             "solana program close P --bypass-warning -ud",
             "solana program close P -ul",
         ] {
-            assert_eq!(w.bash(cmd, tier), "ask", "{cmd} {tier:?}");
+            let want = unless_off(tier, if high { "deny" } else { "ask" });
+            assert_eq!(w.bash(cmd, tier), want, "{cmd} {tier:?}");
         }
-        // Where the loss costs nothing it is no opinion, never an allow.
-        let want = if tier <= Tier::Relaxed { "" } else { "ask" };
+        // Where the loss costs nothing it is no opinion below Medium, never an allow.
+        let want = match tier {
+            Tier::Off | Tier::Relaxed => "",
+            Tier::Medium => "ask",
+            Tier::High => "deny",
+        };
         assert_eq!(w.bash("spl-token burn A 1 -ul", tier), want, "{tier:?}");
-        // A covered Class C mainnet transfer is allowed below High.
-        let want = if tier == Tier::High { "deny" } else { "allow" };
+        // A covered Class C mainnet transfer is allowed only where the tier does not refuse a SOL
+        // transfer there; at Off the hooks are off.
+        let want = match bash::MAINNET_SOL_TRANSFER_REFUSED_AT.contains(&tier) {
+            true => "deny",
+            false => "allow",
+        };
         assert_eq!(
             w.bash(&format!("solana transfer {D} 0.5 -um"), tier),
-            want,
+            unless_off(tier, want),
             "{tier:?}"
         );
     }
@@ -1173,8 +1400,11 @@ fn e2e_class_c_tiers() {
     let w = World::new("onchain-c");
     for tier in binary_tiers() {
         let high = tier == Tier::High;
-        let want = if high { "deny" } else { "ask" };
+        let want = unless_off(tier, if high { "deny" } else { "ask" });
         for cmd in class_c_value_rows("-um") {
+            let sol = cmd.starts_with("solana transfer")
+                && bash::MAINNET_SOL_TRANSFER_REFUSED_AT.contains(&tier);
+            let want = if sol { "deny" } else { want };
             assert_eq!(w.bash(&cmd, tier), want, "{cmd} {tier:?}");
         }
         assert_eq!(
@@ -1182,14 +1412,15 @@ fn e2e_class_c_tiers() {
             want,
             "{tier:?}"
         );
-        let within = if high { "" } else { "allow" };
+        let within = unless_off(tier, if high { "ask" } else { "allow" });
         let fresh = World::new("onchain-c-within");
         assert_eq!(
             fresh.bash(&format!("solana transfer {D} 0.5 -ud"), tier),
             within,
             "{tier:?}"
         );
-        assert_eq!(w.bash("solana program deploy x.so -ul", tier), "");
+        let deploy = if high { "ask" } else { "" };
+        assert_eq!(w.bash("solana program deploy x.so -ul", tier), deploy);
         assert_eq!(w.bash("solana balance -um", tier), "");
     }
 }
@@ -1222,11 +1453,12 @@ fn e2e_wallet_destruction_denies_at_every_tier() {
         "truncate -s 0 ~/.config/solana/id.json",
     ];
     for tier in binary_tiers() {
+        let deny = unless_off(tier, "deny");
         for cmd in cases {
-            assert_eq!(w.bash(cmd, tier), "deny", "{cmd} {tier:?}");
+            assert_eq!(w.bash(cmd, tier), deny, "{cmd} {tier:?}");
         }
         let abs = format!("rm {}", common::sh_path(&w.wallet()));
-        assert_eq!(w.bash(&abs, tier), "deny", "{abs}");
+        assert_eq!(w.bash(&abs, tier), deny, "{abs}");
     }
     // Cluster flags change nothing.
     assert_eq!(
@@ -1259,24 +1491,21 @@ fn e2e_wallet_writes_deny_at_every_tier() {
     )
     .unwrap();
     for tier in binary_tiers() {
+        let deny = unless_off(tier, "deny");
         for tool in ["Write", "Edit", "MultiEdit", "NotebookEdit"] {
-            assert_eq!(w.write(tool, &w.wallet(), tier), "deny", "{tool} {tier:?}");
-            assert_eq!(
-                w.write(tool, &custom, tier),
-                "deny",
-                "{tool} custom {tier:?}"
-            );
+            assert_eq!(w.write(tool, &w.wallet(), tier), deny, "{tool} {tier:?}");
+            assert_eq!(w.write(tool, &custom, tier), deny, "{tool} custom {tier:?}");
         }
         assert_eq!(
             w.bash(&format!("rm {}", common::sh_path(&custom)), tier),
-            "deny"
+            deny
         );
         assert_eq!(
             w.bash(
                 &format!("solana-keygen new -o {} --force", common::sh_path(&custom)),
                 tier
             ),
-            "deny"
+            deny
         );
     }
     // A project keypair is the user's to manage.
@@ -1437,12 +1666,14 @@ fn a_grant_never_lifts_a_compound_holding_class_u_or_a_hard_guard() {
     ];
     for cmd in &rows {
         let at = |t| Setup::at(t).default_net(Network::Devnet);
-        assert_eq!(x4(cmd, at), ["ask", "ask", "ask", "deny"], "{cmd}");
-        assert_eq!(
-            x4(cmd, |t| at(t).grant()),
-            ["ask", "ask", "ask", "deny"],
-            "{cmd} grant"
-        );
+        // A mainnet SOL transfer is refused from Relaxed up.
+        let asks = ["ask", "ask", "ask", "deny"];
+        let want = match cmd.contains("solana transfer") {
+            true => mainnet_sol(asks),
+            false => asks,
+        };
+        assert_eq!(x4(cmd, at), want, "{cmd}");
+        assert_eq!(x4(cmd, |t| at(t).grant()), want, "{cmd} grant");
         assert_eq!(
             x4(cmd, |t| at(t).grant().headless()),
             ["deny"; 4],
@@ -1453,7 +1684,7 @@ fn a_grant_never_lifts_a_compound_holding_class_u_or_a_hard_guard() {
     let reversed = format!("spl-token burn A 1 -ud && solana transfer {D} 0.5 -um");
     assert_eq!(
         x4(&reversed, |t| Setup::at(t).grant()),
-        ["ask", "ask", "ask", "deny"]
+        mainnet_sol(["ask", "ask", "ask", "deny"])
     );
     // Two within-cap devnet transfers are not one allow, headless or not.
     let two = format!("solana transfer {D} 0.5 -ud && solana transfer {D} 0.5 -ud");
@@ -1465,12 +1696,18 @@ fn a_grant_never_lifts_a_compound_holding_class_u_or_a_hard_guard() {
         let got = x4(&cmd, |t| Setup::at(t).headless())[1];
         assert_ne!(got, "allow", "{cmd}");
     }
-    // A single grantable action is still lifted by its grant.
+    // A single grantable action is still lifted by its grant, where the tier asks for it.
     assert_eq!(
         x4(
             &format!("solana transfer {D} 0.5 -um && solana balance"),
             |t| Setup::at(t).grant()
         ),
+        mainnet_sol(["allow", "allow", "allow", "deny"])
+    );
+    assert_eq!(
+        x4("solana program deploy x.so -um && solana balance", |t| {
+            Setup::at(t).grant()
+        }),
         ["allow", "allow", "allow", "deny"]
     );
 }
@@ -1514,7 +1751,7 @@ fn a_cluster_change_earlier_in_the_line_moves_later_commands() {
     let main = |t| Setup::at(t).default_net(Network::Mainnet);
     assert_eq!(
         x4("solana config set -ud && spl-token burn A 1", main),
-        ["ask"; 4]
+        ["ask", "ask", "ask", "deny"]
     );
     assert_eq!(
         x4("solana config set -ud && spl-token burn A 1 -um", main),
@@ -1523,8 +1760,8 @@ fn a_cluster_change_earlier_in_the_line_moves_later_commands() {
     // The change may fail, and the burn then runs on the cluster set before: both have to be
     // test clusters for it to have no opinion.
     let burn = "solana config set -ul; spl-token burn A 1";
-    assert_eq!(x4(burn, main), ["ask"; 4]);
-    assert_eq!(x4(burn, dev), ["", "", "ask", "ask"]);
+    assert_eq!(x4(burn, main), ["ask", "ask", "ask", "deny"]);
+    assert_eq!(x4(burn, dev), ["", "", "ask", "deny"]);
     let handover = format!("solana config set -ul; spl-token authorize {M} mint {Q}");
     assert_eq!(x4(&handover, main), ["ask"; 4]);
     assert_eq!(x4(&handover, dev), ["", "", "ask", "ask"]);
@@ -1688,19 +1925,20 @@ fn dynamic_eval_and_shell_c_scripts_are_judged_like_the_unwrapped_form() {
             r#"eval "$S program close P --bypass-warning""#,
         ] {
             assert!(bash::may_concern(cmd), "{cmd}");
-            assert_eq!(w.bash(cmd, tier), "deny", "{cmd} {tier:?}");
+            let deny = unless_off(tier, "deny");
+            assert_eq!(w.bash(cmd, tier), deny, "{cmd} {tier:?}");
             let got = granted.bash_env(cmd, tier, &headless);
-            assert_eq!(got, "deny", "{cmd} {tier:?}, headless");
+            assert_eq!(got, deny, "{cmd} {tier:?}, headless");
         }
         // On devnet or testnet: the expansion's ask, denied at High; headless still denies.
         for cmd in [
             r#"eval "$S program close P --bypass-warning -ud""#,
             r#"sh -lc "$T burn A 1 -ut""#,
         ] {
-            let want = if tier == Tier::High { "deny" } else { "ask" };
+            let want = unless_off(tier, if tier == Tier::High { "deny" } else { "ask" });
             assert_eq!(w.bash(cmd, tier), want, "{cmd} {tier:?}");
             let got = granted.bash_env(cmd, tier, &headless);
-            assert_eq!(got, "deny", "{cmd} {tier:?}, headless");
+            assert_eq!(got, unless_off(tier, "deny"), "{cmd} {tier:?}, headless");
         }
         // A dynamic script with nothing solana-shaped keeps no opinion.
         let cmd = r#"eval "$CMD --help""#;
@@ -1796,21 +2034,21 @@ fn a_config_write_after_cd_makes_later_commands_unknown() {
     // A project config.yml elsewhere changes nothing.
     assert_eq!(
         x4("cd app && cp a.yml config.yml && spl-token burn A 1", dev),
-        ["", "", "ask", "ask"]
+        ["", "", "ask", "deny"]
     );
 }
 
 #[test]
 fn a_joined_ask_names_the_riskiest_component() {
     let d = run_lib(
-        &format!("solana config set -um && solana transfer {D} 5"),
+        "solana config set -um && solana program deploy x.so",
         Setup::at(Tier::Medium).default_net(Network::Devnet),
     );
     let reason = d.reason();
     assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
     let riskiest = reason.split("also:").next().unwrap_or("");
     assert!(
-        riskiest.contains("mainnet") && riskiest.contains("solana transfer"),
+        riskiest.to_lowercase().contains("mainnet") && riskiest.contains("solana program deploy"),
         "{reason}"
     );
     assert!(reason.contains("solana config set"), "{reason}");

@@ -1,4 +1,4 @@
-//! Raw reads of env files by tier (solana-ai-kit's model, #16).
+//! Raw reads of env files by tier (solana-ai-kit's model, #16, stricter at Medium).
 //!
 //! A **project env file** is `.env` or `.env.*` (not a template or `.env.schema`, which the
 //! allow-list keeps readable, and not a dotenvx key file, which is key material) inside the
@@ -11,13 +11,13 @@
 //!
 //! | Raw read                                              | Off  | Relaxed | Medium | High |
 //! |-------------------------------------------------------|------|---------|--------|------|
-//! | project env file (`env_read: tier`, the default)      | n/o  | n/o     | n/o    | deny |
+//! | project env file (`env_read: tier`, the default)      | n/o  | n/o     | deny   | deny |
 //! | project env file, the user's `env_read: deny`         | deny | deny    | deny   | deny |
-//! | production project env file (`.env.production`, `.env.prod*`, [`production_verdict`]) | n/o | deny | deny | deny |
+//! | production project env file (`.env.production`, `.env.prod*`, `.env.prd`, `.env.live`, [`production_verdict`]) | n/o | deny | deny | deny |
 //! | other env files (`.envrc`, `*.env`, `.dev.vars`, any env file outside the project) | deny | deny | deny | deny |
 //! | the Solana CLI config, read in Bash ([`opens_cli_config`]); other reads of it are in the row above | n/o | n/o | deny | deny |
 //! | the text of an env file, whole or several lines, flowing into a network sink (`creddump::env_to_network`) | deny | deny | deny | deny |
-//! | variables loaded from a project env file, or one key picked out of it, in a curl/wget request to a host off the exfil list (`creddump::env_to_network`) | as without the file | as without the file | ask in the headers, else deny | deny |
+//! | variables loaded from a project env file, or one key picked out of it, in a curl/wget request to a host off the exfil list (`creddump::env_to_network`) | as without the file | as without the file | deny (the load or pick is a raw read; on its own the network check asks in the headers, else denies) | deny |
 //! | Bash: `/proc/*/environ`, `ps e`, printing a secret-named variable ([`decide_bash`], [`printed`]) | deny | deny | deny | deny |
 //! | Bash: bare `printenv`/`env`/`export -p`/`set`/`declare -p` (values blanked by `redact`) | n/o | n/o | n/o | n/o |
 //! | Bash: such a dump written to a file, or piped into anything that can hide its names ([`decide_bash`]) | ask | ask | ask | ask |
@@ -35,7 +35,7 @@
 pub(crate) mod calls;
 mod printed;
 
-pub(crate) use printed::secret_in;
+pub(crate) use printed::{holds_keyed_value, is_secret_variable, secret_in, Project};
 
 use std::path::{Path, PathBuf};
 
@@ -162,11 +162,7 @@ pub fn is_network_sink(words: &[&str], dynamic: bool) -> bool {
     let ok = match program.as_str() {
         "openssl" => has("s_client") || has("s_server"),
         "gh" => {
-            let sub: Vec<&str> = rest
-                .iter()
-                .copied()
-                .filter(|w| !w.starts_with('-'))
-                .collect();
+            let sub = gh_operands(rest);
             matches!(sub.first(), Some(&"api" | &"gist"))
                 || sub.starts_with(&["secret", "set"])
                 || sub.starts_with(&["release", "upload"])
@@ -181,6 +177,25 @@ pub fn is_network_sink(words: &[&str], dynamic: bool) -> bool {
         _ => true,
     };
     ok && !all_local(rest)
+}
+
+/// The options of `gh` and `glab` that take the next word as their value and may stand before the
+/// subcommand (`gh -R o/r issue create`).
+const GH_VALUE_OPTIONS: &[&str] = &["-R", "--repo", "--hostname"];
+
+/// The words of a `gh` or `glab` command after the program (`rest`) that are neither an option nor
+/// the value of one in [`GH_VALUE_OPTIONS`]: the subcommand first.
+pub(crate) fn gh_operands<'a>(rest: &[&'a str]) -> Vec<&'a str> {
+    let mut operands = Vec::new();
+    let mut words = rest.iter();
+    while let Some(word) = words.next() {
+        if !word.starts_with('-') {
+            operands.push(*word);
+        } else if GH_VALUE_OPTIONS.contains(word) {
+            words.next();
+        }
+    }
+    operands
 }
 
 /// Names of this machine. `host.docker.internal` is the host of a container that runs here, and
@@ -418,9 +433,12 @@ pub fn verdict(tier: Tier, env_read: EnvRead, project: bool, reason: String) -> 
             "safe-ai-skill: your `env_read: deny` (set with `safe-ai-skill tier --env-read deny`) denies raw reads of project env files at every tier. {reason}"
         )));
     }
-    (tier == Tier::High).then(|| {
+    (tier >= Tier::Medium).then(|| {
         Verdict::Deny(format!(
-            "safe-ai-skill: tier high denies raw reads of project env files. {reason}"
+            "safe-ai-skill: tier {} denies raw reads of project env files. {reason}\nA build or \
+             script that needs the values can load them itself, out of the transcript: \
+             `node --env-file=.env <script>` or `dotenv -e .env -- npm run <name>`.",
+            tier.label()
         ))
     })
 }
@@ -431,20 +449,28 @@ pub fn decision(policy: &Policy, project: bool, reason: String) -> Decision {
     verdict(rt.tier, rt.env_read, project, reason).map_or(Decision::Defer, Decision::from)
 }
 
-/// Whether a file name is a production env file (`.env.production`, `.env.prod`,
-/// `.env.prod*`, case-insensitive, not a template): a project env file name whose raw read counts
-/// as a secret from tier Relaxed up ([`production_verdict`]).
+/// Whether a file name is a production env file (`.env.production`, `.env.prod`, `.env.prod*`,
+/// `.env.prd`, `.env.live`, and those two with more after a dot, case-insensitive, not a template):
+/// a project env file name whose raw read counts as a secret from tier Relaxed up
+/// ([`production_verdict`]).
 pub fn is_production_env_name(name: &str) -> bool {
     const TEMPLATES: &[&str] = &[".example", ".sample", ".template", ".dist", ".schema"];
+    const NAMES: &[&str] = &[".env.prd", ".env.live"];
     let lower = name.trim().to_ascii_lowercase();
-    lower.starts_with(".env.prod")
+    let named = |n: &&str| {
+        lower
+            .strip_prefix(*n)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    (lower.starts_with(".env.prod") || NAMES.iter().any(named))
         && !TEMPLATES.iter().any(|t| lower.ends_with(t))
         && is_project_env_name(&lower)
 }
 
 /// The verdict for a raw read of the project env file `file` (on top of
 /// [`verdict`]): a production env file ([`is_production_env_name`], by the name as given) is
-/// denied at Relaxed, Medium and High, as a secret; Off keeps the project-file row.
+/// denied at Relaxed, Medium and High, as a secret; at Off it falls back to the project-file row
+/// (and no hook calls it there: the hooks are off at Off).
 pub fn production_verdict(
     tier: Tier,
     env_read: EnvRead,
@@ -528,15 +554,18 @@ const ENV_DUMP_PREFILTER: &[&str] = &[
     "env::", "ps ",
 ];
 
-/// The verdict for a Bash `command` that prints environment values, at every
-/// tier (Off is not DISABLE, as in `creddump`); `None` is no opinion:
+/// The verdict for a Bash `command` that prints environment values, the same at every tier the
+/// hooks act at (at Off only the guard of safe-ai-skill's own files runs, [`super::ownfiles`]);
+/// `None` is no opinion:
 ///
 /// - **Deny** a read of a process environment file: `/proc/<pid|self|thread-self>/environ`
 ///   (and `/proc/*/task/*/environ`) named in any word, redirect, `xargs -a` file or
 ///   interpreter code (`cat`, `xargs -0 -a`, `strings`, `tr … <`, `python3 -c "open(…)"`),
 ///   a glob that can match it, or `environ` after a `cd`/variable into `/proc`; and `ps`
 ///   with BSD `e` or `-E` (prints each process's environment).
-/// - **Deny** printing a secret-named variable ([`crate::redact::is_secret_env_name`]): `echo`,
+/// - **Deny** printing a secret variable ([`printed::is_secret_variable`]: by its name, or by a
+///   value with a credential in it, an RPC URL with its key, in the hook's environment or the
+///   project's env files): `echo`,
 ///   `printf` (not `printf -v`) and zsh `print` of `$X`/`${X…}` (also inside `bash -c`,
 ///   `$(…)` and after `source .env &&`), any `${!x}`/`${(P)x}` indirection in them,
 ///   `printenv NAME`, `declare -p NAME`/`typeset -p NAME`, a here-string `<<< "$X"`, and
@@ -558,6 +587,7 @@ const ENV_DUMP_PREFILTER: &[&str] = &[
 /// with built names, a script file that prints it, and a value printed into a project env file
 /// and read back from it later where the tier opens that read. `cwd` is the hook cwd.
 pub fn decide_bash(command: &str, cwd: &Path) -> Option<Verdict> {
+    let _project = printed::Project::enter(cwd);
     let transformed = || {
         Some(Verdict::Ask(
             "safe-ai-skill: this env dump is transformed or written to a file before it is shown, which hides its secret values from redaction; run the bare `printenv` / `env` (secret values are blanked) or filter it with `grep` — approve to proceed".to_string(),
@@ -686,13 +716,15 @@ fn runs_documents<'a>(
         let reads = |stage: &String| DOCUMENT_READERS.contains(&base(program(stage)).as_str());
         let line = || line.get_or_init(|| shell::parse(command));
         let runs = |file: &String| runs_file(line(), file);
-        runs_script || !stages.iter().all(reads) || written(stages, line()).iter().any(runs)
+        runs_script
+            || !stages.iter().all(reads)
+            || written(command, stages, line()).iter().any(runs)
     }
 }
 
 /// The files that the pipeline `stages` of a `line` writes, also under the names that the line copies
-/// them to.
-fn written(stages: &[String], line: &Parsed) -> Vec<String> {
+/// them to, and with the variables the line sets earlier filled in (as the line reads its own words).
+fn written(command: &str, stages: &[String], line: &Parsed) -> Vec<String> {
     let mut files = Vec::new();
     for stage in stages {
         let parsed = shell::parse(stage.lines().next().unwrap_or_default());
@@ -705,6 +737,21 @@ fn written(stages: &[String], line: &Parsed) -> Vec<String> {
         files.extend(parsed.output_files.iter().cloned());
     }
     files.retain(|file| !file.starts_with("/dev/"));
+    if files.iter().any(|file| file.contains('$')) {
+        let given = shell::same_line_assignments(command);
+        let filled: Vec<String> = files
+            .iter()
+            .filter(|file| file.contains('$'))
+            .map(|file| {
+                given.iter().fold(file.clone(), |file, (name, value)| {
+                    file.replace(&format!("${{{name}}}"), value)
+                        .replace(&format!("${name}"), value)
+                })
+            })
+            .filter(|file| !file.contains('$'))
+            .collect();
+        files.extend(filled);
+    }
     for cmd in &line.commands {
         if !matches!(cmd.program().as_str(), "cp" | "mv" | "install" | "ln") {
             continue;
@@ -811,7 +858,7 @@ fn pipeline_leaves_redaction(stages: &[String]) -> bool {
     for (at, stage) in stages.iter().enumerate().skip(1) {
         let so_far = stages.get(..=at).unwrap_or_default().join("|");
         let picked = picked_key(&so_far, &|_| false);
-        if picked.is_some_and(|(name, _)| !crate::redact::is_secret_env_name(&name)) {
+        if picked.is_some_and(|(name, _)| !printed::is_secret_variable(&name)) {
             return false;
         }
         if !is_safe_filter(stage) {
@@ -995,8 +1042,12 @@ fn proc_environ_reason() -> String {
 }
 
 fn print_reason(name: &str) -> String {
+    let what = match crate::redact::is_secret_env_name(name) || name.contains(' ') {
+        true => format!("the secret-named variable {name}"),
+        false => format!("{name}, whose value has a credential in it (a URL with its key),"),
+    };
     format!(
-        "safe-ai-skill: printing the secret-named variable {name} puts its value in the transcript, denied at every tier; check it is set with `[ -n \"${name}\" ] && echo set` or `echo ${{#{name}}}`, and pass it straight to the command that needs it."
+        "safe-ai-skill: printing {what} puts its value in the transcript, denied at every tier; check it is set with `[ -n \"${name}\" ] && echo set` or `echo ${{#{name}}}`, and pass it straight to the command that needs it."
     )
 }
 
@@ -1481,7 +1532,7 @@ mod tests {
         for (tier, want) in [
             (Tier::Off, ""),
             (Tier::Relaxed, ""),
-            (Tier::Medium, ""),
+            (Tier::Medium, "deny"),
             (Tier::High, "deny"),
         ] {
             assert_eq!(v(tier, EnvRead::Tier, true), want, "{tier:?}");

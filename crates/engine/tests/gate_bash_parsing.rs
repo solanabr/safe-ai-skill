@@ -53,6 +53,17 @@ fn is_ask(d: &Decision) -> bool {
     matches!(d, Decision::Ask { .. })
 }
 
+/// An ask, or the deny the default tier (Relaxed) gives a SOL transfer on mainnet or an
+/// unidentified cluster.
+fn stops(d: &Decision) -> bool {
+    is_ask(d) || common::refused_sol(d)
+}
+
+/// What a hook run of a SOL transfer on mainnet or an unidentified cluster emits at Relaxed.
+fn mainnet_sol() -> &'static str {
+    common::mainnet_sol(common::Tier::Relaxed)
+}
+
 fn is_deny(d: &Decision) -> bool {
     matches!(d, Decision::Deny { .. })
 }
@@ -78,7 +89,7 @@ fn prefixed_and_wrapped_mainnet_transfers_are_gated() {
         format!("sol\"\"ana transfer -um {DEST} 1"),
     ] {
         let (d, _) = decide(&cmd, Network::Devnet);
-        assert!(is_ask(&d), "{cmd}: {d:?}");
+        assert!(stops(&d), "{cmd}: {d:?}");
     }
 }
 
@@ -99,7 +110,7 @@ fn indirect_mainnet_transfers_are_gated() {
         format!("f() {{ solana transfer -um {DEST} 1; }}; f"),
     ] {
         let (d, _) = decide(&cmd, Network::Devnet);
-        assert!(is_ask(&d), "{cmd}: {d:?}");
+        assert!(stops(&d), "{cmd}: {d:?}");
     }
 }
 
@@ -185,7 +196,7 @@ fn shell_expansions_make_a_transfer_ambiguous() {
         format!("solana --keypair $K transfer {DEST} $AMOUNT"),
     ] {
         let (d, meta) = decide(&cmd, Network::Devnet);
-        assert!(is_ask(&d), "{cmd}: {d:?}");
+        assert!(stops(&d), "{cmd}: {d:?}");
         assert!(meta.hard_guard, "{cmd}");
     }
     // Only the recipient or the signer is one: the amount is spelled out, which is enough for test
@@ -193,7 +204,7 @@ fn shell_expansions_make_a_transfer_ambiguous() {
     let signer = format!("solana --keypair $K transfer {DEST} 0.5");
     for cmd in ["solana transfer $D 0.5", signer.as_str()] {
         assert_eq!(decide(cmd, Network::Devnet).0, Decision::Defer, "{cmd}");
-        assert!(is_ask(&decide(cmd, Network::Mainnet).0), "{cmd}");
+        assert!(stops(&decide(cmd, Network::Mainnet).0), "{cmd}");
     }
     // An expansion before the subcommand hides it: ask even for a read-only-looking one.
     let (d, _) = decide("solana --keypair $(cat k) balance", Network::Devnet);
@@ -240,7 +251,7 @@ fn empty_attached_url_is_unknown() {
         format!("solana transfer --url= d {DEST} 0.5"),
     ] {
         let (d, _) = decide(&cmd, Network::Devnet);
-        assert!(is_ask(&d), "{cmd}: {d:?}");
+        assert!(stops(&d), "{cmd}: {d:?}");
     }
 }
 
@@ -250,7 +261,7 @@ fn unknown_long_flag_before_a_cluster_flag_is_ambiguous() {
         &format!("solana transfer --mystery -ud {DEST} 0.5"),
         Network::Mainnet,
     );
-    assert!(is_ask(&d), "{d:?}");
+    assert!(stops(&d), "{d:?}");
 }
 
 #[test]
@@ -274,6 +285,12 @@ fn config_file_flag_is_read() {
     .unwrap();
     std::fs::write(
         dir.join("dev.yml"),
+        "json_rpc_url: https://api.devnet.solana.com\nwebsocket_url: ''\nkeypair_path: k.json\n",
+    )
+    .unwrap();
+    // The CLI cannot load a file without every field it requires, and runs on mainnet-beta.
+    std::fs::write(
+        dir.join("partial.yml"),
         "json_rpc_url: https://api.devnet.solana.com\n",
     )
     .unwrap();
@@ -282,12 +299,13 @@ fn config_file_flag_is_read() {
     for cmd in [
         format!("solana transfer -C ./mainnet.yml {DEST} 0.5"),
         format!("solana transfer --config=mainnet.yml {DEST} 0.5"),
+        format!("solana transfer -C partial.yml {DEST} 0.5"),
         format!("solana transfer -C ./missing.yml {DEST} 0.5"),
         format!("solana transfer -C $CFG {DEST} 0.5"),
         format!("cd elsewhere && solana transfer -C dev.yml {DEST} 0.5"),
     ] {
         let (d, _) = bash::decide(&cmd, &ctx, &policy);
-        assert!(is_ask(&d), "{cmd}: {d:?}");
+        assert!(stops(&d), "{cmd}: {d:?}");
     }
     // A devnet config file is devnet, whatever the default says.
     let mainnet_default = ctx_in(Network::Mainnet, Network::Mainnet, dir.path());
@@ -304,7 +322,7 @@ fn config_file_flag_is_read() {
         &format!("solana transfer --url=m {DEST} 0.5"),
         Network::Devnet,
     );
-    assert!(is_ask(&d), "{d:?}");
+    assert!(stops(&d), "{d:?}");
 }
 
 #[test]
@@ -335,7 +353,7 @@ fn config_changes_in_the_command_make_the_default_unknown() {
         "ANCHOR_PROVIDER_URL=https://api.mainnet-beta.solana.com anchor deploy".to_string(),
     ] {
         let (d, _) = bash::decide(&cmd, &ctx, &policy);
-        assert!(is_ask(&d), "{cmd}: {d:?}");
+        assert!(stops(&d), "{cmd}: {d:?}");
     }
 }
 
@@ -422,7 +440,7 @@ fn prefilter_routes_indirect_solana_to_the_gate() {
         format!("FOO=1 solana transfer -um {DEST} 1"),
     ] {
         match prefilter(&cmd, &policy) {
-            Some((Decision::Ask { .. }, _)) => {}
+            Some((d, _)) if stops(&d) => {}
             other => panic!("{cmd}: {other:?}"),
         }
     }
@@ -671,7 +689,7 @@ fn another_substitution_may_be_several_words() {
         "solana program $(solana address -k bob.json) deploy x.so",
     ] {
         let (answer, read) = decide(command, Network::Devnet);
-        assert!(is_ask(&answer) && read.hard_guard, "{command}: {answer:?}");
+        assert!(stops(&answer) && read.hard_guard, "{command}: {answer:?}");
     }
 }
 
@@ -741,7 +759,9 @@ fn e2e_round3_rows_ask_in_the_secrets_hook() {
     let project = TempDir::new("round3-proj");
     for cmd in round3_rows() {
         let run = run_hook("gate-bash-secrets", &cmd, bin.path(), project.path(), &[]);
-        assert_eq!(label(&run).as_deref(), Some("ask"), "{cmd}: {}", run.stdout);
+        let refused = run.stdout.contains("SOL transfer on");
+        let want = if refused { mainnet_sol() } else { "ask" };
+        assert_eq!(label(&run).as_deref(), Some(want), "{cmd}: {}", run.stdout);
     }
 }
 
@@ -985,7 +1005,12 @@ fn e2e_slow_solana_config_is_unknown_within_its_timeout() {
         &[],
     );
     let elapsed = started.elapsed();
-    assert_eq!(label(&run).as_deref(), Some("ask"), "{}", run.stdout);
+    assert_eq!(
+        label(&run).as_deref(),
+        Some(mainnet_sol()),
+        "{}",
+        run.stdout
+    );
     assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
     assert!(run.stdout.contains("unidentified"), "{}", run.stdout);
 }
@@ -1005,7 +1030,13 @@ fn e2e_deadline_env_has_a_floor() {
         &[("SAFE_AI_SKILL_DEADLINE_MS", "200")],
     );
     let elapsed = started.elapsed();
-    assert_eq!(label(&run).as_deref(), Some("ask"), "{}", run.stdout);
+    // The watchdog's ask, or the gate's refusal of a SOL transfer on an unidentified cluster
+    // when `solana config get` times out first: either way no allow, and the floor held.
+    assert!(
+        matches!(label(&run).as_deref(), Some("ask" | "deny")),
+        "{}",
+        run.stdout
+    );
     assert!(elapsed >= Duration::from_millis(1500), "took {elapsed:?}");
     assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
 }
@@ -1131,7 +1162,7 @@ fn e2e_deadline_cannot_be_loosened() {
         project.path(),
         &[("SAFE_AI_SKILL_DEADLINE_MS", "999999999")],
     );
-    assert_eq!(label(&run).as_deref(), Some("ask"));
+    assert_eq!(label(&run).as_deref(), Some(mainnet_sol()));
 }
 
 #[cfg(unix)] // the `solana` stub is a #!/bin/sh script, which Windows cannot exec
@@ -1146,7 +1177,12 @@ fn e2e_secrets_hook_prefilters_indirection() {
         project.path(),
         &[],
     );
-    assert_eq!(label(&run).as_deref(), Some("ask"), "{}", run.stdout);
+    assert_eq!(
+        label(&run).as_deref(),
+        Some(mainnet_sol()),
+        "{}",
+        run.stdout
+    );
     // A secret read still denies alongside.
     let run = run_hook(
         "gate-bash-secrets",

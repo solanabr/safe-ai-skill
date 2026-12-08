@@ -237,14 +237,38 @@ fn bash_install_and_hook_only_verify_deny() {
         "echo hi && safe-ai-skill verify; ls",
         "$(which safe-ai-skill) verify session",
         "bash -c 'safe-ai-skill install'",
-        "safe-ai-skill add skill foo",
-        "safe-ai-skill add mcp @scope/pkg --offline",
-        "safe-ai-skill add repo https://github.com/x/y --yes",
-        "npx @stbr/safe-ai-skill add skill foo",
-        "safe-ai-skill add",
+        "safe-ai-skill verify approve skills/foo",
+        "safe-ai-skill verify trust skills/foo",
     ] {
         assert_deny(&sb.bash(cmd), cmd);
     }
+}
+
+#[test]
+fn bash_add_has_no_opinion() {
+    // `add` grades a source and prints its install command; it pins nothing and runs nothing.
+    // What it prints is judged when it runs.
+    let sb = Sandbox::new("tw-add");
+    let bin = format!(
+        "{}/.claude/plugins/cache/stbr/safe-ai-skill/1.0.1/bin/safe-ai-skill",
+        sb.home()
+    );
+    for cmd in [
+        "safe-ai-skill add skill foo".to_string(),
+        "safe-ai-skill add skill https://github.com/o/r --yes".to_string(),
+        "safe-ai-skill add mcp @scope/pkg --offline".to_string(),
+        "safe-ai-skill add repo https://github.com/x/y --force".to_string(),
+        "npx @stbr/safe-ai-skill add skill foo".to_string(),
+        "cd app && safe-ai-skill add skill ./packs/x".to_string(),
+        format!("{bin} add mcp @scope/pkg"),
+    ] {
+        assert_no_opinion(&sb.bash(&cmd), &cmd);
+    }
+    // The command `add mcp` prints still registers a server, which the agent may not do.
+    assert_deny(
+        &sb.bash("claude mcp add pkg -- npx -y @scope/pkg@1.0.0"),
+        "claude mcp add",
+    );
 }
 
 #[test]
@@ -692,7 +716,12 @@ fn nested_claude_launches_get_the_plain_forms_verdict() {
             "cd /tmp\nclaude -p hi",
             "~/.local/share/claude/versions/2.1.286 -p hi",
         ] {
-            assert_eq!(at(cmd, tier), plain, "{tier}: {cmd}");
+            // The system guard refuses starting a launchd job, whatever it runs.
+            let want = match cmd.starts_with("launchctl ") {
+                true => [deny.clone(), plain[1].clone()],
+                false => plain.clone(),
+            };
+            assert_eq!(at(cmd, tier), want, "{tier}: {cmd}");
         }
         for cmd in [
             "claude --dangerously-skip-permissions",
@@ -1294,5 +1323,57 @@ fn custom_config_dir_plugins_data_is_protected() {
         format!("cd {home}/other/plugins/data && rm -rf *.tmp"),
     ] {
         assert_no_opinion(&sb.bash(&cmd), &cmd);
+    }
+}
+
+/// An agent's write that turns the Solana switch on asks from Medium; with the switch already on, or
+/// at Off and Relaxed, it has no opinion.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn turning_the_solana_switch_on_asks_from_medium() {
+    use safe_ai_skill::policy::tier::Tier;
+    let sb = Sandbox::new("tw-switch-on");
+    std::fs::create_dir_all(sb.project.join(".claude")).unwrap();
+    let kit = format!("{}/.claude/security.json", sb.project());
+    let run = |sub: &str, tool: &str, input: Value, tier: Tier, on: bool| {
+        let payload = json!({
+            "session_id": "it-switch",
+            "cwd": sb.project(),
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_input": input,
+        });
+        let call = Invocation::new(&[sub])
+            .plugin_data(&sb.data)
+            .home(sb.home.path())
+            .env("CLAUDE_PLUGIN_ROOT", &sb.root())
+            .env("CLAUDE_CONFIG_DIR", &format!("{}/cfg", sb.home()))
+            .env("CLAUDE_PROJECT_DIR", &sb.project())
+            .tier(tier)
+            .solana(on)
+            .stdin(payload.to_string());
+        verdict(&call.run())
+    };
+    for tier in Tier::ALL {
+        let want = (tier >= Tier::Medium).then(|| "ask".to_string());
+        let write = json!({ "file_path": kit, "content": "{}" });
+        assert_eq!(
+            run("gate-tamper", "Write", write.clone(), tier, false),
+            want,
+            "{tier:?}"
+        );
+        assert_eq!(
+            run("gate-tamper", "Write", write, tier, true),
+            None,
+            "{tier:?}"
+        );
+        let touch = json!({ "command": "touch .claude/security.json" });
+        let bash = "gate-bash-secrets";
+        assert_eq!(
+            run(bash, "Bash", touch.clone(), tier, false),
+            want,
+            "{tier:?}"
+        );
+        assert_eq!(run(bash, "Bash", touch, tier, true), None, "{tier:?}");
     }
 }

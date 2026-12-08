@@ -2,7 +2,7 @@
   "_doc": "Golden verdicts and invocation errors.",
   "cases": [
     {
-      "name": "mainnet transfer asks",
+      "name": "mainnet deploy asks",
       "args": [
         "gate-bash"
       ],
@@ -12,7 +12,7 @@
         "cwd": "{cwd}",
         "tool_name": "Bash",
         "tool_input": {
-          "command": "solana transfer Abc 1 --url mainnet-beta"
+          "command": "solana program deploy x.so --url mainnet-beta"
         }
       },
       "expect": {
@@ -21,7 +21,7 @@
           "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "ask",
-            "permissionDecisionReason": "Mainnet transfer — approve to proceed"
+            "permissionDecisionReason": "MAINNET DEPLOY — approve to proceed"
           }
         }
       }

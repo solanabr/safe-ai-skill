@@ -137,6 +137,82 @@ fn a_directory_the_line_changes_to_has_its_own_project() {
     assert_asks(&dir, "live", &["(cd ../dev && anchor test); anchor deploy"]);
 }
 
+/// `cd -` and `popd` go where the shell was before the line, unless the line moved first.
+#[test]
+fn a_directory_from_before_the_line_is_unknown() {
+    let dir = repository();
+    assert_asks(
+        &dir,
+        "dev",
+        &[
+            "cd - && anchor deploy",
+            "cd - >/dev/null; anchor deploy",
+            "popd && anchor deploy",
+            "pushd && anchor deploy",
+            "pushd +1 && anchor deploy",
+        ],
+    );
+    assert_free(
+        &dir,
+        "dev",
+        &[
+            "cd ../programs/p && cd - && anchor deploy",
+            "pushd ../dev && popd && anchor deploy",
+        ],
+    );
+}
+
+/// What the line does to `Anchor.toml` that SAS cannot follow leaves its cluster unknown.
+#[test]
+fn a_project_file_the_line_changes_in_ways_it_does_not_spell_out_is_unknown() {
+    let dir = repository();
+    assert_asks(
+        &dir,
+        "",
+        &[
+            "git checkout release -- Anchor.toml && anchor deploy",
+            "git checkout release Anchor.toml && anchor deploy",
+            "git restore --source=release Anchor.toml && anchor deploy",
+            "git show release:Anchor.toml > Anchor.toml && anchor deploy",
+            "F=Anchor.toml; sed -i 's/localnet/mainnet/' $F && anchor deploy",
+            "F=Anchor.toml; cp Anchor.prod.toml \"$F\" && anchor deploy",
+            "sed -i '' 's/localnet/m/' Anchor.toml && anchor deploy",
+            "sed -i 's/local/main/' Anchor.toml && anchor deploy",
+            "sed -i -e 's/a/b/' -e 's/localnet/x/' Anchor.toml && anchor deploy",
+            "perl -pi -e 's/localnet/http:\\/\\/rpc.example.com/' Anchor.toml && anchor deploy",
+            // Any text, also where a character takes more than one byte.
+            "sed -i 's/localnet/é/' Anchor.toml && anchor deploy",
+            "sed -i 's/localnet/aé/' Anchor.toml && anchor deploy",
+            "sed -i 's/localnet/…/' Anchor.toml && anchor deploy",
+            "sed -i 's/localnet/\\1é/' Anchor.toml && anchor deploy",
+            "sed -i 's§localnet§x§' Anchor.toml && anchor deploy",
+            // More than one script, or one the gate does not see whole.
+            "sed -i '' -e 's/x/devnet/' -e 's/\"devnet\"/\"m\"/' Anchor.toml && anchor deploy",
+            "sed -i -e 's/localnet/devnet/' -e 's/devnet/m/' Anchor.toml && anchor deploy",
+            "sed -i -e 's/localnet/devnet/' --expression=s/devnet/m/ Anchor.toml && anchor deploy",
+            "sed -i 's/localnet/devnet/' 's/devnet/m/' Anchor.toml && anchor deploy",
+            "sed -i s/x/devnet/ -e s/devnet/m/ Anchor.toml && anchor deploy",
+            "sed -i -e 's/localnet/devnet/' -f more.sed Anchor.toml && anchor deploy",
+            "sed -i -es/localnet/devnet/ -es/devnet/m/ Anchor.toml && anchor deploy",
+            "perl -pi -e 's/localnet/devnet/' -e 's/devnet/m/' Anchor.toml && anchor deploy",
+            "perl -pi -MEdit -e 's/localnet/devnet/' Anchor.toml && anchor deploy",
+            "perl -pie 's/localnet/devnet/' Anchor.toml && anchor deploy",
+        ],
+    );
+    assert_free(
+        &dir,
+        "",
+        &[
+            "git diff Anchor.toml && anchor deploy",
+            "git log -p -- Anchor.toml; anchor deploy",
+            "git checkout -b feat && anchor deploy",
+            "sed -i 's/devnet/localnet/' Anchor.toml && anchor deploy",
+            "sed -i 's/cluster = \"devnet\"/cluster = \"localnet\"/g' Anchor.toml && anchor deploy",
+            "F=notes.md; sed -i 's/a/m/' $F && anchor deploy",
+        ],
+    );
+}
+
 /// The CLI takes its cluster from no variable when `Anchor.toml` names one.
 #[test]
 fn a_sourced_file_leaves_the_cluster_to_the_project() {
@@ -175,6 +251,12 @@ fn a_project_file_the_line_replaces_names_the_new_cluster() {
             "cat Anchor.devnet.toml > Anchor.toml && anchor deploy",
             "sed -i 's/localnet/devnet/' Anchor.toml && anchor deploy",
             "sed -i '' 's/cluster = .*/cluster = \"devnet\"/' Anchor.toml && anchor deploy",
+            "sed -i -e 's/localnet/devnet/' Anchor.toml && anchor deploy",
+            "sed -i.bak 's/localnet/devnet/' Anchor.toml && anchor deploy",
+            "sed -i -- 's/localnet/devnet/' Anchor.toml && anchor deploy",
+            "sed -i .bak -E 's/(cluster = ).*/\\1\"devnet\"/' Anchor.toml && anchor deploy",
+            "perl -pi -e 's/localnet/devnet/' Anchor.toml && anchor deploy",
+            "perl -0777 -pi.bak -e 's/localnet/devnet/g' Anchor.toml && anchor deploy",
             // Nothing here gives it another cluster.
             "cp Anchor.toml Anchor.toml.bak && anchor deploy",
             "cat Anchor.toml; anchor deploy",

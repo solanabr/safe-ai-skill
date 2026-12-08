@@ -86,6 +86,16 @@ impl Skip<'_> {
             match c {
                 '\'' if quote == Some('\'') => quote = None,
                 _ if quote == Some('\'') => {}
+                // `$'…'` (marked `$`): a backslash escapes, and nothing in it expands.
+                '\'' if quote == Some('$') => quote = None,
+                '\\' if quote == Some('$') => i += 1,
+                _ if quote == Some('$') => {}
+                '\'' if shell
+                    && i.checked_sub(1).and_then(|b| self.peek(b)) == Some('$')
+                    && i.checked_sub(2).and_then(|b| self.peek(b)) != Some('\\') =>
+                {
+                    quote = Some('$');
+                }
                 '\\' => i += 1,
                 '`' => inner = Some((i + 1, self.until('`', true, i + 1))),
                 '$' if next == Some('(') => inner = Some((i + 2, self.code(i + 2, 0))),

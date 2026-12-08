@@ -1,6 +1,7 @@
-//! Shell and REPL history files: reading one is denied at every tier, Off included, as for the
-//! credential stores. A history file keeps commands as they were typed, secrets included
-//! (`export API_KEY=…`, `mysql -p…`, a token in a `curl -H`), and no credential rule covers it.
+//! Shell and REPL history files: reading one is denied at every tier the hooks act at (Relaxed to
+//! High), as for the credential stores. A history file keeps commands as they were typed, secrets
+//! included (`export API_KEY=…`, `mysql -p…`, a token in a `curl -H`), and no credential rule
+//! covers it.
 //!
 //! [`is_history`] matches a normalised path (lowercase, `/`-separated):
 //! - the name of a history file ([`NAMES`]: `.bash_history`, `.zsh_history`, `fish_history`,
@@ -227,7 +228,7 @@ pub fn grep_globs() -> Vec<String> {
 /// Deny a Bash command that names a history file (see the module docs). The verdict is the same
 /// at every tier; `policy` and `tier` keep the gate signature.
 pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, _tier: Tier) -> Option<Verdict> {
-    if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
+    if command.len() > MAX_PARSE_BYTES || !shell::either_spelling(command, may_concern) {
         return None;
     }
     let env = |k: &str| std::env::var(k).ok();
@@ -759,7 +760,8 @@ mod tests {
     fn what_a_reader_starts_from() {
         let roots = |command: &str| -> Option<String> {
             let parsed = shell::parse(command);
-            let cmd = &parsed.commands[0];
+            // The command itself comes after those it runs (`find … -exec cat {} +`).
+            let cmd = parsed.commands.last()?;
             let roots = tree_roots(&cmd.program(), &cmd.words[1..])?;
             Some(
                 roots

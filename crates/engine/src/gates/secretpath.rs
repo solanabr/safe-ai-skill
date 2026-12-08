@@ -437,7 +437,7 @@ fn tree_class(full: &str) -> Option<Class> {
             .is_some_and(|(dir, name)| dir.starts_with("safe-ai-skill-") && name == "key")
     });
     if data_key || under_env_dir(full, "CLAUDE_PLUGIN_DATA", "key") {
-        return Some(Class::HardDeny("safe-ai-skill state key"));
+        return Some(Class::HardDeny(STATE_KEY));
     }
     if let Some(xdg) = std::env::var("XDG_CONFIG_HOME")
         .ok()
@@ -651,11 +651,18 @@ pub fn is_transcript_tree(dir: &str, homes: &[String]) -> bool {
     projects_place(dir, homes) != Projects::Outside
 }
 
+/// The class of a safe-ai-skill data dir's state `key`, which signs its tier, grants and pins.
+pub const STATE_KEY: &str = "safe-ai-skill state key";
+
+/// Whether `path` is a safe-ai-skill data dir's state `key` ([`STATE_KEY`]).
+pub fn is_state_key(path: &str, homes: &[String]) -> bool {
+    classify_with_homes(path, homes) == Class::HardDeny(STATE_KEY)
+}
+
 /// Whether `path` is Claude Code or safe-ai-skill secret state by path: in a projects tree but in
 /// no part the agent may read ([`Projects::Transcripts`]), or a data dir's state `key`.
 pub fn is_claude_secret(path: &str, homes: &[String]) -> bool {
-    projects_place(path, homes) == Projects::Transcripts
-        || classify_with_homes(path, homes) == Class::HardDeny("safe-ai-skill state key")
+    projects_place(path, homes) == Projects::Transcripts || is_state_key(path, homes)
 }
 
 /// Where a directory stands relative to a safe-ai-skill data dir (whose `key` authenticates

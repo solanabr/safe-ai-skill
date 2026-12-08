@@ -1,9 +1,9 @@
 //! Supply chain per tier (issue #17), through the built binary.
 //!
 //! The same pack, probed by the Skill tool, a typed `/slash`, Read, Grep and Bash, at each
-//! tier: Off only reports, Relaxed and Medium deny a blocked (combo, drift, `packs.lock`
-//! mismatch) or unscanned pack, High also denies an unreviewed HIGH heuristic pack until the
-//! user trusts it. Nothing moves unless the user's policy says `on_block: move`, and then never
+//! tier: Off says nothing (no hook has an opinion and a session start runs no sweep), Relaxed
+//! and Medium deny a blocked (combo, drift, `packs.lock` mismatch) or unscanned pack, High also
+//! denies an unreviewed HIGH heuristic pack until the user trusts it. Nothing moves unless the user's policy says `on_block: move`, and then never
 //! a pack git tracks. Tier Off through the binary needs `--features test-hooks`, so the Off
 //! rows run there only. The `SAFE_AI_SKILL_CORPUS=1` test runs the ai-kit corpus.
 
@@ -99,7 +99,7 @@ impl World {
         w
     }
 
-    /// Have the project keep drift blocking at Off and Relaxed, which re-pin it otherwise.
+    /// Have the project keep drift blocking at Relaxed, which re-pins it otherwise.
     fn keep_drift_blocked(&self) {
         let dir = self.project.join(".safe-ai-skill");
         std::fs::create_dir_all(&dir).unwrap();
@@ -283,7 +283,7 @@ fn assert_no_pack_report(run: &Run) {
     );
 }
 
-/// Denied below Off, reported only at Off.
+/// Denied from Relaxed up; at Off the hooks are off.
 fn hard(tier: Tier) -> bool {
     tier != Tier::Off
 }
@@ -525,19 +525,21 @@ fn tier_high_prints_one_trust_line_listing_the_denied_heuristic_packs() {
     assert!(!sys.contains("tier high denies"), "{sys}");
 }
 
+/// A session start at Off runs no sweep: it only says that safe-ai-skill is off, reports no pack
+/// and pins nothing, and no hook denies the pack.
 #[cfg(feature = "test-hooks")]
 #[test]
-fn off_reports_a_block_but_says_nothing_is_denied() {
+fn off_reports_nothing_and_denies_nothing() {
     let w = World::new("sc-off-report", false);
     w.put_stealer("stealer");
     let (sys, ctx) = w.report(Tier::Off);
-    assert!(sys.contains("BLOCK") && sys.contains("stealer"), "{sys}");
-    assert!(
-        sys.contains("the tier is off and nothing is denied"),
-        "{sys}"
-    );
+    assert!(sys.contains("safe-ai-skill is off here: tier off"), "{sys}");
+    assert!(!sys.contains("BLOCK") && !sys.contains("stealer"), "{sys}");
     assert!(!sys.contains("denied until approved"), "{sys}");
-    assert!(ctx.contains("tier off"), "{ctx}");
+    assert!(ctx.contains("tier off") && !ctx.contains("BLOCK"), "{ctx}");
+    let state = w.data.join(safe_ai_skill::verify::state::STATE_FILE);
+    assert!(!state.exists(), "a session at Off pinned packs");
+    assert_eq!(w.reach("stealer", "stealer", Tier::Off), Reach::all(false));
 }
 
 #[cfg(feature = "test-hooks")]

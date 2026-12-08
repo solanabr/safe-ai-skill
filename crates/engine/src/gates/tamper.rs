@@ -4,9 +4,9 @@
 //!
 //! - **Bash** (checked first by [`crate::gates::secrets`], which runs on every Bash call): a
 //!   command that runs the `safe-ai-skill` binary with a mutating subcommand (`grant`,
-//!   `revoke`, `confirm`, `verify approve|trust`, `install`, `add`, the hook-only subcommands,
+//!   `revoke`, `confirm`, `verify approve|trust`, `install`, the hook-only subcommands,
 //!   and bare `verify` / `verify session`, which pin packs; `allow`, `tier` and `mode` only park
-//!   a request the user alone can confirm), including a binary computed
+//!   a request the user alone can confirm, and `add` only grades a source), including a binary computed
 //!   by `$(which safe-ai-skill)` and arguments the parser reads (`… | xargs safe-ai-skill`), or
 //!   that references protected state. A command that runs only inert programs (`grep`, `rg`
 //!   without `--pre`, `git commit|log|show|…` without `-c`, `gh pr|issue|…`, `echo`, `cat`,
@@ -67,7 +67,11 @@
 //! - the installed plugin, `…/plugins/cache/<marketplace>/safe-ai-skill/…`;
 //! - the live plugin's `hooks/hooks.json` (`$CLAUDE_PLUGIN_ROOT`);
 //! - the state files of a project `.safe-ai-skill/` dir. Its `policy.yaml` stays editable because
-//!   the repo overlay can only tighten; a write or removal that takes its `solana: on` out asks.
+//!   the repo overlay can only tighten; a write or removal that leaves it less strict than before,
+//!   by the ratchet's own comparison (a tightening, its `solana: on` or a raise-only `tier` taken
+//!   out or loosened, the file emptied or removed), asks at every tier. Additions,
+//!   tightenings and comment edits stay open, except that with the Solana switch off a write
+//!   adding `solana: on`, like one creating `.claude/security.json`, asks from Medium.
 //!
 //! A checkout named like the plugin (`safe-ai-skill-fork`) is not protected state: a component
 //! of the project root (`$CLAUDE_PROJECT_DIR` or the session's working directory) never counts as
@@ -95,8 +99,6 @@
 //!   `Path.home() / '.safe-ai-skill' / 'grants.json'`,
 //!   `os.environ['CLAUDE_PLUGIN_ROOT'] + '/hooks/hooks.json'`;
 //! - a script written with Write and run later;
-//! - removing or renaming an ancestor (`rm -rf ~/.claude/plugins`), or the marketplace dir that
-//!   hosts the plugin (`rm -rf ~/.claude/plugins/cache/stbr`);
 //! - relative paths whose directory cannot be followed: a `cd` to a computed path
 //!   (`cd "$(…)"`), `cd -`, `popd`, a subshell's `cd` read as lasting, or a shell an earlier call
 //!   left in a protected dir when the session cwd does not show it; and a custom
@@ -129,6 +131,7 @@ use crate::datadir::DataDir;
 use crate::firewall::client;
 use crate::firewall::guard::{self, Managed, Session};
 use crate::gate::Verdict;
+use crate::gates::keyfiles::discard::Stashed;
 use crate::gates::sshdir;
 use crate::io::Decision;
 use crate::policy::tier::{is_worktree_of, project_root, session_dir_in, Tier};
@@ -1471,6 +1474,55 @@ fn is_plain_value(word: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
+thread_local! {
+    /// Set while [`own_files_bash`] judges a line: only safe-ai-skill's own folders count
+    /// ([`Surface::is_own`]), and nothing else [`decide_line_writes`] looks at.
+    static OWN_ONLY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether only safe-ai-skill's own files are being judged ([`OWN_ONLY`]).
+fn own_only() -> bool {
+    OWN_ONLY.with(Cell::get)
+}
+
+/// What safe-ai-skill guards of its own files in a Bash command, and nothing else: the
+/// tripwire's protected state and runs of its binary ([`decide_bash`]), and the folders above
+/// them that a delete, move or `chmod` takes away ([`Surface::is_own`]). What tier Off keeps
+/// (`crate::gates::ownfiles`).
+pub fn own_files_bash(command: &str, cwd: &Path) -> Decision {
+    let protected = Protected::from_env().with_session_cwd(cwd);
+    let tripwire = decide_bash(command, &protected);
+    if !matches!(tripwire, Decision::Defer) {
+        return tripwire;
+    }
+    OWN_ONLY.with(|own| own.set(true));
+    let folders = decide_bash_writes_at(command, cwd, &ConfigHomes::from_env(), Tier::Relaxed);
+    OWN_ONLY.with(|own| own.set(false));
+    folders.map_or(Decision::Defer, Decision::from)
+}
+
+/// [`own_files_bash`] for a write of a file tool, or the files of an `apply_patch` patch: protected
+/// state ([`decide_paths`]) and safe-ai-skill's own folders ([`Surface::is_own`]).
+pub fn own_files_write(targets: &[&str], cwd: &Path) -> Decision {
+    let protected = Protected::from_env().with_session_cwd(cwd);
+    let decision = decide_paths(targets, cwd, &protected);
+    if !matches!(decision, Decision::Defer) {
+        return decision;
+    }
+    let homes = ConfigHomes::from_env();
+    for raw in targets {
+        let path = literal_in(raw, cwd, &homes);
+        let own = path.and_then(|p| surface_of(&p, cwd, &homes).filter(|s| s.is_own()));
+        if let Some(s) = own {
+            let shown: String = raw.chars().take(160).collect();
+            return Decision::Deny {
+                reason: s.reason(&shown, true),
+            };
+        }
+    }
+    Decision::Defer
+}
+
 /// Decide a `Write|Edit|MultiEdit|NotebookEdit` call: deny when the target (`file_path`, or
 /// `notebook_path`) is protected state, either as given or with symlinks resolved.
 pub fn decide_file(tool_input: Option<&Value>, cwd: &Path, protected: &Protected) -> Decision {
@@ -2314,9 +2366,9 @@ fn mutating_subcommand(mut args: impl Iterator<Item = (String, bool)>) -> Option
         return Some(sub);
     }
     match sub.as_str() {
-        // `install` pins packs (and re-pins drifted ones), with or without `--from`; `add`
-        // verifies and pins a skill, MCP or repo.
-        "install" | "add" => Some(sub),
+        // `install` pins packs (and re-pins drifted ones), with or without `--from`. `add` only
+        // grades a source and prints its install command, which is judged when it runs.
+        "install" => Some(sub),
         // Bare `verify` is `verify session`, which pins packs it has never seen (TOFU).
         // `verify check <dir>` only scans and writes nothing.
         "verify" => match args.next() {
@@ -2817,6 +2869,7 @@ const BASH_NEEDLES: &[&str] = &[
     "launchdaemons",
     "managed-settings",
     "claude_config_dir",
+    "plugins",
 ];
 
 /// Where the user-level Claude Code settings live, taken from the hook environment.
@@ -2963,8 +3016,9 @@ enum Guarded {
     CargoConfig,
     /// The user's `~/.ssh/config`, or a file in a folder it commonly includes.
     SshConfig,
-    /// A project's `.safe-ai-skill/policy.yaml`, which may turn the Solana rules on.
-    SolanaSwitch,
+    /// A project's `.safe-ai-skill/policy.yaml`, which may only tighten the policy (and turn the
+    /// Solana rules on).
+    ProjectPolicy,
 }
 
 /// What a guarded file is, from its normalised (lowercase, `/`-separated, absolute) path.
@@ -2986,7 +3040,7 @@ fn classify(norm: &str, homes: &ConfigHomes) -> Option<Guarded> {
         return Some(Guarded::KitSecurity);
     }
     if parent == ".safe-ai-skill" && *name == "policy.yaml" {
-        return Some(Guarded::SolanaSwitch);
+        return Some(Guarded::ProjectPolicy);
     }
     if parent == ".cargo" && matches!(*name, "config.toml" | "config") {
         return Some(Guarded::CargoConfig);
@@ -3074,14 +3128,30 @@ enum Surface {
     UserPolicy,
     /// A project's `.safe-ai-skill/` dir other than its `policy.yaml`.
     PolicyDir,
+    /// A folder of the user's Claude Code config that holds the installed plugin or its data dir
+    /// ([`plugin_surface`]): removed, moved or locked, never written into.
+    PluginFolders,
+    /// The config's `plugins/installed_plugins.json` while it lists safe-ai-skill.
+    PluginList,
 }
 
 impl Surface {
-    /// Every tier for the first two, as the kit's static denies; High only for the third.
+    /// Whether it is safe-ai-skill's own: a folder that holds the installed plugin or its data
+    /// dir, or the list of installed plugins while it names safe-ai-skill.
+    fn is_own(self) -> bool {
+        matches!(self, Surface::PluginFolders | Surface::PluginList)
+    }
+
+    /// Every tier for the first two, as the kit's static denies; High only for the third. The
+    /// plugin's own folders are denied at every tier, so are those that hold them.
     fn applies(self, tier: Tier) -> bool {
         match self {
             Surface::UserPolicy => tier == Tier::High,
-            Surface::NextBuild | Surface::Managed | Surface::PolicyDir => true,
+            Surface::NextBuild
+            | Surface::Managed
+            | Surface::PolicyDir
+            | Surface::PluginFolders
+            | Surface::PluginList => true,
         }
     }
 
@@ -3103,15 +3173,22 @@ impl Surface {
                 "is in the project's safe-ai-skill policy dir, where only `policy.yaml` (which \
                  can only tighten) is open to agents"
             }
+            Surface::PluginFolders => "holds the installed safe-ai-skill plugin or its data",
+            Surface::PluginList => {
+                "is Claude Code's list of installed plugins, which names safe-ai-skill"
+            }
         };
         let fix = match self {
             Surface::Managed => "ask your administrator to make the change",
             _ => "ask the user to make the change themselves",
         };
+        let act = match self {
+            Surface::PluginFolders => "remove, move or lock it",
+            _ => "write it",
+        };
         if certain {
             format!(
-                "safe-ai-skill tamper tripwire: `{shown}` {what}, so an agent may not write it; \
-                 {fix}."
+                "safe-ai-skill tamper tripwire: `{shown}` {what}, so an agent may not {act}; {fix}."
             )
         } else {
             format!(
@@ -3237,6 +3314,9 @@ fn surface(norm: &str, cwd: &Path, homes: &ConfigHomes) -> Option<Surface> {
         .chain(homes.config_dir.clone());
     for root in roots {
         if let Some(rel) = rel_to(norm, &root) {
+            if let Some(s) = plugin_surface(rel, &root) {
+                return Some(s);
+            }
             if USER_POLICY_FILES.contains(&rel) || USER_POLICY_DIRS.iter().any(|d| is_under(rel, d))
             {
                 return Some(Surface::UserPolicy);
@@ -3244,6 +3324,52 @@ fn surface(norm: &str, cwd: &Path, homes: &ConfigHomes) -> Option<Surface> {
         }
     }
     None
+}
+
+/// Which of the places above safe-ai-skill's own folders `rel` (lowercase, relative to the user's
+/// Claude Code config dir `root`) is: `plugins`, `plugins/cache` and the marketplace dir in it
+/// that hold the installed plugin, `plugins/data` that holds its data dir
+/// ([`Surface::PluginFolders`]), and a `plugins/installed_plugins.json` that lists it
+/// ([`Surface::PluginList`]). Read from the files: a folder that holds neither is none.
+fn plugin_surface(rel: &str, root: &Path) -> Option<Surface> {
+    let plugins = root.join("plugins");
+    // The entries of `dir` whose lowercase name `keep` takes.
+    let entries = |dir: &Path, keep: &dyn Fn(&str) -> bool| -> Vec<PathBuf> {
+        let listed = crate::localfs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten();
+        listed
+            .filter(|e| keep(&e.file_name().to_string_lossy().to_lowercase()))
+            .map(|e| e.path())
+            .collect()
+    };
+    let holds_plugin = |marketplace: &Path| crate::localfs::exists(marketplace.join(BINARY));
+    let marketplaces = |keep: &dyn Fn(&str) -> bool| {
+        let found = entries(&plugins.join("cache"), keep);
+        found.into_iter().any(|m| holds_plugin(&m))
+    };
+    let in_cache = || marketplaces(&|_| true);
+    let data = || !entries(&plugins.join("data"), &|name| name.starts_with(BINARY)).is_empty();
+    let folders = match rel {
+        "plugins" => in_cache() || data(),
+        "plugins/cache" => in_cache(),
+        "plugins/data" => data(),
+        "plugins/installed_plugins.json" => {
+            let file = plugins.join("installed_plugins.json");
+            let text = crate::policy::tier::read_bounded(&file, MAX_CONFIG_READ);
+            return text
+                .is_some_and(|t| t.to_ascii_lowercase().contains(BINARY))
+                .then_some(Surface::PluginList);
+        }
+        _ => match rel.strip_prefix("plugins/cache/") {
+            Some(name) if !name.is_empty() && !name.contains('/') => {
+                marketplaces(&|entry| entry == name)
+            }
+            _ => false,
+        },
+    };
+    folders.then_some(Surface::PluginFolders)
 }
 
 /// Whether normalised `norm` is a `.cargo/config.toml` or `.cargo/config` inside a project root
@@ -3298,9 +3424,23 @@ fn surface_paths(cwd: &Path, homes: &ConfigHomes) -> Vec<PathBuf> {
     for root in roots {
         out.extend(USER_POLICY_DIRS.iter().map(|d| root.join(d)));
         out.extend(USER_POLICY_FILES.iter().map(|f| root.join(f)));
+        out.extend(PLUGIN_PLACES.iter().map(|p| root.join(p)));
+        let marketplaces = crate::localfs::read_dir(root.join("plugins/cache"));
+        let marketplaces = marketplaces.into_iter().flatten().flatten();
+        out.extend(marketplaces.take(MAX_MARKETPLACES).map(|e| e.path()));
     }
     out
 }
+
+/// The places of [`plugin_surface`] below a Claude Code config dir, besides the marketplace dirs.
+const PLUGIN_PLACES: &[&str] = &[
+    "plugins/cache",
+    "plugins/data",
+    "plugins/installed_plugins.json",
+];
+
+/// The most marketplace dirs looked at for a glob or a delete above them.
+const MAX_MARKETPLACES: usize = 64;
 
 /// The surfaces `touch` reaches: its own paths, glob matches against `known`, and for a delete
 /// the existing surfaces below it.
@@ -3345,6 +3485,14 @@ fn surface_targets(
 /// The verdict on a Bash `touch` of a surface at `tier`.
 fn surface_verdict(s: Surface, touch: &Touch, tier: Tier) -> Option<Verdict> {
     if !s.applies(tier) {
+        return None;
+    }
+    // What is put into a folder that holds the plugin leaves the plugin as it is.
+    let ends = matches!(
+        touch.op,
+        Op::Delete | Op::Find(_) | Op::Mode(Rights::Taken | Rights::Unreadable | Rights::Unknown)
+    );
+    if s == Surface::PluginFolders && !ends {
         return None;
     }
     let shown: String = touch.raw.chars().take(160).collect();
@@ -3464,7 +3612,7 @@ fn rc_line_write(
     let line;
     let added = match content {
         Content::Appended(text) if touch.appends => Some(&**text),
-        Content::Unknown if touch.appends && !touch.unseen => {
+        Content::Unknown | Content::AppendedFrom(_) if touch.appends && !touch.unseen => {
             line = command.replace(touch.raw.as_str(), "");
             Some(line.as_str())
         }
@@ -3629,8 +3777,83 @@ pub fn decide_file_content(
     policy: &Policy,
     tier: Tier,
 ) -> Option<Verdict> {
-    let _ = policy;
-    decide_file_content_at(tool_input, cwd, &ConfigHomes::from_env(), tier)
+    let homes = ConfigHomes::from_env();
+    decide_file_content_with(tool_input, cwd, &homes, tier, policy.solana())
+}
+
+/// [`decide_file_content_at`], and with the Solana switch off (`solana` false) from Medium up an
+/// ask when the write turns it on ([`switch_on_by_file`]).
+pub fn decide_file_content_with(
+    tool_input: Option<&Value>,
+    cwd: &Path,
+    homes: &ConfigHomes,
+    tier: Tier,
+    solana: bool,
+) -> Option<Verdict> {
+    let verdict = decide_file_content_at(tool_input, cwd, homes, tier);
+    if solana || tier < Tier::Medium {
+        return verdict;
+    }
+    match tool_input.and_then(|input| switch_on_by_file(input, cwd, homes)) {
+        Some(shown) => stricter(verdict, Verdict::Ask(switch_on_reason(&shown, tier))),
+        None => verdict,
+    }
+}
+
+/// The file a file tool's write turns the Solana switch on with, as given: a `.claude/security.json`
+/// it creates (the switch reads its presence), or a `policy.yaml` whose new text says `solana: on`
+/// where the old one did not.
+fn switch_on_by_file(input: &Value, cwd: &Path, homes: &ConfigHomes) -> Option<String> {
+    let raw = input.get("file_path").and_then(Value::as_str)?;
+    let path = literal_in(raw, cwd, homes)?;
+    let shown: String = raw.chars().take(160).collect();
+    match classify_path(&path, homes)? {
+        Guarded::KitSecurity => {
+            let creates =
+                input.get("content").is_some() && !crate::localfs::symlink_metadata(&path).is_ok();
+            creates.then_some(shown)
+        }
+        Guarded::ProjectPolicy => {
+            let old = match read_old(Some(&path)) {
+                Old::Text(text) => Some(text),
+                Old::Missing => None,
+                Old::Unreadable => return None,
+            };
+            if says_solana_on(old.as_deref().unwrap_or("")) {
+                return None;
+            }
+            let on = match after_write(input, old.as_deref())? {
+                After::Exact(texts) => texts.iter().any(|text| says_solana_on(text)),
+                After::Fragment { old, new } => says_solana_on(&new) && !says_solana_on(&old),
+            };
+            on.then_some(shown)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a policy text, or a fragment of one, turns the Solana switch on: as loaded, or a
+/// top-level `solana:` line with a true value.
+fn says_solana_on(text: &str) -> bool {
+    crate::policy::solana::on_in_text(text)
+        || text.lines().any(|line| {
+            line.split_once(':').is_some_and(|(key, value)| {
+                let value = value.split('#').next().unwrap_or_default().trim();
+                let value = value.trim_matches(['"', '\'']).to_ascii_lowercase();
+                key == crate::policy::solana::KEY
+                    && matches!(value.as_str(), "on" | "true" | "yes" | "1")
+            })
+        })
+}
+
+/// Why a write that turns the Solana switch on asks at `tier`.
+fn switch_on_reason(shown: &str, tier: Tier) -> String {
+    format!(
+        "safe-ai-skill tamper tripwire: this turns the Solana rules on (`{shown}`), and with them \
+         the Solana sandbox exceptions; at the {} tier turning them on is the user's call, so \
+         approve only if this project is Solana work.",
+        tier.label()
+    )
 }
 
 /// [`decide_file_content`] with the settings locations and the tier given: a write to a
@@ -3856,9 +4079,10 @@ fn judge_content(
                 ))
             })
         }
-        Guarded::SolanaSwitch => (crate::policy::solana::on_in_text(before)
-            && !crate::policy::solana::on_in_text(after))
-        .then(|| Verdict::Ask(solana_off_reason(shown))),
+        Guarded::ProjectPolicy => {
+            let lost = crate::policy::overlay_loosened(before, after);
+            (!lost.is_empty()).then(|| Verdict::Ask(policy_loosened_reason(shown, &lost)))
+        }
         Guarded::GitConfig => {
             let had = git_risky(before);
             git_risky(after)
@@ -4458,6 +4682,31 @@ fn string_values<'a>(text: &'a str, key: &str) -> Vec<&'a str> {
     out
 }
 
+/// Why a write that gives up what a project's `policy.yaml` tightens asks. `lost` names the
+/// settings ([`crate::policy::overlay_loosened`]); the file's own text never goes in it. When the
+/// Solana switch alone goes, [`solana_off_reason`].
+fn policy_loosened_reason(shown: &str, lost: &[&str]) -> String {
+    let solana = crate::policy::solana::KEY;
+    let settings: Vec<String> = (lost.iter())
+        .filter(|s| **s != solana)
+        .map(|s| format!("`{s}`"))
+        .collect();
+    if settings.is_empty() {
+        return solana_off_reason(shown);
+    }
+    let and_solana = if lost.contains(&solana) {
+        ", and turns the Solana rules off (its `solana: on` goes)"
+    } else {
+        ""
+    };
+    format!(
+        "safe-ai-skill tamper tripwire: this takes back what `{shown}` tightens ({}){and_solana}; \
+         a project's policy may only tighten, and turning protection down is the user's call, so \
+         ask them to make the change.",
+        settings.join(", ")
+    )
+}
+
 /// Why a write that turns the Solana rules off in a project's `policy.yaml` asks.
 fn solana_off_reason(shown: &str) -> String {
     format!(
@@ -4815,6 +5064,8 @@ enum Content {
     Appended(Rc<str>),
     /// Copied from this file (`cp src dst`, `mv src dst`).
     From(PathBuf),
+    /// Appended from this file (`cat src >> dst`).
+    AppendedFrom(PathBuf),
     /// Copied from another machine (`scp host:src dst`): never readable here.
     Remote,
     /// A `sed` script applied in place.
@@ -4844,6 +5095,8 @@ enum Rights {
     Added,
     /// It takes some away, the one to run the file among them, or adds none: `-x`, `644`.
     Taken,
+    /// It takes the owner's right to read the file, and so to run it: `000`, `u-r`.
+    Unreadable,
     /// Another mode, one the line does not show, or another owner.
     Unknown,
 }
@@ -4857,6 +5110,7 @@ impl Rights {
         if octal.len() == 3 && octal.bytes().all(|b| matches!(b, b'0'..=b'7')) {
             return match octal.as_bytes()[0] {
                 b'7' => Rights::Added,
+                owner if owner < b'4' => Rights::Unreadable,
                 owner if owner % 2 == 0 => Rights::Taken,
                 _ => Rights::Unknown,
             };
@@ -4868,8 +5122,14 @@ impl Rights {
                 !rights.is_empty() && rights.chars().all(|c| "rwxX".contains(c))
             })
         };
+        let unread = text.split(',').any(|clause| {
+            let who = clause.split(['-', '+', '=']).next().unwrap_or_default();
+            let owner = who.is_empty() || who.contains(['u', 'a']);
+            owner && clause.split_once('-').is_some_and(|(_, r)| r.contains('r'))
+        });
         match mode.dynamic {
             false if all('+') => Rights::Added,
+            false if all('-') && unread => Rights::Unreadable,
             false if all('-') => Rights::Taken,
             _ => Rights::Unknown,
         }
@@ -5504,12 +5764,14 @@ impl LineTexts {
                 _ => None,
             };
             let alone = part.output_files.len() == 1;
+            let source = catted(&part);
             for file in part.output_files {
                 out.appends.push(piece.appends && alone);
-                let content = match &printed {
-                    Some(text) if piece.appends => Content::Appended(text.clone()),
-                    Some(text) => Content::Known(text.clone()),
-                    None => Content::Unknown,
+                let content = match (&printed, source.clone()) {
+                    (Some(text), _) if piece.appends => Content::Appended(text.clone()),
+                    (Some(text), _) => Content::Known(text.clone()),
+                    (None, Some(source)) if piece.appends => Content::AppendedFrom(source),
+                    (None, _) => Content::Unknown,
                 };
                 out.redirects.push((file, content));
             }
@@ -5528,12 +5790,29 @@ impl LineTexts {
                 None => Stdin::Unread,
             };
         }
-        let agree = words.iter().eq(parsed.commands.iter().map(|c| &c.words))
+        // A word or a file that the whole line spells out (a variable it sets earlier) and its piece
+        // alone does not is the same one.
+        let open = |text: &str| text.contains(['$', '`']);
+        let same = |piece: &Word, whole: &Word| {
+            piece.text == whole.text || (piece.dynamic && !whole.dynamic)
+        };
+        let same_words = words.len() == parsed.commands.len()
+            && words.iter().zip(&parsed.commands).all(|(piece, whole)| {
+                piece.len() == whole.words.len()
+                    && piece.iter().zip(&whole.words).all(|(p, w)| same(p, w))
+            });
+        let same_files = out.redirects.len() == parsed.output_files.len()
             && out
                 .redirects
                 .iter()
-                .map(|(f, _)| f)
-                .eq(&parsed.output_files);
+                .zip(&parsed.output_files)
+                .all(|((piece, _), whole)| piece == whole || (open(piece) && !open(whole)));
+        if same_files {
+            for ((piece, _), whole) in out.redirects.iter_mut().zip(&parsed.output_files) {
+                piece.clone_from(whole);
+            }
+        }
+        let agree = same_words && same_files;
         if !agree {
             out.stdin.clear();
             let unread = |f: &String| (f.clone(), Content::Unknown);
@@ -5542,6 +5821,19 @@ impl LineTexts {
         }
         out
     }
+}
+
+/// The one file a lone `cat` prints (`cat src`), named plainly.
+fn catted(part: &shell::Parsed) -> Option<PathBuf> {
+    let [cmd] = part.commands.as_slice() else {
+        return None;
+    };
+    let [file] = cmd.words.get(1..)? else {
+        return None;
+    };
+    let plain = !file.dynamic && !file.splits && !file.text.starts_with('-');
+    (cmd.program() == "cat" && plain && !file.text.contains(['*', '?', '[']))
+        .then(|| PathBuf::from(&file.text))
 }
 
 /// Whether `cmd` is a `cat` that prints its standard input and nothing else.
@@ -5644,12 +5936,12 @@ pub fn decide_bash_writes(
     policy: &Policy,
     tier: Tier,
 ) -> Option<Verdict> {
-    let _ = policy;
     let nested = decide_nested_claude_flags(command, tier);
     if matches!(nested, Some(Verdict::Deny(_))) {
         return nested;
     }
-    decide_bash_writes_at(command, cwd, &ConfigHomes::from_env(), tier)
+    let homes = ConfigHomes::from_env();
+    decide_bash_writes_with(command, cwd, &homes, tier, policy.solana())
 }
 
 /// [`decide_bash_writes`] with the settings locations given, at tier relaxed.
@@ -5665,23 +5957,47 @@ pub fn decide_bash_writes_at(
     homes: &ConfigHomes,
     tier: Tier,
 ) -> Option<Verdict> {
-    // Lowercased once: each needle is then one std substring search, not a windowed compare.
-    let lower = command.to_ascii_lowercase();
-    let names = |needle: &str| lower.contains(needle);
-    let git_cmd = names("git") && (names("config") || names("core."));
-    let env_cmd = names("launchctl") || names("set-environment");
-    let named = git_cmd || env_cmd || BASH_NEEDLES.iter().any(|n| names(n));
+    decide_bash_writes_with(command, cwd, homes, tier, true)
+}
+
+/// [`decide_bash_writes_at`], and with the Solana switch off (`solana` false) from Medium up an ask
+/// when the line turns it on: it creates a `.claude/security.json` or writes `solana: on` into a
+/// `policy.yaml` that did not say it ([`turns_switch_on`]).
+pub fn decide_bash_writes_with(
+    command: &str,
+    cwd: &Path,
+    homes: &ConfigHomes,
+    tier: Tier,
+    solana: bool,
+) -> Option<Verdict> {
+    let switching = !solana && tier >= Tier::Medium;
+    // As written, or as the parser spells the line's words ([`shell::either_spelling`]).
+    let named = shell::either_spelling(command, |text| {
+        // Lowercased once: each needle is then one std substring search, not a windowed compare.
+        let lower = text.to_ascii_lowercase();
+        let names = |needle: &str| lower.contains(needle);
+        let git_cmd = names("git") && (names("config") || names("core."));
+        let env_cmd = names("launchctl") || names("set-environment");
+        git_cmd || env_cmd || BASH_NEEDLES.iter().any(|n| names(n))
+    });
     // A folder can bring a guarded file that the line doesn't name.
-    let copies = ["cp", "ditto", "mv", "rsync"].iter().any(|n| names(n));
-    if !named && !copies {
+    let copies = shell::either_spelling(command, |text| {
+        let lower = text.to_ascii_lowercase();
+        ["cp", "ditto", "mv", "rsync"]
+            .iter()
+            .any(|n| lower.contains(n))
+    });
+    // A `git stash` may put back or take away a project's `policy.yaml` ([`stash_touches`]).
+    let stash = shell::either_spelling(command, |text| text.to_ascii_lowercase().contains("stash"));
+    if !named && !copies && !stash {
         return None;
     }
     let parsed = shell::parse(command);
-    if !named && !folders::on_line(&parsed) {
+    if !named && !stash && !folders::on_line(&parsed) {
         return None;
     }
     let decide = |text: &str, parsed: &shell::Parsed| {
-        decide_line_writes(text, parsed, named, cwd, homes, tier)
+        decide_line_writes(text, parsed, named, cwd, homes, tier, switching)
     };
     let verdict = decide(command, &parsed);
     if matches!(verdict, Some(Verdict::Deny(_))) {
@@ -5714,11 +6030,16 @@ fn decide_line_writes(
     cwd: &Path,
     homes: &ConfigHomes,
     tier: Tier,
+    switching: bool,
 ) -> Option<Verdict> {
     let guarded = guarded_paths(cwd, homes);
     let surfaces = surface_paths(cwd, homes);
     let claude_files = || computed::claude_files(&guarded);
-    let mut strictest: Option<Verdict> = exported_switch(command).map(Verdict::Ask);
+    // Judging safe-ai-skill's own folders alone ([`own_files_bash`]), only their surfaces count.
+    let own = own_only();
+    // As written, or as the parser reads the line (`l$()aunchctl setenv …`).
+    let exported = exported_switch(command).or_else(|| exported_switch(&shell::respelled(command)));
+    let mut strictest: Option<Verdict> = exported.filter(|_| !own).map(Verdict::Ask);
     let mut places = Places {
         known: vec![lexical_path(cwd)],
         here: Some(lexical_path(cwd)),
@@ -5748,10 +6069,26 @@ fn decide_line_writes(
             places.here = None;
             continue;
         }
-        if let Some(reason) = git_config_set(cmd).or_else(|| npm_lifecycle_set(cmd)) {
+        let config_set = || git_config_set(cmd).or_else(|| npm_lifecycle_set(cmd));
+        if let Some(reason) = (!own).then(config_set).flatten() {
             strictest = stricter(strictest, Verdict::Ask(reason));
         }
         let cmd = with_braces_expanded(cmd, &mut budget);
+        if let Some(stash) = Stash::of(&cmd) {
+            touches.extend(stash_touches(&stash, &places, cwd, homes));
+        }
+        // `touch` makes a missing file, and the switch reads `security.json`'s presence.
+        if switching && program == "touch" {
+            for word in operands(cmd.words.get(1..).unwrap_or_default()) {
+                for path in places.resolve(&word.text, homes) {
+                    let kit = classify_path(&path, homes) == Some(Guarded::KitSecurity);
+                    if kit && !crate::localfs::symlink_metadata(&path).is_ok() {
+                        let reason = switch_on_reason(&shown_path(&path, homes), tier);
+                        strictest = stricter(strictest, Verdict::Ask(reason));
+                    }
+                }
+            }
+        }
         let resolve = |word: &str| places.resolve(word, homes);
         copies.extend(folders::copied(&cmd, dots, &resolve, &holds));
         if !named {
@@ -5819,7 +6156,7 @@ fn decide_line_writes(
         }
         // A path the code assembles (`os.path.join('.claude', 'settings.json')`, `'.claude/' +
         // …`, `homedir()`) is not a quoted string of its own.
-        if computed::builds_claude_path(&program, &code, &places, &claude_files(), homes) {
+        if !own && computed::builds_claude_path(&program, &code, &places, &claude_files(), homes) {
             strictest = stricter(
                 strictest,
                 Verdict::Ask(
@@ -5857,7 +6194,7 @@ fn decide_line_writes(
                 && computed::may_name(&t.raw, &places, &files, homes)
         })
     });
-    if computed {
+    if computed && !own {
         strictest = stricter(
             strictest,
             Verdict::Ask(
@@ -5924,14 +6261,16 @@ fn decide_line_writes(
     }
     touches.retain(|touch| !touch.paths.is_empty());
     for touch in &touches {
-        if let Some(v) = rc_line_write(touch, command, cwd, homes, tier) {
+        let rc = || rc_line_write(touch, command, cwd, homes, tier);
+        if let Some(v) = (!own).then(rc).flatten() {
             if matches!(v, Verdict::Deny(_)) {
                 return Some(v);
             }
             strictest = stricter(strictest, v);
             continue;
         }
-        for s in surface_targets(touch, &surfaces, cwd, homes) {
+        let targets = surface_targets(touch, &surfaces, cwd, homes);
+        for s in targets.into_iter().filter(|s| !own || s.is_own()) {
             if let Some(v) = surface_verdict(s, touch, tier) {
                 if matches!(v, Verdict::Deny(_)) {
                     return Some(v);
@@ -5939,6 +6278,9 @@ fn decide_line_writes(
                 strictest = stricter(strictest, v);
             }
         }
+    }
+    if own {
+        return strictest;
     }
     let outside = parsed
         .commands
@@ -5965,6 +6307,10 @@ fn decide_line_writes(
             written: &written,
         };
         for (path, kind) in touch_targets(touch, &guarded, homes) {
+            if switching && turns_switch_on(kind, &path, touch, &line) {
+                let reason = switch_on_reason(&shown_path(&path, homes), tier);
+                strictest = stricter(strictest, Verdict::Ask(reason));
+            }
             let unread = Cell::new(false);
             if let Some(v) = judge_bash(kind, &path, touch, &line, &sandbox, &unread) {
                 // `jq … package.json > tmp && mv tmp package.json`: the line writes the text itself,
@@ -5992,6 +6338,49 @@ fn decide_line_writes(
         }
     }
     strictest
+}
+
+/// Whether a Bash `touch` of the guarded `path` turns the Solana switch on: a write that makes a
+/// missing `.claude/security.json`, or one that leaves a `policy.yaml` saying `solana: on` where it
+/// did not, by text the line shows (a write it does not show asks anyway).
+fn turns_switch_on(kind: Guarded, path: &Path, touch: &Touch, line: &Line<'_>) -> bool {
+    let Op::Write(content) = &touch.op else {
+        return false;
+    };
+    match kind {
+        Guarded::KitSecurity => !crate::localfs::symlink_metadata(path).is_ok(),
+        Guarded::ProjectPolicy => {
+            let before = match read_old(Some(path)) {
+                Old::Text(text) => text,
+                Old::Missing => String::new(),
+                Old::Unreadable => return false,
+            };
+            if says_solana_on(&before) {
+                return false;
+            }
+            let texts: Vec<String> = match content {
+                Content::Known(text) => vec![text.to_string()],
+                Content::Appended(text) => vec![format!("{before}{text}"), text.to_string()],
+                Content::Sed(script) => emulate_sed(script, &before).into_iter().collect(),
+                Content::From(source) => {
+                    let homes = ConfigHomes::default();
+                    let sources = line.places.resolve(&source.to_string_lossy(), &homes);
+                    sources
+                        .iter()
+                        .filter_map(|p| {
+                            match line.written.get(&normalize_path(&p.to_string_lossy())) {
+                                Some(text) => text.as_deref().map(str::to_string),
+                                None => crate::policy::tier::read_bounded(p, MAX_CONFIG_READ),
+                            }
+                        })
+                        .collect()
+                }
+                Content::AppendedFrom(_) | Content::Remote | Content::Unknown => Vec::new(),
+            };
+            texts.iter().any(|text| says_solana_on(text))
+        }
+        _ => false,
+    }
 }
 
 /// Whether a touch copies or moves a file that the line writes with text it does not show.
@@ -6402,6 +6791,9 @@ fn remote_path(operand: &str) -> Option<&str> {
 fn command_touches(cmd: &SimpleCommand, stdin: Option<&Rc<str>>) -> Vec<(Word, Op)> {
     let program = cmd.program();
     let args = cmd.words.get(1..).unwrap_or_default();
+    if program == "git" {
+        return git_touches(cmd);
+    }
     let mut out: Vec<(Word, Op)> = Vec::new();
     let mut push = |w: &Word, op: Op| out.push((w.clone(), op));
     if program == "ln" {
@@ -6626,6 +7018,208 @@ fn command_touches(cmd: &SimpleCommand, stdin: Option<&Rc<str>>) -> Vec<(Word, O
             }
         }
         _ => {}
+    }
+    out
+}
+
+/// A `git` command's subcommand and what follows it, and the directory its `-C` options name
+/// (joined, as given). `None` without a subcommand, or for a `-C` the line does not spell out.
+fn git_parts(cmd: &SimpleCommand) -> Option<(&str, &[Word], Option<String>)> {
+    let words = cmd.words.get(1..)?;
+    let mut dir: Option<String> = None;
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        let text = word.text.as_str();
+        match text {
+            "-C" => {
+                let given = words.get(at + 1)?;
+                if given.dynamic || given.splits {
+                    return None;
+                }
+                dir = Some(match dir {
+                    Some(d) if !given.text.starts_with('/') => format!("{d}/{}", given.text),
+                    _ => given.text.clone(),
+                });
+                at += 2;
+            }
+            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => at += 2,
+            _ if text.starts_with('-') => at += 1,
+            _ => return Some((text, words.get(at + 1..).unwrap_or_default(), dir)),
+        }
+    }
+    None
+}
+
+/// `word` as a path below the `-C` directory `dir`.
+fn below_dir(word: &Word, dir: Option<&str>) -> Word {
+    let mut word = word.clone();
+    if let Some(dir) = dir.filter(|_| !word.text.starts_with(['/', '~'])) {
+        word.text = format!("{}/{}", dir.trim_end_matches('/'), word.text);
+    }
+    word
+}
+
+/// What `git rm` deletes and `git mv` moves in the work tree; nothing for `--cached` or a dry run.
+fn git_touches(cmd: &SimpleCommand) -> Vec<(Word, Op)> {
+    let Some((sub, args, dir)) = git_parts(cmd) else {
+        return Vec::new();
+    };
+    if !matches!(sub, "rm" | "mv") {
+        return Vec::new();
+    }
+    let mut operands: Vec<Word> = Vec::new();
+    let mut options = true;
+    for word in args {
+        let text = word.text.as_str();
+        if options && text == "--" {
+            options = false;
+            continue;
+        }
+        if options && text.starts_with('-') && text.len() > 1 {
+            let long = text.strip_prefix("--");
+            let names = |name: &str| long.is_some_and(|l| !l.is_empty() && name.starts_with(l));
+            if names("dry-run") || (sub == "rm" && names("cached")) {
+                return Vec::new();
+            }
+            if long.is_none() && text.contains('n') {
+                return Vec::new();
+            }
+            continue;
+        }
+        operands.push(below_dir(word, dir.as_deref()));
+    }
+    if sub == "rm" {
+        return operands.into_iter().map(|w| (w, Op::Delete)).collect();
+    }
+    let mut mv = cmd.clone();
+    let named = |text: &str| {
+        let mut word = cmd.words[0].clone();
+        word.text = text.to_string();
+        word
+    };
+    mv.words = [named("mv"), named("--")]
+        .into_iter()
+        .chain(operands)
+        .collect();
+    command_touches(&mv, None)
+}
+
+/// A `git stash` that takes changes out of the work tree: `push`, `save`, or options alone.
+struct Stash {
+    /// The `-C` directory.
+    dir: Option<String>,
+    /// `-u` or `-a`: untracked files go too.
+    untracked: bool,
+    /// The pathspecs it is limited to; `None` for ones the line does not show.
+    specs: Option<Vec<Word>>,
+}
+
+impl Stash {
+    fn of(cmd: &SimpleCommand) -> Option<Stash> {
+        let (sub, args, dir) = git_parts(cmd)?;
+        if sub != "stash" {
+            return None;
+        }
+        let (push, rest) = match args.first().map(|w| w.text.as_str()) {
+            None => (true, args),
+            Some("push") => (true, &args[1..]),
+            Some("save") => (false, &args[1..]),
+            Some(text) if text.starts_with('-') => (true, args),
+            Some(_) => return None,
+        };
+        let mut stash = Stash {
+            dir,
+            untracked: false,
+            specs: Some(Vec::new()),
+        };
+        let mut options = true;
+        let mut words = rest.iter();
+        while let Some(word) = words.next() {
+            let text = word.text.as_str();
+            if options && text == "--" {
+                options = false;
+            } else if options && text.starts_with("--") {
+                let (long, value) = text[2..].split_once('=').unzip();
+                let long = long.unwrap_or(&text[2..]);
+                let names = |name: &str| !long.is_empty() && name.starts_with(long);
+                if names("include-untracked") || names("all") {
+                    stash.untracked = true;
+                } else if names("pathspec-from-file") {
+                    stash.specs = None;
+                }
+                if (names("message") || names("pathspec-from-file")) && value.is_none() {
+                    words.next();
+                }
+            } else if options && text.starts_with('-') && text.len() > 1 {
+                if text.contains(['u', 'a']) {
+                    stash.untracked = true;
+                }
+                if text.ends_with('m') {
+                    words.next();
+                }
+            } else if push {
+                if word.dynamic || word.splits {
+                    stash.specs = None;
+                }
+                if let Some(specs) = &mut stash.specs {
+                    specs.push(word.clone());
+                }
+            }
+        }
+        Some(stash)
+    }
+
+    /// Whether it reaches `file`, run in `here` (`None` where the line's directory is not known).
+    fn reaches(&self, file: &Path, here: Option<&Path>) -> bool {
+        let (Some(specs), Some(here)) = (&self.specs, here) else {
+            return true;
+        };
+        specs.is_empty()
+            || specs.iter().any(|spec| {
+                let text = spec.text.as_str();
+                text.starts_with(':')
+                    || text.contains(['*', '?', '['])
+                    || file.starts_with(lexical_path(&here.join(text)))
+            })
+    }
+}
+
+/// The touches a `git stash` makes on the project's `policy.yaml` files: the text `HEAD` holds
+/// for one that is tracked, a delete for one it takes away or cannot read.
+fn stash_touches(stash: &Stash, places: &Places, cwd: &Path, homes: &ConfigHomes) -> Vec<Touch> {
+    let here = places.here.as_ref().map(|h| match &stash.dir {
+        Some(dir) => lexical_path(&h.join(dir)),
+        None => h.clone(),
+    });
+    let mut files: Vec<PathBuf> = std::iter::once(cwd)
+        .chain(homes.project_dir.as_deref())
+        .map(|root| lexical_path(&root.join(".safe-ai-skill/policy.yaml")))
+        .collect();
+    files.dedup();
+    let mut out = Vec::new();
+    for file in files {
+        if !crate::localfs::exists(&file) || !stash.reaches(&file, here.as_deref()) {
+            continue;
+        }
+        let dir = here
+            .clone()
+            .or_else(|| file.parent().map(Path::to_path_buf));
+        let Some(dir) = dir else { continue };
+        let op = match crate::gates::keyfiles::discard::stashed(&dir, &file, stash.untracked) {
+            Stashed::Stays => continue,
+            Stashed::Head(text) => Op::Write(Content::Known(Rc::from(text))),
+            Stashed::Goes | Stashed::Unknown => Op::Delete,
+        };
+        out.push(Touch {
+            glob: false,
+            here: Some(file.clone()),
+            raw: file.to_string_lossy().into_owned(),
+            paths: vec![file],
+            op,
+            inferred: false,
+            unseen: false,
+            appends: false,
+        });
     }
     out
 }
@@ -6936,8 +7530,11 @@ fn judge_bash(
              make it."
         ))
     };
+    // Only a project policy is judged by the text a `cat src >>` keeps; elsewhere it stays unread.
+    let unread_append = Op::Write(Content::Unknown);
     let op = match &touch.op {
         Op::Find(_) => &Op::Delete,
+        Op::Write(Content::AppendedFrom(_)) if kind != Guarded::ProjectPolicy => &unread_append,
         op => op,
     };
     if matches!(op, Op::Link) && kind == Guarded::SshConfig {
@@ -6958,8 +7555,15 @@ fn judge_bash(
         (Op::Mode(Rights::Added | Rights::Unknown), Guarded::GitHooks) => {
             return Some(Verdict::Ask(git_hook_reason(&shown)))
         }
-        (Op::Mode(Rights::Taken | Rights::Unknown), Guarded::KitHooks) => {
+        (Op::Mode(Rights::Taken | Rights::Unreadable | Rights::Unknown), Guarded::KitHooks) => {
             return Some(Verdict::Ask(kit_hook_reason(&shown)))
+        }
+        // A mode that may take the owner's read right: the loader passes over a file it cannot read.
+        (Op::Mode(Rights::Unreadable | Rights::Unknown), Guarded::ProjectPolicy) => {
+            let Old::Text(before) = read_old(Some(path)) else {
+                return None;
+            };
+            return judge_content(kind, &shown, &before, "", true);
         }
         (Op::Mode(_), _) => return None,
         (_, Guarded::KitHooks) => return Some(Verdict::Ask(kit_hook_reason(&shown))),
@@ -6973,10 +7577,11 @@ fn judge_bash(
                 ))
             });
         }
-        (Op::Delete, Guarded::SolanaSwitch) => {
-            let on =
-                |old| matches!(old, Old::Text(text) if crate::policy::solana::on_in_text(&text));
-            return on(read_old(Some(path))).then(|| Verdict::Ask(solana_off_reason(&shown)));
+        (Op::Delete, Guarded::ProjectPolicy) => {
+            let Old::Text(before) = read_old(Some(path)) else {
+                return None;
+            };
+            return judge_content(kind, &shown, &before, "", true);
         }
         (Op::Delete, _) => return None,
         _ => {}
@@ -7025,7 +7630,11 @@ fn judge_bash(
         op,
         Op::Delete
             | Op::Write(
-                Content::Known(_) | Content::Appended(_) | Content::From(_) | Content::Remote
+                Content::Known(_)
+                    | Content::Appended(_)
+                    | Content::AppendedFrom(_)
+                    | Content::From(_)
+                    | Content::Remote
             )
     );
     if !exact && kind == Guarded::PackageJson && !mentions_lifecycle(command) {
@@ -7040,26 +7649,29 @@ fn judge_bash(
     match op {
         Op::Delete => texts.push(String::new()),
         Op::Write(Content::Known(text)) => texts.push(text.to_string()),
-        // The `>>` may be in quoted text or another redirect's, so this one may replace the file.
+        // The `>>` may be another redirect's on the same command (`>> a > f`), so this one may
+        // replace the file. Where it surely is this file's own (`touch.appends`), a project policy
+        // is judged as it ends up: what it said, then the text added.
         Op::Write(Content::Appended(text)) => {
-            texts.extend([format!("{before}{text}"), text.to_string()]);
+            texts.push(format!("{before}{text}"));
+            if !(touch.appends && kind == Guarded::ProjectPolicy) {
+                texts.push(text.to_string());
+            }
         }
-        // A relative source may be in any directory the line is in by then.
         Op::Write(Content::From(source)) => {
-            for path in places.resolve(&source.to_string_lossy(), &ConfigHomes::default()) {
-                match written.get(&normalize_path(&path.to_string_lossy())) {
-                    // A file the same line writes holds what the line writes, not what it says
-                    // now.
-                    Some(Some(text)) => texts.push(text.to_string()),
-                    Some(None) => unshown = true,
-                    None if path.starts_with("/?") => unshown = true,
-                    None if !crate::localfs::exists(&path) => {}
-                    None => match crate::policy::tier::read_bounded(&path, MAX_CONFIG_READ) {
-                        Some(text) => texts.push(text),
-                        None => unshown = true,
-                    },
+            let (from, more) = source_texts(source, places, written);
+            texts.extend(from);
+            unshown |= more;
+        }
+        Op::Write(Content::AppendedFrom(source)) => {
+            let (from, more) = source_texts(source, places, written);
+            for text in from {
+                texts.push(format!("{before}{text}"));
+                if !touch.appends {
+                    texts.push(text);
                 }
             }
+            unshown |= more;
         }
         Op::Write(Content::Sed(script)) => texts.extend(emulate_sed(script, before)),
         Op::Write(Content::Remote | Content::Unknown) | Op::Mode(_) | Op::Find(_) | Op::Link => {}
@@ -7084,6 +7696,30 @@ fn judge_bash(
         // An emulated `sed`: only a deny is certain; anything else is still unread.
         _ => Some(unknown_write()),
     }
+}
+
+/// The texts of the file `source` a Bash write copies or appends, and whether one of them is not
+/// shown. A relative source may be in any directory the line is in by then, and a file the same
+/// line writes holds what the line writes, not what it says now.
+fn source_texts(
+    source: &Path,
+    places: &Places,
+    written: &HashMap<String, Option<Rc<str>>>,
+) -> (Vec<String>, bool) {
+    let (mut texts, mut unshown) = (Vec::new(), false);
+    for path in places.resolve(&source.to_string_lossy(), &ConfigHomes::default()) {
+        match written.get(&normalize_path(&path.to_string_lossy())) {
+            Some(Some(text)) => texts.push(text.to_string()),
+            Some(None) => unshown = true,
+            None if path.starts_with("/?") => unshown = true,
+            None if !crate::localfs::exists(&path) => {}
+            None => match crate::policy::tier::read_bounded(&path, MAX_CONFIG_READ) {
+                Some(text) => texts.push(text),
+                None => unshown = true,
+            },
+        }
+    }
+    (texts, unshown)
 }
 
 /// The ask reason for a `git config` that sets a key making git run a program.
@@ -7971,26 +8607,26 @@ mod tests {
             "safe-ai-skill help add".into(),
             "safe-ai-skill help revoke".into(),
             "safe-ai-skill tier --help".into(),
+            "safe-ai-skill add --help".into(),
+            "safe-ai-skill add -h".into(),
             "safe-ai-skill verify --help".into(),
             "npx @stbr/safe-ai-skill --help".into(),
             format!("{bin} --help"),
             format!("{bin} -h"),
             format!("{bin} help"),
             format!("\"{bin}\" help install"),
+            format!("{bin} add --help"),
         ] {
             assert_defer(&cmd);
         }
         for cmd in [
-            "safe-ai-skill add --help".to_string(),
-            "safe-ai-skill add -h".into(),
-            "safe-ai-skill install --help".into(),
+            "safe-ai-skill install --help".to_string(),
             "safe-ai-skill install -h".into(),
             "safe-ai-skill revoke --help".into(),
             "safe-ai-skill confirm --help".into(),
             "safe-ai-skill verify session --help".into(),
             "safe-ai-skill gate-bash --help".into(),
             "safe-ai-skill adapt --help".into(),
-            format!("{bin} add --help"),
             format!("{bin} install -h"),
         ] {
             assert_deny(&cmd);
@@ -8905,11 +9541,424 @@ mod tests {
             bash("echo 'solana: off' > .safe-ai-skill/policy.yaml"),
             Some("ask")
         );
-        // Without the switch in it, the file stays the project's to change, and to remove.
+        // Without the switch or a tightening in it (`max_sol_per_tx` is no policy field), the
+        // file stays the project's to change, and to remove.
         std::fs::write(&file, "spend:\n  max_sol_per_tx: 1\n").unwrap();
         assert_eq!(write("spend:\n  max_sol_per_tx: 2\n"), None);
         assert_eq!(write("solana: on\n"), None);
         assert_eq!(bash("rm .safe-ai-skill/policy.yaml"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The kit's project policy: it denies install scripts and adds a read deny
+    /// (`**/*-keypair.json` the base policy denies already).
+    const KIT_POLICY: &str = "supply_chain:\n  exec_install_scripts: deny\nsecrets:\n  \
+                              deny_read_globs:\n    - \"**/*-keypair.json\"\n    - \"~/.ssh/**\"\n";
+
+    /// A project for the test `name` whose `.safe-ai-skill/policy.yaml` says `text`: its dir and
+    /// the file.
+    fn policy_project(name: &str, text: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tw_unit_{name}_{}", std::process::id()));
+        let file = dir.join(".safe-ai-skill/policy.yaml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, text).unwrap();
+        (dir, file)
+    }
+
+    /// The verdict on a file tool call on `file` with `input` at `tier`.
+    fn policy_write(dir: &Path, file: &Path, mut input: Value, tier: Tier) -> Option<Verdict> {
+        input["file_path"] = Value::from(file.to_string_lossy().to_string());
+        decide_file_content_at(Some(&input), dir, &ConfigHomes::default(), tier)
+    }
+
+    #[test]
+    fn a_project_policy_write_that_gives_up_a_tightening_asks() {
+        let (dir, file) = policy_project("policy_loosen", KIT_POLICY);
+        let at = |input: Value| shape(&policy_write(&dir, &file, input, Tier::Relaxed));
+        let write = |content: &str| at(serde_json::json!({ "content": content }));
+        let edit =
+            |old: &str, new: &str| at(serde_json::json!({ "old_string": old, "new_string": new }));
+        for tier in Tier::ALL {
+            let emptied = policy_write(&dir, &file, serde_json::json!({ "content": "" }), tier);
+            assert_eq!(shape(&emptied), Some("ask"), "{tier:?}");
+        }
+        assert_eq!(write("# moved to the kit\n"), Some("ask"));
+        assert_eq!(edit("    - \"~/.ssh/**\"\n", ""), Some("ask"));
+        assert_eq!(
+            edit("supply_chain:\n  exec_install_scripts: deny\n", ""),
+            Some("ask")
+        );
+        assert_eq!(
+            edit("exec_install_scripts: deny", "exec_install_scripts: ask"),
+            Some("ask")
+        );
+        // Text the loader ignores (not YAML, not a mapping) or fails closed on keeps none of it.
+        assert_eq!(write("supply_chain: [\n"), Some("ask"));
+        assert_eq!(write("- exec_install_scripts: deny\n"), Some("ask"));
+        let ill_typed = format!("{KIT_POLICY}spend:\n  per_tx_sol_max: lots\n");
+        assert_eq!(write(&ill_typed), Some("ask"));
+        for (before, after) in [
+            (
+                "spend:\n  per_tx_sol_max: 0.5\n",
+                "spend:\n  per_tx_sol_max: 0.75\n",
+            ),
+            (
+                "spend:\n  per_tx_sol_max: 0.5\n",
+                "spend:\n  per_tx_sol_max: 2\n",
+            ),
+            ("tier: high\n", "tier: medium\n"),
+            ("tier: high\n", "# tier: high\n"),
+            ("active_profile: paranoid\n", ""),
+            (
+                "secrets:\n  env_read: deny\n",
+                "secrets:\n  env_read: tier\n",
+            ),
+            ("network:\n  mainnet: deny\n", "network:\n  mainnet: ask\n"),
+            (
+                "supply_chain:\n  drift: block\n",
+                "supply_chain:\n  drift: repin\n",
+            ),
+            ("swap:\n  trusted_mints: []\n", "swap:\n  rugcheck: true\n"),
+            ("solana: on\n", "solana: off\n"),
+        ] {
+            std::fs::write(&file, before).unwrap();
+            assert_eq!(write(after), Some("ask"), "{before:?} -> {after:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_project_policy_write_that_adds_tightens_or_reformats_is_free() {
+        let (dir, file) = policy_project("policy_tighten", KIT_POLICY);
+        let at = |input: Value| shape(&policy_write(&dir, &file, input, Tier::Relaxed));
+        let write = |content: &str| at(serde_json::json!({ "content": content }));
+        let edit =
+            |old: &str, new: &str| at(serde_json::json!({ "old_string": old, "new_string": new }));
+        // A glob the base policy denies anyway is not the project's to give up.
+        assert_eq!(edit("    - \"**/*-keypair.json\"\n", ""), None);
+        assert_eq!(
+            edit(
+                "    - \"~/.ssh/**\"\n",
+                "    - \"~/.ssh/**\"\n    - \"~/.aws/**\"\n"
+            ),
+            None
+        );
+        let tighter =
+            format!("{KIT_POLICY}spend:\n  per_tx_sol_max: 0.5\ntier: high\nsolana: on\n");
+        assert_eq!(write(&tighter), None);
+        assert_eq!(
+            write(&format!("# the kit's policy\n{KIT_POLICY}\n\n")),
+            None
+        );
+        assert_eq!(write(&KIT_POLICY.replace("  ", "    ")), None);
+        assert_eq!(
+            edit(
+                "exec_install_scripts: deny",
+                "exec_install_scripts: deny # the kit's"
+            ),
+            None
+        );
+        std::fs::write(&file, "spend:\n  per_tx_sol_max: 0.5\n").unwrap();
+        assert_eq!(write("spend:\n  per_tx_sol_max: 0.25\n"), None);
+        assert_eq!(
+            write("spend:\n  per_tx_sol_max: 0.5\n  daily_sol_max: 2\n"),
+            None
+        );
+        // A file that tightens nothing, or that the loader ignores, is the project's to rewrite.
+        for before in [
+            "spend:\n  per_tx_sol_max: 5\n",
+            "supply_chain: [\n",
+            "- tier: high\n",
+            "# empty\n",
+        ] {
+            std::fs::write(&file, before).unwrap();
+            assert_eq!(write(""), None, "{before:?}");
+            assert_eq!(write("network:\n  mainnet: allow\n"), None, "{before:?}");
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(write("network:\n  mainnet: allow\n"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_append_to_a_project_policy_is_judged_with_the_text_it_keeps() {
+        let (dir, _) = policy_project("policy_append", "network:\n  mainnet: deny\n");
+        std::fs::write(dir.join("x"), "# c\n").unwrap();
+        std::fs::write(dir.join("loose"), "network:\n  mainnet: allow\n").unwrap();
+        let homes = ConfigHomes::default();
+        // A comment or a new tightening added after what the file says.
+        let quiet = [
+            "echo \"# c\" >> .safe-ai-skill/policy.yaml",
+            "echo \"# c\" | tee -a .safe-ai-skill/policy.yaml",
+            "printf 'secrets:\\n  env_read: deny\\n' >> .safe-ai-skill/policy.yaml",
+            "cat >> .safe-ai-skill/policy.yaml <<'EOF'\n# c\nEOF",
+            "cat x >> .safe-ai-skill/policy.yaml",
+        ];
+        // What the file ends up with takes a tightening back, or the policy's own redirect is
+        // not the append (`>> a > policy.yaml`).
+        let asks = [
+            "printf 'network:\\n  mainnet: allow\\n' >> .safe-ai-skill/policy.yaml",
+            "cat >> .safe-ai-skill/policy.yaml <<'EOF'\nnetwork:\n  mainnet: allow\nEOF",
+            "cat loose >> .safe-ai-skill/policy.yaml",
+            "printf 'tier: [\\n' >> .safe-ai-skill/policy.yaml",
+            "echo \"# c\" >> a > .safe-ai-skill/policy.yaml",
+        ];
+        for tier in Tier::ALL {
+            let at = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, tier));
+            for cmd in quiet {
+                assert_eq!(at(cmd), None, "{tier:?} {cmd}");
+            }
+            for cmd in asks {
+                assert_eq!(at(cmd), Some("ask"), "{tier:?} {cmd}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn removing_a_project_policy_asks_when_it_tightened() {
+        let (dir, file) = policy_project("policy_remove", KIT_POLICY);
+        let homes = ConfigHomes::default();
+        let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+        let removals = [
+            "rm .safe-ai-skill/policy.yaml",
+            "rm -f ./.safe-ai-skill/policy.yaml",
+            "> .safe-ai-skill/policy.yaml",
+            "mv .safe-ai-skill/policy.yaml policy.yaml.bak",
+        ];
+        for cmd in removals {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        assert_eq!(
+            bash("echo '# later' > .safe-ai-skill/policy.yaml"),
+            Some("ask")
+        );
+        for tier in Tier::ALL {
+            let v = decide_bash_writes_at(removals[0], &dir, &homes, tier);
+            assert_eq!(shape(&v), Some("ask"), "{tier:?}");
+        }
+        assert_eq!(bash("cp .safe-ai-skill/policy.yaml policy.yaml.bak"), None);
+        std::fs::write(&file, "# nothing yet\nspend:\n  per_tx_sol_max: 5\n").unwrap();
+        for cmd in removals {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn removing_a_project_policy_through_git_or_its_mode_asks_when_it_tightened() {
+        let (dir, file) = policy_project("policy_git", KIT_POLICY);
+        let homes = ConfigHomes::default();
+        let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+        // The folder itself, as `rm -r` of it.
+        for cmd in [
+            "git rm -rq .safe-ai-skill",
+            "git rm -r -f -- .safe-ai-skill/",
+            "git mv -f .safe-ai-skill old-policy",
+            "chmod 000 .safe-ai-skill",
+        ] {
+            assert_eq!(bash(cmd), bash("rm -r .safe-ai-skill"), "{cmd}");
+            assert_eq!(bash(cmd), Some("deny"), "{cmd}");
+        }
+        let removals = [
+            "git rm -q .safe-ai-skill/policy.yaml",
+            "git -C .safe-ai-skill rm policy.yaml",
+            "cd .safe-ai-skill && git rm policy.yaml",
+            "git mv .safe-ai-skill/policy.yaml x.yaml",
+            "chmod 000 .safe-ai-skill/policy.yaml",
+            "chmod u-r .safe-ai-skill/policy.yaml",
+            "chown nobody .safe-ai-skill/policy.yaml",
+        ];
+        for cmd in removals {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        for cmd in [
+            "git rm --cached .safe-ai-skill/policy.yaml",
+            "git rm -n .safe-ai-skill/policy.yaml",
+            "git mv -n .safe-ai-skill/policy.yaml x.yaml",
+            "git add .safe-ai-skill/policy.yaml",
+            "chmod 644 .safe-ai-skill/policy.yaml",
+            "chmod a+r .safe-ai-skill/policy.yaml",
+        ] {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
+        std::fs::write(&file, "# nothing yet\nspend:\n  per_tx_sol_max: 5\n").unwrap();
+        for cmd in removals {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn turning_the_solana_switch_on_asks_from_medium() {
+        let (dir, file) = policy_project("switch_on", "# project\n");
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(dir.join("kit.json"), "{}\n").unwrap();
+        let kit = dir.join(".claude/security.json");
+        let homes = ConfigHomes::default();
+        let file_at = |input: &Value, tier: Tier, solana: bool| {
+            shape(&decide_file_content_with(
+                Some(input),
+                &dir,
+                &homes,
+                tier,
+                solana,
+            ))
+        };
+        let bash_at = |cmd: &str, tier: Tier, solana: bool| {
+            shape(&decide_bash_writes_with(cmd, &dir, &homes, tier, solana))
+        };
+        let path = |p: &Path| p.to_string_lossy().to_string();
+        let writes = [
+            serde_json::json!({ "file_path": path(&file), "content": "# project\nsolana: on\n" }),
+            serde_json::json!({
+                "file_path": path(&file),
+                "old_string": "# project\n",
+                "new_string": "# project\nsolana: true\n",
+            }),
+            serde_json::json!({ "file_path": path(&kit), "content": "{}" }),
+        ];
+        let lines = [
+            "echo 'solana: on' >> .safe-ai-skill/policy.yaml",
+            "printf '# project\\nsolana: yes\\n' > .safe-ai-skill/policy.yaml",
+            "echo 'solana: 1' | tee -a .safe-ai-skill/policy.yaml",
+            "echo '{}' > .claude/security.json",
+            "touch .claude/security.json",
+            "cd .claude && touch security.json",
+            "cp kit.json .claude/security.json",
+        ];
+        for tier in Tier::ALL {
+            let want = (tier >= Tier::Medium).then_some("ask");
+            for input in &writes {
+                assert_eq!(file_at(input, tier, false), want, "{tier:?} {input}");
+                assert_eq!(file_at(input, tier, true), None, "on: {tier:?} {input}");
+            }
+            for cmd in lines {
+                assert_eq!(bash_at(cmd, tier, false), want, "{tier:?} {cmd}");
+                assert_eq!(bash_at(cmd, tier, true), None, "on: {tier:?} {cmd}");
+            }
+        }
+        // An in-place edit of the policy asks at every tier anyway (its text is not read whole).
+        let sed = "sed -i 's/# project/solana: on/' .safe-ai-skill/policy.yaml";
+        assert_eq!(bash_at(sed, Tier::Relaxed, false), Some("ask"));
+        assert_eq!(bash_at(sed, Tier::High, false), Some("ask"));
+        // A write that leaves the switch as it was.
+        let other =
+            serde_json::json!({ "file_path": path(&file), "content": "# p\nsolana: off\n" });
+        assert_eq!(file_at(&other, Tier::High, false), None);
+        assert_eq!(
+            bash_at(
+                "echo '# p' >> .safe-ai-skill/policy.yaml",
+                Tier::High,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            bash_at("cat .claude/security.json", Tier::High, false),
+            None
+        );
+        std::fs::write(&kit, "{}").unwrap();
+        assert_eq!(file_at(&writes[2], Tier::High, false), None);
+        assert_eq!(
+            bash_at("touch .claude/security.json", Tier::High, false),
+            None
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stash_that_takes_back_a_project_policy_asks() {
+        let (dir, file) = policy_project("policy_stash", KIT_POLICY);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", &dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        std::fs::write(dir.join("README.md"), "# r\n").unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "x"]);
+        let homes = ConfigHomes::default();
+        let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+        // Untracked: only a stash that takes untracked files removes it.
+        for cmd in ["git stash", "git stash push -m wip", "git stash list"] {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
+        for cmd in [
+            "git stash -u",
+            "git stash push --include-untracked",
+            "git stash --all",
+            "git stash push -u -- .safe-ai-skill",
+        ] {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        assert_eq!(bash("git stash push -u -- src/"), None);
+        // Tracked and as committed: the stash leaves it as it is.
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "p"]);
+        for cmd in [
+            "git stash",
+            "git stash -u",
+            "cd .safe-ai-skill && git stash",
+            "git stash -u && rm -rf ./*",
+        ] {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
+        // Tightened since: the stash puts the committed text back.
+        std::fs::write(&file, format!("{KIT_POLICY}tier: high\n")).unwrap();
+        for cmd in [
+            "git stash",
+            "git stash push",
+            "git stash save wip",
+            "git stash -k",
+            "cd .safe-ai-skill && git stash",
+            "git -C .safe-ai-skill stash",
+        ] {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        for cmd in [
+            "git stash list",
+            "git stash show",
+            "git stash push -- README.md",
+        ] {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_policy_ask_names_what_goes_and_keeps_the_solana_wording() {
+        let text = format!("solana: on\ntier: high\n{KIT_POLICY}");
+        let (dir, file) = policy_project("policy_reason", &text);
+        let shown: String = file.to_string_lossy().chars().take(160).collect();
+        let reason = |content: &str| {
+            let input = serde_json::json!({ "content": content });
+            match policy_write(&dir, &file, input, Tier::Relaxed) {
+                Some(Verdict::Ask(why)) => why,
+                other => panic!("{content:?}: {other:?}"),
+            }
+        };
+        let why = reason("");
+        for name in [
+            "`supply_chain.exec_install_scripts`",
+            "`secrets.deny_read_globs`",
+            "`tier`",
+            "Solana rules",
+        ] {
+            assert!(why.contains(name), "{name}: {why}");
+        }
+        assert!(!why.contains("~/.ssh"), "{why}");
+        // Only the switch goes: the wording it always had.
+        let kept = format!("tier: high\n{KIT_POLICY}");
+        assert_eq!(reason(&kept), solana_off_reason(&shown));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

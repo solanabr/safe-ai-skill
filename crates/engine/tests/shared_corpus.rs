@@ -714,6 +714,14 @@ fn validate(rows: &[Row]) -> Vec<String> {
         if e.updated_input && e.plugin.iter().any(|c| *c != '-') {
             errors.push(format!("{at}: updated_input rows carry no decision"));
         }
+        let interim_off = (e.interim.as_ref())
+            .and_then(|i| i.plugin)
+            .is_some_and(|p| p[0] != '-');
+        if hooks_off(row, 0) && (e.plugin[0] != '-' || interim_off) {
+            errors.push(format!(
+                "{at}: at Off, with nothing raising the tier, the hooks answer nothing (plugin `-`)"
+            ));
+        }
     }
     if rows.len() < MIN_ROWS {
         errors.push(format!(
@@ -1190,6 +1198,31 @@ fn built_with(feature: &str) -> bool {
     KNOWN_FEATURES.contains(&feature)
 }
 
+/// Whether the hooks are off for `row` at column `tier`: the user's selection there is Off and
+/// nothing the row sets raises it (its kit hint, its repo policy's `tier`, `SAFE_AI_SKILL_TIER` or
+/// `SAFE_AI_SKILL_PROFILE`). They then answer nothing, not even an `updatedInput`.
+fn hooks_off(row: &Row, tier: usize) -> bool {
+    let selected = match row.ctx.user_tier {
+        UserTier::Column => TIERS[tier],
+        UserTier::Fixed(t) => t,
+        UserTier::Default => Tier::Relaxed,
+    };
+    let policy = row.ctx.repo_policy.get("tier").and_then(Value::as_str);
+    let env = row
+        .env
+        .iter()
+        .filter(|(k, _)| k == "SAFE_AI_SKILL_TIER" || k == "SAFE_AI_SKILL_PROFILE")
+        .map(|(_, v)| v.as_str());
+    let hints = policy.into_iter().chain(env).filter_map(Tier::parse);
+    selected == Tier::Off
+        && row
+            .ctx
+            .repo_tier
+            .into_iter()
+            .chain(hints)
+            .all(|t| t == Tier::Off)
+}
+
 /// The plugin verdict this build must give: the interim one while the row says the shipped
 /// engine differs from the end state (unless the named feature is built), else the end state.
 fn expected_at(row: &Row, tier: usize) -> char {
@@ -1262,7 +1295,10 @@ fn shared_corpus_plugin_column() {
                         "RED {:<12} {:<8} want {want} got {}",
                         row.id, word, out.verdict
                     ));
-                } else if row.expect.updated_input && !out.updated_input {
+                } else if row.expect.updated_input
+                    && !out.updated_input
+                    && !hooks_off(row, cell.tier)
+                {
                     entry.1 += 1;
                     red.push(format!(
                         "RED {:<12} {:<8} want updatedInput, none emitted",

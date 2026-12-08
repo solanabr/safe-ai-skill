@@ -1,0 +1,159 @@
+//! What safe-ai-skill guards of its own files, the one protection tier Off keeps.
+//!
+//! At Off every hook is quiet (`hook` in `main.rs`) but this: the agent may not read or write
+//! safe-ai-skill's data dir (its state key, grants, pins, `tier.json`, the spend ledger) or the
+//! installed plugin's files (its folder under `~/.claude/plugins`, its cache and marketplace
+//! copies, `installed_plugins.json` while it names safe-ai-skill, the shim, binary, `hooks.json`
+//! and policy in them), through the file tools and Bash: reads, writes, deletes, moves and
+//! `chmod`, also through an MCP tool's path arguments or the code it runs, and under Codex and
+//! opencode their own hook config, plugin file and engine. Without it an agent at Off could read
+//! the state key and sign grants, pins or a tier that outlast Off, or that apply at once in
+//! another project at a higher tier.
+//!
+//! The surfaces are the ones every tier uses, nothing copied: the tamper tripwire's protected state
+//! and its plugin folders ([`tamper::own_files_bash`], [`tamper::own_files_write`]), the read
+//! gate's state key ([`read::decide_own`], [`read::own_path`]), `gate-mcp`'s path arguments and
+//! executor code ([`read::mcp_paths`], [`mcpexec::code_parts`]), and the adapters' targets narrowed
+//! to safe-ai-skill's own ([`CodexTargets::own`], `adapt_opencode::Targets::own`). Above Off their
+//! verdicts are part of those gates, and [`mcp`] runs in `gate-mcp` at every tier.
+
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::adapt::{self, CodexTargets};
+use crate::gates::read::{self, ReadVerdict};
+use crate::gates::{mcpexec, tamper};
+use crate::io::Decision;
+use crate::policy::Policy;
+
+/// How every refusal of this module starts.
+pub const PREFIX: &str = "safe-ai-skill protects its own files, at tier off too:";
+
+/// The verdict on a Bash `command` run in `cwd`; under Codex also its hook config and engines
+/// ([`CodexTargets::own`]).
+pub fn bash(command: &str, cwd: &Path) -> Decision {
+    let decision = tamper::own_files_bash(command, cwd);
+    if !matches!(decision, Decision::Defer) || !adapt::is_codex() {
+        return told(decision);
+    }
+    let targets = CodexTargets::from_env().own();
+    match adapt::bash_reason(command, cwd, &targets) {
+        Some(reason) => told(Decision::Deny { reason }),
+        None => Decision::Defer,
+    }
+}
+
+/// The verdict on a `Write|Edit|MultiEdit|NotebookEdit` call, or (`tool` `apply_patch`, Codex) on
+/// every file of its patch.
+pub fn write(tool: &str, input: Option<&Value>, cwd: &Path) -> Decision {
+    let field = |k: &str| input.and_then(|i| i.get(k)).and_then(Value::as_str);
+    let targets: Vec<String> = match tool {
+        "apply_patch" => field("command").map(crate::adapt::patch_paths),
+        _ => Some(
+            ["file_path", "notebook_path"]
+                .iter()
+                .filter_map(|k| field(k))
+                .map(str::to_string)
+                .collect(),
+        ),
+    }
+    .unwrap_or_default();
+    let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+    let decision = tamper::own_files_write(&targets, cwd);
+    if !matches!(decision, Decision::Defer) || !adapt::is_codex() {
+        return told(decision);
+    }
+    let codex = CodexTargets::from_env().own();
+    match (targets.iter()).find_map(|t| adapt::patch_target_reason(t, cwd, &codex)) {
+        Some(reason) => told(Decision::Deny { reason }),
+        None => Decision::Defer,
+    }
+}
+
+/// The verdict on an MCP call of `tool`: a path argument as `gate-mcp` reads it that names the
+/// state key or a directory holding a data dir ([`read::own_path`]), or protected state or the
+/// plugin's folders, for any use ([`tamper::own_files_write`]), as in Bash; and the code an
+/// executor runs: shell code as [`bash`], the string literals of other code as paths.
+pub fn mcp(tool: &str, input: Option<&Value>, cwd: &Path, policy: &Policy) -> Decision {
+    let (paths, complete) = read::mcp_paths(tool, input, cwd, policy);
+    let code = input.filter(|_| !mcpexec::only_reads_code(tool));
+    let (shell, literals, code_complete) =
+        code.map_or((Vec::new(), Vec::new(), true), |v| mcpexec::code_parts(v));
+    for path in paths.iter().map(String::as_str).chain(literals) {
+        let read = read::own_path(path, cwd, true);
+        let decision = match read {
+            Decision::Defer => tamper::own_files_write(&[path], cwd),
+            read => read,
+        };
+        if !matches!(decision, Decision::Defer) {
+            return told(decision);
+        }
+    }
+    for command in shell {
+        let decision = bash(command, cwd);
+        if !matches!(decision, Decision::Defer) {
+            return decision;
+        }
+    }
+    match complete && code_complete {
+        true => Decision::Defer,
+        false => Decision::Ask {
+            reason: refusal(
+                "this MCP call has too many or too deeply nested arguments to check for \
+                 safe-ai-skill's own files; review it yourself",
+            ),
+        },
+    }
+}
+
+/// The verdict on a `Read|Grep|Glob` call: a deny, or a Grep rewritten to leave the state key out.
+pub fn read(tool: &str, input: Option<&Value>, cwd: &Path) -> ReadVerdict {
+    match read::decide_own(tool, input, cwd) {
+        ReadVerdict::Decide(decision) => ReadVerdict::Decide(told(decision)),
+        rewrite => rewrite,
+    }
+}
+
+/// `reason` said plainly as safe-ai-skill guarding its own files ([`PREFIX`]).
+pub fn refusal(reason: &str) -> String {
+    let what = ["safe-ai-skill tamper tripwire: ", "safe-ai-skill: "]
+        .iter()
+        .find_map(|lead| reason.strip_prefix(lead))
+        .unwrap_or(reason);
+    format!("{PREFIX} {what}")
+}
+
+/// `decision` with its reason said as [`refusal`].
+fn told(decision: Decision) -> Decision {
+    match decision {
+        Decision::Deny { reason } => Decision::Deny {
+            reason: refusal(&reason),
+        },
+        Decision::Ask { reason } => Decision::Ask {
+            reason: refusal(&reason),
+        },
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_says_whose_files_these_are() {
+        let tripwire = Decision::Deny {
+            reason: "safe-ai-skill tamper tripwire: `x` is the installed safe-ai-skill plugin."
+                .into(),
+        };
+        let Decision::Deny { reason } = told(tripwire) else {
+            panic!("a deny stays a deny");
+        };
+        assert_eq!(
+            reason,
+            format!("{PREFIX} `x` is the installed safe-ai-skill plugin.")
+        );
+        assert_eq!(told(Decision::Defer), Decision::Defer);
+    }
+}

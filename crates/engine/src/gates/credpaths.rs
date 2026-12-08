@@ -923,6 +923,12 @@ pub fn grep_root(target: &Path, real: &Path, homes: &[String]) -> Option<Verdict
     if denied {
         return Some(hard_deny("search inside a credential store"));
     }
+    grep_in_data_dir(target, real, homes)
+}
+
+/// The deny for a directory Grep rooted inside a safe-ai-skill data dir, at `target` (as given) or
+/// `real` (canonical): it would read the state key.
+pub fn grep_in_data_dir(target: &Path, real: &Path, homes: &[String]) -> Option<Verdict> {
     let in_data = [target, real].iter().any(|p| {
         secretpath::data_dir_reach(&p.to_string_lossy(), homes)
             == Some(secretpath::DataDirReach::Inside)
@@ -996,7 +1002,7 @@ pub fn lists_available() -> bool {
 /// The exclusion globs for the state key of every data dir a Grep over `dir` reaches
 /// ([`secretpath::data_dir_reach`]): `**/safe-ai-skill-*/key`, and `$CLAUDE_PLUGIN_DATA`'s
 /// own directory name when it is another one.
-fn data_key_globs() -> Vec<String> {
+pub(crate) fn data_key_globs() -> Vec<String> {
     let mut out = vec!["**/safe-ai-skill-*/key".to_string()];
     let custom = std::env::var("CLAUDE_PLUGIN_DATA").ok().and_then(|d| {
         Path::new(d.trim_end_matches(['/', '\\']))

@@ -12,9 +12,11 @@ use common::{BashWorld, Tier};
 const TO: &str = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
 
 /// Judges each command at Relaxed, with `TO` for an address.
+/// Judges each command at Relaxed, with `TO` for an address. Where an ask is wanted, a SOL
+/// transfer on mainnet that the line plainly runs is refused instead.
 fn expect(tag: &str, want: &str, commands: &[&str]) {
     let commands: Vec<String> = commands.iter().map(|c| c.replace("TO", TO)).collect();
-    BashWorld::new(tag).expect(Tier::Relaxed, want, &commands);
+    BashWorld::new(tag).expect_or_sol(Tier::Relaxed, want, &commands);
 }
 
 #[test]

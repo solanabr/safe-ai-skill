@@ -12,14 +12,17 @@
 //!
 //! - **Class U** (the shared list's `irreversible net` rows, [`lists::irreversible`]): denied
 //!   with the command echoed on mainnet and any cluster not positively identified (Unknown), a
-//!   hard-guard ask on identified localnet/devnet/testnet; at every tier, never granted.
+//!   hard-guard ask on identified localnet/devnet/testnet below High and a deny there at High;
+//!   never granted.
 //! - **Class C** (transfers, deploys, authority changes, withdraws): on mainnet
 //!   or Unknown an ask below High (a grantable one unless it is an authority change, an
-//!   account close or an unbudgetable amount) and a deny at High. `Allow` comes only from a
-//!   within-cap SOL transfer on a positively identified devnet/testnet/localnet, and only when
-//!   every command is a direct solana-family command; deploys there get no opinion. An
-//!   `spl-token transfer` amount is in tokens: never budgeted or granted as SOL, no
-//!   opinion on identified devnet/testnet/localnet, a hard-guard ask anywhere else.
+//!   account close or an unbudgetable amount) and a deny at High; a SOL transfer there is a deny
+//!   at [`MAINNET_SOL_TRANSFER_REFUSED_AT`]. `Allow` comes only from a within-cap SOL transfer
+//!   on a positively identified devnet/testnet/localnet below High, and only when every command
+//!   is a direct solana-family command; deploys there get no opinion below High. At High every
+//!   such write on a test cluster asks. An `spl-token transfer` amount is in tokens: never
+//!   budgeted or granted as SOL, no opinion on identified devnet/testnet/localnet below High, a
+//!   hard-guard ask anywhere else.
 //! - A command naming a solana-family program that cannot be parsed, runs code the command
 //!   line does not spell out, or runs an expansion as its program asks as a hard guard, and
 //!   is denied at High.
@@ -331,6 +334,7 @@ pub(crate) fn xargs_placeholders(command: &str) -> Vec<String> {
 pub fn indirection_prefilter(
     command: &str,
     cwd: &Path,
+    dir: &crate::datadir::DataDir,
     policy: &Policy,
 ) -> Option<(Decision, GateMeta)> {
     // The parse is fast; a substring pre-check would miss `$(echo sol)ana`.
@@ -338,7 +342,7 @@ pub fn indirection_prefilter(
     if !is_routed(&parsed) {
         return None;
     }
-    let ctx = Context::build_gated(command, cwd, None, policy.solana());
+    let ctx = Context::build_gated(command, cwd, Some(dir), policy.solana());
     routed_decision(command, &parsed, &ctx, policy)
 }
 
@@ -388,9 +392,10 @@ pub fn with_indirection_prefilter(
     meta: GateMeta,
     command: &str,
     cwd: &Path,
+    dir: &crate::datadir::DataDir,
     policy: &Policy,
 ) -> (Decision, GateMeta) {
-    match indirection_prefilter(command, cwd, policy) {
+    match indirection_prefilter(command, cwd, dir, policy) {
         Some((routed, routed_meta)) => {
             if severity(&routed) > severity(&decision) {
                 (routed, routed_meta)
@@ -633,7 +638,7 @@ fn family_decision(
         false => settled_network(cmd, &argv, &cluster, ctx, parsed),
     };
     if let Some(row) = irreversible.filter(|_| !closes_only_buffers(&program, &argv)) {
-        let (decision, meta) = class_u(&row, &cluster, command, ctx);
+        let (decision, meta) = class_u(&row, &cluster, command, ctx, tier);
         if tier <= Tier::Relaxed && made_again_for_free(&row, &argv, settled) {
             // No allow in the same line vouches for it.
             *unvetted = true;
@@ -667,7 +672,7 @@ fn family_decision(
         } else {
             is_test_cluster(settled)
                 && (hands_over_or_cleans_up(&program, &argv, &meta)
-                    || sets_existing_signer(&program, &argv, ctx, parsed))
+                    || switches_signer(&program, &argv, ctx, parsed))
         };
     let decision = if free {
         // No allow in the same line vouches for it.
@@ -704,6 +709,8 @@ fn family_decision(
         return unreadable_at((decision, meta), tier);
     }
     let decision = class_c_at(decision, &meta, &cluster, command, ctx, tier);
+    let refused = refuses_sol_transfer(&program, &argv, &cluster, tier);
+    let decision = test_cluster_write_at(decision, &program, &argv, &meta, &cluster, ctx, tier);
     let decision = match decision {
         // A headless run cannot say which cluster it meant: naming a test one is the way out.
         Decision::Ask { reason }
@@ -723,6 +730,8 @@ fn family_decision(
     // An escape covers only SOL the spend caps can check.
     let moved = sol_move(&program, &argv, &meta);
     let class = match class {
+        // No escape lifts a refused SOL transfer.
+        _ if refused => Headless::Hard,
         Headless::May(Unattended::Confirm(_)) | Headless::OnlyAs(Unattended::Confirm(_), _)
             if policy.runtime.headless
                 && !spend::escape_fits_caps(moved, &ctx.plugin_data, policy) =>
@@ -731,7 +740,14 @@ fn family_decision(
         }
         class => class,
     };
-    unattended(decision, meta, class, moved, policy, unvetted)
+    let (decision, meta) = unattended(decision, meta, class, moved, policy, unvetted);
+    match refused {
+        true => (
+            refused_sol_transfer(decision, &cluster, command, ctx, tier),
+            meta,
+        ),
+        false => (decision, meta),
+    }
 }
 
 /// The hard ask for a call that would move SOL more than once under an escape.
@@ -1077,7 +1093,7 @@ fn dynamic_decision(
             source: Source::Expansion,
         },
     };
-    let class_u = class_u(&row, &cluster, command, ctx);
+    let class_u = class_u(&row, &cluster, command, ctx, tier);
     Some(if severity(&expansion.0) > severity(&class_u.0) {
         expansion
     } else {
@@ -1373,11 +1389,17 @@ fn directories(cmd: &SimpleCommand, parsed: &Parsed, start: &Path) -> Option<Dir
     let before = parsed.commands.iter().enumerate().take(at);
     let mut moved = false;
     for (i, c) in before.filter(|(_, c)| matches!(c.program().as_str(), "cd" | "pushd" | "popd")) {
+        // Back to where the shell was before the line, which the line does not say.
+        let first = !moved;
         moved = true;
         dirs.skippable |= !parsed.ran_before(i, at);
         dirs.certain &= !c.indirect;
         let mut args = c.words.iter().skip(1);
         let to = args.find(|w| !w.text.starts_with('-') || w.text == "-");
+        let back = c.program() == "popd" || to.is_some_and(|to| to.text == "-");
+        if back && first {
+            return None;
+        }
         dirs.current = match to {
             // Back to where the line was.
             _ if c.program() == "popd" => dirs.visited.clone(),
@@ -1436,6 +1458,170 @@ fn without_dots(dir: &Path) -> PathBuf {
 /// Programs that print what they make of a file, unless told to edit it in place.
 const EDITORS: &[&str] = &["sed", "gsed", "perl", "ruby", "awk"];
 
+/// Programs that remove, move away or rewrite each file they name.
+const REPLACERS: &[&str] = &[
+    "mv", "rm", "unlink", "patch", "ed", "ex", "truncate", "sponge",
+];
+
+/// Whether a git command (`texts[0]` is `git`) gives the files it names another content: `checkout`,
+/// `restore`, `reset`, `switch`, `stash`, `apply`, `mv`, `rm`.
+fn restores_files(texts: &[&str]) -> bool {
+    let mut words = texts.iter().skip(1);
+    while let Some(word) = words.next() {
+        if !word.starts_with('-') {
+            return matches!(
+                *word,
+                "checkout" | "restore" | "reset" | "switch" | "stash" | "apply" | "mv" | "rm"
+            );
+        }
+        if super::gitguard::git_optarg(word) {
+            words.next();
+        }
+    }
+    false
+}
+
+/// Whether an in-place edit (`texts[0]` is the editor) can only leave a test cluster where it
+/// writes: its one substitution's replacement is the cluster's name and what stands around it
+/// (`s/localnet/devnet/`, `s/cluster = .*/cluster = "devnet"/`). What it does not touch is read from
+/// the file.
+fn leaves_test_cluster(program: &str, texts: &[&str]) -> bool {
+    let Some(script) = edit_script(program, texts) else {
+        return false;
+    };
+    let script = script.to_ascii_lowercase();
+    let delimiter = script.chars().nth(1).unwrap_or('/');
+    let parts: Vec<&str> = script[1 + delimiter.len_utf8()..]
+        .split(delimiter)
+        .collect();
+    let [_, replacement, flags] = parts.as_slice() else {
+        return false;
+    };
+    if !flags
+        .chars()
+        .all(|c| c == 'g' || c == 'i' || c.is_ascii_digit())
+    {
+        return false;
+    }
+    let backref = |t: &str| {
+        t.strip_prefix('\\')
+            .is_some_and(|d| d.len() == 1 && d.chars().all(|c| c.is_ascii_digit()))
+    };
+    let mut name = *replacement;
+    if name.get(..2).is_some_and(backref) {
+        name = name.get(2..).unwrap_or_default();
+    }
+    let end = name.len().saturating_sub(2);
+    if name.get(end..).is_some_and(backref) {
+        name = name.get(..end).unwrap_or_default();
+    }
+    if let Some(rest) = name.strip_prefix("cluster") {
+        name = rest
+            .trim_start()
+            .strip_prefix('=')
+            .map_or(name, str::trim_start);
+    }
+    let name = name.trim_matches(['"', '\'']);
+    matches!(name, "devnet" | "testnet" | "localnet")
+}
+
+/// Whether `word` reads as a substitution (`s/a/b/`, `s|a|b|`).
+fn substitution(word: &str) -> bool {
+    let mut chars = word.chars();
+    chars.next() == Some('s')
+        && chars
+            .next()
+            .is_some_and(|d| !d.is_ascii_alphanumeric() && !matches!(d, ' ' | '\\'))
+}
+
+/// The one script the in-place edit `texts` (`texts[0]` is `program`) runs, when the line spells
+/// exactly one out: sed's `-e` value or first operand, perl's `-e` value. `None` for more than one,
+/// a script file (`-f`, perl's program file), a module (`-M`), or a line where more than one word
+/// reads as a substitution: BSD sed takes the word after `-i` as a suffix, GNU sed as the script.
+fn edit_script<'a>(program: &str, texts: &[&'a str]) -> Option<&'a str> {
+    if texts.iter().skip(1).filter(|w| substitution(w)).count() != 1 {
+        return None;
+    }
+    let sed = matches!(program, "sed" | "gsed");
+    if !sed && program != "perl" {
+        return None;
+    }
+    let mut scripts: Vec<&str> = Vec::new();
+    let mut operands: Vec<&str> = Vec::new();
+    let mut words = texts.iter().skip(1).copied();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            operands.extend(words.by_ref());
+            break;
+        }
+        if !word.starts_with('-') || word == "-" {
+            operands.push(word);
+            continue;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(n, v)| (n, Some(v)));
+            let names = |full: &str| name.len() >= 2 && full.starts_with(name);
+            match () {
+                _ if !sed => return None,
+                _ if names("expression") => scripts.push(value.or_else(|| words.next())?),
+                _ if names("file") => return None,
+                _ if names("line-length") && value.is_none() => {
+                    words.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let flags = word.get(1..).unwrap_or_default();
+        for (at, flag) in flags.char_indices() {
+            let rest = flags.get(at + flag.len_utf8()..).unwrap_or_default();
+            match flag {
+                'e' | 'E' if flag == 'e' || !sed => {
+                    scripts.push(if rest.is_empty() { words.next()? } else { rest });
+                    break;
+                }
+                'f' if sed => return None,
+                'M' | 'm' | 'x' if !sed => return None,
+                // `-i[SUFFIX]`; BSD sed's `-i ''` or `-i .bak` gives it as the next word.
+                'i' | 'I' => {
+                    if sed && rest.is_empty() && flag == 'i' {
+                        let mut ahead = words.clone();
+                        if ahead
+                            .next()
+                            .is_some_and(|n| n.is_empty() || n.starts_with('.'))
+                        {
+                            words.next();
+                        }
+                    } else if rest.is_empty() && flag == 'I' {
+                        words.next();
+                    }
+                    break;
+                }
+                'l' if sed => {
+                    if rest.is_empty() {
+                        words.next();
+                    }
+                    break;
+                }
+                '0' | 'l' | 'F' | 'C' | 'd' | 'D' if !sed => break,
+                _ => {}
+            }
+        }
+    }
+    if scripts.is_empty() {
+        if !sed {
+            return None;
+        }
+        scripts.extend(operands.first());
+    }
+    match scripts.as_slice() {
+        [one] if substitution(one) => Some(one),
+        _ => None,
+    }
+}
+
 /// The cluster the commands before `cmd` give `Anchor.toml`, and the program that does: the cluster
 /// of the file copied over it, mainnet when one that may edit it names mainnet, unknown when the line
 /// does not spell the new content out. `None` when none of them changes its cluster.
@@ -1444,7 +1630,20 @@ fn rewritten_toml(
     dirs: &[PathBuf],
     parsed: &Parsed,
 ) -> Option<(Network, String)> {
-    let is_toml = |w: &shell::Word| shell::base_name(&w.text) == "anchor.toml";
+    // The file a word names, also through a variable the line sets (`F=Anchor.toml; … $F`).
+    let given = shell::lists(parsed);
+    let lookup = |name: &str| {
+        given
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    };
+    let is_toml = |w: &shell::Word| {
+        let named = |text: &str| shell::base_name(text) == "anchor.toml";
+        named(&w.text)
+            || w.dynamic
+                && shell::expand_names(&w.text, &lookup).is_some_and(|v| v.iter().any(|t| named(t)))
+    };
     // Code in another language that names the file and mainnet.
     let makes_mainnet = |code: &str| {
         let code = code.to_ascii_lowercase();
@@ -1494,7 +1693,10 @@ fn rewritten_toml(
                     return None;
                 } else if words.any(|w| w.text.to_ascii_lowercase().contains("mainnet")) {
                     Network::Mainnet
-                } else if edits && c.words.iter().any(|w| w.dynamic) {
+                } else if (edits && !leaves_test_cluster(program, &texts))
+                    || (program == "git" && restores_files(&texts))
+                    || REPLACERS.contains(&program)
+                {
                     Network::Unknown
                 } else {
                     return None;
@@ -1994,10 +2196,16 @@ fn cluster_label(network: Network) -> &'static str {
     }
 }
 
-/// The Class U decision for `row` on `cluster`: a hard-guard ask on positively
-/// identified localnet/devnet, a deny everywhere else. Never granted: the meta is a hard
-/// guard, and the deny echoes `command` for the user to run themselves.
-fn class_u(row: &str, cluster: &Cluster, command: &str, ctx: &Context) -> (Decision, GateMeta) {
+/// The Class U decision for `row` on `cluster`: a hard-guard ask on a positively identified
+/// localnet, devnet or testnet below High, a deny everywhere else. Never granted: the meta is a
+/// hard guard, and the deny echoes `command` for the user to run themselves.
+fn class_u(
+    row: &str,
+    cluster: &Cluster,
+    command: &str,
+    ctx: &Context,
+    tier: Tier,
+) -> (Decision, GateMeta) {
     let scope = if ["authority", "authorize"].iter().any(|w| row.contains(w)) {
         Scope::Authority
     } else if ["deploy", "upgrade", "write-buffer", "finalize", "--final"]
@@ -2013,6 +2221,17 @@ fn class_u(row: &str, cluster: &Cluster, command: &str, ctx: &Context) -> (Decis
     let net = cluster_label(cluster.network);
     let source = cluster.source.describe(ctx);
     let decision = match cluster.network {
+        Network::Localnet | Network::Devnet | Network::Testnet if tier == Tier::High => {
+            Decision::Deny {
+                reason: format!(
+                    "Irreversible on-chain action `{row}` on {net} (cluster from {source}): it \
+                     destroys the capability even for its owner, and tier high refuses that on \
+                     a test cluster too. Run it yourself outside the agent if you intend it: \
+                     `{}`",
+                    echo(command)
+                ),
+            }
+        }
         Network::Localnet | Network::Devnet | Network::Testnet => Decision::Ask {
             reason: format!(
                 "Irreversible on-chain action `{row}` on {net} (cluster from {source}): it \
@@ -2060,6 +2279,95 @@ fn class_c_at(
             ),
         },
         other => other,
+    }
+}
+
+/// The tiers that refuse a `solana transfer` (or `pay`) on mainnet or an unidentified cluster,
+/// whatever its amount, grant or escape (`CONFIRM_MAINNET`). Off is not listed: the hooks are off
+/// there; High denies every Class C action there anyway ([`class_c_at`]).
+pub const MAINNET_SOL_TRANSFER_REFUSED_AT: &[Tier] = &[Tier::Relaxed, Tier::Medium, Tier::High];
+
+/// Whether [`MAINNET_SOL_TRANSFER_REFUSED_AT`] refuses this command: a SOL transfer on mainnet or
+/// an unidentified cluster, which may be mainnet (a private RPC's URL names none), at those tiers.
+fn refuses_sol_transfer(program: &str, argv: &Argv, cluster: &Cluster, tier: Tier) -> bool {
+    let transfer = program == "solana" && matches!(verb(argv, 0).as_str(), "transfer" | "pay");
+    let risky = matches!(cluster.network, Network::Mainnet | Network::Unknown);
+    transfer && risky && MAINNET_SOL_TRANSFER_REFUSED_AT.contains(&tier)
+}
+
+/// The deny of a transfer [`refuses_sol_transfer`] refuses, whatever ask, grant or escape it had
+/// (a deny it already had keeps its reason).
+fn refused_sol_transfer(
+    decision: Decision,
+    cluster: &Cluster,
+    command: &str,
+    ctx: &Context,
+    tier: Tier,
+) -> Decision {
+    match decision {
+        deny @ Decision::Deny { .. } => deny,
+        Decision::Ask { .. } | Decision::Allow | Decision::Defer => {
+            let test_cluster = match cluster.network {
+                Network::Unknown => {
+                    " If it is a test cluster, name it on the command, for example with \
+                     `--url devnet`, `--url testnet` or `--url localhost`: an RPC URL the gate \
+                     does not recognise counts as an unidentified cluster."
+                }
+                _ => "",
+            };
+            Decision::Deny {
+                reason: format!(
+                    "SOL transfer on {} (cluster from {}): refused at tier {}. Run it yourself \
+                     outside the agent if you intend it: `{}`.{test_cluster}",
+                    cluster_label(cluster.network),
+                    cluster.source.describe(ctx),
+                    tier.label(),
+                    echo(command)
+                ),
+            }
+        }
+    }
+}
+
+/// At High, an on-chain write on a positively identified localnet, devnet or testnet asks: a
+/// deploy, upgrade or buffer write, a transfer, an authority change or a close. Below High these
+/// keep their cluster rules (no opinion for a deploy, an allow within the caps).
+fn test_cluster_write_at(
+    decision: Decision,
+    program: &str,
+    argv: &Argv,
+    meta: &GateMeta,
+    cluster: &Cluster,
+    ctx: &Context,
+    tier: Tier,
+) -> Decision {
+    // `anchor test` deploys to the cluster and runs its tests there, but on localnet it starts a
+    // validator of its own.
+    let tests_on_cluster = program == "anchor"
+        && matches!(verb(argv, 0).as_str(), "test" | "t")
+        && matches!(cluster.network, Network::Devnet | Network::Testnet);
+    let write = tests_on_cluster
+        || matches!(
+            meta.scope,
+            Scope::Transfer | Scope::Deploy | Scope::Authority | Scope::Destructive
+        );
+    let quiet = matches!(decision, Decision::Allow | Decision::Defer);
+    if tier != Tier::High || !write || !quiet || !is_test_cluster(cluster.network) {
+        return decision;
+    }
+    let what = [verb(argv, 0), verb(argv, 1)];
+    let what = match what[0].as_str() {
+        "program" | "program-v4" | "idl" | "legacy-idl" => what.join(" "),
+        _ => what[0].clone(),
+    };
+    Decision::Ask {
+        reason: format!(
+            "On-chain write `{program} {}` on {} (cluster from {}): at tier high every on-chain \
+             write asks, on a test cluster too — approve to proceed",
+            what.trim_end(),
+            cluster_label(cluster.network),
+            cluster.source.describe(ctx)
+        ),
     }
 }
 
@@ -2123,8 +2431,9 @@ fn classify_solana(argv: &Argv, ctx: &Context, policy: &Policy) -> (Decision, Ga
             Ok(action) if action == "get" => readonly("solana"),
             // Pointing the CLI at a positively identified localnet/devnet/testnet changes no
             // state on any cluster, and each later command is judged by the cluster it resolves
-            // to. A mainnet or unidentified URL, a new default signer, and a file that is no
-            // Solana config still ask.
+            // to. A mainnet or unidentified URL, a new default signer (no opinion at Off and
+            // Relaxed on a test cluster, [`switches_signer`]), and a file that is no Solana
+            // config still ask.
             Ok(action)
                 if action == "set"
                     && !argv.has_flag("--keypair")
@@ -2639,15 +2948,20 @@ fn is_test_cluster(network: Network) -> bool {
     )
 }
 
-/// Whether the command is a `solana config set` to a signer file that exists: a switch between
-/// wallets, after which each command is judged on the cluster it resolves to. A relative path is
-/// the session directory's, so a `cd` before it on the line says nothing about it.
-fn sets_existing_signer(program: &str, argv: &Argv, ctx: &Context, parsed: &Parsed) -> bool {
+/// Whether the command is a `solana config set` to a signer file: a switch between wallets, after
+/// which each command is judged on the cluster it resolves to (decision 23). The file need not
+/// exist yet (a later command then fails); it is spelled out (no other expansion, no glob), no
+/// directory, and no other signer source (`usb://…`, `prompt://`, `stdin`, `ASK`). A relative path
+/// is the session directory's, so a `cd` before it on the line leaves it unread.
+fn switches_signer(program: &str, argv: &Argv, ctx: &Context, parsed: &Parsed) -> bool {
     let at = |idx: usize, is: fn(&str) -> bool| matches!(word(argv, idx), Word::At(w) if is(&w));
     let base = (!parsed.cwd_changed).then_some(ctx.project_dir.as_path());
-    let exists = |file: &Option<&str>| {
-        file.and_then(|file| context::named_file(file, base))
-            .is_some_and(crate::localfs::is_file)
+    let file = |value: &Option<&str>| {
+        value.is_some_and(|value| {
+            !value.contains(':')
+                && !matches!(value, "ASK" | "stdin")
+                && context::named_file(value, base).is_some_and(|path| !path.is_dir())
+        })
     };
     let signers = argv.flag_values("--keypair");
     program == "solana"
@@ -2655,7 +2969,7 @@ fn sets_existing_signer(program: &str, argv: &Argv, ctx: &Context, parsed: &Pars
         && at(1, |action| action == "set")
         && writes_a_config(argv)
         && !signers.is_empty()
-        && signers.iter().all(exists)
+        && signers.iter().all(file)
 }
 
 /// Whether the file a `solana config set` writes is a Solana config: the default one, or a
@@ -3105,10 +3419,17 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_transfer_under_cap_still_asks() {
+    fn mainnet_transfer_under_cap_still_asks_where_it_is_not_refused() {
         let ctx = ctx_with(Network::Mainnet, "mainnet_xfer");
-        let (d, _) = decide(&format!("solana transfer {DEST} 0.1"), &ctx, &policy());
-        assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
+        let at = |tier: Tier| {
+            let mut p = policy();
+            p.runtime.tier = tier;
+            decide(&format!("solana transfer {DEST} 0.1"), &ctx, &p).0
+        };
+        assert!(matches!(at(Tier::Off), Decision::Ask { .. }));
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            assert!(matches!(at(tier), Decision::Deny { .. }), "{tier:?}");
+        }
     }
 
     #[test]
@@ -3251,11 +3572,13 @@ mod tests {
             p.runtime.tier = tier;
             decide(&format!("spl-token close {DEST}"), &ctx, &p)
         };
-        for tier in [Tier::Medium, Tier::High] {
-            let (d, meta) = at(tier);
-            assert!(matches!(d, Decision::Ask { .. }), "{tier:?}: {d:?}");
-            assert!(meta.hard_guard, "{tier:?}");
-        }
+        let (d, meta) = at(Tier::Medium);
+        assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
+        assert!(meta.hard_guard);
+        // High refuses it on a test cluster too.
+        let (d, meta) = at(Tier::High);
+        assert!(matches!(d, Decision::Deny { .. }), "{d:?}");
+        assert!(meta.hard_guard);
         for tier in [Tier::Off, Tier::Relaxed] {
             assert_eq!(at(tier).0, Decision::Defer, "{tier:?}");
         }
@@ -3440,12 +3763,17 @@ mod tests {
     }
 
     #[test]
-    fn class_u_at_high_is_still_an_ask_on_devnet() {
+    fn class_u_at_high_is_a_deny_on_devnet_too() {
         let ctx = ctx_with(Network::Devnet, "u_high");
         let mut p = policy();
         p.runtime.tier = Tier::High;
         let (d, meta) = decide("spl-token close-mint M", &ctx, &p);
-        assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
+        assert!(matches!(d, Decision::Deny { .. }), "{d:?}");
+        assert!(d.reason().contains("tier high"), "{d:?}");
+        assert!(d.reason().contains("spl-token close-mint M"), "{d:?}");
         assert!(meta.hard_guard);
+        p.runtime.tier = Tier::Medium;
+        let (d, _) = decide("spl-token close-mint M", &ctx, &p);
+        assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
     }
 }

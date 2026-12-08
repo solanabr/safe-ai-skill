@@ -8,7 +8,7 @@
 //! 1. hard-deny class or key-material content: `deny`, never relaxed by any glob or setting;
 //! 2. `allow_read_globs` match: readable (a `.env.schema` still passes its content guard);
 //! 3. env class (`.env`, `.env.*`, templates and schemas not allow-listed, …): the tier rule of
-//!    [`envread`] (project `.env`/`.env.*` open below High; other env files and `env_read: deny`
+//!    [`envread`] (project `.env`/`.env.*` open at Off and Relaxed; other env files and `env_read: deny`
 //!    denied, with the `safe-ai-skill env` commands);
 //! 4. `deny_read_globs` match: `deny`;
 //! 5. `id.json` / `*.pem` / `*.key` that cannot be read (or a `*.pem`/`*.key` too large to scan):
@@ -78,6 +78,121 @@ pub fn decide_tool(tool: &str, input: Option<&Value>, cwd: &Path, policy: &Polic
             ReadVerdict::Decide(decide_path_by(By::Tool, path, cwd, policy))
         }
     }
+}
+
+/// What [`decide_tool`] guards of safe-ai-skill's own files, and nothing else: a Read of a data
+/// dir's state key ([`secretpath::is_state_key`]), as given or resolved; a directory Grep inside a
+/// data dir ([`credpaths::grep_in_data_dir`]); and one above a data dir, which gets the key's
+/// exclusions alone ([`credpaths::data_key_globs`]). What tier Off keeps
+/// (`crate::gates::ownfiles`).
+pub fn decide_own(tool: &str, input: Option<&Value>, cwd: &Path) -> ReadVerdict {
+    let field = |k: &str| input.and_then(|i| i.get(k)).and_then(Value::as_str);
+    let homes = secretpath::homes_resolved();
+    let key_read = |path: &str| ReadVerdict::Decide(own_path(path, cwd, false));
+    match tool {
+        "Glob" => ReadVerdict::Decide(Decision::Defer),
+        "Grep" => {
+            let path = field("path").unwrap_or("");
+            let target = match path.trim().is_empty() {
+                true => cwd.to_path_buf(),
+                false => absolute(path, cwd, &homes),
+            };
+            let foreign = crate::localfs::is_foreign(&target);
+            if !foreign && !crate::localfs::is_dir(&target) {
+                return key_read(path);
+            }
+            let real = crate::localfs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+            if credpaths::grep_in_data_dir(&target, &real, &homes).is_some() {
+                return ReadVerdict::Decide(Decision::Deny {
+                    reason: "a search inside safe-ai-skill's data dir would read its state key, \
+                             which an agent may not read"
+                        .to_string(),
+                });
+            }
+            let above = |p: &Path| secretpath::data_dir_reach(&p.to_string_lossy(), &homes);
+            let (Some(input), true) = (
+                input.and_then(Value::as_object),
+                foreign || above(&target).is_some() || above(&real).is_some(),
+            ) else {
+                return ReadVerdict::Decide(Decision::Defer);
+            };
+            let globs: Vec<String> = credpaths::data_key_globs()
+                .iter()
+                .map(|g| case_insensitive(g))
+                .collect();
+            let exclusion = format!("!{{{}}}", globs.join(","));
+            let glob = field("glob").unwrap_or("");
+            let new_glob = match glob.trim().is_empty() {
+                true => exclusion,
+                false => format!("{} {exclusion}", glob.trim_end()),
+            };
+            let mut updated = input.clone();
+            updated.insert("glob".into(), Value::String(new_glob));
+            ReadVerdict::Rewrite(Value::Object(updated))
+        }
+        _ => key_read(field("file_path").or_else(|| field("path")).unwrap_or("")),
+    }
+}
+
+/// What a read of `path` touches of safe-ai-skill's own files ([`decide_own`]): its state key, as
+/// given or resolved, and with `dirs` (a search that cannot be given exclusions, as an MCP tool's)
+/// a directory in, at or above a data dir ([`secretpath::data_dir_reach`]).
+pub fn own_path(path: &str, cwd: &Path, dirs: bool) -> Decision {
+    if path.trim().is_empty() {
+        return Decision::Defer;
+    }
+    let homes = secretpath::homes_resolved();
+    let raw = absolute(path, cwd, &homes);
+    let real = crate::localfs::canonicalize(&raw).ok();
+    let forms = || std::iter::once(raw.as_path()).chain(real.as_deref());
+    if forms().any(|p| secretpath::is_state_key(&p.to_string_lossy(), &homes)) {
+        return Decision::Deny {
+            reason: format!(
+                "`{path}` is {}, which signs its tier, grants and pins, so an agent may not read \
+                 it",
+                secretpath::STATE_KEY
+            ),
+        };
+    }
+    let reaches = |p: &Path| secretpath::data_dir_reach(&p.to_string_lossy(), &homes).is_some();
+    if dirs && crate::localfs::is_dir(&raw) && forms().any(reaches) {
+        return Decision::Deny {
+            reason: format!(
+                "`{path}` holds safe-ai-skill's data dir, and a search there cannot leave its \
+                 state key out"
+            ),
+        };
+    }
+    Decision::Defer
+}
+
+/// The path arguments of an MCP call of `tool`, as [`decide_mcp`] reads them
+/// ([`collect_path_strings`]): a sentence that names a path is left out, unless the tool reads
+/// files or runs something. `false` when the walk was cut short.
+pub fn mcp_paths(
+    tool: &str,
+    input: Option<&Value>,
+    cwd: &Path,
+    policy: &Policy,
+) -> (Vec<String>, bool) {
+    let Some(value) = input else {
+        return (Vec::new(), true);
+    };
+    let acts = crate::gates::mcp::name_tokens(tool)
+        .iter()
+        .any(|word| ACTS.contains(&word.as_str()));
+    let rest;
+    let value = if acts {
+        value
+    } else {
+        let docs = DOCS.iter().any(|server| tool.contains(server));
+        let text = |text: &str| is_sentence(text, cwd) && (docs || !is_code(text, cwd, policy));
+        rest = without_texts("path", value, 0, &text);
+        &rest
+    };
+    let mut strings = Vec::new();
+    let complete = collect_path_strings(value, 0, &mut strings);
+    (strings.into_iter().map(str::to_string).collect(), complete)
 }
 
 /// Judge a read of `path` (see the module docs for precedence).
@@ -1261,7 +1376,11 @@ mod tests {
         let mut p = policy();
         for tier in [Tier::Off, Tier::Relaxed, Tier::Medium] {
             p.runtime.tier = tier;
-            assert_eq!(decide_path(".env", &dir, &p), Decision::Defer, "{tier:?}");
+            // From Medium a raw read of a project env file is denied.
+            let want_deny = tier == Tier::Medium;
+            let got = decide_path(".env", &dir, &p);
+            assert_eq!(matches!(got, Decision::Deny { .. }), want_deny, "{tier:?}");
+            assert!(want_deny || got == Decision::Defer, "{tier:?}");
             assert!(matches!(
                 decide_path(".envrc", &dir, &p),
                 Decision::Deny { .. }

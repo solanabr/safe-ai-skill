@@ -22,7 +22,8 @@
 //! project and finding set. [`decide_bash`] gates `git add`, `git commit -a` /
 //! `git commit <paths>` that would stage such a file, and `git stash -u` / `--all` that would
 //! sweep an untracked one into a stash (a plain stash of tracked files stays local).
-//! [`clean::loses_keys`] finds those that a `git clean -X` removes, for the git guard. Staging:
+//! [`clean::loses_keys`] finds those that a `git clean -X` removes, for the git guard, and
+//! `discard::losing_nothing` the discards over the whole tree that lose no work. Staging:
 //!
 //! | Tier | Off | Relaxed | Medium | High |
 //! |---|---|---|---|---|
@@ -38,6 +39,7 @@
 //! literal words.
 
 pub mod clean;
+pub(crate) mod discard;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1051,7 +1053,7 @@ fn first_git<T>(
     cwd: &Path,
     judge: impl Fn(&Path, &str, &[Word]) -> Option<T>,
 ) -> Option<T> {
-    if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
+    if command.len() > MAX_PARSE_BYTES || !shell::either_spelling(command, may_concern) {
         return None;
     }
     let parsed = shell::parse(command);

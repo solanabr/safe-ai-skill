@@ -91,14 +91,16 @@ const READERS: &[&str] = &[
 fn printed_credential_paths_a_reader_opens_are_denied_at_every_tier() {
     let w = World::new("pp-read");
     for tier in tiers() {
+        // Off turns the hooks off.
+        let want = if tier == Tier::Off { "" } else { "deny" };
         for printer in PRINTERS {
             for reader in READERS {
                 let command = reader.replacen("{}", printer, 1);
-                assert_eq!(w.bash(tier, &command), "deny", "{tier:?} {command}");
+                assert_eq!(w.bash(tier, &command), want, "{tier:?} {command}");
             }
         }
         let zero = "find ~/.config/solana -name '*.json' -print0 | xargs -0 cat";
-        assert_eq!(w.bash(tier, zero), "deny", "{tier:?} {zero}");
+        assert_eq!(w.bash(tier, zero), want, "{tier:?} {zero}");
     }
 }
 
@@ -185,7 +187,9 @@ fn a_folder_that_the_line_has_left_does_not_count() {
     ];
     let mut wrong = Vec::new();
     for tier in tiers() {
-        for (want, commands) in [("", &quiet[..]), ("deny", &stays[..])] {
+        // Off turns the hooks off.
+        let deny = if tier == Tier::Off { "" } else { "deny" };
+        for (want, commands) in [("", &quiet[..]), (deny, &stays[..])] {
             for command in commands {
                 let got = run(tier, command);
                 if got != want {

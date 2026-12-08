@@ -16,17 +16,33 @@ pub struct Order {
     pipes: Vec<[usize; 3]>,
     /// The one that what is read now stands under.
     here: usize,
+    /// The conditions taken to hold: `&&` after a command that surely succeeds ([`succeeds`]).
+    assumed: Vec<usize>,
 }
 
 impl Parsed {
     /// Whether `commands[earlier]` has surely run when `commands[later]` does. What a subshell or a
     /// pipeline runs has run too, though a `cd` or a variable ends with it.
     pub fn ran_before(&self, earlier: usize, later: usize) -> bool {
+        self.ran_before_if(earlier, later, true)
+    }
+
+    /// [`Parsed::ran_before`] without taking a command before `&&` to succeed: in
+    /// `printf '%d' y && cd b; c` the `cd` may not have run when `c` does.
+    pub fn ran_before_strictly(&self, earlier: usize, later: usize) -> bool {
+        self.ran_before_if(earlier, later, false)
+    }
+
+    fn ran_before_if(&self, earlier: usize, later: usize, assuming: bool) -> bool {
         let under = |index: usize| self.order.commands.get(index).copied();
         let (Some(needed), Some(at)) = (under(earlier), under(later)) else {
             return false;
         };
         let around = |&at: &usize| self.order.around.get(at.checked_sub(1)?).copied();
+        let assumed = |c: &usize| assuming && self.order.assumed.contains(c);
+        let needed = std::iter::successors(Some(needed), around)
+            .find(|c| !assumed(c))
+            .unwrap_or(0);
         let mut conditions = std::iter::successors(Some(at), around);
         let alongside = |&[from, pipe, to]: &[usize; 3]| {
             (from..pipe).contains(&earlier) && (pipe..to).contains(&later)
@@ -130,8 +146,9 @@ impl Place {
         if std::mem::take(&mut self.block.otherwise) {
             order.here = self.block.condition;
         }
-        if !sure {
-            order.under(order.here);
+        order.under(order.here);
+        if sure {
+            order.assumed.push(order.here);
         }
     }
 
@@ -380,5 +397,38 @@ mod tests {
         let parsed = parse(&line);
         assert!(parsed.ran_before(0, 3999));
         assert!((1..3999).step_by(97).all(|i| parsed.ran_before(i, 3999)));
+    }
+
+    /// [`ran`], taking no command before `&&` to succeed.
+    fn ran_strictly(line: &str) -> bool {
+        let parsed = parse(line);
+        let at = |name: &str| {
+            let mut commands = parsed.commands.iter();
+            let found = commands.position(|c| c.words.first().is_some_and(|w| w.text == name));
+            found.unwrap_or_else(|| panic!("no `{name}` in {line}"))
+        };
+        parsed.ran_before_strictly(at("a"), at("b"))
+    }
+
+    #[test]
+    fn a_command_that_ran_whatever_succeeded() {
+        for line in [
+            "a; b",
+            "a && b",
+            "cd x && a && b",
+            "a && cd x && b",
+            "echo x; a; b",
+        ] {
+            assert!(ran_strictly(line), "{line}");
+        }
+        for line in [
+            "echo x && a; b",
+            "printf '%d' y && a; b",
+            "cd x && a; b",
+            "cd x && cd y && a; b",
+            "x || true && a; b",
+        ] {
+            assert!(ran(line) && !ran_strictly(line), "{line}");
+        }
     }
 }

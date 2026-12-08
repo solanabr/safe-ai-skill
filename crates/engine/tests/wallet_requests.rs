@@ -30,7 +30,9 @@ fn a_wallets_key_goes_into_no_request() {
     ] {
         for tier in tiers() {
             let got = w.verdict(tier, command);
-            if got != "deny" {
+            // Off turns the hooks off.
+            let want = if tier == Tier::Off { "" } else { "deny" };
+            if got != want {
                 wrong.push(format!("{tier:?} {got:?}: {command}"));
             }
         }

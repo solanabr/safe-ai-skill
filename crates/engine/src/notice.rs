@@ -21,7 +21,7 @@ use std::path::Path;
 
 use crate::datadir::DataDir;
 use crate::grants;
-use crate::policy::tier::{Resolution, Tier, TierContext};
+use crate::policy::tier::{Resolution, Tier, TierContext, TierSource};
 use crate::sandbox::Declared;
 use crate::spend::LedgerState;
 use crate::statefile::Loaded;
@@ -66,6 +66,22 @@ pub fn tier_line(resolution: &Resolution, ctx: &TierContext) -> String {
     )
 }
 
+/// The SessionStart line at tier Off, the only thing a session start says there: safe-ai-skill is
+/// off but for guarding its own files, and how to turn it back on.
+pub fn off_line(resolution: &Resolution) -> String {
+    let project = if resolution.source == TierSource::UserProject {
+        " --project"
+    } else {
+        ""
+    };
+    format!(
+        "safe-ai-skill is off here: tier off ({}). No hook checks, asks about, blocks or redacts \
+         anything, but safe-ai-skill still guards its own files, and it does not keep up its \
+         sandbox block. `safe-ai-skill tier relaxed{project}` turns it back on.",
+        resolution.source.label()
+    )
+}
+
 /// The notice, or `None` when nothing is loosened.
 pub fn loosenings(inputs: &Inputs<'_>) -> Option<String> {
     let dir = inputs.dir;
@@ -79,7 +95,8 @@ pub fn loosenings(inputs: &Inputs<'_>) -> Option<String> {
             let choice = tierstate::user_choice(dir, inputs.root);
             if let Some((tier, _)) = choice.tier.filter(|(t, _)| *t < Tier::Relaxed) {
                 lines.push(format!(
-                    "tier {} is active (your setting; every deny still holds)",
+                    "tier {} is your setting: safe-ai-skill is off wherever nothing raises the \
+                     tier",
                     tier.label()
                 ));
             }
@@ -215,7 +232,7 @@ mod tests {
         i.spend = LedgerState::Deleted;
         let text = loosenings(&i).unwrap();
         for needle in [
-            "tier off is active",
+            "tier off is your setting",
             "live grant g1",
             "spend.json was missing",
             "tier high (applied)",
@@ -286,7 +303,7 @@ mod tests {
         set_tier(&dir, Tier::Off, None);
         let text = loosenings(&inputs(&dir, &[])).unwrap();
         assert!(text.contains("not under ~/.claude/plugins/data"), "{text}");
-        assert!(!text.contains("tier off is active"), "{text}");
+        assert!(!text.contains("tier off is your setting"), "{text}");
         let _ = std::fs::remove_dir_all(&dir.path);
     }
 

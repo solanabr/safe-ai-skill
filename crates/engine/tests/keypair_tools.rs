@@ -1,6 +1,7 @@
 //! Solana tools that sign with a stored keypair: `metaboss`, `mplx`, `solana-verify`, `squads-multisig-cli` and
-//! `sugar`. At Off and Relaxed the option that names it has no opinion on a test cluster. On mainnet, and on a
-//! cluster that cannot be told, the command asks. From Medium the key's path is denied.
+//! `sugar`. At Relaxed the option that names it has no opinion on a test cluster. On mainnet, and on a
+//! cluster that cannot be told, the command asks. From Medium the key's path is denied. At Off the
+//! hooks are off.
 
 mod common;
 
@@ -31,7 +32,8 @@ impl World {
         std::fs::create_dir_all(w.proj.join(".git")).unwrap();
         std::fs::write(w.home.join(".config/solana/id.json"), "[]").unwrap();
         if let Some(url) = solana {
-            let text = format!("---\njson_rpc_url: {url}\nkeypair_path: {KEY}\n");
+            let text =
+                format!("---\njson_rpc_url: {url}\nwebsocket_url: ''\nkeypair_path: {KEY}\n");
             std::fs::write(w.home.join(".config/solana/cli/config.yml"), text).unwrap();
         }
         if let Some(url) = mplx {
@@ -68,7 +70,12 @@ impl World {
         let tiers = [Tier::Off, Tier::Relaxed, Tier::Medium, Tier::High];
         for command in commands {
             for tier in tiers.into_iter().skip(usize::from(!TEST_HOOKS)) {
-                let want = if tier <= Tier::Relaxed { want } else { "deny" };
+                let want = match tier {
+                    // Off turns the hooks off.
+                    Tier::Off => "",
+                    Tier::Relaxed => want,
+                    Tier::Medium | Tier::High => "deny",
+                };
                 assert_eq!(self.hook(tier, &[], command), want, "{command} at {tier:?}");
             }
         }

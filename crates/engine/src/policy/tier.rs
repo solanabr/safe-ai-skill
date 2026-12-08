@@ -1,9 +1,12 @@
 //! Tiers: the strictness the user picked, as an input.
 //!
-//! `off < relaxed < medium < high`; `relaxed` is the default. **Off is not DISABLE**: every
-//! row of the per-gate table in `docs/tiers.md` that denies at Off still denies, and
-//! `SAFE_AI_SKILL_DISABLE=1` stays the only no-guards switch. The old profile names are input
-//! aliases (`strict`/`autopilot` → relaxed, `paranoid` → high).
+//! `off < relaxed < medium < high`; `relaxed` is the default. **Off is `SAFE_AI_SKILL_DISABLE=1`
+//! for the hooks**, in the projects where it applies, but for one thing: the dispatcher answers
+//! every hook before any gate runs (`hook` in `main.rs`), so no gate has an opinion and nothing
+//! is redacted, scanned or written into the settings, except that safe-ai-skill still guards its
+//! own files ([`crate::gates::ownfiles`]). Only the user's own confirmed choice selects it; every
+//! other source only raises. The old profile names are input aliases (`strict`/`autopilot` →
+//! relaxed, `paranoid` → high).
 //!
 //! ## Resolution ([`resolve`]), per hook, for the session's project root ([`session_root`])
 //!
@@ -53,7 +56,9 @@ pub const MAX_KIT_SECURITY_BYTES: u64 = 256 * 1024;
 )]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
-    /// Every deny row still holds; asks and grants as at Relaxed; no exfil host list.
+    /// The hooks are off: none has an opinion or changes anything, but safe-ai-skill still guards
+    /// its own files ([`crate::gates::ownfiles`]). Gates called at Off directly (the CLI's checks)
+    /// judge as before.
     Off,
     /// The default.
     #[default]
@@ -152,7 +157,8 @@ impl TierSource {
 
 /// Raw reads of project env files (`secrets.env_read`), ordered by looseness: `Deny < Tier`.
 ///
-/// `tier` (the default) lets the tier decide: open at Off, Relaxed and Medium, denied at High.
+/// `tier` (the default) lets the tier decide: open at Relaxed, denied from Medium (at Off the
+/// hooks are off).
 /// `deny` is a tightening the user (or a repo) may choose: denied at every tier. The 1.1.0
 /// loosening values `ask` and the sandbox-conditioned `tier` were retired in 1.2.0; a stored
 /// `ask` reads as `tier` and is removed at the next SessionStart ([`crate::migrate`]).
@@ -668,33 +674,36 @@ pub fn kit_hints_from(text: &str) -> Option<Vec<RawHint>> {
     )
 }
 
-/// The shipped per-gate table (Off / Relaxed / Medium / High), the single source the README
-/// tier table is checked against (`tests/readme_tier_table.rs`). The exfil host-list tripwire
-/// is deferred (#19) and has no row.
+/// The shipped per-gate table (Off / Relaxed / Medium / High), the single source the table under
+/// `## Behaviour per gate` in `docs/tiers.md` is checked against (`tests/readme_tier_table.rs`).
+/// The exfil tripwire and the other tripwire gates have no row: their verdicts per tier are in that
+/// page's "Tripwire gates by tier". Off is the hooks turned off ([`Tier::Off`]): no gate has an
+/// opinion and nothing is redacted or scanned; safe-ai-skill guards only its own files, and the
+/// state stays authenticated.
 pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
     (
         "Key material + home credential stores, path or command-form read",
-        ["deny", "deny", "deny", "deny"],
+        ["n/o", "deny", "deny", "deny"],
     ),
     (
         "Shell and REPL history files, path or command read",
-        ["deny", "deny", "deny", "deny"],
+        ["n/o", "deny", "deny", "deny"],
     ),
     (
         "Key material to a network-capable command",
-        ["deny", "deny", "deny", "deny"],
+        ["n/o", "deny", "deny", "deny"],
     ),
     (
         "Project .env / .env.* raw read (Read, Grep, Bash readers, MCP code), default env_read: tier",
-        ["n/o", "n/o", "n/o", "deny"],
+        ["n/o", "n/o", "deny", "deny"],
     ),
     (
         "Project .env / .env.* raw read, user-scope env_read: deny",
-        ["deny", "deny", "deny", "deny"],
+        ["n/o", "deny", "deny", "deny"],
     ),
     (
         "Other env files raw read (.envrc, *.env, .dev.vars, env files outside the project)",
-        ["deny", "deny", "deny", "deny"],
+        ["n/o", "deny", "deny", "deny"],
     ),
     (
         "The Solana CLI's config read by a Bash command (any other kind of read: the row above)",
@@ -702,7 +711,7 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
     ),
     (
         "varlock value printers",
-        ["= raw read", "= raw read", "= raw read", "= raw read"],
+        ["n/o", "= raw read", "= raw read", "= raw read"],
     ),
     (
         ".env.schema, templates (content guard applies)",
@@ -718,45 +727,55 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
     ),
     (
         "Write/Edit/MultiEdit that replaces a value in an existing file with a redaction marker",
-        ["deny", "deny", "deny", "deny"],
-    ),
-    ("env keys", ["n/o", "n/o", "n/o", "n/o"]),
-    ("Pattern redaction", ["on", "on", "on", "on"]),
-    (
-        "Value scrub, except the Read response of a raw env read the tier permits",
-        ["on", "on", "on", "on"],
+        ["n/o", "deny", "deny", "deny"],
     ),
     (
-        "Class U, mainnet, Unknown, or any cluster not positively identified as localnet/devnet/testnet",
-        ["deny", "deny", "deny", "deny"],
-    ),
-    (
-        "Class U, positively identified localnet/devnet/testnet: spl-token rows; localnet: also --final, finalize",
-        ["n/o", "n/o", "ask", "ask"],
-    ),
-    (
-        "Class U, positively identified localnet/devnet/testnet: any other row",
-        ["ask", "ask", "ask", "ask"],
-    ),
-    (
-        "Default-wallet destruction",
-        ["deny", "deny", "deny", "deny"],
-    ),
-    (
-        "Class C on mainnet or Unknown",
-        ["ask", "ask", "ask", "deny"],
-    ),
-    (
-        "Class C on mainnet or Unknown with a live confirmed grant covering it",
-        ["allow", "allow", "allow", "deny"],
-    ),
-    (
-        "Class C on identified test cluster: deploy/upgrade",
+        "env keys",
         ["n/o", "n/o", "n/o", "n/o"],
     ),
     (
+        "Pattern redaction",
+        ["off", "on", "on", "on"],
+    ),
+    (
+        "Value scrub, except the Read response of a raw env read the tier permits",
+        ["off", "on", "on", "on"],
+    ),
+    (
+        "Class U, mainnet, Unknown, or any cluster not positively identified as localnet/devnet/testnet",
+        ["n/o", "deny", "deny", "deny"],
+    ),
+    (
+        "Class U, positively identified localnet/devnet/testnet: spl-token rows; localnet: also --final, finalize",
+        ["n/o", "n/o", "ask", "deny"],
+    ),
+    (
+        "Class U, positively identified localnet/devnet/testnet: any other row",
+        ["n/o", "ask", "ask", "deny"],
+    ),
+    (
+        "Default-wallet destruction",
+        ["n/o", "deny", "deny", "deny"],
+    ),
+    (
+        "Class C on mainnet or Unknown",
+        ["n/o", "ask", "ask", "deny"],
+    ),
+    (
+        "Class C on mainnet or Unknown with a live confirmed grant covering it",
+        ["n/o", "allow", "allow", "deny"],
+    ),
+    (
+        "SOL transfer (solana transfer, pay) on mainnet or Unknown, grant or not",
+        ["n/o", "deny", "deny", "deny"],
+    ),
+    (
+        "Class C on identified test cluster: deploy/upgrade/buffer write, spl-token transfer",
+        ["n/o", "n/o", "n/o", "ask"],
+    ),
+    (
         "Class C on identified test cluster: transfer within spend caps",
-        ["allow", "allow", "allow", "n/o"],
+        ["n/o", "allow", "allow", "ask"],
     ),
     (
         "Class C on identified test cluster: authority change, spl-token gc, program close --buffers",
@@ -764,32 +783,27 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
     ),
     (
         "Unparseable/opaque/dynamic Solana-family command",
-        ["ask", "ask", "ask", "deny"],
+        ["n/o", "ask", "ask", "deny"],
     ),
     (
         "Shell code a command substitution prints, run through a pipe, here-string or process substitution",
-        ["ask", "ask", "ask", "deny"],
+        ["n/o", "ask", "ask", "deny"],
     ),
     (
         "MCP value-moving or signing tool",
-        ["ask", "ask", "ask", "deny"],
+        ["n/o", "ask", "ask", "deny"],
     ),
     (
         "The text of an env file flowing into a network sink (pipe, redirect, substitution, loader, code)",
-        ["deny", "deny", "deny", "deny"],
+        ["n/o", "deny", "deny", "deny"],
     ),
     (
         "A curl/wget request with loaded env variables or one picked key, host off the exfil list",
-        [
-            "as without the file",
-            "as without the file",
-            "ask when the loaded values are only in headers or credentials, else deny, also for one picked out of the file",
-            "deny",
-        ],
+        ["n/o", "as without the file", "deny (loading or picking is a raw read)", "deny"],
     ),
     (
         "A curl/wget request with a variable that holds a wallet's key or a seed phrase, unless to this machine",
-        ["deny", "deny", "deny", "deny"],
+        ["n/o", "deny", "deny", "deny"],
     ),
     (
         "Inline curl/wget POST body to a known Solana RPC host",
@@ -801,18 +815,26 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
     ),
     (
         "... carrying secret material (body variable, key path, env dump, env value, ...)",
-        ["ask", "ask", "ask", "ask"],
+        ["n/o", "ask", "ask", "ask"],
     ),
     (
         "Supply chain: combo, drift, lock_mismatch, unscanned",
-        ["report", "deny in place", "deny in place", "deny in place"],
+        ["off", "deny in place", "deny in place", "deny in place"],
     ),
     (
         "Supply chain: HIGH heuristic (unreviewed)",
-        ["report", "report", "report", "deny in place"],
+        ["off", "report", "report", "deny in place"],
     ),
     (
-        "Tamper tripwire, authenticated state, prompt guard",
+        "safe-ai-skill's own files: its state key read, or its data dir or installed plugin written, deleted, moved or locked (Bash and MCP: any use of them)",
+        ["deny", "deny", "deny", "deny"],
+    ),
+    (
+        "Tamper tripwire on other files (settings, hooks, config content), prompt guard",
+        ["off", "on", "on", "on"],
+    ),
+    (
+        "Authenticated state (tier.json, grants, spend ledger)",
         ["on", "on", "on", "on"],
     ),
 ];

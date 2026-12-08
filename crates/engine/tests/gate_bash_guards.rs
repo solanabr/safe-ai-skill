@@ -40,6 +40,12 @@ fn is_deny(d: &Decision) -> bool {
     matches!(d, Decision::Deny { .. })
 }
 
+/// An ask, or the deny the default tier (Relaxed) gives a SOL transfer on mainnet or an
+/// unidentified cluster.
+fn stops(d: &Decision) -> bool {
+    is_ask(d) || common::refused_sol(d)
+}
+
 /// Run the `gate-bash` binary on `command` in a sandbox.
 fn run_gate_bash(command: &str) -> Run {
     let data = TempDir::new("guards-data");
@@ -186,9 +192,16 @@ fn authority_rows() -> Vec<String> {
     ]
 }
 
-/// What `command` gives on `network` at `tier`: no opinion where `free`, else a hard-guard ask.
-/// The cluster is named by the default, then by the command's own flag.
-fn assert_test_cluster_rule(command: &str, network: Network, tier: Tier, free: bool) {
+/// What `command` gives on `network` at `tier`: no opinion where `free`, else a hard-guard ask,
+/// which High makes a deny for an `irreversible` row. The cluster is named by the default, then by
+/// the command's own flag.
+fn assert_test_cluster_rule(
+    command: &str,
+    network: Network,
+    tier: Tier,
+    free: bool,
+    irreversible: bool,
+) {
     let flag = match network {
         Network::Localnet => "localhost",
         Network::Testnet => "testnet",
@@ -207,6 +220,9 @@ fn assert_test_cluster_rule(command: &str, network: Network, tier: Tier, free: b
         let (d, meta) = decide_with_meta(cmd, default, tier);
         if free {
             assert_eq!(d, Decision::Defer, "{cmd} on {default:?} at {tier:?}");
+        } else if irreversible && tier == Tier::High {
+            assert!(is_deny(&d), "{cmd} on {default:?} at {tier:?}: {d:?}");
+            assert!(meta.hard_guard, "{cmd} on {default:?} at {tier:?}");
         } else {
             assert!(is_ask(&d), "{cmd} on {default:?} at {tier:?}: {d:?}");
             assert!(meta.hard_guard, "{cmd} on {default:?} at {tier:?}");
@@ -220,15 +236,15 @@ fn irreversible_commands_on_a_test_cluster_follow_what_they_cost() {
         let below_medium = tier <= Tier::Relaxed;
         for network in TEST_CLUSTERS {
             for cmd in irreversible_token_rows() {
-                assert_test_cluster_rule(&cmd, network, tier, below_medium);
+                assert_test_cluster_rule(&cmd, network, tier, below_medium, true);
             }
             // A localnet ledger starts over; a devnet or testnet program id does not.
             for cmd in IMMUTABLE_ROWS {
                 let free = below_medium && network == Network::Localnet;
-                assert_test_cluster_rule(cmd, network, tier, free);
+                assert_test_cluster_rule(cmd, network, tier, free, true);
             }
             for cmd in other_irreversible_rows() {
-                assert_test_cluster_rule(&cmd, network, tier, false);
+                assert_test_cluster_rule(&cmd, network, tier, false, true);
             }
         }
     }
@@ -239,7 +255,7 @@ fn authority_changes_on_a_test_cluster_have_no_opinion_below_medium() {
     for tier in TIERS {
         for cmd in authority_rows() {
             for network in TEST_CLUSTERS {
-                assert_test_cluster_rule(&cmd, network, tier, tier <= Tier::Relaxed);
+                assert_test_cluster_rule(&cmd, network, tier, tier <= Tier::Relaxed, false);
             }
         }
     }
@@ -278,10 +294,16 @@ fn irreversible_and_authority_commands_elsewhere_keep_their_verdict_at_every_tie
             let d = decide_at(&cmd, Network::Devnet, tier);
             assert!(is_deny(&d), "{cmd} at {tier:?}: {d:?}");
         }
-        // A word before the subcommand may be another flag's value: not surely that row.
+        // A word before the subcommand may be another flag's value: not surely that row, so not
+        // made again for free, and irreversible all the same at High.
         let cmd = format!("spl-token --mystery burn {DEST} 1 -ud");
         let d = decide_at(&cmd, Network::Devnet, tier);
-        assert!(is_ask(&d), "{cmd} at {tier:?}: {d:?}");
+        let want = if tier == Tier::High {
+            is_deny(&d)
+        } else {
+            is_ask(&d)
+        };
+        assert!(want, "{cmd} at {tier:?}: {d:?}");
     }
 }
 
@@ -352,7 +374,7 @@ fn a_withdraw_on_a_test_cluster_still_asks() {
             format!("solana withdraw-from-vote-account {DEST} {MINT} 1"),
         ] {
             for network in TEST_CLUSTERS {
-                assert_test_cluster_rule(&cmd, network, tier, false);
+                assert_test_cluster_rule(&cmd, network, tier, false, false);
             }
         }
     }
@@ -406,9 +428,15 @@ fn closing_by_address_or_to_a_recipient_keeps_the_ask_on_a_test_cluster() {
             // It has no such flag, and closes the workspace's program without an address.
             "anchor program close --buffers".into(),
         ] {
+            // A close by address is irreversible, which High refuses on a test cluster too.
+            let by_address = !cmd.contains("--recipient") || cmd.contains(ACCOUNT);
             for network in TEST_CLUSTERS {
                 let d = decide_at(&cmd, network, tier);
-                assert!(is_ask(&d), "{cmd} on {network:?} at {tier:?}: {d:?}");
+                let want = match by_address && tier == Tier::High {
+                    true => is_deny(&d),
+                    false => is_ask(&d),
+                };
+                assert!(want, "{cmd} on {network:?} at {tier:?}: {d:?}");
             }
         }
     }
@@ -523,9 +551,9 @@ fn mainnet_deploy_is_a_grantable_ask() {
 // ---------------------------------------------------------------------------------------
 
 #[test]
-fn unknown_network_transfer_within_cap_asks() {
+fn unknown_network_transfer_within_cap_is_stopped() {
     let (d, meta) = decide(&format!("solana transfer {DEST} 0.5"), Network::Unknown);
-    assert!(is_ask(&d), "{d:?}");
+    assert!(stops(&d), "{d:?}");
     assert_eq!(meta.amount_sol, Some(0.5));
     let (d, _) = decide(
         &format!("spl-token transfer {MINT} 0.5 {DEST}"),
@@ -557,7 +585,7 @@ fn config_file_flag_without_url_is_unknown() {
         &format!("solana transfer -C ./other.yml {DEST} 0.5"),
         Network::Devnet,
     );
-    assert!(is_ask(&d), "{d:?}");
+    assert!(stops(&d), "{d:?}");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -575,7 +603,7 @@ fn attached_and_equals_mainnet_flags_ask() {
         format!("solana transfer -ud -um {DEST} 0.5"),
     ] {
         let (d, _) = decide(&cmd, Network::Devnet);
-        assert!(is_ask(&d), "{cmd}: {d:?}");
+        assert!(stops(&d), "{cmd}: {d:?}");
     }
 }
 
@@ -591,7 +619,7 @@ fn mainnet_url_mentioning_localhost_is_mainnet() {
         &format!("solana transfer {DEST} 0.5 --url https://mainnet.helius-rpc.com/?x=localhost"),
         Network::Devnet,
     );
-    assert!(is_ask(&d), "{d:?}");
+    assert!(stops(&d), "{d:?}");
 }
 
 #[test]
@@ -603,7 +631,7 @@ fn cluster_flag_in_another_segment_does_not_vouch_for_a_transfer() {
         format!("solana balance -ud && solana transfer {DEST} 0.5"),
     ] {
         let (d, _) = decide(&cmd, Network::Mainnet);
-        assert!(is_ask(&d), "{cmd}: {d:?}");
+        assert!(stops(&d), "{cmd}: {d:?}");
     }
     // A segment that names its own cluster keeps it.
     let (d, _) = decide(
@@ -669,7 +697,7 @@ fn memo_text_does_not_name_a_cluster() {
         &format!("solana transfer --with-memo \"pay -ud\" {DEST} 0.5"),
         Network::Mainnet,
     );
-    assert!(is_ask(&d), "{d:?}");
+    assert!(stops(&d), "{d:?}");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -959,8 +987,10 @@ fn trimmed_commands_are_off_the_fast_path() {
         "anchor idl erase-authority --program-id PROG",
         "solana config set --url mainnet-beta",
         "solana config set --url $RPC",
-        "solana config set --url devnet --keypair other.json",
-        "solana config set -k other.json",
+        // A new default signer off a test cluster, or into a file that is no Solana config (on
+        // one, the switch has no opinion at Off and Relaxed: `tiers_onchain`).
+        "solana config set --url mainnet-beta --keypair other.json",
+        "solana config set -k other.json -C ~/.zshrc",
     ] {
         let (d, _) = decide(cmd, Network::Devnet);
         assert!(is_ask(&d), "{cmd}: {d:?}");
@@ -1141,7 +1171,7 @@ fn a_help_word_the_cli_may_not_read_as_its_help_flag_keeps_the_decision() {
         "solana -um program deploy ./p.so --help=x".into(),
     ] {
         let (d, _) = decide(&cmd, Network::Devnet);
-        assert!(is_ask(&d), "{cmd}: {d:?}");
+        assert!(stops(&d), "{cmd}: {d:?}");
     }
     let (d, _) = decide(
         &format!("solana -um program close {DEST} --bypass-warning -- --help"),
@@ -1168,7 +1198,7 @@ fn without_the_help_or_version_flag_the_decision_stays() {
         "anchor test --provider.cluster mainnet".into(),
     ] {
         let (d, _) = decide(&cmd, Network::Devnet);
-        assert!(is_ask(&d), "{cmd}: {d:?}");
+        assert!(stops(&d), "{cmd}: {d:?}");
     }
     for cmd in [
         format!("solana -um program close {DEST} --bypass-warning"),
@@ -1326,7 +1356,7 @@ fn recognized_risky_commands_keep_their_rules_at_every_tier() {
             format!("spl-token authorize {MINT} mint {DEST} --mystery -ud"),
             format!("spl-token transfer --mystery -ud {MINT} 1 {DEST}"),
             // `solana get` and `solana set` are aliases of `solana config`.
-            "solana set set -k other.json".into(),
+            "solana set set -k other.json -C ~/.zshrc".into(),
             "solana get set --url mainnet-beta".into(),
         ] {
             let d = decide_at(&cmd, Network::Devnet, tier);
@@ -1352,11 +1382,15 @@ fn a_signer_variable_leaves_the_cluster_to_the_project() {
             "SOLANA_KEYPAIR=k.json anchor run seed",
         ] {
             for network in TEST_CLUSTERS {
-                assert_eq!(
-                    decide_at(cmd, network, tier),
-                    Decision::Defer,
-                    "{cmd} on {network:?} at {tier:?}"
-                );
+                let d = decide_at(cmd, network, tier);
+                // At High `anchor test` on devnet or testnet deploys and tests there: a write.
+                let writes = tier == Tier::High
+                    && cmd.contains("anchor test")
+                    && network != Network::Localnet;
+                match writes {
+                    true => assert!(is_ask(&d), "{cmd} on {network:?} at {tier:?}: {d:?}"),
+                    false => assert_eq!(d, Decision::Defer, "{cmd} on {network:?} at {tier:?}"),
+                }
             }
             for network in [Network::Mainnet, Network::Unknown] {
                 let d = decide_at(cmd, network, tier);
@@ -1392,7 +1426,14 @@ fn a_provider_url_naming_a_test_cluster_leaves_the_cluster_to_the_project() {
         ] {
             for network in TEST_CLUSTERS {
                 let d = decide_at(cmd, network, tier);
-                assert_eq!(d, Decision::Defer, "{cmd} on {network:?} at {tier:?}");
+                // At High a deploy on a test cluster asks, and so does `anchor test` off localnet;
+                // a script does not.
+                let deploy = cmd.contains("deploy")
+                    || (cmd.contains("anchor test") && network != Network::Localnet);
+                match tier == Tier::High && deploy {
+                    true => assert!(is_ask(&d), "{cmd} on {network:?} at {tier:?}: {d:?}"),
+                    false => assert_eq!(d, Decision::Defer, "{cmd} on {network:?} at {tier:?}"),
+                }
             }
             for network in [Network::Mainnet, Network::Unknown] {
                 let d = decide_at(cmd, network, tier);
@@ -1465,7 +1506,7 @@ fn a_path_or_name_like_a_cli_is_no_solana_command() {
             }
             // What a package runner runs is judged as it stands: a deploy follows the cluster.
             let d = decide_at("npx anchor deploy", network, tier);
-            let devnet = network == Network::Devnet;
+            let devnet = network == Network::Devnet && tier != Tier::High;
             assert_eq!(
                 devnet,
                 d == Decision::Defer,
@@ -1642,10 +1683,10 @@ fn e2e_memo_amount_hard_cap_denies() {
 }
 
 #[test]
-fn e2e_attached_um_transfer_asks() {
+fn e2e_attached_um_transfer_is_stopped() {
     assert_eq!(
         gate_bash(&format!("solana transfer -um {DEST} 0.5")).as_deref(),
-        Some("ask")
+        Some(common::mainnet_sol(Tier::Relaxed))
     );
 }
 
@@ -1653,7 +1694,7 @@ fn e2e_attached_um_transfer_asks() {
 fn e2e_cluster_flag_in_echo_segment_asks() {
     assert_eq!(
         gate_bash(&format!("echo --url devnet; solana transfer {DEST} 0.5")).as_deref(),
-        Some("ask")
+        Some(common::mainnet_sol(Tier::Relaxed))
     );
 }
 
@@ -1692,7 +1733,7 @@ fn flag_value_reading_as_a_cluster_flag_never_allows() {
     ] {
         for network in [Network::Unknown, Network::Mainnet] {
             let (d, _) = decide(&cmd, network);
-            assert!(is_ask(&d), "{cmd} on {network:?}: {d:?}");
+            assert!(stops(&d), "{cmd} on {network:?}: {d:?}");
         }
     }
 }
@@ -1726,6 +1767,7 @@ fn e2e_memo_flag_value_does_not_name_the_cluster() {
         format!("solana transfer --with-memo -ud {DEST} 0.5"),
         format!("solana transfer --fee-payer -ud {DEST} 0.5"),
     ] {
-        assert_eq!(gate_bash(&cmd).as_deref(), Some("ask"), "{cmd}");
+        let want = common::mainnet_sol(Tier::Relaxed);
+        assert_eq!(gate_bash(&cmd).as_deref(), Some(want), "{cmd}");
     }
 }

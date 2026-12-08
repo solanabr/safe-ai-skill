@@ -132,7 +132,8 @@ fn a_worktrees_env_files_follow_the_rows_of_the_roots() {
     let git = root.join(".git");
     link_worktree(&git, &rel, "rel", "../../../.git/worktrees/rel");
     for tier in tiers() {
-        let want = if tier == Tier::High { "deny" } else { "" };
+        // Project env reads are denied from Medium.
+        let want = if tier >= Tier::Medium { "deny" } else { "" };
         // The root, its worktrees, and a session started in a worktree.
         for (dir, project) in [
             (&root, &root),
@@ -163,9 +164,11 @@ fn another_projects_env_files_stay_denied_below_the_root() {
     let admin = other_git.join("worktrees/x");
     link_worktree(&other_git, &foreign, "x", &admin.to_string_lossy());
     for tier in tiers() {
+        // Off turns the hooks off.
+        let want = if tier == Tier::Off { "" } else { "deny" };
         for dir in [&nested, &sub, &foreign] {
             for (what, got) in w.env_reads(tier, dir, &root) {
-                assert_eq!(got, "deny", "{what}");
+                assert_eq!(got, want, "{what}");
             }
         }
     }

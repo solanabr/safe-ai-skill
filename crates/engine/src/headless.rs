@@ -342,6 +342,20 @@ pub fn may_give_way(runtime: &TierContext, class: Unattended) -> bool {
         }
 }
 
+/// Whether a CI run at Off or Relaxed waives a deny it would otherwise give (a runner is thrown
+/// away, so what the job does to it is nobody's machine). The marker is read as the rule reads it
+/// ([`TierContext::ci`], [`rule_env`]), and as for an escape a session started from inside
+/// another one, or one whose ancestry cannot be read, waives nothing ([`in_nested_session`]):
+/// an agent could start one with the marker set. A waiver is reported as a routine ask let
+/// through ([`ask`]).
+pub fn ci_waives(runtime: &TierContext, reason: String) -> bool {
+    runtime.ci
+        && runtime.tier <= Tier::Relaxed
+        && may_give_way(runtime, Unattended::Routine)
+        && !in_nested_session()
+        && verdict(runtime, Unattended::Routine, reason) == Verdict::NoOpinion
+}
+
 /// [`ask`] with the nested-session check passed in.
 fn judge(
     runtime: &TierContext,

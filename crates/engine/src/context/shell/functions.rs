@@ -15,6 +15,23 @@ pub struct Function {
     runs: Option<Arguments>,
     /// It does more than print (`log() { echo "[$(date)] $*" | tee -a log; }`).
     acts: bool,
+    /// The line's commands in its body, each with the arguments taken off before it (`shift`):
+    /// `None` after a `shift` by a count the line does not spell out.
+    shifts: Vec<(usize, Option<usize>)>,
+}
+
+impl Function {
+    /// Its name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The arguments its body has taken off (`shift`, perhaps not every one run) by the line's
+    /// command `at`, when that command is in its body: `Some(None)` after a `shift` by a count the
+    /// line does not spell out.
+    pub fn shifted_before(&self, at: usize) -> Option<Option<usize>> {
+        self.shifts.iter().find(|(c, _)| *c == at).map(|(_, n)| *n)
+    }
 }
 
 /// The arguments a function runs, by the index of the first one: those before it are taken off
@@ -36,6 +53,11 @@ pub(super) struct Body {
     noted: usize,
     /// How many arguments it has taken off so far.
     shifted: usize,
+    /// A `shift` by a count the line does not spell out came before.
+    shifted_unknown: bool,
+    /// The positional parameters of the commands around it, which its own are not: set aside while
+    /// it is read.
+    outer: Option<Vec<Word>>,
 }
 
 impl Body {
@@ -50,13 +72,22 @@ impl Body {
             },
             noted: commands.len(),
             shifted: 0,
+            shifted_unknown: false,
+            outer: None,
         }
+    }
+
+    /// Keep the positional parameters of the commands around it until it ends.
+    pub(super) fn set_aside(&mut self, outer: Option<Vec<Word>>) {
+        self.outer = outer;
     }
 
     /// Note the line's `commands` read in it since the last time.
     pub(super) fn reads(&mut self, commands: &[SimpleCommand]) {
         let noted = std::mem::replace(&mut self.noted, commands.len());
-        for command in commands.iter().skip(noted) {
+        for (at, command) in commands.iter().enumerate().skip(noted) {
+            let shifted = (!self.shifted_unknown).then_some(self.shifted);
+            self.function.shifts.push((at, shifted));
             let Some((first, args)) = command.words.split_first() else {
                 continue;
             };
@@ -66,6 +97,7 @@ impl Body {
                 && !matches!(program.as_str(), "date" | "tee" | "tput" | "exit");
             if program == "shift" {
                 let by = args.first().and_then(|w| w.text.parse().ok());
+                self.shifted_unknown |= !args.is_empty() && by.is_none();
                 self.shifted = self.shifted.saturating_add(by.unwrap_or(1));
             }
             let line = match program.as_str() {
@@ -85,6 +117,7 @@ impl Body {
     /// Record the function, whose body is `script`.
     pub(super) fn ends(mut self, script: Script, out: &mut Parsed) {
         self.reads(&out.commands);
+        out.positional = self.outer.take();
         self.function.output = script.output;
         self.function.reads = script.reads;
         out.functions.push(self.function);

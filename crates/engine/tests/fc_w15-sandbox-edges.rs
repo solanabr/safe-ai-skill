@@ -3272,3 +3272,33 @@ fn what_concerns_no_block_is_left_alone() {
         assert!(has(&p, EXCLUDED, "git push *"));
     }
 }
+
+/// The block takes the Solana switch of the session's project, which holds it, not of a nested
+/// repository the session's `cwd` moved into.
+#[test]
+fn a_nested_kit_repository_leaves_the_switch_of_the_sessions_block_alone() {
+    let w = World::new("nested-switch");
+    // The switch is off in the session's project: no file turns it on, and neither does the environment.
+    let session = |dir: &Path| {
+        w.session(dir)
+            .env(safe_ai_skill::policy::solana::ENV, "off")
+    };
+    let a = w.dir("a");
+    repo(&a);
+    session(&a).start();
+    assert!(has(&a, DENY_READ, "~/.ssh"), "{}", text(&local(&a)));
+    let opened = || has(&a, EXCLUDED, "surfpool *") || has(&a, ALLOW_WRITE, "~/.config/solana");
+    assert!(!opened(), "{}", text(&local(&a)));
+
+    let b = a.join("vendor/b");
+    std::fs::create_dir_all(b.join(".git")).unwrap();
+    kit(&b, Tier::Relaxed);
+    for source in ["compact", "clear", "resume"] {
+        let project = a.to_string_lossy();
+        session(&b)
+            .env("CLAUDE_PROJECT_DIR", &project)
+            .source(source);
+        assert!(!opened(), "{source}: {}", text(&local(&a)));
+    }
+    assert!(!local(&b).exists());
+}

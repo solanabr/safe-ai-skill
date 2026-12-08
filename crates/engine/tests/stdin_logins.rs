@@ -61,7 +61,9 @@ fn a_login_that_reads_its_password_from_standard_input_shows_nothing() {
             "echo $CR_PAT | docker login ghcr.io -u USERNAME --password-stdin",
             "echo -n \"$TOKEN\" | docker login -u me --password-stdin",
             "printf '%s' \"$REGISTRY_PASSWORD\" | docker login -u me --password-stdin r.example.com",
-            "echo \"$TOKEN\" | sudo docker login ghcr.io -u me --password-stdin",
+            // Behind a wrapper (`sudo` and `doas` themselves are refused at every tier, by the
+            // system guard).
+            "echo \"$TOKEN\" | nice docker login ghcr.io -u me --password-stdin",
             "echo \"$TOKEN\" | /usr/local/bin/docker login ghcr.io -u me --password-stdin",
             "echo \"$TOKEN\" | docker login -u \"$(whoami)\" --password-stdin ghcr.io",
             "docker login ghcr.io -u me --password-stdin <<< \"$GITHUB_TOKEN\"",
@@ -84,9 +86,11 @@ fn a_login_that_reads_its_password_from_standard_input_shows_nothing() {
             assert_eq!(w.bash(tier, command), "", "{tier:?} {command}");
         }
     }
-    for tier in tiers().into_iter().filter(|tier| *tier < Tier::High) {
+    // From Medium loading the project's env file is a raw read of it.
+    for tier in tiers() {
         let command = "source .env && echo \"$GITHUB_TOKEN\" | docker login -u me --password-stdin";
-        assert_eq!(w.bash(tier, command), "", "{tier:?} {command}");
+        let want = if tier >= Tier::Medium { "deny" } else { "" };
+        assert_eq!(w.bash(tier, command), want, "{tier:?} {command}");
     }
 }
 
@@ -94,6 +98,8 @@ fn a_login_that_reads_its_password_from_standard_input_shows_nothing() {
 fn a_secret_shown_or_kept_on_the_way_stays_denied() {
     let w = World::new("sl-shown");
     for tier in tiers() {
+        // Off turns the hooks off.
+        let want = if tier == Tier::Off { "" } else { "deny" };
         for command in [
             "echo \"$GITHUB_TOKEN\"",
             "echo \"$GITHUB_TOKEN\" | cat",
@@ -114,7 +120,7 @@ fn a_secret_shown_or_kept_on_the_way_stays_denied() {
             "cat <<< \"$GITHUB_TOKEN\"",
             "docker login -u me --password-stdin <<< \"$A_TOKEN\"; cat <<< \"$B_TOKEN\"",
         ] {
-            assert_eq!(w.bash(tier, command), "deny", "{tier:?} {command}");
+            assert_eq!(w.bash(tier, command), want, "{tier:?} {command}");
         }
     }
 }

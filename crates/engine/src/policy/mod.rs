@@ -581,8 +581,21 @@ fn project_overlay_tier_inputs(dir: &Path) -> (Vec<RawHint>, Option<EnvRead>) {
         .unwrap_or_default()
 }
 
+/// What rewriting a project overlay from `before` to `after` gives up (`after` is `""` for a
+/// removal), each text loaded as [`Policy::load`] loads the overlay, over the same base policy (a
+/// text over [`MAX_OVERLAY_BYTES`] is ignored): the names of the settings `before` holds
+/// stricter ([`ratchet::loosened`]). Empty when nothing goes.
+pub(crate) fn overlay_loosened(before: &str, after: &str) -> Vec<&'static str> {
+    let loaded = |text: &str| text.len() as u64 <= MAX_OVERLAY_BYTES;
+    if !loaded(before) {
+        return Vec::new();
+    }
+    let base = plugin_default_src().unwrap_or_else(|| DEFAULT_POLICY_YAML.to_string());
+    ratchet::loosened(&base, before, if loaded(after) { after } else { "" })
+}
+
 /// Whether the overlay in `dir` says `solana: on`.
-fn project_overlay_solana(dir: &Path) -> bool {
+pub(crate) fn project_overlay_solana(dir: &Path) -> bool {
     project_overlay(dir)
         .ok()
         .flatten()
@@ -1078,6 +1091,98 @@ mod tests {
         assert!(project_overlay_tier_inputs(&dir).0.is_empty());
         let _ = fs::remove_dir_all(&dir);
         assert!(project_overlay_tier_inputs(&dir).0.is_empty());
+    }
+
+    /// The kit's project policy (`**/*-keypair.json` the base policy denies already).
+    const KIT_POLICY: &str = "supply_chain:\n  exec_install_scripts: deny\nsecrets:\n  \
+                              deny_read_globs:\n    - \"**/*-keypair.json\"\n    - \"~/.ssh/**\"\n";
+
+    #[test]
+    fn an_overlay_write_loses_what_the_old_text_held_stricter() {
+        let lost =
+            |before: &str, after: &str| ratchet::loosened(DEFAULT_POLICY_YAML, before, after);
+        assert_eq!(
+            lost(KIT_POLICY, ""),
+            [
+                "secrets.deny_read_globs",
+                "supply_chain.exec_install_scripts"
+            ]
+        );
+        for (before, setting) in [
+            ("network:\n  default: mainnet\n", "network.default"),
+            ("network:\n  mainnet: deny\n", "network.mainnet"),
+            ("spend:\n  per_tx_sol_max: 0.5\n", "spend.per_tx_sol_max"),
+            ("spend:\n  hard_tx_sol_max: 5\n", "spend.hard_tx_sol_max"),
+            ("spend:\n  daily_sol_max: 1\n", "spend.daily_sol_max"),
+            (
+                "mcp:\n  sensitive_name_pattern: \"transfer|rug\"\n",
+                "mcp.sensitive_name_pattern",
+            ),
+            (
+                "swap:\n  rugcheck_max_score: 10\n",
+                "swap.rugcheck_max_score",
+            ),
+            ("swap:\n  trusted_mints: []\n", "swap.trusted_mints"),
+            ("secrets:\n  env_read: deny\n", "secrets.env_read"),
+            (
+                "secrets:\n  key_material_extra_globs: [\"**/*.pem\"]\n",
+                "secrets.key_material_extra_globs",
+            ),
+            (
+                "secrets:\n  exfil_hosts_extra: [\"drop.example\"]\n",
+                "secrets.exfil_hosts_extra",
+            ),
+            (
+                "secrets:\n  allow_read_globs: []\n",
+                "secrets.allow_read_globs",
+            ),
+            (
+                "supply_chain:\n  verify_skills_dirs: [skills]\n",
+                "supply_chain.verify_skills_dirs",
+            ),
+            ("supply_chain:\n  drift: block\n", "supply_chain.drift"),
+            ("tier: high\n", "tier"),
+            ("active_profile: paranoid\n", "tier"),
+            ("solana: on\n", "solana"),
+        ] {
+            assert_eq!(lost(before, ""), [setting], "{before:?}");
+            assert!(lost(before, before).is_empty(), "{before:?}");
+            assert!(lost("", before).is_empty(), "{before:?}");
+        }
+        // Tighter, reworded, commented: nothing goes.
+        let tighter = format!("{KIT_POLICY}spend:\n  per_tx_sol_max: 0.5\nsolana: on\n");
+        assert!(lost(KIT_POLICY, &tighter).is_empty());
+        assert!(lost(KIT_POLICY, &format!("# kit\n{KIT_POLICY}\n")).is_empty());
+        assert!(lost("tier: high\n", "tier: paranoid\n").is_empty());
+        assert!(lost("spend:\n  per_tx_sol_max: 5\n", "").is_empty());
+        // As the loader reads it: an ill-typed text fails closed, one it ignores keeps nothing.
+        let ill_typed = "spend:\n  per_tx_sol_max: lots\n";
+        assert!(lost("spend:\n  per_tx_sol_max: 0.5\n", ill_typed).is_empty());
+        assert_eq!(
+            lost(KIT_POLICY, &format!("{KIT_POLICY}{ill_typed}")),
+            [
+                "secrets.deny_read_globs",
+                "supply_chain.exec_install_scripts"
+            ]
+        );
+        assert_eq!(lost("solana: on\n", "solana: [\n"), ["solana"]);
+        assert_eq!(lost("tier: high\n", "- tier: high\n"), ["tier"]);
+        assert!(lost("supply_chain: [\n", "").is_empty());
+        assert!(lost("- tier: high\n", "").is_empty());
+    }
+
+    #[test]
+    fn an_overlay_too_large_to_load_keeps_nothing() {
+        let padded = format!("{KIT_POLICY}# {}\n", "x".repeat(MAX_OVERLAY_BYTES as usize));
+        assert_eq!(
+            overlay_loosened(KIT_POLICY, &padded),
+            [
+                "secrets.deny_read_globs",
+                "supply_chain.exec_install_scripts"
+            ]
+        );
+        assert!(overlay_loosened(&padded, "").is_empty());
+        assert!(overlay_loosened(KIT_POLICY, KIT_POLICY).is_empty());
     }
 
     #[test]

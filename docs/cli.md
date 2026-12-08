@@ -13,7 +13,7 @@ The plugin runs the hooks by itself. Install the CLI (see [Install](../README.md
 
 `safe-ai-skill confirm <code>` is not a terminal command: it works only as your entire next prompt in Claude Code (see [Confirming a relaxation](#confirming-a-relaxation)). Typed in a terminal it is an unknown subcommand.
 
-Some commands change what the firewall trusts, so the agent cannot run them: the tamper tripwire denies a Bash command that runs `confirm`, `revoke`, `verify approve`, `verify trust`, `install`, `add`, bare `verify` and `verify session`, `adapt`, or any hook subcommand, also with `--help` after it. Run those in your own terminal. `tier`, `allow`, `status`, `registry`, `doctor`, `firewall`, `env keys`, `verify check <dir>`, `verify --help`, `--help`, `-h` and `help [<command>]` stay open to the agent: `tier` can only raise the tier or create a request the agent cannot confirm, and `allow` only records a request. See [SECURITY.md](../SECURITY.md#design-guarantees).
+Some commands change what the firewall trusts, so the agent cannot run them: the tamper tripwire denies a Bash command that runs `confirm`, `revoke`, `verify approve`, `verify trust`, `install`, bare `verify` and `verify session`, `adapt`, or any hook subcommand, also with `--help` after it. Run those in your own terminal. `tier`, `allow`, `add`, `status`, `registry`, `doctor`, `firewall`, `env keys`, `verify check <dir>`, `verify --help`, `--help`, `-h` and `help [<command>]` stay open to the agent: `tier` can only raise the tier or create a request the agent cannot confirm, `allow` only records a request, and `add` only checks a source and prints the command that installs it, which is judged when it runs. See [SECURITY.md](../SECURITY.md#design-guarantees).
 
 ## Where the CLI keeps state
 
@@ -52,6 +52,8 @@ safe-ai-skill tier --clear [--project]                   # drop your stored choi
 
 A tier and `--env-read` can be given in one call (`tier high --env-read deny`). Raising the tier, or tightening `--env-read` to `deny`, applies at once. Lowering it, or loosening `--env-read` back to `tier`, records a pending request that you confirm (see [Confirming a relaxation](#confirming-a-relaxation)). `--env-read ask` was removed in 1.2.0 and is refused. `mode` is a deprecated alias of `tier` that prints a warning.
 
+`tier off` turns the hooks off, as `SAFE_AI_SKILL_DISABLE=1` does, but for safe-ai-skill guarding its own files, for every project or for this repository with `--project`, wherever no kit file, repo policy or `SAFE_AI_SKILL_TIER` raises the tier ([docs/tiers.md](tiers.md#names-order-and-off)). The confirmation that puts the tier at Off also takes the plugin's sandbox block out of the session's project, as `firewall apply off` does, and says so. Raising the tier again turns the hooks back on from the next hook call, and the next session start puts the block back.
+
 ### `allow`
 
 ```bash
@@ -87,7 +89,7 @@ A command line that chains two or more gated on-chain actions, or holds any hard
 
 ## Confirming a relaxation
 
-`allow`, a `tier` lowering, an `--env-read` loosening, `firewall apply` below the applied tier, `verify approve` and `verify trust` change nothing on their own. They record a request (`request r3fa91c`) and print no code. Claude Code shows you the code in a hook message that never enters the agent's context, and the request takes effect when your next prompt is exactly `safe-ai-skill confirm <code>`. The rules (the 10-minute window, session binding, which sessions can confirm, native Windows, lockout) are in [docs/tiers.md](tiers.md#changing-the-tier-safe-ai-skill-tier).
+`allow`, a `tier` lowering, an `--env-read` loosening, `firewall apply` below the applied tier or with Solana exceptions the block lacks, `verify approve` and `verify trust` change nothing on their own. They record a request (`request r3fa91c`) and print no code. Claude Code shows you the code in a hook message that never enters the agent's context, and the request takes effect when your next prompt is exactly `safe-ai-skill confirm <code>`. The rules (the 10-minute window, session binding, which sessions can confirm, native Windows, lockout) are in [docs/tiers.md](tiers.md#changing-the-tier-safe-ai-skill-tier).
 
 ## Settings manager
 
@@ -97,9 +99,9 @@ safe-ai-skill firewall show     # what safe-ai-skill owns in the settings file
 safe-ai-skill firewall check    # drift between the declared tier and the live file (exit non-zero on drift)
 ```
 
-`apply` turns Claude Code's sandbox on for the project: it writes a safe-ai-skill-owned block of sandbox restrictions into `.claude/settings.local.json`, with a variable for Node under `env`; at High it also adds a permission deny and `permissions.blockReadsOutsideWorkingDirectories`. A running session picks the change up within seconds. At Off it writes nothing and removes what it added earlier. **Naming a tier other than off also sets the plugin tier**, as `safe-ai-skill tier <t>` does: for every project, or for this repository only with `--project` (`--project` needs a tier name). `apply off` removes what it added and leaves the plugin tier as it is; No Sandbox in `/sandbox` turns the sandbox off without a code, and the plugin leaves that alone. Without a tier name, `apply` uses the tier the project already asks for and records no tier. `--dry-run` (or `-n`) reports what it would write and writes nothing. Raising applies at once; lowering needs the confirmation code.
+`apply` turns Claude Code's sandbox on for the project: it writes a safe-ai-skill-owned block of sandbox restrictions into `.claude/settings.local.json`, with a variable for Node under `env`; at High it also adds a permission deny and `permissions.blockReadsOutsideWorkingDirectories`. A running session picks the change up within seconds. At Off it writes nothing and removes what it added earlier. **Naming a tier other than off also sets the plugin tier**, as `safe-ai-skill tier <t>` does: for every project, or for this repository only with `--project` (`--project` needs a tier name). `apply off` removes what it added and leaves the plugin tier, and so the hooks, as they are, while `tier off` turns the hooks off and takes the block back too; No Sandbox in `/sandbox` turns the sandbox off without a code, and the plugin leaves that alone. Without a tier name, `apply` uses the tier the project already asks for and records no tier. `--dry-run` (or `-n`) reports what it would write and writes nothing. Raising applies at once; lowering needs the confirmation code, and so does adding the sandbox's Solana exceptions to a block written without them, unless a file turns [the Solana switch](#the-solana-switch) on (a solana-ai-kit project, or `solana: on` in a policy file).
 
-The hooks do the same by themselves: they turn the sandbox on at every tier but Off, in every project, follow the tier, and put missing settings back. The plugin's option "Manage Claude Code's sandbox" in `/config` is `ask` by default; `on` turns it on also where a settings file turns it off, and `off` starts it nowhere. Details and caveats: [docs/tiers.md](tiers.md#settings-manager).
+The hooks do the same by themselves: they turn the sandbox on at every tier but Off, in every project, follow the tier, and put missing settings back. At Off they neither write nor keep up the block, and a session start at Off takes its own project's block out when it is still there. The plugin's option "Manage Claude Code's sandbox" in `/config` is `ask` by default; `on` turns it on also where a settings file turns it off, and `off` starts it nowhere. Details and caveats: [docs/tiers.md](tiers.md#settings-manager).
 
 Sandboxed commands can't write the state these commands keep under `~/.claude`, so the block lets `allow`, `tier`, `firewall`, `session`, `status` and `doctor` run outside the sandbox when Claude runs them on their own. In a longer command line (`cd x && safe-ai-skill tier high`) they stay inside, and say so when the sandbox is in their way. What you type after `!` runs outside anyway, in all but a few kinds of session.
 
@@ -239,11 +241,13 @@ The plugin registers these hooks (`plugins/safe-ai-skill/hooks/hooks.json`). Eac
 
 Other hooks' jobs: `prompt-guard` blocks a prompt that holds a pasted keypair byte array, base58 secret key or checksummed BIP-39 phrase (the blocked text still reaches the session transcript); `gate-prompt-expansion` blocks a typed `/name` slash command whose skill pack is blocked; `pending-notice` shows you the confirmation code and the [refusals](tiers.md#refusals-you-are-told-about) you have not been told of; `failure-notice` warns when a failed tool call's raw output held a secret; `session-end` writes the [session report](tiers.md#session-report); `firewall-sync` brings the project's [sandbox](tiers.md#settings-manager) in line when the kit's tier or a pack changes, as `verify session` does at session start.
 
+At the tier Off ([docs/tiers.md](tiers.md#names-order-and-off)) every hook but `session-end` answers before it judges anything, an unreadable payload included. `gate-bash-secrets`, `gate-read`, `gate-tamper` and `gate-mcp` judge only whether the call reads or writes safe-ai-skill's own files ([own files](tiers.md#safe-ai-skills-own-files)) and refuse that, saying so; the other PreToolUse gates, `gate-permission`, `gate-config`, `firewall-sync`, `gate-prompt-expansion`, `redact` and `failure-notice` print nothing; `prompt-guard` and `pending-notice` only show and take confirmation codes; `verify session` prints one line saying that safe-ai-skill is off, with any codes waiting for you, and takes the plugin's sandbox block out of a project that still has it. `session-end` keeps its bookkeeping.
+
 ## Environment variables
 
 | Variable | Effect |
 |---|---|
-| `SAFE_AI_SKILL_DISABLE=1` | The shim turns the hooks off. Ignored (the hooks keep running) in strict mode, or when the project's committed `.claude/settings.json` mentions it or cannot be read. SessionStart reports it. This is not the tier `off` |
+| `SAFE_AI_SKILL_DISABLE=1` | The shim turns the hooks off. Ignored (the hooks keep running) in strict mode, or when the project's committed `.claude/settings.json` mentions it or cannot be read. SessionStart reports it. The tier `off` has the same effect on the hooks, but only you can choose it, with a confirmation code, for one project or for all |
 | `SAFE_AI_SKILL_STRICT=1` | If the engine cannot run, block instead of failing open |
 | `SAFE_AI_SKILL_TIER` | Raise the tier for this process; it can never lower it. `SAFE_AI_SKILL_PROFILE` is the old name |
 | `SAFE_AI_SKILL_SOLANA` | `on`, `true`, `yes` or `1` turns on [the Solana rules](#the-solana-switch); it can never turn them off |
@@ -254,7 +258,7 @@ Other hooks' jobs: `prompt-guard` blocks a prompt that holds a pasted keypair by
 | `SAFE_AI_SKILL_PLUGIN` | `0`: `install.sh` installs the CLI only, without the Claude Code plugin that runs the hooks. `install.sh --solana` also writes `solana: on` into `~/.safe-ai-skill/policy.yaml` ([the Solana switch](#the-solana-switch)) |
 | `SAFE_AI_SKILL_HOME` | Install root for `install --from`, like `--home` |
 | `SAFE_AI_SKILL_HEADLESS`, `KIT_FIREWALL_HEADLESS` | `1`, `true` or `yes` makes the run headless; `0`, `false` or `no` makes it interactive (see below) |
-| `CONFIRM_MAINNET` | `1`, `true` or `yes` lets a headless run make a mainnet move below High, SOL within the spend caps, outside a nested session; ignored when the project's own settings set it (see below) |
+| `CONFIRM_MAINNET` | `1`, `true` or `yes` lets a headless run make a mainnet move below High, wrapped SOL within the spend caps, outside a nested session (a `solana transfer` or `pay` there stays refused); ignored when the project's own settings set it (see below) |
 | `SAFE_AI_SKILL_DEADLINE_MS` | Shortens the 8 s per-gate deadline after which a gate answers `ask` (`gate-permission`: its hard-guard answer; `gate-prompt-expansion expansion`: a block); it cannot lengthen it, and the floor is 2 s |
 | `SAFE_AI_SKILL_ENGINE` | Engine path for the opencode plugin |
 | `CLAUDE_PLUGIN_DATA`, `CLAUDE_CONFIG_DIR`, `CLAUDE_PROJECT_DIR` | Set by Claude Code; the CLI reads them to find the same state and project |

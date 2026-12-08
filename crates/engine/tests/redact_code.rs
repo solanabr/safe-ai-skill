@@ -1786,8 +1786,9 @@ fn tamper(w: &World, tier: Tier, tool: &str, input: Value) -> Run {
         .run()
 }
 
-/// The decision and reason of `gate-tamper` on each call, at every tier this build can select.
-fn at_every_tier(w: &World, tool: &str, input: &Value) -> Vec<(String, String)> {
+/// The decision and reason of `gate-tamper` on each call, at every tier this build can select,
+/// after the tier.
+fn at_every_tier(w: &World, tool: &str, input: &Value) -> Vec<(Tier, String, String)> {
     [Tier::Off, Tier::Relaxed, Tier::Medium, Tier::High]
         .into_iter()
         .filter(|t| TEST_HOOKS || *t != Tier::Off)
@@ -1802,7 +1803,7 @@ fn at_every_tier(w: &World, tool: &str, input: &Value) -> Vec<(String, String)> 
                     .unwrap_or_default()
                     .to_string()
             };
-            (label, why)
+            (tier, label, why)
         })
         .collect()
 }
@@ -1907,7 +1908,12 @@ fn a_marker_in_place_of_a_value_is_denied() {
             ] }),
         ),
     ] {
-        for (label, why) in at_every_tier(&w, tool, &input) {
+        for (tier, label, why) in at_every_tier(&w, tool, &input) {
+            // Off turns the hooks off.
+            if tier == Tier::Off {
+                assert_eq!(label, "", "{tool} {input}");
+                continue;
+            }
             assert_eq!(label, "deny", "{tool} {input}");
             assert!(
                 why.contains("redaction marker") && why.contains("Re-read the file"),
@@ -1944,7 +1950,9 @@ fn a_value_marker_alone_on_its_line_is_told_from_an_addition() {
         (format!("{text}«redacted:API_TOKEN»\n"), ""),
     ] {
         let input = json!({ "file_path": file, "content": content });
-        for (label, why) in at_every_tier(&w, "Write", &input) {
+        for (tier, label, why) in at_every_tier(&w, "Write", &input) {
+            // Off turns the hooks off.
+            let want = if tier == Tier::Off { "" } else { want };
             assert_eq!(label, want, "{content}: {why}");
         }
     }
@@ -2001,7 +2009,7 @@ fn other_writes_of_a_marker_have_no_opinion() {
             "[provider]\ncluster = \"devnet\"\nwallet = \"~/.config/solana/deployer.json\"\n",
         ),
     ] {
-        for (label, why) in at_every_tier(&w, tool, &input) {
+        for (_, label, why) in at_every_tier(&w, tool, &input) {
             assert_eq!(label, "", "{tool} {input}: {why}");
         }
     }

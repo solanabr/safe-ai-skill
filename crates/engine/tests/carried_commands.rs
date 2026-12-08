@@ -198,10 +198,11 @@ const SHELLS: &[&str] = &[
     "batch",
 ];
 
+/// Lines with their verdict at Relaxed, which refuses a SOL transfer on mainnet.
 const GUARDED: &[(&str, &str)] = &[
     (
         "solana transfer 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin 5 -um",
-        "ask",
+        "deny",
     ),
     (
         "solana program deploy target/deploy/p.so --url mainnet-beta",
@@ -214,7 +215,7 @@ const GUARDED: &[(&str, &str)] = &[
     ),
     (
         "solana pay 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin 5 -um",
-        "ask",
+        "deny",
     ),
     (
         "spl-token burn 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin 1 -um",
@@ -439,14 +440,17 @@ fn a_mainnet_command_is_found_behind_an_unknown_program() {
         "echo 1 | xargs -S 1024 -I {}",
     ];
     let commands = [
-        GUARDED[0].0,
-        "solana pay 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin 5 -um",
-        "spl-token freeze 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin -um",
-        "solana validator-info publish name -um",
+        GUARDED[0],
+        GUARDED[4],
+        (
+            "spl-token freeze 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin -um",
+            "ask",
+        ),
+        ("solana validator-info publish name -um", "ask"),
     ];
     let rows = behind
         .iter()
-        .flat_map(|b| commands.map(|c| (format!("{b} {c}"), "ask")));
+        .flat_map(|b| commands.map(|(c, want)| (format!("{b} {c}"), want)));
     check(&w, rows);
 }
 
@@ -465,10 +469,10 @@ fn a_complete_command_is_found_behind_an_unknown_program() {
     let commands = [
         (
             "solana transfer 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin 5",
-            "ask",
+            "deny",
         ),
         ("solana program deploy target/deploy/p.so", "ask"),
-        ("solana transfer $TO $AMOUNT", "ask"),
+        ("solana transfer $TO $AMOUNT", "deny"),
         ("bash -c 'cat ~/.ssh/id_rsa'", "deny"),
         ("-- bash <<'EOF'\ncat ~/.ssh/id_rsa\nEOF", "deny"),
         ("-- anchor deploy", "ask"),

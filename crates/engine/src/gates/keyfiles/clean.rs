@@ -39,16 +39,18 @@ pub(crate) const BUILD_DIRS: &[&str] = &[
 #[derive(Default)]
 pub struct Clean<'a> {
     /// `-n`, `--dry-run` or an abbreviation.
-    dry: bool,
+    pub(super) dry: bool,
     /// `-X`: only what git ignores.
     ignored_only: bool,
+    /// `-x`: what git ignores too.
+    pub(super) ignored_too: bool,
     /// `-d`: folders too.
     folders: bool,
     /// How often `-f` is given. Twice also takes repositories in the tree.
-    forced: usize,
+    pub(super) forced: usize,
     /// The patterns of `-e`, which come before those of the ignore files.
     patterns: Vec<&'a str>,
-    paths: Vec<&'a Word>,
+    pub(super) paths: Vec<&'a Word>,
 }
 
 impl<'a> Clean<'a> {
@@ -80,6 +82,7 @@ impl<'a> Clean<'a> {
                     match c {
                         'n' => clean.dry = true,
                         'X' => clean.ignored_only = true,
+                        'x' => clean.ignored_too = true,
                         'd' => clean.folders = true,
                         'f' => clean.forced += 1,
                         'e' => {

@@ -17,7 +17,9 @@
 //! - It owns only what it recorded writing ([`merge`]); every user-authored rule and key is
 //!   left as it is, in its place.
 //! - Raising applies at once; lowering below the tier last applied (or the user tier, when a
-//!   tier is named) is parked for the user's confirmation code, like `safe-ai-skill tier`.
+//!   tier is named) is parked for the user's confirmation code, like `safe-ai-skill tier`. So is
+//!   adding the Solana exceptions to a block written without them, when no file turns the switch
+//!   on ([`switch_on_file`]).
 //! - The write is atomic, keeps the file's key order, indentation and line endings, never loses a
 //!   change another process makes at the same time, and refuses a symlinked `.claude` dir or
 //!   settings file.
@@ -278,15 +280,27 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
     let changes = named.map_or_else(Vec::new, |n| tier_changes(ctx, &t, n, project));
     let prior = prior(ctx.dir, &t);
     // Without a record the file itself says what is in force.
-    let floor = match &prior {
-        Prior::Applied(r) => Some(r.tier),
-        other => other.floor().max(
-            live_doc(&t)
-                .and_then(|doc| record::recognised(&doc, &t, &data))
-                .map(|r| r.tier),
+    let in_file = match &prior {
+        Prior::Applied(_) => None,
+        _ => live_doc(&t).and_then(|doc| record::recognised(&doc, &t, &data)),
+    };
+    let (floor, in_force) = match &prior {
+        Prior::Applied(r) => (Some(r.tier), Some(r)),
+        other => (
+            other.floor().max(in_file.as_ref().map(|r| r.tier)),
+            in_file.as_ref(),
         ),
     };
-    let lowering_block = floor.is_some_and(|f| tier < f);
+    // A switch that only the command's environment turns on opens a block written with it off only
+    // with the code.
+    let by_switch = match ctx.solana && !switch_on_file(ctx, &t) {
+        true => match written_with_switch_off(&t, &data, in_force) {
+            Ok(off) => off,
+            Err(e) => return Outcome::Error(e),
+        },
+        false => false,
+    };
+    let lowering_block = floor.is_some_and(|f| tier < f) || by_switch;
     let lowering_tier = changes
         .iter()
         .any(|c| tierstate::plan(ctx.dir, c) == tierstate::Plan::NeedsConfirm);
@@ -326,10 +340,11 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
             true => ", and as your tier for all projects",
             false => FOR_THIS_PROJECT,
         };
-        return Outcome::Park {
-            summary: summary(&t, tier, scope),
-            payload,
-        };
+        let mut summary = summary(&t, tier, scope);
+        if by_switch {
+            summary.push_str(", with the sandbox's Solana exceptions");
+        }
+        return Outcome::Park { summary, payload };
     }
 
     for c in &changes {
@@ -363,6 +378,64 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
         }
         Err(e) => Outcome::Error(e),
     }
+}
+
+/// Whether a file turns the Solana switch on for the block of `t`: a kit project, or `solana: on` in
+/// a project's policy file, in the checkout `ctx.cwd` is in or in the one that holds the settings
+/// file; or `solana: on` in the config under `ctx.home`, the account's own home. The command's
+/// environment (`SAFE_AI_SKILL_SOLANA`, `HOME`, `CLAUDE_PROJECT_DIR`) is set by whoever runs it, for
+/// that command alone, so it counts for nothing here.
+fn switch_on_file(ctx: &Ctx<'_>, t: &Target) -> bool {
+    let here = ptier::project_root(ctx.cwd);
+    let overlays = [crate::policy::overlay_dir(ctx.cwd, &here), t.dir.clone()];
+    let project = overlays
+        .iter()
+        .any(|dir| crate::policy::project_overlay_solana(dir));
+    let home = ctx.home.map(|home| home.to_string_lossy().into_owned());
+    let env = |key: &str| home.clone().filter(|_| key == "HOME");
+    crate::policy::solana::resolve(&[&here, &t.dir], project, &env).is_some()
+}
+
+/// The exceptions the Solana switch adds to the block at `tier` for `t`: the entries of the lists
+/// that open (the others are [`rules::RESTRICTING_LISTS`]) that the block with the switch on (`data`)
+/// holds and the one with it off does not.
+fn switch_exceptions(
+    t: &Target,
+    tier: Tier,
+    data: &SandboxData,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let on = block_for(t, tier, data)?;
+    let off = block_for(t, tier, &domain_of(t, false).data)?;
+    let mut out = Vec::new();
+    for path in rules::LISTS {
+        if rules::RESTRICTING_LISTS.contains(path) {
+            continue;
+        }
+        let added = on.list(path).iter().filter(|e| !off.list(path).contains(e));
+        out.extend(added.map(|e| (*path, e.clone())));
+    }
+    Ok(out)
+}
+
+/// Whether the block in force was written with the Solana switch off: at its tier the switch adds
+/// exceptions ([`switch_exceptions`]), and it holds none of them. Without a block nothing is in force
+/// to compare with: a first block is no lowering, whatever exceptions it has.
+fn written_with_switch_off(
+    t: &Target,
+    data: &SandboxData,
+    in_force: Option<&Record>,
+) -> Result<bool, String> {
+    let Some(record) = in_force else {
+        return Ok(false);
+    };
+    let added = switch_exceptions(t, record.tier, data)?;
+    let holds = |(path, entry): &(&str, String)| {
+        record
+            .rule_ids
+            .get(*path)
+            .is_some_and(|ids| ids.contains(entry))
+    };
+    Ok(!added.is_empty() && !added.iter().any(holds))
 }
 
 /// The scope of a request about one project's block, for [`summary`].
@@ -476,26 +549,92 @@ pub fn apply_confirmed(
         tier.label(),
         t.settings.display()
     );
-    let reads = "permissions.blockReadsOutsideWorkingDirectories";
-    let had = |scalars: &[String]| scalars.iter().any(|s| s == reads);
-    if prior.record().is_some_and(|r| had(&r.scalars)) && !written.block.scalars.contains(&reads) {
-        // Claude Code keeps that one in a running session.
+    said.push_str(reads_kept(&prior, &written));
+    if previewed == Some(true) && !solana && tier != Tier::Off {
         said.push_str(
-            ", but the file tools keep refusing reads outside the project until you restart it",
+            ". The sandbox's Solana exceptions are left out: the Solana rules are off here",
         );
     }
     if tier == Tier::Off {
         said.push_str(". safe-ai-skill's own checks keep their tier");
-        let files = crate::sandbox::settings_files(&ptier::project_root(&cwd));
-        if let Some((file, true)) = crate::sandbox::deciding(&files) {
-            said.push_str(&format!(
-                ". The sandbox stays on, since {} turns it on: to have it off here, pick No Sandbox in \
-                 /sandbox",
-                file.display()
-            ));
-        }
+        said.push_str(&sandbox_kept_on(&cwd));
     }
     Ok(said)
+}
+
+/// Take the plugin's block back for the session started in `cwd`, whose tier is now Off: write it
+/// at Off, as a confirmed `firewall apply off` does, and say so. Only the settings file that
+/// session reads ([`target::locate`]) is touched, never another project's. Nothing is recorded as accepted,
+/// so a session start at a higher tier brings the block back ([`sync`]). `None` when no block of
+/// the plugin's is in force there, or the data dir is untrusted (its record proves nothing).
+pub fn take_back(dir: &DataDir, cwd: &Path, home: Option<&Path>, now: u64) -> Option<String> {
+    if !dir.trusted || in_force(dir, cwd, home).is_none() {
+        return None;
+    }
+    let t = target::locate(cwd, home);
+    let taken = || -> Result<Option<(Prior, Preview)>, String> {
+        target::check_writable(&t)?;
+        let held = record::lock(dir, &t)?;
+        // Read again under the lock: another hook may have taken it back first.
+        let prior = prior(dir, &t);
+        if !matches!(&prior, Prior::Applied(r) if r.tier != Tier::Off) {
+            return Ok(None);
+        }
+        let apply = Apply {
+            tier: Tier::Off,
+            accepted: None,
+            kit: Asked::read(dir, cwd, &t).kit,
+            data: &domain_of(&t, false).data,
+            missing: None,
+            lost: &[],
+        };
+        let written = write(&held, dir, &t, &apply, &prior, now)?;
+        Ok(Some((prior, written)))
+    };
+    let file = t.settings.display();
+    match taken() {
+        Ok(None) => None,
+        Ok(Some((prior, written))) => {
+            let effect = written.ignored(&t).unwrap_or_else(|| EFFECT.to_string());
+            Some(format!(
+                "safe-ai-skill firewall: tier off took safe-ai-skill's sandbox block out of {file}; \
+                 {effect}{}{}.",
+                reads_kept(&prior, &written),
+                sandbox_kept_on(cwd)
+            ))
+        }
+        Err(e) => Some(format!(
+            "safe-ai-skill firewall: at tier off safe-ai-skill's sandbox block comes out of \
+             {file}, but it could not be taken out: {}.",
+            e.trim_end_matches('.')
+        )),
+    }
+}
+
+/// What a running session keeps of a block `written` lowered from `prior`: Claude Code reads
+/// `permissions.blockReadsOutsideWorkingDirectories` once, at its start.
+fn reads_kept(prior: &Prior, written: &Preview) -> &'static str {
+    let reads = "permissions.blockReadsOutsideWorkingDirectories";
+    let had = |scalars: &[String]| scalars.iter().any(|s| s == reads);
+    if prior.record().is_some_and(|r| had(&r.scalars)) && !written.block.scalars.contains(&reads) {
+        ", but the file tools keep refusing reads outside the project until you restart it"
+    } else {
+        ""
+    }
+}
+
+/// The sandbox a settings file other than the block's own keeps on in the project at `cwd`, once
+/// the block is at Off.
+fn sandbox_kept_on(cwd: &Path) -> String {
+    let files = crate::sandbox::settings_files(&ptier::project_root(cwd));
+    match crate::sandbox::deciding(&files) {
+        Some((file, true)) => format!(
+            ". The sandbox stays on, since {} turns it on: to have it off here, pick No Sandbox in \
+             /sandbox",
+            file.display()
+        ),
+        _ => String::new(),
+    }
 }
 
 /// Whether the user has the sandbox off where safe-ai-skill keeps it up: the settings file that decides is

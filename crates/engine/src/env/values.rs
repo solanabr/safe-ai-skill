@@ -70,11 +70,42 @@ pub struct KnownValue {
 /// symlinks are not followed; a symlinked env file counts when it resolves to a regular file.
 pub fn load(cwd: &Path) -> Vec<KnownValue> {
     let mut out: Vec<KnownValue> = Vec::new();
+    walk(cwd, |bytes, schema| {
+        collect(bytes, schema, &mut out);
+        out.len() < MAX_VALUES
+    });
+    out.sort_by(|a, b| b.value.len().cmp(&a.value.len()).then(a.key.cmp(&b.key)));
+    out.dedup_by(|a, b| a.value == b.value);
+    out.truncate(MAX_VALUES);
+    out
+}
+
+/// The keys of the env-class files under `cwd` (as [`load`] finds them) whose literal value is a
+/// URL or a connection string with a credential in it ([`redact::holds_credential`]): an RPC
+/// endpoint with its key, whatever the key is called. Every such key, also two with one value.
+pub fn keyed_url_keys(cwd: &Path) -> std::collections::BTreeSet<String> {
+    let mut keys = std::collections::BTreeSet::new();
+    walk(cwd, |bytes, schema| {
+        let mut found = Vec::new();
+        collect(bytes, schema, &mut found);
+        let keyed = found
+            .into_iter()
+            .filter(|v| redact::holds_credential(&v.value));
+        keys.extend(keyed.map(|v| v.key));
+        keys.len() < MAX_VALUES
+    });
+    keys
+}
+
+/// Each env-class file under `cwd`, with the `.env.schema` beside it, breadth-first and bounded
+/// (see [`load`]); no directory is listed after `visit` returns false.
+fn walk(cwd: &Path, mut visit: impl FnMut(&[u8], Option<&Schema>) -> bool) {
+    let mut more = true;
     let mut files = 0usize;
     let mut queue = std::collections::VecDeque::from([(cwd.to_path_buf(), 0usize)]);
     let mut listed = 0usize;
     while let Some((dir, depth)) = queue.pop_front() {
-        if listed >= MAX_DIRS || files >= MAX_FILES || out.len() >= MAX_VALUES {
+        if listed >= MAX_DIRS || files >= MAX_FILES || !more {
             break;
         }
         listed += 1;
@@ -109,14 +140,10 @@ pub fn load(cwd: &Path) -> Vec<KnownValue> {
             }
             files += 1;
             if let Some(bytes) = read_bounded(&path, MAX_FILE_BYTES) {
-                collect(&bytes, schema.as_ref(), &mut out);
+                more &= visit(&bytes, schema.as_ref());
             }
         }
     }
-    out.sort_by(|a, b| b.value.len().cmp(&a.value.len()).then(a.key.cmp(&b.key)));
-    out.dedup_by(|a, b| a.value == b.value);
-    out.truncate(MAX_VALUES);
-    out
 }
 
 /// Add the scrubbable values of one env file.
