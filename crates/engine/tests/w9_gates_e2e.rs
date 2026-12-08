@@ -185,9 +185,10 @@ fn every_case_at_every_tier_and_headless() {
             }
             let headless = if want.is_empty() { "" } else { "deny" };
             // A CI job may empty its checkout and clean its runner's volumes.
-            let routine = ["rm -rf *", "volume prune"]
-                .iter()
-                .any(|c| input.to_string().contains(c));
+            // The volume waiver also needs the process table, which Windows does not give.
+            let text = input.to_string();
+            let routine =
+                text.contains("rm -rf *") || (cfg!(unix) && text.contains("volume prune"));
             let ci = match routine && *tier <= Tier::Relaxed {
                 true => "",
                 false => headless,

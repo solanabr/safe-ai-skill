@@ -1030,7 +1030,13 @@ fn e2e_deadline_env_has_a_floor() {
         &[("SAFE_AI_SKILL_DEADLINE_MS", "200")],
     );
     let elapsed = started.elapsed();
-    assert_eq!(label(&run).as_deref(), Some("ask"), "{}", run.stdout);
+    // The watchdog's ask, or the gate's refusal of a SOL transfer on an unidentified cluster
+    // when `solana config get` times out first: either way no allow, and the floor held.
+    assert!(
+        matches!(label(&run).as_deref(), Some("ask" | "deny")),
+        "{}",
+        run.stdout
+    );
     assert!(elapsed >= Duration::from_millis(1500), "took {elapsed:?}");
     assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
 }

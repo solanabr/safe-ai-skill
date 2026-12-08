@@ -517,6 +517,8 @@ mod tests {
         assert_eq!(labels(&removal, false, false), ["-", "-", "D", "D"]);
         // A CI job cleans its runner.
         assert_eq!(labels(&wide, true, false), ["D", "D", "D", "D"]);
-        assert_eq!(labels(&wide, true, true), ["-", "-", "D", "D"]);
+        // Only where the process table shows no nested session (not on Windows, where it can't).
+        let waived = if cfg!(unix) { "-" } else { "D" };
+        assert_eq!(labels(&wide, true, true), [waived, waived, "D", "D"]);
     }
 }

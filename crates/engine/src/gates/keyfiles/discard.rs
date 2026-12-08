@@ -1238,12 +1238,16 @@ mod tests {
             std::os::unix::fs::symlink("rules", repo.root.join(".gitignore")).unwrap();
             repo.expect(ASKS, &["git clean -fd"]);
         }
-        let repo = Fixture::new("ignore-escape");
-        repo.write("*.txt", "x\n", 100);
-        repo.write(".gitignore", "\\*.txt\n", 100);
-        repo.git(&["add", ".gitignore"]);
-        repo.git(&["commit", "-q", "-m", "i"]);
-        repo.expect(ASKS, &["git clean -fd"]);
+        // `*.txt` is no file name on Windows.
+        #[cfg(unix)]
+        {
+            let repo = Fixture::new("ignore-escape");
+            repo.write("*.txt", "x\n", 100);
+            repo.write(".gitignore", "\\*.txt\n", 100);
+            repo.git(&["add", ".gitignore"]);
+            repo.git(&["commit", "-q", "-m", "i"]);
+            repo.expect(ASKS, &["git clean -fd"]);
+        }
         let repo = Fixture::new("ignore-big");
         repo.write(".gitignore", "*.txt\n", 100);
         let long = format!("#{}\n", "x".repeat(30 * 1024));

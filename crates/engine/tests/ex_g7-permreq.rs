@@ -183,7 +183,9 @@ fn other_fixtures_denials_stay_denied_when_unattended() {
             let self_contained = case.get("cwd_files").is_none_or(|f| f == &Value::Null)
                 && !line.contains("{CWD}")
                 && !line.contains("{HOME}")
-                && case.get("env").is_none();
+                && case.get("env").is_none()
+                // On Windows this cwd lies in the checkout, whose state the discard rows would read.
+                && !(cfg!(windows) && case["id"].as_str().is_some_and(|id| id.starts_with("E8-")));
             let tool = case["tool"].as_str().unwrap_or("");
             let wants_deny = matches!(case["want"].as_str(), Some("D" | "deny"));
             let Some(tier) = case["tier"].as_str().and_then(Tier::parse) else {

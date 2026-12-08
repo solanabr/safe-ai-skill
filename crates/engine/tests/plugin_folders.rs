@@ -27,6 +27,10 @@ impl World {
     fn new(tag: &str) -> World {
         let root = TempDir::outside_home(&format!("plugin-folders-{tag}"));
         let base = std::fs::canonicalize(root.path()).unwrap();
+        let base = match base.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+            Some(plain) => PathBuf::from(plain),
+            None => base,
+        };
         let (home, proj) = (base.join("home"), base.join("proj"));
         let config = home.join(".claude");
         put(
