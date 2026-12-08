@@ -716,13 +716,15 @@ fn runs_documents<'a>(
         let reads = |stage: &String| DOCUMENT_READERS.contains(&base(program(stage)).as_str());
         let line = || line.get_or_init(|| shell::parse(command));
         let runs = |file: &String| runs_file(line(), file);
-        runs_script || !stages.iter().all(reads) || written(stages, line()).iter().any(runs)
+        runs_script
+            || !stages.iter().all(reads)
+            || written(command, stages, line()).iter().any(runs)
     }
 }
 
 /// The files that the pipeline `stages` of a `line` writes, also under the names that the line copies
-/// them to.
-fn written(stages: &[String], line: &Parsed) -> Vec<String> {
+/// them to, and with the variables the line sets earlier filled in (as the line reads its own words).
+fn written(command: &str, stages: &[String], line: &Parsed) -> Vec<String> {
     let mut files = Vec::new();
     for stage in stages {
         let parsed = shell::parse(stage.lines().next().unwrap_or_default());
@@ -735,6 +737,21 @@ fn written(stages: &[String], line: &Parsed) -> Vec<String> {
         files.extend(parsed.output_files.iter().cloned());
     }
     files.retain(|file| !file.starts_with("/dev/"));
+    if files.iter().any(|file| file.contains('$')) {
+        let given = shell::same_line_assignments(command);
+        let filled: Vec<String> = files
+            .iter()
+            .filter(|file| file.contains('$'))
+            .map(|file| {
+                given.iter().fold(file.clone(), |file, (name, value)| {
+                    file.replace(&format!("${{{name}}}"), value)
+                        .replace(&format!("${name}"), value)
+                })
+            })
+            .filter(|file| !file.contains('$'))
+            .collect();
+        files.extend(filled);
+    }
     for cmd in &line.commands {
         if !matches!(cmd.program().as_str(), "cp" | "mv" | "install" | "ln") {
             continue;

@@ -4,9 +4,9 @@
 //!
 //! - **Bash** (checked first by [`crate::gates::secrets`], which runs on every Bash call): a
 //!   command that runs the `safe-ai-skill` binary with a mutating subcommand (`grant`,
-//!   `revoke`, `confirm`, `verify approve|trust`, `install`, `add`, the hook-only subcommands,
+//!   `revoke`, `confirm`, `verify approve|trust`, `install`, the hook-only subcommands,
 //!   and bare `verify` / `verify session`, which pin packs; `allow`, `tier` and `mode` only park
-//!   a request the user alone can confirm), including a binary computed
+//!   a request the user alone can confirm, and `add` only grades a source), including a binary computed
 //!   by `$(which safe-ai-skill)` and arguments the parser reads (`… | xargs safe-ai-skill`), or
 //!   that references protected state. A command that runs only inert programs (`grep`, `rg`
 //!   without `--pre`, `git commit|log|show|…` without `-c`, `gh pr|issue|…`, `echo`, `cat`,
@@ -2366,9 +2366,9 @@ fn mutating_subcommand(mut args: impl Iterator<Item = (String, bool)>) -> Option
         return Some(sub);
     }
     match sub.as_str() {
-        // `install` pins packs (and re-pins drifted ones), with or without `--from`; `add`
-        // verifies and pins a skill, MCP or repo.
-        "install" | "add" => Some(sub),
+        // `install` pins packs (and re-pins drifted ones), with or without `--from`. `add` only
+        // grades a source and prints its install command, which is judged when it runs.
+        "install" => Some(sub),
         // Bare `verify` is `verify session`, which pins packs it has never seen (TOFU).
         // `verify check <dir>` only scans and writes nothing.
         "verify" => match args.next() {
@@ -3612,7 +3612,7 @@ fn rc_line_write(
     let line;
     let added = match content {
         Content::Appended(text) if touch.appends => Some(&**text),
-        Content::Unknown if touch.appends && !touch.unseen => {
+        Content::Unknown | Content::AppendedFrom(_) if touch.appends && !touch.unseen => {
             line = command.replace(touch.raw.as_str(), "");
             Some(line.as_str())
         }
@@ -5064,6 +5064,8 @@ enum Content {
     Appended(Rc<str>),
     /// Copied from this file (`cp src dst`, `mv src dst`).
     From(PathBuf),
+    /// Appended from this file (`cat src >> dst`).
+    AppendedFrom(PathBuf),
     /// Copied from another machine (`scp host:src dst`): never readable here.
     Remote,
     /// A `sed` script applied in place.
@@ -5762,12 +5764,14 @@ impl LineTexts {
                 _ => None,
             };
             let alone = part.output_files.len() == 1;
+            let source = catted(&part);
             for file in part.output_files {
                 out.appends.push(piece.appends && alone);
-                let content = match &printed {
-                    Some(text) if piece.appends => Content::Appended(text.clone()),
-                    Some(text) => Content::Known(text.clone()),
-                    None => Content::Unknown,
+                let content = match (&printed, source.clone()) {
+                    (Some(text), _) if piece.appends => Content::Appended(text.clone()),
+                    (Some(text), _) => Content::Known(text.clone()),
+                    (None, Some(source)) if piece.appends => Content::AppendedFrom(source),
+                    (None, _) => Content::Unknown,
                 };
                 out.redirects.push((file, content));
             }
@@ -5786,12 +5790,29 @@ impl LineTexts {
                 None => Stdin::Unread,
             };
         }
-        let agree = words.iter().eq(parsed.commands.iter().map(|c| &c.words))
+        // A word or a file that the whole line spells out (a variable it sets earlier) and its piece
+        // alone does not is the same one.
+        let open = |text: &str| text.contains(['$', '`']);
+        let same = |piece: &Word, whole: &Word| {
+            piece.text == whole.text || (piece.dynamic && !whole.dynamic)
+        };
+        let same_words = words.len() == parsed.commands.len()
+            && words.iter().zip(&parsed.commands).all(|(piece, whole)| {
+                piece.len() == whole.words.len()
+                    && piece.iter().zip(&whole.words).all(|(p, w)| same(p, w))
+            });
+        let same_files = out.redirects.len() == parsed.output_files.len()
             && out
                 .redirects
                 .iter()
-                .map(|(f, _)| f)
-                .eq(&parsed.output_files);
+                .zip(&parsed.output_files)
+                .all(|((piece, _), whole)| piece == whole || (open(piece) && !open(whole)));
+        if same_files {
+            for ((piece, _), whole) in out.redirects.iter_mut().zip(&parsed.output_files) {
+                piece.clone_from(whole);
+            }
+        }
+        let agree = same_words && same_files;
         if !agree {
             out.stdin.clear();
             let unread = |f: &String| (f.clone(), Content::Unknown);
@@ -5800,6 +5821,19 @@ impl LineTexts {
         }
         out
     }
+}
+
+/// The one file a lone `cat` prints (`cat src`), named plainly.
+fn catted(part: &shell::Parsed) -> Option<PathBuf> {
+    let [cmd] = part.commands.as_slice() else {
+        return None;
+    };
+    let [file] = cmd.words.get(1..)? else {
+        return None;
+    };
+    let plain = !file.dynamic && !file.splits && !file.text.starts_with('-');
+    (cmd.program() == "cat" && plain && !file.text.contains(['*', '?', '[']))
+        .then(|| PathBuf::from(&file.text))
 }
 
 /// Whether `cmd` is a `cat` that prints its standard input and nothing else.
@@ -5937,16 +5971,24 @@ pub fn decide_bash_writes_with(
     solana: bool,
 ) -> Option<Verdict> {
     let switching = !solana && tier >= Tier::Medium;
-    // Lowercased once: each needle is then one std substring search, not a windowed compare.
-    let lower = command.to_ascii_lowercase();
-    let names = |needle: &str| lower.contains(needle);
-    let git_cmd = names("git") && (names("config") || names("core."));
-    let env_cmd = names("launchctl") || names("set-environment");
-    let named = git_cmd || env_cmd || BASH_NEEDLES.iter().any(|n| names(n));
+    // As written, or as the parser spells the line's words ([`shell::either_spelling`]).
+    let named = shell::either_spelling(command, |text| {
+        // Lowercased once: each needle is then one std substring search, not a windowed compare.
+        let lower = text.to_ascii_lowercase();
+        let names = |needle: &str| lower.contains(needle);
+        let git_cmd = names("git") && (names("config") || names("core."));
+        let env_cmd = names("launchctl") || names("set-environment");
+        git_cmd || env_cmd || BASH_NEEDLES.iter().any(|n| names(n))
+    });
     // A folder can bring a guarded file that the line doesn't name.
-    let copies = ["cp", "ditto", "mv", "rsync"].iter().any(|n| names(n));
+    let copies = shell::either_spelling(command, |text| {
+        let lower = text.to_ascii_lowercase();
+        ["cp", "ditto", "mv", "rsync"]
+            .iter()
+            .any(|n| lower.contains(n))
+    });
     // A `git stash` may put back or take away a project's `policy.yaml` ([`stash_touches`]).
-    let stash = names("stash");
+    let stash = shell::either_spelling(command, |text| text.to_ascii_lowercase().contains("stash"));
     if !named && !copies && !stash {
         return None;
     }
@@ -5995,8 +6037,9 @@ fn decide_line_writes(
     let claude_files = || computed::claude_files(&guarded);
     // Judging safe-ai-skill's own folders alone ([`own_files_bash`]), only their surfaces count.
     let own = own_only();
-    let mut strictest: Option<Verdict> =
-        exported_switch(command).filter(|_| !own).map(Verdict::Ask);
+    // As written, or as the parser reads the line (`l$()aunchctl setenv …`).
+    let exported = exported_switch(command).or_else(|| exported_switch(&shell::respelled(command)));
+    let mut strictest: Option<Verdict> = exported.filter(|_| !own).map(Verdict::Ask);
     let mut places = Places {
         known: vec![lexical_path(cwd)],
         here: Some(lexical_path(cwd)),
@@ -6332,7 +6375,7 @@ fn turns_switch_on(kind: Guarded, path: &Path, touch: &Touch, line: &Line<'_>) -
                         })
                         .collect()
                 }
-                Content::Remote | Content::Unknown => Vec::new(),
+                Content::AppendedFrom(_) | Content::Remote | Content::Unknown => Vec::new(),
             };
             texts.iter().any(|text| says_solana_on(text))
         }
@@ -7487,8 +7530,11 @@ fn judge_bash(
              make it."
         ))
     };
+    // Only a project policy is judged by the text a `cat src >>` keeps; elsewhere it stays unread.
+    let unread_append = Op::Write(Content::Unknown);
     let op = match &touch.op {
         Op::Find(_) => &Op::Delete,
+        Op::Write(Content::AppendedFrom(_)) if kind != Guarded::ProjectPolicy => &unread_append,
         op => op,
     };
     if matches!(op, Op::Link) && kind == Guarded::SshConfig {
@@ -7584,7 +7630,11 @@ fn judge_bash(
         op,
         Op::Delete
             | Op::Write(
-                Content::Known(_) | Content::Appended(_) | Content::From(_) | Content::Remote
+                Content::Known(_)
+                    | Content::Appended(_)
+                    | Content::AppendedFrom(_)
+                    | Content::From(_)
+                    | Content::Remote
             )
     );
     if !exact && kind == Guarded::PackageJson && !mentions_lifecycle(command) {
@@ -7599,26 +7649,29 @@ fn judge_bash(
     match op {
         Op::Delete => texts.push(String::new()),
         Op::Write(Content::Known(text)) => texts.push(text.to_string()),
-        // The `>>` may be in quoted text or another redirect's, so this one may replace the file.
+        // The `>>` may be another redirect's on the same command (`>> a > f`), so this one may
+        // replace the file. Where it surely is this file's own (`touch.appends`), a project policy
+        // is judged as it ends up: what it said, then the text added.
         Op::Write(Content::Appended(text)) => {
-            texts.extend([format!("{before}{text}"), text.to_string()]);
+            texts.push(format!("{before}{text}"));
+            if !(touch.appends && kind == Guarded::ProjectPolicy) {
+                texts.push(text.to_string());
+            }
         }
-        // A relative source may be in any directory the line is in by then.
         Op::Write(Content::From(source)) => {
-            for path in places.resolve(&source.to_string_lossy(), &ConfigHomes::default()) {
-                match written.get(&normalize_path(&path.to_string_lossy())) {
-                    // A file the same line writes holds what the line writes, not what it says
-                    // now.
-                    Some(Some(text)) => texts.push(text.to_string()),
-                    Some(None) => unshown = true,
-                    None if path.starts_with("/?") => unshown = true,
-                    None if !crate::localfs::exists(&path) => {}
-                    None => match crate::policy::tier::read_bounded(&path, MAX_CONFIG_READ) {
-                        Some(text) => texts.push(text),
-                        None => unshown = true,
-                    },
+            let (from, more) = source_texts(source, places, written);
+            texts.extend(from);
+            unshown |= more;
+        }
+        Op::Write(Content::AppendedFrom(source)) => {
+            let (from, more) = source_texts(source, places, written);
+            for text in from {
+                texts.push(format!("{before}{text}"));
+                if !touch.appends {
+                    texts.push(text);
                 }
             }
+            unshown |= more;
         }
         Op::Write(Content::Sed(script)) => texts.extend(emulate_sed(script, before)),
         Op::Write(Content::Remote | Content::Unknown) | Op::Mode(_) | Op::Find(_) | Op::Link => {}
@@ -7643,6 +7696,30 @@ fn judge_bash(
         // An emulated `sed`: only a deny is certain; anything else is still unread.
         _ => Some(unknown_write()),
     }
+}
+
+/// The texts of the file `source` a Bash write copies or appends, and whether one of them is not
+/// shown. A relative source may be in any directory the line is in by then, and a file the same
+/// line writes holds what the line writes, not what it says now.
+fn source_texts(
+    source: &Path,
+    places: &Places,
+    written: &HashMap<String, Option<Rc<str>>>,
+) -> (Vec<String>, bool) {
+    let (mut texts, mut unshown) = (Vec::new(), false);
+    for path in places.resolve(&source.to_string_lossy(), &ConfigHomes::default()) {
+        match written.get(&normalize_path(&path.to_string_lossy())) {
+            Some(Some(text)) => texts.push(text.to_string()),
+            Some(None) => unshown = true,
+            None if path.starts_with("/?") => unshown = true,
+            None if !crate::localfs::exists(&path) => {}
+            None => match crate::policy::tier::read_bounded(&path, MAX_CONFIG_READ) {
+                Some(text) => texts.push(text),
+                None => unshown = true,
+            },
+        }
+    }
+    (texts, unshown)
 }
 
 /// The ask reason for a `git config` that sets a key making git run a program.
@@ -8530,26 +8607,26 @@ mod tests {
             "safe-ai-skill help add".into(),
             "safe-ai-skill help revoke".into(),
             "safe-ai-skill tier --help".into(),
+            "safe-ai-skill add --help".into(),
+            "safe-ai-skill add -h".into(),
             "safe-ai-skill verify --help".into(),
             "npx @stbr/safe-ai-skill --help".into(),
             format!("{bin} --help"),
             format!("{bin} -h"),
             format!("{bin} help"),
             format!("\"{bin}\" help install"),
+            format!("{bin} add --help"),
         ] {
             assert_defer(&cmd);
         }
         for cmd in [
-            "safe-ai-skill add --help".to_string(),
-            "safe-ai-skill add -h".into(),
-            "safe-ai-skill install --help".into(),
+            "safe-ai-skill install --help".to_string(),
             "safe-ai-skill install -h".into(),
             "safe-ai-skill revoke --help".into(),
             "safe-ai-skill confirm --help".into(),
             "safe-ai-skill verify session --help".into(),
             "safe-ai-skill gate-bash --help".into(),
             "safe-ai-skill adapt --help".into(),
-            format!("{bin} add --help"),
             format!("{bin} install -h"),
         ] {
             assert_deny(&cmd);
@@ -9600,6 +9677,41 @@ mod tests {
         }
         std::fs::remove_file(&file).unwrap();
         assert_eq!(write("network:\n  mainnet: allow\n"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_append_to_a_project_policy_is_judged_with_the_text_it_keeps() {
+        let (dir, _) = policy_project("policy_append", "network:\n  mainnet: deny\n");
+        std::fs::write(dir.join("x"), "# c\n").unwrap();
+        std::fs::write(dir.join("loose"), "network:\n  mainnet: allow\n").unwrap();
+        let homes = ConfigHomes::default();
+        // A comment or a new tightening added after what the file says.
+        let quiet = [
+            "echo \"# c\" >> .safe-ai-skill/policy.yaml",
+            "echo \"# c\" | tee -a .safe-ai-skill/policy.yaml",
+            "printf 'secrets:\\n  env_read: deny\\n' >> .safe-ai-skill/policy.yaml",
+            "cat >> .safe-ai-skill/policy.yaml <<'EOF'\n# c\nEOF",
+            "cat x >> .safe-ai-skill/policy.yaml",
+        ];
+        // What the file ends up with takes a tightening back, or the policy's own redirect is
+        // not the append (`>> a > policy.yaml`).
+        let asks = [
+            "printf 'network:\\n  mainnet: allow\\n' >> .safe-ai-skill/policy.yaml",
+            "cat >> .safe-ai-skill/policy.yaml <<'EOF'\nnetwork:\n  mainnet: allow\nEOF",
+            "cat loose >> .safe-ai-skill/policy.yaml",
+            "printf 'tier: [\\n' >> .safe-ai-skill/policy.yaml",
+            "echo \"# c\" >> a > .safe-ai-skill/policy.yaml",
+        ];
+        for tier in Tier::ALL {
+            let at = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, tier));
+            for cmd in quiet {
+                assert_eq!(at(cmd), None, "{tier:?} {cmd}");
+            }
+            for cmd in asks {
+                assert_eq!(at(cmd), Some("ask"), "{tier:?} {cmd}");
+            }
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

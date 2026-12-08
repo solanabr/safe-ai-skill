@@ -847,21 +847,32 @@ fn env_to_network(
 /// f' | sftp host`, `sftp -b - host`), and lftp also in `-e` or `-c`.
 const TOLD: &[&str] = &["sftp", "ftp", "lftp"];
 
-/// The env file that a `put`, `mput` or `reput` told to sftp, ftp or lftp uploads, if one does: in a
+/// The commands of sftp, ftp and lftp that upload a local file: `put`, `mput`, `reput`, and ftp's
+/// `send` and `append`.
+const UPLOADS: &[&str] = &["put", "mput", "reput", "send", "append"];
+
+/// The env file that an upload told to sftp, ftp or lftp ([`UPLOADS`]) sends, if one does: in a
 /// here-string, a here-document, the words of an `echo` or `printf` piped into it, or lftp's `-e`
-/// and `-c` commands.
+/// and `-c` commands. A command may take sftp's batch prefix (`-put`, `@put`) and follow lftp's
+/// `&&` or `||`.
 fn told_upload(command: &str, cwd: &Path, policy: &Policy) -> Option<String> {
-    if !TOLD.iter().any(|program| command.contains(program)) {
+    if !shell::either_spelling(command, |text| {
+        TOLD.iter().any(|program| text.contains(program))
+    }) {
         return None;
     }
     let homes = secretpath::homes_resolved();
     let cwds = [cwd.to_path_buf()];
     let puts = |text: &str| {
+        let text = text.replace("&&", ";").replace("||", ";");
         let mut lines = text.split(['\n', ';']);
         lines.find_map(|line| {
             let mut words = line.split_whitespace().map(|w| w.trim_matches(['\'', '"']));
-            let verb = words.next()?.to_ascii_lowercase();
-            if !matches!(verb.as_str(), "put" | "mput" | "reput") {
+            let verb = words
+                .next()?
+                .trim_start_matches(['-', '@'])
+                .to_ascii_lowercase();
+            if !UPLOADS.contains(&verb.as_str()) {
                 return None;
             }
             let files = words.filter(|w| !w.starts_with('-'));

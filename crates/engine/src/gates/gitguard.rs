@@ -93,7 +93,7 @@ fn decide_in(
     tier: Tier,
     line: bool,
 ) -> Option<Verdict> {
-    if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
+    if command.len() > MAX_PARSE_BYTES || !shell::either_spelling(command, may_concern) {
         return None;
     }
     let mut out = Vec::new();
@@ -128,7 +128,7 @@ fn decide_in(
 /// `core.fsmonitor` git reads as a boolean and an empty template directory name no program and
 /// pass.
 pub fn decide_git_config_risk(command: &str, tier: Tier) -> Option<Verdict> {
-    if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
+    if command.len() > MAX_PARSE_BYTES || !shell::either_spelling(command, may_concern) {
         return None;
     }
     let mut out = Vec::new();
@@ -147,7 +147,7 @@ pub fn decide_git_config_risk(command: &str, tier: Tier) -> Option<Verdict> {
 /// included. Feed each back through the Bash gates as a command of its own.
 pub fn inner_commands(command: &str) -> Vec<String> {
     let mut out = Vec::new();
-    if command.len() <= MAX_PARSE_BYTES && may_concern(command) {
+    if command.len() <= MAX_PARSE_BYTES && shell::either_spelling(command, may_concern) {
         collect_inner(command, 0, &mut out);
     }
     out
@@ -384,6 +384,18 @@ fn judge(
 ) {
     match cmd.program().as_str() {
         "git" => {
+            // An expansion whose every value the line gives (`v=…; git -c "$v" …`) is read as those
+            // values: each command the line can make is judged as if it were spelled out.
+            if let Some(variants) = with_given_values(&cmd.words, given) {
+                for words in variants {
+                    let spelled = SimpleCommand {
+                        words,
+                        ..cmd.clone()
+                    };
+                    judge(&spelled, given, called, tier, depth, mode, out);
+                }
+                return;
+            }
             if let Some(why) = hidden_dash_c(&cmd.words, given, called) {
                 out.extend(hidden_dash_c_finding(&why, tier));
             }
@@ -444,6 +456,122 @@ pub(crate) fn git_optarg(o: &str) -> bool {
             | "--config-env"
             | "--shallow-file"
     )
+}
+
+/// The most commands [`with_given_values`] makes of one.
+const MAX_VARIANTS: usize = 64;
+
+/// The commands `words` make when each expansion whose every value the line gives (`given`) is
+/// read as those values ([`given_fields`]); `None` when there is none. An expansion the line does
+/// not give, or expands in a way not followed exactly, stays as it is.
+fn with_given_values(words: &[Word], given: &[(String, Vec<String>)]) -> Option<Vec<Vec<Word>>> {
+    let mut variants: Vec<Vec<Word>> = vec![Vec::new()];
+    let mut resolved = false;
+    for word in words {
+        let alternatives = match given_fields(word, given) {
+            Some(alternatives) => {
+                resolved = true;
+                alternatives
+            }
+            None => vec![vec![word.clone()]],
+        };
+        if variants.len().saturating_mul(alternatives.len()) > MAX_VARIANTS {
+            return None;
+        }
+        variants = variants
+            .iter()
+            .flat_map(|start| {
+                alternatives.iter().map(move |fields| {
+                    let mut next = start.clone();
+                    next.extend(fields.iter().cloned());
+                    next
+                })
+            })
+            .collect();
+    }
+    resolved.then_some(variants)
+}
+
+/// The words `word` becomes for each value the line gives the variables in it, split where the shell
+/// splits it: at blanks, at what the line sets `IFS` to, and in zsh's `$=v` and `${=v}`. `None` for a
+/// word with no expansion, a positional parameter, a value the line does not give, an `IFS` it does
+/// not spell out, or an expansion other than `$NAME` and `${NAME}`.
+fn given_fields(word: &Word, given: &[(String, Vec<String>)]) -> Option<Vec<Vec<Word>>> {
+    if let Some(words) = brace_words(word) {
+        return Some(vec![words]);
+    }
+    let zsh = zsh_split(&word.text);
+    if (!word.dynamic && zsh.is_none()) || is_parameter(word) {
+        return None;
+    }
+    let (text, splits) = match &zsh {
+        Some(text) => (text.as_str(), true),
+        None => (word.text.as_str(), word.splits),
+    };
+    let lookup = |name: &str| {
+        given
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    };
+    let ifs = match lookup("IFS").as_deref() {
+        None => " \t\n".to_string(),
+        Some([one]) if one != ANY_FIELD_END => one.clone(),
+        Some(_) => return None,
+    };
+    let values = shell::expand_names(text, &lookup)?;
+    let literal = |text: &str| Word {
+        text: text.to_string(),
+        quoted: true,
+        ..Word::default()
+    };
+    let fields = |value: &String| match splits {
+        true => value
+            .split(|c: char| ifs.contains(c))
+            .filter(|field| !field.is_empty())
+            .map(literal)
+            .collect(),
+        false => vec![literal(value)],
+    };
+    Some(values.iter().map(fields).collect())
+}
+
+/// The words bash makes of `word` by brace expansion (`{-c,k=v}`, `x{,y}`), when it is plain text
+/// with one brace group of comma-separated parts: no other group, nested or beside it, no `..`
+/// sequence, no quotes, glob or expansion. Null words go, as in bash; at most [`MAX_VARIANTS`].
+fn brace_words(word: &Word) -> Option<Vec<Word>> {
+    let text = word.text.as_str();
+    if word.dynamic || word.quoted || !word.splits || text.contains(['*', '?', '[', '\\', '$', '`'])
+    {
+        return None;
+    }
+    let open = text.find('{')?;
+    let close = open + text[open..].find('}')?;
+    let (prefix, inner, suffix) = (&text[..open], &text[open + 1..close], &text[close + 1..]);
+    let others = |t: &str| t.contains(['{', '}']);
+    if others(prefix)
+        || others(inner)
+        || others(suffix)
+        || !inner.contains(',')
+        || inner.contains("..")
+    {
+        return None;
+    }
+    let parts: Vec<&str> = inner.split(',').collect();
+    if parts.len() > MAX_VARIANTS {
+        return None;
+    }
+    let words = parts
+        .iter()
+        .map(|part| format!("{prefix}{part}{suffix}"))
+        .filter(|made| !made.is_empty())
+        .map(|text| Word {
+            text,
+            quoted: true,
+            ..Word::default()
+        })
+        .collect();
+    Some(words)
 }
 
 /// The words the shell may make of `word`, as far as the line spells them out: its brace
@@ -653,7 +781,9 @@ fn hidden_dash_c(words: &[Word], given: &[(String, Vec<String>)], called: bool) 
         }
         if (value.splits || zsh_split(v).is_some()) && !(called && is_parameter(value)) {
             let made = spelled_as(value, given);
-            if made.map_or_else(|| spells_option(v), |made| options(&made)) {
+            // A brace part that is an option (`{.,-c,"$K"}`), whatever the expansion beside it.
+            let braced = value.splits && options(&crate::gates::creddump::expand_braces(v));
+            if braced || made.map_or_else(|| spells_option(v), |made| options(&made)) {
                 return Some(format!("`{v}` expands into options"));
             }
         }
@@ -2386,33 +2516,47 @@ mod tests {
     #[test]
     fn a_dash_c_the_line_does_not_spell_out_asks_at_medium_and_is_denied_at_high() {
         for cmd in [
-            "git {-c,core.pager=/tmp/x.sh} log",
-            "git -c core.fsmonitor=false {-c,core.pager=/tmp/x.sh} log",
-            "git -C {.,-c,alias.zz=!cmd} zz",
             "git $(echo -c) core.pager=/tmp/x log",
             "git \"$(echo -c)\" core.pager=/tmp/x log",
             "git `echo -c` core.pager=/tmp/x log",
-            "G=-c; git $G core.pager=/tmp/x log",
             "git $G core.pager=/tmp/x log",
             "git -C $(echo . -c alias.zz=x) zz",
             "git -c \"$K=x\" log",
             "git -c \"$KV\" log",
             "f() { git \"$@\"; }; f \"$X\" log",
-            // Splits the line makes at other characters, zsh's split forms.
-            "IFS=:; v='.:-c:alias.zz=!echo PWNED'; git -C $v zz",
+            // A brace group nested in another, or holding an expansion.
+            "git {-c,{core.pager=/tmp/x,y}} log",
+            "git -C {.,-c,\"$K\"} zz",
+            // Splits at an `IFS` the line does not spell out, an expansion not followed here.
             "IFS=$X; v='.:-c:alias.zz=!echo PWNED'; git -C $v zz",
-            "v='. -c alias.zz=!date'; git -C ${=v} zz",
-            "v='. -c alias.zz=!date'; git -C $=v zz",
-            "v='-c alias.zz=!date'; git $=v zz",
             "v='.:-c:alias.zz=!date'; git -C ${v//:/ } zz",
             "for p in a b; do args+=(-c \"submodule.$p.url=x\"); done; git \"${args[@]}\" submodule update",
         ] {
             row(cmd, ["-", "-", "A", "D"]);
         }
         // Spelled out on the line, through a named descriptor, `set --` or a call's arguments (also
-        // after a `shift`), a key that names a program is denied at every tier.
+        // after a `shift`), or in a variable whose every value the line gives (also split at what
+        // it sets `IFS` to, or by zsh), a key that names a program is denied at every tier.
         for cmd in [
             "git -c core.pager=/tmp/x log",
+            "git -c core.sshCommand=evil fetch",
+            "set -- -c core.sshCommand=x; git \"$@\" fetch",
+            "v=core.sshCommand=evil; git -c \"$v\" fetch",
+            "k=core.sshCommand; git -c \"$k=evil\" fetch",
+            "v=\"-c core.sshCommand=evil\"; git $v fetch",
+            "for k in core.pager core.sshCommand; do git -c \"$k=evil\" fetch; done",
+            "k=core.sshCommand; git -c \"$k=evil\" $U fetch",
+            "G=-c; git $G core.pager=/tmp/x log",
+            "IFS=:; v='.:-c:alias.zz=!echo PWNED'; git -C $v zz",
+            "v='. -c alias.zz=!date'; git -C ${=v} zz",
+            "v='. -c alias.zz=!date'; git -C $=v zz",
+            "v='-c alias.zz=!date'; git $=v zz",
+            // A brace expansion spelled on the line, as bash expands it.
+            "git {-c,core.pager=/tmp/x.sh} log",
+            "git -c core.fsmonitor=false {-c,core.pager=/tmp/x.sh} log",
+            "git -C {.,-c,alias.zz=!cmd} zz",
+            "git -C . {,-c} core.sshCommand=evil fetch",
+            "git -c core.hooksPath=/dev/null {--config-env,core.pager=X} log",
             "git {fd}>/dev/null -c 'alias.zz=!echo PWNED' zz",
             "set -- -c core.pager=/tmp/x; git \"$@\" log",
             "f() { git \"$@\"; }; f -c core.pager=/tmp/x log",
@@ -2444,6 +2588,11 @@ mod tests {
             "git -C $(echo -n sub) status",
             "g() { env -i HOME=\"$H\" git -C \"$R\" -c user.name=t \"$@\"; }; g init -q; g add -A",
             "f() { git \"$@\"; }",
+            // A harmless key the line gives in a variable or a brace expansion.
+            "git {-c,core.pager=less} log",
+            "v=core.pager=less; git -c \"$v\" log",
+            "k=user.name; git -c \"$k=t\" commit -m x",
+            "v=\"-c core.pager=less\"; git $v log",
             // What `echo` prints is the text the line gives it.
             "git $(echo log) -1",
             "git \"$(echo log)\" -1",

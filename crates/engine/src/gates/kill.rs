@@ -125,7 +125,7 @@ fn is_killer(program: &str) -> bool {
 /// Decide a Bash `command` against the kill guard (see the module docs). `None` when it sends no
 /// such signal; the same deny at every tier.
 pub fn decide(command: &str, _cwd: &Path, _policy: &Policy, _tier: Tier) -> Option<Verdict> {
-    if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
+    if command.len() > MAX_PARSE_BYTES || !shell::either_spelling(command, may_concern) {
         return None;
     }
     let parsed = shell::parse(command);

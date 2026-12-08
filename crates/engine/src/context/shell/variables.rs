@@ -311,6 +311,65 @@ pub(super) fn scripts(parsed: &Parsed, word: &Word, subs: &[(String, Output)]) -
     }
 }
 
+/// The one text `text` is to the shell when each variable in it has one literal value the line always
+/// gives it by now, without a `~`: not one a command was given for itself alone (`D=a true; …`), one set on a path
+/// that may not run, one a substitution prints, one after a command that may set variables the line
+/// does not show (`source .env`) or code the parser cannot read (`eval "$(cat f)"`), on a line that
+/// runs something in the background or a subshell, defines a function or declares a variable with
+/// `declare`, `local` and the like, or an empty one (which the gates that read an empty variable
+/// judge themselves). `None` otherwise.
+pub(super) fn definite(parsed: &Parsed, text: &str) -> Option<String> {
+    // Where an assignment may not reach the rest of the line, or a name may stand for another
+    // (`declare -n`), what the line gives a variable is not what every word gets.
+    let scoped = parsed.commands.iter().any(|cmd| {
+        matches!(
+            cmd.program().as_str(),
+            "declare" | "local" | "typeset" | "readonly" | "nameref"
+        )
+    });
+    let unsure = parsed.sets_unseen || parsed.opaque || parsed.unparseable || parsed.forks;
+    if unsure || scoped || !parsed.functions.is_empty() {
+        return None;
+    }
+    let mut rest = text;
+    while let Some(at) = rest.find(['$', '`']) {
+        let (name, after) = variable_at(&rest[at..]);
+        let chain: Vec<&Variable> = recent(parsed, name?).collect();
+        // A `~` in it was the home when the line gave it (`for d in ~`), which a quoted word does not
+        // expand.
+        let literal = |v: &Variable| {
+            v.value
+                .as_deref()
+                .is_some_and(|t| !t.contains(['$', '`', '~']))
+        };
+        let given = |v: &&Variable| {
+            v.always && literal(v) && v.scripts.as_ref().is_some_and(|s| !s.is_empty())
+        };
+        if !chain.last().is_some_and(given) {
+            return None;
+        }
+        rest = after;
+    }
+    let values = filled(parsed, text);
+    let [value] = values.as_slice() else {
+        return None;
+    };
+    let empty = |code: &Code| code.text.is_empty();
+    let blank = text.find(['$', '`']).is_some() && {
+        let mut names = Vec::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(['$', '`']) {
+            let (name, after) = variable_at(&rest[at..]);
+            names.extend(name);
+            rest = after;
+        }
+        names
+            .iter()
+            .any(|name| current(parsed, name).is_some_and(|v| v.iter().any(empty)))
+    };
+    (!value.open && !blank).then(|| value.text.clone())
+}
+
 /// `text` with the variables the line gave a value by now in place, once for each value.
 pub(super) fn filled(parsed: &Parsed, text: &str) -> Vec<Code> {
     let mut found = vec![Code::default()];

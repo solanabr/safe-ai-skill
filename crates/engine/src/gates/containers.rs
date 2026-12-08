@@ -200,7 +200,7 @@ const POSITIONAL_RUNNERS: &[&str] = &["flock", "sg", "runuser", "timeout", "task
 /// when nothing in it gives a container host-level access. `cwd` anchors relative mount sources
 /// and compose files; `policy` carries the headless state.
 pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict> {
-    if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
+    if command.len() > MAX_PARSE_BYTES || !shell::either_spelling(command, may_concern) {
         return None;
     }
     let parsed = shell::parse(command);

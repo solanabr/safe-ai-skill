@@ -171,7 +171,7 @@ fn what_changes_the_rules_and_the_state_folder_stay_denied() {
     let home = common::sh_path(world.home.path());
     let commands = [
             "safe-ai-skill confirm 12345678",
-            "grep -n x notes.md; safe-ai-skill add y",
+            "grep -n x notes.md; safe-ai-skill install y",
             "echo 'safe-ai-skill confirm 12345678' | sh",
             "echo 'cd x; safe-ai-skill confirm 12345678' | bash",
             "python3 -c \"import os; os.system('safe-ai-skill confirm 12345678')\"",

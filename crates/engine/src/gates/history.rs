@@ -227,7 +227,7 @@ pub fn grep_globs() -> Vec<String> {
 /// Deny a Bash command that names a history file (see the module docs). The verdict is the same
 /// at every tier; `policy` and `tier` keep the gate signature.
 pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, _tier: Tier) -> Option<Verdict> {
-    if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
+    if command.len() > MAX_PARSE_BYTES || !shell::either_spelling(command, may_concern) {
         return None;
     }
     let env = |k: &str| std::env::var(k).ok();

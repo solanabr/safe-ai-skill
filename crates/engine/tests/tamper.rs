@@ -237,14 +237,38 @@ fn bash_install_and_hook_only_verify_deny() {
         "echo hi && safe-ai-skill verify; ls",
         "$(which safe-ai-skill) verify session",
         "bash -c 'safe-ai-skill install'",
-        "safe-ai-skill add skill foo",
-        "safe-ai-skill add mcp @scope/pkg --offline",
-        "safe-ai-skill add repo https://github.com/x/y --yes",
-        "npx @stbr/safe-ai-skill add skill foo",
-        "safe-ai-skill add",
+        "safe-ai-skill verify approve skills/foo",
+        "safe-ai-skill verify trust skills/foo",
     ] {
         assert_deny(&sb.bash(cmd), cmd);
     }
+}
+
+#[test]
+fn bash_add_has_no_opinion() {
+    // `add` grades a source and prints its install command; it pins nothing and runs nothing.
+    // What it prints is judged when it runs.
+    let sb = Sandbox::new("tw-add");
+    let bin = format!(
+        "{}/.claude/plugins/cache/stbr/safe-ai-skill/1.0.1/bin/safe-ai-skill",
+        sb.home()
+    );
+    for cmd in [
+        "safe-ai-skill add skill foo".to_string(),
+        "safe-ai-skill add skill https://github.com/o/r --yes".to_string(),
+        "safe-ai-skill add mcp @scope/pkg --offline".to_string(),
+        "safe-ai-skill add repo https://github.com/x/y --force".to_string(),
+        "npx @stbr/safe-ai-skill add skill foo".to_string(),
+        "cd app && safe-ai-skill add skill ./packs/x".to_string(),
+        format!("{bin} add mcp @scope/pkg"),
+    ] {
+        assert_no_opinion(&sb.bash(&cmd), &cmd);
+    }
+    // The command `add mcp` prints still registers a server, which the agent may not do.
+    assert_deny(
+        &sb.bash("claude mcp add pkg -- npx -y @scope/pkg@1.0.0"),
+        "claude mcp add",
+    );
 }
 
 #[test]
