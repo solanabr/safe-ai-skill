@@ -11,7 +11,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{decision_label, Invocation, Run, TempDir, Tier};
+use common::{decision_label, Invocation, Run, TempDir, Tier, TEST_HOOKS};
 use safe_ai_skill::context::{Context, Network};
 use safe_ai_skill::datadir::DataDir;
 use safe_ai_skill::gate::Scope;
@@ -944,6 +944,23 @@ fn e2e_a_transaction_for_any_cluster_asks() {
     }
     let message = "solana sign-offchain-message hello -ud";
     assert_eq!(w.bash(message, Tier::Relaxed), "ask", "{message}");
+    // A SOL transfer signed for mainnet or an unidentified cluster is refused from Relaxed up, as
+    // a sent one is: the signature authorizes it. At Off it asks.
+    for cmd in [
+        format!("solana -um transfer {D} 0.5 --sign-only --blockhash {D}"),
+        format!("solana transfer {D} 0.5 -um --blockhash {D}"),
+        format!("solana pay {D} 0.5 -um --sign-only --blockhash {D}"),
+        format!(
+            "solana transfer {D} 0.5 -u https://my-node.example.com --sign-only --blockhash {D}"
+        ),
+    ] {
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            assert_eq!(w.bash(&cmd, tier), "deny", "{cmd} at {tier:?}");
+        }
+        if TEST_HOOKS {
+            assert_eq!(w.bash(&cmd, Tier::Off), "ask", "{cmd} at Off");
+        }
+    }
     // What signs nothing keeps its verdict.
     for cmd in ["solana balance -ud", "solana block-height -um"] {
         assert_eq!(w.bash(cmd, Tier::Relaxed), "", "{cmd}");

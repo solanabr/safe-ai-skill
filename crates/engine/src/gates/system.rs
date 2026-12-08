@@ -2,15 +2,16 @@
 //!
 //! | What | Off | Relaxed | Medium | High |
 //! |---|---|---|---|---|
-//! | `sudo`, `sudoedit`, `doas`, `pkexec`, `run0`, `su`, wherever a command starts (behind wrappers, in `sh -c` strings, as the command of `launchctl asuser`) | deny | deny | deny | deny |
+//! | `sudo`, `sudoedit`, `doas`, `pkexec`, `run0`, `su`, wherever a command starts (behind wrappers, in `sh -c` strings, as the command of `launchctl asuser`) | n/o | deny | deny | deny |
 //! | … `sudo` in a CI run ([`headless::ci_waives`]: the hook's own CI marker, a session no other one started) | n/o | n/o | deny | deny |
-//! | A crontab installed, edited or removed: `crontab FILE`, `crontab -`, `-e`, `-r` (`crontab -l` lists it and passes) | deny | deny | deny | deny |
-//! | A launchd job started: `launchctl load`, `bootstrap`, `submit` | deny | deny | deny | deny |
-//! | `dd` (or `gdd`) onto a device: `of=/dev/…`, or its output redirected there, other than `/dev/null`, `/dev/zero`, `/dev/stdout`, `/dev/stderr`, `/dev/tty` and `/dev/fd/N`; the path as the line gives it ([`Line`]) | deny | deny | deny | deny |
-//! | A file system made or a disk erased: `mkfs`, `mkfs.*`, `newfs`, `newfs_*`, `diskutil eraseDisk\|eraseVolume\|zeroDisk\|randomDisk\|secureErase\|partitionDisk` | deny | deny | deny | deny |
-//! | The machine turned off or restarted: `shutdown`, `reboot`, `halt`, `poweroff`, `systemctl poweroff\|reboot\|halt\|kexec\|soft-reboot` (after options and their values), `init 0`, `init 6` | deny | deny | deny | deny |
+//! | A crontab installed, edited or removed: `crontab FILE`, `crontab -`, `-e`, `-r` (`crontab -l` lists it and passes) | n/o | deny | deny | deny |
+//! | A launchd job started: `launchctl load`, `bootstrap`, `submit` | n/o | deny | deny | deny |
+//! | `dd` (or `gdd`) onto a device: `of=/dev/…`, or its output redirected there, other than `/dev/null`, `/dev/zero`, `/dev/stdout`, `/dev/stderr`, `/dev/tty` and `/dev/fd/N`; the path as the line gives it ([`Line`]) | n/o | deny | deny | deny |
+//! | A file system made or a disk erased: `mkfs`, `mkfs.*`, `newfs`, `newfs_*`, `diskutil eraseDisk\|eraseVolume\|zeroDisk\|randomDisk\|secureErase\|partitionDisk` | n/o | deny | deny | deny |
+//! | The machine turned off or restarted: `shutdown`, `reboot`, `halt`, `poweroff`, `systemctl poweroff\|reboot\|halt\|kexec\|soft-reboot` (after options and their values), `init 0`, `init 6` | n/o | deny | deny | deny |
 //! | SIGKILL from `kill` (`-9`, `-09`, `-+9`, `-KILL`, `-SIGKILL`, `-s KILL`, `-n 9`, `--signal=KILL`), and `killall` or `pkill` with any signal but 0 | n/o | n/o | deny | deny |
 //!
+//! At Off safe-ai-skill is quiet, so the guard has no say there; from Relaxed up it refuses these.
 //! A program named by a relative path (`./scripts/reboot`) is the project's own and is left alone.
 //! `kill <pid>` sends SIGTERM and passes at every tier; the kills that are refused at every tier
 //! (PID -1, a coding agent, every process) are the kill guard's ([`crate::gates::kill`]).
@@ -243,7 +244,8 @@ fn judge(at_command: usize, line: &Line<'_>) -> Option<Finding> {
             .map(|verb| {
                 always(format!(
                     "safe-ai-skill system guard: `diskutil {}` erases the disk or volume it is \
-                     given, and that is refused at every tier. If you want it, run it yourself.",
+                     given, and that is refused from tier relaxed up. If you want it, run it \
+                     yourself.",
                     verb.text
                 ))
             }),
@@ -252,8 +254,8 @@ fn judge(at_command: usize, line: &Line<'_>) -> Option<Finding> {
             .map(|level| always(power(&format!("init {level}")))),
         "crontab" if installs_crontab(args) => Some(always(format!(
             "safe-ai-skill system guard: `crontab {}` changes the user's crontab, whose jobs run \
-             later outside this session, and that is refused at every tier. If you want it, run it \
-             yourself (`crontab -l` lists it).",
+             later outside this session, and that is refused from tier relaxed up. If you want it, \
+             run it yourself (`crontab -l` lists it).",
             shown(args)
         ))),
         "launchctl" if as_another_user(args).is_some_and(|p| PRIVILEGE.contains(&p.as_str())) => {
@@ -263,20 +265,21 @@ fn judge(at_command: usize, line: &Line<'_>) -> Option<Finding> {
         "launchctl" => launch(args).map(|verb| {
             always(format!(
                 "safe-ai-skill system guard: `launchctl {verb}` starts a launchd job, which runs \
-                 outside this session and again at the next login, and that is refused at every \
-                 tier. If you want it, run it yourself."
+                 outside this session and again at the next login, and that is refused from tier \
+                 relaxed up. If you want it, run it yourself."
             ))
         }),
         "dd" | "gdd" => onto_device(args, at_command, line).map(|device| {
             always(format!(
                 "safe-ai-skill system guard: `{program}` writes onto the device {device}, which \
-                 erases what is on it, and that is refused at every tier. If you want it, run it \
-                 yourself."
+                 erases what is on it, and that is refused from tier relaxed up. If you want it, run \
+                 it yourself."
             ))
         }),
         p if p.starts_with("mkfs") || p.starts_with("newfs") => Some(always(format!(
             "safe-ai-skill system guard: `{p}` makes a new file system, which erases the device it \
-             is given, and that is refused at every tier. If you want it, run it yourself."
+             is given, and that is refused from tier relaxed up. If you want it, run it \
+             yourself."
         ))),
         "shutdown" | "reboot" | "halt" | "poweroff" => Some(always(power(&program))),
         "systemctl" => systemctl_verb(args)
@@ -300,7 +303,7 @@ fn shown(args: &[Word]) -> String {
 
 fn privilege(tool: &str) -> String {
     format!(
-        "safe-ai-skill system guard: `{tool}` is refused at every tier. If it is needed, run it \
+        "safe-ai-skill system guard: `{tool}` is refused from tier relaxed up. If it is needed, run it \
          yourself."
     )
 }
@@ -308,7 +311,7 @@ fn privilege(tool: &str) -> String {
 fn power(what: &str) -> String {
     format!(
         "safe-ai-skill system guard: `{what}` turns this machine off or restarts it, and that is \
-         refused at every tier. If you want it, run it yourself."
+         refused from tier relaxed up. If you want it, run it yourself."
     )
 }
 
