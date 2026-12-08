@@ -1,6 +1,6 @@
 # Upgrading
 
-- [From 1.3.6 to the next version](#from-136-to-the-next-version)
+- [From 1.3.6 to 1.3.7](#from-136-to-137)
 - [From 1.3.5 to 1.3.6](#from-135-to-136)
 - [From 1.3.4 to 1.3.5](#from-134-to-135)
 - [From 1.3.3 to 1.3.4](#from-133-to-134)
@@ -14,7 +14,7 @@
 
 The complete list of changes is in the [CHANGELOG](../CHANGELOG.md).
 
-## From 1.3.6 to the next version
+## From 1.3.6 to 1.3.7
 
 Tier Off turns the hooks off, SOL transfers on mainnet are refused, `.env` files close to the agent at Medium, commands that act on the machine are refused, and High asks before every on-chain write on a test cluster.
 
