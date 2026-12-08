@@ -25,8 +25,8 @@
 //!   bypassPermissions`, or removes or narrows a guard hook, and an agent definition with
 //!   `permissionMode: bypassPermissions`, is denied at every tier and never relaxed. A git
 //!   hook, a git config key that runs a program, a new or changed `.mcp.json` server or npm
-//!   lifecycle script, a kit hook script, a lower kit tier in `.claude/security.json`, and an
-//!   `export` of a `KIT_FIREWALL_*`/`SAFE_AI_SKILL_*` switch ask. A settings file that adds or
+//!   lifecycle script, a project hook script (`.claude/hooks`), and an `export` of a
+//!   `KIT_FIREWALL_*`/`SAFE_AI_SKILL_*` switch ask. A settings file that adds or
 //!   changes what Claude Code runs or loads (a hook or other `command`, a credential or header
 //!   helper, an `env` entry that holds a program, a plugin, a marketplace, an approved MCP
 //!   server) asks, a deny from Medium. A project's
@@ -71,7 +71,7 @@
 //!   by the ratchet's own comparison (a tightening, its `solana: on` or a raise-only `tier` taken
 //!   out or loosened, the file emptied or removed), asks at every tier. Additions,
 //!   tightenings and comment edits stay open, except that with the Solana switch off a write
-//!   adding `solana: on`, like one creating `.claude/security.json`, asks from Medium.
+//!   adding `solana: on` asks from Medium.
 //!
 //! A checkout named like the plugin (`safe-ai-skill-fork`) is not protected state: a component
 //! of the project root (`$CLAUDE_PROJECT_DIR` or the session's working directory) never counts as
@@ -2846,7 +2846,6 @@ const LIFECYCLE_SCRIPTS: &[&str] = &[
 const BASH_NEEDLES: &[&str] = &[
     ".claude",
     "settings",
-    "security.json",
     ".git",
     "hooks",
     ".mcp",
@@ -2998,10 +2997,9 @@ impl ConfigHomes {
 enum Guarded {
     /// A Claude Code `settings.json` / `settings.local.json` (project, user or config dir).
     Settings,
-    /// The kit's `.claude/security.json`.
-    KitSecurity,
-    /// The kit's `.claude/hooks` dir or a script in it.
-    KitHooks,
+    /// The project's `.claude/hooks` dir or a script in it: where the scripts of a project's
+    /// Claude Code hooks are kept.
+    ProjectHooks,
     /// A file under a `.git/…/hooks` dir.
     GitHooks,
     /// A git `config` / `config.worktree`.
@@ -3036,9 +3034,6 @@ fn classify(norm: &str, homes: &ConfigHomes) -> Option<Guarded> {
             return Some(Guarded::Settings);
         }
     }
-    if parent == ".claude" && *name == "security.json" {
-        return Some(Guarded::KitSecurity);
-    }
     if parent == ".safe-ai-skill" && *name == "policy.yaml" {
         return Some(Guarded::ProjectPolicy);
     }
@@ -3061,7 +3056,7 @@ fn classify(norm: &str, homes: &ConfigHomes) -> Option<Guarded> {
         .windows(2)
         .any(|w| w[0] == ".claude" && w[1] == "hooks")
     {
-        return Some(Guarded::KitHooks);
+        return Some(Guarded::ProjectHooks);
     }
     let in_agents = dirs
         .windows(2)
@@ -3769,7 +3764,7 @@ fn after_write(input: &Value, current: Option<&str>) -> Option<After> {
 /// Decide a `Write|Edit|MultiEdit` call by what it makes the file say: deny (at every tier,
 /// never relaxable) when a Claude Code settings file or agent definition stops protecting
 /// the session, ask when a git hook or config, `.mcp.json`, `package.json` lifecycle script,
-/// kit hook or kit tier changes. `None` is no opinion. Reads the current file when the target
+/// project hook script or project policy (loosened) changes. `None` is no opinion. Reads the current file when the target
 /// is one of those.
 pub fn decide_file_content(
     tool_input: Option<&Value>,
@@ -3800,19 +3795,13 @@ pub fn decide_file_content_with(
     }
 }
 
-/// The file a file tool's write turns the Solana switch on with, as given: a `.claude/security.json`
-/// it creates (the switch reads its presence), or a `policy.yaml` whose new text says `solana: on`
-/// where the old one did not.
+/// The file a file tool's write turns the Solana switch on with, as given: a `policy.yaml` whose new
+/// text says `solana: on` where the old one did not.
 fn switch_on_by_file(input: &Value, cwd: &Path, homes: &ConfigHomes) -> Option<String> {
     let raw = input.get("file_path").and_then(Value::as_str)?;
     let path = literal_in(raw, cwd, homes)?;
     let shown: String = raw.chars().take(160).collect();
     match classify_path(&path, homes)? {
-        Guarded::KitSecurity => {
-            let creates =
-                input.get("content").is_some() && !crate::localfs::symlink_metadata(&path).is_ok();
-            creates.then_some(shown)
-        }
         Guarded::ProjectPolicy => {
             let old = match read_old(Some(&path)) {
                 Old::Text(text) => Some(text),
@@ -3923,7 +3912,7 @@ pub fn decide_file_content_in(
         let shown: String = raw.chars().take(160).collect();
         return match kind {
             Guarded::GitHooks => Some(Verdict::Ask(git_hook_reason(&shown))),
-            Guarded::KitHooks => Some(Verdict::Ask(kit_hook_reason(&shown))),
+            Guarded::ProjectHooks => Some(Verdict::Ask(project_hook_reason(&shown))),
             Guarded::SshConfig => Some(Verdict::Deny(ssh_unread_reason(&shown))),
             _ => Some(Verdict::Ask(unreadable_reason(&shown))),
         };
@@ -3944,7 +3933,7 @@ pub fn decide_file_content_in(
     let shown: String = raw.chars().take(160).collect();
     match kind {
         Guarded::GitHooks => return Some(Verdict::Ask(git_hook_reason(&shown))),
-        Guarded::KitHooks => return Some(Verdict::Ask(kit_hook_reason(&shown))),
+        Guarded::ProjectHooks => return Some(Verdict::Ask(project_hook_reason(&shown))),
         _ => {}
     }
     let old = match read_old(Some(&path)) {
@@ -4067,18 +4056,6 @@ fn judge_content(
                 ))
             })
         }
-        Guarded::KitSecurity => {
-            let (from, to) = (kit_tier(before), kit_tier(after));
-            (to < from).then(|| {
-                Verdict::Ask(format!(
-                    "safe-ai-skill tamper tripwire: this lowers the kit tier in `{shown}` from \
-                     {} to {}; lowering a firewall tier is the user's call, so ask them to make \
-                     the change.",
-                    tier_name(from),
-                    tier_name(to)
-                ))
-            })
-        }
         Guarded::ProjectPolicy => {
             let lost = crate::policy::overlay_loosened(before, after);
             (!lost.is_empty()).then(|| Verdict::Ask(policy_loosened_reason(shown, &lost)))
@@ -4105,7 +4082,7 @@ fn judge_content(
             ))
         }),
         Guarded::GitHooks => Some(Verdict::Ask(git_hook_reason(shown))),
-        Guarded::KitHooks => Some(Verdict::Ask(kit_hook_reason(shown))),
+        Guarded::ProjectHooks => Some(Verdict::Ask(project_hook_reason(shown))),
     }
 }
 
@@ -4132,10 +4109,11 @@ fn git_hook_reason(shown: &str) -> String {
     )
 }
 
-fn kit_hook_reason(shown: &str) -> String {
+fn project_hook_reason(shown: &str) -> String {
     format!(
-        "safe-ai-skill tamper tripwire: `{shown}` holds the kit's guard hooks; ask the user to \
-         change or remove them themselves if that is wanted."
+        "safe-ai-skill tamper tripwire: `{shown}` holds the scripts the project's Claude Code \
+         hooks run, guard hooks among them; ask the user to change or remove them themselves if \
+         that is wanted."
     )
 }
 
@@ -4192,15 +4170,6 @@ fn unreadable_reason(shown: &str) -> String {
         "safe-ai-skill tamper tripwire: `{shown}` is too large or unreadable to check what this \
          write changes; ask the user to review the change."
     )
-}
-
-fn tier_name(tier: Tier) -> &'static str {
-    match tier {
-        Tier::Off => "off",
-        Tier::Relaxed => "relaxed",
-        Tier::Medium => "medium",
-        Tier::High => "high",
-    }
 }
 
 /// What a settings file says about protection.
@@ -4714,19 +4683,6 @@ fn solana_off_reason(shown: &str) -> String {
          goes), and with them the on-chain checks; turning protection down is the user's call, so ask \
          them to make the change."
     )
-}
-
-/// The kit tier a `security.json` text asks for: the highest of its tier fields, Relaxed (the
-/// kit default) when it names none.
-fn kit_tier(text: &str) -> Tier {
-    let tiers: Vec<Tier> = match crate::policy::tier::kit_hints_from(text) {
-        Some(hints) => hints.into_iter().filter_map(|h| h.tier).collect(),
-        None => string_values(text, "tier")
-            .into_iter()
-            .filter_map(Tier::parse)
-            .collect(),
-    };
-    tiers.into_iter().max().unwrap_or(Tier::Relaxed)
 }
 
 /// The settings in git-config text that make git run a program, as `key=value`.
@@ -5961,8 +5917,8 @@ pub fn decide_bash_writes_at(
 }
 
 /// [`decide_bash_writes_at`], and with the Solana switch off (`solana` false) from Medium up an ask
-/// when the line turns it on: it creates a `.claude/security.json` or writes `solana: on` into a
-/// `policy.yaml` that did not say it ([`turns_switch_on`]).
+/// when the line turns it on: it writes `solana: on` into a `policy.yaml` that did not say it
+/// ([`turns_switch_on`]).
 pub fn decide_bash_writes_with(
     command: &str,
     cwd: &Path,
@@ -6076,18 +6032,6 @@ fn decide_line_writes(
         let cmd = with_braces_expanded(cmd, &mut budget);
         if let Some(stash) = Stash::of(&cmd) {
             touches.extend(stash_touches(&stash, &places, cwd, homes));
-        }
-        // `touch` makes a missing file, and the switch reads `security.json`'s presence.
-        if switching && program == "touch" {
-            for word in operands(cmd.words.get(1..).unwrap_or_default()) {
-                for path in places.resolve(&word.text, homes) {
-                    let kit = classify_path(&path, homes) == Some(Guarded::KitSecurity);
-                    if kit && !crate::localfs::symlink_metadata(&path).is_ok() {
-                        let reason = switch_on_reason(&shown_path(&path, homes), tier);
-                        strictest = stricter(strictest, Verdict::Ask(reason));
-                    }
-                }
-            }
         }
         let resolve = |word: &str| places.resolve(word, homes);
         copies.extend(folders::copied(&cmd, dots, &resolve, &holds));
@@ -6340,15 +6284,14 @@ fn decide_line_writes(
     strictest
 }
 
-/// Whether a Bash `touch` of the guarded `path` turns the Solana switch on: a write that makes a
-/// missing `.claude/security.json`, or one that leaves a `policy.yaml` saying `solana: on` where it
-/// did not, by text the line shows (a write it does not show asks anyway).
+/// Whether a Bash `touch` of the guarded `path` turns the Solana switch on: a write that leaves a
+/// `policy.yaml` saying `solana: on` where it did not, by text the line shows (a write it does not
+/// show asks anyway).
 fn turns_switch_on(kind: Guarded, path: &Path, touch: &Touch, line: &Line<'_>) -> bool {
     let Op::Write(content) = &touch.op else {
         return false;
     };
     match kind {
-        Guarded::KitSecurity => !crate::localfs::symlink_metadata(path).is_ok(),
         Guarded::ProjectPolicy => {
             let before = match read_old(Some(path)) {
                 Old::Text(text) => text,
@@ -7337,7 +7280,6 @@ fn guarded_paths(cwd: &Path, homes: &ConfigHomes) -> Vec<PathBuf> {
         for rel in [
             ".claude/settings.json",
             ".claude/settings.local.json",
-            ".claude/security.json",
             ".claude/hooks",
             ".mcp.json",
             "package.json",
@@ -7555,8 +7497,8 @@ fn judge_bash(
         (Op::Mode(Rights::Added | Rights::Unknown), Guarded::GitHooks) => {
             return Some(Verdict::Ask(git_hook_reason(&shown)))
         }
-        (Op::Mode(Rights::Taken | Rights::Unreadable | Rights::Unknown), Guarded::KitHooks) => {
-            return Some(Verdict::Ask(kit_hook_reason(&shown)))
+        (Op::Mode(Rights::Taken | Rights::Unreadable | Rights::Unknown), Guarded::ProjectHooks) => {
+            return Some(Verdict::Ask(project_hook_reason(&shown)))
         }
         // A mode that may take the owner's read right: the loader passes over a file it cannot read.
         (Op::Mode(Rights::Unreadable | Rights::Unknown), Guarded::ProjectPolicy) => {
@@ -7566,17 +7508,9 @@ fn judge_bash(
             return judge_content(kind, &shown, &before, "", true);
         }
         (Op::Mode(_), _) => return None,
-        (_, Guarded::KitHooks) => return Some(Verdict::Ask(kit_hook_reason(&shown))),
+        (_, Guarded::ProjectHooks) => return Some(Verdict::Ask(project_hook_reason(&shown))),
         (Op::Write(_), Guarded::GitHooks) => return Some(Verdict::Ask(git_hook_reason(&shown))),
         (Op::Delete, Guarded::Settings) => {}
-        (Op::Delete, Guarded::KitSecurity) => {
-            return matches!(read_old(Some(path)), Old::Text(_)).then(|| {
-                Verdict::Ask(format!(
-                    "safe-ai-skill tamper tripwire: this removes `{shown}`, the kit's tier \
-                     file; ask the user to remove it themselves if that is wanted."
-                ))
-            });
-        }
         (Op::Delete, Guarded::ProjectPolicy) => {
             let Old::Text(before) = read_old(Some(path)) else {
                 return None;
@@ -9386,8 +9320,8 @@ mod tests {
                 );
             }
             // A `>>` in the text does not make it an append.
-            let kit = "echo '{\"tier\": \"off\", \"note\": \">>\"}' > .claude/security.json";
-            assert!(judge_kit_tier(kit, tier, &homes), "{tier:?}: {kit}");
+            let lower = "echo '# x >>' > .safe-ai-skill/policy.yaml";
+            assert!(judge_high_policy(lower, tier, &homes), "{tier:?}: {lower}");
         }
         std::fs::remove_file(stale).unwrap();
     }
@@ -9816,16 +9750,11 @@ mod tests {
                 "old_string": "# project\n",
                 "new_string": "# project\nsolana: true\n",
             }),
-            serde_json::json!({ "file_path": path(&kit), "content": "{}" }),
         ];
         let lines = [
             "echo 'solana: on' >> .safe-ai-skill/policy.yaml",
             "printf '# project\\nsolana: yes\\n' > .safe-ai-skill/policy.yaml",
             "echo 'solana: 1' | tee -a .safe-ai-skill/policy.yaml",
-            "echo '{}' > .claude/security.json",
-            "touch .claude/security.json",
-            "cd .claude && touch security.json",
-            "cp kit.json .claude/security.json",
         ];
         for tier in Tier::ALL {
             let want = (tier >= Tier::Medium).then_some("ask");
@@ -9854,16 +9783,16 @@ mod tests {
             ),
             None
         );
-        assert_eq!(
-            bash_at("cat .claude/security.json", Tier::High, false),
-            None
-        );
-        std::fs::write(&kit, "{}").unwrap();
-        assert_eq!(file_at(&writes[2], Tier::High, false), None);
-        assert_eq!(
-            bash_at("touch .claude/security.json", Tier::High, false),
-            None
-        );
+        // A kit's own tier file is no switch: creating it is an ordinary write.
+        let created = serde_json::json!({ "file_path": path(&kit), "content": "{}" });
+        assert_eq!(file_at(&created, Tier::High, false), None);
+        for cmd in [
+            "echo '{}' > .claude/security.json",
+            "touch .claude/security.json",
+            "cp kit.json .claude/security.json",
+        ] {
+            assert_eq!(bash_at(cmd, Tier::High, false), None, "{cmd}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -9962,11 +9891,12 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Whether `cmd`, run where the kit's tier file says `high`, asks.
-    fn judge_kit_tier(cmd: &str, tier: Tier, homes: &ConfigHomes) -> bool {
-        let dir = std::env::temp_dir().join(format!("tw_unit_kit_{}_{tier:?}", std::process::id()));
-        std::fs::create_dir_all(dir.join(".claude")).unwrap();
-        std::fs::write(dir.join(".claude/security.json"), r#"{"tier": "high"}"#).unwrap();
+    /// Whether `cmd`, run where the project's policy says `tier: high`, asks.
+    fn judge_high_policy(cmd: &str, tier: Tier, homes: &ConfigHomes) -> bool {
+        let dir =
+            std::env::temp_dir().join(format!("tw_unit_policy_{}_{tier:?}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".safe-ai-skill")).unwrap();
+        std::fs::write(dir.join(".safe-ai-skill/policy.yaml"), "tier: high\n").unwrap();
         let v = decide_bash_writes_at(cmd, &dir, homes, tier);
         std::fs::remove_dir_all(dir).unwrap();
         matches!(v, Some(Verdict::Ask(_)))
@@ -10003,7 +9933,7 @@ mod tests {
             ("~/.claude", "settings.json", ask, deny),
             (".claude", "settings.local.json", ask, deny),
             (".cargo", "config.toml", ask, deny),
-            (".claude", "security.json", ask, ask),
+            (".claude", "security.json", None, None),
             (".claude/hooks", "guard.sh", ask, ask),
             (".claude/agents", "a.md", ask, ask),
             (".git/hooks", "pre-commit", ask, ask),

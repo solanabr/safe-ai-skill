@@ -66,9 +66,10 @@ pub struct Record {
     /// The highest tier the project's files asked for when the user confirmed this lower one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted: Option<Tier>,
-    /// The tier the kit's tier file named last: naming a higher one is a new ask.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kit: Option<Tier>,
+    /// The tier the project's policy named last: naming a higher one is a new ask. Engines up to
+    /// 1.3.7 stored the tier a kit file named here, as `kit`.
+    #[serde(default, alias = "kit", skip_serializing_if = "Option::is_none")]
+    pub project: Option<Tier>,
     /// Which directory this is about ([`place`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
@@ -88,7 +89,7 @@ impl Record {
             sha256: String::new(),
             applied_at: 0,
             accepted: None,
-            kit: None,
+            project: None,
             place: place(&t.dir),
             exclude_due: false,
         }

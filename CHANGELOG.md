@@ -4,6 +4,18 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- **safe-ai-skill reads no solana-ai-kit file.** A project's tier and the Solana switch come from safe-ai-skill's own settings only: `tier:` and `solana: on` in the project's `.safe-ai-skill/policy.yaml`, `solana: on` in `~/.safe-ai-skill/policy.yaml`, `SAFE_AI_SKILL_TIER` and `SAFE_AI_SKILL_SOLANA`. The kit's `.claude/security.json` no longer raises the hooks' tier, names the sandbox block's tier or turns the Solana rules on; the kit writes `tier:` and `solana: on` into the project's policy instead, and its `/update` moves an existing project's tier there. The `tier:` a project's policy names now does all the kit's file did for the sandbox block: a higher one raises the block at once, and a lower one makes a request that waits for your confirmation code (before, only a kit project got one). The source `status` and `tier` print for the tier or the switch is never `kit .claude/security.json` any more.
+- **The tamper gate treats `.claude/security.json` as an ordinary file.** Creating it no longer asks from Medium as a Solana switch, and a lower tier in it or its removal no longer asks. A write that adds `solana: on` to a project's policy still asks from Medium while the switch is off, and one that lowers or removes the policy's `tier:` asks at every tier. A write to `.claude/hooks` still asks, as a project's hook scripts.
+- **The sandbox block at High no longer denies edits of `.claude/security.json`**; the kit's own permission rules cover it. The next session start updates the block.
+
+### Fixed
+
+- **A change of the project's `.safe-ai-skill/policy.yaml` reaches the sandbox block in the running session.** SessionStart listed the file for Claude Code to watch, but the `FileChanged` hook ignored it, so a raised `tier:` or a `solana: on` written during a session reached the block only at the next session start.
+
 ## [1.3.7] — 2026-12-08
 
 ### Added

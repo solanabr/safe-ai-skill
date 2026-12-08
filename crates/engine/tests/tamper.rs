@@ -1334,6 +1334,8 @@ fn turning_the_solana_switch_on_asks_from_medium() {
     use safe_ai_skill::policy::tier::Tier;
     let sb = Sandbox::new("tw-switch-on");
     std::fs::create_dir_all(sb.project.join(".claude")).unwrap();
+    std::fs::create_dir_all(sb.project.join(".safe-ai-skill")).unwrap();
+    let policy = format!("{}/.safe-ai-skill/policy.yaml", sb.project());
     let kit = format!("{}/.claude/security.json", sb.project());
     let run = |sub: &str, tool: &str, input: Value, tier: Tier, on: bool| {
         let payload = json!({
@@ -1356,7 +1358,7 @@ fn turning_the_solana_switch_on_asks_from_medium() {
     };
     for tier in Tier::ALL {
         let want = (tier >= Tier::Medium).then(|| "ask".to_string());
-        let write = json!({ "file_path": kit, "content": "{}" });
+        let write = json!({ "file_path": policy, "content": "solana: on\n" });
         assert_eq!(
             run("gate-tamper", "Write", write.clone(), tier, false),
             want,
@@ -1367,13 +1369,22 @@ fn turning_the_solana_switch_on_asks_from_medium() {
             None,
             "{tier:?}"
         );
-        let touch = json!({ "command": "touch .claude/security.json" });
+        let append = json!({ "command": "echo 'solana: on' >> .safe-ai-skill/policy.yaml" });
         let bash = "gate-bash-secrets";
         assert_eq!(
-            run(bash, "Bash", touch.clone(), tier, false),
+            run(bash, "Bash", append.clone(), tier, false),
             want,
             "{tier:?}"
         );
-        assert_eq!(run(bash, "Bash", touch, tier, true), None, "{tier:?}");
+        assert_eq!(run(bash, "Bash", append, tier, true), None, "{tier:?}");
+        // A kit's own tier file is no switch.
+        let created = json!({ "file_path": kit, "content": "{}" });
+        assert_eq!(
+            run("gate-tamper", "Write", created, tier, false),
+            None,
+            "{tier:?}"
+        );
+        let touch = json!({ "command": "touch .claude/security.json" });
+        assert_eq!(run(bash, "Bash", touch, tier, false), None, "{tier:?}");
     }
 }

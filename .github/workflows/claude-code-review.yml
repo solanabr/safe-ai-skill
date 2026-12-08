@@ -69,7 +69,7 @@ jobs:
               neighbouring forms (wrappers, env prefixes, quoting, option clusters, nesting, other
               shells) still get the same ask or deny, at every tier and headless. The hard guards
               (set_authority, account_close, irreversible on-chain actions, secret_read) hold at every
-              tier and grant; project policy and .claude/security.json may only raise the tier;
+              tier and grant; project policy and SAFE_AI_SKILL_TIER may only raise the tier;
               headless turns every ask into a deny.
             - Bounded work. Every hook runs under a timeout (hooks.json) and CI has a latency budget
               (scripts/latency-budget.py). Parsing and scanning of model-written text stay bounded in

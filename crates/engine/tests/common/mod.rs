@@ -195,7 +195,7 @@ impl Run {
 /// - [`Invocation::sandbox`] sets, with `test-hooks`, the engine's sandbox override; without it a
 ///   `<cwd>/.claude/settings.local.json` (requires [`Invocation::cwd`] = the payload cwd; on
 ///   Linux without a system `bwrap`, `On` reads as unknown).
-/// - [`Invocation::kit_security`] writes `<cwd>/.claude/security.json` (requires `cwd`).
+/// - [`Invocation::project_policy`] writes `<cwd>/.safe-ai-skill/policy.yaml` (requires `cwd`).
 /// - [`Invocation::headless`] sets `SAFE_AI_SKILL_HEADLESS=1`.
 /// - The Solana rules are on (`SAFE_AI_SKILL_SOLANA=on`), as every test written before the switch
 ///   expects; [`Invocation::solana`]`(false)` runs with the switch off, the product default.
@@ -210,7 +210,7 @@ pub struct Invocation<'a> {
     tier: Option<Tier>,
     env_read: Option<EnvRead>,
     sandbox: Option<SandboxMode>,
-    kit_security: Option<String>,
+    project_policy: Option<String>,
     headless: bool,
     solana: bool,
 }
@@ -229,7 +229,7 @@ impl<'a> Invocation<'a> {
             tier: None,
             env_read: None,
             sandbox: None,
-            kit_security: None,
+            project_policy: None,
             headless: false,
             solana: true,
         }
@@ -260,9 +260,9 @@ impl<'a> Invocation<'a> {
         self
     }
 
-    /// Write `json` as the kit's `<cwd>/.claude/security.json`.
-    pub fn kit_security(mut self, json: impl Into<String>) -> Self {
-        self.kit_security = Some(json.into());
+    /// Write `yaml` as the project's `<cwd>/.safe-ai-skill/policy.yaml`.
+    pub fn project_policy(mut self, yaml: impl Into<String>) -> Self {
+        self.project_policy = Some(yaml.into());
         self
     }
 
@@ -327,10 +327,11 @@ impl<'a> Invocation<'a> {
                     .expect("write settings.local.json");
             }
         }
-        if let Some(json) = &self.kit_security {
-            let cwd = self.cwd.expect(".kit_security needs .cwd(project)");
-            std::fs::create_dir_all(cwd.join(".claude")).expect("create .claude");
-            std::fs::write(cwd.join(".claude/security.json"), json).expect("write security.json");
+        if let Some(yaml) = &self.project_policy {
+            let cwd = self.cwd.expect(".project_policy needs .cwd(project)");
+            std::fs::create_dir_all(cwd.join(".safe-ai-skill")).expect("create .safe-ai-skill");
+            std::fs::write(cwd.join(".safe-ai-skill/policy.yaml"), yaml)
+                .expect("write policy.yaml");
         }
         if self.headless {
             env.push(("SAFE_AI_SKILL_HEADLESS".into(), "1".into()));

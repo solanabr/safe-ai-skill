@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use common::{Invocation, TempDir};
 use safe_ai_skill::datadir::DataDir;
 use safe_ai_skill::firewall::{self, domain, json, sync, target};
-use safe_ai_skill::policy::tier::{self, Tier};
+use safe_ai_skill::policy::tier::Tier;
 use safe_ai_skill::statefile;
 use serde_json::{json as j, Value};
 
@@ -321,11 +321,14 @@ fn put(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
+/// The project's policy file, relative to its root: its `tier:` names the project's tier.
+const POLICY: &str = ".safe-ai-skill/policy.yaml";
+
+/// A solana-ai-kit project at `dir`: a `.claude` dir, and a policy that names `tier`, as the kit's
+/// `/firewall` writes it.
 fn kit(dir: &Path, tier: Tier) {
-    put(
-        &dir.join(tier::KIT_SECURITY),
-        &j!({ "tier": tier.label() }).to_string(),
-    );
+    std::fs::create_dir_all(dir.join(".claude")).unwrap();
+    put(&dir.join(POLICY), &format!("tier: {}\n", tier.label()));
 }
 
 fn local(dir: &Path) -> PathBuf {
@@ -459,7 +462,7 @@ fn a_git_file_opens_only_a_directory_that_knows_the_project() {
             let p = w.managed("proj", tier);
             let before = text(&local(&p));
             put(&p.join(".git"), &format!("gitdir: {}\n", named.display()));
-            w.session(&p).changed(&p.join(tier::KIT_SECURITY));
+            w.session(&p).changed(&p.join(POLICY));
             w.session(&p).start();
             assert_eq!(text(&local(&p)), before, "{tier:?}: {}", named.display());
 
@@ -664,7 +667,7 @@ fn a_pipe_in_the_way_never_hangs_a_hook() {
     fifo(&p.join(".git"));
     quick(&p.join(".git"), &|| {
         w.session(&p).start();
-        w.session(&p).changed(&p.join(tier::KIT_SECURITY));
+        w.session(&p).changed(&p.join(POLICY));
         w.session(&p).config("local_settings", &local(&p));
     });
     assert_eq!(text(&local(&p)), before);
@@ -729,7 +732,7 @@ fn a_projects_packs_never_reach_another_projects_block() {
         w.session(&good).start();
         assert!(has(&good, DENY_READ, "~/.ssh"), "{tier:?}: put back");
         kit(&good, Tier::High);
-        w.session(&good).changed(&good.join(tier::KIT_SECURITY));
+        w.session(&good).changed(&good.join(POLICY));
         assert_eq!(w.enforced(&good), "high", "{tier:?}");
     }
 }
@@ -790,7 +793,7 @@ fn what_relaxed_opens_goes_when_the_tier_goes_up() {
     assert!(!message(&next).contains("sandbox"), "{next}");
     for tier in [Tier::Medium, Tier::High] {
         kit(&p, tier);
-        s.changed(&p.join(tier::KIT_SECURITY));
+        s.changed(&p.join(POLICY));
         assert_eq!(w.enforced(&p), tier.label());
         is_open(tier);
     }
@@ -826,7 +829,7 @@ fn github_is_open_at_relaxed_and_a_host_of_the_user_stays() {
         }
         for tier in [Tier::Medium, Tier::High] {
             kit(&p, tier);
-            s.changed(&p.join(tier::KIT_SECURITY));
+            s.changed(&p.join(POLICY));
             for host in GITHUB {
                 assert_eq!(
                     has(&p, HOSTS, host),
@@ -853,7 +856,7 @@ fn the_file_watcher_is_open_at_every_tier_on_a_mac() {
     };
     for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
         kit(&p, tier);
-        s.changed(&p.join(tier::KIT_SECURITY));
+        s.changed(&p.join(POLICY));
         assert_eq!(w.enforced(&p), tier.label());
         assert_eq!(list(&p, SERVICES), want, "{tier:?}");
         assert_eq!(w.cli(&p, &["check"])["status"], "ok", "{tier:?}");
@@ -955,7 +958,7 @@ fn every_change_of_the_block_makes_them_and_nothing_else_does() {
     made("apply again");
 
     kit(&p, Tier::High);
-    s.changed(&p.join(tier::KIT_SECURITY));
+    s.changed(&p.join(POLICY));
     assert_eq!(w.enforced(&p), "high");
     made("a raise in the running session");
 
@@ -1080,7 +1083,7 @@ fn a_lowering_that_could_not_be_written_is_still_to_do() {
         let before = text(&local(&p));
         kit(&p, to);
         let s = w.session(&p);
-        s.changed(&p.join(tier::KIT_SECURITY));
+        s.changed(&p.join(POLICY));
         let shown = code(message(&s.prompt("next"))).expect("a code");
         mode(&p.join(".claude"), 0o555);
         let out = s.prompt(&format!("safe-ai-skill confirm {shown}"));
@@ -1386,7 +1389,7 @@ fn hooks_at_the_same_time_make_one_block_and_one_request() {
     std::thread::scope(|s| {
         for _ in 0..4 {
             let w = &w;
-            s.spawn(move || w.session(p).changed(&p.join(tier::KIT_SECURITY)));
+            s.spawn(move || w.session(p).changed(&p.join(POLICY)));
         }
     });
     let shown = w.session(p).prompt("next");
@@ -1754,7 +1757,7 @@ fn a_confirmed_lower_tier_outlasts_a_branch_without_the_kits_word() {
         let w = World::new("branches");
         let p = w.managed("proj", asked);
         w.user_lowers(&p, kept);
-        let file = p.join(tier::KIT_SECURITY);
+        let file = p.join(POLICY);
         let whole = text(&file);
         for other in [
             None,
@@ -1788,7 +1791,7 @@ fn a_branch_without_the_kits_file_says_nothing_of_the_tier() {
     for tier in [Tier::Medium, Tier::High] {
         let w = World::new("nokit");
         let p = w.managed("proj", tier);
-        std::fs::remove_file(p.join(tier::KIT_SECURITY)).unwrap();
+        std::fs::remove_file(p.join(POLICY)).unwrap();
         let out = w.session(&p).start();
         assert!(
             !message(&out).contains("is declared but"),
@@ -1815,7 +1818,7 @@ fn a_confirmed_lower_tier_outlasts_a_worktree_that_asks_for_more() {
     w.user_lowers(&main, Tier::Relaxed);
     for dir in [&wt, &main, &wt, &main] {
         w.session(dir).start();
-        w.session(dir).changed(&dir.join(tier::KIT_SECURITY));
+        w.session(dir).changed(&dir.join(POLICY));
         assert_eq!(w.enforced(&main), "relaxed", "{}", dir.display());
     }
     // The main checkout asking for more is news; the worktree's old ask is not.
@@ -1870,7 +1873,7 @@ fn a_request_waits_for_the_users_next_prompt() {
     let w = World::new("waits");
     let p = w.managed("proj", Tier::High);
     kit(&p, Tier::Relaxed);
-    w.session(&p).changed(&p.join(tier::KIT_SECURITY));
+    w.session(&p).changed(&p.join(POLICY));
     // The user comes back an hour later.
     let dir = w.data_dir();
     let statefile::Loaded::Valid(mut pending) = statefile::load::<Value>(&dir, "pending.json")
@@ -1894,7 +1897,7 @@ fn a_session_without_a_user_is_not_promised_a_code() {
     let out = w
         .session(&p)
         .env("SAFE_AI_SKILL_HEADLESS", "1")
-        .changed(&p.join(tier::KIT_SECURITY));
+        .changed(&p.join(POLICY));
     assert!(message(&out).contains("relaxed"), "{out}");
     assert!(!message(&out).contains("shows you"), "{out}");
     assert!(message(&out).contains("firewall apply"), "{out}");

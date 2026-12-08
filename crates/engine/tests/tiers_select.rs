@@ -219,44 +219,23 @@ fn lowering_from_a_stored_high_needs_confirmation_too() {
 // ---------------------------------------------------------------------------------------
 
 #[test]
-fn kit_security_json_only_raises() {
-    for (body, want, note) in [
-        (r#"{"tier":"medium"}"#, Tier::Medium, None),
-        (
-            r#"{"declared":{"tier":"high"},"enforced":{"tier":"relaxed"}}"#,
-            Tier::High,
-            None,
-        ),
-        (
-            r#"{"tier":"off"}"#,
-            Tier::Relaxed,
-            Some("kit .claude/security.json `tier: off` ignored"),
-        ),
-        (
-            r#"{"tier": "high","#,
-            Tier::Relaxed,
-            Some("not a regular JSON file"),
-        ),
-        (KIT_SECURITY, Tier::Relaxed, None),
+fn a_kit_tier_file_is_not_read() {
+    for body in [
+        r#"{"tier":"high"}"#,
+        r#"{"tier":"off"}"#,
+        r#"{"tier": "high","#,
+        KIT_SECURITY,
     ] {
         let w = World::new("tiers-kit");
         w.write(".claude/security.json", body);
         let r = w.resolve(&[]);
-        assert_eq!(r.tier, want, "{body}");
-        match note {
-            Some(n) => assert!(noted(&r, n), "{body}: {:?}", r.notes),
-            None => assert!(r.notes.is_empty(), "{body}: {:?}", r.notes),
-        }
-        if want > Tier::Relaxed {
-            assert_eq!(r.source, TierSource::KitSecurityJson);
-        }
+        assert_eq!(
+            (r.tier, r.source),
+            (Tier::Relaxed, TierSource::Base),
+            "{body}"
+        );
+        assert!(r.notes.is_empty(), "{body}: {:?}", r.notes);
     }
-    let w = World::new("tiers-kit-big");
-    let big = format!(r#"{{"tier":"high","pad":"{}"}}"#, "x".repeat(257 * 1024));
-    w.write(".claude/security.json", &big);
-    let r = w.resolve(&[]);
-    assert_eq!(r.tier, Tier::Relaxed);
-    assert!(noted(&r, "256 KiB"), "{:?}", r.notes);
 }
 
 #[test]
@@ -313,13 +292,17 @@ fn a_floor_beats_the_users_project_choice_and_siblings_get_the_base() {
     };
     tierstate::apply(&dir, &off, 0).unwrap();
     assert_eq!(w.resolve(&[]).tier, Tier::Off);
-    w.write(".claude/security.json", r#"{"tier":"high"}"#);
+    w.write(".safe-ai-skill/policy.yaml", "tier: high\n");
     let r = w.resolve(&[]);
     assert_eq!(
         (r.tier, r.source, r.user),
-        (Tier::High, TierSource::KitSecurityJson, Tier::Off)
+        (Tier::High, TierSource::RepoPolicy, Tier::Off)
     );
-    assert!(noted(&r, "floor") && noted(&r, "kit"), "{:?}", r.notes);
+    assert!(
+        noted(&r, "floor") && noted(&r, "policy.yaml"),
+        "{:?}",
+        r.notes
+    );
 
     let sibling = TempDir::new("tiers-sibling");
     let r = w.resolve_in(sibling.path(), &dir, &[]);
@@ -594,18 +577,18 @@ fn show(inv: Invocation) -> serde_json::Value {
 }
 
 #[test]
-fn builder_kit_security_and_sandbox_reach_the_binary() {
+fn builder_project_policy_and_sandbox_reach_the_binary() {
     let w = World::new("tiers-builder");
     let v = show(
         Invocation::new(&["tier"])
             .plugin_data(w.data.path())
             .home(w.home.path())
             .cwd(w.proj.path())
-            .kit_security(r#"{"tier":"medium"}"#)
+            .project_policy("tier: medium\n")
             .sandbox(common::SandboxMode::On),
     );
     assert_eq!(v["tier"], "medium", "{v}");
-    assert_eq!(v["source"], "kit .claude/security.json");
+    assert_eq!(v["source"], "repo .safe-ai-skill/policy.yaml");
     if cfg!(target_os = "macos") || common::TEST_HOOKS {
         assert_eq!(v["sandbox"], "on", "{v}");
     }

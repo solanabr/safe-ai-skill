@@ -1412,7 +1412,7 @@ fn settings_block(reason: &str) -> serde_json::Value {
     serde_json::json!({ "decision": "block", "reason": reason })
 }
 
-/// `firewall-sync`: the `FileChanged` hook. The kit's tier file or a pack changed, so bring the
+/// `firewall-sync`: the `FileChanged` hook. The project's policy file or a pack changed, so bring the
 /// project's sandbox block in line with it ([`sync`]). Claude Code shows the message as a brief
 /// notification, so it never carries a confirmation code: the user's next prompt shows that.
 fn cmd_firewall_sync() -> ExitCode {
@@ -2339,7 +2339,7 @@ fn cmd_verify_session() -> ExitCode {
         verify::run_session(&dir, &cwd, &effective)
     };
 
-    // The sandbox block: turned on in a kit project, kept in line with the project's tier and
+    // The sandbox block: turned on, kept in line with the project's tier and
     // completed when entries went missing, else offered; then any drift that is left.
     // It comes before the lines below, which name the sandbox as it is from now on.
     let event = match input.source.as_deref() {

@@ -20,7 +20,7 @@ use safe_ai_skill::firewall::{self, domain, json, rules, Command, Ctx, Outcome};
 use safe_ai_skill::gate::Verdict;
 use safe_ai_skill::gates::configchange;
 use safe_ai_skill::gates::tamper::{self, ConfigHomes, StateDir};
-use safe_ai_skill::policy::tier::{self, Tier};
+use safe_ai_skill::policy::tier::Tier;
 use safe_ai_skill::{sandbox, statefile, tierstate};
 use serde_json::{json as j, Value};
 
@@ -29,6 +29,14 @@ const ON: [Tier; 3] = [Tier::Relaxed, Tier::Medium, Tier::High];
 
 /// What a project whose shared settings turn the sandbox off has there.
 const OFF: &str = r#"{"sandbox":{"enabled":false}}"#;
+
+/// The project's policy file, relative to its root: its `tier:` names the project's tier.
+const POLICY: &str = ".safe-ai-skill/policy.yaml";
+
+/// A policy that names `tier`, as solana-ai-kit's `/firewall` writes it.
+fn named(tier: Tier) -> String {
+    format!("tier: {}\n", tier.label())
+}
 
 struct Env {
     _root: TempDir,
@@ -58,10 +66,10 @@ impl Env {
         }
     }
 
-    /// A kit project at `tier`, synced once as its first session start does.
+    /// A project whose policy names `tier`, synced once as its first session start does.
     fn applied(tag: &str, tier: Tier) -> Env {
         let e = Env::new(&format!("{tag}-{}", tier.label()));
-        e.kit_tier(tier);
+        e.policy_tier(tier);
         assert_eq!(e.first().applied, Some(tier), "{tag}");
         e
     }
@@ -76,12 +84,12 @@ impl Env {
         write(&self.project.join(".claude/settings.json"), OFF);
     }
 
-    fn kit(&self, body: &str) {
-        write(&self.project.join(tier::KIT_SECURITY), body);
+    fn policy(&self, body: &str) {
+        write(&self.project.join(POLICY), body);
     }
 
-    fn kit_tier(&self, tier: Tier) {
-        self.kit(&j!({ "tier": tier.label() }).to_string());
+    fn policy_tier(&self, tier: Tier) {
+        self.policy(&named(tier));
     }
 
     /// Select `tier` as the user's own, for every project.
@@ -270,7 +278,7 @@ fn masked(e: &Env) -> Value {
 fn the_first_session_writes_the_kits_tier_at_every_tier_but_off() {
     for tier in Tier::ALL {
         let e = Env::new(&format!("first-{}", tier.label()));
-        e.kit_tier(tier);
+        e.policy_tier(tier);
         let out = e.sync(Event::Startup);
         assert!(out.lowering.is_none(), "{tier:?}: {out:?}");
         assert_eq!(out.offer, None, "{tier:?}: {out:?}");
@@ -303,39 +311,24 @@ fn the_first_session_writes_the_kits_tier_at_every_tier_but_off() {
 }
 
 #[test]
-fn both_forms_of_the_kits_tier_file_are_read() {
+fn the_tier_a_projects_policy_names_is_read() {
     for (body, want) in [
-        (r#"{"tier":"relaxed","maintainer":true}"#, Tier::Relaxed),
-        (r#"{"tier":"maintainer"}"#, Tier::Relaxed),
-        (r#"{"declared":{"tier":"maintainer"}}"#, Tier::Relaxed),
-        (
-            r#"{"declared":{"tier":"medium"},"enforced":{"tier":"relaxed"}}"#,
-            Tier::Medium,
-        ),
-        (r#"{"version":1,"tier":"HIGH"}"#, Tier::High),
+        ("tier: relaxed\nsolana: on\n", Tier::Relaxed),
+        ("tier: Medium\n", Tier::Medium),
+        ("active_profile: paranoid\n", Tier::High),
+        ("# the kit's policy\nsolana: on\ntier: high\n", Tier::High),
     ] {
         let e = Env::new("forms");
-        e.kit(body);
-        assert_eq!(
-            tier::kit_declared(&e.project),
-            Some(tier::KitDeclared { tier: Some(want) }),
-            "{body}"
-        );
-        let hints = tier::kit_hints(&e.project).unwrap();
-        assert!(hints.iter().all(|h| h.tier.is_some()), "{body}: {hints:?}");
+        e.policy(body);
+        assert_eq!(e.asked().project, Some(want), "{body}");
         assert_eq!(e.first().applied, Some(want), "{body}");
         assert_block_of(&e, want);
     }
-    // A file that names no tier is a kit project whose tier is unknown: nothing to go by.
-    for body in [r#"{"tier":"strongest"}"#, "{}", "[]", "not json"] {
+    // A policy that names no tier asks for nothing: the project is at the default tier.
+    for body in ["tier: strongest\n", "solana: on\n", "[]", "not: [yaml"] {
         let e = Env::new("forms-bad");
-        e.kit(body);
-        assert_eq!(
-            tier::kit_declared(&e.project),
-            Some(tier::KitDeclared { tier: None }),
-            "{body}"
-        );
-        // It is at the default tier, as anywhere.
+        e.policy(body);
+        assert_eq!(e.asked().project, None, "{body}");
         let out = e.sync(Event::Startup);
         assert_eq!(
             (out.applied, &out.offer),
@@ -344,21 +337,28 @@ fn both_forms_of_the_kits_tier_file_are_read() {
         );
         assert_block_of(&e, Tier::Relaxed);
     }
-    assert_eq!(tier::kit_declared(&Env::new("forms-none").project), None);
+    // A kit's own tier file is not read.
+    let e = Env::new("forms-kit");
+    write(
+        &e.project.join(".claude/security.json"),
+        r#"{"tier":"high"}"#,
+    );
+    assert_eq!(e.asked().project, None);
+    assert_eq!(e.first().applied, Some(Tier::Relaxed));
 }
 
 #[test]
 fn hooks_write_nothing_where_they_must_not() {
     for tier in ON {
         let mut e = Env::new("untrusted");
-        e.kit_tier(tier);
+        e.policy_tier(tier);
         e.data.trusted = false;
         let out = e.sync(Event::Startup);
         assert_eq!(out, sync::Outcome::default(), "untrusted data dir");
         assert!(!e.settings().exists());
 
         let e = Env::new("no-os-sandbox");
-        e.kit_tier(tier);
+        e.policy_tier(tier);
         let out = sync::run(&Input {
             sandbox_os: false,
             ..e.input(Event::Startup, SandboxOption::On)
@@ -368,10 +368,7 @@ fn hooks_write_nothing_where_they_must_not() {
 
         // The home directory itself, where `.claude` is the user's own config dir.
         let e = Env::new("home");
-        write(
-            &e.home.join(tier::KIT_SECURITY),
-            &j!({"tier": tier}).to_string(),
-        );
+        write(&e.home.join(POLICY), &named(tier));
         let ctx = Ctx {
             cwd: &e.home,
             effective: tier,
@@ -393,7 +390,7 @@ fn a_linked_claude_dir_is_reported_and_left_alone() {
     let elsewhere = e.home.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
     std::os::unix::fs::symlink(&elsewhere, e.project.join(".claude")).unwrap();
-    e.kit_tier(Tier::Medium);
+    e.policy_tier(Tier::Medium);
     let out = e.sync(Event::Startup);
     assert_eq!(out.applied, None);
     assert!(out.notes.join("\n").contains("symlink"), "{out:?}");
@@ -405,13 +402,13 @@ fn a_linked_claude_dir_is_reported_and_left_alone() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn a_raised_kit_tier_applies_at_once() {
+fn a_raised_project_tier_applies_at_once() {
     for from in Tier::ALL {
         for to in ON.into_iter().filter(|t| *t > from) {
             let e = Env::new(&format!("raise-{}-{}", from.label(), to.label()));
-            e.kit_tier(from);
+            e.policy_tier(from);
             e.first();
-            e.kit_tier(to);
+            e.policy_tier(to);
             let out = e.sync(Event::FileChanged);
             assert_eq!(out.applied, Some(to), "{from:?} -> {to:?}");
             assert!(out.lowering.is_none(), "{from:?} -> {to:?}");
@@ -422,12 +419,12 @@ fn a_raised_kit_tier_applies_at_once() {
 }
 
 #[test]
-fn a_lowered_kit_tier_waits_for_the_code() {
+fn a_lowered_project_tier_waits_for_the_code() {
     for from in ON {
         for to in Tier::ALL.into_iter().filter(|t| *t < from) {
             let e = Env::applied(&format!("lower-{}", to.label()), from);
             let before = e.text();
-            e.kit_tier(to);
+            e.policy_tier(to);
             for event in [Event::FileChanged, Event::Startup] {
                 let out = e.sync(event);
                 assert_eq!(out.applied, None, "{from:?} -> {to:?}");
@@ -462,7 +459,7 @@ fn a_lowered_kit_tier_waits_for_the_code() {
 }
 
 #[test]
-fn the_users_own_tier_holds_the_block_up_when_the_kit_goes_lower() {
+fn the_users_own_tier_holds_the_block_up_when_the_project_goes_lower() {
     for (own, kit) in [
         (Tier::Medium, Tier::Relaxed),
         (Tier::High, Tier::Relaxed),
@@ -470,9 +467,9 @@ fn the_users_own_tier_holds_the_block_up_when_the_kit_goes_lower() {
     ] {
         let e = Env::new("own");
         e.user_tier(own);
-        e.kit_tier(Tier::High);
+        e.policy_tier(Tier::High);
         e.sync(Event::Startup);
-        e.kit_tier(kit);
+        e.policy_tier(kit);
         let out = e.sync(Event::FileChanged);
         match out.lowering {
             None => assert_eq!(own, Tier::High),
@@ -511,29 +508,28 @@ fn a_lower_tier_the_user_confirmed_is_kept_until_the_kits_rises() {
 
     let e = Env::applied("kept-rise", Tier::Medium);
     e.user_applies(Tier::Relaxed);
-    e.kit_tier(Tier::High);
+    e.policy_tier(Tier::High);
     assert_eq!(e.sync(Event::FileChanged).applied, Some(Tier::High));
     // A kit tier that went down and up again is a new choice, so it applies.
     let e = Env::applied("kept-again", Tier::High);
     e.user_applies(Tier::Relaxed);
-    e.kit_tier(Tier::Medium);
+    e.policy_tier(Tier::Medium);
     assert_eq!(e.sync(Event::FileChanged).applied, None);
-    e.kit_tier(Tier::High);
+    e.policy_tier(Tier::High);
     assert_eq!(e.sync(Event::FileChanged).applied, Some(Tier::High));
 }
 
 #[test]
-fn the_hooks_watch_the_kits_tier_file_and_the_packs() {
+fn the_hooks_watch_the_projects_policy_and_the_packs() {
     let e = Env::applied("watch", Tier::Relaxed);
-    let security = e.project.join(tier::KIT_SECURITY);
-    // The project's policy file may turn the Solana rules on too.
+    // It names the tier, and may turn the Solana rules on.
     let overlay = e.project.join(".safe-ai-skill").join("policy.yaml");
     let first = e.sync(Event::Resumed).watch;
-    assert_eq!(first, [security.clone(), overlay]);
+    assert_eq!(first, std::slice::from_ref(&overlay));
     pack(&e, "relaxed", "");
     let watch = e.sync(Event::Resumed).watch;
     for file in [
-        security,
+        overlay,
         e.project.join(".safe-ai-skill/packs/solana/MANIFEST"),
         e.project.join(".safe-ai-skill/packs/solana/sandbox.list"),
     ] {
@@ -548,11 +544,11 @@ fn the_hooks_watch_the_kits_tier_file_and_the_packs() {
 fn a_linked_worktree_never_lowers_the_file_it_shares() {
     for from in [Tier::Medium, Tier::High] {
         let e = Env::new(&format!("worktree-{}", from.label()));
-        e.kit_tier(from);
+        e.policy_tier(from);
         let wt = worktree(&e);
         assert_eq!(e.sync(Event::Startup).applied, Some(from));
         let before = e.text();
-        write(&wt.join(tier::KIT_SECURITY), r#"{"tier":"relaxed"}"#);
+        write(&wt.join(POLICY), &named(Tier::Relaxed));
         let out = sync_in(&e, &wt);
         assert_eq!((out.applied, &out.lowering), (None, &None), "{out:?}");
         assert!(out.notes.is_empty(), "{out:?}");
@@ -597,13 +593,13 @@ fn sync_in(e: &Env, dir: &Path) -> sync::Outcome {
 fn a_worktree_starts_a_block_in_the_main_checkout_only_where_that_one_has_it() {
     for tier in ON {
         let e = Env::new("foreign");
-        e.kit_tier(Tier::Off);
+        e.policy_tier(Tier::Off);
         let wt = worktree(&e);
-        let kit = j!({ "tier": tier.label() }).to_string();
-        write(&wt.join(tier::KIT_SECURITY), &kit);
+        let kit = named(tier);
+        write(&wt.join(POLICY), &kit);
         assert_eq!(sync_in(&e, &wt).applied, None, "{tier:?}");
         assert!(!e.settings().exists(), "{tier:?}");
-        std::fs::remove_file(e.project.join(tier::KIT_SECURITY)).unwrap();
+        std::fs::remove_file(e.project.join(POLICY)).unwrap();
         assert_eq!(sync_in(&e, &wt).applied, Some(tier), "{tier:?}");
         assert_block_of(&e, tier);
         std::fs::remove_dir_all(e.project.join(".claude")).unwrap();
@@ -611,21 +607,21 @@ fn a_worktree_starts_a_block_in_the_main_checkout_only_where_that_one_has_it() {
         let here = e.project.with_file_name("here");
         let link = format!("gitdir: {}\n", e.project.join(".git/worktrees/w").display());
         write(&here.join(".git"), &link);
-        write(&here.join(tier::KIT_SECURITY), &kit);
+        write(&here.join(POLICY), &kit);
         assert_eq!(sync_in(&e, &here).applied, Some(tier));
         assert!(!e.project.join(".claude").exists(), "{tier:?}");
         assert!(here.join(".claude/settings.local.json").exists());
     }
 }
 
-// The kit's file in a home directory that is a repository is nobody's but the home's.
+// A tier file in a home directory that is a repository is nobody's but the home's.
 #[cfg(not(windows))]
 #[test]
-fn a_project_below_a_home_that_is_a_repository_has_its_own_kit_or_none() {
+fn a_project_below_a_home_that_is_a_repository_has_its_own_policy_or_none() {
     for tier in [Tier::Medium, Tier::High] {
         let e = Env::new("homerepo");
         write(&e.home.join(".git/HEAD"), "ref: refs/heads/main\n");
-        write(&e.home.join(tier::KIT_SECURITY), r#"{"tier":"high"}"#);
+        write(&e.home.join(".claude/security.json"), r#"{"tier":"high"}"#);
         let plain = e.home.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         // At the default tier, as anywhere.
@@ -636,8 +632,7 @@ fn a_project_below_a_home_that_is_a_repository_has_its_own_kit_or_none() {
             "{out:?}"
         );
         let kit = e.home.join("kit");
-        let body = j!({ "tier": tier.label() }).to_string();
-        write(&kit.join(tier::KIT_SECURITY), &body);
+        write(&kit.join(POLICY), &named(tier));
         assert_eq!(sync_in(&e, &kit).applied, Some(tier));
         assert!(!e.home.join(".claude/settings.local.json").exists());
     }
@@ -661,7 +656,7 @@ fn missing_linux_packages_are_named_with_the_install_command() {
     for tier in ON {
         // When the block is written, once in a project: it would come back at every start until they are there.
         let e = Env::new("packages");
-        e.kit_tier(tier);
+        e.policy_tier(tier);
         let note = start(&e, Event::Startup);
         assert!(
             note.contains("sudo apt-get install bubblewrap socat"),
@@ -687,7 +682,7 @@ fn missing_linux_packages_are_named_with_the_install_command() {
     }
     // Nobody read it in a run without a user: the next session says it.
     let e = Env::new("packages-unread");
-    e.kit_tier(Tier::Medium);
+    e.policy_tier(Tier::Medium);
     let unread = sync::run(&Input {
         missing: missing(),
         interactive: &|| false,
@@ -716,7 +711,7 @@ fn a_block_whose_data_dir_is_gone_is_taken_over() {
             assert_eq!(rec.tier, tier);
             assert!(firewall::check(&e.ctx()).drift.is_empty());
             // So it is still safe-ai-skill's to take away, with the code.
-            e.kit_tier(Tier::Off);
+            e.policy_tier(Tier::Off);
             let low = e.sync(Event::FileChanged).lowering.expect("a lowering");
             e.confirm(&low.payload);
             assert!(e.doc().at("sandbox").is_none(), "{tier:?}: {}", e.text());
@@ -777,7 +772,7 @@ fn missing_entries_come_back_at_every_tier_and_never_count_as_lowering() {
         // The record stays at its tier while a lowering waits: a heal restores that tier.
         let e = Env::applied("heal-above", tier);
         let whole = e.text();
-        e.kit_tier(Tier::Off);
+        e.policy_tier(Tier::Off);
         std::fs::remove_file(e.settings()).unwrap();
         let out = e.sync(Event::Resumed);
         assert_eq!(e.text(), whole, "{tier:?}");
@@ -798,7 +793,7 @@ fn settings_the_user_already_had_are_guarded_and_restored_and_stay_theirs() {
         let set_up = || {
             let e = Env::new("theirs");
             e.set_text(own);
-            e.kit_tier(tier);
+            e.policy_tier(tier);
             assert_eq!(e.first().applied, Some(tier));
             e.session_starts();
             e
@@ -836,11 +831,11 @@ fn settings_the_user_already_had_are_guarded_and_restored_and_stay_theirs() {
 /// settings stop turning it on, it stays on. An agent may not write a `false` there; one written by hand changes
 /// nothing while the block's own file says `true`.
 #[test]
-fn at_relaxed_the_block_keeps_the_sandbox_on_where_the_kit_turned_it_on() {
+fn at_relaxed_the_block_keeps_the_sandbox_on_where_the_project_turned_it_on() {
     let on = r#"{"sandbox":{"enabled":true}}"#;
     let e = Env::new("relaxed-kit-on");
     let shared = e.project.join(".claude/settings.json");
-    e.kit_tier(Tier::Relaxed);
+    e.policy_tier(Tier::Relaxed);
     write(&shared, on);
     let out = e.sync(Event::Startup);
     assert_eq!(out.applied, Some(Tier::Relaxed), "{out:?}");
@@ -871,14 +866,14 @@ fn at_relaxed_every_block_turns_the_sandbox_on() {
     let on = |e: &Env| e.doc().at("sandbox.enabled") == Some(&json::Json::Bool(true));
     let hooks = Env::applied("relaxed-hooks", Tier::Relaxed);
     let command = Env::new("relaxed-command");
-    command.kit_tier(Tier::Relaxed);
+    command.policy_tier(Tier::Relaxed);
     command.user_applies(Tier::Relaxed);
     let option = Env::new("relaxed-option");
-    option.kit_tier(Tier::Relaxed);
+    option.policy_tier(Tier::Relaxed);
     let out = sync::run(&option.input(Event::Startup, SandboxOption::On));
     assert!(out.notes.join("\n").contains("turned on"), "{out:?}");
     let lowered = Env::applied("relaxed-lowered", Tier::High);
-    lowered.kit_tier(Tier::Relaxed);
+    lowered.policy_tier(Tier::Relaxed);
     let low = lowered
         .sync(Event::FileChanged)
         .lowering
@@ -939,7 +934,7 @@ fn a_null_where_the_block_goes_is_no_setting() {
     ] {
         let e = Env::new("null");
         e.set_text(text);
-        e.kit_tier(Tier::Medium);
+        e.policy_tier(Tier::Medium);
         let out = e.sync(Event::Startup);
         assert_eq!(out.applied, Some(Tier::Medium), "{text}");
         assert_block_of(&e, Tier::Medium);
@@ -1011,7 +1006,7 @@ fn a_file_safe_ai_skill_creates_is_kept_out_of_git() {
         let e = Env::new("exclude");
         let exclude = e.project.join(".git/info/exclude");
         write(&exclude, "# a comment\n*.log");
-        e.kit_tier(tier);
+        e.policy_tier(tier);
         e.first();
         assert_eq!(lines(&exclude), 1, "{tier:?}");
         assert!(std::fs::read_to_string(&exclude)
@@ -1024,7 +1019,7 @@ fn a_file_safe_ai_skill_creates_is_kept_out_of_git() {
         // No info dir yet.
         let e = Env::new("exclude-new");
         std::fs::create_dir_all(e.project.join(".git")).unwrap();
-        e.kit_tier(tier);
+        e.policy_tier(tier);
         e.first();
         assert_eq!(lines(&e.project.join(".git/info/exclude")), 1, "{tier:?}");
 
@@ -1032,7 +1027,7 @@ fn a_file_safe_ai_skill_creates_is_kept_out_of_git() {
         let e = Env::new("exclude-theirs");
         std::fs::create_dir_all(e.project.join(".git")).unwrap();
         e.set_text("{}\n");
-        e.kit_tier(tier);
+        e.policy_tier(tier);
         e.first();
         assert_block_of(&e, tier);
         assert_eq!(lines(&e.project.join(".git/info/exclude")), 1, "{tier:?}");
@@ -1044,7 +1039,7 @@ fn a_file_safe_ai_skill_creates_is_kept_out_of_git() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn without_the_kit_every_tier_but_off_turns_it_on_unless_the_option_says_off() {
+fn without_a_project_tier_every_tier_but_off_turns_it_on_unless_the_option_says_off() {
     for own in Tier::ALL {
         for event in [Event::Startup, Event::Resumed, Event::FileChanged] {
             for option in [SandboxOption::Ask, SandboxOption::Off] {
@@ -1115,30 +1110,31 @@ fn the_users_ways_to_have_it_off_win_at_relaxed() {
 }
 
 #[test]
-fn the_option_at_on_covers_a_project_whatever_its_kit_file_says() {
-    for body in ["{}", "not json", r#"{"tier":"strongest"}"#] {
+fn the_option_at_on_covers_a_project_whatever_its_policy_says() {
+    for body in ["{}", "not: [yaml", "tier: strongest\n"] {
         for own in ON {
             let e = Env::new("on-nothing");
             e.user_tier(own);
-            e.kit(body);
+            e.policy(body);
             let out = sync::run(&e.input(Event::Startup, SandboxOption::On));
             assert_eq!(out.applied, Some(own), "{body}");
             assert_block_of(&e, own);
         }
         // At the default tier when the user chose none.
         let e = Env::new("on-default");
-        e.kit(body);
+        e.policy(body);
         let out = sync::run(&e.input(Event::Startup, SandboxOption::On));
         assert_eq!(out.applied, Some(Tier::Relaxed), "{body}");
     }
-    // Where only the kit says anything, and that is off, it is off. The user is told once.
+    // Where only the project's policy says anything, and that is off, it is off. The user is told
+    // once.
     let e = Env::new("on-off");
-    e.kit_tier(Tier::Off);
+    e.policy_tier(Tier::Off);
     let start = || sync::run(&e.input(Event::Startup, SandboxOption::On));
     let out = start();
     assert_eq!(out.applied, None);
     let said = out.offer.expect("why there is none");
-    assert!(said.contains("tier is off in this project"), "{said}");
+    assert!(said.contains("says tier off"), "{said}");
     assert_eq!(start().offer, None);
     // Their own tier is their word against it.
     e.user_tier(Tier::Medium);
@@ -1206,7 +1202,7 @@ fn each_thing_there_is_to_say_is_said() {
     let first = e.sync(Event::Startup).offer.unwrap_or_default();
     assert!(first.contains("`sandbox.enabled` is false"), "{first}");
     assert!(first.contains("tier relaxed"), "{first}");
-    e.kit_tier(Tier::Medium);
+    e.policy_tier(Tier::Medium);
     assert_eq!(e.sync(Event::Startup).offer, None);
 
     // What a running session hears of a pack is one line, cut off: the next start says it whole.
@@ -1234,7 +1230,7 @@ fn a_new_project_in_an_old_ones_place_is_told_anew() {
 }
 
 #[test]
-fn a_sandbox_turned_off_by_hand_stays_off_in_a_kit_project() {
+fn a_sandbox_turned_off_by_hand_stays_off_where_the_project_names_a_tier() {
     let off = r#"{"sandbox":{"enabled":false}}"#;
     for tier in ON {
         for file in [
@@ -1244,7 +1240,7 @@ fn a_sandbox_turned_off_by_hand_stays_off_in_a_kit_project() {
         ] {
             let e = Env::new("by-hand");
             let file = e.home.parent().unwrap().join(file);
-            e.kit_tier(tier);
+            e.policy_tier(tier);
             write(&file, off);
             for event in [Event::Startup, Event::Resumed, Event::FileChanged] {
                 let out = e.sync(event);
@@ -1265,7 +1261,7 @@ fn a_sandbox_turned_off_by_hand_stays_off_in_a_kit_project() {
         }
         // The user's option asks for it in every project.
         let e = Env::new("by-hand-on");
-        e.kit_tier(tier);
+        e.policy_tier(tier);
         write(&e.project.join(".claude/settings.json"), off);
         let out = sync::run(&e.input(Event::Startup, SandboxOption::On));
         assert_eq!(out.applied, Some(tier));
@@ -1299,7 +1295,7 @@ fn what_may_well_stay_as_it_is_is_said_once() {
         let elsewhere = e.home.join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, e.project.join(".claude")).unwrap();
-        e.kit_tier(Tier::Medium);
+        e.policy_tier(Tier::Medium);
         let unread = sync::run(&Input {
             interactive: &|| false,
             ..e.input(Event::Startup, SandboxOption::Ask)
@@ -1391,7 +1387,7 @@ fn the_option_words() {
     // An off in the user's plugin options stops the kit's first apply too.
     for tier in ON {
         let e = Env::new("option-off-kit");
-        e.kit_tier(tier);
+        e.policy_tier(tier);
         let out = sync::run(&e.input(Event::Startup, SandboxOption::Off));
         assert_eq!((out.applied, out.offer), (None, None));
         assert!(!e.settings().exists());
@@ -1782,7 +1778,7 @@ fn a_read_opened_counts_only_over_what_the_tier_closes() {
     let project = e.project.join(".claude/settings.json");
     write(&project, &opens("~/.cargo"));
     e.session_starts();
-    e.kit_tier(Tier::Medium);
+    e.policy_tier(Tier::Medium);
     assert_eq!(e.sync(Event::FileChanged).applied, Some(Tier::Medium));
     let mut more: Value = serde_json::from_str(&opens("~/.cargo")).unwrap();
     more["model"] = j!("opus");
@@ -1798,7 +1794,7 @@ fn a_switch_that_was_there_before_the_session_blocks_nothing_later() {
         write(&user, r#"{"sandbox":{"enabled":false}}"#);
         // As at a first session start: the baseline is taken before the block is written.
         e.session_starts();
-        e.kit_tier(tier);
+        e.policy_tier(tier);
         let out = sync::run(&e.input(Event::Startup, SandboxOption::On));
         assert_eq!(out.applied, Some(tier));
         write(&user, r#"{"sandbox":{"enabled":false},"model":"opus"}"#);
@@ -1876,9 +1872,8 @@ mod hooks {
             }
         }
 
-        fn kit(&self, tier: Tier) {
-            let body = j!({ "tier": tier.label() }).to_string();
-            write(&self.proj.join(tier::KIT_SECURITY), &body);
+        fn policy_tier(&self, tier: Tier) {
+            write(&self.proj.join(POLICY), &named(tier));
         }
 
         fn settings(&self) -> String {
@@ -1929,7 +1924,7 @@ mod hooks {
 
         /// The first session of a kit project at `tier`.
         fn first_session(&self, tier: Tier) -> Value {
-            self.kit(tier);
+            self.policy_tier(tier);
             self.session(&[])
         }
 
@@ -1975,13 +1970,13 @@ mod hooks {
     }
 
     #[test]
-    fn a_kit_projects_first_session_turns_the_sandbox_on_and_watches_the_tier() {
+    fn a_first_session_turns_the_sandbox_on_and_watches_the_projects_policy() {
         if !sandbox::os_has_sandbox() {
             return;
         }
         for tier in Tier::ALL {
             let w = World::new("start");
-            w.kit(tier);
+            w.policy_tier(tier);
             let out = w.session(&[]);
             let watch = out["hookSpecificOutput"]["watchPaths"]
                 .as_array()
@@ -1991,7 +1986,7 @@ mod hooks {
                 watch
                     .iter()
                     .filter_map(Value::as_str)
-                    .any(|p| Path::new(p).is_absolute() && p.ends_with("security.json")),
+                    .any(|p| Path::new(p).is_absolute() && p.ends_with("policy.yaml")),
                 "{tier:?}: {out}"
             );
             assert_eq!(out["hookSpecificOutput"]["hookEventName"], "SessionStart");
@@ -2011,17 +2006,17 @@ mod hooks {
             return;
         }
         let w = World::new("live");
-        w.kit(Tier::Relaxed);
+        w.policy_tier(Tier::Relaxed);
         w.session(&[]);
-        w.kit(Tier::High);
-        let out = w.file_changed(tier::KIT_SECURITY);
+        w.policy_tier(Tier::High);
+        let out = w.file_changed(POLICY);
         assert!(message(&out).contains("high"), "{out}");
         assert!(w.settings().contains("\"~/\""), "{}", w.settings());
 
         let high = w.settings();
-        w.kit(Tier::Medium);
+        w.policy_tier(Tier::Medium);
         for _ in 0..3 {
-            let out = w.file_changed(tier::KIT_SECURITY);
+            let out = w.file_changed(POLICY);
             // A brief notification: it says what waits, never the code.
             assert!(message(&out).contains("medium"), "{out}");
             assert_eq!(code(message(&out)), None, "{out}");
@@ -2039,20 +2034,20 @@ mod hooks {
         assert!(w.settings().contains("\"~/.npmrc\""), "{}", w.settings());
 
         // A change of mind takes the request back.
-        w.kit(Tier::Relaxed);
-        w.file_changed(tier::KIT_SECURITY);
-        w.kit(Tier::Medium);
-        w.file_changed(tier::KIT_SECURITY);
+        w.policy_tier(Tier::Relaxed);
+        w.file_changed(POLICY);
+        w.policy_tier(Tier::Medium);
+        w.file_changed(POLICY);
         assert_eq!(code(message(&w.prompt("hello"))), None);
     }
 
     #[test]
     fn other_files_and_other_events_are_ignored() {
         let w = World::new("other");
-        w.kit(Tier::Medium);
+        w.policy_tier(Tier::Medium);
         w.session(&[]);
         let before = w.settings();
-        w.kit(Tier::High);
+        w.policy_tier(Tier::High);
         assert_eq!(w.file_changed(".envrc"), Value::Null);
         let run = w.run(
             &["firewall-sync"],
@@ -2098,7 +2093,7 @@ mod hooks {
             return;
         }
         let w = World::new("unread");
-        w.kit(Tier::Medium);
+        w.policy_tier(Tier::Medium);
         // As Claude Code tells the hooks of a `claude -p` run.
         let unread = [("CLAUDE_CODE_SESSION_ATTENDED", "0")];
         let out = w.session(&unread);
@@ -2112,7 +2107,7 @@ mod hooks {
     }
 
     #[test]
-    fn without_the_kit_the_session_turns_it_on_unless_the_option_says_off() {
+    fn without_a_project_tier_the_session_turns_it_on_unless_the_option_says_off() {
         if !sandbox::os_has_sandbox() {
             return;
         }
@@ -2168,7 +2163,7 @@ fn a_confirmed_lowering_takes_the_solana_switch_as_it_is_then() {
     ];
     for (i, (previewed, now, opened)) in cases.into_iter().enumerate() {
         let e = Env::applied(&format!("confirm-switch-{i}"), Tier::Medium);
-        e.kit_tier(Tier::Relaxed);
+        e.policy_tier(Tier::Relaxed);
         let mut payload = e
             .sync(Event::FileChanged)
             .lowering
