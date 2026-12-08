@@ -325,11 +325,7 @@ fn the_mainnet_escape_covers_test_clusters_at_medium() {
 fn a_hidden_git_dash_c_is_denied_headless_from_medium() {
     let w = World::new("headless-hidden-c");
     let at = |tier: Tier| {
-        let g = w.gate(
-            "gate-bash-secrets",
-            &w.home,
-            "G=-c; git $G core.pager=/tmp/x log",
-        );
+        let g = w.gate("gate-bash-secrets", &w.home, "git $G core.pager=/tmp/x log");
         decision_label(&g.env("CI", "true").tier(tier).run())
     };
     assert_eq!(at(Tier::Relaxed), "");
