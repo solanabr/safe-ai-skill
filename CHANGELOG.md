@@ -4,7 +4,7 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 ---
 
-## [Unreleased]
+## [1.3.7] — 2026-12-08
 
 ### Added
 
