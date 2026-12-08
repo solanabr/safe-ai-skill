@@ -956,7 +956,7 @@ fn e2e_a_transaction_for_any_cluster_asks() {
     let message = "solana sign-offchain-message hello -ud";
     assert_eq!(w.bash(message, Tier::Relaxed), "ask", "{message}");
     // A SOL transfer signed for mainnet or an unidentified cluster is refused from Relaxed up, as
-    // a sent one is: the signature authorizes it. At Off it asks.
+    // a sent one is: the signature authorizes it. At Off the hooks are off.
     for cmd in [
         format!("solana -um transfer {D} 0.5 --sign-only --blockhash {D}"),
         format!("solana transfer {D} 0.5 -um --blockhash {D}"),
@@ -969,7 +969,7 @@ fn e2e_a_transaction_for_any_cluster_asks() {
             assert_eq!(w.bash(&cmd, tier), "deny", "{cmd} at {tier:?}");
         }
         if TEST_HOOKS {
-            assert_eq!(w.bash(&cmd, Tier::Off), "ask", "{cmd} at Off");
+            assert_eq!(w.bash(&cmd, Tier::Off), "", "{cmd} at Off");
         }
     }
     // What signs nothing keeps its verdict.
