@@ -1224,11 +1224,14 @@ mod tests {
 
         // Ignore rules this module may read otherwise than git: a symlinked `.gitignore`, an
         // escaped pattern, a global config that includes another.
-        let repo = Fixture::new("ignore-link");
-        repo.write("ignored.txt", "x\n", 100);
-        repo.write("rules", "ignored.txt\n", 100);
-        std::os::unix::fs::symlink("rules", repo.root.join(".gitignore")).unwrap();
-        repo.expect(ASKS, &["git clean -fd"]);
+        #[cfg(unix)]
+        {
+            let repo = Fixture::new("ignore-link");
+            repo.write("ignored.txt", "x\n", 100);
+            repo.write("rules", "ignored.txt\n", 100);
+            std::os::unix::fs::symlink("rules", repo.root.join(".gitignore")).unwrap();
+            repo.expect(ASKS, &["git clean -fd"]);
+        }
         let repo = Fixture::new("ignore-escape");
         repo.write("*.txt", "x\n", 100);
         repo.write(".gitignore", "\\*.txt\n", 100);

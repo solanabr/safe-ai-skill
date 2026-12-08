@@ -145,6 +145,19 @@ jobs:
           cargo nextest run --manifest-path ${{ env.MANIFEST }} --features test-hooks --no-fail-fast
           --partition slice:${{ matrix.shard }}/4
 
+      # A test that writes outside its isolated data dir leaves a key in the runner's default one,
+      # and every later SessionStart test then reports "another data dir holds state". Say when.
+      - name: No stray engine state after the suite
+        if: always()
+        run: |
+          stray="${XDG_DATA_HOME:-$HOME/.local/share}/safe-ai-skill-data"
+          if [ -e "$stray/key" ]; then
+            echo "::error::$stray holds state after the suite; a test wrote outside its isolated data dir"
+            ls -la --time-style=full-iso "$stray"
+            stat -c '%n born %w modified %y' "$stray" "$stray/key"
+            exit 1
+          fi
+
       - name: doctests (test-hooks)
         if: matrix.shard == 1
         run: cargo test --manifest-path ${{ env.MANIFEST }} --features test-hooks --doc --no-fail-fast
@@ -191,6 +204,19 @@ jobs:
         env:
           SAFE_AI_SKILL_REQUIRE_NODE_TESTS: "1"
         run: cargo nextest run --manifest-path ${{ env.MANIFEST }} --no-fail-fast
+
+      # A test that writes outside its isolated data dir leaves a key in the runner's default one,
+      # and every later SessionStart test then reports "another data dir holds state". Say when.
+      - name: No stray engine state after the suite
+        if: always()
+        run: |
+          stray="${XDG_DATA_HOME:-$HOME/.local/share}/safe-ai-skill-data"
+          if [ -e "$stray/key" ]; then
+            echo "::error::$stray holds state after the suite; a test wrote outside its isolated data dir"
+            ls -la --time-style=full-iso "$stray"
+            stat -c '%n born %w modified %y' "$stray" "$stray/key"
+            exit 1
+          fi
 
       - name: build (default)
         run: cargo build --manifest-path ${{ env.MANIFEST }}
