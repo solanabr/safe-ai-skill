@@ -93,7 +93,7 @@ fn decide_in(
     tier: Tier,
     line: bool,
 ) -> Option<Verdict> {
-    if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
+    if command.len() > MAX_PARSE_BYTES || !shell::either_spelling(command, may_concern) {
         return None;
     }
     let mut out = Vec::new();
@@ -128,7 +128,7 @@ fn decide_in(
 /// `core.fsmonitor` git reads as a boolean and an empty template directory name no program and
 /// pass.
 pub fn decide_git_config_risk(command: &str, tier: Tier) -> Option<Verdict> {
-    if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
+    if command.len() > MAX_PARSE_BYTES || !shell::either_spelling(command, may_concern) {
         return None;
     }
     let mut out = Vec::new();
@@ -147,7 +147,7 @@ pub fn decide_git_config_risk(command: &str, tier: Tier) -> Option<Verdict> {
 /// included. Feed each back through the Bash gates as a command of its own.
 pub fn inner_commands(command: &str) -> Vec<String> {
     let mut out = Vec::new();
-    if command.len() <= MAX_PARSE_BYTES && may_concern(command) {
+    if command.len() <= MAX_PARSE_BYTES && shell::either_spelling(command, may_concern) {
         collect_inner(command, 0, &mut out);
     }
     out

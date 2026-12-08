@@ -125,6 +125,28 @@ fn a_command_is_judged_however_its_shell_or_its_starter_is_written() {
 }
 
 #[test]
+fn env_splits_its_string_wherever_its_options_put_the_s() {
+    same_as_plain(
+        "env-split",
+        &[
+            "env -iS 'CMD'",
+            "env -vS 'CMD'",
+            "env -i0S 'CMD'",
+            "env -i -S 'CMD'",
+            "env -u X -S 'CMD'",
+            "env -uX -iS 'CMD'",
+            "env --split-string='CMD'",
+            "env --split 'CMD'",
+            "env -i --split-string 'CMD'",
+        ],
+    );
+    // The string may be glued to the cluster.
+    expect("env-split-glued", "deny", &["env -iScat ~/.ssh/id_rsa"]);
+    // A value that only spells `S` is the value of the option before it.
+    expect("env-split-value", "", &["env -uS true"]);
+}
+
+#[test]
 fn a_command_kept_in_a_variable_is_judged_where_it_runs() {
     same_as_plain(
         "kept",

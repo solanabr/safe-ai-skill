@@ -4,9 +4,9 @@
 //!
 //! - **Bash** (checked first by [`crate::gates::secrets`], which runs on every Bash call): a
 //!   command that runs the `safe-ai-skill` binary with a mutating subcommand (`grant`,
-//!   `revoke`, `confirm`, `verify approve|trust`, `install`, `add`, the hook-only subcommands,
+//!   `revoke`, `confirm`, `verify approve|trust`, `install`, the hook-only subcommands,
 //!   and bare `verify` / `verify session`, which pin packs; `allow`, `tier` and `mode` only park
-//!   a request the user alone can confirm), including a binary computed
+//!   a request the user alone can confirm, and `add` only grades a source), including a binary computed
 //!   by `$(which safe-ai-skill)` and arguments the parser reads (`… | xargs safe-ai-skill`), or
 //!   that references protected state. A command that runs only inert programs (`grep`, `rg`
 //!   without `--pre`, `git commit|log|show|…` without `-c`, `gh pr|issue|…`, `echo`, `cat`,
@@ -2366,9 +2366,9 @@ fn mutating_subcommand(mut args: impl Iterator<Item = (String, bool)>) -> Option
         return Some(sub);
     }
     match sub.as_str() {
-        // `install` pins packs (and re-pins drifted ones), with or without `--from`; `add`
-        // verifies and pins a skill, MCP or repo.
-        "install" | "add" => Some(sub),
+        // `install` pins packs (and re-pins drifted ones), with or without `--from`. `add` only
+        // grades a source and prints its install command, which is judged when it runs.
+        "install" => Some(sub),
         // Bare `verify` is `verify session`, which pins packs it has never seen (TOFU).
         // `verify check <dir>` only scans and writes nothing.
         "verify" => match args.next() {
@@ -5790,12 +5790,29 @@ impl LineTexts {
                 None => Stdin::Unread,
             };
         }
-        let agree = words.iter().eq(parsed.commands.iter().map(|c| &c.words))
+        // A word or a file that the whole line spells out (a variable it sets earlier) and its piece
+        // alone does not is the same one.
+        let open = |text: &str| text.contains(['$', '`']);
+        let same = |piece: &Word, whole: &Word| {
+            piece.text == whole.text || (piece.dynamic && !whole.dynamic)
+        };
+        let same_words = words.len() == parsed.commands.len()
+            && words.iter().zip(&parsed.commands).all(|(piece, whole)| {
+                piece.len() == whole.words.len()
+                    && piece.iter().zip(&whole.words).all(|(p, w)| same(p, w))
+            });
+        let same_files = out.redirects.len() == parsed.output_files.len()
             && out
                 .redirects
                 .iter()
-                .map(|(f, _)| f)
-                .eq(&parsed.output_files);
+                .zip(&parsed.output_files)
+                .all(|((piece, _), whole)| piece == whole || (open(piece) && !open(whole)));
+        if same_files {
+            for ((piece, _), whole) in out.redirects.iter_mut().zip(&parsed.output_files) {
+                piece.clone_from(whole);
+            }
+        }
+        let agree = same_words && same_files;
         if !agree {
             out.stdin.clear();
             let unread = |f: &String| (f.clone(), Content::Unknown);
@@ -5954,16 +5971,24 @@ pub fn decide_bash_writes_with(
     solana: bool,
 ) -> Option<Verdict> {
     let switching = !solana && tier >= Tier::Medium;
-    // Lowercased once: each needle is then one std substring search, not a windowed compare.
-    let lower = command.to_ascii_lowercase();
-    let names = |needle: &str| lower.contains(needle);
-    let git_cmd = names("git") && (names("config") || names("core."));
-    let env_cmd = names("launchctl") || names("set-environment");
-    let named = git_cmd || env_cmd || BASH_NEEDLES.iter().any(|n| names(n));
+    // As written, or as the parser spells the line's words ([`shell::either_spelling`]).
+    let named = shell::either_spelling(command, |text| {
+        // Lowercased once: each needle is then one std substring search, not a windowed compare.
+        let lower = text.to_ascii_lowercase();
+        let names = |needle: &str| lower.contains(needle);
+        let git_cmd = names("git") && (names("config") || names("core."));
+        let env_cmd = names("launchctl") || names("set-environment");
+        git_cmd || env_cmd || BASH_NEEDLES.iter().any(|n| names(n))
+    });
     // A folder can bring a guarded file that the line doesn't name.
-    let copies = ["cp", "ditto", "mv", "rsync"].iter().any(|n| names(n));
+    let copies = shell::either_spelling(command, |text| {
+        let lower = text.to_ascii_lowercase();
+        ["cp", "ditto", "mv", "rsync"]
+            .iter()
+            .any(|n| lower.contains(n))
+    });
     // A `git stash` may put back or take away a project's `policy.yaml` ([`stash_touches`]).
-    let stash = names("stash");
+    let stash = shell::either_spelling(command, |text| text.to_ascii_lowercase().contains("stash"));
     if !named && !copies && !stash {
         return None;
     }
@@ -6012,8 +6037,9 @@ fn decide_line_writes(
     let claude_files = || computed::claude_files(&guarded);
     // Judging safe-ai-skill's own folders alone ([`own_files_bash`]), only their surfaces count.
     let own = own_only();
-    let mut strictest: Option<Verdict> =
-        exported_switch(command).filter(|_| !own).map(Verdict::Ask);
+    // As written, or as the parser reads the line (`l$()aunchctl setenv …`).
+    let exported = exported_switch(command).or_else(|| exported_switch(&shell::respelled(command)));
+    let mut strictest: Option<Verdict> = exported.filter(|_| !own).map(Verdict::Ask);
     let mut places = Places {
         known: vec![lexical_path(cwd)],
         here: Some(lexical_path(cwd)),
@@ -8581,26 +8607,26 @@ mod tests {
             "safe-ai-skill help add".into(),
             "safe-ai-skill help revoke".into(),
             "safe-ai-skill tier --help".into(),
+            "safe-ai-skill add --help".into(),
+            "safe-ai-skill add -h".into(),
             "safe-ai-skill verify --help".into(),
             "npx @stbr/safe-ai-skill --help".into(),
             format!("{bin} --help"),
             format!("{bin} -h"),
             format!("{bin} help"),
             format!("\"{bin}\" help install"),
+            format!("{bin} add --help"),
         ] {
             assert_defer(&cmd);
         }
         for cmd in [
-            "safe-ai-skill add --help".to_string(),
-            "safe-ai-skill add -h".into(),
-            "safe-ai-skill install --help".into(),
+            "safe-ai-skill install --help".to_string(),
             "safe-ai-skill install -h".into(),
             "safe-ai-skill revoke --help".into(),
             "safe-ai-skill confirm --help".into(),
             "safe-ai-skill verify session --help".into(),
             "safe-ai-skill gate-bash --help".into(),
             "safe-ai-skill adapt --help".into(),
-            format!("{bin} add --help"),
             format!("{bin} install -h"),
         ] {
             assert_deny(&cmd);

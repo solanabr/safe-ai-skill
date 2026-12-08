@@ -1053,7 +1053,7 @@ fn first_git<T>(
     cwd: &Path,
     judge: impl Fn(&Path, &str, &[Word]) -> Option<T>,
 ) -> Option<T> {
-    if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
+    if command.len() > MAX_PARSE_BYTES || !shell::either_spelling(command, may_concern) {
         return None;
     }
     let parsed = shell::parse(command);

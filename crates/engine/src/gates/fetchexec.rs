@@ -281,7 +281,7 @@ enum Finding {
 /// otherwise. See the module docs.
 pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict> {
     // Over the parse cap the bash gate already asks.
-    if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
+    if command.len() > MAX_PARSE_BYTES || !shell::either_spelling(command, may_concern) {
         return None;
     }
     let mut found = Vec::new();
