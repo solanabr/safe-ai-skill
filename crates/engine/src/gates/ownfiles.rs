@@ -15,7 +15,7 @@
 //! gate's state key ([`read::decide_own`], [`read::own_path`]), `gate-mcp`'s path arguments and
 //! executor code ([`read::mcp_paths`], [`mcpexec::code_parts`]), and the adapters' targets narrowed
 //! to safe-ai-skill's own ([`CodexTargets::own`], `adapt_opencode::Targets::own`). Above Off their
-//! verdicts are part of those gates.
+//! verdicts are part of those gates, and [`mcp`] runs in `gate-mcp` at every tier.
 
 use std::path::Path;
 

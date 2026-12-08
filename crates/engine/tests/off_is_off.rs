@@ -913,3 +913,42 @@ fn the_adapters_own_files_stay_guarded_at_off() {
                                             "oldString": "{", "newString": "["}));
     assert_eq!(decision, "deny", "{reason}");
 }
+
+#[test]
+fn mcp_calls_cannot_reach_its_own_files_at_any_tier() {
+    for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+        let w = World::new(&format!("own-mcp-{}", tier.label()));
+        w.set_tier(tier, false);
+        let cases = [
+            pre(
+                "mcp__filesystem__write_file",
+                json!({"path": w.data.join("grants.json"), "content": "{}"}),
+            ),
+            pre(
+                "mcp__filesystem__edit_file",
+                json!({"path": w.plugin.join("hooks/hooks.json"),
+                       "edits": [{"oldText": "{}", "newText": "[]"}]}),
+            ),
+            pre(
+                "mcp__ctx__ctx_execute",
+                json!({"language": "shell",
+                       "code": format!("cat {}", w.data.join("key").display())}),
+            ),
+        ];
+        for payload in cases {
+            let shown = payload.to_string();
+            let (decision, reason) = verdict_of(&w.hook(&["gate-mcp"], payload));
+            assert_eq!(decision, "deny", "{tier:?} {shown}: {reason}");
+            assert!(
+                reason.starts_with(safe_ai_skill::gates::ownfiles::PREFIX),
+                "{tier:?} {shown}: {reason}"
+            );
+        }
+        let write = pre(
+            "mcp__filesystem__write_file",
+            json!({"path": w.proj.join("notes.md"), "content": "x"}),
+        );
+        let run = w.hook(&["gate-mcp"], write);
+        assert_eq!(run.stdout.trim(), "", "{tier:?}: {}", run.stdout);
+    }
+}

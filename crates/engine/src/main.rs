@@ -1254,6 +1254,12 @@ fn cmd_gate_mcp() -> ExitCode {
     let effective = load_read_policy(&input, &cwd, &dir);
     let tool = input.tool_name.clone().unwrap_or_default();
     let payload = input.mcp_payload();
+    // safe-ai-skill's own files, as at Off ([`own_files`]); a call too large to walk is asked about
+    // by the path checks below.
+    if let deny @ Decision::Deny { .. } = ownfiles::mcp(&tool, payload, &cwd, &effective) {
+        let meta = GateMeta::new(Scope::Other, true);
+        return finish_pretooluse(deny, &meta, &effective, &dir, &input, &raw);
+    }
     // A tool refused by name at this tier is refused before its arguments are read.
     if let Some(v) = safe_ai_skill::gates::mcp::decide_name(&tool, effective.tier()) {
         let meta = GateMeta::new(Scope::Other, true);

@@ -1134,12 +1134,13 @@ fn mcp_executor_code_gets_the_bash_checks() {
             MEDIUM_UP_DENY,
         );
     }
-    // Padding past the argument limit asks rather than ending the scan.
+    // Padding past the argument limit asks rather than ending the scan, at Off too: there the
+    // call can't be checked for safe-ai-skill's own files.
     let padded = json!({ "a": vec!["x"; 1025], "path": "notes.txt" });
     check(
         "padded mcp args",
         w.x4("mcp__fs__read_file", &padded),
-        ASK_HIGH_DENY,
+        ["ask", "ask", "ask", "deny"],
     );
 }
 
