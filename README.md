@@ -56,7 +56,7 @@ Per Claude Code's hooks documentation, the reason of a `deny` is shown to the mo
 
 ## Features
 
-"Asks" means Claude Code shows you a permission prompt. "At every tier" means Relaxed to High: the tier [`off`](#firewall-tiers) turns the hooks off. Each link goes to the per-tier rules in [docs/tiers.md](docs/tiers.md#tripwire-gates-by-tier).
+"Asks" means Claude Code shows you a permission prompt. "At every tier" means Relaxed to High: the tier [`off`](#firewall-tiers) turns the hooks off, but for safe-ai-skill guarding its own files. Each link goes to the per-tier rules in [docs/tiers.md](docs/tiers.md#tripwire-gates-by-tier).
 
 | Area | Guard | What happens |
 |---|---|---|
@@ -146,11 +146,11 @@ cargo install --locked --path crates/engine
 
 ### Firewall tiers
 
-The tier is an input to the gates: `off < relaxed < medium < high`, default `relaxed`. `off` turns the hooks off, as `SAFE_AI_SKILL_DISABLE=1` does ([details](docs/tiers.md#names-order-and-off)).
+The tier is an input to the gates: `off < relaxed < medium < high`, default `relaxed`. `off` turns the hooks off, as `SAFE_AI_SKILL_DISABLE=1` does, except that safe-ai-skill still guards its own files ([details](docs/tiers.md#names-order-and-off)).
 
 | Tier | What it does (not cumulative; see the notes) |
 |---|---|
-| `off` | The hooks are off: nothing is denied, asked, redacted or checked at session start, and the plugin takes its sandbox block out of the project. Only you can choose it, with a confirmation code. A tier from solana-ai-kit's `.claude/security.json`, a repo's policy or `SAFE_AI_SKILL_TIER` still raises it, and the hooks act at that tier there |
+| `off` | The hooks are off: nothing is denied, asked, redacted or checked at session start, and the plugin takes its sandbox block out of the project. One protection stays: the agent can't read or write the plugin's own files (its data dir with the state key, grants and tier, and the installed plugin). Only you can choose it, with a confirmation code. A tier from solana-ai-kit's `.claude/security.json`, a repo's policy or `SAFE_AI_SKILL_TIER` still raises it, and the hooks act at that tier there |
 | `relaxed` (default) | Credential stores, key material, irreversible mainnet actions, default-wallet destruction and `.env.production` reads denied; the tamper tripwire, the prompt guard and redaction on; blocked skill packs denied in place (a changed pack is re-pinned, and a scan a busy machine cuts short is finished later); the exfil host list. Value-moving mainnet actions ask |
 | `medium` | As Relaxed, plus any skill-pack drift denied until approved (one code covers every clean one), packs not fully scanned in time denied until scanned, project `.env` writes denied, MCP tool-name denies, force push and `gh pr merge` asks, `gh api` denied unless it only reads, and `git add` of key files denied |
 | `high` | As Medium, except that project `.env` writes are open again (the model can no longer read the file back). Project `.env` reads are denied; value-moving mainnet actions, MCP tools, force push and `gh pr merge` deny instead of ask; unreviewed-HIGH packs are denied; many other asks become denies; the engine never emits `allow` |
@@ -266,7 +266,7 @@ The kit's `/firewall` skill and this CLI's `safe-ai-skill firewall` are differen
 
 ## Security model and limitations
 
-safe-ai-skill protects against a careless model and prompt-injected instructions. Every gate decides from the text of a tool call, not from what the call does once it runs, so a determined or prompt-injected model can get past them. It is not a sandbox: code that runs unsandboxed as your user can rewrite the plugin's state, so the Claude Code sandbox is the hard boundary. State (grants, tier, spend ledger) is signed with a per-install key, which makes tampering evident, not impossible. Hard guards (authority changes, account closes, irreversible on-chain actions, key-material and credential-store reads) are not relaxed by any tier above Off, grant, flag or repo policy; the tier `off` turns every hook off.
+safe-ai-skill protects against a careless model and prompt-injected instructions. Every gate decides from the text of a tool call, not from what the call does once it runs, so a determined or prompt-injected model can get past them. It is not a sandbox: code that runs unsandboxed as your user can rewrite the plugin's state, so the Claude Code sandbox is the hard boundary. State (grants, tier, spend ledger) is signed with a per-install key, which makes tampering evident, not impossible. Hard guards (authority changes, account closes, irreversible on-chain actions, key-material and credential-store reads) are not relaxed by any tier above Off, grant, flag or repo policy; the tier `off` turns every hook off but the one that guards safe-ai-skill's own files.
 
 **Recommended setup.** Hooks alone can't close the holes below; Claude Code's sandbox closes most of them. Let safe-ai-skill [turn it on](#the-sandbox-firewall), and run [solana-ai-kit](https://github.com/solanabr/ai-kit) alongside, at Relaxed or above, for its permission rules. To set the sandbox up yourself for every project instead, see [SECURITY.md](SECURITY.md#recommended-setup); `safe-ai-skill doctor` checks your settings and prints a `denyRead` snippet.
 
@@ -291,7 +291,7 @@ The sandbox and the kit's permission rules close most of these because they enfo
 
 ### When the engine can't run
 
-If it has no binary for the platform, a wrong executable format or an exec failure (exit 126/127), the hooks fail open with a one-line notice, and SessionStart reports the firewall INACTIVE. That SessionStart message is the only place you see it, because Claude Code keeps an exit-0 hook's stderr in its debug log. `solana`, `spl-token` and `anchor` commands still ask. An engine crash is different: it blocks every Bash call, MCP call and Skill call, and every `/name` skill or command you type, until fixed. `SAFE_AI_SKILL_STRICT=1` turns the fail-open cases into blocks. `SAFE_AI_SKILL_DISABLE=1` switches the hooks off; it is ignored in strict mode, or when the project's committed `.claude/settings.json` mentions it or can't be read. The tier `off` switches them off too, for one project or for all, and only with your confirmation code. Read [SECURITY.md](SECURITY.md) for the threat model and guarantees.
+If it has no binary for the platform, a wrong executable format or an exec failure (exit 126/127), the hooks fail open with a one-line notice, and SessionStart reports the firewall INACTIVE. That SessionStart message is the only place you see it, because Claude Code keeps an exit-0 hook's stderr in its debug log. `solana`, `spl-token` and `anchor` commands still ask. An engine crash is different: it blocks every Bash call, MCP call and Skill call, and every `/name` skill or command you type, until fixed. `SAFE_AI_SKILL_STRICT=1` turns the fail-open cases into blocks. `SAFE_AI_SKILL_DISABLE=1` switches the hooks off; it is ignored in strict mode, or when the project's committed `.claude/settings.json` mentions it or can't be read. The tier `off` switches them off too, all but the check that guards safe-ai-skill's own files, for one project or for all, and only with your confirmation code. Read [SECURITY.md](SECURITY.md) for the threat model and guarantees.
 
 To report a vulnerability, follow [SECURITY.md](SECURITY.md#vulnerability-reporting).
 
