@@ -334,6 +334,7 @@ pub(crate) fn xargs_placeholders(command: &str) -> Vec<String> {
 pub fn indirection_prefilter(
     command: &str,
     cwd: &Path,
+    dir: &crate::datadir::DataDir,
     policy: &Policy,
 ) -> Option<(Decision, GateMeta)> {
     // The parse is fast; a substring pre-check would miss `$(echo sol)ana`.
@@ -341,7 +342,7 @@ pub fn indirection_prefilter(
     if !is_routed(&parsed) {
         return None;
     }
-    let ctx = Context::build_gated(command, cwd, None, policy.solana());
+    let ctx = Context::build_gated(command, cwd, Some(dir), policy.solana());
     routed_decision(command, &parsed, &ctx, policy)
 }
 
@@ -391,9 +392,10 @@ pub fn with_indirection_prefilter(
     meta: GateMeta,
     command: &str,
     cwd: &Path,
+    dir: &crate::datadir::DataDir,
     policy: &Policy,
 ) -> (Decision, GateMeta) {
-    match indirection_prefilter(command, cwd, policy) {
+    match indirection_prefilter(command, cwd, dir, policy) {
         Some((routed, routed_meta)) => {
             if severity(&routed) > severity(&decision) {
                 (routed, routed_meta)

@@ -1175,6 +1175,7 @@ fn cmd_gate_bash_secrets() -> ExitCode {
         GateMeta::new(Scope::SecretRead, true),
         command,
         &cwd,
+        &dir,
         &effective,
     );
     let (decision, meta) = join_tier(tier_verdict, decision, meta);

@@ -148,6 +148,7 @@ fn shell_verdict(
         GateMeta::new(Scope::SecretRead, true),
         command,
         cwd,
+        dir,
         policy,
     );
     stricter(best, secret)

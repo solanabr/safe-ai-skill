@@ -203,6 +203,7 @@ fn bash_call(
         GateMeta::new(Scope::SecretRead, true),
         command,
         cwd,
+        dir,
         policy,
     );
     found.meta(d, &meta);

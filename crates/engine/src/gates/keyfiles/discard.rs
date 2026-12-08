@@ -983,7 +983,13 @@ mod tests {
     use crate::policy::tier::Tier;
     use crate::policy::Policy;
 
-    const SILENT: [&str; 4] = ["-", "-", "D", "D"];
+    // Off and Relaxed have no opinion on a lossless discard where the check can read file
+    // identity (unix); elsewhere every file may have changed, so it keeps the ask.
+    const SILENT: [&str; 4] = if cfg!(unix) {
+        ["-", "-", "D", "D"]
+    } else {
+        ["A", "A", "D", "D"]
+    };
     const ASKS: [&str; 4] = ["A", "A", "D", "D"];
 
     /// A repository on `main` with two committed files whose times lie in the past, so that no
@@ -1382,6 +1388,7 @@ mod tests {
         repo.expect(SILENT, &["git checkout ."]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_worktree_is_read_through_its_git_file() {
         let repo = Fixture::new("worktree");
