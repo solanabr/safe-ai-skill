@@ -1,6 +1,6 @@
 //! The tier belongs to the session's project, the git toplevel of `CLAUDE_PROJECT_DIR`, which
-//! is fixed for the session: the user's project tier, the kit's `.claude/security.json` hint and
-//! the repo's `.safe-ai-skill/policy.yaml` hold from every cwd inside it, a plain subdir or a
+//! is fixed for the session: the user's project tier and the repo's `.safe-ai-skill/policy.yaml`
+//! hold from every cwd inside it, a plain subdir or a
 //! nested repository alike. What applies to the call's own project can only raise the tier.
 
 mod common;
@@ -149,11 +149,12 @@ fn a_session_without_settings_stays_relaxed_everywhere() {
 }
 
 #[test]
-fn the_kit_hint_holds_from_a_subdir_and_a_nested_repo() {
+fn a_kit_tier_file_is_no_hint_from_anywhere() {
     let s = Session::new("session-root-kit");
     s.write(".claude/security.json", r#"{"tier":"high"}"#);
+    s.write("sub/.claude/security.json", r#"{"tier":"high"}"#);
     for rel in ["", "plain", "sub"] {
-        assert_eq!(s.calls(rel), HIGH, "cwd A/{rel}");
+        assert_eq!(s.calls(rel), RELAXED, "cwd A/{rel}");
     }
 }
 
@@ -191,22 +192,17 @@ fn the_overlay_fields_hold_from_a_subdir_and_a_nested_repo() {
 
 #[test]
 fn a_nested_repo_raises_the_tier_for_its_own_calls() {
-    let s = Session::new("session-root-nested-kit");
-    s.write("sub/.claude/security.json", r#"{"tier":"high"}"#);
-    assert_eq!(s.calls("sub"), HIGH);
-    assert_eq!(s.calls(""), RELAXED);
-    assert_eq!(s.calls("plain"), RELAXED);
-
     let s = Session::new("session-root-nested-overlay");
     s.write("sub/.safe-ai-skill/policy.yaml", "tier: high\n");
     assert_eq!(s.calls("sub"), HIGH);
     assert_eq!(s.calls(""), RELAXED);
+    assert_eq!(s.calls("plain"), RELAXED);
 }
 
 #[test]
 fn session_start_from_a_nested_repo_reports_the_session_tier() {
     let s = Session::new("session-root-start");
-    s.write(".claude/security.json", r#"{"tier":"high"}"#);
+    s.write(".safe-ai-skill/policy.yaml", "tier: high\n");
     for (rel, source) in [("", "startup"), ("sub", "compact")] {
         let msg = s.session_start(rel, source);
         assert!(
@@ -218,10 +214,7 @@ fn session_start_from_a_nested_repo_reports_the_session_tier() {
 
 #[test]
 fn a_project_dir_elsewhere_never_drops_the_calls_own_project() {
-    for (file, body) in [
-        (".claude/security.json", r#"{"tier":"high"}"#),
-        (".safe-ai-skill/policy.yaml", "tier: high\n"),
-    ] {
+    for (file, body) in [(".safe-ai-skill/policy.yaml", "tier: high\n")] {
         let mut s = Session::new("session-root-elsewhere");
         let elsewhere = s.a.with_file_name("elsewhere");
         std::fs::create_dir_all(elsewhere.join(".git")).unwrap();
@@ -321,7 +314,7 @@ fn an_overlay_that_is_not_a_regular_file_never_blocks_the_hook() {
 fn a_codex_workdir_keeps_the_session_tier() {
     let mut s = Session::new("session-root-codex");
     s.project_dir = None;
-    s.write(".claude/security.json", r#"{"tier":"high"}"#);
+    s.write(".safe-ai-skill/policy.yaml", "tier: high\n");
     for workdir in ["sub", "plain", "/"] {
         let payload = json!({"session_id": "it-session-root", "hook_event_name": "PreToolUse",
                              "cwd": s.a, "tool_name": "Bash",

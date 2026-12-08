@@ -92,7 +92,7 @@ impl Env {
     }
 }
 
-/// What the hooks do at the next session start in a project without the kit.
+/// What the hooks do at the next session start in a project whose policy names no tier.
 fn next_session(ctx: Ctx<'_>) -> sync::Outcome {
     sync::run(&sync::Input {
         asked: Asked {
@@ -778,7 +778,7 @@ fn the_solana_exceptions_wait_for_the_code_when_only_the_environment_turns_the_s
 
 #[test]
 fn the_solana_exceptions_need_no_code_when_a_file_turns_the_switch_on() {
-    for source in ["kit", "project", "user"] {
+    for source in ["project", "user"] {
         let e = Env::without_switch_file(&format!("switch-file-{source}"));
         let home = e.project.with_file_name("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -791,10 +791,6 @@ fn the_solana_exceptions_need_no_code_when_a_file_turns_the_switch_on() {
         assert!(!has("sandbox.excludedCommands", "anchor test*"));
 
         match source {
-            "kit" => write(
-                &e.project.join(".claude/security.json"),
-                r#"{"tier":"relaxed"}"#,
-            ),
             "project" => write(&e.project.join(SWITCH_FILE), "solana: on\n"),
             _ => write(&home.join(".safe-ai-skill/policy.yaml"), "solana: on\n"),
         }

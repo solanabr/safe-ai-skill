@@ -16,8 +16,8 @@
 //!   keypair file beside it, as the kit closes them). The shared contract's `credentials.list` still marks
 //!   `~/.config/solana/` `sb=never`. High's `~/` fence covers it too (kit behaviour).
 //! - High writes the kit's `ASK_HIGH` (the Workflow tool, a Bash call with `dangerouslyDisableSandbox`)
-//!   as `permissions.ask`, its project half of `DENY_SELF_PROTECTION` (the project's Claude Code settings,
-//!   `.claude/security.json`, `.mcp.json`) as `Edit` denies, and closes the project's env files to
+//!   as `permissions.ask`, its project half of `DENY_SELF_PROTECTION` (the project's Claude Code settings
+//!   and `.mcp.json`) as `Edit` denies, and closes the project's env files to
 //!   sandboxed reads as the kit's `DENY_ENV_READ` does (user decisions for 1.3.7).
 //! - `sandbox.failIfUnavailable` is written at High, where Claude Code has a sandbox for the OS
 //!   at all: there it must not start without one (user decision 2026-12-02).
@@ -86,7 +86,6 @@ pub const HIGH_DENY_EDITS: &[&str] = &[
     "Edit(/.claude/settings.json)",
     "Edit(/.claude/settings.local.json)",
     "Edit(/.claude/settings.*.json)",
-    "Edit(/.claude/security.json)",
     "Edit(/.mcp.json)",
 ];
 

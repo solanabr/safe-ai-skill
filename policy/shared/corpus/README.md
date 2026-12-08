@@ -48,7 +48,8 @@ yet. Changing an `expect` needs both owners. Version: the contract's (see `../MA
   - `user_tier`: `null` = the column tier is the user's selection (the four expect characters are the
     four selections). `"default"` = no user selection at all. A tier name = that fixed selection. In
     the last two forms the column is not swept, so `plugin` and `kit` must be four equal characters.
-  - `repo_tier`: a raise-only hint, as the kit's `.claude/security.json`.
+  - `repo_tier`: a raise-only hint: `tier:` in the repo's `.safe-ai-skill/policy.yaml`, as a tool that
+    sets safe-ai-skill up for a project (solana-ai-kit's `/firewall`) writes it.
   - Additive, not in contract 1.0.0: `grants` (`[{"scope","max_tx_sol","budget_sol","danger"}]`, a
     confirmed grant already in the data dir, never expiring) and `pre_cli` (argument arrays of
     `safe-ai-skill` CLI calls to run first, for example an unconfirmed `tier off --project`).

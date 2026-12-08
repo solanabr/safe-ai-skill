@@ -175,12 +175,13 @@ fn another_projects_env_files_stay_denied_below_the_root() {
 }
 
 /// The tier a file sets for the session's checkout holds in its worktree, which lacks the file:
-/// here the kit's tier file, left untracked.
+/// here the project's policy, left untracked.
 #[test]
 fn a_tier_file_of_the_session_checkout_holds_in_its_worktree() {
     let w = World::new("wt-file");
     let (root, feat) = (w.root.path().to_path_buf(), w.feat());
-    std::fs::write(root.join(".claude/security.json"), r#"{"tier":"high"}"#).unwrap();
+    std::fs::create_dir_all(root.join(".safe-ai-skill")).unwrap();
+    std::fs::write(root.join(".safe-ai-skill/policy.yaml"), "tier: high\n").unwrap();
     assert_eq!(w.deploy(&root, &root), "deny", "the session's checkout");
     assert_eq!(w.deploy(&feat, &root), "deny", "its worktree");
     for (what, got) in w.env_reads(Tier::Relaxed, &feat, &root) {

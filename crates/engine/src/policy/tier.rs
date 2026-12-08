@@ -14,13 +14,13 @@
 //! 2. `user`: the authenticated `tier.json` in a trusted data dir ([`crate::tierstate`]):
 //!    `projects[root]`, else `global`, else `base`. The only channel that can select a tier
 //!    below the floors or below `base`, and only through a whole-prompt nonce confirmation.
-//! 3. Raise-only hints: the kit's `.claude/security.json` (max of `tier`, `declared.tier`,
-//!    `enforced.tier`), the repo `.safe-ai-skill/policy.yaml` `tier` (or legacy
-//!    `active_profile`), and the env `SAFE_AI_SKILL_TIER` / `SAFE_AI_SKILL_PROFILE`.
+//! 3. Raise-only hints: the repo `.safe-ai-skill/policy.yaml` `tier` (or legacy
+//!    `active_profile`), which a tool that sets safe-ai-skill up for a project (solana-ai-kit,
+//!    say) writes, and the env `SAFE_AI_SKILL_TIER` / `SAFE_AI_SKILL_PROFILE`.
 //!    `effective = max(user, hints…)`; a hint below the user value is ignored with a note.
 //! 4. Where the call stands may only raise the result ([`OtherProject`]): when its cwd is in
 //!    another project (a nested repository, say), that project's own resolution (its `projects`
-//!    entry, else `global`, else `base`; its kit hint), and the hints of another overlay the cwd
+//!    entry, else `global`, else `base`), and the hints of another overlay the cwd
 //!    would use. A call never gets less than its own directory would give it.
 //!
 //! `env_read` resolves the same way: the user value from `tier.json` (loosened back to `tier`
@@ -43,12 +43,6 @@ pub const TIER_ENV: &str = "SAFE_AI_SKILL_TIER";
 
 /// Legacy env var naming a profile; read as a tier alias, raise-only like [`TIER_ENV`].
 pub const PROFILE_ENV: &str = "SAFE_AI_SKILL_PROFILE";
-
-/// The ai-kit's tier file, relative to the project root.
-pub const KIT_SECURITY: &str = ".claude/security.json";
-
-/// Largest kit `security.json` read; a bigger one is ignored with a note.
-pub const MAX_KIT_SECURITY_BYTES: u64 = 256 * 1024;
 
 /// Firewall strictness, ordered `Off < Relaxed < Medium < High`.
 #[derive(
@@ -127,8 +121,6 @@ pub enum TierSource {
     UserGlobal,
     /// `tier.json` `projects[root]`.
     UserProject,
-    /// The kit's `.claude/security.json` (raise-only).
-    KitSecurityJson,
     /// The repo's `.safe-ai-skill/policy.yaml` (raise-only).
     RepoPolicy,
     /// `SAFE_AI_SKILL_TIER` / `SAFE_AI_SKILL_PROFILE` (raise-only).
@@ -146,7 +138,6 @@ impl TierSource {
             TierSource::Base => "default",
             TierSource::UserGlobal => "your setting",
             TierSource::UserProject => "your project setting",
-            TierSource::KitSecurityJson => "kit .claude/security.json",
             TierSource::RepoPolicy => "repo .safe-ai-skill/policy.yaml",
             TierSource::Env => "env",
             TierSource::StateDeleted => "tier.json deleted",
@@ -343,8 +334,6 @@ pub struct Inputs {
     pub base_env_read: EnvRead,
     /// The user-scope choice from `tier.json`.
     pub user: tierstate::UserChoice,
-    /// The kit `security.json` hints, or `Err(note)` when it could not be used.
-    pub kit: Result<Vec<RawHint>, String>,
     /// The repo `policy.yaml` hints.
     pub repo: Vec<RawHint>,
     /// The repo's own `secrets.env_read`, when it sets a known word (raise-only).
@@ -364,8 +353,6 @@ pub struct OtherProject {
     /// The user-scope choice for the other project (`projects[root]`, else `global`); `None`
     /// when the call is in the session's project.
     pub user: Option<tierstate::UserChoice>,
-    /// The other project's kit `security.json` hints (none when the file could not be used).
-    pub kit: Vec<RawHint>,
     /// The other overlay's hints.
     pub repo: Vec<RawHint>,
     /// The other overlay's `secrets.env_read`, when it sets a known word.
@@ -394,7 +381,6 @@ impl OtherProject {
         };
         OtherProject {
             user: root.and_then(user),
-            kit: root.and_then(|r| kit_hints(r).ok()).unwrap_or_default(),
             repo,
             repo_env_read,
         }
@@ -418,7 +404,6 @@ pub fn resolve(
         base: policy.base_tier,
         base_env_read: EnvRead::parse(&policy.secrets.env_read).unwrap_or_default(),
         user: tierstate::user_choice(dir, root),
-        kit: kit_hints(root),
         repo: policy.repo_tier_hints.clone(),
         repo_env_read: policy.repo_env_read,
         env: env_hints(env),
@@ -432,7 +417,6 @@ impl Default for Inputs {
             base: Tier::Relaxed,
             base_env_read: EnvRead::Tier,
             user: tierstate::UserChoice::default(),
-            kit: Ok(Vec::new()),
             repo: Vec::new(),
             repo_env_read: None,
             env: Vec::new(),
@@ -478,10 +462,6 @@ pub fn resolve_from(inputs: Inputs) -> Resolution {
             }
         }
     };
-    match &inputs.kit {
-        Ok(list) => collect(TierSource::KitSecurityJson, list, &mut notes),
-        Err(note) => notes.push(note.clone()),
-    }
     collect(TierSource::RepoPolicy, &inputs.repo, &mut notes);
     collect(TierSource::Env, &inputs.env, &mut notes);
 
@@ -493,12 +473,6 @@ pub fn resolve_from(inputs: Inputs) -> Resolution {
     let other_hints = other_user
         .map(|(t, source)| (source, Some(t)))
         .into_iter()
-        .chain(
-            other
-                .kit
-                .iter()
-                .map(|h| (TierSource::KitSecurityJson, h.tier)),
-        )
         .chain(other.repo.iter().map(|h| (TierSource::RepoPolicy, h.tier)))
         .filter_map(|(source, t)| Some((source, t?)));
     let (mut tier, mut source) = (user, user_source);
@@ -512,8 +486,8 @@ pub fn resolve_from(inputs: Inputs) -> Resolution {
     for &(hint_source, field, t) in &hints {
         if t < user {
             notes.push(format!(
-                "{} `{field}: {}` ignored: it is below {} ({}); repo, kit and env settings may \
-                 only raise the tier",
+                "{} `{field}: {}` ignored: it is below {} ({}); repo and env settings may only \
+                 raise the tier",
                 hint_source.label(),
                 t.label(),
                 user.label(),
@@ -567,54 +541,6 @@ pub fn env_hints(env: &dyn Fn(&str) -> Option<String>) -> Vec<RawHint> {
         .collect()
 }
 
-/// The kit `security.json` hints (`tier`, `declared.tier`, `enforced.tier`), or the note for
-/// a file that exists but cannot be used. A missing file is `Ok(empty)`.
-pub fn kit_hints(root: &Path) -> Result<Vec<RawHint>, String> {
-    let path = root.join(KIT_SECURITY);
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return Ok(Vec::new());
-    };
-    let unusable = || {
-        format!(
-            "{} is not a regular JSON file of at most 256 KiB; ignored",
-            TierSource::KitSecurityJson.label()
-        )
-    };
-    if !meta.is_file() {
-        return Err(unusable());
-    }
-    let text = read_bounded(&path, MAX_KIT_SECURITY_BYTES).ok_or_else(unusable)?;
-    kit_hints_from(&text).ok_or_else(unusable)
-}
-
-/// What the kit's `.claude/security.json` declares for a project.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct KitDeclared {
-    /// The declared tier (`tier`, else `declared.tier`); `None` when the file cannot be used or
-    /// names no known tier.
-    pub tier: Option<Tier>,
-}
-
-/// The kit's declaration for the project at `root`; `None` when it has no such file, so is not
-/// a kit project.
-pub fn kit_declared(root: &Path) -> Option<KitDeclared> {
-    std::fs::symlink_metadata(root.join(KIT_SECURITY)).ok()?;
-    let hints = kit_hints(root).unwrap_or_default();
-    let field = |name: &str| hints.iter().find(|h| h.field == name).and_then(|h| h.tier);
-    Some(KitDeclared {
-        tier: field("tier").or_else(|| field("declared.tier")),
-    })
-}
-
-/// A tier word as the kit's `security.json` spells it: a tier name, or `maintainer`, the kit
-/// maintainers' own tier before it became `relaxed` with `"maintainer": true`.
-fn kit_word(word: &str) -> Option<Tier> {
-    if word.trim().eq_ignore_ascii_case("maintainer") {
-        return Some(Tier::Relaxed);
-    }
-    Tier::parse(word)
-}
-
 /// The UTF-8 text of `path` when it is at most `max` bytes, read with a bound (the file may
 /// grow after a size check); `None` otherwise.
 pub(crate) fn read_bounded(path: &Path, max: u64) -> Option<String> {
@@ -643,35 +569,6 @@ pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     } else {
         Err(std::io::ErrorKind::InvalidInput.into())
     }
-}
-
-/// The hints in a kit `security.json` body; `None` when it is not a JSON object.
-pub fn kit_hints_from(text: &str) -> Option<Vec<RawHint>> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let obj = value.as_object()?;
-    let fields: [(&'static str, Option<&serde_json::Value>); 3] = [
-        ("tier", obj.get("tier")),
-        (
-            "declared.tier",
-            obj.get("declared").and_then(|d| d.get("tier")),
-        ),
-        (
-            "enforced.tier",
-            obj.get("enforced").and_then(|e| e.get("tier")),
-        ),
-    ];
-    Some(
-        fields
-            .into_iter()
-            .filter_map(|(field, v)| {
-                let v = v.filter(|v| !v.is_null())?;
-                Some(RawHint {
-                    field,
-                    tier: v.as_str().and_then(kit_word),
-                })
-            })
-            .collect(),
-    )
 }
 
 /// The shipped per-gate table (Off / Relaxed / Medium / High), the single source the table under
@@ -910,14 +807,14 @@ mod tests {
     #[test]
     fn hints_only_raise_and_lowerings_are_noted() {
         let mut i = inputs();
-        i.kit = Ok(vec![hint("tier", Some(Tier::Off))]);
+        i.repo = vec![hint("tier", Some(Tier::Off))];
         i.env = vec![hint(TIER_ENV, Some(Tier::Medium))];
         let r = resolve_from(i);
         assert_eq!((r.tier, r.source), (Tier::Medium, TierSource::Env));
         assert!(
             r.notes
                 .iter()
-                .any(|n| n.contains("kit") && n.contains("off")),
+                .any(|n| n.contains("repo .safe-ai-skill/policy.yaml") && n.contains("off")),
             "{:?}",
             r.notes
         );
@@ -936,17 +833,14 @@ mod tests {
             env_read: None,
             status: UserStatus::Valid,
         };
-        i.kit = Ok(vec![hint("tier", Some(Tier::High))]);
+        i.repo = vec![hint("tier", Some(Tier::High))];
         let r = resolve_from(i);
-        assert_eq!(
-            (r.tier, r.source),
-            (Tier::High, TierSource::KitSecurityJson)
-        );
+        assert_eq!((r.tier, r.source), (Tier::High, TierSource::RepoPolicy));
         assert_eq!(r.user, Tier::Off);
         assert!(
             r.notes
                 .iter()
-                .any(|n| n.contains("floor") && n.contains("kit")),
+                .any(|n| n.contains("floor") && n.contains("policy.yaml")),
             "{:?}",
             r.notes
         );
@@ -977,21 +871,6 @@ mod tests {
     }
 
     #[test]
-    fn kit_security_json_takes_the_max_of_its_three_fields() {
-        let hints = kit_hints_from(
-            r#"{"tier":"relaxed","declared":{"tier":"high"},"enforced":{"tier":"medium"}}"#,
-        )
-        .unwrap();
-        assert_eq!(hints.len(), 3);
-        let mut i = inputs();
-        i.kit = Ok(hints);
-        assert_eq!(resolve_from(i).tier, Tier::High);
-        assert!(kit_hints_from("[1,2]").is_none());
-        assert!(kit_hints_from("{").is_none());
-        assert_eq!(kit_hints_from(r#"{"tier":7}"#).unwrap()[0].tier, None);
-    }
-
-    #[test]
     fn project_root_is_the_git_toplevel() {
         let base = std::env::temp_dir().join(format!("tier_root_{}", std::process::id()));
         let sub = base.join("a").join("b");
@@ -1015,7 +894,6 @@ mod tests {
         i.user = chosen(Tier::High, TierSource::UserProject, None);
         i.other = OtherProject {
             user: Some(chosen(Tier::Off, TierSource::UserProject, None)),
-            kit: vec![hint("tier", Some(Tier::Relaxed))],
             repo: vec![hint("tier", Some(Tier::Medium))],
             repo_env_read: None,
         };
@@ -1024,21 +902,18 @@ mod tests {
         assert!(r.notes.is_empty(), "{:?}", r.notes);
 
         let mut i = inputs();
-        i.other.kit = vec![hint("tier", Some(Tier::High))];
+        i.other.repo = vec![hint("tier", Some(Tier::High))];
         i.other.user = Some(chosen(Tier::Medium, TierSource::UserProject, None));
         let r = resolve_from(i);
-        assert_eq!(
-            (r.tier, r.source),
-            (Tier::High, TierSource::KitSecurityJson)
-        );
+        assert_eq!((r.tier, r.source), (Tier::High, TierSource::RepoPolicy));
 
         let mut i = inputs();
-        i.kit = Ok(vec![hint("tier", Some(Tier::Medium))]);
+        i.repo = vec![hint("tier", Some(Tier::Medium))];
         i.other.user = Some(chosen(Tier::Medium, TierSource::UserProject, None));
         let r = resolve_from(i);
         assert_eq!(
             (r.tier, r.source),
-            (Tier::Medium, TierSource::KitSecurityJson),
+            (Tier::Medium, TierSource::RepoPolicy),
             "a tie keeps the session's source"
         );
 
@@ -1123,10 +998,13 @@ mod tests {
     fn a_call_in_another_project_reads_its_own_settings() {
         let base = std::env::temp_dir().join(format!("tier_other_{}", std::process::id()));
         let (a, sub) = (base.join("a"), base.join("a/sub"));
-        for dir in [a.join(".git"), sub.join(".git"), sub.join(".claude")] {
+        for dir in [a.join(".git"), sub.join(".git"), sub.join(".safe-ai-skill")] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        std::fs::write(sub.join(KIT_SECURITY), r#"{"tier":"high"}"#).unwrap();
+        std::fs::write(sub.join(".safe-ai-skill/policy.yaml"), "tier: high\n").unwrap();
+        // A tier file of the kit's own is not read.
+        std::fs::create_dir_all(a.join(".claude")).unwrap();
+        std::fs::write(a.join(".claude/security.json"), r#"{"tier":"high"}"#).unwrap();
         let dir = DataDir {
             path: base.join("data"),
             trusted: false,
@@ -1134,15 +1012,13 @@ mod tests {
         let policy = crate::policy::Policy::from_sources(crate::policy::DEFAULT_POLICY_YAML, None);
         let (root, sub_root) = (project_root(&a), project_root(&sub));
         let none = |_: &str| None;
-        let other = |p: &Path| OtherProject::read(&dir, &root, Some(p), None);
+        let other = |p: &Path| OtherProject::read(&dir, &root, Some(p), Some(p));
         let r = resolve(&root, &dir, &policy, &none, other(&sub_root));
-        assert_eq!(
-            (r.tier, r.source),
-            (Tier::High, TierSource::KitSecurityJson)
-        );
+        assert_eq!((r.tier, r.source), (Tier::High, TierSource::RepoPolicy));
         let r = resolve(&root, &dir, &policy, &none, OtherProject::default());
         assert_eq!(r.tier, Tier::Relaxed);
-        let r = resolve(&sub_root, &dir, &policy, &none, other(&root));
+        let sub_policy = crate::policy::Policy::load(&sub_root);
+        let r = resolve(&sub_root, &dir, &sub_policy, &none, other(&root));
         assert_eq!(r.tier, Tier::High);
         let _ = std::fs::remove_dir_all(&base);
     }

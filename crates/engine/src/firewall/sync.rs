@@ -2,10 +2,10 @@
 //!
 //! [`run`] is what `SessionStart`, `FileChanged` on a watched file and a blocked `ConfigChange` do.
 //! It only ever touches the project's own `.claude/settings.local.json`, and stores no tier: the
-//! kit's tier file names the tier of its project and of no other.
+//! `tier:` of a project's `.safe-ai-skill/policy.yaml` names the tier of its project and of no other.
 //!
 //! - **No block yet.** With the user's `sandbox` plugin option at `on` every project gets one, unless
-//!   all that names a tier is a kit file that says Off; at `off` none does. At `ask`, the default, a
+//!   all that names a tier is a project policy that says Off; at `off` none does. At `ask`, the default, a
 //!   project at any tier but Off gets one, unless a settings file turns the sandbox off ([`by_itself`]);
 //!   the user is told that once ([`offer`]). Where git tracks the file the block goes into nothing is
 //!   written. A block that is in the file but in no record is taken over on the same terms
@@ -14,9 +14,9 @@
 //!   rules or the packs changed, and completed when entries went missing: restoring what was
 //!   applied is never a lowering. Whatever the option says, an applied block is kept up, since the
 //!   option reaches a hook as an environment variable and a repository can set those.
-//! - **Lowering.** Never on its own. When the kit's tier goes below the block's, a request waits for
-//!   the user's confirmation code ([`Outcome::lowering`]). A lower tier the user confirmed stays
-//!   until something new asks for more.
+//! - **Lowering.** Never on its own. When the tier the project's policy names goes below the
+//!   block's, a request waits for the user's confirmation code ([`Outcome::lowering`]). A lower tier
+//!   the user confirmed stays until something new asks for more.
 //!
 //! Nothing is done from an untrusted data dir (its record proves nothing) and nothing is started in
 //! a home directory. A linked worktree shares the main checkout's settings file: it can raise the
@@ -35,7 +35,7 @@ use super::target::{self, Target};
 use super::{Apply, Ctx, Prior, EFFECT};
 use crate::confirm::{self, PendingKind};
 use crate::datadir::DataDir;
-use crate::policy::tier::{self as ptier, Tier};
+use crate::policy::tier::Tier;
 use crate::sandbox::{Declared, Missing};
 use crate::statefile::{self, FileLock};
 
@@ -81,7 +81,7 @@ pub enum Event {
 /// What a sync needs from its caller.
 #[derive(Clone)]
 pub struct Input<'a> {
-    /// The directory the session started in ([`ptier::session_dir`]), the data dir, and the tier
+    /// The directory the session started in ([`crate::policy::tier::session_dir`]), the data dir, and the tier
     /// the project asks for ([`Asked::tier`]).
     pub ctx: Ctx<'a>,
     /// Who asks for which tier.
@@ -105,7 +105,7 @@ pub struct Input<'a> {
     pub loss: Option<&'a Loss>,
 }
 
-/// A lowering the kit's tier file asks for, parked for the user's confirmation code.
+/// A lowering the project's policy asks for, parked for the user's confirmation code.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lowering {
     /// The human summary.
@@ -129,8 +129,8 @@ pub struct Outcome {
     pub applied: Option<Tier>,
 }
 
-/// Whether a change of `file` calls for a sync of the session started in `dir`: the kit's tier
-/// file, or anything in the project's packs. `file` may go through a linked pack directory, so its
+/// Whether a change of `file` calls for a sync of the session started in `dir`: the project's
+/// policy file, or anything in the project's packs. `file` may go through a linked pack directory, so its
 /// own spelling counts as well as what it resolves to.
 pub fn is_watched(dir: &Path, home: Option<&Path>, file: &Path) -> bool {
     let Some(name) = file.file_name() else {
@@ -138,10 +138,9 @@ pub fn is_watched(dir: &Path, home: Option<&Path>, file: &Path) -> bool {
     };
     let resolved = file.parent().map_or_else(PathBuf::new, real).join(name);
     roots(&target::locate(dir, home), dir).iter().any(|root| {
-        [file, &resolved].iter().any(|f| {
-            *f == root.join(ptier::KIT_SECURITY)
-                || f.starts_with(root.join(super::domain::PACKS_DIR))
-        })
+        [file, &resolved]
+            .iter()
+            .any(|f| *f == overlay(root) || f.starts_with(root.join(super::domain::PACKS_DIR)))
     })
 }
 
@@ -155,7 +154,7 @@ fn real(path: &Path) -> PathBuf {
         .map_or_else(|| path.to_path_buf(), target::simplified)
 }
 
-/// The directories whose tier file may count for the session ([`Asked::read`]): the checkout it
+/// The directories whose policy file may count for the session ([`Asked::read`]): the checkout it
 /// runs in, the one holding its settings file, and the directory it started in.
 fn roots(t: &Target, dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
@@ -274,14 +273,14 @@ fn may_start_in(dir: &Path, home: Option<&Path>) -> bool {
 
 /// What to tell the user of a new session about a sandbox the hooks leave alone: where one is asked for
 /// but git tracks the settings file (`tracked`), where the tier asks for one and a settings file turns
-/// it off, and where the user wants one everywhere and the kit says Off. Each once per project: a line
+/// it off, and where the user wants one everywhere and the project's policy says Off. Each once per project: a line
 /// that comes back at every session is noise.
 fn offer(input: &Input<'_>, t: &Target, tracked: bool) -> Option<String> {
     let ask = input.option == SandboxOption::Ask;
-    let off_by_kit = input.option == SandboxOption::On && input.ctx.effective == Tier::Off;
+    let off_by_project = input.option == SandboxOption::On && input.ctx.effective == Tier::Off;
     if input.event != Event::Startup
         || !input.sandbox_os
-        || input.ctx.effective == Tier::Off && !off_by_kit
+        || input.ctx.effective == Tier::Off && !off_by_project
     {
         return None;
     }
@@ -296,10 +295,10 @@ fn offer(input: &Input<'_>, t: &Target, tracked: bool) -> Option<String> {
                 t.settings.display()
             ),
         ),
-        _ if off_by_kit && input.asked.kit == Some(Tier::Off) => (
-            "kit off",
-            "safe-ai-skill: the kit's tier is off in this project, so Claude Code's sandbox is not \
-             turned on here. To have it all the same, run `! safe-ai-skill firewall apply relaxed \
+        _ if off_by_project && input.asked.project == Some(Tier::Off) => (
+            "policy off",
+            "safe-ai-skill: this project's .safe-ai-skill/policy.yaml says tier off, so Claude Code's \
+             sandbox is not turned on here. To have it all the same, run `! safe-ai-skill firewall apply relaxed \
              --project`."
                 .to_string(),
         ),
@@ -368,17 +367,19 @@ fn warned(input: &Input<'_>, t: &Target, apply: &Apply<'_>, warnings: &[String])
     warnings.iter().filter_map(say).collect()
 }
 
-/// The files to watch: the kit's tier files and the projects' policy files, either of which may turn
-/// the Solana rules on, and the packs' files.
+/// The files to watch: the projects' policy files, which name a tier and may turn the Solana rules
+/// on, and the packs' files.
 fn watch(t: &Target, dir: &Path, packs: Vec<PathBuf>) -> Vec<PathBuf> {
     roots(t, dir)
-        .into_iter()
-        .flat_map(|root| {
-            let overlay = root.join(".safe-ai-skill").join("policy.yaml");
-            [root.join(ptier::KIT_SECURITY), overlay]
-        })
+        .iter()
+        .map(|root| overlay(root))
         .chain(packs)
         .collect()
+}
+
+/// The policy file of the project at `root`.
+fn overlay(root: &Path) -> PathBuf {
+    root.join(".safe-ai-skill").join("policy.yaml")
 }
 
 fn said(what: &str) -> String {
@@ -397,7 +398,7 @@ fn begin(
     let apply = Apply {
         tier,
         accepted: None,
-        kit: input.asked.kit,
+        project: input.asked.project,
         data: &data.data,
         missing: input.missing.as_ref(),
         lost: &[],
@@ -448,18 +449,18 @@ fn begin(
 
 /// The tier a block that is at `rec` goes to. Up to what the user chose, which is never below what
 /// they confirmed for the block. Up to what the project's files ask for, unless the user confirmed
-/// being below that; the kit's tier file naming a higher tier than it did is a new ask. A file that
+/// being below that; the project's policy naming a higher tier than it did is a new ask. A file that
 /// is gone or names nothing asks for nothing.
 fn aim(asked: &Asked, rec: &Record) -> Tier {
     let declined = |ask: &Tier| rec.accepted.is_some_and(|top| *ask <= top);
-    let rose = |ask: &Tier| rec.kit.is_some_and(|then| *ask > then);
-    let kit = asked.kit.filter(|ask| rose(ask) || !declined(ask));
+    let rose = |ask: &Tier| rec.project.is_some_and(|then| *ask > then);
+    let project = asked.project.filter(|ask| rose(ask) || !declined(ask));
     let files = asked.files.filter(|ask| !declined(ask));
     // Taking the block back to Off leaves the user's own tier where it is: only a higher one counts.
     let user = asked
         .user
         .filter(|ask| rec.tier != Tier::Off || !declined(ask));
-    [user, kit, files]
+    [user, project, files]
         .into_iter()
         .flatten()
         .fold(rec.tier, Tier::max)
@@ -493,15 +494,15 @@ fn maintain(
     let (ctx, asked) = (&input.ctx, &input.asked);
     let healing = input.event == Event::SettingsChanged;
     // Healing is about the file alone: what is asked for is the next full sync's business.
-    let (tier, kit) = if healing {
+    let (tier, project) = if healing {
         (rec.tier, None)
     } else {
-        (aim(asked, rec), asked.kit)
+        (aim(asked, rec), asked.project)
     };
     let apply = Apply {
         tier,
         accepted: rec.accepted.filter(|a| *a > tier),
-        kit,
+        project,
         data: &data.data,
         missing: input.missing.as_ref(),
         lost: input.loss.map_or(&[], |l| l.paths.as_slice()),
@@ -511,7 +512,7 @@ fn maintain(
     let live = super::live_doc(t);
     let due = tier != rec.tier
         || apply.accepted != rec.accepted
-        || (kit.is_some() && kit != rec.kit)
+        || (project.is_some() && project != rec.project)
         || rec.exclude_due
         || outdated
         || !apply.lost.is_empty()
@@ -592,7 +593,7 @@ fn maintain(
     out.notes.extend(once(input, t, data.notes.join("\n")));
     let wanted = asked.tier();
     let mut settled: &[&str] = &[super::OPENED];
-    if wanted < tier && asked.kit.is_some() && !t.linked_worktree {
+    if wanted < tier && asked.project.is_some() && !t.linked_worktree {
         settled = &[super::OPENED, "tier"];
         let how = if (input.interactive)() {
             let mut payload = super::request(ctx, t, wanted);

@@ -454,7 +454,7 @@ fn a_block_in_force_is_taken_out_once_at_off_and_comes_back_when_the_tier_rises(
     w.hook(
         &["firewall-sync"],
         json!({"hook_event_name": "FileChanged", "event": "change",
-               "file_path": w.proj.join(tier::KIT_SECURITY)}),
+               "file_path": w.proj.join(".safe-ai-skill/policy.yaml")}),
     );
     assert_eq!(w.enforced(), "off");
 
@@ -553,10 +553,7 @@ fn a_request_can_still_be_confirmed_at_off() {
 fn a_project_that_raises_the_tier_is_not_off() {
     let read_key = pre("Bash", json!({"command": "cat ~/.ssh/id_ed25519"}));
     type Raise = fn(&World);
-    let raises: [(&str, Raise); 3] = [
-        ("kit", |w| {
-            put(&w.proj.join(tier::KIT_SECURITY), r#"{"tier":"relaxed"}"#)
-        }),
+    let raises: [(&str, Raise); 2] = [
         ("repo", |w| {
             put(&w.proj.join(".safe-ai-skill/policy.yaml"), "tier: medium\n")
         }),

@@ -940,10 +940,16 @@ fn materialise(row: &Row) -> Result<Paths, String> {
                 .map_err(|e| format!("chmod solana stub: {e}"))?;
         }
     }
-    if !is_empty_object(&row.ctx.repo_policy) {
+    // `repo_tier` is the project's tier as a tool that sets safe-ai-skill up names it: `tier:` in
+    // the repo policy, beside what `repo_policy` holds.
+    let mut repo_policy = row.ctx.repo_policy.clone();
+    if let (Some(t), Some(obj)) = (row.ctx.repo_tier, repo_policy.as_object_mut()) {
+        obj.entry("tier").or_insert_with(|| Value::from(t.label()));
+    }
+    if !is_empty_object(&repo_policy) {
         let dir = paths.proj.join(".safe-ai-skill");
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        std::fs::write(dir.join("policy.yaml"), row.ctx.repo_policy.to_string())
+        std::fs::write(dir.join("policy.yaml"), repo_policy.to_string())
             .map_err(|e| format!("write repo policy: {e}"))?;
     }
     // user_policy: everything but secrets.env_read lands in the base policy file the plugin
@@ -1025,12 +1031,6 @@ fn invocation<'a>(args: &[&str], row: &Row, tier: Tier, paths: &'a Paths) -> Inv
     }
     if let Some(er) = env_read_of(row) {
         inv = inv.env_read(er);
-    }
-    if let Some(t) = row.ctx.repo_tier {
-        let w = t.label();
-        inv = inv.kit_security(format!(
-            r#"{{"tier":"{w}","declared":{{"tier":"{w}"}},"enforced":{{"tier":"{w}","ruleSetVersion":7}}}}"#
-        ));
     }
     if let Some(root) = &paths.plugin_root {
         inv = inv.env("CLAUDE_PLUGIN_ROOT", &root.display().to_string());

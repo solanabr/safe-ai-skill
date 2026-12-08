@@ -8,10 +8,12 @@
 //!
 //! Any one source turns the switch on ([`resolve`]); nothing turns it off once one does:
 //!
-//! - a solana-ai-kit project: a `.claude/security.json` at the project root;
 //! - `solana: on` in the project's `.safe-ai-skill/policy.yaml`;
 //! - `solana: on` in the user's `~/.safe-ai-skill/policy.yaml` (`install.sh --solana` writes it);
 //! - `SAFE_AI_SKILL_SOLANA=on` in the hook's environment.
+//!
+//! A tool that sets safe-ai-skill up for a project (solana-ai-kit, say) turns it on by writing
+//! `solana: on` into the project's policy; safe-ai-skill looks for no such tool.
 //!
 //! Key-file protection does not depend on it: a Solana wallet is a secret like an SSH key.
 //!
@@ -40,8 +42,6 @@ const MAX_USER_CONFIG_BYTES: u64 = 256 * 1024;
 /// Where the switch was turned on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
-    /// A solana-ai-kit project: its `.claude/security.json`.
-    Kit,
     /// `solana: on` in the project's `.safe-ai-skill/policy.yaml`.
     Project,
     /// `solana: on` in `~/.safe-ai-skill/policy.yaml`.
@@ -54,7 +54,6 @@ impl Source {
     /// A stable label for `status`.
     pub fn label(self) -> &'static str {
         match self {
-            Source::Kit => "kit .claude/security.json",
             Source::Project => "repo .safe-ai-skill/policy.yaml",
             Source::User => "user ~/.safe-ai-skill/policy.yaml",
             Source::Env => "env SAFE_AI_SKILL_SOLANA",
@@ -99,22 +98,10 @@ pub fn user_on(home: &Path) -> bool {
         .is_some_and(|text| on_in_text(&text))
 }
 
-/// Whether `root` is a solana-ai-kit project: it holds a `.claude/security.json`.
-pub fn kit_project(root: &Path) -> bool {
-    std::fs::symlink_metadata(root.join(super::tier::KIT_SECURITY)).is_ok()
-}
-
-/// Where the switch is turned on, or `None` when it is off: a kit project among `roots`, then
-/// `project` (an overlay that says `solana: on`), then the user's config under `HOME`, then
-/// [`ENV`]. `env` looks up an environment variable.
-pub fn resolve(
-    roots: &[&Path],
-    project: bool,
-    env: &dyn Fn(&str) -> Option<String>,
-) -> Option<Source> {
-    if roots.iter().any(|root| kit_project(root)) {
-        return Some(Source::Kit);
-    }
+/// Where the switch is turned on, or `None` when it is off: `project` (an overlay that says
+/// `solana: on`), then the user's config under `HOME`, then [`ENV`]. `env` looks up an
+/// environment variable.
+pub fn resolve(project: bool, env: &dyn Fn(&str) -> Option<String>) -> Option<Source> {
     if project {
         return Some(Source::Project);
     }
@@ -245,8 +232,8 @@ mod tests {
         let root = temp("default");
         let home = temp("default-home");
         let h = home.to_string_lossy().into_owned();
-        assert_eq!(resolve(&[&root], false, &env_of(&[("HOME", &h)])), None);
-        assert_eq!(resolve(&[&root], false, &env_of(&[])), None);
+        assert_eq!(resolve(false, &env_of(&[("HOME", &h)])), None);
+        assert_eq!(resolve(false, &env_of(&[])), None);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -258,46 +245,48 @@ mod tests {
         let h = home.to_string_lossy().into_owned();
         let env = env_of(&[("HOME", &h)]);
 
-        assert_eq!(resolve(&[&root], true, &env), Some(Source::Project));
+        assert_eq!(resolve(true, &env), Some(Source::Project));
 
         std::fs::create_dir_all(home.join(".safe-ai-skill")).unwrap();
         std::fs::write(home.join(USER_CONFIG), "# mine\nsolana: on\n").unwrap();
-        assert_eq!(resolve(&[&root], false, &env), Some(Source::User));
+        assert_eq!(resolve(false, &env), Some(Source::User));
         std::fs::write(home.join(USER_CONFIG), "solana: off\n").unwrap();
-        assert_eq!(resolve(&[&root], false, &env), None);
+        assert_eq!(resolve(false, &env), None);
 
         for word in ["on", "1", "true", "yes"] {
             let env = env_of(&[("HOME", &h), (ENV, word)]);
-            assert_eq!(resolve(&[&root], false, &env), Some(Source::Env), "{word}");
+            assert_eq!(resolve(false, &env), Some(Source::Env), "{word}");
         }
         for word in ["off", "0", "", "later"] {
             let env = env_of(&[("HOME", &h), (ENV, word)]);
-            assert_eq!(resolve(&[&root], false, &env), None, "{word}");
+            assert_eq!(resolve(false, &env), None, "{word}");
         }
 
-        let other = temp("sources-other");
-        std::fs::create_dir_all(other.join(".claude")).unwrap();
-        std::fs::write(other.join(".claude/security.json"), "{}").unwrap();
-        assert_eq!(resolve(&[&root, &other], false, &env), Some(Source::Kit));
-        for dir in [root, home, other] {
+        for dir in [root, home] {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
 
     #[test]
     fn nothing_turns_it_off_once_on() {
-        let root = temp("off");
         let home = temp("off-home");
-        std::fs::create_dir_all(root.join(".claude")).unwrap();
-        std::fs::write(root.join(".claude/security.json"), r#"{"tier":"relaxed"}"#).unwrap();
         std::fs::create_dir_all(home.join(".safe-ai-skill")).unwrap();
         std::fs::write(home.join(USER_CONFIG), "solana: off\n").unwrap();
         let h = home.to_string_lossy().into_owned();
         let env = env_of(&[("HOME", &h), (ENV, "off")]);
-        assert_eq!(resolve(&[&root], false, &env), Some(Source::Kit));
-        for dir in [root, home] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
+        assert_eq!(resolve(true, &env), Some(Source::Project));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_kit_tier_file_alone_turns_nothing_on() {
+        let root = temp("kitfile");
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::write(root.join(".claude/security.json"), r#"{"tier":"high"}"#).unwrap();
+        let (r, empty) = (root.to_string_lossy().into_owned(), String::new());
+        let env = env_of(&[("HOME", &empty), ("CLAUDE_PROJECT_DIR", &r)]);
+        assert_eq!(resolve(false, &env), None);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

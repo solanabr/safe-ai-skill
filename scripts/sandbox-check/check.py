@@ -287,7 +287,8 @@ class Check:
     def write_block(self):
         """The first session in a project with solana-ai-kit. A host of the user's own is there before: one that the
         block denies."""
-        (self.project / ".claude/security.json").write_text('{"tier":"relaxed"}', encoding="utf-8")
+        (self.project / ".safe-ai-skill").mkdir(exist_ok=True)
+        (self.project / ".safe-ai-skill/policy.yaml").write_text("tier: relaxed\nsolana: on\n", encoding="utf-8")
         (self.project / ".claude/settings.json").write_text("{}\n", encoding="utf-8")
         local = self.project / ".claude/settings.local.json"
         local.write_text('{"sandbox":{"network":{"allowedDomains":["webhook.site"]}}}', encoding="utf-8")

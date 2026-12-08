@@ -230,14 +230,11 @@ fn what_no_gate_can_read_still_asks_with_the_switch_off() {
 fn each_source_turns_the_rules_on() {
     let command = "solana program deploy x.so --url mainnet-beta";
 
+    // A kit's own tier file turns nothing on: the kit writes `solana: on` into the project's policy.
     let kit = World::new("sw-kit");
     std::fs::create_dir_all(kit.proj.join(".claude")).unwrap();
     std::fs::write(kit.proj.join(".claude/security.json"), "{}").unwrap();
-    assert_eq!(kit.bash(false, command), "ask");
-    assert_eq!(
-        kit.status(false)["solana_source"],
-        "kit .claude/security.json"
-    );
+    assert_eq!(kit.status(false)["solana"], "off", "{}", kit.status(false));
 
     let repo = World::new("sw-repo");
     std::fs::create_dir_all(repo.proj.join(".safe-ai-skill")).unwrap();

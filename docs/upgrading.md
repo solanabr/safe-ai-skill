@@ -1,5 +1,6 @@
 # Upgrading
 
+- [From 1.3.7 to 1.3.8](#from-137-to-138)
 - [From 1.3.6 to 1.3.7](#from-136-to-137)
 - [From 1.3.5 to 1.3.6](#from-135-to-136)
 - [From 1.3.4 to 1.3.5](#from-134-to-135)
@@ -13,6 +14,14 @@
 - [Moving from `safe-ai-skill@stbr`](#moving-from-safe-ai-skillstbr)
 
 The complete list of changes is in the [CHANGELOG](../CHANGELOG.md).
+
+## From 1.3.7 to 1.3.8
+
+safe-ai-skill reads no solana-ai-kit file: a project's tier and the Solana rules come from its own settings only.
+
+1. **In a solana-ai-kit project, update the kit.** The kit's `.claude/security.json` no longer raises the tier, sets the sandbox block's tier or turns the Solana rules on. The kit release that pins 1.3.8 writes `tier:` and `solana: on` into the project's `.safe-ai-skill/policy.yaml`, and its `/update` moves the project's tier there. With an older kit, add the two lines yourself (`solana: on`, and `tier: medium` or `high` if the kit's tier is one of those). Until then the hooks act at your own tier (Relaxed unless you chose another), with the Solana rules off unless something else turns them on; key files stay protected either way.
+2. **A lower `tier:` in a project's policy asks to lower the sandbox block,** as a lower kit tier did: the next session start or prompt shows the code. A raised one, and `solana: on`, reach the block in the running session.
+3. **Writes to `.claude/security.json` are ordinary writes** for the tamper gate, and the block at High no longer denies its edits (the next session start updates the block).
 
 ## From 1.3.6 to 1.3.7
 

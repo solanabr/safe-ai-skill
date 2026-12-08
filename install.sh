@@ -20,7 +20,8 @@
 #
 # --solana turns on the Solana rules (mainnet asks, spend caps, grants, the Solana CLI and
 # Anchor handling) for every project: it writes `solana: on` into ~/.safe-ai-skill/policy.yaml.
-# They are off by default; a solana-ai-kit project turns them on by itself.
+# They are off by default; a solana-ai-kit install turns them on for its project, with
+# `solana: on` in the project's .safe-ai-skill/policy.yaml.
 #
 # This mirrors the npm postinstall path (npm/scripts/postinstall.js). It is the
 # checksum-verified alternative to `curl <url> | bash`: it FAILS LOUDLY and

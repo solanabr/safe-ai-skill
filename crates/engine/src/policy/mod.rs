@@ -517,11 +517,7 @@ pub fn load_runtime(
     // The Solana switch, for the session's project and for where the call stands: either may
     // only turn it on.
     let own_solana = own_overlay != overlay && project_overlay_solana(&own_overlay);
-    resolution.solana = solana::resolve(
-        &[root.as_path(), here.as_path()],
-        policy.repo_solana || own_solana,
-        env,
-    );
+    resolution.solana = solana::resolve(policy.repo_solana || own_solana, env);
     policy.runtime = TierContext {
         solana: resolution.solana.is_some(),
         tier: resolution.tier,
@@ -592,6 +588,16 @@ pub(crate) fn overlay_loosened(before: &str, after: &str) -> Vec<&'static str> {
     }
     let base = plugin_default_src().unwrap_or_else(|| DEFAULT_POLICY_YAML.to_string());
     ratchet::loosened(&base, before, if loaded(after) { after } else { "" })
+}
+
+/// The highest tier the overlay in `dir` alone names (`tier:`, or the legacy `active_profile`);
+/// `None` when it names none, or there is no usable overlay.
+pub(crate) fn overlay_tier(dir: &Path) -> Option<Tier> {
+    project_overlay_tier_inputs(dir)
+        .0
+        .iter()
+        .filter_map(|hint| hint.tier)
+        .max()
 }
 
 /// Whether the overlay in `dir` says `solana: on`.

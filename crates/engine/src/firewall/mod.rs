@@ -7,13 +7,13 @@
 //! of overriding"): the generic rules per tier ([`rules`]) and the domain carve-outs ([`domain`]).
 //!
 //! Who writes it: the user, with `safe-ai-skill firewall apply`; and the hooks ([`sync`]), which
-//! turn it on in kit projects (elsewhere only once the user agreed), follow the project's tier
-//! and put missing entries back. [`guard`] keeps agents from weakening it in between. Claude
-//! Code watches its settings files, so a change reaches the running session ([`EFFECT`]).
+//! turn it on, follow the project's tier and put missing entries back. [`guard`] keeps agents from
+//! weakening it in between. Claude Code watches its settings files, so a change reaches the running
+//! session ([`EFFECT`]).
 //!
 //! Rules this writer keeps:
 //! - It never writes `sandbox.enabled: false`, and only ever adds deny rules and sandbox
-//!   restrictions (plus the kit's shippability carve-outs that a sandbox needs to be usable).
+//!   restrictions (plus the carve-outs a sandbox needs to be usable).
 //! - It owns only what it recorded writing ([`merge`]); every user-authored rule and key is
 //!   left as it is, in its place.
 //! - Raising applies at once; lowering below the tier last applied (or the user tier, when a
@@ -366,7 +366,7 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
             Prior::Applied(r) => r.accepted.filter(|a| *a > tier),
             _ => None,
         },
-        kit: asked.kit,
+        project: asked.project,
         data: &data,
         missing: missing.as_ref(),
         lost: &[],
@@ -380,9 +380,9 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
     }
 }
 
-/// Whether a file turns the Solana switch on for the block of `t`: a kit project, or `solana: on` in
-/// a project's policy file, in the checkout `ctx.cwd` is in or in the one that holds the settings
-/// file; or `solana: on` in the config under `ctx.home`, the account's own home. The command's
+/// Whether a file turns the Solana switch on for the block of `t`: `solana: on` in a project's policy
+/// file, in the checkout `ctx.cwd` is in or in the one that holds the settings file, or in the config
+/// under `ctx.home`, the account's own home. The command's
 /// environment (`SAFE_AI_SKILL_SOLANA`, `HOME`, `CLAUDE_PROJECT_DIR`) is set by whoever runs it, for
 /// that command alone, so it counts for nothing here.
 fn switch_on_file(ctx: &Ctx<'_>, t: &Target) -> bool {
@@ -393,7 +393,7 @@ fn switch_on_file(ctx: &Ctx<'_>, t: &Target) -> bool {
         .any(|dir| crate::policy::project_overlay_solana(dir));
     let home = ctx.home.map(|home| home.to_string_lossy().into_owned());
     let env = |key: &str| home.clone().filter(|_| key == "HOME");
-    crate::policy::solana::resolve(&[&here, &t.dir], project, &env).is_some()
+    crate::policy::solana::resolve(project, &env).is_some()
 }
 
 /// The exceptions the Solana switch adds to the block at `tier` for `t`: the entries of the lists
@@ -520,12 +520,12 @@ pub fn apply_confirmed(
         // What the project's files ask for now, or had raised the block to. Off leaves the user's own
         // tier where it is, and that doesn't bring the block back either.
         accepted: asked
-            .kit
+            .project
             .max(asked.files)
             .max(prior.floor())
             .max(asked.user.filter(|_| tier == Tier::Off))
             .filter(|a| *a > tier),
-        kit: asked.kit,
+        project: asked.project,
         data: &domain_of(&t, solana).data,
         missing: None,
         lost: &[],
@@ -583,7 +583,7 @@ pub fn take_back(dir: &DataDir, cwd: &Path, home: Option<&Path>, now: u64) -> Op
         let apply = Apply {
             tier: Tier::Off,
             accepted: None,
-            kit: Asked::read(dir, cwd, &t).kit,
+            project: Asked::read(dir, cwd, &t).project,
             data: &domain_of(&t, false).data,
             missing: None,
             lost: &[],
@@ -657,8 +657,8 @@ struct Apply<'a> {
     tier: Tier,
     /// For [`Record::accepted`].
     accepted: Option<Tier>,
-    /// For [`Record::kit`], when the kit's file names a tier now.
-    kit: Option<Tier>,
+    /// For [`Record::project`], when the project's policy names a tier now.
+    project: Option<Tier>,
     data: &'a SandboxData,
     /// What the machine lacks for the sandbox to work.
     missing: Option<&'a Missing>,
@@ -973,7 +973,7 @@ fn write(
                 sha256: fingerprint(apply.tier, &preview.block),
                 applied_at: now,
                 accepted: apply.accepted,
-                kit: apply.kit.or(before.kit),
+                project: apply.project.or(before.project),
                 ..Record::empty(t)
             };
             // From the first moment the block is in it.
@@ -1264,9 +1264,9 @@ pub fn check(ctx: &Ctx<'_>) -> Report {
         Some(r) => {
             // A lower tier the user confirmed is no drift, nor is a worktree asking for less
             // than the block it shares with the main checkout, nor a higher block where nobody asks
-            // for a tier (a branch without the kit's file): that changes nothing.
+            // for a tier (a branch whose policy names none): that changes nothing.
             let asked = Asked::read(ctx.dir, ctx.cwd, &t);
-            let nobody = asked.user.is_none() && asked.kit.is_none() && asked.files.is_none();
+            let nobody = asked.user.is_none() && asked.project.is_none() && asked.files.is_none();
             let settled = r.keeps_below(ctx.effective)
                 || ((t.linked_worktree || nobody) && r.tier > ctx.effective);
             if r.tier != ctx.effective && !settled {

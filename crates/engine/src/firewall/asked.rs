@@ -9,8 +9,8 @@ use std::path::Path;
 
 use super::target::Target;
 use crate::datadir::DataDir;
-use crate::policy::tier::{self as ptier, KitDeclared, Tier, TierSource};
-use crate::policy::{overlay_dir, Policy};
+use crate::policy::tier::{self as ptier, Tier, TierSource};
+use crate::policy::{overlay_dir, overlay_tier, Policy};
 use crate::tierstate;
 
 /// What asks for a tier in a project.
@@ -18,12 +18,12 @@ use crate::tierstate;
 pub struct Asked {
     /// The user's own choice (`safe-ai-skill tier`), for the project or for all.
     pub user: Option<Tier>,
-    /// Whether this is a kit project: the kit's tier file is there.
-    pub in_kit: bool,
-    /// The tier that file names.
-    pub kit: Option<Tier>,
-    /// What other files ask for: the project's `policy.yaml`, and in a linked worktree its own tier
-    /// file, beside the main checkout's that `kit` is then.
+    /// The tier the project's policy names (`tier:` in its `.safe-ai-skill/policy.yaml`): the one
+    /// in the directory that holds the settings file, else the checkout's. A tool that sets
+    /// safe-ai-skill up for a project (solana-ai-kit, say) writes it there.
+    pub project: Option<Tier>,
+    /// What other files ask for: the `policy.yaml` the session's hooks use, and in a linked
+    /// worktree its own, beside the main checkout's that `project` is then.
     pub files: Option<Tier>,
     /// What applies when nobody asks.
     pub default: Tier,
@@ -40,24 +40,22 @@ impl Asked {
                 matches!(source, TierSource::UserGlobal | TierSource::UserProject)
             })
             .map(|(tier, _)| tier);
+        // Where the main checkout has no files (a bare repository), a worktree speaks for the
+        // project.
         let own = || {
-            ptier::kit_declared(&t.checkout)
-                .or_else(|| ptier::kit_declared(&std::fs::canonicalize(start).ok()?))
+            overlay_tier(&t.checkout).or_else(|| overlay_tier(&std::fs::canonicalize(start).ok()?))
         };
-        let tier_of = |kit: Option<KitDeclared>| kit.and_then(|k| k.tier);
-        let (kit, mut files) = if t.linked_worktree {
-            (ptier::kit_declared(&t.dir), tier_of(own()))
+        let (project, mut files) = if t.linked_worktree {
+            (overlay_tier(&t.dir), own())
         } else {
-            (ptier::kit_declared(&t.dir).or_else(own), None)
+            (overlay_tier(&t.dir).or_else(own), None)
         };
         for hint in &policy.repo_tier_hints {
             files = files.max(hint.tier);
         }
         Asked {
             user,
-            // Where the main checkout has no files, a worktree speaks for the project.
-            in_kit: kit.is_some() || (t.bare && own().is_some()),
-            kit: tier_of(kit),
+            project,
             files,
             default: policy.base_tier,
         }
@@ -66,7 +64,7 @@ impl Asked {
     /// The tier the block should have: the highest asked for. The default is a floor under the
     /// project's files, except where all they say is off.
     pub fn tier(&self) -> Tier {
-        match (self.user, self.user.max(self.kit).max(self.files)) {
+        match (self.user, self.user.max(self.project).max(self.files)) {
             (_, None) => self.default,
             (None, Some(tier)) if tier != Tier::Off => tier.max(self.default),
             (_, Some(tier)) => tier,
@@ -77,8 +75,8 @@ impl Asked {
     pub(super) fn by(&self, tier: Tier) -> &'static str {
         if self.user == Some(tier) {
             "your own tier"
-        } else if self.kit == Some(tier) {
-            "the tier the kit's `security.json` names"
+        } else if self.project == Some(tier) {
+            "the tier the project's `.safe-ai-skill/policy.yaml` names"
         } else {
             "the tier this checkout's files ask for"
         }
@@ -91,10 +89,10 @@ mod tests {
 
     #[test]
     fn the_highest_ask_counts_and_off_only_when_nobody_wants_more() {
-        let ask = |user, kit, files| {
+        let ask = |user, project, files| {
             Asked {
                 user,
-                kit,
+                project,
                 files,
                 ..Asked::default()
             }
