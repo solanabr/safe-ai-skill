@@ -594,8 +594,13 @@ const BASH_QUIET: &[&str] = &[
 fn command_form_and_path_readers_deny_at_every_tier() {
     let w = World::new("cp-bash");
     for tier in tiers() {
-        let want = unless_off(tier, "deny");
         for cmd in BASH_DENIED {
+            // A bracket glob in the home could spell `~/.safe-ai-skill`, safe-ai-skill's own
+            // folder, which it still guards at Off.
+            let want = match *cmd {
+                "cat ~/.[n]etrc" => "deny",
+                _ => unless_off(tier, "deny"),
+            };
             assert_eq!(w.bash(tier, cmd), want, "{tier:?} {cmd}");
         }
     }
@@ -655,9 +660,21 @@ fn grep_rooted_at_home_gets_every_credential_glob_and_no_decision() {
     for tier in tiers() {
         for path in ["~", "~/", "~/.config", "~/Library"] {
             let run = grep(&w, tier, json!({ "pattern": "token", "path": path }));
-            // Off turns the hooks off: no decision and no glob either.
+            // Off turns the hooks off: no decision, and no glob but the one that keeps
+            // safe-ai-skill's state key out of a search that reaches its data dir (the home's
+            // `.claude/plugins/data`).
             if tier == Tier::Off {
-                assert_eq!(run.stdout, "", "{path}");
+                let reaches_data = matches!(path, "~" | "~/");
+                match reaches_data {
+                    true => {
+                        let glob = run.json()["hookSpecificOutput"]["updatedInput"]["glob"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        assert_eq!(glob, format!("!{{{}}}", ci("**/safe-ai-skill-*/key")));
+                    }
+                    false => assert_eq!(run.stdout, "", "{path}"),
+                }
                 continue;
             }
             let v = run.json();

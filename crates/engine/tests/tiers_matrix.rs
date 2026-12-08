@@ -435,10 +435,11 @@ fn f1_grep_of_home_excludes_and_grep_of_a_store_denies() {
         DENY4,
     );
     let input = json!({ "pattern": "x", "path": "~" });
+    // At Off the search still leaves safe-ai-skill's state key out, and only that.
     check(
         "Grep ~",
         w.x4("Grep", &input),
-        ["", "update", "update", "update"],
+        ["update", "update", "update", "update"],
     );
     // The exclusion glob names every credential class (case-folded letter classes undone), at
     // the lowest tier the hooks act at.
@@ -1149,11 +1150,13 @@ fn no_search_returns_the_state_key() {
     let _ = w.x4("Bash", &bash("ls"));
     assert!(w.data.join("key").exists());
     let data = w.data.path().to_str().unwrap();
+    // safe-ai-skill guards its own files at every tier, Off included.
+    let own = ["deny"; 4];
     for input in [
         json!({ "pattern": ".", "path": data, "glob": "key" }),
         json!({ "pattern": ".", "path": data }),
     ] {
-        check(&format!("Grep {input}"), w.x4("Grep", &input), DENY4);
+        check(&format!("Grep {input}"), w.x4("Grep", &input), own);
     }
     check(
         "grep -r data dir",
@@ -1161,7 +1164,7 @@ fn no_search_returns_the_state_key() {
             "Bash",
             &bash(&format!("grep -r . {}", common::sh_path(w.data.path()))),
         ),
-        DENY4,
+        own,
     );
     // Above the data dir: the search proceeds with the key excluded.
     let parent = w.data.path().parent().unwrap().to_str().unwrap();

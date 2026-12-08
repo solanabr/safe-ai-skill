@@ -21,6 +21,7 @@ pub mod keyfiles;
 pub mod kill;
 pub mod mcp;
 pub mod mcpexec;
+pub mod ownfiles;
 pub mod permreq;
 pub mod publish;
 pub mod read;

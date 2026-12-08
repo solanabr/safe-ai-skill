@@ -26,7 +26,7 @@ use safe_ai_skill::gate::Verdict;
 use safe_ai_skill::gate::{GateMeta, Scope};
 use safe_ai_skill::gates::shellcmd::{self, strictest};
 use safe_ai_skill::gates::{
-    configchange, envwrite, exfil, mcpexec, read, secretpath, tamper, wallet,
+    configchange, envwrite, exfil, mcpexec, ownfiles, read, secretpath, tamper, wallet,
 };
 use safe_ai_skill::io::{self, Decision, HookInput, Unreadable};
 use safe_ai_skill::policy::tier::{self, EnvRead, Tier};
@@ -169,15 +169,17 @@ type Handler = fn(&[String]) -> ExitCode;
 /// tier Off.
 const SUBCOMMANDS: &[(&str, Handler)] = &[
     ("gate-bash", |_| hook(cmd_gate_bash, quiet)),
-    ("gate-bash-secrets", |_| hook(cmd_gate_bash_secrets, quiet)),
-    ("gate-read", |_| hook(cmd_gate_read, quiet)),
+    ("gate-bash-secrets", |_| {
+        hook(cmd_gate_bash_secrets, own_files)
+    }),
+    ("gate-read", |_| hook(cmd_gate_read, own_files)),
     ("gate-mcp", |_| hook(cmd_gate_mcp, quiet)),
     ("gate-webfetch", |_| hook(cmd_gate_webfetch, quiet)),
     ("gate-config", |_| hook(cmd_gate_config, quiet)),
     ("firewall-sync", |_| hook(cmd_firewall_sync, quiet)),
     ("gate-permission", |_| hook(cmd_gate_permission, quiet)),
     ("session-end", |_| cmd_session_end()),
-    ("gate-tamper", |_| hook(cmd_gate_tamper, quiet)),
+    ("gate-tamper", |_| hook(cmd_gate_tamper, own_files)),
     ("gate-skill", |_| hook(cmd_gate_skill, quiet)),
     ("gate-prompt-expansion", |_| {
         hook(cmd_gate_prompt_expansion, quiet)
@@ -458,17 +460,20 @@ fn payload_bytes() -> &'static [u8] {
 
 /// Where a hook runs at tier Off ([`off_here`]).
 struct Off {
+    raw: Vec<u8>,
     input: HookInput,
     cwd: PathBuf,
     dir: DataDir,
+    policy: Policy,
     resolution: tier::Resolution,
 }
 
 /// Run a hook's `handler`, unless the effective tier where it runs is Off: then `at_off` runs in
 /// its place. Off is `SAFE_AI_SKILL_DISABLE=1` for the hooks: no gate has an opinion, nothing is
-/// redacted, blocked or written into the settings. What stays is the user's own channel: the
-/// confirmation codes and `safe-ai-skill confirm` ([`prompt_guard`], [`pending_notice`]), and
-/// SessionStart's line that says so ([`off_session`]).
+/// redacted, blocked or written into the settings, with one exception: safe-ai-skill still guards
+/// its own files ([`own_files`]). What else stays is the user's own channel: the confirmation
+/// codes and `safe-ai-skill confirm` ([`prompt_guard`], [`pending_notice`]), and SessionStart's
+/// line that says so ([`off_session`]).
 fn hook(handler: impl FnOnce() -> ExitCode, at_off: impl FnOnce(&Off) -> ExitCode) -> ExitCode {
     match off_here() {
         Some(off) => at_off(&off),
@@ -481,6 +486,40 @@ fn quiet(_: &Off) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// What `gate-bash-secrets`, `gate-read` and `gate-tamper` do at tier Off: guard safe-ai-skill's own
+/// files and nothing else ([`ownfiles`]), a hard guard no grant relaxes. Every other call gets
+/// nothing, as from [`quiet`].
+fn own_files(off: &Off) -> ExitCode {
+    let Off {
+        raw,
+        input,
+        cwd,
+        dir,
+        policy,
+        ..
+    } = off;
+    let tool = input.tool_name.as_deref().unwrap_or("");
+    let tool_input = input.tool_input.as_ref();
+    let decision = match tool {
+        "Bash" => ownfiles::bash(input.bash_command().unwrap_or(""), cwd),
+        "Read" | "Grep" | "Glob" => match ownfiles::read(tool, tool_input, cwd) {
+            read::ReadVerdict::Decide(decision) => decision,
+            read::ReadVerdict::Rewrite(updated) => {
+                match emit_rewrite(updated, policy, dir, input, raw) {
+                    Some(decision) => decision,
+                    None => return ExitCode::SUCCESS,
+                }
+            }
+        },
+        _ => ownfiles::write(tool, tool_input, cwd),
+    };
+    if matches!(decision, Decision::Defer) {
+        return ExitCode::SUCCESS;
+    }
+    let meta = GateMeta::new(Scope::Other, true);
+    finish_pretooluse(decision, &meta, policy, dir, input, raw)
+}
+
 /// The hook's payload and where it runs, when the effective tier there is Off (a payload that
 /// can't be read is judged where the hook process runs). The tier is resolved as every gate
 /// resolves it ([`load_runtime`]): for the session's project, raised by the kit, repo and env
@@ -488,26 +527,29 @@ fn quiet(_: &Off) -> ExitCode {
 /// (the base is never below relaxed, and every other source only raises), so without one nothing
 /// more is read.
 fn off_here() -> Option<Off> {
-    let input = read_input().1.unwrap_or_default();
+    let (raw, parsed) = read_input();
+    let input = parsed.unwrap_or_default();
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
-    let resolution = off_at(&cwd, &dir)?;
+    let (policy, resolution) = off_at(&cwd, &dir)?;
     Some(Off {
+        raw,
         input,
         cwd,
         dir,
+        policy,
         resolution,
     })
 }
 
-/// The tier's resolution for a call in `cwd` when it is Off ([`off_here`]).
-fn off_at(cwd: &Path, dir: &DataDir) -> Option<tier::Resolution> {
+/// The policy and the tier's resolution for a call in `cwd` when the tier is Off ([`off_here`]).
+fn off_at(cwd: &Path, dir: &DataDir) -> Option<(Policy, tier::Resolution)> {
     let user = tierstate::user_choice(dir, &tier::session_root(cwd)).tier;
     if !matches!(user, Some((Tier::Off, _))) {
         return None;
     }
-    let (_, resolution) = load_runtime(cwd, dir);
-    (resolution.tier == Tier::Off).then_some(resolution)
+    let (policy, resolution) = load_runtime(cwd, dir);
+    (resolution.tier == Tier::Off).then_some((policy, resolution))
 }
 
 /// SessionStart at tier Off ([`hook`]): one line saying that safe-ai-skill is off, and the
@@ -520,6 +562,7 @@ fn off_session(off: &Off) -> ExitCode {
         cwd,
         dir,
         resolution,
+        ..
     } = off;
     let now = now_secs();
     let is_main = input.agent_id.is_none();
@@ -1159,25 +1202,43 @@ fn cmd_gate_read() -> ExitCode {
     let verdict = read::decide_tool(tool, input.tool_input.as_ref(), &cwd, &effective);
     let decision = match verdict {
         read::ReadVerdict::Decide(decision) => decision,
-        read::ReadVerdict::Rewrite(updated) => match adapt_opencode::grep_rewrite(updated) {
-            adapt_opencode::Rewrite::Args(updated) => {
-                write_audit(
-                    &effective,
-                    &dir.path,
-                    &input,
-                    &raw,
-                    "secret_read_rewrite",
-                    &Decision::Defer,
-                );
-                let _ = io::emit_updated_input(updated);
-                return ExitCode::SUCCESS;
+        read::ReadVerdict::Rewrite(updated) => {
+            match emit_rewrite(updated, &effective, &dir, &input, &raw) {
+                Some(decision) => decision,
+                None => return ExitCode::SUCCESS,
             }
-            adapt_opencode::Rewrite::Keep => Decision::Defer,
-            adapt_opencode::Rewrite::Deny(reason) => Decision::Deny { reason },
-        },
+        }
     };
     let meta = GateMeta::new(Scope::SecretRead, true);
     finish_pretooluse(decision, &meta, &effective, &dir, &input, &raw)
+}
+
+/// Emit a Grep that `gate-read` rewrote (as opencode takes it): `None` once it is emitted, else the
+/// decision it becomes there ([`adapt_opencode::grep_rewrite`]).
+fn emit_rewrite(
+    updated: serde_json::Value,
+    effective: &Policy,
+    dir: &DataDir,
+    input: &HookInput,
+    raw: &[u8],
+) -> Option<Decision> {
+    match adapt_opencode::grep_rewrite(updated) {
+        adapt_opencode::Rewrite::Args(updated) => {
+            let classification = "secret_read_rewrite";
+            write_audit(
+                effective,
+                &dir.path,
+                input,
+                raw,
+                classification,
+                &Decision::Defer,
+            );
+            let _ = io::emit_updated_input(updated);
+            None
+        }
+        adapt_opencode::Rewrite::Keep => Some(Decision::Defer),
+        adapt_opencode::Rewrite::Deny(reason) => Some(Decision::Deny { reason }),
+    }
 }
 
 fn cmd_gate_mcp() -> ExitCode {

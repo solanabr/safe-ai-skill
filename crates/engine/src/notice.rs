@@ -67,7 +67,7 @@ pub fn tier_line(resolution: &Resolution, ctx: &TierContext) -> String {
 }
 
 /// The SessionStart line at tier Off, the only thing a session start says there: safe-ai-skill is
-/// off, and how to turn it back on.
+/// off but for guarding its own files, and how to turn it back on.
 pub fn off_line(resolution: &Resolution) -> String {
     let project = if resolution.source == TierSource::UserProject {
         " --project"
@@ -76,8 +76,8 @@ pub fn off_line(resolution: &Resolution) -> String {
     };
     format!(
         "safe-ai-skill is off here: tier off ({}). No hook checks, asks about, blocks or redacts \
-         anything, and safe-ai-skill does not keep up its sandbox block. `safe-ai-skill tier \
-         relaxed{project}` turns it back on.",
+         anything, but safe-ai-skill still guards its own files, and it does not keep up its \
+         sandbox block. `safe-ai-skill tier relaxed{project}` turns it back on.",
         resolution.source.label()
     )
 }

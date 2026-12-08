@@ -1472,6 +1472,55 @@ fn is_plain_value(word: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
+thread_local! {
+    /// Set while [`own_files_bash`] judges a line: only safe-ai-skill's own folders count
+    /// ([`Surface::is_own`]), and nothing else [`decide_line_writes`] looks at.
+    static OWN_ONLY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether only safe-ai-skill's own files are being judged ([`OWN_ONLY`]).
+fn own_only() -> bool {
+    OWN_ONLY.with(Cell::get)
+}
+
+/// What safe-ai-skill guards of its own files in a Bash command, and nothing else: the
+/// tripwire's protected state and runs of its binary ([`decide_bash`]), and the folders above
+/// them that a delete, move or `chmod` takes away ([`Surface::is_own`]). What tier Off keeps
+/// (`crate::gates::ownfiles`).
+pub fn own_files_bash(command: &str, cwd: &Path) -> Decision {
+    let protected = Protected::from_env().with_session_cwd(cwd);
+    let tripwire = decide_bash(command, &protected);
+    if !matches!(tripwire, Decision::Defer) {
+        return tripwire;
+    }
+    OWN_ONLY.with(|own| own.set(true));
+    let folders = decide_bash_writes_at(command, cwd, &ConfigHomes::from_env(), Tier::Relaxed);
+    OWN_ONLY.with(|own| own.set(false));
+    folders.map_or(Decision::Defer, Decision::from)
+}
+
+/// [`own_files_bash`] for a write of a file tool, or the files of an `apply_patch` patch: protected
+/// state ([`decide_paths`]) and safe-ai-skill's own folders ([`Surface::is_own`]).
+pub fn own_files_write(targets: &[&str], cwd: &Path) -> Decision {
+    let protected = Protected::from_env().with_session_cwd(cwd);
+    let decision = decide_paths(targets, cwd, &protected);
+    if !matches!(decision, Decision::Defer) {
+        return decision;
+    }
+    let homes = ConfigHomes::from_env();
+    for raw in targets {
+        let path = literal_in(raw, cwd, &homes);
+        let own = path.and_then(|p| surface_of(&p, cwd, &homes).filter(|s| s.is_own()));
+        if let Some(s) = own {
+            let shown: String = raw.chars().take(160).collect();
+            return Decision::Deny {
+                reason: s.reason(&shown, true),
+            };
+        }
+    }
+    Decision::Defer
+}
+
 /// Decide a `Write|Edit|MultiEdit|NotebookEdit` call: deny when the target (`file_path`, or
 /// `notebook_path`) is protected state, either as given or with symlinks resolved.
 pub fn decide_file(tool_input: Option<&Value>, cwd: &Path, protected: &Protected) -> Decision {
@@ -3085,6 +3134,12 @@ enum Surface {
 }
 
 impl Surface {
+    /// Whether it is safe-ai-skill's own: a folder that holds the installed plugin or its data
+    /// dir, or the list of installed plugins while it names safe-ai-skill.
+    fn is_own(self) -> bool {
+        matches!(self, Surface::PluginFolders | Surface::PluginList)
+    }
+
     /// Every tier for the first two, as the kit's static denies; High only for the third. The
     /// plugin's own folders are denied at every tier, so are those that hold them.
     fn applies(self, tier: Tier) -> bool {
@@ -5835,7 +5890,10 @@ fn decide_line_writes(
     let guarded = guarded_paths(cwd, homes);
     let surfaces = surface_paths(cwd, homes);
     let claude_files = || computed::claude_files(&guarded);
-    let mut strictest: Option<Verdict> = exported_switch(command).map(Verdict::Ask);
+    // Judging safe-ai-skill's own folders alone ([`own_files_bash`]), only their surfaces count.
+    let own = own_only();
+    let mut strictest: Option<Verdict> =
+        exported_switch(command).filter(|_| !own).map(Verdict::Ask);
     let mut places = Places {
         known: vec![lexical_path(cwd)],
         here: Some(lexical_path(cwd)),
@@ -5865,7 +5923,8 @@ fn decide_line_writes(
             places.here = None;
             continue;
         }
-        if let Some(reason) = git_config_set(cmd).or_else(|| npm_lifecycle_set(cmd)) {
+        let config_set = || git_config_set(cmd).or_else(|| npm_lifecycle_set(cmd));
+        if let Some(reason) = (!own).then(config_set).flatten() {
             strictest = stricter(strictest, Verdict::Ask(reason));
         }
         let cmd = with_braces_expanded(cmd, &mut budget);
@@ -5936,7 +5995,7 @@ fn decide_line_writes(
         }
         // A path the code assembles (`os.path.join('.claude', 'settings.json')`, `'.claude/' +
         // …`, `homedir()`) is not a quoted string of its own.
-        if computed::builds_claude_path(&program, &code, &places, &claude_files(), homes) {
+        if !own && computed::builds_claude_path(&program, &code, &places, &claude_files(), homes) {
             strictest = stricter(
                 strictest,
                 Verdict::Ask(
@@ -5974,7 +6033,7 @@ fn decide_line_writes(
                 && computed::may_name(&t.raw, &places, &files, homes)
         })
     });
-    if computed {
+    if computed && !own {
         strictest = stricter(
             strictest,
             Verdict::Ask(
@@ -6041,14 +6100,16 @@ fn decide_line_writes(
     }
     touches.retain(|touch| !touch.paths.is_empty());
     for touch in &touches {
-        if let Some(v) = rc_line_write(touch, command, cwd, homes, tier) {
+        let rc = || rc_line_write(touch, command, cwd, homes, tier);
+        if let Some(v) = (!own).then(rc).flatten() {
             if matches!(v, Verdict::Deny(_)) {
                 return Some(v);
             }
             strictest = stricter(strictest, v);
             continue;
         }
-        for s in surface_targets(touch, &surfaces, cwd, homes) {
+        let targets = surface_targets(touch, &surfaces, cwd, homes);
+        for s in targets.into_iter().filter(|s| !own || s.is_own()) {
             if let Some(v) = surface_verdict(s, touch, tier) {
                 if matches!(v, Verdict::Deny(_)) {
                     return Some(v);
@@ -6056,6 +6117,9 @@ fn decide_line_writes(
                 strictest = stricter(strictest, v);
             }
         }
+    }
+    if own {
+        return strictest;
     }
     let outside = parsed
         .commands

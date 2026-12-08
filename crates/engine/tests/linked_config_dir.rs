@@ -110,15 +110,21 @@ fn the_directory_a_linked_claude_dir_leads_to_is_protected_at_every_tier() {
             w.real(".credentials.json"),
             w.real("plugins/data/safe-ai-skill-x/key"),
         ] {
+            // safe-ai-skill's state key is its own file, which the file tools may not read even at
+            // Off; the other hooks are off there.
+            let tools = match path.ends_with("/key") {
+                true => "deny",
+                false => deny,
+            };
             let read = w.pre(tier, "gate-read", "Read", json!({ "file_path": path }));
-            assert_eq!(decision_label(&read), deny, "{tier:?} Read {path}");
+            assert_eq!(decision_label(&read), tools, "{tier:?} Read {path}");
             let grep = w.pre(
                 tier,
                 "gate-read",
                 "Grep",
                 json!({"pattern": "x", "path": path}),
             );
-            assert_eq!(decision_label(&grep), deny, "{tier:?} Grep {path}");
+            assert_eq!(decision_label(&grep), tools, "{tier:?} Grep {path}");
             let mcp = w.pre(
                 tier,
                 "gate-mcp",

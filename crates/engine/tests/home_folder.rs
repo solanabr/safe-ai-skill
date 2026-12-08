@@ -102,6 +102,12 @@ fn ordinary_work_in_the_home_folder_has_no_opinion() {
 fn what_the_home_folder_holds_stays_closed() {
     let w = world();
     let mut wrong = Vec::new();
+    // These reach safe-ai-skill's own files too, which Off still guards.
+    let own = [
+        "rm -rf ~/.*",
+        "ls -d ~/.* | xargs rm -rf",
+        "for f in ~/.s*; do rm -rf \"$f\"; done",
+    ];
     for command in [
         "rm -rf ~/.*",
         "ls -d ~/.* | xargs rm -rf",
@@ -154,8 +160,12 @@ fn what_the_home_folder_holds_stays_closed() {
     ] {
         for tier in tiers() {
             let got = w.verdict(tier, command);
-            // Off turns the hooks off.
-            let want = if tier == Tier::Off { "" } else { "deny" };
+            // Off turns the other hooks off.
+            let want = if tier == Tier::Off && !own.contains(&command) {
+                ""
+            } else {
+                "deny"
+            };
             if got != want {
                 wrong.push(format!("{tier:?} {got:?}: {command}"));
             }

@@ -1,9 +1,10 @@
 //! Tiers: the strictness the user picked, as an input.
 //!
 //! `off < relaxed < medium < high`; `relaxed` is the default. **Off is `SAFE_AI_SKILL_DISABLE=1`
-//! for the hooks**, in the projects where it applies: the dispatcher answers every hook before
-//! any gate runs (`hook` in `main.rs`), so no gate has an opinion and nothing is redacted,
-//! scanned or written into the settings. Only the user's own confirmed choice selects it; every
+//! for the hooks**, in the projects where it applies, but for one thing: the dispatcher answers
+//! every hook before any gate runs (`hook` in `main.rs`), so no gate has an opinion and nothing
+//! is redacted, scanned or written into the settings, except that safe-ai-skill still guards its
+//! own files ([`crate::gates::ownfiles`]). Only the user's own confirmed choice selects it; every
 //! other source only raises. The old profile names are input aliases (`strict`/`autopilot` →
 //! relaxed, `paranoid` → high).
 //!
@@ -55,8 +56,9 @@ pub const MAX_KIT_SECURITY_BYTES: u64 = 256 * 1024;
 )]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
-    /// The hooks are off: none has an opinion or changes anything. Gates called at Off directly
-    /// (the CLI's checks) judge as before.
+    /// The hooks are off: none has an opinion or changes anything, but safe-ai-skill still guards
+    /// its own files ([`crate::gates::ownfiles`]). Gates called at Off directly (the CLI's checks)
+    /// judge as before.
     Off,
     /// The default.
     #[default]
@@ -674,7 +676,8 @@ pub fn kit_hints_from(text: &str) -> Option<Vec<RawHint>> {
 /// The shipped per-gate table (Off / Relaxed / Medium / High), the single source the README
 /// tier table is checked against (`tests/readme_tier_table.rs`). The exfil host-list tripwire
 /// is deferred (#19) and has no row. Off is the hooks turned off ([`Tier::Off`]): no gate has an
-/// opinion and nothing is redacted, scanned or guarded; the state stays authenticated.
+/// opinion and nothing is redacted or scanned; safe-ai-skill guards only its own files, and the
+/// state stays authenticated.
 pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
     (
         "Key material + home credential stores, path or command-form read",
@@ -821,7 +824,11 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
         ["off", "report", "report", "deny in place"],
     ),
     (
-        "Tamper tripwire, prompt guard",
+        "safe-ai-skill's own files: its state key read, or its data dir or installed plugin written, deleted, moved or locked (Bash: any use of them)",
+        ["deny", "deny", "deny", "deny"],
+    ),
+    (
+        "Tamper tripwire on other files (settings, hooks, config content), prompt guard",
         ["off", "on", "on", "on"],
     ),
     (

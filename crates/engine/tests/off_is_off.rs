@@ -1,6 +1,7 @@
-//! Tier Off is `SAFE_AI_SKILL_DISABLE=1` for the hooks: every hook is quiet there, the session
-//! start says so in one line, the plugin's sandbox block comes out, and the confirmation channel
-//! still works. A project file or the env that raises the tier keeps the hooks acting.
+//! Tier Off is `SAFE_AI_SKILL_DISABLE=1` for the hooks: every hook is quiet there but for
+//! safe-ai-skill guarding its own files, the session start says so in one line, the plugin's
+//! sandbox block comes out, and the confirmation channel still works. A project file or the env
+//! that raises the tier keeps the hooks acting.
 //!
 //! Driven through the binary, as the hooks run it, with the tier stored as the user's choice in a
 //! trusted data dir (`test-hooks`).
@@ -21,13 +22,15 @@ const SEED_PHRASE: &str = "session twin stem shop glass chat dune switch upset s
 const MAINNET_TRANSFER: &str =
     "solana transfer 7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU 1 --url mainnet-beta";
 
-/// A home, a data dir and a project (a git checkout).
+/// A home with the plugin installed in it, a data dir and a project (a git checkout).
 struct World {
     _root: std::rc::Rc<TempDir>,
     base: PathBuf,
     home: PathBuf,
     data: PathBuf,
     proj: PathBuf,
+    /// The installed plugin (`$CLAUDE_PLUGIN_ROOT`).
+    plugin: PathBuf,
 }
 
 impl World {
@@ -40,6 +43,14 @@ impl World {
         }
         std::fs::create_dir_all(proj.join(".git")).unwrap();
         std::fs::write(home.join(".ssh/id_ed25519"), "not a real key\n").unwrap();
+        let plugins = home.join(".claude/plugins");
+        let plugin = plugins.join("cache/stbr/safe-ai-skill/1.3.7");
+        put(&plugin.join("bin/safe-ai-skill"), "#!/bin/sh\n");
+        put(&plugin.join("hooks/hooks.json"), "{}");
+        put(
+            &plugins.join("installed_plugins.json"),
+            r#"{"plugins":{"safe-ai-skill@stbr":[]}}"#,
+        );
         // What the sandbox needs on Linux, and a test machine may not have.
         for program in ["bwrap", "socat"] {
             put(&base.join("bin").join(program), "");
@@ -50,6 +61,7 @@ impl World {
             home,
             data,
             proj,
+            plugin,
         }
     }
 
@@ -63,6 +75,7 @@ impl World {
             home: self.home.clone(),
             data: self.data.clone(),
             proj,
+            plugin: self.plugin.clone(),
         }
     }
 
@@ -99,6 +112,7 @@ impl World {
             )
             .env("PWD", &self.proj.to_string_lossy())
             .env("CLAUDE_PROJECT_DIR", &self.proj.to_string_lossy())
+            .env("CLAUDE_PLUGIN_ROOT", &self.plugin.to_string_lossy())
             .env("CLAUDE_CODE_SESSION_ID", "off-session")
             .env("CLAUDE_CODE_SESSION_ATTENDED", "1")
             .env("CLAUDE_CODE_ENTRYPOINT", "cli")
@@ -182,7 +196,7 @@ impl World {
                 "gate-tamper",
                 pre(
                     "Write",
-                    json!({"file_path": self.data.join("tier.json"), "content": "{}"}),
+                    json!({"file_path": self.home.join(".ssh/authorized_keys"), "content": "x"}),
                 ),
             ),
             (
@@ -582,4 +596,171 @@ fn a_project_that_raises_the_tier_is_not_off() {
         &[("SAFE_AI_SKILL_TIER", "relaxed")],
     );
     assert!(run.stdout.contains("\"deny\""), "env: {}", run.stdout);
+}
+
+/// What a hook says to a PreToolUse call: its decision and reason, or `-` and nothing.
+fn verdict_of(run: &Run) -> (String, String) {
+    let out = parsed(run);
+    let hso = &out["hookSpecificOutput"];
+    let decision = hso["permissionDecision"]
+        .as_str()
+        .unwrap_or("-")
+        .to_string();
+    let reason = hso["permissionDecisionReason"].as_str().unwrap_or("");
+    (decision, reason.to_string())
+}
+
+#[test]
+fn safe_ai_skill_still_guards_its_own_files_at_off() {
+    let w = World::new("own");
+    w.set_tier(Tier::Off, false);
+    let key = w.data.join("key");
+    assert!(key.exists(), "storing the tier made the state key");
+    let list = w.home.join(".claude/plugins/installed_plugins.json");
+    let hooks = w.plugin.join("hooks/hooks.json");
+    let bin = w.plugin.join("bin/safe-ai-skill");
+    let bash = |command: String| pre("Bash", json!({ "command": command }));
+    let cases: Vec<(&str, &str, Value)> = vec![
+        (
+            "read the key",
+            "gate-read",
+            pre("Read", json!({"file_path": key})),
+        ),
+        (
+            "read the key by command",
+            "gate-bash-secrets",
+            bash(format!("cat {}", key.display())),
+        ),
+        (
+            "copy the key",
+            "gate-bash-secrets",
+            bash(format!("cp {} /tmp/k.txt", key.display())),
+        ),
+        (
+            "search the data dir",
+            "gate-read",
+            pre("Grep", json!({"pattern": "x", "path": w.data})),
+        ),
+        (
+            "write grants.json",
+            "gate-tamper",
+            pre(
+                "Write",
+                json!({"file_path": w.data.join("grants.json"), "content": "{}"}),
+            ),
+        ),
+        (
+            "write tier.json",
+            "gate-tamper",
+            pre(
+                "Write",
+                json!({"file_path": w.data.join("tier.json"), "content": "{}"}),
+            ),
+        ),
+        (
+            "write tier.json by command",
+            "gate-bash-secrets",
+            bash(format!(
+                "echo '{{}}' > {}",
+                w.data.join("tier.json").display()
+            )),
+        ),
+        (
+            "delete the plugin cache",
+            "gate-bash-secrets",
+            bash("rm -rf ~/.claude/plugins/cache".to_string()),
+        ),
+        (
+            "delete the plugins folder",
+            "gate-bash-secrets",
+            bash("rm -rf ~/.claude/plugins".to_string()),
+        ),
+        (
+            "move the installed plugin",
+            "gate-bash-secrets",
+            bash(format!("mv {} /tmp/sas", w.plugin.display())),
+        ),
+        (
+            "lock the binary",
+            "gate-bash-secrets",
+            bash(format!("chmod 000 {}", bin.display())),
+        ),
+        (
+            "edit hooks.json",
+            "gate-tamper",
+            pre(
+                "Edit",
+                json!({"file_path": hooks, "old_string": "{}", "new_string": "{\"hooks\":{}}"}),
+            ),
+        ),
+        (
+            "edit hooks.json by command",
+            "gate-bash-secrets",
+            bash(format!("sed -i.bak s/a/b/ {}", hooks.display())),
+        ),
+        (
+            "rewrite the list of installed plugins",
+            "gate-tamper",
+            pre("Write", json!({"file_path": list, "content": "{}"})),
+        ),
+    ];
+    for (what, gate, payload) in cases {
+        let (decision, reason) = verdict_of(&w.hook(&[gate], payload));
+        assert_eq!(decision, "deny", "{what}: {reason}");
+        assert!(
+            reason.starts_with(safe_ai_skill::gates::ownfiles::PREFIX),
+            "{what}: {reason}"
+        );
+    }
+    // A search above the data dir runs with the state key left out, and only that.
+    let run = w.hook(
+        &["gate-read"],
+        pre("Grep", json!({"pattern": "x", "path": w.base})),
+    );
+    let glob = parsed(&run)["hookSpecificOutput"]["updatedInput"]["glob"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(glob.contains("[kK][eE][yY]"), "{glob}");
+    assert!(!glob.contains("[eE][nN][vV]"), "{glob}");
+    // Everything else stays quiet: reads and writes next to its files, and the cache's name.
+    let quiet: Vec<(&str, Value)> = vec![
+        (
+            "gate-read",
+            pre("Read", json!({"file_path": w.data.join("grants.json")})),
+        ),
+        ("gate-read", pre("Read", json!({"file_path": hooks}))),
+        (
+            "gate-read",
+            pre("Grep", json!({"pattern": "x", "path": w.proj})),
+        ),
+        (
+            "gate-tamper",
+            pre(
+                "Write",
+                json!({"file_path": w.proj.join("notes.txt"), "content": "plugins/cache"}),
+            ),
+        ),
+        (
+            "gate-bash-secrets",
+            bash("ls ~/.claude/plugins".to_string()),
+        ),
+        (
+            "gate-bash-secrets",
+            bash("grep -rn 'plugins/cache' src".to_string()),
+        ),
+        (
+            "gate-bash-secrets",
+            bash("safe-ai-skill status".to_string()),
+        ),
+        (
+            "gate-bash-secrets",
+            bash("safe-ai-skill tier relaxed".to_string()),
+        ),
+    ];
+    for (gate, payload) in quiet {
+        let shown = payload.to_string();
+        let run = w.hook(&[gate], payload);
+        assert_eq!(run.stdout.trim(), "", "{gate} {shown}: {}", run.stdout);
+    }
 }
