@@ -52,7 +52,7 @@ safe-ai-skill tier --clear [--project]                   # drop your stored choi
 
 A tier and `--env-read` can be given in one call (`tier high --env-read deny`). Raising the tier, or tightening `--env-read` to `deny`, applies at once. Lowering it, or loosening `--env-read` back to `tier`, records a pending request that you confirm (see [Confirming a relaxation](#confirming-a-relaxation)). `--env-read ask` was removed in 1.2.0 and is refused. `mode` is a deprecated alias of `tier` that prints a warning.
 
-`tier off` turns the hooks off, as `SAFE_AI_SKILL_DISABLE=1` does, for every project or for this repository with `--project`, wherever no kit file, repo policy or `SAFE_AI_SKILL_TIER` raises the tier ([docs/tiers.md](tiers.md#names-order-and-off)). The confirmation that puts the tier at Off also takes the plugin's sandbox block out of the session's project, as `firewall apply off` does, and says so. Raising the tier again turns the hooks back on from the next hook call, and the next session start puts the block back.
+`tier off` turns the hooks off, as `SAFE_AI_SKILL_DISABLE=1` does, but for safe-ai-skill guarding its own files, for every project or for this repository with `--project`, wherever no kit file, repo policy or `SAFE_AI_SKILL_TIER` raises the tier ([docs/tiers.md](tiers.md#names-order-and-off)). The confirmation that puts the tier at Off also takes the plugin's sandbox block out of the session's project, as `firewall apply off` does, and says so. Raising the tier again turns the hooks back on from the next hook call, and the next session start puts the block back.
 
 ### `allow`
 
@@ -258,7 +258,7 @@ At the tier Off ([docs/tiers.md](tiers.md#names-order-and-off)) every hook but `
 | `SAFE_AI_SKILL_PLUGIN` | `0`: `install.sh` installs the CLI only, without the Claude Code plugin that runs the hooks. `install.sh --solana` also writes `solana: on` into `~/.safe-ai-skill/policy.yaml` ([the Solana switch](#the-solana-switch)) |
 | `SAFE_AI_SKILL_HOME` | Install root for `install --from`, like `--home` |
 | `SAFE_AI_SKILL_HEADLESS`, `KIT_FIREWALL_HEADLESS` | `1`, `true` or `yes` makes the run headless; `0`, `false` or `no` makes it interactive (see below) |
-| `CONFIRM_MAINNET` | `1`, `true` or `yes` lets a headless run make a mainnet move below High, SOL within the spend caps, outside a nested session; ignored when the project's own settings set it (see below) |
+| `CONFIRM_MAINNET` | `1`, `true` or `yes` lets a headless run make a mainnet move below High, wrapped SOL within the spend caps, outside a nested session (a `solana transfer` or `pay` there stays refused); ignored when the project's own settings set it (see below) |
 | `SAFE_AI_SKILL_DEADLINE_MS` | Shortens the 8 s per-gate deadline after which a gate answers `ask` (`gate-permission`: its hard-guard answer; `gate-prompt-expansion expansion`: a block); it cannot lengthen it, and the floor is 2 s |
 | `SAFE_AI_SKILL_ENGINE` | Engine path for the opencode plugin |
 | `CLAUDE_PLUGIN_DATA`, `CLAUDE_CONFIG_DIR`, `CLAUDE_PROJECT_DIR` | Set by Claude Code; the CLI reads them to find the same state and project |

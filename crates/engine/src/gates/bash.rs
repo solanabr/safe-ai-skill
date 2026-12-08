@@ -2281,8 +2281,8 @@ fn class_c_at(
 }
 
 /// The tiers that refuse a `solana transfer` (or `pay`) on mainnet or an unidentified cluster,
-/// whatever its amount, grant or escape (`CONFIRM_MAINNET`). Off asks there instead, with the caps,
-/// grants and the escape; High denies every Class C action there anyway ([`class_c_at`]).
+/// whatever its amount, grant or escape (`CONFIRM_MAINNET`). Off is not listed: the hooks are off
+/// there; High denies every Class C action there anyway ([`class_c_at`]).
 pub const MAINNET_SOL_TRANSFER_REFUSED_AT: &[Tier] = &[Tier::Relaxed, Tier::Medium, Tier::High];
 
 /// Whether [`MAINNET_SOL_TRANSFER_REFUSED_AT`] refuses this command: a SOL transfer on mainnet or

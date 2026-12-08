@@ -469,7 +469,8 @@ pub fn is_production_env_name(name: &str) -> bool {
 
 /// The verdict for a raw read of the project env file `file` (on top of
 /// [`verdict`]): a production env file ([`is_production_env_name`], by the name as given) is
-/// denied at Relaxed, Medium and High, as a secret; Off keeps the project-file row.
+/// denied at Relaxed, Medium and High, as a secret; at Off it falls back to the project-file row
+/// (and no hook calls it there: the hooks are off at Off).
 pub fn production_verdict(
     tier: Tier,
     env_read: EnvRead,
@@ -553,8 +554,9 @@ const ENV_DUMP_PREFILTER: &[&str] = &[
     "env::", "ps ",
 ];
 
-/// The verdict for a Bash `command` that prints environment values, at every
-/// tier (Off is not DISABLE, as in `creddump`); `None` is no opinion:
+/// The verdict for a Bash `command` that prints environment values, the same at every tier the
+/// hooks act at (at Off only the guard of safe-ai-skill's own files runs, [`super::ownfiles`]);
+/// `None` is no opinion:
 ///
 /// - **Deny** a read of a process environment file: `/proc/<pid|self|thread-self>/environ`
 ///   (and `/proc/*/task/*/environ`) named in any word, redirect, `xargs -a` file or

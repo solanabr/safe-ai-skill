@@ -157,7 +157,8 @@ impl TierSource {
 
 /// Raw reads of project env files (`secrets.env_read`), ordered by looseness: `Deny < Tier`.
 ///
-/// `tier` (the default) lets the tier decide: open at Off, Relaxed and Medium, denied at High.
+/// `tier` (the default) lets the tier decide: open at Relaxed, denied from Medium (at Off the
+/// hooks are off).
 /// `deny` is a tightening the user (or a repo) may choose: denied at every tier. The 1.1.0
 /// loosening values `ask` and the sandbox-conditioned `tier` were retired in 1.2.0; a stored
 /// `ask` reads as `tier` and is removed at the next SessionStart ([`crate::migrate`]).
@@ -673,9 +674,10 @@ pub fn kit_hints_from(text: &str) -> Option<Vec<RawHint>> {
     )
 }
 
-/// The shipped per-gate table (Off / Relaxed / Medium / High), the single source the README
-/// tier table is checked against (`tests/readme_tier_table.rs`). The exfil host-list tripwire
-/// is deferred (#19) and has no row. Off is the hooks turned off ([`Tier::Off`]): no gate has an
+/// The shipped per-gate table (Off / Relaxed / Medium / High), the single source the table under
+/// `## Behaviour per gate` in `docs/tiers.md` is checked against (`tests/readme_tier_table.rs`).
+/// The exfil tripwire and the other tripwire gates have no row: their verdicts per tier are in that
+/// page's "Tripwire gates by tier". Off is the hooks turned off ([`Tier::Off`]): no gate has an
 /// opinion and nothing is redacted or scanned; safe-ai-skill guards only its own files, and the
 /// state stays authenticated.
 pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
