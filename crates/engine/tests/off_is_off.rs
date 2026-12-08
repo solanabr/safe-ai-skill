@@ -764,3 +764,152 @@ fn safe_ai_skill_still_guards_its_own_files_at_off() {
         assert_eq!(run.stdout.trim(), "", "{gate} {shown}: {}", run.stdout);
     }
 }
+
+#[test]
+fn mcp_calls_cannot_reach_its_own_files_at_off() {
+    let w = World::new("own-mcp");
+    w.set_tier(Tier::Off, false);
+    let hooks = w.plugin.join("hooks/hooks.json");
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "read the key",
+            pre(
+                "mcp__filesystem__read_file",
+                json!({"path": w.data.join("key")}),
+            ),
+        ),
+        (
+            "write grants.json",
+            pre(
+                "mcp__filesystem__write_file",
+                json!({"path": w.data.join("grants.json"), "content": "{}"}),
+            ),
+        ),
+        (
+            "edit hooks.json",
+            pre(
+                "mcp__filesystem__edit_file",
+                json!({"path": hooks, "edits": [{"oldText": "{}", "newText": "[]"}]}),
+            ),
+        ),
+        (
+            "list the plugins folder",
+            pre(
+                "mcp__filesystem__list_directory",
+                json!({"path": w.home.join(".claude/plugins/data")}),
+            ),
+        ),
+        (
+            "run shell code that reads the key",
+            pre(
+                "mcp__ctx__ctx_execute",
+                json!({"language": "shell", "code": format!("cat {}", w.data.join("key").display())}),
+            ),
+        ),
+        (
+            "run other code that opens the key",
+            pre(
+                "mcp__ctx__ctx_execute",
+                json!({"language": "python",
+                       "code": format!("print(open('{}').read())", w.data.join("key").display())}),
+            ),
+        ),
+    ];
+    for (what, payload) in cases {
+        let (decision, reason) = verdict_of(&w.hook(&["gate-mcp"], payload));
+        assert_eq!(decision, "deny", "{what}: {reason}");
+        assert!(
+            reason.starts_with(safe_ai_skill::gates::ownfiles::PREFIX),
+            "{what}: {reason}"
+        );
+    }
+    std::fs::write(w.proj.join("README.md"), "hello\n").unwrap();
+    for payload in [
+        pre(
+            "mcp__filesystem__read_file",
+            json!({"path": w.proj.join("README.md")}),
+        ),
+        pre(
+            "mcp__filesystem__write_file",
+            json!({"path": w.proj.join("notes.md"), "content": "x"}),
+        ),
+        pre(
+            "mcp__context7__query-docs",
+            json!({"query": "how is ~/.claude/plugins/data laid out"}),
+        ),
+    ] {
+        let shown = payload.to_string();
+        let run = w.hook(&["gate-mcp"], payload);
+        assert_eq!(run.stdout.trim(), "", "{shown}: {}", run.stdout);
+    }
+}
+
+#[test]
+fn the_adapters_own_files_stay_guarded_at_off() {
+    let w = World::new("own-adapters");
+    w.set_tier(Tier::Off, false);
+    let codex_hooks = w.home.join(".codex/hooks.json");
+    put(&codex_hooks, "{}");
+    let codex = |gate: &str, tool: &str, input: Value| {
+        let payload = json!({"cwd": w.proj, "hook_event_name": "PreToolUse",
+                             "model": "gpt-5-codex", "permission_mode": "default",
+                             "tool_name": tool, "tool_use_id": "call_1", "tool_input": input});
+        verdict_of(&w.hook(&["adapt", "codex", gate], payload))
+    };
+    let patch = |path: &Path| {
+        let text = format!(
+            "*** Begin Patch\n*** Delete File: {}\n*** End Patch\n",
+            path.display()
+        );
+        json!({ "command": text })
+    };
+    let own = [
+        codex(
+            "gate-bash-secrets",
+            "Bash",
+            json!({"command": format!("echo '{{}}' > {}", codex_hooks.display())}),
+        ),
+        codex("gate-tamper", "apply_patch", patch(&codex_hooks)),
+    ];
+    for (decision, reason) in own {
+        assert_eq!(decision, "deny", "{reason}");
+        assert!(
+            reason.starts_with(safe_ai_skill::gates::ownfiles::PREFIX),
+            "{reason}"
+        );
+    }
+    // Claude Code's settings are not safe-ai-skill's own: quiet at Off, under Codex too.
+    let settings = w.home.join(".claude/settings.json");
+    let (decision, _) = codex("gate-tamper", "apply_patch", patch(&settings));
+    assert_eq!(decision, "-");
+
+    let plugin = w.base.join("checkout/adapters/opencode/safe-ai-skill.js");
+    put(&plugin, "export default {}\n");
+    let opencode = |args: Value| {
+        let body = json!({"tool": "edit", "sessionID": "s", "callID": "c", "args": args,
+                          "directory": w.proj, "pluginPath": plugin});
+        let run = w
+            .invocation(&["adapt", "opencode", "gate-tamper"])
+            .stdin(body.to_string())
+            .run();
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        verdict_of(&run)
+    };
+    let (decision, reason) =
+        opencode(json!({"filePath": plugin, "oldString": "a", "newString": "b"}));
+    assert_eq!(decision, "deny", "{reason}");
+    assert!(
+        reason.starts_with(safe_ai_skill::gates::ownfiles::PREFIX),
+        "{reason}"
+    );
+    // opencode's own config is not safe-ai-skill's: quiet at Off.
+    let config = w.proj.join("opencode.json");
+    put(&config, "{}");
+    let (decision, reason) =
+        opencode(json!({"filePath": config, "oldString": "{", "newString": "["}));
+    assert_eq!(decision, "-", "{reason}");
+    // A file of the Claude Code plugin is, whichever client writes it.
+    let (decision, reason) = opencode(json!({"filePath": w.plugin.join("hooks/hooks.json"),
+                                            "oldString": "{", "newString": "["}));
+    assert_eq!(decision, "deny", "{reason}");
+}

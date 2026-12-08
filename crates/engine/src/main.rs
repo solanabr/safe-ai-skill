@@ -173,7 +173,7 @@ const SUBCOMMANDS: &[(&str, Handler)] = &[
         hook(cmd_gate_bash_secrets, own_files)
     }),
     ("gate-read", |_| hook(cmd_gate_read, own_files)),
-    ("gate-mcp", |_| hook(cmd_gate_mcp, quiet)),
+    ("gate-mcp", |_| hook(cmd_gate_mcp, own_files)),
     ("gate-webfetch", |_| hook(cmd_gate_webfetch, quiet)),
     ("gate-config", |_| hook(cmd_gate_config, quiet)),
     ("firewall-sync", |_| hook(cmd_firewall_sync, quiet)),
@@ -486,9 +486,9 @@ fn quiet(_: &Off) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// What `gate-bash-secrets`, `gate-read` and `gate-tamper` do at tier Off: guard safe-ai-skill's own
-/// files and nothing else ([`ownfiles`]), a hard guard no grant relaxes. Every other call gets
-/// nothing, as from [`quiet`].
+/// What `gate-bash-secrets`, `gate-read`, `gate-tamper` and `gate-mcp` do at tier Off: guard
+/// safe-ai-skill's own files and nothing else ([`ownfiles`]), a hard guard no grant relaxes. Every
+/// other call gets nothing, as from [`quiet`].
 fn own_files(off: &Off) -> ExitCode {
     let Off {
         raw,
@@ -502,6 +502,7 @@ fn own_files(off: &Off) -> ExitCode {
     let tool_input = input.tool_input.as_ref();
     let decision = match tool {
         "Bash" => ownfiles::bash(input.bash_command().unwrap_or(""), cwd),
+        mcp if mcp.starts_with("mcp__") => ownfiles::mcp(mcp, input.mcp_payload(), cwd, policy),
         "Read" | "Grep" | "Glob" => match ownfiles::read(tool, tool_input, cwd) {
             read::ReadVerdict::Decide(decision) => decision,
             read::ReadVerdict::Rewrite(updated) => {
@@ -1790,20 +1791,25 @@ fn cmd_adapt_opencode(rest: &[String]) -> ExitCode {
             let _ = TRANSLATED_INPUT.set(translated);
             handler(&[])
         }
-        (adapt_opencode::Prepared::Deny { reason, payload }, _) => {
+        (
+            adapt_opencode::Prepared::Deny {
+                reason,
+                payload,
+                own,
+            },
+            _,
+        ) => {
             let _ = TRANSLATED_INPUT.set(payload);
-            let deny = || {
-                let input = read_input().1.unwrap_or_default();
-                let cwd = cwd_of(&input);
-                let dir = state_dir(&cwd);
-                let effective = load_effective_policy(&cwd, &dir);
-                let decision = Decision::Deny { reason };
-                record_decision(&decision);
-                write_audit(&effective, &dir.path, &input, &raw, "tamper", &decision);
-                let _ = io::emit_pretooluse(&decision);
-                ExitCode::SUCCESS
-            };
-            hook(deny, quiet)
+            // At Off only safe-ai-skill's own files are guarded: this plugin's file and the engine
+            // here, and what the gate's own-file check finds (`own_files`).
+            let told = ownfiles::refusal(&reason);
+            hook(
+                || opencode_deny(reason, &raw),
+                |off| match own {
+                    true => opencode_deny(told, &raw),
+                    false => own_files(off),
+                },
+            )
         }
         (adapt_opencode::Prepared::Malformed(why), _) => {
             let _ = writeln!(std::io::stderr(), "safe-ai-skill: adapt opencode: {why}");
@@ -1814,6 +1820,20 @@ fn cmd_adapt_opencode(rest: &[String]) -> ExitCode {
         }
         (_, None) => ExitCode::from(EXIT_USAGE),
     }
+}
+
+/// Deny an opencode call the adapter refused before any gate ran ([`adapt_opencode::Prepared::Deny`]),
+/// with `raw`, its payload as opencode sent it, for the audit.
+fn opencode_deny(reason: String, raw: &[u8]) -> ExitCode {
+    let input = read_input().1.unwrap_or_default();
+    let cwd = cwd_of(&input);
+    let dir = state_dir(&cwd);
+    let effective = load_effective_policy(&cwd, &dir);
+    let decision = Decision::Deny { reason };
+    record_decision(&decision);
+    write_audit(&effective, &dir.path, &input, raw, "tamper", &decision);
+    let _ = io::emit_pretooluse(&decision);
+    ExitCode::SUCCESS
 }
 
 /// `Write|Edit|MultiEdit|NotebookEdit` tripwire: deny writes into safe-ai-skill's own state.

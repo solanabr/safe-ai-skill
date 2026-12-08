@@ -217,6 +217,8 @@ pub struct CodexTargets {
     /// State files in the live data dir, so a recursive remove or move of a directory above it
     /// (`rm -rf ~/.local/share`) is caught.
     state: Vec<PathBuf>,
+    /// Only safe-ai-skill's own files ([`CodexTargets::own`]).
+    own_only: bool,
 }
 
 impl CodexTargets {
@@ -272,6 +274,16 @@ impl CodexTargets {
         t
     }
 
+    /// safe-ai-skill's own files among them, what tier Off still guards: the shim and engines, the
+    /// Codex hook config that runs them, and the live data dir's state; not Claude Code's settings
+    /// or the shell startup files.
+    pub fn own(mut self) -> Self {
+        self.own_only = true;
+        self.claude_dirs.clear();
+        self.shell = shellrc::ShellStartup::default();
+        self
+    }
+
     /// The files the shell scan protects (with their ancestors): the engines; `hooks.json` and
     /// `config.toml` in each Codex home; the Claude settings in each Claude dir; and, where
     /// they exist, `.codex/` config and `.claude/` settings in `cwd` and every directory above.
@@ -286,13 +298,12 @@ impl CodexTargets {
         for dir in &self.claude_dirs {
             files.extend(["settings.json", "settings.local.json"].map(|f| dir.join(f)));
         }
+        let claude = [".claude/settings.json", ".claude/settings.local.json"];
+        let rels = [".codex/hooks.json", ".codex/config.toml"]
+            .into_iter()
+            .chain(claude.into_iter().filter(|_| !self.own_only));
         for dir in lexical(cwd).ancestors() {
-            for rel in [
-                ".codex/hooks.json",
-                ".codex/config.toml",
-                ".claude/settings.json",
-                ".claude/settings.local.json",
-            ] {
+            for rel in rels.clone() {
                 let file = dir.join(rel);
                 if crate::localfs::exists(&file) && !files.contains(&file) {
                     files.push(file);
@@ -421,6 +432,7 @@ pub fn patch_target_reason(target: &str, cwd: &Path, targets: &CodexTargets) -> 
         }
         let settings = file == "settings.json" || file == "settings.local.json";
         if settings
+            && !targets.own_only
             && (dir == ".claude" || targets.claude_dirs.iter().any(|d| same_path(d, parent)))
         {
             return Some(format!(
@@ -441,7 +453,8 @@ pub fn patch_target_reason(target: &str, cwd: &Path, targets: &CodexTargets) -> 
         .next()
         .unwrap_or(target)
         .to_ascii_lowercase();
-    if relative && RELATIVE_STATE_NAMES.contains(&name.as_str()) {
+    let wallet = name == "id.json";
+    if relative && RELATIVE_STATE_NAMES.contains(&name.as_str()) && !(targets.own_only && wallet) {
         return Some(format!(
             "safe-ai-skill: `{target}` names a safe-ai-skill state file or a wallet, and a \
              Codex command's working dir is not known to the hook; write it yourself."

@@ -110,8 +110,8 @@ fn the_directory_a_linked_claude_dir_leads_to_is_protected_at_every_tier() {
             w.real(".credentials.json"),
             w.real("plugins/data/safe-ai-skill-x/key"),
         ] {
-            // safe-ai-skill's state key is its own file, which the file tools may not read even at
-            // Off; the other hooks are off there.
+            // safe-ai-skill's state key is its own file, which no tool may read even at Off; the
+            // other hooks are off there.
             let tools = match path.ends_with("/key") {
                 true => "deny",
                 false => deny,
@@ -131,7 +131,7 @@ fn the_directory_a_linked_claude_dir_leads_to_is_protected_at_every_tier() {
                 "mcp__filesystem__read_file",
                 json!({ "path": path }),
             );
-            assert_eq!(decision_label(&mcp), deny, "{tier:?} MCP {path}");
+            assert_eq!(decision_label(&mcp), tools, "{tier:?} MCP {path}");
         }
         for root in [w.real("projects"), w.real("projects/-p")] {
             let grep = w.pre(
@@ -148,7 +148,8 @@ fn the_directory_a_linked_claude_dir_leads_to_is_protected_at_every_tier() {
             "mcp__filesystem__search_files",
             json!({"path": w.real(""), "pattern": "confirm"}),
         );
-        assert_eq!(decision_label(&mcp_dir), deny, "{tier:?} MCP dir");
+        // It holds safe-ai-skill's data dir, which an MCP search can't leave out, even at Off.
+        assert_eq!(decision_label(&mcp_dir), "deny", "{tier:?} MCP dir");
         for command in [
             format!("cat ~/dotfiles/claude/projects/-p/{SESSION}.jsonl"),
             format!("cat {transcript}"),

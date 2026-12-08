@@ -88,22 +88,7 @@ pub fn decide_tool(tool: &str, input: Option<&Value>, cwd: &Path, policy: &Polic
 pub fn decide_own(tool: &str, input: Option<&Value>, cwd: &Path) -> ReadVerdict {
     let field = |k: &str| input.and_then(|i| i.get(k)).and_then(Value::as_str);
     let homes = secretpath::homes_resolved();
-    let key_read = |path: &str| {
-        let raw = absolute(path, cwd, &homes);
-        let real = crate::localfs::canonicalize(&raw).ok();
-        let is_key = |p: &Path| secretpath::is_state_key(&p.to_string_lossy(), &homes);
-        let hit = !path.trim().is_empty() && (is_key(&raw) || real.as_deref().is_some_and(is_key));
-        ReadVerdict::Decide(match hit {
-            true => Decision::Deny {
-                reason: format!(
-                    "`{path}` is {}, which signs its tier, grants and pins, so an agent may not \
-                     read it",
-                    secretpath::STATE_KEY
-                ),
-            },
-            false => Decision::Defer,
-        })
-    };
+    let key_read = |path: &str| ReadVerdict::Decide(own_path(path, cwd, false));
     match tool {
         "Glob" => ReadVerdict::Decide(Decision::Defer),
         "Grep" => {
@@ -147,6 +132,67 @@ pub fn decide_own(tool: &str, input: Option<&Value>, cwd: &Path) -> ReadVerdict 
         }
         _ => key_read(field("file_path").or_else(|| field("path")).unwrap_or("")),
     }
+}
+
+/// What a read of `path` touches of safe-ai-skill's own files ([`decide_own`]): its state key, as
+/// given or resolved, and with `dirs` (a search that cannot be given exclusions, as an MCP tool's)
+/// a directory in, at or above a data dir ([`secretpath::data_dir_reach`]).
+pub fn own_path(path: &str, cwd: &Path, dirs: bool) -> Decision {
+    if path.trim().is_empty() {
+        return Decision::Defer;
+    }
+    let homes = secretpath::homes_resolved();
+    let raw = absolute(path, cwd, &homes);
+    let real = crate::localfs::canonicalize(&raw).ok();
+    let forms = || std::iter::once(raw.as_path()).chain(real.as_deref());
+    if forms().any(|p| secretpath::is_state_key(&p.to_string_lossy(), &homes)) {
+        return Decision::Deny {
+            reason: format!(
+                "`{path}` is {}, which signs its tier, grants and pins, so an agent may not read \
+                 it",
+                secretpath::STATE_KEY
+            ),
+        };
+    }
+    let reaches = |p: &Path| secretpath::data_dir_reach(&p.to_string_lossy(), &homes).is_some();
+    if dirs && crate::localfs::is_dir(&raw) && forms().any(reaches) {
+        return Decision::Deny {
+            reason: format!(
+                "`{path}` holds safe-ai-skill's data dir, and a search there cannot leave its \
+                 state key out"
+            ),
+        };
+    }
+    Decision::Defer
+}
+
+/// The path arguments of an MCP call of `tool`, as [`decide_mcp`] reads them
+/// ([`collect_path_strings`]): a sentence that names a path is left out, unless the tool reads
+/// files or runs something. `false` when the walk was cut short.
+pub fn mcp_paths(
+    tool: &str,
+    input: Option<&Value>,
+    cwd: &Path,
+    policy: &Policy,
+) -> (Vec<String>, bool) {
+    let Some(value) = input else {
+        return (Vec::new(), true);
+    };
+    let acts = crate::gates::mcp::name_tokens(tool)
+        .iter()
+        .any(|word| ACTS.contains(&word.as_str()));
+    let rest;
+    let value = if acts {
+        value
+    } else {
+        let docs = DOCS.iter().any(|server| tool.contains(server));
+        let text = |text: &str| is_sentence(text, cwd) && (docs || !is_code(text, cwd, policy));
+        rest = without_texts("path", value, 0, &text);
+        &rest
+    };
+    let mut strings = Vec::new();
+    let complete = collect_path_strings(value, 0, &mut strings);
+    (strings.into_iter().map(str::to_string).collect(), complete)
 }
 
 /// Judge a read of `path` (see the module docs for precedence).

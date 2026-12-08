@@ -824,7 +824,7 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
         ["off", "report", "report", "deny in place"],
     ),
     (
-        "safe-ai-skill's own files: its state key read, or its data dir or installed plugin written, deleted, moved or locked (Bash: any use of them)",
+        "safe-ai-skill's own files: its state key read, or its data dir or installed plugin written, deleted, moved or locked (Bash and MCP: any use of them)",
         ["deny", "deny", "deny", "deny"],
     ),
     (
