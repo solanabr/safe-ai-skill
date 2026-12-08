@@ -80,6 +80,15 @@ impl World {
         self.bash_at(Some(Tier::Off), command, env)
     }
 
+    /// [`World::bash_off`] at the tier a call before it stored, without writing it again: calls
+    /// in parallel would contend for the tier file's lock.
+    #[cfg(feature = "test-hooks")]
+    fn bash_off_stored(&self, command: &str, env: &[(&str, &str)]) -> (String, String) {
+        let mut env = env.to_vec();
+        env.push((safe_ai_skill::datadir::TEST_TRUST_ENV, "1"));
+        self.bash_at(None, command, &env)
+    }
+
     /// `command` at `tier` (`None`: the default, Relaxed) with `env`.
     fn bash_at(&self, tier: Option<Tier>, command: &str, env: &[(&str, &str)]) -> (String, String) {
         let no_tools = TempDir::new("headless-path");
@@ -1070,18 +1079,19 @@ fn parallel_escaped_transfers_cannot_outrun_the_daily_cap() {
     use safe_ai_skill::spend::SpendLedger;
     let w = World::new("headless-race");
     let send = format!("solana transfer {DEST} 0.9 --url mainnet-beta");
-    // Create the state first, so the calls race only on the ledger.
+    // Create the state first (the tier too), so the calls race only on the ledger.
     assert_eq!(w.bash_off(&send, &ESCAPED).0, "");
     let labels: Vec<String> = std::thread::scope(|s| {
         let runs: Vec<_> = (0..12)
-            .map(|_| s.spawn(|| w.bash_off(&send, &ESCAPED).0))
+            .map(|_| s.spawn(|| w.bash_off_stored(&send, &ESCAPED).0))
             .collect();
         runs.into_iter().map(|r| r.join().unwrap()).collect()
     });
+    // Exactly five fit the 5 SOL daily cap: no more get through, and the calls do run at Off.
     let passed = 1 + labels.iter().filter(|l| l.is_empty()).count();
-    assert!(
-        passed <= 5,
-        "{passed} transfers of 0.9 SOL passed a 5 SOL cap"
+    assert_eq!(
+        passed, 5,
+        "{passed} transfers of 0.9 SOL against a 5 SOL cap"
     );
     let spent = SpendLedger::load(w.data.path()).total_sol;
     assert!(

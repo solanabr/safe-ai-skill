@@ -227,14 +227,6 @@ fn verdict(removal: &Removal, runtime: &TierContext) -> Option<Verdict> {
     }
 }
 
-/// Whether `command` may remove volumes at all (lowercase needles).
-fn may_concern(command: &str) -> bool {
-    let lower = command.to_ascii_lowercase();
-    ["prune", "volume", "down", "reset", "rm", "remove"]
-        .iter()
-        .any(|n| lower.contains(n))
-}
-
 /// The non-flag words of `words`, skipping the values of `value_flags`.
 fn positionals<'a>(words: &'a [Word], value_flags: &[&str]) -> Vec<&'a Word> {
     let mut out = Vec::new();
@@ -296,6 +288,16 @@ fn removal(parsed: &Parsed, at: usize) -> Option<Removal> {
     match sub {
         "compose" => compose(after(pos[0]), &format!("{program} compose")),
         "rm" | "rmi" => Some(Removal::Containers(label(&[sub]))),
+        "pod" if program == "podman" => {
+            let args = after(pos[0]);
+            match positionals(args, &["--filter"])
+                .first()
+                .map(|w| w.text.as_str())
+            {
+                Some(verb @ ("rm" | "prune")) => Some(Removal::Containers(label(&["pod", verb]))),
+                _ => None,
+            }
+        }
         "container" | "image" => {
             let args = after(pos[0]);
             match positionals(args, &["--filter"])
@@ -364,6 +366,15 @@ fn removal(parsed: &Parsed, at: usize) -> Option<Removal> {
     }
 }
 
+/// Whether `command` may remove volumes at all (lowercase needles). Each rule reads a subcommand the
+/// line spells out, which the parser does not resolve, so a judged command holds one of these.
+fn may_concern(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    ["prune", "volume", "down", "reset", "rm", "remove"]
+        .iter()
+        .any(|n| lower.contains(n))
+}
+
 fn has_filter(args: &[Word]) -> bool {
     flag(args, &["--filter"]) || args.iter().any(|w| w.text.starts_with("--filter="))
 }
@@ -378,8 +389,8 @@ fn filters_all(args: &[Word]) -> bool {
     })
 }
 
-/// The volume removal of a compose command (`args` after `compose`, or after
-/// `docker-compose`): `down -v`/`--volumes` and `rm -v`/`--volumes`.
+/// The removal of a compose command (`args` after `compose`, or after `docker-compose`): volumes with
+/// `down -v`/`--volumes` and `rm -v`/`--volumes`; containers with `rm`, images with `down --rmi`.
 fn compose(args: &[Word], head: &str) -> Option<Removal> {
     let pos = positionals(args, COMPOSE_VALUE_FLAGS);
     let sub = pos.first()?.text.as_str();
@@ -393,7 +404,15 @@ fn compose(args: &[Word], head: &str) -> Option<Removal> {
             let t = w.text.as_str();
             t.starts_with('-') && !t.starts_with("--") && t.len() > 2 && t.contains('v')
         });
-    volumes.then(|| Removal::Targeted(format!("{head} {sub} --volumes")))
+    if volumes {
+        return Some(Removal::Targeted(format!("{head} {sub} --volumes")));
+    }
+    let images = flag(tail, &["--rmi"]) || tail.iter().any(|w| w.text.starts_with("--rmi="));
+    match sub {
+        "rm" => Some(Removal::Containers(format!("{head} rm"))),
+        _ if images => Some(Removal::Containers(format!("{head} down --rmi"))),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

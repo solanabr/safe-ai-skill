@@ -26,6 +26,13 @@ pub(super) fn starts_url(text: &str, at: usize) -> bool {
     len > 0 && scheme[len..].starts_with("://")
 }
 
+/// The URL that starts at `at`, or after the quote there, as far as it goes.
+pub(super) fn url_at(text: &str, at: usize) -> Option<&str> {
+    let quote = text[at..].len() - text[at..].trim_start_matches(['"', '\'', '`']).len();
+    let start = at + quote;
+    starts_url(text, at).then(|| &text[start..url_stop(text, start, b"")])
+}
+
 /// How much of a URL is read for its user and password.
 const MAX_URL: usize = 4096;
 
@@ -177,8 +184,77 @@ fn is_hex_key(segment: &str) -> bool {
 /// Shortest hex key in a path ([`is_hex_key`]): the providers' are 32, 40 or 64 digits.
 const HEX_KEY_MIN: usize = 32;
 
+/// Hosts that serve public content by its address, and their subdomains: a hash, a transaction id
+/// or a file id in the path is no key there (`raw.githubusercontent.com/<org>/<repo>/<sha>/…`,
+/// `arweave.net/<txid>`, `<name>.mypinata.cloud/ipfs/<cid>`).
+const PUBLIC_CONTENT_HOSTS: &[&str] = &[
+    "github.com",
+    "raw.githubusercontent.com",
+    "gist.githubusercontent.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "arweave.net",
+    "ar-io.dev",
+    "ipfs.io",
+    "dweb.link",
+    "cloudflare-ipfs.com",
+    "gateway.pinata.cloud",
+    "mypinata.cloud",
+    "nftstorage.link",
+    "w3s.link",
+    "explorer.solana.com",
+    "solscan.io",
+    "solana.fm",
+    "figma.com",
+    "drive.google.com",
+    "docs.google.com",
+    "youtube.com",
+    "youtu.be",
+    "npmjs.com",
+    "registry.npmjs.org",
+    "unpkg.com",
+    "cdn.jsdelivr.net",
+    "crates.io",
+    "docs.rs",
+];
+
+/// Path words after which a segment is a public id: a content address, a transaction, an account, a
+/// commit (`/ipfs/<cid>`, `/tx/<signature>`, `/commit/<sha>`), on any host.
+const PUBLIC_ID_WORDS: &[&str] = &[
+    "ipfs", "ipns", "tx", "address", "account", "block", "commit", "blob", "tree",
+];
+
+/// Whether `authority` (`user:pass@host:port`) names one of the [`PUBLIC_CONTENT_HOSTS`].
+fn is_public_content_host(authority: &str) -> bool {
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    PUBLIC_CONTENT_HOSTS
+        .iter()
+        .any(|public| host == *public || host.ends_with(&format!(".{public}")))
+}
+
+/// Whether a segment of a URL's path is a file name: it has an extension.
+fn is_file_name(segment: &str) -> bool {
+    segment.rsplit_once('.').is_some_and(|(_, extension)| {
+        (1..=5).contains(&extension.len()) && extension.bytes().all(|b| b.is_ascii_lowercase())
+    })
+}
+
+/// Whether a segment of a URL's path looks like a key: a hex key, secret material
+/// ([`looks_like_secret`]), or 16 characters or more that are neither a name nor words.
+fn is_path_key(segment: &str) -> bool {
+    is_hex_key(segment)
+        || looks_like_secret(segment)
+        || (segment.len() >= 16
+            && !is_identifier(segment)
+            && !super::literal::is_word_like(segment))
+}
+
 /// Add the keys in the path of the URL that fills `text[vs..ve]`: its segments that look like one
-/// (`/v2/<key>`, `/<token>/`, a hex key).
+/// ([`is_path_key`]: `/v2/<key>`, `/<token>/`, a hex key). A content address is none: on a
+/// [public content host](PUBLIC_CONTENT_HOSTS), after a [public id word](PUBLIC_ID_WORDS), or as
+/// a folder with a file below it (`/assets/<hash>/app.js`).
 pub(super) fn collect_path_keys(
     text: &str,
     (vs, ve): (usize, usize),
@@ -187,37 +263,39 @@ pub(super) fn collect_path_keys(
     let Some((scheme, _)) = text[vs..ve].split_once("://") else {
         return;
     };
-    let path = authority_end(text, vs + scheme.len() + 3).min(ve);
+    let host = vs + scheme.len() + 3;
+    let path = authority_end(text, host).min(ve);
+    if is_public_content_host(&text[host..path]) {
+        return;
+    }
     let end = text[path..ve].find(['?', '#']).map_or(ve, |at| path + at);
+    let mut segments = Vec::new();
     let mut at = path;
     for segment in text[path..end].split('/') {
-        // A file name has an extension.
-        let file = segment.rsplit_once('.').is_some_and(|(_, extension)| {
-            (1..=5).contains(&extension.len()) && extension.bytes().all(|b| b.is_ascii_lowercase())
+        segments.push((at, segment));
+        at += segment.len() + 1;
+    }
+    for (i, &(at, segment)) in segments.iter().enumerate() {
+        let after_id_word = i.checked_sub(1).is_some_and(|before| {
+            PUBLIC_ID_WORDS.contains(&segments[before].1.to_ascii_lowercase().as_str())
         });
-        if !file && (looks_like_secret(segment) || is_hex_key(segment)) {
+        let folder_of_file = segments[i + 1..].iter().any(|(_, s)| is_file_name(s));
+        if !is_file_name(segment) && !after_id_word && !folder_of_file && is_path_key(segment) {
             spans.push((at, at + segment.len()));
         }
-        at += segment.len() + 1;
     }
 }
 
-/// Whether `value`, a URL or a connection string, has a credential in it.
+/// Whether `value`, a URL or a connection string, has a credential in it: a user's password, a
+/// key in a parameter, or a key in the path ([`collect_path_keys`]).
 pub(crate) fn holds_credential(value: &str) -> bool {
     let mut spans = Vec::new();
     collect_userinfo(value, false, &mut spans);
     collect_parameters(value, VALUE, &mut spans);
-    let key = |segment: &str| {
-        is_hex_key(segment)
-            || (segment.len() >= 16
-                && !is_identifier(segment)
-                && !super::literal::is_word_like(segment))
-    };
-    let path = value.split_once("://").map(|(_, rest)| {
-        let path = rest.split(['?', '#']).next().unwrap_or(rest);
-        path.split('/').skip(1).any(key)
-    });
-    !spans.is_empty() || path == Some(true)
+    if is_url(value) {
+        collect_path_keys(value, (0, value.len()), &mut spans);
+    }
+    !spans.is_empty()
 }
 
 #[cfg(test)]

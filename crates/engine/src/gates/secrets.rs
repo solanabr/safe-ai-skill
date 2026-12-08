@@ -129,6 +129,7 @@ const WGET_REDIRECTING: &[&str] = &[
 /// mentions varlock when the project has a `.env.schema` or `varlock` is on `PATH` (checked
 /// only on that deny path, so the common case stays free of filesystem access).
 pub fn decide(command: &str, cwd: &Path, policy: &Policy) -> Decision {
+    let _project = crate::gates::envread::Project::enter(cwd);
     // Self-grant / state-tamper tripwire first: its deny is final, whatever else matches. Both
     // scans share one work budget; running out asks (this gate is a hard guard), so a command
     // built to be slow to inspect never gets no opinion.
@@ -927,8 +928,14 @@ fn decide_command(
         }
     }
 
-    if let Some(args) = varlock_args(tokens) {
+    if let Some(args) = tool_args(tokens, "varlock") {
         return Ok(decide_varlock(args, &assignments, policy));
+    }
+    if let Some(args) = tool_args(tokens, "dotenvx") {
+        let decided = decide_dotenvx(args, policy);
+        if decided != Decision::Defer {
+            return Ok(decided);
+        }
     }
 
     let program = base_program(&tokens[0]);
@@ -1265,9 +1272,9 @@ fn classify_arg(arg: &str, policy: &Policy) -> Option<ArgClass> {
 /// (`npx`, `pnpx`, `pnpm`, `yarn`, `bunx`, `bun`, `npm`, in any of their run/exec/dlx forms).
 /// After a runner, the first `varlock` token that is not the value of a flag (`--package`,
 /// `--filter`, …) is the binary: `npx -p varlock varlock printenv` → `printenv`.
-fn varlock_args(tokens: &[String]) -> Option<&[String]> {
+fn tool_args<'t>(tokens: &'t [String], tool: &str) -> Option<&'t [String]> {
     let prog = base_program(tokens.first()?);
-    if prog == "varlock" {
+    if prog == tool {
         return Some(&tokens[1..]);
     }
     if !matches!(
@@ -1303,7 +1310,7 @@ fn varlock_args(tokens: &[String]) -> Option<&[String]> {
             continue;
         }
         let name = tok.split('@').find(|s| !s.is_empty()).unwrap_or("");
-        if base_program(name) == "varlock" {
+        if base_program(name) == tool {
             return Some(&tokens[i + 1..]);
         }
         i += 1;
@@ -1367,6 +1374,40 @@ fn decide_varlock(args: &[String], assignments: &[&String], policy: &Policy) -> 
         };
     }
     Decision::Defer
+}
+
+/// dotenvx subcommands that print the values of the env file it decrypts are treated like `cat
+/// .env` (the file holds ciphertext, so no value scrub blanks what they print): `get`, `decrypt
+/// --stdout`, and `run` of a bare dump (`dotenvx run -- printenv`).
+fn decide_dotenvx(args: &[String], policy: &Policy) -> Decision {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    if has("--help") || has("-h") {
+        return Decision::Defer;
+    }
+    let sub = args
+        .iter()
+        .map(String::as_str)
+        .find(|a| !a.starts_with('-'))
+        .unwrap_or("");
+    let dumps = || {
+        let inner = args.iter().skip_while(|a| *a != "--").nth(1);
+        inner.is_some_and(|program| matches!(base_program(program).as_str(), "printenv" | "env"))
+    };
+    let prints = match sub {
+        "get" => true,
+        "decrypt" => has("--stdout"),
+        "run" => dumps(),
+        _ => false,
+    };
+    if !prints {
+        return Decision::Defer;
+    }
+    let reason = format!(
+        "safe-ai-skill: `dotenvx {sub}` prints the decrypted values of the env file into the \
+         transcript. `dotenvx run -- <cmd>` runs a tool with the values injected, and \
+         `safe-ai-skill env keys <file>` lists the keys."
+    );
+    envread::decision(policy, true, reason)
 }
 
 /// The value of the first of `names` (`--format json`, `--format=json`, `-fjson`).
@@ -3151,7 +3192,7 @@ fn environment_reads<'a>(
             return None;
         }
         let name = named_variable(rest, members);
-        if name.is_some_and(|name| !redact::is_secret_env_name(name)) {
+        if name.is_some_and(|name| !crate::gates::envread::is_secret_variable(name)) {
             return None;
         }
         let end = match name {
@@ -5220,9 +5261,12 @@ fn text_carries<'v>(
 ) -> Option<String> {
     let line = around.line;
     for (text, expands) in line.holds(text, expands) {
-        let secret = |name: &str| match around.rpc {
-            true => redact::names_no_account(name),
-            false => redact::is_secret_env_name(name),
+        let secret = |name: &str| {
+            let named = match around.rpc {
+                true => redact::names_no_account(name),
+                false => redact::is_secret_env_name(name),
+            };
+            named || crate::gates::envread::holds_keyed_value(name)
         };
         let mut names = expanded_names(text).into_iter();
         let named = names.find(|n| secret(n) && !line.spells_out(n));

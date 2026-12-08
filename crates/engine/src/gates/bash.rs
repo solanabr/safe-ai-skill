@@ -2308,7 +2308,8 @@ fn refused_sol_transfer(
             let test_cluster = match cluster.network {
                 Network::Unknown => {
                     " If it is a test cluster, name it on the command, for example with \
-                     `--url devnet`."
+                     `--url devnet`, `--url testnet` or `--url localhost`: an RPC URL the gate \
+                     does not recognise counts as an unidentified cluster."
                 }
                 _ => "",
             };
@@ -2338,10 +2339,16 @@ fn test_cluster_write_at(
     ctx: &Context,
     tier: Tier,
 ) -> Decision {
-    let write = matches!(
-        meta.scope,
-        Scope::Transfer | Scope::Deploy | Scope::Authority | Scope::Destructive
-    );
+    // `anchor test` deploys to the cluster and runs its tests there, but on localnet it starts a
+    // validator of its own.
+    let tests_on_cluster = program == "anchor"
+        && matches!(verb(argv, 0).as_str(), "test" | "t")
+        && matches!(cluster.network, Network::Devnet | Network::Testnet);
+    let write = tests_on_cluster
+        || matches!(
+            meta.scope,
+            Scope::Transfer | Scope::Deploy | Scope::Authority | Scope::Destructive
+        );
     let quiet = matches!(decision, Decision::Allow | Decision::Defer);
     if tier != Tier::High || !write || !quiet || !is_test_cluster(cluster.network) {
         return decision;

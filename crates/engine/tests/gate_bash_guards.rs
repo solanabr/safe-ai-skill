@@ -1382,11 +1382,15 @@ fn a_signer_variable_leaves_the_cluster_to_the_project() {
             "SOLANA_KEYPAIR=k.json anchor run seed",
         ] {
             for network in TEST_CLUSTERS {
-                assert_eq!(
-                    decide_at(cmd, network, tier),
-                    Decision::Defer,
-                    "{cmd} on {network:?} at {tier:?}"
-                );
+                let d = decide_at(cmd, network, tier);
+                // At High `anchor test` on devnet or testnet deploys and tests there: a write.
+                let writes = tier == Tier::High
+                    && cmd.contains("anchor test")
+                    && network != Network::Localnet;
+                match writes {
+                    true => assert!(is_ask(&d), "{cmd} on {network:?} at {tier:?}: {d:?}"),
+                    false => assert_eq!(d, Decision::Defer, "{cmd} on {network:?} at {tier:?}"),
+                }
             }
             for network in [Network::Mainnet, Network::Unknown] {
                 let d = decide_at(cmd, network, tier);
@@ -1422,8 +1426,10 @@ fn a_provider_url_naming_a_test_cluster_leaves_the_cluster_to_the_project() {
         ] {
             for network in TEST_CLUSTERS {
                 let d = decide_at(cmd, network, tier);
-                // At High a deploy on a test cluster asks; a test or a script does not.
-                let deploy = cmd.contains("deploy");
+                // At High a deploy on a test cluster asks, and so does `anchor test` off localnet;
+                // a script does not.
+                let deploy = cmd.contains("deploy")
+                    || (cmd.contains("anchor test") && network != Network::Localnet);
                 match tier == Tier::High && deploy {
                     true => assert!(is_ask(&d), "{cmd} on {network:?} at {tier:?}: {d:?}"),
                     false => assert_eq!(d, Decision::Defer, "{cmd} on {network:?} at {tier:?}"),

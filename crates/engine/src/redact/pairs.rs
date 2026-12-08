@@ -417,7 +417,11 @@ impl<'a> Scan<'a> {
         // `key: …` in a log and `"Key": …` say less than `KEY=…` and `"key": …`.
         let plain = starts || !lower || (pair.quoted && !upper);
         let bar = if plain { Naming::Weak } else { Naming::Maybe };
-        let url = || names_keyed_url(name) && urls::starts_url(self.text, pair.value);
+        // A URL under a name that can hold a keyed one, or that holds a credential whatever its name.
+        let url = || {
+            urls::url_at(self.text, pair.value)
+                .is_some_and(|url| names_keyed_url(name) || urls::holds_credential(url))
+        };
         if pair.value >= self.text.len() || (naming(name) < bar && !url()) {
             return at;
         }
@@ -691,7 +695,8 @@ impl<'a> Scan<'a> {
             return;
         };
         if urls::is_url(value) {
-            if names_keyed_url(name) {
+            // Under any name when the URL holds a credential, as the print gate judges it.
+            if names_keyed_url(name) || urls::holds_credential(value) {
                 urls::collect_path_keys(self.text, (start, end), self.spans);
             }
             return;

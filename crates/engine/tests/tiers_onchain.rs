@@ -11,7 +11,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{decision_label, Invocation, Run, TempDir, Tier};
+use common::{decision_label, Invocation, Run, TempDir, Tier, TEST_HOOKS};
 use safe_ai_skill::context::{Context, Network};
 use safe_ai_skill::datadir::DataDir;
 use safe_ai_skill::gate::Scope;
@@ -573,6 +573,27 @@ fn a_write_on_a_test_cluster_asks_at_high_only() {
             assert_eq!(x4(cmd, on), ["", "", "", ""], "{cmd} on {net:?}");
         }
     }
+    // `anchor test` deploys to the cluster and runs the tests there: a write on devnet and testnet.
+    // On localnet it starts a validator of its own, which holds nothing.
+    for net in [Network::Devnet, Network::Testnet] {
+        let on = |t| Setup::at(t).default_net(net);
+        for cmd in [
+            "anchor test",
+            "anchor test --skip-local-validator",
+            "anchor t",
+        ] {
+            assert_eq!(x4(cmd, on), ["", "", "", "ask"], "{cmd} on {net:?}");
+        }
+    }
+    for cmd in [
+        "anchor test --provider.cluster devnet",
+        "anchor test --skip-local-validator --provider.cluster testnet",
+    ] {
+        let on = |t| Setup::at(t).default_net(Network::Localnet);
+        assert_eq!(x4(cmd, on), ["", "", "", "ask"], "{cmd}");
+    }
+    let local = |t| Setup::at(t).default_net(Network::Localnet);
+    assert_eq!(x4("anchor test", local), ["", "", "", ""]);
     // The cluster a command names wins over the default.
     let cmd = "solana program deploy ./p.so -ud";
     assert_eq!(
@@ -639,6 +660,16 @@ fn a_mainnet_sol_transfer_is_refused_from_relaxed_up() {
     );
     assert!(
         reason.contains("yourself") && reason.contains(D),
+        "{reason}"
+    );
+    // On an unidentified cluster it says how to name a test one.
+    let d = run_lib(
+        &format!("solana transfer {D} 0.5 -u https://my-node.example.com"),
+        Setup::at(Tier::Relaxed),
+    );
+    let reason = d.reason();
+    assert!(
+        reason.contains("--url devnet") && reason.contains("unidentified"),
         "{reason}"
     );
     // Other value moves keep their asks there; a test cluster keeps its caps.
@@ -913,6 +944,23 @@ fn e2e_a_transaction_for_any_cluster_asks() {
     }
     let message = "solana sign-offchain-message hello -ud";
     assert_eq!(w.bash(message, Tier::Relaxed), "ask", "{message}");
+    // A SOL transfer signed for mainnet or an unidentified cluster is refused from Relaxed up, as
+    // a sent one is: the signature authorizes it. At Off it asks.
+    for cmd in [
+        format!("solana -um transfer {D} 0.5 --sign-only --blockhash {D}"),
+        format!("solana transfer {D} 0.5 -um --blockhash {D}"),
+        format!("solana pay {D} 0.5 -um --sign-only --blockhash {D}"),
+        format!(
+            "solana transfer {D} 0.5 -u https://my-node.example.com --sign-only --blockhash {D}"
+        ),
+    ] {
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            assert_eq!(w.bash(&cmd, tier), "deny", "{cmd} at {tier:?}");
+        }
+        if TEST_HOOKS {
+            assert_eq!(w.bash(&cmd, Tier::Off), "ask", "{cmd} at Off");
+        }
+    }
     // What signs nothing keeps its verdict.
     for cmd in ["solana balance -ud", "solana block-height -um"] {
         assert_eq!(w.bash(cmd, Tier::Relaxed), "", "{cmd}");
