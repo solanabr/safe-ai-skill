@@ -31,7 +31,12 @@ sha256, and turns any engine failure into a block. Tracking issues: #23, #26.
    installed the shim at; project `.codex/hooks.json` files you change yourself.
 3. Start Codex and approve the hooks with `/hooks`. Codex skips untrusted hooks, and skips a
    hook again after it changes, until you re-approve it. Project `.codex/` layers load only in
-   trusted projects.
+   trusted projects. Each PreToolUse hook in the template sets `"onFailure": "block"`: from
+   Codex 0.173, a hook that times out, is killed, exits with a code other than 0 or 2, or
+   prints output Codex can't read then blocks the call instead of letting it run
+   (`hooks/src/events/common.rs` `apply_failure_policy`). Codex 0.164 to 0.172 ignore the key
+   (their hook handlers accept unknown fields). Adding it to a hooks file you already approved
+   changes those hooks, so approve them again with `/hooks`.
 4. Run `safe-ai-skill doctor --codex`, and run it again after every safe-ai-skill or Codex
    update. It runs each configured safe-ai-skill hook the way Codex does, with a payload that
    must be denied (and, for the gates, one that must pass). It fails (exit 1) on a hook that
@@ -170,8 +175,9 @@ because it does not wrap Codex.
 ### Failures deny
 
 Codex runs the call when a hook exits with anything but 0 or 2, is killed, or prints JSON it
-cannot parse (`events/pre_tool_use.rs` `parse_completed`). So the shim turns each of these into
-Codex's deny JSON, printed with exit 0:
+cannot parse (`events/pre_tool_use.rs` `parse_completed`), unless the hook sets
+`"onFailure": "block"` (Codex 0.173 and later), as the template does. So the shim turns each of
+these into Codex's deny JSON, printed with exit 0:
 
 - no engine for the platform;
 - an engine that is not executable, or not an executable for this machine;
@@ -276,7 +282,7 @@ secrets passes untouched. To turn it on, add this group to your `hooks.json`:
   {
     "matcher": "^(Bash|mcp__.*)$",
     "hooks": [
-      { "type": "command", "command": "safe-ai-skill adapt codex redact --block-with-redaction || printf '%s\\n' '{\"decision\":\"block\",\"reason\":\"safe-ai-skill: the redaction hook could not run; result withheld.\"}'", "timeout": 10 }
+      { "type": "command", "command": "~/.local/bin/safe-ai-skill adapt codex redact --block-with-redaction || printf '%s\\n' '{\"decision\":\"block\",\"reason\":\"safe-ai-skill: the redaction hook could not run; result withheld.\"}'", "timeout": 10, "onFailure": "block" }
     ]
   }
 ]
@@ -293,7 +299,8 @@ The cost:
   that never complete is not scanned.
 - If the engine fails, or the result is too large to scan (over 8 MiB), the result is withheld
   (blocked with a short reason), not passed. A scan that outlives the hook's `timeout` is
-  killed by Codex, and the result then passes.
+  killed by Codex, and the result then passes, except from Codex 0.173 with the snippet's
+  `"onFailure": "block"`, which withholds it.
   Without the flag the entry is a usage error, so this hook blocks every result until the
   config is fixed.
 - `redact.enabled: false` in the policy turns it off, as for Claude Code.
@@ -302,10 +309,13 @@ The cost:
 
 ## Not covered
 
-- **The Codex hook timeout.** If Codex kills the shim at its `timeout`, Codex runs the call. The
-  engine answers within 8 seconds, and the template's timeouts (10–20 s) leave room for that.
-- **A hook command that cannot start.** Covered by the template's `|| printf` fallback and by
-  `doctor --codex` ([above](#install)), not by the shim.
+- **The Codex hook timeout, before Codex 0.173.** If Codex kills the shim at its `timeout`,
+  Codex 0.164 to 0.172 run the call. The engine answers within 8 seconds, and the template's
+  timeouts (10–20 s) leave room for that. From 0.173 the template's `"onFailure": "block"`
+  blocks the call instead; `doctor --codex` warns about a hook without it.
+- **A hook command that cannot start.** Covered by the template's `|| printf` fallback, by
+  `"onFailure": "block"` from Codex 0.173 and by `doctor --codex` ([above](#install)), not by
+  the shim.
 - **Codex skills and MCP servers.** The session start does not scan `.agents/skills`,
   `$CODEX_HOME/skills` or the MCP servers in `config.toml`.
 - **Hooks wired to something other than the shim.** The npm launcher, a `cargo install`

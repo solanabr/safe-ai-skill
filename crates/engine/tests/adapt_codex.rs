@@ -257,6 +257,13 @@ fn codex_hooks_template_names_offered_entries() {
                         fallback.contains(r#""permissionDecision":"deny""#),
                         "{fallback}"
                     );
+                    // Codex 0.173+ blocks the call when the hook times out, crashes or can't
+                    // start; older Codex ignores the key (handlers take unknown fields).
+                    assert_eq!(hook["onFailure"], "block", "{entry}");
+                } else {
+                    // Only blocking events take it: on SessionStart a failure would stop the
+                    // session.
+                    assert!(hook.get("onFailure").is_none(), "{event} {entry}");
                 }
                 let timeout = hook["timeout"].as_u64().expect("timeout");
                 assert!(timeout > 8, "{entry}: the engine bounds itself at 8 s");

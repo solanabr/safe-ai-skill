@@ -34,6 +34,8 @@ pub struct Entry {
     pub command: String,
     /// The hook's timeout.
     pub timeout: Duration,
+    /// Its `onFailure` (Codex 0.173 and later), when set.
+    pub on_failure: Option<String>,
 }
 
 /// A configured command split into what this check runs: the program word and the `adapt
@@ -106,6 +108,10 @@ pub fn entries(file: &Path, text: &str) -> Result<Vec<Entry>, String> {
                     event: event.clone(),
                     command: command.to_string(),
                     timeout,
+                    on_failure: hook
+                        .get("onFailure")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                 });
             }
         }
@@ -415,6 +421,15 @@ pub fn report(home: Option<&Path>, codex_home: Option<&Path>, cwd: &Path) -> (St
                 lines.push(format!(
                     "    WARN {} {name}: no `|| printf …` fallback, so a command that cannot \
                      start fails open",
+                    entry.event
+                ));
+            }
+            let blocking = entry.event == "PreToolUse" || entry.event == "PostToolUse";
+            if blocking && entry.on_failure.as_deref() != Some("block") {
+                lines.push(format!(
+                    "    WARN {} {name}: no `onFailure: \"block\"`, so Codex 0.173 and later \
+                     let the call through when this hook times out or crashes; add it as the \
+                     template does, then approve the hooks again with /hooks",
                     entry.event
                 ));
             }

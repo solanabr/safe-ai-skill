@@ -366,6 +366,20 @@ fn doctor_codex_checks_the_configured_hooks() {
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     assert!(out.stdout.contains("all hooks answered"), "{}", out.stdout);
     assert!(!out.stdout.contains("FAIL"), "{}", out.stdout);
+    assert!(!out.stdout.contains("onFailure"), "{}", out.stdout);
+
+    // Without `onFailure: block` Codex 0.173+ runs the call when the hook times out or crashes.
+    let open = wired.replace(r#""onFailure": "block""#, r#""onFailure": "continue""#);
+    assert_ne!(open, wired);
+    std::fs::write(l.home.join(".codex/hooks.json"), open).unwrap();
+    let out = l.sh("safe-ai-skill doctor --codex", "", &env);
+    assert_eq!(out.code, Some(0), "{}", out.stdout);
+    assert!(
+        out.stdout
+            .contains("WARN PreToolUse gate-bash: no `onFailure: \"block\"`"),
+        "{}",
+        out.stdout
+    );
 
     // A path that no longer exists (an update removed it): Codex would fail open.
     let gone = template.replace(

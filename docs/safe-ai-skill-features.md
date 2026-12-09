@@ -919,7 +919,7 @@ Contract 1.2.1 contains **66 credential records, 84 outbound-host records and 43
 
 ### Codex adapter
 
-The adapter translates engine results into the supported Codex hook protocol. Its template runs the POSIX shim by its path (`~/.local/bin/safe-ai-skill`), never by name, plus a shell failure fallback; `install.sh` rewrites by-name commands in the user's Codex hooks file to the installed shim's path, and `doctor --codex` verifies the configured path and responses and fails on a by-name command. The documented mapping is based on Codex CLI `rust-v0.164.0`; that is the compatibility basis in this repository, not a claim about every later host release.
+The adapter translates engine results into the supported Codex hook protocol. Its template runs the POSIX shim by its path (`~/.local/bin/safe-ai-skill`), never by name, plus a shell failure fallback and, on each PreToolUse hook, `onFailure: block`, which makes Codex 0.173 and later block a call whose hook times out or crashes (older Codex ignores it); `install.sh` rewrites by-name commands in the user's Codex hooks file to the installed shim's path, and `doctor --codex` verifies the configured path and responses and fails on a by-name command. The documented mapping is based on Codex CLI `rust-v0.164.0`; that is the compatibility basis in this repository, not a claim about every later host release.
 
 It protects hook/config files, the engine (and the shim's names in every `PATH` directory, before a file of that name exists), state and recognized startup-file writes. Patch operations are checked file-by-file, with an upper file-count bound. Listed interactive shells/REPLs are restricted because later stdin writes are not independently gated.
 
