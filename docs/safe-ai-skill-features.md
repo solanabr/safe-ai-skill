@@ -927,7 +927,7 @@ Optional `redact --block-with-redaction` withholds a secret-bearing completed re
 
 ### opencode plugin
 
-The adapter is a dependency-free JavaScript plugin using `tool.execute.before`. It resolves an engine path, checks for identity changes, invokes the engine and blocks by throwing. Missing engines, non-zero exits, timeouts and unusable responses block gated calls. Its documented compatibility basis is opencode v1.19.4, and its status remains experimental.
+The adapter is a dependency-free JavaScript plugin using `tool.execute.before`. It resolves an engine path, checks for identity changes, invokes the engine and blocks by throwing. Missing engines, non-zero exits, timeouts and unusable responses block gated calls. A tool id that is neither a built-in opencode tool nor a configured MCP server's, and whose arguments carry a command or a file path, is denied from Relaxed up, since no gate reads those arguments. Its documented compatibility basis is opencode v1.19.4, and its status remains experimental.
 
 It maps read/edit field names, checks patch targets, handles MCP resource paths and resolves ambiguous MCP tool names using configured server names. Grep can receive credential exclusions when no incompatible include filter is present; unsupported combinations are conservatively denied. It protects its plugin/configuration/cache/engine/state paths against recognized agent writes.
 

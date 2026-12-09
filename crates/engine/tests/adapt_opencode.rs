@@ -467,6 +467,62 @@ fn servers_from_the_plugin_payload_are_used() {
     );
 }
 
+/// A tool id safe-ai-skill doesn't know (no built-in opencode tool, and no configured MCP
+/// server's) whose arguments carry a command or a file path is denied: no gate reads those
+/// arguments, so a renamed shell or file tool (opencode 2's `shell`, `patch`, `read {path}`) or
+/// a custom one would otherwise run unchecked. The ids it knows keep their mapping, an unknown
+/// tool without such arguments still gets the MCP checks, and at Off nothing new refuses.
+#[test]
+fn unknown_tools_carrying_a_command_or_a_path_deny() {
+    let w = World::new("oc-unknown-tool");
+    for (tool, args) in [
+        ("shell", json!({ "command": "ls" })),
+        ("run", json!({ "cmd": ["ls", "-la"] })),
+        (
+            "patch",
+            json!({ "patchText": "*** Begin Patch\n*** Add File: notes.md\n+x\n*** End Patch" }),
+        ),
+        ("view", json!({ "path": "README.md" })),
+        (
+            "my_writer",
+            json!({ "file_path": "notes.md", "content": "x" }),
+        ),
+        (
+            "fs_write",
+            json!({ "filePath": "notes.md", "content": "x" }),
+        ),
+    ] {
+        let run = w.oc("gate-mcp", tool, args.clone());
+        assert_eq!(label(&run), "deny", "{tool} {args}: {}", run.stdout);
+        let r = reason(&run);
+        assert!(r.contains(&format!("`{tool}`")), "{r}");
+        assert!(r.contains("not one safe-ai-skill knows"), "{r}");
+    }
+    // A configured MCP server's tool with a path keeps the MCP checks, and so does an unknown
+    // tool whose arguments carry neither, or carry them empty.
+    let body = json!({
+        "tool": "fs_write_file", "sessionID": "s", "callID": "c",
+        "args": { "path": "notes.md", "content": "x" },
+        "directory": w.proj.path(), "mcpServers": ["fs"],
+    });
+    let run = w.run(&["adapt", "opencode", "gate-mcp"], body.to_string());
+    assert_eq!(label(&run), "", "{}", run.stdout);
+    for args in [json!({ "q": "pda" }), json!({ "path": "", "query": "x" })] {
+        let run = w.oc("gate-mcp", "docs_lookup", args.clone());
+        assert_eq!(label(&run), "", "{args}: {}", run.stdout);
+    }
+    if common::TEST_HOOKS {
+        let run = Invocation::new(&["adapt", "opencode", "gate-mcp"])
+            .plugin_data(w.data.path())
+            .home(w.home.path())
+            .cwd(w.proj.path())
+            .tier(common::Tier::Off)
+            .stdin(w.payload("shell", json!({ "command": "ls" })))
+            .run();
+        assert_eq!(label(&run), "", "at Off: {}", run.stdout);
+    }
+}
+
 #[test]
 fn mcp_resource_reads_get_the_path_check() {
     let w = World::new("oc-mcp-res");

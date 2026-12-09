@@ -408,7 +408,7 @@ call (`packages/opencode/src/plugin/index.ts` `trigger`, `src/session/tools.ts`)
 | `glob` `{pattern, path?}` | `gate-read` | Lists names only: no opinion, as in Claude Code. |
 | `write` `{filePath, content}`, `edit` `{filePath, oldString, newString}` | `gate-tamper` | camelCase → `file_path`, `content`, `old_string`, `new_string`. |
 | `apply_patch` `{patchText}` | `gate-tamper` | Every file the patch adds, updates, deletes or moves to is checked; over 1000 files is denied unread. |
-| MCP tools `<server>_<tool>`, plugin and custom tools | `gate-mcp` | See [MCP names](#mcp-names). |
+| MCP tools `<server>_<tool>`, plugin and custom tools | `gate-mcp` | See [MCP names](#mcp-names). A tool id that is neither built in nor a configured MCP server's, and whose arguments carry a command or a file path, is denied at every tier (not at Off): see [Unknown tools](#unknown-tools). |
 | `read_mcp_resource` `{server, uri}` | `gate-mcp` | As `mcp__<server>__read_mcp_resource`; a path-like `uri` gets the read check. |
 | `task`, `todowrite`, `question`, `webfetch`, `websearch`, `skill`, `lsp`, `plan_exit`, `execute`, `list_mcp_resources`, `list_mcp_resource_templates`, `invalid` | none | |
 
@@ -467,6 +467,17 @@ plus the names opencode hands the plugin's `config` hook. When exactly one serve
 prefixes the tool name, the split is used. When none or several do, the server is unknown and
 the whole name stands in for both the server and the tool, so the high-risk and value-moving
 word checks see every part of it.
+
+### Unknown tools
+
+A tool id that is not one of opencode's built-in tools above and that no configured MCP server
+name prefixes is one safe-ai-skill doesn't know: a plugin's or custom tool, or a built-in that
+a new opencode renamed (opencode 2 calls `bash` `shell` and `apply_patch` `patch`, and its
+`read` and `write` take `path`). When such a tool's arguments carry a command or a file path, a
+non-empty top-level `command`, `commands`, `cmd`, `script`, `path`, `paths`, `filePath`,
+`file`, `files`, `filename`, `patch`, `patchText`, `workdir`, `cwd`, `dir` or `directory`
+(any case, `_` and `-` ignored), the call is denied at every tier, since no gate reads those
+arguments. At Off it is not. An unknown tool without such arguments still gets the MCP checks.
 
 ### What guards the guard
 
