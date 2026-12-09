@@ -927,7 +927,7 @@ Optional `redact --block-with-redaction` withholds a secret-bearing completed re
 
 ### Grok Build
 
-Grok Build (xAI's `grok` CLI) runs the plugin's own `hooks.json` when the plugin is enabled in `~/.claude/settings.json`. The engine tells Grok's hook input by its camelCase keys and reads it in Claude Code's shape: Grok's tool names (`run_terminal_command`, `read_file`, `search_replace`, `write`, `list_dir`, `web_fetch`, the Cursor preset's `Shell`, `StrReplace` and `Write`), their input keys (`target_file`, `path`, `contents`, `target_notebook`) and MCP names (`server__tool`), so each gate judges a Grok call as the same Claude Code call. Experimental: built from the user guide Grok 2.0.15 bundles, not run in a live Grok session. [Grok guide][adapters]
+Grok Build (xAI's `grok` CLI) runs the plugin's own `hooks.json` when the plugin is enabled in `~/.claude/settings.json`. The engine tells Grok's hook input by its camelCase keys and reads it in Claude Code's shape: Grok's tool names (`run_terminal_command`, `read_file`, `search_replace`, `write`, `list_dir`, `web_fetch`, the Cursor preset's `Shell`, `StrReplace` and `Write`), their input keys (`target_file`, `path`, `contents`, `target_notebook`) and MCP names (`server__tool`), so each gate judges a Grok call as the same Claude Code call. Grok honours `ask`, so no ask becomes a deny. Redaction answers in the shape Grok takes: a text result as text, a built-in result in Grok's tagged shape, any other built-in result as its JSON text. Experimental: built from the user guide Grok 2.0.15 bundles, not run in a live Grok session. [Grok guide][adapters]
 
 ### opencode plugin
 

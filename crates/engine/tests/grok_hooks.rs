@@ -431,3 +431,68 @@ fn a_grok_tool_a_gate_does_not_know_is_asked_about() {
         assert!(reason(&run).contains("codebase_search"), "{}", run.stdout);
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// What Grok reads back
+// ---------------------------------------------------------------------------------------
+
+/// The `updatedToolOutput` `redact` answers a Grok PostToolUse of `tool` with `result`.
+fn redacted(w: &World, shape: Shape, tool: &str, input: Value, result: Value) -> Value {
+    let body = payload_in(
+        w.proj.path(),
+        shape,
+        "PostToolUse",
+        tool,
+        input,
+        Some(result),
+    );
+    let run = w.run(&["redact"], body);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let out = run.json();
+    assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    out["hookSpecificOutput"]["updatedToolOutput"].clone()
+}
+
+#[test]
+fn a_grok_result_too_large_to_send_typed_comes_back_as_text() {
+    let w = World::new("grok-text");
+    let text = json!(format!("line 1\ntoken={GHP}\n"));
+    for shape in GROK {
+        let input = json!({ "target_file": "notes.txt" });
+        let updated = redacted(&w, shape, "read_file", input, text.clone());
+        let updated = updated.as_str().unwrap_or_else(|| panic!("{updated}"));
+        assert!(
+            updated.starts_with("line 1\n") && !updated.contains(GHP),
+            "{updated}"
+        );
+    }
+}
+
+#[test]
+fn a_built_in_grok_result_not_in_groks_shape_comes_back_as_text() {
+    let w = World::new("grok-untagged");
+    let result = json!({ "stdout": format!("token={GHP}"), "stderr": "" });
+    for shape in GROK {
+        let input = json!({ "command": "cat notes.txt" });
+        let updated = redacted(&w, shape, "run_terminal_command", input, result.clone());
+        let updated = updated.as_str().unwrap_or_else(|| panic!("{updated}"));
+        assert!(
+            updated.contains("stdout") && !updated.contains(GHP),
+            "{updated}"
+        );
+    }
+}
+
+#[test]
+fn a_grok_mcp_result_comes_back_in_its_own_shape() {
+    let w = World::new("grok-mcp-out");
+    let result = json!({ "content": [{ "type": "text", "text": format!("token={GHP}") }] });
+    for shape in GROK {
+        let updated = redacted(&w, shape, "github__get_file", json!({}), result.clone());
+        let text = updated["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(
+            !text.contains(GHP) && text.contains("REDACTED"),
+            "{updated}"
+        );
+    }
+}

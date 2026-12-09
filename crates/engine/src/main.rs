@@ -1984,9 +1984,13 @@ fn cmd_redact() -> ExitCode {
     let values = safe_ai_skill::env::values::load(&cwd);
     let updated = redact::scrub_tool_response(&input, response, &values, &cwd, &effective);
     // Codex PostToolUse cannot rewrite a result: the opt-in route blocks it instead, with the
-    // redacted text as the reason the model sees.
+    // redacted text as the reason the model sees. Grok takes a built-in tool's result only as
+    // text or in its own tagged shape.
     let _ = if adapt::is_codex() {
         io::emit_value(adapt::codex::redact_block(updated))
+    } else if input.grok {
+        let tool = input.tool_name.as_deref().unwrap_or("");
+        io::emit_posttooluse_redact(updated.map(|u| safe_ai_skill::grok::tool_output(u, tool)))
     } else {
         io::emit_posttooluse_redact(updated)
     };

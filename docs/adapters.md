@@ -576,3 +576,23 @@ denies it, from Relaxed up. Split the work into smaller calls. A call that gives
 with different values (`target_file` and `file_path`), or a tool that Grok matched to one of
 safe-ai-skill's gates but that safe-ai-skill does not know, is asked about, as is a call
 without the key the gate reads, under every client ([tiers](tiers.md#behaviour-per-gate)).
+
+## What Grok does with the answers
+
+- **PreToolUse.** Grok reads `hookSpecificOutput.permissionDecision` (`allow`, `ask`, `deny`)
+  and `permissionDecisionReason` as Claude Code does, so no ask is turned into a deny here. An
+  `ask` reaches Grok's permission prompt even in always-approve or auto mode, a saved grant or
+  a command Grok takes for safe; a client that answers every prompt by itself still approves
+  it, as under Claude Code's `bypassPermissions`. A deny's reason is the line Grok shows.
+- **Redaction.** Grok replaces what the model reads with `updatedToolOutput`: a string as it
+  is, on any tool; on a built-in tool, an object only in Grok's own tagged shape
+  (`{"type": "Bash", …, "output_for_prompt": …}`), else the replacement is dropped and the
+  original stands. `redact` scrubs Grok's `toolResult` in place, so a tagged result comes back
+  tagged and a text result (one too large to send typed) as text; a built-in result in any other
+  shape comes back as its JSON text, so a secret is never left in place. An MCP result comes
+  back in its own shape. As under Claude Code, the transcript keeps the original.
+- **Failures.** Grok denies on exit 2 and runs the call on any other failure unless the handler
+  fails closed; it reads Claude Code's `"onFailure": "block"` as its `failClosed` (its hooks
+  guide, "Key Fields", from 1.0.106). The plugin shim answers an engine crash with a deny
+  (exit 2) for `gate-bash`, `gate-mcp` and `gate-skill`, and with the engine's ask, or an ask of
+  its own, at exit 0 for the other gates, as it does for Claude Code.
