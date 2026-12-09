@@ -674,8 +674,8 @@ In Bash this covers an overwrite, append, delete, move or `chmod` of one of thes
 in-place edit (`sed -i`, `perl -pi`, `ruby -i`) and `tee`. A shell command that creates a new
 file in `hooks/` is not seen; a file tool's write there is.
 
-These hold only for a call Grok sends; under Claude Code, Grok's files are not judged. At Off
-none of them applies. Unlike Claude Code's settings, Grok's TOML is not read: any change to its
+These hold under every host, Claude Code and Codex included, so an agent there cannot turn
+safe-ai-skill off for later Grok sessions. At Off none of them applies. Unlike Claude Code's settings, Grok's TOML is not read: any change to its
 config asks or is denied, a plain value (`model`, `theme`) included.
 
 ## Not covered (Grok)

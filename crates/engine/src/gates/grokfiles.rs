@@ -1,5 +1,6 @@
-//! Grok Build's own files under Grok: what turns safe-ai-skill's hooks off there, and what
-//! decides what Grok runs or loads.
+//! Grok Build's own files, under every host: what turns safe-ai-skill's hooks off in Grok, and
+//! what decides what Grok runs or loads. An agent in a Claude Code or Codex session must not turn
+//! safe-ai-skill off for later Grok sessions either.
 //!
 //! safe-ai-skill guards Claude Code's settings, hooks and managed settings; under Grok the same
 //! roles fall to Grok's own files (its user guide, `05-configuration.md`, `09-plugins.md`,

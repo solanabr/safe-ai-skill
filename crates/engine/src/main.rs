@@ -1241,11 +1241,8 @@ fn cmd_gate_bash_secrets() -> ExitCode {
     }
     // Every Bash-command tier gate (one shared list); the strictest joins the secrets decision.
     let tier_verdict = shellcmd::tier_verdict(command, &cwd, &effective, &dir);
-    // Under Grok, its own config and hook switches ([`grokfiles`]).
-    let tier_verdict = match input.grok {
-        true => strictest([tier_verdict, grokfiles::decide_bash(command, &cwd, tier)]),
-        false => tier_verdict,
-    };
+    // Grok Build's own config and hook switches, under every host ([`grokfiles`]).
+    let tier_verdict = strictest([tier_verdict, grokfiles::decide_bash(command, &cwd, tier)]);
     // Secret reads are always a hard guard. A solana command the bash gate's `if` filters miss
     // is decided here too, under the bash gate's own meta.
     let (decision, meta) = safe_ai_skill::gates::bash::with_indirection_prefilter(
@@ -1757,19 +1754,18 @@ fn file_write_decision(
     join_tier(tier_verdict, decision, GateMeta::new(Scope::Other, true)).0
 }
 
-/// `decision` joined with the verdict on a write to one of Grok's own files ([`grokfiles`]), for
-/// a call Grok sent: the file a file tool names, or each file of an `apply_patch` patch.
+/// `decision` joined with the verdict on a write to one of Grok's own files ([`grokfiles`]),
+/// under every host: the file a file tool names, or each file of an `apply_patch` patch.
 fn grok_file_decision(input: &HookInput, decision: Decision, cwd: &Path, tier: Tier) -> Decision {
-    if !input.grok {
-        return decision;
-    }
     let tool_input = input.tool_input.as_ref();
     let patch = tool_input
         .filter(|_| input.tool_name.as_deref() == Some("apply_patch"))
         .and_then(|t| t.get("command"))
         .and_then(|c| c.as_str());
-    let verdict = match patch {
-        Some(patch) => strictest(adapt::patch_paths(patch).iter().map(|p| {
+    let verdict = match patch.map(adapt::patch_paths) {
+        // A patch past the limit is already denied unread.
+        Some(paths) if paths.len() > adapt::MAX_PATCH_PATHS => None,
+        Some(paths) => strictest(paths.iter().map(|p| {
             grokfiles::decide_file(Some(&serde_json::json!({ "file_path": p })), cwd, tier)
         })),
         None => grokfiles::decide_file(tool_input, cwd, tier),
