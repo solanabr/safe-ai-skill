@@ -21,6 +21,7 @@ use crate::firewall::json::Json;
 mod commands;
 pub mod failure;
 pub mod line;
+mod network;
 mod solana;
 
 /// Largest settings file read.

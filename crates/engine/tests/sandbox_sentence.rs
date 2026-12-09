@@ -195,6 +195,62 @@ fn a_quiet_command_that_found_nothing_is_explained() {
     assert_eq!(w.after(RELAXED, input, "41213", false), Value::Null);
 }
 
+/// What the model is told on Linux after a call that didn't reach a server on `localhost`.
+const LOCALHOST: &str =
+    "Sandbox on Linux gives each command its own localhost; the server may be running, in another \
+     command or outside. Start the server and what talks to it in one command, or run both outside the \
+     sandbox.";
+
+/// What the model is told after a call whose client didn't find a host by itself.
+const LOOKUP: &str =
+    "Sandbox lets the network out only through its proxy, which this client doesn't use, so it finds no \
+     host, even an allowed one; the host may be up, it works outside the sandbox.";
+
+/// A client that looks a host up by itself finds none in the sandbox, on Linux and on a Mac. On Linux and WSL2
+/// every sandboxed command has a `localhost` of its own as well; on a Mac, where it doesn't, nothing is said
+/// about that.
+#[test]
+fn the_network_of_the_sandbox_is_explained() {
+    let w = World::new("sentence-network");
+    let linux = cfg!(target_os = "linux");
+    let refused = "Error: failed to get recent blockhash: FetchError: request to \
+                   http://127.0.0.1:8899/ failed, reason: connect ECONNREFUSED 127.0.0.1:8899";
+    let not_found = "Error: getaddrinfo ENOTFOUND db.abcdefgh.supabase.co\n  code: 'ENOTFOUND',";
+    for (command, output, said, told_here) in [
+        ("npx tsx scripts/init.ts", refused, LOCALHOST, linux),
+        ("npx prisma migrate deploy", not_found, LOOKUP, true),
+    ] {
+        let want = |event: &str| match told_here {
+            true => told(event, said),
+            false => Value::Null,
+        };
+        let alone = json!({ "command": command });
+        let piped = json!({ "command": format!("{command} 2>&1 | tail -5") });
+        for tier in [Tier::Relaxed, Tier::High] {
+            let session = Session { tier, ..RELAXED };
+            let failed = w.after(session, alone.clone(), output, true);
+            assert_eq!(failed, want("PostToolUseFailure"), "{command} {tier:?}");
+            let hidden = w.after(session, piped.clone(), output, false);
+            assert_eq!(hidden, want("PostToolUse"), "{command} {tier:?}");
+        }
+        // Nothing hid the status of a call that worked.
+        assert_eq!(w.after(RELAXED, alone, output, false), Value::Null);
+        let outside = json!({ "command": command, "dangerouslyDisableSandbox": true });
+        assert_eq!(w.after(RELAXED, outside, output, true), Value::Null);
+    }
+    // The line started the validator, on the `localhost` of what talks to it.
+    let serving = "solana-test-validator -r >/dev/null 2>&1 & sleep 5 && npx tsx scripts/init.ts";
+    let answer = w.after(RELAXED, json!({ "command": serving }), refused, true);
+    assert_eq!(answer, Value::Null);
+    // `gh`, which can't work inside, is told as a login, once.
+    let gh = json!({ "command": "gh pr checks 1 | head; npx prisma migrate deploy" });
+    let output = format!("error connecting to api.github.com: Could not resolve host\n{not_found}");
+    let login =
+        "Sandbox blocked the login for `gh`; not a login problem, it works outside the sandbox.";
+    let answer = w.after(RELAXED, gh, &output, true);
+    assert_eq!(answer, told("PostToolUseFailure", login));
+}
+
 #[test]
 fn a_failure_of_another_cause_or_outside_gets_nothing() {
     let w = World::new("sentence-none");

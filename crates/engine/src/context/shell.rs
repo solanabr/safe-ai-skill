@@ -1207,6 +1207,8 @@ pub struct Parsed {
     /// Runs a command in the background or in a subshell, whose assignments do not reach the rest of
     /// the line (`x=1 &`, `( x=1 )`).
     pub forks: bool,
+    /// Runs a command in the background (`next dev &`).
+    pub background: bool,
     /// The literal values the command line assigns to `ANCHOR_PROVIDER_URL`, in source order.
     pub provider_urls: Vec<String>,
     /// Changes directory (`cd`, `pushd`, `popd`, `env -C`) before a later command.
@@ -2012,6 +2014,7 @@ impl Lexer<'_> {
                     _ => {
                         self.i += 1;
                         self.out.forks = true;
+                        self.out.background = true;
                         line_reads =
                             line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
                         self.chained = false;

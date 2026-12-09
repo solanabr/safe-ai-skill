@@ -4,9 +4,13 @@
 //! believes it. [`sentence`] names the cause, and what the failure doesn't mean. It comes only when the
 //! output shows what the sandbox does to that command, also after an exit of 0 (`gh pr list 2>&1 | head`),
 //! and for the commands that inside see only what the same command started, when they found nothing.
+//!
+//! Any command may fail at the sandbox's network ([`network`](super::network)): a host that a client looks up by
+//! itself is not found, and on Linux a server on `localhost` that another command started is not there. Then the
+//! output alone shows it, after a call that failed or whose pipe hid that.
 
-use super::line::{self, Place};
-use super::solana;
+use super::line::{self, Os, Place};
+use super::{network, solana};
 
 /// What a command can't reach in the sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +36,12 @@ pub enum Kind {
     Protected,
     /// Something else outside.
     Other,
+    /// On Linux, a server on `localhost` that another command started, or one outside: each command has a
+    /// `localhost` of its own there.
+    Localhost,
+    /// A host that a client looks up by itself, as database clients do: the network goes out only through the
+    /// sandbox's proxy, which such a client doesn't use.
+    Lookup,
 }
 
 /// What any program prints that the sandbox has stopped, in lowercase.
@@ -63,6 +73,8 @@ impl Kind {
             // git goes on, and may end with 0.
             Kind::Protected => &[UNLINKED],
             Kind::Other => &["browsertype.launch", "x509: ", "could not resolve host"],
+            // What they print says where it connected ([`network`]).
+            Kind::Localhost | Kind::Lookup => &[],
         }
     }
 
@@ -75,7 +87,9 @@ impl Kind {
         };
         // A hook of the repository may have stopped the commit, and a build that doesn't switch anything.
         let any = match self {
-            Kind::Signing | Kind::Toolchain | Kind::Protected => &[][..],
+            Kind::Signing | Kind::Toolchain | Kind::Protected | Kind::Localhost | Kind::Lookup => {
+                &[][..]
+            }
             _ => ANY,
         };
         let after_failure = match self {
@@ -84,7 +98,12 @@ impl Kind {
         };
         let mut signs = any.iter().chain(self.signs()).chain(after_failure);
         let closed = self == Kind::Cluster && solana::names_a_closed_host(output);
-        quiet || closed || signs.any(|sign| output.contains(sign))
+        let network = match self {
+            Kind::Localhost => network::refused_here(output),
+            Kind::Lookup => network::not_found(output),
+            _ => false,
+        };
+        quiet || closed || network || signs.any(|sign| output.contains(sign))
     }
 }
 
@@ -111,19 +130,23 @@ pub fn may_show(output: &Output) -> bool {
         Kind::Cluster,
         Kind::Protected,
         Kind::Other,
+        Kind::Localhost,
+        Kind::Lookup,
     ];
     kinds.iter().any(|kind| kind.shown(&text, output.failed))
 }
 
 /// What Claude is told about a call of `command` that ran inside the sandbox and gave back `output`: one
-/// sentence about the commands that failed because they can't work there, or none.
+/// sentence about the commands that failed because they can't work there, or else about the network there.
 pub fn sentence(command: &str, output: &Output, place: &Place) -> Option<String> {
     let text = output.text.to_ascii_lowercase();
     let shown = line::cannot_work(command, place);
     let mut shown = shown
         .into_iter()
         .filter(|(_, kind)| kind.shown(&text, output.failed));
-    let (first, kind) = shown.next()?;
+    let Some((first, kind)) = shown.next() else {
+        return on_the_network(command, output, &text, place);
+    };
     let mut names = vec![format!("`{first}`")];
     names.extend(
         shown
@@ -135,6 +158,29 @@ pub fn sentence(command: &str, output: &Output, place: &Place) -> Option<String>
         _ => Vec::new(),
     };
     Some(said(kind, &names, &files))
+}
+
+/// The sentence about a client that the network of the sandbox stopped, where no command of the line names the
+/// failure. A host it didn't find comes first: a server on `localhost` may have stopped for that. Only when the
+/// call failed or a pipe may hide that, and a command may have connected; for `localhost`, only on Linux, and
+/// where the line starts no server of its own, whose `localhost` it would share.
+fn on_the_network(command: &str, output: &Output, text: &str, place: &Place) -> Option<String> {
+    let linux = place.os == Os::Linux;
+    let possible = |kind: Kind| kind != Kind::Localhost || linux;
+    let shown = [Kind::Lookup, Kind::Localhost]
+        .map(|kind| (kind, possible(kind) && kind.shown(text, output.failed)));
+    if !shown.iter().any(|(_, shown)| *shown) {
+        return None;
+    }
+    let line = line::inside(command, place)?;
+    if !(output.failed || line.piped) || !line.connects {
+        return None;
+    }
+    let fits = |kind: Kind| kind != Kind::Localhost || !line.serves;
+    let (kind, _) = shown
+        .into_iter()
+        .find(|(kind, shown)| *shown && fits(*kind))?;
+    Some(said(kind, &[], &[]))
 }
 
 /// What git prints for a file it could not replace: `error: unable to unlink old '<file>': …`.
@@ -212,8 +258,20 @@ fn said(kind: Kind, names: &[String], files: &[String]) -> String {
             )
         }
         Kind::Other => format!("Sandbox blocked {list}; not a project problem, {after}"),
+        Kind::Localhost => LOCALHOST.to_string(),
+        Kind::Lookup => LOOKUP.to_string(),
     }
 }
+
+/// What Claude is told about a server on `localhost` that a command on Linux didn't reach.
+const LOCALHOST: &str = "Sandbox on Linux gives each command its own localhost; the server may be running, \
+                         in another command or outside. Start the server and what talks to it in one \
+                         command, or run both outside the sandbox.";
+
+/// What Claude is told about a host that a client didn't find by itself.
+const LOOKUP: &str =
+    "Sandbox lets the network out only through its proxy, which this client doesn't use, so it finds no \
+     host, even an allowed one; the host may be up, it works outside the sandbox.";
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -583,8 +641,233 @@ mod tests {
         }
     }
 
+    fn linux(excluded: &[&str]) -> Place {
+        Place {
+            os: Os::Linux,
+            ..place(excluded)
+        }
+    }
+
+    /// What clients print where nothing took their connection to this machine.
+    const REFUSED: &[&str] = &[
+        "curl: (7) Failed to connect to localhost port 3000 after 0 ms: Couldn't connect to server",
+        "curl: (7) Failed to connect to 127.0.0.1 port 8899: Connection refused",
+        "TypeError: fetch failed\n    at node:internal/deps/undici/undici:13502:13 {\n  [cause]: Error: connect \
+         ECONNREFUSED 127.0.0.1:3000\n      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1611:16) {\n    \
+         errno: -111,\n    code: 'ECONNREFUSED',",
+        "TypeError: fetch failed\n  [cause]: AggregateError [ECONNREFUSED]: \n      at internalConnectMultiple \
+         (node:net:1139:18) {\n    code: 'ECONNREFUSED',\n    [errors]: [ [Error], [Error] ]\n  }",
+        "Error: failed to get recent blockhash: FetchError: request to http://localhost:8899/ failed, reason: ",
+        "Error: failed to get recent blockhash: FetchError: request to http://127.0.0.1:8899/ failed, reason: \
+         connect ECONNREFUSED 127.0.0.1:8899",
+        "Error: error sending request for url (http://localhost:8899/)",
+        "psql: error: connection to server at \"localhost\" (::1), port 5432 failed: Connection refused\n\tIs the \
+         server running on that host and accepting TCP/IP connections?",
+        "psql: could not connect to server: Connection refused\n\tIs the server running on host \"localhost\" \
+         (127.0.0.1) and accepting\n\tTCP/IP connections on port 5432?",
+        "Could not connect to Redis at 127.0.0.1:6379: Connection refused",
+        "ERROR 2003 (HY000): Can't connect to MySQL server on '127.0.0.1:3306' (111)",
+        "Error: P1001: Can't reach database server at `localhost:5432`",
+        "requests.exceptions.ConnectionError: HTTPConnectionPool(host='localhost', port=8000): Max retries \
+         exceeded with url: / (Caused by NewConnectionError(': Failed to establish a new connection: [Errno 111] \
+         Connection refused'))",
+        "Get \"http://localhost:8080/health\": dial tcp [::1]:8080: connect: connection refused",
+        "Error: page.goto: net::ERR_CONNECTION_REFUSED at http://localhost:5173/",
+        "ERROR 2003 (HY000): Can't connect to server on '127.0.0.1' (115)",
+        "ConnectionRefusedError: [Errno 111] Connect call failed ('127.0.0.1', 5432)",
+        "localhost:5432 - no response",
+        "Error: connect ECONNREFUSED \u{1b}[33m127.0.1.1\u{1b}[39m:3000",
+        "Error: user lookup failed: connect ECONNREFUSED 127.0.0.1:5432",
+    ];
+
+    #[test]
+    fn on_linux_a_server_on_another_localhost_is_explained() {
+        let linux = linux(&[]);
+        for output in REFUSED {
+            for (line, output) in [
+                ("curl -sS http://localhost:3000/api/health", failed(output)),
+                ("npx tsx scripts/init.ts 2>&1 | tail -20", worked(output)),
+                ("cd app && npm test", failed(output)),
+            ] {
+                let said = sentence(line, &output, &linux);
+                assert_eq!(said.as_deref(), Some(LOCALHOST), "{line}: {}", output.text);
+            }
+            assert_eq!(
+                sentence("curl localhost:3000", &failed(output), &place(&[])),
+                None
+            );
+        }
+        // A validator that another command started.
+        let tests = "anchor test --skip-local-validator";
+        assert_eq!(
+            sentence(tests, &failed(REFUSED[5]), &linux).as_deref(),
+            Some(LOCALHOST)
+        );
+        assert_eq!(
+            sentence("solana balance -ul | tail -1", &worked(REFUSED[6]), &linux).as_deref(),
+            Some(LOCALHOST)
+        );
+    }
+
+    #[test]
+    fn a_refusal_the_sandbox_did_not_cause_gets_none() {
+        let psql = linux(&["psql *"]);
+        let linux = linux(&[]);
+        let node = failed(REFUSED[2]);
+        for (line, output) in [
+            // The line starts the server, and talks to it on the same `localhost`.
+            ("npm run dev & sleep 3; curl localhost:3000", &node),
+            ("solana-test-validator -r >/dev/null 2>&1 & sleep 5 && npm test", &node),
+            ("anchor test", &node),
+            ("npx start-server-and-test dev http://localhost:3000 test", &node),
+            // What is printed is from before.
+            ("grep -rn ECONNREFUSED logs | head", &worked(REFUSED[2])),
+            ("cat app.log", &node),
+            ("git log -p | grep -n 127.0.0.1", &worked(REFUSED[1])),
+            ("docker compose logs api | tail -20", &worked(REFUSED[2])),
+            ("vercel logs https://app.vercel.app | tail", &worked(REFUSED[2])),
+            // Nothing hid the status of a call that worked.
+            ("npm test", &worked(REFUSED[2])),
+            // Another host, a socket, an address that only starts like this machine's.
+            ("npm run migrate", &failed("Error: connect ECONNREFUSED 10.0.0.5:5432")),
+            (
+                "psql",
+                &failed("psql: error: connection to server on socket \"/var/run/postgresql/.s.PGSQL.5432\" \
+                         failed: No such file or directory"),
+            ),
+            ("npm test", &failed("Error: connect ECONNREFUSED 127.0.0.10:80")),
+            ("npm test", &failed("Error: connect ECONNREFUSED fe80::1:3000")),
+            ("npm test", &failed("curl: (7) Failed to connect to mylocalhost port 80: Connection refused")),
+            (
+                "npm test",
+                &failed("curl: (7) Failed to connect to localhost.example.com port 80: Connection refused"),
+            ),
+            // The server took it, then broke off.
+            ("npm test", &failed("FetchError: request to http://localhost:3000/ failed, reason: socket hang up")),
+        ] {
+            assert_eq!(sentence(line, output, &linux), None, "{line}: {}", output.text);
+        }
+        // Claude Code takes the line out by itself.
+        assert_eq!(
+            sentence("psql -h localhost", &failed(REFUSED[7]), &psql),
+            None
+        );
+        assert!(sentence("psql -h localhost | head", &failed(REFUSED[7]), &psql).is_some());
+    }
+
+    /// What clients print where they looked up a host by themselves and found none.
+    const NOT_FOUND: &[&str] = &[
+        "Error: getaddrinfo ENOTFOUND db.abcdefgh.supabase.co\n    at GetAddrInfoReqWrap.onlookupall \
+         [as oncomplete] (node:dns:120:26) {\n  errno: -3008,\n  code: 'ENOTFOUND',",
+        "Error: getaddrinfo EAI_AGAIN ep-cool-name-123456.us-east-2.aws.neon.tech",
+        "psql: error: could not translate host name \"db.example.rds.amazonaws.com\" to address: Temporary \
+         failure in name resolution",
+        "psql: error: could not translate host name \"db.example.com\" to address: nodename nor servname \
+         provided, or not known",
+        "ERROR 2005 (HY000): Unknown MySQL server host 'mysql.example.com' (-3)",
+        "ERROR 2005 (HY000): Unknown server host 'mariadb.example.com' (-3)",
+        "failed to connect to `host=db.example.com user=app database=app`: hostname resolving error (lookup \
+         db.example.com on 127.0.0.53:53: read udp 127.0.0.1:41000->127.0.0.53:53: read: connection refused)",
+        "dial tcp: lookup db.example.com: no such host",
+        "MongoServerSelectionError: querySrv ENOTFOUND _mongodb._tcp.cluster0.abcde.mongodb.net",
+        "Error: querySrv ETIMEOUT _mongodb._tcp.cluster0.abcde.mongodb.net",
+        "Error: P1001: Can't reach database server at `db.abcdefgh.supabase.co`:`5432`",
+    ];
+
+    #[test]
+    fn a_host_that_a_client_looks_up_by_itself_is_explained_on_linux_and_a_mac() {
+        let linux = linux(&[]);
+        let mac = place(&[]);
+        for place in [&linux, &mac] {
+            for output in NOT_FOUND {
+                for (line, output) in [
+                    ("npx prisma migrate deploy", failed(output)),
+                    ("npm run db:migrate 2>&1 | tail -5", worked(output)),
+                ] {
+                    let said = sentence(line, &output, place);
+                    let os = place.os;
+                    assert_eq!(
+                        said.as_deref(),
+                        Some(LOOKUP),
+                        "{os:?} {line}: {}",
+                        output.text
+                    );
+                }
+                let alone = sentence("npm run migrate", &worked(output), place);
+                assert_eq!(alone, None, "{output}");
+            }
+            // Where the database isn't there, the server that needs it isn't either.
+            let both = format!("{}\n{}", NOT_FOUND[0], REFUSED[2]);
+            let said = sentence("npm run e2e", &failed(&both), place);
+            assert_eq!(said.as_deref(), Some(LOOKUP));
+        }
+        for output in [
+            // A service of Docker Compose, which no host outside finds either.
+            "Error: getaddrinfo ENOTFOUND db",
+            "psql: error: could not translate host name \"postgres\" to address: Name or service not known",
+            // Names that only a network of their own has.
+            "Error: getaddrinfo ENOTFOUND postgres.railway.internal",
+            "dial tcp: lookup redis.default.svc.cluster.local on 127.0.0.53:53: no such host",
+            // Not Go's lookup.
+            "Error: user lookup failed: no row for admin.example",
+            // curl and git go through the proxy.
+            "curl: (6) Could not resolve host: api.example.com",
+        ] {
+            for place in [&linux, &mac] {
+                let said = sentence("npm run migrate", &failed(output), place);
+                assert_eq!(said, None, "{:?} {output}", place.os);
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_that_cannot_work_inside_is_told_before_the_network() {
+        let linux = linux(&["make deploy*"]);
+        let docker = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock.";
+        let output = format!("{docker}\n{}", REFUSED[0]);
+        let said = sentence(
+            "docker ps | head; curl localhost:3000",
+            &failed(&output),
+            &linux,
+        );
+        assert!(
+            said.as_deref()
+                .is_some_and(|s| s.starts_with("Sandbox blocked the Docker daemon for `docker`;")),
+            "{said:?}"
+        );
+        // "Could not resolve host" stays a sign of what the settings let out.
+        let output = format!("curl: (6) Could not resolve host: x.io\n{}", NOT_FOUND[0]);
+        let said = sentence("make deploy 2>&1 | tail", &failed(&output), &linux);
+        assert!(
+            said.as_deref()
+                .is_some_and(|s| s.starts_with("Sandbox blocked `make deploy`;")),
+            "{said:?}"
+        );
+        // A local validator that `solana` didn't reach is not a closed RPC host.
+        let said = sentence("solana balance | tail -1", &worked(REFUSED[6]), &linux);
+        assert_eq!(said.as_deref(), Some(LOCALHOST));
+        // On a Mac `gh` that can't reach its host is told as a login, once, and a host not found otherwise.
+        let mac = place(&[]);
+        let output = format!("error connecting to api.github.com\n{}", NOT_FOUND[0]);
+        let line = "gh pr checks 1 | head; npm run migrate";
+        let login = sentence(
+            line,
+            &failed(&format!("{output}\nCould not resolve host")),
+            &mac,
+        );
+        assert_eq!(login.as_deref(), Some(GH));
+        assert_eq!(
+            sentence(line, &failed(&output), &mac).as_deref(),
+            Some(LOOKUP)
+        );
+    }
+
     #[test]
     fn nothing_to_read_is_seen_before_the_line_is() {
+        assert!(may_show(&worked(REFUSED[0])));
+        assert!(may_show(&worked(REFUSED[3])));
+        assert!(may_show(&worked(NOT_FOUND[2])));
+        assert!(!may_show(&worked("Listening on http://localhost:3000")));
         assert!(may_show(&worked("x509: OSStatus -26276")));
         assert!(may_show(&worked(AVM)));
         assert!(!may_show(&worked(WENT_ON)));
