@@ -525,7 +525,12 @@ impl Check for PrintedPaths {
 /// Whether a stage reads names from its input: a command `xargs` runs that is not a metadata
 /// command, a `read` loop, `parallel`, a shell or an interpreter.
 fn reads_names(parsed: &shell::Parsed) -> bool {
-    parsed.commands.iter().any(|cmd| {
+    names_read(&parsed.commands)
+}
+
+/// [`reads_names`] over the commands of a line.
+fn names_read(commands: &[SimpleCommand]) -> bool {
+    commands.iter().any(|cmd| {
         let program = cmd.program();
         let p = program.as_str();
         let from_xargs = cmd.words.iter().any(|w| w.dynamic && w.text == "$XARGS");
@@ -5132,6 +5137,10 @@ fn path_check(
     let mut cwds: Vec<PathBuf> = vec![hook_cwd.to_path_buf()];
     let mut budget = MAX_WORDS;
     let dots = crate::gates::tamper::folders::dotglob(commands);
+    // What a command prints stays shown only where nothing takes it for names or code.
+    let substitutes =
+        |w: &Word| w.dynamic && (w.text.contains("$(") || w.text.contains(['`', '<', '>']));
+    let shown = !names_read(commands) && !commands.iter().flat_map(|c| &c.words).any(substitutes);
     for (c, cmd) in commands.iter().enumerate() {
         let program = cmd.program();
         if matches!(program.as_str(), "cd" | "pushd") {
@@ -5158,15 +5167,17 @@ fn path_check(
         };
         for (i, files) in operands(cmd).iter().enumerate().skip(skip) {
             budget = budget.checked_sub(1).ok_or(TooComplex)?;
+            let written =
+                program == "mv" || unpacks || copied_to.contains(&i) || writes.to(i, words[i]);
             let exempt = if identity.contains(&i) {
                 Exempt::SshKey
             } else if signer || signed.words.contains(&(c, i)) {
                 Exempt::Solana
+            } else if !written && shown && secretpath::shows_only(&program) {
+                Exempt::Release
             } else {
                 Exempt::None
             };
-            let written =
-                program == "mv" || unpacks || copied_to.contains(&i) || writes.to(i, words[i]);
             for file in files.iter().filter(|file| file.used != Use::Remote) {
                 let hit = || word_hit(&file.text, file.splits, &cwds, exempt);
                 let hit = match written || file.used == Use::Write {
@@ -6123,6 +6134,9 @@ enum Exempt {
     Solana,
     /// An SSH identity value: a key under `.ssh/`.
     SshKey,
+    /// What a program that only shows its files reads: the Solana installer's config
+    /// ([`secretpath::is_release_config`]).
+    Release,
 }
 
 impl Exempt {
@@ -6142,6 +6156,7 @@ impl Exempt {
                 .iter()
                 .position(|s| *s == ".ssh")
                 .is_some_and(|i| i + 1 < segs.len()),
+            Exempt::Release => secretpath::is_release_config(&text),
         }
     }
 }

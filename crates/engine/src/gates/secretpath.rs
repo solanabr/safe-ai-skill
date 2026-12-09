@@ -405,6 +405,28 @@ pub(crate) fn is_cli_config(path: &str) -> bool {
     format!("/{full}").ends_with(CLI_CONFIG)
 }
 
+/// The Solana installer's config, under any home: it names the active release and holds no
+/// secret. It decides what lands on the `PATH`, so only a read of it is open: a Read, a Grep in it, and
+/// a program that only shows it ([`shows_only`]). What a link there leads to is judged as itself, by
+/// the callers that resolve it.
+const RELEASE_CONFIG: &str = "/.config/solana/install/config.yml";
+
+/// Programs that only show the files they are given: they write none and run nothing.
+const SHOWS_ONLY: &[&str] = &[
+    "cat", "head", "tail", "grep", "egrep", "fgrep", "nl", "tac", "cut", "diff", "wc", "jq",
+];
+
+/// Whether `program` only shows the files it is given ([`SHOWS_ONLY`]).
+pub(crate) fn shows_only(program: &str) -> bool {
+    SHOWS_ONLY.contains(&program)
+}
+
+/// Whether `path` names the Solana installer's config.
+pub(crate) fn is_release_config(path: &str) -> bool {
+    let full = normalize(path, homes().first().map(String::as_str));
+    format!("/{full}").ends_with(RELEASE_CONFIG)
+}
+
 /// Rules for the Solana CLI tree, SSH identities, superstack and the varlock key store.
 /// `full` is normalised (absolute when the caller expanded `~` or joined a cwd).
 fn tree_class(full: &str) -> Option<Class> {

@@ -1024,6 +1024,14 @@ fn decide_command(
                 continue;
             }
             spend_matches(arg)?;
+            // A program that only shows it may read the Solana installer's config.
+            let path = normalize_path(arg);
+            if !write_side
+                && secretpath::shows_only(&program)
+                && secretpath::is_release_config(&path)
+            {
+                continue;
+            }
             if let Some(decision) = secret_arg_decision(arg, &program, policy, cwd) {
                 if hold(&mut held, decision) {
                     break;
