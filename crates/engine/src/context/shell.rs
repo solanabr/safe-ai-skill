@@ -3207,6 +3207,9 @@ fn is_alias_name(name: &str) -> bool {
 /// Most words a brace list in the program's place is expanded into ([`brace_program`]).
 const MAX_BRACE_WORDS: usize = 64;
 
+/// Longest program word that [`brace_program`] expands.
+const MAX_BRACE_TEXT: usize = 4096;
+
 /// `words` with a brace list in the program's place expanded, as bash and zsh do before anything
 /// else: `{gh,repo} delete` is `gh repo delete`. `None` when the program word holds no such list,
 /// holds an expansion, or its braces were quoted.
@@ -3225,9 +3228,34 @@ fn brace_program(words: &[Word]) -> Option<Vec<Word>> {
 }
 
 /// The words a brace expansion makes of `text`: one for each part of a comma list (`a{b,c}d` is
-/// `abd acd`), nested lists too. `None` when `text` holds no comma list, or makes more than
-/// [`MAX_BRACE_WORDS`] words.
+/// `abd acd`), nested lists too. `None` when `text` holds no comma list, makes more than
+/// [`MAX_BRACE_WORDS`] words, or is longer than [`MAX_BRACE_TEXT`].
 fn brace_expand(text: &str) -> Option<Vec<String>> {
+    if text.len() > MAX_BRACE_TEXT || text.matches('{').count() > MAX_BRACE_WORDS {
+        return None;
+    }
+    let mut made = Vec::new();
+    // Texts still to expand, the next on top.
+    let mut pending = vec![text.to_string()];
+    let mut expanded = false;
+    while let Some(text) = pending.pop() {
+        match first_brace_list(&text) {
+            Some(parts) => {
+                expanded = true;
+                pending.extend(parts.into_iter().rev());
+            }
+            None => made.push(text),
+        }
+        if made.len() + pending.len() > MAX_BRACE_WORDS {
+            return None;
+        }
+    }
+    expanded.then_some(made)
+}
+
+/// `text` with its first comma list expanded, one text for each part (`a{b,c}{d,e}` is `ab{d,e}`
+/// and `ac{d,e}`); `None` when it holds none. An unmatched `{`, or a group with no comma, is text.
+fn first_brace_list(text: &str) -> Option<Vec<String>> {
     let chars: Vec<char> = text.chars().collect();
     let mut from = 0;
     while let Some(open) = chars.iter().skip(from).position(|&c| c == '{') {
@@ -3250,25 +3278,17 @@ fn brace_expand(text: &str) -> Option<Vec<String>> {
             }
         }
         let Some(close) = close.filter(|_| bounds.len() > 1) else {
-            // An unmatched `{`, or a group with no comma, is text.
             from = open + 1;
             continue;
         };
         bounds.push(close);
         let before: String = chars.iter().take(open).collect();
         let after: String = chars.iter().skip(close + 1).collect();
-        let mut made = Vec::new();
-        for part in bounds.windows(2) {
-            let part: String = chars.get(part[0] + 1..part[1])?.iter().collect();
-            let tail = format!("{part}{after}");
-            for tail in brace_expand(&tail).unwrap_or_else(|| vec![tail]) {
-                made.push(format!("{before}{tail}"));
-            }
-            if made.len() > MAX_BRACE_WORDS {
-                return None;
-            }
-        }
-        return Some(made);
+        let parts = bounds.windows(2).map(|part| {
+            let part: String = chars.iter().take(part[1]).skip(part[0] + 1).collect();
+            format!("{before}{part}{after}")
+        });
+        return Some(parts.collect());
     }
     None
 }
@@ -7009,6 +7029,10 @@ mod tests {
         }
         let many = "{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b,c,d}";
         assert_eq!(made(many), None);
+        // A long one is left as it is, in time and without deep recursion.
+        let huge = "{a,b}".repeat(40_000);
+        assert_eq!(made(&huge), None);
+        assert_eq!(parse(&huge).commands[0].words.len(), 1);
         let words = |line: &str| parse(line).commands[0].words.clone();
         let texts =
             |line: &str| -> Vec<String> { words(line).into_iter().map(|w| w.text).collect() };
