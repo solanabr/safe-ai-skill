@@ -479,8 +479,9 @@ sees.
 It does not follow:
 
 - positional parameters that nothing on the line gives (a script's own `"$@"`), `${c:-cmd}`, associative
-  arrays and aliases (`set -- cmd; "$@"`, `bash -c '"$@"' _ cmd`, `printf -v`, `trap 'cmd' EXIT` and a
-  lookup in the program word, `$(which env) cmd`, are read);
+  arrays, an alias defined before the line or a zsh global alias (`set -- cmd; "$@"`, `bash -c '"$@"' _
+  cmd`, `printf -v`, `trap 'cmd' EXIT`, a lookup in the program word, `$(which env) cmd`, and an alias
+  the line defines, `Parsed::aliases`, are read);
 - a function called before the line defines it, or one that keeps its arguments in a list first;
 - a pipe into a shell when the line spells out only a part of what it carries;
 - a here-document whose body starts after the subshell that opens it has closed: the body is read as

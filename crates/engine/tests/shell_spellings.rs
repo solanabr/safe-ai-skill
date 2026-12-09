@@ -212,3 +212,37 @@ fn bash_5_3_substitutions_run_their_commands() {
         &["x=${ date; }; echo $x", "echo ${#x} ${x:-a} ${x// /_}"],
     );
 }
+
+#[test]
+fn an_alias_the_line_defines_is_the_command_it_stands_for() {
+    same_as_plain(
+        "alias",
+        &[
+            "shopt -s expand_aliases\nalias k='CMD'\nk",
+            "alias k='CMD'\nk",
+            "alias k='CMD'; k",
+            "alias -- k='CMD'\nk",
+            "alias a=x k='CMD'\nk",
+            "alias k=\"CMD\"\nif true; then k; fi",
+            "alias k='true; CMD'\nk",
+        ],
+    );
+    // The arguments of a call follow the alias's words.
+    expect(
+        "alias-args",
+        "deny",
+        &["alias g='gh repo'\ng delete o/r --yes"],
+    );
+    expect(
+        "alias-quiet",
+        "",
+        &[
+            "alias ll='ls -la'; ll",
+            "alias gs='git status'\ngs",
+            "alias k='gh repo delete o/r --yes'\n'k'",
+            "alias k='k --version'\nk",
+            "alias",
+            "alias ll",
+        ],
+    );
+}

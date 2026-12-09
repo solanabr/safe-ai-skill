@@ -1268,6 +1268,9 @@ pub struct Parsed {
     /// The positional parameters a `set --` or a `sh -c SCRIPT ARG0 ARG…` gives the commands being
     /// read, `$0` first: a command that names them is also read with them in place.
     pub(crate) positional: Option<Vec<Word>>,
+    /// The aliases the line defines (`alias k='…'`), by name with their text, in source order: a
+    /// later command that starts with the name runs the text.
+    pub(crate) aliases: Vec<(String, String)>,
     /// A shell or `source` runs, through a pipe, a here-string or a process substitution, code
     /// that holds the output of a command substitution the parser cannot resolve (#50): code no
     /// gate can read. A substitution that only prints a literal (`echo`, `printf`) is read in its
@@ -3184,6 +3187,23 @@ fn literal_words(body: &str) -> Option<Vec<Word>> {
     }
 }
 
+/// The alias of the line that `words` start with, and its text: the name spelled out and unquoted, as
+/// bash and zsh expand one, and not one this command expands already.
+fn alias_of(out: &Parsed, words: &[Word], expanded: &[String]) -> Option<(String, String)> {
+    let first = words.first().filter(|w| !w.quoted && !w.dynamic)?;
+    if expanded.contains(&first.text) {
+        return None;
+    }
+    let mut defined = out.aliases.iter().rev();
+    defined.find(|(name, _)| *name == first.text).cloned()
+}
+
+/// Whether `name` may name an alias.
+fn is_alias_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(|c: char| c.is_whitespace() || "/$`'\"\\=;&|<>()".contains(c))
+}
+
 /// Most words a brace list in the program's place is expanded into ([`brace_program`]).
 const MAX_BRACE_WORDS: usize = 64;
 
@@ -3817,6 +3837,8 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
     let mut behind_env = false;
     // `xargs` makes its input a script.
     let mut from_input = Reads::Data;
+    // The aliases expanded in this command so far: one is not expanded again inside itself.
+    let mut aliased: Vec<String> = Vec::new();
 
     loop {
         // Reserved words and `NAME=value` prefixes. Before a command those last for it alone.
@@ -3848,6 +3870,29 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             indirect = true;
             words = made;
             continue;
+        }
+        // An alias the line defined runs its text, with the command's arguments after it.
+        if let Some((name, text)) = alias_of(out, &words, &aliased) {
+            indirect = true;
+            aliased.push(name);
+            let rest = words.split_off(1);
+            match literal_words(&text).filter(|made| !made.is_empty()) {
+                Some(mut made) => {
+                    made.extend(rest);
+                    words = made;
+                    continue;
+                }
+                None => {
+                    // A list, a pipeline or a substitution: the shell reads the text as code.
+                    let mut line = vec![Word {
+                        text,
+                        ..Word::default()
+                    }];
+                    line.extend(rest);
+                    run_line(out, &carriers::joined(&line), &subs, depth);
+                    return Reads::Data;
+                }
+            }
         }
         // `"$@"`, `$1` where the line gives them (`set --`, `sh -c '"$@"' _ CMD`), outside a function
         // (whose own they are not): the command they make.
@@ -4074,6 +4119,15 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
         "for" | "select" => {
             let text: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
             out.assigns_family |= mentions_family(&text.join(" "));
+        }
+        "alias" => {
+            for word in args.iter().filter(|w| !w.text.starts_with('-')) {
+                if let Some((name, text)) = word.text.split_once('=') {
+                    if is_alias_name(name) {
+                        out.aliases.push((name.to_string(), text.to_string()));
+                    }
+                }
+            }
         }
         "source" | "." => {
             out.env_changed = true;
