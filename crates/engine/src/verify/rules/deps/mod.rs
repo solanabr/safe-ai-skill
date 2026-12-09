@@ -27,6 +27,8 @@
 
 mod cargo;
 mod golang;
+
+pub(crate) use cargo::{source_redirects, Redirect};
 pub mod launch;
 mod npm;
 mod python;

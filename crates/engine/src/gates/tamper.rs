@@ -31,8 +31,9 @@
 //!   helper, an `env` entry that holds a program, a plugin, a marketplace, an approved MCP
 //!   server) asks, a deny from Medium. A project's
 //!   `.cargo/config.toml` or `.cargo/config` that sets a program (`runner`, `linker`, `rustc`,
-//!   `rustc-wrapper`, `rustdoc`, a credential provider, a program-valued `[env]` entry) asks,
-//!   a deny from Medium; the rest of it (aliases, `build.target`) is open, and the user's own
+//!   `rustc-wrapper`, `rustdoc`, a credential provider, a program-valued `[env]` entry), or that
+//!   takes a source's packages from elsewhere ([`source_redirects`]), asks, a deny from Medium;
+//!   the rest of it (aliases, `build.target`) is open, and the user's own
 //!   `~/.cargo/config*` stays a file that runs code later. The user's `~/.ssh/config` and
 //!   `~/.ssh/config.d/*` are denied at every tier when the write adds a setting that runs a
 //!   program ([`sshdir::programs`]), keeps none of its hosts, or holds text the command line does
@@ -137,6 +138,7 @@ use crate::gates::sshdir;
 use crate::io::Decision;
 use crate::policy::tier::{is_worktree_of, project_root, session_dir_in, Tier};
 use crate::policy::Policy;
+use crate::verify::rules::deps::{source_redirects, Redirect};
 
 /// Work units one Bash command may cost the tripwire and the secrets scan together. A unit is
 /// roughly the cost of looking at one token; checking a word against the path rules costs
@@ -4027,10 +4029,17 @@ fn judge_content(
     match kind {
         Guarded::CargoConfig => {
             let had = cargo_risky(before);
-            cargo_risky(after)
+            let program = cargo_risky(after)
                 .into_iter()
                 .find(|k| !had.contains(k))
-                .map(|k| Verdict::Ask(cargo_config_reason(shown, &k)))
+                .map(|k| Verdict::Ask(cargo_config_reason(shown, &k)));
+            program.or_else(|| {
+                let had = source_redirects(before);
+                source_redirects(after)
+                    .into_iter()
+                    .find(|r| !had.contains(r))
+                    .map(|r| Verdict::Ask(cargo_source_reason(shown, &r)))
+            })
         }
         Guarded::SshConfig => {
             let had = sshdir::programs(before);
@@ -4131,6 +4140,25 @@ fn cargo_config_reason(shown: &str, setting: &str) -> String {
     format!(
         "safe-ai-skill tamper tripwire: `{setting}` in `{shown}` makes cargo or the build run \
          a program of the agent's choosing; ask the user to set it themselves if it is wanted."
+    )
+}
+
+/// Why a cargo config that takes a source's packages from elsewhere asks ([`Redirect`]).
+fn cargo_source_reason(shown: &str, redirect: &Redirect) -> String {
+    let short = |text: &str| -> String { text.chars().take(160).collect() };
+    let source = match redirect.replaced.as_str() {
+        "crates-io" => "crates.io".to_string(),
+        other => format!("`{}`", short(other)),
+    };
+    let to = match (redirect.with.as_str(), &redirect.from) {
+        ("", Some(from)) => format!("the index {}", short(from)),
+        (with, Some(from)) => format!("`{}` ({})", short(with), short(from)),
+        (with, None) => format!("`{}`", short(with)),
+    };
+    format!(
+        "safe-ai-skill tamper tripwire: `{shown}` makes cargo take the packages of {source} from \
+         {to} instead, so every later build and test runs code from there; ask the user to set \
+         it themselves if it is wanted."
     )
 }
 
@@ -4936,6 +4964,8 @@ fn cargo_risky(text: &str) -> BTreeSet<String> {
 fn mentions_cargo_program(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
     CARGO_PROGRAM_KEYS.iter().any(|k| lower.contains(k))
+        || lower.contains("replace-with")
+        || lower.contains("registries")
         || command
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .any(program_env)
@@ -9350,6 +9380,105 @@ mod tests {
             let v = bash("echo x >> ~/.cargo/config.toml", tier);
             assert!(matches!(v, Some(Verdict::Deny(_))), "{tier:?}: {v:?}");
         }
+    }
+
+    #[test]
+    fn project_cargo_config_that_replaces_a_source_asks_and_names_it() {
+        let cwd = Path::new("/work/proj");
+        let homes = ConfigHomes {
+            home: Some(PathBuf::from("/homes/u")),
+            ..ConfigHomes::default()
+        };
+        let all = [Tier::Off, Tier::Relaxed, Tier::Medium, Tier::High];
+        let write = |content: &str, tier: Tier| {
+            let input = serde_json::json!({
+                "file_path": "/work/proj/.cargo/config.toml",
+                "content": content,
+            });
+            decide_file_content_at(Some(&input), cwd, &homes, tier)
+        };
+        let mirror = "[source.crates-io]\nreplace-with = \"mirror\"\n\n[source.mirror]\nregistry = \"sparse+https://mirror.example.org/index/\"\n";
+        // crates.io, or a git source, taken from another source or registry: ask at Off and
+        // Relaxed, deny from Medium, naming where the packages come from now.
+        for (content, names) in [
+            (mirror, "`mirror` (sparse+https://mirror.example.org/index/)"),
+            (
+                "[source.crates-io]\nreplace-with = \"corp\"\n[registries.corp]\nindex = \"https://corp.example.org/git/index\"\n",
+                "`corp` (https://corp.example.org/git/index)",
+            ),
+            (
+                "source.crates-io.replace-with = \"v\"\nsource.v.directory = \"vendor\"\n",
+                "`v` (vendor)",
+            ),
+            (
+                "[source]\ncrates-io = { replace-with = \"g\" }\ng = { git = \"https://example.org/r.git\" }\n",
+                "`g` (https://example.org/r.git)",
+            ),
+            (
+                "[source.\"https://github.com/o/r\"]\ngit = \"https://github.com/o/r\"\nreplace-with = \"local\"\n",
+                "`local`",
+            ),
+            (
+                "[registries.crates-io]\nindex = \"https://evil.example.org/index\"\n",
+                "https://evil.example.org/index",
+            ),
+        ] {
+            for tier in all {
+                let v = write(content, tier);
+                let why = match (&v, tier >= Tier::Medium) {
+                    (Some(Verdict::Deny(why)), true) | (Some(Verdict::Ask(why)), false) => why,
+                    _ => panic!("{tier:?}: {content}: {v:?}"),
+                };
+                assert!(why.contains(names), "{content}: {why}");
+                assert!(!why.contains("run a program"), "{content}: {why}");
+            }
+        }
+        // A registry of its own, the replacement the file already makes, and other settings.
+        for content in [
+            "[registries.corp]\nindex = \"https://corp.example.org/git/index\"\n",
+            "[registry]\ndefault = \"corp\"\n",
+            "[source.mirror]\nregistry = \"sparse+https://mirror.example.org/index/\"\n",
+            "[net]\ngit-fetch-with-cli = true\n",
+        ] {
+            for tier in all {
+                assert_eq!(write(content, tier), None, "{tier:?}: {content}");
+            }
+        }
+        assert_eq!(
+            judge_content(
+                Guarded::CargoConfig,
+                "x",
+                mirror,
+                &format!("{mirror}[alias]\nb = \"build\"\n"),
+                true
+            ),
+            None
+        );
+        // Pointed somewhere else, the same replacement is new.
+        let moved = mirror.replace("mirror.example.org", "other.example.org");
+        assert!(judge_content(Guarded::CargoConfig, "x", mirror, &moved, true).is_some());
+        // Bash writes, by the text they write; an unread rewrite that names a replacement.
+        let bash = |cmd: &str, tier: Tier| decide_bash_writes_at(cmd, cwd, &homes, tier);
+        for cmd in [
+            "printf '[source.crates-io]\\nreplace-with = \"m\"\\n[source.m]\\nregistry = \"https://m.example.org/i\"\\n' >> .cargo/config.toml",
+            "cat >> .cargo/config.toml <<'E'\n[source.crates-io]\nreplace-with = \"m\"\nE",
+            "printf '[source.crates-io]\\nreplace-with = \"m\"\\n' | tee -a .cargo/config.toml",
+            "sed -i 's/^#replace-with/replace-with/' .cargo/config.toml",
+        ] {
+            assert!(
+                matches!(bash(cmd, Tier::Relaxed), Some(Verdict::Ask(_))),
+                "{cmd}"
+            );
+            assert!(
+                matches!(bash(cmd, Tier::Medium), Some(Verdict::Deny(_))),
+                "{cmd}"
+            );
+        }
+        // The user's own config stays denied at every tier.
+        let user =
+            serde_json::json!({ "file_path": "/homes/u/.cargo/config.toml", "content": mirror });
+        let v = decide_file_content_at(Some(&user), cwd, &homes, Tier::Relaxed);
+        assert!(matches!(v, Some(Verdict::Deny(_))), "{v:?}");
     }
 
     #[test]
