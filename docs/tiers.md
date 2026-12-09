@@ -679,8 +679,8 @@ Signal 0, which only checks that a process exists, and the list options (`kill -
 | A crontab installed, edited or removed: `crontab FILE`, `crontab -`, `crontab -e`, `crontab -r` (`crontab -l` lists it and passes) | deny | deny | deny |
 | A launchd job started: `launchctl load`, `bootstrap` and `submit`, also through `launchctl asuser` (`list`, `print` and `unload` pass) | deny | deny | deny |
 | `dd` (or `gdd`) onto a device: `of=/dev/…`, or without `of=` its output redirected there (`dd if=x > /dev/disk2`), other than `/dev/null`, `/dev/zero`, `/dev/stdout`, `/dev/stderr`, `/dev/tty` and `/dev/fd/N`. The path is read as the line gives it: its variables (`d=/dev/disk2; dd of=$d`), a `cd` before it (`cd /dev && dd of=disk2`), doubled slashes and `.` parts; `of=/dev/$DISK` counts too; reading a device passes | deny | deny | deny |
-| A file system made or a disk erased: `mkfs`, `mkfs.*`, `newfs`, `newfs_*`, and `diskutil eraseDisk`, `eraseVolume`, `zeroDisk`, `randomDisk`, `secureErase` and `partitionDisk` | deny | deny | deny |
-| The machine turned off or restarted: `shutdown`, `reboot`, `halt`, `poweroff`, `systemctl poweroff`, `reboot`, `halt`, `kexec` and `soft-reboot` (after options and their values: `systemctl -H host reboot`), and `init 0` and `init 6` | deny | deny | deny |
+| A file system made or a disk erased: `mkfs`, `mkfs.*`, `newfs`, `newfs_*`, `diskutil eraseDisk`, `eraseVolume`, `zeroDisk`, `randomDisk`, `secureErase`, `partitionDisk` and `reformat`, and `diskutil apfs eraseVolume`, `deleteVolume` and `deleteContainer` | deny | deny | deny |
+| The machine turned off or restarted: `shutdown`, `reboot`, `halt`, `poweroff`, `systemctl poweroff`, `reboot`, `halt`, `kexec` and `soft-reboot` (after options and their values: `systemctl -H host reboot`), `init 0` and `init 6`, and `telinit 0` and `telinit 6` | deny | deny | deny |
 | SIGKILL from `kill` (`-9`, `-09`, `-+9`, `-KILL`, `-SIGKILL`, `-s KILL`, `-s 9`, `-n 9`, `--signal=KILL`), and `killall` or `pkill` with any signal but 0 (for `pkill`, `-l` prints each kill and `-s` names a session: both still kill) | n/o | deny | deny |
 
 A `sudo` that CI lets through is looked through: what it runs keeps its own verdict (`curl … | sudo bash` gets the download-and-run verdict of `curl … | bash`, `sudo dd of=/dev/…` is still refused). `doas`, `pkexec`, `run0` and `su` stay refused in CI.
@@ -689,7 +689,7 @@ At Off safe-ai-skill is quiet, so the guard has no say there. The programs are r
 
 `kill <pid>` sends SIGTERM and passes at every tier, and so do signal 0, which only checks that a process exists, the list options (`kill -l`, `killall -l`) and `pgrep`. The kills denied at every tier (PID -1, a coding agent, every process) are the [kill guard](#process-kill)'s. A program named by a relative path (`./scripts/reboot`) is the project's own and passes. Positions come from the shell parser, so a commit message naming `sudo` is data. A deny is a deny when headless too, but for `sudo` in CI at Relaxed (the row above): there a CI job may run `sudo apt-get install`; at Medium and High it runs as root without `sudo`, or outside the agent.
 
-**Not seen:** a program held in a variable (`$SUDO`), a script file, and the same action through another tool (`telinit 0`, `diskutil apfs eraseVolume`, `at`).
+**Not seen:** a program held in a variable (`$SUDO`), a script file, and the same action through another tool (`at`).
 
 ## Session report
 
