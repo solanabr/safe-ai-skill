@@ -246,3 +246,27 @@ fn an_alias_the_line_defines_is_the_command_it_stands_for() {
         ],
     );
 }
+
+#[test]
+fn an_array_element_run_as_code_asks() {
+    unread(
+        "element",
+        &[
+            "declare -A m; m[x]='CMD'; eval \"${m[x]}\"",
+            "typeset -A m; m[x]='CMD'\neval \"${m[x]}\"",
+            "declare -A m=([x]='CMD'); eval \"${m[x]}\"",
+            "a[0]='CMD'; eval \"${a[0]}\"",
+            "declare -A m; m[x]='CMD'; bash -c \"${m[x]}\"",
+            "declare -A m; m[x]='CMD'; ${m[x]}",
+        ],
+    );
+    expect(
+        "element-quiet",
+        "",
+        &[
+            "declare -A m; m[a]=1; echo ${m[a]}",
+            "a=(x y); echo \"${a[0]}\"",
+            "eval \"${PIPESTATUS[0]}\"",
+        ],
+    );
+}

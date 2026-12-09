@@ -478,8 +478,9 @@ sees.
 
 It does not follow:
 
-- positional parameters that nothing on the line gives (a script's own `"$@"`), `${c:-cmd}`, associative
-  arrays, an alias defined before the line or a zsh global alias (`set -- cmd; "$@"`, `bash -c '"$@"' _
+- positional parameters that nothing on the line gives (a script's own `"$@"`), `${c:-cmd}`, one
+  element of an array (run as code or as the program, it sets `Parsed::unread_code`), an alias
+  defined before the line or a zsh global alias (`set -- cmd; "$@"`, `bash -c '"$@"' _
   cmd`, `printf -v`, `trap 'cmd' EXIT`, a lookup in the program word, `$(which env) cmd`, and an alias
   the line defines, `Parsed::aliases`, are read);
 - a function called before the line defines it, or one that keeps its arguments in a list first;

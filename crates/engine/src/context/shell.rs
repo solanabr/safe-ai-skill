@@ -3204,6 +3204,45 @@ fn is_alias_name(name: &str) -> bool {
         && !name.contains(|c: char| c.is_whitespace() || "/$`'\"\\=;&|<>()".contains(c))
 }
 
+/// Whether `text`, code a shell runs or a program word, expands one element of an array the line
+/// gives elements (`m[x]='…'; eval "${m[x]}"`), which the parser does not follow. The whole list
+/// (`"${m[@]}"`) is read elsewhere.
+fn runs_element(out: &Parsed, text: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find("${") {
+        rest = &rest[at + 2..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let (name, after) = rest.split_at(end);
+        let one = after
+            .strip_prefix('[')
+            .is_some_and(|subscript| !subscript.starts_with(['@', '*']));
+        if one && !name.is_empty() && has_elements(out, name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the line gives the array `name` elements: `name[KEY]=…`, also as an argument of
+/// `declare`, or `name=(…)`.
+fn has_elements(out: &Parsed, name: &str) -> bool {
+    let element = format!("{name}[");
+    let lists = [format!("{name}=("), format!("{name}+=(")];
+    let gives = |word: &Word| {
+        let text = word.text.as_str();
+        (text.starts_with(&element) && text.contains("]="))
+            || lists.iter().any(|list| text.starts_with(list.as_str()))
+    };
+    let assigned = out.steps.iter().filter_map(|step| match step {
+        Step::Assign(word) => Some(word),
+        _ => None,
+    });
+    let words = out.commands.iter().flat_map(|c| &c.words);
+    words.chain(assigned).any(gives)
+}
+
 /// Most words a brace list in the program's place is expanded into ([`brace_program`]).
 const MAX_BRACE_WORDS: usize = 64;
 
@@ -4065,6 +4104,10 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
         // zsh's flags make the program's words (`${(z)X}`, `"${(@)X}"`) in ways not read here.
         unread(out);
     }
+    if first.dynamic && runs_element(out, &first.text) {
+        // `m[x]='…'; ${m[x]}`: an element of an array the line fills.
+        unread(out);
+    }
     let program = base_name(&first.text);
     if first.quoted || first.text != program {
         // A quoted, path-qualified, `=`-prefixed, `.exe` or non-lowercase program word.
@@ -4174,6 +4217,9 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             if variables::is_line(out, &script.text) {
                 reads = Reads::Lines;
             }
+            if script.dynamic && runs_element(out, &script.text) {
+                unread(out);
+            }
             out.subshell = true;
             let code = run_script(out, &script, &subs, depth);
             if code.open {
@@ -4229,6 +4275,9 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                 ShellInput::Script(script) => {
                     if variables::is_line(out, &script.text) {
                         reads = Reads::Lines;
+                    }
+                    if script.dynamic && runs_element(out, &script.text) {
+                        unread(out);
                     }
                     // The words after the script are its `$0`, `$1`, …
                     let after = args.iter().position(|w| std::ptr::eq(w, script));
