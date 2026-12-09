@@ -45,6 +45,8 @@ use crate::policy::tier::{Tier, TierContext};
 use crate::policy::Policy;
 use crate::{bip39, redact, seedphrase};
 
+mod folders;
+
 /// Shortest base64 or hex run treated as an encoded blob.
 pub const BLOB_MIN: usize = 64;
 /// Most bytes decoded (base64, hex, percent) for one call.
@@ -378,18 +380,19 @@ fn is_literal(words: &[&str]) -> bool {
     !words.iter().any(|w| w.contains(['$', '`']))
 }
 
-/// The verdict for a Bash `command` run in `cwd`; `None` is no opinion.
+/// The verdict for a Bash `command` run in `cwd`; `None` is no opinion. From Relaxed up a folder
+/// sent to another host asks when it holds an env or key file ([`folders`]).
 pub fn decide_bash(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict> {
-    let _ = cwd;
+    let folder = (tier >= Tier::Relaxed)
+        .then(|| folders::decide(command, cwd, policy))
+        .flatten();
     if !may_reach_network(command) {
-        return None;
+        return folder;
     }
     let requests = bash_requests(command);
-    if requests.is_empty() {
-        return None;
-    }
     let mut budget = MAX_DECODE_BYTES;
-    strictest(requests.iter().map(|r| judge(r, policy, tier, &mut budget)))
+    let judged = requests.iter().map(|r| judge(r, policy, tier, &mut budget));
+    strictest(judged.chain([folder]))
 }
 
 /// Whether an MCP tool gives the files it is told of to a site or a service: Playwright's

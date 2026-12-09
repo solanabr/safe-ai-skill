@@ -287,9 +287,6 @@ fn a_path_an_option_leaves_out_is_not_read() {
         for command in [
             "rsync -av --exclude .env ./dist/ host:/srv/app/",
             "rsync -av --exclude=.env ./dist/ host:/srv/app/",
-            "rsync -avz --delete --exclude '.env' --exclude '.env.*' --exclude node_modules ./ me@host:/srv/app/",
-            "rsync -av --filter='- .env' ./ host:/srv/app/",
-            "rsync -av --exclude '*-keypair.json' --exclude id.json ./ host:/srv/app/",
             "aws s3 sync . s3://bucket --exclude \".env\"",
             "aws s3 sync dist s3://bucket --exclude \".env*\" --delete",
             "gcloud storage rsync . gs://bucket --exclude=\".env\"",
@@ -308,6 +305,16 @@ fn a_path_an_option_leaves_out_is_not_read() {
             "git add -A -- ':!.env'",
         ] {
             assert_eq!(w.bash(tier, command), "", "{tier:?} {command}");
+        }
+        // Not read either, but the folder sent still holds `.envrc`, `My App/prod.env` or `.env`,
+        // which no option leaves out: that asks (`tests/folder_uploads.rs`).
+        let ask = if tier == Tier::Off { "" } else { "ask" };
+        for command in [
+            "rsync -avz --delete --exclude '.env' --exclude '.env.*' --exclude node_modules ./ me@host:/srv/app/",
+            "rsync -av --filter='- .env' ./ host:/srv/app/",
+            "rsync -av --exclude '*-keypair.json' --exclude id.json ./ host:/srv/app/",
+        ] {
+            assert_eq!(w.bash(tier, command), ask, "{tier:?} {command}");
         }
     }
     // Named to be sent: denied at every tier, whatever else is left out.

@@ -358,6 +358,7 @@ The outbound-data gate inspects Bash networking commands, interpreter snippets, 
 | Recognizable secret-shaped URL/body data, or a seed phrase or base58 Solana keypair in a header, to a non-exempt destination | Deny at every tier |
 | Large encoded data sent to a non-exempt destination | Ask; a `curl` or `wget` POST follows its own rows below |
 | Git push to a visible new or inline non-developer destination | Ask; listed destination denies |
+| A folder sent to another host (`scp -r`, `rsync`, lftp `mirror -R`, a `tar` stream piped into `ssh`) holding an env or key file it does not exclude | Ask at every tier |
 | Browser code combines cookie/storage access with network use | Ask |
 | Key, credential or env file supplied to a network operation or published with `gh` or `glab` | Deny; an env file that the tier opens may go to this machine |
 | Claude Code's transcripts, saved tool output or auto-memory sent to another machine | Deny at every tier |

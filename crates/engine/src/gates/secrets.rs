@@ -4932,16 +4932,16 @@ fn builds_archive(cmd: &SimpleCommand) -> bool {
 
 /// What an archive command packs, as its words say it.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Packed {
+pub(crate) struct Packed {
     /// The files and directories it is given, each after the directory it is in (tar's `-C`).
-    files: Vec<(String, String)>,
+    pub(crate) files: Vec<(String, String)>,
     /// The patterns of what it leaves out.
-    left_out: Vec<String>,
+    pub(crate) left_out: Vec<String>,
 }
 
 /// What `tar`, `zip` or `7z` pack. `None` when the words do not say (names in a file or on
 /// standard input), or for another program.
-fn packed(words: &[&str]) -> Option<Packed> {
+pub(crate) fn packed(words: &[&str]) -> Option<Packed> {
     let packed = match base_program(words.first()?).as_str() {
         "tar" | "bsdtar" | "gtar" => tar_packs(words)?,
         "zip" => zip_packs(words)?,
@@ -5082,12 +5082,13 @@ fn zip_packs(words: &[&str]) -> Option<Packed> {
 const MAX_ENTRIES: usize = 4096;
 const MAX_LEVELS: usize = 12;
 
-/// Directories that are not looked into: version control and what package managers fetch.
+/// Directories that are not looked into: version control and what package managers fetch. Of a
+/// build's `target`, only `deploy`, where a program's keypair is written.
 const FETCHED_DIRS: &[&str] = &[".git", ".venv", "node_modules", "target"];
 
 /// What a look below a path found.
 #[derive(Debug, PartialEq, Eq)]
-enum Below {
+pub(crate) enum Below {
     Nothing,
     /// A secret or env file, by name.
     Secret(String),
@@ -5097,7 +5098,7 @@ enum Below {
 
 /// Look for a secret or env file that `path`, which can hold a wildcard, names or has below it,
 /// but for what the patterns `left_out` leave out. A path that does not exist yet has none.
-fn secret_below(path: &Path, left_out: &[String], policy: &Policy) -> Below {
+pub(crate) fn secret_below(path: &Path, left_out: &[String], policy: &Policy) -> Below {
     let text = path.to_string_lossy();
     let mut open: Vec<(PathBuf, usize)> = match text.contains(['*', '?', '[']) {
         true => {
@@ -5143,6 +5144,9 @@ fn secret_below(path: &Path, left_out: &[String], policy: &Policy) -> Below {
         }
         if meta.is_dir() {
             if FETCHED_DIRS.contains(&name.as_str()) {
+                if name == "target" {
+                    open.push((path.join("deploy"), level + 1));
+                }
                 continue;
             }
             let Ok(entries) = crate::localfs::read_dir(&path) else {
@@ -6225,7 +6229,7 @@ fn glob_match(pattern: &str, path: &str, case_sensitive: bool) -> bool {
 }
 
 /// Expand a leading `~/` (or bare `~`) to `$HOME` when the env var is present.
-fn expand_tilde(s: &str) -> String {
+pub(crate) fn expand_tilde(s: &str) -> String {
     if let Some(rest) = s.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
             if !home.is_empty() {
@@ -6622,6 +6626,28 @@ mod tests {
             std::fs::write(project.0.join(format!("certs/{n}")), "").unwrap();
         }
         assert_eq!(below("certs", &[]), Below::TooMany);
+
+        // Of a build's output only `target/deploy` is looked into, where a program's keypair is.
+        let build = Project::new("below-target");
+        for dir in ["target/debug", "target/deploy"] {
+            std::fs::create_dir_all(build.0.join(dir)).unwrap();
+        }
+        std::fs::write(build.0.join("target/debug/.env"), "K=1").unwrap();
+        let in_build = |left_out: &[&str]| {
+            let left_out: Vec<String> = left_out.iter().map(|p| p.to_string()).collect();
+            secret_below(&build.0, &left_out, &policy())
+        };
+        assert_eq!(in_build(&[]), Below::Nothing);
+        let keypair = (1..=64)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let keypair_file = build.0.join("target/deploy/foo-keypair.json");
+        std::fs::write(keypair_file, format!("[{keypair}]")).unwrap();
+        assert_eq!(in_build(&[]), Below::Secret("foo-keypair.json".to_string()));
+        for left_out in ["target", "deploy", "*-keypair.json", "target/deploy/*"] {
+            assert_eq!(in_build(&[left_out]), Below::Nothing, "{left_out}");
+        }
     }
 
     #[test]
