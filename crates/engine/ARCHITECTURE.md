@@ -458,6 +458,7 @@ pub mod shell;  // parse(): quote-aware split, prefix/wrapper strip, recursion
                 // shell/functions.rs: what a line's functions print, and the arguments they run
                 // shell/elsewhere.rs: scripts for a container or another machine
                 // shell/order.rs: which commands have surely run before a later one (`Parsed::ran_before`)
+                // shell/zsh.rs: zsh's `(e)` flag and the glob qualifiers that run code
 pub fn plugin_data_dir() -> PathBuf;                            // datadir::data_dir().path
 pub fn project_dir(cwd: &Path) -> PathBuf;
 ```
@@ -487,7 +488,9 @@ It does not follow:
 - what an interpreter's own code does with its input (`python3 -c 'os.system(sys.stdin.read())'`);
 - a list that is filled from standard input (`mapfile -t cmds`);
 - the directory a here-document runs in (`pnpm --filter app exec bash <<EOF`);
-- in zsh `$=X`, `=(cmd)`, the `(e)` flag, and short forms after `))` and `]]`;
+- in zsh, short forms after `))` and `]]` (`$=X`, `${=X}` and `=(cmd)` are read as `$X`, `${X}` and
+  `<(cmd)`; the `(e)` flag, a glob qualifier that runs code, a flag on the program word and a split
+  in double quotes set `Parsed::unread_code`, on which the on-chain gate asks whatever the line names);
 - an ssh config file that the line writes before `ssh -F` reads it, and what a config pulls in with
   `Include`;
 - a brace list that is a whole command (`{solana,balance}`), a process substitution inside `${…}`, and

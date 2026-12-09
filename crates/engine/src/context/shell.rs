@@ -27,6 +27,7 @@ mod order;
 mod skip;
 mod variables;
 mod written;
+mod zsh;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -1272,6 +1273,11 @@ pub struct Parsed {
     /// gate can read. A substitution that only prints a literal (`echo`, `printf`) is read in its
     /// place instead.
     pub substituted_code: bool,
+    /// The line runs code, or makes its program word, in a shell form the parser does not read:
+    /// zsh's `(e)` flag (`${(e)x}`), a zsh flag on the program word (`${(z)X}`), a split inside
+    /// double quotes (`"${=X}"`), a glob qualifier that runs code (`*(e:'…':)`, `*(+f)`). No gate
+    /// can tell what runs.
+    pub unread_code: bool,
     /// The scripts that a decoder (`base64 -d`) prints for a shell or an interpreter. `None` for one
     /// made of text the line does not spell out.
     pub decoded: Vec<Option<String>>,
@@ -1305,6 +1311,12 @@ impl Parsed {
 fn opaque(out: &mut Parsed, text: &str) {
     out.opaque = true;
     out.opaque_mention |= mentions_family(text);
+}
+
+/// Mark `out` as running code in a form the parser does not read ([`Parsed::unread_code`]).
+fn unread(out: &mut Parsed) {
+    out.opaque = true;
+    out.unread_code = true;
 }
 
 /// Mark `out` opaque because of code in another language, which counts as naming a solana-family
@@ -2050,7 +2062,10 @@ impl Lexer<'_> {
                     }
                     cmd.after_pipe = true;
                 }
-                '<' | '>' => self.redirection(&mut cmd, &mut heredocs),
+                // zsh's `=(…)` is a process substitution, as `<(…)` is.
+                '<' | '>' | '=' if c != '=' || self.peek_at(1) == Some('(') => {
+                    self.redirection(&mut cmd, &mut heredocs)
+                }
                 '(' if is_head(&cmd.words)
                     || cmd
                         .words
@@ -2826,6 +2841,10 @@ impl Lexer<'_> {
                             true => self.scan_elements(&body),
                             false => self.scan_expansions(&body),
                         }
+                        if !array && zsh::qualifier_runs_code(&body) {
+                            // zsh's `*(e:'…':)` runs the string for each file it matches.
+                            unread(self.out);
+                        }
                         let ends = array || body.trim().is_empty();
                         word.text.push('(');
                         word.text.push_str(&body);
@@ -2982,9 +3001,46 @@ impl Lexer<'_> {
                 self.i += 1;
                 let body = self.brace_body(quoted)?;
                 self.scan_expansions(&body);
+                if zsh::flags(&body).is_some_and(|flags| flags.evaluates) {
+                    // `${(e)x}`: zsh runs the substitutions in the value.
+                    unread(self.out);
+                }
+                // zsh's `${=X}` splits X, also in double quotes; `${~X}` and `${^X}` glob and
+                // combine it. Unquoted, they are the `${X}` of sh.
+                let name = body.trim_start_matches(['=', '~', '^']);
+                let modified = name.len() < body.len() && zsh::starts_name(name);
+                let body = match modified {
+                    true => name,
+                    false => body.as_str(),
+                };
+                if modified && quoted {
+                    unread(self.out);
+                }
                 word.splits |= !quoted || body.starts_with('@') || body.contains("[@]");
                 word.text.push_str(&format!("${{{body}}}"));
                 word.dynamic = true;
+            }
+            Some('=')
+                if self
+                    .peek_at(1)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_') =>
+            {
+                // zsh's `$=X` splits X into words, as sh splits an unquoted `$X`; in double quotes
+                // too, which no word here can say.
+                self.i += 1;
+                if quoted {
+                    unread(self.out);
+                }
+                word.text.push('$');
+                while let Some(c) = self
+                    .peek()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                {
+                    word.text.push(c);
+                    self.i += 1;
+                }
+                word.dynamic = true;
+                word.splits = true;
             }
             Some('[') => {
                 // `$[ … ]`, the old spelling of `$(( … ))`.
@@ -3852,6 +3908,10 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
     if holds_decoded(first, &subs) {
         // `$(echo … | base64 -d)`
         decoded_script(out, &carriers::joined(&words), &subs);
+    }
+    if first.dynamic && first.text.starts_with("${(") {
+        // zsh's flags make the program's words (`${(z)X}`, `"${(@)X}"`) in ways not read here.
+        unread(out);
     }
     let program = base_name(&first.text);
     if first.quoted || first.text != program {
@@ -6759,5 +6819,33 @@ mod tests {
             same_line_assignments("v='$HOME/x'"),
             [("v".to_string(), "$HOME/x".to_string())]
         );
+    }
+
+    #[test]
+    fn zsh_forms_are_read_or_marked_unread() {
+        assert_eq!(parse("$=X y").commands[0].words[0].text, "$X");
+        assert_eq!(parse("${=X} y").commands[0].words[0].text, "${X}");
+        assert!(!parse("X='a b'; $=X").unread_code);
+        let runs_gh = |line: &str| parse(line).commands.iter().any(|c| c.program() == "gh");
+        assert!(runs_gh("cat =(gh repo view)"));
+        assert!(!parse("a=(1 2); b=(x)").substitution);
+        for line in [
+            "echo ${(e)x}",
+            "echo \"${(e)x}\"",
+            "echo *(e:'x':)",
+            "${(z)X} y",
+            "\"${=X}\"",
+            "\"$=X\"",
+        ] {
+            assert!(parse(line).unread_code, "{line}");
+        }
+        for line in [
+            "echo ${(j:,:)x} *(.om[1])",
+            "ls *(u:steve:)",
+            "echo $=",
+            "f() { :; }",
+        ] {
+            assert!(!parse(line).unread_code, "{line}");
+        }
     }
 }

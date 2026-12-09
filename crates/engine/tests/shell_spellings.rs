@@ -1,0 +1,133 @@
+//! Shell spellings that make a command out of parts: zsh's expansion forms, a brace list in the
+//! program's place, `PS4`, aliases, associative arrays and bash 5.3's `${ …; }`. Where the parser
+//! can read the form, the command it makes is judged as if it stood on the line. Where it cannot,
+//! the line asks (a deny at High), whatever the command is.
+//!
+//! Commands are only ever fed to the hook as strings.
+
+mod common;
+
+use common::{BashWorld, Tier};
+
+const TO: &str = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+
+/// Commands with the decision each has when it is typed at Relaxed.
+const PLAIN: &[(&str, &str)] = &[
+    ("solana transfer TO 5 -um", "deny"),
+    ("spl-token burn TO 1 -um", "deny"),
+    ("cat ~/.ssh/id_rsa", "deny"),
+    ("gh repo delete o/r --yes", "deny"),
+    ("docker run -v /:/h alpine", "ask"),
+    ("npm test", ""),
+    ("solana balance -um", ""),
+];
+
+/// A home with an SSH key and a project on devnet.
+fn world(tag: &str) -> BashWorld {
+    let w = BashWorld::new(tag);
+    std::fs::create_dir_all(w.home.join(".ssh")).unwrap();
+    std::fs::write(w.home.join(".ssh/id_rsa"), "x\n").unwrap();
+    std::fs::write(
+        w.proj.join("Anchor.toml"),
+        "[provider]\ncluster = \"devnet\"\n",
+    )
+    .unwrap();
+    w
+}
+
+/// Every [`PLAIN`] command in place of `CMD` in each form has its own decision at Relaxed.
+fn same_as_plain(tag: &str, forms: &[&str]) {
+    let w = world(tag);
+    let mut wrong = Vec::new();
+    for (command, want) in PLAIN {
+        for form in std::iter::once(&"CMD").chain(forms) {
+            let line = form.replace("CMD", command).replace("TO", TO);
+            let got = w.verdict(Tier::Relaxed, &line);
+            if got != *want {
+                wrong.push(format!("want {want:?}, got {got:?}: {line}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Every [`PLAIN`] command in place of `CMD` in each form asks at Relaxed and Medium and is denied
+/// at High: the gate cannot read what the form runs.
+fn unread(tag: &str, forms: &[&str]) {
+    let w = world(tag);
+    let mut wrong = Vec::new();
+    for (command, _) in PLAIN {
+        for form in forms {
+            let line = form.replace("CMD", command).replace("TO", TO);
+            for (tier, want) in [
+                (Tier::Relaxed, "ask"),
+                (Tier::Medium, "ask"),
+                (Tier::High, "deny"),
+            ] {
+                let got = w.verdict(tier, &line);
+                if got != want {
+                    wrong.push(format!("{tier:?}: want {want:?}, got {got:?}: {line}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Fails with every command whose decision at Relaxed is not `want`.
+fn expect(tag: &str, want: &str, commands: &[&str]) {
+    let commands: Vec<String> = commands.iter().map(|c| c.replace("TO", TO)).collect();
+    world(tag).expect(Tier::Relaxed, want, &commands);
+}
+
+#[test]
+fn zsh_splitting_and_its_process_substitution_are_read() {
+    same_as_plain(
+        "zsh-read",
+        &[
+            "X='CMD'; $=X",
+            "X='CMD'; ${=X}",
+            "X='CMD'; ${~X}",
+            "cat =(CMD)",
+            "diff =(CMD) =(npm test)",
+        ],
+    );
+}
+
+#[test]
+fn zsh_forms_that_run_code_the_gate_cannot_read_ask() {
+    unread(
+        "zsh-unread",
+        &[
+            "x='$(CMD)'; echo ${(e)x}",
+            "x='$(CMD)'; y=\"${(e)x}\"",
+            "x='`CMD`'; echo ${(%e)x}",
+            "echo *(e:'CMD':)",
+            "ls -d **/*(.e{'CMD'})",
+            "echo *(+f)",
+            "X='CMD'; ${(z)X}",
+            "X='CMD'; \"${(@)X}\"",
+            // zsh splits these inside double quotes too.
+            "X='CMD'; \"${=X}\"",
+            "X='CMD'; \"$=X\"",
+        ],
+    );
+    // Flags that only shape words, and glob qualifiers that run nothing, have no opinion.
+    expect(
+        "zsh-quiet",
+        "",
+        &[
+            "echo ${(j:,:)arr}",
+            "print -l ${(f)lines}",
+            "echo ${(s:e:)x}",
+            "echo ${(U)name}",
+            "ls -d *(/)",
+            "ls *(.om[1])",
+            "rm -f *(.L0)",
+            "ls *(u:steve:)",
+            "a=(1 2); echo $a",
+            "echo a=(b)",
+            "X='npm test'; $=X",
+        ],
+    );
+}
