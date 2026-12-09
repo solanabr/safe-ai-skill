@@ -38,8 +38,8 @@
 //! tripwire hook denies Bash calls that invoke the hook subcommands or `confirm`, which stops
 //! the direct forms, and from Relaxed up a line that names a code hook anywhere and runs it; a
 //! code hook that a program other than Claude Code ran (an interpreter the agent's Bash
-//! started) shows and takes no code ([`crate::headless::code_check`]), though one a shell
-//! script runs looks like Claude Code's own. The Bash gates also ask about (deny at High or
+//! started) or that the Bash tool's shell ran shows and takes no code
+//! ([`crate::headless::code_check`]). The Bash gates also ask about (deny at High or
 //! headless) any non-interactive `claude` they can see. A session that is headless, runs non-interactively
 //! or was started from inside another Claude Code session
 //! ([`crate::headless::confirmation_refused`]) neither announces codes nor confirms: a code

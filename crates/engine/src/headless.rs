@@ -444,9 +444,12 @@ fn check(verdict: fn(u32, &std::collections::HashMap<u32, Proc>) -> Ancestry) ->
     match verdict {
         Ancestry::Interactive => SessionCheck::Interactive,
         Ancestry::Refused(why) => SessionCheck::Refused(why.into()),
-        Ancestry::NotHost(caller) => SessionCheck::NotHost(match caller.is_empty() {
-            true => "this hook was not run by Claude Code".to_string(),
-            false => format!("this hook was run by `{caller}`, not by Claude Code"),
+        Ancestry::NotHost(caller) => SessionCheck::NotHost(match caller.as_str() {
+            "" => "this hook was not run by Claude Code".to_string(),
+            BASH_TOOL => {
+                "this was run from Claude Code's Bash tool, not by one of its hooks".into()
+            }
+            _ => format!("this hook was run by `{caller}`, not by Claude Code"),
         }),
         Ancestry::Unknown(why) => SessionCheck::Unknown(format!(
             "could not determine whether this Claude Code session is interactive ({why})"
@@ -538,13 +541,43 @@ pub fn ancestry_verdict(pid: u32, table: &std::collections::HashMap<u32, Proc>) 
 /// [`ancestry_verdict`] where a confirmation code is shown or taken (`prompt-guard`,
 /// `pending-notice`, the session start): what ran process `pid`, past the hook shells, must be a
 /// Claude Code CLI. Any other program there (an interpreter or a script the agent's Bash started,
-/// a test harness) is [`Ancestry::NotHost`]. Codex and opencode never show or take a code.
+/// a test harness) is [`Ancestry::NotHost`], and so is a run with a shell of Claude Code's Bash
+/// tool between ([`from_bash_tool`]): Claude Code runs a hook through `sh -c`, not through that
+/// shell. Codex and opencode never show or take a code.
 pub fn code_verdict(pid: u32, table: &std::collections::HashMap<u32, Proc>) -> Ancestry {
     match caller(pid, table) {
         Ok(proc) if !is_claude_cli(&proc.args) => Ancestry::NotHost(shown_name(proc)),
+        Ok(_) if from_bash_tool(pid, table) => Ancestry::NotHost(BASH_TOOL.to_string()),
         Ok(_) => ancestry_verdict(pid, table),
         Err(why) => Ancestry::Unknown(why),
     }
+}
+
+/// What the shell of Claude Code's Bash tool has in its arguments: it sources a snapshot of the
+/// user's shell (`<config>/shell-snapshots/snapshot-zsh-….sh`) before the command.
+const SNAPSHOT_MARK: &str = "/shell-snapshots/snapshot-";
+
+/// How [`code_verdict`] names the Bash tool when it ran the engine.
+const BASH_TOOL: &str = "Claude Code's Bash tool";
+
+/// Whether a shell between process `pid` and the Claude Code CLI that ran it is the Bash tool's:
+/// one with [`SNAPSHOT_MARK`] in an argument. It only ever refuses more: a hook whose shells do
+/// not have it is judged as before.
+fn from_bash_tool(pid: u32, table: &std::collections::HashMap<u32, Proc>) -> bool {
+    let mut cur = table.get(&pid).map(|me| me.ppid);
+    for _ in 0..MAX_DEPTH {
+        let Some(proc) = cur.and_then(|p| table.get(&p)) else {
+            return false;
+        };
+        if is_claude_cli(&proc.args) {
+            return false;
+        }
+        if proc.args.iter().any(|a| a.contains(SNAPSHOT_MARK)) {
+            return true;
+        }
+        cur = Some(proc.ppid);
+    }
+    false
 }
 
 /// Where the Claude Code CLI running a hook sits, for the escapes ([`in_nested_session`]).
@@ -1423,6 +1456,57 @@ mod tests {
             Decision::Deny { reason: "x".into() },
         ] {
             assert_eq!(apply(d.clone(), true), d);
+        }
+    }
+
+    /// A process table: Claude Code, the shell its Bash tool runs a command in, then `rows`.
+    fn bash_tool(rows: &[(u32, u32, &str)]) -> std::collections::HashMap<u32, Proc> {
+        let tool = "/bin/zsh -c source /Users/u/.claude/shell-snapshots/snapshot-zsh-1-x.sh \
+                    2>/dev/null || true && eval 'x' && pwd -P >| /tmp/claude-1-cwd";
+        let mut all = vec![
+            (1, 0, "/sbin/launchd"),
+            (10, 1, "claude --resume s"),
+            (20, 10, tool),
+        ];
+        all.extend_from_slice(rows);
+        table(&all)
+    }
+
+    #[test]
+    fn a_code_hook_the_bash_tool_runs_shows_no_code() {
+        let tool = Ancestry::NotHost(BASH_TOOL.to_string());
+        let runs: [&[(u32, u32, &str)]; 4] = [
+            &[(30, 20, "safe-ai-skill pending-notice")],
+            &[
+                (25, 20, "/bin/sh /p/bin/safe-ai-skill pending-notice"),
+                (30, 25, "/p/bin/safe-ai-skill-darwin-arm64 pending-notice"),
+            ],
+            &[(30, 20, "./t prompt-guard")],
+            &[
+                (25, 20, "bash x.sh"),
+                (30, 25, "safe-ai-skill pending-notice"),
+            ],
+        ];
+        for rows in runs {
+            let t = bash_tool(rows);
+            assert_eq!(code_verdict(30, &t), tool, "{rows:?}");
+            // The checks that are not about codes are unchanged.
+            assert_eq!(ancestry_verdict(30, &t), Ancestry::Interactive, "{rows:?}");
+        }
+        // A hook of Claude Code's: its `sh -c`, and the shim it may run in place.
+        let hooks: [&[(u32, u32, &str)]; 2] = [
+            &[
+                (25, 10, "/bin/sh -c /p/bin/safe-ai-skill pending-notice"),
+                (26, 25, "/bin/sh /p/bin/safe-ai-skill pending-notice"),
+                (30, 26, "/p/bin/safe-ai-skill-darwin-arm64 pending-notice"),
+            ],
+            &[
+                (25, 10, "/bin/sh /p/bin/safe-ai-skill pending-notice"),
+                (30, 25, "/p/bin/safe-ai-skill-darwin-arm64 pending-notice"),
+            ],
+        ];
+        for rows in hooks {
+            assert_eq!(code_verdict(30, &bash_tool(rows)), Ancestry::Interactive);
         }
     }
 }
