@@ -24,7 +24,7 @@ No tier above Off, grant, repo setting or env variable relaxes a `deny` row.
 
 ### How the tier is chosen
 
-Per hook call, for the session's project: the canonical git toplevel of `CLAUDE_PROJECT_DIR`, the directory the session started in (else of the hook's `cwd`), or that directory itself without a git repository. It is fixed for the session, as for [project env files](#project-env-files): after a `cd` into a subdirectory, a nested repository or a worktree, the session's tier and repo policy still apply. The repo policy is the `.safe-ai-skill/policy.yaml` of the directory the session started in when it has one, else the toplevel's; anything at that path but a regular UTF-8 file of at most 256 KiB is ignored with a note.
+Per hook call, for the session's project: the canonical git toplevel of `CLAUDE_PROJECT_DIR`, the directory the session started in (else of the hook's `cwd`), or that directory itself without a git repository. Under Codex it is the directory Codex starts the hook in, the session's, not the payload `cwd`, which from Codex 0.166 is a command's `workdir`. It is fixed for the session, as for [project env files](#project-env-files): after a `cd` into a subdirectory, a nested repository or a worktree, the session's tier and repo policy still apply. The repo policy is the `.safe-ai-skill/policy.yaml` of the directory the session started in when it has one, else the toplevel's; anything at that path but a regular UTF-8 file of at most 256 KiB is ignored with a note.
 
 1. **Base:** `relaxed`.
 2. **User scope:** the authenticated `tier.json` in the plugin's trusted data directory: `projects[<root>]` if present, else `global`, else base. This is the **only** channel that can select a tier below base.

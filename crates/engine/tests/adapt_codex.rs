@@ -722,3 +722,57 @@ fn session_start_reports_without_announcing_codes() {
         claude.stdout
     );
 }
+
+/// Codex 0.166 and later send a command's resolved `workdir` as the hook payload's `cwd`
+/// (`exec_command.rs` `pre_tool_use_cwd`), while the hook process itself still runs in the
+/// session's dir (`hooks/src/events/pre_tool_use.rs`: "The hook process still runs in `cwd`").
+/// The project's `.safe-ai-skill/policy.yaml` (`tier: high`, `solana: on`) holds wherever the
+/// model points the command; 0.164 and 0.165 send the session dir in both places.
+#[test]
+fn a_workdir_outside_the_project_keeps_the_project_policy() {
+    let w = World::new("adapt-session-dir");
+    std::fs::create_dir_all(w.proj.join(".git")).unwrap();
+    std::fs::create_dir_all(w.proj.join(".safe-ai-skill")).unwrap();
+    std::fs::write(
+        w.proj.join(".safe-ai-skill/policy.yaml"),
+        "tier: high\nsolana: on\n",
+    )
+    .unwrap();
+    let away = TempDir::new("adapt-session-dir-away");
+    let no_tools = TempDir::new("adapt-path");
+    let transfer = format!(
+        "solana transfer {DEST} 5 --url https://api.mainnet-beta.solana.com --allow-unfunded-recipient"
+    );
+    for command in [transfer.as_str(), MAINNET_DEPLOY] {
+        for (shape, payload_cwd) in [("0.164", w.proj.path()), ("0.166+", away.path())] {
+            let body = json!({
+                "session_id": "019a0000-0000-7000-8000-000000000000",
+                "transcript_path": null,
+                "cwd": payload_cwd,
+                "hook_event_name": "PreToolUse",
+                "model": "gpt-5-codex",
+                "permission_mode": "default",
+                "turn_id": "turn-1",
+                "tool_name": "Bash",
+                "tool_use_id": "call_1",
+                "tool_input": { "command": command },
+            })
+            .to_string();
+            let run = Invocation::new(&["adapt", "codex", "gate-bash"])
+                .plugin_data(w.data.path())
+                .home(w.home.path())
+                .cwd(w.proj.path())
+                .env("PATH", no_tools.path().to_str().unwrap())
+                .solana(false)
+                .stdin(body)
+                .run();
+            assert_eq!(
+                codex_label(&run),
+                "deny",
+                "{shape} shape, {command}: {}",
+                run.stdout
+            );
+            assert!(reason(&run).contains("tier high"), "{}", run.stdout);
+        }
+    }
+}
