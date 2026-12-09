@@ -9,6 +9,7 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +34,9 @@ const OFF: &str = r#"{"sandbox":{"enabled":false}}"#;
 /// The project's policy file, relative to its root: its `tier:` names the project's tier.
 const POLICY: &str = ".safe-ai-skill/policy.yaml";
 
+const DENY_READ: &str = "sandbox.filesystem.denyRead";
+const DENY_WRITE: &str = "sandbox.filesystem.denyWrite";
+
 /// A policy that names `tier`, as solana-ai-kit's `/firewall` writes it.
 fn named(tier: Tier) -> String {
     format!("tier: {}\n", tier.label())
@@ -43,6 +47,8 @@ struct Env {
     home: PathBuf,
     project: PathBuf,
     data: DataDir,
+    /// The Solana switch, as the hooks read it for the project.
+    solana: Cell<bool>,
 }
 
 impl Env {
@@ -63,15 +69,27 @@ impl Env {
                 path: data,
                 trusted: true,
             },
+            solana: Cell::new(true),
         }
     }
 
     /// A project whose policy names `tier`, synced once as its first session start does.
     fn applied(tag: &str, tier: Tier) -> Env {
+        Env::applied_with(tag, tier, true)
+    }
+
+    /// [`Env::applied`] with the Solana switch `on` or off.
+    fn applied_with(tag: &str, tier: Tier, on: bool) -> Env {
         let e = Env::new(&format!("{tag}-{}", tier.label()));
+        e.switch(on);
         e.policy_tier(tier);
         assert_eq!(e.first().applied, Some(tier), "{tag}");
         e
+    }
+
+    /// Turn the Solana switch on or off for what follows.
+    fn switch(&self, on: bool) {
+        self.solana.set(on);
     }
 
     /// The first session start.
@@ -119,7 +137,7 @@ impl Env {
             effective: self.asked().tier(),
             home: Some(&self.home),
             now: 1_000,
-            solana: true,
+            solana: self.solana.get(),
         }
     }
 
@@ -192,7 +210,8 @@ impl Env {
     }
 
     fn confirm(&self, payload: &Value) {
-        firewall::apply_confirmed(&self.data, payload, Some(&self.home), true, 2_000).unwrap();
+        let on = self.solana.get();
+        firewall::apply_confirmed(&self.data, payload, Some(&self.home), on, 2_000).unwrap();
     }
 
     /// The gates' view of this project: its home, its project dir and its data dir.
@@ -263,6 +282,25 @@ fn assert_block_of(e: &Env, tier: Tier) {
         "{tier:?}"
     );
     assert_eq!(e.record().map(|r| r.tier), Some(tier));
+}
+
+/// The Solana part of `e`'s block at `tier`, with the switch as `e` has it
+/// ([`common::assert_solana_part`]).
+fn assert_switch_of(e: &Env, tier: Tier, case: &str) {
+    let has = |list: &str, entry: &str| e.list(list).iter().any(|x| x == entry);
+    common::assert_solana_part(&has, tier, e.solana.get(), case);
+}
+
+/// `text` with `entry` taken out of the list at `path`.
+fn without(text: &str, path: &str, entry: &str) -> String {
+    let mut doc: Value = serde_json::from_str(text).unwrap();
+    let pointer = format!("/{}", path.replace('.', "/"));
+    let list = doc.pointer_mut(&pointer).and_then(Value::as_array_mut);
+    let list = list.unwrap_or_else(|| panic!("{path}"));
+    let before = list.len();
+    list.retain(|e| e != entry);
+    assert_eq!(list.len() + 1, before, "{path}: {entry}");
+    serde_json::to_string_pretty(&doc).unwrap() + "\n"
 }
 
 /// `text` with the project's root masked, to compare blocks written for two projects.
@@ -403,26 +441,33 @@ fn a_linked_claude_dir_is_reported_and_left_alone() {
 
 #[test]
 fn a_raised_project_tier_applies_at_once() {
-    for from in Tier::ALL {
-        for to in ON.into_iter().filter(|t| *t > from) {
-            let e = Env::new(&format!("raise-{}-{}", from.label(), to.label()));
-            e.policy_tier(from);
-            e.first();
-            e.policy_tier(to);
-            let out = e.sync(Event::FileChanged);
-            assert_eq!(out.applied, Some(to), "{from:?} -> {to:?}");
-            assert!(out.lowering.is_none(), "{from:?} -> {to:?}");
-            assert!(out.notes.join("\n").contains(to.label()), "{out:?}");
-            assert_block_of(&e, to);
+    for on in [true, false] {
+        for from in Tier::ALL {
+            for to in ON.into_iter().filter(|t| *t > from) {
+                let e = Env::new(&format!("raise-{}-{}", from.label(), to.label()));
+                e.switch(on);
+                e.policy_tier(from);
+                e.first();
+                e.policy_tier(to);
+                let out = e.sync(Event::FileChanged);
+                assert_eq!(out.applied, Some(to), "{from:?} -> {to:?}");
+                assert!(out.lowering.is_none(), "{from:?} -> {to:?}");
+                assert!(out.notes.join("\n").contains(to.label()), "{out:?}");
+                assert_block_of(&e, to);
+                assert_switch_of(&e, to, "raised");
+            }
         }
     }
 }
 
 #[test]
 fn a_lowered_project_tier_waits_for_the_code() {
-    for from in ON {
+    for (on, from) in [true, false]
+        .into_iter()
+        .flat_map(|on| ON.map(|from| (on, from)))
+    {
         for to in Tier::ALL.into_iter().filter(|t| *t < from) {
-            let e = Env::applied(&format!("lower-{}", to.label()), from);
+            let e = Env::applied_with(&format!("lower-{}", to.label()), from, on);
             let before = e.text();
             e.policy_tier(to);
             for event in [Event::FileChanged, Event::Startup] {
@@ -445,8 +490,9 @@ fn a_lowered_project_tier_waits_for_the_code() {
             if to == Tier::Off {
                 assert!(e.doc().at("sandbox").is_none(), "{}", e.text());
             } else {
-                let fresh = Env::applied(&format!("lower-fresh-{}", to.label()), to);
+                let fresh = Env::applied_with(&format!("lower-fresh-{}", to.label()), to, on);
                 assert_eq!(masked(&e), masked(&fresh), "{from:?} -> {to:?}");
+                assert_switch_of(&e, to, "lowered");
             }
             // Confirmed means settled: the next session has nothing to do or to say.
             let after = e.text();
@@ -695,9 +741,12 @@ fn missing_linux_packages_are_named_with_the_install_command() {
 
 #[test]
 fn a_block_whose_data_dir_is_gone_is_taken_over() {
-    for tier in ON {
+    for (on, tier) in [true, false]
+        .into_iter()
+        .flat_map(|on| ON.map(|tier| (on, tier)))
+    {
         for option in [SandboxOption::Ask, SandboxOption::On] {
-            let mut e = Env::applied("reinstall", tier);
+            let mut e = Env::applied_with("reinstall", tier, on);
             let before = e.text();
             // A reinstalled plugin starts with an empty data dir.
             let fresh = e.data.path.with_file_name("data2");
@@ -708,8 +757,11 @@ fn a_block_whose_data_dir_is_gone_is_taken_over() {
             assert_eq!((out.applied, &out.offer), (None, &None), "{out:?}");
             assert!(out.notes.is_empty(), "{out:?}");
             let rec = e.record().expect("taken over");
-            assert_eq!(rec.tier, tier);
-            assert!(firewall::check(&e.ctx()).drift.is_empty());
+            assert_eq!(rec.tier, tier, "switch on: {on}");
+            assert!(
+                firewall::check(&e.ctx()).drift.is_empty(),
+                "switch on: {on}"
+            );
             // So it is still safe-ai-skill's to take away, with the code.
             e.policy_tier(Tier::Off);
             let low = e.sync(Event::FileChanged).lowering.expect("a lowering");
@@ -739,22 +791,28 @@ fn a_block_whose_data_dir_is_gone_is_taken_over() {
 
 #[test]
 fn missing_entries_come_back_at_every_tier_and_never_count_as_lowering() {
-    for tier in ON {
+    for (on, tier) in [true, false]
+        .into_iter()
+        .flat_map(|on| ON.map(|tier| (on, tier)))
+    {
         for event in [
             Event::Startup,
             Event::Resumed,
             Event::FileChanged,
             Event::SettingsChanged,
         ] {
-            let e = Env::applied("heal", tier);
+            let e = Env::applied_with("heal", tier, on);
             let whole = e.text();
             // One entry, every sandbox setting, the whole file.
             let one = whole.replacen("        \"~/.ssh\",\n", "", 1);
             assert_ne!(one, whole);
+            // What the Solana list closes, with the switch on or off.
+            let path = without(&whole, "sandbox.filesystem.denyWrite", "~/.avm/bin");
             let mut no_sandbox: Value = serde_json::from_str(&whole).unwrap();
             no_sandbox.as_object_mut().unwrap().remove("sandbox");
             no_sandbox["model"] = j!("opus");
-            for broken in [Some(one), Some(no_sandbox.to_string()), None] {
+            let all = [Some(one), Some(path), Some(no_sandbox.to_string()), None];
+            for broken in all {
                 match &broken {
                     Some(text) => e.set_text(text),
                     None => std::fs::remove_file(e.settings()).unwrap(),
@@ -764,13 +822,14 @@ fn missing_entries_come_back_at_every_tier_and_never_count_as_lowering() {
                 assert!(out.lowering.is_none(), "{out:?}");
                 assert!(out.notes.join("\n").contains("restored"), "{out:?}");
                 assert_block_of(&e, tier);
+                assert_switch_of(&e, tier, "healed");
                 let keeps_model = broken.as_deref().is_some_and(|b| b.contains("opus"));
                 assert_eq!(e.text().contains("opus"), keeps_model, "{}", e.text());
                 assert!(firewall::check(&e.ctx()).drift.is_empty());
             }
         }
         // The record stays at its tier while a lowering waits: a heal restores that tier.
-        let e = Env::applied("heal-above", tier);
+        let e = Env::applied_with("heal-above", tier, on);
         let whole = e.text();
         e.policy_tier(Tier::Off);
         std::fs::remove_file(e.settings()).unwrap();
@@ -1861,6 +1920,9 @@ mod hooks {
         home: TempDir,
         data: TempDir,
         proj: TempDir,
+        /// Whether `SAFE_AI_SKILL_SOLANA=on` is in every hook's environment; without it only the
+        /// project's policy can turn the Solana switch on.
+        env_switch: bool,
     }
 
     impl World {
@@ -1869,7 +1931,28 @@ mod hooks {
                 home: TempDir::outside_home(&format!("w15-{tag}-home")),
                 data: TempDir::outside_home(&format!("w15-{tag}-data")),
                 proj: TempDir::outside_home(&format!("w15-{tag}-proj")),
+                env_switch: true,
             }
+        }
+
+        /// [`World::new`] with the Solana switch on in the environment, or left to the policy.
+        fn with_env_switch(tag: &str, on: bool) -> World {
+            World {
+                env_switch: on,
+                ..World::new(tag)
+            }
+        }
+
+        /// The Solana part of the block at `tier` ([`common::assert_solana_part`]).
+        fn assert_switch_of(&self, tier: Tier, on: bool, case: &str) {
+            let doc: Value = serde_json::from_str(&self.settings()).unwrap();
+            let has = |list: &str, entry: &str| {
+                let pointer = format!("/{}", list.replace('.', "/"));
+                doc.pointer(&pointer)
+                    .and_then(Value::as_array)
+                    .is_some_and(|l| l.iter().any(|e| e == entry))
+            };
+            common::assert_solana_part(&has, tier, on, case);
         }
 
         fn policy_tier(&self, tier: Tier) {
@@ -1904,6 +1987,7 @@ mod hooks {
                 .env("CLAUDE_CODE_SESSION_ATTENDED", "1")
                 .env("CLAUDE_CODE_ENTRYPOINT", "cli")
                 .env("PATH", &path)
+                .solana(self.env_switch)
                 .stdin(payload.to_string());
             for (k, v) in env {
                 inv = inv.env(k, v);
@@ -1974,8 +2058,11 @@ mod hooks {
         if !sandbox::os_has_sandbox() {
             return;
         }
-        for tier in Tier::ALL {
-            let w = World::new("start");
+        for (on, tier) in [true, false]
+            .into_iter()
+            .flat_map(|on| Tier::ALL.map(|t| (on, t)))
+        {
+            let w = World::with_env_switch("start", on);
             w.policy_tier(tier);
             let out = w.session(&[]);
             let watch = out["hookSpecificOutput"]["watchPaths"]
@@ -1995,6 +2082,7 @@ mod hooks {
                 assert!(message(&out).contains("turned on"), "{out}");
                 let context = out["hookSpecificOutput"]["additionalContext"].as_str();
                 assert!(context.unwrap_or("").contains("turned on"), "{out}");
+                w.assert_switch_of(tier, on, "first session");
             }
             assert!(!message(&out).contains("firewall apply`"), "{out}");
         }
@@ -2005,13 +2093,21 @@ mod hooks {
         if !sandbox::os_has_sandbox() {
             return;
         }
-        let w = World::new("live");
+        for on in [true, false] {
+            tier_switch_in_the_session(on);
+        }
+    }
+
+    fn tier_switch_in_the_session(on: bool) {
+        let w = World::with_env_switch("live", on);
         w.policy_tier(Tier::Relaxed);
         w.session(&[]);
+        w.assert_switch_of(Tier::Relaxed, on, "first session");
         w.policy_tier(Tier::High);
         let out = w.file_changed(POLICY);
         assert!(message(&out).contains("high"), "{out}");
         assert!(w.settings().contains("\"~/\""), "{}", w.settings());
+        w.assert_switch_of(Tier::High, on, "raised");
 
         let high = w.settings();
         w.policy_tier(Tier::Medium);
@@ -2032,6 +2128,7 @@ mod hooks {
         w.prompt(&format!("safe-ai-skill confirm {shown}"));
         assert!(!w.settings().contains("\"~/\""), "{}", w.settings());
         assert!(w.settings().contains("\"~/.npmrc\""), "{}", w.settings());
+        w.assert_switch_of(Tier::Medium, on, "lowered");
 
         // A change of mind takes the request back.
         w.policy_tier(Tier::Relaxed);
@@ -2184,5 +2281,113 @@ fn a_confirmed_lowering_takes_the_solana_switch_as_it_is_then() {
             "{case}: {}",
             e.text()
         );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Solana switch.
+// ---------------------------------------------------------------------------------------------
+
+/// With the Solana switch off, a first session start and `firewall apply` write the same block at
+/// every tier: no Solana exception, and what the embedded list closes, which the guards hold as they
+/// hold the rest of the block.
+#[test]
+fn with_the_switch_off_the_block_keeps_what_the_list_closes_and_lets_nothing_out() {
+    for tier in ON {
+        let e = Env::applied_with("off-first", tier, false);
+        assert_block_of(&e, tier);
+        assert_switch_of(&e, tier, "first session");
+        let cli = Env::new(&format!("off-apply-{}", tier.label()));
+        cli.switch(false);
+        cli.user_applies(tier);
+        assert_block_of(&cli, tier);
+        assert_switch_of(&cli, tier, "firewall apply");
+        assert_eq!(masked(&cli), masked(&e), "{tier:?}");
+        // Settled: nothing to do, to say or to confirm.
+        let next = e.sync(Event::Startup);
+        assert_eq!((next.applied, &next.lowering), (None, &None), "{tier:?}");
+        assert!(next.notes.is_empty(), "{tier:?}: {next:?}");
+        assert!(firewall::check(&e.ctx()).drift.is_empty(), "{tier:?}");
+
+        let local = e.settings();
+        let whole = e.text();
+        e.session_starts();
+        for (list, entry) in [
+            (DENY_READ, "~/.config/solana/id.json"),
+            (DENY_WRITE, "~/.config/solana/id.json"),
+            (DENY_WRITE, "~/.avm/bin"),
+            (DENY_WRITE, "~/.local/share/solana/install"),
+            (DENY_WRITE, "~/.config/solana/install/config.yml"),
+            (
+                "sandbox.network.deniedDomains",
+                "api.mainnet-beta.solana.com",
+            ),
+        ] {
+            let weaker = without(&whole, list, entry);
+            let write = j!({"file_path": local, "content": weaker});
+            let v = e.file_tool(&write, tier);
+            assert!(denied(&v), "{tier:?}: {list} {entry}: {v:?}");
+            e.set_text(&weaker);
+            let v = e.config_change("local_settings", &local);
+            assert!(denied(&v), "{tier:?}: {list} {entry}: {v:?}");
+        }
+        e.set_text(&whole);
+        assert_eq!(e.config_change("local_settings", &local), None, "put back");
+    }
+}
+
+/// The switch flipped both ways through the sync, at every tier: the block gains or loses the Solana
+/// exceptions at once, keeps its tier and what the list closes, and nothing waits for a code. Until
+/// the sync, `check` says the block was written for other rules.
+#[test]
+fn the_block_follows_the_switch_through_the_sync_without_a_code() {
+    for tier in ON {
+        for first in [false, true] {
+            let e = Env::applied_with(&format!("flip-{first}"), tier, first);
+            assert_switch_of(&e, tier, "first session");
+            for on in [!first, first] {
+                e.switch(on);
+                let case = format!("{tier:?}, switch on: {on}");
+                let drift = firewall::check(&e.ctx()).drift;
+                assert!(
+                    drift.iter().any(|d| d.kind == "rule-set"),
+                    "{case}: {drift:?}"
+                );
+                let out = e.sync(Event::FileChanged);
+                assert_eq!(out.applied, Some(tier), "{case}: {out:?}");
+                assert!(out.lowering.is_none(), "{case}: {out:?}");
+                let said = out.notes.join("\n");
+                assert!(said.contains("updated the sandbox block"), "{case}: {said}");
+                assert_block_of(&e, tier);
+                assert_switch_of(&e, tier, &case);
+                assert!(firewall::check(&e.ctx()).drift.is_empty(), "{case}");
+                let next = e.sync(Event::Startup);
+                assert_eq!(
+                    (next.applied, &next.lowering),
+                    (None, &None),
+                    "{case}: {next:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A flip of the switch moves the exceptions alone: a lower tier the user confirmed stays where it is,
+/// and nothing goes back up or waits for a code.
+#[test]
+fn a_flip_of_the_switch_keeps_the_tier_the_user_confirmed() {
+    for on in [true, false] {
+        let e = Env::applied_with("flip-kept", Tier::High, !on);
+        e.user_applies(Tier::Medium);
+        assert_switch_of(&e, Tier::Medium, "confirmed");
+        e.switch(on);
+        let out = e.sync(Event::FileChanged);
+        assert_eq!(out.applied, Some(Tier::Medium), "switch on: {on}: {out:?}");
+        assert!(out.lowering.is_none(), "switch on: {on}: {out:?}");
+        assert_block_of(&e, Tier::Medium);
+        assert_switch_of(&e, Tier::Medium, "flipped");
+        let next = e.sync(Event::Startup);
+        assert_eq!((next.applied, &next.lowering), (None, &None), "{next:?}");
+        assert_eq!(e.record().map(|r| r.tier), Some(Tier::Medium));
     }
 }
