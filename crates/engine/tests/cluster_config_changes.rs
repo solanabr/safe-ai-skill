@@ -1,5 +1,5 @@
-//! What a line does to the CLI config before a command that reads it: a redirect elsewhere on the line writes
-//! no config.
+//! What a line does to the CLI config before a command that reads it: a `solana config set` in every branch of
+//! an `if` settles it as one would, and a redirect elsewhere on the line writes no config.
 
 mod common;
 
@@ -57,6 +57,43 @@ impl World {
 
 const MAINNET: &str = "https://api.mainnet-beta.solana.com";
 const DEVNET: &str = "https://api.devnet.solana.com";
+
+/// §1 row 10: each branch sets a test cluster, so the deploy runs on one, as after a single `config set`.
+#[test]
+fn a_test_cluster_set_in_every_branch_settles_the_config() {
+    let w = World::new("cfgset-branches", MAINNET);
+    let single = w.verdicts("solana config set -ud; solana program deploy x.so");
+    for (command, like) in [
+        (
+            "if [ -n \"$CI\" ]; then solana config set -ud; else solana config set -ut; fi; solana program deploy x.so",
+            &single.0,
+        ),
+        (
+            "if [ -n \"$CI\" ]; then solana config set -ud; elif [ -f x ]; then solana config set -ul; else solana config set -ut; fi\nsolana program deploy x.so",
+            &single.0,
+        ),
+        // The mainnet `config set` asks by itself, as it does before a single one.
+        (
+            "solana config set -um; if [ -n \"$CI\" ]; then solana config set -ud; else solana config set -ut; fi; solana program deploy x.so",
+            &w.verdicts("solana config set -um; solana config set -ud; solana program deploy x.so").0,
+        ),
+    ] {
+        assert_eq!(&w.verdicts(command).0, like, "{command}");
+    }
+    // One branch on mainnet, one unknown, a branch that may not set it, or no `else`: as before.
+    for command in [
+        "if [ -n \"$CI\" ]; then solana config set -um; else solana config set -ud; fi; solana program deploy x.so",
+        "if [ -n \"$CI\" ]; then solana config set --url \"$U\"; else solana config set -ud; fi; solana program deploy x.so",
+        "if [ -n \"$CI\" ]; then [ -f x ] && solana config set -ud; else solana config set -ut; fi; solana program deploy x.so",
+        "if [ -n \"$CI\" ]; then solana config set -ud; elif [ -f x ]; then solana config set -ut; fi; solana program deploy x.so",
+        "f() { if [ -n \"$CI\" ]; then solana config set -ud; else solana config set -ut; fi; }; solana program deploy x.so",
+        "if [ -n \"$CI\" ]; then solana config set -ud; else solana config set -ut; fi & solana program deploy x.so",
+    ] {
+        let (letters, out) = w.verdicts(command);
+        assert_ne!(letters, single.0, "{command}: {out}");
+        assert!(out.contains("MAINNET") || out.contains("mainnet"), "{command}: {out}");
+    }
+}
 
 /// §1 row 12: reading the config and redirecting a build's output to a log write no CLI config.
 #[test]

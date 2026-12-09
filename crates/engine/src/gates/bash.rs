@@ -1725,7 +1725,8 @@ fn rewritten_toml(
 }
 
 /// The cluster the CLI config names by the time `cmd`, the line's command `at`, runs, and what changed it
-/// last: what the last of the `changes` that has surely run leaves, or what any after it may.
+/// last: what the last of the `changes` that has surely run leaves, or what any after it may. Changes to test
+/// clusters in every branch of an `if` with an `else` count as one that has surely run.
 fn changed_config(
     changes: &[(usize, (Network, String))],
     at: usize,
@@ -1736,6 +1737,16 @@ fn changed_config(
     let sure = changes
         .iter()
         .rposition(|(change, _)| parsed.ran_before(*change, at));
+    let branches = (sure.map_or(0, |s| s + 1)..changes.len())
+        .rev()
+        .find(|&from| {
+            let left = changes.get(from..).unwrap_or_default();
+            let commands: Vec<usize> = left.iter().map(|(change, _)| *change).collect();
+            left.iter()
+                .all(|(_, (network, _))| is_test_cluster(*network))
+                && parsed.one_ran_before(&commands, at)
+        });
+    let sure = branches.or(sure);
     let left = changes.get(sure.unwrap_or_default()..)?;
     let (_, (_, what)) = left.last()?;
     // `anchor` falls back on the config when its project names no cluster, which counts by itself.

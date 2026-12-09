@@ -18,6 +18,9 @@ pub struct Order {
     here: usize,
     /// The conditions taken to hold: `&&` after a command that surely succeeds ([`succeeds`]).
     assumed: Vec<usize>,
+    /// The branches of each `if` that has an `else`, as the conditions they stand under: one of them runs
+    /// whenever the `if` does.
+    branches: Vec<Vec<usize>>,
 }
 
 impl Parsed {
@@ -50,6 +53,42 @@ impl Parsed {
         earlier < later
             && conditions.any(|condition| condition == needed)
             && !self.order.pipes.iter().any(alongside)
+    }
+
+    /// Whether one of the commands `earlier` has surely run when `commands[later]` does: one of them has
+    /// ([`Parsed::ran_before`]), or they stand in every branch of an `if` with an `else` that has, each
+    /// running whenever its branch does (`if x; then a; else b; fi; c`).
+    pub fn one_ran_before(&self, earlier: &[usize], later: usize) -> bool {
+        if earlier.iter().any(|&e| self.ran_before(e, later)) {
+            return true;
+        }
+        let Some(at) = self.order.commands.get(later).copied() else {
+            return false;
+        };
+        let around = |c: &usize| self.order.around.get(c.checked_sub(1)?).copied();
+        let assumed = |c: &usize| self.order.assumed.contains(c);
+        // The condition that has to hold for `c` to run, past those taken to hold.
+        let needed = |c: usize| std::iter::successors(Some(c), around).find(|c| !assumed(c));
+        let alongside = |e: usize| {
+            let between = |&[from, pipe, to]: &[usize; 3]| {
+                (from..pipe).contains(&e) && (pipe..to).contains(&later)
+            };
+            self.order.pipes.iter().any(between)
+        };
+        let runs_with = |e: usize, branch: usize| {
+            let condition = self.order.commands.get(e).copied();
+            e < later && !alongside(e) && condition.and_then(needed) == Some(branch)
+        };
+        self.order.branches.iter().any(|branches| {
+            let covered = branches
+                .iter()
+                .all(|&branch| earlier.iter().any(|&e| runs_with(e, branch)));
+            let reached = branches.first().and_then(around).and_then(needed);
+            covered
+                && reached.is_some_and(|reached| {
+                    std::iter::successors(Some(at), around).any(|c| c == reached)
+                })
+        })
     }
 }
 
@@ -123,6 +162,9 @@ pub(super) struct Place {
     open: Vec<(Block, usize)>,
     /// What comes next is the body of a function or of a loop.
     body: bool,
+    /// For each compound command in [`Place::open`], when it is an `if`: the conditions of its branches so far,
+    /// and whether one is an `else`.
+    ifs: Vec<Option<(Vec<usize>, bool)>>,
 }
 
 impl Place {
@@ -131,6 +173,7 @@ impl Place {
             block: Block::new(order),
             open: Vec::new(),
             body: false,
+            ifs: Vec::new(),
         }
     }
 
@@ -175,13 +218,29 @@ impl Place {
     /// A reserved word begins a command, or `for`.
     pub(super) fn word(&mut self, order: &mut Order, word: &str) {
         match word {
-            "{" | "if" | "while" | "until" | "for" | "foreach" | "select" => self.open(order),
-            "then" | "else" | "elif" | "do" => self.part(order),
+            "{" | "if" | "while" | "until" | "for" | "foreach" | "select" => {
+                self.open(order);
+                if let (Some(top), "if") = (self.ifs.last_mut(), word) {
+                    *top = Some((Vec::new(), false));
+                }
+            }
+            "then" | "else" | "elif" | "do" => {
+                self.part(order);
+                if let Some(Some((branches, otherwise))) = self.ifs.last_mut() {
+                    if matches!(word, "then" | "else") {
+                        branches.push(order.here);
+                    }
+                    *otherwise |= word == "else";
+                }
+            }
             "}" | "fi" | "done" | "esac" => {
                 if let Some((block, here)) = self.open.pop() {
                     self.block.pipeline_ends(order);
                     self.block = block;
                     order.here = here;
+                }
+                if let Some(Some((branches, true))) = self.ifs.pop() {
+                    order.branches.push(branches);
                 }
             }
             _ => {}
@@ -191,6 +250,7 @@ impl Place {
     /// A compound command begins.
     pub(super) fn open(&mut self, order: &mut Order) {
         self.open.push((self.block, order.here));
+        self.ifs.push(None);
         self.command(order);
         self.block = Block::new(order);
     }
