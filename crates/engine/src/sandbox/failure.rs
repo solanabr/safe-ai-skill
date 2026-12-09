@@ -9,6 +9,8 @@
 //! itself is not found, and on Linux a server on `localhost` that another command started is not there. Then the
 //! output alone shows it, after a call that failed or whose pipe hid that.
 
+use std::collections::HashSet;
+
 use super::line::{self, Os, Place};
 use super::{network, solana};
 
@@ -265,13 +267,18 @@ fn on_the_network(command: &str, output: &Output, text: &str, place: &Place) -> 
 /// What git prints for a file it could not replace: `error: unable to unlink old '<file>': …`.
 const UNLINKED: &str = "unable to unlink old '";
 
-/// The files git says it could not replace, each once, as it names them.
+/// The files git says it could not replace, each once, as it names them. A name seen before is found in a set, so
+/// the time grows with the output, not with its square.
 fn unlinked(text: &str) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut files: Vec<String> = Vec::new();
     for (at, _) in text.match_indices(UNLINKED) {
         let rest = &text[at + UNLINKED.len()..];
-        let file = rest.split('\'').next().unwrap_or_default();
-        if !file.is_empty() && rest.contains('\'') && !files.iter().any(|f| f == file) {
+        let Some(end) = rest.find('\'') else {
+            break;
+        };
+        let file = &rest[..end];
+        if !file.is_empty() && seen.insert(file) {
             files.push(file.to_string());
         }
     }
@@ -792,6 +799,37 @@ mod tests {
             .iter()
             .map(|f| format!("error: unable to unlink old '{f}': Operation not permitted"));
         lines.collect::<Vec<_>>().join("\n") + "\nSwitched to branch 'feature'"
+    }
+
+    /// Timing assertions run where `SAFE_AI_SKILL_PERF` is set, as in the integration tests.
+    fn perf_assertions_enabled() -> bool {
+        std::env::var_os("SAFE_AI_SKILL_PERF").is_some()
+    }
+
+    /// git names each file it could not replace on a line of its own; a checkout of a branch far away names
+    /// tens of thousands. The sentence is said in time linear in the output, long before the hook's 10 s run out,
+    /// and says the same.
+    #[test]
+    fn many_files_git_names_are_read_in_linear_time() {
+        let names: Vec<String> = (0..20_000)
+            .map(|i| format!(".claude/skills/s{i}/SKILL.md"))
+            .collect();
+        let mut files: Vec<&str> = names.iter().map(String::as_str).collect();
+        // Each name once, as it comes first.
+        files.extend(["a", ".claude/skills/s1/SKILL.md", "b"]);
+        let output = unlink(&files);
+        let started = std::time::Instant::now();
+        let said = sentence("git checkout main", &worked(&output), &place(&[]));
+        let took = started.elapsed();
+        let three = "`.claude/skills/s0/SKILL.md`, `.claude/skills/s1/SKILL.md`, \
+                     `.claude/skills/s2/SKILL.md` and 19999 more, files Claude Code protects";
+        assert!(
+            said.as_deref().is_some_and(|s| s.contains(three)),
+            "{said:?}"
+        );
+        if perf_assertions_enabled() {
+            assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+        }
     }
 
     #[test]
