@@ -131,3 +131,41 @@ fn zsh_forms_that_run_code_the_gate_cannot_read_ask() {
         ],
     );
 }
+
+#[test]
+fn a_brace_list_in_the_programs_place_is_the_command_it_makes() {
+    // Each `{a,b,…}` here stands for `CMD`, split at its blanks.
+    let w = world("brace-program");
+    let mut wrong = Vec::new();
+    for (command, want) in PLAIN {
+        let spelled = command.replace("TO", TO);
+        let words: Vec<&str> = spelled.split(' ').collect();
+        let (program, rest) = words.split_at(2.min(words.len()));
+        for line in [
+            format!("{{{}}}", words.join(",")),
+            format!("{{{}}} {}", program.join(","), rest.join(" ")),
+            format!("{{{},}} {}", program.join(","), rest.join(" ")),
+            format!("time {{{}}}", words.join(",")),
+        ] {
+            let got = w.verdict(Tier::Relaxed, &line);
+            if got != *want {
+                wrong.push(format!("want {want:?}, got {got:?}: {line}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    // Brace lists among the arguments, a group and a named descriptor are what they were.
+    expect(
+        "brace-quiet",
+        "",
+        &[
+            "mkdir -p dir/{a,b,c}",
+            "cp a.txt{,.bak}",
+            "echo {a,b}",
+            "ls src/*.{js,ts}",
+            "{ echo a; echo b; } > out.txt",
+            "exec {fd}>/dev/null",
+            "'{gh,repo,delete,o/r,--yes}'",
+        ],
+    );
+}

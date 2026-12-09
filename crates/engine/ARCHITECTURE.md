@@ -493,8 +493,9 @@ It does not follow:
   in double quotes set `Parsed::unread_code`, on which the on-chain gate asks whatever the line names);
 - an ssh config file that the line writes before `ssh -F` reads it, and what a config pulls in with
   `Include`;
-- a brace list that is a whole command (`{solana,balance}`), a process substitution inside `${…}`, and
-  `env -vS`.
+- a process substitution inside `${…}`. A brace list in the program's place is expanded as bash
+  expands it (`{solana,balance}` is `solana balance`); one among the arguments is left to the gates
+  that read paths and options.
 
 A script the line writes and runs counts only for value-moving solana-family commands and for what it
 decodes into a shell. Interpreter code counts as the writer, too: its strings are the text of the files it

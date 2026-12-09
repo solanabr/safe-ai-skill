@@ -3172,6 +3172,75 @@ fn literal_words(body: &str) -> Option<Vec<Word>> {
     }
 }
 
+/// Most words a brace list in the program's place is expanded into ([`brace_program`]).
+const MAX_BRACE_WORDS: usize = 64;
+
+/// `words` with a brace list in the program's place expanded, as bash and zsh do before anything
+/// else: `{gh,repo} delete` is `gh repo delete`. `None` when the program word holds no such list,
+/// holds an expansion, or its braces were quoted.
+fn brace_program(words: &[Word]) -> Option<Vec<Word>> {
+    let (first, rest) = words.split_first()?;
+    if !first.splits || first.dynamic || !first.text.contains('{') {
+        return None;
+    }
+    let made = brace_expand(&first.text)?.into_iter();
+    let made = made.filter(|text| !text.is_empty()).map(|text| Word {
+        text,
+        quoted: true,
+        ..Word::default()
+    });
+    Some(made.chain(rest.iter().cloned()).collect())
+}
+
+/// The words a brace expansion makes of `text`: one for each part of a comma list (`a{b,c}d` is
+/// `abd acd`), nested lists too. `None` when `text` holds no comma list, or makes more than
+/// [`MAX_BRACE_WORDS`] words.
+fn brace_expand(text: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut from = 0;
+    while let Some(open) = chars.iter().skip(from).position(|&c| c == '{') {
+        let open = from + open;
+        let mut depth = 0usize;
+        let mut bounds = vec![open];
+        let mut close = None;
+        for (at, &c) in chars.iter().enumerate().skip(open) {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close = Some(at);
+                        break;
+                    }
+                }
+                ',' if depth == 1 => bounds.push(at),
+                _ => {}
+            }
+        }
+        let Some(close) = close.filter(|_| bounds.len() > 1) else {
+            // An unmatched `{`, or a group with no comma, is text.
+            from = open + 1;
+            continue;
+        };
+        bounds.push(close);
+        let before: String = chars.iter().take(open).collect();
+        let after: String = chars.iter().skip(close + 1).collect();
+        let mut made = Vec::new();
+        for part in bounds.windows(2) {
+            let part: String = chars.get(part[0] + 1..part[1])?.iter().collect();
+            let tail = format!("{part}{after}");
+            for tail in brace_expand(&tail).unwrap_or_else(|| vec![tail]) {
+                made.push(format!("{before}{tail}"));
+            }
+            if made.len() > MAX_BRACE_WORDS {
+                return None;
+            }
+        }
+        return Some(made);
+    }
+    None
+}
+
 /// Text the lexer cannot read, as words: quotes, escapes, parentheses, comments and
 /// here-documents are taken apart, so nothing after the part that does not balance is hidden.
 fn plain(chars: &[char]) -> String {
@@ -3762,6 +3831,12 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             }
         }
         words.drain(..skip);
+        // A brace list in the program's place is the words it makes (`{gh,repo,delete,o/r}`).
+        if let Some(made) = brace_program(&words) {
+            indirect = true;
+            words = made;
+            continue;
+        }
         // `"$@"`, `$1` where the line gives them (`set --`, `sh -c '"$@"' _ CMD`), outside a function
         // (whose own they are not): the command they make.
         if let Some(params) = &out.positional {
@@ -6847,5 +6922,30 @@ mod tests {
         ] {
             assert!(!parse(line).unread_code, "{line}");
         }
+    }
+
+    #[test]
+    fn a_brace_list_expands_as_bash_expands_it() {
+        let made = |text: &str| brace_expand(text).map(|words| words.join(" "));
+        assert_eq!(made("{gh,repo,delete}").as_deref(), Some("gh repo delete"));
+        assert_eq!(made("a{b,c}d").as_deref(), Some("abd acd"));
+        assert_eq!(made("{a,{b,c}}").as_deref(), Some("a b c"));
+        assert_eq!(made("{a,b}{c,d}").as_deref(), Some("ac ad bc bd"));
+        assert_eq!(made("{x}{a,b}").as_deref(), Some("{x}a {x}b"));
+        assert_eq!(made("{gh,}").as_deref(), Some("gh "));
+        for text in ["{x}", "{", "a}b", "{a,b", "plain", "{}"] {
+            assert_eq!(made(text), None, "{text}");
+        }
+        let many = "{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b,c,d}";
+        assert_eq!(made(many), None);
+        let words = |line: &str| parse(line).commands[0].words.clone();
+        let texts =
+            |line: &str| -> Vec<String> { words(line).into_iter().map(|w| w.text).collect() };
+        assert_eq!(
+            texts("{gh,repo} delete o/r"),
+            ["gh", "repo", "delete", "o/r"]
+        );
+        assert_eq!(texts("'{gh,repo}' delete"), ["{gh,repo}", "delete"]);
+        assert_eq!(texts("echo {a,b}"), ["echo", "{a,b}"]);
     }
 }
