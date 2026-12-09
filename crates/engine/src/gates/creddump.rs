@@ -5521,7 +5521,7 @@ fn signer_uses(command: &str, parsed: &shell::Parsed, cwd: &Path, tier: Tier) ->
     let mut assigned: Vec<(usize, Option<usize>, &str, &str)> = Vec::new();
     for (c, cmd) in parsed.commands.iter().enumerate() {
         let program = cmd.program();
-        if Tool::of(cmd).is_some() && !parsed.commands.iter().any(loads_code) {
+        if Tool::exempts(cmd) && !parsed.commands.iter().any(loads_code) {
             let keypairs = Tool::keypairs(cmd).into_iter();
             uses.words.extend(keypairs.map(|i| (c, i)));
         }
