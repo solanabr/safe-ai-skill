@@ -24,8 +24,9 @@
 # of `anchor` and its IDL writes, but not `anchor idl build`, which compiles, nor `anchor migrate`, the project's script; at Relaxed the file itself is
 # closed, from Medium every keypair file beside it (`~/.config/solana/*.json`, as solana-ai-kit closes them), and
 # `cli/config.yml` stays readable. At High the `~/` fence closes it too, and signing runs outside the sandbox only by
-# your approval. With the Solana rules off nothing is let out for it. `surfpool` panics inside the sandbox on macOS and
-# takes `anchor test`'s default path with it, so both run outside it.
+# your approval. With the Solana rules off nothing is let out for it. `surfpool start` panics inside the sandbox on macOS
+# and takes `anchor test`'s default path with it, so both run outside it. `surfpool run`, which signs a runbook, stays
+# inside, where the gates read its manifest's cluster.
 #
 # A verifiable build runs in Docker, whose socket is closed inside. These start `docker` themselves, so an
 # entry for `docker` does not cover them. `anchor localnet` starts surfpool unless it is told otherwise.
@@ -89,7 +90,7 @@ relaxed ~/.local/share/solana/install
 
 [exclude-commands]
 relaxed anchor test*
-relaxed surfpool *
+relaxed surfpool start*
 
 [exclude-commands-at-medium]
 anchor deploy*

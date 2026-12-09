@@ -1507,7 +1507,7 @@ fn carve_outs_are_data_not_code() {
     for tier in ON {
         let e = Env::applied("data", tier);
         let excluded = e.list("sandbox.excludedCommands");
-        for c in ["surfpool *", "anchor test*", "git push *", "gh pr *"] {
+        for c in ["surfpool start*", "anchor test*", "git push *", "gh pr *"] {
             assert!(excluded.iter().any(|x| x == c), "{tier:?}: {c}");
         }
         let writes = e.list("sandbox.filesystem.allowWrite");
@@ -1576,7 +1576,7 @@ fn a_kit_pack_changes_the_block_within_the_baseline() {
         assert!(!writes.iter().any(|w| w.contains("ssh-agent")), "{tier:?}");
         assert!(!e
             .list("sandbox.excludedCommands")
-            .contains(&"surfpool *".to_string()));
+            .contains(&"surfpool start*".to_string()));
         assert!(
             out.notes.join("\n").contains("1 carve-out"),
             "the held entry is reported: {out:?}"

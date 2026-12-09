@@ -3311,7 +3311,8 @@ fn a_nested_kit_repository_leaves_the_switch_of_the_sessions_block_alone() {
     repo(&a);
     session(&a).start();
     assert!(has(&a, DENY_READ, "~/.ssh"), "{}", text(&local(&a)));
-    let opened = || has(&a, EXCLUDED, "surfpool *") || has(&a, ALLOW_WRITE, "~/.config/solana");
+    let opened =
+        || has(&a, EXCLUDED, "surfpool start*") || has(&a, ALLOW_WRITE, "~/.config/solana");
     assert!(!opened(), "{}", text(&local(&a)));
 
     let b = a.join("vendor/b");

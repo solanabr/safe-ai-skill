@@ -88,7 +88,7 @@ pub fn assert_solana_part(has: &dyn Fn(&str, &str) -> bool, tier: Tier, on: bool
         assert!(has(list, &entry), "{case}: {list} {entry}");
     }
     let excluded = "sandbox.excludedCommands";
-    for command in ["anchor test*", "surfpool *"] {
+    for command in ["anchor test*", "surfpool start*"] {
         assert_eq!(has(excluded, command), on, "{case}: {command}");
     }
     let signs_outside = on && tier != Tier::High;

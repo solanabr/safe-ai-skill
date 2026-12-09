@@ -53,6 +53,8 @@ use crate::policy::tier::Tier;
 use crate::policy::Policy;
 use crate::spend::{self, SolMove, SpendLedger};
 
+mod runs;
+
 /// Classify a bash command and decide.
 ///
 /// Returns the natural decision (before relaxation) and a [`GateMeta`] describing the
@@ -141,9 +143,16 @@ pub fn over_cap(policy: &Policy) -> (Decision, GateMeta) {
 }
 
 /// Substrings that send a command to the full gate (after line continuations, quotes and
-/// backslashes are removed): the family programs, `solana-keygen`, and `xargs` (whose
-/// replacement string can become the program).
-const TRIGGERS: &[&str] = &["solana", "spl-token", "anchor", "keygen", "xargs"];
+/// backslashes are removed): the family programs, `solana-keygen`, `surfpool` (a runbook signs),
+/// and `xargs` (whose replacement string can become the program).
+const TRIGGERS: &[&str] = &[
+    "solana",
+    "spl-token",
+    "anchor",
+    "keygen",
+    "surfpool",
+    "xargs",
+];
 
 /// Whether `command` could concern this gate or the wallet gate. Conservative: when in doubt,
 /// the full gate runs. It does when the command is over the work cap (any size over
@@ -488,6 +497,13 @@ fn decide_parsed_at(
                 config.as_ref(),
                 &mut unvetted,
             )
+        } else if let Some(verdict) = solana
+            .then(|| runs::surfpool(command, cmd, parsed, ctx, policy))
+            .flatten()
+        {
+            // Nothing else on the line vouches for a runbook.
+            unvetted = true;
+            verdict
         } else if let Some(verdict) =
             dynamic_decision(command, cmd, parsed, ctx, policy, &placeholders)
         {

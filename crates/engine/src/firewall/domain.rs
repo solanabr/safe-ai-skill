@@ -912,7 +912,7 @@ mod tests {
         assert_eq!(&b, builtin());
         assert_eq!(
             b.exclude_commands_at(Tier::Relaxed),
-            ["anchor test*", "surfpool *"]
+            ["anchor test*", "surfpool start*"]
         );
         assert!(b.allow_write_at(Tier::Relaxed).contains(&"~/.anchor"));
         assert_eq!(
@@ -1283,14 +1283,17 @@ mod tests {
         let pack = PackData {
             id: "solana".into(),
             data: parse(
-                "[exclude-commands]\nmedium surfpool *\nrelaxed git submodule *\nrelaxed mytool run\n\
+                "[exclude-commands]\nmedium surfpool start*\nrelaxed git submodule *\nrelaxed mytool run\n\
                  [deny-read]\nmedium ~/.config/solana/*.json\n",
             )
             .unwrap(),
         };
         let (data, notes) = accept(base, &[pack]);
         // Narrower than the baseline (from Medium up): kept. Not in the baseline: held.
-        assert_eq!(data.exclude_commands, [(Tier::Medium, "surfpool *".into())]);
+        assert_eq!(
+            data.exclude_commands,
+            [(Tier::Medium, "surfpool start*".into())]
+        );
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("2 carve-out(s)"), "{notes:?}");
         // The baseline carve-outs the pack leaves out are dropped; its denies stay.
