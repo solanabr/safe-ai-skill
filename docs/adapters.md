@@ -569,3 +569,10 @@ Code's shape, so every gate sees the input it sees from Claude Code:
 | `spawn_subagent` | `Task` |
 | An MCP tool, `server__tool` | `mcp__server__tool` |
 | SessionStart source `new`, `load` | `startup`, `resume` |
+
+**Calls it cannot read.** Grok cuts a tool input string that does not fit its 128 KiB hook
+limit and sets `toolInputTruncated`; the end of such a call was never seen, so every gate
+denies it, from Relaxed up. Split the work into smaller calls. A call that gives a key twice
+with different values (`target_file` and `file_path`), or a tool that Grok matched to one of
+safe-ai-skill's gates but that safe-ai-skill does not know, is asked about, as is a call
+without the key the gate reads, under every client ([tiers](tiers.md#behaviour-per-gate)).

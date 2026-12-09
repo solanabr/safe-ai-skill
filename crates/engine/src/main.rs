@@ -619,13 +619,73 @@ fn ask_unreadable(why: Unreadable, input: &HookInput, raw: &[u8]) -> ExitCode {
         Unreadable::Oversized => OVERSIZED_REASON,
         Unreadable::Empty | Unreadable::Malformed => MALFORMED_REASON,
     };
+    refuse_unread(
+        Decision::Ask {
+            reason: reason.to_string(),
+        },
+        input,
+        raw,
+    )
+}
+
+/// What each PreToolUse gate reads of a call ([`HookInput::uninspectable`]).
+const BASH_CALL: &[(&str, &[&str])] = &[("Bash", &["command"])];
+const READ_CALLS: &[(&str, &[&str])] = &[
+    ("Read", &["file_path", "path"]),
+    ("Grep", &[]),
+    ("Glob", &[]),
+];
+const WRITE_CALLS: &[(&str, &[&str])] = &[
+    ("Write", &["file_path"]),
+    ("Edit", &["file_path"]),
+    ("MultiEdit", &["file_path"]),
+    ("NotebookEdit", &["notebook_path"]),
+    ("apply_patch", &["command"]),
+];
+const MCP_CALLS: &[(&str, &[&str])] = &[("mcp__*", &[])];
+const WEBFETCH_CALL: &[(&str, &[&str])] = &[("WebFetch", &["url"])];
+const SKILL_CALL: &[(&str, &[&str])] = &[("Skill", &["skill"])];
+
+/// The fail-closed answer to a call that parsed but that a gate judging `tools` cannot inspect
+/// ([`HookInput::uninspectable`]): the malformed-input `ask`, a named `ask` for two spellings of
+/// one key or a Grok tool the gate does not know, and a `deny` for input Grok cut short. `None`
+/// when the gate can inspect the call.
+fn refuse_uninspectable(
+    tools: &[(&str, &[&str])],
+    input: &HookInput,
+    raw: &[u8],
+) -> Option<ExitCode> {
+    let reason = match input.uninspectable(tools)? {
+        io::Uninspectable::Shape => MALFORMED_REASON.to_string(),
+        io::Uninspectable::Ambiguous(key) => format!(
+            "safe-ai-skill: this call gives `{key}` twice, with different values, so it was not \
+             inspected; review this call manually."
+        ),
+        io::Uninspectable::UnknownTool(tool) => format!(
+            "safe-ai-skill: Grok sent this gate a tool it does not know (`{tool}`), so the call \
+             was not inspected; review this call manually."
+        ),
+        io::Uninspectable::Truncated => {
+            let deny = Decision::Deny {
+                reason: TRUNCATED_REASON.to_string(),
+            };
+            return Some(refuse_unread(deny, input, raw));
+        }
+    };
+    Some(refuse_unread(Decision::Ask { reason }, input, raw))
+}
+
+/// Reason for the `deny` on a Grok call whose input Grok cut to fit its hook limit.
+const TRUNCATED_REASON: &str = "safe-ai-skill: Grok cut this call's input to fit its hook limit \
+     (toolInputTruncated), so its end was not inspected; split the work into smaller calls.";
+
+/// Emit `decision` for a call the gate could not inspect, under the hard-guard
+/// [`GateMeta::unreadable`], audited as `unreadable`.
+fn refuse_unread(decision: Decision, input: &HookInput, raw: &[u8]) -> ExitCode {
     let cwd = cwd_of(input);
     let dir = state_dir(&cwd);
     let effective = load_effective_policy(&cwd, &dir);
-    let ask = Decision::Ask {
-        reason: reason.to_string(),
-    };
-    let decision = relax::apply(ask, &GateMeta::unreadable(), &effective, &dir);
+    let decision = relax::apply(decision, &GateMeta::unreadable(), &effective, &dir);
     let decision = headless::apply(decision, effective.runtime.headless);
     record_decision(&decision);
     write_audit(&effective, &dir.path, input, raw, "unreadable", &decision);
@@ -1098,6 +1158,9 @@ fn cmd_gate_bash() -> ExitCode {
         Ok(input) => input,
         Err(why) => return ask_unreadable(why, &HookInput::default(), &raw),
     };
+    if let Some(code) = refuse_uninspectable(BASH_CALL, &input, &raw) {
+        return code;
+    }
     let Some(command) = input.bash_command() else {
         return ask_unreadable(Unreadable::Malformed, &input, &raw);
     };
@@ -1153,6 +1216,9 @@ fn cmd_gate_bash_secrets() -> ExitCode {
         Err(Unreadable::Empty) => return ExitCode::SUCCESS,
         Err(why) => return ask_unreadable(why, &HookInput::default(), &raw),
     };
+    if let Some(code) = refuse_uninspectable(BASH_CALL, &input, &raw) {
+        return code;
+    }
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
     let effective = load_read_policy(&input, &cwd, &dir);
@@ -1192,6 +1258,9 @@ fn cmd_gate_read() -> ExitCode {
         Err(Unreadable::Empty) => return ExitCode::SUCCESS,
         Err(why) => return ask_unreadable(why, &HookInput::default(), &raw),
     };
+    if let Some(code) = refuse_uninspectable(READ_CALLS, &input, &raw) {
+        return code;
+    }
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
     let effective = load_read_policy(&input, &cwd, &dir);
@@ -1251,6 +1320,9 @@ fn cmd_gate_mcp() -> ExitCode {
         Err(Unreadable::Empty) => return ExitCode::SUCCESS,
         Err(why) => return ask_unreadable(why, &HookInput::default(), &raw),
     };
+    if let Some(code) = refuse_uninspectable(MCP_CALLS, &input, &raw) {
+        return code;
+    }
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
     let effective = load_read_policy(&input, &cwd, &dir);
@@ -1327,6 +1399,9 @@ fn cmd_gate_webfetch() -> ExitCode {
         Err(Unreadable::Empty) => return ExitCode::SUCCESS,
         Err(why) => return ask_unreadable(why, &HookInput::default(), &raw),
     };
+    if let Some(code) = refuse_uninspectable(WEBFETCH_CALL, &input, &raw) {
+        return code;
+    }
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
     let effective = load_effective_policy(&cwd, &dir);
@@ -1587,6 +1662,9 @@ fn cmd_gate_skill() -> ExitCode {
         Err(Unreadable::Empty) => return ExitCode::SUCCESS,
         Err(why) => return ask_unreadable(why, &HookInput::default(), &raw),
     };
+    if let Some(code) = refuse_uninspectable(SKILL_CALL, &input, &raw) {
+        return code;
+    }
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
     let effective = load_effective_policy(&cwd, &dir);
@@ -1852,6 +1930,9 @@ fn cmd_gate_tamper() -> ExitCode {
         Err(Unreadable::Empty) => return ExitCode::SUCCESS,
         Err(why) => return ask_unreadable(why, &HookInput::default(), &raw),
     };
+    if let Some(code) = refuse_uninspectable(WRITE_CALLS, &input, &raw) {
+        return code;
+    }
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
     let effective = load_effective_policy(&cwd, &dir);

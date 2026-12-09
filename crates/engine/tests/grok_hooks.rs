@@ -337,3 +337,97 @@ fn a_grok_deny_is_a_pretooluse_permission_decision_with_a_reason() {
     assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
     assert!(!reason(&run).is_empty(), "{out}");
 }
+
+// ---------------------------------------------------------------------------------------
+// Grok calls a gate cannot read
+// ---------------------------------------------------------------------------------------
+
+/// A Grok PreToolUse payload for `tool` whose `toolInputTruncated` is `truncated`.
+fn cut(w: &World, shape: Shape, tool: &str, input: Value, truncated: bool) -> String {
+    let mut v: Value = serde_json::from_str(&w.payload(shape, "PreToolUse", tool, input)).unwrap();
+    v["toolInputTruncated"] = json!(truncated);
+    v.to_string()
+}
+
+#[test]
+fn a_grok_call_whose_input_grok_cut_is_denied() {
+    let w = World::new("grok-cut");
+    let long = format!("echo {} [truncated]", "a".repeat(64));
+    for shape in GROK {
+        for (gate, tool, input) in [
+            (
+                "gate-bash",
+                "run_terminal_command",
+                json!({ "command": long }),
+            ),
+            (
+                "gate-bash-secrets",
+                "run_terminal_command",
+                json!({ "command": long }),
+            ),
+            (
+                "gate-read",
+                "read_file",
+                json!({ "target_file": "README.md" }),
+            ),
+            (
+                "gate-tamper",
+                "write",
+                json!({ "file_path": "notes.md", "content": long }),
+            ),
+            ("gate-mcp", "helius__getBalance", json!({ "q": long })),
+            (
+                "gate-webfetch",
+                "web_fetch",
+                json!({ "url": "https://docs.rs/x" }),
+            ),
+        ] {
+            let run = w.run(&[gate], cut(&w, shape, tool, input.clone(), true));
+            assert_eq!(decision_label(&run), "deny", "{shape:?} {gate} {tool}");
+            assert!(
+                reason(&run).contains("toolInputTruncated"),
+                "{}",
+                run.stdout
+            );
+            let whole = w.run(&[gate], cut(&w, shape, tool, input, false));
+            assert_ne!(decision_label(&whole), "deny", "{shape:?} {gate} {tool}");
+        }
+    }
+}
+
+#[test]
+fn a_grok_call_that_names_its_file_twice_is_asked_about() {
+    let w = World::new("grok-twice");
+    let input = json!({ "target_file": w.ssh_key(), "file_path": "README.md" });
+    let input_back = json!({ "target_file": "README.md", "file_path": w.ssh_key() });
+    for shape in GROK {
+        for input in [input.clone(), input_back.clone()] {
+            let label = w.label("gate-read", shape, "read_file", input);
+            assert_ne!(label, "", "{shape:?}");
+        }
+        let same = json!({ "target_file": "README.md", "file_path": "README.md" });
+        assert_eq!(
+            w.label("gate-read", shape, "read_file", same),
+            "",
+            "{shape:?}"
+        );
+    }
+}
+
+#[test]
+fn a_grok_tool_a_gate_does_not_know_is_asked_about() {
+    let w = World::new("grok-unknown");
+    for shape in GROK {
+        let run = w.run(
+            &["gate-read"],
+            w.payload(
+                shape,
+                "PreToolUse",
+                "codebase_search",
+                json!({ "query": "x" }),
+            ),
+        );
+        assert_eq!(decision_label(&run), "ask", "{shape:?}");
+        assert!(reason(&run).contains("codebase_search"), "{}", run.stdout);
+    }
+}
