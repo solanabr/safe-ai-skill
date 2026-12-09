@@ -2,7 +2,8 @@
 //! Relaxed that may be a stored one ([`super::signer_uses`]). On a test cluster it has no opinion; on mainnet, and
 //! on a cluster that cannot be told, the command asks like a transfer there. What else they are given is a file they
 //! may send elsewhere (`mplx toolbox storage upload`). Without such an option `metaboss` and `sugar` sign with the
-//! Solana CLI's default keypair, a stored one ([`Tool::signs_by_default`]).
+//! Solana CLI's default keypair, a stored one ([`Tool::signs_by_default`]), and so do `spl-stake-pool`,
+//! `spl-single-pool` and `solana-bench-tps`, whose keypair paths stay a credential path to the other checks.
 
 use crate::context::shell::{Parsed, SimpleCommand, Word};
 use crate::context::{self, Argv, Network};
@@ -23,9 +24,13 @@ pub(super) struct Tool {
     /// Without a keypair option it signs with the Solana CLI's default one, but for these subcommands, which
     /// sign nothing: `None` for a tool that takes its keypair from elsewhere.
     unsigned: Option<&'static [&'static str]>,
+    /// The options that name the keypair it signs with instead of the default one; `None` for any keypair
+    /// option ([`Tool::keypairs`]). A tool with a list here keeps its keypair paths a credential path to the
+    /// other checks, as before it was in this table: no stored keypair is let through for it.
+    replaces: Option<&'static [&'static str]>,
 }
 
-/// Options of `metaboss` and `sugar` before the subcommand that take a value.
+/// Options before the subcommand that take a value, beside a tool's cluster options.
 const GLOBAL_VALUES: &[&str] = &[
     "-r",
     "--rpc",
@@ -34,6 +39,11 @@ const GLOBAL_VALUES: &[&str] = &[
     "--timeout",
     "-l",
     "--log-level",
+    "-C",
+    "--config",
+    "-k",
+    "--keypair",
+    "--fee-payer",
 ];
 
 const SOLANA_CONFIG: &str = "~/.config/solana/cli/config.yml";
@@ -47,6 +57,7 @@ const TOOLS: &[Tool] = &[
         default: Network::Unknown,
         other_config: false,
         reads: &[],
+        replaces: None,
         unsigned: Some(&[
             "check",
             "collections check-items",
@@ -79,6 +90,7 @@ const TOOLS: &[Tool] = &[
             "toolbox storage balance",
         ],
         unsigned: None,
+        replaces: None,
     },
     Tool {
         name: "solana-verify",
@@ -88,6 +100,7 @@ const TOOLS: &[Tool] = &[
         other_config: true,
         reads: &[],
         unsigned: None,
+        replaces: None,
     },
     Tool {
         name: "squads-multisig-cli",
@@ -97,6 +110,7 @@ const TOOLS: &[Tool] = &[
         other_config: false,
         reads: &[],
         unsigned: None,
+        replaces: None,
     },
     Tool {
         name: "sugar",
@@ -106,6 +120,37 @@ const TOOLS: &[Tool] = &[
         other_config: false,
         reads: &["guard show", "show", "verify"],
         unsigned: Some(&["hash", "help", "validate"]),
+        replaces: None,
+    },
+    Tool {
+        name: "spl-stake-pool",
+        cluster: &["--url"],
+        config: Some(SOLANA_CONFIG),
+        default: Network::Unknown,
+        other_config: true,
+        reads: &[],
+        unsigned: Some(&["help", "list", "list-all"]),
+        replaces: Some(&["-k", "--keypair"]),
+    },
+    Tool {
+        name: "spl-single-pool",
+        cluster: &["-u", "--url"],
+        config: Some(SOLANA_CONFIG),
+        default: Network::Unknown,
+        other_config: true,
+        reads: &[],
+        unsigned: Some(&["display", "help"]),
+        replaces: Some(&[]),
+    },
+    Tool {
+        name: "solana-bench-tps",
+        cluster: &["-u", "--url"],
+        config: Some(SOLANA_CONFIG),
+        default: Network::Unknown,
+        other_config: true,
+        reads: &[],
+        unsigned: Some(&[]),
+        replaces: Some(&["-i", "--identity"]),
     },
 ];
 
@@ -138,8 +183,7 @@ impl Tool {
         };
         let words = cmd.words.get(1..).unwrap_or_default();
         let help = ["-h", "--help", "-V", "--version"];
-        if !Tool::keypairs(cmd).is_empty() || words.iter().any(|w| help.contains(&w.text.as_str()))
-        {
+        if self.names_keypair(cmd) || words.iter().any(|w| help.contains(&w.text.as_str())) {
             return false;
         }
         // The subcommand, past the options before it.
@@ -147,7 +191,9 @@ impl Tool {
         let mut words = words.iter().map(|w| w.text.as_str());
         while let Some(word) = words.next() {
             match word {
-                _ if GLOBAL_VALUES.contains(&word) && plain.is_empty() => {
+                _ if (GLOBAL_VALUES.contains(&word) || self.cluster.contains(&word))
+                    && plain.is_empty() =>
+                {
                     words.next();
                 }
                 _ if word.starts_with('-') && plain.is_empty() => {}
@@ -157,6 +203,30 @@ impl Tool {
         }
         let names = |sub: &&str| plain.starts_with(&sub.split(' ').collect::<Vec<&str>>());
         !unsigned.iter().any(names)
+    }
+
+    /// Whether `cmd` names the keypair this tool signs with instead of the default one ([`Tool::replaces`]).
+    fn names_keypair(&self, cmd: &SimpleCommand) -> bool {
+        let Some(options) = self.replaces else {
+            return !Tool::keypairs(cmd).is_empty();
+        };
+        let named = |word: &Word| {
+            options
+                .iter()
+                .any(|option| match word.text.strip_prefix(option) {
+                    Some(rest) => {
+                        rest.is_empty() || rest.starts_with('=') || !option.starts_with("--")
+                    }
+                    None => false,
+                })
+        };
+        cmd.words.iter().skip(1).any(named)
+    }
+
+    /// Whether the other checks let a stored keypair through in this tool's keypair options at Relaxed
+    /// ([`super::signer_uses`]).
+    pub(super) fn exempts(cmd: &SimpleCommand) -> bool {
+        Tool::of(cmd).is_some_and(|tool| tool.replaces.is_none())
     }
 
     /// Why `parsed.commands[at]`, which runs this tool with a stored keypair, needs an approval, or, `refused`,
@@ -217,7 +287,9 @@ impl Tool {
         let Some(file) = self.config else {
             return self.default;
         };
-        let option = |w: &Word| w.text.starts_with("-c") || w.text.starts_with("--config");
+        let option = |w: &Word| {
+            w.text.starts_with("-c") || w.text.starts_with("-C") || w.text.starts_with("--config")
+        };
         let other = self.other_config && words.iter().any(option);
         // The line may write the file, or move the folder it is in.
         let moved = line.contains("HOME=") || line.contains(&file[1..]);

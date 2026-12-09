@@ -285,6 +285,58 @@ fn without_a_keypair_option_the_default_keypair_signs() {
     );
 }
 
+/// `spl-stake-pool` and `spl-single-pool` without a keypair option, and `solana-bench-tps` without `-i`, sign with
+/// the Solana CLI's default keypair too, and are judged as `metaboss` is without `-k`. Their keypair paths
+/// stay a credential path, denied at every tier as before.
+#[test]
+fn other_tools_that_sign_with_the_default_keypair() {
+    let w = World::new("tools-spl", Some(DEVNET), None);
+    w.expect(
+        "ask",
+        &[
+            "spl-stake-pool deposit-sol POOL 10 --url MAINNET",
+            "spl-stake-pool --url MAINNET withdraw-sol POOL TO 1",
+            "spl-stake-pool deposit-sol POOL 10 --url https://rpc.example.com",
+            "spl-single-pool deposit POOL --url mainnet-beta",
+            "spl-single-pool -u MAINNET manage initialize VOTE",
+            "solana-bench-tps -u mainnet-beta --tx-count 100000",
+        ],
+    );
+    let mainnet = World::new("tools-spl-config", Some(MAINNET), None);
+    mainnet.expect(
+        "ask",
+        &[
+            "spl-stake-pool deposit-sol POOL 10",
+            "spl-single-pool deposit POOL",
+            "solana-bench-tps --tx-count 10",
+        ],
+    );
+    for command in [
+        "spl-stake-pool deposit-sol POOL 10 --url DEVNET",
+        "spl-single-pool deposit POOL -u devnet",
+        "solana-bench-tps -u devnet",
+        "spl-stake-pool list POOL --url MAINNET",
+        "spl-stake-pool --url MAINNET list-all",
+        "spl-single-pool display POOL -u MAINNET",
+        "spl-single-pool -u MAINNET display POOL",
+        "solana-bench-tps --help",
+        "spl-stake-pool deposit-sol POOL 10 -k ./wallet.json --url MAINNET",
+        "solana-bench-tps -i ./bench.json -u MAINNET",
+    ] {
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            assert_eq!(w.hook(tier, &[], command), "", "{command} at {tier:?}");
+        }
+    }
+    for command in [
+        "spl-stake-pool deposit-sol POOL 10 -k KEY --url DEVNET",
+        "solana-bench-tps -i KEY -u devnet",
+    ] {
+        for tier in [Tier::Relaxed, Tier::High] {
+            assert_eq!(w.hook(tier, &[], command), "deny", "{command} at {tier:?}");
+        }
+    }
+}
+
 /// Headless it is an ask like the on-chain gate's on mainnet.
 #[test]
 fn a_headless_run_needs_the_mainnet_escape() {
