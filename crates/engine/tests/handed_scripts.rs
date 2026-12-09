@@ -635,3 +635,32 @@ fn code_that_anchor_and_zx_run_is_read_as_node_reads_it() {
         }
     }
 }
+
+#[test]
+fn a_script_the_line_writes_and_then_runs_is_judged_as_its_commands() {
+    same_as_plain(
+        "written",
+        &[
+            "echo 'CMD' > b.sh; bash b.sh",
+            "printf '%s\\n' 'CMD' > b.sh && sh b.sh",
+            "cat > b.sh <<'EOF'\nset -e\nCMD\nEOF\nbash b.sh",
+            "echo 'CMD' > b.sh; chmod +x b.sh; ./b.sh",
+            "echo 'CMD' > b.sh; source b.sh",
+            "echo 'CMD' > run; . ./run",
+            "echo 'npm test' > b.sh; echo 'CMD' >> b.sh; bash b.sh",
+            "echo 'CMD' | tee b.sh > /dev/null; bash b.sh",
+            "echo 'CMD' > b.sh; bash < b.sh",
+            "echo 'CMD' > b.sh; cat b.sh | bash",
+        ],
+    );
+    expect(
+        "written-quiet",
+        "",
+        &[
+            "echo 'npm test' > b.sh; bash b.sh",
+            "echo 'gh repo delete o/r --yes' > notes.txt; bash b.sh",
+            "echo 'gh repo delete o/r --yes' > b.sh; cat b.sh",
+            "echo 'gh repo delete o/r --yes' > b.py; python3 b.py",
+        ],
+    );
+}

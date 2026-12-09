@@ -175,7 +175,7 @@ pub fn may_concern(command: &str) -> bool {
     parsed.unparseable
         || parsed.opaque
         || parsed.write_then_run
-        || !parsed.scripts.is_empty()
+        || parsed.scripts.iter().any(|script| script.is_gated())
         || parsed.commands.iter().any(|c| {
             let program = c.program();
             c.is_family()

@@ -499,8 +499,10 @@ It does not follow:
   expands it (`{solana,balance}` is `solana balance`); one among the arguments is left to the gates
   that read paths and options.
 
-A script the line writes and runs counts only for value-moving solana-family commands and for what it
-decodes into a shell. Interpreter code counts as the writer, too: its strings are the text of the files it
+A script the line writes and runs counts for value-moving solana-family commands and for what it
+decodes into a shell. Where the line spells out the text written to a file it names and a shell runs
+that file (`bash x.sh`, `source x.sh`, `./x.sh`, `sh < x.sh`), the text is parsed as the shell's script
+(`written::read_back`), so its commands are the line's own for every gate. Interpreter code counts as the writer, too: its strings are the text of the files it
 names, and of the file or the shell that its output goes to. Of a makefile, a justfile and the scripts of a
 package, the target that runs counts when it names mainnet. An edit in place by `sed -i` is not read.
 Behind a launcher (`find -exec`, `parallel`, `entr`, `script`) a shell, a solana-family command and a

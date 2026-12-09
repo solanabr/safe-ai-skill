@@ -3706,6 +3706,7 @@ fn runs_output(out: &mut Parsed, output: Option<&Output>, depth: usize) {
 /// write that the line shows.
 fn runs_pipe(out: &mut Parsed, stdin: &Stdin, depth: usize) {
     executed(out, By::Shell, Some(&stdin.from));
+    written::read_back(out, &stdin.from, false, depth);
     match stdin.text.text() {
         Some(_) => out.opaque = true,
         None => opaque(out, &stdin.from),
@@ -4134,6 +4135,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
     if !family_program && (first.text.contains('/') || program.ends_with(".sh")) {
         // `./x`, `../x.sh`, `/tmp/x`: a file run as a program.
         executed(out, By::Itself, Some(&first.text));
+        written::read_back(out, &first.text, false, depth);
     }
     let carried = |words: Vec<Word>| Pending {
         inherited: Some(assignments.clone()),
@@ -4217,6 +4219,9 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
         "source" | "." => {
             out.env_changed = true;
             executed(out, By::Shell, args.first().map(|w| w.text.as_str()));
+            if let Some(file) = args.first() {
+                written::read_back(out, &file.text, true, depth);
+            }
             for word in args.iter().filter(|w| w.dynamic) {
                 // `source <(echo 'cat .env')` / `. <(printf …)`: the current shell runs the
                 // producer's output as code. A `$(…)`/`$VAR` resolving to a filename is a
@@ -4326,6 +4331,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                 ShellInput::File(file) if only_checks(args, file) => {}
                 ShellInput::File(file) => {
                     executed(out, By::Shell, Some(&file.text));
+                    written::read_back(out, &file.text, false, depth);
                     if file.dynamic {
                         // `bash <(echo 'cat .env')`: the process substitution is the script.
                         runs_file(out, file, &procsubs, depth);
@@ -4335,6 +4341,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                     reads = Reads::Shell;
                     for file in input_files(&redirections) {
                         executed(out, By::Shell, Some(file));
+                        written::read_back(out, file, false, depth);
                     }
                     // `bash -s < <(…)`
                     let script = args
@@ -5161,6 +5168,7 @@ fn launch(
     }
     if let Some(file) = launched_file(args, program) {
         executed(out, By::Itself, Some(&file.text));
+        written::read_back(out, &file.text, false, depth);
     }
     let start = launched(args, program);
     if program == "find" {
