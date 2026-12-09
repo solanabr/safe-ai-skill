@@ -45,6 +45,9 @@ use crate::policy::tier::{Tier, TierContext};
 use crate::policy::Policy;
 use crate::{bip39, redact, seedphrase};
 
+mod folders;
+mod sends;
+
 /// Shortest base64 or hex run treated as an encoded blob.
 pub const BLOB_MIN: usize = 64;
 /// Most bytes decoded (base64, hex, percent) for one call.
@@ -378,18 +381,26 @@ fn is_literal(words: &[&str]) -> bool {
     !words.iter().any(|w| w.contains(['$', '`']))
 }
 
-/// The verdict for a Bash `command` run in `cwd`; `None` is no opinion.
+/// The verdict for a Bash `command` run in `cwd`; `None` is no opinion. From Relaxed up a folder
+/// sent to another host asks when it holds an env or key file ([`folders`]), and a secret that
+/// interpreter code or httpie sends gets the verdict of the same `curl` request ([`sends`]).
 pub fn decide_bash(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict> {
-    let _ = cwd;
-    if !may_reach_network(command) {
-        return None;
+    let relaxed = tier >= Tier::Relaxed;
+    let folder = relaxed
+        .then(|| folders::decide(command, cwd, policy))
+        .flatten();
+    let reads_environment = command.contains("env") || command.contains("ENV");
+    let network = may_reach_network(command);
+    let sent = (relaxed && (network || reads_environment))
+        .then(|| sends::decide(command))
+        .flatten();
+    if !network {
+        return strictest([folder, sent]);
     }
     let requests = bash_requests(command);
-    if requests.is_empty() {
-        return None;
-    }
     let mut budget = MAX_DECODE_BYTES;
-    strictest(requests.iter().map(|r| judge(r, policy, tier, &mut budget)))
+    let judged = requests.iter().map(|r| judge(r, policy, tier, &mut budget));
+    strictest(judged.chain([folder, sent]))
 }
 
 /// Whether an MCP tool gives the files it is told of to a site or a service: Playwright's
@@ -562,7 +573,7 @@ fn judge(request: &Request, policy: &Policy, tier: Tier, budget: &mut usize) -> 
     if !request.body.is_empty() {
         level = level.max(scan(&request.body, 0, budget));
     }
-    if holds_wallet_key(&request.headers) {
+    if holds_wallet_key(&request.headers) || holds_key_array(&request.headers) {
         level = Level::Secret;
     }
     match level {
@@ -961,6 +972,10 @@ fn httpie_request(words: &[&str]) -> Request {
             continue;
         }
         // Request items: `k=v`, `k:=json`, `k==query`, `Header:v`, `f@file`.
+        if let Some((":", value)) = sends::separator(w) {
+            r.headers.push_str(value);
+            r.headers.push('\n');
+        }
         if w.contains("==") {
             r.body.push_str(w);
         } else if w.contains('=') || w.contains('@') {
@@ -1486,6 +1501,19 @@ fn holds_wallet_key(text: &str) -> bool {
             || redact::has_base58_keypair(text))
 }
 
+/// Whether `text` holds 64 integers in `0..=255` in a JSON array: the bytes of a Solana keypair as
+/// its file has them. A body is judged by [`redact::contains_key_material`].
+fn holds_key_array(text: &str) -> bool {
+    let mut rest = text;
+    while let Some((from, to)) = redact::find_keypair_array(rest) {
+        if rest[from..to].matches(',').count() == 63 {
+            return true;
+        }
+        rest = &rest[to..];
+    }
+    false
+}
+
 /// What `text` carries, decoding base64 and hex runs up to [`MAX_DECODE_DEPTH`] levels while
 /// `budget` lasts. A base58 run decoding to 64 bytes is a secret key when it is a keypair, or a
 /// key name such as `secretKey` or `keypair` precedes it ([`base58_runs`]).
@@ -1790,6 +1818,19 @@ fn b64_decode(token: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_array_counts_in_a_header() {
+        let array: Vec<String> = (101..165).map(|n: u32| n.to_string()).collect();
+        assert!(holds_key_array(&format!("X-Wallet: [{}]", array.join(","))));
+        assert!(holds_key_array(&format!(
+            "A: [1,2]\nX-Wallet: [ {} ]",
+            array.join(", ")
+        )));
+        assert!(!holds_key_array("X-Ids: [1,2,3,4,5,6,7,8]"));
+        let public: Vec<String> = (1..=32).map(|n: u32| n.to_string()).collect();
+        assert!(!holds_key_array(&format!("X-Pub: [{}]", public.join(","))));
+    }
 
     #[test]
     fn hosts_normalise() {

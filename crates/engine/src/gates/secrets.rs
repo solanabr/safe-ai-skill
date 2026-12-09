@@ -3276,6 +3276,15 @@ fn environment_reads<'a>(
     program: &str,
     code: &'a str,
 ) -> impl Iterator<Item = EnvironmentRead<'a>> + 'a {
+    environment_reads_where(program, code, &crate::gates::envread::is_secret_variable)
+}
+
+/// [`environment_reads`], where `secret` says which named variables count.
+fn environment_reads_where<'a>(
+    program: &str,
+    code: &'a str,
+    secret: &'a dyn Fn(&str) -> bool,
+) -> impl Iterator<Item = EnvironmentRead<'a>> + 'a {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let strings = match program {
         "jq" => jq_strings(code),
@@ -3289,7 +3298,7 @@ fn environment_reads<'a>(
             return None;
         }
         let name = named_variable(rest, members);
-        if name.is_some_and(|name| !crate::gates::envread::is_secret_variable(name)) {
+        if name.is_some_and(|name| !secret(name)) {
             return None;
         }
         let end = match name {
@@ -3333,6 +3342,76 @@ pub(crate) fn code_sends_secrets(cmd: &SimpleCommand, stdin_code: &[String]) -> 
         });
         calls::sends_away(&code, filled, reads)
     })
+}
+
+/// What interpreter code sends away of its environment ([`code_sends_environment`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SentEnvironment {
+    /// The key of a wallet, by the name of its variable.
+    Wallet(String),
+    /// Another secret-named variable.
+    Secret(String),
+    /// All of it, or a variable whose name the code computes.
+    All,
+}
+
+/// What the interpreter code of `cmd`, or that on the line's standard input, sends away of its
+/// environment other than as what a service is called with ([`calls::sends_away`]), the key of a
+/// wallet before another secret and that before all of it. `renamed` gives the variables the line
+/// copies a secret into, each with the secret's name.
+pub(crate) fn code_sends_environment(
+    cmd: &SimpleCommand,
+    stdin_code: &[String],
+    renamed: &[(String, String)],
+) -> Option<SentEnvironment> {
+    let at = crate::context::shell::interpreter_at(&cmd.words)?;
+    let program = cmd.words.get(at).map(|w| base_program(&w.text))?;
+    let words = cmd.words.iter().skip(at + 1).map(|w| w.text.as_str());
+    let filled = matches!(program.as_str(), "ruby" | "perl" | "php");
+    let source = |name: &str| -> String {
+        let copied = renamed.iter().find(|(n, _)| n == name);
+        copied.map_or(name.to_string(), |(_, source)| source.clone())
+    };
+    let secret = |name: &str| {
+        crate::gates::envread::is_secret_variable(name) || renamed.iter().any(|(n, _)| n == name)
+    };
+    for code in words.chain(stdin_code.iter().map(String::as_str)) {
+        let code = dollars(code);
+        let reads: Vec<(calls::Value, Option<String>)> =
+            environment_reads_where(&program, &code, &secret)
+                .map(|read| {
+                    let name = read.name.map(source);
+                    let holds = name.as_deref().map_or(calls::Holds::All, calls::Holds::of);
+                    let value = calls::Value {
+                        at: read.at,
+                        end: read.end,
+                        holds,
+                    };
+                    (value, name)
+                })
+                .collect();
+        for kind in [
+            calls::Holds::Wallet,
+            calls::Holds::Credential,
+            calls::Holds::All,
+        ] {
+            let of_kind: Vec<&(calls::Value, Option<String>)> = reads
+                .iter()
+                .filter(|(value, _)| value.holds == kind)
+                .collect();
+            let values = of_kind.iter().map(|(value, _)| *value);
+            if of_kind.is_empty() || !calls::sends_away(&code, filled, values) {
+                continue;
+            }
+            let name = of_kind.first().and_then(|(_, name)| name.clone());
+            return Some(match (kind, name) {
+                (calls::Holds::Wallet, Some(name)) => SentEnvironment::Wallet(name),
+                (calls::Holds::Credential, Some(name)) => SentEnvironment::Secret(name),
+                _ => SentEnvironment::All,
+            });
+        }
+    }
+    None
 }
 
 /// Whether `at` is in one of `spans`, which are in order.
@@ -4932,16 +5011,16 @@ fn builds_archive(cmd: &SimpleCommand) -> bool {
 
 /// What an archive command packs, as its words say it.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Packed {
+pub(crate) struct Packed {
     /// The files and directories it is given, each after the directory it is in (tar's `-C`).
-    files: Vec<(String, String)>,
+    pub(crate) files: Vec<(String, String)>,
     /// The patterns of what it leaves out.
-    left_out: Vec<String>,
+    pub(crate) left_out: Vec<String>,
 }
 
 /// What `tar`, `zip` or `7z` pack. `None` when the words do not say (names in a file or on
 /// standard input), or for another program.
-fn packed(words: &[&str]) -> Option<Packed> {
+pub(crate) fn packed(words: &[&str]) -> Option<Packed> {
     let packed = match base_program(words.first()?).as_str() {
         "tar" | "bsdtar" | "gtar" => tar_packs(words)?,
         "zip" => zip_packs(words)?,
@@ -5082,12 +5161,13 @@ fn zip_packs(words: &[&str]) -> Option<Packed> {
 const MAX_ENTRIES: usize = 4096;
 const MAX_LEVELS: usize = 12;
 
-/// Directories that are not looked into: version control and what package managers fetch.
+/// Directories that are not looked into: version control and what package managers fetch. Of a
+/// build's `target`, only `deploy`, where a program's keypair is written.
 const FETCHED_DIRS: &[&str] = &[".git", ".venv", "node_modules", "target"];
 
 /// What a look below a path found.
 #[derive(Debug, PartialEq, Eq)]
-enum Below {
+pub(crate) enum Below {
     Nothing,
     /// A secret or env file, by name.
     Secret(String),
@@ -5097,7 +5177,7 @@ enum Below {
 
 /// Look for a secret or env file that `path`, which can hold a wildcard, names or has below it,
 /// but for what the patterns `left_out` leave out. A path that does not exist yet has none.
-fn secret_below(path: &Path, left_out: &[String], policy: &Policy) -> Below {
+pub(crate) fn secret_below(path: &Path, left_out: &[String], policy: &Policy) -> Below {
     let text = path.to_string_lossy();
     let mut open: Vec<(PathBuf, usize)> = match text.contains(['*', '?', '[']) {
         true => {
@@ -5143,6 +5223,9 @@ fn secret_below(path: &Path, left_out: &[String], policy: &Policy) -> Below {
         }
         if meta.is_dir() {
             if FETCHED_DIRS.contains(&name.as_str()) {
+                if name == "target" {
+                    open.push((path.join("deploy"), level + 1));
+                }
                 continue;
             }
             let Ok(entries) = crate::localfs::read_dir(&path) else {
@@ -6225,7 +6308,7 @@ fn glob_match(pattern: &str, path: &str, case_sensitive: bool) -> bool {
 }
 
 /// Expand a leading `~/` (or bare `~`) to `$HOME` when the env var is present.
-fn expand_tilde(s: &str) -> String {
+pub(crate) fn expand_tilde(s: &str) -> String {
     if let Some(rest) = s.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
             if !home.is_empty() {
@@ -6622,6 +6705,28 @@ mod tests {
             std::fs::write(project.0.join(format!("certs/{n}")), "").unwrap();
         }
         assert_eq!(below("certs", &[]), Below::TooMany);
+
+        // Of a build's output only `target/deploy` is looked into, where a program's keypair is.
+        let build = Project::new("below-target");
+        for dir in ["target/debug", "target/deploy"] {
+            std::fs::create_dir_all(build.0.join(dir)).unwrap();
+        }
+        std::fs::write(build.0.join("target/debug/.env"), "K=1").unwrap();
+        let in_build = |left_out: &[&str]| {
+            let left_out: Vec<String> = left_out.iter().map(|p| p.to_string()).collect();
+            secret_below(&build.0, &left_out, &policy())
+        };
+        assert_eq!(in_build(&[]), Below::Nothing);
+        let keypair = (1..=64)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let keypair_file = build.0.join("target/deploy/foo-keypair.json");
+        std::fs::write(keypair_file, format!("[{keypair}]")).unwrap();
+        assert_eq!(in_build(&[]), Below::Secret("foo-keypair.json".to_string()));
+        for left_out in ["target", "deploy", "*-keypair.json", "target/deploy/*"] {
+            assert_eq!(in_build(&[left_out]), Below::Nothing, "{left_out}");
+        }
     }
 
     #[test]

@@ -295,7 +295,7 @@ A project env file is a resolved `.env` or `.env.*` inside the session's project
 - Other env formats and env files outside the project remain raw-read-denied at every tier.
 - The Solana CLI's `config.yml` can be read at Relaxed by a command, a Read or a Grep of the file, with a credential in its RPC URL blanked.
 - Project writes are denied at Medium; other env-file writes are denied at Medium and High.
-- Sending the text of an env file, whole or several lines of it, to another machine is denied independently of ordinary raw-read permission; section 10 covers variables loaded from it.
+- Sending the text of an env file, whole or several lines of it, to another machine is denied independently of ordinary raw-read permission; section 10 covers variables loaded from it. At Relaxed a loader that runs only requests sending nothing but their own words (`dotenv -e .env -- curl https://…`) asks instead, and so does code that picks single keys out of the file by name for what a service is called with (a header, the URL or a client's credentials).
 - Templates and `.env.schema` are readable subject to content checks; a schema containing secrets, exceeding 64 KiB or failing regular-file checks is refused.
 
 At Relaxed, an allowed raw project-env Read can expose values to the model; at Off nothing is checked or redacted. The product therefore supports a stricter read choice and key-only tools rather than promising secret invisibility at the default tier. [Env read/write rules][tiers] · [Secret classification][secretpath]
@@ -355,9 +355,11 @@ The outbound-data gate inspects Bash networking commands, interpreter snippets, 
 |---|---|
 | Destination on the tier's shared exfiltration list | Deny, except plain reads from designated paste/file-drop services ask |
 | Request to an ngrok or Cloudflare quick tunnel (`*.ngrok-free.app`, `*.ngrok.app`, `*.ngrok.io`, `*.trycloudflare.com`) | Ask at Relaxed, so a user can reach their own; deny from Medium. Secret-shaped data sent to one, and the other tunnel services on the list, stay denied |
-| Recognizable secret-shaped URL/body data, or a seed phrase or base58 Solana keypair in a header, to a non-exempt destination | Deny at every tier |
+| Recognizable secret-shaped URL/body data, or a seed phrase, base58 Solana keypair or 64-byte key array in a header, to a non-exempt destination | Deny at every tier |
+| Interpreter code (`node -e`, `python3 -c`) or httpie (`http`, `xh`) that sends a secret, also copied to another variable first | As the same `curl` request: a secret-named variable or the environment in a body asks at every tier, the key of a wallet in any part denies, a credential in a header has no opinion |
 | Large encoded data sent to a non-exempt destination | Ask; a `curl` or `wget` POST follows its own rows below |
 | Git push to a visible new or inline non-developer destination | Ask; listed destination denies |
+| A folder sent to another host (`scp -r`, `rsync`, lftp `mirror -R`, a `tar` stream piped into `ssh`) holding an env or key file it does not exclude | Ask at every tier |
 | Browser code combines cookie/storage access with network use | Ask |
 | Key, credential or env file supplied to a network operation or published with `gh` or `glab` | Deny; an env file that the tier opens may go to this machine |
 | Claude Code's transcripts, saved tool output or auto-memory sent to another machine | Deny at every tier |
