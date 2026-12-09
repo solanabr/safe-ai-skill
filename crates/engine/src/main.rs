@@ -1893,7 +1893,7 @@ fn cmd_gate_tamper() -> ExitCode {
 
 fn cmd_redact() -> ExitCode {
     // Fails open: an unreadable or oversized payload passes unchanged, except under
-    // the opt-in Codex route, where a result that cannot be scanned is withheld.
+    // the Codex route, where a result that cannot be scanned is withheld.
     let Ok(input) = io::read_payload_bounded(payload_bytes(), redact::MAX_SCAN_BYTES).1 else {
         if adapt::is_codex() {
             let _ = io::emit_value(Some(adapt::codex::withheld()));
@@ -1910,7 +1910,7 @@ fn cmd_redact() -> ExitCode {
     }
     let values = safe_ai_skill::env::values::load(&cwd);
     let updated = redact::scrub_tool_response(&input, response, &values, &cwd, &effective);
-    // Codex PostToolUse cannot rewrite a result: the opt-in route blocks it instead, with the
+    // Codex PostToolUse cannot rewrite a result: the Codex route blocks it instead, with the
     // redacted text as the reason the model sees.
     let _ = if adapt::is_codex() {
         io::emit_value(adapt::codex::redact_block(updated))

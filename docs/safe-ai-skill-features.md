@@ -53,7 +53,7 @@ This report uses immutable links to the source, so every statement can be checke
 | Sandbox settings manager | Claude Code's sandbox block in the project's `.claude/settings.local.json`, written and kept up by the hooks from Relaxed upward | Active |
 | Supply-chain verifier | Static rules, dependency inventory, Git-history inspection, content pins, trust and pack access controls | Active |
 | Shared policy lists | Versioned credential paths, outbound destinations and on-chain verbs | Active; contract 1.2.1 in this snapshot |
-| Codex adapter | Selected shell, patch and MCP gates; optional result withholding/redaction | Experimental |
+| Codex adapter | Selected shell, patch and MCP gates; result redaction (on in the template) | Experimental |
 | opencode plugin | Selected shell, read, edit, patch and MCP gates | Experimental |
 | Session key generator | Local Ed25519 keypair and cap metadata | Active CLI; no runtime cap enforcement |
 | Rugcheck and Squads helpers | Token-risk lookup and upgrade-authority advisory code | Implemented but not connected to runtime gates |
@@ -905,7 +905,7 @@ Contract 1.2.1 contains **66 credential records, 84 outbound-host records and 43
 | File write/patch checks | Write/Edit/MultiEdit/NotebookEdit | `apply_patch` and recognized shell patch forms | Write/Edit/`apply_patch` |
 | MCP gates | Yes | Yes | Yes; configured-server name mapping |
 | Native web-fetch gate | Yes, `WebFetch` | No hosted-web hook | No `webfetch` mapping |
-| Output redaction | Successful Bash/Read/Grep/MCP results | Optional block-with-redaction | Not mapped |
+| Output redaction | Successful Bash/Read/Grep/MCP results | Block-with-redaction, on in the template | Not mapped |
 | Prompt secret/confirmation hooks | Yes | No | No |
 | Human confirmation of relaxation | Eligible interactive sessions | Requires Claude Code using shared state | Requires Claude Code using shared state |
 | Automatic skill-pack sweep | Yes | No native Codex skill/MCP sweep | No SessionStart sweep |
@@ -923,7 +923,7 @@ The adapter translates engine results into the supported Codex hook protocol. It
 
 It protects hook/config files, the engine (and the shim's names in every `PATH` directory, before a file of that name exists), state and recognized startup-file writes. Patch operations are checked file-by-file, with an upper file-count bound. Listed interactive shells/REPLs are restricted because later stdin writes are not independently gated.
 
-Optional `redact --block-with-redaction` withholds a secret-bearing completed result and provides scrubbed text as an error reason. It cannot rewrite the result natively, undo execution or guarantee scanning of streaming/polled output. Host hook timeouts and startup failures have distinct limits. Native Windows is not supported by the POSIX-hook setup; WSL is the documented route. [Codex adapter guide][adapters] · [Codex hook template][codex-hooks]
+`redact --block-with-redaction`, on in the template from 1.3.9, replaces a secret-bearing completed Bash or MCP result with its scrubbed text, which the model gets as the plain tool result without Codex's exit-code header; a `hooks.json` from an earlier template keeps it off, and `install.sh` and `doctor --codex` print the group to add. It cannot rewrite the result natively, hide it from Codex's own exec events and rollout, undo execution or guarantee scanning of streaming/polled output. Host hook timeouts and startup failures have distinct limits. Native Windows is not supported by the POSIX-hook setup; WSL is the documented route. [Codex adapter guide][adapters] · [Codex hook template][codex-hooks]
 
 ### opencode plugin
 

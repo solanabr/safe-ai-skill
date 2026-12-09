@@ -50,7 +50,8 @@ sha256, and turns any engine failure into a block. Tracking issues: #23, #26.
    `apply_patch` or its aliases `Write` and `Edit`, `mcp__…`), or a hooks file Codex can't
    read. It sees that a hook was approved, not whether it changed since; Codex skips a changed
    hook until you approve it again. A matcher regex it can't evaluate, a profile that turns
-   hooks off and a hook without `onFailure` are warnings.
+   hooks off, a hook without `onFailure` and redaction being off are warnings; for the last it
+   prints the group to add.
 
 **When the hook command itself can't start, Codex runs the call.** Exit 127 from the shell
 (no shim at the path the hook names, a path an update removed, a typo in the program name)
@@ -76,9 +77,9 @@ shim and accepts its answers.
 | `apply_patch` run through the shell (heredoc, quoted argument, `$'…'`, piped) | `gate-bash-secrets` | Codex intercepts these and applies them as patches, so they get the same per-file checks. |
 | `mcp__<server>__<tool>` | `gate-mcp` | Receives the raw MCP arguments. |
 | Session start (`startup`, `resume`, `clear`, `compact`, `fork`) | `session-start` | The tier and state report, as `systemMessage` (shown to you) and `additionalContext` (given to the model). The supply-chain sweep is not run: it reads Claude Code's skill dirs and `.mcp.json`, which Codex does not load. Codex skills (`.agents/skills`, `$CODEX_HOME/skills`) and the MCP servers in Codex's `config.toml` are not scanned, and the report says so. |
-| Tool results (opt-in) | `redact --block-with-redaction` | See [Redaction](#redaction-opt-in). |
+| Bash and MCP results (PostToolUse) | `redact --block-with-redaction` | On in the template from 1.3.9. See [Redaction](#redaction). |
 
-**Which firewall checks reach Codex.** `gate-bash-secrets` carries the exfil tripwire, the tamper-content write checks, the download-and-run gate, the env-dump checks (`/proc/*/environ`, printing a secret variable, by its name or a credential in its value, a dump piped elsewhere) and the encoded-command gate for Bash, and `gate-bash` the on-chain gates, so these run under Codex like under Claude Code (every `ask` is a `deny`). `gate-mcp` carries the MCP exfil, staking and token-transfer checks and, from Medium, the refusal of context-mode, Playwright and Cloudflare tools by name ([MCP calls](tiers.md#mcp-calls)). `gate-bash-secrets` also carries the [git and `gh` guard](tiers.md#git-and-gh-guard), the nested-`claude` checks and the High download-and-run rules, so they run under Codex with every `ask` a `deny`. The `ConfigChange` guard (`gate-config`) is a Claude Code hook event only: neither adapter has it, and Claude Code's settings are protected there by the write-time denies instead. There is **no `gate-webfetch` entry** (`CODEX_GATES` is `gate-bash`, `gate-bash-secrets`, `gate-tamper`, `gate-mcp`): Codex runs no hooks for its hosted tools (web search), so the `WebFetch` exfil check has nothing to attach to. A bare `printenv`/`env` dump passes with its secret values visible to the model unless the opt-in `redact` hook is on, because the value blanking is a redaction (PostToolUse) step.
+**Which firewall checks reach Codex.** `gate-bash-secrets` carries the exfil tripwire, the tamper-content write checks, the download-and-run gate, the env-dump checks (`/proc/*/environ`, printing a secret variable, by its name or a credential in its value, a dump piped elsewhere) and the encoded-command gate for Bash, and `gate-bash` the on-chain gates, so these run under Codex like under Claude Code (every `ask` is a `deny`). `gate-mcp` carries the MCP exfil, staking and token-transfer checks and, from Medium, the refusal of context-mode, Playwright and Cloudflare tools by name ([MCP calls](tiers.md#mcp-calls)). `gate-bash-secrets` also carries the [git and `gh` guard](tiers.md#git-and-gh-guard), the nested-`claude` checks and the High download-and-run rules, so they run under Codex with every `ask` a `deny`. The `ConfigChange` guard (`gate-config`) is a Claude Code hook event only: neither adapter has it, and Claude Code's settings are protected there by the write-time denies instead. There is **no `gate-webfetch` entry** (`CODEX_GATES` is `gate-bash`, `gate-bash-secrets`, `gate-tamper`, `gate-mcp`): Codex runs no hooks for its hosted tools (web search), so the `WebFetch` exfil check has nothing to attach to. A bare `printenv`/`env` dump passes, and its secret values reach the model only when the `redact` hook is off (it is on in the template), because the value blanking is a redaction (PostToolUse) step.
 
 `gate-bash-secrets` also carries the [container privilege guard](tiers.md#container-privilege-guard), the git-staging half of [key-file hygiene](tiers.md#key-file-hygiene), [writes to `~/.ssh`](tiers.md#writes-to-ssh), [history reads](tiers.md#shell-and-repl-history), [catastrophic deletes](tiers.md#catastrophic-deletes), [container volume cleanup](tiers.md#container-volume-cleanup), [package publishes](tiers.md#package-publish), [process kills](tiers.md#process-kill) and [system commands](tiers.md#system-commands), so `docker run --privileged`, `git add` of a key file, `rm -rf ~`, `npm publish`, `kill -9 -1` and `sudo` are judged under Codex too (every `ask` a `deny`). An `apply_patch` that writes into `~/.ssh` is denied as the file tools are. The `PermissionRequest` hook (`gate-permission`) and the `session-end` hook have no Codex entry, so there is no permission re-check and no [session report](tiers.md#session-report) or recap. The session start runs the key-file notice, except at Off.
 
@@ -277,15 +278,20 @@ without a terminal (`engine/command_runner.rs`). So under Codex no code is annou
 confirmed. With only Codex installed you can raise the tier and read `status` and the audit
 log. Relaxing anything needs a Claude Code session on the same data dir.
 
-## Redaction (opt-in)
+## Redaction
 
 Codex PostToolUse cannot rewrite a tool result: `updatedMCPToolOutput` is rejected, and no
 `updatedToolOutput` exists (`output_parser.rs`). A hook can only block it:
-`{"decision":"block","reason":…}` makes Codex hand the model the reason in place of the result,
-as an error (`core/src/tools/registry.rs`). `adapt codex redact --block-with-redaction` uses
-that. When a result holds secrets (the patterns and known `.env` values of the Claude Code
-`redact` hook), it blocks the result and puts the redacted text in the reason. A result without
-secrets passes untouched. To turn it on, add this group to your `hooks.json`:
+`{"decision":"block","reason":…}` makes Codex hand the model the reason in place of the result
+(`core/src/tools/registry.rs`). `adapt codex redact --block-with-redaction` uses that. When a
+Bash or MCP result holds secrets (the patterns and known `.env` values of the Claude Code
+`redact` hook), it blocks the result and puts the redacted text in the reason, opened by
+"Output with secrets hidden by safe-ai-skill (exit status not shown):". A result without
+secrets passes untouched.
+
+The template has this group from 1.3.9. A `hooks.json` copied from an earlier template doesn't:
+nothing is added to it, but `install.sh` and `doctor --codex` say redaction is off and print the
+group to add (with the shim's path from your setup), then approve it with `/hooks`:
 
 ```json
 "PostToolUse": [
@@ -298,10 +304,20 @@ secrets passes untouched. To turn it on, add this group to your `hooks.json`:
 ]
 ```
 
-The cost:
+What a live run on Codex 0.173.0 and 0.175.0 showed (a fake model endpoint, `codex exec`):
 
-- The model sees every redacted result as a failed call, with the output in the error text.
-  Some models retry, or work around a "failure" that did not happen.
+- **No failed call reaches the model.** The model gets the reason as the plain tool result
+  (`function_call_output`); the Responses input carries no error flag. Only Codex's own log
+  counts the call as an error. The turn goes on, and later tool calls run.
+- **The exit-code header is lost.** A normal result starts with Codex's header (`Process exited
+  with code N`, wall time); a redacted one doesn't, and the hook payload has no exit code to put
+  back. Hence "(exit status not shown)".
+- **The raw output stays in Codex's own records.** Redaction hides it from the model only. The
+  `codex exec --json` events and the session rollout under `$CODEX_HOME/sessions` still hold the
+  unredacted output, on screen and on disk.
+
+The other limits:
+
 - The command has already run. Redaction hides its output from the model; it does not undo its
   effects.
 - Codex sends no PostToolUse for a command still running (an `exec_command` that returns a
@@ -309,7 +325,7 @@ The cost:
   that never complete is not scanned.
 - If the engine fails, or the result is too large to scan (over 8 MiB), the result is withheld
   (blocked with a short reason), not passed. A scan that outlives the hook's `timeout` is
-  killed by Codex, and the result then passes, except from Codex 0.173 with the snippet's
+  killed by Codex, and the result then passes, except from Codex 0.173 with
   `"onFailure": "block"`, which withholds it.
   Without the flag the entry is a usage error, so this hook blocks every result until the
   config is fixed.

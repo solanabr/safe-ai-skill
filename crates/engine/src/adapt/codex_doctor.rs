@@ -476,17 +476,29 @@ fn probes(entry: &str, cwd: &Path) -> Vec<Probe> {
             payload: payload(cwd, "SessionStart", json!({"source": "startup"})),
             expect: Expect::SessionShape,
         }],
-        "redact" => vec![Probe {
-            what: "a result holding an API key is blocked",
-            payload: payload(
-                cwd,
-                "PostToolUse",
-                json!({"tool_name": "Bash", "tool_use_id": "doctor",
-                       "tool_input": {"command": "cat creds"},
-                       "tool_response": "key: AKIAIOSFODNN7EXAMPLE\n"}),
-            ),
-            expect: Expect::Block,
-        }],
+        "redact" => {
+            let result = |response: &str| {
+                payload(
+                    cwd,
+                    "PostToolUse",
+                    json!({"tool_name": "Bash", "tool_use_id": "doctor",
+                           "tool_input": {"command": "cat creds"},
+                           "tool_response": response}),
+                )
+            };
+            vec![
+                Probe {
+                    what: "a result holding an API key comes back with it hidden",
+                    payload: result("key: AKIAIOSFODNN7EXAMPLE\n"),
+                    expect: Expect::Block,
+                },
+                Probe {
+                    what: "a result without secrets passes",
+                    payload: result("a\nb\n"),
+                    expect: Expect::Pass,
+                },
+            ]
+        }
         _ => Vec::new(),
     }
 }
@@ -722,6 +734,28 @@ pub fn report(home: Option<&Path>, codex_home: Option<&Path>, cwd: &Path) -> (St
             ));
         }
     }
+    if !wired.iter().any(|w| w == "redact") {
+        let program = found
+            .iter()
+            .find_map(|(e, _)| parse_command(&e.command).map(|(p, _)| p))
+            .unwrap_or_else(|| "~/.local/bin/safe-ai-skill".to_string());
+        let file = found
+            .iter()
+            .map(|(e, _)| e.file.clone())
+            .find(|f| f.ends_with("hooks.json"))
+            .unwrap_or_else(|| PathBuf::from("hooks.json"));
+        lines.push(format!(
+            "  WARN redaction is off: secrets in Bash and MCP results reach the model as they \
+             are. To turn it on, add this group to the \"hooks\" object of {}, then approve it \
+             with /hooks:",
+            file.display()
+        ));
+        lines.extend(
+            redaction_group(&program)
+                .lines()
+                .map(|l| format!("      {l}")),
+        );
+    }
     lines.push(
         "  note: approval is seen, not whether a hook changed after it; Codex skips a changed \
          hook until it is approved again in /hooks."
@@ -735,6 +769,26 @@ pub fn report(home: Option<&Path>, codex_home: Option<&Path>, cwd: &Path) -> (St
             .to_string()
     });
     (lines.join("\n") + "\n", ok)
+}
+
+/// The template's PostToolUse group (the redaction), with `program` as the shim, as
+/// `"PostToolUse": [ … ]`.
+fn redaction_group(program: &str) -> String {
+    let group = json!([{
+        "matcher": "^(Bash|mcp__.*)$",
+        "hooks": [{
+            "type": "command",
+            "command": format!(
+                "{program} adapt codex redact --block-with-redaction || printf '%s\\n' \
+                 '{{\"decision\":\"block\",\"reason\":\"safe-ai-skill: the redaction hook \
+                 could not run; result withheld.\"}}'"
+            ),
+            "timeout": 10,
+            "onFailure": "block",
+        }],
+    }]);
+    let pretty = serde_json::to_string_pretty(&group).unwrap_or_default();
+    format!("\"PostToolUse\": {pretty}")
 }
 
 /// Check one entry and run its probes, pushing its lines to `lines`: whether it passed, and the
@@ -970,6 +1024,18 @@ mod tests {
         let (always, profiles) = hooks_turned_off(&items);
         assert!(always.is_empty());
         assert_eq!(profiles.len(), 1);
+    }
+
+    #[test]
+    fn the_redaction_group_printed_is_the_templates() {
+        let template: Value =
+            serde_json::from_str(include_str!("../../../../adapters/codex/hooks.json")).unwrap();
+        let printed: Value = serde_json::from_str(&format!(
+            "{{{}}}",
+            redaction_group("~/.local/bin/safe-ai-skill")
+        ))
+        .unwrap();
+        assert_eq!(printed["PostToolUse"], template["hooks"]["PostToolUse"]);
     }
 
     #[test]

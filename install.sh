@@ -221,6 +221,28 @@ codex_hooks_by_path() {
   fi
 }
 
+# codex_redaction_note: the template redacts secrets in Codex tool results from 1.3.9. A user's
+# hooks file that runs safe-ai-skill without that group gets one note with the group to add;
+# nothing is added to the file.
+codex_redaction_note() {
+  hooks_file="${CODEX_HOME:-${HOME}/.codex}/hooks.json"
+  [ -f "${hooks_file}" ] || return 0
+  grep -q 'adapt codex ' "${hooks_file}" || return 0
+  grep -q 'adapt codex redact' "${hooks_file}" && return 0
+  hook_program="${install_path}"
+  case "${install_path}" in
+    "${HOME}"/*) hook_program="~/${install_path#"${HOME}"/}" ;;
+  esac
+  case "${hook_program}" in
+    *[!A-Za-z0-9/._~-]* | [!/~]*)
+      err "the Codex hooks in ${hooks_file} don't redact secrets in tool results. To turn it on, add the PostToolUse group of adapters/codex/hooks.json to it with the shim's path, then approve it with /hooks in Codex."
+      return 0
+      ;;
+  esac
+  err "the Codex hooks in ${hooks_file} don't redact secrets in tool results. To turn it on, add this group to its \"hooks\" object, then approve it with /hooks in Codex:"
+  err '  "PostToolUse": [{"matcher": "^(Bash|mcp__.*)$", "hooks": [{"type": "command", "command": "'"${hook_program}"' adapt codex redact --block-with-redaction || printf '"'"'%s\\n'"'"' '"'"'{\"decision\":\"block\",\"reason\":\"safe-ai-skill: the redaction hook could not run; result withheld.\"}'"'"'", "timeout": 10, "onFailure": "block"}]}]'
+}
+
 shim_expected=""
 case "${plat}" in
   windows-*) ;;
@@ -237,6 +259,7 @@ if [ -n "${shim_expected}" ]; then
   place "${tmp_dir}/safe-ai-skill-shim" "${install_path}"
   err "installed safe-ai-skill ${VERSION} → ${install_path} (shim) + ${BIN_DIR}/${binary_name} (checksums verified)."
   codex_hooks_by_path
+  codex_redaction_note
 else
   place "${tmp_dir}/${binary_name}" "${install_path}"
   err "installed safe-ai-skill ${VERSION} → ${install_path} (checksum verified)."
