@@ -296,6 +296,35 @@ fn a_secret_and_the_sandbox_are_told_in_one_answer() {
     assert!(told.ends_with(DOCKER), "{answer}");
 }
 
+/// After a call that ended with 0 the redact hook has taken the secrets out of what the model sees, and the sentence
+/// that names the files git could not replace takes them out as well: git's words, which name them, are the
+/// command's own output.
+#[test]
+fn the_files_git_names_are_told_as_redaction_leaves_them() {
+    let w = World::new("sentence-unlink");
+    std::fs::write(w.proj.join(".env"), "HELIUS_API_KEY=abcd1234efgh5678\n").unwrap();
+    let token = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+    let input = json!({ "command": "git stash pop; sed -n 's/^token: //p' config/app.yml" });
+    for name in [token, "abcd1234efgh5678"] {
+        let output = format!("error: unable to unlink old '{name}': Operation not permitted");
+        let answer = w.after(RELAXED, input.clone(), &output, false);
+        let told = answer["hookSpecificOutput"]["additionalContext"].as_str();
+        let told = told.unwrap_or_default();
+        assert!(
+            told.starts_with("Sandbox blocked `git stash` from replacing `"),
+            "{answer}"
+        );
+        assert!(!told.contains(name), "{told}");
+    }
+    let output = "error: unable to unlink old '.mcp.json': Operation not permitted";
+    let answer = w.after(RELAXED, input, output, false);
+    let told = answer["hookSpecificOutput"]["additionalContext"].as_str();
+    assert!(
+        told.is_some_and(|t| t.contains("from replacing `.mcp.json`, a file Claude Code protects")),
+        "{answer}"
+    );
+}
+
 #[test]
 fn no_hook_takes_a_call_out_of_the_sandbox() {
     let w = World::new("sentence-stays");

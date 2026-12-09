@@ -2127,7 +2127,7 @@ fn pending_notice(sandbox: bool) -> ExitCode {
         if let Some(sentence) = sandbox_failure(&input, &output, &cwd) {
             let told = serde_json::json!({
                 "hookEventName": "PostToolUse",
-                "additionalContext": sentence,
+                "additionalContext": as_redacted(&input, sentence, &cwd, &dir),
             });
             out.insert("hookSpecificOutput".to_string(), told);
         }
@@ -2136,6 +2136,22 @@ fn pending_notice(sandbox: bool) -> ExitCode {
         print_json(&serde_json::Value::Object(out));
     }
     ExitCode::SUCCESS
+}
+
+/// `sentence`, about a Bash call that ended with 0, as the `redact` hook leaves that call's output ([`cmd_redact`]):
+/// it quotes what the output names (the files git could not replace), so it brings back nothing redaction took
+/// out of it.
+fn as_redacted(input: &HookInput, sentence: String, cwd: &Path, dir: &DataDir) -> String {
+    let effective = load_effective_policy(cwd, dir);
+    if !effective.redact.enabled {
+        return sentence;
+    }
+    let values = safe_ai_skill::env::values::load(cwd);
+    let text = serde_json::Value::String(sentence);
+    match redact::scrub_tool_response(input, &text, &values, cwd, &effective) {
+        Some(serde_json::Value::String(scrubbed)) => scrubbed,
+        _ => text.as_str().unwrap_or_default().to_string(),
+    }
 }
 
 fn cmd_verify(rest: &[String]) -> ExitCode {
