@@ -12,7 +12,9 @@
 //! - it only makes a header or the credentials of a request ([`without_headers`]):
 //!   `curl -H "Authorization: Basic $(echo -n "$ID:$SECRET" | base64)" …`;
 //! - the command or the code only asks whether it is set, or how long it is:
-//!   `echo "set: $([ -n "$API_KEY" ] && echo yes)"`, `console.log(!!process.env.API_KEY)`.
+//!   `echo "set: $([ -n "$API_KEY" ] && echo yes)"`, `console.log(!!process.env.API_KEY)`;
+//! - `echo` or `printf` shows its first characters, four at most, from the start
+//!   ([`is_short_prefix`]): `echo "${API_KEY:0:4}"` tells which key is set.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -131,12 +133,12 @@ pub(crate) fn secret_in<'a>(
     command: &str,
     mut texts: impl Iterator<Item = &'a str>,
 ) -> Option<String> {
-    let found = texts.find_map(|text| Some((text, shown_in(text, &Names::new())?)));
+    let found = texts.find_map(|text| Some((text, shown_in(text, &Names::new(), false)?)));
     let (first, _) = found?;
     let own = own_names(command);
     std::iter::once(first)
         .chain(texts)
-        .find_map(|text| shown_in(text, &own))
+        .find_map(|text| shown_in(text, &own, false))
 }
 
 /// [`printed_name`] of a line as it stands; the variables in `own` are no secrets.
@@ -172,7 +174,7 @@ fn printed_secret(cmd: &SimpleCommand, own: &Names) -> Option<String> {
             }
             args.iter()
                 .filter(|w| w.dynamic)
-                .find_map(|w| shown_in(&w.text, own))
+                .find_map(|w| shown_in(&w.text, own, true))
         }
         "printenv" => args
             .iter()
@@ -180,7 +182,7 @@ fn printed_secret(cmd: &SimpleCommand, own: &Names) -> Option<String> {
             .find(|w| is_secret_variable(&w.text) || w.dynamic)
             .and_then(|w| {
                 if w.dynamic {
-                    secret_reference(&w.text, own)
+                    secret_reference(&w.text, own, false)
                 } else {
                     Some(w.text.clone())
                 }
@@ -236,19 +238,21 @@ const KEEP_ARGUMENTS: &[&str] = &[
 
 /// The secret-named variable that a word of an `echo` shows: in its own text, or in what a
 /// substitution prints. One that a substitution's commands only use is not shown
-/// (`$([ -n "$KEY" ] && echo yes)`, `$(curl -H "Authorization: Bearer $KEY" …)`).
-fn shown_in(text: &str, own: &Names) -> Option<String> {
+/// (`$([ -n "$KEY" ] && echo yes)`, `$(curl -H "Authorization: Bearer $KEY" …)`). With
+/// `prefixes`, the text is printed for the transcript alone, and a short prefix shows nothing
+/// ([`is_short_prefix`]).
+fn shown_in(text: &str, own: &Names, prefixes: bool) -> Option<String> {
     let (text, scripts) = cut_substitutions(text, false);
     let inside = |script: &String| {
         let parsed = shell::parse(script);
         if parsed.unparseable || parsed.too_deep {
-            return secret_reference(script, own);
+            return secret_reference(script, own, prefixes);
         }
         if script.contains("<<") {
             let expanded = shell::expanded(script);
             let mut nested = expanded.scripts.iter();
-            let nested = || nested.find_map(|script| secret_reference(script, own));
-            return secret_reference(&expanded.text, own).or_else(nested);
+            let nested = || nested.find_map(|script| secret_reference(script, own, prefixes));
+            return secret_reference(&expanded.text, own, prefixes).or_else(nested);
         }
         let assigned = parsed.assigned_values.iter();
         let words = parsed.commands.iter().enumerate().flat_map(|(at, cmd)| {
@@ -259,15 +263,29 @@ fn shown_in(text: &str, own: &Names) -> Option<String> {
         });
         assigned
             .chain(words.map(|w| &w.text))
-            .find_map(|text| shown_in(text, own))
+            .find_map(|text| shown_in(text, own, prefixes))
     };
-    secret_reference(&text, own).or_else(|| scripts.iter().find_map(inside))
+    secret_reference(&text, own, prefixes).or_else(|| scripts.iter().find_map(inside))
 }
 
-/// The first secret-named variable `text` expands (`$X`, `${X}`, `${X:-d}`, `${X:0:4}`), or
+/// Most characters of a secret a prefix may show: enough to tell one key from another.
+const PREFIX_CHARS: u8 = 4;
+
+/// Whether `rest`, what follows a variable's name in `${…}`, takes its first characters only:
+/// `:0:N` with `N` a single digit from 1 to [`PREFIX_CHARS`]. Only from the start, so more of them,
+/// on the line or in a loop, show the same characters; an offset or a length the shell computes
+/// (`${X:$i:4}`, `${X:0:$n}`), a negative one (`${X: -4}`) and a longer one stay a print.
+fn is_short_prefix(rest: &str) -> bool {
+    rest.strip_prefix(":0:").is_some_and(
+        |len| matches!(len.as_bytes(), [d] if (b'1'..=b'0' + PREFIX_CHARS).contains(d)),
+    )
+}
+
+/// The first secret-named variable `text` expands (`$X`, `${X}`, `${X:-d}`, `${X:4:4}`), or
 /// `${!x}`/`${(P)x}` indirection (its target is unknown). `${#X}`, `${X:+…}`/`${X+…}`, and
-/// `${!prefix*}`/`${!arr[@]}` (names, not values) print no value, nor do the variables in `own`.
-fn secret_reference(text: &str, own: &Names) -> Option<String> {
+/// `${!prefix*}`/`${!arr[@]}` (names, not values) print no value, nor do the variables in `own`;
+/// with `prefixes`, neither does a short prefix ([`is_short_prefix`]).
+fn secret_reference(text: &str, own: &Names, prefixes: bool) -> Option<String> {
     let bytes = text.as_bytes();
     let is_secret = |name: &str| is_secret_variable(name) && !own.contains(name);
     let only_if_set = |rest: &str| rest.starts_with(":+") || rest.starts_with('+');
@@ -304,7 +322,8 @@ fn secret_reference(text: &str, own: &Names) -> Option<String> {
                 continue;
             }
             let (name, rest) = inner.split_at(name_end(inner));
-            if !only_if_set(rest) && is_secret(name) {
+            let prefix = prefixes && is_short_prefix(rest);
+            if !only_if_set(rest) && !prefix && is_secret(name) {
                 return Some(name.to_string());
             }
         } else {
@@ -330,7 +349,7 @@ fn herestring_secret(command: &str, own: &Names) -> Option<String> {
         let word = rest[..end].trim_matches(|c| c == '"');
         match rest.starts_with('\'') {
             true => None,
-            false => secret_reference(word, own),
+            false => secret_reference(word, own, false),
         }
     })
 }
@@ -459,7 +478,7 @@ fn herestrings_swallowed(command: &str, parsed: &Parsed, own: &Names) -> bool {
         cmd.is_some_and(is_silent_reader)
             || given
                 .iter()
-                .all(|w| secret_reference(&w.text, own).is_none())
+                .all(|w| secret_reference(&w.text, own, false).is_none())
     });
     swallowed && seen == command.matches("<<<").count() && runs_as_named(command, parsed)
 }

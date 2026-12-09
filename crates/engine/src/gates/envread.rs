@@ -570,7 +570,8 @@ const ENV_DUMP_PREFILTER: &[&str] = &[
 ///   `printenv NAME`, `declare -p NAME`/`typeset -p NAME`, a here-string `<<< "$X"`, and
 ///   interpreter code printing an env read of one (`print(os.environ['X'])`,
 ///   `console.log(process.env.X)`, `node -p process.env.X`). `${#X}` (length) and `${X:+set}`
-///   print no value, nor does code that asks whether it is set. Not a variable that the line sets
+///   print no value, nor does code that asks whether it is set; an `echo` or `printf` of
+///   `${X:0:N}`, `N` from 1 to 4, shows a prefix that tells keys apart and no more. Not a variable that the line sets
 ///   itself to something that is no secret, nor a value that only reaches a program that shows
 ///   none of it or the headers of a request ([`printed`]). An `echo` or `printf` whose output goes
 ///   only into a project env file has no opinion here ([`prints_into_project_env`]); the env-file
@@ -1046,7 +1047,7 @@ fn print_reason(name: &str) -> String {
         false => format!("{name}, whose value has a credential in it (a URL with its key),"),
     };
     format!(
-        "safe-ai-skill: printing {what} puts its value in the transcript, denied at every tier; check it is set with `[ -n \"${name}\" ] && echo set` or `echo ${{#{name}}}`, and pass it straight to the command that needs it."
+        "safe-ai-skill: printing {what} puts its value in the transcript, denied at every tier; check it is set with `[ -n \"${name}\" ] && echo set` or `echo ${{#{name}}}`, see which one it is with `echo \"${{{name}:0:4}}\"` (four characters at most, from the start), and pass it straight to the command that needs it."
     )
 }
 
