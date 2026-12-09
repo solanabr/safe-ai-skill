@@ -43,6 +43,7 @@ mod names;
 mod pairs;
 mod pem;
 mod sql;
+mod terraform;
 mod tokens;
 mod urls;
 
@@ -125,6 +126,7 @@ pub fn markers(text: &str) -> Vec<std::ops::Range<usize>> {
 /// secret itself is blanked, not the code around it ([`EnvLines::Output`]). A Read, Grep or MCP call on tool
 /// output Claude Code saved to disk gets a pass between the two ([`EnvLines::Either`]), since the file holds a
 /// tool's raw output, which can be a dump. A Read of the Solana CLI's config and a Grep in it get the dump's.
+/// Before all that, what a `terraform output` of a secret printed is blanked ([`terraform::blank_output`]).
 pub fn scrub_tool_response(
     input: &HookInput,
     response: &Value,
@@ -135,7 +137,14 @@ pub fn scrub_tool_response(
     if is_permitted_env_read(input, response, cwd, policy) {
         return scrub_response(response, &[]);
     }
-    scrub_value(response, values, env_lines_for(input, response, cwd))
+    let printed = match input.tool_name.as_deref() {
+        Some("Bash") => input
+            .bash_command()
+            .and_then(|command| terraform::blank_output(command, response, cwd)),
+        _ => None,
+    };
+    let response = printed.as_ref().unwrap_or(response);
+    scrub_value(response, values, env_lines_for(input, response, cwd)).or(printed)
 }
 
 /// The env-line pass a tool result gets ([`EnvLines`]).
@@ -2595,6 +2604,72 @@ mod tests {
             r#"{"secretKey": "verysecretvalue123"}"#,
         ] {
             assert_eq!(scrub(text), None, "{text}");
+        }
+    }
+
+    /// Texts built at random from the pieces the newer detectors read (password options, SQL,
+    /// Node buffers, seed-phrase layouts, `terraform output` and its config) and multi-byte
+    /// characters pass every pass without a panic.
+    #[test]
+    fn mixed_texts_never_panic() {
+        const PIECES: &[&str] = &[
+            "--password ",
+            "--db-pass\t",
+            "-p",
+            "mysql ",
+            "mariadb-dump",
+            " | ",
+            ";",
+            "PASSWORD '",
+            "password(\"",
+            "IDENTIFIED WITH x BY ",
+            "SET PASSWORD = ",
+            "''",
+            "<Buffer ",
+            "0a ",
+            "ff",
+            " ... 14 more bytes>",
+            ">",
+            "| 1 | ",
+            "session",
+            "twin",
+            "-",
+            "7. ",
+            "output \"a\" {",
+            "sensitive = true",
+            "<<-EOT\n",
+            "EOT",
+            "\"${",
+            "}",
+            "#",
+            "/*",
+            "\n",
+            " ",
+            "\u{e9}",
+            "\u{20ac}",
+            "\u{1F600}",
+            "hunter2!",
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let len = (next() % 40) as usize;
+            let text: String = (0..len)
+                .map(|_| PIECES[(next() % PIECES.len() as u64) as usize])
+                .collect();
+            let _ = scrub(&text);
+            for source in [None, Some(Source::Output), Some(Source::Environment)] {
+                let _ = env_line_pass(&text, source);
+            }
+            let response = json!({ "stdout": text });
+            let _ = terraform::blank_output("terraform output -json", &response, Path::new("."));
+            let _ =
+                terraform::blank_output("terraform output db_password", &response, Path::new("."));
         }
     }
 

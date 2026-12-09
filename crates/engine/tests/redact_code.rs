@@ -1690,6 +1690,87 @@ fn a_seed_phrase_in_other_layouts_is_redacted() {
     }
 }
 
+/// What `terraform output` prints of one output is blanked when its name is that of a secret or the
+/// project marks it `sensitive = true`; `terraform output -json` blanks the values it marks sensitive.
+/// Other outputs, a path, and output piped elsewhere stay.
+#[test]
+fn a_secret_terraform_output_is_blanked() {
+    let w = World::new();
+    let outputs = "output \"conn\" {\n  value     = \"${aws_db_instance.db.address}:5432\" # {\n  sensitive = true\n}\n\
+                   output \"public_ip\" {\n  value = aws_instance.web.public_ip\n  # sensitive = true\n}\n\
+                   output \"note\" {\n  value     = <<-EOT\n    sensitive = true\n  EOT\n  sensitive = false\n}\n";
+    std::fs::write(w.proj().join("main.tf"), outputs).unwrap();
+    std::fs::create_dir_all(w.proj().join("infra")).unwrap();
+    std::fs::write(
+        w.proj().join("infra/outputs.tf"),
+        "output \"signing\" {\n  description = \"the {signing} key\"\n  value       = tls_private_key.s.id\n  sensitive   = true\n}\n",
+    )
+    .unwrap();
+    let marker = "***REDACTED:env***";
+    for (command, stdout, want) in [
+        (
+            "terraform output -raw db_password",
+            RANDOM.to_string(),
+            marker.to_string(),
+        ),
+        (
+            "terraform output db_password",
+            "\"hunter2-Blue!\"\n".to_string(),
+            format!("{marker}\n"),
+        ),
+        (
+            "terraform output -json api_token",
+            format!("\"{RANDOM}\"\n"),
+            format!("{marker}\n"),
+        ),
+        (
+            "terraform output -raw conn",
+            RANDOM.to_string(),
+            marker.to_string(),
+        ),
+        (
+            "cd infra && terraform output -raw signing",
+            RANDOM.to_string(),
+            marker.to_string(),
+        ),
+        (
+            "terraform -chdir=infra output -no-color -raw signing",
+            RANDOM.to_string(),
+            marker.to_string(),
+        ),
+    ] {
+        assert_eq!(
+            w.bash(Some(command), &stdout).as_deref(),
+            Some(want.as_str()),
+            "{command}"
+        );
+    }
+    let json = format!(
+        "{{\n  \"conn\": {{\n    \"sensitive\": true,\n    \"type\": \"string\",\n    \"value\": \"{RANDOM}\"\n  }},\n  \"public_ip\": {{\n    \"sensitive\": false,\n    \"type\": \"string\",\n    \"value\": \"203.0.113.7\"\n  }}\n}}\n"
+    );
+    let out = w.bash(Some("terraform output -json"), &json).expect(&json);
+    assert!(!out.contains(RANDOM) && out.contains(marker), "{out}");
+    assert!(out.contains("\"value\": \"203.0.113.7\""), "{out}");
+    for (command, stdout) in [
+        ("terraform output -raw public_ip", "203.0.113.7"),
+        ("terraform output -raw note", RANDOM),
+        (
+            "terraform output -raw lb_address",
+            "lb-123.eu-west-1.elb.amazonaws.com",
+        ),
+        ("terraform output -raw db_password_length", "24"),
+        (
+            "terraform output -raw ssh_private_key_path",
+            "/home/ci/.ssh/id_ed25519",
+        ),
+        ("terraform output -raw db_password | wc -c", "17\n"),
+        ("terraform output -raw signing", RANDOM),
+        ("terraform plan", RANDOM),
+    ] {
+        assert_eq!(w.bash(Some(command), stdout), None, "{command}");
+    }
+}
+
 /// A long token goes whole, however it is written.
 #[test]
 fn a_long_token_is_blanked_to_its_end() {
