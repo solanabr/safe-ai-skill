@@ -190,7 +190,7 @@ pub fn may_concern(command: &str) -> bool {
     parsed.unparseable
         || parsed.opaque
         || parsed.write_then_run
-        || !parsed.scripts.is_empty()
+        || parsed.scripts.iter().any(|script| script.is_gated())
         || parsed.commands.iter().any(|c| {
             let program = c.program();
             c.is_family()
@@ -446,6 +446,11 @@ fn decide_parsed_at(
     // process substitution (#50): no gate can read that code, whatever it names.
     if parsed.substituted_code {
         return unreadable_at(ask_substituted(), tier);
+    }
+    // A shell form that runs code, or makes the program, in a way the parser does not read (zsh's
+    // `${(e)x}`, `*(e:'…':)`): whatever it names.
+    if parsed.unread_code {
+        return unreadable_at(ask_unread_code(), tier);
     }
     // Without the Solana rules ([`Policy::solana`]) no solana-family command is judged: only
     // what no gate can read, above and below, is.
@@ -3147,6 +3152,20 @@ fn ask_substituted() -> (Decision, GateMeta) {
         Decision::Ask {
             reason: "A shell runs what a command substitution prints, which the gate cannot read \
                      — approve to proceed"
+                .to_string(),
+        },
+        GateMeta::unreadable(),
+    )
+}
+
+/// A shell form runs code, or makes the program, in a way the gate does not read
+/// ([`Parsed::unread_code`]). A hard-guard ask.
+fn ask_unread_code() -> (Decision, GateMeta) {
+    (
+        Decision::Ask {
+            reason: "This command runs code through a shell form the gate cannot read (a zsh \
+                     `(e)` flag, a flag on the program, a glob qualifier that runs code, an \
+                     array element run as code) — approve to proceed"
                 .to_string(),
         },
         GateMeta::unreadable(),

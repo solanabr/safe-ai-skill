@@ -648,7 +648,9 @@ fn given_at(words: &[Word], prose: bool) -> Option<usize> {
     let program = base_name(&first.text);
     let begins = |c: char| c.is_ascii_alphabetic() || "./~_@".contains(c);
     let named = first.dynamic || first.text.starts_with(begins);
-    if !named || is_data(&program) || is_read(&program) {
+    // A virtual machine's command is read where it runs (`elsewhere::machine_command`).
+    let machine = super::elsewhere::MACHINES.contains(&program.as_str());
+    if !named || machine || is_data(&program) || is_read(&program) {
         return None;
     }
     let typed = !prose && !CONTAINERS.contains(&program.as_str());

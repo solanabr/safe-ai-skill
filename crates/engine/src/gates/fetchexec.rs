@@ -384,8 +384,9 @@ fn scan(text: &str, cwd: &Path, tier: Tier, depth: usize, out: &mut Vec<Finding>
             out.push(Finding::FetchRun(reason));
         }
         let words = effective_words(&cmd.words);
+        let env = assigned_before(&parsed, index);
         for reason in [
-            runner(words, cwd, tier, user_mcp_config),
+            runner(words, &env, cwd, tier, user_mcp_config),
             cargo_install(words, cwd, tier),
             go_fetch(words, cwd, tier),
             uv_run_with(words, cwd, tier),
@@ -1264,6 +1265,66 @@ const REGISTRY_FLAGS: &[&str] = &[
     "-i",
 ];
 
+/// Variables that name the registry or index a runner fetches from, as [`REGISTRY_FLAGS`] do: npm's
+/// own are read whatever their case.
+const NPM_REGISTRY_VARIABLES: &[&str] = &[
+    "NPM_CONFIG_REGISTRY",
+    "YARN_REGISTRY",
+    "YARN_NPM_REGISTRY_SERVER",
+    "BUN_CONFIG_REGISTRY",
+];
+const PYTHON_REGISTRY_VARIABLES: &[&str] = &[
+    "UV_INDEX_URL",
+    "UV_DEFAULT_INDEX",
+    "UV_INDEX",
+    "UV_EXTRA_INDEX_URL",
+    "PIP_INDEX_URL",
+    "PIP_EXTRA_INDEX_URL",
+];
+
+/// Whether the assignment `word` names a registry other than [`USUAL_REGISTRIES`] for `eco`'s runners.
+fn names_other_registry(eco: Ecosystem, word: &Word) -> bool {
+    let Some((name, value)) = word.text.split_once('=') else {
+        return false;
+    };
+    let name = name.trim_end_matches('+').to_ascii_uppercase();
+    let variables = match eco {
+        Ecosystem::Npm => NPM_REGISTRY_VARIABLES,
+        Ecosystem::Python => PYTHON_REGISTRY_VARIABLES,
+    };
+    variables.contains(&name.as_str()) && (word.dynamic || !is_usual_registry(value))
+}
+
+/// The assignments in effect when the line's command `index` runs: the line's statements and exports
+/// before it, and its own prefix (`npm_config_registry=… npx x`, `env X=… npx x`).
+fn assigned_before(parsed: &shell::Parsed, index: usize) -> Vec<Word> {
+    let mut env = Vec::new();
+    for step in &parsed.steps {
+        match step {
+            shell::Step::Assign(word) => env.push(word.clone()),
+            shell::Step::Run(at) if *at == index => break,
+            shell::Step::Run(at) => {
+                let exported = parsed.commands.get(*at).filter(|cmd| {
+                    matches!(cmd.program().as_str(), "export" | "declare" | "typeset")
+                });
+                let words = exported.map(|cmd| cmd.words.iter().skip(1));
+                env.extend(
+                    words
+                        .into_iter()
+                        .flatten()
+                        .filter(|w| w.text.contains('='))
+                        .cloned(),
+                );
+            }
+            _ => {}
+        }
+    }
+    // Its own prefix, which a command it carries (`npx x`) shares.
+    let prefix = parsed.streams_of(index).map(|s| s.assignments.iter());
+    env.extend(prefix.into_iter().flatten().cloned());
+    env
+}
+
 /// Packages that run a script given as a path or a URL.
 const SCRIPT_RUNTIMES: &[&str] = &["tsx", "ts-node", "node", "deno", "bun", "vite-node", "esno"];
 
@@ -1318,11 +1379,13 @@ fn is_remote_spec(spec: &str) -> bool {
 /// declared ([`mcp_packages`]).
 fn runner(
     words: &[Word],
+    env: &[Word],
     cwd: &Path,
     tier: Tier,
     user_mcp: impl FnOnce() -> Option<serde_json::Value>,
 ) -> Option<String> {
-    let call = runner_call(words)?;
+    let mut call = runner_call(words)?;
+    call.other_registry |= env.iter().any(|w| names_other_registry(call.eco, w));
     let mut project: Option<Project> = None;
     let mut user_mcp = Some(user_mcp);
     let mut mcp: Option<Vec<(Ecosystem, String)>> = None;
@@ -2927,7 +2990,7 @@ mod tests {
             // The runner itself is recorded after the command it runs.
             let parsed = shell::parse(cmd);
             let words = &parsed.commands.last().unwrap().words;
-            runner(words, cwd, tier, || Some(user.clone()))
+            runner(words, &[], cwd, tier, || Some(user.clone()))
         };
         for cmd in [
             "npx -y @modelcontextprotocol/server-filesystem .",

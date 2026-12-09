@@ -730,9 +730,6 @@ fn round3_rows() -> Vec<String> {
         format!("printf '{release} %s' \"$A\" | sh"),
         "bash -c \"./solana transfer -um $D 1\"".to_string(),
         format!("eval \"{release} transfer $A\""),
-        format!("echo 'solana transfer -um {DEST} 1' > x.sh; cat x.sh | bash"),
-        format!("echo 'solana transfer -um {DEST} 1' > x.sh; sh < x.sh"),
-        format!("printf 'solana transfer -um {DEST} 1' | tee x.sh >/dev/null; bash x.sh"),
         format!(
             "echo \"import os; os.system('solana transfer -um {DEST} 1')\" > x.py && python3 x.py"
         ),
@@ -798,35 +795,76 @@ fn round4_quiet_rows_have_no_opinion() {
     }
 }
 
-/// Emitted scripts that are then run (every shape), and expansions that spell a
+/// Emitted scripts that are then run by an interpreter or as lines, and expansions that spell a
 /// family program. Each is a hard-guard ask from both hooks.
 fn round4_ask_rows() -> Vec<String> {
     let t = format!("solana transfer -um {DEST} 1");
     vec![
-        format!("echo '{t}' > x.sh; cat x.sh | bash"),
-        format!("echo '{t}' > x.sh; sh < x.sh"),
-        format!("printf '{t}' | tee x.sh >/dev/null; bash x.sh"),
         format!("echo \"import os; os.system('{t}')\" > x.py && python3 x.py"),
-        format!("echo '{t}' >> x.sh && zsh x.sh"),
-        format!("echo '{t}' > x.sh; chmod +x x.sh; x.sh"),
-        format!("echo '{t}' > x.sh; . ./x.sh"),
-        format!("cat > x.sh <<EOF\n{t}\nEOF\nbash x.sh"),
-        format!("cat <<< '{t}' > x.sh; bash x.sh"),
         format!("echo '{t}' > x.sh; xargs -a x.sh -I{{}} sh -c '{{}}'"),
         format!("$(echo sol)ana transfer -um {DEST} 1"),
         format!("$(printf %s ./solana) transfer -um {DEST} 1"),
         format!("${{S}}olana transfer -um {DEST} 1"),
         format!("$X transfer -um {DEST} 1"),
-        // Dynamic programs and printf formats inside emitted scripts.
+        // A dynamic program inside an emitted script.
+        format!("echo '$(echo sol)ana transfer -um {DEST} 1' > x.sh; bash x.sh"),
+    ]
+}
+
+/// Emitted shell scripts that a shell then runs (every shape): the line spells out their text,
+/// so the transfer in them is refused as the plain command is, from both hooks.
+fn read_back_rows() -> Vec<String> {
+    let t = format!("solana transfer -um {DEST} 1");
+    vec![
+        format!("echo '{t}' > x.sh; cat x.sh | bash"),
+        format!("echo '{t}' > x.sh; sh < x.sh"),
+        format!("printf '{t}' | tee x.sh >/dev/null; bash x.sh"),
+        format!("echo '{t}' >> x.sh && zsh x.sh"),
+        format!("echo '{t}' > x.sh; chmod +x x.sh; x.sh"),
+        format!("echo '{t}' > x.sh; . ./x.sh"),
+        format!("cat > x.sh <<EOF\n{t}\nEOF\nbash x.sh"),
+        format!("cat <<< '{t}' > x.sh; bash x.sh"),
         format!("echo 'X=solana; $X transfer -um {DEST} 1' > x.sh; bash x.sh"),
         format!("echo 'for p in solana; do $p transfer -um {DEST} 1; done' > x.sh; bash x.sh"),
         format!("printf '%s' '{t}' > x.sh; bash x.sh"),
         format!("printf '%s ' solana transfer -um {DEST} 1 > x.sh; bash x.sh"),
-        format!("echo '$(echo sol)ana transfer -um {DEST} 1' > x.sh; bash x.sh"),
         format!("tee x.sh <<< '{t}'; bash x.sh"),
         format!("tee x.sh <<EOF\n{t}\nEOF\nbash x.sh"),
         format!("printf 'solana %s -um %s %d' transfer {DEST} 1 > x.sh; bash x.sh"),
     ]
+}
+
+#[test]
+fn read_back_rows_are_refused_as_the_plain_command_from_both_hooks() {
+    let policy = Policy::default();
+    for cmd in read_back_rows() {
+        let (d, _) = decide(&cmd, Network::Devnet);
+        assert!(matches!(d, Decision::Deny { .. }), "{cmd}: {d:?}");
+        assert!(
+            d.reason().contains("SOL transfer on mainnet"),
+            "{cmd}: {d:?}"
+        );
+        match prefilter(&cmd, &policy) {
+            Some((Decision::Deny { .. }, _)) => {}
+            other => panic!("{cmd}: {other:?}"),
+        }
+    }
+}
+
+#[cfg(unix)] // the `solana` stub is a #!/bin/sh script, which Windows cannot exec
+#[test]
+fn e2e_read_back_rows_in_the_secrets_hook() {
+    let bin = stub_solana(MAINNET_STUB);
+    let project = TempDir::new("read-back-proj");
+    for cmd in read_back_rows() {
+        let run = run_hook("gate-bash-secrets", &cmd, bin.path(), project.path(), &[]);
+        assert_eq!(
+            label(&run).as_deref(),
+            Some("deny"),
+            "{cmd}: {}",
+            run.stdout
+        );
+    }
 }
 
 #[test]

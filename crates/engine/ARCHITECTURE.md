@@ -458,6 +458,7 @@ pub mod shell;  // parse(): quote-aware split, prefix/wrapper strip, recursion
                 // shell/functions.rs: what a line's functions print, and the arguments they run
                 // shell/elsewhere.rs: scripts for a container or another machine
                 // shell/order.rs: which commands have surely run before a later one (`Parsed::ran_before`)
+                // shell/zsh.rs: zsh's `(e)` flag and the glob qualifiers that run code
 pub fn plugin_data_dir() -> PathBuf;                            // datadir::data_dir().path
 pub fn project_dir(cwd: &Path) -> PathBuf;
 ```
@@ -477,9 +478,11 @@ sees.
 
 It does not follow:
 
-- positional parameters that nothing on the line gives (a script's own `"$@"`), `${c:-cmd}`, associative
-  arrays and aliases (`set -- cmd; "$@"`, `bash -c '"$@"' _ cmd`, `printf -v`, `trap 'cmd' EXIT` and a
-  lookup in the program word, `$(which env) cmd`, are read);
+- positional parameters that nothing on the line gives (a script's own `"$@"`), `${c:-cmd}`, one
+  element of an array (run as code or as the program, it sets `Parsed::unread_code`), an alias
+  defined before the line or a zsh global alias (`set -- cmd; "$@"`, `bash -c '"$@"' _
+  cmd`, `printf -v`, `trap 'cmd' EXIT`, a lookup in the program word, `$(which env) cmd`, and an alias
+  the line defines, `Parsed::aliases`, are read);
 - a function called before the line defines it, or one that keeps its arguments in a list first;
 - a pipe into a shell when the line spells out only a part of what it carries;
 - a here-document whose body starts after the subshell that opens it has closed: the body is read as
@@ -487,20 +490,26 @@ It does not follow:
 - what an interpreter's own code does with its input (`python3 -c 'os.system(sys.stdin.read())'`);
 - a list that is filled from standard input (`mapfile -t cmds`);
 - the directory a here-document runs in (`pnpm --filter app exec bash <<EOF`);
-- in zsh `$=X`, `=(cmd)`, the `(e)` flag, and short forms after `))` and `]]`;
+- in zsh, short forms after `))` and `]]` (`$=X`, `${=X}` and `=(cmd)` are read as `$X`, `${X}` and
+  `<(cmd)`; the `(e)` flag, a glob qualifier that runs code, a flag on the program word and a split
+  in double quotes set `Parsed::unread_code`, on which the on-chain gate asks whatever the line names);
 - an ssh config file that the line writes before `ssh -F` reads it, and what a config pulls in with
   `Include`;
-- a brace list that is a whole command (`{solana,balance}`), a process substitution inside `${…}`, and
-  `env -vS`.
+- a process substitution inside `${…}`. A brace list in the program's place is expanded as bash
+  expands it (`{solana,balance}` is `solana balance`); one among the arguments is left to the gates
+  that read paths and options.
 
-A script the line writes and runs counts only for value-moving solana-family commands and for what it
-decodes into a shell. Interpreter code counts as the writer, too: its strings are the text of the files it
+A script the line writes and runs counts for value-moving solana-family commands and for what it
+decodes into a shell. Where the line spells out the text written to a file it names and a shell runs
+that file (`bash x.sh`, `source x.sh`, `./x.sh`, `sh < x.sh`), the text is parsed as the shell's script
+(`written::read_back`), so its commands are the line's own for every gate. Interpreter code counts as the writer, too: its strings are the text of the files it
 names, and of the file or the shell that its output goes to. Of a makefile, a justfile and the scripts of a
 package, the target that runs counts when it names mainnet. An edit in place by `sed -i` is not read.
 Behind a launcher (`find -exec`, `parallel`, `entr`, `script`) a shell, a solana-family command and a
 quoted line count. Behind a program no list names, a shell counts, and a solana-family command that names
 mainnet or is complete (`--` before it, an amount, an address, a file). In a container only one that names
-mainnet counts, and on another machine one that names no test cluster.
+mainnet counts, and on another machine or in a virtual machine of this one (`multipass exec`, `limactl
+shell`, `lima`: `elsewhere::MACHINES`) one that names no test cluster.
 
 ### `gate`
 ```rust

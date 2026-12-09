@@ -1892,6 +1892,21 @@ fn names_secret(text: &str) -> bool {
 /// Variables `gh` signs in with.
 const GH_AUTH_VARS: &[&str] = &["GH_TOKEN", "GITHUB_TOKEN"];
 
+/// Variables that send a `gh` call elsewhere or have it read another config: its host, its
+/// repository (`{owner}/{repo}`), its config folder, and the proxies Go's HTTP client honours.
+const GH_ROUTING_VARS: &[&str] = &[
+    "GH_HOST",
+    "GH_CONFIG_DIR",
+    "GH_REPO",
+    "XDG_CONFIG_HOME",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
 /// Whether the dispatches on a line may send more than their own words show, or elsewhere: through
 /// another host or gh config, or with a secret, a file or the environment that the line puts in a
 /// variable, a substitution or the standard input.
@@ -1925,9 +1940,13 @@ fn may_dispatch_more(command: &str) -> bool {
             && !matches!(pair[0].program().as_str(), "echo" | "printf")
     };
     let mut pairs = parsed.commands.windows(2).enumerate();
-    ["GH_HOST", "GH_CONFIG_DIR"]
-        .iter()
-        .any(|name| unquoted.contains(name))
+    // `HOME` only where the line sets it: a mention is everyday (`cd $HOME/app`).
+    let sets_home = unquoted.match_indices("HOME=").any(|(at, _)| {
+        let before = unquoted[..at].chars().next_back();
+        before.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+    });
+    GH_ROUTING_VARS.iter().any(|name| unquoted.contains(name))
+        || sets_home
         || parsed.input_files.iter().any(|file| file != "/dev/null")
         || unquoted.split(separator).any(takes_secret)
         || (parsed.substitution && (parsed.commands.iter().any(prints) || prints_env()))

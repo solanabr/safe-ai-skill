@@ -390,9 +390,10 @@ fn a_test_cluster_counts_only_when_a_plain_command_names_it() {
             format!("solana() {{ env \"$FUNCNAME\" \"${{@:1:3}}\" -um; }}; {all} -ud"),
             "plain command",
         ),
+        // An alias the line defines is read as the command it makes: here a mainnet transfer.
         (
             format!("alias solana='solana -um'; {all} -ud"),
-            "plain command",
+            "SOL transfer on mainnet",
         ),
         (format!("trap 'x' DEBUG; {all} -ud"), "plain command"),
         (

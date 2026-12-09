@@ -15,7 +15,7 @@ use crate::gates::bash::glob_match;
 use crate::gates::encoded;
 
 /// A file the line writes with text that runs a value-moving solana-family command, or what a
-/// decoder prints.
+/// decoder prints, or with shell code the line spells out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Script {
     /// Its base name, lowercased; `None` when the line does not show it.
@@ -28,6 +28,17 @@ pub struct Script {
     decoded: Vec<Option<String>>,
     /// The code that writes it, or the makefile that it is: read when it runs.
     source: Option<Arc<Source>>,
+    /// The text written to a file the line names, for a shell: a shell that runs the file reads it
+    /// ([`read_back`]).
+    text: Option<Arc<str>>,
+}
+
+impl Script {
+    /// Whether it runs a value-moving solana-family command or what a decoder prints: more than
+    /// shell code that every gate reads where it runs.
+    pub fn is_gated(&self) -> bool {
+        self.shell || self.code || !self.decoded.is_empty() || self.source.is_some()
+    }
 }
 
 /// A text that names a solana-family program.
@@ -115,7 +126,8 @@ fn shown_name(path: &Word) -> Option<String> {
     (!hidden).then(|| name.to_ascii_lowercase())
 }
 
-/// Record that the files `targets` get `text`, when it runs a value-moving solana-family command.
+/// Record that the files `targets` get `text`: what it runs when it runs a value-moving
+/// solana-family command, and the text itself for a shell that runs a file the line names.
 pub(super) fn record(out: &mut Parsed, targets: &[Option<String>], text: &str, depth: usize) {
     if targets.is_empty() {
         return;
@@ -136,9 +148,6 @@ pub(super) fn record(out: &mut Parsed, targets: &[Option<String>], text: &str, d
         parse_into(text, depth.saturating_add(1), true, &mut script);
         decoded = script.decoded;
     }
-    if !shell && decoded.is_empty() && !code(Language::Backquotes) {
-        return;
-    }
     let first_line = text.lines().next().unwrap_or_default();
     let other_shebang = first_line.starts_with("#!")
         && [
@@ -146,19 +155,39 @@ pub(super) fn record(out: &mut Parsed, targets: &[Option<String>], text: &str, d
         ]
         .iter()
         .any(|p| first_line.contains(p));
+    let written: Option<Arc<str>> = (!text.trim().is_empty()).then(|| Arc::from(text));
+    let gated = shell || !decoded.is_empty() || code(Language::Backquotes);
     for name in targets {
         let language = name.as_deref().and_then(inline::language_of_file);
         let for_shell = !other_shebang && language.is_none();
         let script = Script {
             name: name.clone(),
             shell: shell && for_shell,
-            code: code(language.unwrap_or(Language::Backquotes)),
+            code: gated && code(language.unwrap_or(Language::Backquotes)),
             decoded: decoded.iter().filter(|_| for_shell).cloned().collect(),
             source: None,
+            text: written.clone().filter(|_| for_shell && name.is_some()),
         };
-        if script.shell || script.code || !script.decoded.is_empty() {
+        if script.is_gated() || script.text.is_some() {
             out.scripts.push(script);
         }
+    }
+}
+
+/// Read what the line wrote to the file that `what` names, which a shell runs now: the commands in
+/// it are the line's own, as if it handed the shell the text. `same_shell` for `source`, whose
+/// variables last after it.
+pub(super) fn read_back(out: &mut Parsed, what: &str, same_shell: bool, depth: usize) {
+    let names: Vec<String> = names(&variables::in_place(out, what)).collect();
+    let texts: Vec<Arc<str>> = out
+        .scripts
+        .iter()
+        .filter(|script| script.name.as_ref().is_some_and(|n| names.contains(n)))
+        .filter_map(|script| script.text.clone())
+        .collect();
+    for text in texts {
+        out.subshell = same_shell;
+        parse_into(&text, depth.saturating_add(1), true, out);
     }
 }
 
@@ -176,6 +205,7 @@ pub(super) fn decoded(
         code: false,
         decoded: vec![text.clone()],
         source: None,
+        text: None,
     }));
 }
 
@@ -229,6 +259,7 @@ pub(super) fn may_hold(
         code: false,
         decoded: Vec::new(),
         source: Some(source.clone()),
+        text: None,
     }));
 }
 
@@ -529,6 +560,7 @@ impl Parsed {
             code: true,
             decoded: Vec::new(),
             source: None,
+            text: None,
         };
         let names = |text: &str| {
             let text = text.to_ascii_lowercase();

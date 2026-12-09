@@ -594,3 +594,106 @@ fn a_script_that_names_a_cli_is_judged_by_what_it_runs() {
         ],
     );
 }
+
+#[test]
+fn code_that_anchor_and_zx_run_is_read_as_node_reads_it() {
+    // `anchor run` hands `bash -c` its script with the words after `--` joined to it.
+    same_as_plain(
+        "anchor-run",
+        &[
+            "anchor run x -- '; CMD'",
+            "anchor run x -- --grep a '&& CMD'",
+            "anchor r x -- '; CMD'",
+        ],
+    );
+    expect(
+        "anchor-run-quiet",
+        "",
+        &["anchor run test -- --grep 'transfers SOL'"],
+    );
+    // `anchor shell` is Node's REPL, and zx reads JavaScript too: their code is judged as Node's.
+    let w = world("node-code");
+    let transfer = format!("solana transfer {TO} 5 -um");
+    for (code, want) in [
+        (
+            format!("require(\"child_process\").execSync(\"{transfer}\")"),
+            "ask",
+        ),
+        (format!("await $`{transfer}`"), "ask"),
+        ("console.log(1)".to_string(), ""),
+    ] {
+        let node = w.verdict(Tier::Relaxed, &format!("echo '{code}' | node"));
+        assert_eq!(node, want, "node: {code}");
+        for line in [
+            format!("echo '{code}' | anchor shell"),
+            format!("anchor shell <<< '{code}'"),
+            format!("anchor shell <<'EOF'\n{code}\nEOF"),
+            format!("npx zx <<< '{code}'"),
+            format!("node -e '{code}'"),
+        ] {
+            assert_eq!(w.verdict(Tier::Relaxed, &line), want, "{line}");
+        }
+    }
+}
+
+#[test]
+fn a_script_the_line_writes_and_then_runs_is_judged_as_its_commands() {
+    same_as_plain(
+        "written",
+        &[
+            "echo 'CMD' > b.sh; bash b.sh",
+            "printf '%s\\n' 'CMD' > b.sh && sh b.sh",
+            "cat > b.sh <<'EOF'\nset -e\nCMD\nEOF\nbash b.sh",
+            "echo 'CMD' > b.sh; chmod +x b.sh; ./b.sh",
+            "echo 'CMD' > b.sh; source b.sh",
+            "echo 'CMD' > run; . ./run",
+            "echo 'npm test' > b.sh; echo 'CMD' >> b.sh; bash b.sh",
+            "echo 'CMD' | tee b.sh > /dev/null; bash b.sh",
+            "echo 'CMD' > b.sh; bash < b.sh",
+            "echo 'CMD' > b.sh; cat b.sh | bash",
+        ],
+    );
+    expect(
+        "written-quiet",
+        "",
+        &[
+            "echo 'npm test' > b.sh; bash b.sh",
+            "echo 'gh repo delete o/r --yes' > notes.txt; bash b.sh",
+            "echo 'gh repo delete o/r --yes' > b.sh; cat b.sh",
+            "echo 'gh repo delete o/r --yes' > b.py; python3 b.py",
+        ],
+    );
+}
+
+#[test]
+fn a_script_for_a_virtual_machine_counts_as_one_for_another_host() {
+    expect(
+        "machine",
+        "ask",
+        &[
+            "multipass exec vm -- bash -c 'solana transfer TO 5 -um'",
+            "multipass exec vm -- solana transfer TO 5",
+            "multipass exec -d /home/ubuntu vm -- sh -c 'solana transfer TO 5'",
+            "limactl shell vm bash -c 'solana transfer TO 5 -um'",
+            "limactl shell --workdir /tmp vm solana transfer TO 5",
+            "limactl shell vm <<'EOF'\nsolana transfer TO 5\nEOF",
+            "lima solana transfer TO 5",
+            "echo 'solana transfer TO 5' | lima",
+        ],
+    );
+    expect(
+        "machine-silent",
+        "",
+        &[
+            // What a virtual machine does with its own files is not this machine's.
+            "multipass exec vm -- bash -c \"echo x >> ~/.ssh/authorized_keys\"",
+            "limactl shell vm bash -c \"echo x >> ~/.ssh/authorized_keys\"",
+            "lima bash -c \"echo x >> ~/.ssh/authorized_keys\"",
+            "multipass exec vm -- bash -c 'rm -rf ~/Documents'",
+            "multipass exec vm -- solana transfer TO 1 -ud",
+            "lima uname -a",
+            "multipass list",
+            "limactl start default",
+        ],
+    );
+}

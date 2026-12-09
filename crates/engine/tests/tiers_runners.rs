@@ -150,3 +150,45 @@ fn code_with_a_url_is_not_a_remote_script() {
         ],
     );
 }
+
+#[test]
+fn a_registry_the_environment_names_counts_as_the_flag_does() {
+    let w = World::new("runners-env-registry");
+    for command in [
+        "npm_config_registry=https://registry.example.com npx left-pad",
+        "NPM_CONFIG_REGISTRY=https://registry.example.com npx left-pad",
+        "env npm_config_registry=https://registry.example.com npx left-pad",
+        "export npm_config_registry=https://registry.example.com; npx left-pad",
+        "export NPM_CONFIG_REGISTRY=$R && npx left-pad",
+        // Exported or not: the hook cannot tell whether the variable was exported before.
+        "npm_config_registry=https://registry.example.com; npx left-pad",
+        "npx --registry https://registry.example.com left-pad",
+    ] {
+        for tier in tiers() {
+            let want = match tier {
+                Tier::Off | Tier::Relaxed => "",
+                Tier::Medium => "ask",
+                Tier::High => "deny",
+            };
+            assert_eq!(
+                w.decision(tier, false, command),
+                want,
+                "{command} at {tier:?}"
+            );
+        }
+    }
+    // The usual registry, or a variable that npm does not read, is no other registry.
+    for command in [
+        "npm_config_registry=https://registry.npmjs.org/ npx left-pad",
+        "npm_config_loglevel=silent npx left-pad",
+        "registry=https://registry.example.com npx left-pad",
+    ] {
+        for tier in tiers().into_iter().filter(|t| *t < Tier::High) {
+            assert_eq!(
+                w.decision(tier, false, command),
+                "",
+                "{command} at {tier:?}"
+            );
+        }
+    }
+}
