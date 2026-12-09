@@ -10,6 +10,7 @@
 
 mod anchor_toml;
 pub mod shell;
+mod unfollowed;
 
 use std::cell::OnceCell;
 use std::io::Read;
@@ -20,6 +21,7 @@ use crate::datadir::{self, DataDir};
 pub use anchor_toml::{
     anchor_localnet, anchor_toml_file_network, network_from_anchor_toml, toolchain_solana_version,
 };
+pub(crate) use unfollowed::{expanded_names, sets_out_of_sight, sets_unfollowed};
 
 /// Where the CLI config is in the home folder, when no `-C` names another file.
 const CLI_CONFIG: &str = ".config/solana/cli/config.yml";
@@ -159,6 +161,13 @@ pub fn parse_line(command: &str, line: &str) -> shell::Parsed {
         let shown = !UNSHOWN.contains(&name);
         Some(vec![environment_value(name, line).filter(|_| shown)?])
     };
+    let family = parsed.commands.iter().filter(|cmd| cmd.is_family());
+    let names = family.flat_map(|cmd| cmd.words.iter().flat_map(|w| expanded_names(&w.text)));
+    let unfollowed: Vec<String> = names
+        .filter(|name| unfollowed::sets_unfollowed(name, &parsed))
+        .map(String::from)
+        .collect();
+    let unfollowed = |name: &str| unfollowed.iter().any(|n| n == name);
     for cmd in parsed.commands.iter_mut().filter(|cmd| cmd.is_family()) {
         let mut takes_url = false;
         for word in cmd.words.iter_mut().skip(1) {
@@ -175,7 +184,7 @@ pub fn parse_line(command: &str, line: &str) -> shell::Parsed {
                 }
                 _ => continue,
             };
-            if let Some(network) = variable_network(value, line, &given) {
+            if let Some(network) = variable_network(value, line, &given, &unfollowed) {
                 let flag = &word.text[..word.text.len() - value.len()];
                 *word = shell::Word {
                     text: format!("{flag}{}", network.label()),
@@ -247,8 +256,14 @@ fn sets_by_expansion(name: &str, line: &str) -> bool {
 
 /// The cluster that `value`, `$NAME` or `${NAME}`, names by moniker or RPC URL: the environment's, or,
 /// where the line spells out what it sets (`given`), the riskiest of those and the environment's.
-/// `None` when one is no known cluster.
-fn variable_network(value: &str, line: &str, given: &[(String, Vec<String>)]) -> Option<Network> {
+/// `None` when one is no known cluster, or the line may also set it in a way it does not spell out
+/// (`unfollowed`, [`unfollowed::sets_unfollowed`]) and none of them is mainnet.
+fn variable_network(
+    value: &str,
+    line: &str,
+    given: &[(String, Vec<String>)],
+    unfollowed: &dyn Fn(&str) -> bool,
+) -> Option<Network> {
     let name = value.strip_prefix('$')?;
     let braced = name.strip_prefix('{').and_then(|n| n.strip_suffix('}'));
     let name = braced.unwrap_or(name);
@@ -258,6 +273,10 @@ fn variable_network(value: &str, line: &str, given: &[(String, Vec<String>)]) ->
         None => vec![environment_value(name, line)?],
     };
     let network = values.iter().map(|v| classify_url(v)).reduce(riskier)?;
+    let network = match unfollowed(name) {
+        true => riskier(network, Network::Unknown),
+        false => network,
+    };
     (network != Network::Unknown).then_some(network)
 }
 
@@ -271,8 +290,9 @@ pub(crate) fn flag_network(
 ) -> Option<Network> {
     let shown = !parsed.opaque && !parsed.commands.iter().any(sets_unseen);
     let given = shell::lists(parsed);
+    let unfollowed = |name: &str| unfollowed::sets_unfollowed(name, parsed);
     let network = |value: &str| {
-        let variable = variable_network(value, line, &given).filter(|_| shown);
+        let variable = variable_network(value, line, &given, &unfollowed).filter(|_| shown);
         variable.unwrap_or_else(|| classify_url(value))
     };
     // An unquoted variable can bring options of its own.
@@ -1655,6 +1675,43 @@ mod tests {
         let big = dir.join("big.yml");
         fs::write(&big, "#".repeat(MAX_CONFIG_BYTES as usize + 1)).unwrap();
         assert_eq!(cli_config_network(&big), Network::Unknown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A variable the line sets where the parser does not look names no cluster; mainnet among what it is
+    /// given stays mainnet.
+    #[test]
+    fn a_variable_set_out_of_sight_names_no_cluster() {
+        let dir = temp_dir("unfollowed");
+        for (command, want) in [
+            ("C=devnet; solana transfer D 1 --url $C", Network::Devnet),
+            (
+                "C=devnet; C[0]=mainnet-beta; solana transfer D 1 --url $C",
+                Network::Unknown,
+            ),
+            (
+                "trap 'C=mainnet-beta' DEBUG; C=devnet; solana transfer D 1 --url $C",
+                Network::Mainnet,
+            ),
+            (
+                "trap 'C=$(cat f)' DEBUG; C=devnet; solana transfer D 1 --url $C",
+                Network::Unknown,
+            ),
+            (
+                "C=devnet; let C=1; solana transfer D 1 -u $C",
+                Network::Unknown,
+            ),
+            (
+                "C=devnet; declare -n R=C; R=mainnet-beta; solana balance --url=$C",
+                Network::Unknown,
+            ),
+            (
+                "C=mainnet-beta; C[0]=devnet; solana transfer D 1 --url $C",
+                Network::Mainnet,
+            ),
+        ] {
+            assert_eq!(resolve_network(command, &dir), want, "{command}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -230,6 +230,9 @@ pub struct TierContext {
     /// [`crate::policy::load_runtime`] resolves it (off unless a source turns it on), so a policy
     /// built without that judges as 1.3.5 did.
     pub solana: bool,
+    /// The Bash call being judged asks to run outside Claude Code's sandbox
+    /// (`dangerouslyDisableSandbox`), where what it runs may write files the sandbox would close.
+    pub outside: bool,
 }
 
 impl Default for TierContext {
@@ -244,6 +247,7 @@ impl Default for TierContext {
             escapes: crate::headless::Escapes::default(),
             strict: false,
             solana: true,
+            outside: false,
         }
     }
 }

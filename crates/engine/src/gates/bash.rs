@@ -497,6 +497,7 @@ fn decide_parsed_at(
         } else {
             unvetted = true;
             let written = config_write(command, cmd, parsed, cd_dirs.as_deref());
+            let written = written.or_else(|| written_outside(cmd, policy));
             changes.extend(written.map(|c| (at, c)));
             continue;
         };
@@ -1245,9 +1246,16 @@ fn beside_variables(
     argv: &Argv,
     parsed: &Parsed,
 ) -> Cluster {
-    let held = variable_values(cmd.words.get(1..).unwrap_or_default(), parsed);
+    let words = cmd.words.get(1..).unwrap_or_default();
+    let held = variable_values(words, parsed);
     if held.is_empty() || argv.cluster_flag_stands() {
         return cluster;
+    }
+    // One the line sets where the parser does not look (`A[0]=-um`) may hold any flags.
+    let taken = words.iter().filter(|w| w.dynamic && w.splits);
+    let mut names = taken.flat_map(|w| context::expanded_names(&w.text));
+    if names.any(|name| context::sets_out_of_sight(name, parsed)) {
+        cluster.network = context::riskier(cluster.network, Network::Unknown);
     }
     // `ARGS="$ARGS -um"` is no value spelled out.
     let unspelled = parsed
@@ -1841,6 +1849,20 @@ fn config_write(
         };
     (by_redirect || by_words() || by_code())
         .then(|| (Network::Unknown, format!("{program} onto the CLI config")))
+}
+
+/// Outside Claude Code's sandbox ([`TierContext::outside`](crate::policy::tier::TierContext)), where it may
+/// write any file, a program the gate does not know may rewrite the CLI config under whatever name: what
+/// reads it later reads a cluster that cannot be told. Inside, the line cannot reach mainnet, and the next
+/// call reads the config again.
+fn written_outside(cmd: &SimpleCommand, policy: &Policy) -> Option<(Network, String)> {
+    let known = !cmd.writes_file && only_reads(cmd);
+    (policy.runtime.outside && !known).then(|| {
+        (
+            Network::Unknown,
+            format!("{} outside the sandbox", cmd.program()),
+        )
+    })
 }
 
 /// Whether `cmd` leaves the files it names as they are: it prints them, or something about them.

@@ -528,6 +528,7 @@ pub fn load_runtime(
         ci: crate::headless::in_ci(),
         escapes: crate::headless::Escapes::from_env(&crate::headless::rule_env),
         strict: headless && crate::headless::unproven(),
+        outside: false,
     };
     (policy, resolution)
 }
