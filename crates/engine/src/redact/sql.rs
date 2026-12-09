@@ -211,16 +211,19 @@ mod tests {
 
     #[test]
     fn work_is_bounded() {
-        let started = std::time::Instant::now();
-        for text in [
-            "PASSWORD '".repeat(50_000),
-            "IDENTIFIED WITH x BY ".repeat(50_000),
-            "SET PASSWORD ".repeat(100_000),
-            format!("PASSWORD '{}", "a".repeat(1 << 21)),
-            format!("SET PASSWORD {}", "=".repeat(1 << 21)),
-        ] {
+        let cases = [
+            ("", "PASSWORD '", 5_000),
+            ("", "IDENTIFIED WITH x BY ", 3_000),
+            ("", "SET PASSWORD ", 5_000),
+            ("PASSWORD '", "a", 1 << 17),
+            ("SET PASSWORD ", "=", 1 << 17),
+        ];
+        for (prefix, unit, copies) in cases {
+            let text = format!("{prefix}{}", unit.repeat(copies));
             assert_eq!(shown(&text), text);
+            crate::redact::assert_linear(prefix, unit, copies, |text| {
+                let _ = shown(text);
+            });
         }
-        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 }

@@ -1262,6 +1262,29 @@ pub(crate) fn test_keypair_b58(seed: [u8; 32]) -> String {
     bs58::encode([seed.as_slice(), public.as_bytes()].concat()).into_string()
 }
 
+/// Asserts that `run` works in time linear in the text `prefix` and `unit` repeated `copies` times:
+/// eight times as many copies take less than 24 times as long, where a scan quadratic in them takes
+/// about 64 times. Each size is timed as the best of three runs, so load on the machine slows both
+/// sizes alike instead of failing the test on a fixed number of seconds.
+#[cfg(test)]
+pub(crate) fn assert_linear(prefix: &str, unit: &str, copies: usize, run: impl Fn(&str)) {
+    let time = |copies: usize| {
+        let text = format!("{prefix}{}", unit.repeat(copies));
+        let runs = (0..3).map(|_| {
+            let started = std::time::Instant::now();
+            run(&text);
+            started.elapsed()
+        });
+        runs.min().unwrap_or_default()
+    };
+    let small = time(copies).max(std::time::Duration::from_millis(1));
+    let large = time(copies * 8);
+    assert!(
+        large < small * 24,
+        "{prefix:?} + {unit:?}: {small:?} for {copies} copies, {large:?} for 8 times as many"
+    );
+}
+
 /// A keypair byte array built from `seed`, as `solana-keygen` writes `id.json`.
 #[cfg(test)]
 pub(crate) fn test_keypair_array(seed: [u8; 32]) -> String {

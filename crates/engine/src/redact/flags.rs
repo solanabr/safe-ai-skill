@@ -213,13 +213,18 @@ mod tests {
 
     #[test]
     fn work_is_bounded() {
-        let started = std::time::Instant::now();
-        let dashes = "-- --a --password x --pass ".repeat(40_000);
-        assert_eq!(shown(&dashes), dashes);
-        let p = format!("mysql {}", " -px".repeat(250_000));
-        assert_eq!(shown(&p), p);
-        let long = format!("--password {}", "a".repeat(1 << 20));
-        assert_eq!(shown(&long), long);
-        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        let cases = [
+            ("", "-- --a --password x --pass ", 2_000),
+            // One line: each `-p` looks back for its program within the line.
+            ("mysql ", " -px", 20_000),
+            ("--password ", "a", 1 << 17),
+        ];
+        for (prefix, unit, copies) in cases {
+            let text = format!("{prefix}{}", unit.repeat(copies));
+            assert_eq!(shown(&text), text);
+            crate::redact::assert_linear(prefix, unit, copies, |text| {
+                let _ = shown(text);
+            });
+        }
     }
 }
