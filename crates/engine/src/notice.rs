@@ -77,8 +77,7 @@ pub fn off_line(resolution: &Resolution) -> String {
     format!(
         "safe-ai-skill is off here: tier off ({}). No hook checks, asks about, blocks or redacts \
          anything, except tool calls that name safe-ai-skill's own files. It does not keep up its \
-         sandbox block, and code that runs outside the sandbox can change its state. \
-         `safe-ai-skill tier relaxed{project}` turns it back on.",
+         sandbox block. `safe-ai-skill tier relaxed{project}` turns it back on.",
         resolution.source.label()
     )
 }
@@ -358,7 +357,13 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("still guards its own files"), "{line}");
-        assert!(line.contains("outside the sandbox"), "{line}");
+        assert!(
+            line.contains(
+                "except tool calls that name safe-ai-skill's own files. It does not \
+                           keep up its sandbox block. `"
+            ),
+            "{line}"
+        );
         assert!(
             line.ends_with("`safe-ai-skill tier relaxed` turns it back on."),
             "{line}"
