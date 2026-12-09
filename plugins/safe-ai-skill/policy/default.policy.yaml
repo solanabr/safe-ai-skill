@@ -24,7 +24,7 @@ mcp:
   # and close count only when the tool or action also names a wallet, Solana, DeFi or payment
   # word (crates/engine/src/gates/mcp.rs); elsewhere they are everyday names (send_message,
   # sign_jwt, upgrade_package, close_issue).
-  sensitive_name_pattern: "transfer|sign|swap|send|withdraw|burn|pay|upgrade|stake|delegate|mint|bridge|lend|borrow|trade|buy|sell|drain|deposit|execute|submit|authority|launch|deploy|close|unstake|deactivate"
+  sensitive_name_pattern: "transfer|sign|swap|send|withdraw|burn|pay|upgrade|stake|delegate|mint|bridge|lend|borrow|trade|buy|sell|drain|deposit|execute|submit|authority|launch|deploy|close|unstake|deactivate|order|position|liquidity|repay|supply|claim|vote|proposal|payment|payments"
 swap:
   rugcheck: true                # GET rugcheck report before allowing swaps
   rugcheck_max_score: 40        # deny above

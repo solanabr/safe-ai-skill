@@ -912,7 +912,7 @@ mod tests {
         assert_eq!(&b, builtin());
         assert_eq!(
             b.exclude_commands_at(Tier::Relaxed),
-            ["anchor test*", "surfpool *"]
+            ["anchor test*", "surfpool start*"]
         );
         assert!(b.allow_write_at(Tier::Relaxed).contains(&"~/.anchor"));
         assert_eq!(
@@ -928,6 +928,12 @@ mod tests {
         // sandbox: the wallet is closed inside, and from Medium every keypair file beside it, not
         // the CLI's config.
         assert_eq!(b.deny_read_at_relaxed, ["~/.config/solana/id.json"]);
+        // Mainnet's RPC hosts are closed inside at every tier, the official one among them.
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            for host in ["api.mainnet-beta.solana.com", "api.mainnet.solana.com"] {
+                assert!(b.deny_domains_at(tier).contains(&host), "{tier:?}: {host}");
+            }
+        }
         assert!(b.deny_read_at(Tier::Relaxed).is_empty());
         let keypairs = ["~/.config/solana/*.json", "~/.config/solana/id.json"];
         assert_eq!(b.deny_read_at(Tier::Medium), keypairs);
@@ -1283,14 +1289,17 @@ mod tests {
         let pack = PackData {
             id: "solana".into(),
             data: parse(
-                "[exclude-commands]\nmedium surfpool *\nrelaxed git submodule *\nrelaxed mytool run\n\
+                "[exclude-commands]\nmedium surfpool start*\nrelaxed git submodule *\nrelaxed mytool run\n\
                  [deny-read]\nmedium ~/.config/solana/*.json\n",
             )
             .unwrap(),
         };
         let (data, notes) = accept(base, &[pack]);
         // Narrower than the baseline (from Medium up): kept. Not in the baseline: held.
-        assert_eq!(data.exclude_commands, [(Tier::Medium, "surfpool *".into())]);
+        assert_eq!(
+            data.exclude_commands,
+            [(Tier::Medium, "surfpool start*".into())]
+        );
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("2 carve-out(s)"), "{notes:?}");
         // The baseline carve-outs the pack leaves out are dropped; its denies stay.

@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 use crate::datadir::{self, DataDir};
 
 pub use anchor_toml::{
-    anchor_localnet, anchor_toml_file_network, network_from_anchor_toml, toolchain_solana_version,
+    anchor_commands, anchor_localnet, anchor_toml_file_network, network_from_anchor_toml,
+    toolchain_solana_version,
 };
 pub(crate) use unfollowed::{expanded_names, sets_out_of_sight, sets_unfollowed};
 

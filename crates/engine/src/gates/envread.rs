@@ -155,6 +155,11 @@ pub fn is_network_sink(words: &[&str], dynamic: bool) -> bool {
     if matches!(program.as_str(), "busybox" | "toybox") {
         return is_network_sink(rest, dynamic);
     }
+    if matches!(program.as_str(), "solana" | "spl-token") {
+        return rest
+            .iter()
+            .any(|w| *w == "--with-memo" || w.starts_with("--with-memo="));
+    }
     if !NETWORK_PROGRAMS.contains(&program.as_str()) {
         return false;
     }
@@ -1952,6 +1957,17 @@ mod tests {
         assert!(sink(&["curl", "https://x.io"]) && sink(&["nc", "evil.io", "9"]));
         assert!(sink(&["busybox", "nc", "evil.io", "9"]));
         assert!(!sink(&["cat", ".env"]));
+        // A memo goes on chain, where anyone reads it.
+        assert!(sink(&["solana", "transfer", "x", "1", "--with-memo", "m"]));
+        assert!(sink(&[
+            "spl-token",
+            "transfer",
+            "--with-memo=m",
+            "x",
+            "1",
+            "y"
+        ]));
+        assert!(!sink(&["solana", "transfer", "x", "1"]) && !sink(&["solana", "balance"]));
         assert!(!sink(&["curl", "localhost:3000/health"]));
         assert!(!sink(&["curl", "http://127.0.0.1:8899", "-d", "x"]));
         assert!(sink(&["curl", "localhost:3000", "https://x.io"]));

@@ -155,6 +155,8 @@ pub fn recovered_scripts(command: &str) -> Option<Vec<String>> {
 /// Every script [`recovered_scripts`] finds in `command`, judged by [`inner_verdict`] and, for
 /// an encoded payload it runs, [`encoded_verdict`]: the verdict the code earns run directly.
 /// More scripts or text than that asks like a command too large to check ([`bash::over_cap`]).
+/// With the Solana rules on, so is each command `Anchor.toml` has the line's `anchor` commands
+/// run ([`bash::anchor_commands`]), in the folder of that file.
 pub fn recovered_verdict(
     command: &str,
     cwd: &Path,
@@ -164,12 +166,43 @@ pub fn recovered_verdict(
     let Some(scripts) = recovered_scripts(command) else {
         return decision_verdict(bash::over_cap(policy).0);
     };
-    strictest(scripts.iter().flat_map(|script| {
+    let mut anchor: Vec<bash::AnchorCommand> = Vec::new();
+    if policy.solana() {
+        for text in std::iter::once(command).chain(scripts.iter().map(String::as_str)) {
+            let Some(found) = bash::anchor_commands(text, cwd) else {
+                return decision_verdict(bash::over_cap(policy).0);
+            };
+            anchor.extend(found);
+        }
+    }
+    let run_by_anchor = anchor.iter().flat_map(|run| {
+        let at = run.dir.as_path();
         [
-            verdicts(script, cwd, policy, dir, Level::Inner, Origin::Script),
-            encoded_verdict(script, cwd, policy, dir),
+            verdicts(&run.text, at, policy, dir, Level::Inner, Origin::Part),
+            encoded_verdict(&run.text, at, policy, dir),
         ]
-    }))
+        .map(|v| v.map(|v| run_by(v, &run.source)))
+    });
+    strictest(
+        scripts
+            .iter()
+            .flat_map(|script| {
+                [
+                    verdicts(script, cwd, policy, dir, Level::Inner, Origin::Script),
+                    encoded_verdict(script, cwd, policy, dir),
+                ]
+            })
+            .chain(run_by_anchor),
+    )
+}
+
+/// `verdict` on a command `source` runs, saying so.
+fn run_by(verdict: Verdict, source: &str) -> Verdict {
+    match verdict {
+        Verdict::Ask(reason) => Verdict::Ask(format!("{source}. {reason}")),
+        Verdict::Deny(reason) => Verdict::Deny(format!("{source}. {reason}")),
+        other => other,
+    }
 }
 
 /// A [`tamper::decide_nested_claude`] decision as a tier verdict: its `ask` is a deny at High.
@@ -248,6 +281,7 @@ fn verdicts(
         },
         envwrite::decide_cli(command, cwd, policy, tier),
         exfil::decide_bash(command, cwd, policy, tier),
+        bash::memo_verdict(command),
         fetchexec::decide(command, cwd, policy, tier),
         publish::decide(command, cwd, policy, tier),
         tamper::decide_bash_writes(command, cwd, policy, tier),

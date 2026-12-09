@@ -181,11 +181,12 @@ pub fn decide(
             && (names_token_authority(&without_read_prefix(tool_tokens.clone()))
                 || names_token_authority(&action_tokens)));
 
-    let name_sensitive = tokens_match_sensitive(
-        &class_tokens,
-        &policy.mcp.sensitive_name_pattern,
-        wallet_ctx,
-    );
+    let pattern = &policy.mcp.sensitive_name_pattern;
+    let name_sensitive = tokens_match_sensitive(&class_tokens, pattern, wallet_ctx) || {
+        let mut unread = without_read_prefix(tool_tokens.clone());
+        unread.extend(action_tokens.iter().cloned());
+        wallet_ctx && names_defi_verb(&unread, pattern)
+    };
     let signal = payload.and_then(payload_signal);
     // Staking verbs gate even when a user-trimmed pattern lacks them; `undelegate` (also a DNS
     // word) counts only on a call the pattern already gates.
@@ -633,6 +634,23 @@ const CONTEXT_VERBS: &[&str] = &[
     "close",
 ];
 
+/// Context verbs of DeFi and payments (`place_perp_order`, `add_liquidity`, `cast_vote`,
+/// `request_payment`): like [`CONTEXT_VERBS`] they count only with [`is_wallet_context`], and only
+/// as a whole token of the tool's own name or its action, not after a read verb there
+/// (`get_position`, `list_payments`), nor in the server's name.
+const DEFI_VERBS: &[&str] = &[
+    "order",
+    "position",
+    "liquidity",
+    "repay",
+    "supply",
+    "claim",
+    "vote",
+    "proposal",
+    "payment",
+    "payments",
+];
+
 /// Value verbs that are everyday words elsewhere (`send_message`, `sign_jwt`, `mint_token`,
 /// `drain_node`, `upgrade_package`, `burn_after_reading`): like [`CONTEXT_VERBS`] they count
 /// only with [`is_wallet_context`], but there they still match run together (`signandsend`).
@@ -688,7 +706,17 @@ fn names_token_authority(tokens: &[String]) -> bool {
     has(AUTHORITY_STEMS) && has(&["mint", "freeze", "upgrade"])
 }
 
-/// Whether an alternative of the sensitive-name `pattern` matches the tokens.
+/// Whether a [`DEFI_VERBS`] alternative of the sensitive-name `pattern` is one of the tokens.
+fn names_defi_verb(tokens: &[String], pattern: &str) -> bool {
+    pattern
+        .split('|')
+        .map(|alt| alt.trim().to_ascii_lowercase())
+        .filter(|alt| DEFI_VERBS.contains(&alt.as_str()))
+        .any(|alt| tokens.contains(&alt))
+}
+
+/// Whether an alternative of the sensitive-name `pattern` matches the tokens. The [`DEFI_VERBS`]
+/// are left to [`names_defi_verb`].
 ///
 /// A whole token always matches. A [`CONTEXT_VERBS`] or [`WALLET_ONLY_VERBS`] alternative
 /// matches only with `wallet_ctx`. With `wallet_ctx`, any other alternative of 4+ letters
@@ -701,6 +729,9 @@ fn tokens_match_sensitive(tokens: &[String], pattern: &str, wallet_ctx: bool) ->
         .filter(|alt| !alt.is_empty())
         .any(|alt| {
             let a = alt.to_ascii_lowercase();
+            if DEFI_VERBS.contains(&a.as_str()) {
+                return false;
+            }
             let contextual = CONTEXT_VERBS.contains(&a.as_str());
             if (contextual || WALLET_ONLY_VERBS.contains(&a.as_str())) && !wallet_ctx {
                 return false;

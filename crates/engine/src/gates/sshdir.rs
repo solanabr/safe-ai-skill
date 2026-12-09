@@ -729,6 +729,11 @@ fn written(cmd: &SimpleCommand) -> Vec<(Target<'_>, Change)> {
                 out.push(Target::Into(dir, vec!["download".into()]));
             }
         }
+        // An account's data, which `solana` dumps into a file it names.
+        "solana" => {
+            let files = crate::gates::bash::solana_written(cmd);
+            out.extend(files.into_iter().map(|(_, w)| Target::Path(w)));
+        }
         "ssh-keygen" => {
             let reads = ["-y", "-l", "-F", "-R", "-H", "-r", "-e", "-i", "-B", "-Q"];
             if !has_flag(&|t| reads.contains(&t)) {

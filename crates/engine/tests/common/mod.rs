@@ -88,7 +88,7 @@ pub fn assert_solana_part(has: &dyn Fn(&str, &str) -> bool, tier: Tier, on: bool
         assert!(has(list, &entry), "{case}: {list} {entry}");
     }
     let excluded = "sandbox.excludedCommands";
-    for command in ["anchor test*", "surfpool *"] {
+    for command in ["anchor test*", "surfpool start*"] {
         assert_eq!(has(excluded, command), on, "{case}: {command}");
     }
     let signs_outside = on && tier != Tier::High;
@@ -117,6 +117,7 @@ pub fn assert_solana_part(has: &dyn Fn(&str, &str) -> bool, tier: Tier, on: bool
     }
     let hosts = "sandbox.network.deniedDomains";
     assert!(has(hosts, "api.mainnet-beta.solana.com"), "{case}");
+    assert!(has(hosts, "api.mainnet.solana.com"), "{case}");
     assert_eq!(
         has(hosts, "api.devnet.solana.com"),
         tier >= Tier::Medium,

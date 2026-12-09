@@ -98,6 +98,7 @@ fn scan(text: &str, cwd: &Path, depth: usize, target: &Target) -> Option<String>
     let relevant = |c: &SimpleCommand| {
         let p = c.program();
         (target.keygen && p == "solana-keygen")
+            || p == "solana"
             || is_file_clobber(&p)
             || (target.extended && EXTENDED.contains(&p.as_str()))
     };
@@ -540,11 +541,63 @@ pub fn decide_file(
     let homes = Homes::from_env();
     let wallets = Wallets::load(&homes);
     let path = resolve(raw, cwd, &homes)?;
-    wallets.hit(&path).map(|target| {
-        Verdict::Deny(format!(
+    if let Some(target) = wallets.hit(&path) {
+        return Some(Verdict::Deny(format!(
             "Writing {target} would destroy the default Solana wallet (denied on \
              every cluster at every tier). Edit it yourself outside the agent if you intend to."
+        )));
+    }
+    keypair_beside(&path, &homes).map(|target| {
+        Verdict::Deny(format!(
+            "Writing {target} would destroy a Solana keypair beside the default wallet (denied \
+             on every cluster at every tier). Edit it yourself outside the agent if you intend to."
         ))
+    })
+}
+
+/// The keypair file `path` names when it is one that exists in a home's `~/.config/solana` (a
+/// `.json` file at any depth there, followed through a symlink), as shown.
+fn keypair_beside(path: &Path, homes: &Homes) -> Option<String> {
+    let real = crate::localfs::canonicalize(path).ok()?;
+    let json = |p: &Path| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    };
+    let is_file = crate::localfs::metadata(&real).is_ok_and(|m| m.is_file());
+    if !is_file || !(json(path) || json(&real)) {
+        return None;
+    }
+    let dirs = [&homes.env, &homes.passwd]
+        .into_iter()
+        .flatten()
+        .map(|home| home.join(".config/solana"));
+    dirs.into_iter()
+        .any(|dir| {
+            let lexical = key(path).starts_with(&format!("{}/", key(&dir)));
+            let canonical = crate::localfs::canonicalize(&dir).is_ok_and(|d| real.starts_with(d));
+            lexical || canonical
+        })
+        .then(|| path.display().to_string())
+}
+
+/// The file `solana-keygen new|recover --force` writes when it names one with `-o`, as a word of
+/// its own: for the checks that judge a keypair other than the default wallet.
+pub(crate) fn forced_outfile(cmd: &SimpleCommand) -> Option<Word> {
+    if cmd.program() != "solana-keygen" {
+        return None;
+    }
+    let args = keygen_args(&cmd.words);
+    let verb = args.verb?.to_ascii_lowercase();
+    let forced = keygen_rows()
+        .iter()
+        .any(|(v, flag)| *v == verb && args.flags.iter().any(|f| f == flag));
+    if !forced || args.flags.iter().any(|f| f == "--no-outfile") {
+        return None;
+    }
+    let word = args.outfile?;
+    Some(Word {
+        text: outfile_text(word).to_string(),
+        ..word.clone()
     })
 }
 
@@ -1014,6 +1067,14 @@ fn clobber(cmd: &SimpleCommand, dirs: &Dirs, homes: &Homes, wallets: &Wallets) -
                 .find_map(|s| wallets.hit_in_dir(dir, &s.text))
         })
     };
+    if program == "solana" {
+        // What a read-only verb dumps into a file it names ([`crate::gates::bash::solana_written`]).
+        let written = crate::gates::bash::solana_written(cmd);
+        return written
+            .iter()
+            .find_map(|(_, w)| hit(w, false))
+            .map(|t| format!("`solana` writes an account's data over {t}"));
+    }
     if program == "dd" {
         return words
             .iter()
