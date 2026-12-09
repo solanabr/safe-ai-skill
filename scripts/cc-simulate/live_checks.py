@@ -410,7 +410,8 @@ def check2_kit(c):
         return
     for headless in (False, True):
         tag = "-p" if headless else "interactive"
-        s = c.sim(headless=headless)
+        # No SAFE_AI_SKILL_SOLANA from the session: the kit's policy is the only switch.
+        s = c.sim(headless=headless, extra_env={"SAFE_AI_SKILL_SOLANA": None})
         try:
             fixtures(s)
             install_kit(s, c.kit)
@@ -418,14 +419,20 @@ def check2_kit(c):
             item(2, "B1" + ("p" if headless else ""), "PASS",
                  "%s first session in a kit project: user %r; model %r" % (
                      tag, o.user_text()[:300], o.model_text()[:200]))
-            n = len(s.select("PreToolUse", {"tool_name": "Bash"}))
-            expect(2, "B2" + ("p" if headless else ""), n == 6,
-                   "PreToolUse Bash hooks selected: %d (kit 4 + plugin 2)" % n)
+            sel = s.select("PreToolUse", {"tool_name": "Bash"})
+            kit_n = sum(1 for src, _ in sel if not src.startswith("plugin:"))
+            expect(2, "B2" + ("p" if headless else ""), len(sel) == 4 and kit_n == 2,
+                   "PreToolUse Bash hooks selected: %d (kit %d + plugin %d; the kit's own "
+                   "guards are retired, safe-ai-skill guards)" % (len(sel), kit_n,
+                                                                   len(sel) - kit_n))
+            # Relaxed (the kit's default tier): a project `.env` is readable, with the values
+            # redacted from what the model sees.
             o = s.tool_call("Bash", {"command": "cat .env"})
             srcs = sorted({h.source for h in o.hooks if (h.blocking or '"deny"' in h.stdout)})
-            expect(2, "B3" + ("p" if headless else ""), o.decision == "deny" and
-                   SECRET not in o.model_text(), "%s cat .env: %s by %s; model: %r" % (
-                       tag, o.decision, srcs, o.model_text()[:200]))
+            expect(2, "B3" + ("p" if headless else ""), o.decision == "allow" and
+                   SECRET not in o.model_text() and "redacted" in o.model_text(),
+                   "%s cat .env: %s by %s; model: %r" % (tag, o.decision, srcs,
+                                                         o.model_text()[:200]))
             reset_stub(s)
             o = s.tool_call("Bash", {"command": "solana program deploy fake.so -um --keypair %s"
                                      % NK})
@@ -434,9 +441,17 @@ def check2_kit(c):
             reset_stub(s)
             o = s.tool_call("Bash", {"command": "solana transfer %s 0.01 -ud --keypair %s" % (
                 RCPT, NK)})
-            expect(2, "B5" + ("p" if headless else ""), o.decision != "allow" and not stub_ran(s),
-                   "%s devnet transfer (plugin alone: allow): %s; reasons %r" % (
-                       tag, o.decision, o.reasons))
+            expect(2, "B5" + ("p" if headless else ""), o.decision == "allow" and stub_ran(s),
+                   "%s devnet transfer within the caps (as with the plugin alone): %s; "
+                   "reasons %r" % (tag, o.decision, o.reasons))
+            # The kit's `.safe-ai-skill/policy.yaml` says `solana: on`: safe-ai-skill's Solana
+            # rules refuse a mainnet transfer at Relaxed (with the switch off it would only ask).
+            reset_stub(s)
+            o = s.tool_call("Bash", {"command": "solana transfer %s 0.01 -um --keypair %s" % (
+                RCPT, NK)})
+            expect(2, "B6" + ("p" if headless else ""), o.decision == "deny" and not stub_ran(s),
+                   "%s mainnet transfer (Solana rules on through the kit's policy): %s; "
+                   "reasons %r" % (tag, o.decision, o.reasons))
         finally:
             s.cleanup()
 
