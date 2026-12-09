@@ -28,6 +28,8 @@
 //! the `UserPromptSubmit` hook passes the prompt to [`confirm_attempt_for`], which consumes the
 //! entry (single use). The prompt must only ever come from the `UserPromptSubmit` payload
 //! ([`user_prompt`]). Three wrong codes cancel every pending entry ([`Attempt::LockedOut`]).
+//! A session whose project is at Off takes only a request that changes that project's own tier
+//! ([`Reach`]); a right code for any other is refused without consuming it ([`Attempt::Beyond`]).
 //!
 //! ## What this does not stop
 //!
@@ -201,6 +203,36 @@ pub enum Attempt {
     LockedOut,
     /// No live request belongs to this session: refused, not counted, nothing consumed.
     NotThisSession,
+    /// The code matched a request out of the session's [`Reach`]: refused, not counted, nothing
+    /// consumed.
+    Beyond {
+        /// The request's human summary.
+        summary: String,
+    },
+}
+
+/// The requests a confirmation in a session may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach<'a> {
+    /// Every request of the session.
+    All,
+    /// A session whose project is at Off: only a request that changes that project's own tier or
+    /// `env_read` (its root key, [`crate::tierstate::root_key`]). One for other projects or for all
+    /// of them, a grant, a pack approval or a sandbox change waits until the project is raised.
+    Project(&'a str),
+}
+
+impl Reach<'_> {
+    /// Whether a request of `kind` with `payload` is within reach.
+    pub fn covers(self, kind: PendingKind, payload: &Value) -> bool {
+        match self {
+            Reach::All => true,
+            Reach::Project(key) => {
+                kind == PendingKind::Tier
+                    && payload.get("project").and_then(Value::as_str) == Some(key)
+            }
+        }
+    }
 }
 
 /// The shape of a prompt, by one whitespace rule (tokens split on any whitespace).
@@ -458,6 +490,18 @@ pub fn has_unannounced(dir: &DataDir, now: u64, session: &str) -> bool {
 /// own gets [`Attempt::NotThisSession`]: nothing is counted, so another session cannot run the
 /// user's requests into the lockout. The lockout cancels the entries of `session`.
 pub fn confirm_attempt_for(dir: &DataDir, prompt: &str, now: u64, session: &str) -> Attempt {
+    confirm_attempt_within(dir, prompt, now, session, Reach::All)
+}
+
+/// [`confirm_attempt_for`] taking only a request within `reach`: a right code for one out of it is
+/// [`Attempt::Beyond`].
+pub fn confirm_attempt_within(
+    dir: &DataDir,
+    prompt: &str,
+    now: u64,
+    session: &str,
+    reach: Reach<'_>,
+) -> Attempt {
     let code = match classify(prompt) {
         PromptForm::NotAConfirm => return Attempt::NotAnAttempt,
         PromptForm::Embedded => return Attempt::Embedded,
@@ -510,6 +554,12 @@ pub fn confirm_attempt_for(dir: &DataDir, prompt: &str, now: u64, session: &str)
         }
         return Attempt::Wrong { remaining };
     };
+    let hit = &pending.entries[i];
+    if !reach.covers(hit.kind, &hit.payload) {
+        return Attempt::Beyond {
+            summary: hit.summary.clone(),
+        };
+    }
     let entry = pending.entries.remove(i);
     pending.failures = 0;
     if statefile::store(dir, PENDING_FILE, &pending).is_err() {
@@ -1315,6 +1365,64 @@ pub(crate) mod tests {
             confirm_from_prompt(&dir, &confirm_line(&n), now_secs()),
             None
         );
+        let _ = std::fs::remove_dir_all(&dir.path);
+    }
+
+    #[test]
+    fn a_session_at_off_takes_only_a_change_to_its_own_projects_tier() {
+        let own = "/work/q";
+        let tier = |project: Value| json!({"project": project, "tier": "off", "env_read": null, "clear": false});
+        let firewall = json!({"tier": "off", "projects": [own], "cwd": own,
+                              "settings": "/work/q/.claude/settings.local.json"});
+        let cases = [
+            (PendingKind::Tier, tier(json!(own)), true),
+            (
+                PendingKind::Tier,
+                json!({"project": own, "tier": null, "env_read": "tier", "clear": false}),
+                true,
+            ),
+            (PendingKind::Tier, tier(Value::Null), false),
+            (PendingKind::Tier, tier(json!("/work/s")), false),
+            (PendingKind::Mode, json!({"profile": "autopilot"}), false),
+            (
+                PendingKind::Grant,
+                json!({"scope": "transfer", "budget_sol": 1.0}),
+                false,
+            ),
+            (
+                PendingKind::Trust,
+                json!({"dir": "/work/q/.claude/skills/x"}),
+                false,
+            ),
+            (PendingKind::Approve, json!({"name": "x"}), false),
+            (PendingKind::Firewall, firewall, false),
+        ];
+        for (kind, payload, taken) in cases {
+            let dir = tmp_data("reach");
+            let line = confirm_line(&announced(&dir, kind, payload.clone()));
+            let at_off =
+                confirm_attempt_within(&dir, &line, now_secs(), TEST_SESSION, Reach::Project(own));
+            match at_off {
+                Attempt::Confirmed(c) if taken => assert_eq!(c.payload, payload),
+                Attempt::Beyond { summary } if !taken => {
+                    assert_eq!(summary, "summary");
+                    // Nothing consumed, nothing counted: the same code takes it where every
+                    // request is in reach.
+                    let all =
+                        confirm_attempt_within(&dir, &line, now_secs(), TEST_SESSION, Reach::All);
+                    assert!(matches!(all, Attempt::Confirmed(_)), "{kind:?}: {all:?}");
+                }
+                other => panic!("{kind:?} {payload}: {other:?}"),
+            }
+            let _ = std::fs::remove_dir_all(&dir.path);
+        }
+        // A wrong code still counts toward the lockout at Off.
+        let dir = tmp_data("reach-wrong");
+        let n = announced(&dir, PendingKind::Tier, tier(Value::Null));
+        let wrong = format!("safe-ai-skill confirm {}", other_code(&n));
+        let attempt =
+            confirm_attempt_within(&dir, &wrong, now_secs(), TEST_SESSION, Reach::Project(own));
+        assert_eq!(attempt, Attempt::Wrong { remaining: 2 });
         let _ = std::fs::remove_dir_all(&dir.path);
     }
 

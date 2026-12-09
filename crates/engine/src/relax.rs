@@ -149,6 +149,20 @@ pub fn confirm_prompt_in(
     session: Option<&str>,
     check: impl FnOnce() -> SessionCheck,
 ) -> Option<ConfirmOutcome> {
+    confirm_prompt_within(dir, prompt, now, session, check, confirm::Reach::All)
+}
+
+/// [`confirm_prompt_in`] taking only a request within `reach`. A session whose project is at Off
+/// confirms only a change to that project's own tier; told so, the user can raise the project's
+/// tier and type the same code again.
+pub fn confirm_prompt_within(
+    dir: &DataDir,
+    prompt: &str,
+    now: u64,
+    session: Option<&str>,
+    check: impl FnOnce() -> SessionCheck,
+    reach: confirm::Reach<'_>,
+) -> Option<ConfirmOutcome> {
     if matches!(confirm::classify(prompt), confirm::PromptForm::Line(_)) {
         match check() {
             SessionCheck::Refused(why) | SessionCheck::NotHost(why) => {
@@ -162,7 +176,13 @@ pub fn confirm_prompt_in(
             SessionCheck::Interactive => {}
         }
     }
-    match confirm::confirm_attempt_for(dir, prompt, now, session.unwrap_or("")) {
+    match confirm::confirm_attempt_within(dir, prompt, now, session.unwrap_or(""), reach) {
+        Attempt::Beyond { summary } => Some(user_only(format!(
+            "safe-ai-skill: nothing confirmed: this project is at tier off, so a confirmation \
+             here takes only a change to this project's own tier, and `{summary}` reaches \
+             further. Raise this project's tier first (`safe-ai-skill tier relaxed --project`), \
+             then type the code again. The request is still pending."
+        ))),
         Attempt::NotThisSession => Some(user_only(
             "safe-ai-skill: nothing confirmed. No pending request belongs to this Claude Code \
              session: a code works only in the session that made the request or first showed \

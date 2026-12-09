@@ -2032,7 +2032,22 @@ fn prompt_guard(guard: bool) -> ExitCode {
     let now = now_secs();
     let session = hook_session(&input);
     settle_menu_choices(&input, &cwd, &dir, now);
-    let outcome = relax::confirm_prompt_in(&dir, user_prompt, now, session.as_deref(), code_check);
+    // A session whose project is at Off confirms only a change to that project's own tier.
+    let at_off = matches!(confirm::classify(user_prompt), confirm::PromptForm::Line(_))
+        .then(|| off_at(&cwd, &dir))
+        .flatten()
+        .map(|_| tierstate::root_key(&tier::session_root(&cwd)));
+    let reach = at_off
+        .as_deref()
+        .map_or(confirm::Reach::All, confirm::Reach::Project);
+    let outcome = relax::confirm_prompt_within(
+        &dir,
+        user_prompt,
+        now,
+        session.as_deref(),
+        code_check,
+        reach,
+    );
     let confirmed = outcome.is_some();
     let mut out = outcome.map_or_else(|| serde_json::json!({}), |o| o.hook_output());
     if confirmed {
