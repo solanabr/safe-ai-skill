@@ -1475,6 +1475,82 @@ fn a_password_option_is_blanked_with_a_space_too() {
     }
 }
 
+/// The password a SQL statement sets is blanked: `PASSWORD '…'`, `IDENTIFIED BY '…'` and `SET PASSWORD
+/// … = '…'`, in any case. A variable, a parameter, a template, a placeholder and the words around it stay.
+#[test]
+fn a_password_in_sql_is_blanked() {
+    let w = World::new();
+    let p = "hunter2-Blue!";
+    for (text, want) in [
+        (
+            format!("CREATE USER app WITH PASSWORD '{p}';"),
+            "CREATE USER app WITH PASSWORD '#';",
+        ),
+        (
+            format!("ALTER ROLE app WITH LOGIN PASSWORD '{RANDOM}';"),
+            "ALTER ROLE app WITH LOGIN PASSWORD '#';",
+        ),
+        (
+            format!("CREATE ROLE app LOGIN ENCRYPTED PASSWORD '{p}' VALID UNTIL 'infinity';"),
+            "CREATE ROLE app LOGIN ENCRYPTED PASSWORD '#' VALID UNTIL 'infinity';",
+        ),
+        (
+            format!("create user app with password \"{p}\";"),
+            "create user app with password \"#\";",
+        ),
+        (
+            format!("ALTER USER 'app'@'%' IDENTIFIED BY '{p}';"),
+            "ALTER USER 'app'@'%' IDENTIFIED BY '#';",
+        ),
+        (
+            format!(
+                "CREATE USER 'app'@'localhost' IDENTIFIED WITH caching_sha2_password BY '{p}';"
+            ),
+            "CREATE USER 'app'@'localhost' IDENTIFIED WITH caching_sha2_password BY '#';",
+        ),
+        (
+            format!("GRANT ALL ON app.* TO 'app'@'%' IDENTIFIED BY '{p}';"),
+            "GRANT ALL ON app.* TO 'app'@'%' IDENTIFIED BY '#';",
+        ),
+        (
+            format!("CREATE USER app IDENTIFIED BY {RANDOM};"),
+            "CREATE USER app IDENTIFIED BY #;",
+        ),
+        (
+            format!("SET PASSWORD FOR 'app'@'%' = '{p}';"),
+            "SET PASSWORD FOR 'app'@'%' = '#';",
+        ),
+        (
+            format!("SET PASSWORD = PASSWORD('{p}');"),
+            "SET PASSWORD = PASSWORD('#');",
+        ),
+        (
+            "ALTER USER app WITH PASSWORD 'it''s-Blue!9';".to_string(),
+            "ALTER USER app WITH PASSWORD '#';",
+        ),
+        (
+            format!("  -c \"ALTER USER app PASSWORD '{p}'\" \\"),
+            "  -c \"ALTER USER app PASSWORD '#'\" \\",
+        ),
+    ] {
+        assert_eq!(shown(&w, "cat init.sql", &text), want, "{text}");
+    }
+    let kept = "ALTER USER app PASSWORD NULL;\n\
+                CREATE USER app WITH PASSWORD :'pw';\n\
+                ALTER ROLE app PASSWORD $1;\n\
+                cur.execute(\"CREATE USER %s WITH PASSWORD %s\", (user, pw))\n\
+                CREATE USER app WITH PASSWORD '{{ db_password }}';\n\
+                CREATE USER app WITH PASSWORD '${DB_PASSWORD}';\n\
+                CREATE USER app WITH PASSWORD 'password';\n\
+                CREATE USER app IDENTIFIED BY 'changeme';\n\
+                CREATE USER app IDENTIFIED EXTERNALLY;\n\
+                CREATE USER app IDENTIFIED BY tiger;\n\
+                ALTER USER app PASSWORD EXPIRE;\n\
+                -- Set a PASSWORD for each role, then GRANT.\n\
+                password_encryption = 'scram-sha-256'\n";
+    assert_eq!(w.bash(Some("cat init.sql"), kept), None, "{kept}");
+}
+
 /// A long token goes whole, however it is written.
 #[test]
 fn a_long_token_is_blanked_to_its_end() {

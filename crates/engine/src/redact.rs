@@ -42,6 +42,7 @@ mod literal;
 mod names;
 mod pairs;
 mod pem;
+mod sql;
 mod tokens;
 mod urls;
 
@@ -860,9 +861,10 @@ fn replace_tokens(text: &str, value: &str, key: &str) -> Option<String> {
 /// The marker that replaces a blanked env value.
 const ENV_MARKER: &str = "***REDACTED:env***";
 
-/// Blank the secrets in a printed environment or env file ([`pairs::collect`]): the values of secret names
-/// and the credentials in URLs and connection strings, replaced by `***REDACTED:env***`, quotes kept. An
-/// empty value or one already redacted is left alone. `None` when nothing changed.
+/// Blank the secrets in a printed environment or env file ([`pairs::collect`]): the values of secret names,
+/// the credentials in URLs and connection strings, and the passwords of a command line ([`flags`]) and of
+/// SQL ([`sql`]), replaced by `***REDACTED:env***`, quotes kept. An empty value or one already redacted is
+/// left alone. `None` when nothing changed.
 pub fn scrub_env_lines(text: &str) -> Option<String> {
     env_line_pass(text, Some(Source::Environment))
 }
@@ -877,6 +879,7 @@ fn env_line_pass(text: &str, source: Option<Source>) -> Option<String> {
         urls::collect_parameters(text, urls::URL, &mut spans);
     }
     flags::collect(text, &mut spans);
+    sql::collect(text, &mut spans);
     if spans.is_empty() {
         return None;
     }
