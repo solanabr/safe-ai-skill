@@ -2466,6 +2466,7 @@ fn classify_solana(argv: &Argv, ctx: &Context, policy: &Policy) -> (Decision, Ga
             Err(verdict) => verdict,
         },
         "close" => account_close_decision("solana", ctx),
+        "ping" => ping_decision(ctx),
         "program-v4" => match word_or_ask(argv, 1, "solana") {
             Ok(action) if action == "deploy" => deploy_decision("solana", ctx, argv),
             Ok(action) if action == "show" || action == "download" => readonly("solana"),
@@ -2750,6 +2751,26 @@ fn deploy_decision(program: &str, ctx: &Context, argv: &Argv) -> (Decision, Gate
             reason: "Deploy to an unidentified network — approve to proceed".to_string(),
         },
         Network::Devnet | Network::Testnet | Network::Localnet => Decision::Defer,
+    };
+    (decision, meta)
+}
+
+/// `solana ping` signs and sends a transaction each round, paying its fee and any compute-unit price
+/// it is given from the default signer: judged like a deploy, a hard guard. Mainnet or an
+/// unidentified network asks (a deny at High, [`class_c_at`]); a positively identified test network
+/// has no opinion below High and asks at High ([`test_cluster_write_at`]).
+fn ping_decision(ctx: &Context) -> (Decision, GateMeta) {
+    let mut meta = GateMeta::new(Scope::Deploy, true);
+    meta.program = Some("solana".to_string());
+    let decision = match ctx.network {
+        Network::Devnet | Network::Testnet | Network::Localnet => Decision::Defer,
+        network => Decision::Ask {
+            reason: format!(
+                "`solana ping` sends paid transactions on {}, at any compute-unit price it is \
+                 given — approve to proceed (no grant covers it)",
+                cluster_label(network)
+            ),
+        },
     };
     (decision, meta)
 }
@@ -3188,7 +3209,6 @@ pub(crate) fn is_solana_readonly(sub: &str) -> bool {
             | "logs"
             | "nonce"
             | "nonce-account"
-            | "ping"
             | "recent-prioritization-fees"
             | "rent"
             | "resolve-signer"

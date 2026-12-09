@@ -521,3 +521,27 @@ fn the_file_tools_may_not_overwrite_a_keypair_beside_the_wallet() {
     let input = serde_json::json!({ "file_path": new.to_string_lossy(), "content": "[2]" });
     assert_eq!(file_codes(&w, "Write", input), "---");
 }
+
+#[test]
+fn solana_ping_is_judged_as_a_deploy() {
+    let w = BashWorld::new("solana-ping");
+    expect_codes(
+        &w,
+        "??D",
+        &[
+            "solana ping -um -c 1000 --with-compute-unit-price 1000000000000",
+            "solana ping --url mainnet-beta",
+            "solana ping --url https://rpc.example.com -c 3",
+        ],
+    );
+    expect_codes(
+        &w,
+        "--?",
+        &[
+            "solana ping -ud -c 3",
+            "solana ping --url localhost",
+            "solana ping -ut --with-compute-unit-price 1",
+        ],
+    );
+    expect_codes(&w, "---", &["solana ping --help"]);
+}
