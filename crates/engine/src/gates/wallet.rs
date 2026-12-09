@@ -98,6 +98,7 @@ fn scan(text: &str, cwd: &Path, depth: usize, target: &Target) -> Option<String>
     let relevant = |c: &SimpleCommand| {
         let p = c.program();
         (target.keygen && p == "solana-keygen")
+            || p == "solana"
             || is_file_clobber(&p)
             || (target.extended && EXTENDED.contains(&p.as_str()))
     };
@@ -1014,6 +1015,14 @@ fn clobber(cmd: &SimpleCommand, dirs: &Dirs, homes: &Homes, wallets: &Wallets) -
                 .find_map(|s| wallets.hit_in_dir(dir, &s.text))
         })
     };
+    if program == "solana" {
+        // What a read-only verb dumps into a file it names ([`crate::gates::bash::solana_written`]).
+        let written = crate::gates::bash::solana_written(cmd);
+        return written
+            .iter()
+            .find_map(|(_, w)| hit(w, false))
+            .map(|t| format!("`solana` writes an account's data over {t}"));
+    }
     if program == "dd" {
         return words
             .iter()

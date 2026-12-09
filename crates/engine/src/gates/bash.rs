@@ -54,8 +54,10 @@ use crate::policy::Policy;
 use crate::spend::{self, SolMove, SpendLedger};
 
 mod runs;
+mod writes;
 
 pub(crate) use runs::{anchor_commands, AnchorCommand};
+pub(crate) use writes::solana_written;
 
 /// Classify a bash command and decide.
 ///

@@ -5156,6 +5156,15 @@ fn path_check(
             "ditto" | "scp" => relocation_destinations(&words),
             _ => Vec::new(),
         };
+        // A file a signer writes is no input of its: it is judged like `cp`'s destination.
+        let signer_writes = crate::gates::bash::solana_written(cmd);
+        for (_, file) in &signer_writes {
+            budget = budget.checked_sub(1).ok_or(TooComplex)?;
+            let hit = || word_hit(&file.text, file.splits, &cwds, Exempt::None);
+            if let Some((hit, matched)) = secretpath::with_transcripts_closed(hit) {
+                return Ok(Some((format!("{program} {hit}"), matched)));
+            }
+        }
         for (i, files) in operands(cmd).iter().enumerate().skip(skip) {
             budget = budget.checked_sub(1).ok_or(TooComplex)?;
             let exempt = if identity.contains(&i) {

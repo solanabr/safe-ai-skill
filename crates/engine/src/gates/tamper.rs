@@ -6813,6 +6813,12 @@ fn command_touches(cmd: &SimpleCommand, stdin: Option<&Rc<str>>) -> Vec<(Word, O
                 }
             }
         }
+        // An account's data, which `solana` dumps into a file it names.
+        "solana" => {
+            for (_, w) in crate::gates::bash::solana_written(cmd) {
+                push(&w, Op::Write(Content::Unknown));
+            }
+        }
         "tee" | "sponge" => {
             let append = args.iter().any(|w| w.text == "-a" || w.text == "--append");
             let content = match stdin {

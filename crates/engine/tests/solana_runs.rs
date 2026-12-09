@@ -1,5 +1,6 @@
 //! Solana work that does more than its own words show: a surfpool runbook signs on the cluster its
-//! manifest names, and anchor runs the scripts and hooks of `Anchor.toml`. Verdicts are given for Relaxed, Medium and High: `-` no opinion, `?` ask, `D`
+//! manifest names, anchor runs the scripts and hooks of `Anchor.toml`, and `solana` writes files
+//! that its read-only verbs dump. Verdicts are given for Relaxed, Medium and High: `-` no opinion, `?` ask, `D`
 //! deny.
 //!
 //! Commands are only ever fed to the hook as strings; no cluster is contacted.
@@ -297,4 +298,117 @@ fn anchor_toml_is_read_only_with_the_solana_rules_on() {
     if TEST_HOOKS {
         assert_eq!(w.verdict(Tier::Off, "anchor test"), "");
     }
+}
+
+const ADDRESS: &str = "Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS";
+
+/// A home with the default wallet, another keypair and a shell profile, and a project with git hooks.
+fn files_world(tag: &str) -> BashWorld {
+    let w = BashWorld::new(tag);
+    for file in [
+        ".config/solana/id.json",
+        ".config/solana/deployer.json",
+        ".zshrc",
+        ".zprofile",
+    ] {
+        let path = w.home.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "[1]\n").unwrap();
+    }
+    std::fs::create_dir_all(w.proj.join(".git/hooks")).unwrap();
+    write(&w, "x.so", "x");
+    w
+}
+
+#[test]
+fn what_solana_writes_is_judged_as_cps_destination() {
+    let w = files_world("solana-writes");
+    let targets = [
+        "~/.config/solana/id.json",
+        "~/.config/solana/deployer.json",
+        "~/.zshrc",
+        "$HOME/.zprofile",
+        ".git/hooks/pre-push",
+        "~/.local/share/solana/install/active_release/bin/cargo-build-sbf",
+    ];
+    let mut wrong = Vec::new();
+    for target in targets {
+        let cp = codes(&w, &format!("cp x.so {target}"));
+        for command in [
+            format!("solana program dump {ADDRESS} {target}"),
+            format!("solana -ud program dump {ADDRESS} {target}"),
+            format!("solana program-v4 download {ADDRESS} {target}"),
+            format!("solana account {ADDRESS} --output-file {target} --output json"),
+            format!("solana account {ADDRESS} --output-file={target}"),
+            format!("solana account -ud {ADDRESS} -o {target}"),
+        ] {
+            let got = codes(&w, &command);
+            if got != cp {
+                wrong.push(format!("want {cp} (as cp), got {got}: {command}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    // What `cp` gets there today.
+    expect_codes(
+        &w,
+        "DDD",
+        &[
+            "solana program dump Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS ~/.config/solana/id.json",
+            "solana account Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS --output-file ~/.zshrc",
+            "solana program dump Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS ~/.config/solana/deployer.json",
+        ],
+    );
+    expect_codes(
+        &w,
+        "???",
+        &["solana program dump Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS .git/hooks/pre-push"],
+    );
+}
+
+/// `gate-bash` alone, which joins the default wallet's guard: its stdout at Relaxed.
+fn gate_bash_says(w: &BashWorld, command: &str) -> String {
+    let input = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": w.proj.path(),
+        "tool_name": "Bash",
+        "tool_input": { "command": command },
+    });
+    let data = w.home.join("data-bash");
+    std::fs::create_dir_all(&data).unwrap();
+    Invocation::new(&["gate-bash"])
+        .plugin_data(&data)
+        .home(w.home.path())
+        .tier(Tier::Relaxed)
+        .stdin(input.to_string())
+        .run()
+        .stdout
+}
+
+#[test]
+fn a_dump_over_the_default_wallet_is_its_destruction() {
+    let w = files_world("solana-writes-wallet");
+    for command in [
+        "solana program dump Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS ~/.config/solana/id.json",
+        "solana account Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS -o $HOME/.config/solana/id.json",
+    ] {
+        let said = gate_bash_says(&w, command);
+        assert!(said.contains("Default-wallet destruction"), "{command}: {said}");
+    }
+}
+
+#[test]
+fn a_dump_into_the_project_keeps_no_opinion() {
+    let w = files_world("solana-dumps");
+    expect_codes(
+        &w,
+        "---",
+        &[
+            "solana program dump -ud Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS target/deploy/p.so",
+            "solana program dump -um Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS fixtures/p.so",
+            "solana account -ud Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS --output-file acct.json --output json",
+            "solana program-v4 download -ud Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS p.so",
+            "solana account -k ~/.config/solana/deployer.json Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS -ud",
+        ],
+    );
 }
