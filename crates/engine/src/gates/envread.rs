@@ -1264,7 +1264,7 @@ fn proc_environ_in(parsed: &Parsed) -> bool {
 
 /// `ps` with a BSD `e` option word (`ps eww`, `ps auxe`) or `-E`: it prints each process's
 /// environment.
-fn ps_prints_env(cmd: &crate::context::shell::SimpleCommand) -> bool {
+pub(crate) fn ps_prints_env(cmd: &crate::context::shell::SimpleCommand) -> bool {
     if cmd.program() != "ps" {
         return false;
     }

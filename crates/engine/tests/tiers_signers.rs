@@ -131,7 +131,6 @@ impl World {
 /// A runner given the wallet as its signer.
 const SIGNER_RUNS: &[&str] = &[
     "ANCHOR_WALLET=~/.config/solana/id.json npx ts-mocha -p ./tsconfig.json -t 1000000 tests/**/*.ts",
-    "export ANCHOR_WALLET=~/.config/solana/id.json",
     "ts-node scripts/x.ts --keypair ~/.config/solana/id.json",
     "ANCHOR_PROVIDER_URL=http://127.0.0.1:8899 ANCHOR_WALLET=$HOME/.config/solana/id.json yarn run ts-mocha -p ./tsconfig.json -t 1000000 tests/**/*.ts",
     "export ANCHOR_WALLET=~/.config/solana/id.json && npx ts-mocha tests/a.ts",

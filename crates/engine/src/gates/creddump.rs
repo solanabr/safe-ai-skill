@@ -5402,8 +5402,7 @@ impl SignerUses {
 /// sends nothing ([`secrets::sends_nothing`]).
 fn signer_uses(command: &str, parsed: &shell::Parsed, cwd: &Path, tier: Tier) -> SignerUses {
     let mut uses = SignerUses::default();
-    if tier > Tier::Relaxed
-        || parsed.unparseable
+    if parsed.unparseable
         || parsed.opaque
         || parsed.substituted_code
         || !parsed.opaque_shell_scripts.is_empty()
@@ -5412,13 +5411,18 @@ fn signer_uses(command: &str, parsed: &shell::Parsed, cwd: &Path, tier: Tier) ->
         || sets_code_env(command)
         || redefines_commands(command, parsed)
         || parsed
-            .commands
-            .iter()
-            .any(|cmd| is_sink(cmd) && !secrets::sends_nothing(cmd))
-        || parsed
             .output_files
             .iter()
             .any(|f| envread::is_socket_path(f))
+    {
+        return uses;
+    }
+    idle_wallets(command, parsed, &mut uses);
+    if tier > Tier::Relaxed
+        || parsed
+            .commands
+            .iter()
+            .any(|cmd| is_sink(cmd) && !secrets::sends_nothing(cmd))
     {
         return uses;
     }
@@ -5526,6 +5530,52 @@ fn signer_uses(command: &str, parsed: &shell::Parsed, cwd: &Path, tier: Tier) ->
         }
     }
     uses
+}
+
+/// The wallet assignments of a line on which nothing can use them, at every tier: an exported one
+/// or one prefixed to a command, where every command may stand beside an exported wallet
+/// ([`Beside`]) and none signs, runs the project's code or loads code, and the line names the
+/// variable nowhere else. A variable that names a keypair's path reads nothing
+/// (`export ANCHOR_WALLET=~/.config/solana/id.json; docker compose up -d`).
+fn idle_wallets(command: &str, parsed: &shell::Parsed, uses: &mut SignerUses) {
+    let Some(beside) = Beside::of(command, parsed) else {
+        return;
+    };
+    let idle = |(c, cmd): (usize, &SimpleCommand)| {
+        !SOLANA_SIGNERS.contains(&cmd.program().as_str())
+            && Tool::of(cmd).is_none()
+            && !loads_code(cmd)
+            && beside.allows(c)
+    };
+    if !parsed.commands.iter().enumerate().all(idle) {
+        return;
+    }
+    let mut assigned: Vec<(usize, Option<usize>, &str, &str)> = Vec::new();
+    for (c, cmd) in parsed.commands.iter().enumerate() {
+        let prefixes = parsed.streams_of(c).map(|s| s.assignments.as_slice());
+        for word in prefixes.unwrap_or_default() {
+            if let Some((name, value)) = wallet_assignment(&word.text) {
+                assigned.push((c, None, name, value));
+            }
+        }
+        if cmd.program() == "export" {
+            for (i, word) in cmd.words.iter().enumerate().skip(1) {
+                if let Some((name, value)) = wallet_assignment(&word.text) {
+                    assigned.push((c, Some(i), name, value));
+                }
+            }
+        }
+    }
+    for &(c, word, name, value) in &assigned {
+        let named = assigned.iter().filter(|a| a.2 == name).count();
+        if variable_mentions(command, name) != named {
+            continue;
+        }
+        match word {
+            Some(i) => uses.words.push((c, i)),
+            None => uses.values.push((c, value.to_string())),
+        }
+    }
 }
 
 /// Whether a substitution in `text` reads a file without a command of its own: `$(<file)`.
