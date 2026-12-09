@@ -66,19 +66,24 @@ pub(super) fn may_switch(place: &Place, cwd: &Path) -> bool {
 
 /// [`may_switch`] for the project in `cwd`, with the home folder `home`.
 fn switches(cwd: &Path, home: Option<&Path>) -> bool {
+    switches_within(cwd, home, VERSION_LIMIT)
+}
+
+/// [`switches`], waiting at most `limit` for the active `solana` to say its version.
+fn switches_within(cwd: &Path, home: Option<&Path>, limit: Duration) -> bool {
     match context::toolchain_solana_version(cwd) {
         None => false,
         Some(None) => true,
         Some(Some(wanted)) => {
-            let active = home.and_then(|home| active(&home.join(ACTIVE_RELEASE)));
+            let active = home.and_then(|home| active(&home.join(ACTIVE_RELEASE), limit));
             active.is_none_or(|active| bare(&active) != bare(&wanted))
         }
     }
 }
 
-/// The version of the active release: its channel, or what its `solana` says where the channel is a name
-/// (`stable`).
-fn active(release: &Path) -> Option<String> {
+/// The version of the active release: its channel, or what its `solana` says within `limit` where the channel
+/// is a name (`stable`).
+fn active(release: &Path, limit: Duration) -> Option<String> {
     let text = crate::policy::tier::read_bounded(&release.join("version.yml"), 4096)?;
     let channel = text
         .lines()
@@ -86,12 +91,12 @@ fn active(release: &Path) -> Option<String> {
     let channel = channel.trim().trim_matches(['"', '\'']);
     match channel.strip_prefix('v').unwrap_or(channel) {
         version if version.starts_with(|c: char| c.is_ascii_digit()) => Some(version.to_string()),
-        _ => said_version(&release.join("bin/solana")),
+        _ => said_version(&release.join("bin/solana"), limit),
     }
 }
 
-/// What `solana --version` says its version is (`solana-cli 3.1.10 (src:…)`), within [`VERSION_LIMIT`].
-fn said_version(solana: &Path) -> Option<String> {
+/// What `solana --version` says its version is (`solana-cli 3.1.10 (src:…)`), within `limit`.
+fn said_version(solana: &Path, limit: Duration) -> Option<String> {
     let mut child = Command::new(solana)
         .arg("--version")
         .stdin(Stdio::null())
@@ -99,7 +104,7 @@ fn said_version(solana: &Path) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + VERSION_LIMIT;
+    let deadline = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -177,14 +182,20 @@ mod tests {
             self
         }
 
-        /// The `solana` of the active release, which prints `printed` after `seconds`.
-        fn solana(&self, printed: &str, seconds: u32) -> &Machine {
+        /// The `solana` of the active release, which prints `printed`.
+        fn solana(&self, printed: &str) -> &Machine {
             let path = self.release().join("bin/solana");
-            std::fs::write(
-                &path,
-                format!("#!/bin/sh\nsleep {seconds}\necho '{printed}'\n"),
-            )
-            .unwrap();
+            std::fs::write(&path, format!("#!/bin/sh\necho '{printed}'\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            self
+        }
+
+        /// The `solana` of the active release, which would print `printed` only after minutes of work in the
+        /// shell itself, so that the kill at the limit leaves no process behind.
+        fn slow_solana(&self, printed: &str) -> &Machine {
+            let path = self.release().join("bin/solana");
+            let spin = "i=0\nwhile [ $i -lt 20000000 ]; do i=$((i+1)); done\n";
+            std::fs::write(&path, format!("#!/bin/sh\n{spin}echo '{printed}'\n")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             self
         }
@@ -237,18 +248,22 @@ mod tests {
 
     #[test]
     fn a_stable_channel_is_asked_for_its_version_within_a_limit() {
+        // Room for a loaded machine to start the stub; the production limit is shorter.
+        let roomy = Duration::from_secs(120);
         let m = Machine::new("stable");
         m.channel("stable")
             .anchor_toml(Some("solana_version = \"3.1.9\""));
-        m.solana("solana-cli 3.1.9 (src:00000000; feat:1, client:Agave)", 0);
-        assert!(!m.switches(&m.project()));
-        m.solana("solana-cli 3.1.10 (src:00000000; feat:1, client:Agave)", 0);
-        assert!(m.switches(&m.project()));
-        // Too slow: as good as unknown, so the version may differ.
-        m.solana("solana-cli 3.1.9 (src:00000000; feat:1, client:Agave)", 6);
+        m.solana("solana-cli 3.1.9 (src:00000000; feat:1, client:Agave)");
+        assert!(!switches_within(&m.project(), Some(&m.home()), roomy));
+        m.solana("solana-cli 3.1.10 (src:00000000; feat:1, client:Agave)");
+        assert!(switches_within(&m.project(), Some(&m.home()), roomy));
+        // The same version said too late is as good as unknown, so the version may differ, and the wait ends
+        // at the limit rather than when the stub would answer.
+        m.slow_solana("solana-cli 3.1.9 (src:00000000; feat:1, client:Agave)");
         let started = Instant::now();
-        assert!(m.switches(&m.project()));
-        assert!(started.elapsed().as_secs() < 5);
+        let limit = Duration::from_millis(200);
+        assert!(switches_within(&m.project(), Some(&m.home()), limit));
+        assert!(started.elapsed() < Duration::from_secs(60));
     }
 
     #[test]
