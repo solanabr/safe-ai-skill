@@ -29,7 +29,9 @@ use std::sync::OnceLock;
 use crate::io::Decision;
 
 pub mod codex;
+mod codex_config;
 pub mod codex_doctor;
+mod codex_matcher;
 pub mod shellrc;
 
 pub use codex::interactive_reason;
@@ -197,6 +199,10 @@ const ENGINE_NAMES: [&str; 8] = [
     "safe-ai-skill-codex",
 ];
 
+/// The [`ENGINE_NAMES`] a hook command can call by name (the shim and the 1.1.0 wrapper): one
+/// of them in any `PATH` dir would run in place of the shim.
+const CALLED_BY_NAME: [&str; 2] = ["safe-ai-skill", "safe-ai-skill-codex"];
+
 /// Commands that only remove (or empty) their operands: a bare hook-config name given to one
 /// is denied only when a hook config it could be exists ([`codex::hook_config_could_be`]).
 const REMOVERS: &[&str] = &["rm", "unlink", "shred", "truncate"];
@@ -212,6 +218,10 @@ pub struct CodexTargets {
     /// The shim, engines and old wrapper: this executable, its siblings by [`ENGINE_NAMES`],
     /// and each name found on `PATH` (as given and canonical).
     engines: Vec<PathBuf>,
+    /// [`CALLED_BY_NAME`] in each absolute `PATH` dir that has no file of that name yet: a
+    /// write that would create one is denied ([`patch_target_reason`]). Not in
+    /// [`CodexTargets::files`], so removing such a dir is not a write to the shim.
+    path_names: Vec<PathBuf>,
     /// Shell startup files ([`shellrc`]): Codex's `$SHELL -lc` hook runs read the login ones.
     shell: shellrc::ShellStartup,
     /// State files in the live data dir, so a recursive remove or move of a directory above it
@@ -267,6 +277,8 @@ impl CodexTargets {
                     let candidate = dir.join(name);
                     if crate::localfs::exists(&candidate) {
                         t.push_engine(candidate);
+                    } else if CALLED_BY_NAME.contains(&name) {
+                        push_spellings(&mut t.path_names, candidate);
                     }
                 }
             }
@@ -280,6 +292,7 @@ impl CodexTargets {
     pub fn own(mut self) -> Self {
         self.own_only = true;
         self.claude_dirs.clear();
+        self.path_names.clear();
         self.shell = shellrc::ShellStartup::default();
         self
     }
@@ -440,7 +453,12 @@ pub fn patch_target_reason(target: &str, cwd: &Path, targets: &CodexTargets) -> 
                  change them. Edit it yourself, outside the agent."
             ));
         }
-        if targets.engines.iter().any(|e| same_path(e, full)) {
+        if targets
+            .engines
+            .iter()
+            .chain(&targets.path_names)
+            .any(|e| same_path(e, full))
+        {
             return Some(format!(
                 "safe-ai-skill: `{target}` is the safe-ai-skill binary the Codex hooks run; \
                  replacing or deleting it would turn the gates off."

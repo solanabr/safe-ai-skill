@@ -10,7 +10,8 @@
 //!   a `workdir` becomes the cwd, and an MCP tool `<server>_<tool>` becomes
 //!   `mcp__<server>__<tool>` when exactly one configured server name is its prefix
 //!   ([`mcp_tool_name`]); otherwise the whole name stands in for both parts, so every check
-//!   sees every word of it.
+//!   sees every word of it. Such an unknown tool id whose arguments carry a command or a file
+//!   path is denied ([`command_or_path_arg`]): no gate reads them.
 //! - **Output.** [`render`]: `ask` becomes `deny` (with [`ASK_SUFFIX`]), `allow` becomes no
 //!   output. The plugin throws on a deny. A Grep rewrite is printed as `updatedInput` holding
 //!   opencode args ([`grep_rewrite`]), which the plugin copies into the call's `args`.
@@ -127,6 +128,8 @@ pub fn prepare(gate: &str, raw: &[u8]) -> Prepared {
     // opencode's project dir is the session's project, wherever `workdir` points the command.
     crate::policy::tier::set_session_dir(&directory);
     let mut cwd = directory.clone();
+    // Why an unknown tool id is denied before any gate runs ([`command_or_path_arg`]).
+    let mut unknown: Option<String> = None;
     let (tool_name, tool_input) = match (gate, tool) {
         ("gate-bash" | "gate-bash-secrets", "bash") => {
             let Some(command) = arg("command") else {
@@ -194,6 +197,9 @@ pub fn prepare(gate: &str, raw: &[u8]) -> Prepared {
             if let Some(list) = payload.get("mcpServers").and_then(Value::as_array) {
                 servers.extend(list.iter().filter_map(Value::as_str).map(str::to_string));
             }
+            if !has_server_prefix(t, &servers) {
+                unknown = command_or_path_arg(args).map(|key| unknown_tool_reason(t, key));
+            }
             (mcp_tool_name(t, &servers), Value::Object(args.clone()))
         }
         _ => {
@@ -212,6 +218,13 @@ pub fn prepare(gate: &str, raw: &[u8]) -> Prepared {
     let Ok(bytes) = serde_json::to_vec(&translated) else {
         return Prepared::Malformed("the payload could not be translated".into());
     };
+    if let Some(reason) = unknown {
+        return Prepared::Deny {
+            reason,
+            payload: bytes,
+            own: false,
+        };
+    }
     let plugin = text("pluginPath");
     let judge = |targets: &dyn Fn() -> Targets| match tool {
         "write" | "edit" => arg("filePath").and_then(|p| {
@@ -243,6 +256,69 @@ pub fn prepare(gate: &str, raw: &[u8]) -> Prepared {
         },
         None => Prepared::Gate(bytes),
     }
+}
+
+/// Argument names (lowercase, without `_` and `-`) that carry a command or a file path.
+const COMMAND_OR_PATH_ARGS: &[&str] = &[
+    "command",
+    "commands",
+    "cmd",
+    "script",
+    "filepath",
+    "filepaths",
+    "path",
+    "paths",
+    "file",
+    "files",
+    "filename",
+    "filenames",
+    "patch",
+    "patchtext",
+    "workdir",
+    "cwd",
+    "dir",
+    "directory",
+];
+
+/// The first top-level argument of `args` that carries a command or a file path
+/// ([`COMMAND_OR_PATH_ARGS`]) with a non-empty string, alone or in an array.
+fn command_or_path_arg(args: &Map<String, Value>) -> Option<&str> {
+    let filled = |v: &Value| match v {
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(items) => items
+            .iter()
+            .any(|i| i.as_str().is_some_and(|s| !s.trim().is_empty())),
+        _ => false,
+    };
+    args.iter()
+        .find(|(key, value)| {
+            let key: String = key
+                .chars()
+                .filter(|c| *c != '_' && *c != '-')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            COMMAND_OR_PATH_ARGS.contains(&key.as_str()) && filled(value)
+        })
+        .map(|(key, _)| key.as_str())
+}
+
+/// Whether a configured MCP server's sanitized name prefixes `tool` (`<server>_<tool>`).
+fn has_server_prefix(tool: &str, servers: &[String]) -> bool {
+    servers.iter().map(|s| sanitize(s)).any(|s| {
+        !s.is_empty()
+            && tool
+                .strip_prefix(s.as_str())
+                .and_then(|rest| rest.strip_prefix('_'))
+                .is_some_and(|rest| !rest.is_empty())
+    })
+}
+
+fn unknown_tool_reason(tool: &str, key: &str) -> String {
+    format!(
+        "safe-ai-skill: opencode tool `{tool}` is not one safe-ai-skill knows (not a built-in \
+         tool, and no configured MCP server's), and its `{key}` argument carries a command or a \
+         file path that no check reads, so it is blocked. Run what it does yourself."
+    )
 }
 
 fn is_builtin(tool: &str) -> bool {

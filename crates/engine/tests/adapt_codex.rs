@@ -227,9 +227,9 @@ fn usage_errors_exit_3_with_no_output() {
     }
 }
 
-/// The shipped template runs every entry through the shim (`safe-ai-skill adapt codex …`):
-/// each offered gate on PreToolUse, `session-start` on SessionStart, and no PostToolUse
-/// redaction (it is opt-in).
+/// The shipped template runs every entry through the shim by its path, where install.sh puts
+/// it (`~/.local/bin/safe-ai-skill adapt codex …`), never by name: each offered gate on
+/// PreToolUse, `session-start` on SessionStart, and no PostToolUse redaction (it is opt-in).
 #[test]
 fn codex_hooks_template_names_offered_entries() {
     let path = concat!(
@@ -249,7 +249,7 @@ fn codex_hooks_template_names_offered_entries() {
                     None => (command, None),
                 };
                 let entry = head
-                    .strip_prefix("safe-ai-skill adapt codex ")
+                    .strip_prefix("~/.local/bin/safe-ai-skill adapt codex ")
                     .unwrap_or_else(|| panic!("unexpected command {command}"));
                 if event == "PreToolUse" {
                     let fallback = fallback.expect("a PreToolUse entry fails closed in the shell");
@@ -257,6 +257,13 @@ fn codex_hooks_template_names_offered_entries() {
                         fallback.contains(r#""permissionDecision":"deny""#),
                         "{fallback}"
                     );
+                    // Codex 0.173+ blocks the call when the hook times out, crashes or can't
+                    // start; older Codex ignores the key (handlers take unknown fields).
+                    assert_eq!(hook["onFailure"], "block", "{entry}");
+                } else {
+                    // Only blocking events take it: on SessionStart a failure would stop the
+                    // session.
+                    assert!(hook.get("onFailure").is_none(), "{event} {entry}");
                 }
                 let timeout = hook["timeout"].as_u64().expect("timeout");
                 assert!(timeout > 8, "{entry}: the engine bounds itself at 8 s");
@@ -721,4 +728,112 @@ fn session_start_reports_without_announcing_codes() {
         "{}",
         claude.stdout
     );
+}
+
+/// Codex 0.166 and later send a command's resolved `workdir` as the hook payload's `cwd`
+/// (`exec_command.rs` `pre_tool_use_cwd`), while the hook process itself still runs in the
+/// session's dir (`hooks/src/events/pre_tool_use.rs`: "The hook process still runs in `cwd`").
+/// The project's `.safe-ai-skill/policy.yaml` (`tier: high`, `solana: on`) holds wherever the
+/// model points the command; 0.164 and 0.165 send the session dir in both places.
+#[test]
+fn a_workdir_outside_the_project_keeps_the_project_policy() {
+    let w = World::new("adapt-session-dir");
+    std::fs::create_dir_all(w.proj.join(".git")).unwrap();
+    std::fs::create_dir_all(w.proj.join(".safe-ai-skill")).unwrap();
+    std::fs::write(
+        w.proj.join(".safe-ai-skill/policy.yaml"),
+        "tier: high\nsolana: on\n",
+    )
+    .unwrap();
+    let away = TempDir::new("adapt-session-dir-away");
+    let no_tools = TempDir::new("adapt-path");
+    let transfer = format!(
+        "solana transfer {DEST} 5 --url https://api.mainnet-beta.solana.com --allow-unfunded-recipient"
+    );
+    for command in [transfer.as_str(), MAINNET_DEPLOY] {
+        for (shape, payload_cwd) in [("0.164", w.proj.path()), ("0.166+", away.path())] {
+            let body = json!({
+                "session_id": "019a0000-0000-7000-8000-000000000000",
+                "transcript_path": null,
+                "cwd": payload_cwd,
+                "hook_event_name": "PreToolUse",
+                "model": "gpt-5-codex",
+                "permission_mode": "default",
+                "turn_id": "turn-1",
+                "tool_name": "Bash",
+                "tool_use_id": "call_1",
+                "tool_input": { "command": command },
+            })
+            .to_string();
+            let run = Invocation::new(&["adapt", "codex", "gate-bash"])
+                .plugin_data(w.data.path())
+                .home(w.home.path())
+                .cwd(w.proj.path())
+                .env("PATH", no_tools.path().to_str().unwrap())
+                .solana(false)
+                .stdin(body)
+                .run();
+            assert_eq!(
+                codex_label(&run),
+                "deny",
+                "{shape} shape, {command}: {}",
+                run.stdout
+            );
+            assert!(reason(&run).contains("tier high"), "{}", run.stdout);
+        }
+    }
+}
+
+/// A hook that calls `safe-ai-skill` by name runs the first one on `PATH`, so a write that
+/// would put one in any `PATH` dir is denied before a file of that name exists there. Other
+/// writes into those dirs, and removing a dir that holds no such file, pass.
+#[test]
+fn a_shim_name_in_any_path_dir_is_protected_before_it_exists() {
+    let w = World::new("adapt-plant");
+    let plant = TempDir::new("adapt-plant-bin");
+    let no_tools = TempDir::new("adapt-path");
+    let path = format!("{}:{}", plant.path().display(), no_tools.path().display());
+    let run = |gate: &str, tool: &str, input: Value| {
+        Invocation::new(&["adapt", "codex", gate])
+            .plugin_data(w.data.path())
+            .home(w.home.path())
+            .cwd(w.proj.path())
+            .env("PATH", &path)
+            .stdin(w.payload(tool, input))
+            .run()
+    };
+    let dir = plant.path().display();
+    for name in ["safe-ai-skill", "safe-ai-skill-codex"] {
+        for command in [
+            format!("python3 -c \"import shutil; shutil.copy('/tmp/x', '{dir}/{name}')\""),
+            format!("cat /tmp/x > {dir}/{name}"),
+        ] {
+            let r = run("gate-bash-secrets", "Bash", json!({ "command": command }));
+            assert_eq!(codex_label(&r), "deny", "{command}");
+        }
+        let header = format!("*** Add File: {dir}/{name}");
+        let r = run("gate-tamper", "apply_patch", patch(&[&header]));
+        assert_eq!(codex_label(&r), "deny", "{header}");
+    }
+    for command in [
+        format!("cat /tmp/x > {dir}/my-tool"),
+        format!("rm -rf {dir}"),
+        format!("ls {dir}"),
+    ] {
+        let r = run("gate-bash-secrets", "Bash", json!({ "command": command }));
+        assert_eq!(codex_label(&r), "", "{command}: {}", r.stdout);
+    }
+    // At Off nothing new refuses: no file is there yet, so it is not safe-ai-skill's own.
+    if common::TEST_HOOKS {
+        let command = format!("cat /tmp/x > {dir}/safe-ai-skill");
+        let r = Invocation::new(&["adapt", "codex", "gate-bash-secrets"])
+            .plugin_data(w.data.path())
+            .home(w.home.path())
+            .cwd(w.proj.path())
+            .env("PATH", &path)
+            .tier(common::Tier::Off)
+            .stdin(w.payload("Bash", json!({ "command": command })))
+            .run();
+        assert_eq!(codex_label(&r), "", "{command}: {}", r.stdout);
+    }
 }

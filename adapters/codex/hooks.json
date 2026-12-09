@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "safe-ai-skill adapt codex session-start",
+            "command": "~/.local/bin/safe-ai-skill adapt codex session-start",
             "timeout": 60,
             "statusMessage": "safe-ai-skill: tier and state check (Codex skills and MCP servers are not scanned)"
           }
@@ -18,14 +18,16 @@
         "hooks": [
           {
             "type": "command",
-            "command": "safe-ai-skill adapt codex gate-bash || printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"safe-ai-skill: the hook command could not run (is safe-ai-skill on the login-shell PATH?); blocked. Run safe-ai-skill doctor --codex.\"}}'",
+            "command": "~/.local/bin/safe-ai-skill adapt codex gate-bash || printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"safe-ai-skill: the hook command could not run (is the shim at the path this hook names?); blocked. Run safe-ai-skill doctor --codex.\"}}'",
             "timeout": 20,
-            "statusMessage": "safe-ai-skill: checking command"
+            "statusMessage": "safe-ai-skill: checking command",
+            "onFailure": "block"
           },
           {
             "type": "command",
-            "command": "safe-ai-skill adapt codex gate-bash-secrets || printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"safe-ai-skill: the hook command could not run (is safe-ai-skill on the login-shell PATH?); blocked. Run safe-ai-skill doctor --codex.\"}}'",
-            "timeout": 10
+            "command": "~/.local/bin/safe-ai-skill adapt codex gate-bash-secrets || printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"safe-ai-skill: the hook command could not run (is the shim at the path this hook names?); blocked. Run safe-ai-skill doctor --codex.\"}}'",
+            "timeout": 10,
+            "onFailure": "block"
           }
         ]
       },
@@ -34,8 +36,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "safe-ai-skill adapt codex gate-tamper || printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"safe-ai-skill: the hook command could not run (is safe-ai-skill on the login-shell PATH?); blocked. Run safe-ai-skill doctor --codex.\"}}'",
-            "timeout": 10
+            "command": "~/.local/bin/safe-ai-skill adapt codex gate-tamper || printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"safe-ai-skill: the hook command could not run (is the shim at the path this hook names?); blocked. Run safe-ai-skill doctor --codex.\"}}'",
+            "timeout": 10,
+            "onFailure": "block"
           }
         ]
       },
@@ -44,8 +47,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "safe-ai-skill adapt codex gate-mcp || printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"safe-ai-skill: the hook command could not run (is safe-ai-skill on the login-shell PATH?); blocked. Run safe-ai-skill doctor --codex.\"}}'",
-            "timeout": 15
+            "command": "~/.local/bin/safe-ai-skill adapt codex gate-mcp || printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"safe-ai-skill: the hook command could not run (is the shim at the path this hook names?); blocked. Run safe-ai-skill doctor --codex.\"}}'",
+            "timeout": 15,
+            "onFailure": "block"
           }
         ]
       }

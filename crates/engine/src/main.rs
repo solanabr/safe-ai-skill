@@ -867,7 +867,8 @@ fn process_cwd() -> PathBuf {
 
 /// Resolve the session cwd from the hook payload, defaulting to the process cwd.
 ///
-/// Under Codex a `tool_input.workdir` (where `exec_command` runs) is joined on when present.
+/// Under Codex a `tool_input.workdir` (where `exec_command` runs) is joined on when present;
+/// the session's dir is the hook process's ([`cmd_adapt`]).
 fn cwd_of(input: &HookInput) -> PathBuf {
     let cwd = input
         .cwd
@@ -884,7 +885,7 @@ fn cwd_of(input: &HookInput) -> PathBuf {
         .filter(|w| !w.is_empty());
     match workdir {
         Some(w) if adapt::is_codex() => {
-            // The payload's cwd is the session's; the model picks `workdir` per command.
+            // The model picks `workdir` per command.
             tier::set_session_dir(&cwd);
             cwd.join(w)
         }
@@ -1753,6 +1754,14 @@ fn cmd_adapt(rest: &[String]) -> ExitCode {
         return ExitCode::from(EXIT_USAGE);
     };
     adapt::set(client);
+    // From Codex 0.166 the payload `cwd` of a shell call is the command's `workdir`, which the
+    // model picks; Codex still starts every hook in the session's dir, whose project's tier and
+    // policy apply (`hooks/src/events/pre_tool_use.rs`).
+    if client == adapt::Client::Codex {
+        if let Ok(dir) = std::env::current_dir() {
+            tier::set_session_dir(&dir);
+        }
+    }
     match route {
         Route::Gate(gate) => {
             let Some((_, handler)) = SUBCOMMANDS.iter().find(|(name, _)| *name == gate) else {

@@ -16,7 +16,9 @@
 # macOS and Linux it is installed as `safe-ai-skill`, with the binary beside it as
 # `safe-ai-skill-<platform>`: the shim checks the binary against the sha256 stamped in
 # it and is the entry point Codex hooks need (it turns an engine failure into a block).
-# A release without it, and Windows, get the binary alone as `safe-ai-skill`.
+# A release without it, and Windows, get the binary alone as `safe-ai-skill`. Codex hook
+# commands in $CODEX_HOME/hooks.json (else ~/.codex/hooks.json) that run `safe-ai-skill` by
+# name are pointed at the installed shim's path; Codex then asks to approve them again.
 #
 # --solana turns on the Solana rules (mainnet asks, spend caps, grants, the Solana CLI and
 # Anchor handling) for every project: it writes `solana: on` into ~/.safe-ai-skill/policy.yaml.
@@ -184,6 +186,41 @@ place() {
   mv -f "${tmp_file}" "$2" || fatal "could not install $2."
 }
 
+# codex_hooks_by_path: Codex hooks copied from the template before 1.3.9 run
+# `safe-ai-skill adapt codex …` by name, so the first `safe-ai-skill` on PATH runs them. Point
+# those commands in the user's Codex hooks file at the shim just installed; nothing else in
+# the file changes. Under $HOME the path is written as `~/…`, as in the template.
+codex_hooks_by_path() {
+  hooks_file="${CODEX_HOME:-${HOME}/.codex}/hooks.json"
+  [ -f "${hooks_file}" ] || return 0
+  grep -q '"safe-ai-skill adapt codex ' "${hooks_file}" || return 0
+  hook_program="${install_path}"
+  case "${install_path}" in
+    "${HOME}"/*) hook_program="~/${install_path#"${HOME}"/}" ;;
+  esac
+  manual="replace \`safe-ai-skill adapt codex\` in ${hooks_file} with the shim's path, quoted if it needs it, then approve the hooks again with /hooks in Codex."
+  case "${hook_program}" in
+    /* | "~/"*) ;;
+    *) err "the Codex hooks still run safe-ai-skill by name: ${install_path} is not an absolute path; ${manual}"; return 0 ;;
+  esac
+  case "${hook_program}" in
+    *[!A-Za-z0-9/._~-]*) err "the Codex hooks still run safe-ai-skill by name: ${install_path} holds characters a hook command needs quoted; ${manual}"; return 0 ;;
+  esac
+  if [ -L "${hooks_file}" ]; then
+    err "the Codex hooks still run safe-ai-skill by name: ${hooks_file} is a symlink, left as it is; ${manual}"
+    return 0
+  fi
+  tmp_hooks="${hooks_file}.install.$$"
+  if cp -p "${hooks_file}" "${tmp_hooks}" \
+    && sed "s|\"safe-ai-skill adapt codex |\"${hook_program} adapt codex |g" "${hooks_file}" >"${tmp_hooks}" \
+    && mv -f "${tmp_hooks}" "${hooks_file}"; then
+    err "the Codex hooks in ${hooks_file} now run the shim by its path, ${hook_program}, not by name. Codex skips a changed hook until you approve it again: open /hooks in Codex, then run safe-ai-skill doctor --codex."
+  else
+    rm -f "${tmp_hooks}"
+    err "could not rewrite ${hooks_file}, so the Codex hooks still run safe-ai-skill by name; ${manual}"
+  fi
+}
+
 shim_expected=""
 case "${plat}" in
   windows-*) ;;
@@ -199,6 +236,7 @@ if [ -n "${shim_expected}" ]; then
   place "${tmp_dir}/${binary_name}" "${BIN_DIR}/${binary_name}"
   place "${tmp_dir}/safe-ai-skill-shim" "${install_path}"
   err "installed safe-ai-skill ${VERSION} → ${install_path} (shim) + ${BIN_DIR}/${binary_name} (checksums verified)."
+  codex_hooks_by_path
 else
   place "${tmp_dir}/${binary_name}" "${install_path}"
   err "installed safe-ai-skill ${VERSION} → ${install_path} (checksum verified)."

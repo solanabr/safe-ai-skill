@@ -22,18 +22,38 @@ sha256, and turns any engine failure into a block. Tracking issues: #23, #26.
      hooks to them.
 2. Copy [`adapters/codex/hooks.json`](../adapters/codex/hooks.json) to `<repo>/.codex/hooks.json`
    (project) or `~/.codex/hooks.json` (user). If the file already exists, merge the groups into
-   it. Codex runs each hook command with `$SHELL -lc`, so `safe-ai-skill` must be on the `PATH`
-   of a login shell. Otherwise, replace it in the commands with the shim's absolute path.
+   it. The template runs the shim by its path, `~/.local/bin/safe-ai-skill`, where `install.sh`
+   puts it. If you installed it elsewhere (`SAFE_AI_SKILL_BIN_DIR`), put that path in the
+   commands. Don't call it by name: Codex would then run the first `safe-ai-skill` on `PATH`,
+   and a file of that name in a directory earlier on `PATH` would run in place of the shim.
+   `doctor --codex` fails on a hook that runs it by name. From 1.3.9, `install.sh` rewrites
+   such commands in `$CODEX_HOME/hooks.json` (else `~/.codex/hooks.json`) to the path it
+   installed the shim at; project `.codex/hooks.json` files you change yourself.
 3. Start Codex and approve the hooks with `/hooks`. Codex skips untrusted hooks, and skips a
    hook again after it changes, until you re-approve it. Project `.codex/` layers load only in
-   trusted projects.
+   trusted projects. Each PreToolUse hook in the template sets `"onFailure": "block"`: from
+   Codex 0.173, a hook that times out, is killed, exits with a code other than 0 or 2, or
+   prints output Codex can't read then blocks the call instead of letting it run
+   (`hooks/src/events/common.rs` `apply_failure_policy`). Codex 0.164 to 0.172 ignore the key
+   (their hook handlers accept unknown fields). Adding it to a hooks file you already approved
+   changes those hooks, so approve them again with `/hooks`.
 4. Run `safe-ai-skill doctor --codex`, and run it again after every safe-ai-skill or Codex
-   update. It runs each configured safe-ai-skill hook the way Codex does, with a payload that
-   must be denied (and, for the gates, one that must pass). It fails (exit 1) on a hook that
-   cannot start, times out, answers wrongly or is not the shim.
+   update. It reads the hooks Codex reads for a session in the working dir: `hooks.json` and
+   `[[hooks.<Event>]]` tables in `config.toml`, in `$CODEX_HOME` (else `~/.codex`) and in each
+   project `.codex/` from the repository root down to the working dir. It runs each
+   safe-ai-skill hook the way Codex does, with a payload that must be denied (and, for the
+   gates, one that must pass), with the Solana switch on so the answers don't depend on yours.
+   It fails (exit 1) on a hook that cannot start, times out, answers wrongly, is not the shim
+   or runs it by name, and on one Codex would skip or never run: `hooks = false` (or
+   `codex_hooks = false`) under `[features]`, a hook not approved in `/hooks` or turned off
+   there, a hook on the wrong event or under a matcher that never fires for its tool (`Bash`,
+   `apply_patch` or its aliases `Write` and `Edit`, `mcp__…`), or a hooks file Codex can't
+   read. It sees that a hook was approved, not whether it changed since; Codex skips a changed
+   hook until you approve it again. A matcher regex it can't evaluate, a profile that turns
+   hooks off and a hook without `onFailure` are warnings.
 
-**When the hook command itself can't start, Codex runs the call.** Exit 127 from the login
-shell (the shim is not on its `PATH`, a path an update removed, a typo in the program name)
+**When the hook command itself can't start, Codex runs the call.** Exit 127 from the shell
+(no shim at the path the hook names, a path an update removed, a typo in the program name)
 marks the hook failed, and Codex runs the tool call unchecked; the shim never gets the chance
 to deny. The template therefore ends every PreToolUse command with `|| printf …`, which prints
 a deny when the `safe-ai-skill` command fails to run. That fallback is plain shell: it does not
@@ -51,7 +71,7 @@ shim and accepts its answers.
 
 | Codex call | Entry | Notes |
 |---|---|---|
-| `Bash` (shell and `exec_command`) | `gate-bash`, `gate-bash-secrets` | Same input as Claude Code (`tool_input.command`). A `tool_input.workdir`, if present, is where relative paths resolve; the session's project (tier, `.env` rules) stays the payload's `cwd`. |
+| `Bash` (shell and `exec_command`) | `gate-bash`, `gate-bash-secrets` | Same input as Claude Code (`tool_input.command`). Relative paths resolve against the payload's `cwd`, which from Codex 0.166 is the command's `workdir`. The session's project (tier, repo policy and its Solana switch, `.env` rules) is the directory Codex starts the hook in, which is the session's, so a `workdir` outside the repository keeps the project's policy. |
 | `apply_patch` tool | `gate-tamper` | Every file the patch adds, updates, deletes or moves to is checked. A patch touching more than 1000 files is denied unread. |
 | `apply_patch` run through the shell (heredoc, quoted argument, `$'…'`, piped) | `gate-bash-secrets` | Codex intercepts these and applies them as patches, so they get the same per-file checks. |
 | `mcp__<server>__<tool>` | `gate-mcp` | Receives the raw MCP arguments. |
@@ -85,7 +105,10 @@ Literal paths inside interpreter code (`python3 -c "os.remove('…')"`) count to
   `$CLAUDE_CONFIG_DIR`'s. Claude Code guards these in its own sessions, but nothing does under
   Codex.
 - The shim, the per-platform engines beside it and the old wrapper: next to the running engine
-  and on `PATH`.
+  and on `PATH`. The two names a hook can call by name, `safe-ai-skill` and
+  `safe-ai-skill-codex`, are guarded in every directory on `PATH` even where no such file is
+  there yet, so a write that would put one there is denied. Removing such a directory, or
+  writing other files into it, is not.
 - safe-ai-skill's data dir ([below](#state-tiers-grants-and-audit)), and, for recursive
   removes and moves, the directories above it (`rm -rf ~/.local/share`).
 - Shell startup files ([shared with opencode](#shell-startup-files)), because Codex runs its
@@ -162,8 +185,9 @@ because it does not wrap Codex.
 ### Failures deny
 
 Codex runs the call when a hook exits with anything but 0 or 2, is killed, or prints JSON it
-cannot parse (`events/pre_tool_use.rs` `parse_completed`). So the shim turns each of these into
-Codex's deny JSON, printed with exit 0:
+cannot parse (`events/pre_tool_use.rs` `parse_completed`), unless the hook sets
+`"onFailure": "block"` (Codex 0.173 and later), as the template does. So the shim turns each of
+these into Codex's deny JSON, printed with exit 0:
 
 - no engine for the platform;
 - an engine that is not executable, or not an executable for this machine;
@@ -268,7 +292,7 @@ secrets passes untouched. To turn it on, add this group to your `hooks.json`:
   {
     "matcher": "^(Bash|mcp__.*)$",
     "hooks": [
-      { "type": "command", "command": "safe-ai-skill adapt codex redact --block-with-redaction || printf '%s\\n' '{\"decision\":\"block\",\"reason\":\"safe-ai-skill: the redaction hook could not run; result withheld.\"}'", "timeout": 10 }
+      { "type": "command", "command": "~/.local/bin/safe-ai-skill adapt codex redact --block-with-redaction || printf '%s\\n' '{\"decision\":\"block\",\"reason\":\"safe-ai-skill: the redaction hook could not run; result withheld.\"}'", "timeout": 10, "onFailure": "block" }
     ]
   }
 ]
@@ -285,7 +309,8 @@ The cost:
   that never complete is not scanned.
 - If the engine fails, or the result is too large to scan (over 8 MiB), the result is withheld
   (blocked with a short reason), not passed. A scan that outlives the hook's `timeout` is
-  killed by Codex, and the result then passes.
+  killed by Codex, and the result then passes, except from Codex 0.173 with the snippet's
+  `"onFailure": "block"`, which withholds it.
   Without the flag the entry is a usage error, so this hook blocks every result until the
   config is fixed.
 - `redact.enabled: false` in the policy turns it off, as for Claude Code.
@@ -294,10 +319,13 @@ The cost:
 
 ## Not covered
 
-- **The Codex hook timeout.** If Codex kills the shim at its `timeout`, Codex runs the call. The
-  engine answers within 8 seconds, and the template's timeouts (10–20 s) leave room for that.
-- **A hook command that cannot start.** Covered by the template's `|| printf` fallback and by
-  `doctor --codex` ([above](#install)), not by the shim.
+- **The Codex hook timeout, before Codex 0.173.** If Codex kills the shim at its `timeout`,
+  Codex 0.164 to 0.172 run the call. The engine answers within 8 seconds, and the template's
+  timeouts (10–20 s) leave room for that. From 0.173 the template's `"onFailure": "block"`
+  blocks the call instead; `doctor --codex` warns about a hook without it.
+- **A hook command that cannot start.** Covered by the template's `|| printf` fallback, by
+  `"onFailure": "block"` from Codex 0.173 and by `doctor --codex` ([above](#install)), not by
+  the shim.
 - **Codex skills and MCP servers.** The session start does not scan `.agents/skills`,
   `$CODEX_HOME/skills` or the MCP servers in `config.toml`.
 - **Hooks wired to something other than the shim.** The npm launcher, a `cargo install`
@@ -390,7 +418,7 @@ call (`packages/opencode/src/plugin/index.ts` `trigger`, `src/session/tools.ts`)
 | `glob` `{pattern, path?}` | `gate-read` | Lists names only: no opinion, as in Claude Code. |
 | `write` `{filePath, content}`, `edit` `{filePath, oldString, newString}` | `gate-tamper` | camelCase → `file_path`, `content`, `old_string`, `new_string`. |
 | `apply_patch` `{patchText}` | `gate-tamper` | Every file the patch adds, updates, deletes or moves to is checked; over 1000 files is denied unread. |
-| MCP tools `<server>_<tool>`, plugin and custom tools | `gate-mcp` | See [MCP names](#mcp-names). |
+| MCP tools `<server>_<tool>`, plugin and custom tools | `gate-mcp` | See [MCP names](#mcp-names). A tool id that is neither built in nor a configured MCP server's, and whose arguments carry a command or a file path, is denied at every tier (not at Off): see [Unknown tools](#unknown-tools). |
 | `read_mcp_resource` `{server, uri}` | `gate-mcp` | As `mcp__<server>__read_mcp_resource`; a path-like `uri` gets the read check. |
 | `task`, `todowrite`, `question`, `webfetch`, `websearch`, `skill`, `lsp`, `plan_exit`, `execute`, `list_mcp_resources`, `list_mcp_resource_templates`, `invalid` | none | |
 
@@ -449,6 +477,17 @@ plus the names opencode hands the plugin's `config` hook. When exactly one serve
 prefixes the tool name, the split is used. When none or several do, the server is unknown and
 the whole name stands in for both the server and the tool, so the high-risk and value-moving
 word checks see every part of it.
+
+### Unknown tools
+
+A tool id that is not one of opencode's built-in tools above and that no configured MCP server
+name prefixes is one safe-ai-skill doesn't know: a plugin's or custom tool, or a built-in that
+a new opencode renamed (opencode 2 calls `bash` `shell` and `apply_patch` `patch`, and its
+`read` and `write` take `path`). When such a tool's arguments carry a command or a file path, a
+non-empty top-level `command`, `commands`, `cmd`, `script`, `path`, `paths`, `filePath`,
+`file`, `files`, `filename`, `patch`, `patchText`, `workdir`, `cwd`, `dir` or `directory`
+(any case, `_` and `-` ignored), the call is denied at every tier, since no gate reads those
+arguments. At Off it is not. An unknown tool without such arguments still gets the MCP checks.
 
 ### What guards the guard
 
