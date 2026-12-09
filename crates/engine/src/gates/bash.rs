@@ -497,6 +497,7 @@ fn decide_parsed_at(
         } else {
             unvetted = true;
             let written = config_write(command, cmd, parsed, cd_dirs.as_deref());
+            let written = written.or_else(|| written_outside(cmd, policy));
             changes.extend(written.map(|c| (at, c)));
             continue;
         };
@@ -1245,9 +1246,16 @@ fn beside_variables(
     argv: &Argv,
     parsed: &Parsed,
 ) -> Cluster {
-    let held = variable_values(cmd.words.get(1..).unwrap_or_default(), parsed);
+    let words = cmd.words.get(1..).unwrap_or_default();
+    let held = variable_values(words, parsed);
     if held.is_empty() || argv.cluster_flag_stands() {
         return cluster;
+    }
+    // One the line sets where the parser does not look (`A[0]=-um`) may hold any flags.
+    let taken = words.iter().filter(|w| w.dynamic && w.splits);
+    let mut names = taken.flat_map(|w| context::expanded_names(&w.text));
+    if names.any(|name| context::sets_out_of_sight(name, parsed)) {
+        cluster.network = context::riskier(cluster.network, Network::Unknown);
     }
     // `ARGS="$ARGS -um"` is no value spelled out.
     let unspelled = parsed
@@ -1725,7 +1733,8 @@ fn rewritten_toml(
 }
 
 /// The cluster the CLI config names by the time `cmd`, the line's command `at`, runs, and what changed it
-/// last: what the last of the `changes` that has surely run leaves, or what any after it may.
+/// last: what the last of the `changes` that has surely run leaves, or what any after it may. Changes to test
+/// clusters in every branch of an `if` with an `else` count as one that has surely run.
 fn changed_config(
     changes: &[(usize, (Network, String))],
     at: usize,
@@ -1736,6 +1745,16 @@ fn changed_config(
     let sure = changes
         .iter()
         .rposition(|(change, _)| parsed.ran_before(*change, at));
+    let branches = (sure.map_or(0, |s| s + 1)..changes.len())
+        .rev()
+        .find(|&from| {
+            let left = changes.get(from..).unwrap_or_default();
+            let commands: Vec<usize> = left.iter().map(|(change, _)| *change).collect();
+            left.iter()
+                .all(|(_, (network, _))| is_test_cluster(*network))
+                && parsed.one_ran_before(&commands, at)
+        });
+    let sure = branches.or(sure);
     let left = changes.get(sure.unwrap_or_default()..)?;
     let (_, (_, what)) = left.last()?;
     // `anchor` falls back on the config when its project names no cluster, which counts by itself.
@@ -1814,9 +1833,36 @@ fn config_write(
         let code = args.iter().map(|w| &w.text).chain(&parsed.stdin_code);
         shell::interpreter_at(&cmd.words).is_some() && code.into_iter().any(|c| holds_config(c))
     };
-    let by_redirect = cmd.writes_file && holds_config(command);
+    // Its own redirects: one that names the config, or one spelled with an expansion on a line that names it.
+    // Without them, the line.
+    let by_redirect = cmd.writes_file
+        && match parsed.streams_of(position(parsed, cmd)) {
+            Some(streams) => streams
+                .redirections
+                .iter()
+                .filter(|redirect| redirect.op.contains('>'))
+                .filter_map(|redirect| redirect.target.as_ref())
+                .any(|target| {
+                    names_config(&target.text) || (target.dynamic && holds_config(command))
+                }),
+            None => holds_config(command),
+        };
     (by_redirect || by_words() || by_code())
         .then(|| (Network::Unknown, format!("{program} onto the CLI config")))
+}
+
+/// Outside Claude Code's sandbox ([`TierContext::outside`](crate::policy::tier::TierContext)), where it may
+/// write any file, a program the gate does not know may rewrite the CLI config under whatever name: what
+/// reads it later reads a cluster that cannot be told. Inside, the line cannot reach mainnet, and the next
+/// call reads the config again.
+fn written_outside(cmd: &SimpleCommand, policy: &Policy) -> Option<(Network, String)> {
+    let known = !cmd.writes_file && only_reads(cmd);
+    (policy.runtime.outside && !known).then(|| {
+        (
+            Network::Unknown,
+            format!("{} outside the sandbox", cmd.program()),
+        )
+    })
 }
 
 /// Whether `cmd` leaves the files it names as they are: it prints them, or something about them.

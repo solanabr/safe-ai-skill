@@ -180,14 +180,25 @@ fn signs_on_mainnet(
     tier: Tier,
 ) -> Result<Option<Verdict>, TooComplex> {
     for (c, cmd) in parsed.commands.iter().enumerate() {
-        let Some(reason) = Tool::of(cmd).and_then(|tool| tool.ask(c, command, parsed)) else {
+        let Some(tool) = Tool::of(cmd) else {
             continue;
         };
+        // Without a keypair option it signs with the default one, which is stored: refused where a stored
+        // keypair's path is. Only with the Solana rules on: no path is named.
+        let by_default = policy.solana() && tool.signs_by_default(cmd);
+        let refused = by_default && tier > Tier::Relaxed;
+        let Some(reason) = tool.ask(c, command, parsed, refused) else {
+            continue;
+        };
+        if refused {
+            return Ok(Some(Verdict::Deny(reason)));
+        }
         // Whether one of its keypairs is a stored one: the path check denies that without the exemption.
         let mut signed = signer_uses(command, parsed, cwd, tier);
         signed.words.retain(|(at, _)| *at != c);
         let sure = sure_cds(command, parsed);
-        if path_check(&parsed.commands, cwd, &signed, only_lists(parsed), &sure)?.is_none() {
+        let stored = path_check(&parsed.commands, cwd, &signed, only_lists(parsed), &sure)?;
+        if stored.is_none() && !by_default {
             continue;
         }
         let runtime = TierContext {

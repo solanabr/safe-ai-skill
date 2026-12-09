@@ -2,39 +2,29 @@
 //!
 //! A command's cluster comes from its own flags first ([`explicit_network`]: `-u/--url`,
 //! attached `-um`, `--url=m`, monikers, `-C/--config <file>` read for its `json_rpc_url`).
-//! Without one, `solana` and `spl-token` use the CLI config ([`cli_network`]: `solana config
-//! get`, bounded at 2 s, cached 60 s in an authenticated state file), and `anchor` uses
-//! `Anchor.toml` `[provider] cluster` ([`anchor_network`]), falling back to the CLI config. An
-//! `ANCHOR_PROVIDER_URL` in the hook environment may only make an anchor command riskier.
-//! Nothing here panics: any failure yields [`Network::Unknown`].
+//! Without one, `solana` and `spl-token` use the CLI config ([`cli_network`]: the file the CLI
+//! reads, read here, not `solana config get` run), and `anchor` uses `Anchor.toml` `[provider]
+//! cluster` ([`anchor_network`]), falling back to the CLI config. An `ANCHOR_PROVIDER_URL` in the
+//! hook environment may only make an anchor command riskier. Nothing here panics: a file that
+//! cannot be read yields [`Network::Unknown`], or the CLI's own default where the CLI takes it.
 
 mod anchor_toml;
 pub mod shell;
+mod unfollowed;
 
 use std::cell::OnceCell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-use serde::{Deserialize, Serialize};
 
 use crate::datadir::{self, DataDir};
-use crate::statefile::{self, Loaded};
 
 pub use anchor_toml::{
     anchor_localnet, anchor_toml_file_network, network_from_anchor_toml, toolchain_solana_version,
 };
+pub(crate) use unfollowed::{expanded_names, sets_out_of_sight, sets_unfollowed};
 
-/// How long `solana config get` may run before the CLI network counts as unknown.
-pub const SOLANA_CONFIG_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// How long a cached `solana config get` URL stays fresh, in seconds.
-const NETCACHE_TTL_SECS: u64 = 60;
-
-/// State file holding the cached CLI URL.
-const NETCACHE_FILE: &str = "netcache.json";
+/// Where the CLI config is in the home folder, when no `-C` names another file.
+const CLI_CONFIG: &str = ".config/solana/cli/config.yml";
 
 /// Largest `-C` config file or `Anchor.toml` read.
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
@@ -86,21 +76,20 @@ impl Context {
     ///
     /// The defaults are resolved only when some solana-family command in `command` names no
     /// cluster of its own (by either reading of its flags), so a command that needs none never
-    /// runs `solana config get`.
+    /// reads the CLI config or `Anchor.toml`.
     pub fn build(command: &str, cwd: &Path) -> Context {
         Self::build_with(command, cwd, None)
     }
 
-    /// [`Context::build`] with its state (spend ledger, CLI cluster cache) in `dir`, a data
-    /// dir the caller already resolved, instead of one resolved again from the environment.
-    /// An unresolved `dir` stores nothing.
+    /// [`Context::build`] with its state (the spend ledger) in `dir`, a data dir the caller
+    /// already resolved, instead of one resolved again from the environment.
     pub fn build_in(command: &str, cwd: &Path, dir: &DataDir) -> Context {
         Self::build_with(command, cwd, Some(dir))
     }
 
     /// [`Context::build_in`] (or [`Context::build`] without `dir`) when the Solana rules run
     /// (`solana`, [`crate::policy::Policy::solana`]); without them no default cluster is
-    /// resolved, so no `solana config get` runs and no `Anchor.toml` is read.
+    /// resolved, so neither the CLI config nor `Anchor.toml` is read.
     pub fn build_gated(command: &str, cwd: &Path, dir: Option<&DataDir>, solana: bool) -> Context {
         if solana {
             return Self::build_with(command, cwd, dir);
@@ -116,12 +105,7 @@ impl Context {
     fn build_with(command: &str, cwd: &Path, dir: Option<&DataDir>) -> Context {
         let parsed = parse_line(command, command);
         let cli = OnceCell::new();
-        let cli_net = || {
-            *cli.get_or_init(|| match dir {
-                Some(d) => cli_network_in(Some(d.clone())),
-                None => cli_network(cwd),
-            })
-        };
+        let cli_net = || *cli.get_or_init(cli_network);
         // A CLI in a variable the line sets is that CLI.
         let spelled = |c: &shell::SimpleCommand| {
             shell::spelled_commands(c, &parsed).unwrap_or_else(|| vec![c.clone()])
@@ -177,6 +161,13 @@ pub fn parse_line(command: &str, line: &str) -> shell::Parsed {
         let shown = !UNSHOWN.contains(&name);
         Some(vec![environment_value(name, line).filter(|_| shown)?])
     };
+    let family = parsed.commands.iter().filter(|cmd| cmd.is_family());
+    let names = family.flat_map(|cmd| cmd.words.iter().flat_map(|w| expanded_names(&w.text)));
+    let unfollowed: Vec<String> = names
+        .filter(|name| unfollowed::sets_unfollowed(name, &parsed))
+        .map(String::from)
+        .collect();
+    let unfollowed = |name: &str| unfollowed.iter().any(|n| n == name);
     for cmd in parsed.commands.iter_mut().filter(|cmd| cmd.is_family()) {
         let mut takes_url = false;
         for word in cmd.words.iter_mut().skip(1) {
@@ -193,7 +184,7 @@ pub fn parse_line(command: &str, line: &str) -> shell::Parsed {
                 }
                 _ => continue,
             };
-            if let Some(network) = variable_network(value, line, &given) {
+            if let Some(network) = variable_network(value, line, &given, &unfollowed) {
                 let flag = &word.text[..word.text.len() - value.len()];
                 *word = shell::Word {
                     text: format!("{flag}{}", network.label()),
@@ -265,8 +256,14 @@ fn sets_by_expansion(name: &str, line: &str) -> bool {
 
 /// The cluster that `value`, `$NAME` or `${NAME}`, names by moniker or RPC URL: the environment's, or,
 /// where the line spells out what it sets (`given`), the riskiest of those and the environment's.
-/// `None` when one is no known cluster.
-fn variable_network(value: &str, line: &str, given: &[(String, Vec<String>)]) -> Option<Network> {
+/// `None` when one is no known cluster, or the line may also set it in a way it does not spell out
+/// (`unfollowed`, [`unfollowed::sets_unfollowed`]) and none of them is mainnet.
+fn variable_network(
+    value: &str,
+    line: &str,
+    given: &[(String, Vec<String>)],
+    unfollowed: &dyn Fn(&str) -> bool,
+) -> Option<Network> {
     let name = value.strip_prefix('$')?;
     let braced = name.strip_prefix('{').and_then(|n| n.strip_suffix('}'));
     let name = braced.unwrap_or(name);
@@ -276,6 +273,10 @@ fn variable_network(value: &str, line: &str, given: &[(String, Vec<String>)]) ->
         None => vec![environment_value(name, line)?],
     };
     let network = values.iter().map(|v| classify_url(v)).reduce(riskier)?;
+    let network = match unfollowed(name) {
+        true => riskier(network, Network::Unknown),
+        false => network,
+    };
     (network != Network::Unknown).then_some(network)
 }
 
@@ -289,8 +290,9 @@ pub(crate) fn flag_network(
 ) -> Option<Network> {
     let shown = !parsed.opaque && !parsed.commands.iter().any(sets_unseen);
     let given = shell::lists(parsed);
+    let unfollowed = |name: &str| unfollowed::sets_unfollowed(name, parsed);
     let network = |value: &str| {
-        let variable = variable_network(value, line, &given).filter(|_| shown);
+        let variable = variable_network(value, line, &given, &unfollowed).filter(|_| shown);
         variable.unwrap_or_else(|| classify_url(value))
     };
     // An unquoted variable can bring options of its own.
@@ -357,9 +359,9 @@ pub fn resolve_network(command: &str, cwd: &Path) -> Network {
         return net;
     }
     if cmd.program() == "anchor" {
-        anchor_network(cwd, || cli_network(cwd))
+        anchor_network(cwd, cli_network)
     } else {
-        cli_network(cwd)
+        cli_network()
     }
 }
 
@@ -375,49 +377,43 @@ pub fn anchor_network(cwd: &Path, cli: impl FnOnce() -> Network) -> Network {
     }
 }
 
-/// [`SOLANA_CONFIG_TIMEOUT`]; test builds (`test-hooks`) may raise it with
-/// `SAFE_AI_SKILL_TEST_SOLANA_TIMEOUT_MS` so a loaded test machine doesn't read Unknown.
-fn solana_config_timeout() -> Duration {
+/// The CLI config's cluster: the `json_rpc_url` of the file `solana` reads when no `-C` names one,
+/// `~/.config/solana/cli/config.yml` in `$HOME` or, where that is unset or empty, in the account's
+/// home ([`cli_config_network`]). The file is read here rather than `solana config get` run, so how
+/// busy the machine is cannot change the answer. Without a home the CLI takes its default, mainnet.
+pub fn cli_network() -> Network {
+    // Test builds (`test-hooks`) may make the read slow, to reach the hooks' deadline from inside a gate.
     #[cfg(feature = "test-hooks")]
-    if let Some(ms) = std::env::var("SAFE_AI_SKILL_TEST_SOLANA_TIMEOUT_MS")
+    if let Some(ms) = std::env::var("SAFE_AI_SKILL_TEST_CLI_CONFIG_SLEEP_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
     {
-        return Duration::from_millis(ms);
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
-    SOLANA_CONFIG_TIMEOUT
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+    match home.map(PathBuf::from).or_else(datadir::passwd_home) {
+        Some(home) => cli_config_network(&home.join(CLI_CONFIG)),
+        None => Network::Mainnet,
+    }
 }
 
-/// The CLI config's cluster: `solana config get`, bounded at [`SOLANA_CONFIG_TIMEOUT`] (a
-/// timeout, a missing binary or any failure is [`Network::Unknown`]), cached for 60 s in the
-/// authenticated `netcache.json` of a trusted data dir.
-pub fn cli_network(cwd: &Path) -> Network {
-    cli_network_in(datadir::data_dir_with_cwd(Some(cwd)).ok())
-}
-
-/// [`cli_network`] caching in `dir` (only when it is trusted).
-fn cli_network_in(dir: Option<DataDir>) -> Network {
-    let dir = dir.filter(|d| d.trusted);
-    let now = now_secs();
-    let fingerprint = cli_config_fingerprint();
-    if let Some(dir) = &dir {
-        if let Some(url) = read_fresh_cache(dir, now, &fingerprint) {
-            return classify_url(&url);
-        }
-    }
-    let Some(url) = solana_config_rpc_url(solana_config_timeout()) else {
-        return Network::Unknown;
+/// The cluster the CLI takes from its config file at `path`, as [`config_text_network`] reads it.
+/// Where the CLI cannot open or load the file (there is none, it is a folder, it is not readable,
+/// not UTF-8), or its URL is empty, the CLI takes its default, mainnet. A file that is no regular
+/// one (a FIFO) or is over [`MAX_CONFIG_BYTES`] is not read, and names [`Network::Unknown`].
+fn cli_config_network(path: &Path) -> Network {
+    let Ok(meta) = crate::localfs::metadata(path) else {
+        return Network::Mainnet;
     };
-    if let Some(dir) = &dir {
-        let cache = NetCache {
-            url: url.clone(),
-            ts: now,
-            config: fingerprint,
-        };
-        // Best-effort: a cache that cannot be written is re-resolved next time.
-        let _ = statefile::store(dir, NETCACHE_FILE, &cache);
+    if meta.is_dir() {
+        return Network::Mainnet;
     }
-    classify_url(&url)
+    if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+        return Network::Unknown;
+    }
+    read_small_file(path).map_or(Network::Mainnet, |text| {
+        config_text_cluster(&text, Network::Mainnet)
+    })
 }
 
 /// Hosts of RPC endpoints that serve one test cluster and nothing else, as their providers document
@@ -697,7 +693,14 @@ pub fn named_file(file: &str, base: Option<&Path>) -> Option<PathBuf> {
     base.map(|base| base.join(file))
 }
 
-/// The cluster a CLI config file's text names: its one top-level `json_rpc_url`.
+/// The cluster a `-C` config file's text names: its one top-level `json_rpc_url`
+/// ([`config_text_cluster`]), [`Network::Unknown`] when that is empty.
+fn config_text_network(text: &str) -> Network {
+    config_text_cluster(text, Network::Unknown)
+}
+
+/// The cluster a CLI config file's text names: its one top-level `json_rpc_url`, or `empty` when
+/// that is an empty string.
 ///
 /// The CLI loads the file into its config, whose fields are all required but `address_labels` (a
 /// map) and `commitment`; a file it cannot load leaves it on its defaults, mainnet-beta
@@ -709,7 +712,7 @@ pub fn named_file(file: &str, base: Option<&Path>) -> Option<PathBuf> {
 /// `json_rpc_url` is a string, and exactly one unindented line may spell that key, with the
 /// same plain or quoted value. Anything else (duplicate, flow, anchor or alias syntax, a
 /// second document, a parse error) is [`Network::Unknown`].
-fn config_text_network(text: &str) -> Network {
+fn config_text_cluster(text: &str, empty: Network) -> Network {
     let Ok(parsed) = serde_yaml::from_str::<serde_yaml::Value>(text) else {
         return Network::Unknown;
     };
@@ -754,7 +757,10 @@ fn config_text_network(text: &str) -> Network {
     if unquoted != parsed {
         return Network::Unknown;
     }
-    classify_url(parsed)
+    match parsed.as_str() {
+        "" => empty,
+        url => classify_url(url),
+    }
 }
 
 /// Read a regular file of at most [`MAX_CONFIG_BYTES`]; `None` otherwise (a FIFO or device
@@ -1212,89 +1218,6 @@ pub fn tokenize(text: &str) -> Vec<String> {
     tokens
 }
 
-/// The cached `solana config get` URL.
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct NetCache {
-    /// The RPC URL.
-    url: String,
-    /// When it was read (epoch seconds).
-    ts: u64,
-    /// [`cli_config_fingerprint`] when it was read: a config change invalidates it.
-    config: String,
-}
-
-/// The cached URL if the authenticated cache is fresh: written at most 60 s ago, never in
-/// the future, and for the current CLI config file. A forged or edited cache is ignored.
-fn read_fresh_cache(dir: &DataDir, now: u64, fingerprint: &str) -> Option<String> {
-    let Loaded::Valid(cache) = statefile::load::<NetCache>(dir, NETCACHE_FILE) else {
-        return None;
-    };
-    let age = now.checked_sub(cache.ts)?;
-    (age <= NETCACHE_TTL_SECS && cache.config == fingerprint).then_some(cache.url)
-}
-
-/// Size and mtime of the default solana CLI config (`~/.config/solana/cli/config.yml`), so
-/// `solana config set` invalidates the cache at once.
-fn cli_config_fingerprint() -> String {
-    let Some(home) = std::env::var_os("HOME") else {
-        return "no-home".to_string();
-    };
-    let path = PathBuf::from(home).join(".config/solana/cli/config.yml");
-    match crate::localfs::metadata(&path) {
-        Ok(meta) => {
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
-            format!("{}:{mtime}", meta.len())
-        }
-        Err(_) => "absent".to_string(),
-    }
-}
-
-/// Run `solana config get` for at most `timeout` and extract the RPC URL line. `None` on a
-/// timeout (the child is killed) or any failure. Its output is read on a helper thread, so a
-/// grandchild holding the pipe open cannot stall the gate.
-fn solana_config_rpc_url(timeout: Duration) -> Option<String> {
-    let deadline = Instant::now() + timeout;
-    let mut child = Command::new("solana")
-        .args(["config", "get"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.take(64 * 1024).read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-    if !status.success() {
-        return None;
-    }
-    let buf = rx
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    text.lines()
-        .find_map(|line| line.trim().strip_prefix("RPC URL:"))
-        .map(|rest| rest.trim().to_string())
-}
-
 /// The plugin data dir path, resolved by [`crate::datadir::data_dir`] exactly as the hooks
 /// resolve it (never a `./.safe-ai-skill` fallback).
 ///
@@ -1319,14 +1242,6 @@ pub fn resolve_plugin_data_dir() -> Result<PathBuf, String> {
 /// Project root for a session. Currently the cwd itself (reserved for a future git-root walk).
 pub fn project_dir(cwd: &Path) -> PathBuf {
     cwd.to_path_buf()
-}
-
-/// Current time in epoch seconds (0 on clock error; never panics).
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1697,52 +1612,107 @@ mod tests {
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!(
-            "safe_ai_skill_ctx_{tag}_{}_{}",
+            "safe_ai_skill_ctx_{tag}_{}_{nanos}",
             std::process::id(),
-            now_secs()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
 
+    /// The CLI config as the CLI reads it: the file's cluster, else the CLI's default, mainnet, where it
+    /// cannot load one. What is not read stays unknown.
     #[test]
-    fn netcache_from_the_future_or_forged_is_ignored() {
-        let path = temp_dir("netcache");
-        let dir = DataDir {
-            path: path.clone(),
-            trusted: true,
+    fn the_cli_config_file_names_the_default_cluster() {
+        let dir = temp_dir("cliconfig");
+        let file = dir.join("config.yml");
+        let config = |url: &str| {
+            format!("json_rpc_url: \"{url}\"\nwebsocket_url: \"\"\nkeypair_path: /k.json\n")
         };
-        let now = 1_000_000;
-        let store = |ts: u64, config: &str| {
-            let cache = NetCache {
-                url: "https://api.devnet.solana.com".into(),
-                ts,
-                config: config.into(),
-            };
-            statefile::store(&dir, NETCACHE_FILE, &cache).unwrap();
-        };
-        store(now - 10, "fp");
+        assert_eq!(cli_config_network(&file), Network::Mainnet, "no file");
+        for (url, want) in [
+            ("https://api.devnet.solana.com", Network::Devnet),
+            ("https://api.testnet.solana.com", Network::Testnet),
+            ("http://127.0.0.1:8899", Network::Localnet),
+            ("https://api.mainnet-beta.solana.com", Network::Mainnet),
+            ("https://rpc.example.com", Network::Unknown),
+            ("", Network::Mainnet),
+        ] {
+            fs::write(&file, config(url)).unwrap();
+            assert_eq!(cli_config_network(&file), want, "{url:?}");
+        }
+        // One the CLI cannot load: its default.
+        fs::write(&file, "json_rpc_url: https://api.devnet.solana.com\n").unwrap();
+        assert_eq!(cli_config_network(&file), Network::Mainnet);
+        fs::write(&file, [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(cli_config_network(&file), Network::Mainnet);
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert_eq!(cli_config_network(&file), Network::Mainnet, "a folder");
+        fs::remove_dir(&file).unwrap();
+        // An empty URL in a `-C` file stays unknown, as before.
+        fs::write(&file, config("")).unwrap();
         assert_eq!(
-            read_fresh_cache(&dir, now, "fp").as_deref(),
-            Some("https://api.devnet.solana.com")
+            config_file_network(file.to_str().unwrap(), None),
+            Network::Unknown
         );
-        // Stale, written for another config, or stamped in the future.
-        store(now - 61, "fp");
-        assert_eq!(read_fresh_cache(&dir, now, "fp"), None);
-        store(now - 10, "fp");
-        assert_eq!(read_fresh_cache(&dir, now, "other"), None);
-        store(u64::MAX, "fp");
-        assert_eq!(read_fresh_cache(&dir, now, "fp"), None);
-        // A hand-written (unauthenticated) cache is tampered: ignored.
-        fs::write(
-            path.join(NETCACHE_FILE),
-            format!(r#"{{"url":"https://api.devnet.solana.com","ts":{now},"config":"fp"}}"#),
-        )
-        .unwrap();
-        assert_eq!(read_fresh_cache(&dir, now, "fp"), None);
-        let _ = fs::remove_dir_all(&path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cli_config_that_is_no_regular_file_is_not_read() {
+        let dir = temp_dir("cliconfig-fifo");
+        let fifo = dir.join("config.yml");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if made.is_ok_and(|status| status.success()) {
+            assert_eq!(cli_config_network(&fifo), Network::Unknown);
+        }
+        let big = dir.join("big.yml");
+        fs::write(&big, "#".repeat(MAX_CONFIG_BYTES as usize + 1)).unwrap();
+        assert_eq!(cli_config_network(&big), Network::Unknown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A variable the line sets where the parser does not look names no cluster; mainnet among what it is
+    /// given stays mainnet.
+    #[test]
+    fn a_variable_set_out_of_sight_names_no_cluster() {
+        let dir = temp_dir("unfollowed");
+        for (command, want) in [
+            ("C=devnet; solana transfer D 1 --url $C", Network::Devnet),
+            (
+                "C=devnet; C[0]=mainnet-beta; solana transfer D 1 --url $C",
+                Network::Unknown,
+            ),
+            (
+                "trap 'C=mainnet-beta' DEBUG; C=devnet; solana transfer D 1 --url $C",
+                Network::Mainnet,
+            ),
+            (
+                "trap 'C=$(cat f)' DEBUG; C=devnet; solana transfer D 1 --url $C",
+                Network::Unknown,
+            ),
+            (
+                "C=devnet; let C=1; solana transfer D 1 -u $C",
+                Network::Unknown,
+            ),
+            (
+                "C=devnet; declare -n R=C; R=mainnet-beta; solana balance --url=$C",
+                Network::Unknown,
+            ),
+            (
+                "C=mainnet-beta; C[0]=devnet; solana transfer D 1 --url $C",
+                Network::Mainnet,
+            ),
+        ] {
+            assert_eq!(resolve_network(command, &dir), want, "{command}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

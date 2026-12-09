@@ -991,35 +991,13 @@ fn e2e_anchor_toml_does_not_override_the_cli_config_for_solana() {
     assert_eq!(label(&run), None, "{}", run.stdout);
 }
 
-#[cfg(unix)] // the `solana` stub is a #!/bin/sh script, which Windows cannot exec
-#[test]
-fn e2e_slow_solana_config_is_unknown_within_its_timeout() {
-    let bin = stub_solana("sleep 30");
-    let project = TempDir::new("slow-proj");
-    let started = Instant::now();
-    let run = run_hook(
-        "gate-bash",
-        &format!("solana transfer {DEST} 0.5"),
-        bin.path(),
-        project.path(),
-        &[],
-    );
-    let elapsed = started.elapsed();
-    assert_eq!(
-        label(&run).as_deref(),
-        Some(mainnet_sol()),
-        "{}",
-        run.stdout
-    );
-    assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
-    assert!(run.stdout.contains("unidentified"), "{}", run.stdout);
-}
-
-#[cfg(unix)] // the `solana` stub is a #!/bin/sh script, which Windows cannot exec
+// `test-hooks` only: the gate's read of the CLI config is made slow with
+// `SAFE_AI_SKILL_TEST_CLI_CONFIG_SLEEP_MS`.
+#[cfg(all(unix, feature = "test-hooks"))]
 #[test]
 fn e2e_deadline_env_has_a_floor() {
     // 200 ms is below the 2 s floor: the gate still gets 2 s, and asks.
-    let bin = stub_solana("sleep 30");
+    let bin = stub_solana(MAINNET_STUB);
     let project = TempDir::new("deadline-proj");
     let started = Instant::now();
     let run = run_hook(
@@ -1027,16 +1005,14 @@ fn e2e_deadline_env_has_a_floor() {
         &format!("solana transfer {DEST} 0.5"),
         bin.path(),
         project.path(),
-        &[("SAFE_AI_SKILL_DEADLINE_MS", "200")],
+        &[
+            ("SAFE_AI_SKILL_DEADLINE_MS", "200"),
+            ("SAFE_AI_SKILL_TEST_CLI_CONFIG_SLEEP_MS", "30000"),
+        ],
     );
     let elapsed = started.elapsed();
-    // The watchdog's ask, or the gate's refusal of a SOL transfer on an unidentified cluster
-    // when `solana config get` times out first: either way no allow, and the floor held.
-    assert!(
-        matches!(label(&run).as_deref(), Some("ask" | "deny")),
-        "{}",
-        run.stdout
-    );
+    // The watchdog's ask: no allow, and the floor held.
+    assert_eq!(label(&run).as_deref(), Some("ask"), "{}", run.stdout);
     assert!(elapsed >= Duration::from_millis(1500), "took {elapsed:?}");
     assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
 }
@@ -1044,9 +1020,9 @@ fn e2e_deadline_env_has_a_floor() {
 #[cfg(unix)] // the `solana` stub is a #!/bin/sh script, which Windows cannot exec
 #[test]
 fn e2e_deadline_does_not_turn_a_deny_into_an_ask() {
-    // A mainnet `--final` deploy is denied without touching the slow CLI; the shortest
-    // deadline the env can set does not get in its way.
-    let bin = stub_solana("sleep 30");
+    // A mainnet `--final` deploy is denied at once; the shortest deadline the env can set does
+    // not get in its way.
+    let bin = stub_solana(MAINNET_STUB);
     let project = TempDir::new("deadline-deny");
     let run = run_hook(
         "gate-bash",
@@ -1058,15 +1034,14 @@ fn e2e_deadline_does_not_turn_a_deny_into_an_ask() {
     assert_eq!(label(&run).as_deref(), Some("deny"), "{}", run.stdout);
 }
 
-// The `solana` stub is a #!/bin/sh script, which Windows cannot exec. `test-hooks` only: the
-// probe has to outlast the deadline, and its 2 s bound equals the deadline floor, so in a
-// default build whichever timer fires first decides the answer.
+// `test-hooks` only: the gate's read of the CLI config is made slow with
+// `SAFE_AI_SKILL_TEST_CLI_CONFIG_SLEEP_MS`.
 #[cfg(all(unix, feature = "test-hooks"))]
 #[test]
 fn e2e_permission_request_answers_by_the_deadline() {
-    // `gate-permission` runs the same slow CLI probe; past its deadline it answers the
+    // `gate-permission` reads the same CLI config; past its deadline it answers the
     // `PermissionRequest` itself: a deny where nobody would see the prompt, else the prompt.
-    let bin = stub_solana("sleep 30");
+    let bin = stub_solana(MAINNET_STUB);
     let project = TempDir::new("deadline-permission");
     for (mode, headless, want) in [
         ("dontAsk", false, Some("deny")),
@@ -1090,8 +1065,7 @@ fn e2e_permission_request_answers_by_the_deadline() {
             .home(home.path())
             .env("PATH", &format!("{}:/usr/bin:/bin", bin.path().display()))
             .env("SAFE_AI_SKILL_DEADLINE_MS", "200")
-            // Past the 2 s deadline floor, so the deadline answers, not the probe's timeout.
-            .env("SAFE_AI_SKILL_TEST_SOLANA_TIMEOUT_MS", "10000")
+            .env("SAFE_AI_SKILL_TEST_CLI_CONFIG_SLEEP_MS", "30000")
             .headless(headless)
             .stdin(payload)
             .run();

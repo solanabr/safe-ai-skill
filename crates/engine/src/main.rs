@@ -1136,7 +1136,8 @@ fn cmd_gate_bash() -> ExitCode {
     }
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
-    let effective = load_read_policy(&input, &cwd, &dir);
+    let mut effective = load_read_policy(&input, &cwd, &dir);
+    effective.runtime.outside = input.tool_input.as_ref().is_some_and(line::asks);
     // A Solana command while the Solana rules are off: the next session says how to turn them on.
     if !effective.solana() && solana::runs_family(command) {
         solana::note_use(&dir, &tier::session_root(&cwd));

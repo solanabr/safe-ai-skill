@@ -334,6 +334,10 @@ pub(super) fn definite(parsed: &Parsed, text: &str) -> Option<String> {
     let mut rest = text;
     while let Some(at) = rest.find(['$', '`']) {
         let (name, after) = variable_at(&rest[at..]);
+        // An array element, a trap, arithmetic: a value the line does not spell out.
+        if crate::context::sets_unfollowed(name?, parsed) {
+            return None;
+        }
         let chain: Vec<&Variable> = recent(parsed, name?).collect();
         // A `~` in it was the home when the line gave it (`for d in ~`), which a quoted word does not
         // expand.
