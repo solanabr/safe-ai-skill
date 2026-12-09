@@ -557,6 +557,12 @@ fn judge(request: &Request, policy: &Policy, tier: Tier, budget: &mut usize) -> 
         .iter()
         .filter(|d| !is_dev_host(&d.host))
         .collect();
+    if let Some(host) = wallet_key_to_service(request, outside.is_empty()) {
+        return Some(Verdict::Deny(format!(
+            "This request sends secret-shaped data (a key, token or keypair) to `{host}`; \
+             remove the secret from the URL or body."
+        )));
+    }
     let Some(first) = outside.first() else {
         return held.or(tunnel);
     };
@@ -1490,6 +1496,29 @@ fn holds_wallet_key(text: &str) -> bool {
         && (phrase(text)
             || (text.contains('+') && phrase(&text.replace('+', " ")))
             || redact::has_base58_keypair(text))
+}
+
+/// The developer service that `request` sends the key of a wallet to ([`holds_wallet_key`]): in its URL, or in
+/// its body or headers when only such services get them (`only_services`). No service takes one, and anyone can
+/// have a subdomain at a Solana RPC provider. This machine is none: nothing sent to it leaves.
+fn wallet_key_to_service(request: &Request, only_services: bool) -> Option<String> {
+    let bounded = |text: &str| {
+        let mut end = text.len().min(MAX_DECODE_BYTES);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        percent_decode(&text[..end])
+    };
+    let mut served = request
+        .dests
+        .iter()
+        .filter(|d| is_dev_host(&d.host) && !envread::is_this_machine(&d.host));
+    let first = served.clone().next()?;
+    if let Some(dest) = served.find(|d| holds_wallet_key(&bounded(&d.rest))) {
+        return Some(dest.host.clone());
+    }
+    let sent = holds_wallet_key(&bounded(&request.body)) || holds_wallet_key(&request.headers);
+    (only_services && sent).then(|| first.host.clone())
 }
 
 /// What `text` carries, decoding base64 and hex runs up to [`MAX_DECODE_DEPTH`] levels while
