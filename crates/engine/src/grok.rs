@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value};
 
+use crate::gate::Verdict;
+use crate::policy::tier::Tier;
+
 /// The variable Grok sets on every hook process (`pre_tool_use`, `session_start`, …).
 pub const HOOK_EVENT_ENV: &str = "GROK_HOOK_EVENT";
 
@@ -343,6 +346,34 @@ fn read_small(path: &Path) -> Option<String> {
         return None;
     }
     std::fs::read_to_string(path).ok()
+}
+
+/// The verdict at `tier` on a file write whose path is whole but whose text Grok cut to fit its
+/// hook limit: where what the file says decides a verdict (settings, hooks, git hooks and config,
+/// safe-ai-skill's project policy, env files, shell startup files, Grok's own files) an ask, a
+/// deny at High; elsewhere no opinion, an ask at High. The path rules judge the write as usual.
+pub fn cut_text_verdict(path: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let absolute = match (path.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => cwd.join(path),
+    };
+    let env = crate::gates::secretpath::classify(&absolute.to_string_lossy())
+        == crate::gates::secretpath::Class::Env;
+    let matters = env
+        || crate::gates::tamper::content_guarded(path, cwd)
+        || crate::gates::grokfiles::is_grok_file(path, cwd);
+    let ask = || {
+        format!(
+            "safe-ai-skill: Grok cut the text of this write to `{path}` to fit its 128 KiB hook \
+             limit (toolInputTruncated), so it was not all checked; review it manually."
+        )
+    };
+    match (matters, tier) {
+        (true, Tier::High) => Some(Verdict::Deny(format!("{} Denied at tier high.", ask()))),
+        (true, _) | (false, Tier::High) => Some(Verdict::Ask(ask())),
+        (false, _) => None,
+    }
 }
 
 /// What Grok takes as a PostToolUse `updatedToolOutput` for `tool`: a string as it is (the text

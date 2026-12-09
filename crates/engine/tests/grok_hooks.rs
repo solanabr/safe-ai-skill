@@ -349,49 +349,148 @@ fn cut(w: &World, shape: Shape, tool: &str, input: Value, truncated: bool) -> St
     v.to_string()
 }
 
+/// What Grok puts at the end of a string it cut to fit its 128 KiB hook limit.
+const CUT: &str = "~a1b2c3 [truncated]";
+
+/// The label `gate` gives a Grok call of `tool` whose input Grok cut, at `tier` (Medium and High
+/// need `test-hooks`, so they are skipped without it).
+fn cut_label(
+    w: &World,
+    tier: common::Tier,
+    gate: &str,
+    tool: &str,
+    input: Value,
+) -> Option<String> {
+    if tier != common::Tier::Relaxed && !common::TEST_HOOKS {
+        return None;
+    }
+    let mut inv = Invocation::new(&[gate])
+        .plugin_data(w.data.path())
+        .home(w.home.path())
+        .cwd(w.proj.path())
+        .stdin(cut(w, Shape::GrokCamel, tool, input, true));
+    if tier != common::Tier::Relaxed {
+        inv = inv.tier(tier);
+    }
+    Some(decision_label(&inv.run()))
+}
+
+const TIERS: [common::Tier; 3] = [
+    common::Tier::Relaxed,
+    common::Tier::Medium,
+    common::Tier::High,
+];
+
 #[test]
-fn a_grok_call_whose_input_grok_cut_is_denied() {
-    let w = World::new("grok-cut");
-    let long = format!("echo {} [truncated]", "a".repeat(64));
-    for shape in GROK {
-        for (gate, tool, input) in [
+fn a_grok_write_whose_content_grok_cut_is_judged_by_its_path() {
+    let w = World::new("grok-cut-write");
+    let long = format!("{}{CUT}", "x".repeat(64));
+    // An ordinary file: no opinion at Relaxed and Medium, an ask at High.
+    for (tier, want) in TIERS.into_iter().zip(["", "", "ask"]) {
+        for (tool, input) in [
+            ("write", json!({ "file_path": "notes.md", "content": long })),
             (
-                "gate-bash",
-                "run_terminal_command",
-                json!({ "command": long }),
-            ),
-            (
-                "gate-bash-secrets",
-                "run_terminal_command",
-                json!({ "command": long }),
-            ),
-            (
-                "gate-read",
-                "read_file",
-                json!({ "target_file": "README.md" }),
-            ),
-            (
-                "gate-tamper",
-                "write",
-                json!({ "file_path": "notes.md", "content": long }),
-            ),
-            ("gate-mcp", "helius__getBalance", json!({ "q": long })),
-            (
-                "gate-webfetch",
-                "web_fetch",
-                json!({ "url": "https://docs.rs/x" }),
+                "search_replace",
+                json!({ "file_path": "notes.md", "old_string": "a", "new_string": long }),
             ),
         ] {
-            let run = w.run(&[gate], cut(&w, shape, tool, input.clone(), true));
-            assert_eq!(decision_label(&run), "deny", "{shape:?} {gate} {tool}");
-            assert!(
-                reason(&run).contains("toolInputTruncated"),
-                "{}",
-                run.stdout
-            );
-            let whole = w.run(&[gate], cut(&w, shape, tool, input, false));
-            assert_ne!(decision_label(&whole), "deny", "{shape:?} {gate} {tool}");
+            let label = cut_label(&w, tier, "gate-tamper", tool, input);
+            assert!(label.is_none_or(|l| l == want), "{tier:?} {tool}");
         }
+    }
+    // A file whose content rules matter (a project env file): asked about, denied at High.
+    let env = json!({ "file_path": ".env.local", "content": long });
+    for (tier, want) in TIERS.into_iter().zip(["ask", "deny", "deny"]) {
+        let label = cut_label(&w, tier, "gate-tamper", "write", env.clone());
+        assert!(label.is_none_or(|l| l == want), "{tier:?}");
+    }
+    // The path rules still decide: safe-ai-skill's state is denied whatever was cut.
+    let state = w.data.join("tier.json").to_string_lossy().into_owned();
+    let input = json!({ "file_path": state, "content": long });
+    for tier in TIERS {
+        let label = cut_label(&w, tier, "gate-tamper", "write", input.clone());
+        assert!(label.is_none_or(|l| l == "deny"), "{tier:?}");
+    }
+}
+
+#[test]
+fn a_grok_call_whose_command_path_or_arguments_grok_cut_is_asked_about() {
+    let w = World::new("grok-cut-call");
+    let long = format!("echo {}{CUT}", "a".repeat(64));
+    for (gate, tool, input) in [
+        (
+            "gate-bash",
+            "run_terminal_command",
+            json!({ "command": long }),
+        ),
+        (
+            "gate-bash-secrets",
+            "run_terminal_command",
+            json!({ "command": long }),
+        ),
+        ("gate-mcp", "helius__getBalance", json!({ "q": long })),
+        (
+            "gate-read",
+            "read_file",
+            json!({ "target_file": format!("docs/{CUT}") }),
+        ),
+        (
+            "gate-tamper",
+            "write",
+            json!({ "file_path": format!("docs/{CUT}"), "content": "x" }),
+        ),
+        (
+            "gate-webfetch",
+            "web_fetch",
+            json!({ "url": format!("https://docs.rs/{CUT}") }),
+        ),
+    ] {
+        for (tier, want) in TIERS.into_iter().zip(["ask", "ask", "deny"]) {
+            let label = cut_label(&w, tier, gate, tool, input.clone());
+            assert!(label.is_none_or(|l| l == want), "{tier:?} {gate} {tool}");
+        }
+        let whole = w.run(&[gate], cut(&w, Shape::GrokCamel, tool, input, false));
+        assert_ne!(decision_label(&whole), "deny", "{gate} {tool}");
+    }
+}
+
+#[test]
+fn a_grok_call_cut_only_where_no_gate_reads_is_judged_as_usual() {
+    let w = World::new("grok-cut-elsewhere");
+    let input = json!({ "command": "ls -la", "description": format!("list{CUT}") });
+    for tier in TIERS {
+        let label = cut_label(&w, tier, "gate-bash", "run_terminal_command", input.clone());
+        assert!(label.is_none_or(|l| l.is_empty()), "{tier:?}");
+    }
+}
+
+#[test]
+fn at_off_a_call_grok_cut_gets_no_opinion() {
+    if !common::TEST_HOOKS {
+        return;
+    }
+    let w = World::new("grok-cut-off");
+    let long = format!("echo {}{CUT}", "a".repeat(64));
+    for (gate, tool, input) in [
+        (
+            "gate-bash-secrets",
+            "run_terminal_command",
+            json!({ "command": long }),
+        ),
+        (
+            "gate-tamper",
+            "write",
+            json!({ "file_path": "notes.md", "content": long }),
+        ),
+    ] {
+        let run = Invocation::new(&[gate])
+            .plugin_data(w.data.path())
+            .home(w.home.path())
+            .cwd(w.proj.path())
+            .stdin(cut(&w, Shape::GrokCamel, tool, input, true))
+            .tier(common::Tier::Off)
+            .run();
+        assert_eq!(decision_label(&run), "", "{gate}");
     }
 }
 

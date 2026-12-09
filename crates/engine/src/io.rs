@@ -150,8 +150,26 @@ impl HookInput {
         if let Some(key) = self.ambiguous {
             return Some(Uninspectable::Ambiguous(key));
         }
-        (self.tool_input_truncated == Some(true)).then_some(Uninspectable::Truncated)
+        // Grok cut a string: the gate cannot inspect the call when it reads that string, or when
+        // it reads the whole input (an MCP call, a search).
+        let cut = |k: &&str| args.get(*k).and_then(Value::as_str).is_some_and(is_cut);
+        let reads_cut = keys.is_empty() || keys.iter().any(cut);
+        (self.is_cut() && reads_cut).then_some(Uninspectable::Truncated)
     }
+
+    /// Whether Grok cut a string of this call's input to fit its hook limit
+    /// (`toolInputTruncated`).
+    pub fn is_cut(&self) -> bool {
+        self.tool_input_truncated == Some(true)
+    }
+}
+
+/// How a string Grok cut to fit its hook limit ends: a short tag of its whole value, then this.
+pub const CUT_MARK: &str = "[truncated]";
+
+/// Whether `text` ends as a string Grok cut does ([`CUT_MARK`]).
+pub fn is_cut(text: &str) -> bool {
+    text.trim_end().ends_with(CUT_MARK)
 }
 
 /// Why a gate cannot inspect a call that parsed ([`HookInput::uninspectable`]).
@@ -161,7 +179,9 @@ pub enum Uninspectable {
     Shape,
     /// Two spellings of a Grok input key name different values.
     Ambiguous(&'static str),
-    /// Grok cut a string of the input to fit its hook limit (`toolInputTruncated`).
+    /// Grok cut a string the gate reads to fit its hook limit (`toolInputTruncated`), or the gate
+    /// reads the whole input. A cut elsewhere (a Write's text, a command's description) is not
+    /// this: the gate judges the call, and `gate-tamper` judges a cut text by its path.
     Truncated,
     /// Under Grok, a tool matched to the gate that safe-ai-skill does not know.
     UnknownTool(String),
@@ -708,8 +728,15 @@ mod tests {
     fn a_grok_call_cut_short_named_twice_or_unknown_is_uninspectable() {
         let check = |raw: &str| HookInput::parse(raw).uninspectable(READS);
         let cut = r#"{"hookEventName":"pre_tool_use","toolName":"read_file",
-                      "toolInput":{"target_file":"/a"},"toolInputTruncated":true}"#;
+                      "toolInput":{"target_file":"/a~x [truncated]"},"toolInputTruncated":true}"#;
         assert_eq!(check(cut), Some(Uninspectable::Truncated));
+        let elsewhere = r#"{"hookEventName":"pre_tool_use","toolName":"read_file",
+                      "toolInput":{"target_file":"/a"},"toolInputTruncated":true}"#;
+        assert_eq!(check(elsewhere), None);
+        assert!(HookInput::parse(elsewhere).is_cut());
+        let grep = r#"{"hookEventName":"pre_tool_use","toolName":"grep",
+                      "toolInput":{"pattern":"x"},"toolInputTruncated":true}"#;
+        assert_eq!(check(grep), Some(Uninspectable::Truncated));
         let whole = r#"{"hookEventName":"pre_tool_use","toolName":"read_file",
                         "toolInput":{"target_file":"/a"},"toolInputTruncated":false}"#;
         assert_eq!(check(whole), None);

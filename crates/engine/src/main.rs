@@ -619,13 +619,10 @@ fn ask_unreadable(why: Unreadable, input: &HookInput, raw: &[u8]) -> ExitCode {
         Unreadable::Oversized => OVERSIZED_REASON,
         Unreadable::Empty | Unreadable::Malformed => MALFORMED_REASON,
     };
-    refuse_unread(
-        Decision::Ask {
-            reason: reason.to_string(),
-        },
-        input,
-        raw,
-    )
+    let ask = Decision::Ask {
+        reason: reason.to_string(),
+    };
+    refuse_unread(|_| ask, input, raw)
 }
 
 /// What each PreToolUse gate reads of a call ([`HookInput::uninspectable`]).
@@ -666,25 +663,33 @@ fn refuse_uninspectable(
              was not inspected; review this call manually."
         ),
         io::Uninspectable::Truncated => {
-            let deny = Decision::Deny {
-                reason: TRUNCATED_REASON.to_string(),
+            let cut = |tier| match tier {
+                Tier::High => Decision::Deny {
+                    reason: format!("{TRUNCATED_REASON} Denied at tier high."),
+                },
+                _ => Decision::Ask {
+                    reason: TRUNCATED_REASON.to_string(),
+                },
             };
-            return Some(refuse_unread(deny, input, raw));
+            return Some(refuse_unread(cut, input, raw));
         }
     };
-    Some(refuse_unread(Decision::Ask { reason }, input, raw))
+    Some(refuse_unread(|_| Decision::Ask { reason }, input, raw))
 }
 
-/// Reason for the `deny` on a Grok call whose input Grok cut to fit its hook limit.
-const TRUNCATED_REASON: &str = "safe-ai-skill: Grok cut this call's input to fit its hook limit \
-     (toolInputTruncated), so its end was not inspected; split the work into smaller calls.";
+/// Reason for the answer to a Grok call whose command, path or arguments Grok cut to fit its
+/// hook limit.
+const TRUNCATED_REASON: &str = "safe-ai-skill: Grok cut what this call gives the gate to fit its \
+     128 KiB hook limit (toolInputTruncated), so its end was not inspected; review it manually, or \
+     split the work into smaller calls.";
 
-/// Emit `decision` for a call the gate could not inspect, under the hard-guard
-/// [`GateMeta::unreadable`], audited as `unreadable`.
-fn refuse_unread(decision: Decision, input: &HookInput, raw: &[u8]) -> ExitCode {
+/// Emit the decision `make` gives at the tier in force for a call the gate could not inspect,
+/// under the hard-guard [`GateMeta::unreadable`], audited as `unreadable`.
+fn refuse_unread(make: impl FnOnce(Tier) -> Decision, input: &HookInput, raw: &[u8]) -> ExitCode {
     let cwd = cwd_of(input);
     let dir = state_dir(&cwd);
     let effective = load_effective_policy(&cwd, &dir);
+    let decision = make(effective.tier());
     let decision = relax::apply(decision, &GateMeta::unreadable(), &effective, &dir);
     let decision = headless::apply(decision, effective.runtime.headless);
     record_decision(&decision);
@@ -1772,6 +1777,21 @@ fn grok_file_decision(input: &HookInput, decision: Decision, cwd: &Path, tier: T
     join_tier(verdict, decision, GateMeta::new(Scope::Other, true)).0
 }
 
+/// `decision` joined with the verdict on a file write whose path is whole but whose text Grok cut
+/// to fit its hook limit ([`safe_ai_skill::grok::cut_text_verdict`]).
+fn cut_text_decision(input: &HookInput, decision: Decision, cwd: &Path, tier: Tier) -> Decision {
+    let path = input.tool_input.as_ref().and_then(|t| {
+        ["file_path", "notebook_path"]
+            .iter()
+            .find_map(|k| t.get(*k).and_then(|p| p.as_str()))
+    });
+    let Some(path) = path.filter(|_| input.is_cut()) else {
+        return decision;
+    };
+    let verdict = safe_ai_skill::grok::cut_text_verdict(path, cwd, tier);
+    join_tier(verdict, decision, GateMeta::new(Scope::Other, true)).0
+}
+
 /// The strictest verdict over the files an `apply_patch` patch touches: the tamper check (one
 /// resolution for all paths), the wallet and env-write tier gates per path, and under Codex the
 /// [`adapt::patch_target_reason`] targets. Over [`adapt::MAX_PATCH_PATHS`] files is a deny.
@@ -1983,6 +2003,7 @@ fn cmd_gate_tamper() -> ExitCode {
         file_write_decision(tool_input, &cwd, &effective, &protected)
     };
     let decision = grok_file_decision(&input, decision, &cwd, effective.tier());
+    let decision = cut_text_decision(&input, decision, &cwd, effective.tier());
     // A tamper verdict is final: no grant or tier relaxes it, so it skips `relax::apply`.
     let decision = headless::apply(decision, effective.runtime.headless);
     record_decision(&decision);

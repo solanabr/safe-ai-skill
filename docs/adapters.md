@@ -602,12 +602,19 @@ Code's shape, so every gate sees the input it sees from Claude Code:
 | An MCP tool, `server__tool` | `mcp__server__tool` |
 | SessionStart source `new`, `load` | `startup`, `resume` |
 
-**Calls it cannot read.** Grok cuts a tool input string that does not fit its 128 KiB hook
-limit and sets `toolInputTruncated`; the end of such a call was never seen, so every gate
-denies it, from Relaxed up. Split the work into smaller calls. A call that gives a key twice
-with different values (`target_file` and `file_path`), or a tool that Grok matched to one of
-safe-ai-skill's gates but that safe-ai-skill does not know, is asked about, as is a call
-without the key the gate reads, under every client ([tiers](tiers.md#behaviour-per-gate)).
+**Calls it cannot read.** Grok cuts a tool input whose JSON passes 128 KiB: each string longer
+than a shared length (the longest that fits, never under 4 KiB) ends in a short tag and
+`[truncated]`, and `toolInputTruncated` is set. A path of 4 KiB or less is never cut. When a gate
+reads a cut string (a shell command, a path, a URL) or the whole input (an MCP call, a search),
+the call is asked about at Relaxed and Medium and denied at High. A Write or Edit whose path is
+whole and whose text was cut is judged by its path as usual; on top, where what the file says
+decides (Claude Code's settings and hooks, git hooks and config, safe-ai-skill's project policy,
+env files, shell startup files, Grok's own files) it is asked about, denied at High, and
+elsewhere it gets no opinion at Relaxed and Medium and an ask at High. A cut in a string no gate
+reads, such as a command's description, changes nothing. At Off nothing is said. A call that
+gives a key twice with different values (`target_file` and `file_path`), or a tool that Grok
+matched to one of safe-ai-skill's gates but that safe-ai-skill does not know, is asked about, as
+is a call without the key the gate reads, under every client ([tiers](tiers.md#behaviour-per-gate)).
 
 ## What Grok does with the answers
 

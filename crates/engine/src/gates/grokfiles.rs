@@ -235,6 +235,12 @@ fn written_text(input: &Value) -> String {
     text
 }
 
+/// Whether `raw` (a file tool's path, in `cwd`) is one of Grok's files ([`classify`]).
+pub fn is_grok_file(raw: &str, cwd: &Path) -> bool {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    classify(&absolute(raw, cwd, home.as_deref()), &GrokHomes::from_env()).is_some()
+}
+
 /// The verdict at `tier` on a Write, Edit, MultiEdit or NotebookEdit of one of Grok's files.
 pub fn decide_file(tool_input: Option<&Value>, cwd: &Path, tier: Tier) -> Option<Verdict> {
     let input = tool_input?;
