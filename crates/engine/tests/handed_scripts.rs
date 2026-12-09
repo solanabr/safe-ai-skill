@@ -664,3 +664,36 @@ fn a_script_the_line_writes_and_then_runs_is_judged_as_its_commands() {
         ],
     );
 }
+
+#[test]
+fn a_script_for_a_virtual_machine_counts_as_one_for_another_host() {
+    expect(
+        "machine",
+        "ask",
+        &[
+            "multipass exec vm -- bash -c 'solana transfer TO 5 -um'",
+            "multipass exec vm -- solana transfer TO 5",
+            "multipass exec -d /home/ubuntu vm -- sh -c 'solana transfer TO 5'",
+            "limactl shell vm bash -c 'solana transfer TO 5 -um'",
+            "limactl shell --workdir /tmp vm solana transfer TO 5",
+            "limactl shell vm <<'EOF'\nsolana transfer TO 5\nEOF",
+            "lima solana transfer TO 5",
+            "echo 'solana transfer TO 5' | lima",
+        ],
+    );
+    expect(
+        "machine-silent",
+        "",
+        &[
+            // What a virtual machine does with its own files is not this machine's.
+            "multipass exec vm -- bash -c \"echo x >> ~/.ssh/authorized_keys\"",
+            "limactl shell vm bash -c \"echo x >> ~/.ssh/authorized_keys\"",
+            "lima bash -c \"echo x >> ~/.ssh/authorized_keys\"",
+            "multipass exec vm -- bash -c 'rm -rf ~/Documents'",
+            "multipass exec vm -- solana transfer TO 1 -ud",
+            "lima uname -a",
+            "multipass list",
+            "limactl start default",
+        ],
+    );
+}

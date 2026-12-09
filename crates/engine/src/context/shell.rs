@@ -4446,6 +4446,21 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                 reads = Reads::Elsewhere(elsewhere::Place::Host);
             }
         }
+        // A command for a virtual machine of this one runs there, as on another host.
+        "multipass" | "limactl" | "lima" => {
+            if let Some((at, given)) = elsewhere::machine_command(&words) {
+                if given {
+                    let line = elsewhere::requoted(words.get(at..).unwrap_or_default());
+                    for code in variables::scripts(out, &line, &subs) {
+                        if elsewhere::runs(out, elsewhere::Place::Host, &code.text, depth) {
+                            reads = Reads::Elsewhere(elsewhere::Place::Host);
+                        }
+                    }
+                } else {
+                    reads = Reads::Elsewhere(elsewhere::Place::Host);
+                }
+            }
+        }
         // What they read from standard input is a script they run later.
         "at" | "batch"
             if args

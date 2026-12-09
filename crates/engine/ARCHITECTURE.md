@@ -508,7 +508,8 @@ package, the target that runs counts when it names mainnet. An edit in place by 
 Behind a launcher (`find -exec`, `parallel`, `entr`, `script`) a shell, a solana-family command and a
 quoted line count. Behind a program no list names, a shell counts, and a solana-family command that names
 mainnet or is complete (`--` before it, an amount, an address, a file). In a container only one that names
-mainnet counts, and on another machine one that names no test cluster.
+mainnet counts, and on another machine or in a virtual machine of this one (`multipass exec`, `limactl
+shell`, `lima`: `elsewhere::MACHINES`) one that names no test cluster.
 
 ### `gate`
 ```rust
