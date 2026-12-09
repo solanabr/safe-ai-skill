@@ -203,7 +203,7 @@ The wallet guard protects the configured default wallet against recognized files
 
 ### The Solana switch
 
-The Solana rules are off by default. They are the on-chain gates (mainnet asks and denies, `network.mainnet`, spend caps, grants, the allow of a transfer within the caps on a test cluster), the reading of the `solana`, `spl-token` and `anchor` CLIs and their cluster, the grants for MCP value moves and the Solana token-authority names there (section 6), the mainnet Node script check (section 11) and the Solana exceptions of the sandbox block (section 20). With the switch off, no hook runs `solana config get`.
+The Solana rules are off by default. They are the on-chain gates (mainnet asks and denies, `network.mainnet`, spend caps, grants, the allow of a transfer within the caps on a test cluster), the reading of the `solana`, `spl-token` and `anchor` CLIs and their cluster, the grants for MCP value moves and the Solana token-authority names there (section 6), the mainnet script check (section 11) and the Solana exceptions of the sandbox block (section 20). With the switch off, no hook runs `solana config get`.
 
 Any one of these turns it on, and nothing turns it off once one does:
 
@@ -386,7 +386,7 @@ The engine recognizes visible download-and-execute flows, including a downloaded
 
 It also checks one-shot package runners: `npx`, `npm exec`, `pnpm dlx`, `pnpx`, `yarn dlx`, `bunx`, `uvx`, `uv tool run` and `pipx run`. At Relaxed only a package from a repository, a URL or an alias asks; from Medium, so does one from another registry or one that the project's manifests and lockfiles do not declare. Shipped package, organization, installer-host and official-installer exceptions reduce prompts for selected developer tooling.
 
-Additional cases include non-allowlisted Git-backed Cargo installation and, with the Solana switch on, Node-family scripts invoked with visible mainnet context. At High, undeclared registry Cargo installs, versioned Go install/run targets and `uv run --with` dependencies receive additional restrictions. Most of these findings ask below High and deny at High/headless, but `CONFIRM_MAINNET=1` lets a mainnet script through in a headless run below High, and named shell installer forms also pass through the separate install-script policy. It is not accurate to say every download-and-run form has one identical tier rule. [Fetch-and-execute gate][fetchexec] · [Tier details][tiers]
+Additional cases include non-allowlisted Git-backed Cargo installation and, with the Solana switch on, scripts invoked with visible mainnet context: Node-family and Python scripts, `uv run` and `cargo run`, with mainnet in their own RPC or cluster options, in a variable the line gives them, in `ANCHOR_PROVIDER_URL` or in `Anchor.toml`. At High, undeclared registry Cargo installs, versioned Go install/run targets and `uv run --with` dependencies receive additional restrictions. Most of these findings ask below High and deny at High/headless, but `CONFIRM_MAINNET=1` lets a mainnet script through in a headless run below High, and named shell installer forms also pass through the separate install-script policy. It is not accurate to say every download-and-run form has one identical tier rule. [Fetch-and-execute gate][fetchexec] · [Tier details][tiers]
 
 ### Encoded and nested executable text
 
