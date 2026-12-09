@@ -46,6 +46,31 @@ pub fn toolchain_solana_version(cwd: &Path) -> Option<Option<String>> {
     Some(strings.and_then(version))
 }
 
+/// The shell commands the nearest `Anchor.toml` has Anchor run, with the folder that holds it: each
+/// `[scripts]` entry as `scripts.<name>`, and each command of `[hooks]` as `hooks.<stage>` (a
+/// snake-case name read as its kebab-case twin). `None` without a file; no commands when it can't
+/// be read, which leaves its provider cluster Unknown ([`network_from_anchor_toml`]).
+pub fn anchor_commands(cwd: &Path) -> Option<(PathBuf, Vec<(String, String)>)> {
+    let path = nearest(cwd)?;
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let strings = read_small_file(&path).and_then(|text| Reader::strings(&text));
+    let commands = strings
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(keys, command)| {
+            let key = match keys.as_slice() {
+                [table, name] if table == "scripts" => format!("scripts.{name}"),
+                [table, stage] | [table, stage, _] if table == "hooks" => {
+                    format!("hooks.{}", stage.replace('_', "-"))
+                }
+                _ => return None,
+            };
+            Some((key, command))
+        })
+        .collect();
+    Some((dir, commands))
+}
+
 fn nearest(cwd: &Path) -> Option<PathBuf> {
     let listed = |entries: std::fs::ReadDir| {
         let mut names = entries.filter_map(|entry| Some(entry.ok()?.file_name()));
@@ -319,6 +344,37 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn the_commands_anchor_runs_are_read_with_their_keys() {
+        let dir = temp_dir("commands");
+        fs::write(
+            dir.join("Anchor.toml"),
+            "hooks = { pre_test = \"a\" }\n[scripts]\ntest = \"yarn t\"\nsend = 'x'\n\
+             [hooks]\npost-build = [\"b\", \"c\"]\n[provider]\ncluster = \"localnet\"\n\
+             scripts = \"no\"\n[x.hooks]\npre-build = \"no\"\n",
+        )
+        .unwrap();
+        let (at, commands) = anchor_commands(&dir.join("programs/p")).unwrap();
+        assert_eq!(at, dir);
+        let want = [
+            ("hooks.pre-test", "a"),
+            ("scripts.test", "yarn t"),
+            ("scripts.send", "x"),
+            ("hooks.post-build", "b"),
+            ("hooks.post-build", "c"),
+        ];
+        let got: Vec<(&str, &str)> = commands
+            .iter()
+            .map(|(k, c)| (k.as_str(), c.as_str()))
+            .collect();
+        assert_eq!(got, want);
+        // A file that is no TOML has none; no file is no answer.
+        fs::write(dir.join("Anchor.toml"), "[scripts\ntest = \"x\"\n").unwrap();
+        assert_eq!(anchor_commands(&dir), Some((dir.clone(), Vec::new())));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(anchor_commands(&temp_dir("no-commands")).is_none());
     }
 
     #[test]

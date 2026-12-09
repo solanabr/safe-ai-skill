@@ -55,6 +55,8 @@ use crate::spend::{self, SolMove, SpendLedger};
 
 mod runs;
 
+pub(crate) use runs::{anchor_commands, AnchorCommand};
+
 /// Classify a bash command and decide.
 ///
 /// Returns the natural decision (before relaxation) and a [`GateMeta`] describing the

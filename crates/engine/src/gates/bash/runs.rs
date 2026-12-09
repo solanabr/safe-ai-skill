@@ -1,13 +1,18 @@
-//! Solana programs outside the `solana`/`spl-token`/`anchor` family whose cluster a file names:
-//! `surfpool run` executes a txtx runbook on the network of the `txtx.yml` environment `--env`
-//! picks ([Surfpool CLI](https://solana.com/docs/tools/surfpool/toolchain/cli)), signing with
-//! the keypair the runbook names.
+//! What Solana tools run that the command line doesn't show, read from the files that say it:
+//!
+//! - `surfpool run` executes a txtx runbook on the network of the `txtx.yml` environment `--env`
+//!   picks ([Surfpool CLI](https://solana.com/docs/tools/surfpool/toolchain/cli)), signing with
+//!   the keypair the runbook names.
+//! - `anchor test`, `run`, `build`, `deploy` and `upgrade` run shell commands of `Anchor.toml`:
+//!   the `[scripts]` entry `test` or `run` names, and the `[hooks]` of the stages they go through
+//!   ([`anchor_commands`]). The Bash gates judge each as a line of its own.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::context::shell::{Parsed, SimpleCommand, Word};
-use crate::context::{self, Context, Network};
+use crate::context::{self, Argv, Context, Network};
 use crate::gate::{GateMeta, Scope};
 use crate::io::Decision;
 use crate::policy::tier::Tier;
@@ -205,6 +210,115 @@ pub(super) fn surfpool(
     Some((super::mainnet_policy(decision, network, policy), meta))
 }
 
+/// Most `Anchor.toml` commands followed for one line; more is too much to check.
+const MAX_ANCHOR_COMMANDS: usize = 64;
+
+/// The `[hooks]` stages each anchor command goes through. `anchor test` builds and deploys first;
+/// `upgrade` is a deploy.
+const BUILD: &[&str] = &["pre-build", "post-build"];
+const DEPLOY: &[&str] = &["pre-deploy", "post-deploy"];
+const ALL_STAGES: &[&str] = &[
+    "pre-build",
+    "post-build",
+    "pre-deploy",
+    "post-deploy",
+    "pre-test",
+    "post-test",
+];
+
+/// A shell command `Anchor.toml` has anchor run for a command of the line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AnchorCommand {
+    /// The folder of the `Anchor.toml`, where it runs.
+    pub(crate) dir: PathBuf,
+    /// The command.
+    pub(crate) text: String,
+    /// What runs it: `` `anchor test` runs `scripts.test` of …/Anchor.toml ``.
+    pub(crate) source: String,
+}
+
+/// The `Anchor.toml` commands the `anchor` commands of `line`, run in `cwd`, have anchor run, and in
+/// turn those of the `anchor` commands among them. `None` past [`MAX_ANCHOR_COMMANDS`]. A directory
+/// the line moves to without spelling it out is not followed: there, the cluster an `anchor`
+/// command names none of is Unknown, and the gate asks about a test, run or deploy.
+pub(crate) fn anchor_commands(line: &str, cwd: &Path) -> Option<Vec<AnchorCommand>> {
+    let mut found: Vec<AnchorCommand> = Vec::new();
+    let mut seen: HashSet<(PathBuf, String, String)> = HashSet::new();
+    let mut level = vec![(cwd.to_path_buf(), line.to_string())];
+    while !level.is_empty() {
+        let mut next = Vec::new();
+        for (dir, text) in &level {
+            for (toml_dir, key, command, runner) in run_by(text, dir) {
+                if !seen.insert((toml_dir.clone(), key.clone(), command.clone())) {
+                    continue;
+                }
+                if found.len() >= MAX_ANCHOR_COMMANDS {
+                    return None;
+                }
+                found.push(AnchorCommand {
+                    dir: toml_dir.clone(),
+                    text: command.clone(),
+                    source: format!(
+                        "`{runner}` runs `{key}` of {}",
+                        toml_dir.join("Anchor.toml").display()
+                    ),
+                });
+                next.push((toml_dir, command));
+            }
+        }
+        level = next;
+    }
+    Some(found)
+}
+
+/// The `Anchor.toml` commands each `anchor` command of `text` runs from `cwd`: the folder of the file,
+/// the key, the command, and the anchor command as the line has it.
+fn run_by(text: &str, cwd: &Path) -> Vec<(PathBuf, String, String, String)> {
+    let parsed = context::parse_line(text, text);
+    let mut out = Vec::new();
+    for cmd in parsed.commands.iter().filter(|c| c.program() == "anchor") {
+        let argv = Argv::from_shell(&cmd.words);
+        let words = |from: usize| argv.uncertain_from.is_some_and(|at| at <= from);
+        let verb = argv.positionals.first().copied().unwrap_or_default();
+        let unknown = words(0) || verb.contains(['$', '`']);
+        let (stages, script): (&[&str], Option<Option<&str>>) = match verb {
+            _ if unknown => (ALL_STAGES, Some(None)),
+            "build" | "b" => (BUILD, None),
+            "deploy" | "upgrade" => (DEPLOY, None),
+            "test" | "t" => (ALL_STAGES, Some(Some("test"))),
+            "run" | "r" => {
+                let name = argv.positionals.get(1).copied();
+                let named = name.filter(|n| !words(1) && !n.contains(['$', '`']));
+                (&[], Some(named))
+            }
+            _ => continue,
+        };
+        let runs = |key: &str| match key.split_once('.') {
+            Some(("hooks", stage)) => stages.contains(&stage),
+            Some(("scripts", name)) => script.is_some_and(|s| s.is_none_or(|s| s == name)),
+            _ => false,
+        };
+        let Some(dirs) = super::directories(cmd, &parsed, cwd) else {
+            continue;
+        };
+        let runner = format!("anchor {verb}");
+        for dir in dirs.current {
+            let Some((toml_dir, commands)) = context::anchor_commands(&dir) else {
+                continue;
+            };
+            for (key, command) in commands.into_iter().filter(|(key, _)| runs(key)) {
+                out.push((
+                    toml_dir.clone(),
+                    key,
+                    command,
+                    runner.trim_end().to_string(),
+                ));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +404,35 @@ mod tests {
             manifest_network(&dir.join("none.yml"), "d"),
             Network::Unknown
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_anchor_command_runs_the_entries_of_its_stages() {
+        let dir = std::env::temp_dir().join(format!("sas_anchor_runs_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("programs")).unwrap();
+        std::fs::write(
+            dir.join("Anchor.toml"),
+            "[scripts]\ntest = \"t\"\nsend = \"s\"\n[hooks]\npre-build = \"pb\"\n\
+             post-deploy = \"pd\"\npre-test = \"pt\"\n",
+        )
+        .unwrap();
+        let run = |line: &str| -> Vec<String> {
+            let mut texts: Vec<String> = run_by(line, &dir).into_iter().map(|r| r.2).collect();
+            texts.sort();
+            texts
+        };
+        assert_eq!(run("anchor build"), ["pb"]);
+        assert_eq!(run("anchor deploy --provider.cluster devnet"), ["pd"]);
+        assert_eq!(run("anchor upgrade x.so --program-id p"), ["pd"]);
+        assert_eq!(run("anchor test --skip-build"), ["pb", "pd", "pt", "t"]);
+        assert_eq!(run("anchor run send"), ["s"]);
+        assert_eq!(run("anchor run $N"), ["s", "t"]);
+        assert_eq!(run("anchor $V"), ["pb", "pd", "pt", "s", "t"]);
+        assert_eq!(run("cd programs && anchor build"), ["pb"]);
+        assert!(run("anchor keys list").is_empty());
+        assert!(run("anchor run other").is_empty());
+        assert!(run("cd \"$D\" && anchor build").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

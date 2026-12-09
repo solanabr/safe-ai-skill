@@ -1,5 +1,5 @@
 //! Solana work that does more than its own words show: a surfpool runbook signs on the cluster its
-//! manifest names. Verdicts are given for Relaxed, Medium and High: `-` no opinion, `?` ask, `D`
+//! manifest names, and anchor runs the scripts and hooks of `Anchor.toml`. Verdicts are given for Relaxed, Medium and High: `-` no opinion, `?` ask, `D`
 //! deny.
 //!
 //! Commands are only ever fed to the hook as strings; no cluster is contacted.
@@ -172,5 +172,129 @@ fn a_runbook_is_judged_only_with_the_solana_rules_on() {
     assert_eq!(switch_off(&w, command), "", "switch off: {command}");
     if TEST_HOOKS {
         assert_eq!(w.verdict(Tier::Off, command), "", "Off: {command}");
+    }
+}
+
+/// A SOL transfer on mainnet: refused at every tier when typed.
+const TRANSFER: &str =
+    "solana transfer Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS 5 --url mainnet-beta \
+     --allow-unfunded-recipient";
+
+/// A project whose `Anchor.toml` names `cluster` and holds `rest`.
+fn anchor_world(tag: &str, cluster: &str, rest: &str) -> BashWorld {
+    let w = BashWorld::new(tag);
+    write(
+        &w,
+        "Anchor.toml",
+        &format!("[provider]\ncluster = \"{cluster}\"\nwallet = \"k.json\"\n{rest}"),
+    );
+    write(&w, "programs/p/Cargo.toml", "");
+    w
+}
+
+#[test]
+fn the_script_anchor_test_runs_is_judged_as_typed() {
+    assert_eq!(codes(&BashWorld::new("anchor-plain"), TRANSFER), "DDD");
+    let w = anchor_world(
+        "anchor-script",
+        "localnet",
+        &format!("[scripts]\ntest = \"{TRANSFER}\"\n"),
+    );
+    expect_codes(
+        &w,
+        "DDD",
+        &[
+            "anchor test",
+            "anchor t",
+            "anchor test --skip-build --skip-local-validator",
+            "anchor run test",
+            "anchor run $NAME",
+            "cd programs && anchor test",
+            "bash -c 'anchor test'",
+        ],
+    );
+    // A build or deploy runs no script.
+    expect_codes(&w, "---", &["anchor build", "anchor run other"]);
+}
+
+#[test]
+fn the_hooks_of_each_stage_are_judged_as_typed() {
+    let deploy = anchor_world(
+        "anchor-pre-deploy",
+        "devnet",
+        &format!("[hooks]\npre-deploy = \"{TRANSFER}\"\n"),
+    );
+    expect_codes(
+        &deploy,
+        "DDD",
+        &[
+            "anchor deploy",
+            "anchor test",
+            "anchor upgrade target/deploy/p.so --program-id x",
+        ],
+    );
+    expect_codes(&deploy, "---", &["anchor build"]);
+    let build = anchor_world(
+        "anchor-post-build",
+        "localnet",
+        &format!("[hooks]\npost_build = [\"echo built\", \"{TRANSFER}\"]\n"),
+    );
+    expect_codes(&build, "DDD", &["anchor build", "anchor b", "anchor test"]);
+    expect_codes(&build, "---", &["anchor run test"]);
+    expect_codes(&build, "--?", &["anchor deploy"]);
+    let test = anchor_world(
+        "anchor-pre-test",
+        "localnet",
+        &format!("[hooks]\npre_test = \"{TRANSFER}\"\n"),
+    );
+    expect_codes(&test, "DDD", &["anchor test"]);
+    expect_codes(&test, "---", &["anchor build"]);
+    expect_codes(&test, "--?", &["anchor deploy"]);
+}
+
+#[test]
+fn a_script_another_script_runs_is_judged_too() {
+    let w = anchor_world(
+        "anchor-nested",
+        "localnet",
+        &format!("[scripts]\ntest = \"cargo test && anchor run send\"\nsend = \"{TRANSFER}\"\n"),
+    );
+    expect_codes(&w, "DDD", &["anchor test"]);
+}
+
+#[test]
+fn everyday_scripts_and_hooks_keep_no_opinion() {
+    let hooks = "[scripts]\ntest = \"yarn run ts-mocha -p ./tsconfig.json -t 1000000 \
+                 tests/**/*.ts\"\nlint = \"cargo clippy --workspace\"\n[hooks]\npre-build = \
+                 \"cargo fmt --check\"\npost-build = [\"cargo clippy --workspace --all-targets\"]\n\
+                 pre-test = [\"cargo test --workspace --no-run\", \"cargo nextest list\"]\n\
+                 post-test = \"echo done\"\npost-deploy = \"echo deployed\"\n";
+    let local = anchor_world("anchor-everyday", "localnet", hooks);
+    expect_codes(
+        &local,
+        "---",
+        &[
+            "anchor test",
+            "anchor build",
+            "anchor run test",
+            "anchor run lint",
+        ],
+    );
+    // A deploy asks at High, as without hooks; so does a test on devnet, which deploys there.
+    expect_codes(&local, "--?", &["anchor deploy"]);
+    let devnet = anchor_world("anchor-everyday-devnet", "devnet", hooks);
+    expect_codes(&devnet, "--?", &["anchor deploy", "anchor test"]);
+}
+
+#[test]
+fn anchor_toml_is_read_only_with_the_solana_rules_on() {
+    let w = anchor_world(
+        "anchor-off",
+        "localnet",
+        &format!("[scripts]\ntest = \"{TRANSFER}\"\n"),
+    );
+    assert_eq!(switch_off(&w, "anchor test"), "");
+    if TEST_HOOKS {
+        assert_eq!(w.verdict(Tier::Off, "anchor test"), "");
     }
 }

@@ -24,7 +24,8 @@ use crate::datadir::{self, DataDir};
 use crate::statefile::{self, Loaded};
 
 pub use anchor_toml::{
-    anchor_localnet, anchor_toml_file_network, network_from_anchor_toml, toolchain_solana_version,
+    anchor_commands, anchor_localnet, anchor_toml_file_network, network_from_anchor_toml,
+    toolchain_solana_version,
 };
 
 /// How long `solana config get` may run before the CLI network counts as unknown.
