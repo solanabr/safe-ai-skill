@@ -819,6 +819,423 @@ fn head_blob(git: &Path, common: &Path, parts: &[&str]) -> Result<Option<String>
     Err(())
 }
 
+// ---- restores -----------------------------------------------------------------------------
+
+/// Where a restore takes a work-tree file's text from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestoreFrom<'a> {
+    /// A commit, as git reads a revision: `HEAD`, a branch, tag or other ref, an object id or a
+    /// unique abbreviation of one, each with `~N`, `^` or `^N` after it.
+    Commit(&'a str),
+    /// What `git stash apply` puts back: the newest stash (`None`), `stash@{N}`, `N`, or a commit.
+    Stash(Option<&'a str>),
+}
+
+/// What a restore leaves in one work-tree file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Restored {
+    /// It stays as it is: no repository, not in the source, or the same text.
+    Stays,
+    /// It gets this text.
+    Text(String),
+    /// It goes.
+    Goes,
+    /// Anything the check cannot read: a revision it does not resolve, a merge it does not
+    /// follow, a cap.
+    Unknown,
+}
+
+/// The largest work-tree file compared with what a restore puts back.
+const MAX_RESTORED: u64 = 1024 * 1024;
+
+/// What a restore run in `dir` from `from` leaves in the work-tree file `file`, read from the
+/// refs, the object store and the index without running git. `removes`: a tracked file the source
+/// lacks goes (`restore`, `reset --hard`, `checkout --no-overlay`) instead of staying.
+///
+/// A stash puts back its own change to the file: its text where the file still holds what the
+/// stash was made on; the file stays where the stash did not change it. Anything else is a merge,
+/// which is not followed.
+pub(crate) fn restored(dir: &Path, file: &Path, from: RestoreFrom<'_>, removes: bool) -> Restored {
+    let Ok(base) = dir.canonicalize() else {
+        return Restored::Unknown;
+    };
+    let Some(root) = find_root(&base) else {
+        return Restored::Stays;
+    };
+    let (Some(git), Some(common)) = (git_dir(&root), common_dir(&root)) else {
+        return Restored::Unknown;
+    };
+    if !is_repository(&git, &common) {
+        return Restored::Unknown;
+    }
+    let parts = match parts_below(&root, file) {
+        Ok(Some(parts)) => parts,
+        Ok(None) => return Restored::Stays,
+        Err(()) => return Restored::Unknown,
+    };
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let now = read_capped(file, MAX_RESTORED).and_then(|b| String::from_utf8(b).ok());
+    let Some(now) = now else {
+        return Restored::Unknown;
+    };
+    let mut objects = Objects::open(&git, &common);
+    let result = match from {
+        RestoreFrom::Commit(rev) => from_commit(&mut objects, rev, &parts).map(|put| match put {
+            Some(text) if text == now => Restored::Stays,
+            Some(text) => Restored::Text(text),
+            None if removes => tracked(&root, &parts),
+            None => Restored::Stays,
+        }),
+        RestoreFrom::Stash(which) => from_stash(&mut objects, which, &parts, &now),
+    };
+    result.unwrap_or(Restored::Unknown)
+}
+
+/// A file at `parts` that the source of a restore lacks: it goes when the index of the work tree
+/// at `root` tracks it.
+fn tracked(root: &Path, parts: &[&str]) -> Restored {
+    let Some(index) = gittracked::index_snapshot(root, MAX_ENTRIES) else {
+        return Restored::Unknown;
+    };
+    let path = parts.join("/");
+    match index.entries.iter().any(|e| e.path == path.as_bytes()) {
+        true => Restored::Goes,
+        false => Restored::Stays,
+    }
+}
+
+/// The text the commit `rev` holds for the file at `parts`; `None` where it has none.
+fn from_commit(objects: &mut Objects, rev: &str, parts: &[&str]) -> Result<Option<String>, ()> {
+    let id = objects.resolve(rev)?;
+    let commit = objects.commit(&id)?;
+    objects.blob(&commit, parts)
+}
+
+/// What applying the stash `which` leaves in the file at `parts`, which holds `now`.
+fn from_stash(
+    objects: &mut Objects,
+    which: Option<&str>,
+    parts: &[&str],
+    now: &str,
+) -> Result<Restored, ()> {
+    let id = match which {
+        None => objects.stash_entry(0)?,
+        Some(n) if n.bytes().all(|b| b.is_ascii_digit()) => {
+            objects.stash_entry(n.parse().map_err(|_| ())?)?
+        }
+        Some(rev) => objects.resolve(rev)?,
+    };
+    let stash = objects.commit(&id)?;
+    let made_on = objects.commit(stash.parents.first().ok_or(())?)?;
+    let (then, put) = (objects.blob(&made_on, parts)?, objects.blob(&stash, parts)?);
+    Ok(match (then, put) {
+        (then, put) if then == put => Restored::Stays,
+        (Some(then), Some(put)) if then == now => Restored::Text(put),
+        (Some(then), None) if then == now => Restored::Goes,
+        (None, Some(put)) if put == now => Restored::Stays,
+        _ => Restored::Unknown,
+    })
+}
+
+/// The names of the path of `file` below the work tree at `root`: `Ok(None)` outside it or in a
+/// repository of its own below it, `Err` for a folder that cannot be resolved or a name that is
+/// not UTF-8.
+fn parts_below(root: &Path, file: &Path) -> Result<Option<Vec<String>>, ()> {
+    let parent = file
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .ok_or(())?;
+    let name = file.file_name().and_then(|n| n.to_str()).ok_or(())?;
+    if find_root(&parent).as_deref() != Some(root) {
+        return Ok(None);
+    }
+    let Ok(rel) = parent.strip_prefix(root) else {
+        return Ok(None);
+    };
+    let mut parts = Vec::new();
+    for part in rel.components() {
+        parts.push(part.as_os_str().to_str().ok_or(())?.to_string());
+    }
+    parts.push(name.to_string());
+    Ok(Some(parts))
+}
+
+/// A repository's refs and objects, read under one budget.
+struct Objects {
+    git: PathBuf,
+    common: PathBuf,
+    repo: gitobj::Repo,
+    store: gitobj::Store,
+    budget: gitobj::Budget,
+    /// `packed-refs`, once read: each line's name and id.
+    packed: Option<Vec<(String, gitobj::ObjectId)>>,
+}
+
+impl Objects {
+    fn open(git: &Path, common: &Path) -> Objects {
+        let repo = gitobj::Repo {
+            git_dir: git.to_path_buf(),
+            common_dir: common.to_path_buf(),
+            notes: Vec::new(),
+        };
+        let mut budget = gitobj::Budget::new(gitobj::Limits {
+            max_bytes: 128 * 1024 * 1024,
+            max_objects: 1_000_000,
+            max_object: 1024 * 1024,
+            deadline: Some(Instant::now() + SESSION_CAPS.time),
+        });
+        let store = gitobj::Store::open(&repo, &mut budget);
+        Objects {
+            git: git.to_path_buf(),
+            common: common.to_path_buf(),
+            repo,
+            store,
+            budget,
+            packed: None,
+        }
+    }
+
+    /// The commit `id` names, through annotated tags.
+    fn commit(&mut self, id: &gitobj::ObjectId) -> Result<gitobj::Commit, ()> {
+        let mut id = *id;
+        for _ in 0..8 {
+            let object = self.store.read(&id, &mut self.budget).map_err(|_| ())?;
+            match object.kind {
+                gitobj::Kind::Commit => return gitobj::parse_commit(&object.data).map_err(|_| ()),
+                gitobj::Kind::Tag => {
+                    let hex = object.data.strip_prefix(b"object ").ok_or(())?;
+                    id = gitobj::parse_hex(hex.get(..40).ok_or(())?).ok_or(())?;
+                }
+                _ => return Err(()),
+            }
+        }
+        Err(())
+    }
+
+    /// The text of the file at `parts` in `commit`'s tree: `Ok(None)` when the tree has no such
+    /// path, `Err` for anything not read whole (a name that differs only in case, a link, a
+    /// submodule, text that is not UTF-8).
+    fn blob(&mut self, commit: &gitobj::Commit, parts: &[&str]) -> Result<Option<String>, ()> {
+        let mut tree = commit.tree;
+        for (at, part) in parts.iter().enumerate() {
+            let object = self.store.read(&tree, &mut self.budget).map_err(|_| ())?;
+            if object.kind != gitobj::Kind::Tree {
+                return Err(());
+            }
+            let entries = gitobj::parse_tree(&object.data).map_err(|_| ())?;
+            let Some(entry) = entries.iter().find(|e| e.name == *part) else {
+                if entries.iter().any(|e| e.name.eq_ignore_ascii_case(part)) {
+                    return Err(());
+                }
+                return Ok(None);
+            };
+            if at + 1 < parts.len() {
+                if !entry.is_tree() {
+                    return Err(());
+                }
+                tree = entry.id;
+            } else if entry.is_file() {
+                let blob = self
+                    .store
+                    .read(&entry.id, &mut self.budget)
+                    .map_err(|_| ())?;
+                if blob.kind != gitobj::Kind::Blob {
+                    return Err(());
+                }
+                return String::from_utf8(blob.data.to_vec())
+                    .map(Some)
+                    .map_err(|_| ());
+            } else {
+                return Err(());
+            }
+        }
+        Err(())
+    }
+
+    /// The object revision `rev` names: a name ([`Objects::named`]) followed by `~N`, `^` or
+    /// `^N`. Any other revision syntax is not read.
+    fn resolve(&mut self, rev: &str) -> Result<gitobj::ObjectId, ()> {
+        let at = rev.find(['~', '^']).unwrap_or(rev.len());
+        let (name, mut ops) = rev.split_at(at);
+        let mut id = self.named(name)?;
+        while let Some(op) = ops.chars().next() {
+            ops = &ops[1..];
+            let digits = ops.find(|c: char| !c.is_ascii_digit()).unwrap_or(ops.len());
+            let count: Option<usize> = match digits {
+                0 => None,
+                _ => Some(ops[..digits].parse().map_err(|_| ())?),
+            };
+            ops = &ops[digits..];
+            match (op, count) {
+                ('~', n) => {
+                    for _ in 0..n.unwrap_or(1).min(100_000) {
+                        id = *self.commit(&id)?.parents.first().ok_or(())?;
+                    }
+                }
+                ('^', Some(0)) => {}
+                ('^', n) => {
+                    let parents = self.commit(&id)?.parents;
+                    id = *parents.get(n.unwrap_or(1) - 1).ok_or(())?;
+                }
+                _ => return Err(()),
+            }
+        }
+        Ok(id)
+    }
+
+    /// The object a name without `~` or `^` names, as git looks it up: `HEAD` or `@`, a full
+    /// object id, `stash@{N}`, a ref (`<name>`, `refs/<name>`, `refs/tags/<name>`,
+    /// `refs/heads/<name>`, `refs/remotes/<name>`, `refs/remotes/<name>/HEAD`, the first that
+    /// exists), then a `describe` name or an abbreviated object id that only one object has.
+    fn named(&mut self, name: &str) -> Result<gitobj::ObjectId, ()> {
+        let hex = |h: &str| h.bytes().all(|b| b.is_ascii_hexdigit());
+        if matches!(name, "HEAD" | "@") {
+            return self.repo.head().ok_or(());
+        }
+        if name.len() == 40 && hex(name) {
+            return gitobj::parse_hex(name.as_bytes()).ok_or(());
+        }
+        if let Some(n) = name
+            .strip_prefix("stash@{")
+            .and_then(|n| n.strip_suffix('}'))
+        {
+            return self.stash_entry(n.parse().map_err(|_| ())?);
+        }
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-_./+".contains(c);
+        if name.is_empty() || name.starts_with(['-', '.', '/']) || !name.chars().all(plain) {
+            return Err(());
+        }
+        let names = match name.starts_with("refs/") {
+            true => vec![name.to_string()],
+            false => ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"]
+                .iter()
+                .map(|prefix| format!("{prefix}{name}"))
+                .chain(std::iter::once(format!("refs/remotes/{name}/HEAD")))
+                .collect(),
+        };
+        for full in &names {
+            if let Some(id) = self.read_ref(full)? {
+                return Ok(id);
+            }
+        }
+        let described = name.rsplit_once("-g").map(|(_, h)| h);
+        let short = described.filter(|h| h.len() >= 4 && hex(h)).unwrap_or(name);
+        if (4..40).contains(&short.len()) && hex(short) {
+            return self.abbreviated(short);
+        }
+        Err(())
+    }
+
+    /// The id the ref `name` holds, through symbolic refs: loose in the git dir or the common one,
+    /// else in `packed-refs`. A file at the top of the git dir that holds no ref is none, as git
+    /// reads it; a ref it cannot read is an error.
+    fn read_ref(&mut self, name: &str) -> Result<Option<gitobj::ObjectId>, ()> {
+        let mut name = name.to_string();
+        for _ in 0..5 {
+            if name
+                .split('/')
+                .any(|c| c.is_empty() || c == "." || c == "..")
+            {
+                return Err(());
+            }
+            let mut body = None;
+            for base in [&self.git, &self.common] {
+                let path = base.join(&name);
+                match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_file() => {
+                        body = Some(read_capped(&path, 4096).ok_or(())?);
+                        break;
+                    }
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => return Err(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(()),
+                }
+            }
+            let Some(body) = body else {
+                return self.packed_ref(&name);
+            };
+            let text = String::from_utf8_lossy(&body);
+            if let Some(target) = text.strip_prefix("ref:") {
+                name = target.trim().to_string();
+                continue;
+            }
+            return match text.get(..40).and_then(|h| gitobj::parse_hex(h.as_bytes())) {
+                Some(id) => Ok(Some(id)),
+                None if !name.contains('/') => Ok(None),
+                None => Err(()),
+            };
+        }
+        Err(())
+    }
+
+    fn packed_ref(&mut self, name: &str) -> Result<Option<gitobj::ObjectId>, ()> {
+        if self.packed.is_none() {
+            let path = self.common.join("packed-refs");
+            let mut refs = Vec::new();
+            match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(()),
+                Ok(_) => {
+                    let bytes = read_capped(&path, 16 * 1024 * 1024).ok_or(())?;
+                    for line in String::from_utf8_lossy(&bytes).lines() {
+                        let Some((hex, refname)) = line.split_once(' ') else {
+                            continue;
+                        };
+                        if let Some(id) = gitobj::parse_hex(hex.as_bytes()) {
+                            refs.push((refname.trim_end_matches('\r').to_string(), id));
+                        }
+                    }
+                }
+            }
+            self.packed = Some(refs);
+        }
+        let refs = self.packed.as_deref().unwrap_or_default();
+        Ok(refs.iter().find(|(n, _)| n == name).map(|(_, id)| *id))
+    }
+
+    /// Stash `n`: the ref for 0, else the entry `n` back in its reflog.
+    fn stash_entry(&mut self, n: usize) -> Result<gitobj::ObjectId, ()> {
+        if n == 0 {
+            return self.read_ref("refs/stash")?.ok_or(());
+        }
+        let log = read_capped(&self.common.join("logs/refs/stash"), 16 * 1024 * 1024).ok_or(())?;
+        let text = String::from_utf8_lossy(&log);
+        let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+        let line = lines
+            .len()
+            .checked_sub(n + 1)
+            .and_then(|i| lines.get(i))
+            .ok_or(())?;
+        let new = line.split(' ').nth(1).ok_or(())?;
+        gitobj::parse_hex(new.as_bytes()).ok_or(())
+    }
+
+    /// The one object whose id starts with the hex digits `short`; an error for none, several,
+    /// or a store not read whole.
+    fn abbreviated(&mut self, short: &str) -> Result<gitobj::ObjectId, ()> {
+        if self.budget.spent.is_some() || !self.store.skipped.is_empty() {
+            return Err(());
+        }
+        let digits: Vec<u8> = short
+            .bytes()
+            .map(|b| (b as char).to_digit(16).map_or(0, |d| d as u8))
+            .collect();
+        let starts = |id: &gitobj::ObjectId| {
+            digits.iter().enumerate().all(|(i, d)| {
+                let byte = id[i / 2];
+                let nibble = if i % 2 == 0 { byte >> 4 } else { byte & 0x0f };
+                nibble == *d
+            })
+        };
+        let mut found = self.store.ids().into_iter().filter(starts);
+        match (found.next(), found.next()) {
+            (Some(id), None) => Ok(id),
+            _ => Err(()),
+        }
+    }
+}
+
 /// Whether a discard that writes the work tree from `source` loses nothing in the repository
 /// at `dir`.
 fn restores_nothing(dir: &Path, source: Source<'_>, deadline: Instant) -> bool {
