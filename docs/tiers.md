@@ -1023,7 +1023,7 @@ This is the plugin's rule. The kit's hooks have one of their own (`lib-headless.
      - writes that run later outside the repository (git hooks and settings, a line added to a shell startup file);
      - `git gc --prune`, `gh secret set` and `gh variable set`, and a request to an ngrok or Cloudflare tunnel;
      - what could carry a secret off the machine or into a log (an encoded blob, a push to a new remote, an env dump hidden from redaction, a key file staged in git, a container given any other host path or device);
-     - a change to a GitHub deployment environment, and a dispatch that sends a file, a secret-named variable or another header, goes to another host, or has words that may be options the line does not show (`$ARGS`, `"$@"`);
+     - a change to a GitHub deployment environment, and a dispatch that sends a file, a secret-named variable or another header, goes to another host, or has words that may be options the line does not show (`$ARGS`, `"$@"`); also one on a line that names a variable that routes `gh` elsewhere or has it read another config (`GH_HOST`, `GH_REPO`, `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`, a proxy such as `HTTPS_PROXY`) or sets `HOME`;
      - a nested `claude -p`.
 
    An on-chain ask passes only on a plain line: each `solana`, `spl-token` or `anchor` command at top level, no assignment, wrapper, loop, function or other program, and nothing beside it but `cd` and output filters (`| tail`). A deny says when the spelling is all that is missing.

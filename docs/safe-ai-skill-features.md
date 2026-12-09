@@ -525,7 +525,7 @@ The first of these signals that decides wins: `SAFE_AI_SKILL_HEADLESS`, then `KI
 
 | Ask in a headless run | Relaxed | Medium | High |
 |---|---|---|---|
-| Routine: a container run with privileges that CI builds use, a plain page from a paste host, a `gh api` workflow dispatch or deployment whose line shows what it sends, and in CI a Git discard over the whole tree | No opinion | Deny | Deny |
+| Routine: a container run with privileges that CI builds use, a plain page from a paste host, a `gh api` workflow dispatch or deployment whose line shows what it sends and where (no `GH_HOST`, `GH_REPO`, proxy or `HOME` set on the line), and in CI a Git discard over the whole tree | No opinion | Deny | Deny |
 | On-chain, on a test cluster that a plain command or, for Anchor, the project's `Anchor.toml` names | No opinion | Deny; no opinion with `CONFIRM_MAINNET` | Deny |
 | Mainnet or unresolved cluster: transfer (a `solana transfer` or `pay` there is denied, not asked), deploy, authority change, token setup, project script, tool that signs with a stored keypair, or `solana config set` | Deny; no opinion with `CONFIRM_MAINNET` | Deny; no opinion with `CONFIRM_MAINNET` | Deny |
 | Any other, such as an MCP call that moves value, fetched code, a package publish, a line added to a shell startup file, `git gc --prune`, `gh secret set`, a request to a quick tunnel or a gate failure | Deny | Deny | Deny |
