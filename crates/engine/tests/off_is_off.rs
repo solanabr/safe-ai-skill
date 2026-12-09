@@ -463,6 +463,45 @@ fn a_block_in_force_is_taken_out_once_at_off_and_comes_back_when_the_tier_rises(
     assert_eq!(w.enforced(), "relaxed");
 }
 
+/// A session that starts while a repository's policy raises the tier above Off writes the block of that tier and
+/// watches the policy. When the policy goes again the tier falls back to Off, and the block comes out with that
+/// change, as a session start at Off takes it out, not only at the next session start.
+#[test]
+fn a_block_a_raised_tier_wrote_comes_out_when_the_tier_falls_back_to_off() {
+    let w = World::new("fall");
+    w.set_tier(Tier::Off, false);
+    let policy = w.proj.join(".safe-ai-skill/policy.yaml");
+    put(&policy, "tier: high\n");
+    let said = message(&w.start()).to_string();
+    assert!(!said.contains("is off here"), "{said}");
+    assert_eq!(w.enforced(), "high");
+    let read_key = pre("Bash", json!({"command": "cat ~/.ssh/id_ed25519"}));
+    let run = w.hook(&["gate-bash-secrets"], read_key.clone());
+    assert!(run.stdout.contains("\"deny\""), "{}", run.stdout);
+
+    std::fs::remove_file(&policy).unwrap();
+    let changed = |event: &str| json!({"hook_event_name": "FileChanged", "event": event, "file_path": policy});
+    let run = w.hook(&["firewall-sync"], changed("unlink"));
+    let said = message(&parsed(&run)).to_string();
+    assert!(
+        said.contains("tier off took safe-ai-skill's sandbox block out of"),
+        "{said}"
+    );
+    assert_eq!(w.enforced(), "off");
+    let after = std::fs::read_to_string(w.settings()).unwrap_or_default();
+    assert!(!after.contains("\"enabled\": true"), "{after}");
+    // Off again: no other hook has an opinion, and the block is told once.
+    assert_eq!(verdict_of(&w.hook(&["gate-bash-secrets"], read_key)).0, "-");
+    let again = w.hook(&["firewall-sync"], changed("change"));
+    assert!(
+        again.stdout.trim().is_empty(),
+        "said once: {}",
+        again.stdout
+    );
+    let started = message(&w.start()).to_string();
+    assert!(!started.contains("took safe-ai-skill's"), "{started}");
+}
+
 #[test]
 fn confirming_tier_off_takes_the_block_out_at_once() {
     let w = World::new("confirm");
