@@ -407,6 +407,10 @@ fn judge(
             }
             if let Some((runs, why)) = config_risk(&walk) {
                 out.push(match runs {
+                    Runs::Program if sets_husky_hooks(&walk) => deny_every_tier(
+                        &why,
+                        "to set up husky, the user runs `npx husky` once themselves",
+                    ),
                     Runs::Program => {
                         deny_every_tier(&why, "ask the user to set the key themselves")
                     }
@@ -1667,6 +1671,20 @@ fn names_no_program(key: &str, value: &str) -> bool {
             value.to_ascii_lowercase().as_str(),
             "true" | "yes" | "on" | "1" | "false" | "no" | "off" | "0" | ""
         )
+}
+
+/// Whether `walk` is a `git config` write of `core.hooksPath` to husky's folder (`.husky`, or a
+/// folder in it such as `.husky/_`), husky's own setup.
+fn sets_husky_hooks(walk: &GitWalk<'_>) -> bool {
+    let husky = |value: &str| {
+        let path = value.trim_start_matches("./").trim_end_matches('/');
+        path == ".husky" || path.starts_with(".husky/")
+    };
+    let words: Vec<&str> = texts(walk.rest).filter(|t| !t.starts_with('-')).collect();
+    walk.sub == Some("config")
+        && words
+            .windows(2)
+            .any(|pair| pair[0].eq_ignore_ascii_case("core.hookspath") && husky(pair[1]))
 }
 
 /// Whether a one-shot `git -c key=value` turns hooks off for that command: exactly
@@ -2940,6 +2958,38 @@ mod tests {
             "git config -l",
         ] {
             assert_eq!(v(cmd, Tier::High), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn husky_hooks_path_tells_the_user_to_run_husky_once() {
+        let reason = |c: &str, t: Tier| match decide(c, Path::new("."), &Policy::default(), t) {
+            Some(Verdict::Deny(r)) => r,
+            other => panic!("{c} at {t:?}: {other:?}"),
+        };
+        for cmd in [
+            "git config core.hooksPath .husky",
+            "git config core.hooksPath .husky/_",
+            "git config --local core.hooksPath ./.husky/",
+            "git config set core.hookspath .husky/_",
+        ] {
+            for tier in Tier::ALL {
+                let why = reason(cmd, tier);
+                assert!(
+                    why.contains("the user runs `npx husky` once"),
+                    "{cmd}: {why}"
+                );
+                assert!(!why.contains("set the key themselves"), "{cmd}: {why}");
+            }
+        }
+        for cmd in [
+            "git config core.hooksPath .githooks",
+            "git config core.hooksPath .husky-old",
+            "git config core.sshCommand .husky",
+        ] {
+            let why = reason(cmd, Tier::Relaxed);
+            assert!(!why.contains("husky`"), "{cmd}: {why}");
+            assert!(why.contains("set the key themselves"), "{cmd}: {why}");
         }
     }
 

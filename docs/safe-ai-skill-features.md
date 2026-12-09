@@ -417,7 +417,7 @@ The parser understands common wrappers, package runners, environment loaders, co
 | `gh api` calls that plainly only read | No opinion | No opinion | Deny |
 | Other `gh api` calls | No opinion | Deny | Deny |
 
-At Off none of these gates acts. A one-shot `git -c core.hooksPath=/dev/null`, which turns hooks off for that command only, is not a program setting. Routine status, diff, log, ordinary commit/push/pull/fetch, non-forced branch switching, unstaging, dry-run cleanup and cleanup of build output generally remain silent. `git clean -X` counts as a discard only when an env file or a key would go, and the message names the options that keep it. Other guards can still apply to their file arguments. Shell strings executed by Git, such as submodule iteration or rebase execution hooks, are checked as commands. [Git guard][gitguard]
+At Off none of these gates acts. A one-shot `git -c core.hooksPath=/dev/null`, which turns hooks off for that command only, is not a program setting. For husky's `git config core.hooksPath .husky`, the reason says that the user runs `npx husky` once themselves. Routine status, diff, log, ordinary commit/push/pull/fetch, non-forced branch switching, unstaging, dry-run cleanup and cleanup of build output generally remain silent. `git clean -X` counts as a discard only when an env file or a key would go, and the message names the options that keep it. Other guards can still apply to their file arguments. Shell strings executed by Git, such as submodule iteration or rebase execution hooks, are checked as commands. [Git guard][gitguard]
 
 ### Key-file hygiene
 
