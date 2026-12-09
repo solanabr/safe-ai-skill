@@ -243,10 +243,11 @@ The default sensitive verbs are:
 ```text
 transfer sign swap send withdraw burn pay upgrade stake delegate mint bridge
 lend borrow trade buy sell drain deposit execute submit authority launch
-deploy close unstake deactivate
+deploy close unstake deactivate order position liquidity repay supply claim
+vote proposal payment payments
 ```
 
-Verbs that are everyday words elsewhere (`send`, `sign`, `mint`, `upgrade`, `drain`, `burn`, `deposit`, `execute`, `submit`, `authority`, `launch`, `deploy` and `close`) require wallet, on-chain or payment context in the server, tool or action name, so a chat or mail tool's `send_message` has no opinion. The others, and a change of a mint, freeze or upgrade authority, count on any tool. Read-prefixed routed actions are treated differently from value-moving verbs. Payloads can independently reveal transfer amounts, destinations, mint/token units, authority changes or opaque transactions.
+Verbs that are everyday words elsewhere (`send`, `sign`, `mint`, `upgrade`, `drain`, `burn`, `deposit`, `execute`, `submit`, `authority`, `launch`, `deploy` and `close`) require wallet, on-chain or payment context in the server, tool or action name, so a chat or mail tool's `send_message` has no opinion. The DeFi and payment verbs (`order`, `position`, `liquidity`, `repay`, `supply`, `claim`, `vote`, `proposal`, `payment`, `payments`) need that context too, and count only in the tool's own name or action and not after a read verb there: `place_perp_order`, `add_liquidity` and `request_payment` ask, `get_position` and `list_payments` don't. The others, and a change of a mint, freeze or upgrade authority, count on any tool. Read-prefixed routed actions are treated differently from value-moving verbs. Payloads can independently reveal transfer amounts, destinations, mint/token units, authority changes or opaque transactions.
 
 Calls generally ask and are denied at High. Staking/delegation, token transfers, authority/destructive operations, MCP deploy/upgrade, opaque prebuilt transactions, send-all forms, unreadable SOL amounts and conflicting amount representations are non-relaxable. SOL and token units are not interchangeable. Only eligible, unambiguous scopes can match a confirmed grant.
 
