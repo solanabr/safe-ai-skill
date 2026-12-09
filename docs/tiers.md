@@ -123,7 +123,7 @@ The table below is the behaviour of each gate at each tier. Rows about Solana co
 | Project `.env` / `.env.*`, raw read (Read, Grep, Bash readers, MCP executor code) | n/o | n/o | deny | deny |
 | … with your user-scope `env_read: deny` (or a repo's) | n/o | deny | deny | deny |
 | Other env files, raw read (`.envrc`, `*.env`, `.dev.vars`, env files outside the project) | n/o | deny | deny | deny |
-| The Solana CLI's config (`~/.config/solana/cli/config.yml`) read by a Bash command, a Read or a Grep in it; a credential in its RPC URL is blanked in the output (denied with `env_read: deny`, and as an MCP path) | n/o | n/o | deny | deny |
+| The Solana CLI's config (`~/.config/solana/cli/config.yml`) read by a Bash command, a Read or a Grep in it: it holds the cluster's URL and the wallet's path, and safe-ai-skill reads it itself; a credential in its RPC URL is blanked in the output (denied with `env_read: deny`, and as an MCP path) | n/o | n/o | n/o | n/o |
 | varlock commands that print values | n/o | = raw read | = raw read | = raw read |
 | `.env.schema` and templates (content guard applies) | n/o | n/o | n/o | n/o |
 | Write/Edit/MultiEdit, Bash write (`>`, `sed -i`, `mv`, …) or agent `env set\|unset` to a project `.env` / `.env.*` | n/o | n/o | deny | n/o |
@@ -171,7 +171,7 @@ A **project env file** is `.env` or `.env.*` (not a template, `.env.schema` or d
 | … a production env file (`.env.production`, `.env.prod`, `.env.prod*`, `.env.prd`, `.env.live`; not a template or schema) | deny | deny | deny |
 | … with your `env_read: deny` (or a repo's) | deny | deny | deny |
 | Raw read of another env file (`*.env`, `.envrc`, `.dev.vars`, `.varlock-frozen-env`, env files outside the project) | deny | deny | deny |
-| Raw read of `~/.config/solana/cli/config.yml` by a Bash command, a Read or a Grep in it (MCP paths: the row above) | n/o | deny | deny |
+| Raw read of `~/.config/solana/cli/config.yml` by a Bash command, a Read or a Grep in it (MCP paths: the row above; your `env_read: deny` denies it) | n/o | n/o | n/o |
 | The text of an env file, whole or several lines, flowing into a network sink | deny | deny | deny |
 | A `curl`/`wget` request with loaded variables or one picked key, to a host off the exfil list | as without the file | deny (loading or picking is a raw read) | deny |
 | Write to a project env file | n/o | deny | n/o |

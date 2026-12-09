@@ -158,7 +158,7 @@ The table and the rest of this report describe the tiers the hooks act at: none 
 | Production `.env` raw read by recognized name | Deny | Deny | Deny |
 | Project `.env` write | No opinion | Deny | No opinion |
 | Other env-file raw read | Deny | Deny | Deny |
-| Solana CLI configuration read by Bash, Read or Grep | No opinion | Deny | Deny |
+| Solana CLI configuration read by Bash, Read or Grep | No opinion | No opinion | No opinion |
 | Pack combination block, lock mismatch, or too many entries to list | Deny in place | Deny in place | Deny in place |
 | Changed pack (drift) | Re-pin and report | Deny in place | Deny in place |
 | Pack scan cut short by its time budget | Report, finish later | Deny in place | Deny in place |

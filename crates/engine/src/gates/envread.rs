@@ -15,7 +15,7 @@
 //! | project env file, the user's `env_read: deny`         | deny | deny    | deny   | deny |
 //! | production project env file (`.env.production`, `.env.prod*`, `.env.prd`, `.env.live`, [`production_verdict`]) | n/o | deny | deny | deny |
 //! | other env files (`.envrc`, `*.env`, `.dev.vars`, any env file outside the project) | deny | deny | deny | deny |
-//! | the Solana CLI config, read in Bash ([`opens_cli_config`]); other reads of it are in the row above | n/o | n/o | deny | deny |
+//! | the Solana CLI config, read in Bash, Read or Grep ([`opens_cli_config`]); `env_read: deny` denies it, and other reads of it are in the row above | n/o | n/o | n/o | n/o |
 //! | the text of an env file, whole or several lines, flowing into a network sink (`creddump::env_to_network`) | deny | deny | deny | deny |
 //! | variables loaded from a project env file, or one key picked out of it, in a curl/wget request to a host off the exfil list (`creddump::env_to_network`) | as without the file | as without the file | deny (the load or pick is a raw read; on its own the network check asks in the headers, else denies) | deny |
 //! | Bash: `/proc/*/environ`, `ps e`, printing a secret-named variable ([`decide_bash`], [`printed`]) | deny | deny | deny | deny |
@@ -491,12 +491,11 @@ pub fn production_verdict(
     verdict(tier, env_read, project, reason)
 }
 
-/// Whether `file` is the Solana CLI's config, which says which cluster and wallet the CLI uses, at a
-/// tier that opens it to a command, a Read and a Grep: Off and Relaxed, unless `env_read` denies. A
-/// credential in its RPC URL is blanked in their output.
+/// Whether `file` is the Solana CLI's config, which says which cluster and wallet the CLI uses, and is
+/// open to a command, a Read and a Grep: at every tier, unless `env_read` denies. It holds a URL and a
+/// path, and safe-ai-skill reads it itself; a credential in its RPC URL is blanked in their output.
 pub(crate) fn opens_cli_config(policy: &Policy, file: &str) -> bool {
-    let rt = &policy.runtime;
-    rt.tier <= Tier::Relaxed && rt.env_read == EnvRead::Tier && secretpath::is_cli_config(file)
+    policy.runtime.env_read == EnvRead::Tier && secretpath::is_cli_config(file)
 }
 
 /// [`production_verdict`] for the policy's runtime tier context, as a [`Decision`]: the
