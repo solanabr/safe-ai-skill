@@ -3000,6 +3000,18 @@ impl Lexer<'_> {
             Some('{') => {
                 self.i += 1;
                 let body = self.brace_body(quoted)?;
+                // bash 5.3's `${ cmd; }` and `${| cmd; }` run `cmd` in the shell itself.
+                let funsub = match body.strip_prefix('|') {
+                    Some(code) => Some(code),
+                    None => body.starts_with([' ', '\t', '\n']).then_some(body.as_str()),
+                };
+                if let Some(code) = funsub {
+                    self.substitute(format!("${{{body}}}"), code);
+                    word.text.push_str(&format!("${{{body}}}"));
+                    word.dynamic = true;
+                    word.splits |= !quoted;
+                    return Some(());
+                }
                 self.scan_expansions(&body);
                 if zsh::flags(&body).is_some_and(|flags| flags.evaluates) {
                     // `${(e)x}`: zsh runs the substitutions in the value.

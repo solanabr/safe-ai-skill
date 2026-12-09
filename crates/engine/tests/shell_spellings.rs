@@ -193,3 +193,22 @@ fn a_value_the_shell_expands_later_runs_its_substitutions() {
         ],
     );
 }
+
+#[test]
+fn bash_5_3_substitutions_run_their_commands() {
+    same_as_plain(
+        "funsub",
+        &[
+            "x=${ CMD; }",
+            "x=${\tCMD; }",
+            "echo \"${ CMD; }\"",
+            "x=${| CMD; }",
+            "x=${\nCMD\n}",
+        ],
+    );
+    expect(
+        "funsub-quiet",
+        "",
+        &["x=${ date; }; echo $x", "echo ${#x} ${x:-a} ${x// /_}"],
+    );
+}
