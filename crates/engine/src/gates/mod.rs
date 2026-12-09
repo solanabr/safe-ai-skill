@@ -16,6 +16,7 @@ pub mod envwrite;
 pub mod exfil;
 pub mod fetchexec;
 pub mod gitguard;
+pub mod grokfiles;
 pub mod history;
 pub mod keyfiles;
 pub mod kill;

@@ -614,3 +614,27 @@ so the gates run on Grok's tools without a matcher of their own, with two except
 
 Grok skips `PermissionRequest`, `ConfigChange`, `FileChanged` and `UserPromptExpansion`, which
 it does not have.
+
+## What guards the guard (Grok)
+
+An agent under Grok could turn safe-ai-skill off through Grok's own files, so the tamper gate
+(`gate-tamper` for the file tools, `gate-bash-secrets` for Bash) judges a write to them as it
+judges the matching Claude Code file. In `~/.grok`, `$GROK_HOME`, a project's `.grok/` and
+`/etc/grok`:
+
+| File | Matching Claude Code file | Relaxed | Medium | High |
+|---|---|---|---|---|
+| `disabled-hooks`, `requirements.toml`, `managed_config.toml` (hooks turned off; the organisation's enforced config) | managed settings | deny | deny | deny |
+| `config.toml`, `hooks-paths`, `sandbox.toml`, `trusted_folders.toml`, a file in `hooks/` (hooks, plugins enabled or disabled, sandbox profiles, folder trust) | a settings change that adds what Claude Code runs | ask | deny | deny |
+| … text that names safe-ai-skill (`[plugins] disabled = ["safe-ai-skill"]`) or sets `hooks = false` (`[compat.claude]`), written by a file tool | turning the plugin or a guard hook off | deny | deny | deny |
+| `plugins/` | `~/.claude/plugins` | n/o | n/o | deny |
+| safe-ai-skill's own plugin in `plugins/` | its installed plugin | deny | deny | deny |
+| `grok plugin disable`, `uninstall`, `remove` or `rm` of safe-ai-skill | `claude plugin disable` of it | deny | deny | deny |
+
+In Bash this covers an overwrite, append, delete, move or `chmod` of one of these files, an
+in-place edit (`sed -i`, `perl -pi`, `ruby -i`) and `tee`. A shell command that creates a new
+file in `hooks/` is not seen; a file tool's write there is.
+
+These hold only for a call Grok sends; under Claude Code, Grok's files are not judged. At Off
+none of them applies. Unlike Claude Code's settings, Grok's TOML is not read: any change to its
+config asks or is denied, a plain value (`model`, `theme`) included.

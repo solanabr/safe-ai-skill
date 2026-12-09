@@ -26,7 +26,7 @@ use safe_ai_skill::gate::Verdict;
 use safe_ai_skill::gate::{GateMeta, Scope};
 use safe_ai_skill::gates::shellcmd::{self, strictest};
 use safe_ai_skill::gates::{
-    configchange, envwrite, exfil, mcpexec, ownfiles, read, secretpath, tamper, wallet,
+    configchange, envwrite, exfil, grokfiles, mcpexec, ownfiles, read, secretpath, tamper, wallet,
 };
 use safe_ai_skill::io::{self, Decision, HookInput, Unreadable};
 use safe_ai_skill::policy::tier::{self, EnvRead, Tier};
@@ -1235,6 +1235,11 @@ fn cmd_gate_bash_secrets() -> ExitCode {
     }
     // Every Bash-command tier gate (one shared list); the strictest joins the secrets decision.
     let tier_verdict = shellcmd::tier_verdict(command, &cwd, &effective, &dir);
+    // Under Grok, its own config and hook switches ([`grokfiles`]).
+    let tier_verdict = match input.grok {
+        true => strictest([tier_verdict, grokfiles::decide_bash(command, &cwd, tier)]),
+        false => tier_verdict,
+    };
     // Secret reads are always a hard guard. A solana command the bash gate's `if` filters miss
     // is decided here too, under the bash gate's own meta.
     let (decision, meta) = safe_ai_skill::gates::bash::with_indirection_prefilter(
@@ -1746,6 +1751,26 @@ fn file_write_decision(
     join_tier(tier_verdict, decision, GateMeta::new(Scope::Other, true)).0
 }
 
+/// `decision` joined with the verdict on a write to one of Grok's own files ([`grokfiles`]), for
+/// a call Grok sent: the file a file tool names, or each file of an `apply_patch` patch.
+fn grok_file_decision(input: &HookInput, decision: Decision, cwd: &Path, tier: Tier) -> Decision {
+    if !input.grok {
+        return decision;
+    }
+    let tool_input = input.tool_input.as_ref();
+    let patch = tool_input
+        .filter(|_| input.tool_name.as_deref() == Some("apply_patch"))
+        .and_then(|t| t.get("command"))
+        .and_then(|c| c.as_str());
+    let verdict = match patch {
+        Some(patch) => strictest(adapt::patch_paths(patch).iter().map(|p| {
+            grokfiles::decide_file(Some(&serde_json::json!({ "file_path": p })), cwd, tier)
+        })),
+        None => grokfiles::decide_file(tool_input, cwd, tier),
+    };
+    join_tier(verdict, decision, GateMeta::new(Scope::Other, true)).0
+}
+
 /// The strictest verdict over the files an `apply_patch` patch touches: the tamper check (one
 /// resolution for all paths), the wallet and env-write tier gates per path, and under Codex the
 /// [`adapt::patch_target_reason`] targets. Over [`adapt::MAX_PATCH_PATHS`] files is a deny.
@@ -1956,6 +1981,7 @@ fn cmd_gate_tamper() -> ExitCode {
     } else {
         file_write_decision(tool_input, &cwd, &effective, &protected)
     };
+    let decision = grok_file_decision(&input, decision, &cwd, effective.tier());
     // A tamper verdict is final: no grant or tier relaxes it, so it skips `relax::apply`.
     let decision = headless::apply(decision, effective.runtime.headless);
     record_decision(&decision);
