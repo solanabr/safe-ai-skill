@@ -306,12 +306,12 @@ At Relaxed, an allowed raw project-env Read can expose values to the model; at O
 
 Redaction preserves the response's structure and rewrites string leaves, including Bash output, Read content, Grep content and MCP content blocks. It covers:
 
-- Solana keypairs as byte arrays or base58, and key-sized values after the name of a key, while distinguishing ordinary public keys and transaction signatures.
+- Solana keypairs as byte arrays (decimal, hex, with `u8` suffixes or blank-separated; also Node's printed `<Buffer …>`) or base58, and key-sized values after the name of a key, while distinguishing ordinary public keys and transaction signatures.
 - PEM, OpenSSH and PGP private-key blocks, and age private keys.
-- BIP-39 seed phrases, including English checksum validation and context-sensitive output detection; published test phrases stay readable.
+- BIP-39 seed phrases, including English checksum validation and context-sensitive output detection, also written with dashes, in a Markdown table or in columns; published test phrases stay readable.
 - Recognizable vendor/API-token formats (a list of 96 prefixes, among them those of GitHub, AWS, OpenAI, Slack, Stripe and npm), Telegram and Discord bot tokens, and the keys in webhook and RPC-provider URLs.
 - Known literal project-env values that are secrets by their name and looks, or by their looks alone, replaced with markers that identify the key without exposing the value.
-- Secret values after their name. In any result: `*_API_KEY=` and `PRIVATE_KEY=` assignments and JSON fields such as `secretKey`. In Bash output, the Solana CLI's config and tool output that Claude Code saved to disk: other names too, in common shell, YAML, JSON and interpreter-output layouts, a `git diff` of an env file, `docker inspect`, Kubernetes manifests and labels such as `Private key:`.
+- Secret values after their name. In any result: `*_API_KEY=` and `PRIVATE_KEY=` assignments and JSON fields such as `secretKey`. In Bash output, the Solana CLI's config and tool output that Claude Code saved to disk: other names too, in common shell, YAML, JSON and interpreter-output layouts, a `git diff` of an env file, `docker inspect`, Kubernetes manifests and labels such as `Private key:`, a password on a command line (`--password <value>`, MySQL's `-p<password>`), the password a SQL statement sets (`PASSWORD '…'`, `IDENTIFIED BY '…'`), and what `terraform output` prints of an output named as a secret or marked `sensitive = true`.
 - In those same outputs, credentials in URLs and connection strings: a password, a token in the place of the user, a secret-named parameter, and a key in the path under a name such as `RPC_URL`. The scheme and the host stay.
 
 A name only says that a value may be a secret, and the value decides: `MAX_TOKENS=4096`, `TOKEN_SYMBOL=USDC`, the path of a keypair, placeholders and references stay readable. Outside environment dumps and env-file reads, Bash output keeps its code and prose, and only the string, word or default that holds the secret is blanked. [Names and values][tiers]

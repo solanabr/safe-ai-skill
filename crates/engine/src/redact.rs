@@ -37,10 +37,13 @@ use crate::policy::Policy;
 use crate::seedphrase;
 
 mod code;
+mod flags;
 mod literal;
 mod names;
 mod pairs;
 mod pem;
+mod sql;
+mod terraform;
 mod tokens;
 mod urls;
 
@@ -123,6 +126,7 @@ pub fn markers(text: &str) -> Vec<std::ops::Range<usize>> {
 /// secret itself is blanked, not the code around it ([`EnvLines::Output`]). A Read, Grep or MCP call on tool
 /// output Claude Code saved to disk gets a pass between the two ([`EnvLines::Either`]), since the file holds a
 /// tool's raw output, which can be a dump. A Read of the Solana CLI's config and a Grep in it get the dump's.
+/// Before all that, what a `terraform output` of a secret printed is blanked ([`terraform::blank_output`]).
 pub fn scrub_tool_response(
     input: &HookInput,
     response: &Value,
@@ -133,7 +137,14 @@ pub fn scrub_tool_response(
     if is_permitted_env_read(input, response, cwd, policy) {
         return scrub_response(response, &[]);
     }
-    scrub_value(response, values, env_lines_for(input, response, cwd))
+    let printed = match input.tool_name.as_deref() {
+        Some("Bash") => input
+            .bash_command()
+            .and_then(|command| terraform::blank_output(command, response, cwd)),
+        _ => None,
+    };
+    let response = printed.as_ref().unwrap_or(response);
+    scrub_value(response, values, env_lines_for(input, response, cwd)).or(printed)
 }
 
 /// The env-line pass a tool result gets ([`EnvLines`]).
@@ -859,9 +870,10 @@ fn replace_tokens(text: &str, value: &str, key: &str) -> Option<String> {
 /// The marker that replaces a blanked env value.
 const ENV_MARKER: &str = "***REDACTED:env***";
 
-/// Blank the secrets in a printed environment or env file ([`pairs::collect`]): the values of secret names
-/// and the credentials in URLs and connection strings, replaced by `***REDACTED:env***`, quotes kept. An
-/// empty value or one already redacted is left alone. `None` when nothing changed.
+/// Blank the secrets in a printed environment or env file ([`pairs::collect`]): the values of secret names,
+/// the credentials in URLs and connection strings, and the passwords of a command line ([`flags`]) and of
+/// SQL ([`sql`]), replaced by `***REDACTED:env***`, quotes kept. An empty value or one already redacted is
+/// left alone. `None` when nothing changed.
 pub fn scrub_env_lines(text: &str) -> Option<String> {
     env_line_pass(text, Some(Source::Environment))
 }
@@ -869,13 +881,17 @@ pub fn scrub_env_lines(text: &str) -> Option<String> {
 /// [`scrub_env_lines`] for `source`: with [`Source::Output`], the secrets themselves, not the code, the
 /// settings and the words around them. Without one it can be either ([`pairs::collect`]).
 fn env_line_pass(text: &str, source: Option<Source>) -> Option<String> {
-    if !text.contains('=') && !text.contains(':') {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    if text.contains('=') || text.contains(':') {
+        pairs::collect(text, source, &mut spans);
+        urls::collect_userinfo(text, source == Some(Source::Output), &mut spans);
+        urls::collect_parameters(text, urls::URL, &mut spans);
+    }
+    flags::collect(text, &mut spans);
+    sql::collect(text, &mut spans);
+    if spans.is_empty() {
         return None;
     }
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    pairs::collect(text, source, &mut spans);
-    urls::collect_userinfo(text, source == Some(Source::Output), &mut spans);
-    urls::collect_parameters(text, urls::URL, &mut spans);
     spans.retain(|(start, end)| !contains_marker(&text[*start..*end]));
     spans.sort_unstable();
     let mut out = String::with_capacity(text.len());
@@ -904,7 +920,8 @@ struct Span {
 /// Returns `Some(scrubbed)` only when at least one redaction was made; `None` means the
 /// text is unchanged (no `updatedToolOutput` is emitted). Detected classes:
 /// - Key byte arrays (`[12,34,...]` of ints in `0..=255`, [`is_key_array`]): a keypair, 64
-///   ints after a key name, or 32 after a seed or secret-key name.
+///   ints after a key name, or 32 after a seed or secret-key name; and by the same rule Node's
+///   printed `<Buffer 0c 22 …>` ([`collect_node_buffers`]).
 /// - Base58 Solana keypairs, and any 64-byte base58 value after a key name
 ///   ([`is_keypair_or_named_key`]; a transaction signature, also 64 bytes, is left alone), plus
 ///   `"secretKey"`/`"privateKey"` JSON field values that hold key material
@@ -922,6 +939,7 @@ pub fn scrub(text: &str) -> Option<String> {
     let mut spans: Vec<Span> = Vec::new();
 
     collect_keypair_arrays(text, &mut spans);
+    collect_node_buffers(text, &mut spans);
     collect_seed_phrases(text, &mut spans);
     collect_base58_secret_keys(text, &mut spans, is_keypair_or_named_key);
     collect_json_secret_fields(text, &mut spans);
@@ -1032,11 +1050,17 @@ fn is_key_array(values: &[u8], head: &str) -> bool {
     if values.len() == 64 && is_keypair_bytes(values) {
         return true;
     }
+    is_named_key_bytes(values, values.len(), head)
+}
+
+/// [`is_key_array`] by the name in `head` alone, for `values` that are the bytes of a value of
+/// `len` bytes or the first of them: 64 after a key name, 32 after a seed or secret-key name.
+fn is_named_key_bytes(values: &[u8], len: usize, head: &str) -> bool {
     let name = array_name(head);
     if name.len() > MAX_KEY_NAME || literal::counts_or_repeats(values) {
         return false;
     }
-    match values.len() {
+    match len {
         64 => exfil::names_key(&name),
         32 => names_secret_bytes(&name),
         _ => false,
@@ -1238,6 +1262,29 @@ pub(crate) fn test_keypair_b58(seed: [u8; 32]) -> String {
     bs58::encode([seed.as_slice(), public.as_bytes()].concat()).into_string()
 }
 
+/// Asserts that `run` works in time linear in the text `prefix` and `unit` repeated `copies` times:
+/// eight times as many copies take less than 24 times as long, where a scan quadratic in them takes
+/// about 64 times. Each size is timed as the best of three runs, so load on the machine slows both
+/// sizes alike instead of failing the test on a fixed number of seconds.
+#[cfg(test)]
+pub(crate) fn assert_linear(prefix: &str, unit: &str, copies: usize, run: impl Fn(&str)) {
+    let time = |copies: usize| {
+        let text = format!("{prefix}{}", unit.repeat(copies));
+        let runs = (0..3).map(|_| {
+            let started = std::time::Instant::now();
+            run(&text);
+            started.elapsed()
+        });
+        runs.min().unwrap_or_default()
+    };
+    let small = time(copies).max(std::time::Duration::from_millis(1));
+    let large = time(copies * 8);
+    assert!(
+        large < small * 24,
+        "{prefix:?} + {unit:?}: {small:?} for {copies} copies, {large:?} for 8 times as many"
+    );
+}
+
 /// A keypair byte array built from `seed`, as `solana-keygen` writes `id.json`.
 #[cfg(test)]
 pub(crate) fn test_keypair_array(seed: [u8; 32]) -> String {
@@ -1372,7 +1419,8 @@ fn is_non_literal_value(value: &str) -> bool {
 // Collectors (scrub-only)
 // ---------------------------------------------------------------------------
 
-/// Key arrays ([`is_key_array`]).
+/// Key arrays ([`is_key_array`]), and keypairs written in other spellings
+/// ([`spelled_array_at`]): hex, a `u8` suffix, blanks between the numbers.
 fn collect_keypair_arrays(text: &str, spans: &mut Vec<Span>) {
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -1389,8 +1437,131 @@ fn collect_keypair_arrays(text: &str, spans: &mut Vec<Span>) {
                 i = end;
                 continue;
             }
+            let spelled = spelled_array_at(bytes, i).filter(|(_, values)| is_keypair_bytes(values));
+            if let Some((end, _)) = spelled {
+                spans.push(Span {
+                    start: i,
+                    end,
+                    kind: "keypair",
+                });
+                i = end;
+                continue;
+            }
         }
         i += 1;
+    }
+}
+
+/// The 64 bytes of the array at `bytes[start] == '['` written in a spelling [`int_array_at`] does not
+/// read, and the index past its `]`: numbers in decimal or hex (`0x0c`), each with or without a `u8`
+/// suffix (`12u8`, `0x0cu8`, `12_u8`), between commas or blanks (Go's `[12 34 …]`). Only a keypair is a
+/// key in these spellings ([`collect_keypair_arrays`]).
+fn spelled_array_at(bytes: &[u8], start: usize) -> Option<(usize, Vec<u8>)> {
+    let mut i = start + 1;
+    let mut values = Vec::with_capacity(64);
+    loop {
+        let separated = i;
+        while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b',') && !values.is_empty() {
+            i += 1;
+            while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+                i += 1;
+            }
+        }
+        if *bytes.get(i)? == b']' {
+            break;
+        }
+        // A number follows `[`, a comma or a blank.
+        if !values.is_empty() && i == separated {
+            return None;
+        }
+        let hex = matches!(bytes.get(i..i + 2), Some(b"0x" | b"0X"));
+        let (radix, from) = if hex { (16, i + 2) } else { (10, i) };
+        let len = bytes[from..]
+            .iter()
+            .take(4)
+            .take_while(|b| char::from(**b).is_digit(radix))
+            .count();
+        let digits = std::str::from_utf8(bytes.get(from..from + len)?).ok()?;
+        let value = u8::from_str_radix(digits, radix).ok()?;
+        i = from + len;
+        for suffix in [b"_u8".as_slice(), b"u8"] {
+            if bytes.get(i..i + suffix.len()) == Some(suffix) {
+                i += suffix.len();
+                break;
+            }
+        }
+        if bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            || values.len() == 64
+        {
+            return None;
+        }
+        values.push(value);
+    }
+    (values.len() == 64).then_some((i + 1, values))
+}
+
+/// What opens Node's printed `Buffer` (`util.inspect`, `console.log`).
+const NODE_BUFFER: &str = "<Buffer ";
+
+/// Node's printed `Buffer`s that are a key by the rule of byte arrays ([`is_key_array`]):
+/// `<Buffer 0b 30 …>` with its 32 or 64 bytes in hex. Node shows the first 50 bytes of a longer
+/// one and `... 14 more bytes>`: 64 such bytes are a key by their name alone, since the public
+/// half of a keypair is not shown.
+fn collect_node_buffers(text: &str, spans: &mut Vec<Span>) {
+    for (start, _) in text.match_indices(NODE_BUFFER) {
+        let Some((end, values, len)) = node_buffer_at(text, start + NODE_BUFFER.len()) else {
+            continue;
+        };
+        let head = &text[..start];
+        let key = match values.len() == len {
+            true => is_key_array(&values, head),
+            false => len == 64 && is_named_key_bytes(&values, len, head),
+        };
+        if key {
+            spans.push(Span {
+                start,
+                end,
+                kind: "keypair",
+            });
+        }
+    }
+}
+
+/// The bytes of the Node `Buffer` whose hex starts at `at`, where it ends and how many bytes it
+/// has: up to 64 pairs of hex digits, each after one blank, then `>` or Node's `... N more bytes>`.
+fn node_buffer_at(text: &str, at: usize) -> Option<(usize, Vec<u8>, usize)> {
+    let bytes = text.as_bytes();
+    let mut values = Vec::with_capacity(64);
+    let mut i = at;
+    loop {
+        let pair = bytes.get(i..i + 2)?;
+        let digit = |b: u8| char::from(b).to_digit(16);
+        let value = digit(pair[0])? * 16 + digit(pair[1])?;
+        values.push(u8::try_from(value).ok()?);
+        i += 2;
+        match bytes.get(i)? {
+            b'>' => {
+                let len = values.len();
+                return Some((i + 1, values, len));
+            }
+            b' ' if values.len() < 64 => i += 1,
+            _ => return None,
+        }
+        if let Some(rest) = text[i..].strip_prefix("... ") {
+            let digits = rest.bytes().take(4).take_while(u8::is_ascii_digit).count();
+            let more: usize = rest.get(..digits)?.parse().ok()?;
+            let unit = [" more bytes>", " more byte>"]
+                .into_iter()
+                .find(|unit| rest[digits..].starts_with(unit))?;
+            let end = i + "... ".len() + digits + unit.len();
+            let len = values.len().checked_add(more)?;
+            return Some((end, values, len));
+        }
     }
 }
 
@@ -2520,6 +2691,149 @@ mod tests {
             r#"{"secretKey": "verysecretvalue123"}"#,
         ] {
             assert_eq!(scrub(text), None, "{text}");
+        }
+    }
+
+    /// Texts built at random from the pieces the newer detectors read (password options, SQL,
+    /// Node buffers, seed-phrase layouts, `terraform output` and its config) and multi-byte
+    /// characters pass every pass without a panic.
+    #[test]
+    fn mixed_texts_never_panic() {
+        const PIECES: &[&str] = &[
+            "--password ",
+            "--db-pass\t",
+            "-p",
+            "mysql ",
+            "mariadb-dump",
+            " | ",
+            ";",
+            "PASSWORD '",
+            "password(\"",
+            "IDENTIFIED WITH x BY ",
+            "SET PASSWORD = ",
+            "''",
+            "<Buffer ",
+            "0a ",
+            "ff",
+            " ... 14 more bytes>",
+            ">",
+            "| 1 | ",
+            "session",
+            "twin",
+            "-",
+            "7. ",
+            "output \"a\" {",
+            "sensitive = true",
+            "<<-EOT\n",
+            "EOT",
+            "\"${",
+            "}",
+            "#",
+            "/*",
+            "\n",
+            " ",
+            "\u{e9}",
+            "\u{20ac}",
+            "\u{1F600}",
+            "hunter2!",
+            "[",
+            "]",
+            "0x0c",
+            "12",
+            "u8",
+            "_u8",
+            ", ",
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let len = (next() % 40) as usize;
+            let text: String = (0..len)
+                .map(|_| PIECES[(next() % PIECES.len() as u64) as usize])
+                .collect();
+            let _ = scrub(&text);
+            for source in [None, Some(Source::Output), Some(Source::Environment)] {
+                let _ = env_line_pass(&text, source);
+            }
+            let response = json!({ "stdout": text });
+            let _ = terraform::blank_output("terraform output -json", &response, Path::new("."));
+            let _ =
+                terraform::blank_output("terraform output db_password", &response, Path::new("."));
+        }
+    }
+
+    #[test]
+    fn arrays_in_other_spellings_are_read() {
+        let parse = |text: &str| spelled_array_at(text.as_bytes(), 0);
+        let sixty_four = |spell: &dyn Fn(usize) -> String, sep: &str| {
+            let items: Vec<String> = (0..64).map(spell).collect();
+            format!("[{}]", items.join(sep))
+        };
+        for text in [
+            sixty_four(&|i| format!("0x{i:02x}"), ", "),
+            sixty_four(&|i| format!("0X{i:X}"), ","),
+            sixty_four(&|i| format!("{i}u8"), ", "),
+            sixty_four(&|i| format!("0x{i:02x}_u8"), ",\n    "),
+            sixty_four(&|i| i.to_string(), " "),
+            sixty_four(&|i| i.to_string(), "\n "),
+            format!(
+                "{},]",
+                sixty_four(&|i| format!("{i}u8"), ", ").trim_end_matches(']')
+            ),
+        ] {
+            let parsed = parse(&text);
+            assert_eq!(
+                parsed.as_ref().map(|(end, _)| *end),
+                Some(text.len()),
+                "{text}"
+            );
+            let values = parsed.map(|(_, v)| v).unwrap_or_default();
+            assert_eq!(values, (0..64u8).collect::<Vec<u8>>(), "{text}");
+        }
+        for text in [
+            sixty_four(&|i| i.to_string(), "  ,  ,"),
+            sixty_four(&|i| format!("{}", i + 200), " "),
+            sixty_four(&|i| format!("0x1{i:02x}"), " "),
+            sixty_four(&|i| format!("{i}u16"), ", "),
+            sixty_four(&|i| format!("-{i}"), ", "),
+            format!("[{}]", vec!["1"; 63].join(" ")),
+            format!("[{}]", vec!["1"; 65].join(" ")),
+            "[0x]".to_string(),
+            "[1 2".to_string(),
+            "[\u{e9}]".to_string(),
+        ] {
+            assert_eq!(parse(&text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn node_buffers_are_read_as_node_prints_them() {
+        let at = NODE_BUFFER.len();
+        let parse = |text: &str| node_buffer_at(text, at).map(|(end, v, len)| (end, v.len(), len));
+        assert_eq!(parse("<Buffer 0a ff>"), Some((14, 2, 2)));
+        assert_eq!(parse("<Buffer 0a FF>x"), Some((14, 2, 2)));
+        let fifty = vec!["07"; 50].join(" ");
+        let more = format!("<Buffer {fifty} ... 14 more bytes>");
+        assert_eq!(parse(&more), Some((more.len(), 50, 64)));
+        let one = format!("<Buffer {fifty} ... 1 more byte>");
+        assert_eq!(parse(&one), Some((one.len(), 50, 51)));
+        let sixty_five = vec!["07"; 65].join(" ");
+        for text in [
+            "<Buffer >",
+            "<Buffer 0a",
+            "<Buffer 0a  ff>",
+            "<Buffer 0g>",
+            "<Buffer 0\u{e9}>",
+            "<Buffer 0a ... more bytes>",
+            "<Buffer 0a ... 14 more things>",
+            &format!("<Buffer {sixty_five}>"),
+        ] {
+            assert_eq!(parse(text), None, "{text}");
         }
     }
 }
