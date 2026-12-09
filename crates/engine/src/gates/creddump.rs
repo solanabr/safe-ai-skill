@@ -5156,8 +5156,18 @@ fn path_check(
             "ditto" | "scp" => relocation_destinations(&words),
             _ => Vec::new(),
         };
-        // A file a signer writes is no input of its: it is judged like `cp`'s destination.
-        let signer_writes = crate::gates::bash::solana_written(cmd);
+        // A file a signer writes is no input of its: it is judged like `cp`'s destination, and a
+        // keypair `solana-keygen --force` writes over like its deletion (a new file is none).
+        let overwritten = crate::gates::wallet::forced_outfile(cmd).filter(|file| {
+            cwds.iter().any(|dir| {
+                crate::context::named_file(&file.text, Some(dir))
+                    .is_some_and(crate::localfs::exists)
+            })
+        });
+        let signer_writes = crate::gates::bash::solana_written(cmd)
+            .into_iter()
+            .chain(overwritten.map(|file| (0, file)))
+            .collect::<Vec<_>>();
         for (_, file) in &signer_writes {
             budget = budget.checked_sub(1).ok_or(TooComplex)?;
             let hit = || word_hit(&file.text, file.splits, &cwds, Exempt::None);

@@ -1,6 +1,7 @@
 //! Solana work that does more than its own words show: a surfpool runbook signs on the cluster its
 //! manifest names, anchor runs the scripts and hooks of `Anchor.toml`, and `solana` writes files
-//! that its read-only verbs dump. Verdicts are given for Relaxed, Medium and High: `-` no opinion, `?` ask, `D`
+//! that its read-only verbs dump; `solana-keygen --force` and the file tools overwrite keypairs.
+//! Verdicts are given for Relaxed, Medium and High: `-` no opinion, `?` ask, `D`
 //! deny.
 //!
 //! Commands are only ever fed to the hook as strings; no cluster is contacted.
@@ -411,4 +412,112 @@ fn a_dump_into_the_project_keeps_no_opinion() {
             "solana account -k ~/.config/solana/deployer.json Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS -ud",
         ],
     );
+}
+
+/// The verdicts of `gate-tamper` on a file tool call at Relaxed, Medium and High.
+fn file_codes(w: &BashWorld, tool: &str, tool_input: serde_json::Value) -> String {
+    let input = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": w.proj.path(),
+        "tool_name": tool,
+        "tool_input": tool_input,
+    });
+    let data = w.home.join("data-files");
+    std::fs::create_dir_all(&data).unwrap();
+    TIERS
+        .iter()
+        .map(|&tier| {
+            let run = Invocation::new(&["gate-tamper"])
+                .plugin_data(&data)
+                .home(w.home.path())
+                .tier(tier)
+                .stdin(input.to_string())
+                .run();
+            match decision_label(&run).as_str() {
+                "" => '-',
+                "ask" => '?',
+                "deny" => 'D',
+                "allow" => 'A',
+                _ => 'X',
+            }
+        })
+        .collect()
+}
+
+/// [`files_world`] with a program keypair under `target/deploy`.
+fn keypairs_world(tag: &str) -> BashWorld {
+    let w = files_world(tag);
+    write(&w, "target/deploy/p-keypair.json", "[1]\n");
+    w
+}
+
+#[test]
+fn a_forced_keygen_over_another_keypair_is_denied() {
+    let w = keypairs_world("keygen-keypairs");
+    expect_codes(
+        &w,
+        "DDD",
+        &[
+            "solana-keygen new --force --no-bip39-passphrase -o ~/.config/solana/deployer.json",
+            "solana-keygen recover --force -o ~/.config/solana/deployer.json",
+            "solana-keygen new -fo $HOME/.config/solana/deployer.json",
+            "solana-keygen new -s --force --outfile=~/.config/solana/deployer.json",
+            "cd ~/.config/solana && solana-keygen new -f -o deployer.json",
+        ],
+    );
+    // Elsewhere a keypair gets what its deletion gets.
+    let rm = codes(&w, "rm target/deploy/p-keypair.json");
+    assert_eq!(rm, "DDD");
+    for command in [
+        "solana-keygen new --force -o target/deploy/p-keypair.json",
+        "solana-keygen new --no-bip39-passphrase -s -f -o ./target/deploy/p-keypair.json",
+    ] {
+        assert_eq!(codes(&w, command), rm, "{command}");
+    }
+}
+
+#[test]
+fn a_new_keypair_and_a_keygen_that_refuses_to_overwrite_keep_no_opinion() {
+    let w = keypairs_world("keygen-new");
+    expect_codes(
+        &w,
+        "---",
+        &[
+            "solana-keygen new --force --no-bip39-passphrase -o ~/.config/solana/devnet.json",
+            "solana-keygen new -f -o target/deploy/q-keypair.json",
+            "solana-keygen new --no-bip39-passphrase -o ~/.config/solana/deployer.json",
+            "solana-keygen new --no-bip39-passphrase -o target/deploy/p-keypair.json",
+            "solana-keygen pubkey ~/.config/solana/deployer.json",
+        ],
+    );
+}
+
+#[test]
+fn the_file_tools_may_not_overwrite_a_keypair_beside_the_wallet() {
+    let w = keypairs_world("keypair-files");
+    let deployer = w.home.join(".config/solana/deployer.json");
+    let deployer = deployer.to_string_lossy();
+    for (tool, input) in [
+        (
+            "Write",
+            serde_json::json!({ "file_path": deployer, "content": "[2]" }),
+        ),
+        (
+            "Edit",
+            serde_json::json!({ "file_path": deployer, "old_string": "1", "new_string": "2" }),
+        ),
+        (
+            "NotebookEdit",
+            serde_json::json!({ "notebook_path": deployer, "new_source": "x" }),
+        ),
+    ] {
+        assert_eq!(
+            file_codes(&w, tool, input.clone()),
+            "DDD",
+            "{tool}: {input}"
+        );
+    }
+    let new = w.home.join(".config/solana/devnet.json");
+    let input = serde_json::json!({ "file_path": new.to_string_lossy(), "content": "[2]" });
+    assert_eq!(file_codes(&w, "Write", input), "---");
 }
