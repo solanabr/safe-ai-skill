@@ -311,6 +311,7 @@ fn files_world(tag: &str) -> BashWorld {
         ".config/solana/deployer.json",
         ".zshrc",
         ".zprofile",
+        ".ssh/config",
     ] {
         let path = w.home.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -331,6 +332,7 @@ fn what_solana_writes_is_judged_as_cps_destination() {
         "$HOME/.zprofile",
         ".git/hooks/pre-push",
         "~/.local/share/solana/install/active_release/bin/cargo-build-sbf",
+        "~/.ssh/config",
     ];
     let mut wrong = Vec::new();
     for target in targets {
