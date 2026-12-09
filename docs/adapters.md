@@ -537,3 +537,35 @@ redirected to a file. A command that writes a file named `safe-ai-skill` by a ba
 - **Windows.** Untested.
 - **State.** As under Codex ([State](#state-tiers-grants-and-audit)): the Claude Code plugin's
   data dir when it exists, else the standalone dir. Confirmations need a Claude Code session.
+
+# Grok Build (experimental)
+
+> **Experimental.** Not part of the support contract. The mapping follows the user guide that
+> Grok Build 2.0.15 (`grok 2.0.15 … public 1.0.106`) bundles, `docs/user-guide/10-hooks.md`,
+> and the tool input names in that binary. It has not been run inside a live Grok session: the
+> tests feed the engine the payloads that guide documents.
+
+Grok Build (xAI's `grok` CLI) runs the hooks of a Claude Code plugin enabled in
+`~/.claude/settings.json`, so safe-ai-skill's own `hooks.json` runs under Grok as it is; there
+is no `adapt grok` entry. Grok answers `ask`, `deny` and `allow` as Claude Code does.
+
+## How it reads Grok's calls
+
+Grok's hook input is not Claude Code's. The engine tells it by Grok's camelCase
+`hookEventName` or `toolName`, which Claude Code and Codex never send, and reads it in Claude
+Code's shape, so every gate sees the input it sees from Claude Code:
+
+| Grok | Read as |
+|---|---|
+| `hookEventName` (`pre_tool_use`), `sessionId`, `permissionMode`, `toolUseId`, `toolResult`, `workspaceRoot` (when `cwd` is missing) | `hook_event_name` (`PreToolUse`), `session_id`, `permission_mode`, `tool_use_id`, `tool_response`, `cwd`. The camelCase value wins over a snake_case copy, which Grok 1.0.62 and later also send |
+| `run_terminal_command`, `Shell` (Cursor preset) | `Bash`. A `cwd` or `working_directory` in the call is where relative paths resolve, as Codex's `workdir` is |
+| `read_file` (`target_file`), `hashline_read`, the Cursor preset's `Read` (`path`) | `Read` (`file_path`) |
+| `search_replace`, `StrReplace` (`path`), `hashline_edit` | `Edit` (`file_path`) |
+| `write`, the Cursor preset's `Write` (`path`, `contents`) | `Write` (`file_path`, `content`) |
+| `EditNotebook` (`target_notebook`) | `NotebookEdit` (`notebook_path`) |
+| `grep`, `hashline_grep` | `Grep` |
+| `list_dir`, `List` | `Glob` |
+| `web_fetch`, `Fetch` | `WebFetch` |
+| `spawn_subagent` | `Task` |
+| An MCP tool, `server__tool` | `mcp__server__tool` |
+| SessionStart source `new`, `load` | `startup`, `resume` |

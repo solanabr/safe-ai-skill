@@ -883,8 +883,9 @@ fn cwd_of(input: &HookInput) -> PathBuf {
         .and_then(|w| w.as_str())
         .filter(|w| !w.is_empty());
     match workdir {
-        Some(w) if adapt::is_codex() => {
-            // The payload's cwd is the session's; the model picks `workdir` per command.
+        Some(w) if adapt::is_codex() || input.grok => {
+            // The payload's cwd is the session's; the model picks `workdir` per command (a Grok
+            // shell call's `cwd` or `working_directory`).
             tier::set_session_dir(&cwd);
             cwd.join(w)
         }

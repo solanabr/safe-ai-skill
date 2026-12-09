@@ -925,6 +925,10 @@ It protects hook/config files, the engine, state and recognized startup-file wri
 
 Optional `redact --block-with-redaction` withholds a secret-bearing completed result and provides scrubbed text as an error reason. It cannot rewrite the result natively, undo execution or guarantee scanning of streaming/polled output. Host hook timeouts and startup failures have distinct limits. Native Windows is not supported by the POSIX-hook setup; WSL is the documented route. [Codex adapter guide][adapters] · [Codex hook template][codex-hooks]
 
+### Grok Build
+
+Grok Build (xAI's `grok` CLI) runs the plugin's own `hooks.json` when the plugin is enabled in `~/.claude/settings.json`. The engine tells Grok's hook input by its camelCase keys and reads it in Claude Code's shape: Grok's tool names (`run_terminal_command`, `read_file`, `search_replace`, `write`, `list_dir`, `web_fetch`, the Cursor preset's `Shell`, `StrReplace` and `Write`), their input keys (`target_file`, `path`, `contents`, `target_notebook`) and MCP names (`server__tool`), so each gate judges a Grok call as the same Claude Code call. Experimental: built from the user guide Grok 2.0.15 bundles, not run in a live Grok session. [Grok guide][adapters]
+
 ### opencode plugin
 
 The adapter is a dependency-free JavaScript plugin using `tool.execute.before`. It resolves an engine path, checks for identity changes, invokes the engine and blocks by throwing. Missing engines, non-zero exits, timeouts and unusable responses block gated calls. Its documented compatibility basis is opencode v1.19.4, and its status remains experimental.

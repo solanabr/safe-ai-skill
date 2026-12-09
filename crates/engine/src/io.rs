@@ -33,7 +33,8 @@ pub enum Unreadable {
 /// Deserialized Claude Code hook stdin payload.
 ///
 /// Covers PreToolUse, PostToolUse, SessionStart and UserPromptSubmit. Every field is
-/// optional: a missing field deserializes to `None` and parsing never panics.
+/// optional: a missing field deserializes to `None` and parsing never panics. A Grok payload is
+/// read in Claude Code's shape ([`HookInput::from_value`]).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct HookInput {
@@ -65,12 +66,33 @@ pub struct HookInput {
     pub agent_id: Option<String>,
     /// The tool call (PreToolUse, PostToolUse): the hooks of one call share it.
     pub tool_use_id: Option<String>,
+    /// Grok's `toolInputTruncated`: a string of `tool_input` was cut to fit.
+    pub tool_input_truncated: Option<bool>,
+    /// Whether the payload came from Grok ([`crate::grok`]).
+    #[serde(skip)]
+    pub grok: bool,
+    /// A Grok tool input key whose spellings name different values ([`crate::grok::Translated`]).
+    #[serde(skip)]
+    pub ambiguous: Option<&'static str>,
 }
 
 impl HookInput {
     /// Parse from a string slice; malformed / empty input → [`HookInput::default`].
     pub fn parse(raw: &str) -> Self {
-        serde_json::from_str(raw).unwrap_or_default()
+        serde_json::from_str(raw)
+            .map_err(|_| Unreadable::Malformed)
+            .and_then(Self::from_value)
+            .unwrap_or_default()
+    }
+
+    /// The payload `value` in Claude Code's shape: a Grok payload is translated
+    /// ([`crate::grok::translate`]), any other one read as it is.
+    pub fn from_value(value: Value) -> Result<Self, Unreadable> {
+        let translated = crate::grok::translate(value);
+        let mut input = Self::deserialize(translated.value).map_err(|_| Unreadable::Malformed)?;
+        input.grok = translated.grok;
+        input.ambiguous = translated.ambiguous;
+        Ok(input)
     }
 
     /// The Bash command (`tool_input["command"]`), if present.
@@ -118,7 +140,9 @@ pub fn read_payload_bounded(
     } else if bytes.trim_ascii().is_empty() {
         Err(Unreadable::Empty)
     } else {
-        serde_json::from_slice(&bytes).map_err(|_| Unreadable::Malformed)
+        serde_json::from_slice(&bytes)
+            .map_err(|_| Unreadable::Malformed)
+            .and_then(HookInput::from_value)
     };
     (bytes, parsed)
 }

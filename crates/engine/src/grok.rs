@@ -1,0 +1,400 @@
+//! Grok Build (xAI's `grok` CLI) hook payloads.
+//!
+//! Grok runs the hooks of a Claude Code plugin enabled in `~/.claude/settings.json`, and of one
+//! installed with `grok plugin install`, so safe-ai-skill's own `hooks.json` serves it unchanged.
+//! Its stdin is not Claude Code's: the keys are camelCase (`hookEventName`, `sessionId`,
+//! `toolName`, `toolInput`, `toolResult`, …; 1.0.62 and later also send snake_case copies of some),
+//! the tools have Grok's names (`run_terminal_command`, `read_file` with `target_file`,
+//! `search_replace`, `write`, `list_dir`, `web_fetch`; `Shell`, `StrReplace` and `Write` with `path`
+//! and `contents` in the Cursor preset), and an MCP tool is `server__tool`. [`translate`] turns
+//! such a payload into the Claude Code shape every gate reads; any other payload is left as it is.
+//!
+//! A Grok payload is told by its camelCase `hookEventName` or `toolName`, which Claude Code and
+//! Codex never send. [`running_under`] also reads `GROK_HOOK_EVENT`, which Grok sets on every
+//! hook process, for the code that runs before a payload is read.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::{Map, Value};
+
+/// The variable Grok sets on every hook process (`pre_tool_use`, `session_start`, …).
+pub const HOOK_EVENT_ENV: &str = "GROK_HOOK_EVENT";
+
+/// Set once this process has read a Grok payload.
+static SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether this hook process answers Grok: it read a Grok payload, or Grok started it
+/// ([`HOOK_EVENT_ENV`]).
+pub fn running_under() -> bool {
+    SEEN.load(Ordering::Relaxed) || std::env::var_os(HOOK_EVENT_ENV).is_some_and(|v| !v.is_empty())
+}
+
+/// A hook payload after [`translate`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Translated {
+    /// The payload in Claude Code's shape (a payload not from Grok, unchanged).
+    pub value: Value,
+    /// Whether the payload came from Grok.
+    pub grok: bool,
+    /// A tool input key whose spellings name different values (`target_file` and `file_path`
+    /// both given, say), so the gate cannot tell which one the tool uses.
+    pub ambiguous: Option<&'static str>,
+}
+
+/// Whether `value` is a Grok hook payload: an object with Grok's camelCase `hookEventName` or
+/// `toolName`.
+pub fn is_payload(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|m| m.contains_key("hookEventName") || m.contains_key("toolName"))
+}
+
+/// Top-level keys Grok spells in camelCase, with Claude Code's spelling. The camelCase value wins
+/// over a snake_case copy.
+const TOP_LEVEL: &[(&str, &str)] = &[
+    ("sessionId", "session_id"),
+    ("transcriptPath", "transcript_path"),
+    ("permissionMode", "permission_mode"),
+    ("toolUseId", "tool_use_id"),
+    ("toolResult", "tool_response"),
+    ("toolInputTruncated", "tool_input_truncated"),
+];
+
+/// `value` in Claude Code's shape when it is a Grok payload ([`is_payload`]), else unchanged.
+pub fn translate(value: Value) -> Translated {
+    if !is_payload(&value) {
+        return Translated {
+            value,
+            grok: false,
+            ambiguous: None,
+        };
+    }
+    SEEN.store(true, Ordering::Relaxed);
+    let Value::Object(mut map) = value else {
+        unreachable!("is_payload holds only for an object")
+    };
+    for (camel, snake) in TOP_LEVEL {
+        if let Some(v) = map.remove(*camel) {
+            map.insert((*snake).to_string(), v);
+        }
+    }
+    let event = match map.get("hook_event_name").and_then(Value::as_str) {
+        Some(event) => event.to_string(),
+        None => map
+            .get("hookEventName")
+            .and_then(Value::as_str)
+            .map(event_name)
+            .unwrap_or_default(),
+    };
+    if !event.is_empty() {
+        map.insert("hook_event_name".into(), Value::String(event.clone()));
+    }
+    if !map.get("cwd").is_some_and(Value::is_string) {
+        if let Some(root) = map.get("workspaceRoot").cloned() {
+            map.insert("cwd".into(), root);
+        }
+    }
+    if event == "SessionStart" {
+        let source = map
+            .get("source")
+            .and_then(Value::as_str)
+            .map(session_source);
+        if let Some(source) = source {
+            map.insert("source".into(), Value::String(source.to_string()));
+        }
+    }
+    let tool = map
+        .remove("toolName")
+        .or_else(|| map.remove("tool_name"))
+        .and_then(|t| t.as_str().map(claude_tool));
+    let tool_input = map.remove("toolInput").or_else(|| map.remove("tool_input"));
+    let mut ambiguous = None;
+    if let Some(tool) = &tool {
+        map.insert("tool_name".into(), Value::String(tool.clone()));
+    }
+    if let Some(input) = tool_input {
+        let input = match (input, tool.as_deref()) {
+            (Value::Object(args), Some(tool)) => {
+                let (args, unclear) = claude_input(tool, args);
+                ambiguous = unclear;
+                Value::Object(args)
+            }
+            (other, _) => other,
+        };
+        map.insert("tool_input".into(), input);
+    }
+    Translated {
+        value: Value::Object(map),
+        grok: true,
+        ambiguous,
+    }
+}
+
+/// Claude Code's PascalCase event name for Grok's snake_case one (`pre_tool_use` →
+/// `PreToolUse`).
+fn event_name(grok: &str) -> String {
+    grok.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            chars.next().map_or_else(String::new, |c| {
+                c.to_uppercase()
+                    .chain(chars.flat_map(char::to_lowercase))
+                    .collect()
+            })
+        })
+        .collect()
+}
+
+/// Claude Code's SessionStart source for Grok's: `new` (a fresh session, `/new` and `/clear`
+/// included) is `startup`, `load` (a saved one reopened) is `resume`.
+fn session_source(grok: &str) -> &str {
+    match grok {
+        "new" => "startup",
+        "load" => "resume",
+        other => other,
+    }
+}
+
+/// The Claude Code name of a Grok tool: Grok's own names and the Cursor preset's, MCP tools
+/// (`server__tool`) as `mcp__server__tool`. A Claude Code name, and a name safe-ai-skill does
+/// not know, stay as they are.
+pub fn claude_tool(grok: &str) -> String {
+    let name = match grok {
+        "run_terminal_command" | "Shell" => "Bash",
+        "read_file" | "hashline_read" => "Read",
+        "search_replace" | "StrReplace" | "hashline_edit" => "Edit",
+        "write" => "Write",
+        "EditNotebook" => "NotebookEdit",
+        "grep" | "hashline_grep" => "Grep",
+        "list_dir" | "List" => "Glob",
+        "web_fetch" | "Fetch" => "WebFetch",
+        "web_search" => "WebSearch",
+        "spawn_subagent" => "Task",
+        mcp if mcp.contains("__") && !mcp.starts_with("mcp__") => {
+            return format!("mcp__{mcp}");
+        }
+        other => other,
+    };
+    name.to_string()
+}
+
+/// The keys a Grok tool may spell a Claude Code input key with, by Claude Code tool: the Claude
+/// key first.
+const INPUT_KEYS: &[(&str, &str, &[&str])] = &[
+    ("Read", "file_path", &["target_file", "path"]),
+    ("Edit", "file_path", &["path", "target_file"]),
+    ("Write", "file_path", &["path", "target_file"]),
+    ("Write", "content", &["contents"]),
+    ("NotebookEdit", "notebook_path", &["target_notebook"]),
+    ("Glob", "pattern", &["glob_pattern"]),
+    ("Glob", "path", &["target_directory", "dir_path"]),
+    ("Bash", "workdir", &["working_directory", "cwd"]),
+    ("apply_patch", "command", &["input", "patch"]),
+];
+
+/// `args` with each Grok spelling of a key the gates read moved to Claude Code's key
+/// ([`INPUT_KEYS`]), and the first key whose spellings give different values.
+fn claude_input(
+    tool: &str,
+    mut args: Map<String, Value>,
+) -> (Map<String, Value>, Option<&'static str>) {
+    let mut ambiguous = None;
+    for (_, key, others) in INPUT_KEYS.iter().filter(|(t, ..)| *t == tool) {
+        let mut found: Vec<Value> = args.get(*key).cloned().into_iter().collect();
+        for other in *others {
+            if let Some(v) = args.remove(*other) {
+                found.push(v);
+            }
+        }
+        let Some(first) = found.first().cloned() else {
+            continue;
+        };
+        if found.iter().any(|v| *v != first) && ambiguous.is_none() {
+            ambiguous = Some(*key);
+        }
+        args.insert((*key).to_string(), first);
+    }
+    (args, ambiguous)
+}
+
+/// What Grok takes as a PostToolUse `updatedToolOutput` for `tool`: a string as it is (the text
+/// the model reads), an MCP result as it is, and a built-in tool's result object only in Grok's
+/// own tagged shape (`{"type": "Bash", …}`). Any other object would be dropped, leaving the
+/// original in place, so it goes as its JSON text instead.
+pub fn tool_output(updated: Value, tool: &str) -> Value {
+    let tagged = updated.get("type").is_some_and(Value::is_string);
+    match updated {
+        Value::Object(_) if !tagged && !tool.starts_with("mcp__") => {
+            Value::String(updated.to_string())
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn grok(value: Value) -> Translated {
+        translate(value)
+    }
+
+    #[test]
+    fn a_claude_or_codex_payload_is_left_as_it_is() {
+        let claude = json!({
+            "session_id": "s", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": "ls"}, "cwd": "/p",
+        });
+        let t = translate(claude.clone());
+        assert_eq!(t.value, claude);
+        assert!(!t.grok);
+        assert_eq!(t.ambiguous, None);
+    }
+
+    #[test]
+    fn the_documented_pretooluse_example_reads_as_claude_codes() {
+        let t = grok(json!({
+            "hookEventName": "pre_tool_use", "hook_event_name": "PreToolUse",
+            "sessionId": "abc-123", "cwd": "/Users/you/project",
+            "workspaceRoot": "/Users/you/project", "permissionMode": "default",
+            "toolName": "run_terminal_command", "toolInput": {"command": "npm test"},
+            "toolUseId": "t1", "toolInputTruncated": false, "timestamp": "2026-04-14T12:00:00Z",
+        }));
+        assert!(t.grok);
+        let v = &t.value;
+        assert_eq!(v["hook_event_name"], "PreToolUse");
+        assert_eq!(v["session_id"], "abc-123");
+        assert_eq!(v["permission_mode"], "default");
+        assert_eq!(v["tool_name"], "Bash");
+        assert_eq!(v["tool_input"]["command"], "npm test");
+        assert_eq!(v["tool_use_id"], "t1");
+        assert_eq!(v["tool_input_truncated"], false);
+        assert_eq!(v["cwd"], "/Users/you/project");
+    }
+
+    #[test]
+    fn the_camel_case_value_wins_over_a_snake_case_copy() {
+        let t = grok(json!({
+            "hookEventName": "post_tool_use", "toolName": "read_file",
+            "tool_name": "read_file", "toolInput": {"target_file": "/a"},
+            "tool_input": {"target_file": "/a"}, "toolResult": {"type": "ReadFile"},
+            "tool_response": {"type": "ReadFile"},
+        }));
+        let v = &t.value;
+        assert_eq!(v["hook_event_name"], "PostToolUse");
+        assert_eq!(v["tool_name"], "Read");
+        assert_eq!(v["tool_input"], json!({"file_path": "/a"}));
+        assert_eq!(v["tool_response"], json!({"type": "ReadFile"}));
+    }
+
+    #[test]
+    fn grok_tool_names_map_to_claude_codes() {
+        for (grok, claude) in [
+            ("run_terminal_command", "Bash"),
+            ("Shell", "Bash"),
+            ("read_file", "Read"),
+            ("search_replace", "Edit"),
+            ("StrReplace", "Edit"),
+            ("write", "Write"),
+            ("Write", "Write"),
+            ("EditNotebook", "NotebookEdit"),
+            ("grep", "Grep"),
+            ("list_dir", "Glob"),
+            ("web_fetch", "WebFetch"),
+            ("spawn_subagent", "Task"),
+            ("helius__transferSol", "mcp__helius__transferSol"),
+            ("mcp__helius__transferSol", "mcp__helius__transferSol"),
+            ("Bash", "Bash"),
+            ("todo_write", "todo_write"),
+        ] {
+            assert_eq!(claude_tool(grok), claude, "{grok}");
+        }
+    }
+
+    #[test]
+    fn grok_input_keys_map_to_claude_codes() {
+        let input = |tool: &str, args: Value| {
+            grok(json!({"hookEventName": "pre_tool_use", "toolName": tool, "toolInput": args}))
+        };
+        let read = input("read_file", json!({"target_file": "~/.ssh/id_ed25519"}));
+        assert_eq!(
+            read.value["tool_input"],
+            json!({"file_path": "~/.ssh/id_ed25519"})
+        );
+        let write = input("Write", json!({"path": "/p/a", "contents": "x"}));
+        assert_eq!(
+            write.value["tool_input"],
+            json!({"file_path": "/p/a", "content": "x"})
+        );
+        let edit = input(
+            "StrReplace",
+            json!({"path": "/p/a", "old_string": "a", "new_string": "b"}),
+        );
+        assert_eq!(edit.value["tool_input"]["file_path"], "/p/a");
+        let notebook = input("EditNotebook", json!({"target_notebook": "/p/n.ipynb"}));
+        assert_eq!(notebook.value["tool_input"]["notebook_path"], "/p/n.ipynb");
+        let shell = input(
+            "Shell",
+            json!({"command": "ls", "working_directory": "/tmp"}),
+        );
+        assert_eq!(
+            shell.value["tool_input"],
+            json!({"command": "ls", "workdir": "/tmp"})
+        );
+        let mcp = input("helius__transferSol", json!({"to": "x"}));
+        assert_eq!(mcp.value["tool_name"], "mcp__helius__transferSol");
+        assert_eq!(mcp.value["tool_input"], json!({"to": "x"}));
+        assert!([read, write, edit, notebook, shell, mcp]
+            .iter()
+            .all(|t| t.ambiguous.is_none()));
+    }
+
+    #[test]
+    fn two_spellings_that_disagree_are_ambiguous() {
+        let t = grok(json!({
+            "hookEventName": "pre_tool_use", "toolName": "read_file",
+            "toolInput": {"target_file": "~/.ssh/id_ed25519", "file_path": "README.md"},
+        }));
+        assert_eq!(t.ambiguous, Some("file_path"));
+        let same = grok(json!({
+            "hookEventName": "pre_tool_use", "toolName": "read_file",
+            "toolInput": {"target_file": "a", "file_path": "a"},
+        }));
+        assert_eq!(same.ambiguous, None);
+    }
+
+    #[test]
+    fn grok_session_sources_and_events_read_as_claude_codes() {
+        for (source, claude) in [("new", "startup"), ("load", "resume")] {
+            let t = grok(json!({"hookEventName": "session_start", "source": source}));
+            assert_eq!(t.value["hook_event_name"], "SessionStart");
+            assert_eq!(t.value["source"], claude);
+        }
+        for (grok_name, claude) in [
+            ("post_tool_use_failure", "PostToolUseFailure"),
+            ("user_prompt_submit", "UserPromptSubmit"),
+            ("session_end", "SessionEnd"),
+        ] {
+            assert_eq!(event_name(grok_name), claude);
+        }
+        let rooted = grok(json!({"hookEventName": "session_start", "workspaceRoot": "/w"}));
+        assert_eq!(rooted.value["cwd"], "/w");
+    }
+
+    #[test]
+    fn a_built_in_result_goes_back_tagged_or_as_text() {
+        let tagged = json!({"type": "Bash", "output_for_prompt": "x"});
+        assert_eq!(tool_output(tagged.clone(), "Bash"), tagged);
+        let text = json!("plain text");
+        assert_eq!(tool_output(text.clone(), "Read"), text);
+        let untagged = json!({"stdout": "x"});
+        assert_eq!(
+            tool_output(untagged.clone(), "Bash"),
+            Value::String(untagged.to_string())
+        );
+        let mcp = json!({"content": [{"type": "text", "text": "x"}]});
+        assert_eq!(tool_output(mcp.clone(), "mcp__s__t"), mcp);
+    }
+}
