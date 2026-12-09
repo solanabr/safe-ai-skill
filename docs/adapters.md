@@ -38,9 +38,19 @@ sha256, and turns any engine failure into a block. Tracking issues: #23, #26.
    (their hook handlers accept unknown fields). Adding it to a hooks file you already approved
    changes those hooks, so approve them again with `/hooks`.
 4. Run `safe-ai-skill doctor --codex`, and run it again after every safe-ai-skill or Codex
-   update. It runs each configured safe-ai-skill hook the way Codex does, with a payload that
-   must be denied (and, for the gates, one that must pass). It fails (exit 1) on a hook that
-   cannot start, times out, answers wrongly, is not the shim or runs it by name.
+   update. It reads the hooks Codex reads for a session in the working dir: `hooks.json` and
+   `[[hooks.<Event>]]` tables in `config.toml`, in `$CODEX_HOME` (else `~/.codex`) and in each
+   project `.codex/` from the repository root down to the working dir. It runs each
+   safe-ai-skill hook the way Codex does, with a payload that must be denied (and, for the
+   gates, one that must pass), with the Solana switch on so the answers don't depend on yours.
+   It fails (exit 1) on a hook that cannot start, times out, answers wrongly, is not the shim
+   or runs it by name, and on one Codex would skip or never run: `hooks = false` (or
+   `codex_hooks = false`) under `[features]`, a hook not approved in `/hooks` or turned off
+   there, a hook on the wrong event or under a matcher that never fires for its tool (`Bash`,
+   `apply_patch` or its aliases `Write` and `Edit`, `mcp__…`), or a hooks file Codex can't
+   read. It sees that a hook was approved, not whether it changed since; Codex skips a changed
+   hook until you approve it again. A matcher regex it can't evaluate, a profile that turns
+   hooks off and a hook without `onFailure` are warnings.
 
 **When the hook command itself can't start, Codex runs the call.** Exit 127 from the shell
 (no shim at the path the hook names, a path an update removed, a typo in the program name)

@@ -29,7 +29,9 @@ use std::sync::OnceLock;
 use crate::io::Decision;
 
 pub mod codex;
+mod codex_config;
 pub mod codex_doctor;
+mod codex_matcher;
 pub mod shellrc;
 
 pub use codex::interactive_reason;

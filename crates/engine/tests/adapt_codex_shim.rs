@@ -359,8 +359,7 @@ fn doctor_codex_checks_the_configured_hooks() {
         TEMPLATE_PROGRAM,
         &format!("{} adapt codex", common::sh_path(&shim)),
     );
-    std::fs::create_dir_all(l.home.join(".codex")).unwrap();
-    std::fs::write(l.home.join(".codex/hooks.json"), &wired).unwrap();
+    put_user_hooks(&l, &wired);
     let env = [("SHELL", "/bin/sh")];
     let out = l.sh("safe-ai-skill doctor --codex", "", &env);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
@@ -414,8 +413,7 @@ fn doctor_codex_wants_the_shim_by_its_path() {
     ))
     .unwrap();
     assert!(template.contains(TEMPLATE_PROGRAM));
-    std::fs::create_dir_all(l.home.join(".codex")).unwrap();
-    std::fs::write(l.home.join(".codex/hooks.json"), &template).unwrap();
+    put_user_hooks(&l, &template);
     let env = [("SHELL", "/bin/sh")];
     let out = l.sh("safe-ai-skill doctor --codex", "", &env);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
@@ -427,4 +425,239 @@ fn doctor_codex_wants_the_shim_by_its_path() {
     assert_eq!(out.code, Some(1), "{}", out.stdout);
     assert!(out.stdout.contains("FAIL"), "{}", out.stdout);
     assert!(out.stdout.contains("by name"), "{}", out.stdout);
+}
+
+fn template() -> String {
+    std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../adapters/codex/hooks.json"
+    ))
+    .unwrap()
+}
+
+/// The template with the layout's shim path in it.
+fn wired(l: &Layout) -> String {
+    let shim = l.bin.join("safe-ai-skill");
+    template().replace(
+        TEMPLATE_PROGRAM,
+        &format!("{} adapt codex", common::sh_path(&shim)),
+    )
+}
+
+/// Codex's key for a hook's approval state: `<file>:<event>:<group>:<handler>`, the event in
+/// snake case (`hooks/src/lib.rs` `hook_key`).
+fn hook_key(file: &Path, event: &str, group: usize, handler: usize) -> String {
+    let mut label = String::new();
+    for (i, c) in event.chars().enumerate() {
+        if c.is_ascii_uppercase() && i > 0 {
+            label.push('_');
+        }
+        label.push(c.to_ascii_lowercase());
+    }
+    format!("{}:{label}:{group}:{handler}", file.display())
+}
+
+/// The `[hooks.state]` tables `/hooks` writes into the user's `config.toml` when every hook in
+/// the hooks file `file` (holding `hooks`) is approved.
+fn approvals(file: &Path, hooks: &str) -> String {
+    let v: Value = serde_json::from_str(hooks).unwrap();
+    let mut out = String::new();
+    for (event, groups) in v["hooks"].as_object().unwrap() {
+        for (g, group) in groups.as_array().unwrap().iter().enumerate() {
+            for h in 0..group["hooks"].as_array().unwrap().len() {
+                let key = hook_key(file, event, g, h);
+                out.push_str(&format!(
+                    "[hooks.state.\"{key}\"]\ntrusted_hash = \"sha256:test\"\n\n"
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Write `hooks` as the user's Codex hooks file and approve every hook in it.
+fn put_user_hooks(l: &Layout, hooks: &str) {
+    let dir = l.home.join(".codex");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("hooks.json"), hooks).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        approvals(&dir.join("hooks.json"), hooks),
+    )
+    .unwrap();
+}
+
+/// The Solana switch is off by default; the template still passes (the deploy probe does not
+/// depend on the user's switch).
+#[test]
+fn doctor_codex_passes_with_the_solana_switch_off() {
+    let Some(l) = install("shim-doctor-solana") else {
+        return;
+    };
+    put_user_hooks(&l, &wired(&l));
+    let env = [("SHELL", "/bin/sh"), (common::SOLANA_ENV, "off")];
+    let out = l.sh("safe-ai-skill doctor --codex", "", &env);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert!(!out.stdout.contains("FAIL"), "{}", out.stdout);
+}
+
+/// A hook under a matcher Codex never fires for the tool, or under the wrong event, never runs.
+#[test]
+fn doctor_codex_fails_hooks_codex_never_runs() {
+    let Some(l) = install("shim-doctor-matcher") else {
+        return;
+    };
+    let env = [("SHELL", "/bin/sh")];
+    let never = wired(&l)
+        .replace(r#""^Bash$""#, r#""^shell$""#)
+        .replace(r#""^mcp__.*""#, r#""^mcp_tool$""#);
+    put_user_hooks(&l, &never);
+    let out = l.sh("safe-ai-skill doctor --codex", "", &env);
+    assert_eq!(out.code, Some(1), "{}", out.stdout);
+    for gate in ["gate-bash", "gate-bash-secrets", "gate-mcp"] {
+        assert!(
+            out.stdout
+                .contains(&format!("FAIL PreToolUse {gate}: its matcher")),
+            "{gate}: {}",
+            out.stdout
+        );
+    }
+    // Codex's aliases and its exact-name form still fire.
+    let aliased = wired(&l)
+        .replace(r#""^apply_patch$""#, r#""Write|Edit""#)
+        .replace(r#""^Bash$""#, r#""Bash""#);
+    put_user_hooks(&l, &aliased);
+    let out = l.sh("safe-ai-skill doctor --codex", "", &env);
+    assert_eq!(out.code, Some(0), "{}", out.stdout);
+
+    let moved = wired(&l).replace(r#""PreToolUse""#, r#""PostToolUse""#);
+    put_user_hooks(&l, &moved);
+    let out = l.sh("safe-ai-skill doctor --codex", "", &env);
+    assert_eq!(out.code, Some(1), "{}", out.stdout);
+    assert!(
+        out.stdout
+            .contains("FAIL PostToolUse gate-bash: on PostToolUse"),
+        "{}",
+        out.stdout
+    );
+}
+
+/// Codex skips every hook when `[features] hooks = false`, and a hook not approved in `/hooks`
+/// or turned off there.
+#[test]
+fn doctor_codex_fails_hooks_codex_skips() {
+    let Some(l) = install("shim-doctor-skip") else {
+        return;
+    };
+    let env = [("SHELL", "/bin/sh")];
+    let hooks = wired(&l);
+    put_user_hooks(&l, &hooks);
+    let config = l.home.join(".codex/config.toml");
+    let approved = std::fs::read_to_string(&config).unwrap();
+    for off in [
+        "[features]\nhooks = false\n",
+        "[features]\ncodex_hooks = false\n",
+        "features.hooks = false\n",
+        "features = { hooks = false }\n",
+    ] {
+        std::fs::write(&config, format!("{off}\n{approved}")).unwrap();
+        let out = l.sh("safe-ai-skill doctor --codex", "", &env);
+        assert_eq!(out.code, Some(1), "{off}: {}", out.stdout);
+        assert!(out.stdout.contains("turned off"), "{off}: {}", out.stdout);
+    }
+    std::fs::write(&config, "model = \"gpt-5\"\n").unwrap();
+    let out = l.sh("safe-ai-skill doctor --codex", "", &env);
+    assert_eq!(out.code, Some(1), "{}", out.stdout);
+    assert!(out.stdout.contains("not approved"), "{}", out.stdout);
+
+    let file = l.home.join(".codex/hooks.json");
+    let disabled = approved.replace(
+        &format!(
+            "[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:test\"\n",
+            hook_key(&file, "PreToolUse", 0, 0)
+        ),
+        &format!(
+            "[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:test\"\nenabled = false\n",
+            hook_key(&file, "PreToolUse", 0, 0)
+        ),
+    );
+    assert_ne!(disabled, approved);
+    std::fs::write(&config, disabled).unwrap();
+    let out = l.sh("safe-ai-skill doctor --codex", "", &env);
+    assert_eq!(out.code, Some(1), "{}", out.stdout);
+    assert!(
+        out.stdout
+            .contains("FAIL PreToolUse gate-bash: turned off in /hooks"),
+        "{}",
+        out.stdout
+    );
+}
+
+/// Hooks defined in `config.toml` are run and judged like those in `hooks.json`.
+#[test]
+fn doctor_codex_reads_hooks_in_config_toml() {
+    let Some(l) = install("shim-doctor-toml") else {
+        return;
+    };
+    let env = [("SHELL", "/bin/sh")];
+    let dir = l.home.join(".codex");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("config.toml");
+    let shim = common::sh_path(&l.bin.join("safe-ai-skill"));
+    let hooks = |program: &str| {
+        format!(
+            "model = \"gpt-5\" # a comment\n\n\
+             [[hooks.PreToolUse]]\nmatcher = \"^Bash$\"\n\n\
+             [[hooks.PreToolUse.hooks]]\ntype = \"command\"\n\
+             command = \"{program} adapt codex gate-bash\"\ntimeout = 20\nonFailure = \"block\"\n\n\
+             [hooks.state.\"{}\"]\ntrusted_hash = \"sha256:test\"\n",
+            hook_key(&config, "PreToolUse", 0, 0)
+        )
+    };
+    std::fs::write(&config, hooks(&shim)).unwrap();
+    let out = l.sh("safe-ai-skill doctor --codex", "", &env);
+    assert!(
+        out.stdout.contains("ok   PreToolUse gate-bash"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("FAIL"), "{}", out.stdout);
+
+    std::fs::write(&config, hooks("safe-ai-skill")).unwrap();
+    let out = l.sh("safe-ai-skill doctor --codex", "", &env);
+    assert_eq!(out.code, Some(1), "{}", out.stdout);
+    assert!(out.stdout.contains("by name"), "{}", out.stdout);
+}
+
+/// Codex reads project `.codex/` layers from the working dir up to the repository root only.
+#[test]
+fn doctor_codex_reads_project_layers_up_to_the_repository_root() {
+    let Some(l) = install("shim-doctor-layers") else {
+        return;
+    };
+    let env = [("SHELL", "/bin/sh")];
+    put_user_hooks(&l, &wired(&l));
+    let outer = l.proj.join("outer");
+    let repo = outer.join("repo");
+    let sub = repo.join("sub");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+    // Above the repository: not a layer Codex loads, so its broken hook is not reported.
+    std::fs::create_dir_all(outer.join(".codex")).unwrap();
+    let broken = template().replace(TEMPLATE_PROGRAM, "/nowhere/safe-ai-skill adapt codex");
+    std::fs::write(outer.join(".codex/hooks.json"), &broken).unwrap();
+    let cmd = format!(
+        "cd {} && safe-ai-skill doctor --codex",
+        common::sh_path(&sub)
+    );
+    let out = l.sh(&cmd, "", &env);
+    assert_eq!(out.code, Some(0), "{}", out.stdout);
+    assert!(!out.stdout.contains("nowhere"), "{}", out.stdout);
+    // At the repository root it is one.
+    std::fs::create_dir_all(repo.join(".codex")).unwrap();
+    std::fs::write(repo.join(".codex/hooks.json"), &broken).unwrap();
+    let out = l.sh(&cmd, "", &env);
+    assert_eq!(out.code, Some(1), "{}", out.stdout);
+    assert!(out.stdout.contains("FAIL"), "{}", out.stdout);
 }
