@@ -281,6 +281,7 @@ fn inspect(
         }
         Some(Flow::Dump(dump)) => verdicts.push(Some(envread::dump_to_network(&dump))),
         Some(Flow::Wallet(name)) => return Ok(Some(envread::wallet_to_network(&name))),
+        Some(Flow::Loaded(file)) => verdicts.push(Some(loaded_for_request(&file))),
         None => {}
     }
     verdicts.push(published_secret(command, parsed).map(|name| {
@@ -740,6 +741,19 @@ enum Flow {
     Dump(String),
     /// A request carries the variable `.0`, the key of a wallet: denied at every tier.
     Wallet(String),
+    /// Env file `.0` is loaded for a command whose every request sends nothing but its own words
+    /// (`dotenv -e .env -- curl https://…`): an ask below Medium, where that request alone has no
+    /// opinion ([`loader_to_network`]).
+    Loaded(String),
+}
+
+/// The ask for env file `file` loaded for requests that send nothing but their own words.
+fn loaded_for_request(file: &str) -> Verdict {
+    Verdict::Ask(format!(
+        "safe-ai-skill: the values of the env file {file} are loaded for a command that reaches the \
+         network; its request sends none of them on the line, but the program can still read them \
+         — approve only if it should run with them"
+    ))
 }
 
 /// The verdict for values loaded from env file `file` sent in request headers to `hosts`: a
@@ -835,12 +849,14 @@ fn env_to_network(
         written: Vec::new(),
         headers: None,
         dumped: None,
+        loader: None,
     });
     if let Some(file) = told_upload(&command, cwd, policy) {
         return Ok(Some(Flow::Values(file)));
     }
     let found = walk.find(&command)?;
-    Ok(found.or(walk.check.dumped).or(walk.check.headers))
+    let check = walk.check;
+    Ok(found.or(check.dumped).or(check.headers).or(check.loader))
 }
 
 /// Programs that take their commands as text: on standard input (`sftp host <<< 'put f'`, `echo 'put
@@ -957,6 +973,8 @@ struct EnvToNetwork<'a> {
     written: Vec<(String, String)>,
     headers: Option<Flow>,
     dumped: Option<Flow>,
+    /// A loader that runs only requests sending nothing but their own words ([`Flow::Loaded`]).
+    loader: Option<Flow>,
 }
 
 impl Check for EnvToNetwork<'_> {
@@ -970,8 +988,14 @@ impl Check for EnvToNetwork<'_> {
     ) -> Result<Self::Pipe, Stop<Self::Found>> {
         let Seen { stage, parsed, .. } = *seen;
         let (cwd, policy) = (self.cwd, self.policy);
-        if let Some(file) = loader_to_network(parsed, cwd, policy, self.tier) {
-            return Err(Stop::Found(Flow::Values(file)));
+        match loader_to_network(parsed, cwd, policy, self.tier) {
+            // Its read and its requests are judged; what it prints still carries the file.
+            Some(Flow::Loaded(file)) => {
+                self.loader = self.loader.take().or(Some(Flow::Loaded(file.clone())));
+                return Ok(Some(file));
+            }
+            Some(flow) => return Err(Stop::Found(flow)),
+            None => {}
         }
         if let Some(file) = code_to_network(parsed, cwd, policy, self.tier)? {
             return Err(Stop::Found(Flow::Values(file)));
@@ -2055,13 +2079,14 @@ fn dump_in(script: &str) -> Option<String> {
 
 /// Flow 4 of [`env_to_network`]: a command naming an env file whose following words run a
 /// sink or network code that sends its variables ([`code_sends_variables`]), or load a remote
-/// script or module.
+/// script or module. Below Medium, sinks that are all requests sending nothing but their own words
+/// ([`plain_request`]) are [`Flow::Loaded`].
 fn loader_to_network(
     parsed: &shell::Parsed,
     cwd: &Path,
     policy: &Policy,
     tier: Tier,
-) -> Option<String> {
+) -> Option<Flow> {
     let homes = crate::gates::secretpath::homes_resolved();
     let cwds = [cwd.to_path_buf()];
     for cmd in &parsed.commands {
@@ -2092,7 +2117,7 @@ fn loader_to_network(
                 ..shell::Parsed::default()
             };
             if code_sends_variables(&inline, policy, tier) {
-                return Some(file);
+                return Some(Flow::Values(file));
             }
         }
         let after = words.get(at.saturating_add(1)..).unwrap_or(&[]);
@@ -2104,14 +2129,31 @@ fn loader_to_network(
             continue;
         }
         if remote_module(after) {
-            return Some(file);
+            return Some(Flow::Values(file));
         }
         let inner = shell::parse(&requote(child));
-        if inner.commands.iter().any(is_sink) || code_sends_variables(&inner, policy, tier) {
-            return Some(file);
+        if code_sends_variables(&inner, policy, tier) {
+            return Some(Flow::Values(file));
         }
+        let mut sinks = inner.commands.iter().filter(|cmd| is_sink(cmd)).peekable();
+        if sinks.peek().is_none() {
+            continue;
+        }
+        let plain = tier < Tier::Medium && sinks.all(plain_request);
+        return Some(match plain {
+            true => Flow::Loaded(file),
+            false => Flow::Values(file),
+        });
     }
     None
+}
+
+/// Whether `cmd` is a curl or wget request that sends nothing but its own words
+/// ([`secrets::sends_nothing`]) and takes no value from its environment (curl's `--variable` and
+/// its `{{name}}`).
+fn plain_request(cmd: &SimpleCommand) -> bool {
+    let imports = |word: &Word| word.text.starts_with("--variable") || word.text.contains("{{");
+    secrets::sends_nothing(cmd) && !cmd.words.iter().any(imports)
 }
 
 /// Whether a loader's words name a remote script or module: its first positional, or the
