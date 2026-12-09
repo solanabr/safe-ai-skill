@@ -106,10 +106,23 @@ pub fn classify_in_command(path: &str, homes: &[String]) -> Class {
     classify_name(base)
 }
 
+/// Key stores and password databases, by name: KeePass (`.kdbx`), PuTTY keys (`.ppk`), PKCS#12
+/// (`.p12`, `.pfx`) and Java key stores (`.jks`, `.keystore`). A PKCS#12 file that holds only a
+/// certificate can't be told apart by name, and counts as one with a key. Hook reads only: the
+/// sandbox leaves them open, since signing builds (`gradlew`, `fastlane`, `xcodebuild`, `keytool`)
+/// read them there.
+const KEY_STORES: &[&str] = &[".kdbx", ".ppk", ".p12", ".pfx", ".jks", ".keystore"];
+
+/// What a [`KEY_STORES`] name is called in a deny.
+pub(crate) const KEY_STORE: &str = "key store or password database";
+
 /// Classify a bare (already normalised, lowercased) file name.
 fn classify_name(base: &str) -> Class {
     if base.ends_with("-keypair.json") {
         return Class::HardDeny("Solana keypair");
+    }
+    if KEY_STORES.iter().any(|ext| base.ends_with(ext)) {
+        return Class::HardDeny(KEY_STORE);
     }
     if crate::gates::envread::is_dotenv_keys_name(base) {
         return Class::HardDeny("dotenvx private keys");
@@ -403,6 +416,28 @@ const CLI_CONFIG: &str = "/.config/solana/cli/config.yml";
 pub(crate) fn is_cli_config(path: &str) -> bool {
     let full = normalize(path, homes().first().map(String::as_str));
     format!("/{full}").ends_with(CLI_CONFIG)
+}
+
+/// The Solana installer's config, under any home: it names the active release and holds no
+/// secret. It decides what lands on the `PATH`, so only a read of it is open: a Read, a Grep in it, and
+/// a program that only shows it ([`shows_only`]). What a link there leads to is judged as itself, by
+/// the callers that resolve it.
+const RELEASE_CONFIG: &str = "/.config/solana/install/config.yml";
+
+/// Programs that only show the files they are given: they write none and run nothing.
+const SHOWS_ONLY: &[&str] = &[
+    "cat", "head", "tail", "grep", "egrep", "fgrep", "nl", "tac", "cut", "diff", "wc", "jq",
+];
+
+/// Whether `program` only shows the files it is given ([`SHOWS_ONLY`]).
+pub(crate) fn shows_only(program: &str) -> bool {
+    SHOWS_ONLY.contains(&program)
+}
+
+/// Whether `path` names the Solana installer's config.
+pub(crate) fn is_release_config(path: &str) -> bool {
+    let full = normalize(path, homes().first().map(String::as_str));
+    format!("/{full}").ends_with(RELEASE_CONFIG)
 }
 
 /// Rules for the Solana CLI tree, SSH identities, superstack and the varlock key store.

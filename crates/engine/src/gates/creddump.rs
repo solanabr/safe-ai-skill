@@ -541,7 +541,12 @@ impl Check for PrintedPaths {
 /// Whether a stage reads names from its input: a command `xargs` runs that is not a metadata
 /// command, a `read` loop, `parallel`, a shell or an interpreter.
 fn reads_names(parsed: &shell::Parsed) -> bool {
-    parsed.commands.iter().any(|cmd| {
+    names_read(&parsed.commands)
+}
+
+/// [`reads_names`] over the commands of a line.
+fn names_read(commands: &[SimpleCommand]) -> bool {
+    commands.iter().any(|cmd| {
         let program = cmd.program();
         let p = program.as_str();
         let from_xargs = cmd.words.iter().any(|w| w.dynamic && w.text == "$XARGS");
@@ -5160,6 +5165,10 @@ fn path_check(
     let mut cwds: Vec<PathBuf> = vec![hook_cwd.to_path_buf()];
     let mut budget = MAX_WORDS;
     let dots = crate::gates::tamper::folders::dotglob(commands);
+    // What a command prints stays shown only where nothing takes it for names or code.
+    let substitutes =
+        |w: &Word| w.dynamic && (w.text.contains("$(") || w.text.contains(['`', '<', '>']));
+    let shown = !names_read(commands) && !commands.iter().flat_map(|c| &c.words).any(substitutes);
     for (c, cmd) in commands.iter().enumerate() {
         let program = cmd.program();
         if matches!(program.as_str(), "cd" | "pushd") {
@@ -5186,15 +5195,17 @@ fn path_check(
         };
         for (i, files) in operands(cmd).iter().enumerate().skip(skip) {
             budget = budget.checked_sub(1).ok_or(TooComplex)?;
+            let written =
+                program == "mv" || unpacks || copied_to.contains(&i) || writes.to(i, words[i]);
             let exempt = if identity.contains(&i) {
                 Exempt::SshKey
             } else if signer || signed.words.contains(&(c, i)) {
                 Exempt::Solana
+            } else if !written && shown && secretpath::shows_only(&program) {
+                Exempt::Release
             } else {
                 Exempt::None
             };
-            let written =
-                program == "mv" || unpacks || copied_to.contains(&i) || writes.to(i, words[i]);
             for file in files.iter().filter(|file| file.used != Use::Remote) {
                 let hit = || word_hit(&file.text, file.splits, &cwds, exempt);
                 let hit = match written || file.used == Use::Write {
@@ -5202,7 +5213,8 @@ fn path_check(
                     false => hit(),
                 };
                 if let Some((hit, matched)) = hit {
-                    return Ok(Some((format!("{program} {hit}"), matched)));
+                    let what = format!("{program} {hit}");
+                    return Ok(Some((with_matches(what, &hit, &cwds, exempt), matched)));
                 }
             }
         }
@@ -5418,8 +5430,7 @@ impl SignerUses {
 /// sends nothing ([`secrets::sends_nothing`]).
 fn signer_uses(command: &str, parsed: &shell::Parsed, cwd: &Path, tier: Tier) -> SignerUses {
     let mut uses = SignerUses::default();
-    if tier > Tier::Relaxed
-        || parsed.unparseable
+    if parsed.unparseable
         || parsed.opaque
         || parsed.substituted_code
         || !parsed.opaque_shell_scripts.is_empty()
@@ -5428,13 +5439,18 @@ fn signer_uses(command: &str, parsed: &shell::Parsed, cwd: &Path, tier: Tier) ->
         || sets_code_env(command)
         || redefines_commands(command, parsed)
         || parsed
-            .commands
-            .iter()
-            .any(|cmd| is_sink(cmd) && !secrets::sends_nothing(cmd))
-        || parsed
             .output_files
             .iter()
             .any(|f| envread::is_socket_path(f))
+    {
+        return uses;
+    }
+    idle_wallets(command, parsed, &mut uses);
+    if tier > Tier::Relaxed
+        || parsed
+            .commands
+            .iter()
+            .any(|cmd| is_sink(cmd) && !secrets::sends_nothing(cmd))
     {
         return uses;
     }
@@ -5542,6 +5558,53 @@ fn signer_uses(command: &str, parsed: &shell::Parsed, cwd: &Path, tier: Tier) ->
         }
     }
     uses
+}
+
+/// The wallet assignments of a line on which only a Solana signer can use them, at every tier: an
+/// exported one or one prefixed to a command, where every command is a Solana signer
+/// ([`SOLANA_SIGNERS`]) or one that may stand beside an exported wallet ([`Beside`]) and runs no
+/// other tool, the project's code or loaded code, and the line names the variable nowhere else. A
+/// variable that names a keypair's path reads nothing
+/// (`export ANCHOR_WALLET=~/.config/solana/id.json; docker compose up -d`), and a signer it is given
+/// to takes it as the keypair in its arguments: `ANCHOR_WALLET=<file> anchor deploy` is judged as
+/// `anchor deploy --provider.wallet <file>`, by the on-chain gates.
+fn idle_wallets(command: &str, parsed: &shell::Parsed, uses: &mut SignerUses) {
+    let Some(beside) = Beside::of(command, parsed) else {
+        return;
+    };
+    let idle = |(c, cmd): (usize, &SimpleCommand)| {
+        SOLANA_SIGNERS.contains(&cmd.program().as_str())
+            || (Tool::of(cmd).is_none() && !loads_code(cmd) && beside.allows(c))
+    };
+    if !parsed.commands.iter().enumerate().all(idle) {
+        return;
+    }
+    let mut assigned: Vec<(usize, Option<usize>, &str, &str)> = Vec::new();
+    for (c, cmd) in parsed.commands.iter().enumerate() {
+        let prefixes = parsed.streams_of(c).map(|s| s.assignments.as_slice());
+        for word in prefixes.unwrap_or_default() {
+            if let Some((name, value)) = wallet_assignment(&word.text) {
+                assigned.push((c, None, name, value));
+            }
+        }
+        if cmd.program() == "export" {
+            for (i, word) in cmd.words.iter().enumerate().skip(1) {
+                if let Some((name, value)) = wallet_assignment(&word.text) {
+                    assigned.push((c, Some(i), name, value));
+                }
+            }
+        }
+    }
+    for &(c, word, name, value) in &assigned {
+        let named = assigned.iter().filter(|a| a.2 == name).count();
+        if variable_mentions(command, name) != named {
+            continue;
+        }
+        match word {
+            Some(i) => uses.words.push((c, i)),
+            None => uses.values.push((c, value.to_string())),
+        }
+    }
 }
 
 /// Whether a substitution in `text` reads a file without a command of its own: `$(<file)`.
@@ -6142,6 +6205,50 @@ fn word_hit(
     None
 }
 
+/// Most files a pattern's deny names ([`with_matches`]).
+const NAMED_MATCHES: usize = 3;
+
+/// `what`, a command and the pattern `word` in it, with the credential files the pattern matches
+/// named after it, so the deny says why (`` git *.json`, which matches `dev-keypair.json ``: the
+/// reason quotes `what`). As it is when `word` is no pattern or matches none on disk (a pattern
+/// that only can match a key file's name).
+fn with_matches(what: String, word: &str, cwds: &[PathBuf], exempt: Exempt) -> String {
+    if !word.contains(['*', '?', '[']) {
+        return what;
+    }
+    let mut named: Vec<String> = Vec::new();
+    for path in resolve_all(word, cwds) {
+        let pattern = path.to_string_lossy().into_owned();
+        let matches = crate::localfs::glob(&pattern)
+            .map(|g| {
+                g.filter_map(Result::ok)
+                    .take(MAX_GLOB_MATCHES)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for found in matches.iter().filter(|m| literal_hit(m, exempt).is_some()) {
+            let shown = cwds
+                .iter()
+                .find_map(|dir| found.strip_prefix(dir).ok())
+                .unwrap_or(found)
+                .to_string_lossy()
+                .into_owned();
+            if !named.contains(&shown) {
+                named.push(shown);
+            }
+        }
+    }
+    if named.is_empty() {
+        return what;
+    }
+    let among = match named.len() > NAMED_MATCHES {
+        true => format!("{} protected files, among them `", named.len()),
+        false => "`".to_string(),
+    };
+    named.truncate(NAMED_MATCHES);
+    format!("{what}`, which matches {among}{}", named.join("`, `"))
+}
+
 /// Which credential paths a word may name without being a hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Exempt {
@@ -6151,6 +6258,9 @@ enum Exempt {
     Solana,
     /// An SSH identity value: a key under `.ssh/`.
     SshKey,
+    /// What a program that only shows its files reads: the Solana installer's config
+    /// ([`secretpath::is_release_config`]).
+    Release,
 }
 
 impl Exempt {
@@ -6170,6 +6280,7 @@ impl Exempt {
                 .iter()
                 .position(|s| *s == ".ssh")
                 .is_some_and(|i| i + 1 < segs.len()),
+            Exempt::Release => secretpath::is_release_config(&text),
         }
     }
 }

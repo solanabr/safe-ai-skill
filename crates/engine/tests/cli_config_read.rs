@@ -1,7 +1,7 @@
 //! Reading the Solana CLI's config, in Bash (`cat ~/.config/solana/cli/config.yml`), by Read or by a Grep in
-//! it, has no opinion at Off and Relaxed: it says which cluster and wallet the CLI uses. Medium and High deny
-//! it, as they deny every env file outside the project, and so does `env_read: deny`. What is next to it, the
-//! file given to an MCP server, and the file sent to another machine stay denied at every tier
+//! it, has no opinion at every tier: it holds the cluster's URL and the wallet's path, and safe-ai-skill
+//! reads it itself; a key in the URL is blanked in the output. `env_read: deny` denies it. What is next to
+//! it, the file given to an MCP server, and the file sent to another machine stay denied at every tier
 //! but Off, which has no opinion on any of it.
 
 mod common;
@@ -63,14 +63,14 @@ impl World {
 }
 
 #[test]
-fn the_cli_config_is_readable_below_medium() {
+fn the_cli_config_is_readable_at_every_tier() {
     let w = World::new("cc-read");
     let absolute = format!(
         "cat {}",
         common::sh_path(&w.home.join(".config/solana/cli/config.yml"))
     );
     for tier in tiers() {
-        let want = if tier <= Tier::Relaxed { "" } else { "deny" };
+        let want = "";
         // Off turns the hooks off.
         let deny = if tier == Tier::Off { "" } else { "deny" };
         for command in [
@@ -123,7 +123,7 @@ fn read_and_grep_are_a_command_there() {
         ]
     };
     for tier in tiers() {
-        let want = if tier <= Tier::Relaxed { "" } else { "deny" };
+        let want = "";
         // Off turns the hooks off.
         let deny = if tier == Tier::Off { "" } else { "deny" };
         for (gate, tool, input) in calls(&config) {
@@ -159,9 +159,33 @@ fn a_link_there_is_the_file_it_leads_to() {
     std::fs::write(w.home.join("x.env"), "API_KEY=abc\n").unwrap();
     std::fs::remove_file(&config).unwrap();
     std::os::unix::fs::symlink(w.home.join("x.env"), &config).unwrap();
-    let input = json!({ "file_path": config });
-    let got = w.hook("gate-read", "Read", input, Tier::Relaxed, EnvRead::Tier);
-    assert_eq!(got, "deny");
+    for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+        let input = json!({ "file_path": config });
+        let got = w.hook("gate-read", "Read", input, tier, EnvRead::Tier);
+        assert_eq!(got, "deny", "{tier:?}");
+    }
+}
+
+/// Writing it keeps the verdict it had: the env-file write rule's.
+#[test]
+fn writing_it_is_judged_as_before() {
+    let w = World::new("cc-write");
+    for (tier, want) in [
+        (Tier::Relaxed, ""),
+        (Tier::Medium, "deny"),
+        (Tier::High, "deny"),
+    ] {
+        for command in [
+            "echo 'json_rpc_url: x' > ~/.config/solana/cli/config.yml",
+            "sed -i '' s/devnet/mainnet-beta/ ~/.config/solana/cli/config.yml",
+        ] {
+            assert_eq!(
+                w.bash(tier, EnvRead::Tier, command),
+                want,
+                "{tier:?} {command}"
+            );
+        }
+    }
 }
 
 /// The key in the RPC URL is blanked, whatever shows the file. The cluster stays readable.
@@ -204,21 +228,23 @@ fn the_output_keeps_the_cluster_and_not_the_key() {
             true => w.home.join(".config/solana"),
             false => w.proj.path().to_path_buf(),
         };
-        let run = Invocation::new(&["redact"])
-            .plugin_data(w.data.path())
-            .home(w.home.path())
-            .cwd(&cwd)
-            .tier(Tier::Relaxed)
-            .stdin(
-                json!({"hook_event_name": "PostToolUse", "tool_name": tool, "cwd": cwd,
-                       "tool_input": input, "tool_response": response})
-                .to_string(),
-            )
-            .run();
-        assert!(
-            run.stdout.contains("devnet.helius-rpc.com") && !run.stdout.contains(KEY),
-            "{tool}: {}",
-            run.stdout
-        );
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let run = Invocation::new(&["redact"])
+                .plugin_data(w.data.path())
+                .home(w.home.path())
+                .cwd(&cwd)
+                .tier(tier)
+                .stdin(
+                    json!({"hook_event_name": "PostToolUse", "tool_name": tool, "cwd": cwd,
+                           "tool_input": input, "tool_response": response})
+                    .to_string(),
+                )
+                .run();
+            assert!(
+                run.stdout.contains("devnet.helius-rpc.com") && !run.stdout.contains(KEY),
+                "{tier:?} {tool}: {}",
+                run.stdout
+            );
+        }
     }
 }

@@ -217,7 +217,8 @@ fn key_kind(full: &Path, name: &str, exists: bool) -> Option<Kind> {
     let lower = name.to_ascii_lowercase();
     let text = full.to_string_lossy();
     match secretpath::classify_with_homes(&text, &secretpath::homes()) {
-        Class::HardDeny(what) => return Some((what, false)),
+        // A key store is named and checked by its pattern below, as a private key.
+        Class::HardDeny(what) if what != secretpath::KEY_STORE => return Some((what, false)),
         Class::Env => {
             if !exists || env_has_value(full) {
                 return Some(("env file with values", false));
@@ -227,7 +228,11 @@ fn key_kind(full: &Path, name: &str, exists: bool) -> Option<Kind> {
         Class::Suspect(Suspect::PemKey) => {
             return (exists && has_key_block(full)).then_some(("private key", true));
         }
-        Class::Suspect(Suspect::IdJson) | Class::Schema | Class::Template | Class::Plain => {}
+        Class::HardDeny(_)
+        | Class::Suspect(Suspect::IdJson)
+        | Class::Schema
+        | Class::Template
+        | Class::Plain => {}
     }
     for p in patterns() {
         if !p.name.matches(&lower) {

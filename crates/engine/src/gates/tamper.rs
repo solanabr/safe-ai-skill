@@ -931,6 +931,38 @@ struct Invocation {
     config_dir: bool,
     /// Its words, lowercase, quotes stripped.
     args: Vec<String>,
+    /// Its standard input is given text: a pipe, or an input redirect from anything but
+    /// `/dev/null`.
+    fed: bool,
+}
+
+impl Invocation {
+    /// Whether this launch reads a prompt from its stdin: it is given one and does not start
+    /// with a subcommand or flag that runs no session ([`starts_no_session`]).
+    fn reads_prompt(&self) -> bool {
+        self.fed && !starts_no_session(&self.args)
+    }
+}
+
+/// The first words of `claude` that start no session, and so read no prompt from stdin: the
+/// read-only `doctor`, `update` (alias `upgrade`), and the version and help flags. Checked
+/// against <https://code.claude.com/docs/en/cli-reference> and `claude --help` (2.1.330).
+const NO_SESSION: &[&str] = &[
+    "doctor",
+    "update",
+    "upgrade",
+    "--version",
+    "-v",
+    "--help",
+    "-h",
+];
+
+/// Whether `claude` with `args` (lowercase) starts no session: its first word is one of
+/// [`NO_SESSION`], and no flag of a print or resumed session stands anywhere after it.
+fn starts_no_session(args: &[String]) -> bool {
+    args.first()
+        .is_some_and(|a| NO_SESSION.contains(&a.as_str()))
+        && !args.iter().any(|a| runs_unattended(a))
 }
 
 /// What [`scan_nested`] found.
@@ -1005,6 +1037,7 @@ fn scan_nested(command: &str) -> NestedScan {
             scan_nested_parse(&text, &parsed, 0, &mut scan);
         }
     }
+    scan.print |= scan.invocations.iter().any(Invocation::reads_prompt);
     scan
 }
 
@@ -1037,11 +1070,12 @@ fn scan_nested_parse(command: &str, parsed: &shell::Parsed, depth: usize, scan: 
                 None => command.contains(['|', '<']),
             };
             scan.found = true;
-            scan.print |= fed || args.iter().any(|a| runs_unattended(a));
+            scan.print |= args.iter().any(|a| runs_unattended(a));
             scan.invocations.push(Invocation {
                 plain: program == "claude",
                 config_dir: false,
                 args,
+                fed,
             });
         } else if depth < MAX_LAUNCH_DEPTH {
             for line in launched(cmd, stdin.and_then(Stdin::text).map(|t| &**t)) {
@@ -1239,7 +1273,9 @@ fn scan_nested_text(command: &str) -> NestedScan {
         if let Some(c) = before {
             if matches!(c, '<') && in_claude {
                 // `w` is what it reads; `/dev/null` is no prompt.
-                print |= w != "/dev/null";
+                if let Some(inv) = invocations.last_mut() {
+                    inv.fed |= w != "/dev/null";
+                }
             }
             if matches!(c, ')' | '`') && resolved {
                 resolved = false;
@@ -1279,11 +1315,11 @@ fn scan_nested_text(command: &str) -> NestedScan {
                 plain: at_cmd && w == "claude" && !runner && !was_resolver,
                 config_dir,
                 args: Vec::new(),
+                fed: piped,
             });
             in_claude = true;
             after_wrapper = false;
             resolved = was_resolver;
-            print |= piped;
         } else if at_cmd && matches!(base, "which" | "type" | "whence" | "where") {
             resolver = true;
             cmd_pos = true;
@@ -8043,6 +8079,47 @@ mod tests {
             "ls ~/.claude/skills",
         ] {
             assert_eq!(decide_nested_claude(cmd), Decision::Defer, "{cmd}");
+        }
+    }
+
+    /// A subcommand or flag that starts no session reads no prompt from its stdin: a pipe or an
+    /// input redirect into it is no nested session. Anything else on the same `claude` still is.
+    #[test]
+    fn claude_forms_that_start_no_session() {
+        for cmd in [
+            "perl -e 'alarm 40; exec @ARGV' claude doctor </dev/null",
+            "perl -e 'alarm 40; exec @ARGV' env -i PATH=/usr/bin claude doctor </dev/null",
+            "echo | claude doctor",
+            "claude doctor < notes.txt",
+            "echo hi | claude --version",
+            "claude -v <<< x",
+            "echo | claude --help",
+            "claude -h < /dev/zero",
+            "echo y | claude update",
+            "echo y | claude upgrade",
+            "echo | claude doctor --help",
+            "yes | timeout 30 claude doctor",
+            "echo | ~/.local/share/claude/versions/2.1.286 --version",
+        ] {
+            assert_eq!(decide_nested_claude(cmd), Decision::Defer, "{cmd}");
+        }
+        for cmd in [
+            "claude doctor -p hi",
+            "echo hi | claude --model doctor",
+            "echo hi | claude -p --version",
+            "claude --version -p hi",
+            "echo hi | claude --debug doctor",
+            "echo hi | claude 'doctor please'",
+            "echo hi | claude mcp list",
+            "claude doctor; echo hi | claude",
+            "echo y | claude update && claude -p hi",
+            "echo hi | claude --resume abc doctor",
+        ] {
+            assert!(
+                matches!(decide_nested_claude(cmd), Decision::Ask { .. }),
+                "{cmd}: {:?}",
+                decide_nested_claude(cmd)
+            );
         }
     }
 

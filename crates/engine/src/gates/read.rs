@@ -226,9 +226,16 @@ fn decide_path_by(by: By, path: &str, cwd: &Path, policy: &Policy) -> Decision {
         }
     }
 
+    // The Solana installer's config is open to a Read and a Grep in it, as named; what a link
+    // there leads to keeps its own verdict.
     let verdicts: Vec<Verdict> = candidates
         .iter()
-        .map(|c| name_verdict(c, &homes, policy))
+        .map(
+            |c| match by == By::Tool && secretpath::is_release_config(c) {
+                true => Verdict::Pass,
+                false => name_verdict(c, &homes, policy),
+            },
+        )
         .collect();
     if let Some(Verdict::Hard(what)) = verdicts.iter().find(|v| matches!(v, Verdict::Hard(_))) {
         return hard_deny(what);
