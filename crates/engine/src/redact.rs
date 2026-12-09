@@ -911,7 +911,8 @@ struct Span {
 /// Returns `Some(scrubbed)` only when at least one redaction was made; `None` means the
 /// text is unchanged (no `updatedToolOutput` is emitted). Detected classes:
 /// - Key byte arrays (`[12,34,...]` of ints in `0..=255`, [`is_key_array`]): a keypair, 64
-///   ints after a key name, or 32 after a seed or secret-key name.
+///   ints after a key name, or 32 after a seed or secret-key name; and by the same rule Node's
+///   printed `<Buffer 0c 22 …>` ([`collect_node_buffers`]).
 /// - Base58 Solana keypairs, and any 64-byte base58 value after a key name
 ///   ([`is_keypair_or_named_key`]; a transaction signature, also 64 bytes, is left alone), plus
 ///   `"secretKey"`/`"privateKey"` JSON field values that hold key material
@@ -929,6 +930,7 @@ pub fn scrub(text: &str) -> Option<String> {
     let mut spans: Vec<Span> = Vec::new();
 
     collect_keypair_arrays(text, &mut spans);
+    collect_node_buffers(text, &mut spans);
     collect_seed_phrases(text, &mut spans);
     collect_base58_secret_keys(text, &mut spans, is_keypair_or_named_key);
     collect_json_secret_fields(text, &mut spans);
@@ -1039,11 +1041,17 @@ fn is_key_array(values: &[u8], head: &str) -> bool {
     if values.len() == 64 && is_keypair_bytes(values) {
         return true;
     }
+    is_named_key_bytes(values, values.len(), head)
+}
+
+/// [`is_key_array`] by the name in `head` alone, for `values` that are the bytes of a value of
+/// `len` bytes or the first of them: 64 after a key name, 32 after a seed or secret-key name.
+fn is_named_key_bytes(values: &[u8], len: usize, head: &str) -> bool {
     let name = array_name(head);
     if name.len() > MAX_KEY_NAME || literal::counts_or_repeats(values) {
         return false;
     }
-    match values.len() {
+    match len {
         64 => exfil::names_key(&name),
         32 => names_secret_bytes(&name),
         _ => false,
@@ -1398,6 +1406,66 @@ fn collect_keypair_arrays(text: &str, spans: &mut Vec<Span>) {
             }
         }
         i += 1;
+    }
+}
+
+/// What opens Node's printed `Buffer` (`util.inspect`, `console.log`).
+const NODE_BUFFER: &str = "<Buffer ";
+
+/// Node's printed `Buffer`s that are a key by the rule of byte arrays ([`is_key_array`]):
+/// `<Buffer 0b 30 …>` with its 32 or 64 bytes in hex. Node shows the first 50 bytes of a longer
+/// one and `... 14 more bytes>`: 64 such bytes are a key by their name alone, since the public
+/// half of a keypair is not shown.
+fn collect_node_buffers(text: &str, spans: &mut Vec<Span>) {
+    for (start, _) in text.match_indices(NODE_BUFFER) {
+        let Some((end, values, len)) = node_buffer_at(text, start + NODE_BUFFER.len()) else {
+            continue;
+        };
+        let head = &text[..start];
+        let key = match values.len() == len {
+            true => is_key_array(&values, head),
+            false => len == 64 && is_named_key_bytes(&values, len, head),
+        };
+        if key {
+            spans.push(Span {
+                start,
+                end,
+                kind: "keypair",
+            });
+        }
+    }
+}
+
+/// The bytes of the Node `Buffer` whose hex starts at `at`, where it ends and how many bytes it
+/// has: up to 64 pairs of hex digits, each after one blank, then `>` or Node's `... N more bytes>`.
+fn node_buffer_at(text: &str, at: usize) -> Option<(usize, Vec<u8>, usize)> {
+    let bytes = text.as_bytes();
+    let mut values = Vec::with_capacity(64);
+    let mut i = at;
+    loop {
+        let pair = bytes.get(i..i + 2)?;
+        let digit = |b: u8| char::from(b).to_digit(16);
+        let value = digit(pair[0])? * 16 + digit(pair[1])?;
+        values.push(u8::try_from(value).ok()?);
+        i += 2;
+        match bytes.get(i)? {
+            b'>' => {
+                let len = values.len();
+                return Some((i + 1, values, len));
+            }
+            b' ' if values.len() < 64 => i += 1,
+            _ => return None,
+        }
+        if let Some(rest) = text[i..].strip_prefix("... ") {
+            let digits = rest.bytes().take(4).take_while(u8::is_ascii_digit).count();
+            let more: usize = rest.get(..digits)?.parse().ok()?;
+            let unit = [" more bytes>", " more byte>"]
+                .into_iter()
+                .find(|unit| rest[digits..].starts_with(unit))?;
+            let end = i + "... ".len() + digits + unit.len();
+            let len = values.len().checked_add(more)?;
+            return Some((end, values, len));
+        }
     }
 }
 
@@ -2527,6 +2595,32 @@ mod tests {
             r#"{"secretKey": "verysecretvalue123"}"#,
         ] {
             assert_eq!(scrub(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn node_buffers_are_read_as_node_prints_them() {
+        let at = NODE_BUFFER.len();
+        let parse = |text: &str| node_buffer_at(text, at).map(|(end, v, len)| (end, v.len(), len));
+        assert_eq!(parse("<Buffer 0a ff>"), Some((14, 2, 2)));
+        assert_eq!(parse("<Buffer 0a FF>x"), Some((14, 2, 2)));
+        let fifty = vec!["07"; 50].join(" ");
+        let more = format!("<Buffer {fifty} ... 14 more bytes>");
+        assert_eq!(parse(&more), Some((more.len(), 50, 64)));
+        let one = format!("<Buffer {fifty} ... 1 more byte>");
+        assert_eq!(parse(&one), Some((one.len(), 50, 51)));
+        let sixty_five = vec!["07"; 65].join(" ");
+        for text in [
+            "<Buffer >",
+            "<Buffer 0a",
+            "<Buffer 0a  ff>",
+            "<Buffer 0g>",
+            "<Buffer 0\u{e9}>",
+            "<Buffer 0a ... more bytes>",
+            "<Buffer 0a ... 14 more things>",
+            &format!("<Buffer {sixty_five}>"),
+        ] {
+            assert_eq!(parse(text), None, "{text}");
         }
     }
 }

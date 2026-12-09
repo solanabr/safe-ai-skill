@@ -479,6 +479,54 @@ fn public_byte_arrays_pass_and_key_arrays_are_redacted() {
     }
 }
 
+/// Node's `<Buffer …>` of a key is redacted by the rule of byte arrays: 64 bytes that are a keypair, 64
+/// after a key name (also when Node shows the first 50 and `... 14 more bytes`), 32 after a seed or
+/// secret-key name. Other buffers stay.
+#[test]
+fn a_node_buffer_of_a_key_is_redacted() {
+    let w = World::new();
+    let hex = |bytes: &[u8]| {
+        let pairs: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        pairs.join(" ")
+    };
+    let seed = [7u8; 32];
+    let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
+    let keypair: Vec<u8> = seed.iter().chain(public.as_bytes()).copied().collect();
+    let random: Vec<u8> = (0..64u8)
+        .map(|i| i.wrapping_mul(37).wrapping_add(11))
+        .collect();
+    let shortened = |bytes: &[u8]| format!("<Buffer {} ... 14 more bytes>", hex(&bytes[..50]));
+    for stdout in [
+        format!("<Buffer {}>\n", hex(&keypair)),
+        format!(
+            "{{\n  secretKey: {},\n  publicKey: <Buffer {}>\n}}\n",
+            shortened(&random),
+            hex(public.as_bytes())
+        ),
+        format!("seed: <Buffer {}>\n", hex(&random[..32])),
+        format!("secret <Buffer {}>\n", hex(&random)),
+    ] {
+        let out = w.bash(Some("node show.js"), &stdout).expect(&stdout);
+        assert!(out.contains("***REDACTED:keypair***"), "{out}");
+        assert!(
+            !out.contains(&hex(&random[..8])) && !out.contains(&hex(&keypair[..8])),
+            "{out}"
+        );
+    }
+    let counting: Vec<u8> = (0..64u8).collect();
+    for stdout in [
+        format!("<Buffer {}>\n", hex(&random)),
+        format!("{}\n", shortened(&random)),
+        format!("hash: <Buffer {}>\n", hex(&random[..32])),
+        format!("publicKey: <Buffer {}>\n", hex(&random[..32])),
+        format!("signature: <Buffer {}>\n", hex(&random)),
+        format!("secretKey: <Buffer {}>\n", hex(&counting)),
+        "<Buffer 68 65 6c 6c 6f>\n<Buffer >\n".to_string(),
+    ] {
+        assert_eq!(w.bash(Some("node show.js"), &stdout), None, "{stdout}");
+    }
+}
+
 /// A Read or Grep of a tool result Claude Code saved to disk gets the Bash-output scrub,
 /// env-line pass included: the file holds some command's raw output.
 #[test]
