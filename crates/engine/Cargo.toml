@@ -58,6 +58,9 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 # zlib inflate for the read-only git object reader (`verify/gitobj.rs`, #10). Pure Rust, no
 # unsafe in the inflate path; already in Rust std's own dependency tree (backtrace symbolization).
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+# The WHATWG URL parser, which reads a WebFetch URL as Claude Code does (`gates/exfil/weburl.rs`).
+# Already in the tree through ureq.
+url = "2.5"
 
 [target.'cfg(unix)'.dependencies]
 # getpwuid_r (trusted home), geteuid, O_NOFOLLOW and flock. Already in the tree via getrandom.

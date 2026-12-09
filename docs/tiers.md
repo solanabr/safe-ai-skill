@@ -358,9 +358,9 @@ Production env files (`.env.production`, `.env.prod*`, `.env.prd`, `.env.live`) 
 - URLs and socket targets in interpreter one-liners and heredoc code (`python`, `node`, `deno`, `bun`, `ruby`, `perl`, `php`);
 - `git push` to a URL, or to a remote that `git remote add|set-url` named earlier on the same line;
 - MCP arguments named `url`, `uri` or `href`, or ending in `url`, `uri`, `endpoint` or `webhook` (any case, plural too, so `webhookURL` and `callback_uri` count), including string items of arrays, and the code argument of browser script tools (a tool name containing `evaluate`, `javascript`, `run_code`, `execute_script` or `eval_js`, such as `browser_navigate` and `browser_evaluate`);
-- the `url` of a `WebFetch` call (its `prompt` goes to a model, not the network).
+- the `url` of a `WebFetch` call (its `prompt` goes to a model, not the network), read as Claude Code reads it: with the WHATWG URL parser (`new URL`), which drops leading and trailing spaces and control characters, removes every tab and newline, reads `\` as `/` and takes `https:host` and `https:/host` as `https://host`. Where the plain reading below differs, both are judged and the stricter verdict holds.
 
-A program word that is a variable assigned on the same line resolves (`c=curl; $c https://…`). A program word that is an unresolved expansion still has its host checked, but only against the exfil list. Hosts are lowercased, stripped of userinfo, port and trailing dots, percent-decoded and fullwidth-folded; a host still non-ASCII is compared as written (no punycode conversion).
+A program word that is a variable assigned on the same line resolves (`c=curl; $c https://…`). A program word that is an unresolved expansion still has its host checked, but only against the exfil list. Hosts are lowercased, stripped of userinfo, port and trailing dots, percent-decoded and fullwidth-folded; a host still non-ASCII is compared as written (no punycode conversion). A `WebFetch` host is also mapped to ASCII as the WHATWG parser maps it (punycode, circled letters).
 
 **Verdicts:**
 

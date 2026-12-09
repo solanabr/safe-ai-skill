@@ -349,7 +349,7 @@ SessionStart can display a one-time suggestion to create a schema when a project
 
 ## 10. Outbound-data checks
 
-The outbound-data gate inspects Bash networking commands, interpreter snippets, MCP URL arguments/browser code and Claude Code `WebFetch`. It is a best-effort analysis of visible destinations and data.
+The outbound-data gate inspects Bash networking commands, interpreter snippets, MCP URL arguments/browser code and Claude Code `WebFetch`, whose URL it reads as Claude Code does (the WHATWG URL parser, so a leading space, a tab or newline inside, a backslash or `https:host` names the host and query Claude Code fetches). It is a best-effort analysis of visible destinations and data.
 
 | Detection | Behavior |
 |---|---|

@@ -8,11 +8,11 @@
 //!   (`python -c`, `node -e`, heredoc code), MCP destination arguments (`href`, keys ending in
 //!   `url`/`uri`/`endpoint`/`webhook`, strings in arrays included), executor shell
 //!   code, browser scripts (`browser_evaluate`, `browser_run_code`, `javascript_tool`) and
-//!   WebFetch ([`decide_webfetch`]).
+//!   WebFetch ([`decide_webfetch`], which also reads the URL as Claude Code does: [`weburl`]).
 //! - **Hosts** are normalised: lowercase, userinfo, port and trailing dots stripped, percent
-//!   escapes decoded, fullwidth forms folded to ASCII. Real IDN-to-punycode needs the `idna`
-//!   crate, which is not a dependency: a host still non-ASCII after folding is compared as is
-//!   (every listed host is ASCII, so a homoglyph names a different domain anyway).
+//!   escapes decoded, fullwidth forms folded to ASCII. Outside WebFetch a host still non-ASCII
+//!   after folding is compared as is (every listed host is ASCII, so a homoglyph names a
+//!   different domain anyway).
 //! - **Verdicts.** A listed host denies; a GET from a paste or file-drop host ([`PASTE_HOSTS`])
 //!   asks, since the request carries no body, and so does any request to an ngrok or Cloudflare
 //!   quick tunnel below Medium ([`TUNNEL_HOSTS`]), where developers serve their own work. Secret-shaped data ([`crate::redact`] detectors,
@@ -44,6 +44,8 @@ use crate::headless::{self, Unattended};
 use crate::policy::tier::{Tier, TierContext};
 use crate::policy::Policy;
 use crate::{bip39, redact, seedphrase};
+
+mod weburl;
 
 /// Shortest base64 or hex run treated as an encoded blob.
 pub const BLOB_MIN: usize = 64;
@@ -459,11 +461,15 @@ pub fn decide_mcp(
 }
 
 /// The verdict for a WebFetch of `url` (a GET; `prompt` goes to a model, not the network);
-/// `None` is no opinion.
+/// `None` is no opinion. The URL is judged as Claude Code reads it ([`weburl`]), and as the other
+/// gates read one where that differs: the stricter verdict holds.
 pub fn decide_webfetch(url: &str, prompt: &str, policy: &Policy, tier: Tier) -> Option<Verdict> {
     let _ = prompt;
+    let read = weburl::parse(url);
+    let same = |raw: &Dest| matches!(&read, Some(r) if r.host == raw.host && r.rest == raw.rest);
+    let raw = parse_url(url).filter(|raw| !same(raw));
     let request = Request {
-        dests: parse_url(url).into_iter().collect(),
+        dests: read.into_iter().chain(raw).collect(),
         plain_get: true,
         ..Request::default()
     };
