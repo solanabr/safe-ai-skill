@@ -5,7 +5,7 @@
 //! and maps the host to ASCII (fullwidth and circled letters, ideographic full stops, percent escapes).
 //! [`super::parse_url`] reads none of that, so the gate judges both readings.
 
-use super::{normalize_host, Dest};
+use super::{normalize_host, with_login, Dest};
 
 /// `raw` as the WHATWG parser reads it, its host normalised as [`normalize_host`] does. `None` where it reads
 /// no URL with a host, which Claude Code refuses to fetch.
@@ -21,6 +21,12 @@ pub(super) fn parse(raw: &str) -> Option<Dest> {
         rest.push('#');
         rest.push_str(fragment);
     }
+    let login = match (url.username(), url.password()) {
+        ("", None) => None,
+        (user, None) => Some(user.to_string()),
+        (user, Some(password)) => Some(format!("{user}:{password}")),
+    };
+    let rest = with_login(login.as_deref(), &rest);
     Some(Dest { host, rest })
 }
 

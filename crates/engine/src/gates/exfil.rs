@@ -310,7 +310,7 @@ const SSH_VALUE_FLAGS: &[&str] = &[
 #[derive(Debug, Clone, Default)]
 struct Dest {
     host: String,
-    /// Path, query and fragment as written.
+    /// Path, query and fragment as written, after a userinfo that holds a key ([`with_login`]).
     rest: String,
 }
 
@@ -1368,8 +1368,18 @@ fn parse_url(word: &str) -> Option<Dest> {
     let host = normalize_host(host)?;
     Some(Dest {
         host,
-        rest: rest.to_string(),
+        rest: with_login(authority.rsplit_once('@').map(|(login, _)| login), rest),
     })
+}
+
+/// `rest`, after the userinfo of its URL (`user:password`) when that holds a key, a token or the key of a
+/// wallet ([`is_secret`]): it goes out as a login, and is judged as the rest is. Any other login is left out, so
+/// that a random password is no blob.
+fn with_login(userinfo: Option<&str>, rest: &str) -> String {
+    match userinfo {
+        Some(login) if is_secret(login) => format!("{login}@{rest}"),
+        _ => rest.to_string(),
+    }
 }
 
 /// A schemeless `host[:port][/rest]` word as curl, wget and httpie accept it.
@@ -1388,7 +1398,7 @@ fn parse_bare(word: &str) -> Option<Dest> {
             || host.parse::<std::net::Ipv4Addr>().is_ok());
     looks_like_host.then(|| Dest {
         host,
-        rest: rest.to_string(),
+        rest: with_login(authority.rsplit_once('@').map(|(login, _)| login), rest),
     })
 }
 
