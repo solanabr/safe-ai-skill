@@ -4654,6 +4654,11 @@ fn assigned_command(out: &mut Parsed, word: &Word, subs: &[(String, Output)], de
         };
         run_line(out, &line, subs, depth);
     }
+    // The shell expands these later, substitutions included: `PS4` (zsh's `PROMPT4`) before each
+    // command `set -x` traces, `BASH_ENV` when bash starts a script.
+    if matches!(name, "PS4" | "PROMPT4" | "BASH_ENV") {
+        Lexer::new("", depth, out).scan_expansions(value);
+    }
 }
 
 /// Whether `words` are `anchor test` or `anchor run` on a cluster they do not name.

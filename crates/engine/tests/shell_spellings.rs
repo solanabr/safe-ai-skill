@@ -169,3 +169,27 @@ fn a_brace_list_in_the_programs_place_is_the_command_it_makes() {
         ],
     );
 }
+
+#[test]
+fn a_value_the_shell_expands_later_runs_its_substitutions() {
+    same_as_plain(
+        "expanded-later",
+        &[
+            "PS4='$(CMD)'; set -x; true",
+            "export PS4='+ `CMD` '; set -x; npm test",
+            "PS4='$(CMD)' bash -xc true",
+            "PROMPT4='$(CMD)'; set -x; true",
+            "BASH_ENV='$(CMD)' bash -c true",
+            "env BASH_ENV='$(CMD)' bash script.sh",
+        ],
+    );
+    expect(
+        "expanded-later-quiet",
+        "",
+        &[
+            "PS4='+ ${BASH_SOURCE}:${LINENO}: '; set -x; npm test",
+            "PS4='+ $(date +%s) '; set -x; npm test",
+            "BASH_ENV=~/.bashrc.ci bash -c 'npm test'",
+        ],
+    );
+}
