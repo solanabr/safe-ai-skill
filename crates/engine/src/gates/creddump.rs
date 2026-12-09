@@ -5532,20 +5532,21 @@ fn signer_uses(command: &str, parsed: &shell::Parsed, cwd: &Path, tier: Tier) ->
     uses
 }
 
-/// The wallet assignments of a line on which nothing can use them, at every tier: an exported one
-/// or one prefixed to a command, where every command may stand beside an exported wallet
-/// ([`Beside`]) and none signs, runs the project's code or loads code, and the line names the
-/// variable nowhere else. A variable that names a keypair's path reads nothing
-/// (`export ANCHOR_WALLET=~/.config/solana/id.json; docker compose up -d`).
+/// The wallet assignments of a line on which only a Solana signer can use them, at every tier: an
+/// exported one or one prefixed to a command, where every command is a Solana signer
+/// ([`SOLANA_SIGNERS`]) or one that may stand beside an exported wallet ([`Beside`]) and runs no
+/// other tool, the project's code or loaded code, and the line names the variable nowhere else. A
+/// variable that names a keypair's path reads nothing
+/// (`export ANCHOR_WALLET=~/.config/solana/id.json; docker compose up -d`), and a signer it is given
+/// to takes it as the keypair in its arguments: `ANCHOR_WALLET=<file> anchor deploy` is judged as
+/// `anchor deploy --provider.wallet <file>`, by the on-chain gates.
 fn idle_wallets(command: &str, parsed: &shell::Parsed, uses: &mut SignerUses) {
     let Some(beside) = Beside::of(command, parsed) else {
         return;
     };
     let idle = |(c, cmd): (usize, &SimpleCommand)| {
-        !SOLANA_SIGNERS.contains(&cmd.program().as_str())
-            && Tool::of(cmd).is_none()
-            && !loads_code(cmd)
-            && beside.allows(c)
+        SOLANA_SIGNERS.contains(&cmd.program().as_str())
+            || (Tool::of(cmd).is_none() && !loads_code(cmd) && beside.allows(c))
     };
     if !parsed.commands.iter().enumerate().all(idle) {
         return;
