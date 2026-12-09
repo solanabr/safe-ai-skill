@@ -5185,7 +5185,8 @@ fn path_check(
                     false => hit(),
                 };
                 if let Some((hit, matched)) = hit {
-                    return Ok(Some((format!("{program} {hit}"), matched)));
+                    let what = format!("{program} {hit}");
+                    return Ok(Some((with_matches(what, &hit, &cwds, exempt), matched)));
                 }
             }
         }
@@ -6123,6 +6124,50 @@ fn word_hit(
         }
     }
     None
+}
+
+/// Most files a pattern's deny names ([`with_matches`]).
+const NAMED_MATCHES: usize = 3;
+
+/// `what`, a command and the pattern `word` in it, with the credential files the pattern matches
+/// named after it, so the deny says why (`` git *.json`, which matches `dev-keypair.json ``: the
+/// reason quotes `what`). As it is when `word` is no pattern or matches none on disk (a pattern
+/// that only can match a key file's name).
+fn with_matches(what: String, word: &str, cwds: &[PathBuf], exempt: Exempt) -> String {
+    if !word.contains(['*', '?', '[']) {
+        return what;
+    }
+    let mut named: Vec<String> = Vec::new();
+    for path in resolve_all(word, cwds) {
+        let pattern = path.to_string_lossy().into_owned();
+        let matches = crate::localfs::glob(&pattern)
+            .map(|g| {
+                g.filter_map(Result::ok)
+                    .take(MAX_GLOB_MATCHES)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for found in matches.iter().filter(|m| literal_hit(m, exempt).is_some()) {
+            let shown = cwds
+                .iter()
+                .find_map(|dir| found.strip_prefix(dir).ok())
+                .unwrap_or(found)
+                .to_string_lossy()
+                .into_owned();
+            if !named.contains(&shown) {
+                named.push(shown);
+            }
+        }
+    }
+    if named.is_empty() {
+        return what;
+    }
+    let among = match named.len() > NAMED_MATCHES {
+        true => format!("{} protected files, among them `", named.len()),
+        false => "`".to_string(),
+    };
+    named.truncate(NAMED_MATCHES);
+    format!("{what}`, which matches {among}{}", named.join("`, `"))
 }
 
 /// Which credential paths a word may name without being a hit.
