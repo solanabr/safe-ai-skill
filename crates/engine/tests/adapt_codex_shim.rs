@@ -356,7 +356,7 @@ fn doctor_codex_checks_the_configured_hooks() {
     .unwrap();
     let shim = l.bin.join("safe-ai-skill");
     let wired = template.replace(
-        "safe-ai-skill adapt codex",
+        TEMPLATE_PROGRAM,
         &format!("{} adapt codex", common::sh_path(&shim)),
     );
     std::fs::create_dir_all(l.home.join(".codex")).unwrap();
@@ -369,7 +369,7 @@ fn doctor_codex_checks_the_configured_hooks() {
 
     // A path that no longer exists (an update removed it): Codex would fail open.
     let gone = template.replace(
-        "safe-ai-skill adapt codex",
+        TEMPLATE_PROGRAM,
         &format!(
             "{}/gone/safe-ai-skill adapt codex",
             common::sh_path(l.home.path())
@@ -379,4 +379,38 @@ fn doctor_codex_checks_the_configured_hooks() {
     let out = l.sh("safe-ai-skill doctor --codex", "", &env);
     assert_eq!(out.code, Some(1), "{}", out.stdout);
     assert!(out.stdout.contains("FAIL"), "{}", out.stdout);
+}
+
+/// How the template runs the shim: by its path, where install.sh puts it.
+const TEMPLATE_PROGRAM: &str = "~/.local/bin/safe-ai-skill adapt codex";
+
+/// The template as shipped passes with the shim where install.sh puts it; the same hooks
+/// calling `safe-ai-skill` by name fail, since any file of that name earlier on `PATH` would
+/// run in place of the shim.
+#[test]
+fn doctor_codex_wants_the_shim_by_its_path() {
+    let Some(l) = install("shim-doctor-path") else {
+        return;
+    };
+    std::fs::create_dir_all(l.home.join(".local")).unwrap();
+    std::os::unix::fs::symlink(&l.bin, l.home.join(".local/bin")).unwrap();
+    let template = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../adapters/codex/hooks.json"
+    ))
+    .unwrap();
+    assert!(template.contains(TEMPLATE_PROGRAM));
+    std::fs::create_dir_all(l.home.join(".codex")).unwrap();
+    std::fs::write(l.home.join(".codex/hooks.json"), &template).unwrap();
+    let env = [("SHELL", "/bin/sh")];
+    let out = l.sh("safe-ai-skill doctor --codex", "", &env);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert!(!out.stdout.contains("FAIL"), "{}", out.stdout);
+
+    let by_name = template.replace(TEMPLATE_PROGRAM, "safe-ai-skill adapt codex");
+    std::fs::write(l.home.join(".codex/hooks.json"), by_name).unwrap();
+    let out = l.sh("safe-ai-skill doctor --codex", "", &env);
+    assert_eq!(out.code, Some(1), "{}", out.stdout);
+    assert!(out.stdout.contains("FAIL"), "{}", out.stdout);
+    assert!(out.stdout.contains("by name"), "{}", out.stdout);
 }

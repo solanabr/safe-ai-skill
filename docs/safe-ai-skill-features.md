@@ -919,9 +919,9 @@ Contract 1.2.1 contains **66 credential records, 84 outbound-host records and 43
 
 ### Codex adapter
 
-The adapter translates engine results into the supported Codex hook protocol. Its template uses the POSIX shim plus a shell failure fallback, and `doctor --codex` verifies the configured path and responses. The documented mapping is based on Codex CLI `rust-v0.164.0`; that is the compatibility basis in this repository, not a claim about every later host release.
+The adapter translates engine results into the supported Codex hook protocol. Its template runs the POSIX shim by its path (`~/.local/bin/safe-ai-skill`), never by name, plus a shell failure fallback; `install.sh` rewrites by-name commands in the user's Codex hooks file to the installed shim's path, and `doctor --codex` verifies the configured path and responses and fails on a by-name command. The documented mapping is based on Codex CLI `rust-v0.164.0`; that is the compatibility basis in this repository, not a claim about every later host release.
 
-It protects hook/config files, the engine, state and recognized startup-file writes. Patch operations are checked file-by-file, with an upper file-count bound. Listed interactive shells/REPLs are restricted because later stdin writes are not independently gated.
+It protects hook/config files, the engine (and the shim's names in every `PATH` directory, before a file of that name exists), state and recognized startup-file writes. Patch operations are checked file-by-file, with an upper file-count bound. Listed interactive shells/REPLs are restricted because later stdin writes are not independently gated.
 
 Optional `redact --block-with-redaction` withholds a secret-bearing completed result and provides scrubbed text as an error reason. It cannot rewrite the result natively, undo execution or guarantee scanning of streaming/polled output. Host hook timeouts and startup failures have distinct limits. Native Windows is not supported by the POSIX-hook setup; WSL is the documented route. [Codex adapter guide][adapters] · [Codex hook template][codex-hooks]
 

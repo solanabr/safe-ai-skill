@@ -418,6 +418,16 @@ pub fn report(home: Option<&Path>, codex_home: Option<&Path>, cwd: &Path) -> (St
                     entry.event
                 ));
             }
+            if !program.contains('/') {
+                lines.push(format!(
+                    "    FAIL {} {name}: runs `{program}` by name, so a `{program}` put earlier on \
+                     PATH would run instead of the shim; call the shim by its path, as the \
+                     template does (`~/.local/bin/safe-ai-skill`), or run install.sh again, which \
+                     rewrites it in $CODEX_HOME/hooks.json",
+                    entry.event
+                ));
+                ok = false;
+            }
             if is_shim(&program, cwd) == Some(false) {
                 lines.push(format!(
                     "    FAIL {} {name}: `{program}` is not the safe-ai-skill shim (the npm \

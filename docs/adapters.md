@@ -22,18 +22,23 @@ sha256, and turns any engine failure into a block. Tracking issues: #23, #26.
      hooks to them.
 2. Copy [`adapters/codex/hooks.json`](../adapters/codex/hooks.json) to `<repo>/.codex/hooks.json`
    (project) or `~/.codex/hooks.json` (user). If the file already exists, merge the groups into
-   it. Codex runs each hook command with `$SHELL -lc`, so `safe-ai-skill` must be on the `PATH`
-   of a login shell. Otherwise, replace it in the commands with the shim's absolute path.
+   it. The template runs the shim by its path, `~/.local/bin/safe-ai-skill`, where `install.sh`
+   puts it. If you installed it elsewhere (`SAFE_AI_SKILL_BIN_DIR`), put that path in the
+   commands. Don't call it by name: Codex would then run the first `safe-ai-skill` on `PATH`,
+   and a file of that name in a directory earlier on `PATH` would run in place of the shim.
+   `doctor --codex` fails on a hook that runs it by name. From 1.3.9, `install.sh` rewrites
+   such commands in `$CODEX_HOME/hooks.json` (else `~/.codex/hooks.json`) to the path it
+   installed the shim at; project `.codex/hooks.json` files you change yourself.
 3. Start Codex and approve the hooks with `/hooks`. Codex skips untrusted hooks, and skips a
    hook again after it changes, until you re-approve it. Project `.codex/` layers load only in
    trusted projects.
 4. Run `safe-ai-skill doctor --codex`, and run it again after every safe-ai-skill or Codex
    update. It runs each configured safe-ai-skill hook the way Codex does, with a payload that
    must be denied (and, for the gates, one that must pass). It fails (exit 1) on a hook that
-   cannot start, times out, answers wrongly or is not the shim.
+   cannot start, times out, answers wrongly, is not the shim or runs it by name.
 
-**When the hook command itself can't start, Codex runs the call.** Exit 127 from the login
-shell (the shim is not on its `PATH`, a path an update removed, a typo in the program name)
+**When the hook command itself can't start, Codex runs the call.** Exit 127 from the shell
+(no shim at the path the hook names, a path an update removed, a typo in the program name)
 marks the hook failed, and Codex runs the tool call unchecked; the shim never gets the chance
 to deny. The template therefore ends every PreToolUse command with `|| printf …`, which prints
 a deny when the `safe-ai-skill` command fails to run. That fallback is plain shell: it does not
@@ -85,7 +90,10 @@ Literal paths inside interpreter code (`python3 -c "os.remove('…')"`) count to
   `$CLAUDE_CONFIG_DIR`'s. Claude Code guards these in its own sessions, but nothing does under
   Codex.
 - The shim, the per-platform engines beside it and the old wrapper: next to the running engine
-  and on `PATH`.
+  and on `PATH`. The two names a hook can call by name, `safe-ai-skill` and
+  `safe-ai-skill-codex`, are guarded in every directory on `PATH` even where no such file is
+  there yet, so a write that would put one there is denied. Removing such a directory, or
+  writing other files into it, is not.
 - safe-ai-skill's data dir ([below](#state-tiers-grants-and-audit)), and, for recursive
   removes and moves, the directories above it (`rm -rf ~/.local/share`).
 - Shell startup files ([shared with opencode](#shell-startup-files)), because Codex runs its
