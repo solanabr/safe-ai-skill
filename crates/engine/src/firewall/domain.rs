@@ -928,6 +928,12 @@ mod tests {
         // sandbox: the wallet is closed inside, and from Medium every keypair file beside it, not
         // the CLI's config.
         assert_eq!(b.deny_read_at_relaxed, ["~/.config/solana/id.json"]);
+        // Mainnet's RPC hosts are closed inside at every tier, the official one among them.
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            for host in ["api.mainnet-beta.solana.com", "api.mainnet.solana.com"] {
+                assert!(b.deny_domains_at(tier).contains(&host), "{tier:?}: {host}");
+            }
+        }
         assert!(b.deny_read_at(Tier::Relaxed).is_empty());
         let keypairs = ["~/.config/solana/*.json", "~/.config/solana/id.json"];
         assert_eq!(b.deny_read_at(Tier::Medium), keypairs);

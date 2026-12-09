@@ -117,6 +117,7 @@ pub fn assert_solana_part(has: &dyn Fn(&str, &str) -> bool, tier: Tier, on: bool
     }
     let hosts = "sandbox.network.deniedDomains";
     assert!(has(hosts, "api.mainnet-beta.solana.com"), "{case}");
+    assert!(has(hosts, "api.mainnet.solana.com"), "{case}");
     assert_eq!(
         has(hosts, "api.devnet.solana.com"),
         tier >= Tier::Medium,
