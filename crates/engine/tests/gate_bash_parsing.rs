@@ -212,12 +212,14 @@ fn shell_expansions_make_a_transfer_ambiguous() {
     // After a read-only subcommand it changes nothing.
     let (d, _) = decide("solana balance $ADDR", Network::Devnet);
     assert_eq!(d, Decision::Defer);
-    // A quoted expansion as a flag value is one word: the transfer stays clean.
+    // A quoted expansion as a flag value is one word: the transfer stays readable, so nothing
+    // stops it. It gets no allow either: a memo is published on chain, and what this one puts
+    // there is not spelled out.
     let (d, _) = decide(
         &format!("solana transfer --with-memo \"$NOTE\" {DEST} 0.5"),
         Network::Devnet,
     );
-    assert_eq!(d, Decision::Allow);
+    assert_eq!(d, Decision::Defer);
 }
 
 #[test]
