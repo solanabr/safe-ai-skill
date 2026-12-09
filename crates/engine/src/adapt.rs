@@ -1,7 +1,7 @@
 //! Hook adapters for clients other than Claude Code (experimental, issues #23 and #26).
 //!
 //! `safe-ai-skill adapt codex <entry>` runs one hook on a Codex CLI hook payload: a PreToolUse
-//! gate, the session start, or the opt-in redaction block ([`codex::route`]). Codex hooks run
+//! gate, the session start, or the redaction block ([`codex::route`]). Codex hooks run
 //! it through the plugin shim, which turns any engine failure into Codex's deny. Codex sends
 //! Claude-shaped PreToolUse JSON (`tool_name` `Bash` with `tool_input.command`, MCP tools as
 //! `mcp__<server>__<tool>`), so the gates read it unchanged. What differs:
@@ -86,7 +86,7 @@ pub fn client_named(name: &str) -> Option<Client> {
 
 /// The PreToolUse gates `adapt codex` runs. Codex has no `Read`/`Grep`/`Glob` or `Skill` tool,
 /// so `gate-read` and `gate-skill` are not offered; its PostToolUse cannot rewrite output, so
-/// `redact` is offered only as the opt-in block ([`codex::Route::RedactBlock`]).
+/// `redact` is offered only as a block ([`codex::Route::RedactBlock`]).
 pub const CODEX_GATES: [&str; 4] = ["gate-bash", "gate-bash-secrets", "gate-tamper", "gate-mcp"];
 
 /// Appended to an `ask` reason when Codex gets it as a `deny`.

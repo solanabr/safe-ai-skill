@@ -229,7 +229,8 @@ fn usage_errors_exit_3_with_no_output() {
 
 /// The shipped template runs every entry through the shim by its path, where install.sh puts
 /// it (`~/.local/bin/safe-ai-skill adapt codex …`), never by name: each offered gate on
-/// PreToolUse, `session-start` on SessionStart, and no PostToolUse redaction (it is opt-in).
+/// PreToolUse, `session-start` on SessionStart, and the redaction on PostToolUse (on by
+/// default) for Bash and MCP results.
 #[test]
 fn codex_hooks_template_names_offered_entries() {
     let path = concat!(
@@ -260,6 +261,13 @@ fn codex_hooks_template_names_offered_entries() {
                     // Codex 0.173+ blocks the call when the hook times out, crashes or can't
                     // start; older Codex ignores the key (handlers take unknown fields).
                     assert_eq!(hook["onFailure"], "block", "{entry}");
+                } else if event == "PostToolUse" {
+                    // A result the hook can't scan is withheld, by the shell fallback and, from
+                    // Codex 0.173, by `onFailure`.
+                    let fallback = fallback.expect("the redaction fails closed in the shell");
+                    assert!(fallback.contains(r#""decision":"block""#), "{fallback}");
+                    assert_eq!(hook["onFailure"], "block", "{entry}");
+                    assert_eq!(group["matcher"], "^(Bash|mcp__.*)$");
                 } else {
                     // Only blocking events take it: on SessionStart a failure would stop the
                     // session.
@@ -275,6 +283,7 @@ fn codex_hooks_template_names_offered_entries() {
         match event.as_str() {
             "PreToolUse" => assert!(safe_ai_skill::adapt::CODEX_GATES.contains(&entry.as_str())),
             "SessionStart" => assert_eq!(entry, "session-start"),
+            "PostToolUse" => assert_eq!(entry, "redact --block-with-redaction"),
             other => panic!("unexpected event {other}"),
         }
     }
@@ -282,6 +291,58 @@ fn codex_hooks_template_names_offered_entries() {
         assert!(seen.iter().any(|(_, g)| g == gate), "{gate} not wired");
     }
     assert!(seen.iter().any(|(e, _)| e == "SessionStart"));
+    assert!(
+        seen.iter().any(|(e, _)| e == "PostToolUse"),
+        "redaction is on"
+    );
+}
+
+/// Under Codex a result holding a secret reaches the model as its output with the secrets
+/// hidden, worded as output, not as a failure: Codex hands the model the block's reason as
+/// the plain tool result (live check, `sweep/w139-codex-live`). A result without secrets passes
+/// untouched, and Claude Code's own redaction answer does not change.
+#[test]
+fn codex_redaction_reads_as_the_output_with_secrets_hidden() {
+    let w = World::new("adapt-redact-prefix");
+    let secret = "AKIAIOSFODNN7EXAMPLE";
+    let body = |response: &str| {
+        json!({"hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": w.proj.path(),
+               "tool_input": {"command": "cat creds"}, "tool_response": response})
+        .to_string()
+    };
+    let redact = ["adapt", "codex", "redact", "--block-with-redaction"];
+    let run = w.run(&redact, body(&format!("key: {secret}\nok\n")));
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let v = run.json();
+    assert_eq!(v["decision"], "block", "{}", run.stdout);
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason
+            .starts_with("Output with secrets hidden by safe-ai-skill (exit status not shown):\n"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("ok") && !reason.contains(secret),
+        "{reason}"
+    );
+    assert!(!reason.contains("withheld"), "{reason}");
+
+    let clean = w.run(&redact, body("a\nb\n"));
+    assert_eq!(clean.code, Some(0), "{}", clean.stderr);
+    assert_eq!(
+        clean.stdout, "",
+        "a result without secrets passes untouched"
+    );
+
+    let claude = w.run(&["redact"], body(&format!("key: {secret}\nok\n")));
+    assert_eq!(claude.code, Some(0), "{}", claude.stderr);
+    assert!(!claude.stdout.contains(secret), "{}", claude.stdout);
+    assert!(
+        !claude.stdout.contains("Output with secrets hidden"),
+        "{}",
+        claude.stdout
+    );
+    assert!(claude.json().get("decision").is_none(), "{}", claude.stdout);
 }
 
 #[test]
@@ -598,7 +659,7 @@ fn login_shell_startup_files_are_protected() {
     assert_eq!(codex_label(&run), "");
 }
 
-/// An oversized result under the opt-in redaction is withheld, not passed unscanned.
+/// An oversized result under the redaction is withheld, not passed unscanned.
 #[test]
 fn oversized_results_are_withheld_under_redaction() {
     let w = World::new("adapt-redact-big");

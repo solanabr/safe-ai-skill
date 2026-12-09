@@ -257,7 +257,7 @@ fn session_start_answers_in_the_codex_shape() {
 }
 
 #[test]
-fn opt_in_redaction_blocks_with_the_redacted_text() {
+fn redaction_blocks_with_the_redacted_text() {
     let Some(l) = install("shim-redact") else {
         return;
     };
@@ -475,6 +475,49 @@ fn approvals(file: &Path, hooks: &str) -> String {
     out
 }
 
+/// `hooks` without its PostToolUse groups (the redaction), as the template was before 1.3.9.
+fn without_redaction(hooks: &str) -> String {
+    let mut v: Value = serde_json::from_str(hooks).unwrap();
+    v["hooks"].as_object_mut().unwrap().remove("PostToolUse");
+    serde_json::to_string_pretty(&v).unwrap()
+}
+
+/// Redaction is on in the template; a hooks file without it gets a warning and the group to
+/// add, not a failure.
+#[test]
+fn doctor_codex_warns_when_redaction_is_off() {
+    let Some(l) = install("shim-doctor-redact") else {
+        return;
+    };
+    let env = [("SHELL", "/bin/sh")];
+    put_user_hooks(&l, &wired(&l));
+    let out = l.sh("safe-ai-skill doctor --codex", "", &env);
+    assert_eq!(out.code, Some(0), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("ok   PostToolUse redact"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("redaction is off"), "{}", out.stdout);
+
+    put_user_hooks(&l, &without_redaction(&wired(&l)));
+    let out = l.sh("safe-ai-skill doctor --codex", "", &env);
+    assert_eq!(out.code, Some(0), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("WARN redaction is off"),
+        "{}",
+        out.stdout
+    );
+    let shim = common::sh_path(&l.bin.join("safe-ai-skill"));
+    assert!(
+        out.stdout.contains(&format!(
+            "\"command\": \"{shim} adapt codex redact --block-with-redaction"
+        )),
+        "the group to add, with this setup's shim: {}",
+        out.stdout
+    );
+}
+
 /// Write `hooks` as the user's Codex hooks file and approve every hook in it.
 fn put_user_hooks(l: &Layout, hooks: &str) {
     let dir = l.home.join(".codex");
@@ -530,7 +573,7 @@ fn doctor_codex_fails_hooks_codex_never_runs() {
     let out = l.sh("safe-ai-skill doctor --codex", "", &env);
     assert_eq!(out.code, Some(0), "{}", out.stdout);
 
-    let moved = wired(&l).replace(r#""PreToolUse""#, r#""PostToolUse""#);
+    let moved = without_redaction(&wired(&l)).replace(r#""PreToolUse""#, r#""PostToolUse""#);
     put_user_hooks(&l, &moved);
     let out = l.sh("safe-ai-skill doctor --codex", "", &env);
     assert_eq!(out.code, Some(1), "{}", out.stdout);

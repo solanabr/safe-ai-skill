@@ -35,11 +35,12 @@ fn platform() -> Option<&'static str> {
     }
 }
 
-/// A hooks file as the template before 1.3.9 wrote it (the shim by name), plus a hook of the
-/// user's own.
+/// A hooks file as the template before 1.3.9 wrote it (the shim by name, no redaction), plus a
+/// hook of the user's own.
 fn old_hooks() -> String {
     let template = std::fs::read_to_string(TEMPLATE).unwrap();
     let mut v: Value = serde_json::from_str(&template).unwrap();
+    v["hooks"].as_object_mut().unwrap().remove("PostToolUse");
     let text = v.to_string();
     let by_name = text.replace(
         "~/.local/bin/safe-ai-skill adapt codex",
@@ -172,11 +173,61 @@ fn hooks_that_call_the_shim_by_name_get_its_path() {
     assert_eq!(mode & 0o777, 0o600, "the file keeps its mode");
     assert!(out.stderr.contains("/hooks"), "{}", out.stderr);
     assert!(out.stderr.contains("doctor --codex"), "{}", out.stderr);
+    // No redaction group is added; install.sh says once that it is off, with the group to add.
+    assert!(after.find("PostToolUse").is_none(), "{after}");
+    assert_eq!(
+        out.stderr.matches(REDACTION_OFF).count(),
+        1,
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr
+            .contains("~/.local/bin/safe-ai-skill adapt codex redact --block-with-redaction"),
+        "{}",
+        out.stderr
+    );
 
-    // Run again: already by path, so the file is left alone and nothing is said about it.
+    // The group printed is the template's.
+    let line = out
+        .stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("safe-ai-skill:   \"PostToolUse\": "))
+        .expect("the group to add");
+    let printed: Value = serde_json::from_str(line).expect("the group is JSON");
+    let template: Value =
+        serde_json::from_str(&std::fs::read_to_string(TEMPLATE).unwrap()).unwrap();
+    assert_eq!(printed, template["hooks"]["PostToolUse"]);
+
+    // Run again: already by path, so the file is left alone; the redaction note stays.
     let out = s.install(&s.home.join(".local/bin"), None);
     assert_eq!(out.code, Some(0), "{}", out.stderr);
     assert_eq!(std::fs::read_to_string(&hooks).unwrap(), after);
+    assert!(!out.stderr.contains("now run the shim"), "{}", out.stderr);
+    assert_eq!(
+        out.stderr.matches(REDACTION_OFF).count(),
+        1,
+        "{}",
+        out.stderr
+    );
+}
+
+/// What install.sh says about a Codex hooks file without the redaction group.
+const REDACTION_OFF: &str = "don't redact secrets in tool results";
+
+/// A hooks file copied from the current template (shim by path, redaction on): nothing to say.
+#[test]
+fn a_current_hooks_file_is_left_alone() {
+    let Some(s) = setup("install-codex-current") else {
+        return;
+    };
+    let hooks = s.home.join(".codex/hooks.json");
+    std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+    let template = std::fs::read_to_string(TEMPLATE).unwrap();
+    std::fs::write(&hooks, &template).unwrap();
+    let out = s.install(&s.home.join(".local/bin"), None);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(std::fs::read_to_string(&hooks).unwrap(), template);
     assert!(!out.stderr.contains("Codex"), "{}", out.stderr);
 }
 
