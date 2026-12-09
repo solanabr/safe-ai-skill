@@ -1399,6 +1399,82 @@ fn a_secret_is_blanked_where_it_stands() {
     }
 }
 
+/// A password option's value is blanked when a space or `=` joins it, as is MySQL's `-p<password>`. Help
+/// text, references, files, other options and a `-p` that is a port stay.
+#[test]
+fn a_password_option_is_blanked_with_a_space_too() {
+    let w = World::new();
+    let p = "hunter2-Blue!";
+    for (command, text, want) in [
+        (
+            "cat run.log",
+            format!("mysql -u root --password {p} -h db"),
+            "mysql -u root --password # -h db",
+        ),
+        (
+            "cat run.log",
+            format!("mysql -u root --password={p} -h db"),
+            "mysql -u root --password=# -h db",
+        ),
+        (
+            "cat run.log",
+            format!("docker login -u me --password \"{RANDOM}\" ghcr.io"),
+            "docker login -u me --password \"#\" ghcr.io",
+        ),
+        (
+            "cat run.log",
+            format!("  --db-password '{p}' \\"),
+            "  --db-password '#' \\",
+        ),
+        (
+            "cat run.log",
+            format!("./deploy --admin-pass\t{p}"),
+            "./deploy --admin-pass\t#",
+        ),
+        (
+            "ps aux",
+            format!("app  4242  0.0  node seed.js --password {p}"),
+            "app  4242  0.0  node seed.js --password #",
+        ),
+        (
+            "cat run.log",
+            format!("mysql -uroot -p{p} -h db app"),
+            "mysql -uroot -p# -h db app",
+        ),
+        (
+            "cat run.log",
+            format!("mysqldump -h db -u app -p'{p}' app > dump.sql"),
+            "mysqldump -h db -u app -p'#' app > dump.sql",
+        ),
+        (
+            "cat run.log",
+            format!("+ /usr/bin/mariadb-dump -uapp -p{RANDOM} app"),
+            "+ /usr/bin/mariadb-dump -uapp -p# app",
+        ),
+        (
+            "cat run.log",
+            format!("docker exec db mysqladmin -u root -p\"{p}\" status"),
+            "docker exec db mysqladmin -u root -p\"#\" status",
+        ),
+    ] {
+        assert_eq!(shown(&w, command, &text), want, "{text}");
+    }
+    for (command, stdout) in [
+        ("mysql --help", "  -p, --password[=name] Password to use when connecting to server.\n  -P, --port=#        Port number to use for connection.\n"),
+        ("docker login --help", "  -p, --password string   Password\n      --password-stdin    Take the password from stdin\n"),
+        ("cat README.md", "    --password <password>   The password to use\n    --password PASSWORD\n    --password TEXT  Password for the user\n"),
+        ("cat run.sh", "mysql --password \"$DB_PASSWORD\" -h db\nmysql --password $DB_PASSWORD\ndocker login --password ${{ secrets.GHCR_TOKEN }}\n"),
+        ("cat run.sh", "pg_dump --password-file /run/secrets/pw\nmysql --password -h db\nmysql --password\nmysql -u root -p\nmysql -u root -p app\n"),
+        ("cat run.sh", "mysql -uroot -proot app\nmysql -p$MYSQL_PWD app\nmysql -P3306 -h db\nmysql --password correcthorse\n"),
+        ("cat run.sh", "psql -h db -p5432 -U app\npsql -p 5432 app\nssh -p2222 box\npg_dump -p5432 app | mysql -uroot app\n"),
+        ("cat run.sh", "docker run -p3306:3306 mysql:8\ndocker run -p8080:80 -p127.0.0.1:5432:5432 app\n"),
+        ("cat debug.md", "mysqld runs as pid 123456:\nstrace -f -p123456\nps -o rss= -p123456\n"),
+        ("cat notes.md", "the --password flag takes the password\n"),
+    ] {
+        assert_eq!(w.bash(Some(command), stdout), None, "{command}: {stdout}");
+    }
+}
+
 /// A long token goes whole, however it is written.
 #[test]
 fn a_long_token_is_blanked_to_its_end() {

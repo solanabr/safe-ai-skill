@@ -37,6 +37,7 @@ use crate::policy::Policy;
 use crate::seedphrase;
 
 mod code;
+mod flags;
 mod literal;
 mod names;
 mod pairs;
@@ -869,13 +870,16 @@ pub fn scrub_env_lines(text: &str) -> Option<String> {
 /// [`scrub_env_lines`] for `source`: with [`Source::Output`], the secrets themselves, not the code, the
 /// settings and the words around them. Without one it can be either ([`pairs::collect`]).
 fn env_line_pass(text: &str, source: Option<Source>) -> Option<String> {
-    if !text.contains('=') && !text.contains(':') {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    if text.contains('=') || text.contains(':') {
+        pairs::collect(text, source, &mut spans);
+        urls::collect_userinfo(text, source == Some(Source::Output), &mut spans);
+        urls::collect_parameters(text, urls::URL, &mut spans);
+    }
+    flags::collect(text, &mut spans);
+    if spans.is_empty() {
         return None;
     }
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    pairs::collect(text, source, &mut spans);
-    urls::collect_userinfo(text, source == Some(Source::Output), &mut spans);
-    urls::collect_parameters(text, urls::URL, &mut spans);
     spans.retain(|(start, end)| !contains_marker(&text[*start..*end]));
     spans.sort_unstable();
     let mut out = String::with_capacity(text.len());
