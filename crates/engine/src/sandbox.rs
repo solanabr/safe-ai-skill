@@ -99,6 +99,8 @@ pub struct Settings {
     pub excluded: Vec<String>,
     /// `sandbox.filesystem.denyRead`.
     pub closed: Vec<String>,
+    /// `sandbox.network.deniedDomains`: hosts no command inside reaches.
+    pub denied_hosts: Vec<String>,
     /// Nothing else does: `sandbox.allowUnsandboxedCommands` is `false`, or an organization requires the
     /// sandbox.
     pub strict: bool,
@@ -121,6 +123,7 @@ impl Settings {
             };
             all.excluded.extend(texts("excludedCommands"));
             all.closed.extend(texts("filesystem.denyRead"));
+            all.denied_hosts.extend(texts("network.deniedDomains"));
             all.strict |= block.at("allowUnsandboxedCommands") == Some(&Json::Bool(false))
                 || block.at("network.allowManagedDomainsOnly") == Some(&Json::Bool(true));
         }
