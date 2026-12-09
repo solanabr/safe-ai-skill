@@ -479,6 +479,68 @@ fn public_byte_arrays_pass_and_key_arrays_are_redacted() {
     }
 }
 
+/// A keypair written as a byte array in other spellings is redacted: hex (`0x0c`), with a `u8` suffix
+/// (`12u8`, `0x0cu8`, `12_u8`) and Go's blank-separated `[12 34 …]`. Only a keypair counts in these
+/// spellings: 64 random bytes and a 32-byte id written the same way stay.
+#[test]
+fn a_keypair_array_in_other_spellings_is_redacted() {
+    let w = World::new();
+    let seed: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(7));
+    let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
+    let keypair: Vec<u8> = seed.iter().chain(public.as_bytes()).copied().collect();
+    let random: Vec<u8> = (0..64u8)
+        .map(|i| i.wrapping_mul(37).wrapping_add(11))
+        .collect();
+    type Spell = fn(&[u8]) -> String;
+    let spellings: [(&str, Spell); 6] = [
+        ("hex", |b| {
+            let v: Vec<String> = b.iter().map(|x| format!("0x{x:02x}")).collect();
+            format!("pub const ADMIN: [u8; 64] = [{}];\n", v.join(", "))
+        }),
+        ("hex, one per line", |b| {
+            let v: Vec<String> = b.iter().map(|x| format!("    0x{x:02X},\n")).collect();
+            format!("const ADMIN: [u8; 64] = [\n{}];\n", v.concat())
+        }),
+        ("u8 suffix", |b| {
+            let v: Vec<String> = b.iter().map(|x| format!("{x}u8")).collect();
+            format!("let key = [{}];\n", v.join(", "))
+        }),
+        ("hex with u8 suffix", |b| {
+            let v: Vec<String> = b.iter().map(|x| format!("0x{x:02x}u8")).collect();
+            format!("let key = [{}];\n", v.join(", "))
+        }),
+        ("_u8 suffix", |b| {
+            let v: Vec<String> = b.iter().map(|x| format!("{x}_u8")).collect();
+            format!("let key = [{}];\n", v.join(","))
+        }),
+        ("Go, blank-separated", |b| {
+            let v: Vec<String> = b.iter().map(u8::to_string).collect();
+            format!("[{}]\n", v.join(" "))
+        }),
+    ];
+    let mut shown = Vec::new();
+    for (form, spell) in &spellings {
+        let text = spell(&keypair);
+        match w.bash(Some("cat src/keys.rs"), &text) {
+            Some(out) if out.contains("***REDACTED:keypair***") => {}
+            _ => shown.push(*form),
+        }
+        if read(&w, "src/keys.rs", &text).is_none() {
+            shown.push(*form);
+        }
+        // The same spelling of 64 random bytes, and of a 32-byte id, stays.
+        for bytes in [&random[..], &keypair[..32]] {
+            let text = spell(bytes);
+            assert_eq!(
+                w.bash(Some("cat src/keys.rs"), &text),
+                None,
+                "{form}: {text}"
+            );
+        }
+    }
+    assert!(shown.is_empty(), "keypair shown in: {shown:?}");
+}
+
 /// Node's `<Buffer …>` of a key is redacted by the rule of byte arrays: 64 bytes that are a keypair, 64
 /// after a key name (also when Node shows the first 50 and `... 14 more bytes`), 32 after a seed or
 /// secret-key name. Other buffers stay.

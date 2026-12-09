@@ -1396,7 +1396,8 @@ fn is_non_literal_value(value: &str) -> bool {
 // Collectors (scrub-only)
 // ---------------------------------------------------------------------------
 
-/// Key arrays ([`is_key_array`]).
+/// Key arrays ([`is_key_array`]), and keypairs written in other spellings
+/// ([`spelled_array_at`]): hex, a `u8` suffix, blanks between the numbers.
 fn collect_keypair_arrays(text: &str, spans: &mut Vec<Span>) {
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -1413,9 +1414,72 @@ fn collect_keypair_arrays(text: &str, spans: &mut Vec<Span>) {
                 i = end;
                 continue;
             }
+            let spelled = spelled_array_at(bytes, i).filter(|(_, values)| is_keypair_bytes(values));
+            if let Some((end, _)) = spelled {
+                spans.push(Span {
+                    start: i,
+                    end,
+                    kind: "keypair",
+                });
+                i = end;
+                continue;
+            }
         }
         i += 1;
     }
+}
+
+/// The 64 bytes of the array at `bytes[start] == '['` written in a spelling [`int_array_at`] does not
+/// read, and the index past its `]`: numbers in decimal or hex (`0x0c`), each with or without a `u8`
+/// suffix (`12u8`, `0x0cu8`, `12_u8`), between commas or blanks (Go's `[12 34 …]`). Only a keypair is a
+/// key in these spellings ([`collect_keypair_arrays`]).
+fn spelled_array_at(bytes: &[u8], start: usize) -> Option<(usize, Vec<u8>)> {
+    let mut i = start + 1;
+    let mut values = Vec::with_capacity(64);
+    loop {
+        let separated = i;
+        while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b',') && !values.is_empty() {
+            i += 1;
+            while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+                i += 1;
+            }
+        }
+        if *bytes.get(i)? == b']' {
+            break;
+        }
+        // A number follows `[`, a comma or a blank.
+        if !values.is_empty() && i == separated {
+            return None;
+        }
+        let hex = matches!(bytes.get(i..i + 2), Some(b"0x" | b"0X"));
+        let (radix, from) = if hex { (16, i + 2) } else { (10, i) };
+        let len = bytes[from..]
+            .iter()
+            .take(4)
+            .take_while(|b| char::from(**b).is_digit(radix))
+            .count();
+        let digits = std::str::from_utf8(bytes.get(from..from + len)?).ok()?;
+        let value = u8::from_str_radix(digits, radix).ok()?;
+        i = from + len;
+        for suffix in [b"_u8".as_slice(), b"u8"] {
+            if bytes.get(i..i + suffix.len()) == Some(suffix) {
+                i += suffix.len();
+                break;
+            }
+        }
+        if bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            || values.len() == 64
+        {
+            return None;
+        }
+        values.push(value);
+    }
+    (values.len() == 64).then_some((i + 1, values))
 }
 
 /// What opens Node's printed `Buffer` (`util.inspect`, `console.log`).
@@ -2649,6 +2713,13 @@ mod tests {
             "\u{20ac}",
             "\u{1F600}",
             "hunter2!",
+            "[",
+            "]",
+            "0x0c",
+            "12",
+            "u8",
+            "_u8",
+            ", ",
         ];
         let mut state = 0x9E37_79B9_7F4A_7C15_u64;
         let mut next = move || {
@@ -2670,6 +2741,50 @@ mod tests {
             let _ = terraform::blank_output("terraform output -json", &response, Path::new("."));
             let _ =
                 terraform::blank_output("terraform output db_password", &response, Path::new("."));
+        }
+    }
+
+    #[test]
+    fn arrays_in_other_spellings_are_read() {
+        let parse = |text: &str| spelled_array_at(text.as_bytes(), 0);
+        let sixty_four = |spell: &dyn Fn(usize) -> String, sep: &str| {
+            let items: Vec<String> = (0..64).map(spell).collect();
+            format!("[{}]", items.join(sep))
+        };
+        for text in [
+            sixty_four(&|i| format!("0x{i:02x}"), ", "),
+            sixty_four(&|i| format!("0X{i:X}"), ","),
+            sixty_four(&|i| format!("{i}u8"), ", "),
+            sixty_four(&|i| format!("0x{i:02x}_u8"), ",\n    "),
+            sixty_four(&|i| i.to_string(), " "),
+            sixty_four(&|i| i.to_string(), "\n "),
+            format!(
+                "{},]",
+                sixty_four(&|i| format!("{i}u8"), ", ").trim_end_matches(']')
+            ),
+        ] {
+            let parsed = parse(&text);
+            assert_eq!(
+                parsed.as_ref().map(|(end, _)| *end),
+                Some(text.len()),
+                "{text}"
+            );
+            let values = parsed.map(|(_, v)| v).unwrap_or_default();
+            assert_eq!(values, (0..64u8).collect::<Vec<u8>>(), "{text}");
+        }
+        for text in [
+            sixty_four(&|i| i.to_string(), "  ,  ,"),
+            sixty_four(&|i| format!("{}", i + 200), " "),
+            sixty_four(&|i| format!("0x1{i:02x}"), " "),
+            sixty_four(&|i| format!("{i}u16"), ", "),
+            sixty_four(&|i| format!("-{i}"), ", "),
+            format!("[{}]", vec!["1"; 63].join(" ")),
+            format!("[{}]", vec!["1"; 65].join(" ")),
+            "[0x]".to_string(),
+            "[1 2".to_string(),
+            "[\u{e9}]".to_string(),
+        ] {
+            assert_eq!(parse(&text), None, "{text}");
         }
     }
 

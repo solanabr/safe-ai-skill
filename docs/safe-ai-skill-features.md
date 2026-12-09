@@ -306,7 +306,7 @@ At Relaxed, an allowed raw project-env Read can expose values to the model; at O
 
 Redaction preserves the response's structure and rewrites string leaves, including Bash output, Read content, Grep content and MCP content blocks. It covers:
 
-- Solana keypairs as byte arrays (also Node's printed `<Buffer …>`) or base58, and key-sized values after the name of a key, while distinguishing ordinary public keys and transaction signatures.
+- Solana keypairs as byte arrays (decimal, hex, with `u8` suffixes or blank-separated; also Node's printed `<Buffer …>`) or base58, and key-sized values after the name of a key, while distinguishing ordinary public keys and transaction signatures.
 - PEM, OpenSSH and PGP private-key blocks, and age private keys.
 - BIP-39 seed phrases, including English checksum validation and context-sensitive output detection, also written with dashes, in a Markdown table or in columns; published test phrases stay readable.
 - Recognizable vendor/API-token formats (a list of 96 prefixes, among them those of GitHub, AWS, OpenAI, Slack, Stripe and npm), Telegram and Discord bot tokens, and the keys in webhook and RPC-provider URLs.
