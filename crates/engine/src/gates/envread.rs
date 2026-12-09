@@ -559,7 +559,8 @@ const ENV_DUMP_PREFILTER: &[&str] = &[
 ///
 /// - **Deny** a read of a process environment file: `/proc/<pid|self|thread-self>/environ`
 ///   (and `/proc/*/task/*/environ`) named in any word, redirect, `xargs -a` file or
-///   interpreter code (`cat`, `xargs -0 -a`, `strings`, `tr … <`, `python3 -c "open(…)"`),
+///   interpreter code (`cat`, `xargs -0 -a`, `strings`, `tr … <`, `python3 -c "open(…)"`), but
+///   not as text that code only writes ([`without_written_text`]),
 ///   a glob that can match it, or `environ` after a `cd`/variable into `/proc`; and `ps`
 ///   with BSD `e` or `-E` (prints each process's environment).
 /// - **Deny** printing a secret variable ([`printed::is_secret_variable`]: by its name, or by a
@@ -601,8 +602,9 @@ pub fn decide_bash(command: &str, cwd: &Path) -> Option<Verdict> {
     }
     let parsed = shell::parse(command);
     let reads_proc = || {
-        // Not in a message, a pattern or a document that nothing runs.
+        // Not in a message, a pattern, a document that nothing runs, or text that code writes.
         let read = tamper::without_patterns(command);
+        let read = without_written_text(&read);
         names_proc_environ(&without_documents(&read)) || proc_environ_in(&shell::parse(&read))
     };
     if parsed.commands.iter().any(ps_prints_env) || (command.contains("/proc") && reads_proc()) {
@@ -1062,6 +1064,78 @@ fn names_proc_environ(text: &str) -> bool {
             .unwrap_or(run.len());
         is_environ(&run[..end])
     })
+}
+
+/// `command` without the `/proc/…/environ` paths that interpreter code only writes as text: a string
+/// literal that is all a `.write(…)` or `.write_text(…)` call is given
+/// (`open("notes.md", "w").write("never read /proc/self/environ")`). Only for a line that is that one
+/// command, whose code starts no program; anything else is returned as it is.
+fn without_written_text(command: &str) -> std::borrow::Cow<'_, str> {
+    let parsed = shell::parse(command);
+    let [cmd] = parsed.commands.as_slice() else {
+        return command.into();
+    };
+    let Some(at) = shell::interpreter_at(&cmd.words) else {
+        return command.into();
+    };
+    let program = shell::base_name(&cmd.words[at].text);
+    let mut out = command.to_string();
+    for word in cmd.words.iter().skip(at + 1) {
+        let code = word.text.as_str();
+        if !word.quoted || word.dynamic || !names_proc_environ(code) {
+            continue;
+        }
+        if shell::starts_program_in(&program, code) {
+            return command.into();
+        }
+        let blanked = blank_written_literals(code);
+        if blanked != code {
+            out = out.replacen(code, &blanked, 1);
+        }
+    }
+    out.into()
+}
+
+/// `code` with each string literal that names a `/proc/…/environ` path emptied, where the literal is
+/// all a `.write(` or `.write_text(` call is given.
+fn blank_written_literals(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(open) = rest.find(['"', '\'']) {
+        let quote = rest.as_bytes()[open];
+        let body_start = open + 1;
+        let mut end = None;
+        let mut escaped = false;
+        for (i, b) in rest.bytes().enumerate().skip(body_start) {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b if b == quote => {
+                    end = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = end else {
+            break;
+        };
+        let before = &rest[..open];
+        let body = &rest[body_start..close];
+        let after = &rest[close + 1..];
+        let called = before.trim_end();
+        let written = (called.ends_with(".write(") || called.ends_with(".write_text("))
+            && after.trim_start().starts_with(')');
+        out.push_str(before);
+        out.push(char::from(quote));
+        if !(written && names_proc_environ(body)) {
+            out.push_str(body);
+        }
+        out.push(char::from(quote));
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Whether the path `below` `/proc` is, or is a pattern that matches, the environment of a process: the
