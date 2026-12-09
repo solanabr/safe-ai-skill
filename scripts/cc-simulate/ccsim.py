@@ -319,6 +319,11 @@ class Sim:
         # env-vars "CLAUDE_CODE_SESSION_ID": set in hook and Bash tool subprocesses, equal to
         # the hook input's session_id (kept on resume, new on /clear).
         env["CLAUDE_CODE_SESSION_ID"] = self.session_id
+        # The engine shows and takes a confirmation code only in a hook Claude Code runs, and the
+        # simulator is not Claude Code: a test-hooks engine is given the process table of such a
+        # hook. A release engine sees the simulator and shows no code.
+        if self.trust_override and not self.no_process_table:
+            env["SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF"] = "1"
         if source.startswith("plugin:"):
             env["CLAUDE_PLUGIN_ROOT"] = self.root
             env["CLAUDE_PLUGIN_DATA"] = self.data

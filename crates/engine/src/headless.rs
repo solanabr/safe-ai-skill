@@ -414,11 +414,22 @@ pub fn in_nested_session() -> bool {
     })
 }
 
-/// Whether this session may announce and confirm codes: refused on any headless signal
-/// ([`any_headless_signal`]) or when the Claude Code CLI running this hook is non-interactive
-/// or nested ([`ancestry_verdict`]); [`SessionCheck::Unknown`] when the ancestry cannot be
-/// determined.
+/// Whether this session is attended: refused on any headless signal ([`any_headless_signal`])
+/// or when the Claude Code CLI running this hook is non-interactive or nested
+/// ([`ancestry_verdict`]); [`SessionCheck::Unknown`] when the ancestry cannot be determined.
 pub fn session_check() -> SessionCheck {
+    check(ancestry_verdict)
+}
+
+/// Whether this hook may show or take a confirmation code: [`session_check`], and refused
+/// ([`SessionCheck::NotHost`]) when what ran this process, past the shells between, is not a
+/// Claude Code CLI ([`code_verdict`]). Native Windows has no process table: there it is
+/// [`SessionCheck::Unknown`], as before.
+pub fn code_check() -> SessionCheck {
+    check(code_verdict)
+}
+
+fn check(verdict: fn(u32, &std::collections::HashMap<u32, Proc>) -> Ancestry) -> SessionCheck {
     if any_headless_signal(&|k| std::env::var(k).ok()) {
         return SessionCheck::Refused(
             "this is a headless session (a CI variable, a headless switch or Claude Code's \
@@ -427,12 +438,16 @@ pub fn session_check() -> SessionCheck {
         );
     }
     let verdict = match process_table() {
-        Ok(table) => ancestry_verdict(std::process::id(), &table),
+        Ok(table) => verdict(std::process::id(), &table),
         Err(why) => Ancestry::Unknown(why),
     };
     match verdict {
         Ancestry::Interactive => SessionCheck::Interactive,
         Ancestry::Refused(why) => SessionCheck::Refused(why.into()),
+        Ancestry::NotHost(caller) => SessionCheck::NotHost(match caller.is_empty() {
+            true => "this hook was not run by Claude Code".to_string(),
+            false => format!("this hook was run by `{caller}`, not by Claude Code"),
+        }),
         Ancestry::Unknown(why) => SessionCheck::Unknown(format!(
             "could not determine whether this Claude Code session is interactive ({why})"
         )),
@@ -446,6 +461,9 @@ pub enum SessionCheck {
     Interactive,
     /// Headless, non-interactive or nested: nothing is announced or confirmed.
     Refused(String),
+    /// ([`code_check`] only) What ran the hook is not a Claude Code CLI, such as a script an
+    /// agent's Bash started: no code is shown or taken.
+    NotHost(String),
     /// The ancestry could not be determined (no process table by design on native Windows, a
     /// denied or slow `ps`): refused like [`SessionCheck::Refused`], with the platform advice.
     /// The session id cannot stand in for the check: the agent can steer it.
@@ -467,6 +485,9 @@ pub enum Ancestry {
     Interactive,
     /// Non-interactive (`-p`) or nested.
     Refused(&'static str),
+    /// ([`code_verdict`] only) The hook was not started by a Claude Code CLI: the program that
+    /// started it, by its name (empty when the name is no plain word).
+    NotHost(String),
     /// The walk could not finish.
     Unknown(&'static str),
 }
@@ -514,6 +535,18 @@ pub fn ancestry_verdict(pid: u32, table: &std::collections::HashMap<u32, Proc>) 
     }
 }
 
+/// [`ancestry_verdict`] where a confirmation code is shown or taken (`prompt-guard`,
+/// `pending-notice`, the session start): what ran process `pid`, past the hook shells, must be a
+/// Claude Code CLI. Any other program there (an interpreter or a script the agent's Bash started,
+/// a test harness) is [`Ancestry::NotHost`]. Codex and opencode never show or take a code.
+pub fn code_verdict(pid: u32, table: &std::collections::HashMap<u32, Proc>) -> Ancestry {
+    match caller(pid, table) {
+        Ok(proc) if !is_claude_cli(&proc.args) => Ancestry::NotHost(shown_name(proc)),
+        Ok(_) => ancestry_verdict(pid, table),
+        Err(why) => Ancestry::Unknown(why),
+    }
+}
+
 /// Where the Claude Code CLI running a hook sits, for the escapes ([`in_nested_session`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Nesting {
@@ -548,6 +581,12 @@ fn hook_cli(
     pid: u32,
     table: &std::collections::HashMap<u32, Proc>,
 ) -> Result<Option<&Proc>, &'static str> {
+    caller(pid, table).map(|proc| is_claude_cli(&proc.args).then_some(proc))
+}
+
+/// What ran process `pid`: from its parent, the first process that is a Claude Code CLI or not a
+/// hook shell.
+fn caller(pid: u32, table: &std::collections::HashMap<u32, Proc>) -> Result<&Proc, &'static str> {
     let me = table
         .get(&pid)
         .ok_or("this process is missing from the process table")?;
@@ -555,15 +594,26 @@ fn hook_cli(
     for _ in 0..MAX_DEPTH {
         let proc = table.get(&cur).ok_or(MISSING_PARENT)?;
         if is_claude_cli(&proc.args) {
-            return Ok(Some(proc));
+            return Ok(proc);
         }
         let base = program_base(proc.args.first().map(String::as_str).unwrap_or(""));
         if !HOOK_SHELLS.contains(&base.as_str()) {
-            return Ok(None);
+            return Ok(proc);
         }
         cur = proc.ppid;
     }
     Err(TOO_DEEP)
+}
+
+/// A process's program name to show: its base name when that is a plain word of at most 32
+/// characters, else empty (the argument words are the process's own choice).
+fn shown_name(proc: &Proc) -> String {
+    let base = program_base(proc.args.first().map(String::as_str).unwrap_or(""));
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+');
+    match base.len() <= 32 && base.chars().all(plain) {
+        true => base,
+        false => String::new(),
+    }
 }
 
 /// Whether another Claude Code CLI sits above `claude`.
@@ -622,57 +672,57 @@ fn process_table() -> Result<std::collections::HashMap<u32, Proc>, &'static str>
     if std::env::var_os("SAFE_AI_SKILL_TEST_NO_PROCESS_TABLE").is_some() {
         return Err("test: the process table is unavailable");
     }
-    // Symmetric to the env above: a synthetic ancestry whose immediate parent is an ordinary
-    // (non-shell, non-Claude) process, so `ancestry_verdict` returns `Interactive` by the
-    // "not started by a Claude Code CLI" rule. Lets the relaxation suite announce and confirm
-    // codes without depending on a real `ps` run finishing within `PS_DEADLINE` on a loaded
-    // runner. Checked after the "no table" env so a test can still force the unavailable path.
+    // Synthetic ancestries (test-hooks only), so a suite does not depend on a real `ps` run
+    // finishing within `PS_DEADLINE` on a loaded runner. Checked after the "no table" env so a
+    // test can still force the unavailable path. Ancestors sit above any real pid, so none
+    // collides with this process.
     #[cfg(feature = "test-hooks")]
-    if std::env::var_os("SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF").is_some() {
-        let me = std::process::id();
-        let parent = if me == 1 { 2 } else { 1 };
-        let mut table = std::collections::HashMap::new();
-        table.insert(
-            me,
-            Proc {
-                ppid: parent,
-                args: vec!["safe-ai-skill".to_string()],
-            },
-        );
-        table.insert(
-            parent,
-            Proc {
-                ppid: 0,
-                args: vec!["test".to_string()],
-            },
-        );
-        return Ok(table);
-    }
-    // A hook whose Claude Code CLI an agent's shell started from another one (an escape is not
-    // honoured there).
-    #[cfg(feature = "test-hooks")]
-    if std::env::var_os("SAFE_AI_SKILL_TEST_PROCESS_TABLE_NESTED").is_some() {
-        // Ancestors above any real pid, so none collides with this process.
+    {
         let up = |n: u32| u32::MAX - n;
-        let rows = [
-            (std::process::id(), up(1), "safe-ai-skill"),
+        let me = std::process::id();
+        // A hook of an interactive Claude Code session: it may show and take codes.
+        let session = [
+            (me, up(1), "safe-ai-skill"),
+            (up(1), up(2), "sh -c hook"),
+            (up(2), 1, "claude"),
+            (1, 0, "launchd"),
+        ];
+        // A hook whose Claude Code CLI an agent's shell started from another one (an escape is
+        // not honoured there).
+        let nested = [
+            (me, up(1), "safe-ai-skill"),
             (up(1), up(2), "sh -c hook"),
             (up(2), up(3), "claude -p"),
             (up(3), up(4), "/bin/zsh -c claude -p"),
             (up(4), 1, "claude"),
             (1, 0, "launchd"),
         ];
-        let mut table = std::collections::HashMap::new();
-        for (pid, ppid, args) in rows {
-            table.insert(
-                pid,
-                Proc {
-                    ppid,
-                    args: args.split(' ').map(str::to_string).collect(),
-                },
-            );
+        // The engine run by a script the agent's Bash started, in an interactive session.
+        let script = [
+            (me, up(1), "safe-ai-skill"),
+            (up(1), up(2), "python3 -c run"),
+            (up(2), up(3), "/bin/zsh -c python3"),
+            (up(3), 1, "claude"),
+            (1, 0, "launchd"),
+        ];
+        let rows: Option<&[(u32, u32, &str)]> = [
+            ("SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF", &session[..]),
+            ("SAFE_AI_SKILL_TEST_PROCESS_TABLE_NESTED", &nested[..]),
+            ("SAFE_AI_SKILL_TEST_PROCESS_TABLE_SCRIPT", &script[..]),
+        ]
+        .into_iter()
+        .find(|(var, _)| std::env::var_os(var).is_some())
+        .map(|(_, rows)| rows);
+        if let Some(rows) = rows {
+            let table = rows
+                .iter()
+                .map(|(pid, ppid, args)| {
+                    let args = args.split(' ').map(str::to_string).collect();
+                    (*pid, Proc { ppid: *ppid, args })
+                })
+                .collect();
+            return Ok(table);
         }
-        return Ok(table);
     }
     if !cfg!(unix) {
         return Err("no process table on this platform");
@@ -1174,14 +1224,76 @@ mod tests {
     }
 
     #[test]
-    fn a_self_parented_table_reads_as_interactive() {
-        // The shape `SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF` builds in `process_table`: this
-        // process under an ordinary (non-shell, non-Claude) parent that exists in the table.
+    fn a_harness_parent_is_attended_but_shows_no_code() {
+        // This process under an ordinary (non-shell, non-Claude) parent that exists in the table.
         // A single self entry with a missing parent would be Unknown, so the parent is present.
         let me = 4242;
         let parent = 1;
         let t = table(&[(me, parent, "safe-ai-skill"), (parent, 0, "test")]);
         assert_eq!(ancestry_verdict(me, &t), Ancestry::Interactive);
+        assert_eq!(code_verdict(me, &t), Ancestry::NotHost("test".into()));
+    }
+
+    #[test]
+    fn a_code_is_shown_and_taken_only_in_a_hook_claude_code_runs() {
+        let hook = |between: &[&'static str]| {
+            let mut rows = vec![
+                (1, 0, "/sbin/launchd"),
+                (10, 1, "/bin/zsh -l"),
+                (20, 10, "claude"),
+            ];
+            let mut parent = 20;
+            for (i, args) in between.iter().enumerate() {
+                let pid = 30 + u32::try_from(i).unwrap();
+                rows.push((pid, parent, args));
+                parent = pid;
+            }
+            rows.push((
+                99,
+                parent,
+                "/p/bin/safe-ai-skill-darwin-arm64 pending-notice",
+            ));
+            table(&rows)
+        };
+        // Claude Code's hook, through the hook command's shell and the shim.
+        let shim = [
+            "/bin/sh -c /p/bin/safe-ai-skill pending-notice",
+            "/bin/sh /p/bin/safe-ai-skill pending-notice",
+            "/bin/sh /p/bin/safe-ai-skill pending-notice",
+        ];
+        assert_eq!(code_verdict(99, &hook(&shim)), Ancestry::Interactive);
+        // The agent's Bash tool runs a program that runs the engine.
+        for (program, name) in [
+            ("python3 -c import subprocess", "python3"),
+            ("/usr/bin/python3 x.py", "python3"),
+            ("node -e x", "node"),
+            ("/opt/homebrew/bin/perl -e x", "perl"),
+            ("cargo run -- pending-notice", "cargo"),
+        ] {
+            let t = hook(&["/bin/zsh -c x", program]);
+            assert_eq!(
+                code_verdict(99, &t),
+                Ancestry::NotHost(name.into()),
+                "{program}"
+            );
+            // The same session's other checks still read it as attended.
+            assert_eq!(ancestry_verdict(99, &t), Ancestry::Interactive, "{program}");
+        }
+        // A name that is no plain word is not repeated.
+        let t = hook(&["/bin/zsh -c x", "/tmp/a`b"]);
+        assert_eq!(code_verdict(99, &t), Ancestry::NotHost(String::new()));
+        // A nested or print-mode session stays refused; an unreadable chain stays unknown.
+        let nested = table(&[
+            (1, 0, "launchd"),
+            (5, 1, "claude"),
+            (6, 5, "/bin/zsh -c claude"),
+            (7, 6, "claude -p x"),
+            (8, 7, "sh -c hook"),
+            (9, 8, "safe-ai-skill prompt-guard"),
+        ]);
+        assert!(matches!(code_verdict(9, &nested), Ancestry::Refused(_)));
+        let gap = table(&[(8, 7, "sh -c hook"), (9, 8, "engine")]);
+        assert!(matches!(code_verdict(9, &gap), Ancestry::Unknown(_)));
     }
 
     #[test]
