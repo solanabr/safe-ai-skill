@@ -587,7 +587,7 @@ fn off_session(off: &Off) -> ExitCode {
         res.additional_context.push_str(&back);
     }
     if !adapt::is_codex() && is_shown {
-        if let Some(codes) = relax::announce(dir, now, hook_session(input).as_deref()) {
+        if let Some(codes) = announce(dir, now, hook_session(input).as_deref()) {
             res.system_message = confirm::announcement_first(&codes, &res.system_message);
         }
     }
@@ -595,6 +595,29 @@ fn off_session(off: &Off) -> ExitCode {
         print_json(&out);
     }
     ExitCode::SUCCESS
+}
+
+/// Whether this hook may show or take a confirmation code ([`headless::code_check`]), read once
+/// per process. When what ran it is not Claude Code, one line on stderr says why.
+fn code_check() -> headless::SessionCheck {
+    static CHECKED: OnceLock<headless::SessionCheck> = OnceLock::new();
+    CHECKED
+        .get_or_init(|| {
+            let check = headless::code_check();
+            if let headless::SessionCheck::NotHost(why) = &check {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "safe-ai-skill: no confirmation code is shown or taken here: {why}."
+                );
+            }
+            check
+        })
+        .clone()
+}
+
+/// [`relax::announce`] under [`code_check`].
+fn announce(dir: &DataDir, now: u64, session: Option<&str>) -> Option<String> {
+    relax::announce_in(dir, now, session, code_check)
 }
 
 /// Take the plugin's sandbox block back for the session started in `start`, whose tier is Off
@@ -2018,7 +2041,22 @@ fn prompt_guard(guard: bool) -> ExitCode {
     let now = now_secs();
     let session = hook_session(&input);
     settle_menu_choices(&input, &cwd, &dir, now);
-    let outcome = relax::confirm_prompt(&dir, user_prompt, now, session.as_deref());
+    // A session whose project is at Off confirms only a change to that project's own tier.
+    let at_off = matches!(confirm::classify(user_prompt), confirm::PromptForm::Line(_))
+        .then(|| off_at(&cwd, &dir))
+        .flatten()
+        .map(|_| tierstate::root_key(&tier::session_root(&cwd)));
+    let reach = at_off
+        .as_deref()
+        .map_or(confirm::Reach::All, confirm::Reach::Project);
+    let outcome = relax::confirm_prompt_within(
+        &dir,
+        user_prompt,
+        now,
+        session.as_deref(),
+        code_check,
+        reach,
+    );
     let confirmed = outcome.is_some();
     let mut out = outcome.map_or_else(|| serde_json::json!({}), |o| o.hook_output());
     if confirmed {
@@ -2063,7 +2101,7 @@ fn for_the_user(
     session: Option<&str>,
     message: Option<String>,
 ) -> Option<String> {
-    let codes = relax::announce(dir, now, session);
+    let codes = announce(dir, now, session);
     let key = configchange::session_key(session);
     let rest: Vec<String> = message
         .into_iter()
@@ -2554,7 +2592,7 @@ fn cmd_verify_session() -> ExitCode {
         }
     }
     if !adapt::is_codex() && is_shown {
-        if let Some(codes) = relax::announce(&dir, now_secs(), hook_session(&input).as_deref()) {
+        if let Some(codes) = announce(&dir, now_secs(), hook_session(&input).as_deref()) {
             res.system_message = confirm::announcement_first(&codes, &res.system_message);
         }
     }

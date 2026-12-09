@@ -118,7 +118,8 @@ fn cli_before_the_first_session_says_to_start_one() {
     );
 }
 
-#[cfg(unix)] // confirmations need the process table, which native Windows lacks (by design)
+// Confirmations need a hook Claude Code runs: the process table of one is given (test-hooks).
+#[cfg(all(unix, feature = "test-hooks"))]
 #[test]
 fn status_lists_pending_requests_without_their_codes() {
     let home = TempDir::new("ddir-pending");
@@ -134,6 +135,7 @@ fn status_lists_pending_requests_without_their_codes() {
         .home(home.path())
         .cwd(home.path())
         .plugin_data(&data)
+        .env("SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF", "1")
         .stdin(
             serde_json::json!({"session_id":"it-ddir","hook_event_name":"UserPromptSubmit","prompt":"hi",
                                "cwd": home.path()})

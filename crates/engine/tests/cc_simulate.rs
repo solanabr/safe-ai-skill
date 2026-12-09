@@ -5,10 +5,11 @@
 //! In a `test-hooks` build the throwaway data dir is trusted, so confirmed relaxations take
 //! effect and the trust-dependent items run; otherwise they report UNPROVABLE. Set
 //! `CCSIM_KIT_DIR` to a solana-ai-kit checkout to add the side-by-side kit rows.
-//! Whether the engine can read the process table is the machine's: in a sandbox that denies
-//! `ps` the simulated sessions are the "ancestry unknown" case (no code is shown or accepted),
-//! otherwise the interactive case, and check S forces the other one through the test-hooks
-//! switch.
+//! A code is shown and taken only in a hook Claude Code runs. In a `test-hooks` build the hooks
+//! are given the process table of one (the interactive case), and check S forces the "ancestry
+//! unknown" case through the test-hooks switch. In a plain build the engine sees the simulator,
+//! not Claude Code, run its hooks, or, in a sandbox that denies `ps`, cannot read the process
+//! table: either way no code is shown or accepted.
 //! Unix only (the shim is POSIX sh); needs python3 and git, skips without them.
 #![cfg(unix)]
 

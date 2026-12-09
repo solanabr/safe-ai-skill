@@ -783,12 +783,32 @@ fn session_start_reports_without_announcing_codes() {
             .all(|k| k == "systemMessage" || k == "hookSpecificOutput"));
     }
     // The request is still waiting for a Claude Code session to announce it.
-    let claude = w.run(&["verify", "session"], body);
-    assert!(
-        claude.stdout.contains("safe-ai-skill confirm"),
+    let status = w.run(&["status"], String::new());
+    let first = status.stdout.lines().next().unwrap_or_default();
+    let pending = serde_json::from_str::<Value>(first).unwrap()["pending"].clone();
+    assert_eq!(
+        pending.as_array().map(Vec::len),
+        Some(1),
         "{}",
-        claude.stdout
+        status.stdout
     );
+    assert_eq!(pending[0]["announced"], false, "{}", status.stdout);
+    // Claude Code's own session start shows it (the process table of a hook it runs).
+    #[cfg(feature = "test-hooks")]
+    {
+        let claude = Invocation::new(&["verify", "session"])
+            .plugin_data(w.data.path())
+            .home(w.home.path())
+            .cwd(w.proj.path())
+            .env("SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF", "1")
+            .stdin(body)
+            .run();
+        assert!(
+            claude.stdout.contains("safe-ai-skill confirm"),
+            "{}",
+            claude.stdout
+        );
+    }
 }
 
 /// Codex 0.166 and later send a command's resolved `workdir` as the hook payload's `cwd`

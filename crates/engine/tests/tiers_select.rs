@@ -85,11 +85,15 @@ impl World {
             .home(self.home.path())
             .cwd(self.proj.path())
             .env("PATH", no_tools.path().to_str().unwrap())
+            // A hook of an interactive Claude Code session (test-hooks only), which alone shows
+            // and takes codes.
+            .env("SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF", "1")
             .stdin(payload.to_string())
             .run()
     }
 
     /// The code the PostToolUse `pending-notice` hook shows the user.
+    #[cfg(feature = "test-hooks")]
     fn code_shown(&self) -> String {
         let run = self.hook(
             &["pending-notice"],
@@ -105,6 +109,7 @@ impl World {
             .collect()
     }
 
+    #[cfg(feature = "test-hooks")]
     fn prompt(&self, prompt: &str) -> Run {
         self.hook(
             &["prompt-guard"],
@@ -157,7 +162,8 @@ fn raising_applies_at_once_with_nothing_pending() {
     assert_eq!((r.tier, r.source), (Tier::High, TierSource::UserGlobal));
 }
 
-#[cfg(unix)] // confirmations need the process table, which native Windows lacks (by design)
+// Confirmations need a hook Claude Code runs: the process table of one is given (test-hooks).
+#[cfg(all(unix, feature = "test-hooks"))]
 #[test]
 fn lowering_waits_for_the_users_whole_prompt_confirmation() {
     let w = World::new("tiers-off");
@@ -452,7 +458,8 @@ fn a_repo_env_read_deny_tightens_and_other_words_are_ignored() {
     assert_eq!(w.resolve(&[]).env_read, EnvRead::Tier);
 }
 
-#[cfg(unix)] // confirmations need the process table, which native Windows lacks (by design)
+// Confirmations need a hook Claude Code runs: the process table of one is given (test-hooks).
+#[cfg(all(unix, feature = "test-hooks"))]
 #[test]
 fn the_users_env_read_deny_applies_at_once_and_loosening_waits_for_confirmation() {
     let w = World::new("tiers-envread-user");

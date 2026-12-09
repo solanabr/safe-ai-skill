@@ -7,17 +7,18 @@ Usage: live_checks.py --engine PATH [--trusted] [--kit DIR] [--only 1,2,...] [--
 --engine   the safe-ai-skill binary to install as the plugin's prebuilt (it is copied and the
            shim restamped, as scripts/stamp-shim.sh does for a release).
 --trusted  the binary is a `test-hooks` build: export SAFE_AI_SKILL_TEST_TRUST_DATA_DIR=1, so
-           the throwaway data dir counts as trusted and a confirmed tier change takes effect.
-           Without it the data dir is untrusted (it lives under $TMPDIR, as it must: the real
-           home is never used) and the checks that need a relaxation to take effect report
-           UNPROVABLE instead.
+           the throwaway data dir counts as trusted and a confirmed tier change takes effect,
+           and give the hooks the process table of a hook Claude Code runs, so codes are shown
+           and taken. Without it the data dir is untrusted (it lives under $TMPDIR, as it must:
+           the real home is never used), the checks that need a relaxation to take effect report
+           UNPROVABLE instead, and the engine sees the simulator, not Claude Code, run its hooks:
+           no code is shown or taken, and a confirm line is refused saying so.
 --kit      a checkout of the solana-ai-kit (read only): its .claude settings, hooks and skills
            are copied into the throwaway project as its installer would (Check 2 part B).
 --no-process-table
            run every session as one whose engine cannot read the process table (native
-           Windows, a sandboxed hook); needs a test-hooks engine (--trusted). Without it the
-           machine decides: a run that cannot read the process table itself (a sandbox) is
-           modelled the same way.
+           Windows, a sandboxed hook); needs a test-hooks engine (--trusted). A release engine
+           on a machine that cannot read the process table (a sandbox) is modelled the same way.
 
 Each item ends PASS, FAIL, UNPROVABLE (the simulation cannot decide it: it depends on Claude
 Code behaviour the docs do not pin) or SKIP (a prerequisite is missing). Exit 1 on any FAIL.
@@ -69,8 +70,11 @@ class Ctx:
         self.keep = args.keep
         self.forced_no_ps = args.no_process_table
         # Whether the engine can tell an interactive session here: only then is a request made
-        # from a terminal (outside any session) announced and confirmable.
-        self.ancestry = ccsim.ps_available() and not self.forced_no_ps
+        # from a terminal (outside any session) announced and confirmable. It shows and takes a
+        # code only in a hook Claude Code runs, which a test-hooks engine is told it is in.
+        self.ancestry = self.trusted and not self.forced_no_ps
+        # A release engine that reads the process table sees the simulator run its hooks.
+        self.not_host = not self.trusted and ccsim.ps_available()
 
     def sim(self, **kw):
         s = ccsim.Sim(self.engine, trust_override=self.trusted, keep=self.keep)
@@ -710,8 +714,8 @@ def check1(c):
                    "announced: %r" % o.user_text()[:120])
             o = s.user_prompt("safe-ai-skill confirm 12345678")
             t = o.user_text()
-            expect(1, "B4", refusal_says_windows(t) and "relaxed" in tier_of(s),
-                   "refused, naming native Windows/WSL, no `!` advice: %r" % t[:200])
+            expect(1, "B4", refusal_says_why(c, t) and "relaxed" in tier_of(s),
+                   "refused, saying why, no `!` advice: %r" % t[:200])
         elif expect(1, "B2", bool(m) and m.group(1) not in o.model_text(),
                     "UserPromptSubmit systemMessage shows the code"):
             code = m.group(1)
@@ -803,9 +807,10 @@ def session_binding(c, s, tag):
 
 
 def unknown_route(c, s, o, check, tag):
-    """A session whose engine cannot read the process table: the request made by its own
-    agent is listed but never announced, and a confirm line is refused with the platform
-    advice, in this session and in a nested one alike."""
+    """A session whose engine shows no code (it cannot read the process table, or sees the
+    simulator, not Claude Code, run its hooks): the request made by its own agent is listed but
+    never announced, and a confirm line is refused saying why, in this session and in a nested
+    one alike."""
     expect(check, tag + "u1", not CODE_RE.search(o.user_text()), "no code shown after the "
            "request: %r" % o.user_text()[:120])
     st = json.loads(s.cli("status")[1].splitlines()[0])
@@ -815,14 +820,22 @@ def unknown_route(c, s, o, check, tag):
         t = s.user_prompt("safe-ai-skill confirm 12345678").user_text()
         s.session_id = owner
         expect(check, tag + ("u3" if sid == owner else "u4"),
-               refusal_says_windows(t) and "relaxed" in tier_of(s),
-               "%s session: refused with the WSL advice: %r" % (
+               refusal_says_why(c, t) and "relaxed" in tier_of(s),
+               "%s session: refused, saying why: %r" % (
                    "owning" if sid == owner else "nested", t[:200]))
 
 
 def refusal_says_windows(text):
     return ("could not determine whether this Claude Code session is interactive" in text and
             "native Windows" in text and "WSL" in text and "! safe-ai-skill" not in text)
+
+
+def refusal_says_why(c, text):
+    """The refusal of a confirm line where no code is shown: the simulator is not Claude Code
+    (a release engine that reads the process table), else the platform advice."""
+    if c.not_host:
+        return "nothing confirmed" in text and "not by Claude Code" in text
+    return refusal_says_windows(text)
 
 
 def check_s(c):

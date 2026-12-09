@@ -13,7 +13,9 @@
 //!   `cp`, `ls`, … by bare name, with no assignment and nothing the parser cannot read) never
 //!   runs the binary, so naming it there (a grep pattern, a commit message, a PR body) is text,
 //!   unless the command writes a file other than a note (a `.md`, `.txt`, … outside any dot
-//!   directory), which a hook, a settings file or a later script could run.
+//!   directory), which a hook, a settings file or a later script could run. From Relaxed up, a
+//!   hook subcommand that shows or takes a confirmation code is also found by its name alone,
+//!   wherever the line has it ([`codes`]).
 //! - **Write|Edit|MultiEdit|NotebookEdit** (the `gate-tamper` hook): a write whose target is
 //!   protected state, checked as given and with symlinks resolved.
 //! - **Content-aware** ([`decide_file_content`] for file tools, [`decide_bash_writes`] for
@@ -95,7 +97,8 @@
 //! - encoded or generated text: base64, `printf '\x61llow'`, `eval` of a built string;
 //! - variable indirection: `B=safe-ai-skill; $B allow`, `"$BIN" allow`;
 //! - arguments another program feeds it: `parallel safe-ai-skill ::: confirm`;
-//! - strings assembled in a script: `'safe-ai-' + 'skill'`,
+//! - strings assembled in a script: `'safe-ai-' + 'skill'` (for a code hook, its own name
+//!   assembled: `'pending-' + 'notice'`),
 //!   `Path.home() / '.safe-ai-skill' / 'grants.json'`,
 //!   `os.environ['CLAUDE_PLUGIN_ROOT'] + '/hooks/hooks.json'`;
 //! - a script written with Write and run later;
@@ -110,6 +113,7 @@
 //!   separators: a relative name with a trailing dot or space (`safe-ai-skill-stbr.`), 8.3 short
 //!   names, `%USERPROFILE%`.
 
+mod codes;
 mod computed;
 pub(crate) mod folders;
 mod mentions;
@@ -555,16 +559,32 @@ fn push_new(list: &mut Vec<String>, item: String) {
     }
 }
 
-/// Decide a Bash command: deny a mutating `safe-ai-skill` invocation or any reference to
-/// protected state, ask when it is too complex to inspect, otherwise no opinion. Pure string
-/// work, no I/O.
+/// Decide a Bash command: deny a mutating `safe-ai-skill` invocation, a hook subcommand that shows
+/// or takes a confirmation code named anywhere on a line that runs it ([`codes`]), or any
+/// reference to protected state; ask when it is too complex to inspect, otherwise no opinion.
+/// Pure string work, no I/O.
 pub fn decide_bash(command: &str, protected: &Protected) -> Decision {
     decide_bash_within(command, protected, &mut Budget::default())
 }
 
 /// [`decide_bash`] spending from `budget`, which the caller's later checks share.
 pub fn decide_bash_within(command: &str, protected: &Protected, budget: &mut Budget) -> Decision {
-    match scan_bash(command, protected, budget) {
+    verdict(
+        scan_bash(command, protected, budget).and_then(|found| match found {
+            Some(reason) => Ok(Some(reason)),
+            None => codes::scan(command, protected, budget),
+        }),
+    )
+}
+
+/// What tier Off keeps of [`decide_bash`]: runs of the binary by its name and protected state,
+/// not a code hook named elsewhere on the line ([`codes`]).
+fn decide_own_bash(command: &str, protected: &Protected) -> Decision {
+    verdict(scan_bash(command, protected, &mut Budget::default()))
+}
+
+fn verdict(found: Result<Option<String>, TooComplex>) -> Decision {
+    match found {
         Ok(Some(reason)) => Decision::Deny { reason },
         Ok(None) => Decision::Defer,
         Err(TooComplex) => too_complex(),
@@ -1491,7 +1511,7 @@ fn own_only() -> bool {
 /// (`crate::gates::ownfiles`).
 pub fn own_files_bash(command: &str, cwd: &Path) -> Decision {
     let protected = Protected::from_env().with_session_cwd(cwd);
-    let tripwire = decide_bash(command, &protected);
+    let tripwire = decide_own_bash(command, &protected);
     if !matches!(tripwire, Decision::Defer) {
         return tripwire;
     }
