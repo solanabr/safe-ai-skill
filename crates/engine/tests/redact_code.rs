@@ -1551,6 +1551,97 @@ fn a_password_in_sql_is_blanked() {
     assert_eq!(w.bash(Some("cat init.sql"), kept), None, "{kept}");
 }
 
+/// A checksum-valid seed phrase is blanked written with dashes, in a Markdown table and in columns, numbered
+/// or not, as it is with spaces. A published test phrase, prose and list words whose checksum fails stay.
+#[test]
+fn a_seed_phrase_in_other_layouts_is_redacted() {
+    let w = World::new();
+    let phrase = "session twin stem shop glass chat dune switch upset such noble wave";
+    let words: Vec<&str> = phrase.split(' ').collect();
+    let numbered = |i: usize| format!("{}. {}", i + 1, words[i]);
+    // Two columns read down: 1 and 7 on the first line.
+    let two: String = (0..6)
+        .map(|r| format!(" {:<14}{}\n", numbered(r), numbered(r + 6)))
+        .collect();
+    let two_bare: String = (0..6)
+        .map(|r| format!("{:<10}{}\n", words[r], words[r + 6]))
+        .collect();
+    let three: String = (0..4)
+        .map(|r| {
+            format!(
+                "{:<12}{:<12}{}\n",
+                numbered(r),
+                numbered(r + 4),
+                numbered(r + 8)
+            )
+        })
+        .collect();
+    let table: String = (0..12)
+        .map(|i| format!("| {} | {} |\n", i + 1, words[i]))
+        .collect();
+    let table_two: String = (0..6)
+        .map(|r| {
+            format!(
+                "| {} | {} | {} | {} |\n",
+                r + 1,
+                words[r],
+                r + 7,
+                words[r + 6]
+            )
+        })
+        .collect();
+    for text in [
+        format!("{}\n", words.join("-")),
+        format!("backup: {}\n", words.join("-")),
+        format!("| # | Word |\n|---|------|\n{table}"),
+        format!("| # | Word | # | Word |\n|---|---|---|---|\n{table_two}"),
+        two,
+        two_bare,
+        three,
+    ] {
+        for out in [
+            w.bash(Some("cat notes.md"), &text),
+            read(&w, "notes.md", &text),
+        ] {
+            let out = out.unwrap_or_else(|| panic!("not redacted:\n{text}"));
+            assert!(out.contains("***REDACTED:seed_phrase***"), "{out}");
+            for word in ["session", "dune", "wave"] {
+                assert!(!out.contains(word), "{word} in {out}");
+            }
+        }
+    }
+
+    let vector = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    let vector: Vec<&str> = vector.split(' ').collect();
+    let vector_two: String = (0..6)
+        .map(|r| format!("{}. {}   {}. {}\n", r + 1, vector[r], r + 7, vector[r + 6]))
+        .collect();
+    let failing: Vec<&str> = phrase.replace("wave", "zoo").leak().split(' ').collect();
+    let failing_two: String = (0..6)
+        .map(|r| {
+            format!(
+                "{}. {}   {}. {}\n",
+                r + 1,
+                failing[r],
+                r + 7,
+                failing[r + 6]
+            )
+        })
+        .collect();
+    for text in [
+        format!("{}\n", vector.join("-")),
+        vector_two,
+        format!("{}\n", failing.join("-")),
+        failing_two,
+        "| Read of `.env` | ask | ask | deny |\n| Write of `.env` | deny | deny | deny |\n"
+            .to_string(),
+        "a long-term roll-out of the opt-in wallet-adapter clean-up\n".to_string(),
+    ] {
+        assert_eq!(w.bash(Some("cat notes.md"), &text), None, "{text}");
+        assert_eq!(read(&w, "notes.md", &text), None, "{text}");
+    }
+}
+
 /// A long token goes whole, however it is written.
 #[test]
 fn a_long_token_is_blanked_to_its_end() {

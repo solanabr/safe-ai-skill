@@ -26,10 +26,20 @@
 //!   Words off the English list (another language's list, made-up words) never make a phrase,
 //!   so prose of short lowercase words beside `seeds` or `secret` stays.
 //!
-//! The keyword rules are for output redaction; the prompt guard uses [`find_checksummed`]. A
-//! list run or line longer than [`MAX_RUN`] is a wordlist dump. Work is linear in the text
-//! plus at most [`MAX_EXACT_TESTS`] + [`MAX_WINDOW_TESTS`] checksums, which cover every run a
-//! payload of `MAX_SCAN_BYTES` can hold, and each tracker keeps at most `MAX_RUN + 1` tokens.
+//! Output redaction ([`find`]) also reads other layouts, by the checksum only:
+//!
+//! - **dashes and tables**: a line run and a list run whose joiners may also be a single `-`
+//!   between two words (`session-twin-…`) or hold `|` (`| 1 | session |`, a Markdown table);
+//! - **columns**: a multi-line list run whose checksum fails in reading order is tried in the
+//!   order its numbers give (`1.` … `12.`, each once), and read down its columns when every line
+//!   holds the same number of words, two or more.
+//!
+//! The keyword rules and these layouts are for output redaction; the prompt guard uses
+//! [`find_checksummed`]. A list run or line longer than [`MAX_RUN`] is a wordlist dump. Work is
+//! linear in the text plus at most [`MAX_EXACT_TESTS`] + [`MAX_WINDOW_TESTS`] checksums for the
+//! plain joiners, as many again for the wider ones, and [`MAX_ORDER_TESTS`] for the columns, which
+//! cover every run a payload of `MAX_SCAN_BYTES` can hold; each tracker keeps at most `MAX_RUN + 1`
+//! tokens.
 
 use crate::bip39;
 
@@ -48,6 +58,9 @@ pub const MAX_EXACT_TESTS: usize = crate::redact::MAX_SCAN_BYTES / 24;
 /// Window checksum tests per text: at most 5 per judged run of 13 to 18 words (see
 /// [`Scan::checksum_candidate`]), so `MAX_SCAN_BYTES / 4` covers the largest payload too.
 pub const MAX_WINDOW_TESTS: usize = crate::redact::MAX_SCAN_BYTES / 4;
+/// Column-order checksum tests per text: at most two per judged multi-line list run, of the plain
+/// and of the wider joiners, and such a run takes at least 48 bytes.
+pub const MAX_ORDER_TESTS: usize = crate::redact::MAX_SCAN_BYTES / 8;
 /// Words that make a nearby run a phrase without a checksum.
 pub const KEYWORDS: [&str; 5] = ["mnemonic", "seed", "phrase", "recovery", "secret"];
 /// Farthest a keyword may sit from a run, in bytes between them, for the keyword rules: enough
@@ -56,27 +69,41 @@ pub const KEYWORD_DISTANCE: usize = 64;
 
 /// Every seed phrase in `text`, as sorted, non-overlapping `[start, end)` byte ranges.
 pub fn find(text: &str) -> Vec<(usize, usize)> {
-    find_with(text, None)
+    find_with(text, None, true)
 }
 
-/// The checksum-validated phrases of [`find`] only (no keyword rules), for the prompt guard:
+/// The checksum-validated phrases of [`find`] only (no keyword rules), with spaces, commas,
+/// quotes, brackets and numbering between the words, in reading order, for the prompt guard:
 /// blocking a prompt costs far more than redacting a few words of output.
 pub fn find_checksummed(text: &str) -> Vec<(usize, usize)> {
-    find_with(text, Some(Vec::new()))
+    find_with(text, Some(Vec::new()), false)
 }
 
-/// [`find`], with the keyword spans given (`Some(vec![])`: no keyword anywhere) or computed.
-fn find_with(text: &str, keywords: Option<Vec<(usize, usize)>>) -> Vec<(usize, usize)> {
+/// [`find`], with the keyword spans given (`Some(vec![])`: no keyword anywhere) or computed, and
+/// with the other `layouts` or without.
+fn find_with(
+    text: &str,
+    keywords: Option<Vec<(usize, usize)>>,
+    layouts: bool,
+) -> Vec<(usize, usize)> {
     let mut scan = Scan {
         text: text.as_bytes(),
         spans: Vec::new(),
-        exact_budget: MAX_EXACT_TESTS,
-        window_budget: MAX_WINDOW_TESTS,
+        budgets: [
+            MAX_EXACT_TESTS,
+            MAX_WINDOW_TESTS,
+            MAX_EXACT_TESTS,
+            MAX_WINDOW_TESTS,
+            MAX_ORDER_TESTS,
+        ],
         keywords,
+        layouts,
     };
     let mut line = Run::default();
     let mut list = Run::default();
     let mut shaped = Run::default();
+    let mut wide_line = Run::default();
+    let mut wide_list = Run::default();
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -114,15 +141,36 @@ fn find_with(text: &str, keywords: Option<Vec<(usize, usize)>>) -> Vec<(usize, u
         let ok = tok.idx.is_some() || lower_shape;
         let join = joiner_ok(&shaped);
         scan.feed(&mut shaped, tok, ok, join, Kind::Shaped);
+        if layouts {
+            let gap = |run: &Run| run.last_end.and_then(|end| bytes.get(end..start));
+            let ok = tok.idx.is_some();
+            let join = gap(&wide_line).is_some_and(|g| is_wide_joiner(g) && !g.contains(&b'\n'));
+            scan.feed(&mut wide_line, tok, ok, join, Kind::WideLine);
+            let join = gap(&wide_list).is_some_and(is_wide_joiner);
+            scan.feed(&mut wide_list, tok, ok, join, Kind::WideList);
+        }
     }
     scan.flush(&mut line, Kind::Line);
     scan.flush(&mut list, Kind::List);
     scan.flush(&mut shaped, Kind::Shaped);
+    scan.flush(&mut wide_line, Kind::WideLine);
+    scan.flush(&mut wide_list, Kind::WideList);
     merge(scan.spans)
 }
 
 /// Whether the bytes between two words may join them into one run.
 fn is_joiner(gap: &[u8]) -> bool {
+    joins(gap, false)
+}
+
+/// [`is_joiner`], or a single `-` (`session-twin`), or a joiner that also holds `|` (a Markdown
+/// table's `| 2 |`): the wider joiners of [`find`]'s other layouts.
+fn is_wide_joiner(gap: &[u8]) -> bool {
+    gap == b"-" || joins(gap, true)
+}
+
+/// [`is_joiner`], with `|` allowed or not.
+fn joins(gap: &[u8], pipes: bool) -> bool {
     if gap.is_empty() || gap.len() > MAX_GAP {
         return false;
     }
@@ -131,6 +179,7 @@ fn is_joiner(gap: &[u8]) -> bool {
         let ok = b.is_ascii_whitespace()
             || matches!(b, b',' | b'"' | b'\'' | b'[' | b']')
             || b.is_ascii_digit()
+            || (pipes && b == b'|')
             || (prev_digit && matches!(b, b'.' | b')' | b':'));
         if !ok {
             return false;
@@ -138,6 +187,33 @@ fn is_joiner(gap: &[u8]) -> bool {
         prev_digit = b.is_ascii_digit();
     }
     true
+}
+
+/// The number written before the word at `at`, as numbering writes it (`7.`, `7)`, `7:`, `| 7 |`),
+/// within [`MAX_GAP`] bytes.
+fn number_before(text: &[u8], at: usize) -> Option<usize> {
+    let from = at.saturating_sub(MAX_GAP);
+    let skip = |mut i: usize| {
+        while i > from && matches!(text[i - 1], b' ' | b'\t' | b'|') {
+            i -= 1;
+        }
+        i
+    };
+    let mut i = skip(at);
+    if i > from && matches!(text[i - 1], b'.' | b')' | b':') {
+        i = skip(i - 1);
+    }
+    let end = i;
+    while i > from && end - i < 2 && text[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    let glued = i
+        .checked_sub(1)
+        .is_some_and(|before| text[before].is_ascii_alphanumeric());
+    if i == end || glued {
+        return None;
+    }
+    std::str::from_utf8(&text[i..end]).ok()?.parse().ok()
 }
 
 #[derive(Clone, Copy)]
@@ -152,6 +228,21 @@ enum Kind {
     Line,
     List,
     Shaped,
+    /// A line run with the wider joiners ([`is_wide_joiner`]).
+    WideLine,
+    /// A list run with the wider joiners.
+    WideList,
+}
+
+/// The checksum budgets of a [`Scan`]: exact lengths and windows, for the plain joiners and for
+/// the wider ones, and column orders.
+#[derive(Clone, Copy)]
+enum Budget {
+    Exact = 0,
+    Window = 1,
+    WideExact = 2,
+    WideWindow = 3,
+    Order = 4,
 }
 
 /// One run being built. Only the first `MAX_RUN + 1` tokens are kept; past that the run is
@@ -164,12 +255,15 @@ struct Run {
     last_end: Option<usize>,
     /// Whether a joiner inside the run holds a newline.
     multiline: bool,
+    /// Whether a joiner inside the run is a wider one only ([`is_wide_joiner`]).
+    wide: bool,
 }
 
 impl Run {
     fn push(&mut self, tok: Tok, text: &[u8]) {
         if let Some(gap) = self.last_end.and_then(|end| text.get(end..tok.start)) {
             self.multiline |= gap.contains(&b'\n');
+            self.wide |= !is_joiner(gap);
         }
         if self.toks.len() <= MAX_RUN {
             self.toks.push(tok);
@@ -183,10 +277,12 @@ impl Run {
 struct Scan<'a> {
     text: &'a [u8],
     spans: Vec<(usize, usize)>,
-    exact_budget: usize,
-    window_budget: usize,
+    /// The checksum tests left, by [`Budget`].
+    budgets: [usize; 5],
     /// Every keyword's `[start, end)` in the text, in order, computed on first use.
     keywords: Option<Vec<(usize, usize)>>,
+    /// Whether the other layouts are read: the wider joiners and the columns.
+    layouts: bool,
 }
 
 impl Scan<'_> {
@@ -212,7 +308,7 @@ impl Scan<'_> {
         match kind {
             Kind::Line => {
                 if run.count <= MAX_RUN {
-                    self.checksum(&run.toks);
+                    self.checksum(&run.toks, false);
                 }
             }
             Kind::List => {
@@ -226,8 +322,23 @@ impl Scan<'_> {
                 };
                 if keyed {
                     self.spans.push(span_of(toks));
-                } else if run.multiline {
-                    self.checksum(&run.toks);
+                } else if run.multiline && !self.checksum(&run.toks, false) && self.layouts {
+                    self.columns(&run.toks);
+                }
+            }
+            // Only a run that a wider joiner makes: the others are judged as a line or a list.
+            Kind::WideLine => {
+                if run.wide && run.count <= MAX_RUN {
+                    self.checksum(&run.toks, true);
+                }
+            }
+            Kind::WideList => {
+                if run.wide
+                    && run.multiline
+                    && run.count <= MAX_RUN
+                    && !self.checksum(&run.toks, true)
+                {
+                    self.columns(&run.toks);
                 }
             }
             Kind::Shaped => {
@@ -262,23 +373,106 @@ impl Scan<'_> {
         toks.get(from..to).unwrap_or(&[])
     }
 
-    /// Checksum `toks` as one candidate and record a phrase it holds.
-    fn checksum(&mut self, toks: &[Tok]) {
-        if let Some((a, b)) = self.checksum_candidate(toks) {
+    /// Checksum `toks` as one candidate and record a phrase it holds; `wide` for a run of the
+    /// wider joiners. Whether all of `toks` is that phrase: a window of them can validate by
+    /// chance, and the columns are still read then.
+    fn checksum(&mut self, toks: &[Tok], wide: bool) -> bool {
+        if let Some((a, b)) = self.checksum_candidate(toks, wide) {
             if let (Some(first), Some(last)) = (toks.get(a), toks.get(b.wrapping_sub(1))) {
                 self.spans.push((first.start, last.end));
+                return (a, b) == (0, toks.len());
             }
+        }
+        false
+    }
+
+    /// Record the multi-line list run `toks` when its words make a phrase in another order: the
+    /// order of their numbers, or down the columns. A published phrase stays.
+    fn columns(&mut self, toks: &[Tok]) {
+        if !bip39::LENGTHS.contains(&toks.len()) {
+            return;
+        }
+        for order in [self.numbered(toks), self.column_major(toks)]
+            .into_iter()
+            .flatten()
+        {
+            if order.iter().enumerate().all(|(i, &j)| i == j) {
+                continue;
+            }
+            let indices: Option<Vec<u16>> = order.iter().map(|&j| toks.get(j)?.idx).collect();
+            let Some(indices) = indices else {
+                continue;
+            };
+            if !self.test(&indices, Budget::Order) {
+                continue;
+            }
+            let words: Vec<&str> = order
+                .iter()
+                .filter_map(|&j| toks.get(j))
+                .filter_map(|t| std::str::from_utf8(self.text.get(t.start..t.end)?).ok())
+                .collect();
+            if !bip39::is_published_mnemonic(&words.join(" ")) {
+                self.spans.push(span_of(toks));
+            }
+            return;
         }
     }
 
-    /// The `[a, b)` token window of `toks` that is a checksum-valid mnemonic, if any.
-    fn checksum_candidate(&mut self, toks: &[Tok]) -> Option<(usize, usize)> {
+    /// The order of `toks` by the number written before each (`1.` … `12.`), when each has one and
+    /// they are 1 to its length, each once.
+    fn numbered(&self, toks: &[Tok]) -> Option<Vec<usize>> {
+        let mut order = vec![usize::MAX; toks.len()];
+        for (j, tok) in toks.iter().enumerate() {
+            let number = number_before(self.text, tok.start)?;
+            let slot = order.get_mut(number.checked_sub(1)?)?;
+            if *slot != usize::MAX {
+                return None;
+            }
+            *slot = j;
+        }
+        Some(order)
+    }
+
+    /// The order of `toks` read down columns, when each of two or more lines holds the same
+    /// number of them, two or more.
+    fn column_major(&self, toks: &[Tok]) -> Option<Vec<usize>> {
+        let mut rows = vec![0usize];
+        for (j, tok) in toks.iter().enumerate() {
+            let breaks = j
+                .checked_sub(1)
+                .and_then(|p| toks.get(p))
+                .and_then(|prev| self.text.get(prev.end..tok.start))
+                .is_some_and(|gap| gap.contains(&b'\n'));
+            if breaks {
+                rows.push(0);
+            }
+            if let Some(row) = rows.last_mut() {
+                *row += 1;
+            }
+        }
+        let width = rows[0];
+        let even = rows.len() >= 2 && width >= 2 && rows.iter().all(|&n| n == width);
+        let height = rows.len();
+        even.then(|| {
+            (0..width)
+                .flat_map(|column| (0..height).map(move |row| row * width + column))
+                .collect()
+        })
+    }
+
+    /// The `[a, b)` token window of `toks` that is a checksum-valid mnemonic, if any; `wide` for a
+    /// run of the wider joiners, which has budgets of its own.
+    fn checksum_candidate(&mut self, toks: &[Tok], wide: bool) -> Option<(usize, usize)> {
+        let (exact, window_budget) = match wide {
+            true => (Budget::WideExact, Budget::WideWindow),
+            false => (Budget::Exact, Budget::Window),
+        };
         let len = toks.len();
         let indices: Vec<u16> = toks.iter().filter_map(|t| t.idx).collect();
         if indices.len() != len {
             return None;
         }
-        if bip39::LENGTHS.contains(&len) && self.test(&indices, false) {
+        if bip39::LENGTHS.contains(&len) && self.test(&indices, exact) {
             return Some((0, len));
         }
         if len > 12 + 2 * WINDOW_SLACK {
@@ -294,7 +488,7 @@ impl Scan<'_> {
                     continue;
                 }
                 let window = &indices[off..off + n];
-                if distinct(window) >= MIN_DISTINCT && self.test(window, true) {
+                if distinct(window) >= MIN_DISTINCT && self.test(window, window_budget) {
                     hit = Some(hit.map_or((off, off + n), |(a, _)| (a, off + n)));
                 }
             }
@@ -305,16 +499,16 @@ impl Scan<'_> {
         None
     }
 
-    fn test(&mut self, indices: &[u16], window: bool) -> bool {
-        let budget = if window {
-            &mut self.window_budget
-        } else {
-            &mut self.exact_budget
-        };
-        if *budget == 0 {
+    /// Whether `indices` pass the checksum, while `budget` lasts.
+    fn test(&mut self, indices: &[u16], budget: Budget) -> bool {
+        let Some(left) = self
+            .budgets
+            .get_mut(budget as usize)
+            .filter(|left| **left > 0)
+        else {
             return false;
-        }
-        *budget -= 1;
+        };
+        *left -= 1;
         bip39::checksum_ok(indices)
     }
 
@@ -419,10 +613,131 @@ mod tests {
     }
 
     fn bare(text: &str) -> Vec<&str> {
-        find_with(text, Some(Vec::new()))
+        find_with(text, Some(Vec::new()), false)
             .into_iter()
             .map(|(a, b)| &text[a..b])
             .collect()
+    }
+
+    /// [`bare`] with the other layouts.
+    fn laid_out(text: &str) -> Vec<&str> {
+        find_with(text, Some(Vec::new()), true)
+            .into_iter()
+            .map(|(a, b)| &text[a..b])
+            .collect()
+    }
+
+    /// `words` in `columns` columns read down, numbered or not.
+    fn in_columns(words: &[&str], columns: usize, numbers: bool) -> String {
+        let rows = words.len() / columns;
+        let mut out = String::new();
+        for row in 0..rows {
+            for column in 0..columns {
+                let i = column * rows + row;
+                let cell = match numbers {
+                    true => format!("{}. {}", i + 1, words[i]),
+                    false => words[i].to_string(),
+                };
+                out.push_str(&format!("{cell:<14}"));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn other_layouts_are_found_by_the_checksum() {
+        for phrase in [P12, P15, P24] {
+            let words: Vec<&str> = phrase.split(' ').collect();
+            let dashed = words.join("-");
+            assert_eq!(laid_out(&dashed), [dashed.as_str()]);
+            assert_eq!(found(&format!("words: {dashed}.")), [dashed.as_str()]);
+            let table: String = words
+                .iter()
+                .enumerate()
+                .map(|(i, w)| format!("| {} | {w} |\n", i + 1))
+                .collect();
+            let table = format!("| # | Word |\n|---|------|\n{table}");
+            assert_eq!(laid_out(&table).len(), 1, "{table}");
+            assert!(laid_out(&table)[0].starts_with(words[0]), "{table}");
+            for columns in [2, 3] {
+                if !words.len().is_multiple_of(columns) {
+                    continue;
+                }
+                for numbers in [true, false] {
+                    let text = in_columns(&words, columns, numbers);
+                    let hits = laid_out(&text);
+                    assert_eq!(hits.len(), 1, "{text}");
+                    assert!(hits[0].starts_with(words[0]), "{text}");
+                    assert!(hits[0].ends_with(words[words.len() - 1]), "{text}");
+                }
+            }
+            // The prompt guard reads none of them.
+            assert_eq!(bare(&dashed), Vec::<&str>::new());
+            assert_eq!(bare(&table), Vec::<&str>::new());
+        }
+        // A Markdown table with two columns of words, numbered and read down.
+        let words: Vec<&str> = P12.split(' ').collect();
+        let table: String = (0..6)
+            .map(|r| {
+                format!(
+                    "| {} | {} | {} | {} |\n",
+                    r + 1,
+                    words[r],
+                    r + 7,
+                    words[r + 6]
+                )
+            })
+            .collect();
+        assert_eq!(laid_out(&table).len(), 1, "{table}");
+        // Numbers in any order.
+        let shuffled: String = [3, 0, 7, 11, 1, 4, 9, 2, 6, 10, 5, 8]
+            .iter()
+            .map(|&i| format!("{}) {}\n", i + 1, words[i]))
+            .collect();
+        assert_eq!(laid_out(&shuffled).len(), 1, "{shuffled}");
+    }
+
+    #[test]
+    fn other_layouts_keep_prose_and_failing_checksums() {
+        let bad = P12.replace("wave", "zoo");
+        let words: Vec<&str> = bad.split(' ').collect();
+        let vector: Vec<&str> = bip39::TEST_VECTORS[1].split(' ').collect();
+        for text in [
+            words.join("-"),
+            in_columns(&words, 2, true),
+            in_columns(&words, 2, false),
+            in_columns(&vector, 2, true),
+            "a long-term roll-out of the opt-in wallet-adapter clean-up".to_string(),
+            "| `cat .env` | ask | ask | deny |\n| `rm .env` | deny | deny | deny |\n".to_string(),
+            // Numbers out of order, one of them twice.
+            [3, 0, 7, 11, 1, 4, 9, 2, 6, 10, 5, 8]
+                .iter()
+                .enumerate()
+                .map(|(at, &i)| {
+                    format!(
+                        "{}) {}\n",
+                        if at == 11 { 4 } else { i + 1 },
+                        P12.split(' ').nth(i).unwrap_or("")
+                    )
+                })
+                .collect(),
+        ] {
+            assert_eq!(laid_out(&text), Vec::<&str>::new(), "{text}");
+        }
+        // A published phrase in columns stays, as it does in a line ([`crate::redact`]).
+        let vector_columns = in_columns(&vector, 2, false);
+        assert_eq!(laid_out(&vector_columns), Vec::<&str>::new());
+        assert!(!is_joiner(b"-"));
+        assert!(is_wide_joiner(b"-"));
+        assert!(is_wide_joiner(b" |\n| 2 | "));
+        assert!(!is_wide_joiner(b" - "));
+        assert!(!is_wide_joiner(b"--"));
+        assert!(!is_wide_joiner(b" |\n|---|---|\n| "));
+        assert_eq!(number_before(b"| 7 | w", 6), Some(7));
+        assert_eq!(number_before(b" 12. w", 5), Some(12));
+        assert_eq!(number_before(b"x7. w", 4), None);
+        assert_eq!(number_before(b"123. w", 5), None);
     }
 
     #[test]
@@ -720,6 +1035,7 @@ mod tests {
             };
             total += text.len();
             assert_eq!(bare(&text), Vec::<&str>::new(), "{rel}");
+            assert_eq!(laid_out(&text), Vec::<&str>::new(), "{rel}");
         }
         assert!(total > 50_000, "corpus too small: {total}");
     }
@@ -747,6 +1063,14 @@ mod tests {
         );
         let keyed = format!("seed: {} quux\n", ["zoo"; 12].join(" ")).repeat(20_000);
         assert_eq!(find(&keyed).len(), 20_000);
+        // The other layouts: a phrase with dashes on each line, a long table, blocks of columns.
+        let dashed = format!("{}\n", P12.replace(' ', "-")).repeat(20_000);
+        assert_eq!(find(&dashed).len(), 20_000);
+        assert_eq!(find(&"zoo-".repeat(1 << 18)), Vec::new());
+        assert_eq!(find(&"| 1 | zoo |\n".repeat(100_000)), Vec::new());
+        let words: Vec<&str> = P12.split(' ').collect();
+        let blocks = format!("{}x\n", in_columns(&words, 2, true)).repeat(5_000);
+        assert_eq!(find(&blocks).len(), 5_000);
         assert_eq!(find(""), Vec::new());
         assert_eq!(find("\u{e9}t\u{e9} zoo \u{1F600} 12. 3) [,]"), Vec::new());
         assert!(is_joiner(b" "));
