@@ -739,7 +739,7 @@ Sandbox status is declared configuration, not proof that a particular process is
 
 ### A command that fails in the sandbox
 
-When the sandbox is on and a command that can't work there fails inside (`gh` that can't reach its login, `git push` without the user's key, `docker` without its daemon, a signed commit, `lsof` or `ps` that see nothing, `anchor` that can't switch the Solana version, `solana` or `spl-token` that can't reach an RPC host the sandbox closes, any client that can't find a database's host by itself, and on Linux and WSL2 any client that can't reach a server on `localhost` which another command or one outside started), Claude is told in one sentence that the sandbox caused it, so that it does not take "nobody is logged in" for the truth. That holds at every tier, also after a pipe that ends with 0, and never after a failure that shows another cause. When git that writes the work tree (`switch`, `checkout`, `merge`, `stash` and the like) could not replace files Claude Code protects (`unable to unlink old`, also after it ended with 0), the sentence names those files, says they still hold what was there before and that `git commit -a` would take that along, and leaves running the command outside to the user, since those files can run code. Before a call that Claude sends outside and that names `$TMPDIR`, it is told that `$TMPDIR` is another folder there. Nothing is taken out of the sandbox: Claude Code's permission rules decide the call that runs again. Codex and opencode, whose commands Claude Code's sandbox does not wrap, get none of this. [Failure notes][sb-failure]
+When the sandbox is on and a command that can't work there fails inside (`gh` that can't reach its login, `git push` without the user's key, `docker` without its daemon, a signed commit, `lsof` or `ps` that see nothing, `anchor` that can't switch the Solana version, `solana` or `spl-token` that can't reach an RPC host the sandbox closes, any client that can't find a database's host by itself, and on Linux and WSL2 any client that can't reach a server on `localhost` which another command or one outside started), Claude is told in one sentence that the sandbox caused it, so that it does not take "nobody is logged in" for the truth. That holds at every tier, also after a pipe that ends with 0, and never after a failure that shows another cause. When git that writes the work tree (`switch`, `checkout`, `merge`, `stash` and the like) could not replace files Claude Code protects (`unable to unlink old`, also after it ended with 0), the sentence names those files, says they still hold what was there before and that `git commit -a` would take that along, and leaves running the command outside to the user, since those files can run code. Before a call that Claude sends outside and that names `$TMPDIR`, it is told that `$TMPDIR` is another folder there. Nothing is taken out of the sandbox: Claude Code's permission rules decide the call that runs again. Codex, opencode and Grok Build, whose commands Claude Code's sandbox does not wrap, get none of this. [Failure notes][sb-failure]
 
 ### Diagnostics and startup notices
 
@@ -804,7 +804,7 @@ The public command surface in the dispatcher is below. Internal hook commands ar
 | `mode` | Tier-compatible arguments | Deprecated tier alias |
 | `allow` | `--scope transfer\|swap\|deploy --for <duration>`; `--max-tx`; `--budget`; `--programs`; `--to`; `--danger` | Pending scoped grant |
 | `revoke` | None | Remove all grants |
-| `status` | None | Current protection/state summary |
+| `status` | None | Current protection/state summary, and how Grok Build loads the plugin (`grok`) |
 | `session` | No action, or an action other than `init` | Session-key status |
 | `session init` | `--cap <SOL>` | Generate local session keypair and metadata; a missing/unreadable cap becomes zero; an error when the key could not be made |
 | `firewall apply` | Optional tier; `--project`; `--dry-run` / `-n` | Preview/apply owned sandbox settings; a named tier also sets posture; `off` takes the block back |
@@ -822,7 +822,7 @@ The public command surface in the dispatcher is below. Internal hook commands ar
 | `install` | `--from <local-dir\|tarball>`; `--home <dir>`; `--yes`; `--force` | Verify/install local packs, or verify project packs in place |
 | `registry` / `registry list` | None | Catalog entries and risk classes |
 | `registry verify` | None | Catalog entries, with the high-risk ones counted and written to the audit log |
-| `doctor` | Optional `--codex` | Claude settings diagnostics or Codex hook checks |
+| `doctor` | Optional `--codex` | Claude settings diagnostics (and a Grok Build part where Grok is set up) or Codex hook checks |
 | `adapt codex` | `gate-bash`, `gate-bash-secrets`, `gate-tamper`, `gate-mcp`, `session-start`, or `redact --block-with-redaction` | Codex protocol translation |
 | `adapt opencode` | Supported adapter gate name | opencode protocol translation |
 
@@ -898,24 +898,24 @@ Contract 1.2.1 contains **66 credential records, 84 outbound-host records and 43
 
 ### Feature comparison
 
-| Capability | Claude Code | Codex adapter | opencode plugin |
-|---|---|---|---|
-| Shell/on-chain/general command gates | Yes | Yes; asks become denies | Yes; asks become denies |
-| Native file read/search checks | Read/Grep/Glob | Reads inspected through shell | Read/Grep/Glob with adapter semantics |
-| File write/patch checks | Write/Edit/MultiEdit/NotebookEdit | `apply_patch` and recognized shell patch forms | Write/Edit/`apply_patch` |
-| MCP gates | Yes | Yes | Yes; configured-server name mapping |
-| Native web-fetch gate | Yes, `WebFetch` | No hosted-web hook | No `webfetch` mapping |
-| Output redaction | Successful Bash/Read/Grep/MCP results | Optional block-with-redaction | Not mapped |
-| Prompt secret/confirmation hooks | Yes | No | No |
-| Human confirmation of relaxation | Eligible interactive sessions | Requires Claude Code using shared state | Requires Claude Code using shared state |
-| Automatic skill-pack sweep | Yes | No native Codex skill/MCP sweep | No SessionStart sweep |
-| Native Skill/slash enforcement | Yes | Not mapped | Not mapped |
-| ConfigChange / PermissionRequest events | Yes | No | No |
-| Refusals told to the user later | Yes | No; nothing added to an answer | No; the deny's reason is shown |
-| Sandbox block and failure notes | Yes, Claude Code's sandbox | No | No |
-| Key-file staging protection | Yes | Yes | Yes |
-| Key-file startup notice | Yes | Yes | No startup mapping |
-| Session report and recap | Yes | No | No |
+| Capability | Claude Code | Codex adapter | opencode plugin | Grok Build |
+|---|---|---|---|---|
+| Shell/on-chain/general command gates | Yes | Yes; asks become denies | Yes; asks become denies | Yes; asks stay asks |
+| Native file read/search checks | Read/Grep/Glob | Reads inspected through shell | Read/Grep/Glob with adapter semantics | `read_file`, `grep`, `list_dir` read as Read/Grep/Glob |
+| File write/patch checks | Write/Edit/MultiEdit/NotebookEdit | `apply_patch` and recognized shell patch forms | Write/Edit/`apply_patch` | `search_replace`, `write`, the Cursor preset's `StrReplace`, `Write` and `EditNotebook` |
+| MCP gates | Yes | Yes | Yes; configured-server name mapping | Yes; `server__tool` read as `mcp__server__tool` |
+| Native web-fetch gate | Yes, `WebFetch` | No hosted-web hook | No `webfetch` mapping | Yes, `web_fetch` |
+| Output redaction | Successful Bash/Read/Grep/MCP results | Optional block-with-redaction | Not mapped | As Claude Code, in Grok's result shape |
+| Prompt secret/confirmation hooks | Yes | No | No | Blocking yes; an allowing hook's note is dropped |
+| Human confirmation of relaxation | Eligible interactive sessions | Requires Claude Code using shared state | Requires Claude Code using shared state | Not tried in Grok; Claude Code with shared state works |
+| Automatic skill-pack sweep | Yes | No native Codex skill/MCP sweep | No SessionStart sweep | Claude Code's skill dirs and `.mcp.json`, at session start |
+| Native Skill/slash enforcement | Yes | Not mapped | Not mapped | Typed slash commands at UserPromptSubmit; Grok's skill tool not mapped |
+| ConfigChange / PermissionRequest events | Yes | No | No | No |
+| Refusals told to the user later | Yes | No; nothing added to an answer | No; the deny's reason is shown | The deny's reason is shown; later notes at session start |
+| Sandbox block and failure notes | Yes, Claude Code's sandbox | No | No | No; Grok's sandbox is its own |
+| Key-file staging protection | Yes | Yes | Yes | Yes |
+| Key-file startup notice | Yes | Yes | No startup mapping | Yes |
+| Session report and recap | Yes | No | No | Not tried in Grok |
 
 ### Codex adapter
 
@@ -927,7 +927,7 @@ Optional `redact --block-with-redaction` withholds a secret-bearing completed re
 
 ### Grok Build
 
-Grok Build (xAI's `grok` CLI) runs the plugin's own `hooks.json` when the plugin is enabled in `~/.claude/settings.json`. The engine tells Grok's hook input by its camelCase keys and reads it in Claude Code's shape: Grok's tool names (`run_terminal_command`, `read_file`, `search_replace`, `write`, `list_dir`, `web_fetch`, the Cursor preset's `Shell`, `StrReplace` and `Write`), their input keys (`target_file`, `path`, `contents`, `target_notebook`) and MCP names (`server__tool`), so each gate judges a Grok call as the same Claude Code call. Grok honours `ask`, so no ask becomes a deny. Its session start runs on Grok's sources (`new`, `load`) and `gate-webfetch` on its `web_fetch`, both named in the plugin's matchers. Writes to Grok's own config, hook, plugin, trust and requirement files get the tamper verdicts of the matching Claude Code files. Redaction answers in the shape Grok takes: a text result as text, a built-in result in Grok's tagged shape, any other built-in result as its JSON text. Experimental: built from the user guide Grok 2.0.15 bundles, not run in a live Grok session. [Grok guide][adapters]
+Grok Build (xAI's `grok` CLI) runs the plugin's own `hooks.json` when the plugin is enabled in `~/.claude/settings.json`. The engine tells Grok's hook input by its camelCase keys and reads it in Claude Code's shape: Grok's tool names (`run_terminal_command`, `read_file`, `search_replace`, `write`, `list_dir`, `web_fetch`, the Cursor preset's `Shell`, `StrReplace` and `Write`), their input keys (`target_file`, `path`, `contents`, `target_notebook`) and MCP names (`server__tool`), so each gate judges a Grok call as the same Claude Code call. Grok honours `ask`, so no ask becomes a deny. Its session start runs on Grok's sources (`new`, `load`) and `gate-webfetch` on its `web_fetch`, both named in the plugin's matchers. Writes to Grok's own config, hook, plugin, trust and requirement files get the tamper verdicts of the matching Claude Code files. A session start under Grok says in one line what Grok does not cover (no PermissionRequest, ConfigChange, FileChanged or UserPromptExpansion hook; Grok's sandbox is its own), and `doctor` and `status` report whether Grok loads the plugin. Redaction answers in the shape Grok takes: a text result as text, a built-in result in Grok's tagged shape, any other built-in result as its JSON text. Experimental: built from the user guide Grok 2.0.15 bundles, not run in a live Grok session. [Grok guide][adapters]
 
 ### opencode plugin
 

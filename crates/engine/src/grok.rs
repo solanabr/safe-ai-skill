@@ -13,6 +13,7 @@
 //! Codex never send. [`running_under`] also reads `GROK_HOOK_EVENT`, which Grok sets on every
 //! hook process, for the code that runs before a payload is read.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value};
@@ -216,6 +217,132 @@ fn claude_input(
         args.insert((*key).to_string(), first);
     }
     (args, ambiguous)
+}
+
+/// What a session start under Grok tells the user (Grok shows a SessionStart `systemMessage`
+/// only): the Claude Code hooks and sandbox that Grok does not have.
+pub const SESSION_SCOPE: &str = "safe-ai-skill (Grok Build): the tool gates and redaction run \
+     as under Claude Code. Grok has no PermissionRequest, ConfigChange, FileChanged or \
+     UserPromptExpansion hook, so the permission re-check, the settings-change guard, the sandbox \
+     sync on a settings change and the slash-command block do not run; Grok's sandbox is its own \
+     (Claude Code's `sandbox` settings, which safe-ai-skill keeps, do not apply).";
+
+/// What Grok does not cover, one item each (`doctor`, `status`).
+pub const NOT_COVERED: &[&str] = &[
+    "no PermissionRequest hook: the permission re-check (gate-permission) does not run",
+    "no ConfigChange hook: the settings-change guard (gate-config) does not run",
+    "no FileChanged hook: the sandbox sync on a settings change (firewall-sync) does not run",
+    "no UserPromptExpansion hook: a typed slash command is checked at UserPromptSubmit only",
+    "Grok's sandbox is its own: Claude Code's `sandbox` settings, which safe-ai-skill keeps, do \
+     not apply",
+    "a SessionStart notice reaches you, not the model, and an allowing UserPromptSubmit hook's \
+     note is dropped",
+];
+
+/// How safe-ai-skill reaches Grok on this machine, read from the files Grok reads (no file is
+/// written): `None` when there is no Grok folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Setup {
+    /// The Grok folder found (`$GROK_HOME`, else `~/.grok`).
+    pub home: std::path::PathBuf,
+    /// safe-ai-skill is enabled in `~/.claude/settings.json`, which Grok imports until
+    /// `/import-claude` is confirmed or dismissed.
+    pub claude_enabled: bool,
+    /// A line of `config.toml`'s `[plugins]` table names safe-ai-skill under `enabled`.
+    pub grok_enabled: bool,
+    /// A line of `config.toml`'s `[plugins]` table names safe-ai-skill under `disabled`.
+    pub grok_disabled: bool,
+}
+
+impl Setup {
+    /// Read the setup for `home` (the user's home) and `grok_home` (`$GROK_HOME`).
+    pub fn read(home: &Path, grok_home: Option<&Path>) -> Option<Setup> {
+        let dir = grok_home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home.join(".grok"));
+        if !crate::localfs::is_dir(&dir) {
+            return None;
+        }
+        let settings = read_small(&home.join(".claude/settings.json"));
+        let claude_enabled = settings
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.get("enabledPlugins").cloned())
+            .and_then(|p| p.as_object().cloned())
+            .is_some_and(|m| {
+                let ours = || m.iter().filter(|(k, _)| k.starts_with("safe-ai-skill@"));
+                // A `false` under any of the plugin's keys wins in Grok.
+                ours().any(|(_, v)| v == &Value::Bool(true))
+                    && !ours().any(|(_, v)| v == &Value::Bool(false))
+            });
+        let config = read_small(&dir.join("config.toml")).unwrap_or_default();
+        let (mut grok_enabled, mut grok_disabled) = (false, false);
+        let mut table = String::new();
+        for line in config.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.starts_with('[') {
+                table = line.trim_matches(['[', ']', ' ']).to_lowercase();
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let (key, value) = (key.trim().to_lowercase(), value.trim());
+            let names_us = value.contains("safe-ai-skill");
+            match (table.as_str(), key.as_str()) {
+                ("plugins", "enabled") => grok_enabled |= names_us,
+                ("plugins", "disabled") => grok_disabled |= names_us,
+                _ => {}
+            }
+        }
+        Some(Setup {
+            home: dir,
+            claude_enabled,
+            grok_enabled,
+            grok_disabled,
+        })
+    }
+
+    /// Whether Grok loads safe-ai-skill's hooks, as far as these files tell.
+    pub fn loads(&self) -> bool {
+        !self.grok_disabled && (self.grok_enabled || self.claude_enabled)
+    }
+
+    /// What `doctor` prints about Grok.
+    pub fn report(&self) -> String {
+        let mut out = format!("Grok Build ({}):\n", self.home.display());
+        let how = match (self.grok_disabled, self.grok_enabled, self.claude_enabled) {
+            (true, ..) => "  safe-ai-skill is listed in `[plugins] disabled` of config.toml: Grok \
+                 runs none of its hooks.\n"
+                .to_string(),
+            (false, true, _) => "  safe-ai-skill is enabled in `[plugins] enabled` of \
+                 config.toml: Grok runs its hooks.\n"
+                .to_string(),
+            (false, false, true) => "  safe-ai-skill is enabled in ~/.claude/settings.json, \
+                 which Grok imports until `/import-claude` is confirmed or dismissed; after \
+                 that, add it to `[plugins] enabled` in config.toml.\n"
+                .to_string(),
+            (false, false, false) => "  safe-ai-skill is not enabled for Grok: neither \
+                 ~/.claude/settings.json (user scope) nor `[plugins] enabled` in config.toml \
+                 names it, so Grok runs none of its hooks. A project-scope install does not \
+                 reach Grok.\n"
+                .to_string(),
+        };
+        out.push_str(&how);
+        out.push_str("  Not covered under Grok:\n");
+        for item in NOT_COVERED {
+            out.push_str(&format!("  - {item}\n"));
+        }
+        out
+    }
+}
+
+/// `path`'s text when it is a file of at most 1 MiB.
+fn read_small(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 1 << 20 {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
 }
 
 /// What Grok takes as a PostToolUse `updatedToolOutput` for `tool`: a string as it is (the text

@@ -549,6 +549,38 @@ Grok Build (xAI's `grok` CLI) runs the hooks of a Claude Code plugin enabled in
 `~/.claude/settings.json`, so safe-ai-skill's own `hooks.json` runs under Grok as it is; there
 is no `adapt grok` entry. Grok answers `ask`, `deny` and `allow` as Claude Code does.
 
+## Turning it on for Grok
+
+Grok runs safe-ai-skill's hooks only where the plugin is enabled for it (its user guide,
+`08-skills.md` and `09-plugins.md`):
+
+1. **A user-scope Claude Code install.** `install.sh` installs the plugin at user scope and
+   enables it in `~/.claude/settings.json`; Grok reads `~/.claude/plugins/` and follows
+   `enabledPlugins` there (a `false` under any `safe-ai-skill@…` key wins). A project-scope
+   install (`claude plugin install --scope project`, which solana-ai-kit's installer uses) does
+   not reach Grok 1.0.106 or later: Grok ignores a project's `enabledPlugins`.
+2. **After `/import-claude`.** Once you confirm or dismiss Grok's `/import-claude`, Grok stops
+   reading `enabledPlugins`. Add the plugin to `~/.grok/config.toml` yourself:
+
+   ```toml
+   [plugins]
+   enabled = ["safe-ai-skill"]
+   ```
+3. **Grok's own plugin install.** `grok plugin marketplace add solanabr/safe-ai-skill`, then
+   `grok plugin install safe-ai-skill --trust`. Grok reads the repository's
+   `.claude-plugin/marketplace.json` and the plugin's `hooks/hooks.json`, and installing adds
+   the plugin to `[plugins] enabled`. Untested here.
+
+In an interactive session Grok holds every hook back, safe-ai-skill's included, until you trust
+the folder (`/hooks-trust`, or `grok --trust`); `grok -p` counts it as trusted for your own and
+your plugins' hooks.
+
+`safe-ai-skill doctor` adds a Grok Build part when there is a Grok folder (`$GROK_HOME`, else
+`~/.grok`): whether safe-ai-skill is enabled for Grok by these files, and what Grok does not
+cover. `safe-ai-skill status` has the same under `grok` (`null` without a Grok folder). Neither
+can see whether `/import-claude` has run. A session start under Grok says in one line what is
+not covered there.
+
 ## How it reads Grok's calls
 
 Grok's hook input is not Claude Code's. The engine tells it by Grok's camelCase
@@ -638,3 +670,30 @@ file in `hooks/` is not seen; a file tool's write there is.
 These hold only for a call Grok sends; under Claude Code, Grok's files are not judged. At Off
 none of them applies. Unlike Claude Code's settings, Grok's TOML is not read: any change to its
 config asks or is denied, a plain value (`model`, `theme`) included.
+
+## Not covered (Grok)
+
+- **Not run in a live Grok session.** The mapping follows the user guide that Grok 2.0.15 bundles
+  and the tool input names in that binary. A local model endpoint for a test run needs a port
+  bind, which the sandbox this was built in refuses.
+- **Hooks Grok does not have.** No `PermissionRequest` (no permission re-check), `ConfigChange`
+  (no settings-change guard), `FileChanged` (no sandbox sync on a settings change) or
+  `UserPromptExpansion` (a typed slash command is checked at `UserPromptSubmit` only). Grok's
+  `PermissionDenied` is passive.
+- **Grok's sandbox is its own.** Claude Code's `sandbox` settings, which safe-ai-skill writes and
+  keeps, do not apply in Grok; Grok's sandbox is chosen by `--sandbox`, `GROK_SANDBOX`,
+  `[sandbox] profile` or `requirements.toml`, and is off by default. The sandbox failure notes
+  are about Claude Code's sandbox, so a failed Grok command gets none, and the tier line says
+  `(hooks only)`.
+- **Session start and prompts.** Grok shows a SessionStart `systemMessage` and gives the model
+  nothing then, and drops the note of a `UserPromptSubmit` hook that lets the prompt through.
+- **Fail-open before 1.0.106.** Grok 1.0.62 (solana-ai-kit's CI pin) has no `failClosed` and
+  ignores `onFailure: "block"`: a hook that cannot start lets the call run.
+- **Grok's other tools.** A tool Grok does not match to one of the plugin's matchers is not
+  gated (`web_search`, `todo_write`, Grok's skill tool, image and video tools). One it matches
+  but safe-ai-skill does not know is asked about.
+- **New hook files from Bash.** A shell command that creates a new file in `.grok/hooks/` is not
+  seen; the file tools' writes there are.
+- **`/import-claude` and Grok's own switches.** A slash command, a folder-trust prompt or the
+  Plugins tab is the user's, as Claude Code's menus are. `GROK_FOLDER_TRUST=0` and the
+  `GROK_COMPAT_*` variables in a command's environment are not judged.

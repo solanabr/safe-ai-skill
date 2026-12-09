@@ -852,9 +852,9 @@ fn load_runtime(cwd: &Path, dir: &DataDir) -> (Policy, tier::Resolution) {
         cwd,
         dir,
         &|k| std::env::var(k).ok(),
-        // Claude Code's sandbox does not wrap a Codex or opencode process, and nothing there
-        // stops the agent from editing the settings that declare it.
-        if adapt::is_foreign() {
+        // Claude Code's sandbox does not wrap a Codex, opencode or Grok process, and nothing
+        // there stops the agent from editing the settings that declare it.
+        if adapt::is_foreign() || safe_ai_skill::grok::running_under() {
             sandbox::SandboxState::Off
         } else {
             sandbox::state(&root)
@@ -1047,7 +1047,8 @@ fn sandbox_place(input: &HookInput, cwd: &Path) -> Option<line::Place> {
 /// Where a Bash call of Claude Code runs when the settings declare its sandbox on.
 fn sandbox_on(input: &HookInput, cwd: &Path) -> Option<line::Place> {
     let on = sandbox::state(&tier::session_root(cwd)) == sandbox::SandboxState::On;
-    let claude_code = input.tool_name.as_deref() == Some("Bash") && !adapt::is_foreign();
+    let claude_code =
+        input.tool_name.as_deref() == Some("Bash") && !adapt::is_foreign() && !input.grok;
     (on && claude_code).then(|| line::Place::of(cwd))?
 }
 
@@ -2505,9 +2506,14 @@ fn cmd_verify_session() -> ExitCode {
     } else {
         platform::session_notices()
     };
-    let codex_scope = adapt::is_codex().then(|| adapt::codex::SESSION_SCOPE.to_string());
+    let client_scope = match adapt::is_codex() {
+        true => Some(adapt::codex::SESSION_SCOPE.to_string()),
+        false => input
+            .grok
+            .then(|| safe_ai_skill::grok::SESSION_SCOPE.to_string()),
+    };
     let key_hygiene = safe_ai_skill::gates::keyfiles::session_notice(&cwd, &dir.path);
-    let notices: Vec<String> = [effective.ignored_notice(), loosenings, codex_scope]
+    let notices: Vec<String> = [effective.ignored_notice(), loosenings, client_scope]
         .into_iter()
         .flatten()
         .chain(platform_notices)
@@ -3897,8 +3903,30 @@ fn cmd_status() -> ExitCode {
         "spend": spend_view,
         "pending": confirm::pending_list(&dir, now),
         "recent_audit": recent_audit_lines(&plugin_data, 5),
+        "grok": grok_status(),
     }));
     ExitCode::SUCCESS
+}
+
+/// What `status` says of Grok Build ([`safe_ai_skill::grok::Setup`]): `null` without a Grok
+/// folder.
+fn grok_status() -> serde_json::Value {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let grok_home = std::env::var_os("GROK_HOME").map(PathBuf::from);
+    let setup = home
+        .as_deref()
+        .and_then(|h| safe_ai_skill::grok::Setup::read(h, grok_home.as_deref()));
+    match setup {
+        None => serde_json::Value::Null,
+        Some(s) => serde_json::json!({
+            "home": s.home.display().to_string(),
+            "loads_safe_ai_skill": s.loads(),
+            "enabled_in_claude_settings": s.claude_enabled,
+            "enabled_in_grok_config": s.grok_enabled,
+            "disabled_in_grok_config": s.grok_disabled,
+            "not_covered": safe_ai_skill::grok::NOT_COVERED,
+        }),
+    }
 }
 
 /// Most bytes `status` reads from the end of each audit log generation.
