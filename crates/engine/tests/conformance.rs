@@ -252,7 +252,7 @@ fn hooks_json_wires_the_shared_contract_hooks() {
     assert!(runs("UserPromptSubmit", "", "gate-prompt-expansion"));
     assert!(runs(
         "SessionStart",
-        "startup|resume|clear|compact|fork",
+        "startup|resume|clear|compact|fork|new|load",
         "verify session"
     ));
 }
@@ -318,7 +318,7 @@ fn hooks_json_final_shape() {
     ));
     assert!(has(
         "SessionStart",
-        "startup|resume|clear|compact|fork",
+        "startup|resume|clear|compact|fork|new|load",
         "verify session"
     ));
 }

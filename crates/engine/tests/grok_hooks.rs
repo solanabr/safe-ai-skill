@@ -496,3 +496,131 @@ fn a_grok_mcp_result_comes_back_in_its_own_shape() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Session start and the plugin's hooks.json under Grok
+// ---------------------------------------------------------------------------------------
+
+/// The plugin's `hooks.json` groups for `event`: (matcher, commands).
+fn plugin_groups(event: &str) -> Vec<(String, Vec<String>)> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../plugins/safe-ai-skill/hooks/hooks.json"
+    );
+    let hooks: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    hooks["hooks"][event]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|g| {
+            let commands = g["hooks"].as_array().cloned().unwrap_or_default();
+            let commands = commands
+                .iter()
+                .filter_map(|h| h["command"].as_str().map(str::to_string))
+                .collect();
+            (g["matcher"].as_str().unwrap_or("").to_string(), commands)
+        })
+        .collect()
+}
+
+/// The names a matcher made only of letters, digits, `_`, `-`, spaces, `,` and `|` lists
+/// (Claude Code and Grok compare each exactly).
+fn names(matcher: &str) -> Vec<&str> {
+    assert!(
+        matcher
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_- ,|".contains(c)),
+        "{matcher} is a regular expression"
+    );
+    matcher
+        .split(['|', ','])
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+#[test]
+fn the_session_check_runs_on_groks_session_sources_and_claude_codes() {
+    let groups = plugin_groups("SessionStart");
+    let (matcher, _) = groups
+        .iter()
+        .find(|(_, c)| c.iter().any(|c| c.ends_with(" verify session")))
+        .expect("a verify session group");
+    let names = names(matcher);
+    for source in [
+        "startup", "resume", "clear", "compact", "fork", "new", "load",
+    ] {
+        assert!(names.contains(&source), "{source} not in {matcher}");
+    }
+}
+
+#[test]
+fn the_webfetch_gate_runs_on_groks_web_fetch() {
+    let groups = plugin_groups("PreToolUse");
+    let (matcher, _) = groups
+        .iter()
+        .find(|(_, c)| c.iter().any(|c| c.ends_with(" gate-webfetch")))
+        .expect("a gate-webfetch group");
+    let names = names(matcher);
+    assert!(
+        names.contains(&"WebFetch") && names.contains(&"web_fetch"),
+        "{matcher}"
+    );
+}
+
+/// What `verify session` prints for a session start from `source`, spelled `shape`, at Off
+/// (`off`, which needs `test-hooks`) or at the default tier.
+fn session_start(w: &World, shape: Shape, source: &str, off: bool) -> String {
+    let mut body: Value = serde_json::from_str(&payload_in(
+        w.proj.path(),
+        shape,
+        "SessionStart",
+        "",
+        json!(null),
+        None,
+    ))
+    .unwrap();
+    let map = body.as_object_mut().unwrap();
+    for key in [
+        "toolName",
+        "toolInput",
+        "toolUseId",
+        "toolInputTruncated",
+        "tool_name",
+        "tool_input",
+        "tool_use_id",
+    ] {
+        map.remove(key);
+    }
+    map.insert("source".into(), json!(source));
+    let mut run = Invocation::new(&["verify", "session"])
+        .plugin_data(w.data.path())
+        .home(w.home.path())
+        .cwd(w.proj.path())
+        .stdin(body.to_string());
+    if off {
+        run = run.tier(common::Tier::Off);
+    }
+    let run = run.run();
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    common::without_windows_notice(&run.stdout)
+}
+
+#[test]
+fn a_grok_session_start_runs_the_session_check_as_claude_codes() {
+    if !common::TEST_HOOKS {
+        return;
+    }
+    for (grok, claude) in [("new", "startup"), ("load", "resume")] {
+        let w = World::new("grok-session");
+        let theirs = session_start(&w, Shape::Claude, claude, true);
+        assert!(!theirs.is_empty(), "{claude}: the case must say something");
+        let w = World::new("grok-session");
+        assert_eq!(
+            session_start(&w, Shape::GrokCamel, grok, true),
+            theirs,
+            "{grok}"
+        );
+    }
+}

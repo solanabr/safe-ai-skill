@@ -596,3 +596,21 @@ without the key the gate reads, under every client ([tiers](tiers.md#behaviour-p
   guide, "Key Fields", from 1.0.106). The plugin shim answers an engine crash with a deny
   (exit 2) for `gate-bash`, `gate-mcp` and `gate-skill`, and with the engine's ask, or an ask of
   its own, at exit 0 for the other gates, as it does for Claude Code.
+
+## Which hooks run
+
+The plugin's `hooks.json` serves both clients. Grok maps Claude Code's tool names in a matcher
+to its own (`Bash` to `run_terminal_command` and `Shell`, `Read` to `read_file`, `Edit`,
+`Write` and `MultiEdit` to `search_replace`, `Glob` to `list_dir`; `mcp__.*` to every MCP tool),
+so the gates run on Grok's tools without a matcher of their own, with two exceptions:
+
+- **Session start.** Grok's sources are `new` (a fresh session, `/new` and `/clear` included)
+  and `load` (a saved session reopened); Claude Code's never match there. The `verify session`
+  matcher lists both, so the tier and state report, the sandbox sync and the key-file notice run
+  under Grok; the engine reads `new` as `startup` and `load` as `resume`. Grok shows the
+  report's `systemMessage` and passes nothing to the model at session start.
+- **Web fetch.** Grok's alias list has no `WebFetch`, so the `gate-webfetch` matcher also
+  names `web_fetch`.
+
+Grok skips `PermissionRequest`, `ConfigChange`, `FileChanged` and `UserPromptExpansion`, which
+it does not have.

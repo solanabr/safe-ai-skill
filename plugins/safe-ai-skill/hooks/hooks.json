@@ -11,7 +11,7 @@
       { "matcher": "Read|Grep|Glob", "hooks": [
         { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-read", "timeout": 10, "onFailure": "continue" }
       ]},
-      { "matcher": "WebFetch", "hooks": [
+      { "matcher": "WebFetch|web_fetch", "hooks": [
         { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-webfetch", "timeout": 10, "onFailure": "continue" }
       ]},
       { "matcher": "mcp__.*", "hooks": [
@@ -62,7 +62,7 @@
       { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-prompt-expansion expansion", "timeout": 10, "onFailure": "continue" } ] }
     ],
     "SessionStart": [
-      { "matcher": "startup|resume|clear|compact|fork", "hooks": [
+      { "matcher": "startup|resume|clear|compact|fork|new|load", "hooks": [
         { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill verify session", "timeout": 60, "onFailure": "continue" }
       ]}
     ]
