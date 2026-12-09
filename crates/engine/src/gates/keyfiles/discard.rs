@@ -24,8 +24,12 @@
 //! not judge (unmerged, skip-worktree, intent-to-add, a sparse directory), a split or sparse
 //! index, `core.worktree`, an include or SHA-256 objects in the repository config, replaced
 //! objects, and every cap.
+//!
+//! [`checkouts_of_paths`] reads the same repository files for the git guard: which
+//! `git checkout <word>` commands git reads as a checkout of paths rather than of a branch.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 
@@ -35,6 +39,7 @@ use super::{
     SESSION_CAPS,
 };
 use crate::context::shell::{self, SimpleCommand, Step, Word};
+use crate::gates::gitguard;
 use crate::verify::gitobj;
 use crate::verify::gittracked::{self, IndexSnapshot, IndexStat};
 
@@ -137,6 +142,174 @@ pub(crate) fn losing_nothing(command: &str, cwd: &Path) -> Vec<usize> {
     spared
 }
 
+/// The top-level `git checkout <word>` commands of the line `command`, typed in `cwd`, whose one
+/// word git reads as a path ([`names_path`]), by index into [`shell::parse`]'s commands. The
+/// directory each runs in is followed through `cd`, `pushd` and `git -C`; a line this module
+/// cannot follow that far (a `cd` it cannot place, `popd`, a subshell, an assignment, `GIT_*`
+/// variables) is judged up to there.
+pub(crate) fn checkouts_of_paths(command: &str, cwd: &Path) -> Vec<usize> {
+    let mut found = Vec::new();
+    let moved = GIT_VARS.iter().any(|v| std::env::var_os(v).is_some());
+    if moved || command.contains("GIT_") {
+        return found;
+    }
+    let parsed = shell::parse(command);
+    if parsed.unparseable || !parsed.functions.is_empty() {
+        return found;
+    }
+    let mut dir = cwd.to_path_buf();
+    let mut moves: Vec<usize> = Vec::new();
+    let mut entered = false;
+    for step in &parsed.steps {
+        let at = match *step {
+            Step::Enter { .. } if !entered => {
+                entered = true;
+                continue;
+            }
+            Step::Run(at) if entered => at,
+            _ => break,
+        };
+        let Some(cmd) = parsed.commands.get(at) else {
+            break;
+        };
+        let piped = parsed
+            .streams_of(at)
+            .is_some_and(|s| s.pipes_in || s.pipes_out);
+        match cmd.words.first().map(|w| w.text.as_str()) {
+            Some("cd" | "pushd") => match (!cmd.indirect && !piped).then(|| cd(&dir, cmd)) {
+                Some(Some(to)) => {
+                    dir = to;
+                    moves.push(at);
+                }
+                _ => break,
+            },
+            Some("popd") => break,
+            Some("git") if moves.iter().all(|&m| parsed.ran_before_strictly(m, at)) => {
+                let Some((dir, "checkout", rest)) = git_at(&dir, &cmd.words) else {
+                    continue;
+                };
+                let words = gitguard::plain_checkout(rest).unwrap_or_default();
+                if let [word] = words.as_slice() {
+                    if names_path(&dir, word) {
+                        found.push(at);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Whether git, run in `dir`, reads `word` as a path where it stands alone in `git checkout
+/// <word>`: it names a file or folder there, and nothing git takes for a commit first ([`no_ref`]):
+/// no ref of that repository, no revision syntax, no object id or `describe` name it may
+/// abbreviate. Every doubt reads it as a commit, which git switches to.
+fn names_path(dir: &Path, word: &Word) -> bool {
+    let t = word.text.as_str();
+    if word.dynamic || word.splits || t.is_empty() || t.starts_with('-') {
+        return false;
+    }
+    let revision = t.contains([':', '^', '~']) || t.contains("@{") || t.contains("...");
+    let hex = |h: &str| h.len() >= 4 && h.bytes().all(|b| b.is_ascii_hexdigit());
+    let described = t.rsplit_once("-g").is_some_and(|(_, h)| hex(h));
+    if revision || t == "@" || hex(t) || described {
+        return false;
+    }
+    if std::fs::symlink_metadata(dir.join(t)).is_err() {
+        return false;
+    }
+    let Ok(base) = crate::localfs::canonicalize(dir) else {
+        return false;
+    };
+    if crate::localfs::is_foreign(&base) {
+        return false;
+    }
+    let Some(root) = find_root(&base) else {
+        return false;
+    };
+    let (Some(git), Some(common)) = (git_dir(&root), common_dir(&root)) else {
+        return false;
+    };
+    is_repository(&git, &common) && no_ref(&git, &common, t)
+}
+
+/// Whether the repository with git dir `git` and common dir `common` has no ref that git's lookup
+/// of `name` finds: `name` itself in the git dir (`FETCH_HEAD`, any file there that holds an object
+/// id or `ref:`), `refs/name`, `refs/tags/name`, `refs/heads/name`, `refs/remotes/name`,
+/// `refs/remotes/name/HEAD`, or a remote-tracking `refs/remotes/<remote>/name` that `git checkout`
+/// may make a branch of; loose or in `packed-refs`. A reftable store, `packed-refs` that cannot
+/// be read whole and a config that may move the repository count as holding one.
+fn no_ref(git: &Path, common: &Path, name: &str) -> bool {
+    let configs = [
+        git.join("config"),
+        git.join("config.worktree"),
+        common.join("config"),
+    ];
+    let unread = |line: &str| {
+        line.starts_with("[include")
+            || line.starts_with("refstorage=")
+            || line.starts_with("worktree=")
+    };
+    if crate::localfs::exists(common.join("reftable"))
+        || configs.iter().any(|c| config_has(c, unread))
+    {
+        return false;
+    }
+    let names: Vec<String> = ["refs/", "refs/tags/", "refs/heads/", "refs/remotes/"]
+        .iter()
+        .map(|prefix| format!("{prefix}{name}"))
+        .chain(std::iter::once(format!("refs/remotes/{name}/HEAD")))
+        .collect();
+    // A folder is no ref: `refs/heads/src/` only holds `src/…` branches.
+    let a_ref = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir());
+    for dir in [git, common] {
+        // A file at the top holds a ref when git can read one from it.
+        let top = dir.join(name);
+        if a_ref(&top) {
+            let mut start = Vec::new();
+            let opened = crate::policy::tier::open_regular(&top);
+            let read = opened.is_ok_and(|f| f.take(64).read_to_end(&mut start).is_ok());
+            let id = start.len() >= 40 && start[..40].iter().all(u8::is_ascii_hexdigit);
+            if !read || id || start.starts_with(b"ref:") {
+                return false;
+            }
+        }
+        if names.iter().any(|n| a_ref(&dir.join(n))) {
+            return false;
+        }
+        let remotes = match std::fs::read_dir(dir.join("refs/remotes")) {
+            Ok(remotes) => remotes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        if remotes.flatten().any(|r| a_ref(&r.path().join(name))) {
+            return false;
+        }
+    }
+    let packed = common.join("packed-refs");
+    match std::fs::symlink_metadata(&packed) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+        Ok(_) => {}
+    }
+    let Some(bytes) = read_capped(&packed, 16 * 1024 * 1024) else {
+        return false;
+    };
+    let tracking = |r: &str| {
+        r.strip_prefix("refs/remotes/")
+            .and_then(|r| r.strip_suffix(name))
+            .is_some_and(|remote| remote.len() > 1 && remote.ends_with('/'))
+    };
+    !String::from_utf8_lossy(&bytes).lines().any(|line| {
+        let Some((_, refname)) = line.split_once(' ') else {
+            return false;
+        };
+        let refname = refname.trim_end_matches('\r');
+        !line.starts_with(['#', '^']) && (names.iter().any(|n| n == refname) || tracking(refname))
+    })
+}
+
 /// Where `cd DIR` (or `pushd DIR`) in `dir` goes. `None` for any other form, a target that is
 /// not a literal word, one `CDPATH` may send elsewhere, and one that is no directory (the `cd`
 /// fails, and after a `;` the rest runs where it was).
@@ -219,7 +392,9 @@ fn judge(dir: &Path, words: &[Word], deadline: Instant) -> Seen {
             !clean.spares() && cleans_nothing(&clean, &dir, deadline)
         }
         "reset" => reset_source(rest).is_some_and(|s| restores_nothing(&dir, s, deadline)),
-        "checkout" => checkout_source(rest).is_some_and(|s| restores_nothing(&dir, s, deadline)),
+        "checkout" => checkout_source(rest)
+            .or_else(|| plain_source(rest))
+            .is_some_and(|s| restores_nothing(&dir, s, deadline)),
         "switch" => switch_source(rest).is_some_and(|s| restores_nothing(&dir, s, deadline)),
         "restore" => restore_source(rest).is_some_and(|s| restores_nothing(&dir, s, deadline)),
         _ => false,
@@ -320,6 +495,18 @@ fn checkout_source(rest: &[Word]) -> Option<Source<'_>> {
         [branch] if force => Some(Source::Branch(branch)),
         _ => None,
     }
+}
+
+/// `git checkout <paths>` without `--`, whose first word is surely no revision
+/// ([`gitguard::surely_no_rev`]), so that git reads every word as a path: from the index.
+fn plain_source(rest: &[Word]) -> Option<Source<'static>> {
+    let read = |t: &str| !t.starts_with('-') || matches!(t, "-q" | "--quiet");
+    if !rest.iter().all(|w| read(&w.text)) {
+        return None;
+    }
+    let words = gitguard::plain_checkout(rest)?;
+    let first = words.first()?;
+    gitguard::surely_no_rev(&first.text).then_some(Source::Index)
 }
 
 /// `git switch -f` / `--discard-changes` onto the branch checked out, or onto a new branch
@@ -1447,6 +1634,94 @@ mod tests {
                 "{tier:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_checkout_of_a_file_without_dash_dash_is_judged_as_with_it() {
+        const PATHS: [&str; 4] = ["-", "-", "D", "D"];
+        const NONE: [&str; 4] = ["-", "-", "-", "-"];
+        let repo = Fixture::new("plainpath");
+        repo.write("src/lib.rs", "pub fn y() {}\n", 0);
+        repo.expect(
+            PATHS,
+            &[
+                "git checkout src/lib.rs",
+                "git checkout README.md",
+                "git checkout src",
+                "cd src && git checkout lib.rs",
+                "cd src; git checkout lib.rs",
+                "git -C src checkout lib.rs",
+                "git status && git checkout src/lib.rs",
+                "git checkout -q src/lib.rs",
+            ],
+        );
+        assert_eq!(
+            verdicts_in(&repo.root.join("src"), "git checkout lib.rs"),
+            PATHS
+        );
+        // A word that names no file here, or one the line does not place.
+        repo.expect(
+            NONE,
+            &[
+                "git checkout lib.rs",
+                "git checkout nothere",
+                "git checkout main",
+                "cd \"$D\" && git checkout src/lib.rs",
+                "ls x && cd src; git checkout lib.rs",
+                "(cd src && git checkout lib.rs)",
+                "GIT_DIR=/tmp/x git checkout src/lib.rs",
+            ],
+        );
+        // A word that is also a branch, a tag, a remote-tracking branch or a ref git reads at the
+        // top of the git dir: git switches to it.
+        repo.git(&["branch", "src"]);
+        repo.git(&["tag", "README.md"]);
+        repo.write("docs/a.md", "a\n", 100);
+        repo.write("notes", "n\n", 100);
+        repo.write("FOO_HEAD", "f\n", 100);
+        repo.git(&["update-ref", "refs/remotes/origin/docs", "HEAD"]);
+        let head = repo.git_out(&["rev-parse", "HEAD"]);
+        fs::write(repo.root.join(".git/FOO_HEAD"), format!("{head}\n")).unwrap();
+        repo.expect(
+            NONE,
+            &[
+                "git checkout src",
+                "git checkout README.md",
+                "git checkout docs",
+                "git checkout FOO_HEAD",
+            ],
+        );
+        repo.expect(PATHS, &["git checkout notes"]);
+        // Packed, they count the same.
+        repo.git(&["pack-refs", "--all"]);
+        assert!(!repo.root.join(".git/refs/heads/src").exists());
+        repo.expect(
+            NONE,
+            &[
+                "git checkout src",
+                "git checkout README.md",
+                "git checkout docs",
+            ],
+        );
+        // A file at the top of the git dir that holds no ref is none.
+        repo.write("config/app.toml", "x = 1\n", 100);
+        repo.expect(PATHS, &["git checkout config"]);
+        // A name git may read as an abbreviated object id or a `describe` name.
+        repo.write("cafe", "c\n", 100);
+        repo.write("v1-gabcd", "c\n", 100);
+        repo.expect(NONE, &["git checkout cafe", "git checkout v1-gabcd"]);
+    }
+
+    #[test]
+    fn a_plain_checkout_of_paths_that_loses_nothing_has_no_opinion() {
+        let repo = Fixture::new("plainclean");
+        repo.expect(SILENT, &["git checkout '*.md'", "git checkout ./"]);
+        assert_eq!(
+            verdicts_in(&repo.root.join("src"), "git checkout .."),
+            SILENT
+        );
+        repo.write("README.md", "# changed\n", 0);
+        repo.expect(ASKS, &["git checkout '*.md'", "git checkout ./"]);
     }
 
     #[test]

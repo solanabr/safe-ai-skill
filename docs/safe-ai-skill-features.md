@@ -404,7 +404,7 @@ The parser understands common wrappers, package runners, environment loaders, co
 | `gc --prune`, which deletes the objects a dropped stash or branch is recovered from | Ask | Deny | Deny |
 | Discarding uncommitted work over the whole tree (`reset --hard`, `clean`) | Ask; no opinion in CI, or when it would lose nothing | Deny | Deny |
 | A `git -c` the line does not spell out (`"$@"`, a variable or substitution with no value on the line, a nested brace group or one holding an expansion); one whose value the line gives is judged as spelled out | No opinion | Ask | Deny |
-| Undoing an edit on named files (`restore <file>`) | No opinion | Deny | Deny |
+| Undoing an edit on named files (`restore <file>`, `checkout <file>` with or without `--`; a word that is also a branch stays a branch switch, as git reads it) | No opinion | Deny | Deny |
 | Force push, remote branch/tag deletion, `gh pr merge` | No opinion | Ask | Deny |
 | Rebase, amend, history rewriting and local branch/tag/stash deletion | No opinion | No opinion | Ask |
 | Selected Git transport/execution environment overrides | Deny | Deny | Deny |
