@@ -106,10 +106,23 @@ pub fn classify_in_command(path: &str, homes: &[String]) -> Class {
     classify_name(base)
 }
 
+/// Key stores and password databases, by name: KeePass (`.kdbx`), PuTTY keys (`.ppk`), PKCS#12
+/// (`.p12`, `.pfx`) and Java key stores (`.jks`, `.keystore`). A PKCS#12 file that holds only a
+/// certificate can't be told apart by name, and counts as one with a key. Hook reads only: the
+/// sandbox leaves them open, since signing builds (`gradlew`, `fastlane`, `xcodebuild`, `keytool`)
+/// read them there.
+const KEY_STORES: &[&str] = &[".kdbx", ".ppk", ".p12", ".pfx", ".jks", ".keystore"];
+
+/// What a [`KEY_STORES`] name is called in a deny.
+pub(crate) const KEY_STORE: &str = "key store or password database";
+
 /// Classify a bare (already normalised, lowercased) file name.
 fn classify_name(base: &str) -> Class {
     if base.ends_with("-keypair.json") {
         return Class::HardDeny("Solana keypair");
+    }
+    if KEY_STORES.iter().any(|ext| base.ends_with(ext)) {
+        return Class::HardDeny(KEY_STORE);
     }
     if crate::gates::envread::is_dotenv_keys_name(base) {
         return Class::HardDeny("dotenvx private keys");
