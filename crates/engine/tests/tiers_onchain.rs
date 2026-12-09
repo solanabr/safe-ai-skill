@@ -4,9 +4,9 @@
 //! Library rows drive `gates::bash::decide` then the hook pipeline (`relax::apply`, then
 //! `headless::apply`) with the tier set on the policy, so every tier, grants and headless are
 //! covered without `test-hooks`. Binary rows feed command strings to `gate-bash`,
-//! `gate-bash-secrets` and `gate-tamper` with `PATH` an empty dir (or a stub `solana`), a fake
-//! `HOME` and an isolated data dir: no real CLI ever runs. At Off the binary's hooks are off, so a
-//! binary row has no opinion there.
+//! `gate-bash-secrets` and `gate-tamper` with `PATH` an empty dir, a fake `HOME` (with a CLI config
+//! where a row names one) and an isolated data dir: no real CLI ever runs. At Off the binary's hooks
+//! are off, so a binary row has no opinion there.
 
 mod common;
 
@@ -754,19 +754,9 @@ impl World {
         world
     }
 
-    /// Put a stub `solana` on `PATH` printing `RPC URL: <url>` for `config get`.
+    /// The CLI config in the home, naming `url`.
     fn cli_config(&self, url: &str) {
-        let stub = self.path.join("solana");
-        std::fs::write(
-            &stub,
-            format!("#!/bin/sh\necho \"Config File: x\"\necho \"RPC URL: {url}\"\n"),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        common::write_cli_config(self.home.path(), url);
     }
 
     fn wallet(&self) -> std::path::PathBuf {
@@ -774,7 +764,7 @@ impl World {
     }
 
     fn invocation<'a>(&'a self, sub: &str, payload: serde_json::Value) -> Invocation<'a> {
-        let path = if self.path.join("solana").exists() {
+        let path = if self.home.join(".config/solana/cli/config.yml").exists() {
             format!("{}:/usr/bin:/bin", self.path.path().display())
         } else {
             self.path.path().display().to_string()
@@ -784,8 +774,6 @@ impl World {
             .home(self.home.path())
             .cwd(self.proj.path())
             .env("PATH", &path)
-            // A loaded machine can make the stub `solana config get` overrun the 2 s bound.
-            .env("SAFE_AI_SKILL_TEST_SOLANA_TIMEOUT_MS", "10000")
             .stdin(payload.to_string())
     }
 
@@ -1295,10 +1283,9 @@ fn e2e_an_inline_provider_url() {
 #[test]
 fn e2e_class_u_cluster_sources() {
     let w = World::new("onchain-u-src");
-    // No `solana` on PATH: the CLI default is unknown.
+    // No CLI config: the CLI's default, mainnet.
     assert_eq!(w.bash("solana program close P", Tier::Relaxed), "deny");
-    // CLI config devnet / testnet / localnet: ask; mainnet / unidentified: deny. (The `solana` stub is a
-    // #!/bin/sh script, which Windows cannot exec.)
+    // CLI config devnet / testnet / localnet: ask; mainnet / unidentified: deny.
     let cli_urls = [
         ("https://api.devnet.solana.com", "ask"),
         ("http://localhost:8899", "ask"),
@@ -1306,8 +1293,7 @@ fn e2e_class_u_cluster_sources() {
         ("https://api.mainnet-beta.solana.com", "deny"),
         ("https://rpc.example.com", "deny"),
     ];
-    for (url, want) in cli_urls.into_iter().filter(|_| cfg!(unix)) {
-        // A fresh data dir each: a trusted one caches the CLI's answer for 60 s.
+    for (url, want) in cli_urls {
         let fresh = World::new("onchain-u-cli");
         fresh.cli_config(url);
         assert_eq!(

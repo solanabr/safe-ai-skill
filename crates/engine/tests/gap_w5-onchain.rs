@@ -2,7 +2,7 @@
 //! `--url`.
 //!
 //! The fixture `fixtures/gap/w5-onchain.jsonl` runs through the real `gate-bash` binary with a
-//! fake home, an isolated data dir and a stub `solana` that prints the CLI config's RPC URL.
+//! fake home holding a CLI config with the row's RPC URL, and an isolated data dir.
 //! The grant rows run the library pipeline (`bash::decide`, `relax::apply`, `headless::apply`)
 //! with a confirmed grant for every grantable scope, as `tiers_onchain.rs` does.
 
@@ -68,17 +68,7 @@ fn run_case(case: &Value) -> String {
     }
     let path = match cli_url(case) {
         Some(url) => {
-            let stub = bin.join("solana");
-            std::fs::write(
-                &stub,
-                format!("#!/bin/sh\necho \"Config File: x\"\necho \"RPC URL: {url}\"\n"),
-            )
-            .unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            common::write_cli_config(home.path(), &url);
             format!("{}:/usr/bin:/bin", bin.path().display())
         }
         None => bin.path().display().to_string(),

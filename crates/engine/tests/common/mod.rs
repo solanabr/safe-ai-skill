@@ -756,3 +756,16 @@ impl BashWorld {
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 }
+
+/// Write the Solana CLI config in `home`, naming the RPC URL `url`, as `solana config set` writes it: the file the
+/// gates read for the cluster of a command that names none.
+pub fn write_cli_config(home: &Path, url: &str) {
+    let dir = home.join(".config/solana/cli");
+    std::fs::create_dir_all(&dir).expect("create the CLI config folder");
+    let keypair = home.join(".config/solana/id.json");
+    let text = format!(
+        "---\njson_rpc_url: \"{url}\"\nwebsocket_url: \"\"\nkeypair_path: {}\ncommitment: confirmed\n",
+        keypair.display()
+    );
+    std::fs::write(dir.join("config.yml"), text).expect("write the CLI config");
+}

@@ -914,30 +914,11 @@ fn materialise(row: &Row) -> Result<Paths, String> {
             }
             make_symlink(&target, &path)?;
         } else {
-            std::fs::write(&path, subst(content, &paths))
-                .map_err(|e| format!("write {}: {e}", path.display()))?;
-        }
-    }
-    // A row writing the CLI config gets a stub `solana` answering `config get` from it, as
-    // the real CLI would (the engine reads the default cluster only through the CLI).
-    #[cfg(unix)]
-    {
-        let config = paths.home.join(".config/solana/cli/config.yml");
-        if config.exists() {
-            use std::os::unix::fs::PermissionsExt;
-            let stub = paths.tools.join("solana");
-            std::fs::write(
-                &stub,
-                "#!/bin/sh\n[ \"$1\" = config ] && [ \"$2\" = get ] || exit 1\n\
-                 url=\nwhile IFS= read -r line; do\n  case \"$line\" in\n    \
-                 json_rpc_url:*) url=${line#json_rpc_url:} ;;\n  esac\ndone \
-                 < \"$HOME/.config/solana/cli/config.yml\"\nurl=${url# }\n\
-                 echo \"Config File: $HOME/.config/solana/cli/config.yml\"\n\
-                 echo \"RPC URL: $url\"\n",
-            )
-            .map_err(|e| format!("write solana stub: {e}"))?;
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("chmod solana stub: {e}"))?;
+            let mut text = subst(content, &paths);
+            if key == "~/.config/solana/cli/config.yml" {
+                text = loadable_cli_config(text, &paths.home);
+            }
+            std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
         }
     }
     // `repo_tier` is the project's tier as a tool that sets safe-ai-skill up names it: `tier:` in
@@ -1002,6 +983,23 @@ fn materialise(row: &Row) -> Result<Paths, String> {
     Ok(paths)
 }
 
+/// A row's CLI config, which names what the row tests, with the other fields the CLI needs to load it as
+/// `solana config set` writes them: without them the CLI would take its default, mainnet.
+fn loadable_cli_config(mut text: String, home: &Path) -> String {
+    let has = |key: &str| text.lines().any(|line| line.starts_with(key));
+    let missing = [
+        (!has("websocket_url:")).then(|| "websocket_url: \"\"\n".to_string()),
+        (!has("keypair_path:")).then(|| {
+            let keypair = home.join(".config/solana/id.json");
+            format!("keypair_path: {}\n", keypair.display())
+        }),
+    ];
+    for line in missing.into_iter().flatten() {
+        text.push_str(&line);
+    }
+    text
+}
+
 /// One invocation of `args` configured for `row` at the column `tier`.
 fn invocation<'a>(args: &[&str], row: &Row, tier: Tier, paths: &'a Paths) -> Invocation<'a> {
     let mut inv = Invocation::new(args)
@@ -1010,9 +1008,7 @@ fn invocation<'a>(args: &[&str], row: &Row, tier: Tier, paths: &'a Paths) -> Inv
         .cwd(&paths.proj)
         .sandbox(row.ctx.sandbox)
         .env("PATH", &paths.tools.display().to_string())
-        // Hundreds of cells run in parallel; a stub `solana config get` can overrun 2 s.
-        .env("SAFE_AI_SKILL_TEST_SOLANA_TIMEOUT_MS", "10000")
-        // An escape needs a readable, unnested ancestry, and `ps` can overrun too.
+        // An escape needs a readable, unnested ancestry, and `ps` can overrun under load.
         .env("SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF", "1");
     // A row that names a contract 3.3 signal in its env is testing that signal alone; do not
     // add the blanket SAFE_AI_SKILL_HEADLESS on top of it.

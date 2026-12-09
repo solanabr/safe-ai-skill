@@ -44,12 +44,15 @@ struct World {
 }
 
 impl World {
+    /// A home whose CLI config names an RPC host that identifies no cluster.
     fn new(tag: &str) -> World {
-        World {
+        let w = World {
             home: TempDir::new(&format!("{tag}-home")),
             proj: TempDir::new(&format!("{tag}-proj")),
             data: TempDir::new(&format!("{tag}-data")),
-        }
+        };
+        common::write_cli_config(w.home.path(), "https://rpc.example.com");
+        w
     }
 
     fn invocation<'a>(&'a self, no_tools: &'a TempDir, command: &str) -> Invocation<'a> {
