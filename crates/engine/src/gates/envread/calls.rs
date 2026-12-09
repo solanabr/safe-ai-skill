@@ -1175,6 +1175,213 @@ fn key_of(segment: &str) -> &str {
     }
 }
 
+/// The keys that code picks out of the text of `file` one at a time, each by its name: where each
+/// pick starts and ends, and what it holds ([`Holds::of`]). `None` when the code reads the file in
+/// any other way. A pick is a regular expression for one `NAME=` line that cannot reach past it
+/// (`re.search("API_KEY=(.*)", open(".env").read()).group(1)`,
+/// `fs.readFileSync(".env", "utf8").match(/^API_KEY=(.*)$/m)[1]`), or python-dotenv's
+/// `dotenv_values(".env")["API_KEY"]` and `get_key(".env", "API_KEY")`.
+pub(crate) fn picked_keys(code: &str, file: &str) -> Option<Vec<Value>> {
+    // The end of `process.env` is no mention.
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    let mentions = code.match_indices(file).map(|(at, _)| at);
+    let mentions = mentions.filter(|at| !code[..*at].ends_with(part));
+    let mentions: Vec<usize> = mentions.take(MOST_VALUES).collect();
+    if !(1..MOST_VALUES).contains(&mentions.len()) {
+        return None;
+    }
+    mentions
+        .into_iter()
+        .map(|at| pick(code, at, file))
+        .collect()
+}
+
+/// Functions that read a file whole, given its name first.
+const FILE_READERS: &[&str] = &["open", "Path", "readFileSync"];
+
+/// What is taken of a file's text before a pattern is matched in it.
+const AS_TEXT: &[&str] = &[".read()", ".read_text()", ".toString()", ".decode()"];
+
+/// The pick ([`picked_keys`]) that the mention of `file` at `at` is in.
+fn pick(code: &str, at: usize, file: &str) -> Option<Value> {
+    let quote = ['"', '\''];
+    let before = code[..at].strip_suffix(quote)?.trim_end();
+    let after = code[at + file.len()..].strip_prefix(quote)?;
+    if !before.ends_with('(') || !after.trim_start().starts_with([')', ',']) {
+        return None;
+    }
+    let (near_code, near_at) = near(code, at);
+    let from = at - near_at;
+    let mut levels = Around::new(near_code, near_at);
+    let reader = levels.next()?;
+    let start = receiver_start(code, from + reader.start);
+    let (_, function) = reader.function();
+    let rest = closed(after)?;
+    let (name, rest) = match function {
+        "dotenv_values" => subscript(rest)?,
+        "get_key" => {
+            let second = after.trim_start().strip_prefix(',')?.trim_start();
+            let (name, closing) = quoted(second)?;
+            (name, closing.trim_start().strip_prefix(')')?)
+        }
+        reader if FILE_READERS.contains(&reader) => {
+            let mut rest = rest;
+            while let Some(more) = AS_TEXT.iter().find_map(|call| rest.strip_prefix(call)) {
+                rest = more;
+            }
+            match rest.strip_prefix(".match(") {
+                Some(matched) => {
+                    let (pattern, flags) = js_pattern(matched)?;
+                    if flags.contains('s') {
+                        return None;
+                    }
+                    let name = one_key(pattern)?;
+                    (name, subscript_number(closed(matched)?)?)
+                }
+                None => {
+                    // `re.search(pattern, text, flags)`
+                    let search = levels.next()?;
+                    let (object, function) = search.function();
+                    let functions = ["search", "match", "fullmatch", "findall"];
+                    if object != "re" || !functions.contains(&function) || search.argument != 1 {
+                        return None;
+                    }
+                    let flags = rest.trim_start();
+                    let flags = flags.strip_prefix(',').map_or("", |flags| {
+                        let end = flags.find(')').unwrap_or(flags.len());
+                        &flags[..end]
+                    });
+                    let flags = flags.split(|c: char| !(c.is_alphanumeric() || c == '.'));
+                    if flags
+                        .map(|flag| flag.rsplit('.').next().unwrap_or(flag))
+                        .any(|flag| matches!(flag, "S" | "DOTALL"))
+                    {
+                        return None;
+                    }
+                    let first = search.first;
+                    let raw = first
+                        .strip_prefix(['r', 'R'])
+                        .filter(|p| p.starts_with(quote));
+                    let name = one_key(raw.unwrap_or(first).trim_matches(quote))?;
+                    let after_search = closed(rest)?;
+                    let start = receiver_start(code, from + search.start);
+                    let rest = match function {
+                        "findall" => subscript_number(after_search)?,
+                        _ => group(after_search).or_else(|| subscript_number(after_search))?,
+                    };
+                    return Some(Value {
+                        at: start,
+                        end: code.len() - rest.len(),
+                        holds: Holds::of(name),
+                    });
+                }
+            }
+        }
+        _ => return None,
+    };
+    Some(Value {
+        at: start,
+        end: code.len() - rest.len(),
+        holds: Holds::of(name),
+    })
+}
+
+/// The name of the one key whose line a regular expression matches, and no further: `API_KEY=(.*)`,
+/// `^API_KEY\s*=\s*(.+)$`. Nothing in it may match a line break.
+fn one_key(pattern: &str) -> Option<&str> {
+    const CROSSES: &[&str] = &[
+        "\\s", "\\S", "\\n", "\\r", "\\W", "\\D", "\\x", "\\u", "[^", "(?s",
+    ];
+    let pattern = pattern.trim_start_matches("(?m)").trim_start_matches('^');
+    let end = pattern.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+    let (name, rest) = pattern.split_at(end);
+    let rest = rest
+        .trim_start_matches(' ')
+        .trim_start_matches("\\s*")
+        .trim_start_matches(' ');
+    let value = rest.strip_prefix('=')?;
+    let value = value.trim_start_matches(' ').trim_start_matches("\\s*");
+    let named = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+    (named && !CROSSES.iter().any(|c| value.contains(c))).then_some(name)
+}
+
+/// A JavaScript regular expression literal at the start of `text` (`/^K=(.*)$/m`): its pattern and
+/// its flags.
+fn js_pattern(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start().strip_prefix('/')?;
+    let mut escaped = false;
+    let end = text.char_indices().find_map(|(at, c)| {
+        let ends = c == '/' && !escaped;
+        escaped = c == '\\' && !escaped;
+        ends.then_some(at)
+    })?;
+    let flags = &text[end + 1..];
+    let flags_end = flags
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(flags.len());
+    Some((&text[..end], &flags[..flags_end]))
+}
+
+/// A quoted name at the start of `text`, and what follows its closing quote.
+fn quoted(text: &str) -> Option<(&str, &str)> {
+    let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let inner = &text[1..];
+    let end = inner.find(quote)?;
+    let name = &inner[..end];
+    is_name(name).then(|| (name, &inner[end + 1..]))
+}
+
+/// `["NAME"]` or `.get("NAME")` at the start of `rest`: the name, and what follows.
+fn subscript(rest: &str) -> Option<(&str, &str)> {
+    if let Some(inner) = rest.strip_prefix('[') {
+        let (name, after) = quoted(inner)?;
+        return Some((name, after.strip_prefix(']')?));
+    }
+    let inner = rest.strip_prefix(".get(")?;
+    let (name, after) = quoted(inner)?;
+    Some((name, after.strip_prefix(')')?))
+}
+
+/// `[1]` (also `?.[1]`) at the start of `rest`: what follows it.
+fn subscript_number(rest: &str) -> Option<&str> {
+    let rest = rest.strip_prefix("?.").unwrap_or(rest).strip_prefix('[')?;
+    let end = rest.find(']')?;
+    rest[..end].trim().parse::<usize>().ok()?;
+    Some(&rest[end + 1..])
+}
+
+/// `.group(1)` at the start of `rest`: what follows it.
+fn group(rest: &str) -> Option<&str> {
+    let rest = rest.strip_prefix(".group(")?;
+    let end = rest.find(')')?;
+    rest[..end].trim().parse::<usize>().ok()?;
+    Some(&rest[end + 1..])
+}
+
+/// Where the receiver of the method whose name starts at `at` starts: `require("fs")` of
+/// `require("fs").readFileSync`.
+fn receiver_start(code: &str, at: usize) -> usize {
+    let mut at = at;
+    while let Some(inner) = code[..at].strip_suffix(')') {
+        let mut depth = 1usize;
+        let open = inner.char_indices().rev().find_map(|(i, c)| {
+            match c {
+                ')' => depth += 1,
+                '(' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(i)
+        });
+        let Some(open) = open else {
+            break;
+        };
+        let name =
+            code[..open].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '.');
+        at = name.len();
+    }
+    at
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1579,5 +1786,82 @@ mod tests {
         ] {
             assert_eq!(only_loads(code, ".env"), loads, "{code}");
         }
+    }
+
+    #[test]
+    fn a_key_picked_out_of_a_file_by_its_name_is_a_value() {
+        let picked = |code: &str| -> Option<Vec<(String, Holds)>> {
+            let values = picked_keys(code, ".env")?;
+            Some(
+                values
+                    .into_iter()
+                    .map(|v| (code[v.at..v.end].to_string(), v.holds))
+                    .collect(),
+            )
+        };
+        for (code, pick) in [
+            (
+                "k=re.search(\"API_KEY=(.*)\", open(\".env\").read()).group(1); f(k)",
+                "re.search(\"API_KEY=(.*)\", open(\".env\").read()).group(1)",
+            ),
+            (
+                "k = re.search(r'^API_KEY\\s*=\\s*(.+)$', Path('.env').read_text(), re.M).group(1)",
+                "re.search(r'^API_KEY\\s*=\\s*(.+)$', Path('.env').read_text(), re.M).group(1)",
+            ),
+            (
+                "k = re.findall('^API_KEY=(.*)', open('.env').read())[0]",
+                "re.findall('^API_KEY=(.*)', open('.env').read())[0]",
+            ),
+            (
+                "h = {'X': dotenv_values('.env')['API_KEY']}",
+                "dotenv_values('.env')['API_KEY']",
+            ),
+            (
+                "k = dotenv_values(\".env\").get(\"API_KEY\")",
+                "dotenv_values(\".env\").get(\"API_KEY\")",
+            ),
+            (
+                "k = get_key('.env', 'API_KEY')",
+                "get_key('.env', 'API_KEY')",
+            ),
+            (
+                "const k = require('fs').readFileSync('.env', 'utf8').match(/^API_KEY=(.*)$/m)[1]",
+                "require('fs').readFileSync('.env', 'utf8').match(/^API_KEY=(.*)$/m)[1]",
+            ),
+            (
+                "const k = fs.readFileSync('.env').toString().match(/API_KEY=(.+)/)?.[1]",
+                "fs.readFileSync('.env').toString().match(/API_KEY=(.+)/)?.[1]",
+            ),
+        ] {
+            assert_eq!(
+                picked(code),
+                Some(vec![(pick.to_string(), Holds::Credential)]),
+                "{code}"
+            );
+        }
+        let wallet = "k = re.search('PRIVATE_KEY=(.*)', open('.env').read()).group(1)";
+        assert_eq!(picked(wallet).unwrap()[0].1, Holds::Wallet);
+        // Any other read of the file, or a pick that can reach past its line, is no pick.
+        for code in [
+            "t = open('.env').read(); k = re.search('API_KEY=(.*)', t).group(1)",
+            "k = re.search('API_KEY=(.*)', open('.env').read(), re.S).group(1)",
+            "k = re.search('API_KEY=(.*)', open('.env').read(), flags=re.DOTALL).group(1)",
+            "k = re.search('(?s)API_KEY=(.*)', open('.env').read()).group(1)",
+            "k = re.search('API_KEY=([\\\\s\\\\S]*)', open('.env').read()).group(1)",
+            "k = re.search('API_KEY=([^#]*)', open('.env').read()).group(1)",
+            "k = re.search('=(.*)', open('.env').read()).group(1)",
+            "k = re.search('API_KEY=(.*)', open('.env').read())",
+            "k = fs.readFileSync('.env', 'utf8').match(/API_KEY=(.*)/s)[1]",
+            "k = dotenv_values('.env')",
+            "with open('.env') as f: k = re.search('API_KEY=(.*)', f.read()).group(1)",
+            "print(open('.env').read())",
+            "x = 1",
+        ] {
+            assert_eq!(picked(code), None, "{code}");
+        }
+        // The end of `process.env` is no mention of the file.
+        let both = "const k = fs.readFileSync('.env', 'utf8').match(/^API_KEY=(.*)$/m)[1]; \
+                    f(process.env.HOME, k)";
+        assert_eq!(picked(both).map(|p| p.len()), Some(1));
     }
 }

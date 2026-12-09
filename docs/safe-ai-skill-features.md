@@ -295,7 +295,7 @@ A project env file is a resolved `.env` or `.env.*` inside the session's project
 - Other env formats and env files outside the project remain raw-read-denied at every tier.
 - The Solana CLI's `config.yml` can be read at Relaxed by a command, a Read or a Grep of the file, with a credential in its RPC URL blanked.
 - Project writes are denied at Medium; other env-file writes are denied at Medium and High.
-- Sending the text of an env file, whole or several lines of it, to another machine is denied independently of ordinary raw-read permission; section 10 covers variables loaded from it. At Relaxed a loader that runs only requests sending nothing but their own words (`dotenv -e .env -- curl https://…`) asks instead.
+- Sending the text of an env file, whole or several lines of it, to another machine is denied independently of ordinary raw-read permission; section 10 covers variables loaded from it. At Relaxed a loader that runs only requests sending nothing but their own words (`dotenv -e .env -- curl https://…`) asks instead, and so does code that picks single keys out of the file by name for what a service is called with (a header, the URL or a client's credentials).
 - Templates and `.env.schema` are readable subject to content checks; a schema containing secrets, exceeding 64 KiB or failing regular-file checks is refused.
 
 At Relaxed, an allowed raw project-env Read can expose values to the model; at Off nothing is checked or redacted. The product therefore supports a stricter read choice and key-only tools rather than promising secret invisibility at the default tier. [Env read/write rules][tiers] · [Secret classification][secretpath]

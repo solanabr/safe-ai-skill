@@ -282,6 +282,9 @@ fn inspect(
         Some(Flow::Dump(dump)) => verdicts.push(Some(envread::dump_to_network(&dump))),
         Some(Flow::Wallet(name)) => return Ok(Some(envread::wallet_to_network(&name))),
         Some(Flow::Loaded(file)) => verdicts.push(Some(loaded_for_request(&file))),
+        Some(Flow::Picked { file, hosts }) => {
+            verdicts.push(Some(picked_for_request(&file, &hosts)));
+        }
         None => {}
     }
     verdicts.push(published_secret(command, parsed).map(|name| {
@@ -745,6 +748,23 @@ enum Flow {
     /// (`dotenv -e .env -- curl https://…`): an ask below Medium, where that request alone has no
     /// opinion ([`loader_to_network`]).
     Loaded(String),
+    /// Code picks single keys out of env file `file` by name and calls the services at `hosts` with
+    /// them, in a header, the URL or the credentials of a client: an ask below Medium
+    /// ([`code_to_network`]).
+    Picked { file: String, hosts: Vec<String> },
+}
+
+/// The ask for keys that code picks out of env file `file` and calls the services at `hosts` with.
+fn picked_for_request(file: &str, hosts: &[String]) -> Verdict {
+    let services = match hosts {
+        [] => "a service".to_string(),
+        hosts => format!("`{}`", hosts.join("`, `")),
+    };
+    Verdict::Ask(format!(
+        "safe-ai-skill: code here picks a key out of the env file {file} and calls {services} with \
+         it (a header, the URL or the credentials of a client); approve if it belongs with that \
+         service"
+    ))
 }
 
 /// The ask for env file `file` loaded for requests that send nothing but their own words.
@@ -850,13 +870,15 @@ fn env_to_network(
         headers: None,
         dumped: None,
         loader: None,
+        code_picks: None,
     });
     if let Some(file) = told_upload(&command, cwd, policy) {
         return Ok(Some(Flow::Values(file)));
     }
     let found = walk.find(&command)?;
     let check = walk.check;
-    Ok(found.or(check.dumped).or(check.headers).or(check.loader))
+    let asks = check.dumped.or(check.headers).or(check.loader);
+    Ok(found.or(asks).or(check.code_picks))
 }
 
 /// Programs that take their commands as text: on standard input (`sftp host <<< 'put f'`, `echo 'put
@@ -975,6 +997,8 @@ struct EnvToNetwork<'a> {
     dumped: Option<Flow>,
     /// A loader that runs only requests sending nothing but their own words ([`Flow::Loaded`]).
     loader: Option<Flow>,
+    /// Code that picks keys out of an env file for what it calls a service with ([`Flow::Picked`]).
+    code_picks: Option<Flow>,
 }
 
 impl Check for EnvToNetwork<'_> {
@@ -997,8 +1021,12 @@ impl Check for EnvToNetwork<'_> {
             Some(flow) => return Err(Stop::Found(flow)),
             None => {}
         }
-        if let Some(file) = code_to_network(parsed, cwd, policy, self.tier)? {
-            return Err(Stop::Found(Flow::Values(file)));
+        match code_to_network(parsed, cwd, policy, self.tier)? {
+            Some(picked @ Flow::Picked { .. }) => {
+                self.code_picks = self.code_picks.take().or(Some(picked))
+            }
+            Some(flow) => return Err(Stop::Found(flow)),
+            None => {}
         }
         let read = stage_env_read(parsed, cwd, policy)?.or_else(|| self.reads_copy(parsed));
         match self.published(stage.text, parsed)? {
@@ -2200,13 +2228,14 @@ fn remote_module(words: &[&str]) -> bool {
 /// Flow 5 of [`env_to_network`]: interpreter code in the stage that names an env file and opens
 /// a network client (the code strings only). Below Medium, code that only loads the file
 /// (`load_dotenv('.env')`) is judged by what it does with the variables
-/// ([`code_sends_variables`]).
+/// ([`code_sends_variables`]), and code that only picks single keys out of it by name and calls a
+/// service with them ([`envread::calls::picked_keys`]) is [`Flow::Picked`].
 fn code_to_network(
     parsed: &shell::Parsed,
     cwd: &Path,
     policy: &Policy,
     tier: Tier,
-) -> Result<Option<String>, TooComplex> {
+) -> Result<Option<Flow>, TooComplex> {
     let paths = code_paths(parsed, cwd)?;
     let code = code_text(parsed);
     if paths.is_empty() || !envread::code_reaches_network(&code) {
@@ -2215,10 +2244,36 @@ fn code_to_network(
     let homes = crate::gates::secretpath::homes_resolved();
     let cwds = [cwd.to_path_buf()];
     let named = |f: &&String| env_word_hit(f, Spelled::Path, &cwds, &homes, policy).is_some();
-    let mut files = paths.iter().filter(named);
+    let files = paths.iter().filter(named);
     let sent = code_sends_variables(parsed, policy, tier);
-    let read = files.find(|f| sent || !envread::calls::only_loads(&code, f));
-    Ok(read.cloned())
+    let read: Vec<&String> = files
+        .filter(|f| sent || !envread::calls::only_loads(&code, f))
+        .collect();
+    let Some(first) = read.first() else {
+        return Ok(None);
+    };
+    if !sent && tier < Tier::Medium && calls_with_picked_keys(&code, &read) {
+        let hosts = exfil::code_hosts(&code).filter(|h| !envread::is_this_machine(h));
+        return Ok(Some(Flow::Picked {
+            file: first.to_string(),
+            hosts: hosts.collect(),
+        }));
+    }
+    Ok(Some(Flow::Values(first.to_string())))
+}
+
+/// Whether code reads each of `files` only to pick single keys out of it by name, none the key of a
+/// wallet, and calls a service with them: in a header, the URL or the credentials of a client
+/// ([`envread::calls::sends_away`]).
+fn calls_with_picked_keys(code: &str, files: &[&String]) -> bool {
+    use envread::calls::{self, Holds};
+    let picks: Option<Vec<Vec<calls::Value>>> =
+        files.iter().map(|f| calls::picked_keys(code, f)).collect();
+    let Some(picks) = picks.map(|picks| picks.concat()) else {
+        return false;
+    };
+    !picks.iter().any(|pick| pick.holds == Holds::Wallet)
+        && !calls::sends_away(code, false, picks.into_iter())
 }
 
 /// What is between a statement and the next one.
