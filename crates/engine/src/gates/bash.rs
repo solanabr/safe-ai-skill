@@ -53,9 +53,11 @@ use crate::policy::tier::Tier;
 use crate::policy::Policy;
 use crate::spend::{self, SolMove, SpendLedger};
 
+mod memo;
 mod runs;
 mod writes;
 
+pub(crate) use memo::memo_verdict;
 pub(crate) use runs::{anchor_commands, AnchorCommand};
 pub(crate) use writes::solana_written;
 
@@ -721,6 +723,13 @@ fn family_decision(
         Decision::Ask {
             reason: format!("{program} command redirects output to a file — approve to proceed"),
         }
+    } else {
+        decision
+    };
+    let decision = if decision == Decision::Allow && memo::memo_expands(cmd) {
+        // What the memo puts on chain is not spelled out: no allow vouches for it.
+        *unvetted = true;
+        Decision::Defer
     } else {
         decision
     };

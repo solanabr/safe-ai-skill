@@ -281,6 +281,7 @@ fn verdicts(
         },
         envwrite::decide_cli(command, cwd, policy, tier),
         exfil::decide_bash(command, cwd, policy, tier),
+        bash::memo_verdict(command),
         fetchexec::decide(command, cwd, policy, tier),
         publish::decide(command, cwd, policy, tier),
         tamper::decide_bash_writes(command, cwd, policy, tier),
