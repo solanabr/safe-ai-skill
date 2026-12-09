@@ -1814,7 +1814,20 @@ fn config_write(
         let code = args.iter().map(|w| &w.text).chain(&parsed.stdin_code);
         shell::interpreter_at(&cmd.words).is_some() && code.into_iter().any(|c| holds_config(c))
     };
-    let by_redirect = cmd.writes_file && holds_config(command);
+    // Its own redirects: one that names the config, or one spelled with an expansion on a line that names it.
+    // Without them, the line.
+    let by_redirect = cmd.writes_file
+        && match parsed.streams_of(position(parsed, cmd)) {
+            Some(streams) => streams
+                .redirections
+                .iter()
+                .filter(|redirect| redirect.op.contains('>'))
+                .filter_map(|redirect| redirect.target.as_ref())
+                .any(|target| {
+                    names_config(&target.text) || (target.dynamic && holds_config(command))
+                }),
+            None => holds_config(command),
+        };
     (by_redirect || by_words() || by_code())
         .then(|| (Network::Unknown, format!("{program} onto the CLI config")))
 }
