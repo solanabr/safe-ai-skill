@@ -3276,6 +3276,15 @@ fn environment_reads<'a>(
     program: &str,
     code: &'a str,
 ) -> impl Iterator<Item = EnvironmentRead<'a>> + 'a {
+    environment_reads_where(program, code, &crate::gates::envread::is_secret_variable)
+}
+
+/// [`environment_reads`], where `secret` says which named variables count.
+fn environment_reads_where<'a>(
+    program: &str,
+    code: &'a str,
+    secret: &'a dyn Fn(&str) -> bool,
+) -> impl Iterator<Item = EnvironmentRead<'a>> + 'a {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let strings = match program {
         "jq" => jq_strings(code),
@@ -3289,7 +3298,7 @@ fn environment_reads<'a>(
             return None;
         }
         let name = named_variable(rest, members);
-        if name.is_some_and(|name| !crate::gates::envread::is_secret_variable(name)) {
+        if name.is_some_and(|name| !secret(name)) {
             return None;
         }
         let end = match name {
@@ -3333,6 +3342,76 @@ pub(crate) fn code_sends_secrets(cmd: &SimpleCommand, stdin_code: &[String]) -> 
         });
         calls::sends_away(&code, filled, reads)
     })
+}
+
+/// What interpreter code sends away of its environment ([`code_sends_environment`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SentEnvironment {
+    /// The key of a wallet, by the name of its variable.
+    Wallet(String),
+    /// Another secret-named variable.
+    Secret(String),
+    /// All of it, or a variable whose name the code computes.
+    All,
+}
+
+/// What the interpreter code of `cmd`, or that on the line's standard input, sends away of its
+/// environment other than as what a service is called with ([`calls::sends_away`]), the key of a
+/// wallet before another secret and that before all of it. `renamed` gives the variables the line
+/// copies a secret into, each with the secret's name.
+pub(crate) fn code_sends_environment(
+    cmd: &SimpleCommand,
+    stdin_code: &[String],
+    renamed: &[(String, String)],
+) -> Option<SentEnvironment> {
+    let at = crate::context::shell::interpreter_at(&cmd.words)?;
+    let program = cmd.words.get(at).map(|w| base_program(&w.text))?;
+    let words = cmd.words.iter().skip(at + 1).map(|w| w.text.as_str());
+    let filled = matches!(program.as_str(), "ruby" | "perl" | "php");
+    let source = |name: &str| -> String {
+        let copied = renamed.iter().find(|(n, _)| n == name);
+        copied.map_or(name.to_string(), |(_, source)| source.clone())
+    };
+    let secret = |name: &str| {
+        crate::gates::envread::is_secret_variable(name) || renamed.iter().any(|(n, _)| n == name)
+    };
+    for code in words.chain(stdin_code.iter().map(String::as_str)) {
+        let code = dollars(code);
+        let reads: Vec<(calls::Value, Option<String>)> =
+            environment_reads_where(&program, &code, &secret)
+                .map(|read| {
+                    let name = read.name.map(source);
+                    let holds = name.as_deref().map_or(calls::Holds::All, calls::Holds::of);
+                    let value = calls::Value {
+                        at: read.at,
+                        end: read.end,
+                        holds,
+                    };
+                    (value, name)
+                })
+                .collect();
+        for kind in [
+            calls::Holds::Wallet,
+            calls::Holds::Credential,
+            calls::Holds::All,
+        ] {
+            let of_kind: Vec<&(calls::Value, Option<String>)> = reads
+                .iter()
+                .filter(|(value, _)| value.holds == kind)
+                .collect();
+            let values = of_kind.iter().map(|(value, _)| *value);
+            if of_kind.is_empty() || !calls::sends_away(&code, filled, values) {
+                continue;
+            }
+            let name = of_kind.first().and_then(|(_, name)| name.clone());
+            return Some(match (kind, name) {
+                (calls::Holds::Wallet, Some(name)) => SentEnvironment::Wallet(name),
+                (calls::Holds::Credential, Some(name)) => SentEnvironment::Secret(name),
+                _ => SentEnvironment::All,
+            });
+        }
+    }
+    None
 }
 
 /// Whether `at` is in one of `spans`, which are in order.

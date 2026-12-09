@@ -355,7 +355,8 @@ The outbound-data gate inspects Bash networking commands, interpreter snippets, 
 |---|---|
 | Destination on the tier's shared exfiltration list | Deny, except plain reads from designated paste/file-drop services ask |
 | Request to an ngrok or Cloudflare quick tunnel (`*.ngrok-free.app`, `*.ngrok.app`, `*.ngrok.io`, `*.trycloudflare.com`) | Ask at Relaxed, so a user can reach their own; deny from Medium. Secret-shaped data sent to one, and the other tunnel services on the list, stay denied |
-| Recognizable secret-shaped URL/body data, or a seed phrase or base58 Solana keypair in a header, to a non-exempt destination | Deny at every tier |
+| Recognizable secret-shaped URL/body data, or a seed phrase, base58 Solana keypair or 64-byte key array in a header, to a non-exempt destination | Deny at every tier |
+| Interpreter code (`node -e`, `python3 -c`) or httpie (`http`, `xh`) that sends a secret, also copied to another variable first | As the same `curl` request: a secret-named variable or the environment in a body asks at every tier, the key of a wallet in any part denies, a credential in a header has no opinion |
 | Large encoded data sent to a non-exempt destination | Ask; a `curl` or `wget` POST follows its own rows below |
 | Git push to a visible new or inline non-developer destination | Ask; listed destination denies |
 | A folder sent to another host (`scp -r`, `rsync`, lftp `mirror -R`, a `tar` stream piped into `ssh`) holding an env or key file it does not exclude | Ask at every tier |
