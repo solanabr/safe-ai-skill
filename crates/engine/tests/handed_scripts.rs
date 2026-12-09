@@ -594,3 +594,44 @@ fn a_script_that_names_a_cli_is_judged_by_what_it_runs() {
         ],
     );
 }
+
+#[test]
+fn code_that_anchor_and_zx_run_is_read_as_node_reads_it() {
+    // `anchor run` hands `bash -c` its script with the words after `--` joined to it.
+    same_as_plain(
+        "anchor-run",
+        &[
+            "anchor run x -- '; CMD'",
+            "anchor run x -- --grep a '&& CMD'",
+            "anchor r x -- '; CMD'",
+        ],
+    );
+    expect(
+        "anchor-run-quiet",
+        "",
+        &["anchor run test -- --grep 'transfers SOL'"],
+    );
+    // `anchor shell` is Node's REPL, and zx reads JavaScript too: their code is judged as Node's.
+    let w = world("node-code");
+    let transfer = format!("solana transfer {TO} 5 -um");
+    for (code, want) in [
+        (
+            format!("require(\"child_process\").execSync(\"{transfer}\")"),
+            "ask",
+        ),
+        (format!("await $`{transfer}`"), "ask"),
+        ("console.log(1)".to_string(), ""),
+    ] {
+        let node = w.verdict(Tier::Relaxed, &format!("echo '{code}' | node"));
+        assert_eq!(node, want, "node: {code}");
+        for line in [
+            format!("echo '{code}' | anchor shell"),
+            format!("anchor shell <<< '{code}'"),
+            format!("anchor shell <<'EOF'\n{code}\nEOF"),
+            format!("npx zx <<< '{code}'"),
+            format!("node -e '{code}'"),
+        ] {
+            assert_eq!(w.verdict(Tier::Relaxed, &line), want, "{line}");
+        }
+    }
+}

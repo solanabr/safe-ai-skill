@@ -4183,6 +4183,28 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             let text: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
             out.assigns_family |= mentions_family(&text.join(" "));
         }
+        "anchor" => match Argv::from_shell(&words).positionals.first().copied() {
+            // `anchor run S -- ARGS`: Anchor hands `bash -c` the script with the arguments joined
+            // to it, so they are shell code after it.
+            Some("run" | "r") => {
+                let dashes = args.iter().position(|w| w.text == "--");
+                let given = dashes.and_then(|at| args.get(at + 1..)).unwrap_or_default();
+                if !given.is_empty() {
+                    let mut line = vec![Word {
+                        text: "true".to_string(),
+                        ..Word::default()
+                    }];
+                    line.extend(given.iter().cloned());
+                    run_line(out, &carriers::joined(&line), &subs, depth);
+                }
+            }
+            // `anchor shell` is Node's REPL: what comes on its standard input is JavaScript.
+            Some("shell") => {
+                reads = Reads::Interpreter(Language::of("node"));
+                runs_input(out, reads, given, &herestrings, &subs, depth);
+            }
+            _ => {}
+        },
         "alias" => {
             for word in args.iter().filter(|w| !w.text.starts_with('-')) {
                 if let Some((name, text)) = word.text.split_once('=') {
