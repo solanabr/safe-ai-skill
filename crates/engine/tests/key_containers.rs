@@ -171,3 +171,43 @@ fn a_directory_grep_leaves_them_out() {
         assert!(run.stdout.contains(&glob), "{glob}: {}", run.stdout);
     }
 }
+
+/// `openssl pkcs12` parses a key store into PEM, its private keys included unless `-nokeys` or
+/// `-noout` is given (encrypted with `-passout`, in the clear with `-noenc`/`-nodes`), to standard
+/// output or `-out`: a direct read of the key store. Certificates only, a check, and `keytool -list`
+/// show no key.
+#[test]
+fn openssl_pkcs12_printing_the_key_is_a_read() {
+    let w = World::new("kc-openssl");
+    let prints = [
+        "openssl pkcs12 -in x.p12 -nodes",
+        "openssl pkcs12 -in x.p12 -noenc",
+        "openssl pkcs12 -in x.pfx -nodes -out key.pem",
+        "openssl pkcs12 -in x.p12 -nocerts -noenc -out key.pem",
+        "openssl pkcs12 -in x.p12 -passin pass:x -passout pass:y -out all.pem",
+        "openssl pkcs12 -in x.p12",
+        "openssl pkcs12 -info -in x.p12 -nodes",
+        "openssl pkcs12 -legacy -in x.p12 -nodes",
+        "openssl pkcs12 -in=x.p12 -noenc",
+        "openssl pkcs12 --in x.p12 --noenc",
+        "openssl pkcs12 -in android/app/upload.keystore -nodes",
+    ];
+    let shows_none = [
+        "openssl pkcs12 -in x.p12 -nokeys",
+        "openssl pkcs12 -in x.p12 -nokeys -out certs.pem",
+        "openssl pkcs12 -info -in x.p12 -noout",
+        "openssl pkcs12 -in x.p12 -info -nokeys",
+        "openssl pkcs12 -in notes.md -nodes",
+        "keytool -list -keystore x.jks",
+        "openssl x509 -in cert.pem -noout -subject",
+    ];
+    for tier in tiers() {
+        let deny = if tier == Tier::Off { "" } else { "deny" };
+        for command in prints {
+            assert_eq!(w.bash(tier, command), deny, "{tier:?} {command}");
+        }
+        for command in shows_none {
+            assert_eq!(w.bash(tier, command), "", "{tier:?} {command}");
+        }
+    }
+}

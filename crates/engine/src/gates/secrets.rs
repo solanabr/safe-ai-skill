@@ -952,6 +952,14 @@ fn decide_command(
         budget.spend(globs.saturating_mul(16 + arg.len()))
     };
 
+    // `openssl pkcs12` printing the private keys of the key store it parses.
+    if let Some(file) = pkcs12_key_input(&program, tokens) {
+        spend_matches(file)?;
+        if let Some(decision) = secret_arg_decision(file, "openssl pkcs12", policy, cwd) {
+            return Ok(decision);
+        }
+    }
+
     // 1. Reader/copier hitting a denied secret path.
     if READER_COMMANDS.contains(&program.as_str()) {
         let words: Vec<&str> = tokens.iter().map(String::as_str).collect();
@@ -1371,6 +1379,32 @@ fn classify_arg(arg: &str, policy: &Policy) -> Option<ArgClass> {
         )),
         _ => None,
     }
+}
+
+/// The key store `openssl pkcs12` reads when it writes the private keys in it out as PEM: by
+/// default it parses its `-in` file and writes certificates and private keys to standard output or
+/// `-out`, encrypted with `-passout` or in the clear with `-noenc` (`-nodes`). Not with `-export`
+/// (which makes a key store), `-nokeys` ("No private keys will be output") or `-noout` ("inhibits
+/// all credentials output"). OpenSSL 3.0, <https://docs.openssl.org/3.0/man1/openssl-pkcs12/>.
+/// Input on stdin is the redirect's or the pipe's reader's.
+fn pkcs12_key_input<'t>(program: &str, tokens: &'t [String]) -> Option<&'t str> {
+    if program != "openssl" || tokens.get(1).map(String::as_str) != Some("pkcs12") {
+        return None;
+    }
+    let mut input = None;
+    let mut words = tokens.iter().skip(2).map(String::as_str);
+    while let Some(token) = words.next() {
+        let Some(name) = token.strip_prefix("--").or_else(|| token.strip_prefix('-')) else {
+            continue;
+        };
+        match name.split_once('=') {
+            Some(("in", file)) => input = Some(file),
+            None if name == "in" => input = words.next(),
+            None if matches!(name, "export" | "nokeys" | "noout") => return None,
+            _ => {}
+        }
+    }
+    input.map(|file| file.strip_prefix("file:").unwrap_or(file))
 }
 
 /// The arguments after `varlock` when `tokens` runs it, directly or through a package runner

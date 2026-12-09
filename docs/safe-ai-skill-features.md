@@ -276,7 +276,7 @@ The shared list contains key material, host tokens, vaults, browser stores and w
 
 Coverage includes direct reads, file searches, directory-search exclusions, recognizable Bash file access, MCP path arguments and known credential-printing commands. Moved stores are recognized using supported environment configuration such as `AWS_SHARED_CREDENTIALS_FILE`, `GH_CONFIG_DIR`, `KUBECONFIG`, `CARGO_HOME`, `DOCKER_CONFIG`, `CLOUDSDK_CONFIG`, `AZURE_CONFIG_DIR` and `XDG_CONFIG_HOME`.
 
-Key stores and password databases are read-denied by name the same way: `.kdbx`, `.ppk`, `.p12`, `.pfx`, `.jks` and `.keystore`. Only the hooks judge them, so Android and iOS signing builds (`gradlew`, `fastlane`, `xcodebuild`, `keytool`) keep reading them.
+Key stores and password databases are read-denied by name the same way: `.kdbx`, `.ppk`, `.p12`, `.pfx`, `.jks` and `.keystore`, also through `openssl pkcs12` when it writes their private keys out (not with `-nokeys` or `-noout`). Only the hooks judge them, so Android and iOS signing builds (`gradlew`, `fastlane`, `xcodebuild`, `keytool`) keep reading them.
 
 Path handling considers the typed and resolved path, symlinks and relevant single-file hard links, whatever the letter case. Text that only names a path, such as a search pattern or a commit message, is not a read. A shell pattern that matches a key file (`git diff -- '*.json'` beside `dev-keypair.json`) is denied, and the deny names the files it matches. Recursive MCP readers are checked against protected roots and immediate linked children. Credential-printing commands for GitHub, Git, cloud CLIs, system keychains and password managers are separately classified.
 
