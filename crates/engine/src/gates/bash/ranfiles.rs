@@ -1,6 +1,12 @@
 //! Code files a line runs without spelling out their text, read and judged as the code they hold
 //! ([`verdict`]):
 //!
+//! - **Scripts.** The file an interpreter runs ([`fetchexec::script_file`]: `python3 x.py`,
+//!   `node x.js`, `npx tsx x.ts`, `ts-node`, `bun x.ts`, `deno run x.ts`, `uv run x.py`), on the
+//!   line, in shell code it hands a shell, or in a command `Anchor.toml` has an `anchor` command
+//!   run. Its text gets the rules of the same code given with `-c` or `-e`
+//!   ([`exfil::decide_bash`]: what it sends of the environment, the folders it uploads, wallet keys
+//!   sent to a service) and the mainnet rule below.
 //! - **Tests.** The files a test runner in an `Anchor.toml` command runs (`scripts.test` for
 //!   `anchor test`, the entry `anchor run <name>` names, the hooks): the files and folders its
 //!   arguments name, or, given none, the code files under the folder's `tests/` and `test/` (and
@@ -26,10 +32,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use super::AnchorCommand;
-use crate::context::shell::{self, base_name, SimpleCommand};
+use crate::context::shell::{self, base_name, SimpleCommand, Word};
 use crate::context::{self, Network};
 use crate::gate::Verdict;
-use crate::gates::{fetchexec, keyfiles, targets};
+use crate::gates::{exfil, fetchexec, keyfiles, targets};
 use crate::policy::tier;
 use crate::policy::Policy;
 use crate::verify::gitobj;
@@ -83,25 +89,53 @@ fn language_of(path: &Path) -> Option<Language> {
     }
 }
 
-/// What the files of the `Anchor.toml` commands a line has its `anchor` commands run say, strictest
-/// first ([`verdict`]); `cwd` is the line's.
-pub(crate) fn verdict(anchor: &[AnchorCommand], cwd: &Path, policy: &Policy) -> Option<Verdict> {
-    if anchor.is_empty() {
+/// What the files of a line say, the strictest verdict: `line`, run in `cwd`, and the shell code it
+/// hands a shell (`scripts`), for the scripts their interpreters run; the commands `Anchor.toml` has
+/// its `anchor` commands run (`anchor`), for those and for the test files of their test runners.
+pub(crate) fn verdict(
+    line: &str,
+    scripts: &[String],
+    anchor: &[AnchorCommand],
+    cwd: &Path,
+    policy: &Policy,
+) -> Option<Verdict> {
+    let typed = std::iter::once(line)
+        .chain(scripts.iter().map(String::as_str))
+        .filter(|text| may_run_a_script(text))
+        .map(|text| (text, cwd, None));
+    let anchored = anchor
+        .iter()
+        .map(|run| (run.text.as_str(), run.dir.as_path(), Some(run)));
+    let texts: Vec<(&str, &Path, Option<&AnchorCommand>)> = typed.chain(anchored).collect();
+    if texts.is_empty() {
         return None;
     }
+    // Values of variables are read from the project's env files, as for a line.
+    let _project = crate::gates::envread::Project::enter(cwd);
     let mut reader = Reader::new(cwd);
     let mut found = Vec::new();
-    for run in anchor {
-        let parsed = shell::parse(&run.text);
+    for (text, dir, run) in texts {
+        let parsed = shell::parse(text);
         for cmd in &parsed.commands {
-            let Some(given) = test_targets(cmd) else {
+            let script = fetchexec::script_file(cmd);
+            let given = run.and(test_targets(cmd));
+            if script.is_none() && given.is_none() {
                 continue;
-            };
-            let Some(dirs) = super::directories(cmd, &parsed, &run.dir) else {
+            }
+            let Some(dirs) = super::directories(cmd, &parsed, dir) else {
                 continue;
             };
             for dir in &dirs.current {
-                for path in reader.tests(&given, dir) {
+                if let Some((what, word, python)) = &script {
+                    let file = named(word, dir).and_then(|path| reader.read(&path));
+                    if let Some(file) = file {
+                        found.push(judge_script(&file, what, *python, run, dir, policy));
+                    }
+                }
+                let (Some(run), Some(given)) = (run, &given) else {
+                    continue;
+                };
+                for path in reader.tests(given, dir) {
                     let Some(file) = reader.read(&path) else {
                         continue;
                     };
@@ -113,10 +147,70 @@ pub(crate) fn verdict(anchor: &[AnchorCommand], cwd: &Path, policy: &Policy) -> 
     crate::gates::shellcmd::strictest(found)
 }
 
+/// Whether a line or a script may run a script file: it names an interpreter
+/// [`fetchexec::script_file`] knows. A cheap check before the parse.
+fn may_run_a_script(text: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "python", "node", "tsx", "ts-node", "esrun", "bun", "deno", "uv",
+    ];
+    let lower = text.to_ascii_lowercase();
+    NAMES.iter().any(|name| lower.contains(name))
+}
+
+/// The path a word names from `dir`, when it spells one out.
+fn named(word: &Word, dir: &Path) -> Option<PathBuf> {
+    if word.dynamic {
+        return None;
+    }
+    context::named_file(&word.text, Some(dir))
+}
+
 /// A file read: its path as the line names it, shown in a reason, and its text.
 struct File {
     shown: String,
     text: String,
+}
+
+/// The verdict on a script `what` runs (Python when `python`, Node otherwise): the rules of its code
+/// given with `-c` or `-e`, and the mainnet rule.
+fn judge_script(
+    file: &File,
+    what: &str,
+    python: bool,
+    run: Option<&AnchorCommand>,
+    dir: &Path,
+    policy: &Policy,
+) -> Option<Verdict> {
+    let tier = policy.tier();
+    let inline = match python {
+        true => format!("python3 -c {}", quoted(&file.text)),
+        false => format!("node -e {}", quoted(&file.text)),
+    };
+    let said = |reason: String| {
+        let by = run.map_or(String::new(), |run| format!("{}. ", run.source));
+        format!(
+            "{by}`{}` (new or changed since the last commit), which `{what}` runs: {reason}",
+            file.shown
+        )
+    };
+    let code = match exfil::decide_bash(&inline, dir, policy, tier) {
+        Some(Verdict::Ask(reason)) => Some(Verdict::Ask(said(reason))),
+        Some(Verdict::Deny(reason)) => Some(Verdict::Deny(said(reason))),
+        _ => None,
+    };
+    let mainnet = mainnet_signer(&file.text).and_then(|(endpoint, call)| {
+        let reason = said(format!(
+            "it signs or sends (`{call}`) on mainnet (`{endpoint}`) and can send real \
+             transactions the firewall cannot inspect — point it at devnet, or approve to proceed."
+        ));
+        fetchexec::mainnet_verdict(reason, policy, tier)
+    });
+    crate::gates::shellcmd::strictest([code, mainnet])
+}
+
+/// `text` as one single-quoted shell word.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// The verdict on a test file an `Anchor.toml` command runs: the mainnet rule.
@@ -902,6 +996,14 @@ mod tests {
         ] {
             assert_eq!(targets_of(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_script_is_given_inline_as_it_is_written() {
+        let code = "import os\nprint('it\\'s', \"$HOME\", `x`, r'\\n')\n# 'done'\n";
+        let parsed = shell::parse(&format!("python3 -c {}", quoted(code)));
+        assert_eq!(parsed.commands.len(), 1);
+        assert_eq!(parsed.commands[0].words[2].text, code);
     }
 
     #[test]

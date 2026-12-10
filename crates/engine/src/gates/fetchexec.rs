@@ -2585,6 +2585,18 @@ fn script_run(cmd: &SimpleCommand) -> Option<(String, &[Word], bool)> {
     Some((format!("{runner} {script}"), words.get(at..)?, node))
 }
 
+/// The script file `cmd` runs ([`script_run`]), for a reader of its text
+/// ([`crate::gates::bash::ran_files_verdict`]): what to call the run, the word that names the file, and
+/// whether Python runs it (Node does otherwise). `None` for `cargo run`, inline code, a module and a
+/// subcommand.
+pub(crate) fn script_file(cmd: &SimpleCommand) -> Option<(String, &Word, bool)> {
+    let (what, words, node) = script_run(cmd)?;
+    if cmd.program() == "cargo" {
+        return None;
+    }
+    Some((what, words.first()?, !node))
+}
+
 /// The name of a variable that the line gives `commands[index]` a mainnet RPC URL or cluster through
 /// ([`names_mainnet_cluster`]): one of the command's prefix assignments (an `env` one too), or one an
 /// `export` before it sets. A script may read any of them.

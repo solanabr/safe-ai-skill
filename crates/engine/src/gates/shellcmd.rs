@@ -156,8 +156,9 @@ pub fn recovered_scripts(command: &str) -> Option<Vec<String>> {
 /// an encoded payload it runs, [`encoded_verdict`]: the verdict the code earns run directly.
 /// More scripts or text than that asks like a command too large to check ([`bash::over_cap`]).
 /// With the Solana rules on, so is each command `Anchor.toml` has the line's `anchor` commands
-/// run ([`bash::anchor_commands`]), in the folder of that file, and the test files those run
-/// are read ([`bash::ran_files_verdict`]).
+/// run ([`bash::anchor_commands`]), in the folder of that file. The script files the line, its
+/// scripts and those commands have an interpreter run are read, and the test files of their test
+/// runners ([`bash::ran_files_verdict`]).
 pub fn recovered_verdict(
     command: &str,
     cwd: &Path,
@@ -184,7 +185,7 @@ pub fn recovered_verdict(
         ]
         .map(|v| v.map(|v| run_by(v, &run.source)))
     });
-    let files = bash::ran_files_verdict(&anchor, cwd, policy);
+    let files = bash::ran_files_verdict(command, &scripts, &anchor, cwd, policy);
     strictest(
         scripts
             .iter()
