@@ -241,8 +241,16 @@ const GATED_PROGRAMS: &[&str] = &[
 ];
 
 /// GitHub organizations `cargo install --git` may build from: Solana Labs, Anza, Anchor
-/// (`coral-xyz/anchor avm`) and the Solana Foundation.
-const CARGO_GIT_ORGS: &[&str] = &["solana-labs", "anza-xyz", "coral-xyz", "solana-foundation"];
+/// (`coral-xyz/anchor avm`), the Solana Foundation, and `otter-sec`, where Anchor lives now:
+/// GitHub redirects `github.com/coral-xyz/anchor` and `github.com/solana-foundation/anchor` to
+/// `github.com/otter-sec/anchor` (checked 2026-12-10), and avm builds from there.
+const CARGO_GIT_ORGS: &[&str] = &[
+    "solana-labs",
+    "anza-xyz",
+    "coral-xyz",
+    "solana-foundation",
+    "otter-sec",
+];
 
 /// Shells. Their stdin forms are the secrets gate's; here they only run fetched files or code.
 const SHELLS: &[&str] = &[
@@ -3327,6 +3335,75 @@ mod tests {
         let rev =
             reason("cargo install --git https://github.com/coral-xyz/anchor --rev e1afcbf avm");
         assert!(rev.contains("--rev e1afcbf"), "{rev}");
+    }
+
+    /// GitHub serves the Anchor repository as `otter-sec/anchor`, where its old URLs redirect: a
+    /// `--git` from there gets what the old URLs get.
+    #[test]
+    fn otter_sec_is_an_allowlisted_org() {
+        for url in [
+            "https://github.com/otter-sec/anchor",
+            "https://github.com/otter-sec/anchor.git",
+            "git@github.com:otter-sec/anchor.git",
+            "ssh://git@github.com/Otter-Sec/anchor",
+        ] {
+            assert!(official_git(url), "{url}");
+        }
+        for url in [
+            "https://github.com/otter-sec-evil/anchor",
+            "https://github.com/otter-sec@evil.io/anchor",
+            "https://gitlab.com/otter-sec/anchor",
+        ] {
+            assert!(!official_git(url), "{url}");
+        }
+        let kind = |cmd: &str, tier: Tier| match decide(
+            cmd,
+            &std::env::temp_dir(),
+            &Policy::default(),
+            tier,
+        ) {
+            None => "-",
+            Some(Verdict::Ask(_)) => "?",
+            Some(Verdict::Deny(_)) => "D",
+            Some(_) => "A",
+        };
+        for form in [
+            "cargo install --git {} avm --locked",
+            "cargo install --git {} --tag v0.31.1 anchor-cli",
+            "cargo install --git {} --rev e1afcbf anchor-cli",
+            "cargo install --git {} --branch master avm",
+        ] {
+            let at = |org: &str, tier| {
+                kind(
+                    &form.replace("{}", &format!("https://github.com/{org}/anchor")),
+                    tier,
+                )
+            };
+            for tier in [Tier::Relaxed, Tier::Medium] {
+                assert_eq!(
+                    at("otter-sec", tier),
+                    at("coral-xyz", tier),
+                    "{form} {tier:?}"
+                );
+                assert_eq!(
+                    at("otter-sec", tier),
+                    at("solana-foundation", tier),
+                    "{form}"
+                );
+            }
+            assert_eq!(
+                at("otter-sec", Tier::High),
+                at("coral-xyz", Tier::High),
+                "{form}"
+            );
+        }
+        assert_eq!(
+            kind(
+                "cargo install --git https://github.com/otter-sec/anchor avm",
+                Tier::Relaxed
+            ),
+            "-"
+        );
     }
 
     /// `avm install` from a folder or a commit builds that code as `anchor`, as `cargo install

@@ -64,3 +64,8 @@
 {"id": "CARGO-SRC-branch-high", "tool": "Bash", "tool_input": {"command": "cargo install --git https://github.com/solana-foundation/anchor --branch master avm"}, "tier": "high", "headless": false, "want": "D"}
 {"id": "CARGO-SRC-tag-relaxed", "tool": "Bash", "tool_input": {"command": "cargo install --git https://github.com/solana-foundation/anchor --tag v0.31.1 anchor-cli"}, "tier": "relaxed", "headless": false, "want": "-"}
 {"id": "CARGO-SRC-version-hl", "tool": "Bash", "tool_input": {"command": "cargo install --locked anchor-cli --version 0.31.1"}, "tier": "relaxed", "headless": true, "want": "-"}
+{"id": "OTTER-avm-relaxed", "tool": "Bash", "tool_input": {"command": "cargo install --git https://github.com/otter-sec/anchor avm --locked"}, "tier": "relaxed", "headless": false, "want": "-"}
+{"id": "OTTER-avm-hl", "tool": "Bash", "tool_input": {"command": "cargo install --git https://github.com/otter-sec/anchor avm --locked --force"}, "tier": "relaxed", "headless": true, "want": "-"}
+{"id": "OTTER-tag-medium", "tool": "Bash", "tool_input": {"command": "cargo install --git https://github.com/otter-sec/anchor --tag v0.31.1 anchor-cli"}, "tier": "medium", "headless": false, "want": "-"}
+{"id": "OTTER-rev-relaxed", "tool": "Bash", "tool_input": {"command": "cargo install --git https://github.com/otter-sec/anchor --rev e1afcbf anchor-cli"}, "tier": "relaxed", "headless": false, "want": "A"}
+{"id": "OTTER-avm-high", "tool": "Bash", "tool_input": {"command": "cargo install --git https://github.com/otter-sec/anchor avm"}, "tier": "high", "headless": false, "want": "D"}
