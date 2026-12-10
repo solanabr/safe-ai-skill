@@ -873,7 +873,9 @@ fn a_shim_name_in_any_path_dir_is_protected_before_it_exists() {
     let w = World::new("adapt-plant");
     let plant = TempDir::new("adapt-plant-bin");
     let no_tools = TempDir::new("adapt-path");
-    let path = format!("{}:{}", plant.path().display(), no_tools.path().display());
+    // `;`-separated on Windows.
+    let path = std::env::join_paths([plant.path(), no_tools.path()]).unwrap();
+    let path = path.into_string().unwrap();
     let run = |gate: &str, tool: &str, input: Value| {
         Invocation::new(&["adapt", "codex", gate])
             .plugin_data(w.data.path())
@@ -898,16 +900,16 @@ fn a_shim_name_in_any_path_dir_is_protected_before_it_exists() {
         assert_eq!(codex_label(&r), "deny", "{header}");
     }
     for command in [
-        format!("cat /tmp/x > {dir}/my-tool"),
-        format!("rm -rf {dir}"),
-        format!("ls {dir}"),
+        format!("cat /tmp/x > {sh_dir}/my-tool"),
+        format!("rm -rf {sh_dir}"),
+        format!("ls {sh_dir}"),
     ] {
         let r = run("gate-bash-secrets", "Bash", json!({ "command": command }));
         assert_eq!(codex_label(&r), "", "{command}: {}", r.stdout);
     }
     // At Off nothing new refuses: no file is there yet, so it is not safe-ai-skill's own.
     if common::TEST_HOOKS {
-        let command = format!("cat /tmp/x > {dir}/safe-ai-skill");
+        let command = format!("cat /tmp/x > {sh_dir}/safe-ai-skill");
         let r = Invocation::new(&["adapt", "codex", "gate-bash-secrets"])
             .plugin_data(w.data.path())
             .home(w.home.path())
