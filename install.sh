@@ -195,10 +195,13 @@ codex_hooks_by_path() {
   [ -f "${hooks_file}" ] || return 0
   grep -q '"safe-ai-skill adapt codex ' "${hooks_file}" || return 0
   hook_program="${install_path}"
+  # A literal ~ for the hook's shell to expand, as in the template.
+  # shellcheck disable=SC2088
   case "${install_path}" in
     "${HOME}"/*) hook_program="~/${install_path#"${HOME}"/}" ;;
   esac
   manual="replace \`safe-ai-skill adapt codex\` in ${hooks_file} with the shim's path, quoted if it needs it, then approve the hooks again with /hooks in Codex."
+  # shellcheck disable=SC2088
   case "${hook_program}" in
     /* | "~/"*) ;;
     *) err "the Codex hooks still run safe-ai-skill by name: ${install_path} is not an absolute path; ${manual}"; return 0 ;;
@@ -230,6 +233,8 @@ codex_redaction_note() {
   grep -q 'adapt codex ' "${hooks_file}" || return 0
   grep -q 'adapt codex redact' "${hooks_file}" && return 0
   hook_program="${install_path}"
+  # A literal ~ for the hook's shell to expand, as in the template.
+  # shellcheck disable=SC2088
   case "${install_path}" in
     "${HOME}"/*) hook_program="~/${install_path#"${HOME}"/}" ;;
   esac
