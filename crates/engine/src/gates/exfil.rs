@@ -19,8 +19,10 @@
 //!   also after base64, hex or percent decoding, at most [`MAX_DECODE_DEPTH`] levels and
 //!   [`MAX_DECODE_BYTES`]) in the URL or body to a host off [`DEV_HOSTS`] denies, and so does a
 //!   seed phrase whose checksum holds (a published test phrase passes) or a Solana keypair, also
-//!   in a header. A base64 or hex blob of [`BLOB_MIN`] characters or more (not a path of words and
-//!   addresses), or one decoding to a byte array, asks. Any other base58 run decoding to 64 bytes denies only under a key name
+//!   in a header. To a developer service, a credential of a format known by its prefix that the
+//!   service does not take as its own ([`OWN_CREDENTIALS`]) denies in the URL, the body or a
+//!   header, and a seed phrase or keypair always does. A base64 or hex blob of [`BLOB_MIN`]
+//!   characters or more (not a path of words and addresses), or one decoding to a byte array, asks. Any other base58 run decoding to 64 bytes denies only under a key name
 //!   (`secretKey`, `keypair` …), passes as a transaction signature, and otherwise asks as a blob.
 //! - **Files.** An MCP tool that uploads, and code that an MCP server runs, gives nothing away of what
 //!   Claude Code keeps of the sessions ([`records`]).
@@ -127,6 +129,44 @@ const DEV_HOSTS: &[&str] = &[
     "helius.xyz",
     "solscan.io",
     "solana.fm",
+];
+
+/// The developer services that take credentials of a format the token catalog knows by its prefix
+/// ([`redact::token_prefixes`]) as their own: the services (each with its subdomains) and those prefixes, as the
+/// catalog spells them. Any other such credential is another service's, and so is every one sent to a developer
+/// service not listed here (the Solana RPC providers' keys have no such prefix). Each prefix ends with a NUL that
+/// [`takes_as_own`] takes off, as in the catalog: stored back to back, they would spell what secret scanners take for
+/// a key.
+const OWN_CREDENTIALS: &[(&[&str], &[&str])] = &[
+    (
+        &["github.com", "githubusercontent.com"],
+        &[
+            "ghp_\0",
+            "gho_\0",
+            "ghs_\0",
+            "ghu_\0",
+            "ghr_\0",
+            "github_pat_\0",
+        ],
+    ),
+    (
+        &["gitlab.com"],
+        &[
+            "glpat-\0",
+            "gldt-\0",
+            "glrt-\0",
+            "glptt-\0",
+            "glft-\0",
+            "glimt-\0",
+            "glagent-\0",
+            "gloas-\0",
+            "glsoat-\0",
+            "glffct-\0",
+            "glcbt-\0",
+        ],
+    ),
+    (&["npmjs.org", "npmjs.com", "yarnpkg.com"], &["npm_\0"]),
+    (&["pypi.org", "pythonhosted.org"], &["pypi-AgE\0"]),
 ];
 
 /// Programs whose positional words are URLs or bare hosts, by argument style.
@@ -574,10 +614,12 @@ fn judge(request: &Request, policy: &Policy, tier: Tier, budget: &mut usize) -> 
         .iter()
         .filter(|d| !is_dev_host(&d.host))
         .collect();
-    if let Some(host) = wallet_key_to_service(request, outside.is_empty()) {
+    let to_service = wallet_key_to_service(request, outside.is_empty())
+        .or_else(|| foreign_credential_to_service(request));
+    if let Some(host) = to_service {
         return Some(Verdict::Deny(format!(
             "This request sends secret-shaped data (a key, token or keypair) to `{host}`; \
-             remove the secret from the URL or body."
+             remove the secret from the URL, the headers or the body."
         )));
     }
     let Some(first) = outside.first() else {
@@ -1476,13 +1518,16 @@ pub(crate) fn host_matches(host: &str, pattern: &str) -> bool {
     }
 }
 
+/// Whether `host` is `base` or one of its subdomains.
+fn is_under(host: &str, base: &str) -> bool {
+    host == base
+        || (host.len() > base.len()
+            && host.ends_with(base)
+            && host.as_bytes()[host.len() - base.len() - 1] == b'.')
+}
+
 pub(crate) fn is_dev_host(host: &str) -> bool {
-    let under = |base: &str| {
-        host == base
-            || (host.len() > base.len()
-                && host.ends_with(base)
-                && host.as_bytes()[host.len() - base.len() - 1] == b'.')
-    };
+    let under = |base: &str| is_under(host, base);
     if envread::is_this_machine(host) || DEV_HOSTS.iter().any(|h| under(h)) {
         return true;
     }
@@ -1565,17 +1610,7 @@ fn holds_keypair_bytes(text: &str) -> bool {
 /// its body or headers when only such services get them (`only_services`). No service takes one, and anyone can
 /// have a subdomain at a Solana RPC provider. This machine is none: nothing sent to it leaves.
 fn wallet_key_to_service(request: &Request, only_services: bool) -> Option<String> {
-    let bounded = |text: &str| {
-        let mut end = text.len().min(MAX_DECODE_BYTES);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        percent_decode(&text[..end])
-    };
-    let mut served = request
-        .dests
-        .iter()
-        .filter(|d| is_dev_host(&d.host) && !envread::is_this_machine(&d.host));
+    let mut served = request.dests.iter().filter(|d| is_service(&d.host));
     let first = served.clone().next()?;
     if let Some(dest) = served.find(|d| {
         let rest = bounded(&d.rest);
@@ -1589,6 +1624,48 @@ fn wallet_key_to_service(request: &Request, only_services: bool) -> Option<Strin
         || holds_wallet_key(&request.headers)
         || holds_key_array(&request.headers);
     (only_services && sent).then(|| first.host.clone())
+}
+
+/// The developer service that `request` sends another service's credential to: a token or key of a format the
+/// catalog knows by its prefix ([`redact::token_prefixes`]) that the service does not take as its own
+/// ([`OWN_CREDENTIALS`]), in its URL, or in the body or a header, which go to each destination. There it is judged as
+/// at any other host. This machine is none.
+fn foreign_credential_to_service(request: &Request) -> Option<String> {
+    let foreign = |host: &str, prefixes: &[&str]| prefixes.iter().any(|p| !takes_as_own(host, p));
+    let served = || request.dests.iter().filter(|d| is_service(&d.host));
+    served().next()?;
+    let mut to = served().filter(|d| foreign(&d.host, &redact::token_prefixes(&bounded(&d.rest))));
+    if let Some(dest) = to.next() {
+        return Some(dest.host.clone());
+    }
+    let mut sent = redact::token_prefixes(&bounded(&request.body));
+    sent.extend(redact::token_prefixes(&bounded(&request.headers)));
+    let dest = served().find(|d| foreign(&d.host, &sent));
+    dest.map(|d| d.host.clone())
+}
+
+/// Whether the developer service `host` takes a credential with the catalog prefix `prefix` as its own.
+fn takes_as_own(host: &str, prefix: &str) -> bool {
+    OWN_CREDENTIALS.iter().any(|(services, prefixes)| {
+        services.iter().any(|service| is_under(host, service))
+            && prefixes
+                .iter()
+                .any(|own| own.strip_suffix('\0') == Some(prefix))
+    })
+}
+
+/// Whether `host` is a developer service other than this machine, where what is sent leaves it.
+fn is_service(host: &str) -> bool {
+    is_dev_host(host) && !envread::is_this_machine(host)
+}
+
+/// `text` up to [`MAX_DECODE_BYTES`], percent escapes decoded.
+fn bounded(text: &str) -> String {
+    let mut end = text.len().min(MAX_DECODE_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    percent_decode(&text[..end])
 }
 
 /// What `text` carries, decoding base64 and hex runs up to [`MAX_DECODE_DEPTH`] levels while
@@ -1942,6 +2019,24 @@ mod tests {
         assert!(is_dev_host("solana-mainnet.g.alchemy.com"));
         assert!(!is_dev_host("eth-mainnet.g.alchemy.com"));
         assert!(!is_dev_host("github.com.evil.io"));
+    }
+
+    #[test]
+    fn each_own_credential_is_one_the_catalog_knows_for_a_developer_service() {
+        for (services, prefixes) in OWN_CREDENTIALS {
+            for service in *services {
+                assert!(DEV_HOSTS.contains(service), "{service}");
+            }
+            for prefix in *prefixes {
+                let known = prefix.strip_suffix('\0');
+                assert!(known.is_some_and(redact::is_token_prefix), "{prefix:?}");
+            }
+        }
+        assert!(takes_as_own("api.github.com", "ghp_"));
+        assert!(takes_as_own("registry.npmjs.org", "npm_"));
+        assert!(!takes_as_own("github.com.evil.io", "ghp_"));
+        assert!(!takes_as_own("mainnet.helius-rpc.com", "ghp_"));
+        assert!(!takes_as_own("gitlab.com", "ghp_"));
     }
 
     #[test]

@@ -1352,6 +1352,19 @@ pub(crate) fn contains_key_material(text: &str) -> bool {
     text.lines().any(has_literal_secret_assignment)
 }
 
+/// The prefix of every API token or key in `text` that has one ([`tokens`]: `ghp_`, `AKIA`, `sk-` …), in order, as
+/// the catalog spells it. A bot token, known by its shape alone, and a key known by where it stands in a URL have
+/// none.
+pub(crate) fn token_prefixes(text: &str) -> Vec<&'static str> {
+    tokens::prefixes(text)
+}
+
+/// Whether the token catalog knows `prefix` ([`token_prefixes`]).
+#[cfg(test)]
+pub(crate) fn is_token_prefix(prefix: &str) -> bool {
+    tokens::is_prefix(prefix)
+}
+
 /// A `KEY=value` line where `KEY` is secret-named and `value` is a non-empty literal.
 fn has_literal_secret_assignment(line: &str) -> bool {
     let line = line.trim();
