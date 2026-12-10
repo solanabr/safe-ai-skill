@@ -53,10 +53,11 @@ sha256, and turns any engine failure into a block. Tracking issues: #23, #26.
    hooks off, a hook without `onFailure` and redaction being off are warnings; for the last it
    prints the group to add.
 
-**When the hook command itself can't start, Codex runs the call.** Exit 127 from the shell
-(no shim at the path the hook names, a path an update removed, a typo in the program name)
-marks the hook failed, and Codex runs the tool call unchecked; the shim never gets the chance
-to deny. The template therefore ends every PreToolUse command with `|| printf …`, which prints
+**When the hook command itself can't start, Codex before 0.173 runs the call.** Exit 127 from
+the shell (no shim at the path the hook names, a path an update removed, a typo in the program
+name) marks the hook failed. Codex 0.164 to 0.172, and any Codex for a hook without
+`"onFailure": "block"`, then run the tool call unchecked; from 0.173 the template's hooks block
+it instead. Either way the shim never gets the chance to deny. The template therefore ends every PreToolUse command with `|| printf …`, which prints
 a deny when the `safe-ai-skill` command fails to run. That fallback is plain shell: it does not
 help if `$SHELL` itself is broken, and it is only in the template's PreToolUse commands. A typo
 after `adapt` (`adapt codx gate-bash`) reaches the shim, which denies every call until the entry
@@ -588,7 +589,8 @@ redirected to a file. A command that writes a file named `safe-ai-skill` by a ba
     server/tool boundary.
 - **MCP servers from config the engine cannot read.** Remote (`.well-known/opencode`),
   account, and managed (`/Library/Application Support/opencode`, MDM) configs reach the engine
-  only through the plugin's `config` hook. Without them, the name is judged as unknown.
+  only through the plugin's `config` hook. Without them, the name is judged as unknown, and a
+  call whose arguments carry a command or a file path is denied ([Unknown tools](#unknown-tools)).
 - **Windows.** Untested.
 - **State.** As under Codex ([State](#state-tiers-grants-and-audit)): the Claude Code plugin's
   data dir when it exists, else the standalone dir. Confirmations need a Claude Code session.

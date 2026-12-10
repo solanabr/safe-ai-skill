@@ -243,7 +243,7 @@ Environment variables are listed in [docs/cli.md](docs/cli.md#environment-variab
 
 ### The Solana rules
 
-The Solana rules are off by default: the on-chain gates (mainnet asks and denies, spend caps, grants, transfers allowed within the caps on devnet), the handling of the `solana`, `spl-token` and `anchor` CLIs, the mainnet Node script check and the Solana carve-outs in the [sandbox block](#settings-manager-firewall). An MCP call that moves value asks either way; with the rules off no grant relaxes it. Any one of these turns them on, and nothing turns them off once one does:
+The Solana rules are off by default: the on-chain gates (mainnet asks and denies, spend caps, grants, transfers allowed within the caps on devnet), the handling of the `solana`, `spl-token` and `anchor` CLIs, the mainnet script check and the Solana carve-outs in the [sandbox block](#the-sandbox-firewall). An MCP call that moves value asks either way; with the rules off no grant relaxes it. Any one of these turns them on, and nothing turns them off once one does:
 
 - `solana: on` in `~/.safe-ai-skill/policy.yaml` (every project; `install.sh --solana` writes it) or in a repository's `.safe-ai-skill/policy.yaml` (a solana-ai-kit install writes it there);
 - `SAFE_AI_SKILL_SOLANA=on` in the environment.
@@ -264,7 +264,7 @@ The kit's `/firewall` skill and this CLI's `safe-ai-skill firewall` are differen
 
 ### Codex CLI and opencode (experimental)
 
-`safe-ai-skill adapt codex <entry>` runs the Bash, file-edit and MCP gates and a session-start report as Codex hooks, turning every `ask` into a `deny` because Codex hooks can't ask. A small plugin in [`adapters/opencode/`](adapters/opencode/) runs the Bash, Read/Grep, file-edit and MCP gates for opencode, without `WebFetch` or output redaction. Grants can only be confirmed in Claude Code. Both have known gaps; run `safe-ai-skill doctor --codex` after setup and every update, because Codex runs the call when a hook command can't start. Setup and limits: [docs/adapters.md](docs/adapters.md).
+`safe-ai-skill adapt codex <entry>` runs the Bash, file-edit and MCP gates, a session-start report and redaction of Bash and MCP results as Codex hooks, turning every `ask` into a `deny` because Codex hooks can't ask. A small plugin in [`adapters/opencode/`](adapters/opencode/) runs the Bash, Read/Grep, file-edit and MCP gates for opencode, without `WebFetch` or output redaction. Grants can only be confirmed in Claude Code. Both have known gaps; run `safe-ai-skill doctor --codex` after setup and every update, because Codex before 0.173 runs the call when a hook command can't start. Setup and limits: [docs/adapters.md](docs/adapters.md).
 
 ## Security model and limitations
 
