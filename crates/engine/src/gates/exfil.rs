@@ -48,6 +48,7 @@ use crate::policy::Policy;
 use crate::{bip39, redact, seedphrase};
 
 mod folders;
+mod netaddr;
 mod sends;
 mod weburl;
 
@@ -474,6 +475,7 @@ pub fn decide_mcp(
             k if is_url_key(k) => {
                 let request = url_request(value, siblings);
                 verdicts.push(judge(&request, policy, tier, &mut budget));
+                verdicts.push(fetched_place(&request.dests, tier));
             }
             "command" | "cmd" => verdicts.push(decide_bash(value, cwd, policy, tier)),
             "code" | "script" | "function" | "text" | "expression" | "js" if browser_js => {
@@ -512,7 +514,7 @@ pub fn decide_mcp(
 
 /// The verdict for a WebFetch of `url` (a GET; `prompt` goes to a model, not the network);
 /// `None` is no opinion. The URL is judged as Claude Code reads it, and as the other gates read
-/// one where that differs ([`both_readings`]).
+/// one where that differs ([`both_readings`]), and so is where it goes ([`fetched_place`]).
 pub fn decide_webfetch(url: &str, prompt: &str, policy: &Policy, tier: Tier) -> Option<Verdict> {
     let _ = prompt;
     let request = Request {
@@ -521,7 +523,36 @@ pub fn decide_webfetch(url: &str, prompt: &str, policy: &Policy, tier: Tier) -> 
         ..Request::default()
     };
     let mut budget = MAX_DECODE_BYTES;
-    judge(&request, policy, tier, &mut budget)
+    let sent = judge(&request, policy, tier, &mut budget);
+    strictest([sent, fetched_place(&request.dests, tier)])
+}
+
+/// The verdict on where a WebFetch or an MCP URL argument goes, by its host ([`netaddr::place`]): from Relaxed up a
+/// cloud metadata endpoint is denied, as a secret sent to an unknown host is, since what it serves includes the
+/// machine's cloud credentials; from Medium an address on a private or link-local network asks. This machine and
+/// any other host have no opinion here.
+fn fetched_place(dests: &[Dest], tier: Tier) -> Option<Verdict> {
+    if tier < Tier::Relaxed {
+        return None;
+    }
+    let placed = || {
+        dests
+            .iter()
+            .filter_map(|d| Some((d, netaddr::place(&d.host)?)))
+    };
+    if let Some((dest, _)) = placed().find(|(_, place)| *place == netaddr::Place::Metadata) {
+        return Some(Verdict::Deny(format!(
+            "safe-ai-skill blocks fetches from `{}`, a cloud metadata endpoint: what it serves includes the \
+             credentials of the machine it runs on.",
+            dest.host
+        )));
+    }
+    let (dest, _) = placed().next().filter(|_| tier >= Tier::Medium)?;
+    Some(Verdict::Ask(format!(
+        "This fetch goes to `{}`, an address on a private or link-local network that this machine can reach; \
+         approve only if the user asked for it.",
+        dest.host
+    )))
 }
 
 /// The destination of the URL `url` as the WHATWG parser reads it ([`weburl`]), as Claude Code's
@@ -1466,8 +1497,8 @@ fn parse_bare(word: &str) -> Option<Dest> {
     })
 }
 
-/// Lowercase; strip a port, brackets, trailing dots; decode percent escapes; fold fullwidth
-/// forms. `None` for an empty or non-host string.
+/// Lowercase; strip a port, brackets, an IPv6 zone, trailing dots; decode percent escapes; fold
+/// fullwidth forms. `None` for an empty or non-host string.
 fn normalize_host(raw: &str) -> Option<String> {
     let decoded = percent_decode(raw);
     let folded: String = decoded
@@ -1480,7 +1511,9 @@ fn normalize_host(raw: &str) -> Option<String> {
         .collect();
     let mut host = folded.trim().to_lowercase();
     if let Some(inner) = host.strip_prefix('[') {
-        host = inner.split(']').next().unwrap_or("").to_string();
+        // An IPv6 address and the interface it is reached through (`fe80::1%eth0`).
+        let address = inner.split(']').next().unwrap_or("");
+        host = address.split('%').next().unwrap_or("").to_string();
     } else if let Some((h, port)) = host.rsplit_once(':') {
         if port.chars().all(|c| c.is_ascii_digit()) && !h.contains(':') {
             host = h.to_string();
