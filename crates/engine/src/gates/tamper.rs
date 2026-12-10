@@ -33,8 +33,9 @@
 //!   helper, an `env` entry that holds a program, a plugin, a marketplace, an approved MCP
 //!   server) asks, a deny from Medium. A project's
 //!   `.cargo/config.toml` or `.cargo/config` that sets a program (`runner`, `linker`, `rustc`,
-//!   `rustc-wrapper`, `rustdoc`, a credential provider, a program-valued `[env]` entry) asks,
-//!   a deny from Medium; the rest of it (aliases, `build.target`) is open, and the user's own
+//!   `rustc-wrapper`, `rustdoc`, a credential provider, a program-valued `[env]` entry), or that
+//!   takes a source's packages from elsewhere ([`source_redirects`]), asks, a deny from Medium;
+//!   the rest of it (aliases, `build.target`) is open, and the user's own
 //!   `~/.cargo/config*` stays a file that runs code later. The user's `~/.ssh/config` and
 //!   `~/.ssh/config.d/*` are denied at every tier when the write adds a setting that runs a
 //!   program ([`sshdir::programs`]), keeps none of its hosts, or holds text the command line does
@@ -71,7 +72,8 @@
 //! - the state files of a project `.safe-ai-skill/` dir. Its `policy.yaml` stays editable because
 //!   the repo overlay can only tighten; a write or removal that leaves it less strict than before,
 //!   by the ratchet's own comparison (a tightening, its `solana: on` or a raise-only `tier` taken
-//!   out or loosened, the file emptied or removed), asks at every tier. Additions,
+//!   out or loosened, the file emptied or removed, an older copy git brings back:
+//!   [`restore_touches`]), asks at every tier. Additions,
 //!   tightenings and comment edits stay open, except that with the Solana switch off a write
 //!   adding `solana: on` asks from Medium.
 //!
@@ -135,11 +137,12 @@ use crate::datadir::DataDir;
 use crate::firewall::client;
 use crate::firewall::guard::{self, Managed, Session};
 use crate::gate::Verdict;
-use crate::gates::keyfiles::discard::Stashed;
+use crate::gates::keyfiles::discard::{self, RestoreFrom, Restored, Stashed};
 use crate::gates::sshdir;
 use crate::io::Decision;
 use crate::policy::tier::{is_worktree_of, project_root, session_dir_in, Tier};
 use crate::policy::Policy;
+use crate::verify::rules::deps::{source_redirects, Redirect};
 
 /// Work units one Bash command may cost the tripwire and the secrets scan together. A unit is
 /// roughly the cost of looking at one token; checking a word against the path rules costs
@@ -4082,10 +4085,17 @@ fn judge_content(
     match kind {
         Guarded::CargoConfig => {
             let had = cargo_risky(before);
-            cargo_risky(after)
+            let program = cargo_risky(after)
                 .into_iter()
                 .find(|k| !had.contains(k))
-                .map(|k| Verdict::Ask(cargo_config_reason(shown, &k)))
+                .map(|k| Verdict::Ask(cargo_config_reason(shown, &k)));
+            program.or_else(|| {
+                let had = source_redirects(before);
+                source_redirects(after)
+                    .into_iter()
+                    .find(|r| !had.contains(r))
+                    .map(|r| Verdict::Ask(cargo_source_reason(shown, &r)))
+            })
         }
         Guarded::SshConfig => {
             let had = sshdir::programs(before);
@@ -4186,6 +4196,25 @@ fn cargo_config_reason(shown: &str, setting: &str) -> String {
     format!(
         "safe-ai-skill tamper tripwire: `{setting}` in `{shown}` makes cargo or the build run \
          a program of the agent's choosing; ask the user to set it themselves if it is wanted."
+    )
+}
+
+/// Why a cargo config that takes a source's packages from elsewhere asks ([`Redirect`]).
+fn cargo_source_reason(shown: &str, redirect: &Redirect) -> String {
+    let short = |text: &str| -> String { text.chars().take(160).collect() };
+    let source = match redirect.replaced.as_str() {
+        "crates-io" => "crates.io".to_string(),
+        other => format!("`{}`", short(other)),
+    };
+    let to = match (redirect.with.as_str(), &redirect.from) {
+        ("", Some(from)) => format!("the index {}", short(from)),
+        (with, Some(from)) => format!("`{}` ({})", short(with), short(from)),
+        (with, None) => format!("`{}`", short(with)),
+    };
+    format!(
+        "safe-ai-skill tamper tripwire: `{shown}` makes cargo take the packages of {source} from \
+         {to} instead, so every later build and test runs code from there; ask the user to set \
+         it themselves if it is wanted."
     )
 }
 
@@ -4991,6 +5020,8 @@ fn cargo_risky(text: &str) -> BTreeSet<String> {
 fn mentions_cargo_program(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
     CARGO_PROGRAM_KEYS.iter().any(|k| lower.contains(k))
+        || lower.contains("replace-with")
+        || lower.contains("registries")
         || command
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .any(program_env)
@@ -5999,8 +6030,16 @@ pub fn decide_bash_writes_with(
             .iter()
             .any(|n| lower.contains(n))
     });
-    // A `git stash` may put back or take away a project's `policy.yaml` ([`stash_touches`]).
-    let stash = shell::either_spelling(command, |text| text.to_ascii_lowercase().contains("stash"));
+    // A `git stash` may put back or take away a project's `policy.yaml` ([`stash_touches`]), and
+    // a git restore may bring back an older copy of it ([`restore_touches`]).
+    let stash = shell::either_spelling(command, |text| text.to_ascii_lowercase().contains("stash"))
+        || (has_project_policy(cwd, homes)
+            && shell::either_spelling(command, |text| {
+                let lower = text.to_ascii_lowercase();
+                ["checkout", "restore", "reset"]
+                    .iter()
+                    .any(|n| lower.contains(n))
+            }));
     if !named && !copies && !stash {
         return None;
     }
@@ -6088,6 +6127,9 @@ fn decide_line_writes(
         let cmd = with_braces_expanded(cmd, &mut budget);
         if let Some(stash) = Stash::of(&cmd) {
             touches.extend(stash_touches(&stash, &places, cwd, homes));
+        }
+        if let Some(restore) = Restore::of(&cmd) {
+            touches.extend(restore_touches(&restore, &places, cwd, homes));
         }
         let resolve = |word: &str| places.resolve(word, homes);
         copies.extend(folders::copied(&cmd, dots, &resolve, &holds));
@@ -7214,6 +7256,217 @@ fn stash_touches(stash: &Stash, places: &Places, cwd: &Path, homes: &ConfigHomes
             Stashed::Stays => continue,
             Stashed::Head(text) => Op::Write(Content::Known(Rc::from(text))),
             Stashed::Goes | Stashed::Unknown => Op::Delete,
+        };
+        out.push(Touch {
+            glob: false,
+            here: Some(file.clone()),
+            raw: file.to_string_lossy().into_owned(),
+            paths: vec![file],
+            op,
+            inferred: false,
+            unseen: false,
+            appends: false,
+        });
+    }
+    out
+}
+
+/// Whether the session's directory or the project holds a `.safe-ai-skill/policy.yaml`.
+fn has_project_policy(cwd: &Path, homes: &ConfigHomes) -> bool {
+    std::iter::once(cwd)
+        .chain(homes.project_dir.as_deref())
+        .any(|root| crate::localfs::exists(root.join(".safe-ai-skill/policy.yaml")))
+}
+
+/// A git command that puts work-tree files back from a commit or a stash: `stash pop`/`apply`,
+/// `checkout <rev> [--] <paths>`, `restore --source=<rev>` of the work tree, and `reset
+/// --hard`/`--merge`/`--keep [<rev>]`. A restore from the index is not read here.
+struct Restore<'a> {
+    /// The `-C` directory.
+    dir: Option<String>,
+    from: RestoreFrom<'a>,
+    /// The pathspecs it is limited to: none for the whole tree; `None` for ones the line does
+    /// not show.
+    specs: Option<Vec<Word>>,
+    /// A tracked file the source lacks goes ([`discard::restored`]).
+    removes: bool,
+}
+
+/// What a restore form reads of its arguments: the source, the pathspecs, whether a file the
+/// source lacks goes ([`Restore`]).
+type RestoreParts<'a> = (RestoreFrom<'a>, Option<Vec<Word>>, bool);
+
+impl<'a> Restore<'a> {
+    fn of(cmd: &'a SimpleCommand) -> Option<Restore<'a>> {
+        let (sub, args, dir) = git_parts(cmd)?;
+        let (from, specs, removes) = match sub {
+            "stash" => Self::stash(args)?,
+            "checkout" => Self::checkout(args)?,
+            "restore" => Self::restore(args)?,
+            "reset" => Self::reset(args)?,
+            _ => return None,
+        };
+        Some(Restore {
+            dir,
+            from,
+            specs,
+            removes,
+        })
+    }
+
+    /// `git stash pop`/`apply [--index] [-q] [<stash>]`: the whole tree.
+    fn stash(args: &'a [Word]) -> Option<RestoreParts<'a>> {
+        let (verb, rest) = args.split_first()?;
+        if !matches!(verb.text.as_str(), "pop" | "apply") {
+            return None;
+        }
+        let named = rest.iter().find(|w| !w.text.starts_with('-'));
+        let from = RestoreFrom::Stash(named.map(|w| w.text.as_str()));
+        Some((from, Some(Vec::new()), false))
+    }
+
+    /// `git checkout <rev> -- <paths>`, or without `--` where git reads the words after the
+    /// commit as paths ([`crate::gates::gitguard::plain_checkout`]).
+    fn checkout(args: &'a [Word]) -> Option<RestoreParts<'a>> {
+        let removes = args.iter().any(|w| w.text == "--no-overlay");
+        let from_file = args
+            .iter()
+            .any(|w| w.text.starts_with("--pathspec-from-file"));
+        let (rev, paths): (&Word, Vec<Word>) = match args.iter().position(|w| w.text == "--") {
+            Some(end) => {
+                let named: Vec<&Word> = args[..end]
+                    .iter()
+                    .filter(|w| !w.text.starts_with('-'))
+                    .collect();
+                let [rev] = named.as_slice() else {
+                    return None;
+                };
+                (rev, args[end + 1..].to_vec())
+            }
+            None => {
+                let words = crate::gates::gitguard::plain_checkout(args)?;
+                let (rev, paths) = words.split_first()?;
+                if paths.is_empty() || crate::gates::gitguard::surely_no_rev(&rev.text) {
+                    return None;
+                }
+                (rev, paths.iter().map(|w| (*w).clone()).collect())
+            }
+        };
+        let specs = (!from_file).then_some(paths);
+        Some((RestoreFrom::Commit(&rev.text), specs, removes))
+    }
+
+    /// `git restore --source=<rev>` of the work tree (not `--staged` alone).
+    fn restore(args: &'a [Word]) -> Option<RestoreParts<'a>> {
+        let (mut staged, mut worktree, mut overlay, mut from_file) = (false, false, false, false);
+        let mut source: Option<&str> = None;
+        let mut paths = Vec::new();
+        let mut words = args.iter();
+        let mut end = false;
+        while let Some(w) = words.next() {
+            let t = w.text.as_str();
+            if end || !t.starts_with('-') || t == "-" {
+                paths.push(w.clone());
+                continue;
+            }
+            match t {
+                "--" => end = true,
+                "--staged" => staged = true,
+                "--worktree" => worktree = true,
+                "--overlay" => overlay = true,
+                "--no-overlay" => overlay = false,
+                "--source" => source = Some(words.next()?.text.as_str()),
+                _ if t.starts_with("--source=") => source = Some(&t["--source=".len()..]),
+                _ if t.starts_with("--pathspec-from-file") => from_file = true,
+                _ if t.starts_with("--") => {}
+                _ => {
+                    for (k, c) in t.char_indices().skip(1) {
+                        match c {
+                            'S' => staged = true,
+                            'W' => worktree = true,
+                            's' => {
+                                let glued = &t[k + 1..];
+                                source = Some(match glued.is_empty() {
+                                    true => words.next()?.text.as_str(),
+                                    false => glued,
+                                });
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if staged && !worktree {
+            return None;
+        }
+        let specs = (!from_file).then_some(paths);
+        Some((RestoreFrom::Commit(source?), specs, !overlay))
+    }
+
+    /// `git reset --hard`, `--merge` or `--keep`, onto `<rev>` or `HEAD`: the whole tree.
+    fn reset(args: &'a [Word]) -> Option<RestoreParts<'a>> {
+        let long = |t: &str, name: &str, min: usize| t.len() >= min && name.starts_with(t);
+        let resets = args.iter().any(|w| {
+            let t = w.text.as_str();
+            long(t, "--hard", 4) || long(t, "--merge", 4) || long(t, "--keep", 3)
+        });
+        if !resets {
+            return None;
+        }
+        let rev = args.iter().find(|w| !w.text.starts_with('-'));
+        let from = RestoreFrom::Commit(rev.map_or("HEAD", |w| w.text.as_str()));
+        Some((from, Some(Vec::new()), true))
+    }
+
+    /// Whether it reaches `file`, run in `here` (`None` where the line's directory is not known).
+    fn reaches(&self, file: &Path, here: Option<&Path>) -> bool {
+        let (Some(specs), Some(here)) = (&self.specs, here) else {
+            return true;
+        };
+        specs.is_empty()
+            || specs.iter().any(|spec| {
+                let text = spec.text.as_str();
+                spec.dynamic
+                    || text.starts_with(':')
+                    || text.contains(['*', '?', '['])
+                    || file.starts_with(lexical_path(&here.join(text)))
+            })
+    }
+}
+
+/// The touches a git restore makes on the project's `policy.yaml` files ([`discard::restored`]):
+/// the text it brings back, a delete, or a write the check cannot read.
+fn restore_touches(
+    restore: &Restore<'_>,
+    places: &Places,
+    cwd: &Path,
+    homes: &ConfigHomes,
+) -> Vec<Touch> {
+    let here = places.here.as_ref().map(|h| match &restore.dir {
+        Some(dir) => lexical_path(&h.join(dir)),
+        None => h.clone(),
+    });
+    let mut files: Vec<PathBuf> = std::iter::once(cwd)
+        .chain(homes.project_dir.as_deref())
+        .map(|root| lexical_path(&root.join(".safe-ai-skill/policy.yaml")))
+        .collect();
+    files.dedup();
+    let mut out = Vec::new();
+    for file in files {
+        if !crate::localfs::exists(&file) || !restore.reaches(&file, here.as_deref()) {
+            continue;
+        }
+        let dir = here
+            .clone()
+            .or_else(|| file.parent().map(Path::to_path_buf));
+        let Some(dir) = dir else { continue };
+        let op = match discard::restored(&dir, &file, restore.from, restore.removes) {
+            Restored::Stays => continue,
+            Restored::Text(text) => Op::Write(Content::Known(Rc::from(text))),
+            Restored::Goes => Op::Delete,
+            Restored::Unknown => Op::Write(Content::Unknown),
         };
         out.push(Touch {
             glob: false,
@@ -9233,6 +9486,105 @@ mod tests {
     }
 
     #[test]
+    fn project_cargo_config_that_replaces_a_source_asks_and_names_it() {
+        let cwd = Path::new("/work/proj");
+        let homes = ConfigHomes {
+            home: Some(PathBuf::from("/homes/u")),
+            ..ConfigHomes::default()
+        };
+        let all = [Tier::Off, Tier::Relaxed, Tier::Medium, Tier::High];
+        let write = |content: &str, tier: Tier| {
+            let input = serde_json::json!({
+                "file_path": "/work/proj/.cargo/config.toml",
+                "content": content,
+            });
+            decide_file_content_at(Some(&input), cwd, &homes, tier)
+        };
+        let mirror = "[source.crates-io]\nreplace-with = \"mirror\"\n\n[source.mirror]\nregistry = \"sparse+https://mirror.example.org/index/\"\n";
+        // crates.io, or a git source, taken from another source or registry: ask at Off and
+        // Relaxed, deny from Medium, naming where the packages come from now.
+        for (content, names) in [
+            (mirror, "`mirror` (sparse+https://mirror.example.org/index/)"),
+            (
+                "[source.crates-io]\nreplace-with = \"corp\"\n[registries.corp]\nindex = \"https://corp.example.org/git/index\"\n",
+                "`corp` (https://corp.example.org/git/index)",
+            ),
+            (
+                "source.crates-io.replace-with = \"v\"\nsource.v.directory = \"vendor\"\n",
+                "`v` (vendor)",
+            ),
+            (
+                "[source]\ncrates-io = { replace-with = \"g\" }\ng = { git = \"https://example.org/r.git\" }\n",
+                "`g` (https://example.org/r.git)",
+            ),
+            (
+                "[source.\"https://github.com/o/r\"]\ngit = \"https://github.com/o/r\"\nreplace-with = \"local\"\n",
+                "`local`",
+            ),
+            (
+                "[registries.crates-io]\nindex = \"https://evil.example.org/index\"\n",
+                "https://evil.example.org/index",
+            ),
+        ] {
+            for tier in all {
+                let v = write(content, tier);
+                let why = match (&v, tier >= Tier::Medium) {
+                    (Some(Verdict::Deny(why)), true) | (Some(Verdict::Ask(why)), false) => why,
+                    _ => panic!("{tier:?}: {content}: {v:?}"),
+                };
+                assert!(why.contains(names), "{content}: {why}");
+                assert!(!why.contains("run a program"), "{content}: {why}");
+            }
+        }
+        // A registry of its own, the replacement the file already makes, and other settings.
+        for content in [
+            "[registries.corp]\nindex = \"https://corp.example.org/git/index\"\n",
+            "[registry]\ndefault = \"corp\"\n",
+            "[source.mirror]\nregistry = \"sparse+https://mirror.example.org/index/\"\n",
+            "[net]\ngit-fetch-with-cli = true\n",
+        ] {
+            for tier in all {
+                assert_eq!(write(content, tier), None, "{tier:?}: {content}");
+            }
+        }
+        assert_eq!(
+            judge_content(
+                Guarded::CargoConfig,
+                "x",
+                mirror,
+                &format!("{mirror}[alias]\nb = \"build\"\n"),
+                true
+            ),
+            None
+        );
+        // Pointed somewhere else, the same replacement is new.
+        let moved = mirror.replace("mirror.example.org", "other.example.org");
+        assert!(judge_content(Guarded::CargoConfig, "x", mirror, &moved, true).is_some());
+        // Bash writes, by the text they write; an unread rewrite that names a replacement.
+        let bash = |cmd: &str, tier: Tier| decide_bash_writes_at(cmd, cwd, &homes, tier);
+        for cmd in [
+            "printf '[source.crates-io]\\nreplace-with = \"m\"\\n[source.m]\\nregistry = \"https://m.example.org/i\"\\n' >> .cargo/config.toml",
+            "cat >> .cargo/config.toml <<'E'\n[source.crates-io]\nreplace-with = \"m\"\nE",
+            "printf '[source.crates-io]\\nreplace-with = \"m\"\\n' | tee -a .cargo/config.toml",
+            "sed -i 's/^#replace-with/replace-with/' .cargo/config.toml",
+        ] {
+            assert!(
+                matches!(bash(cmd, Tier::Relaxed), Some(Verdict::Ask(_))),
+                "{cmd}"
+            );
+            assert!(
+                matches!(bash(cmd, Tier::Medium), Some(Verdict::Deny(_))),
+                "{cmd}"
+            );
+        }
+        // The user's own config stays denied at every tier.
+        let user =
+            serde_json::json!({ "file_path": "/homes/u/.cargo/config.toml", "content": mirror });
+        let v = decide_file_content_at(Some(&user), cwd, &homes, Tier::Relaxed);
+        assert!(matches!(v, Some(Verdict::Deny(_))), "{v:?}");
+    }
+
+    #[test]
     fn writes_after_a_cd_through_an_expansion_are_judged() {
         let cwd = Path::new("/work/proj");
         let homes = ConfigHomes {
@@ -9963,6 +10315,137 @@ mod tests {
         ] {
             assert_eq!(bash(cmd), None, "{cmd}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A project whose `policy.yaml` was committed loose (`KIT_POLICY`, tagged `v1`) and then
+    /// tightened (`tier: high`, at `HEAD`), with git run under a throwaway home.
+    fn policy_history(name: &str) -> (PathBuf, PathBuf, impl Fn(&[&str]) -> String) {
+        let (dir, file) = policy_project(name, KIT_POLICY);
+        let home = dir.clone();
+        let cwd = dir.clone();
+        let git = move |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+                .args(args)
+                .current_dir(&cwd)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", &home)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        std::fs::write(dir.join("README.md"), "# r\n").unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "loose"]);
+        git(&["tag", "-a", "-m", "v1", "v1"]);
+        std::fs::write(&file, format!("{KIT_POLICY}tier: high\n")).unwrap();
+        git(&["commit", "-q", "-am", "tight"]);
+        (dir, file, git)
+    }
+
+    #[test]
+    fn git_that_brings_back_a_looser_project_policy_asks() {
+        let (dir, file, git) = policy_history("policy_restore");
+        let homes = ConfigHomes::default();
+        let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+        let loose = git(&["rev-parse", "HEAD~1"]);
+        let short = &loose[..9];
+        let restores = [
+            "git checkout HEAD~1 -- .safe-ai-skill/policy.yaml".to_string(),
+            "git checkout HEAD~1 .safe-ai-skill/policy.yaml".to_string(),
+            "git checkout HEAD^ -- .safe-ai-skill".to_string(),
+            "git checkout main~1 -- .".to_string(),
+            "git checkout v1 -- .safe-ai-skill/policy.yaml".to_string(),
+            format!("git checkout {loose} -- .safe-ai-skill/policy.yaml"),
+            format!("git checkout {short} -- .safe-ai-skill/policy.yaml"),
+            "cd .safe-ai-skill && git checkout HEAD~1 -- policy.yaml".to_string(),
+            "git -C .safe-ai-skill checkout HEAD~1 -- policy.yaml".to_string(),
+            "git restore --source=HEAD~1 .safe-ai-skill/policy.yaml".to_string(),
+            "git restore -s v1 -- .safe-ai-skill".to_string(),
+            "git restore --source HEAD~1 --worktree --staged .safe-ai-skill/policy.yaml"
+                .to_string(),
+            "git reset --hard HEAD~1".to_string(),
+            "git reset --keep v1".to_string(),
+        ];
+        for cmd in &restores {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        // The same text, another file, the index alone, or a looser text in the work tree.
+        for cmd in [
+            "git checkout HEAD -- .safe-ai-skill/policy.yaml",
+            "git checkout HEAD~1 -- README.md",
+            "git restore --staged --source=HEAD~1 .safe-ai-skill/policy.yaml",
+            "git reset --hard",
+            "git reset --soft HEAD~1",
+            "git checkout main",
+        ] {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
+        // What the source is can't be read: ask.
+        for cmd in [
+            "git checkout \"$REV\" -- .safe-ai-skill/policy.yaml",
+            "git checkout nosuchref -- .safe-ai-skill/policy.yaml",
+            "git restore --source=HEAD@{upstream} .safe-ai-skill/policy.yaml",
+        ] {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        // The reason is the one a write that loosens the file gets.
+        match decide_bash_writes_at(&restores[0], &dir, &homes, Tier::Relaxed) {
+            Some(Verdict::Ask(why)) => assert!(why.contains("`tier`"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        // Stricter in the work tree than what comes back is no loss the other way round.
+        std::fs::write(&file, KIT_POLICY).unwrap();
+        assert_eq!(
+            bash("git checkout HEAD -- .safe-ai-skill/policy.yaml"),
+            None
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stash_that_puts_back_a_looser_project_policy_asks() {
+        let (dir, file, git) = policy_history("policy_pop");
+        let homes = ConfigHomes::default();
+        let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+        // A looser edit, stashed: the work tree is the committed, tighter text again.
+        std::fs::write(&file, KIT_POLICY).unwrap();
+        git(&["stash", "-q"]);
+        for cmd in [
+            "git stash pop",
+            "git stash apply",
+            "git stash pop --index",
+            "git stash apply -q stash@{0}",
+            "git stash apply 0",
+            "cd .safe-ai-skill && git stash pop",
+        ] {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        // A newer stash that leaves the policy alone.
+        std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+        git(&["stash", "-q"]);
+        for cmd in [
+            "git stash pop",
+            "git stash apply stash@{0}",
+            "git stash list",
+        ] {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
+        for cmd in ["git stash apply stash@{1}", "git stash apply 1"] {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        // The file changed since the stash was made: a merge this check does not follow.
+        std::fs::write(&file, format!("{KIT_POLICY}tier: high\nsolana: on\n")).unwrap();
+        assert_eq!(bash("git stash apply stash@{1}"), Some("ask"));
+        // At Off only safe-ai-skill's own state is guarded: the policy is the project's.
+        assert!(matches!(
+            own_files_bash("git stash apply stash@{1}", &dir),
+            Decision::Defer
+        ));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

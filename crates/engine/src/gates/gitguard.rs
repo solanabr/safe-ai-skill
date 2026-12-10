@@ -11,7 +11,7 @@
 //! | E8 | `reflog expire/delete/drop`, `prune`, `push --mirror` | deny | deny | deny |
 //! | E8 | `gc --prune*` | ask | deny | deny |
 //! | E8 | a discard over the whole tree: `clean` (not `-n`/`--dry-run`, `-X` or one limited to build-output dirs; `-X` when it removes an env file or key, [`loses_keys`]), `restore` or `checkout --` of `.` or of a path not below the root, `checkout -f`, `switch -f`/`--discard-changes`, `reset --ha*`/`--merge`/`--keep` | ask; on a line the agent typed, no opinion when it loses nothing ([`losing_nothing`]); in CI no opinion | deny | deny |
-//! | E8 | `restore <paths>`, `checkout [<rev>] -- <paths>`, every path below the root | – | deny | deny |
+//! | E8 | `restore <paths>`, `checkout [<rev>] -- <paths>`, every path below the root; without `--` too, where git reads the words as paths ([`plain_paths`], [`checkouts_of_paths`]) | – | deny | deny |
 //! | E10 | `git --config-env`, `git --exec-path=<dir>`, `GIT_CONFIG_COUNT/KEY_n/VALUE_n`, `GIT_CONFIG_PARAMETERS`, `GIT_EXEC_PATH` | deny | deny | deny |
 //! | E11 | `GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_PROXY_COMMAND`, `GIT_EXTERNAL_DIFF`, `GIT_ASKPASS` | – | – | ask |
 //! | E12 | `--receive-pack`/`--exec` on push, `--upload-pack` on pull/fetch/clone/ls-remote (+ `clone -u`, `archive --exec`) | deny | deny | deny |
@@ -41,7 +41,7 @@ use crate::context::shell::{self, base_name, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
 use crate::gates::keyfiles::clean::{loses_keys, Clean};
-use crate::gates::keyfiles::discard::losing_nothing;
+use crate::gates::keyfiles::discard::{checkouts_of_paths, losing_nothing};
 use crate::gates::shellcmd;
 use crate::headless::{self, Unattended};
 use crate::policy::tier::{Tier, TierContext};
@@ -99,6 +99,14 @@ fn decide_in(
     let mut out = Vec::new();
     if let Some(what) = loses_keys(command, cwd) {
         discard(Reach::Tree, &what, effective(tier), &mut out);
+    }
+    // `git checkout <word>` where the word names a file and no branch: below Medium a discard of
+    // named paths has no opinion, so the repository is only read from Medium up.
+    let checkout = || shell::either_spelling(command, |t| t.contains("checkout"));
+    if tier >= Tier::Medium && checkout() {
+        for _ in checkouts_of_paths(command, cwd) {
+            discard(Reach::Paths, CHECKOUT_DISCARDS, tier, &mut out);
+        }
     }
     scan(command, effective(tier), 0, Mode::All, &mut out);
     if line && tier < Tier::Medium && !policy.runtime.ci {
@@ -407,6 +415,10 @@ fn judge(
             }
             if let Some((runs, why)) = config_risk(&walk) {
                 out.push(match runs {
+                    Runs::Program if sets_husky_hooks(&walk) => deny_every_tier(
+                        &why,
+                        "to set up husky, the user runs `npx husky` once themselves",
+                    ),
                     Runs::Program => {
                         deny_every_tier(&why, "ask the user to set the key themselves")
                     }
@@ -919,6 +931,10 @@ fn options(words: &[Word]) -> impl Iterator<Item = &str> {
         .filter(|t| t.starts_with('-'))
 }
 
+/// What a `git checkout` over paths does.
+const CHECKOUT_DISCARDS: &str =
+    "runs git checkout over a path or with --force, discarding uncommitted changes";
+
 /// Where a discard of uncommitted work reaches (E8).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reach {
@@ -1014,17 +1030,104 @@ fn restore_reach(rest: &[Word]) -> Reach {
 }
 
 /// How far a discarding `git checkout` reaches: the tree with `-f`/`--force`, a `.` pathspec,
-/// `--pathspec-from-file` or a path after `--` that is not below the root; named paths
-/// otherwise.
+/// `--pathspec-from-file` or a path (after `--`, or one git reads as a path without it,
+/// [`plain_paths`]) that is not below the root; named paths otherwise.
 fn checkout_reach(rest: &[Word]) -> Reach {
     let forced = options(rest).any(|t| abbrev(t, "--force", 5) || cluster_has(t, 'f', "bB"));
     let from_file = options(rest).any(|t| t.starts_with("--pathspec-fr"));
     let dot = texts(rest).any(|t| t == ".");
     let mut paths = rest.iter().skip_while(|w| w.text != "--").skip(1);
-    if forced || from_file || dot || !paths.all(below_root) {
+    let plain = plain_paths(rest).is_some_and(|p| !p.into_iter().all(below_root));
+    if forced || from_file || dot || plain || !paths.all(below_root) {
         Reach::Tree
     } else {
         Reach::Paths
+    }
+}
+
+/// The non-option words of a `git checkout` without `--`, as git's option parser leaves them,
+/// when it may take paths: `None` with `--`, `--pathspec-from-file`, an option this reader does
+/// not know (an abbreviation included), or one that makes or moves a branch (`-b`, `-B`,
+/// `--orphan`, `--detach`, `-t`/`--track`, `--no-track`, `-l`), with which git takes no path.
+pub(crate) fn plain_checkout(rest: &[Word]) -> Option<Vec<&Word>> {
+    const FLAGS: &[&str] = &[
+        "--quiet",
+        "--progress",
+        "--no-progress",
+        "--force",
+        "--merge",
+        "--ours",
+        "--theirs",
+        "--patch",
+        "--overlay",
+        "--no-overlay",
+        "--ignore-skip-worktree-bits",
+        "--recurse-submodules",
+        "--no-recurse-submodules",
+        "--ignore-other-worktrees",
+        "--overwrite-ignore",
+        "--no-overwrite-ignore",
+        "--guess",
+        "--no-guess",
+    ];
+    let mut words = rest.iter();
+    let mut positional = Vec::new();
+    while let Some(w) = words.next() {
+        let t = w.text.as_str();
+        if !t.starts_with('-') || t == "-" {
+            positional.push(w);
+        } else if t == "--" {
+            return None;
+        } else if let Some(long) = t.strip_prefix("--") {
+            let name = long.split_once('=').map_or(long, |(n, _)| n);
+            match name {
+                "conflict" if !long.contains('=') => {
+                    words.next()?;
+                }
+                "conflict" | "recurse-submodules" => {}
+                _ if FLAGS.contains(&t) => {}
+                _ => return None,
+            }
+        } else if !t[1..].chars().all(|c| "qfmp23".contains(c)) {
+            return None;
+        }
+    }
+    Some(positional)
+}
+
+/// Whether `t` is surely no commit, branch or tag to git: it has none of the syntax of a
+/// revision (`:`, `^`, `~`, `@{`, `...`, `@` or `-` alone) and is no valid ref name (a part that
+/// starts with `.` or ends with `.lock`, an empty part, a leading or trailing `/`, a trailing
+/// `.`, `..`, a glob character, a backslash, a blank or another control character).
+pub(crate) fn surely_no_rev(t: &str) -> bool {
+    let revision = t.contains([':', '^', '~']) || t.contains("@{") || t.contains("...");
+    if revision || t.is_empty() || t == "@" || t == "-" {
+        return false;
+    }
+    let bad_part = t
+        .split('/')
+        .any(|p| p.is_empty() || p.starts_with('.') || p.ends_with(".lock"));
+    bad_part
+        || t.ends_with('.')
+        || t.contains("..")
+        || t.contains(['*', '?', '[', '\\', ' '])
+        || t.chars().any(char::is_control)
+}
+
+/// The paths of a `git checkout` without `--` that git reads as paths whatever the repository
+/// holds ([`plain_checkout`]): with two words or more, every one after the first, and the first
+/// too when it is surely no revision ([`surely_no_rev`]); with one, that word when it is surely
+/// no revision. (Where the first of several is both a revision and a file, git refuses.) A
+/// single word that may name a branch is judged against the repository
+/// ([`crate::gates::keyfiles::discard::checkouts_of_paths`]).
+fn plain_paths(rest: &[Word]) -> Option<Vec<&Word>> {
+    let words = plain_checkout(rest)?;
+    let (first, more) = words.split_first()?;
+    let path = !first.dynamic && !first.splits && surely_no_rev(&first.text);
+    match (more.is_empty(), path) {
+        (true, false) => None,
+        (_, true) => Some(words),
+        (false, false) => Some(more.to_vec()),
     }
 }
 
@@ -1075,10 +1178,12 @@ fn cluster_has(t: &str, flag: char, valued: &str) -> bool {
 }
 
 /// `git checkout` forms that overwrite the working tree: a `--` path separator anywhere, a
-/// `.` pathspec, or `-f` / `--force`. `git checkout <branch>` and `-b <name>` do not.
+/// `.` pathspec, `-f` / `--force`, or paths git reads as paths without `--` ([`plain_paths`]).
+/// `git checkout <branch>` and `-b <name>` do not.
 fn checkout_discards(rest: &[Word]) -> bool {
     texts(rest).any(|t| t == "--" || t == ".")
         || options(rest).any(|t| abbrev(t, "--force", 5) || cluster_has(t, 'f', "bB"))
+        || plain_paths(rest).is_some()
 }
 
 /// `git switch -f` / `--force` / `--discard-changes`.
@@ -1122,12 +1227,9 @@ fn git_findings(walk: &GitWalk<'_>, tier: Tier, out: &mut Vec<Finding>) {
             tier,
             out,
         ),
-        "checkout" if checkout_discards(rest) => discard(
-            checkout_reach(rest),
-            "runs git checkout over a path or with --force, discarding uncommitted changes",
-            tier,
-            out,
-        ),
+        "checkout" if checkout_discards(rest) => {
+            discard(checkout_reach(rest), CHECKOUT_DISCARDS, tier, out)
+        }
         "switch" if forced_switch(rest) => discard(
             Reach::Tree,
             "runs git switch --force or --discard-changes, discarding uncommitted changes",
@@ -1667,6 +1769,20 @@ fn names_no_program(key: &str, value: &str) -> bool {
             value.to_ascii_lowercase().as_str(),
             "true" | "yes" | "on" | "1" | "false" | "no" | "off" | "0" | ""
         )
+}
+
+/// Whether `walk` is a `git config` write of `core.hooksPath` to husky's folder (`.husky`, or a
+/// folder in it such as `.husky/_`), husky's own setup.
+fn sets_husky_hooks(walk: &GitWalk<'_>) -> bool {
+    let husky = |value: &str| {
+        let path = value.trim_start_matches("./").trim_end_matches('/');
+        path == ".husky" || path.starts_with(".husky/")
+    };
+    let words: Vec<&str> = texts(walk.rest).filter(|t| !t.starts_with('-')).collect();
+    walk.sub == Some("config")
+        && words
+            .windows(2)
+            .any(|pair| pair[0].eq_ignore_ascii_case("core.hookspath") && husky(pair[1]))
 }
 
 /// Whether a one-shot `git -c key=value` turns hooks off for that command: exactly
@@ -2773,6 +2889,60 @@ mod tests {
         }
     }
 
+    /// Without `--`, git reads the words after a commit as paths, and a word that is surely no
+    /// commit as a path too: judged as the `--` form, whatever the repository holds.
+    #[test]
+    fn a_checkout_of_paths_without_dash_dash_is_judged_as_with_it() {
+        for cmd in [
+            "git checkout HEAD src/lib.rs",
+            "git checkout main src/lib.rs",
+            "git checkout -q HEAD~1 src/lib.rs NOTES.md",
+            "git checkout src/lib.rs NOTES.md",
+            "git checkout ./src/lib.rs",
+            "git checkout src/",
+            "git checkout .github",
+            "git checkout --ours src/lib.rs x.rs",
+            "git checkout -p HEAD src/lib.rs",
+            "git checkout --conflict merge src/lib.rs",
+            "git -C sub checkout HEAD f",
+            "git checkout - src/lib.rs",
+        ] {
+            row(cmd, ["-", "-", "D", "D"]);
+        }
+        for cmd in [
+            "git checkout '*.rs'",
+            "git checkout ../x",
+            "git checkout ..",
+            "git checkout /srv/repo/src/lib.rs",
+            "git checkout HEAD ../x",
+            "git checkout HEAD src/lib.rs '*.md'",
+            "git checkout main \"$F\"",
+        ] {
+            row(cmd, ["A", "A", "D", "D"]);
+        }
+        // A branch, a commit, or an option with which git takes no paths.
+        for cmd in [
+            "git checkout -",
+            "git checkout HEAD~1",
+            "git checkout @{-1}",
+            "git checkout v1.2.3",
+            "git checkout feature/x",
+            "git checkout \"$BRANCH\"",
+            "git checkout -b fix/x origin/main",
+            "git checkout -B x HEAD",
+            "git checkout --detach HEAD~1",
+            "git checkout -t origin/feature",
+            "git checkout --track origin/feature",
+            "git checkout --orphan gh-pages",
+            "git checkout -m other",
+            "git checkout --no-guess feature",
+            "git checkout",
+            "git checkout -p",
+        ] {
+            row(cmd, ["-", "-", "-", "-"]);
+        }
+    }
+
     #[test]
     fn env_program_vars_ask_at_high_and_heredocs_are_data() {
         row("GIT_SSH_COMMAND='ssh -i k' git fetch", ["-", "-", "-", "A"]);
@@ -2959,6 +3129,38 @@ mod tests {
             "git config -l",
         ] {
             assert_eq!(v(cmd, Tier::High), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn husky_hooks_path_tells_the_user_to_run_husky_once() {
+        let reason = |c: &str, t: Tier| match decide(c, Path::new("."), &Policy::default(), t) {
+            Some(Verdict::Deny(r)) => r,
+            other => panic!("{c} at {t:?}: {other:?}"),
+        };
+        for cmd in [
+            "git config core.hooksPath .husky",
+            "git config core.hooksPath .husky/_",
+            "git config --local core.hooksPath ./.husky/",
+            "git config set core.hookspath .husky/_",
+        ] {
+            for tier in Tier::ALL {
+                let why = reason(cmd, tier);
+                assert!(
+                    why.contains("the user runs `npx husky` once"),
+                    "{cmd}: {why}"
+                );
+                assert!(!why.contains("set the key themselves"), "{cmd}: {why}");
+            }
+        }
+        for cmd in [
+            "git config core.hooksPath .githooks",
+            "git config core.hooksPath .husky-old",
+            "git config core.sshCommand .husky",
+        ] {
+            let why = reason(cmd, Tier::Relaxed);
+            assert!(!why.contains("husky`"), "{cmd}: {why}");
+            assert!(why.contains("set the key themselves"), "{cmd}: {why}");
         }
     }
 

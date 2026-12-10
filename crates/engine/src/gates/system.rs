@@ -7,8 +7,8 @@
 //! | A crontab installed, edited or removed: `crontab FILE`, `crontab -`, `-e`, `-r` (`crontab -l` lists it and passes) | n/o | deny | deny | deny |
 //! | A launchd job started: `launchctl load`, `bootstrap`, `submit` | n/o | deny | deny | deny |
 //! | `dd` (or `gdd`) onto a device: `of=/dev/…`, or its output redirected there, other than `/dev/null`, `/dev/zero`, `/dev/stdout`, `/dev/stderr`, `/dev/tty` and `/dev/fd/N`; the path as the line gives it ([`Line`]) | n/o | deny | deny | deny |
-//! | A file system made or a disk erased: `mkfs`, `mkfs.*`, `newfs`, `newfs_*`, `diskutil eraseDisk\|eraseVolume\|zeroDisk\|randomDisk\|secureErase\|partitionDisk` | n/o | deny | deny | deny |
-//! | The machine turned off or restarted: `shutdown`, `reboot`, `halt`, `poweroff`, `systemctl poweroff\|reboot\|halt\|kexec\|soft-reboot` (after options and their values), `init 0`, `init 6` | n/o | deny | deny | deny |
+//! | A file system made or a disk erased: `mkfs`, `mkfs.*`, `newfs`, `newfs_*`, `diskutil eraseDisk\|eraseVolume\|zeroDisk\|randomDisk\|secureErase\|partitionDisk\|reformat`, `diskutil apfs eraseVolume\|deleteVolume\|deleteContainer` | n/o | deny | deny | deny |
+//! | The machine turned off or restarted: `shutdown`, `reboot`, `halt`, `poweroff`, `systemctl poweroff\|reboot\|halt\|kexec\|soft-reboot` (after options and their values), `init 0`, `init 6`, `telinit 0`, `telinit 6` | n/o | deny | deny | deny |
 //! | SIGKILL from `kill` (`-9`, `-09`, `-+9`, `-KILL`, `-SIGKILL`, `-s KILL`, `-n 9`, `--signal=KILL`), and `killall` or `pkill` with any signal but 0 | n/o | n/o | deny | deny |
 //!
 //! At Off safe-ai-skill is quiet, so the guard has no say there; from Relaxed up it refuses these.
@@ -19,7 +19,7 @@
 //! is parsed: a spelling the parser resolves (`x=s; ${x}udo`, `r$()eboot`) is judged as what it makes.
 //!
 //! Not seen: a program held in a variable (`$SUDO`), a script file, and the same action through
-//! another tool (`telinit 0`, `diskutil apfs eraseVolume`).
+//! another tool this guard does not name.
 
 use std::path::Path;
 
@@ -41,6 +41,7 @@ const PROGRAMS: &[&str] = &[
     "su",
     "diskutil",
     "init",
+    "telinit",
     "crontab",
     "launchctl",
     "dd",
@@ -114,7 +115,14 @@ const ERASE_VERBS: &[&str] = &[
     "randomdisk",
     "secureerase",
     "partitiondisk",
+    "reformat",
 ];
+
+/// `diskutil apfs` verbs that erase or delete a volume or a container (lowercase).
+const APFS_ERASE_VERBS: &[&str] = &["erasevolume", "deletevolume", "deletecontainer"];
+
+/// `telinit` options that take the next word as their value (`-t SECONDS`, `-e VAR=VALUE`).
+const TELINIT_VALUES: &[&str] = &["-t", "-e"];
 
 /// `init` runlevels that turn the machine off (0) or restart it (6).
 const POWER_RUNLEVELS: &[&str] = &["0", "6"];
@@ -237,21 +245,19 @@ fn judge(at_command: usize, line: &Line<'_>) -> Option<Finding> {
             sudo: p == "sudo",
             ..always(privilege(p))
         }),
-        "diskutil" => args
-            .iter()
-            .find(|w| !w.text.starts_with('-'))
-            .filter(|verb| ERASE_VERBS.contains(&verb.text.to_ascii_lowercase().as_str()))
-            .map(|verb| {
-                always(format!(
-                    "safe-ai-skill system guard: `diskutil {}` erases the disk or volume it is \
-                     given, and that is refused from tier relaxed up. If you want it, run it \
-                     yourself.",
-                    verb.text
-                ))
-            }),
+        "diskutil" => diskutil_erase(args).map(|verb| {
+            always(format!(
+                "safe-ai-skill system guard: `diskutil {verb}` erases the disk or volume it is \
+                 given, and that is refused from tier relaxed up. If you want it, run it \
+                 yourself."
+            ))
+        }),
         "init" => first_positional(args)
             .filter(|level| POWER_RUNLEVELS.contains(&level.as_str()))
             .map(|level| always(power(&format!("init {level}")))),
+        "telinit" => telinit_level(args)
+            .filter(|level| POWER_RUNLEVELS.contains(&level.as_str()))
+            .map(|level| always(power(&format!("telinit {level}")))),
         "crontab" if installs_crontab(args) => Some(always(format!(
             "safe-ai-skill system guard: `crontab {}` changes the user's crontab, whose jobs run \
              later outside this session, and that is refused from tier relaxed up. If you want it, \
@@ -339,6 +345,36 @@ fn systemctl_verb(args: &[Word]) -> Option<String> {
             .iter()
             .any(|o| o.eq_ignore_ascii_case(&word))
         {
+            words.next();
+        }
+    }
+    None
+}
+
+/// The erase verb `diskutil` with `args` runs, as written: one of [`ERASE_VERBS`], or `apfs`
+/// followed by one of [`APFS_ERASE_VERBS`].
+fn diskutil_erase(args: &[Word]) -> Option<String> {
+    let mut verbs = args.iter().filter(|w| !w.text.starts_with('-'));
+    let verb = verbs.next()?;
+    let lower = verb.text.to_ascii_lowercase();
+    if ERASE_VERBS.contains(&lower.as_str()) {
+        return Some(verb.text.clone());
+    }
+    let inner = verbs.next().filter(|_| lower == "apfs")?;
+    APFS_ERASE_VERBS
+        .contains(&inner.text.to_ascii_lowercase().as_str())
+        .then(|| format!("{} {}", verb.text, inner.text))
+}
+
+/// The runlevel `telinit` with `args` switches to: the first word that is neither an option nor
+/// the value of one.
+fn telinit_level(args: &[Word]) -> Option<String> {
+    let mut words = args.iter().map(|w| w.text.to_ascii_lowercase());
+    while let Some(word) = words.next() {
+        if !word.starts_with('-') {
+            return Some(word);
+        }
+        if TELINIT_VALUES.contains(&word.as_str()) {
             words.next();
         }
     }
