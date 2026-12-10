@@ -4,6 +4,87 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 ---
 
+## [1.3.9] — 2026-12-09
+
+### Grok Build
+
+- **safe-ai-skill runs under Grok Build.** The hooks read Grok's hook input (camelCase keys and their snake_case copies, Grok's tool names and input keys, `server__tool` MCP names), so each gate judges a Grok call as it judges the same Claude Code call: a `read_file` of `~/.ssh/id_ed25519` is denied, as a Read of it is.
+- **The session check runs on Grok's session starts (`new`, `load`), and the web-fetch gate on its `web_fetch` tool.** Redaction answers in the result shape Grok takes, so the model gets the redacted result, never the original.
+- **Grok Build's own files are guarded, in every client.** From Relaxed up, a write to Grok's hook switches or enforced config (`disabled-hooks`, `requirements.toml`, `managed_config.toml`) and turning safe-ai-skill off in Grok (`grok plugin disable safe-ai-skill`, `hooks = false`) are denied, and a change to its `config.toml`, hook files, `sandbox.toml` or folder trust asks at Relaxed and is denied from Medium. Claude Code, Codex and opencode sessions get the same verdicts as Grok's.
+- **A call whose input a gate cannot read asks.** A well-formed call without the key its gate reads (a Read without `file_path`, a WebFetch without `url`, an MCP call without input) asks at every gate and in every client, as such a Bash call already did, and is denied headless. Under Grok, a command, path, URL or MCP input that Grok cut to fit its hook limit asks (denied at High), and a large Write or Edit whose text it cut is judged by its path, with an ask where its content would count.
+- **`doctor` and `status` say whether Grok loads the plugin and what Grok does not cover,** and a Grok session start says it in one line. Under Grok, Claude Code's sandbox counts as off, as under Codex and opencode, so a failed Grok shell command gets no sandbox note.
+
+### Changed
+
+- **Confirmation codes are shown and taken only in a hook Claude Code runs.** Run by another program (interpreter code, a script, a shell of the Bash tool, a test harness), `pending-notice`, `prompt-guard` and the session start show no code and take none; the request stays pending, and one line on stderr says why.
+- **From a project at Off, a code confirms only a change to that project's own tier or `env_read`.** A request for anything else (other projects, a grant, a pack approval, a sandbox change) waits until you raise the project's tier (`safe-ai-skill tier relaxed --project`), and the same code then works in that session.
+- **From Relaxed up, a Bash line that runs `pending-notice`, `prompt-guard` or `verify session` through interpreter code, `sh -c` or a script it writes is refused, as the direct form is.** Searching for these names and reading their sources have no opinion, and Off is unchanged.
+- **At Off the session line says only what the hooks do:** no hook acts except on tool calls that name safe-ai-skill's own files, and the sandbox block is not kept up. README and docs/tiers.md say what the confirmation code stops, and that Claude Code's sandbox is the boundary.
+- **Codex hides secrets in tool results by default.** The Codex template runs `adapt codex redact` on Bash and MCP results, so a result holding a secret reaches the model as its output with the secrets hidden ("Output with secrets hidden by safe-ai-skill (exit status not shown):") and one without passes untouched; an existing `hooks.json` is not changed, and `install.sh` and `doctor --codex` print the group to add.
+- **Codex hooks run the shim by its path** (`~/.local/bin/safe-ai-skill`): `install.sh` rewrites by-name commands in `$CODEX_HOME/hooks.json` (else `~/.codex/hooks.json`), and you approve them again with `/hooks`. `doctor --codex` fails a by-name hook, and under Codex a write that would put a `safe-ai-skill` in a `PATH` directory is denied.
+- **Codex 0.173 and later block a call whose safe-ai-skill hook fails.** Each PreToolUse hook in the Codex template sets `"onFailure": "block"`, which older Codex ignores; approve the changed hooks again with `/hooks`, and `doctor --codex` warns about a hook without it.
+- **`doctor --codex` checks what Codex would run.** It passes a default install and fails a hook Codex would skip or never run (hooks turned off under `[features]`, a hook not approved or turned off in `/hooks`, the wrong event or a matcher that never fires for its tool, a hooks file Codex can't read); it reads hooks defined in `config.toml`, and project `.codex/` folders only up to the repository root, as Codex does.
+- **opencode: a tool safe-ai-skill doesn't know is denied when its arguments carry a command or a file path,** from Relaxed up. That is a tool id that is neither a built-in opencode tool nor a configured MCP server's, such as a renamed built-in or a custom tool.
+- **A folder upload that holds an env or key file asks, at every tier.** `scp -r`, `rsync`, lftp `mirror -R` and a `tar … | ssh` stream ask when the folder holds an env file or a key file they do not exclude, and so does a posted archive that holds a program keypair from `target/deploy`.
+- **At Relaxed a loader whose request sends none of the file's values asks instead of being refused** (`dotenv -e .env -- curl https://…`). One that sends a value, or whose output reaches another sink, is still denied, and Medium and High deny them all.
+- **At Relaxed, Python or Node code that picks one key out of `.env` by name for a request header asks instead of being refused.** A key put in a body or printed, a wallet key, and all of the file sent are still denied, and Medium and High deny them all.
+- **Secrets sent by interpreter code, httpie and sftp batches get the verdict of the same `curl` request:** `node -e` and `python3 -c` code, `http` and `xh` items, and commands told to `sftp` through groups, files or variables. A Solana keypair as 64 integers in a JSON array in a request header is denied, as in a body.
+- **A wallet key sent to a developer service is denied at every tier,** as it is to any other host: a seed phrase, a base58 keypair or a keypair's bytes (an integer array whose first 32 bytes derive the last 32) in the URL, the body or a header, and any 64-integer array in a header, to GitHub, a registry or a Solana RPC provider's subdomain. This machine is left out.
+- **Key stores and password databases are closed to direct reads at every tier,** like private keys: `.kdbx`, `.ppk`, `.p12`, `.pfx`, `.jks` and `.keystore` files, and `openssl pkcs12` that writes their private keys out (`-nodes`, `-noenc`, `-out`). Signing builds (`gradlew`, `fastlane`, `xcodebuild`, `keytool`) and `openssl pkcs12 -nokeys` or `-noout` are unaffected.
+- **The Solana CLI config is readable at Medium and High too** (`~/.config/solana/cli/config.yml`, by `cat`, `grep`, Read or Grep): a key in its RPC URL is still blanked, and `env_read: deny` still denies it. The Solana installer's config (`~/.config/solana/install/config.yml`) is readable at every tier, and every write to it stays denied.
+- **`echo "${API_KEY:0:4}"` shows which key is set:** up to four characters of a secret, from its start, may be printed; any other slice is still denied.
+- **A variable that only names the wallet's path has no opinion at every tier,** as in `export ANCHOR_WALLET=~/.config/solana/id.json` before `ps aux`, `nc -z`, `docker compose up -d` or `git status`; a line that reads or sends it keeps its verdict. `ANCHOR_WALLET=<file> anchor deploy` (or the export) gets the verdict of `anchor deploy --provider.wallet <file>`.
+- **A command refused for a pattern that matches a key file names the file in its reason** (`git diff -- '*.json'` beside `dev-keypair.json`).
+- **The system guard refuses `telinit 0` and `telinit 6`, `diskutil apfs eraseVolume`, `deleteVolume` and `deleteContainer`, and `diskutil reformat` from Relaxed up,** as it refuses `init 0` and the other `diskutil` erase verbs.
+- **Refusing `git config core.hooksPath .husky`, the git guard says that you run `npx husky` once yourself.**
+- **A write that makes a project's `.cargo/config.toml` take crates.io's (or a git source's) packages from another source asks at Relaxed and is denied from Medium** (`[source.crates-io] replace-with`); the reason names that source.
+- **A git command that brings back a looser `.safe-ai-skill/policy.yaml` asks, as a write that loosens it does:** `git stash pop`, `git checkout <rev> -- <file>`, `git restore --source` and `git reset --hard`. One whose result the guard can't read asks too.
+- **A command run through `multipass exec`, `limactl shell` or `lima` is judged as running in that machine,** as with `docker exec` and `ssh`.
+- **From Medium a one-shot runner whose registry the line sets in a variable asks, as `--registry` does** (`npm_config_registry=…`, `YARN_REGISTRY`, `UV_INDEX_URL`, `PIP_INDEX_URL` and the like).
+- **Headless, a `gh` workflow dispatch on a line that sets `GH_REPO`, a proxy or `HOME` is denied at Relaxed too.**
+- **`surfpool run` stays inside the sandbox and is judged by the cluster of its runbook.** With the Solana rules on, a runbook on mainnet or on a cluster its `txtx.yml` environment doesn't name asks at Relaxed and Medium and is denied at High; only `surfpool start` runs outside the sandbox.
+- **Keypairs beside the default wallet keep their contents.** `solana-keygen new|recover --force` onto an existing keypair in `~/.config/solana`, and a file tool writing one, are denied at every tier, as for the default wallet, with the Solana rules on or off; a forced keygen over an existing keypair elsewhere gets what deleting it gets.
+- **The sandbox closes `api.mainnet.solana.com`,** the official mainnet RPC host beside `api.mainnet-beta.solana.com`, at every tier, with the Solana rules on or off.
+- **On wallet, DeFi and payment MCP servers, orders, positions, liquidity, repayments, supply, claims, votes, proposals and payments ask before they run** (denied at High), with the Solana rules on or off. Reads and other servers are unchanged.
+- **With the Solana rules on, `solana ping`, which sends paid transactions, asks on mainnet or an unidentified cluster** (denied at High), and asks at High on a test cluster.
+- **A transaction memo (`--with-memo`) is judged as a request body:** a secret-named variable in it asks and env data flowing into it is denied. A transfer within the caps whose memo holds an expansion is no longer allowed outright, since the memo is published on chain.
+- **More programs count as signing with the Solana CLI's default keypair:** `metaboss` and `sugar` without `-k`, and `spl-stake-pool`, `spl-single-pool` and `solana-bench-tps` without an option naming their signer. With the Solana rules on, they ask on mainnet or an unidentified cluster at Relaxed and are denied at Medium and High, as with `-k ~/.config/solana/id.json`.
+- **A script run against mainnet also asks when a variable the line gives it (`SOLANA_RPC_URL=…`) or its own `--rpc`, `--rpc-url`, `--network` or `-r` names mainnet,** and Python scripts, `uv run` and `cargo run` count as scripts too. Only Node scripts take the cluster of `Anchor.toml` and of `ANCHOR_PROVIDER_URL`, as `AnchorProvider.env()` does.
+- **Claude hears why a database's host isn't found in the sandbox, and on Linux and WSL2 why a server on `localhost` isn't reached.** A client that looks a host up by itself (`pg`, `psql`, Prisma, MySQL, MongoDB) finds no host inside, even an allowed one, and on Linux and WSL2 each sandboxed command has a `localhost` of its own; after such a failure Claude is told the cause, and that it works outside or with the server and its client started in one command.
+
+### Fixed
+
+- **Codex: a command run outside the repository keeps the session's project.** From Codex 0.166 a hook's payload carries the command's working directory; the Codex hooks now take the project from the directory Codex starts them in, so the project's tier, policy and Solana switch hold.
+- **WebFetch URLs are judged as Claude Code reads them:** a leading space, `https:host`, backslashes, or a tab or newline inside the host or a token no longer change the verdict. An MCP tool's URL argument is read the same way.
+- **A key, token or wallet key in a URL's userinfo (`https://user:key@host/`) is judged as one in its query;** other logins are left alone.
+- **`claude doctor`, `claude update`, `--version` and `--help` no longer ask when the line gives them stdin** (`perl -e 'alarm 40; exec @ARGV' claude doctor </dev/null`); they start no session.
+- **Code that writes the text `/proc/self/environ` into a file is no longer taken for a read of the process environment.**
+- **The git guard reads `git checkout <file>` and `git checkout <rev> <file>` without `--` as git does:** denied from Medium like the `--` form, no opinion at Relaxed. A word that is also a branch stays a branch switch.
+- **zsh's splitting forms are read:** `$=X`, `${=X}`, `${~X}` and `=(…)` are judged as the command they make, and zsh's `(e)` flag, a glob qualifier that runs code and a zsh flag on the program word ask (denied at High).
+- **The shell reader follows more of what a line builds:** a brace list in the program's place (`{gh,repo,delete,o/r}`), an alias the line defines, the substitutions in `PS4` and `BASH_ENV`, and bash 5.3's `${ cmd; }` are judged as the commands they make or run.
+- **One element of an array the line fills, run by `eval` or as the program, asks** (denied at High).
+- **What `anchor run x -- …` and `anchor shell` are given is judged as the code it is,** and a shell script the line writes and then runs is judged as its commands by every Bash gate.
+- **The scripts and hooks `Anchor.toml` gives `anchor test`, `run`, `build`, `deploy` and `upgrade` are judged as if typed,** with the Solana rules on: a mainnet transfer in a hook gets the verdict of the typed one.
+- **The file that `solana program dump`, `program-v4 download` or `solana account --output-file` writes gets the verdict `cp` gets for the same destination,** with the Solana rules on or off: over the default wallet, another keypair, a shell profile or a file in `~/.ssh` it is denied, and into a git hook it asks.
+- **A `solana` or `spl-token` command that names no cluster is judged on the CLI config file, read from disk instead of by running the CLI,** so a busy machine no longer makes a devnet transfer an unidentified cluster. No file, one the CLI cannot load, and an empty URL read as mainnet, as the CLI takes them.
+- **A redirect is judged by its own target:** a log file no longer counts as a write onto the Solana CLI config because the line names that file elsewhere (`grep url ~/.config/solana/cli/config.yml; cargo build-sbf > /tmp/b.log; solana program deploy x.so`).
+- **A test cluster set in every branch of an `if`/`else` before a deploy is read as that cluster,** not as the config left before it.
+- **What the cluster reader cannot follow names no cluster:** a cluster flag whose variable the line also sets where the reader does not follow it (an array element, a trap, `let`, `read`, `declare -n`) is unidentified, and so is the CLI config's cluster, in a call run outside the sandbox, after a program the gate does not know.
+- **Redaction blanks a password given on a command line after a blank** (`--password <value>`) and MySQL's `-p<password>`, as it did after `=`.
+- **Redaction blanks the password a SQL statement sets** (`CREATE` or `ALTER USER`/`ROLE … PASSWORD '…'`, `IDENTIFIED BY '…'`, `SET PASSWORD … = '…'`); the word `password` in code or text is left alone.
+- **Redaction blanks a checksum-valid seed phrase also written with dashes, in a Markdown table or in columns.**
+- **Redaction blanks a key that Node prints as a `<Buffer …>`:** a keypair, or 64 or 32 bytes under a key or seed name.
+- **Redaction blanks what `terraform output` prints of an output named as a secret or marked `sensitive = true`,** and the sensitive values of `terraform output -json`.
+- **Redaction blanks a Solana keypair written as a byte array in hex, with `u8` suffixes or with blanks between the numbers** (Go's `[12 34 …]`).
+- **The sandbox note names the files git could not replace as redaction left the output,** after a call that ended with 0, so it brings back no key or env value.
+- **The sandbox note no longer blames the sandbox** for a failure of another command on the line, a server's 403, a host git can't find, `kill` of a process that isn't there, a Playwright browser that isn't installed, or devnet at Relaxed.
+- **The sandbox note reads git's list of files it could not replace in linear time.** 60,000 lines took 8.7 s, near the hook's 10 s limit.
+- **At Off, the sandbox block a project's policy had raised comes out at once** when that policy goes during a session, not at the next session start.
+
+### Tooling & CI
+
+- **Tests for the Solana switch in the sandbox block.** The block with the switch off is checked at Relaxed, Medium and High through the session start and `firewall apply`, as are `solana: on` added to or taken out of the project's policy and a lowering confirmed after the switch changed; the nested-repository test fails again if the hooks take the switch from their `cwd`.
+
 ## [1.3.8] — 2026-12-08
 
 ### Changed
