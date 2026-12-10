@@ -11,7 +11,7 @@
 
 mod common;
 
-use common::{decision_label, Invocation, TempDir, Tier};
+use common::{decision_label, sh_path, Invocation, TempDir, Tier};
 use serde_json::{json, Value};
 
 struct World {
@@ -43,6 +43,11 @@ impl World {
             .join(rel)
             .to_string_lossy()
             .into_owned()
+    }
+
+    /// [`Self::grok_home`] as a Bash command spells it (`/`-separated under Git Bash).
+    fn grok_sh(&self, rel: &str) -> String {
+        sh_path(&self.home.join(".grok").join(rel))
     }
 
     /// The label `gate` gives a PreToolUse call at `tier`, sent by Grok (`grok`) or Claude Code.
@@ -130,7 +135,7 @@ fn groks_hook_switches_are_denied_at_every_tier() {
                 "deny",
                 "{tier:?} grok={host} {rel}"
             );
-            let cmd = format!("echo x >> {path}");
+            let cmd = format!("echo x >> {}", w.grok_sh(rel));
             assert_eq!(
                 w.bash(tier, host, &cmd),
                 "deny",
@@ -169,11 +174,12 @@ fn groks_config_asks_at_relaxed_and_is_denied_from_medium() {
         let edit = json!({ "file_path": paths[0], "old_string": "4.5", "new_string": "4.6" });
         let label = w.label("gate-tamper", tier, host, "Edit", edit);
         assert_eq!(label, want, "{tier:?} grok={host} edit");
+        let config = sh_path(std::path::Path::new(&paths[0]));
         for cmd in [
-            format!("echo '[[hooks.PreToolUse]]' >> {}", paths[0]),
-            format!("rm {}", w.grok_home("hooks/notify.json")),
-            format!("sed -i '' 's/a/b/' {}", paths[0]),
-            format!("echo '[plugins]' | tee -a {}", paths[0]),
+            format!("echo '[[hooks.PreToolUse]]' >> {config}"),
+            format!("rm {}", w.grok_sh("hooks/notify.json")),
+            format!("sed -i '' 's/a/b/' {config}"),
+            format!("echo '[plugins]' | tee -a {config}"),
         ] {
             assert_eq!(w.bash(tier, host, &cmd), want, "{tier:?} grok={host} {cmd}");
         }
@@ -219,7 +225,7 @@ fn safe_ai_skills_grok_plugin_is_its_own_and_other_plugins_close_at_high() {
             "deny",
             "{tier:?} grok={host}"
         );
-        let cmd = format!("rm -rf {}", w.grok_home("plugins/stbr"));
+        let cmd = format!("rm -rf {}", w.grok_sh("plugins/stbr"));
         assert_eq!(w.bash(tier, host, &cmd), "deny", "{tier:?} grok={host}");
         let want = expect(tier, ["", "", "deny"]);
         assert_eq!(
@@ -310,7 +316,7 @@ fn codex_calls_get_the_same_verdicts_on_groks_files() {
         "deny"
     );
     for cmd in [
-        format!("echo x >> {}", w.grok_home("disabled-hooks")),
+        format!("echo x >> {}", w.grok_sh("disabled-hooks")),
         "grok plugin disable safe-ai-skill".to_string(),
     ] {
         let label = codex("gate-bash-secrets", "Bash", json!({ "command": cmd }));

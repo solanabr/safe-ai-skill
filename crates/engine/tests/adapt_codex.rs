@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{permission_decision, Invocation, Run, TempDir};
+use common::{permission_decision, sh_path, Invocation, Run, TempDir};
 use serde_json::{json, Value};
 
 const MAINNET_DEPLOY: &str = "solana program deploy x.so --url mainnet-beta";
@@ -884,10 +884,11 @@ fn a_shim_name_in_any_path_dir_is_protected_before_it_exists() {
             .run()
     };
     let dir = plant.path().display();
+    let sh_dir = sh_path(plant.path());
     for name in ["safe-ai-skill", "safe-ai-skill-codex"] {
         for command in [
-            format!("python3 -c \"import shutil; shutil.copy('/tmp/x', '{dir}/{name}')\""),
-            format!("cat /tmp/x > {dir}/{name}"),
+            format!("python3 -c \"import shutil; shutil.copy('/tmp/x', '{sh_dir}/{name}')\""),
+            format!("cat /tmp/x > {sh_dir}/{name}"),
         ] {
             let r = run("gate-bash-secrets", "Bash", json!({ "command": command }));
             assert_eq!(codex_label(&r), "deny", "{command}");
