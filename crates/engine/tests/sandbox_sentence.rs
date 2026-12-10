@@ -242,13 +242,16 @@ fn the_network_of_the_sandbox_is_explained() {
     let serving = "solana-test-validator -r >/dev/null 2>&1 & sleep 5 && npx tsx scripts/init.ts";
     let answer = w.after(RELAXED, json!({ "command": serving }), refused, true);
     assert_eq!(answer, Value::Null);
-    // `gh`, which can't work inside, is told as a login, once.
+    // `gh`, which can't work inside, is told as a login, once: on a Mac by its own rule (its login
+    // is in the keychain), on Linux by the settings' `gh pr *` entry, since a login in a file works there.
     let gh = json!({ "command": "gh pr checks 1 | head; npx prisma migrate deploy" });
     let output = format!("error connecting to api.github.com: Could not resolve host\n{not_found}");
-    let login =
-        "Sandbox blocked the login for `gh`; not a login problem, it works outside the sandbox.";
+    let named = if linux { "`gh pr`" } else { "`gh`" };
+    let login = format!(
+        "Sandbox blocked the login for {named}; not a login problem, it works outside the sandbox."
+    );
     let answer = w.after(RELAXED, gh, &output, true);
-    assert_eq!(answer, told("PostToolUseFailure", login));
+    assert_eq!(answer, told("PostToolUseFailure", &login));
 }
 
 /// `solana` is told that the sandbox closed its RPC host only where the settings close it: the plugin's block closes
