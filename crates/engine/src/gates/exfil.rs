@@ -380,6 +380,8 @@ struct Request {
     /// `wget` with only [`PLAIN_FETCH`] options and no expansion. `sends` can miss an upload
     /// spelled in a way it does not read.
     plain_get: bool,
+    /// `curl`, `wget` or httpie: its URLs are fetched, and where they go is judged ([`fetched_place`]).
+    fetches_urls: bool,
 }
 
 /// `curl` and `wget` options that change neither what is sent nor where the answer goes.
@@ -442,7 +444,9 @@ pub fn decide_bash(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Op
     let requests = bash_requests(command);
     let mut budget = MAX_DECODE_BYTES;
     let judged = requests.iter().map(|r| judge(r, policy, tier, &mut budget));
-    strictest(judged.chain([folder, sent]))
+    let fetched = requests.iter().filter(|r| r.fetches_urls);
+    let placed = fetched.map(|r| fetched_place(&r.dests, tier, false));
+    strictest(judged.chain(placed).chain([folder, sent]))
 }
 
 /// Whether an MCP tool gives the files it is told of to a site or a service: Playwright's
@@ -475,7 +479,7 @@ pub fn decide_mcp(
             k if is_url_key(k) => {
                 let request = url_request(value, siblings);
                 verdicts.push(judge(&request, policy, tier, &mut budget));
-                verdicts.push(fetched_place(&request.dests, tier));
+                verdicts.push(fetched_place(&request.dests, tier, is_web_url(value)));
             }
             "command" | "cmd" => verdicts.push(decide_bash(value, cwd, policy, tier)),
             "code" | "script" | "function" | "text" | "expression" | "js" if browser_js => {
@@ -524,14 +528,15 @@ pub fn decide_webfetch(url: &str, prompt: &str, policy: &Policy, tier: Tier) -> 
     };
     let mut budget = MAX_DECODE_BYTES;
     let sent = judge(&request, policy, tier, &mut budget);
-    strictest([sent, fetched_place(&request.dests, tier)])
+    strictest([sent, fetched_place(&request.dests, tier, true)])
 }
 
-/// The verdict on where a WebFetch or an MCP URL argument goes, by its host ([`netaddr::place`]): from Relaxed up a
-/// cloud metadata endpoint is denied, as a secret sent to an unknown host is, since what it serves includes the
-/// machine's cloud credentials; from Medium an address on a private or link-local network asks. This machine and
-/// any other host have no opinion here.
-fn fetched_place(dests: &[Dest], tier: Tier) -> Option<Verdict> {
+/// The verdict on where a fetch goes, by its host ([`netaddr::place`]). What a cloud metadata endpoint serves includes
+/// the credentials of the machine it runs on, so a fetch of one asks at Relaxed and is denied from Medium. From Medium
+/// a fetch of an address on a private or link-local network asks, where `private` says the fetch is one of a web page
+/// (WebFetch, an MCP `http(s)` URL), not a `curl` to a validator on the network or a database URL. This machine and any
+/// other host have no opinion here.
+fn fetched_place(dests: &[Dest], tier: Tier, private: bool) -> Option<Verdict> {
     if tier < Tier::Relaxed {
         return None;
     }
@@ -541,18 +546,38 @@ fn fetched_place(dests: &[Dest], tier: Tier) -> Option<Verdict> {
             .filter_map(|d| Some((d, netaddr::place(&d.host)?)))
     };
     if let Some((dest, _)) = placed().find(|(_, place)| *place == netaddr::Place::Metadata) {
-        return Some(Verdict::Deny(format!(
-            "safe-ai-skill blocks fetches from `{}`, a cloud metadata endpoint: what it serves includes the \
-             credentials of the machine it runs on.",
-            dest.host
-        )));
+        let host = &dest.host;
+        return Some(match tier {
+            Tier::Relaxed => Verdict::Ask(format!(
+                "This fetch goes to `{host}`, a cloud metadata endpoint: what it serves includes the \
+                 credentials of the machine it runs on. Approve only if the user asked for it."
+            )),
+            _ => Verdict::Deny(format!(
+                "safe-ai-skill blocks fetches from `{host}`, a cloud metadata endpoint: what it serves \
+                 includes the credentials of the machine it runs on."
+            )),
+        });
     }
-    let (dest, _) = placed().next().filter(|_| tier >= Tier::Medium)?;
+    let (dest, _) = placed()
+        .next()
+        .filter(|_| private && tier >= Tier::Medium)?;
     Some(Verdict::Ask(format!(
         "This fetch goes to `{}`, an address on a private or link-local network that this machine can reach; \
          approve only if the user asked for it.",
         dest.host
     )))
+}
+
+/// Whether `url` is an `http` or `https` URL, as the WHATWG parser reads it or as written.
+fn is_web_url(url: &str) -> bool {
+    let read = url::Url::parse(url)
+        .ok()
+        .map(|url| url.scheme().to_string());
+    let written = || {
+        let (scheme, _) = url.trim().split_once("://")?;
+        Some(scheme.to_ascii_lowercase())
+    };
+    matches!(read.or_else(written).as_deref(), Some("http" | "https"))
 }
 
 /// The destination of the URL `url` as the WHATWG parser reads it ([`weburl`]), as Claude Code's
@@ -960,6 +985,7 @@ fn push_dest(dests: &mut Vec<Dest>, word: &str, bare_ok: bool) {
 fn curl_request(words: &[&str]) -> Request {
     let mut r = Request {
         plain_get: is_literal(words),
+        fetches_urls: true,
         ..Request::default()
     };
     let mut proxies = Vec::new();
@@ -1010,6 +1036,7 @@ fn curl_request(words: &[&str]) -> Request {
 fn wget_request(words: &[&str]) -> Request {
     let mut r = Request {
         plain_get: is_literal(words),
+        fetches_urls: true,
         ..Request::default()
     };
     let mut posts = false;
@@ -1042,7 +1069,10 @@ fn wget_request(words: &[&str]) -> Request {
 }
 
 fn httpie_request(words: &[&str]) -> Request {
-    let mut r = Request::default();
+    let mut r = Request {
+        fetches_urls: true,
+        ..Request::default()
+    };
     let positional = positionals(
         words,
         &["-a", "--auth", "-o", "--output", "--session"],
@@ -1491,7 +1521,9 @@ fn parse_bare(word: &str) -> Option<Dest> {
     let looks_like_host = host.contains('.')
         && (tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
             || host.parse::<std::net::Ipv4Addr>().is_ok());
-    looks_like_host.then(|| Dest {
+    // A cloud metadata endpoint in another spelling of its address (`2852039166`, `0xa9fea9fe`), as curl reads it.
+    let metadata = || netaddr::place(&host) == Some(netaddr::Place::Metadata);
+    (looks_like_host || metadata()).then(|| Dest {
         host,
         rest: with_login(authority.rsplit_once('@').map(|(login, _)| login), rest),
     })
