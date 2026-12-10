@@ -243,7 +243,7 @@ Environment variables are listed in [docs/cli.md](docs/cli.md#environment-variab
 
 ### The Solana rules
 
-The Solana rules are off by default: the on-chain gates (mainnet asks and denies, spend caps, grants, transfers allowed within the caps on devnet), the handling of the `solana`, `spl-token` and `anchor` CLIs, the mainnet Node script check and the Solana carve-outs in the [sandbox block](#settings-manager-firewall). An MCP call that moves value asks either way; with the rules off no grant relaxes it. Any one of these turns them on, and nothing turns them off once one does:
+The Solana rules are off by default: the on-chain gates (mainnet asks and denies, spend caps, grants, transfers allowed within the caps on devnet), the handling of the `solana`, `spl-token` and `anchor` CLIs, the mainnet script check and the Solana carve-outs in the [sandbox block](#the-sandbox-firewall). An MCP call that moves value asks either way; with the rules off no grant relaxes it. Any one of these turns them on, and nothing turns them off once one does:
 
 - `solana: on` in `~/.safe-ai-skill/policy.yaml` (every project; `install.sh --solana` writes it) or in a repository's `.safe-ai-skill/policy.yaml` (a solana-ai-kit install writes it there);
 - `SAFE_AI_SKILL_SOLANA=on` in the environment.
@@ -264,7 +264,7 @@ The kit's `/firewall` skill and this CLI's `safe-ai-skill firewall` are differen
 
 ### Codex CLI and opencode (experimental)
 
-`safe-ai-skill adapt codex <entry>` runs the Bash, file-edit and MCP gates and a session-start report as Codex hooks, turning every `ask` into a `deny` because Codex hooks can't ask. A small plugin in [`adapters/opencode/`](adapters/opencode/) runs the Bash, Read/Grep, file-edit and MCP gates for opencode, without `WebFetch` or output redaction. Grants can only be confirmed in Claude Code. Both have known gaps; run `safe-ai-skill doctor --codex` after setup and every update, because Codex runs the call when a hook command can't start. Setup and limits: [docs/adapters.md](docs/adapters.md).
+`safe-ai-skill adapt codex <entry>` runs the Bash, file-edit and MCP gates, a session-start report and redaction of Bash and MCP results as Codex hooks, turning every `ask` into a `deny` because Codex hooks can't ask. A small plugin in [`adapters/opencode/`](adapters/opencode/) runs the Bash, Read/Grep, file-edit and MCP gates for opencode, without `WebFetch` or output redaction. Grants can only be confirmed in Claude Code. Both have known gaps; run `safe-ai-skill doctor --codex` after setup and every update, because Codex before 0.173 runs the call when a hook command can't start. Setup and limits: [docs/adapters.md](docs/adapters.md).
 
 ## Security model and limitations
 
@@ -289,7 +289,7 @@ In short; the full table, with what closes each, is in [SECURITY.md](SECURITY.md
 - **Environment-dump and tamper limits:** a `/proc/<pid>/environ` path built at runtime, a secret printed by a tool other than `echo`/`printf`/`print`/`printenv`/`declare -p`, a write through an existing hard link, a base64-decoded write whose target never names a `.claude` path. The sandbox is the control for tamper: sandboxed commands can't write Claude Code's settings files.
 - **Engine crash or tampering by code running as you:** a crash never lets a tool call through (the on-chain, MCP and Skill gates block; the confidentiality gates ask, or deny in a headless run) and blocks a typed `/name` where Claude Code has the `UserPromptExpansion` hook, but output redaction and the prompt guard are skipped until it is fixed. The state's HMAC makes tampering evident, not impossible.
 
-The sandbox and the kit's permission rules close most of these because they enforce file and network policy on every sandboxed process, not on command text. **Neither layer closes** values already in context, a `WebFetch` URL to a host neither list names [unverified for `deniedDomains`], DNS, MCP server processes, or the commands that run outside the sandbox because they can't work in it (`anchor test*`, `surfpool *`, `git push` and the like, `gh pr` and the like, and at Relaxed [more](docs/tiers.md#your-commands-in-the-sandbox), `docker` and `ssh` among them). Until the kit moves its plugin pin it still ships safe-ai-skill 1.0.0 ([ai-kit#264](https://github.com/solanabr/ai-kit/issues/264), [ai-kit#265](https://github.com/solanabr/ai-kit/issues/265)).
+The sandbox and the kit's permission rules close most of these because they enforce file and network policy on every sandboxed process, not on command text. **Neither layer closes** values already in context, a `WebFetch` URL to a host neither list names [unverified for `deniedDomains`], DNS, MCP server processes, or the commands that run outside the sandbox because they can't work in it (`anchor test*`, `surfpool start*`, `git push` and the like, `gh pr` and the like, and at Relaxed [more](docs/tiers.md#your-commands-in-the-sandbox), `docker` and `ssh` among them). Until the kit moves its plugin pin it still ships safe-ai-skill 1.0.0 ([ai-kit#264](https://github.com/solanabr/ai-kit/issues/264), [ai-kit#265](https://github.com/solanabr/ai-kit/issues/265)).
 
 ### When the engine can't run
 

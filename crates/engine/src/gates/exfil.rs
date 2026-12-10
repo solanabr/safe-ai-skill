@@ -1543,6 +1543,24 @@ fn holds_key_array(text: &str) -> bool {
     false
 }
 
+/// Whether `text` holds a keypair's 64 bytes as an integer array whose first 32 derive its last 32: the
+/// key of a wallet in the shape of its file. Checked in what a developer service gets, where other arrays of
+/// numbers are ordinary payload.
+fn holds_keypair_bytes(text: &str) -> bool {
+    let mut rest = text;
+    while let Some((from, to)) = redact::find_keypair_array(rest) {
+        let bytes: Vec<u8> = rest[from + 1..to - 1]
+            .split(',')
+            .filter_map(|n| n.trim().parse().ok())
+            .collect();
+        if bytes.len() == 64 && redact::is_keypair_bytes(&bytes) {
+            return true;
+        }
+        rest = &rest[to..];
+    }
+    false
+}
+
 /// The developer service that `request` sends the key of a wallet to ([`holds_wallet_key`]): in its URL, or in
 /// its body or headers when only such services get them (`only_services`). No service takes one, and anyone can
 /// have a subdomain at a Solana RPC provider. This machine is none: nothing sent to it leaves.
@@ -1559,10 +1577,15 @@ fn wallet_key_to_service(request: &Request, only_services: bool) -> Option<Strin
         .iter()
         .filter(|d| is_dev_host(&d.host) && !envread::is_this_machine(&d.host));
     let first = served.clone().next()?;
-    if let Some(dest) = served.find(|d| holds_wallet_key(&bounded(&d.rest))) {
+    if let Some(dest) = served.find(|d| {
+        let rest = bounded(&d.rest);
+        holds_wallet_key(&rest) || holds_keypair_bytes(&rest)
+    }) {
         return Some(dest.host.clone());
     }
-    let sent = holds_wallet_key(&bounded(&request.body))
+    let body = bounded(&request.body);
+    let sent = holds_wallet_key(&body)
+        || holds_keypair_bytes(&body)
         || holds_wallet_key(&request.headers)
         || holds_key_array(&request.headers);
     (only_services && sent).then(|| first.host.clone())
