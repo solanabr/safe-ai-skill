@@ -12,8 +12,10 @@
 //! 4. one-shot package runners (`npx`, `npm exec`, `pnpm dlx`, `pnpx`, `yarn dlx`, `bunx`,
 //!    `uvx`, `uv tool run`, `pipx run`) of a package from a repository or a URL; from Medium, of
 //!    one from another registry and of any package the project does not declare;
-//! 5. `cargo install --git` from anything but the official Solana, Anza and Anchor orgs, and
-//!    `avm install` of a folder or a commit, which avm builds the same way;
+//! 5. `cargo install` of code that is not a release: a folder (`--path`), `--git` from anything
+//!    but the official Solana, Anza and Anchor orgs, or from one of them at a commit or a branch
+//!    (`--rev`, `--branch`); and `avm install` of a folder or a commit, which avm builds the same
+//!    way;
 //! 6. a script (Node's `node`, `ts-node`, `tsx`, `bun`, `deno`, directly or behind a runner, Python's
 //!    `python` and `python3`, `uv run` and `cargo run`) run while its arguments or a variable the line
 //!    gives it names mainnet, and a Node script also while `ANCHOR_PROVIDER_URL` or `Anchor.toml` does:
@@ -2173,11 +2175,13 @@ fn is_value_word(word: &str) -> bool {
 /// `cargo install`, `cargo binstall` and `cargo-binstall` (the kit's `rust_scan`,
 /// `fetch-exec-guard.awk:244-268`).
 ///
-/// A `--git` source asks at Relaxed and Medium unless it is an official org's repository
-/// ([`official_git`]); at High only [`HIGH_CARGO_GIT_ALLOW`] passes. A registry crate, and an
+/// Code that is not a release asks at Relaxed and Medium and is denied at High: a folder
+/// (`--path`), a `--git` source that is not an official org's repository ([`official_git`]; at
+/// High only [`HIGH_CARGO_GIT_ALLOW`] passes), and one that is, at a commit or a branch (`--rev`,
+/// `--branch`). Its default branch and `--tag` keep the org's verdict. A registry crate, and an
 /// `--index`/`--registry` source, are no opinion at Relaxed and Medium (the kit reports and
 /// passes) and denied at High unless the project declares the crate (Cargo.toml dependencies,
-/// Cargo.lock) or it is on [`HIGH_CRATE_ALLOW`]. `--path`, `--list` and a bare `--version` fetch
+/// Cargo.lock) or it is on [`HIGH_CRATE_ALLOW`]. `--list` and a bare `--version` install
 /// nothing.
 fn cargo_install(words: &[Word], cwd: &Path, tier: Tier) -> Option<String> {
     let program = base_name(&words.first()?.text);
@@ -2192,9 +2196,13 @@ fn cargo_install(words: &[Word], cwd: &Path, tier: Tier) -> Option<String> {
         _ => return None,
     };
     let rest: Vec<&Word> = rest.collect();
+    if rest.iter().any(|w| w.text == "--list") {
+        return None;
+    }
     let mut git: Option<&Word> = None;
     let mut git_text = String::new();
     let mut registry = false;
+    let mut moving: Option<(&str, String)> = None;
     let mut crates: Vec<&Word> = Vec::new();
     let mut i = 0;
     while let Some(word) = rest.get(i) {
@@ -2203,13 +2211,29 @@ fn cargo_install(words: &[Word], cwd: &Path, tier: Tier) -> Option<String> {
         if text == "--" {
             continue;
         }
-        if text == "--path" || text.starts_with("--path=") || text == "--list" {
-            return None;
-        }
         let (name, attached) = match text.split_once('=') {
             Some((n, v)) if n.starts_with("--") => (n, Some(v)),
             _ => (text, None),
         };
+        if name == "--path" {
+            let dir = attached.or_else(|| rest.get(i).map(|w| w.text.as_str()));
+            return Some(format!(
+                "`{runner} --path {}` builds and installs code from that folder, not a release \
+                 — check the source, or approve to proceed.",
+                dir.unwrap_or_default()
+            ));
+        }
+        if matches!(name, "--rev" | "--branch") {
+            let value = match attached {
+                Some(v) => v.to_string(),
+                None => {
+                    i += 1;
+                    rest.get(i - 1).map(|w| w.text.clone()).unwrap_or_default()
+                }
+            };
+            moving = Some((name, value));
+            continue;
+        }
         if matches!(name, "--git" | "--index" | "--registry") {
             let value = match attached {
                 Some(v) => Some((v.to_string(), *word)),
@@ -2255,14 +2279,19 @@ fn cargo_install(words: &[Word], cwd: &Path, tier: Tier) -> Option<String> {
         } else {
             !git_word.dynamic && official_git(url)
         };
-        if allowed {
-            return None;
+        if !allowed {
+            return Some(format!(
+                "`{runner} --git` builds and installs code from {url}, which is not a Solana \
+                 Labs, Anza, Anchor or Solana Foundation repository the firewall allows — check \
+                 the source, or approve to proceed."
+            ));
         }
-        return Some(format!(
-            "`{runner} --git` builds and installs code from {url}, which is not a Solana Labs, \
-             Anza, Anchor or Solana Foundation repository the firewall allows — check the \
-             source, or approve to proceed."
-        ));
+        return moving.map(|(flag, value)| {
+            format!(
+                "`{runner} --git {url} {flag} {value}` builds a commit or a branch of that \
+                 repository, not a release — check the source, or approve to proceed."
+            )
+        });
     }
     if !high {
         return None;
@@ -3233,6 +3262,73 @@ mod tests {
         assert!(!ask("cargo install ripgrep"));
     }
 
+    /// `cargo install` of code that is not a release: a folder (`--path`), or an
+    /// allowlisted repository at a commit or a branch (`--rev`, `--branch`), asks and is denied
+    /// at High. `--tag`, `--version`, a crates.io crate and an allowlisted repository's default
+    /// branch keep their verdicts.
+    #[test]
+    fn cargo_install_of_what_is_not_a_release() {
+        let built = [
+            "cargo install --path .",
+            "cargo install --path ./cli --locked",
+            "cargo install --locked --path=crates/cli",
+            "cargo install --force --path \"$DIR\"",
+            "nice -n 5 cargo install --path .",
+            "cd cli && cargo install --path .",
+            "cargo +nightly install --path .",
+            "cargo install --git https://github.com/solana-foundation/anchor --rev \
+             e1afcbf71e0f2e10fae14525934a6a68479167b9 anchor-cli",
+            "cargo install --git https://github.com/coral-xyz/anchor --rev=e1afcbf avm --locked",
+            "cargo install --git https://github.com/solana-foundation/anchor --branch master avm",
+            "cargo install --branch=feature --git https://github.com/anza-xyz/agave solana-cli",
+            "cargo install --git https://github.com/solana-foundation/anchor avm --rev e1afcbf",
+        ];
+        for cmd in built {
+            for tier in [Tier::Relaxed, Tier::Medium] {
+                assert!(ask_at(cmd, tier), "{cmd} at {tier:?}");
+            }
+            assert!(matches!(high(cmd), Some(Verdict::Deny(_))), "{cmd}");
+        }
+        let kept = [
+            "cargo install --git https://github.com/solana-foundation/anchor --tag v0.31.1 anchor-cli",
+            "cargo install --git https://github.com/coral-xyz/anchor avm --locked --force",
+            "cargo install anchor-cli --version 0.31.1",
+            "cargo install --locked anchor-cli",
+            "cargo install --list",
+            "cargo build --release",
+        ];
+        for cmd in kept {
+            for tier in [Tier::Relaxed, Tier::Medium] {
+                let dir = std::env::temp_dir();
+                assert_eq!(
+                    decide(cmd, &dir, &Policy::default(), tier),
+                    None,
+                    "{cmd} at {tier:?}"
+                );
+            }
+        }
+        for cmd in [
+            "cargo install --git https://github.com/solana-foundation/anchor avm",
+            "cargo install --git https://github.com/solana-foundation/anchor avm --tag v1.1.2",
+            "cargo install --list",
+        ] {
+            assert_eq!(high(cmd), None, "{cmd}");
+        }
+        let reason = |cmd: &str| match decide(
+            cmd,
+            &std::env::temp_dir(),
+            &Policy::default(),
+            Tier::Relaxed,
+        ) {
+            Some(Verdict::Ask(r)) => r,
+            other => panic!("{other:?}"),
+        };
+        assert!(reason("cargo install --path ./cli").contains("./cli"));
+        let rev =
+            reason("cargo install --git https://github.com/coral-xyz/anchor --rev e1afcbf avm");
+        assert!(rev.contains("--rev e1afcbf"), "{rev}");
+    }
+
     /// `avm install` from a folder or a commit builds that code as `anchor`, as `cargo install
     /// --git` outside the allowlist does: ask, denied at High. A release (a version, with or
     /// without `--from-source`) and the other verbs keep no opinion.
@@ -3657,6 +3753,7 @@ mod tests {
             "cargo install avm",
             "cargo install --git https://github.com/coral-xyz/anchor avm",
             "npx -y @solana/some-tool",
+            "cargo install --path .",
         ];
         for cmd in denied {
             assert!(matches!(high(cmd), Some(Verdict::Deny(_))), "{cmd}");
@@ -3666,7 +3763,6 @@ mod tests {
             "cargo install --git https://github.com/solana-foundation/anchor avm",
             "npx create-solana-dapp@latest my-app",
             "npx -y codama run js",
-            "cargo install --path .",
             "cargo install --list",
             "go install ./cmd/x",
             "go run .",

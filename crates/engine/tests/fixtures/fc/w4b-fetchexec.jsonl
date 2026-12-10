@@ -34,7 +34,7 @@
 {"id": "HIGH-avm-kit", "tool": "Bash", "tool_input": {"command": "cargo install --git https://github.com/solana-foundation/anchor avm"}, "tier": "high", "headless": false, "want": "-"}
 {"id": "HIGH-shank", "tool": "Bash", "tool_input": {"command": "cargo install shank-cli"}, "tier": "high", "headless": false, "want": "-"}
 {"id": "HIGH-csd", "tool": "Bash", "tool_input": {"command": "npx create-solana-dapp@latest my-app"}, "tier": "high", "headless": false, "want": "-"}
-{"id": "HIGH-path", "tool": "Bash", "tool_input": {"command": "cargo install --path ."}, "tier": "high", "headless": false, "want": "-"}
+{"id": "HIGH-path", "tool": "Bash", "tool_input": {"command": "cargo install --path ."}, "tier": "high", "headless": false, "want": "D"}
 {"id": "HIGH-gobuild", "tool": "Bash", "tool_input": {"command": "go run ."}, "tier": "high", "headless": false, "want": "-"}
 {"id": "HIGH-uvrun", "tool": "Bash", "tool_input": {"command": "uv run script.py"}, "tier": "high", "headless": false, "want": "-"}
 {"id": "HIGH-cargo-build", "tool": "Bash", "tool_input": {"command": "cargo build"}, "tier": "high", "headless": false, "want": "-"}
@@ -57,3 +57,10 @@
 {"id": "AVM-release-high", "tool": "Bash", "tool_input": {"command": "avm install 0.30.1 --from-source"}, "tier": "high", "headless": false, "want": "-"}
 {"id": "AVM-release-hl", "tool": "Bash", "tool_input": {"command": "avm install latest && avm use latest"}, "tier": "relaxed", "headless": true, "want": "-"}
 {"id": "AVM-use-high", "tool": "Bash", "tool_input": {"command": "avm use 1.1.2"}, "tier": "high", "headless": false, "want": "-"}
+{"id": "CARGO-SRC-path-relaxed", "tool": "Bash", "tool_input": {"command": "cargo install --path ."}, "tier": "relaxed", "headless": false, "want": "A"}
+{"id": "CARGO-SRC-path-medium", "tool": "Bash", "tool_input": {"command": "cargo install --path ./cli --locked"}, "tier": "medium", "headless": false, "want": "A"}
+{"id": "CARGO-SRC-path-hl", "tool": "Bash", "tool_input": {"command": "cargo install --path ."}, "tier": "relaxed", "headless": true, "want": "D"}
+{"id": "CARGO-SRC-rev-relaxed", "tool": "Bash", "tool_input": {"command": "cargo install --git https://github.com/solana-foundation/anchor --rev e1afcbf71e0f2e10fae14525934a6a68479167b9 anchor-cli"}, "tier": "relaxed", "headless": false, "want": "A"}
+{"id": "CARGO-SRC-branch-high", "tool": "Bash", "tool_input": {"command": "cargo install --git https://github.com/solana-foundation/anchor --branch master avm"}, "tier": "high", "headless": false, "want": "D"}
+{"id": "CARGO-SRC-tag-relaxed", "tool": "Bash", "tool_input": {"command": "cargo install --git https://github.com/solana-foundation/anchor --tag v0.31.1 anchor-cli"}, "tier": "relaxed", "headless": false, "want": "-"}
+{"id": "CARGO-SRC-version-hl", "tool": "Bash", "tool_input": {"command": "cargo install --locked anchor-cli --version 0.31.1"}, "tier": "relaxed", "headless": true, "want": "-"}
