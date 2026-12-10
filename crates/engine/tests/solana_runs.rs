@@ -9,6 +9,7 @@
 mod common;
 
 use common::{decision_label, BashWorld, Invocation, Tier, TEST_HOOKS};
+use serde_json::json;
 
 const TIERS: [Tier; 3] = [Tier::Relaxed, Tier::Medium, Tier::High];
 
@@ -522,6 +523,159 @@ fn the_file_tools_may_not_overwrite_a_keypair_beside_the_wallet() {
     let new = w.home.join(".config/solana/devnet.json");
     let input = serde_json::json!({ "file_path": new.to_string_lossy(), "content": "[2]" });
     assert_eq!(file_codes(&w, "Write", input), "---");
+}
+
+/// A program keypair (`target/deploy/<name>-keypair.json`), and any other `*-keypair.json` that
+/// exists, gets from the file tools what deleting it gets; a new one keeps no opinion.
+#[test]
+fn the_file_tools_get_what_deleting_a_program_keypair_gets() {
+    let w = keypairs_world("program-keypair-files");
+    write(&w, "keys/dev-keypair.json", "[1]\n");
+    write(&w, "x.json", "[2]\n");
+    let rm = codes(&w, "rm target/deploy/p-keypair.json");
+    assert_eq!(rm, "DDD");
+    assert_eq!(codes(&w, "rm keys/dev-keypair.json"), rm);
+    let program = w.proj.join("target/deploy/p-keypair.json");
+    let program = program.to_string_lossy();
+    let mut written = vec![
+        ("Write", json!({ "file_path": program, "content": "[2]" })),
+        (
+            "Write",
+            json!({ "file_path": "target/deploy/p-keypair.json", "content": "[2]" }),
+        ),
+        (
+            "Write",
+            json!({ "file_path": "./target/deploy/P-Keypair.json", "content": "[2]" }),
+        ),
+        (
+            "Write",
+            json!({ "file_path": "keys/dev-keypair.json", "content": "[2]" }),
+        ),
+        (
+            "Edit",
+            json!({ "file_path": program, "old_string": "1", "new_string": "2" }),
+        ),
+        (
+            "MultiEdit",
+            json!({ "file_path": program, "edits": [{ "old_string": "1", "new_string": "2" }] }),
+        ),
+        (
+            "NotebookEdit",
+            json!({ "notebook_path": program, "new_source": "x" }),
+        ),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&*program, w.proj.join("program.json")).unwrap();
+        written.push((
+            "Write",
+            json!({ "file_path": "program.json", "content": "[2]" }),
+        ));
+    }
+    for (tool, input) in written {
+        assert_eq!(file_codes(&w, tool, input.clone()), rm, "{tool}: {input}");
+    }
+    if TEST_HOOKS {
+        let input = json!({ "hook_event_name": "PreToolUse", "cwd": w.proj.path(),
+            "tool_name": "Write", "tool_input": { "file_path": &*program, "content": "[2]" } });
+        let data = w.home.join("data-off");
+        std::fs::create_dir_all(&data).unwrap();
+        let run = Invocation::new(&["gate-tamper"])
+            .plugin_data(&data)
+            .home(w.home.path())
+            .tier(Tier::Off)
+            .stdin(input.to_string())
+            .run();
+        assert_eq!(decision_label(&run), "", "Off");
+    }
+    for path in [
+        "target/deploy/q-keypair.json",
+        "keys/new-keypair.json",
+        "target/deploy/p.json",
+        "x.json",
+    ] {
+        let input = json!({ "file_path": path, "content": "[2]" });
+        assert_eq!(file_codes(&w, "Write", input), "---", "{path}");
+    }
+    // A Bash write onto it gets the same.
+    expect_codes(
+        &w,
+        &rm,
+        &[
+            "cp x.json target/deploy/p-keypair.json",
+            "cat x.json > target/deploy/p-keypair.json",
+            "echo '[3]' >| target/deploy/p-keypair.json",
+            "tee target/deploy/p-keypair.json < x.json",
+            "mv x.json target/deploy/p-keypair.json",
+            "install -m 600 x.json target/deploy/p-keypair.json",
+        ],
+    );
+}
+
+/// The same under Codex (`apply_patch` through the shim) and Grok (its own file tools).
+#[test]
+fn codex_and_grok_writes_onto_a_program_keypair_are_denied() {
+    let w = keypairs_world("program-keypair-hosts");
+    let data = w.home.join("data-hosts");
+    std::fs::create_dir_all(&data).unwrap();
+    let no_tools = w.home.join("no-tools");
+    std::fs::create_dir_all(&no_tools).unwrap();
+    let codex = |header: &str| {
+        let patch = format!("*** Begin Patch\n{header}\n+[2]\n*** End Patch\n");
+        let body = json!({
+            "session_id": "019a0000-0000-7000-8000-000000000000", "transcript_path": null,
+            "cwd": w.proj.path(), "hook_event_name": "PreToolUse", "model": "gpt-5-codex",
+            "permission_mode": "default", "turn_id": "turn-1", "tool_name": "apply_patch",
+            "tool_use_id": "call_1", "tool_input": { "command": patch },
+        });
+        decision_label(
+            &Invocation::new(&["adapt", "codex", "gate-tamper"])
+                .plugin_data(&data)
+                .home(w.home.path())
+                .cwd(w.proj.path())
+                .env("PATH", no_tools.to_str().unwrap())
+                .stdin(body.to_string())
+                .run(),
+        )
+    };
+    for header in [
+        "*** Update File: target/deploy/p-keypair.json",
+        "*** Add File: target/deploy/p-keypair.json",
+        "*** Delete File: target/deploy/p-keypair.json",
+    ] {
+        assert_eq!(codex(header), "deny", "{header}");
+    }
+    assert_eq!(codex("*** Add File: target/deploy/q-keypair.json"), "");
+    let grok = |tool: &str, input: serde_json::Value| {
+        let body = json!({
+            "hookEventName": "pre_tool_use", "hook_event_name": "PreToolUse",
+            "sessionId": "grok-keypair", "cwd": w.proj.path(), "workspaceRoot": w.proj.path(),
+            "permissionMode": "default", "toolName": tool, "toolInput": input,
+            "toolUseId": "call_1", "toolInputTruncated": false,
+        });
+        decision_label(
+            &Invocation::new(&["gate-tamper"])
+                .plugin_data(&data)
+                .home(w.home.path())
+                .cwd(w.proj.path())
+                .stdin(body.to_string())
+                .run(),
+        )
+    };
+    let program = "target/deploy/p-keypair.json";
+    assert_eq!(
+        grok("write", json!({ "file_path": program, "content": "[2]" })),
+        "deny"
+    );
+    assert_eq!(
+        grok(
+            "search_replace",
+            json!({ "file_path": program, "old_string": "1", "new_string": "2" })
+        ),
+        "deny"
+    );
+    let new = json!({ "file_path": "target/deploy/q-keypair.json", "content": "[2]" });
+    assert_eq!(grok("write", new), "");
 }
 
 /// `avm install` of a folder or a commit builds that code as `anchor`, and gets what `cargo
