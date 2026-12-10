@@ -1,6 +1,6 @@
 # Safe AI Skill comprehensive feature report
 
-**Version:** 1.3.8  
+**Version:** 1.3.9  
 **As of:** 8 December 2026  
 **Source:** upstream commit [`dc53135f6eecfc4b5d73cc616e11d16f981b81b3`][snapshot]
 
@@ -1069,6 +1069,17 @@ Compared with 1.3.2, this version includes:
 **From 1.3.8**
 
 1. safe-ai-skill reads no solana-ai-kit file: a project's tier and its Solana switch come from `tier:` and `solana: on` in its `.safe-ai-skill/policy.yaml`, which the kit writes. The tier there now does all the kit's `.claude/security.json` did: it raises the sandbox block at once, lowers it with the user's code, and a change of the file reaches the block in the running session.
+
+**From 1.3.9**
+
+1. Grok Build runs the plugin's own hooks, experimentally: Grok's hook input is read in Claude Code's shape, Grok's own config and hook switches are guarded under every client, and a call whose input a gate cannot read asks under every client.
+2. Confirmation codes are shown and taken only in a hook Claude Code runs; from a project at Off a code confirms only that project's own tier or `env_read`; a line that runs the code hooks from interpreter code or a script it writes is refused from Relaxed up.
+3. Codex hooks run the shim by its path, block a call whose hook fails (Codex 0.173 and later) and hide secrets in results by default; `doctor --codex` checks what Codex would run; opencode denies an unknown tool that carries a command or a path.
+4. More secret sends are judged: folder uploads that hold env or key files, interpreter code, httpie and sftp batches, wallet keys to developer services, keys in a URL's userinfo, and WebFetch and MCP URLs as Claude Code reads them. Key stores and password databases are closed to direct reads.
+5. Solana: `surfpool run` and the scripts and hooks of `Anchor.toml` are judged by what they run, the file a `solana` dump writes is judged like `cp`'s destination, other keypairs in `~/.config/solana` keep their contents, more programs count as signing with the default keypair, Python scripts and `cargo run` join the mainnet script check, the CLI config is read from disk, and `api.mainnet.solana.com` is closed in the sandbox.
+6. Some checks are looser: the Solana CLI and installer configs are readable, up to four leading characters of a secret may be printed, a loader or a picked key whose request sends no value asks at Relaxed instead of being refused, and `claude doctor` with stdin given no longer asks.
+7. The system guard refuses `telinit 0` and `6` and the `diskutil apfs` erase verbs; the git guard reads `git checkout <file>` without `--`, and a git command that brings back a looser project policy asks.
+8. The shell reader follows zsh's splitting forms, brace lists and aliases the line defines, `PS4` and `BASH_ENV`, bash 5.3's `${ cmd; }`, written scripts and commands run in a VM; redaction covers more password, seed-phrase, keypair and `terraform output` forms; the sandbox note blames the sandbox less often.
 
 Most of these changes refine existing features. The sandbox is Claude Code's own, which the plugin now configures by itself. They do not introduce a new tier model, activate the Rugcheck/Squads helpers or eliminate the host and static-analysis boundaries described above. [Changelog][changelog]
 
