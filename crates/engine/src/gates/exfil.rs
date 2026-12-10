@@ -461,20 +461,27 @@ pub fn decide_mcp(
 }
 
 /// The verdict for a WebFetch of `url` (a GET; `prompt` goes to a model, not the network);
-/// `None` is no opinion. The URL is judged as Claude Code reads it ([`weburl`]), and as the other
-/// gates read one where that differs: the stricter verdict holds.
+/// `None` is no opinion. The URL is judged as Claude Code reads it, and as the other gates read
+/// one where that differs ([`both_readings`]).
 pub fn decide_webfetch(url: &str, prompt: &str, policy: &Policy, tier: Tier) -> Option<Verdict> {
     let _ = prompt;
-    let read = weburl::parse(url);
-    let same = |raw: &Dest| matches!(&read, Some(r) if r.host == raw.host && r.rest == raw.rest);
-    let raw = parse_url(url).filter(|raw| !same(raw));
     let request = Request {
-        dests: read.into_iter().chain(raw).collect(),
+        dests: both_readings(url),
         plain_get: true,
         ..Request::default()
     };
     let mut budget = MAX_DECODE_BYTES;
     judge(&request, policy, tier, &mut budget)
+}
+
+/// The destination of the URL `url` as the WHATWG parser reads it ([`weburl`]), as Claude Code's
+/// WebFetch and a server in JavaScript do, and as [`parse_url`] reads it where that differs: each
+/// is judged, so the stricter verdict holds.
+fn both_readings(url: &str) -> Vec<Dest> {
+    let read = weburl::parse(url);
+    let same = |raw: &Dest| matches!(&read, Some(r) if r.host == raw.host && r.rest == raw.rest);
+    let raw = parse_url(url).filter(|raw| !same(raw));
+    read.into_iter().chain(raw).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1246,10 +1253,11 @@ pub(crate) fn code_hosts(code: &str) -> impl Iterator<Item = String> {
         .map(|dest| dest.host)
 }
 
-/// An MCP `url` argument: a GET unless a sibling names another method or a body.
+/// An MCP `url` argument: a GET unless a sibling names another method or a body. Its URL is read
+/// both ways ([`both_readings`]): the server may read it as WebFetch does.
 fn url_request(url: &str, siblings: Option<&Map<String, Value>>) -> Request {
     let mut r = Request {
-        dests: parse_url(url).into_iter().collect(),
+        dests: both_readings(url),
         ..Request::default()
     };
     if let Some(map) = siblings {
