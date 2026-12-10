@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use crate::context::Context;
 use crate::gate::{GateMeta, Scope, Verdict};
+use crate::grants::{MAX_GRANTED_CU_PRICE, MAX_GRANTED_FEE_LAMPORTS};
 use crate::io::Decision;
 use crate::policy::tier::Tier;
 use crate::policy::Policy;
@@ -257,21 +258,28 @@ pub fn decide(
     meta.amount_sol = amount;
     meta.destination = dest.clone();
     // Never relaxable: authority changes, approvals, freezes, closes and burns; staking and
-    // delegation; token transfers; a pre-built transaction; and any value-moving call
+    // delegation; token transfers; a pre-built transaction; any value-moving call
     // whose SOL amount cannot be read (an unknown field, `transfer_all`, a non-numeric value)
-    // or is given twice with different values.
+    // or is given twice with different values; and one that sets a fee or tip no grant covers.
     // Grants and the SOL budget they carry are a Solana rule: without it nothing relaxes the ask.
+    let fee_unbudgeted = signal.as_ref().is_some_and(|s| s.fee_unbudgeted);
     if guarded
         || staking
         || token_units
         || kinds.opaque
         || kinds.send_all
         || signal.as_ref().is_some_and(|s| s.ambiguous)
+        || fee_unbudgeted
         || (amount.is_none() && matches!(scope, Scope::Transfer | Scope::Swap))
         || !solana
     {
         meta.hard_guard = true;
     }
+    let fee_note = if fee_unbudgeted {
+        "; it sets a fee or tip no grant covers"
+    } else {
+        ""
+    };
 
     let short_tool = actions
         .first()
@@ -298,7 +306,7 @@ pub fn decide(
                 meta.destination = meta.destination.or(Some(m));
             }
             format!(
-                "MCP swap: {short_tool}{}",
+                "MCP swap: {short_tool}{}{fee_note}",
                 match &mint {
                     Some(m) => format!(" (mint {})", truncate(m)),
                     None => String::new(),
@@ -337,7 +345,7 @@ pub fn decide(
             let amt_str = amount
                 .map(|a| format!("{a} SOL"))
                 .unwrap_or_else(|| "amount not readable, so no grant covers it".to_string());
-            format!("MCP value transfer: {short_tool} → {dest_str} ({amt_str})")
+            format!("MCP value transfer: {short_tool} → {dest_str} ({amt_str}{fee_note})")
         }
     };
 
@@ -353,6 +361,8 @@ struct PayloadSignal {
     /// top level and in `args`), one is not a number, or one has unknown units. No grant
     /// covers it.
     ambiguous: bool,
+    /// The call sets a fee or tip no grant covers ([`unbudgeted_fee`]).
+    fee_unbudgeted: bool,
 }
 
 /// Nesting keys routed MCP tools put their real parameters under.
@@ -436,9 +446,177 @@ fn payload_signal(payload: &Value) -> Option<PayloadSignal> {
             destination,
             mint,
             ambiguous,
+            fee_unbudgeted: unbudgeted_fee(payload),
         })
     } else {
         None
+    }
+}
+
+/// Key words of a fee or tip the call sets on top of its amount (`prioritizationFeeLamports`,
+/// `jitoTipLamports`, `priorityFee`, `tipAmount`).
+const FEE_WORDS: &[&str] = &["fee", "fees", "tip", "tips", "priority", "prioritization"];
+
+/// Key words beside a fee word that make a plain value no fee the wallet pays on top: who pays or
+/// gets it (`feePayer`, `feeAccount`), a share of the swap itself (`platformFeeBps`,
+/// `referralFee`), or how it is chosen (`broadcastFeeType`).
+const NOT_A_FEE_WORDS: &[&str] = &[
+    "bps",
+    "percent",
+    "percentage",
+    "pct",
+    "rate",
+    "ratio",
+    "account",
+    "payer",
+    "recipient",
+    "receiver",
+    "address",
+    "wallet",
+    "mint",
+    "owner",
+    "destination",
+    "type",
+    "mode",
+    "percentile",
+    "currency",
+    "referral",
+    "platform",
+    "affiliate",
+    "integrator",
+    "partner",
+];
+
+/// Fee values that leave the fee to the server's own default or level (`"auto"`, `"veryHigh"`),
+/// as when the key is absent. Folded: lowercase, separators dropped.
+const DEFAULT_FEE_VALUES: &[&str] = &[
+    "auto", "disabled", "disable", "none", "off", "default", "dynamic", "min", "low", "medium",
+    "high", "veryhigh",
+];
+
+/// What a fee key's number counts in.
+#[derive(Clone, Copy)]
+enum FeeUnit {
+    /// A compute-unit price (`computeUnitPriceMicroLamports`), compared with
+    /// [`MAX_GRANTED_CU_PRICE`].
+    MicroLamportsPerUnit,
+    Lamports,
+    /// SOL, and any fee whose key names no unit: the largest, so a value small in it is small
+    /// in every unit.
+    Sol,
+}
+
+/// The fees a payload sets, read so far.
+#[derive(Default)]
+struct Fees {
+    lamports: f64,
+    highest_price: f64,
+    unreadable: bool,
+}
+
+/// Whether the payload sets a fee or tip no grant covers: more than [`MAX_GRANTED_FEE_LAMPORTS`]
+/// in all, a compute-unit price above [`MAX_GRANTED_CU_PRICE`], or one the gate cannot read (a
+/// value other than a number or a default level such as `"auto"`, a multiplier, a list). Keys are
+/// read where [`find_all`] reads them.
+fn unbudgeted_fee(payload: &Value) -> bool {
+    let mut fees = Fees::default();
+    walk_keys(payload, 0, &mut |key, value| {
+        let words = name_tokens(key);
+        let has = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
+        let price = has(&["price"]) && has(&["compute", "cu"]);
+        if !has(FEE_WORDS) && !price {
+            return;
+        }
+        if value.is_object() || !has(NOT_A_FEE_WORDS) {
+            add_fee(&mut fees, &words, value, None, 0);
+        }
+    });
+    fees.unreadable
+        || fees.lamports > MAX_GRANTED_FEE_LAMPORTS as f64
+        || fees.highest_price > MAX_GRANTED_CU_PRICE as f64
+}
+
+/// The unit a fee key's words name, else the one of the fee it sits in, else SOL.
+fn fee_unit(words: &[String], outer: Option<FeeUnit>) -> FeeUnit {
+    let has = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
+    if has(&["micro", "microlamports"]) || (has(&["price"]) && has(&["compute", "cu", "unit"])) {
+        FeeUnit::MicroLamportsPerUnit
+    } else if has(&["lamports", "lamport"]) {
+        FeeUnit::Lamports
+    } else if has(&["sol"]) {
+        FeeUnit::Sol
+    } else {
+        outer.unwrap_or(FeeUnit::Sol)
+    }
+}
+
+/// Add what one fee value sets to `fees`. An object (`{"priorityLevelWithMaxLamports":
+/// {"maxLamports": …}}`) is read key by key, in its key's unit where the inner key names none.
+fn add_fee(fees: &mut Fees, words: &[String], value: &Value, outer: Option<FeeUnit>, depth: usize) {
+    let unit = fee_unit(words, outer);
+    let amount = match value {
+        Value::Null | Value::Bool(_) => return,
+        Value::Number(_) => number(value),
+        Value::String(s) => {
+            let folded: String = s
+                .trim()
+                .chars()
+                .filter(|c| !matches!(c, '_' | '-' | ' '))
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if folded.is_empty() || DEFAULT_FEE_VALUES.contains(&folded.as_str()) {
+                return;
+            }
+            number(value)
+        }
+        Value::Object(inner) if depth < MAX_NEST => {
+            for (key, value) in inner {
+                let words = name_tokens(key);
+                let has = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
+                if has(&["multiplier"]) {
+                    fees.unreadable = true;
+                } else if value.is_object() || !has(NOT_A_FEE_WORDS) {
+                    add_fee(fees, &words, value, Some(unit), depth + 1);
+                }
+            }
+            return;
+        }
+        Value::Object(_) | Value::Array(_) => None,
+    };
+    match amount {
+        Some(n) if n.is_finite() && n >= 0.0 => match unit {
+            FeeUnit::MicroLamportsPerUnit => fees.highest_price = fees.highest_price.max(n),
+            FeeUnit::Lamports => fees.lamports += n,
+            FeeUnit::Sol => fees.lamports += n * 1_000_000_000.0,
+        },
+        _ => fees.unreadable = true,
+    }
+}
+
+/// Call `f` on every key and value of `payload` and of the nested [`NEST_KEYS`] objects,
+/// string-encoded JSON included, to depth [`MAX_NEST`]: where [`find_all`] searches.
+fn walk_keys(payload: &Value, depth: usize, f: &mut dyn FnMut(&str, &Value)) {
+    let Some(obj) = payload.as_object() else {
+        return;
+    };
+    for (key, value) in obj {
+        f(key, value);
+    }
+    if depth >= MAX_NEST {
+        return;
+    }
+    for nest in NEST_KEYS {
+        match obj.get(*nest) {
+            Some(inner @ Value::Object(_)) => walk_keys(inner, depth + 1, f),
+            Some(Value::String(s))
+                if s.len() <= MAX_NESTED_JSON && s.trim_start().starts_with('{') =>
+            {
+                if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                    walk_keys(&parsed, depth + 1, f);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
