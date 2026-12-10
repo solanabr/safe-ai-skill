@@ -524,6 +524,45 @@ fn the_file_tools_may_not_overwrite_a_keypair_beside_the_wallet() {
     assert_eq!(file_codes(&w, "Write", input), "---");
 }
 
+/// `avm install` of a folder or a commit builds that code as `anchor`, and gets what `cargo
+/// install --git` from a repository outside the allowlist gets; a release keeps no opinion. It
+/// does not depend on the Solana switch, as the `cargo install --git` check does not.
+#[test]
+fn avm_install_of_a_folder_or_a_commit_gets_what_an_unlisted_git_install_gets() {
+    let w = BashWorld::new("avm-install");
+    let git = codes(&w, "cargo install --git https://github.com/evil/anchor avm");
+    assert_eq!(git, "??D");
+    expect_codes(
+        &w,
+        &git,
+        &[
+            "avm install --path ./anchor",
+            "avm i --path=../anchor --force",
+            "nice -n 5 ~/.cargo/bin/avm install --path ./anchor",
+            "avm install e1afcbf71e0f2e10fae14525934a6a68479167b9",
+            "avm install 0.28.0-6cf200493a307c01487c7b492b4893e0d6f6cb23",
+            "avm install refs/pull/4000/head",
+        ],
+    );
+    expect_codes(
+        &w,
+        "---",
+        &[
+            "avm install 1.1.2",
+            "avm install 0.30.1 --from-source",
+            "avm install 1.0.0-rc.3",
+            "avm install latest && avm use latest",
+            "avm use 1.1.2",
+            "avm list",
+        ],
+    );
+    assert_eq!(switch_off(&w, "avm install --path ./anchor"), "ask");
+    assert_eq!(switch_off(&w, "avm install 1.1.2"), "");
+    if TEST_HOOKS {
+        assert_eq!(w.verdict(Tier::Off, "avm install --path ./anchor"), "");
+    }
+}
+
 #[test]
 fn solana_ping_is_judged_as_a_deploy() {
     let w = BashWorld::new("solana-ping");

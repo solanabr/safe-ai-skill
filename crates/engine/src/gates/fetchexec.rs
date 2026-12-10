@@ -12,7 +12,8 @@
 //! 4. one-shot package runners (`npx`, `npm exec`, `pnpm dlx`, `pnpx`, `yarn dlx`, `bunx`,
 //!    `uvx`, `uv tool run`, `pipx run`) of a package from a repository or a URL; from Medium, of
 //!    one from another registry and of any package the project does not declare;
-//! 5. `cargo install --git` from anything but the official Solana, Anza and Anchor orgs;
+//! 5. `cargo install --git` from anything but the official Solana, Anza and Anchor orgs, and
+//!    `avm install` of a folder or a commit, which avm builds the same way;
 //! 6. a script (Node's `node`, `ts-node`, `tsx`, `bun`, `deno`, directly or behind a runner, Python's
 //!    `python` and `python3`, `uv run` and `cargo run`) run while its arguments or a variable the line
 //!    gives it names mainnet, and a Node script also while `ANCHOR_PROVIDER_URL` or `Anchor.toml` does:
@@ -57,7 +58,7 @@ const MAX_ANCESTORS: usize = 6;
 /// concern. A command holding none is no opinion without parsing.
 const TRIGGERS: &[&str] = &[
     "curl", "wget", "npx", "npm", "pnp", "yarn", "bun", "uv", "pipx", "cargo", "iex", "invoke-",
-    "node", "tsx", "deno", "go", "python",
+    "node", "tsx", "deno", "go", "python", "avm",
 ];
 
 /// Hosts of the official installers a download-and-run is expected from: Anza's release CDN
@@ -234,6 +235,7 @@ const GATED_PROGRAMS: &[&str] = &[
     "cargo",
     "cargo-binstall",
     "go",
+    "avm",
 ];
 
 /// GitHub organizations `cargo install --git` may build from: Solana Labs, Anza, Anchor
@@ -388,6 +390,7 @@ fn scan(text: &str, cwd: &Path, tier: Tier, depth: usize, out: &mut Vec<Finding>
         for reason in [
             runner(words, &env, cwd, tier, user_mcp_config),
             cargo_install(words, cwd, tier),
+            avm_install(words),
             go_fetch(words, cwd, tier),
             uv_run_with(words, cwd, tier),
         ]
@@ -2282,6 +2285,80 @@ fn cargo_install(words: &[Word], cwd: &Path, tier: Tier) -> Option<String> {
     ))
 }
 
+/// `avm install` (or its alias `i`) of code no Anchor release names: a folder (`--path <dir>`,
+/// built with `cargo install --path <dir>/cli`) or a commit (a SHA, `<version>-<sha>`, or any
+/// other name GitHub resolves to one, a branch or a pull request's head among them, built with
+/// `cargo install --git … --rev`), and a target the line does not spell out. avm then makes what
+/// it built the `anchor` that later commands run (solana-foundation/anchor `avm/src/main.rs`
+/// `parse_install_target`, `avm/src/lib.rs` `install_version`). A release has no opinion:
+/// `latest`, `latest-pre-release` or a version, also with an `rc.`, `beta.` or `alpha.`
+/// pre-release, and also with `--from-source`, which builds that release's tag.
+fn avm_install(words: &[Word]) -> Option<String> {
+    if base_name(&words.first()?.text) != "avm" {
+        return None;
+    }
+    let mut rest = words.iter().skip(1);
+    if !matches!(rest.next()?.text.as_str(), "install" | "i") {
+        return None;
+    }
+    let mut target: Option<&Word> = None;
+    while let Some(word) = rest.next() {
+        let text = word.text.as_str();
+        let dir = match text.strip_prefix("--path=") {
+            Some(dir) => Some(dir),
+            None if text == "--path" => Some(rest.next().map_or("", |w| w.text.as_str())),
+            None => None,
+        };
+        if let Some(dir) = dir {
+            return Some(format!(
+                "`avm install --path {dir}` builds the Anchor CLI from that folder and makes it \
+                 the `anchor` later commands run, which is not a release the firewall allows — \
+                 check the source, or approve to proceed."
+            ));
+        }
+        if matches!(text, "-h" | "--help") {
+            return None;
+        }
+        if target.is_none() && (word.dynamic || !text.starts_with('-')) {
+            target = Some(word);
+        }
+    }
+    let target = target?;
+    if !target.dynamic && avm_release(&target.text) {
+        return None;
+    }
+    Some(format!(
+        "`avm install {}` builds the Anchor CLI from a commit, not a release, and makes it the \
+         `anchor` later commands run — check the source, or approve to proceed.",
+        target.text
+    ))
+}
+
+/// Whether avm reads `target` as a release rather than a commit: `latest`,
+/// `latest-pre-release`, or `MAJOR.MINOR.PATCH` with no pre-release or one that starts with
+/// `rc.`, `beta.` or `alpha.` (avm's `is_pre_release`), build metadata allowed.
+fn avm_release(target: &str) -> bool {
+    if matches!(target, "latest" | "latest-pre-release") {
+        return true;
+    }
+    let version = target.split_once('+').map_or(target, |(v, _)| v);
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let numbers: Vec<&str> = core.split('.').collect();
+    let numeric = numbers.len() == 3
+        && numbers
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    numeric
+        && pre.is_none_or(|pre| {
+            ["rc.", "beta.", "alpha."]
+                .iter()
+                .any(|tag| pre.starts_with(tag))
+        })
+}
+
 /// `Cargo.toml` dependency keys and `Cargo.lock` package names from the cwd upwards.
 struct RustManifests {
     deps: Vec<String>,
@@ -3154,6 +3231,81 @@ mod tests {
             "cargo install --git git@github.com:anza-xyz/agave.git"
         ));
         assert!(!ask("cargo install ripgrep"));
+    }
+
+    /// `avm install` from a folder or a commit builds that code as `anchor`, as `cargo install
+    /// --git` outside the allowlist does: ask, denied at High. A release (a version, with or
+    /// without `--from-source`) and the other verbs keep no opinion.
+    #[test]
+    fn avm_install_of_a_folder_or_a_commit() {
+        let built = [
+            "avm install --path ./anchor",
+            "avm install --path=../anchor --force",
+            "avm i --path /tmp/anchor",
+            "avm install --force --path ../anchor",
+            "~/.cargo/bin/avm install --path ./anchor",
+            "nice -n 5 ~/.avm/bin/avm install --path ./anchor",
+            "flock /tmp/l ~/.cargo/bin/avm install --path ./anchor",
+            "cd /tmp && avm install --path anchor",
+            "avm install 0.28.0-6cf200493a307c01487c7b492b4893e0d6f6cb23",
+            "avm install e1afcbf71e0f2e10fae14525934a6a68479167b9",
+            "avm install e1afcbf",
+            "avm install --force 1.0.0-e1afcbf",
+            "avm install master",
+            "avm install refs/pull/4000/head",
+            "avm install \"$REV\"",
+            "avm install $(cat rev.txt)",
+        ];
+        for cmd in built {
+            for tier in [Tier::Relaxed, Tier::Medium] {
+                assert!(ask_at(cmd, tier), "{cmd} at {tier:?}");
+            }
+            assert!(matches!(high(cmd), Some(Verdict::Deny(_))), "{cmd}");
+        }
+        let release = [
+            "avm install 1.1.2",
+            "avm install 0.30.1 --from-source",
+            "avm install --from-source 0.31.1",
+            "avm install 1.0.0-rc.3",
+            "avm install 1.0.0-beta.1 --force",
+            "avm install 1.0.0-alpha.2",
+            "avm install latest",
+            "avm install latest-pre-release",
+            "avm install 0.32.1 --verify",
+            "avm i 1.1.2",
+            "avm install",
+            "avm install --help",
+            "avm install -h",
+            "avm use 1.1.2",
+            "avm list",
+            "avm ls",
+            "avm update",
+            "avm self-update",
+            "avm --version",
+            "echo avm install --path ./anchor",
+            "git commit -m 'avm install --path ./anchor'",
+            "cargo install --git https://github.com/solana-foundation/anchor avm --locked",
+        ];
+        for cmd in release {
+            for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+                let dir = std::env::temp_dir();
+                assert_eq!(
+                    decide(cmd, &dir, &Policy::default(), tier),
+                    None,
+                    "{cmd} at {tier:?}"
+                );
+            }
+        }
+        let reason = match decide(
+            "avm install --path ./anchor",
+            &std::env::temp_dir(),
+            &Policy::default(),
+            Tier::Relaxed,
+        ) {
+            Some(Verdict::Ask(r)) => r,
+            other => panic!("{other:?}"),
+        };
+        assert!(reason.contains("./anchor"), "{reason}");
     }
 
     #[test]
