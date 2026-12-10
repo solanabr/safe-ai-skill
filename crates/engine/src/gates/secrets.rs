@@ -5203,6 +5203,11 @@ fn zip_packs(words: &[&str]) -> Option<Packed> {
 const MAX_ENTRIES: usize = 4096;
 const MAX_LEVELS: usize = 12;
 
+/// How long a look below a directory may take. A slow disk, or a folder that holds the whole
+/// system, must not use up the gate's time limit (8 s): past this the folder counts as holding
+/// more than is looked at ([`Below::TooMany`]), as it does past [`MAX_ENTRIES`].
+const MAX_LOOK: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// Directories that are not looked into: version control and what package managers fetch. Of a
 /// build's `target`, only `deploy`, where a program's keypair is written.
 const FETCHED_DIRS: &[&str] = &[".git", ".venv", "node_modules", "target"];
@@ -5220,6 +5225,21 @@ pub(crate) enum Below {
 /// Look for a secret or env file that `path`, which can hold a wildcard, names or has below it,
 /// but for what the patterns `left_out` leave out. A path that does not exist yet has none.
 pub(crate) fn secret_below(path: &Path, left_out: &[String], policy: &Policy) -> Below {
+    secret_below_within(path, left_out, policy, MAX_LOOK)
+}
+
+/// [`secret_below`] that gives up after `most` ([`MAX_LOOK`]). A file system's root holds more
+/// than is looked at, so it is not looked through.
+fn secret_below_within(
+    path: &Path,
+    left_out: &[String],
+    policy: &Policy,
+    most: std::time::Duration,
+) -> Below {
+    let started = std::time::Instant::now();
+    if path.has_root() && path.parent().is_none() {
+        return Below::TooMany;
+    }
     let text = path.to_string_lossy();
     let mut open: Vec<(PathBuf, usize)> = match text.contains(['*', '?', '[']) {
         true => {
@@ -5252,7 +5272,7 @@ pub(crate) fn secret_below(path: &Path, left_out: &[String], policy: &Policy) ->
     let mut seen = 0;
     while let Some((path, level)) = open.pop() {
         seen += 1;
-        if seen > MAX_ENTRIES || level > MAX_LEVELS {
+        if seen > MAX_ENTRIES || level > MAX_LEVELS || started.elapsed() > most {
             return Below::TooMany;
         }
         let Ok(meta) = crate::localfs::symlink_metadata(&path) else {
@@ -6747,6 +6767,19 @@ mod tests {
             std::fs::write(project.0.join(format!("certs/{n}")), "").unwrap();
         }
         assert_eq!(below("certs", &[]), Below::TooMany);
+        // A look that runs past its time counts the folder as holding too much, and a file
+        // system's root is not looked through at all.
+        let no_time = std::time::Duration::ZERO;
+        assert_eq!(below("a", &[]), env());
+        assert_eq!(
+            secret_below_within(&project.0.join("a"), &[], &policy(), no_time),
+            Below::TooMany
+        );
+        let cwd = std::env::current_dir().unwrap();
+        let root = cwd.ancestors().last().unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(secret_below(root, &[], &policy()), Below::TooMany);
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
 
         // Of a build's output only `target/deploy` is looked into, where a program's keypair is.
         let build = Project::new("below-target");
