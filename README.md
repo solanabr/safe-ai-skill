@@ -262,9 +262,9 @@ The kit's `stbr` marketplace installs this plugin at a commit the kit pins, so a
 
 The kit's `/firewall` skill and this CLI's `safe-ai-skill firewall` are different things. `/firewall` writes the project's tier into `.safe-ai-skill/policy.yaml`, and the plugin brings the sandbox in line with it in the running session. The hooks' own tier only goes up with it; to lower that, run `safe-ai-skill tier <t> --project`. Kit releases that kept the tier in `.claude/security.json` need the kit's `/update`, which moves it into the project's policy: this plugin no longer reads that file.
 
-### Codex CLI and opencode (experimental)
+### Codex CLI, opencode and Grok Build (experimental)
 
-`safe-ai-skill adapt codex <entry>` runs the Bash, file-edit and MCP gates, a session-start report and redaction of Bash and MCP results as Codex hooks, turning every `ask` into a `deny` because Codex hooks can't ask. A small plugin in [`adapters/opencode/`](adapters/opencode/) runs the Bash, Read/Grep, file-edit and MCP gates for opencode, without `WebFetch` or output redaction. Grants can only be confirmed in Claude Code. Both have known gaps; run `safe-ai-skill doctor --codex` after setup and every update, because Codex before 0.173 runs the call when a hook command can't start. Setup and limits: [docs/adapters.md](docs/adapters.md).
+`safe-ai-skill adapt codex <entry>` runs the Bash, file-edit and MCP gates, a session-start report and redaction of Bash and MCP results as Codex hooks, turning every `ask` into a `deny` because Codex hooks can't ask. A small plugin in [`adapters/opencode/`](adapters/opencode/) runs the Bash, Read/Grep, file-edit and MCP gates for opencode, without `WebFetch` or output redaction. Grok Build runs the plugin's own hooks where the plugin is enabled for it ([setup](docs/adapters.md#turning-it-on-for-grok)) and asks as Claude Code does; it has no `PermissionRequest`, `ConfigChange`, `FileChanged` or `UserPromptExpansion` hook, and its sandbox is its own, so safe-ai-skill's sandbox block doesn't apply there. The Grok support follows Grok's documented hook payloads and what `grok inspect` shows Grok loading; it has not been run in a live Grok session. Grants can only be confirmed in Claude Code. All three have known gaps; run `safe-ai-skill doctor --codex` after setup and every update, because Codex before 0.173 runs the call when a hook command can't start. Setup and limits: [docs/adapters.md](docs/adapters.md).
 
 ## Security model and limitations
 
@@ -320,7 +320,7 @@ The full checklist, the 1.1.0 and 1.2.0 notes and the `@stbr` migration are in [
 | [docs/tiers.md](docs/tiers.md) | Tier behaviour per gate, each guard in detail, settings manager, headless |
 | [docs/cli.md](docs/cli.md) | Every command and flag, the hook table, environment variables |
 | [docs/upgrading.md](docs/upgrading.md) | Upgrade notes and the `@stbr` migration |
-| [docs/adapters.md](docs/adapters.md) | Codex and opencode adapters |
+| [docs/adapters.md](docs/adapters.md) | Codex, opencode and Grok Build adapters |
 | [docs/scanner-coverage.md](docs/scanner-coverage.md) | What the pack scanner detects and its limits |
 | [SECURITY.md](SECURITY.md) | Threat model, known holes, recommended setup, reporting |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
