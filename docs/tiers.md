@@ -496,7 +496,7 @@ The allowlists are constants in `gates/fetchexec.rs`: runner packages `create-so
 
 **High adds three more**, which have no opinion at Relaxed and Medium and are denied at High (and so headless):
 
-- `cargo install` or `cargo binstall` of a registry crate the project does not declare (`Cargo.toml` dependencies or `Cargo.lock`) and that is not on the kit's short list (`shank-cli`); at High only the Anchor version manager from the Solana Foundation's repository passes `--git`, at its default branch or a `--tag`;
+- `cargo install` or `cargo binstall` of a registry crate the project does not declare (`Cargo.toml` dependencies or `Cargo.lock`) and that is not on the kit's short list (`shank-cli`); at High only the Anchor version manager from Anchor's repository passes `--git` (`https://github.com/otter-sec/anchor`, or `https://github.com/solana-foundation/anchor`, which GitHub redirects there), at its default branch or a `--tag`;
 - `go install` or `go run` of `pkg@version` when the module is not required by the project's `go.mod` (without `@version`, Go only builds local code);
 - `uv run --with <pkg>` of a package the project's Python manifests do not declare (a bare `uv run` uses the project's own dependencies).
 

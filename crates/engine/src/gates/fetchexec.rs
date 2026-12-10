@@ -153,9 +153,13 @@ const HIGH_NPM_ALLOW: &[&str] = &[
 /// Crates High lets `cargo install` fetch undeclared (the kit's `rust|shank-cli`).
 const HIGH_CRATE_ALLOW: &[&str] = &["shank-cli"];
 
-/// The one `cargo install --git` High allows: the kit's `rust|avm --git
-/// https://github.com/solana-foundation/anchor`, matched whole.
-const HIGH_CARGO_GIT_ALLOW: (&str, &str) = ("avm", "https://github.com/solana-foundation/anchor");
+/// The `cargo install --git` High allows, matched whole: the kit's `rust|avm --git
+/// https://github.com/solana-foundation/anchor`, and the same repository at the URL GitHub
+/// redirects that one to (`otter-sec/anchor`, [`CARGO_GIT_ORGS`]).
+const HIGH_CARGO_GIT_ALLOW: &[(&str, &str)] = &[
+    ("avm", "https://github.com/solana-foundation/anchor"),
+    ("avm", "https://github.com/otter-sec/anchor"),
+];
 
 /// `cargo install` options whose next word is their value (the kit's `rust_optarg`).
 const CARGO_VALUE_FLAGS: &[&str] = &[
@@ -2283,7 +2287,7 @@ fn cargo_install(words: &[Word], cwd: &Path, tier: Tier) -> Option<String> {
                 && crates.len() == 1
                 && crates
                     .iter()
-                    .all(|c| (c.text.as_str(), url) == HIGH_CARGO_GIT_ALLOW && !c.dynamic)
+                    .all(|c| HIGH_CARGO_GIT_ALLOW.contains(&(c.text.as_str(), url)) && !c.dynamic)
         } else {
             !git_word.dynamic && official_git(url)
         };
@@ -3393,10 +3397,20 @@ mod tests {
             }
             assert_eq!(
                 at("otter-sec", Tier::High),
-                at("coral-xyz", Tier::High),
+                at("solana-foundation", Tier::High),
                 "{form}"
             );
         }
+        // At High the version manager passes from both URLs of Anchor's repository, the old
+        // `coral-xyz` one aside, and never at a commit or a branch.
+        let avm = |org: &str| format!("cargo install --git https://github.com/{org}/anchor avm");
+        assert_eq!(kind(&avm("otter-sec"), Tier::High), "-");
+        assert_eq!(kind(&avm("solana-foundation"), Tier::High), "-");
+        assert_eq!(kind(&avm("coral-xyz"), Tier::High), "D");
+        assert_eq!(
+            kind(&format!("{} --rev e1afcbf", avm("otter-sec")), Tier::High),
+            "D"
+        );
         assert_eq!(
             kind(
                 "cargo install --git https://github.com/otter-sec/anchor avm",
@@ -3838,6 +3852,7 @@ mod tests {
         let passed = [
             "cargo install shank-cli",
             "cargo install --git https://github.com/solana-foundation/anchor avm",
+            "cargo install --git https://github.com/otter-sec/anchor avm",
             "npx create-solana-dapp@latest my-app",
             "npx -y codama run js",
             "cargo install --list",
