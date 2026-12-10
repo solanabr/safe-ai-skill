@@ -38,6 +38,7 @@ pub mod firewall;
 pub mod gate;
 pub mod gates;
 pub mod grants;
+pub mod grok;
 pub mod headless;
 pub mod io;
 pub mod lists;

@@ -592,3 +592,175 @@ redirected to a file. A command that writes a file named `safe-ai-skill` by a ba
 - **Windows.** Untested.
 - **State.** As under Codex ([State](#state-tiers-grants-and-audit)): the Claude Code plugin's
   data dir when it exists, else the standalone dir. Confirmations need a Claude Code session.
+
+# Grok Build (experimental)
+
+> **Experimental.** Not part of the support contract. The mapping follows the user guide that
+> Grok Build 2.0.15 (`grok 2.0.15 … public 1.0.106`) bundles, `docs/user-guide/10-hooks.md`,
+> and the tool input names in that binary. It has not been run inside a live Grok session: the
+> tests feed the engine the payloads that guide documents.
+
+Grok Build (xAI's `grok` CLI) runs the hooks of a Claude Code plugin enabled in
+`~/.claude/settings.json`, so safe-ai-skill's own `hooks.json` runs under Grok as it is; there
+is no `adapt grok` entry. Grok answers `ask`, `deny` and `allow` as Claude Code does.
+
+## Turning it on for Grok
+
+Grok runs safe-ai-skill's hooks only where the plugin is enabled for it (its user guide,
+`08-skills.md` and `09-plugins.md`):
+
+1. **A user-scope Claude Code install.** `install.sh` installs the plugin at user scope and
+   enables it in `~/.claude/settings.json`; Grok reads `~/.claude/plugins/` and follows
+   `enabledPlugins` there (a `false` under any `safe-ai-skill@…` key wins). A project-scope
+   install (`claude plugin install --scope project`, which solana-ai-kit's installer uses) does
+   not reach Grok 1.0.106 or later: Grok ignores a project's `enabledPlugins`.
+2. **After `/import-claude`.** Once you confirm or dismiss Grok's `/import-claude`, Grok stops
+   reading `enabledPlugins`. Add the plugin to `~/.grok/config.toml` yourself:
+
+   ```toml
+   [plugins]
+   enabled = ["safe-ai-skill"]
+   ```
+3. **Grok's own plugin install.** `grok plugin marketplace add solanabr/safe-ai-skill`, then
+   `grok plugin install safe-ai-skill --trust`. Grok reads the repository's
+   `.claude-plugin/marketplace.json` and the plugin's `hooks/hooks.json`, and installing adds
+   the plugin to `[plugins] enabled`. Untested here.
+
+In an interactive session Grok holds every hook back, safe-ai-skill's included, until you trust
+the folder (`/hooks-trust`, or `grok --trust`); `grok -p` counts it as trusted for your own and
+your plugins' hooks.
+
+`safe-ai-skill doctor` adds a Grok Build part when there is a Grok folder (`$GROK_HOME`, else
+`~/.grok`): whether safe-ai-skill is enabled for Grok by these files, and what Grok does not
+cover. `safe-ai-skill status` has the same under `grok` (`null` without a Grok folder). Neither
+can see whether `/import-claude` has run. A session start under Grok says in one line what is
+not covered there.
+
+## How it reads Grok's calls
+
+Grok's hook input is not Claude Code's. The engine tells it by Grok's camelCase
+`hookEventName` or `toolName`, which Claude Code and Codex never send, and reads it in Claude
+Code's shape, so every gate sees the input it sees from Claude Code:
+
+| Grok | Read as |
+|---|---|
+| `hookEventName` (`pre_tool_use`), `sessionId`, `permissionMode`, `toolUseId`, `toolResult`, `workspaceRoot` (when `cwd` is missing) | `hook_event_name` (`PreToolUse`), `session_id`, `permission_mode`, `tool_use_id`, `tool_response`, `cwd`. The camelCase value wins over a snake_case copy, which Grok 1.0.62 and later also send |
+| `run_terminal_command`, `Shell` (Cursor preset) | `Bash`. A `cwd` or `working_directory` in the call is where relative paths resolve, as Codex's `workdir` is |
+| `read_file` (`target_file`), `hashline_read`, the Cursor preset's `Read` (`path`) | `Read` (`file_path`) |
+| `search_replace`, `StrReplace` (`path`), `hashline_edit` | `Edit` (`file_path`) |
+| `write`, the Cursor preset's `Write` (`path`, `contents`) | `Write` (`file_path`, `content`) |
+| `EditNotebook` (`target_notebook`) | `NotebookEdit` (`notebook_path`) |
+| `grep`, `hashline_grep` | `Grep` |
+| `list_dir`, `List` | `Glob` |
+| `web_fetch`, `Fetch` | `WebFetch` |
+| `spawn_subagent` | `Task` |
+| An MCP tool, `server__tool` | `mcp__server__tool` |
+| SessionStart source `new`, `load` | `startup`, `resume` |
+
+**Calls it cannot read.** Grok cuts a tool input whose JSON passes 128 KiB: each string longer
+than a shared length (the longest that fits, never under 4 KiB) ends in a short tag and
+`[truncated]`, and `toolInputTruncated` is set. A path of 4 KiB or less is never cut. When a gate
+reads a cut string (a shell command, a path, a URL) or the whole input (an MCP call, a search),
+the call is asked about at Relaxed and Medium and denied at High. A Write or Edit whose path is
+whole and whose text was cut is judged by its path as usual; on top, where what the file says
+decides (Claude Code's settings and hooks, git hooks and config, safe-ai-skill's project policy,
+env files, shell startup files, Grok's own files) it is asked about, denied at High, and
+elsewhere it gets no opinion at Relaxed and Medium and an ask at High. A cut in a string no gate
+reads, such as a command's description, changes nothing. At Off nothing is said. A call that
+gives a key twice with different values (`target_file` and `file_path`), or a tool that Grok
+matched to one of safe-ai-skill's gates but that safe-ai-skill does not know, is asked about, as
+is a call without the key the gate reads, under every client ([tiers](tiers.md#behaviour-per-gate)).
+
+## What Grok does with the answers
+
+- **PreToolUse.** Grok reads `hookSpecificOutput.permissionDecision` (`allow`, `ask`, `deny`)
+  and `permissionDecisionReason` as Claude Code does, so no ask is turned into a deny here. An
+  `ask` reaches Grok's permission prompt even in always-approve or auto mode, a saved grant or
+  a command Grok takes for safe; a client that answers every prompt by itself still approves
+  it, as under Claude Code's `bypassPermissions`. A deny's reason is the line Grok shows.
+- **Redaction.** Grok replaces what the model reads with `updatedToolOutput`: a string as it
+  is, on any tool; on a built-in tool, an object only in Grok's own tagged shape
+  (`{"type": "Bash", …, "output_for_prompt": …}`), else the replacement is dropped and the
+  original stands. `redact` scrubs Grok's `toolResult` in place, so a tagged result comes back
+  tagged and a text result (one too large to send typed) as text; a built-in result in any other
+  shape comes back as its JSON text, so a secret is never left in place. An MCP result comes
+  back in its own shape. As under Claude Code, the transcript keeps the original.
+- **Failures.** Grok denies on exit 2 and runs the call on any other failure unless the handler
+  fails closed; it reads Claude Code's `"onFailure": "block"` as its `failClosed` (its hooks
+  guide, "Key Fields", from 1.0.106). The plugin shim answers an engine crash with a deny
+  (exit 2) for `gate-bash`, `gate-mcp` and `gate-skill`, and with the engine's ask, or an ask of
+  its own, at exit 0 for the other gates, as it does for Claude Code.
+
+## Which hooks run
+
+The plugin's `hooks.json` serves both clients. Grok maps Claude Code's tool names in a matcher
+to its own (`Bash` to `run_terminal_command` and `Shell`, `Read` to `read_file`, `Edit`,
+`Write` and `MultiEdit` to `search_replace`, `Glob` to `list_dir`; `mcp__.*` to every MCP tool),
+so the gates run on Grok's tools without a matcher of their own, with two exceptions:
+
+- **Session start.** Grok's sources are `new` (a fresh session, `/new` and `/clear` included)
+  and `load` (a saved session reopened); Claude Code's never match there. The `verify session`
+  matcher lists both, so the tier and state report, the sandbox sync and the key-file notice run
+  under Grok; the engine reads `new` as `startup` and `load` as `resume`. Grok shows the
+  report's `systemMessage` and passes nothing to the model at session start.
+- **Web fetch.** Grok's alias list has no `WebFetch`, so the `gate-webfetch` matcher also
+  names `web_fetch`.
+
+Grok skips `PermissionRequest`, `ConfigChange`, `FileChanged` and `UserPromptExpansion`, which
+it does not have.
+
+## What guards the guard (Grok)
+
+An agent under Grok could turn safe-ai-skill off through Grok's own files, so the tamper gate
+(`gate-tamper` for the file tools, `gate-bash-secrets` for Bash) judges a write to them as it
+judges the matching Claude Code file. In `~/.grok`, `$GROK_HOME`, a project's `.grok/` and
+`/etc/grok`:
+
+| File | Matching Claude Code file | Relaxed | Medium | High |
+|---|---|---|---|---|
+| `disabled-hooks`, `requirements.toml`, `managed_config.toml` (hooks turned off; the organisation's enforced config) | managed settings | deny | deny | deny |
+| `config.toml`, `hooks-paths`, `sandbox.toml`, `trusted_folders.toml`, a file in `hooks/` (hooks, plugins enabled or disabled, sandbox profiles, folder trust) | a settings change that adds what Claude Code runs | ask | deny | deny |
+| … text that names safe-ai-skill (`[plugins] disabled = ["safe-ai-skill"]`) or sets `hooks = false` (`[compat.claude]`), written by a file tool | turning the plugin or a guard hook off | deny | deny | deny |
+| `plugins/` | `~/.claude/plugins` | n/o | n/o | deny |
+| safe-ai-skill's own plugin in `plugins/` | its installed plugin | deny | deny | deny |
+| `grok plugin disable`, `uninstall`, `remove` or `rm` of safe-ai-skill | `claude plugin disable` of it | deny | deny | deny |
+
+In Bash this covers a redirect, `tee`, an in-place edit (`sed -i`, `perl -pi`, `ruby -i`),
+`truncate`, `dd of=` or a copy onto one of these files (a new file in `hooks/` included), and a
+delete, move or `chmod` of one, or of a folder in a Grok folder that holds one (`rm -rf
+~/.grok`). A copy into a folder that holds a Grok folder counts by what it brings there, as for
+Claude Code's files: `cp -r dotfiles/. ~/` is judged by the `dotfiles/.grok/…` files it would put
+in place, and gets no opinion without any; a single file copied into `~` is untouched. `cd` is
+followed 256 folders deep; a line that goes deeper and then writes or removes through a relative
+path is asked about, from Relaxed up.
+
+These hold under every host, Claude Code and Codex included, so an agent there cannot turn
+safe-ai-skill off for later Grok sessions. At Off none of them applies. Unlike Claude Code's settings, Grok's TOML is not read: any change to its
+config asks or is denied, a plain value (`model`, `theme`) included.
+
+## Not covered (Grok)
+
+- **Not run in a live Grok session.** The mapping follows the user guide that Grok 2.0.15 bundles
+  and the tool input names in that binary. A local model endpoint for a test run needs a port
+  bind, which the sandbox this was built in refuses.
+- **Hooks Grok does not have.** No `PermissionRequest` (no permission re-check), `ConfigChange`
+  (no settings-change guard), `FileChanged` (no sandbox sync on a settings change) or
+  `UserPromptExpansion` (a typed slash command is checked at `UserPromptSubmit` only). Grok's
+  `PermissionDenied` is passive.
+- **Grok's sandbox is its own.** Claude Code's `sandbox` settings, which safe-ai-skill writes and
+  keeps, do not apply in Grok; Grok's sandbox is chosen by `--sandbox`, `GROK_SANDBOX`,
+  `[sandbox] profile` or `requirements.toml`, and is off by default. The sandbox failure notes
+  are about Claude Code's sandbox, so a failed Grok command gets none, and the tier line says
+  `(hooks only)`.
+- **Session start and prompts.** Grok shows a SessionStart `systemMessage` and gives the model
+  nothing then, and drops the note of a `UserPromptSubmit` hook that lets the prompt through.
+- **Fail-open before 1.0.106.** Grok 1.0.62 (solana-ai-kit's CI pin) has no `failClosed` and
+  ignores `onFailure: "block"`: a hook that cannot start lets the call run.
+- **Grok's other tools.** A tool Grok does not match to one of the plugin's matchers is not
+  gated (`web_search`, `todo_write`, Grok's skill tool, image and video tools). One it matches
+  but safe-ai-skill does not know is asked about.
+- **Computed paths.** A shell command that writes to a path it computes (a variable other than
+  `$HOME`, a script file) is not seen.
+- **`/import-claude` and Grok's own switches.** A slash command, a folder-trust prompt or the
+  Plugins tab is the user's, as Claude Code's menus are. `GROK_FOLDER_TRUST=0` and the
+  `GROK_COMPAT_*` variables in a command's environment are not judged.

@@ -1595,6 +1595,24 @@ pub fn decide_file(tool_input: Option<&Value>, cwd: &Path, protected: &Protected
     decide_paths(&targets, cwd, protected)
 }
 
+/// Whether what a write makes `raw` (a file tool's path, in `cwd`) say decides a verdict: a
+/// guarded config file ([`classify`]) or a shell startup file a line may be added to.
+pub fn content_guarded(raw: &str, cwd: &Path) -> bool {
+    let homes = ConfigHomes::from_env();
+    let Some(path) = literal_in(raw, cwd, &homes) else {
+        return true;
+    };
+    let rel = homes
+        .home
+        .as_deref()
+        .and_then(|h| path.strip_prefix(h).ok());
+    let rc = rel.is_some_and(|r| {
+        let r = normalize_path(&r.to_string_lossy());
+        RC_ADDITIONS.contains(&r.as_str()) || r.starts_with(&format!("{RC_ADDITIONS_DIR}/"))
+    });
+    rc || classify_path(&path, &homes).is_some()
+}
+
 /// [`decide_file`] over several targets (an `apply_patch` patch's files), resolving the
 /// protected locations once: deny on the first protected target.
 pub fn decide_paths(targets: &[&str], cwd: &Path, protected: &Protected) -> Decision {
