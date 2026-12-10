@@ -133,6 +133,112 @@ fn zsh_forms_that_run_code_the_gate_cannot_read_ask() {
 }
 
 #[test]
+fn zsh_short_loops_and_conditions_run_their_body() {
+    // zsh runs the command after `for ((…))` and after a `[[ … ]]` test as the body.
+    same_as_plain(
+        "short-forms",
+        &[
+            "for ((i=0;i<1;i++)) CMD",
+            "for ((i=0; i<1; i++)) CMD",
+            "for ((i=0;i<1;i++)) do CMD; done",
+            "for ((i=0;i<1;i++)) (CMD)",
+            "if [[ -n a ]] CMD",
+            "if [[ -n a ]] (CMD)",
+            "if [[ a < b ]] CMD",
+            "if [[ -n a || -z b ]] CMD",
+            "if ! [[ -z a ]] CMD",
+            "if [[ -n a ]] && [[ -n b ]] CMD",
+            "if [[ -n a ]] then CMD; fi",
+            "if true; then if [[ -n a ]] CMD; fi",
+            "while [[ -n a ]] do CMD; break; done",
+            "until [[ -n a ]] CMD",
+            "f() { if [[ -n a ]] CMD; }; f",
+        ],
+    );
+    expect(
+        "short-forms-quiet",
+        "",
+        &[
+            "for ((i=0;i<3;i++)); do echo $i; done",
+            "for ((i=0;i<3;i++)) echo $i",
+            "if [[ -f Cargo.toml ]] cargo --version",
+            "[[ -n a ]] && npm test",
+            "if [[ $x == y ]]; then npm test; fi",
+            "[[ $x =~ ^(a|b)$ ]] && echo y",
+        ],
+    );
+}
+
+#[test]
+fn a_process_substitution_in_an_unquoted_expansion_runs() {
+    // bash runs `<(…)` and `>(…)` in the words of an unquoted `${…}`, zsh `=(…)`.
+    same_as_plain(
+        "braced-procsub",
+        &[
+            "cat ${x:-<(CMD)}",
+            "cat ${x-<(CMD)}",
+            "x=1; cat ${x:+<(CMD)}",
+            "cat ${x:=<(CMD)}",
+            "x=abc; echo ${x#<(CMD)}",
+            "echo ${x:->(CMD)}",
+            "echo ${x:-${y:-<(CMD)}}",
+            "cat ${x:-=(CMD)}",
+            "y=${x:-<(CMD)}",
+        ],
+    );
+    expect(
+        "braced-procsub-quiet",
+        "",
+        &[
+            "echo \"${x:-<(npm test)}\"",
+            "echo ${x:-'<(npm test)'}",
+            "echo ${x:=(a b)}",
+            "diff <(npm test) ${x:-<(npm test)}",
+        ],
+    );
+}
+
+#[test]
+fn a_value_whose_subscript_runs_a_command_counts_as_running_it() {
+    // bash expands the subscripts in a value that its arithmetic reads (`$((x))`, `let x`,
+    // `[[ x -eq 0 ]]`, `${a[x]}`), so `x='a[$(cmd)]'` runs `cmd` there.
+    same_as_plain(
+        "arith-subscript",
+        &[
+            "x='a[$(CMD)]'; echo $((x))",
+            "x='a[$(CMD)]'; (( x ))",
+            "x='a[$(CMD)]'; echo $[x]",
+            "x='a[$(CMD)]'; let x",
+            "x='a[`CMD`]'; echo $((x+1))",
+            "x='a[$(CMD)]'; y=x; echo $((y))",
+            "x='a[$(CMD)]'; [[ x -eq 0 ]]",
+            "x='b[$(CMD)]'; a=(1 2); echo ${a[x]}",
+            "x='a[\"$(CMD)\"]'; echo $((x))",
+            "x='a[b[$(CMD)]]'; echo $((x))",
+            "x=\"a[\\$(CMD)]\"; echo $((x))",
+            "x+='a[$(CMD)]'; echo $((x))",
+            "export x='a[$(CMD)]'; echo $((x))",
+            "declare x='a[$(CMD)]'; echo $((x))",
+            "x=('a[$(CMD)]'); echo $((x[0]))",
+            "for x in 'a[$(CMD)]'; do echo $((x)); done",
+            "read x <<< 'a[$(CMD)]'; echo $((x))",
+            "printf -v x '%s' 'a[$(CMD)]'; echo $((x))",
+        ],
+    );
+    expect(
+        "arith-subscript-quiet",
+        "",
+        &[
+            "x='a[1]'; echo $((x))",
+            "n=$(wc -l < f); echo $((n+1))",
+            "tag=\"build[$(git rev-parse --short HEAD)]\"; echo \"$tag\"",
+            "i=0; a=(1 2); echo ${a[i]}",
+            "x='[1,2,3]'; echo \"$x\"",
+        ],
+    );
+}
+
+#[test]
 fn a_brace_list_in_the_programs_place_is_the_command_it_makes() {
     // Each `{a,b,…}` here stands for `CMD`, split at its blanks.
     let w = world("brace-program");

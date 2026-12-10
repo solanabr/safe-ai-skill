@@ -1898,6 +1898,15 @@ struct Lexer<'p> {
     /// Just past the `)` of the last process substitution: its word goes on there, so a `#` right
     /// after it starts no comment (`cat <(true)#; cmd` runs `cmd`).
     procsub_end: Option<usize>,
+    /// A `[[` began a command of this list, and its `]]` has not come yet.
+    testing: bool,
+    /// The pending command is a `[[ … ]]` test or a `for ((…))` head: the next word begins another
+    /// command, which zsh's short forms run as the body (`if [[ … ]] cmd`, `for ((…)) cmd`).
+    closed: bool,
+    /// The command being finished is the head of such a short form, whose body is the next one.
+    short_head: bool,
+    /// The text is the body of an unquoted `${…}`: a `${…}` in it runs its process substitutions.
+    braced: bool,
     out: &'p mut Parsed,
 }
 
@@ -1924,6 +1933,10 @@ impl<'p> Lexer<'p> {
             subs: Vec::new(),
             place: Place::new(&out.order),
             procsub_end: None,
+            testing: false,
+            closed: false,
+            short_head: false,
+            braced: false,
             out,
         }
     }
@@ -1983,6 +1996,7 @@ impl Lexer<'_> {
                     line_reads =
                         line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
                     self.chained = false;
+                    self.testing = false;
                     self.place.next(&mut self.out.order, false);
                     self.here_documents(std::mem::take(&mut bodies), line_reads);
                     line_reads = Reads::Data;
@@ -1998,6 +2012,7 @@ impl Lexer<'_> {
                     line_reads =
                         line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
                     self.chained = false;
+                    self.testing = false;
                     self.place.next(&mut self.out.order, false);
                     if ends_arm {
                         if self.peek() == Some('&') {
@@ -2033,6 +2048,7 @@ impl Lexer<'_> {
                         line_reads =
                             line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
                         self.chained = false;
+                        self.testing = false;
                         self.place.next(&mut self.out.order, true);
                         after_break = true;
                     }
@@ -2070,12 +2086,18 @@ impl Lexer<'_> {
                     self.redirection(&mut cmd, &mut heredocs)
                 }
                 '(' if is_head(&cmd.words)
+                    || self.closed
                     || cmd
                         .words
                         .iter()
                         .all(|w| is_reserved(w) || (w.text == "time" && !w.quoted)) =>
                 {
-                    if is_head(&cmd.words) {
+                    if std::mem::take(&mut self.closed) {
+                        // `if [[ … ]] ( … )`, `for ((…)) ( … )`: the head ends, its body begins.
+                        self.short_head = true;
+                        line_reads =
+                            line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
+                    } else if is_head(&cmd.words) {
                         // `f() ( … )`: the definition ends, its body begins.
                         line_reads =
                             line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
@@ -2118,7 +2140,26 @@ impl Lexer<'_> {
                         self.read_plainly(start);
                         continue;
                     };
+                    if std::mem::take(&mut self.closed) {
+                        // After `[[ … ]]` or `for ((…))` a word begins another command: `then`, `do`
+                        // or `{` as after `;`, else the body of zsh's short form (`if [[ … ]] cmd`,
+                        // `for ((…)) cmd`).
+                        self.short_head = !is_reserved(&word);
+                        line_reads =
+                            line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
+                    }
                     let reserved = !word.quoted && cmd.words.iter().all(is_reserved);
+                    let plain = |text: &str| !word.quoted && word.text == text;
+                    let opens_test = reserved && plain("[[");
+                    let ends_test = self.testing && plain("]]");
+                    let arithmetic_for = matches!(cmd.words.split_last(),
+                        Some((last, before)) if last.text == "for" && !last.quoted
+                            && before.iter().all(is_reserved))
+                        && !word.quoted
+                        && word.text.starts_with("((")
+                        && word.text.ends_with("))");
+                    self.testing = (self.testing || opens_test) && !ends_test;
+                    self.closed = ends_test || arithmetic_for;
                     if reserved && word.text == "case" && self.case_head() {
                         if let Some(group) = self.groups.last_mut() {
                             group.stdin = cmd.stdin.clone();
@@ -2337,6 +2378,8 @@ impl Lexer<'_> {
 
     /// Finish the pending command, if any. Returns what it reads from stdin.
     fn flush(&mut self, cmd: &mut Pending, indirect: bool, pipe_next: bool) -> Reads {
+        let short_head = std::mem::take(&mut self.short_head);
+        self.closed = false;
         self.enter(cmd);
         let mut pending = std::mem::take(cmd);
         pending.subs = std::mem::take(&mut self.subs);
@@ -2408,7 +2451,7 @@ impl Lexer<'_> {
             return group_reads;
         }
         let head = defines_function(&pending.words).then(|| pending.words.clone());
-        if is_head(&pending.words) {
+        if is_head(&pending.words) || short_head {
             self.place.head(&mut self.out.order, head.is_some());
         } else {
             let piped = pending.stdin.clone().filter(|_| pending.piped_in);
@@ -2824,6 +2867,42 @@ impl Lexer<'_> {
         }
     }
 
+    /// [`Lexer::scan_expansions`] for the body of an unquoted `${…}`, whose process substitutions
+    /// run too: bash runs `<(…)` and `>(…)` there (`${x:-<(cmd)}`), also in a `${…}` inside it, and
+    /// zsh a `=(…)` that begins a word (`${x:-=(cmd)}`).
+    fn scan_braced(&mut self, text: &str) {
+        let mut inner = Lexer::new(text, self.depth, self.out);
+        inner.braced = true;
+        let mut sink = Word::default();
+        while let Some(c) = inner.peek() {
+            let opens = inner.peek_at(1) == Some('(');
+            let word_begins = inner
+                .i
+                .checked_sub(1)
+                .and_then(|at| inner.chars.get(at))
+                .is_some_and(|c| matches!(c, '-' | '+' | '?'));
+            let read = match c {
+                '<' | '>' if opens => inner.braced_procsub(),
+                '=' if opens && word_begins => inner.braced_procsub(),
+                _ => inner.dq_char(&mut sink, None),
+            };
+            if read.is_none() {
+                inner.out.unparseable = true;
+                return;
+            }
+        }
+    }
+
+    /// At `<(`, `>(` or `=(` in a `${…}`: its commands, which run, are read.
+    fn braced_procsub(&mut self) -> Option<()> {
+        self.i += 2;
+        let body = self.matching_paren()?;
+        self.out.substitution = true;
+        self.out.subshell = true;
+        parse_perhaps(&body, self.depth + 1, self.out);
+        Some(())
+    }
+
     /// Read one word at `self.i`. `None` on an unterminated quote or substitution.
     fn read_word(&mut self) -> Option<Word> {
         let start = self.i;
@@ -3015,7 +3094,10 @@ impl Lexer<'_> {
                     word.splits |= !quoted;
                     return Some(());
                 }
-                self.scan_expansions(&body);
+                match quoted && !self.braced {
+                    true => self.scan_expansions(&body),
+                    false => self.scan_braced(&body),
+                }
                 if zsh::flags(&body).is_some_and(|flags| flags.evaluates) {
                     // `${(e)x}`: zsh runs the substitutions in the value.
                     unread(self.out);
@@ -4184,6 +4266,14 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
         "for" | "select" => {
             let text: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
             out.assigns_family |= mentions_family(&text.join(" "));
+            for value in args.iter().skip(2) {
+                subscript_commands(out, &value.text, &subs, depth);
+            }
+        }
+        "read" => {
+            if let Some(value) = herestrings.last() {
+                subscript_commands(out, &value.text, &subs, depth);
+            }
         }
         "anchor" => match Argv::from_shell(&words).positionals.first().copied() {
             // `anchor run S -- ARGS`: Anchor hands `bash -c` the script with the arguments joined
@@ -4282,6 +4372,9 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                     quoted: true,
                 };
                 variables::assigned(out, &word, &subs, always);
+                for value in args.iter().skip(2) {
+                    subscript_commands(out, &value.text, &subs, depth);
+                }
             }
         }
         "trap" => {
@@ -4838,6 +4931,61 @@ fn assigned_command(out: &mut Parsed, word: &Word, subs: &[(String, Output)], de
     if matches!(name, "PS4" | "PROMPT4" | "BASH_ENV") {
         Lexer::new("", depth, out).scan_expansions(value);
     }
+    let given = word.text[name.len()..].trim_start_matches('+');
+    subscript_commands(
+        out,
+        given.strip_prefix('=').unwrap_or_default(),
+        subs,
+        depth,
+    );
+}
+
+/// Read the commands that bash's arithmetic runs when it reads `value`, a value the line gives a
+/// variable: the command substitutions in its subscripts, with what the line's own substitutions
+/// `subs` print in place. `x='a[$(cmd)]'` runs `cmd` at each `$((x))`, `((x))`, `let x`,
+/// `[[ x -eq 0 ]]` or `${a[x]}`.
+fn subscript_commands(out: &mut Parsed, value: &str, subs: &[(String, Output)], depth: usize) {
+    if !value.contains('[') || !value.contains(['$', '`']) {
+        return;
+    }
+    let value = settled(value, subs);
+    for subscript in subscripts(&value) {
+        if subscript.contains(['$', '`']) {
+            Lexer::new("", depth, out).scan_expansions(subscript);
+        }
+    }
+}
+
+/// The text inside each outermost subscript of `text` (`i` in `a[i]`), up to its `]` or the end.
+fn subscripts(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut chars = text.char_indices();
+    let mut after_name = false;
+    while let Some((at, c)) = chars.next() {
+        if c != '[' || !after_name {
+            after_name = c.is_ascii_alphanumeric() || c == '_';
+            continue;
+        }
+        let (mut brackets, mut parens, mut end) = (1usize, 0usize, text.len());
+        for (i, c) in chars.by_ref() {
+            match c {
+                '(' => parens += 1,
+                ')' => parens = parens.saturating_sub(1),
+                '[' if parens == 0 => brackets += 1,
+                ']' if parens == 0 => {
+                    brackets -= 1;
+                    if brackets == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        found.extend(text.get(at + 1..end));
+        after_name = false;
+    }
+    found
 }
 
 /// Whether `words` are `anchor test` or `anchor run` on a cluster they do not name.
@@ -5723,6 +5871,40 @@ mod tests {
             ])]
         );
         assert_eq!(cmds("echo 'x\ny'"), vec![v(&["echo", "x\ny"])]);
+    }
+
+    #[test]
+    fn zsh_short_forms_end_their_head() {
+        // The body of `for ((…)) cmd` and of `if [[ … ]] cmd` is a command of its own.
+        for (line, head) in [
+            ("for ((i=0;i<1;i++)) b 1", v(&["for", "((i=0;i<1;i++))"])),
+            ("for ((i=0;i<1;i++)) (b 1)", v(&["for", "((i=0;i<1;i++))"])),
+            ("if [[ -n a ]] b 1", v(&["[[", "-n", "a", "]]"])),
+            ("while [[ a < c ]] b 1", v(&["[[", "a", "]]"])),
+            ("if [[ a ]] && [[ c ]] b 1", v(&["[[", "c", "]]"])),
+        ] {
+            let all = cmds(line);
+            assert!(all.contains(&head), "{line}: {all:?}");
+            assert!(all.contains(&v(&["b", "1"])), "{line}: {all:?}");
+        }
+        assert!(cmds("for ((i=0;i<1;i++)) do b 1; done").contains(&v(&["b", "1"])));
+        assert!(cmds("if [[ -n a ]] then b 1; fi").contains(&v(&["b", "1"])));
+        // A `]]` that closes no test, and one in quotes, end nothing.
+        assert_eq!(cmds("echo ]] b 1"), vec![v(&["echo", "]]", "b", "1"])]);
+        assert_eq!(
+            cmds("[[ a == ']]' ]] && b 1"),
+            vec![v(&["[[", "a", "==", "]]", "]]"]), v(&["b", "1"])]
+        );
+    }
+
+    #[test]
+    fn subscripts_are_the_text_in_their_brackets() {
+        assert_eq!(subscripts("a[$(x)]"), ["$(x)"]);
+        assert_eq!(subscripts("a[b[$(x)]]+c[1]"), ["b[$(x)]", "1"]);
+        assert_eq!(subscripts("a[$(echo ])]"), ["$(echo ])"]);
+        assert_eq!(subscripts("a[x"), ["x"]);
+        assert!(subscripts("[1,2]").is_empty());
+        assert!(subscripts("{\"a\":[1]}").is_empty());
     }
 
     #[test]

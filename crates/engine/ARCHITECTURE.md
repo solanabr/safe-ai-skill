@@ -494,13 +494,18 @@ It does not follow:
 - what an interpreter's own code does with its input (`python3 -c 'os.system(sys.stdin.read())'`);
 - a list that is filled from standard input (`mapfile -t cmds`);
 - the directory a here-document runs in (`pnpm --filter app exec bash <<EOF`);
-- in zsh, short forms after `))` and `]]` (`$=X`, `${=X}` and `=(cmd)` are read as `$X`, `${X}` and
-  `<(cmd)`; the `(e)` flag, a glob qualifier that runs code, a flag on the program word and a split
-  in double quotes set `Parsed::unread_code`, on which the on-chain gate asks whatever the line names);
+- in zsh, the `(e)` flag, a glob qualifier that runs code, a flag on the program word and a split in
+  double quotes: they set `Parsed::unread_code`, on which the on-chain gate asks whatever the line
+  names (`$=X`, `${=X}` and `=(cmd)` are read as `$X`, `${X}` and `<(cmd)`, and the short forms
+  `for ((…)) cmd` and `if [[ … ]] cmd` as running `cmd`: `Lexer::closed`);
+- a subscript that bash's arithmetic expands in a value from elsewhere (`read x < f; echo $((x))`).
+  One in a value the line spells out (`x='a[$(cmd)]'`) has its substitutions read as commands that may
+  run (`subscript_commands`), wherever the line reads the variable;
 - an ssh config file that the line writes before `ssh -F` reads it, and what a config pulls in with
   `Include`;
-- a process substitution inside `${…}`. A brace list in the program's place is expanded as bash
-  expands it (`{solana,balance}` is `solana balance`); one among the arguments is left to the gates
+- a process substitution inside a double-quoted `${…}`, which bash does not run either (one in an
+  unquoted `${…}` is read: `Lexer::scan_braced`). A brace list in the program's place is expanded as
+  bash expands it (`{solana,balance}` is `solana balance`); one among the arguments is left to the gates
   that read paths and options.
 
 A script the line writes and runs counts for value-moving solana-family commands and for what it
