@@ -4,7 +4,7 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 ---
 
-## [1.3.9] — 2026-12-09
+## [1.3.9] — 2026-12-10
 
 ### Grok Build
 
