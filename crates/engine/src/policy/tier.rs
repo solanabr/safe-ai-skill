@@ -607,8 +607,8 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
         ["n/o", "deny", "deny", "deny"],
     ),
     (
-        "The Solana CLI's config read by a Bash command (any other kind of read: the row above)",
-        ["n/o", "n/o", "deny", "deny"],
+        "The Solana CLI's config read by a Bash command, a Read or a Grep",
+        ["n/o", "n/o", "n/o", "n/o"],
     ),
     (
         "varlock value printers",
@@ -697,6 +697,14 @@ pub const GATE_TABLE: &[(&str, [&str; 4])] = &[
     (
         "The text of an env file flowing into a network sink (pipe, redirect, substitution, loader, code)",
         ["n/o", "deny", "deny", "deny"],
+    ),
+    (
+        "... a loader running only curl/wget requests that send nothing but their own words",
+        ["n/o", "ask", "deny", "deny"],
+    ),
+    (
+        "... interpreter code picking single keys out of it by name for a service call",
+        ["n/o", "ask", "deny", "deny"],
     ),
     (
         "A curl/wget request with loaded env variables or one picked key, host off the exfil list",
