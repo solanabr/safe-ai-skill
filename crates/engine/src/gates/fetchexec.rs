@@ -2597,14 +2597,15 @@ fn mainnet_variable(parsed: &shell::Parsed, index: usize) -> Option<String> {
         .find_map(mainnet)
 }
 
-/// Whether a variable's value names mainnet: the cluster's name, or an RPC URL that names it. Text that
-/// only mentions it (`mainnet-notes`, a key file's path) does not.
+/// Whether a variable's value names mainnet: the cluster's name, or an RPC URL that the context's URL
+/// classifier reads as mainnet. Text that only mentions it (`mainnet-notes`, a key file's path) does not.
 fn names_mainnet_cluster(value: &str) -> bool {
     let v = value.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
     let url = ["http://", "https://", "ws://", "wss://"]
         .iter()
         .any(|scheme| v.starts_with(scheme));
-    matches!(v.as_str(), "mainnet" | "mainnet-beta") || (url && v.contains("mainnet"))
+    matches!(v.as_str(), "mainnet" | "mainnet-beta")
+        || (url && context::classify_url(&v) == Network::Mainnet)
 }
 
 /// The cluster the line itself gives `commands[index]` through `ANCHOR_PROVIDER_URL`: in the
@@ -2660,10 +2661,9 @@ fn provider_url_values(text: &str) -> Vec<String> {
 }
 
 /// Whether an RPC URL or cluster moniker names mainnet, as the context's URL classifier reads
-/// it (a moniker, or `mainnet` anywhere in the URL).
+/// it (a moniker, `mainnet` anywhere in the URL, or a mainnet endpoint that does not say so).
 fn names_mainnet(value: &str) -> bool {
-    let v = value.trim().to_ascii_lowercase();
-    matches!(v.as_str(), "m" | "mainnet" | "mainnet-beta") || v.contains("mainnet")
+    context::classify_url(value) == Network::Mainnet
 }
 
 /// Whether a `bun`/`deno` argument names a script file rather than a subcommand.

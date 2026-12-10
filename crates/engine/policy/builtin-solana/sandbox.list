@@ -36,14 +36,17 @@
 # there by a command inside would run outside. So the installers leave at Relaxed and ask above it. `anchor` starts
 # them itself when a project's `[toolchain]` wants another version than the active one, and such a build fails inside.
 #
-# Solana's RPC hosts are closed inside: the public clusters' (mainnet's under both of its official names) and the known
-# providers'. Inside, web3.js 1 and Anchor's
+# Solana's RPC hosts are closed inside: the public clusters' (mainnet's under both of its official names), the known
+# providers', and Jito's mainnet block engines, which take transactions and bundles. Inside, web3.js 1 and Anchor's
 # client can see a transaction land and still say that it failed, since they wait for a WebSocket that doesn't go
 # through the sandbox's proxy, and a second try sends it again. Closed, a script fails before it sends and runs
 # outside, where the gates read it. Mainnet's are closed at every tier. Devnet's and testnet's are open at Relaxed,
 # where a transaction sent twice costs test funds alone, and closed from Medium on. A provider whose one name serves
 # mainnet and the test clusters alike stays closed at every tier. `solana`, `spl-token` and the deploys of `anchor`
-# leave at Relaxed. The providers' hosts that serve other chains too are named by their Solana part.
+# leave at Relaxed. The providers' hosts that serve other chains too are named by their Solana part. A host that
+# serves other chains under one name (Ankr's, dRPC's `lb.drpc.live`, GetBlock's, QuickNode's names without a cluster)
+# cannot be closed for Solana alone, and at Relaxed, where every host is open, it and the providers this list does
+# not name stay open inside.
 
 [allow-read]
 ~/.anchor
@@ -60,12 +63,14 @@ relaxed ~/.config/solana
 [deny-domains]
 *.extrnode.com
 *.helius-rpc.com
+*.mainnet.block-engine.jito.wtf
 *.rpcpool.com
 *.solana-mainnet.quiknode.pro
 *.syndica.io
 api.mainnet-beta.solana.com
 api.mainnet.solana.com
 helius-rpc.com
+mainnet.block-engine.jito.wtf
 medium *.solana-devnet.quiknode.pro
 medium *.solana-testnet.quiknode.pro
 medium api.devnet.solana.com
