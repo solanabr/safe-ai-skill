@@ -80,6 +80,69 @@ fn the_block_closes_jitos_mainnet_block_engines_inside_at_every_tier() {
     }
 }
 
+/// Hosts whose providers' docs give them for Solana mainnet alone: RPC, WebSocket streams and gRPC.
+const MAINNET_ONLY_HOSTS: &[&str] = &[
+    "rpc.shyft.to",
+    "solana-rpc.publicnode.com",
+    "solana-yellowstone-grpc.publicnode.com",
+    "solana.api.onfinality.io",
+    "solana-mainnet.infura.io",
+    "solana-mainnet.gateway.tatum.io",
+    "solana-mainnet-grpc.gateway.tatum.io",
+    "mainnet.solana.validationcloud.io",
+    "yellowstone-solana-mainnet.core.chainstack.com",
+    "solana-mainnet.streaming.alchemy.com",
+    "solana-mainnet-ewr.streaming.alchemy.com",
+    "solana-mainnet-slc.streaming.alchemy.com",
+    "solana-mainnet-fra.streaming.alchemy.com",
+    "solana-mainnet-tyo.streaming.alchemy.com",
+];
+
+#[test]
+fn the_block_closes_the_providers_mainnet_only_hosts_inside_at_every_tier() {
+    let data = safe_ai_skill::firewall::domain::builtin();
+    let off = safe_ai_skill::firewall::domain::protections();
+    for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+        for (switch, list) in [("on", data), ("off", off)] {
+            let hosts = list.deny_domains_at(tier);
+            for host in MAINNET_ONLY_HOSTS {
+                assert!(hosts.contains(host), "{host} at {tier:?}, switch {switch}");
+            }
+        }
+    }
+    // The same providers' test-cluster hosts stay open at Relaxed, and a host that serves other chains
+    // too, or whose docs do not say it serves mainnet alone, is not closed at any tier.
+    let relaxed = data.deny_domains_at(Tier::Relaxed);
+    for host in [
+        "devnet-rpc.shyft.to",
+        "solana-testnet-rpc.publicnode.com",
+        "solana-devnet.api.onfinality.io",
+        "solana-devnet.infura.io",
+        "solana-devnet.gateway.tatum.io",
+        "devnet.solana.validationcloud.io",
+        "solana-devnet.streaming.alchemy.com",
+    ] {
+        assert!(!relaxed.contains(&host), "{host}");
+    }
+    for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+        let hosts = data.deny_domains_at(tier);
+        for host in [
+            "rpc.ankr.com",
+            "lb.drpc.live",
+            "lb.drpc.org",
+            "edge.erpc.global",
+            "go.getblock.io",
+            "svc.blockdaemon.com",
+            "sol.nownodes.io",
+            "*.streaming.alchemy.com",
+            "*.gateway.tatum.io",
+            "*.publicnode.com",
+        ] {
+            assert!(!hosts.contains(&host), "{host} at {tier:?}");
+        }
+    }
+}
+
 #[test]
 fn the_same_providers_other_networks_and_chains_stay_as_they_were() {
     let w = BashWorld::new("mainnet-endpoints-others");

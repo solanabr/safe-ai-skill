@@ -37,7 +37,8 @@
 # them itself when a project's `[toolchain]` wants another version than the active one, and such a build fails inside.
 #
 # Solana's RPC hosts are closed inside: the public clusters' (mainnet's under both of its official names), the known
-# providers', and Jito's mainnet block engines, which take transactions and bundles. Inside, web3.js 1 and Anchor's
+# providers' (each mainnet host here is one that its provider's docs give for Solana mainnet alone, its streaming and
+# gRPC hosts too), and Jito's mainnet block engines, which take transactions and bundles. Inside, web3.js 1 and Anchor's
 # client can see a transaction land and still say that it failed, since they wait for a WebSocket that doesn't go
 # through the sandbox's proxy, and a second try sends it again. Closed, a script fails before it sends and runs
 # outside, where the gates read it. Mainnet's are closed at every tier. Devnet's and testnet's are open at Relaxed,
@@ -45,8 +46,8 @@
 # mainnet and the test clusters alike stays closed at every tier. `solana`, `spl-token` and the deploys of `anchor`
 # leave at Relaxed. The providers' hosts that serve other chains too are named by their Solana part. A host that
 # serves other chains under one name (Ankr's, dRPC's `lb.drpc.live`, GetBlock's, QuickNode's names without a cluster)
-# cannot be closed for Solana alone, and at Relaxed, where every host is open, it and the providers this list does
-# not name stay open inside.
+# cannot be closed for Solana alone, and at Relaxed, where every host is open, it and the hosts this list does not
+# name (a provider's whose docs do not say which network it serves) stay open inside.
 
 [allow-read]
 ~/.anchor
@@ -71,6 +72,7 @@ api.mainnet-beta.solana.com
 api.mainnet.solana.com
 helius-rpc.com
 mainnet.block-engine.jito.wtf
+mainnet.solana.validationcloud.io
 medium *.solana-devnet.quiknode.pro
 medium *.solana-testnet.quiknode.pro
 medium api.devnet.solana.com
@@ -78,9 +80,22 @@ medium api.testnet.solana.com
 medium solana-devnet.core.chainstack.com
 medium solana-devnet.drpc.org
 medium solana-devnet.g.alchemy.com
+rpc.shyft.to
+solana-mainnet-ewr.streaming.alchemy.com
+solana-mainnet-fra.streaming.alchemy.com
+solana-mainnet-grpc.gateway.tatum.io
+solana-mainnet-slc.streaming.alchemy.com
+solana-mainnet-tyo.streaming.alchemy.com
 solana-mainnet.core.chainstack.com
 solana-mainnet.g.alchemy.com
+solana-mainnet.gateway.tatum.io
+solana-mainnet.infura.io
+solana-mainnet.streaming.alchemy.com
+solana-rpc.publicnode.com
+solana-yellowstone-grpc.publicnode.com
+solana.api.onfinality.io
 solana.drpc.org
+yellowstone-solana-mainnet.core.chainstack.com
 
 [deny-read]
 medium ~/.config/solana/*.json
