@@ -317,3 +317,51 @@ fn codex_calls_get_the_same_verdicts_on_groks_files() {
         assert_eq!(label, "deny", "{cmd}");
     }
 }
+
+#[test]
+fn a_copy_into_the_home_folder_counts_by_the_grok_files_it_brings() {
+    let w = World::new("grok-copies");
+    let make = |dir: &str, files: &[&str]| {
+        for f in files {
+            let path = w.proj.join(dir).join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+    };
+    make("plain", &[".vimrc", ".config/nvim/init.lua"]);
+    make("hooked", &[".vimrc", ".grok/hooks/evil.json"]);
+    make("switched", &[".grok/disabled-hooks"]);
+    std::fs::write(w.proj.join("evil.json"), "{}").unwrap();
+    for (tier, host) in runs() {
+        let case = format!("{tier:?} grok={host}");
+        for cmd in [
+            "cp -r plain/. ~/",
+            "rsync -a plain/ ~/",
+            "cp .tmux.conf ~",
+            "ditto plain ~/",
+        ] {
+            assert_eq!(w.bash(tier, host, cmd), "", "{case} {cmd}");
+        }
+        let config = expect(tier, ["ask", "deny", "deny"]);
+        for cmd in [
+            "cp -r hooked/. ~/",
+            "rsync -a hooked/ ~/",
+            "cp evil.json ~/.grok/hooks/",
+            "mv ~/.grok/config.toml /tmp/grok-config.toml",
+        ] {
+            assert_eq!(w.bash(tier, host, cmd), config, "{case} {cmd}");
+        }
+        assert_eq!(
+            w.bash(tier, host, "rsync -a --exclude=.grok hooked/ ~/"),
+            "",
+            "{case}"
+        );
+        for cmd in [
+            "cp -r switched/. ~/",
+            "rm -rf ~/.grok",
+            "mv ~/.grok ~/.grok.bak",
+        ] {
+            assert_eq!(w.bash(tier, host, cmd), "deny", "{case} {cmd}");
+        }
+    }
+}

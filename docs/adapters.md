@@ -670,9 +670,12 @@ judges the matching Claude Code file. In `~/.grok`, `$GROK_HOME`, a project's `.
 | safe-ai-skill's own plugin in `plugins/` | its installed plugin | deny | deny | deny |
 | `grok plugin disable`, `uninstall`, `remove` or `rm` of safe-ai-skill | `claude plugin disable` of it | deny | deny | deny |
 
-In Bash this covers an overwrite, append, delete, move or `chmod` of one of these files, an
-in-place edit (`sed -i`, `perl -pi`, `ruby -i`) and `tee`. A shell command that creates a new
-file in `hooks/` is not seen; a file tool's write there is.
+In Bash this covers a redirect, `tee`, an in-place edit (`sed -i`, `perl -pi`, `ruby -i`),
+`truncate`, `dd of=` or a copy onto one of these files (a new file in `hooks/` included), and a
+delete, move or `chmod` of one, or of a folder in a Grok folder that holds one (`rm -rf
+~/.grok`). A copy into a folder that holds a Grok folder counts by what it brings there, as for
+Claude Code's files: `cp -r dotfiles/. ~/` is judged by the `dotfiles/.grok/…` files it would put
+in place, and gets no opinion without any; a single file copied into `~` is untouched.
 
 These hold under every host, Claude Code and Codex included, so an agent there cannot turn
 safe-ai-skill off for later Grok sessions. At Off none of them applies. Unlike Claude Code's settings, Grok's TOML is not read: any change to its
@@ -699,8 +702,8 @@ config asks or is denied, a plain value (`model`, `theme`) included.
 - **Grok's other tools.** A tool Grok does not match to one of the plugin's matchers is not
   gated (`web_search`, `todo_write`, Grok's skill tool, image and video tools). One it matches
   but safe-ai-skill does not know is asked about.
-- **New hook files from Bash.** A shell command that creates a new file in `.grok/hooks/` is not
-  seen; the file tools' writes there are.
+- **Computed paths.** A shell command that writes to a path it computes (a variable other than
+  `$HOME`, a script file) is not seen.
 - **`/import-claude` and Grok's own switches.** A slash command, a folder-trust prompt or the
   Plugins tab is the user's, as Claude Code's menus are. `GROK_FOLDER_TRUST=0` and the
   `GROK_COMPAT_*` variables in a command's environment are not judged.

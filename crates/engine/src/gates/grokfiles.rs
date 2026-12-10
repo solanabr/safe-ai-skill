@@ -20,9 +20,11 @@
 //! - **Plugins** (`plugins/`), denied at High, as Claude Code's user-scope `plugins` folder is;
 //!   safe-ai-skill's own plugin there is denied at every tier.
 //!
-//! Bash: an overwrite, append, delete, move or `chmod` of one of these files (through
-//! [`crate::gates::wallet::clobber_of`]), and `grok plugin disable|uninstall` of safe-ai-skill,
-//! denied at every tier. A new hook file a shell command creates is not seen.
+//! Bash: a redirect, `tee`, `sed -i`, `truncate`, `dd of=` or copy onto one of these files, a
+//! delete, move or `chmod` of one or of a folder in a Grok folder that holds one, a copy into a
+//! folder that holds a Grok folder by what it brings there (`cp -r dotfiles/. ~/` with a
+//! `dotfiles/.grok/hooks/`), and `grok plugin disable|uninstall` of safe-ai-skill, denied at every
+//! tier. A path a command computes is not seen.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -56,7 +58,10 @@ const CONFIGS: &[&str] = &[
     "trusted_folders.toml",
 ];
 
-/// The most files of a `hooks/` folder or a plugin listed for the Bash check.
+/// The deepest working folder a Bash command's `cd`s are followed to.
+const MAX_DEPTH: usize = 256;
+
+/// The most of safe-ai-skill's own plugin folders looked for in a Grok `plugins/` folder.
 const MAX_LISTED: usize = 64;
 
 /// Where Grok keeps its files: `~/.grok` and `$GROK_HOME`, besides any `.grok` folder.
@@ -263,66 +268,246 @@ pub fn decide_file(tool_input: Option<&Value>, cwd: &Path, tier: Tier) -> Option
         })
 }
 
-/// The Grok files a Bash command could change, by kind: the switches and config files in each
-/// Grok folder, the files in its `hooks/` folder, and the files of safe-ai-skill's own plugin.
-fn files(cwd: &Path, homes: &GrokHomes) -> Vec<(Kind, Vec<PathBuf>)> {
-    let mut switch = Vec::new();
-    let mut config = Vec::new();
-    let mut own = Vec::new();
+/// The places in each Grok folder ([`GrokHomes::folders`]) a Bash command is judged on, by kind:
+/// the switch and config files, the `hooks/` and `plugins/` folders, and safe-ai-skill's own
+/// plugin folders.
+fn places(cwd: &Path, homes: &GrokHomes) -> Vec<(PathBuf, Kind)> {
+    let mut out = Vec::new();
     for dir in homes.folders(cwd) {
-        switch.extend(SWITCHES.iter().map(|n| dir.join(n)));
-        config.extend(CONFIGS.iter().map(|n| dir.join(n)));
-        config.extend(listed(&dir.join("hooks"), 1));
-        let plugins = dir.join("plugins");
-        let own_dirs = walkdir::WalkDir::new(&plugins)
+        out.extend(SWITCHES.iter().map(|n| (dir.join(n), Kind::Switch)));
+        out.extend(CONFIGS.iter().map(|n| (dir.join(n), Kind::Config)));
+        out.push((dir.join("hooks"), Kind::Config));
+        out.push((dir.join("plugins"), Kind::Plugins));
+        let own = walkdir::WalkDir::new(dir.join("plugins"))
             .min_depth(1)
             .max_depth(3)
             .into_iter()
             .filter_map(Result::ok)
             .filter(|e| e.file_type().is_dir() && is_own(&e.file_name().to_string_lossy()))
             .take(MAX_LISTED);
-        for d in own_dirs {
-            own.extend(listed(d.path(), 3));
-        }
+        out.extend(own.map(|e| (e.into_path(), Kind::OwnPlugin)));
     }
-    vec![
-        (Kind::Switch, switch),
-        (Kind::OwnPlugin, own),
-        (Kind::Config, config),
-    ]
+    out
 }
 
-/// Up to [`MAX_LISTED`] files below `dir`, `depth` levels down.
-fn listed(dir: &Path, depth: usize) -> Vec<PathBuf> {
-    walkdir::WalkDir::new(dir)
-        .min_depth(1)
-        .max_depth(depth)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_file())
-        .take(MAX_LISTED)
-        .map(|e| e.into_path())
-        .collect()
+/// How strict a kind's verdict is, at its strictest.
+fn rank(kind: Kind) -> u8 {
+    match kind {
+        Kind::Switch | Kind::OwnPlugin => 3,
+        Kind::Config => 2,
+        Kind::Plugins => 1,
+    }
+}
+
+/// What a Bash command does to a path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    /// Writes the file (a redirect, `tee`, `sed -i`, the destination of `cp`).
+    Write,
+    /// Removes, moves away or changes the mode of the path, a folder with all it holds.
+    Remove,
 }
 
 /// The verdict at `tier` on a Bash command run in `cwd` that changes one of Grok's files, or
-/// turns safe-ai-skill's Grok plugin off with `grok plugin`.
+/// turns safe-ai-skill's Grok plugin off with `grok plugin`. A copy into a folder that holds a
+/// Grok folder (`cp -r dotfiles/. ~/`) counts by what it brings there, as the tamper tripwire
+/// judges a copied folder.
 pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
     if let Some(deny) = plugin_off(command) {
         return Some(deny);
     }
-    let by_kind = files(&lexical(cwd), &GrokHomes::from_env());
-    let all: Vec<PathBuf> = by_kind.iter().flat_map(|(_, f)| f.clone()).collect();
+    let homes = GrokHomes::from_env();
+    let places = places(&lexical(cwd), &homes);
     let parsed = shell::parse(command);
-    let touched = |files: &[PathBuf]| {
-        crate::gates::wallet::clobber_of(command, cwd, files)
-            .or_else(|| edited_in_place(&parsed, cwd, files))
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let dots = crate::gates::tamper::folders::dotglob(&parsed.commands);
+    let mut here = Some(lexical(cwd));
+    let mut found: Vec<(Kind, String)> = Vec::new();
+    for (at, cmd) in parsed.commands.iter().enumerate() {
+        let program = cmd.program();
+        let resolve = |word: &str| resolve(word, here.as_deref(), home.as_deref());
+        if matches!(program.as_str(), "cd" | "pushd" | "popd") {
+            here = match (program.as_str(), cmd.words.get(1)) {
+                ("popd", _) => None,
+                (_, None) => home.clone(),
+                (_, Some(dir)) => resolve(&dir.text),
+            };
+            // A folder deeper than any real one is not followed (a chain of `cd x`): relative
+            // paths after it are not resolved, and the tripwire's own budget judges the line.
+            here = here.filter(|h| h.components().count() <= MAX_DEPTH);
+            continue;
+        }
+        let mut judge = |path: PathBuf, op: Op| {
+            if let Some(kind) = kind_of(&path, op, &places, &homes) {
+                found.push((kind, format!("`{program}` changes {}", path.display())));
+            }
+        };
+        if let Some(streams) = parsed.streams_of(at) {
+            for word in streams.written() {
+                if let Some(path) = resolve(&word.text) {
+                    judge(path, Op::Write);
+                }
+            }
+        }
+        let operands: Vec<&str> = cmd
+            .words
+            .iter()
+            .skip(1)
+            .map(|w| w.text.as_str())
+            .filter(|w| !w.starts_with('-'))
+            .collect();
+        match program.as_str() {
+            "rm" | "unlink" | "shred" | "rmdir" | "trash" | "srm" | "chmod" | "chown" | "chgrp"
+            | "chflags" | "xattr" | "truncate" | "touch" => {
+                let op = match program.as_str() {
+                    "truncate" | "touch" => Op::Write,
+                    _ => Op::Remove,
+                };
+                for path in operands.iter().filter_map(|w| resolve(w)) {
+                    judge(path, op);
+                }
+            }
+            _ if in_place(cmd) => {
+                for path in operands.iter().filter_map(|w| resolve(w)) {
+                    judge(path, Op::Write);
+                }
+            }
+            "find" if find_changes(cmd) => {
+                let starts = operands.iter().take_while(|w| !w.starts_with(['(', '!']));
+                for path in starts.filter_map(|w| resolve(w)) {
+                    judge(path, Op::Remove);
+                }
+            }
+            "dd" => {
+                let outs = cmd.words.iter().filter_map(|w| w.text.strip_prefix("of="));
+                for path in outs.filter_map(&resolve) {
+                    judge(path, Op::Write);
+                }
+            }
+            "cp" | "mv" | "install" | "ln" | "rsync" | "ditto" | "scp" => {
+                let (dest, sources) = copy_operands(cmd, &operands);
+                if program == "mv" {
+                    for path in sources.iter().filter_map(|w| resolve(w)) {
+                        judge(path, Op::Remove);
+                    }
+                }
+                let Some(dest) = dest.and_then(resolve) else {
+                    continue;
+                };
+                judge(dest.clone(), Op::Write);
+                for source in &sources {
+                    let name = Path::new(source).file_name().map(|n| dest.join(n));
+                    if let Some(inside) = name.filter(|_| crate::localfs::is_dir(&dest)) {
+                        judge(inside, Op::Write);
+                    }
+                }
+                // Into a folder that holds a Grok folder: what the copy brings there.
+                let holds = |to: &Path| places.iter().any(|(p, _)| p.starts_with(to));
+                let resolve_all = |word: &str| resolve(word).into_iter().collect();
+                let copies = crate::gates::tamper::folders::copied(cmd, dots, &resolve_all, &holds);
+                let there = |file: &Path| crate::localfs::symlink_metadata(file).is_ok();
+                for copy in &copies {
+                    for (place, kind) in &places {
+                        if let Some(file) = copy.brings(place, &there) {
+                            found.push((
+                                *kind,
+                                format!(
+                                    "`{program}` brings {} to {}",
+                                    file.display(),
+                                    place.display()
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+        .into_iter()
+        .max_by_key(|(kind, _)| rank(*kind))
+        .and_then(|(kind, what)| verdict(kind, &what, tier, false))
+}
+
+/// What a Bash command's `op` on `path` reaches of Grok's files, at its strictest: a write of a
+/// file Grok reads ([`classify`]); a removal or mode change of such a file, or of a folder in a
+/// Grok folder (or one itself) that holds one. A folder above a Grok folder counts only by what
+/// lands in it.
+fn kind_of(path: &Path, op: Op, places: &[(PathBuf, Kind)], homes: &GrokHomes) -> Option<Kind> {
+    let direct = classify(path, homes);
+    if op == Op::Write {
+        return direct;
+    }
+    let in_grok = |p: &Path| {
+        homes.homes.iter().any(|h| p.starts_with(h))
+            || p.starts_with("/etc/grok")
+            || p.iter().any(|c| c == ".grok")
     };
-    touched(&all)?;
-    by_kind.into_iter().find_map(|(kind, files)| {
-        let what = touched(&files)?;
-        verdict(kind, &what, tier, false)
+    let held = places
+        .iter()
+        .filter(|(place, _)| in_grok(path) && place.starts_with(path))
+        .map(|(_, kind)| *kind);
+    direct.into_iter().chain(held).max_by_key(|k| rank(*k))
+}
+
+/// A `find` that deletes or runs a command on what it finds.
+fn find_changes(cmd: &shell::SimpleCommand) -> bool {
+    cmd.words.iter().any(|w| {
+        matches!(
+            w.text.as_str(),
+            "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"
+        )
     })
+}
+
+/// The destination and the sources of a copy, move or link: `-t DIR` / `--target-directory`,
+/// else the last operand.
+fn copy_operands<'a>(
+    cmd: &'a shell::SimpleCommand,
+    operands: &[&'a str],
+) -> (Option<&'a str>, Vec<&'a str>) {
+    let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+    let flag = words
+        .iter()
+        .position(|w| *w == "-t" || *w == "--target-directory")
+        .and_then(|i| words.get(i + 1).copied())
+        .or_else(|| {
+            words
+                .iter()
+                .find_map(|w| w.strip_prefix("--target-directory="))
+        });
+    match flag {
+        Some(dir) => (
+            Some(dir),
+            operands.iter().copied().filter(|o| *o != dir).collect(),
+        ),
+        None => match operands.split_last() {
+            Some((dest, sources)) => (Some(*dest), sources.to_vec()),
+            None => (None, Vec::new()),
+        },
+    }
+}
+
+/// The path a Bash word names, from `here`: a leading `~`, `$HOME` or `${HOME}` expanded. `None`
+/// for a word that holds another expansion, or a relative one where the folder is not known.
+fn resolve(word: &str, here: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    let word = word.trim_matches(['"', '\'']);
+    let rest = ["~/", "$HOME/", "${HOME}/"]
+        .iter()
+        .find_map(|p| word.strip_prefix(p));
+    let path = match (word, rest) {
+        ("~" | "$HOME" | "${HOME}", _) => home?.to_path_buf(),
+        (_, Some(rest)) => home?.join(rest),
+        _ => PathBuf::from(word),
+    };
+    if path.to_string_lossy().contains(['$', '`']) || word.is_empty() {
+        return None;
+    }
+    match path.is_absolute() {
+        true => Some(lexical(&path)),
+        false => Some(lexical(&here?.join(path))),
+    }
 }
 
 /// Programs that rewrite a file in place, with the option that makes them do it: `sed -i`,
@@ -337,25 +522,6 @@ fn in_place(cmd: &shell::SimpleCommand) -> bool {
         "tee" => true,
         _ => false,
     }
-}
-
-/// What an in-place edit in `parsed` writes of `files`, if anything.
-fn edited_in_place(parsed: &shell::Parsed, cwd: &Path, files: &[PathBuf]) -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    parsed
-        .commands
-        .iter()
-        .filter(|cmd| in_place(cmd))
-        .flat_map(|cmd| cmd.words.iter().skip(1))
-        .map(|w| w.text.as_str())
-        .filter(|w| !w.starts_with('-'))
-        .find(|w| {
-            let w = w
-                .strip_prefix("$HOME/")
-                .map_or(w.to_string(), |r| format!("~/{r}"));
-            files.contains(&absolute(&w, cwd, home.as_deref()))
-        })
-        .map(|w| format!("an in-place edit rewrites {w}"))
 }
 
 /// A `grok plugin disable|uninstall|remove|rm` of safe-ai-skill.
