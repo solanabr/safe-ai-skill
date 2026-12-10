@@ -697,3 +697,88 @@ fn a_script_for_a_virtual_machine_counts_as_one_for_another_host() {
         ],
     );
 }
+
+#[test]
+fn a_machine_that_shares_this_home_runs_its_command_here_too() {
+    // OrbStack and Colima machines see this machine's home folder at the same path and may write to
+    // it: what they run is judged as run there and as run here, and the stricter verdict holds.
+    same_as_plain(
+        "shared-home",
+        &[
+            "orb run CMD",
+            "orbctl run CMD",
+            "orb -m vm run CMD",
+            "orbctl run -m vm -u root CMD",
+            "orb bash -c 'CMD'",
+            "orb mac CMD",
+            "orb mac run CMD",
+            "colima ssh -- CMD",
+            "colima ssh -p dev -- CMD",
+            "colima -p dev ssh -- CMD",
+            "colima ssh --profile=dev -- CMD",
+            "colima exec -- CMD",
+            "colima ssh -- bash -c 'CMD'",
+            "echo 'CMD' | orb",
+            "echo 'CMD' | colima ssh",
+            "orb <<'EOF'\nCMD\nEOF",
+        ],
+    );
+    // `orb CMD` runs CMD, but for `orb`'s own subcommands (`orb docker` shows how to use Docker).
+    let w = world("shared-home-bare");
+    let mut wrong = Vec::new();
+    for (command, want) in PLAIN.iter().filter(|(c, _)| !c.starts_with("docker")) {
+        for form in ["orb CMD", "orb -m vm CMD", "orb -m vm -u root CMD"] {
+            let line = form.replace("CMD", command).replace("TO", TO);
+            let got = w.verdict(Tier::Relaxed, &line);
+            if got != *want {
+                wrong.push(format!("want {want:?}, got {got:?}: {line}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    expect(
+        "shared-home-deny",
+        "deny",
+        &[
+            "orb bash -c \"echo x >> ~/.ssh/authorized_keys\"",
+            "colima ssh -- bash -c \"echo x >> ~/.ssh/authorized_keys\"",
+            "orb -m vm rm -rf ~/.ssh",
+            // `mac` runs its command on this machine.
+            "orb mac sudo ls",
+        ],
+    );
+    expect(
+        "shared-home-quiet",
+        "",
+        &[
+            "orb list",
+            "orb create ubuntu dev",
+            "orb push ./x.txt /home/u/",
+            "orb uname -a",
+            "orbctl run uname -a",
+            "orb -m vm ls -la",
+            "colima start",
+            "colima ssh-config",
+            "colima status -p dev",
+            "colima ssh -- docker ps",
+            // A `sudo` there raises privileges in the machine, not here.
+            "orb sudo ls /root",
+            "colima ssh -- sudo systemctl restart docker",
+        ],
+    );
+    // A transfer that names no cluster asks there, as on another host, though the CLI here is on
+    // devnet.
+    let w = world("shared-home-host");
+    common::write_cli_config(w.home.path(), "https://api.devnet.solana.com");
+    let transfer = format!("solana transfer {TO} 0.5");
+    w.expect(Tier::Relaxed, "allow", &[transfer.as_str()]);
+    w.expect(
+        Tier::Relaxed,
+        "ask",
+        &[
+            format!("orb {transfer}"),
+            format!("colima ssh -- {transfer}"),
+            format!("echo '{transfer}' | orb"),
+        ],
+    );
+}

@@ -1273,6 +1273,10 @@ pub struct Parsed {
     pub(crate) aliases: Vec<Alias>,
     /// The aliases whose text is being read: inside it, the name stands for no text again.
     pub(crate) expanding: Vec<String>,
+    /// The commands being read run in a virtual machine that shares this machine's home folder
+    /// (`orb …`, `colima ssh -- …`): a `sudo` or `doas` there raises privileges in the machine, so it
+    /// is not one of [`Parsed::wrappers`], and OrbStack's `mac …` runs its command here.
+    pub(crate) machine: bool,
     /// A shell or `source` runs, through a pipe, a here-string or a process substitution, code
     /// that holds the output of a command substitution the parser cannot resolve (#50): code no
     /// gate can read. A substitution that only prints a literal (`echo`, `printf`) is read in its
@@ -4185,13 +4189,29 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             // `command -v solana` looks a program up; it runs nothing.
             return Reads::Data;
         }
+        if out.machine && program == "mac" && words.len() > 1 {
+            // In an OrbStack machine, `mac [run] CMD` runs `CMD` on this machine
+            // (<https://docs.orbstack.dev/machines/commands>).
+            let run = words.get(1).is_some_and(|w| w.text == "run");
+            let command = Pending {
+                inherited: Some(assignments.clone()),
+                ..with_input(words.split_off(1 + usize::from(run)))
+            };
+            out.machine = false;
+            let reads = finish_carried(command, depth, out);
+            out.machine = true;
+            return reads;
+        }
         let Some(&(_, shorts, longs, positionals)) =
             WRAPPERS.iter().find(|(name, ..)| *name == program)
         else {
             break;
         };
         indirect = true;
-        out.wrappers.push(program.clone());
+        // A `sudo` in a machine that shares this home raises privileges there, not here.
+        if !(out.machine && matches!(program.as_str(), "sudo" | "doas")) {
+            out.wrappers.push(program.clone());
+        }
         behind_env = program == "env";
         let skip = wrapper_len(&words, shorts, longs, positionals);
         if program == "env" {
@@ -4646,17 +4666,20 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             }
         }
         // A command for a virtual machine of this one runs there, as on another host.
-        "multipass" | "limactl" | "lima" => {
+        // OrbStack's and Colima's machines share this machine's home, so their command is read
+        // here too.
+        p if elsewhere::MACHINES.contains(&p) => {
+            let place = elsewhere::place_of(p);
             if let Some((at, given)) = elsewhere::machine_command(&words) {
                 if given {
                     let line = elsewhere::requoted(words.get(at..).unwrap_or_default());
                     for code in variables::scripts(out, &line, &subs) {
-                        if elsewhere::runs(out, elsewhere::Place::Host, &code.text, depth) {
-                            reads = Reads::Elsewhere(elsewhere::Place::Host);
+                        if elsewhere::runs(out, place, &code.text, depth) {
+                            reads = Reads::Elsewhere(place);
                         }
                     }
                 } else {
-                    reads = Reads::Elsewhere(elsewhere::Place::Host);
+                    reads = Reads::Elsewhere(place);
                 }
             }
         }
@@ -6015,6 +6038,13 @@ mod tests {
         // Inside its own text an alias stands for nothing more.
         let own = parse("alias k='k; b 1'\nk");
         assert!(!own.too_deep && own.commands.iter().any(|c| c.words[0].text == "b"));
+    }
+
+    #[test]
+    fn words_handed_to_a_machine_read_back_as_they_were() {
+        // The shell here gave the machine `~/a` as the home's path, which `~/a` reads back as.
+        let words = &parse("cat ~/a 'b c' '~/d' $x").commands[0].words;
+        assert_eq!(elsewhere::requoted(words).text, "cat ~/a 'b c' '~/d' $x");
     }
 
     #[test]

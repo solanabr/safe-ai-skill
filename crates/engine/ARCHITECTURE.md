@@ -521,7 +521,10 @@ Behind a launcher (`find -exec`, `parallel`, `entr`, `script`) a shell, a solana
 quoted line count. Behind a program no list names, a shell counts, and a solana-family command that names
 mainnet or is complete (`--` before it, an amount, an address, a file). In a container only one that names
 mainnet counts, and on another machine or in a virtual machine of this one (`multipass exec`, `limactl
-shell`, `lima`: `elsewhere::MACHINES`) one that names no test cluster.
+shell`, `lima`, `orb`, `orbctl run`, `colima ssh`: `elsewhere::MACHINES`) one that names no test cluster. The
+machines of `orb`, `orbctl` and `colima` share this machine's home folder (`elsewhere::Place::Shared`), so
+their command is also parsed as the line's own, with `Parsed::machine` set: a `sudo` or `doas` there is not
+one of `Parsed::wrappers`, and OrbStack's `mac` runs its command here.
 
 ### `gate`
 ```rust
