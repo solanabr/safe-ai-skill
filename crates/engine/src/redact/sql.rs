@@ -1,8 +1,9 @@
 //! The password a SQL statement sets, in any case: `PASSWORD '…'` (`CREATE USER … WITH PASSWORD '…'`,
 //! `ALTER ROLE … PASSWORD '…'`, MySQL's `PASSWORD('…')`), `IDENTIFIED [WITH plugin] BY '…'`, also with
-//! a bare word as Oracle writes it, and `SET PASSWORD [FOR user] = '…'`. A string is judged as the value
-//! of a password ([`is_secret_value`]), a bare word as after `password=` ([`is_secret_word`]), so `NULL`,
-//! a variable (`:'pw'`, `$1`, `%s`), a template, a placeholder and prose stay.
+//! a bare word as Oracle writes it, and `SET PASSWORD [FOR user] = '…'`, each in a statement that sets a
+//! password ([`collect`]). A string is judged as the value of a password ([`is_secret_value`]), a bare word
+//! as after `password=` ([`is_secret_word`]), so `NULL`, a variable (`:'pw'`, `$1`, `%s`), a template, a
+//! placeholder, prose and the word `password` in code stay.
 
 use super::literal::{is_secret_value, is_secret_word, Source};
 
@@ -13,25 +14,69 @@ const MAX_SET: usize = 256;
 
 const NAME: &str = "password";
 
-/// Add the passwords that SQL statements in `text` set.
+/// How far back a statement is read for the words that make it one that sets a password.
+const MAX_STATEMENT: usize = 512;
+
+/// Add the passwords that SQL statements in `text` set. A keyword counts as a bare word, after a blank or
+/// at the start, in a statement that sets a password ([`sets_password`]); `PASSWORD` takes its string after
+/// a blank (`PASSWORD 'x'`) or in its call (`PASSWORD('x')`). So `'password': 'x'`, `("password",)` and
+/// `cfg['password']` in code are no SQL.
 pub(super) fn collect(text: &str, spans: &mut Vec<(usize, usize)>) {
-    for at in keywords(text, b"password") {
+    let bytes = text.as_bytes();
+    for at in keywords(text, b"password").filter(|&at| is_bare(bytes, at)) {
         let after = at + "password".len();
         let value = skip_blanks(text, after);
-        match text.as_bytes().get(value) {
-            Some(b'\'' | b'"') => string(text, value, spans),
-            Some(b'(') => {
-                if matches!(text.as_bytes().get(value + 1), Some(b'\'' | b'"')) {
-                    string(text, value + 1, spans);
-                }
+        let quote = |i: usize| matches!(bytes.get(i), Some(b'\'' | b'"'));
+        if quote(value) && value > after {
+            if sets_password(text, at) {
+                string(text, value, spans);
             }
-            _ if word_before(text, at).eq_ignore_ascii_case("set") => set_value(text, after, spans),
-            _ => {}
+        } else if value == after && bytes.get(value) == Some(&b'(') && quote(value + 1) {
+            if sets_password(text, at) {
+                string(text, value + 1, spans);
+            }
+        } else if word_before(text, at).eq_ignore_ascii_case("set") {
+            set_value(text, after, spans);
         }
     }
-    for at in keywords(text, b"identified") {
-        identified_value(text, at + "identified".len(), spans);
+    for at in keywords(text, b"identified").filter(|&at| is_bare(bytes, at)) {
+        let next = word_at(text, skip_blanks(text, at + "identified".len()));
+        let by = ["by", "with"].iter().any(|w| next.eq_ignore_ascii_case(w));
+        if by && sets_password(text, at) {
+            identified_value(text, at + "identified".len(), spans);
+        }
     }
+}
+
+/// Whether the keyword at `at` stands alone: at the start or after a blank, not after a quote or a word.
+fn is_bare(bytes: &[u8], at: usize) -> bool {
+    at.checked_sub(1)
+        .is_none_or(|before| bytes[before].is_ascii_whitespace())
+}
+
+/// Whether the statement before the keyword at `at` (back to a `;` or a blank line, at most
+/// [`MAX_STATEMENT`] bytes) is one that sets a password: `CREATE` or `ALTER` with `USER`, `ROLE` or `LOGIN`,
+/// a `GRANT` (MySQL's `GRANT … IDENTIFIED BY`), or `SET PASSWORD`.
+fn sets_password(text: &str, at: usize) -> bool {
+    let from = (at.saturating_sub(MAX_STATEMENT)..=at)
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(at);
+    let before = &text[from..at];
+    let statement = before.rsplit(';').next().unwrap_or(before);
+    let statement = statement.rsplit("\n\n").next().unwrap_or(statement);
+    let words: Vec<String> = statement
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    let set_password = words.last().is_some_and(|w| w == "set")
+        || words
+            .windows(2)
+            .any(|w| w[0] == "set" && w[1] == "password");
+    (has(&["create", "alter"]) && has(&["user", "role", "login"]))
+        || has(&["grant"])
+        || set_password
 }
 
 /// The value of `SET PASSWORD [FOR user] = …` that starts after `PASSWORD`, at `from`.
@@ -106,8 +151,12 @@ fn string(text: &str, at: usize, spans: &mut Vec<(usize, usize)>) {
             Some(_) => i += 1,
         }
     };
+    // The string ends a word: what follows it ends the value (`'x';`, `'x' VALID UNTIL`, `'x'"` in `-c "…"`).
+    let ends = bytes
+        .get(end + 1)
+        .is_none_or(|b| b.is_ascii_whitespace() || b";,)\\\"'".contains(b));
     let value = &text[at + 1..end];
-    if !value.is_empty() && is_secret_value(NAME, value, Source::Output) {
+    if ends && !value.is_empty() && is_secret_value(NAME, value, Source::Output) {
         spans.push((at + 1, end));
     }
 }
@@ -171,17 +220,46 @@ mod tests {
     #[test]
     fn passwords_that_statements_set() {
         for (text, want) in [
-            ("WITH PASSWORD 'Xk2)9vLq'", "WITH PASSWORD '#'"),
-            ("with password\t\"Xk2 9vLq\"", "with password\t\"#\""),
-            ("PASSWORD('Xk2)9vLq')", "PASSWORD('#')"),
-            ("PASSWORD 'a''b9vLq!'", "PASSWORD '#'"),
-            ("PASSWORD 'a\\'b9vLq!'", "PASSWORD '#'"),
-            ("identified by 'Xk2)9vLq'", "identified by '#'"),
             (
-                "IDENTIFIED WITH 'mysql_native_password' BY 'Xk2)9vLq'",
-                "IDENTIFIED WITH 'mysql_native_password' BY '#'",
+                "ALTER USER u WITH PASSWORD 'Xk2)9vLq'",
+                "ALTER USER u WITH PASSWORD '#'",
             ),
-            ("IDENTIFIED BY Xk29vLqZ", "IDENTIFIED BY #"),
+            (
+                "create role r with login password\t\"Xk2 9vLq\"",
+                "create role r with login password\t\"#\"",
+            ),
+            (
+                "CREATE USER u\n  WITH PASSWORD 'Xk2)9vLq';",
+                "CREATE USER u\n  WITH PASSWORD '#';",
+            ),
+            (
+                "SET PASSWORD = PASSWORD('Xk2)9vLq')",
+                "SET PASSWORD = PASSWORD('#')",
+            ),
+            (
+                "ALTER USER u PASSWORD 'a''b9vLq!'",
+                "ALTER USER u PASSWORD '#'",
+            ),
+            (
+                "ALTER USER u PASSWORD 'a\\'b9vLq!'",
+                "ALTER USER u PASSWORD '#'",
+            ),
+            (
+                "alter user u identified by 'Xk2)9vLq'",
+                "alter user u identified by '#'",
+            ),
+            (
+                "CREATE USER u IDENTIFIED WITH 'mysql_native_password' BY 'Xk2)9vLq'",
+                "CREATE USER u IDENTIFIED WITH 'mysql_native_password' BY '#'",
+            ),
+            (
+                "GRANT ALL TO u IDENTIFIED BY 'Xk2)9vLq'",
+                "GRANT ALL TO u IDENTIFIED BY '#'",
+            ),
+            (
+                "CREATE USER u IDENTIFIED BY Xk29vLqZ",
+                "CREATE USER u IDENTIFIED BY #",
+            ),
             (
                 "SET PASSWORD FOR u = 'Xk2)9vLq'",
                 "SET PASSWORD FOR u = '#'",
@@ -191,19 +269,36 @@ mod tests {
             assert_eq!(shown(text), want, "{text}");
         }
         for text in [
-            "PASSWORD 'Xk2)9vLq",
-            "PASSWORD\n'Xk2)9vLq'",
-            "XPASSWORD 'Xk2)9vLq'",
-            "PASSWORDS 'Xk2)9vLq'",
-            "IDENTIFIED BY PASSWORD",
-            "IDENTIFIED BY VALUES",
-            "IDENTIFIEDBY 'Xk2)9vLq'",
-            "IDENTIFIED BYE 'Xk2)9vLq'",
-            "IDENTIFIED BY",
+            // No statement that sets a password.
+            "WITH PASSWORD 'Xk2)9vLq'",
+            "your password 'Xk2)9vLq' is stored",
+            "identified by 'Xk2)9vLq'",
+            "CREATE USER u;\nWITH PASSWORD 'Xk2)9vLq'",
+            "CREATE USER u\n\nWITH PASSWORD 'Xk2)9vLq'",
+            // The keyword glued to a quote or a word, or a quote glued to the string's end.
+            "ALTER USER u PASSWORD'Xk2)9vLq'",
+            "ALTER USER u SET opts.password 'Xk2)9vLq'",
+            "ALTER USER u SET (password 'Xk2)9vLq')",
+            "ALTER USER u 'password' 'Xk2)9vLq'",
+            "ALTER USER u PASSWORD 'Xk2)9vLq'x",
+            "ALTER USER u PASSWORD 'Xk2)9vLq",
+            "ALTER USER u PASSWORD\n'Xk2)9vLq'",
+            "ALTER USER u XPASSWORD 'Xk2)9vLq'",
+            "ALTER USER u PASSWORDS 'Xk2)9vLq'",
+            "ALTER USER u PASSWORD ''",
+            "ALTER USER u PASSWORD",
+            "ALTER USER u password\u{e9} 'Xk2)9vLq'",
+            "ALTER USER u IDENTIFIED BY PASSWORD",
+            "ALTER USER u IDENTIFIED BY VALUES",
+            "ALTER USER u IDENTIFIEDBY 'Xk2)9vLq'",
+            "ALTER USER u IDENTIFIED BYE 'Xk2)9vLq'",
+            "ALTER USER u IDENTIFIED BY",
             "SET PASSWORD FOR u;\n= 'Xk2)9vLq'",
-            "PASSWORD ''",
-            "PASSWORD",
-            "password\u{e9} 'Xk2)9vLq'",
+            // Code.
+            "d2 = {'password': os.environ['APP_URL'], 'a': 'b'}",
+            "  password=cfg['password'],\n)\nrequests.post('https://api.example.com/x'",
+            "gone(r, (\"password\",), cmd=\"kubectl get secret x -o yaml\")",
+            "'password_field': 'password', || gone: 'password'",
         ] {
             assert_eq!(shown(text), text, "{text}");
         }

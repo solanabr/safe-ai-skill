@@ -1585,6 +1585,55 @@ fn a_password_option_is_blanked_with_a_space_too() {
     }
 }
 
+/// The word `password` in code, a quoted key, a tuple or a log is no SQL keyword: what follows it up to the
+/// next quote stays. The statements that set a password are still blanked.
+#[test]
+fn password_in_code_and_quotes_is_no_sql() {
+    let w = World::new();
+    for (command, stdout) in [
+        ("cat app.py", "d2 = {'password': os.environ['APP_URL'], 'a': 'b'}\n"),
+        ("cat app.py", "client = Client(\n  password=cfg['password'],\n)\nrequests.post('https://api.example.com/x', json=d2)\n"),
+        ("cargo test", "curl -X POST $B/login -d \"p=$PASSWORD\": Ask { reason: \"Outbound POST to an unknown host\" }\n"),
+        ("cat tests.py", "gone(r, (\"password\",), cmd=\"kubectl get secret x -o yaml\")\n"),
+        ("cat cases.py", "    'password_field': 'password', || gone: 'password'\n    'password_field': 'password',\n    gone: 'password'\n"),
+        ("cat cli.py", "subprocess.run([\"mysql\", \"--password\", password_var, \"-h\", host])\n"),
+        ("cat ci.yml", "      - run: login --password \"$PW\" && login --password ${{ secrets.X }}\n"),
+        ("tool --help", "      --password string   the password\n"),
+        ("cat a.md", "the user's password 'Zq8vL2pR9xK4mW7n' is in the vault\nWITH PASSWORD 'Zq8vL2pR9xK4mW7n' in a sentence\n"),
+    ] {
+        assert_eq!(w.bash(Some(command), stdout), None, "{stdout}");
+    }
+    let marker = "***REDACTED:env***";
+    for (text, want) in [
+        (
+            "CREATE USER app WITH PASSWORD 'Zq8vL2pR9xK4mW7n';",
+            format!("CREATE USER app WITH PASSWORD '{marker}';"),
+        ),
+        (
+            "ALTER USER app PASSWORD 'Zq8!vR2mWx7#pL'",
+            format!("ALTER USER app PASSWORD '{marker}'"),
+        ),
+        (
+            "psql -c \"ALTER USER app PASSWORD 'Zq8!vR2mWx7#pL'\"",
+            format!("psql -c \"ALTER USER app PASSWORD '{marker}'\""),
+        ),
+        (
+            "CREATE USER x IDENTIFIED BY 'Zq8vL2pR9'",
+            format!("CREATE USER x IDENTIFIED BY '{marker}'"),
+        ),
+        (
+            "SET PASSWORD FOR x = 'Zq8vL2pR9'",
+            format!("SET PASSWORD FOR x = '{marker}'"),
+        ),
+    ] {
+        assert_eq!(
+            w.bash(Some("cat init.sql"), text).as_deref(),
+            Some(want.as_str()),
+            "{text}"
+        );
+    }
+}
+
 /// The password a SQL statement sets is blanked: `PASSWORD '…'`, `IDENTIFIED BY '…'` and `SET PASSWORD
 /// … = '…'`, in any case. A variable, a parameter, a template, a placeholder and the words around it stay.
 #[test]
