@@ -260,7 +260,7 @@ fn a_brace_list_in_the_programs_place_is_the_command_it_makes() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
-    // Brace lists among the arguments, a group and a named descriptor are what they were.
+    // Brace lists that make harmless arguments, a group and a named descriptor have no opinion.
     expect(
         "brace-quiet",
         "",
@@ -274,6 +274,55 @@ fn a_brace_list_in_the_programs_place_is_the_command_it_makes() {
             "'{gh,repo,delete,o/r,--yes}'",
         ],
     );
+}
+
+#[test]
+fn brace_lists_among_the_arguments_are_the_words_they_make() {
+    // bash and zsh expand each brace list among a command's words before it runs.
+    expect(
+        "brace-args",
+        "deny",
+        &[
+            "gh {repo,delete} o/r --yes",
+            "gh repo {delete,} o/r --yes",
+            "gh {repo,{delete,}} o/r --yes",
+            "gh repo delete {o/r,--yes}",
+            "nice gh {repo,delete} o/r --yes",
+            "solana {transfer,TO} 5 -um",
+            "solana transfer TO 5 {-um,}",
+            "spl-token {burn,TO} 1 -um",
+            "cat {~/.ssh/id_rsa,x}",
+            "cat ~/.ssh/{id_rsa,config}",
+        ],
+    );
+    expect(
+        "brace-args-quiet",
+        "",
+        &[
+            "mkdir -p p/{a,b,c}/{d,e,f,g}/{h,i,j,k,l,m}",
+            "touch file{1..3}.txt",
+            "echo {1..200}",
+            "git log --format='{a,b}'",
+            "echo \"{gh,repo,delete}\" o/r",
+        ],
+    );
+    // A list the parser does not expand asks, and is denied at High.
+    let w = world("brace-bomb");
+    let mut wrong = Vec::new();
+    for line in [
+        format!("echo {}", "{a,b}".repeat(9)),
+        format!("gh {{repo,delete}}{} o/r --yes", "{,}".repeat(9)),
+        format!("echo {}", "{a,b}".repeat(2000)),
+    ] {
+        for (tier, want) in [(Tier::Relaxed, "ask"), (Tier::High, "deny")] {
+            let got = w.verdict(tier, &line);
+            if got != want {
+                let shown: String = line.chars().take(60).collect();
+                wrong.push(format!("{tier:?}: want {want:?}, got {got:?}: {shown}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 #[test]
@@ -349,6 +398,37 @@ fn an_alias_the_line_defines_is_the_command_it_stands_for() {
             "alias k='k --version'\nk",
             "alias",
             "alias ll",
+        ],
+    );
+}
+
+#[test]
+fn zsh_global_aliases_and_aliases_ending_in_a_blank_are_read() {
+    // A zsh global alias stands for its text wherever it is a word; an alias whose text ends in a
+    // blank makes the next word an alias too.
+    same_as_plain(
+        "alias-forms",
+        &[
+            "alias -g X='; CMD'\necho hi X",
+            "alias -g X='; CMD'; echo hi X",
+            "alias -g X='CMD'\nX",
+            "alias -g -- X='; CMD'\necho X",
+            "alias -g X='| sh'\necho 'CMD' X",
+            "alias -g X=Y; alias -g Y='; CMD'\necho X",
+            "alias e='echo ' k='; CMD'\ne k",
+            "alias a='echo ' b='echo ' c='; CMD'\na b c",
+            "alias s='nice ' k='CMD'\ns k",
+        ],
+    );
+    expect(
+        "alias-forms-quiet",
+        "",
+        &[
+            "alias -g L='| head'\nls L",
+            "alias -g X='; gh repo delete o/r --yes'\necho 'X' \"X\" \\X",
+            "alias e='echo' k='; gh repo delete o/r --yes'\ne k",
+            "alias -g G='gh repo delete o/r --yes'\necho G",
+            "alias k='k; npm test'\nk",
         ],
     );
 }

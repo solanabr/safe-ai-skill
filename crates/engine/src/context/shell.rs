@@ -1268,9 +1268,11 @@ pub struct Parsed {
     /// The positional parameters a `set --` or a `sh -c SCRIPT ARG0 ARG…` gives the commands being
     /// read, `$0` first: a command that names them is also read with them in place.
     pub(crate) positional: Option<Vec<Word>>,
-    /// The aliases the line defines (`alias k='…'`), by name with their text, in source order: a
-    /// later command that starts with the name runs the text.
-    pub(crate) aliases: Vec<(String, String)>,
+    /// The aliases the line defines (`alias k='…'`, zsh's `alias -g X='…'`), in source order: a later
+    /// command that starts with the name, or holds a global one as a word, runs the text.
+    pub(crate) aliases: Vec<Alias>,
+    /// The aliases whose text is being read: inside it, the name stands for no text again.
+    pub(crate) expanding: Vec<String>,
     /// A shell or `source` runs, through a pipe, a here-string or a process substitution, code
     /// that holds the output of a command substitution the parser cannot resolve (#50): code no
     /// gate can read. A substitution that only prints a literal (`echo`, `printf`) is read in its
@@ -1278,8 +1280,8 @@ pub struct Parsed {
     pub substituted_code: bool,
     /// The line runs code, or makes its program word, in a shell form the parser does not read:
     /// zsh's `(e)` flag (`${(e)x}`), a zsh flag on the program word (`${(z)X}`), a split inside
-    /// double quotes (`"${=X}"`), a glob qualifier that runs code (`*(e:'…':)`, `*(+f)`). No gate
-    /// can tell what runs.
+    /// double quotes (`"${=X}"`), a glob qualifier that runs code (`*(e:'…':)`, `*(+f)`), a brace
+    /// list too large to expand ([`brace_words`]). No gate can tell what runs.
     pub unread_code: bool,
     /// The scripts that a decoder (`base64 -d`) prints for a shell or an interpreter. `None` for one
     /// made of text the line does not spell out.
@@ -1292,6 +1294,15 @@ pub struct Parsed {
     pub steps: Vec<Step>,
     /// The next script read is a subshell or a substitution, not a process of its own.
     pub(crate) subshell: bool,
+}
+
+/// An alias the line defines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Alias {
+    name: String,
+    text: String,
+    /// zsh's global alias (`alias -g`), which stands for its text wherever it is a word.
+    global: bool,
 }
 
 impl Parsed {
@@ -3269,15 +3280,23 @@ fn literal_words(body: &str) -> Option<Vec<Word>> {
     }
 }
 
-/// The alias of the line that `words` start with, and its text: the name spelled out and unquoted, as
-/// bash and zsh expand one, and not one this command expands already.
-fn alias_of(out: &Parsed, words: &[Word], expanded: &[String]) -> Option<(String, String)> {
+/// The alias of the line that `words` start with: the name spelled out and unquoted, as bash and zsh
+/// expand one, and not one this command expands already or whose text is being read.
+fn alias_of(out: &Parsed, words: &[Word], expanded: &[String]) -> Option<Alias> {
     let first = words.first().filter(|w| !w.quoted && !w.dynamic)?;
-    if expanded.contains(&first.text) {
+    if expanded.contains(&first.text) || out.expanding.contains(&first.text) {
         return None;
     }
     let mut defined = out.aliases.iter().rev();
-    defined.find(|(name, _)| *name == first.text).cloned()
+    defined.find(|alias| alias.name == first.text).cloned()
+}
+
+/// Where among the arguments of `words` a zsh global alias of the line stands, and the alias.
+fn global_alias_at(out: &Parsed, words: &[Word], expanded: &[String]) -> Option<(usize, Alias)> {
+    (1..words.len()).find_map(|at| {
+        let alias = alias_of(out, words.get(at..)?, expanded).filter(|alias| alias.global)?;
+        Some((at, alias))
+    })
 }
 
 /// Whether `name` may name an alias.
@@ -3325,36 +3344,90 @@ fn has_elements(out: &Parsed, name: &str) -> bool {
     words.chain(assigned).any(gives)
 }
 
-/// Most words a brace list in the program's place is expanded into ([`brace_program`]).
+/// Most words a brace list in the program's place is expanded into ([`brace_words`]).
 const MAX_BRACE_WORDS: usize = 64;
 
-/// Longest program word that [`brace_program`] expands.
+/// Most words a brace list among the arguments is expanded into ([`brace_words`]).
+const MAX_BRACE_ARGS: usize = 256;
+
+/// Most words the brace lists of one command make together ([`brace_words`]).
+const MAX_BRACE_MADE: usize = 1024;
+
+/// Longest word that [`brace_words`] expands.
 const MAX_BRACE_TEXT: usize = 4096;
 
-/// `words` with a brace list in the program's place expanded, as bash and zsh do before anything
-/// else: `{gh,repo} delete` is `gh repo delete`. `None` when the program word holds no such list,
-/// holds an expansion, or its braces were quoted.
-fn brace_program(words: &[Word]) -> Option<Vec<Word>> {
-    let (first, rest) = words.split_first()?;
-    if !first.splits || first.dynamic || !first.text.contains('{') {
-        return None;
+/// What brace expansion makes of a word.
+#[derive(Debug, PartialEq, Eq)]
+enum Braces {
+    /// It holds no comma list.
+    None,
+    /// The words it makes.
+    Made(Vec<String>),
+    /// It holds one that makes more words than the parser expands, or is longer.
+    TooMany,
+}
+
+/// `words` with their brace lists expanded, as bash and zsh do before anything else: `{gh,repo}
+/// delete` is `gh repo delete`, and `gh {repo,delete} o/r` is `gh repo delete o/r`. An empty word a
+/// list makes is dropped, as bash drops it (`a {,} b`). `None` when no word holds a list that is
+/// expanded: a quoted one, a word with an expansion and a sequence (`{1..3}`) are left as they are,
+/// and so is one larger than [`MAX_BRACE_WORDS`], [`MAX_BRACE_ARGS`] or [`MAX_BRACE_TEXT`], which
+/// asks ([`unread`]).
+fn brace_words(out: &mut Parsed, words: &[Word]) -> Option<Vec<Word>> {
+    let mut all = Vec::with_capacity(words.len());
+    let mut made = 0usize;
+    for (at, word) in words.iter().enumerate() {
+        let program = at == 0;
+        let max = match program {
+            true => MAX_BRACE_WORDS,
+            false => MAX_BRACE_ARGS.min(MAX_BRACE_MADE.saturating_sub(made)),
+        };
+        let texts = match braces(word, max) {
+            Braces::None => {
+                all.push(word.clone());
+                continue;
+            }
+            Braces::TooMany => {
+                unread(out);
+                all.push(word.clone());
+                continue;
+            }
+            Braces::Made(texts) => texts,
+        };
+        made = made.saturating_add(texts.len());
+        all.extend(
+            texts
+                .into_iter()
+                .filter(|text| !text.is_empty())
+                .map(|text| Word {
+                    // The program a list makes is spelled out; an argument keeps its quoting, so a `~` it
+                    // begins with is the home, and a pattern in it still globs.
+                    quoted: program || word.quoted,
+                    splits: !program && text.contains(['*', '?', '[']),
+                    dynamic: false,
+                    text,
+                }),
+        );
     }
-    let made = brace_expand(&first.text)?.into_iter();
-    let made = made.filter(|text| !text.is_empty()).map(|text| Word {
-        text,
-        quoted: true,
-        ..Word::default()
-    });
-    Some(made.chain(rest.iter().cloned()).collect())
+    (made > 0).then_some(all)
+}
+
+/// What brace expansion makes of `word`, when it is at most `max` words.
+fn braces(word: &Word, max: usize) -> Braces {
+    let text = word.text.as_str();
+    if !word.splits || word.dynamic || !text.contains('{') || !text.contains(',') {
+        return Braces::None;
+    }
+    match text.len() > MAX_BRACE_TEXT {
+        true if text.contains('}') => Braces::TooMany,
+        true => Braces::None,
+        false => brace_expand(text, max),
+    }
 }
 
 /// The words a brace expansion makes of `text`: one for each part of a comma list (`a{b,c}d` is
-/// `abd acd`), nested lists too. `None` when `text` holds no comma list, makes more than
-/// [`MAX_BRACE_WORDS`] words, or is longer than [`MAX_BRACE_TEXT`].
-fn brace_expand(text: &str) -> Option<Vec<String>> {
-    if text.len() > MAX_BRACE_TEXT || text.matches('{').count() > MAX_BRACE_WORDS {
-        return None;
-    }
+/// `abd acd`), nested lists too. [`Braces::TooMany`] for more than `max` words.
+fn brace_expand(text: &str, max: usize) -> Braces {
     let mut made = Vec::new();
     // Texts still to expand, the next on top.
     let mut pending = vec![text.to_string()];
@@ -3367,51 +3440,56 @@ fn brace_expand(text: &str) -> Option<Vec<String>> {
             }
             None => made.push(text),
         }
-        if made.len() + pending.len() > MAX_BRACE_WORDS {
-            return None;
+        if made.len() + pending.len() > max {
+            return Braces::TooMany;
         }
     }
-    expanded.then_some(made)
+    match expanded {
+        true => Braces::Made(made),
+        false => Braces::None,
+    }
 }
 
 /// `text` with its first comma list expanded, one text for each part (`a{b,c}{d,e}` is `ab{d,e}`
 /// and `ac{d,e}`); `None` when it holds none. An unmatched `{`, or a group with no comma, is text.
+/// One pass: each `{` is matched to its `}` as it closes.
 fn first_brace_list(text: &str) -> Option<Vec<String>> {
     let chars: Vec<char> = text.chars().collect();
-    let mut from = 0;
-    while let Some(open) = chars.iter().skip(from).position(|&c| c == '{') {
-        let open = from + open;
-        let mut depth = 0usize;
-        let mut bounds = vec![open];
-        let mut close = None;
-        for (at, &c) in chars.iter().enumerate().skip(open) {
-            match c {
-                '{' => depth += 1,
-                '}' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        close = Some(at);
-                        break;
-                    }
+    // The `{`s still open, each with the commas of its own level.
+    let mut open: Vec<(usize, Vec<usize>)> = Vec::new();
+    // The list that opens first: its `{`, its `}` and its commas.
+    let mut first: Option<(usize, usize, Vec<usize>)> = None;
+    for (at, &c) in chars.iter().enumerate() {
+        match c {
+            '{' => open.push((at, Vec::new())),
+            ',' => {
+                if let Some((_, commas)) = open.last_mut() {
+                    commas.push(at);
                 }
-                ',' if depth == 1 => bounds.push(at),
-                _ => {}
             }
+            '}' => {
+                let Some((start, commas)) = open.pop() else {
+                    continue;
+                };
+                let earlier = first.as_ref().is_none_or(|(other, ..)| start < *other);
+                if !commas.is_empty() && earlier {
+                    first = Some((start, at, commas));
+                }
+            }
+            _ => {}
         }
-        let Some(close) = close.filter(|_| bounds.len() > 1) else {
-            from = open + 1;
-            continue;
-        };
-        bounds.push(close);
-        let before: String = chars.iter().take(open).collect();
-        let after: String = chars.iter().skip(close + 1).collect();
-        let parts = bounds.windows(2).map(|part| {
-            let part: String = chars.iter().take(part[1]).skip(part[0] + 1).collect();
-            format!("{before}{part}{after}")
-        });
-        return Some(parts.collect());
     }
-    None
+    let (start, close, commas) = first?;
+    let mut bounds = vec![start];
+    bounds.extend(commas);
+    bounds.push(close);
+    let before: String = chars.iter().take(start).collect();
+    let after: String = chars.iter().skip(close + 1).collect();
+    let parts = bounds.windows(2).map(|part| {
+        let part: String = chars.iter().take(part[1]).skip(part[0] + 1).collect();
+        format!("{before}{part}{after}")
+    });
+    Some(parts.collect())
 }
 
 /// Text the lexer cannot read, as words: quotes, escapes, parentheses, comments and
@@ -4007,31 +4085,49 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             }
         }
         words.drain(..skip);
-        // A brace list in the program's place is the words it makes (`{gh,repo,delete,o/r}`).
-        if let Some(made) = brace_program(&words) {
+        // A brace list is the words it makes (`{gh,repo,delete,o/r}`, `gh {repo,delete} o/r`).
+        if let Some(made) = brace_words(out, &words) {
             indirect = true;
             words = made;
             continue;
         }
-        // An alias the line defined runs its text, with the command's arguments after it.
-        if let Some((name, text)) = alias_of(out, &words, &aliased) {
+        // An alias the line defined runs its text, with the command's arguments after it, and a zsh
+        // global one wherever it is a word. One whose text ends in a blank makes the next word an
+        // alias too (`alias s='sudo '`).
+        let program_alias = alias_of(out, &words, &aliased).map(|alias| (0, alias));
+        if let Some((at, alias)) = program_alias.or_else(|| global_alias_at(out, &words, &aliased))
+        {
             indirect = true;
-            aliased.push(name);
-            let rest = words.split_off(1);
+            let mut rest = words.split_off(at + 1);
+            words.truncate(at);
+            let mut text = alias.text;
+            aliased.push(alias.name);
+            while text.ends_with([' ', '\t']) {
+                let Some(next) = alias_of(out, &rest, &aliased) else {
+                    break;
+                };
+                rest.remove(0);
+                text.push_str(&next.text);
+                aliased.push(next.name);
+            }
             match literal_words(&text).filter(|made| !made.is_empty()) {
-                Some(mut made) => {
-                    made.extend(rest);
-                    words = made;
+                Some(made) => {
+                    words.extend(made);
+                    words.extend(rest);
                     continue;
                 }
                 None => {
-                    // A list, a pipeline or a substitution: the shell reads the text as code.
-                    let mut line = vec![Word {
+                    // A list, a pipeline or a substitution: the shell reads the text as code, in
+                    // which the aliases expanded here stand for no text again.
+                    words.push(Word {
                         text,
                         ..Word::default()
-                    }];
-                    line.extend(rest);
-                    run_line(out, &carriers::joined(&line), &subs, depth);
+                    });
+                    words.extend(rest);
+                    let expanding = out.expanding.len();
+                    out.expanding.extend(aliased);
+                    run_line(out, &carriers::joined(&words), &subs, depth);
+                    out.expanding.truncate(expanding);
                     return Reads::Data;
                 }
             }
@@ -4298,10 +4394,20 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             _ => {}
         },
         "alias" => {
+            // zsh's `alias -g` defines global aliases.
+            let names = args.iter().position(|w| !w.text.starts_with('-'));
+            let options = args.get(..names.unwrap_or(args.len())).unwrap_or_default();
+            let global = options
+                .iter()
+                .any(|w| w.text != "--" && w.text.contains('g'));
             for word in args.iter().filter(|w| !w.text.starts_with('-')) {
                 if let Some((name, text)) = word.text.split_once('=') {
                     if is_alias_name(name) {
-                        out.aliases.push((name.to_string(), text.to_string()));
+                        out.aliases.push(Alias {
+                            name: name.to_string(),
+                            text: text.to_string(),
+                            global,
+                        });
                     }
                 }
             }
@@ -5898,6 +6004,20 @@ mod tests {
     }
 
     #[test]
+    fn global_aliases_and_aliases_ending_in_a_blank_stand_for_their_text() {
+        let runs = |line: &str| cmds(line).contains(&v(&["b", "1"]));
+        assert!(runs("alias -g X='; b 1'\necho a X"));
+        assert!(runs("alias -g X=Y; alias -g Y='; b 1'\necho X"));
+        assert!(runs("alias e='echo ' k='; b 1'\ne k"));
+        assert!(!runs("alias -g X='; b 1'\necho a 'X' \"X\" \\X"));
+        assert!(!runs("alias X='; b 1'\necho a X"));
+        assert!(!runs("alias e='echo' k='; b 1'\ne k"));
+        // Inside its own text an alias stands for nothing more.
+        let own = parse("alias k='k; b 1'\nk");
+        assert!(!own.too_deep && own.commands.iter().any(|c| c.words[0].text == "b"));
+    }
+
+    #[test]
     fn subscripts_are_the_text_in_their_brackets() {
         assert_eq!(subscripts("a[$(x)]"), ["$(x)"]);
         assert_eq!(subscripts("a[b[$(x)]]+c[1]"), ["b[$(x)]", "1"]);
@@ -6528,7 +6648,7 @@ mod tests {
 
     #[test]
     fn expansions_are_marked() {
-        let p = parse(r#"solana transfer $D "$Q" '$L' * {1,500} "$@""#);
+        let p = parse(r#"solana transfer $D "$Q" '$L' * {1..500} "$@" {1,500}"#);
         let w = &p.commands[0].words;
         assert!(w[2].dynamic && w[2].splits);
         assert!(w[3].dynamic && !w[3].splits);
@@ -6536,6 +6656,9 @@ mod tests {
         assert!(w[5].splits);
         assert!(w[6].splits);
         assert!(w[7].splits);
+        // A brace list is the words it makes.
+        assert_eq!((w[8].text.as_str(), w[9].text.as_str()), ("1", "500"));
+        assert!(!w[8].splits && !w[9].splits);
     }
 
     #[test]
@@ -7293,7 +7416,10 @@ mod tests {
 
     #[test]
     fn a_brace_list_expands_as_bash_expands_it() {
-        let made = |text: &str| brace_expand(text).map(|words| words.join(" "));
+        let made = |text: &str| match brace_expand(text, MAX_BRACE_WORDS) {
+            Braces::Made(words) => Some(words.join(" ")),
+            _ => None,
+        };
         assert_eq!(made("{gh,repo,delete}").as_deref(), Some("gh repo delete"));
         assert_eq!(made("a{b,c}d").as_deref(), Some("abd acd"));
         assert_eq!(made("{a,{b,c}}").as_deref(), Some("a b c"));
@@ -7304,11 +7430,16 @@ mod tests {
             assert_eq!(made(text), None, "{text}");
         }
         let many = "{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b,c,d}";
-        assert_eq!(made(many), None);
-        // A long one is left as it is, in time and without deep recursion.
+        assert_eq!(brace_expand(many, MAX_BRACE_WORDS), Braces::TooMany);
+        assert!(matches!(brace_expand(many, MAX_BRACE_ARGS), Braces::Made(w) if w.len() == 256));
+        // A long one is left as it is, in time and without deep recursion, and asks.
         let huge = "{a,b}".repeat(40_000);
-        assert_eq!(made(&huge), None);
         assert_eq!(parse(&huge).commands[0].words.len(), 1);
+        assert!(parse(&huge).unread_code);
+        assert!(parse(&format!("echo {}", "{a,b}".repeat(9))).unread_code);
+        let unclosed = "{a,".repeat(1000);
+        assert_eq!(made(&unclosed), None);
+        assert!(!parse(&format!("echo {unclosed}")).unread_code);
         let words = |line: &str| parse(line).commands[0].words.clone();
         let texts =
             |line: &str| -> Vec<String> { words(line).into_iter().map(|w| w.text).collect() };
@@ -7317,6 +7448,17 @@ mod tests {
             ["gh", "repo", "delete", "o/r"]
         );
         assert_eq!(texts("'{gh,repo}' delete"), ["{gh,repo}", "delete"]);
-        assert_eq!(texts("echo {a,b}"), ["echo", "{a,b}"]);
+        // Among the arguments too, an empty part dropped, a sequence left as it is.
+        assert_eq!(texts("echo {a,b}"), ["echo", "a", "b"]);
+        assert_eq!(
+            texts("gh {repo,delete} o/r"),
+            ["gh", "repo", "delete", "o/r"]
+        );
+        assert_eq!(texts("echo x {,} y"), ["echo", "x", "y"]);
+        assert_eq!(texts("echo {1..3}"), ["echo", "{1..3}"]);
+        assert!(!parse("echo {1..3000}").unread_code);
+        assert!(!words("cat {~/a,b}")[1].quoted);
+        assert!(words("ls src/*.{js,ts}")[2].splits);
+        assert!(!words("ls src/{a,b}")[1].splits);
     }
 }

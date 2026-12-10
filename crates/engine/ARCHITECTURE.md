@@ -484,9 +484,11 @@ It does not follow:
 
 - positional parameters that nothing on the line gives (a script's own `"$@"`), `${c:-cmd}`, one
   element of an array (run as code or as the program, it sets `Parsed::unread_code`), an alias
-  defined before the line or a zsh global alias (`set -- cmd; "$@"`, `bash -c '"$@"' _
-  cmd`, `printf -v`, `trap 'cmd' EXIT`, a lookup in the program word, `$(which env) cmd`, and an alias
-  the line defines, `Parsed::aliases`, are read);
+  defined before the line, which would need state kept between calls (`set -- cmd; "$@"`, `bash -c
+  '"$@"' _ cmd`, `printf -v`, `trap 'cmd' EXIT`, a lookup in the program word, `$(which env) cmd`,
+  and an alias the line defines, `Parsed::aliases`, are read: a zsh global one wherever it is a word,
+  and the word after one whose text ends in a blank; inside its own text an alias stands for nothing
+  more, `Parsed::expanding`);
 - a function called before the line defines it, or one that keeps its arguments in a list first;
 - a pipe into a shell when the line spells out only a part of what it carries;
 - a here-document whose body starts after the subshell that opens it has closed: the body is read as
@@ -504,9 +506,10 @@ It does not follow:
 - an ssh config file that the line writes before `ssh -F` reads it, and what a config pulls in with
   `Include`;
 - a process substitution inside a double-quoted `${…}`, which bash does not run either (one in an
-  unquoted `${…}` is read: `Lexer::scan_braced`). A brace list in the program's place is expanded as
-  bash expands it (`{solana,balance}` is `solana balance`); one among the arguments is left to the gates
-  that read paths and options.
+  unquoted `${…}` is read: `Lexer::scan_braced`);
+- a brace sequence (`{1..3}`), and a brace list larger than `brace_words` expands (it sets
+  `Parsed::unread_code`). Smaller lists are expanded as bash expands them, in the program's place
+  (`{solana,balance}` is `solana balance`) and among the arguments (`gh {repo,delete} o/r`).
 
 A script the line writes and runs counts for value-moving solana-family commands and for what it
 decodes into a shell. Where the line spells out the text written to a file it names and a shell runs

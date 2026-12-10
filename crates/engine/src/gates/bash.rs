@@ -3165,7 +3165,8 @@ fn ask_unread_code() -> (Decision, GateMeta) {
         Decision::Ask {
             reason: "This command runs code through a shell form the gate cannot read (a zsh \
                      `(e)` flag, a flag on the program, a glob qualifier that runs code, an \
-                     array element run as code) — approve to proceed"
+                     array element run as code, a brace list too large to expand) — approve to \
+                     proceed"
                 .to_string(),
         },
         GateMeta::unreadable(),
