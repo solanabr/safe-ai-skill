@@ -22,9 +22,10 @@
 #     exits 0 with a stderr line; SessionStart adds a notice.
 #   - Codex hooks (`adapt codex <gate>`): Codex runs the call when a hook fails, so every
 #     failure above, and an engine exit other than 0 or an answer other than nothing or one
-#     deny line, prints Codex's deny JSON with exit 0. `adapt codex redact` (opt-in) blocks
-#     the result the same way; `adapt codex session-start` reports like SessionStart. Any other
-#     `adapt` entry denies too, and SAFE_AI_SKILL_DISABLE does not apply to `adapt`.
+#     deny line, prints Codex's deny JSON with exit 0. `adapt codex redact` (on in the
+#     shipped hooks) blocks the result the same way; `adapt codex session-start` reports like
+#     SessionStart. Any other `adapt` entry denies too, and SAFE_AI_SKILL_DISABLE does not
+#     apply to `adapt`.
 #   - opencode hooks (`adapt opencode <gate>`, run by the opencode plugin): the same deny JSON
 #     on every failure, and the engine's answer passes only when it is nothing, one deny line
 #     or (gate-read) one `updatedInput` line.
