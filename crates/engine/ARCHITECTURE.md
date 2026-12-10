@@ -515,6 +515,13 @@ mainnet or is complete (`--` before it, an amount, an address, a file). In a con
 mainnet counts, and on another machine or in a virtual machine of this one (`multipass exec`, `limactl
 shell`, `lima`: `elsewhere::MACHINES`) one that names no test cluster.
 
+Files a line runs without spelling out their text are read by `gates/bash/ranfiles.rs` when they lie in
+the session's project or a temporary folder and are new or changed since the last commit: the content
+against the blob `HEAD` holds at that path, read with `verify::gitobj` (git is never run; every doubt
+counts as changed). These are the test files a test runner of an `Anchor.toml` command runs
+(`bash::anchor_commands`), judged for code that signs or sends on mainnet. Reading stops at 1024
+files, 256 KiB a file and 1.5 seconds a line.
+
 ### `gate`
 ```rust
 pub enum Scope { Transfer, Swap, Deploy, Authority, Destructive, SecretRead, Other }

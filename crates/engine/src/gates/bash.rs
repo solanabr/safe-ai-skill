@@ -54,10 +54,12 @@ use crate::policy::Policy;
 use crate::spend::{self, SolMove, SpendLedger};
 
 mod memo;
+mod ranfiles;
 mod runs;
 mod writes;
 
 pub(crate) use memo::memo_verdict;
+pub(crate) use ranfiles::verdict as ran_files_verdict;
 pub(crate) use runs::{anchor_commands, AnchorCommand};
 pub(crate) use writes::solana_written;
 

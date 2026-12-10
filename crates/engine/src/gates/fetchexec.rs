@@ -344,6 +344,13 @@ fn finding_verdict(
     }
 }
 
+/// The verdict of a script run against mainnet, with `reason`, for code the line does not show
+/// ([`crate::gates::bash::ran_files_verdict`]): an ask, a deny at High, `CONFIRM_MAINNET` when
+/// headless; `None` with the Solana rules off.
+pub(crate) fn mainnet_verdict(reason: String, policy: &Policy, tier: Tier) -> Option<Verdict> {
+    finding_verdict(Finding::Mainnet(reason), "", policy, tier)
+}
+
 /// The byte prefilter: whether `command`, lowercased with quotes and backslashes removed, holds
 /// a [`TRIGGERS`] word or ANSI-C quoting.
 fn may_concern(command: &str) -> bool {
