@@ -9,6 +9,7 @@
 //! cannot be read yields [`Network::Unknown`], or the CLI's own default where the CLI takes it.
 
 mod anchor_toml;
+mod forward;
 pub mod shell;
 mod unfollowed;
 
@@ -22,6 +23,7 @@ pub use anchor_toml::{
     anchor_commands, anchor_localnet, anchor_toml_file_network, network_from_anchor_toml,
     toolchain_solana_version,
 };
+pub(crate) use forward::mainnet_forward;
 pub(crate) use unfollowed::{expanded_names, sets_out_of_sight, sets_unfollowed};
 
 /// Where the CLI config is in the home folder, when no `-C` names another file.

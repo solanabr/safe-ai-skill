@@ -1160,6 +1160,8 @@ enum Source {
     Expansion,
     /// An earlier command in the line changed the CLI config (described).
     ConfigChanged(String),
+    /// A local cluster, on a line that forwards a local port to this mainnet host.
+    Forwarded(String),
 }
 
 impl Source {
@@ -1197,6 +1199,9 @@ impl Source {
             Source::Expansion => "nothing: an expansion runs as the program".to_string(),
             Source::ConfigChanged(what) => {
                 format!("the CLI config as an earlier `{what}` in this command line leaves it")
+            }
+            Source::Forwarded(host) => {
+                format!("a local port that this command line forwards to `{host}`")
             }
         }
     }
@@ -1250,7 +1255,22 @@ fn command_cluster(
     let base = (!parsed.cwd_changed).then_some(ctx.project_dir.as_path());
     let explicit = context::explicit_network(argv, base);
     let cluster = cluster_from(explicit, cmd, program, ctx, parsed, config);
-    beside_variables(cluster, cmd, argv, parsed)
+    forwarded(beside_variables(cluster, cmd, argv, parsed), parsed, base)
+}
+
+/// A local cluster on a line that forwards a local port to a mainnet host
+/// ([`context::mainnet_forward`]) reaches that host: it is mainnet.
+fn forwarded(cluster: Cluster, parsed: &Parsed, base: Option<&Path>) -> Cluster {
+    if cluster.network != Network::Localnet {
+        return cluster;
+    }
+    match context::mainnet_forward(parsed, base) {
+        Some(host) => Cluster {
+            network: Network::Mainnet,
+            source: Source::Forwarded(host),
+        },
+        None => cluster,
+    }
 }
 
 /// What each word that is made of unquoted variables may hold: what the line gives them, and what the
@@ -1316,7 +1336,7 @@ fn lenient_cluster(
     let base = (!parsed.cwd_changed).then_some(ctx.project_dir.as_path());
     let explicit = context::lenient_explicit_network(argv, base);
     let cluster = cluster_from(explicit, cmd, program, ctx, parsed, config);
-    beside_variables(cluster, cmd, argv, parsed)
+    forwarded(beside_variables(cluster, cmd, argv, parsed), parsed, base)
 }
 
 /// The cluster the command's flags name (`explicit`), else the default for its program.
