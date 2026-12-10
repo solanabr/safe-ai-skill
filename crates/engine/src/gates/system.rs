@@ -7,7 +7,7 @@
 //! | A crontab installed, edited or removed: `crontab FILE`, `crontab -`, `-e`, `-r` (`crontab -l` lists it and passes) | n/o | deny | deny | deny |
 //! | A launchd job started: `launchctl load`, `bootstrap`, `submit` | n/o | deny | deny | deny |
 //! | `dd` (or `gdd`) onto a device: `of=/dev/…`, or its output redirected there, other than `/dev/null`, `/dev/zero`, `/dev/stdout`, `/dev/stderr`, `/dev/tty` and `/dev/fd/N`; the path as the line gives it ([`Line`]) | n/o | deny | deny | deny |
-//! | A file system made or a disk erased: `mkfs`, `mkfs.*`, `newfs`, `newfs_*`, `diskutil eraseDisk\|eraseVolume\|zeroDisk\|randomDisk\|secureErase\|partitionDisk\|reformat`, `diskutil apfs eraseVolume\|deleteVolume\|deleteContainer` | n/o | deny | deny | deny |
+//! | A file system made or a disk erased: `mkfs`, `mkfs.*`, `newfs`, `newfs_*`, `diskutil eraseDisk\|eraseVolume\|zeroDisk\|randomDisk\|secureErase\|partitionDisk\|reformat\|eraseOptical\|splitPartition\|mergePartitions`, `diskutil apfs\|ap eraseVolume\|deleteVolume\|deleteContainer\|deleteVolumeGroup\|deleteSnapshot\|deleteVolumeSnapshot\|create\|createContainer`, `diskutil appleRAID\|ar delete\|create\|add\|repairMirror` (and `destroyRAID`, `createRAID`, `addToRAID`, `repairMirror`), `diskutil coreStorage\|cs delete\|deleteLVG`, also after `diskutil quiet` | n/o | deny | deny | deny |
 //! | The machine turned off or restarted: `shutdown`, `reboot`, `halt`, `poweroff`, `systemctl poweroff\|reboot\|halt\|kexec\|soft-reboot` (after options and their values), `init 0`, `init 6`, `telinit 0`, `telinit 6` | n/o | deny | deny | deny |
 //! | SIGKILL from `kill` (`-9`, `-09`, `-+9`, `-KILL`, `-SIGKILL`, `-s KILL`, `-n 9`, `--signal=KILL`), and `killall` or `pkill` with any signal but 0 | n/o | n/o | deny | deny |
 //!
@@ -107,7 +107,9 @@ const SYSTEMCTL_VALUES: &[&str] = &[
     "--drop-in",
 ];
 
-/// `diskutil` verbs that erase a disk or a volume (lowercase: diskutil takes them in any case).
+/// `diskutil` verbs that erase a disk or a volume, split or merge partitions, or make a RAID set
+/// on disks or change its disks (lowercase: diskutil takes them in any case). The RAID ones are
+/// the deprecated names of the `appleRAID` verbs in [`GROUP_ERASE_VERBS`].
 const ERASE_VERBS: &[&str] = &[
     "erasedisk",
     "erasevolume",
@@ -116,10 +118,38 @@ const ERASE_VERBS: &[&str] = &[
     "secureerase",
     "partitiondisk",
     "reformat",
+    "eraseoptical",
+    "splitpartition",
+    "mergepartitions",
+    "createraid",
+    "destroyraid",
+    "addtoraid",
+    "repairmirror",
 ];
 
-/// `diskutil apfs` verbs that erase or delete a volume or a container (lowercase).
-const APFS_ERASE_VERBS: &[&str] = &["erasevolume", "deletevolume", "deletecontainer"];
+/// `diskutil`'s verb groups, by each of their names, with their verbs that erase or delete a
+/// volume, a container, a volume group, a snapshot, a RAID set or a logical volume group, or
+/// make a new container or RAID set on a disk (lowercase).
+const GROUP_ERASE_VERBS: &[(&[&str], &[&str])] = &[
+    (
+        &["apfs", "ap"],
+        &[
+            "erasevolume",
+            "deletevolume",
+            "deletecontainer",
+            "deletevolumegroup",
+            "deletesnapshot",
+            "deletevolumesnapshot",
+            "create",
+            "createcontainer",
+        ],
+    ),
+    (
+        &["appleraid", "ar"],
+        &["delete", "create", "add", "repairmirror"],
+    ),
+    (&["corestorage", "cs"], &["delete", "deletelvg"]),
+];
 
 /// `telinit` options that take the next word as their value (`-t SECONDS`, `-e VAR=VALUE`).
 const TELINIT_VALUES: &[&str] = &["-t", "-e"];
@@ -247,9 +277,9 @@ fn judge(at_command: usize, line: &Line<'_>) -> Option<Finding> {
         }),
         "diskutil" => diskutil_erase(args).map(|verb| {
             always(format!(
-                "safe-ai-skill system guard: `diskutil {verb}` erases the disk or volume it is \
-                 given, and that is refused from tier relaxed up. If you want it, run it \
-                 yourself."
+                "safe-ai-skill system guard: `diskutil {verb}` erases or deletes what it is \
+                 given on a disk, and that is refused from tier relaxed up. If you want it, run \
+                 it yourself."
             ))
         }),
         "init" => first_positional(args)
@@ -351,17 +381,23 @@ fn systemctl_verb(args: &[Word]) -> Option<String> {
     None
 }
 
-/// The erase verb `diskutil` with `args` runs, as written: one of [`ERASE_VERBS`], or `apfs`
-/// followed by one of [`APFS_ERASE_VERBS`].
+/// The erase verb `diskutil` with `args` runs, as written: one of [`ERASE_VERBS`], or a group's
+/// name followed by one of its [`GROUP_ERASE_VERBS`], after diskutil's leading `quiet`.
 fn diskutil_erase(args: &[Word]) -> Option<String> {
     let mut verbs = args.iter().filter(|w| !w.text.starts_with('-'));
-    let verb = verbs.next()?;
+    let mut verb = verbs.next()?;
+    if verb.text.eq_ignore_ascii_case("quiet") {
+        verb = verbs.next()?;
+    }
     let lower = verb.text.to_ascii_lowercase();
     if ERASE_VERBS.contains(&lower.as_str()) {
         return Some(verb.text.clone());
     }
-    let inner = verbs.next().filter(|_| lower == "apfs")?;
-    APFS_ERASE_VERBS
+    let (_, erase) = GROUP_ERASE_VERBS
+        .iter()
+        .find(|(names, _)| names.contains(&lower.as_str()))?;
+    let inner = verbs.next()?;
+    erase
         .contains(&inner.text.to_ascii_lowercase().as_str())
         .then(|| format!("{} {}", verb.text, inner.text))
 }
