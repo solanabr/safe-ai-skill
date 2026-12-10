@@ -675,7 +675,9 @@ In Bash this covers a redirect, `tee`, an in-place edit (`sed -i`, `perl -pi`, `
 delete, move or `chmod` of one, or of a folder in a Grok folder that holds one (`rm -rf
 ~/.grok`). A copy into a folder that holds a Grok folder counts by what it brings there, as for
 Claude Code's files: `cp -r dotfiles/. ~/` is judged by the `dotfiles/.grok/…` files it would put
-in place, and gets no opinion without any; a single file copied into `~` is untouched.
+in place, and gets no opinion without any; a single file copied into `~` is untouched. `cd` is
+followed 256 folders deep; a line that goes deeper and then writes or removes through a relative
+path is asked about, from Relaxed up.
 
 These hold under every host, Claude Code and Codex included, so an agent there cannot turn
 safe-ai-skill off for later Grok sessions. At Off none of them applies. Unlike Claude Code's settings, Grok's TOML is not read: any change to its

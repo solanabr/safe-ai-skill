@@ -323,6 +323,9 @@ pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
     let dots = crate::gates::tamper::folders::dotglob(&parsed.commands);
     let mut here = Some(lexical(cwd));
     let mut found: Vec<(Kind, String)> = Vec::new();
+    // Past `MAX_DEPTH` the working folder is not known: a relative write or removal there asks.
+    let mut beyond = false;
+    let mut unsure = false;
     for (at, cmd) in parsed.commands.iter().enumerate() {
         let program = cmd.program();
         let resolve = |word: &str| resolve(word, here.as_deref(), home.as_deref());
@@ -332,21 +335,29 @@ pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
                 (_, None) => home.clone(),
                 (_, Some(dir)) => resolve(&dir.text),
             };
-            // A folder deeper than any real one is not followed (a chain of `cd x`): relative
-            // paths after it are not resolved, and the tripwire's own budget judges the line.
-            here = here.filter(|h| h.components().count() <= MAX_DEPTH);
+            // A folder deeper than any real one is not followed (a chain of `cd x`), so the
+            // tripwire's budget, not this, bounds the work; a relative write after it asks.
+            match here.as_ref().map(|h| h.components().count() > MAX_DEPTH) {
+                Some(true) => {
+                    here = None;
+                    beyond = true;
+                }
+                Some(false) => beyond = false,
+                None => {}
+            }
             continue;
         }
-        let mut judge = |path: PathBuf, op: Op| {
-            if let Some(kind) = kind_of(&path, op, &places, &homes) {
-                found.push((kind, format!("`{program}` changes {}", path.display())));
+        let mut judge = |word: &str, op: Op| match resolve(word) {
+            Some(path) => {
+                if let Some(kind) = kind_of(&path, op, &places, &homes) {
+                    found.push((kind, format!("`{program}` changes {}", path.display())));
+                }
             }
+            None => unsure |= beyond && is_relative(word),
         };
         if let Some(streams) = parsed.streams_of(at) {
             for word in streams.written() {
-                if let Some(path) = resolve(&word.text) {
-                    judge(path, Op::Write);
-                }
+                judge(&word.text, Op::Write);
             }
         }
         let operands: Vec<&str> = cmd
@@ -363,42 +374,44 @@ pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
                     "truncate" | "touch" => Op::Write,
                     _ => Op::Remove,
                 };
-                for path in operands.iter().filter_map(|w| resolve(w)) {
-                    judge(path, op);
+                for word in &operands {
+                    judge(word, op);
                 }
             }
             _ if in_place(cmd) => {
-                for path in operands.iter().filter_map(|w| resolve(w)) {
-                    judge(path, Op::Write);
+                for word in &operands {
+                    judge(word, Op::Write);
                 }
             }
             "find" if find_changes(cmd) => {
                 let starts = operands.iter().take_while(|w| !w.starts_with(['(', '!']));
-                for path in starts.filter_map(|w| resolve(w)) {
-                    judge(path, Op::Remove);
+                for word in starts {
+                    judge(word, Op::Remove);
                 }
             }
             "dd" => {
-                let outs = cmd.words.iter().filter_map(|w| w.text.strip_prefix("of="));
-                for path in outs.filter_map(&resolve) {
-                    judge(path, Op::Write);
+                for word in cmd.words.iter().filter_map(|w| w.text.strip_prefix("of=")) {
+                    judge(word, Op::Write);
                 }
             }
             "cp" | "mv" | "install" | "ln" | "rsync" | "ditto" | "scp" => {
                 let (dest, sources) = copy_operands(cmd, &operands);
                 if program == "mv" {
-                    for path in sources.iter().filter_map(|w| resolve(w)) {
-                        judge(path, Op::Remove);
+                    for word in &sources {
+                        judge(word, Op::Remove);
                     }
                 }
-                let Some(dest) = dest.and_then(resolve) else {
+                let Some(dest_word) = dest else {
                     continue;
                 };
-                judge(dest.clone(), Op::Write);
+                judge(dest_word, Op::Write);
+                let Some(dest) = resolve(dest_word) else {
+                    continue;
+                };
                 for source in &sources {
                     let name = Path::new(source).file_name().map(|n| dest.join(n));
                     if let Some(inside) = name.filter(|_| crate::localfs::is_dir(&dest)) {
-                        judge(inside, Op::Write);
+                        judge(&inside.to_string_lossy(), Op::Write);
                     }
                 }
                 // Into a folder that holds a Grok folder: what the copy brings there.
@@ -424,10 +437,26 @@ pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
             _ => {}
         }
     }
-    found
+    let strictest = found
         .into_iter()
         .max_by_key(|(kind, _)| rank(*kind))
-        .and_then(|(kind, what)| verdict(kind, &what, tier, false))
+        .and_then(|(kind, what)| verdict(kind, &what, tier, false));
+    strictest.or_else(|| {
+        unsure.then(|| {
+            Verdict::Ask(format!(
+                "safe-ai-skill tamper tripwire: this command goes more than {MAX_DEPTH} folders \
+                 deep with `cd`, so where its relative write lands is not known (it may be one of \
+                 Grok Build's files); review it manually."
+            ))
+        })
+    })
+}
+
+/// Whether `word` is a relative path as written: not absolute, not from the home folder, no
+/// expansion.
+fn is_relative(word: &str) -> bool {
+    let word = word.trim_matches(['"', '\'']);
+    !word.is_empty() && word != "-" && !word.starts_with(['/', '~']) && !word.contains(['$', '`'])
 }
 
 /// What a Bash command's `op` on `path` reaches of Grok's files, at its strictest: a write of a

@@ -365,3 +365,26 @@ fn a_copy_into_the_home_folder_counts_by_the_grok_files_it_brings() {
         }
     }
 }
+
+#[test]
+fn a_relative_write_past_the_followed_cd_depth_is_asked_about() {
+    let w = World::new("grok-deep");
+    let deep = "cd x && ".repeat(300);
+    for (tier, host) in runs() {
+        let case = format!("{tier:?} grok={host}");
+        for tail in [
+            "echo y > config.toml",
+            "rm hooks-paths",
+            "tee -a config.toml < /dev/null",
+        ] {
+            let cmd = format!("{deep}{tail}");
+            assert_eq!(w.bash(tier, host, &cmd), "ask", "{case} {tail}");
+        }
+        for tail in ["cat config.toml", "echo y > /tmp/grok-deep-abs.txt"] {
+            let cmd = format!("{deep}{tail}");
+            assert_eq!(w.bash(tier, host, &cmd), "", "{case} {tail}");
+        }
+        let shallow = format!("{}echo y > config.toml", "cd x && ".repeat(20));
+        assert_eq!(w.bash(tier, host, &shallow), "", "{case} shallow");
+    }
+}
