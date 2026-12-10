@@ -511,6 +511,7 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "ureq",
+ "url",
  "walkdir",
 ]
 

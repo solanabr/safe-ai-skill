@@ -101,6 +101,32 @@ pub fn cannot_work(command: &str, place: &Place) -> Vec<(String, Kind)> {
     found
 }
 
+/// What prints nothing that a failure may be told by: it changes the folder, waits, or prints the words the line
+/// gives it ([`alone`]).
+const SAYS_NOTHING: &[&str] = &[":", "cd", "echo", "false", "printf", "pwd", "sleep", "true"];
+
+/// Whether the commands of `command` that can't work inside ([`cannot_work`]) are all that may have failed or
+/// printed what any program prints that the sandbox has stopped: the others change the folder, wait, print the
+/// words they are given ([`SAYS_NOTHING`]), or read only what a pipe brings them (`| tail -3`). In
+/// `npm test && git push`, `npm` may have.
+pub fn alone(command: &str, place: &Place) -> bool {
+    let Some(line) = Line::read(command, place) else {
+        return false;
+    };
+    let parsed = &line.parsed;
+    let mut commands = parsed.commands.iter().enumerate();
+    commands.all(|(at, cmd)| {
+        let streams = parsed.streams_of(at);
+        let says_nothing = commands::plain_program(cmd).is_some_and(|p| SAYS_NOTHING.contains(&p));
+        // A command that another one runs (`npx playwright`) is that one's.
+        streams.is_some_and(|s| s.carried || s.pipes_in)
+            || says_nothing
+            || line.cannot(cmd).is_some()
+            || line.switching(cmd).is_some()
+            || line.checking_out(cmd).is_some()
+    })
+}
+
 /// What only prints what is there or waits, and connects nowhere: what it prints may be an old failure
 /// (`grep -rn ECONNREFUSED logs | head`). So do the `logs` of any program (`docker logs`, `vercel logs`).
 const QUIET: &[&str] = &[
@@ -403,7 +429,7 @@ mod tests {
                 &["anchor deploy"],
             ),
             ("cd programs && anchor test", &["anchor test"]),
-            ("surfpool start | head", &["surfpool"]),
+            ("surfpool start | head", &["surfpool start"]),
             ("solana-keygen pubkey k.json | head", &[]),
             ("cargo build-sbf | tail", &[]),
         ] {

@@ -9,6 +9,8 @@
 //! itself is not found, and on Linux a server on `localhost` that another command started is not there. Then the
 //! output alone shows it, after a call that failed or whose pipe hid that.
 
+use std::collections::HashSet;
+
 use super::line::{self, Os, Place};
 use super::{network, solana};
 
@@ -44,8 +46,29 @@ pub enum Kind {
     Lookup,
 }
 
-/// What any program prints that the sandbox has stopped, in lowercase.
+/// What any program prints that the sandbox has stopped, in lowercase. It counts only where the commands that can't
+/// work inside may have printed it alone ([`line::alone`]).
 const ANY: &[&str] = &["operation not permitted", "read-only file system"];
+
+/// What a server prints that answered a request: the login went through.
+const SERVED: &str = "the requested url returned error";
+
+/// What `kill` prints for a process that is not there, inside or out.
+const NO_SUCH_PROCESS: &str = "no such process";
+
+/// What decides whether a sign counts, besides the output.
+#[derive(Debug, Clone, Copy)]
+struct Reading<'a> {
+    /// The call ended with another status than 0.
+    failed: bool,
+    /// The commands that can't work inside are all that may have failed or printed a sign of [`ANY`].
+    alone: bool,
+    /// The command is git, which goes out through the sandbox's proxy: the proxy looks its hosts up, so one that
+    /// is not found is not there.
+    git: bool,
+    /// The hosts that the settings close (`sandbox.network.deniedDomains`).
+    closed: &'a [String],
+}
 
 impl Kind {
     /// What a command of this kind prints when the sandbox has stopped it, besides [`ANY`].
@@ -78,11 +101,30 @@ impl Kind {
         }
     }
 
+    /// What, on the line of a sign, shows another cause: a server that answered; for git a host that was not
+    /// found, as the proxy did not find it either; a browser that is not installed.
+    fn voids(self, git: bool) -> &'static [&'static str] {
+        match self {
+            Kind::Login if git => &[SERVED, "could not resolve host"],
+            Kind::Login => &[SERVED],
+            Kind::Other => &["executable doesn't exist"],
+            _ => &[],
+        }
+    }
+
     /// Whether `output` (in lowercase) shows that the sandbox has stopped a command of this kind.
-    fn shown(self, output: &str, failed: bool) -> bool {
+    fn shown(self, output: &str, reading: &Reading) -> bool {
+        let Reading {
+            failed,
+            alone,
+            git,
+            closed,
+        } = *reading;
+        // A failure of the line is this command's only where nothing else may have failed. `kill` fails for a
+        // process that is not there, too.
         let quiet = match self {
-            Kind::Processes => failed || output.trim().is_empty(),
-            Kind::Signals => failed,
+            Kind::Processes => (failed && alone) || output.trim().is_empty(),
+            Kind::Signals => failed && alone && !output.contains(NO_SUCH_PROCESS),
             _ => false,
         };
         // A hook of the repository may have stopped the commit, and a build that doesn't switch anything.
@@ -90,21 +132,37 @@ impl Kind {
             Kind::Signing | Kind::Toolchain | Kind::Protected | Kind::Localhost | Kind::Lookup => {
                 &[][..]
             }
-            _ => ANY,
+            _ if alone => ANY,
+            _ => &[],
         };
         let after_failure = match self {
             Kind::Toolchain if failed => solana::WENT_ON,
             _ => &[],
         };
-        let mut signs = any.iter().chain(self.signs()).chain(after_failure);
-        let closed = self == Kind::Cluster && solana::names_a_closed_host(output);
+        let signs: Vec<&str> = any
+            .iter()
+            .chain(self.signs())
+            .chain(after_failure)
+            .copied()
+            .collect();
+        let voids = self.voids(git);
+        let signed = output.lines().any(|line| {
+            signs.iter().any(|sign| line.contains(sign))
+                && !voids.iter().any(|void| line.contains(void))
+        });
+        let closed = self == Kind::Cluster && solana::names_a_closed_host(output, closed);
         let network = match self {
             Kind::Localhost => network::refused_here(output),
             Kind::Lookup => network::not_found(output),
             _ => false,
         };
-        quiet || closed || network || signs.any(|sign| output.contains(sign))
+        quiet || closed || network || signed
     }
+}
+
+/// Whether the command that a list names `name` is git.
+fn is_git(name: &str) -> bool {
+    name == "git" || name.starts_with("git ")
 }
 
 /// What a call has given back.
@@ -119,6 +177,16 @@ pub struct Output<'a> {
 /// Whether `output` may hold what [`sentence`] looks for, before anything is read: a sign, or nothing at all.
 pub fn may_show(output: &Output) -> bool {
     let text = output.text.to_ascii_lowercase();
+    // As much as any line may show: every host the Solana data closes, at High.
+    let closed =
+        crate::firewall::domain::builtin().deny_domains_at(crate::policy::tier::Tier::High);
+    let closed: Vec<String> = closed.into_iter().map(str::to_string).collect();
+    let reading = Reading {
+        failed: output.failed,
+        alone: true,
+        git: false,
+        closed: &closed,
+    };
     let kinds = [
         Kind::Login,
         Kind::Daemon,
@@ -133,7 +201,7 @@ pub fn may_show(output: &Output) -> bool {
         Kind::Localhost,
         Kind::Lookup,
     ];
-    kinds.iter().any(|kind| kind.shown(&text, output.failed))
+    kinds.iter().any(|kind| kind.shown(&text, &reading))
 }
 
 /// What Claude is told about a call of `command` that ran inside the sandbox and gave back `output`: one
@@ -141,9 +209,16 @@ pub fn may_show(output: &Output) -> bool {
 pub fn sentence(command: &str, output: &Output, place: &Place) -> Option<String> {
     let text = output.text.to_ascii_lowercase();
     let shown = line::cannot_work(command, place);
-    let mut shown = shown
-        .into_iter()
-        .filter(|(_, kind)| kind.shown(&text, output.failed));
+    let reading = Reading {
+        failed: output.failed,
+        alone: !shown.is_empty() && line::alone(command, place),
+        git: false,
+        closed: &place.settings.denied_hosts,
+    };
+    let mut shown = shown.into_iter().filter(|(name, kind)| {
+        let git = is_git(name);
+        kind.shown(&text, &Reading { git, ..reading })
+    });
     let Some((first, kind)) = shown.next() else {
         return on_the_network(command, output, &text, place);
     };
@@ -167,8 +242,14 @@ pub fn sentence(command: &str, output: &Output, place: &Place) -> Option<String>
 fn on_the_network(command: &str, output: &Output, text: &str, place: &Place) -> Option<String> {
     let linux = place.os == Os::Linux;
     let possible = |kind: Kind| kind != Kind::Localhost || linux;
+    let reading = Reading {
+        failed: output.failed,
+        alone: false,
+        git: false,
+        closed: &place.settings.denied_hosts,
+    };
     let shown = [Kind::Lookup, Kind::Localhost]
-        .map(|kind| (kind, possible(kind) && kind.shown(text, output.failed)));
+        .map(|kind| (kind, possible(kind) && kind.shown(text, &reading)));
     if !shown.iter().any(|(_, shown)| *shown) {
         return None;
     }
@@ -186,13 +267,18 @@ fn on_the_network(command: &str, output: &Output, text: &str, place: &Place) -> 
 /// What git prints for a file it could not replace: `error: unable to unlink old '<file>': …`.
 const UNLINKED: &str = "unable to unlink old '";
 
-/// The files git says it could not replace, each once, as it names them.
+/// The files git says it could not replace, each once, as it names them. A name seen before is found in a set, so
+/// the time grows with the output, not with its square.
 fn unlinked(text: &str) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut files: Vec<String> = Vec::new();
     for (at, _) in text.match_indices(UNLINKED) {
         let rest = &text[at + UNLINKED.len()..];
-        let file = rest.split('\'').next().unwrap_or_default();
-        if !file.is_empty() && rest.contains('\'') && !files.iter().any(|f| f == file) {
+        let Some(end) = rest.find('\'') else {
+            break;
+        };
+        let file = &rest[..end];
+        if !file.is_empty() && seen.insert(file) {
             files.push(file.to_string());
         }
     }
@@ -432,6 +518,89 @@ mod tests {
         }
     }
 
+    /// The sandbox caused none of these, so Claude is told nothing, and goes on to the real cause.
+    #[test]
+    fn a_failure_the_sandbox_did_not_cause_is_not_blamed_on_it() {
+        let place = place(&[]);
+        let mut blamed = Vec::new();
+        for (line, output) in [
+            // `git push` never ran: `npm test` failed first.
+            (
+                "npm test && git push",
+                failed("npm ERR! Error: EPERM: operation not permitted, open '/p/node_modules/.cache/x'"),
+            ),
+            // The server answered, so the login went through.
+            (
+                "git push origin main",
+                failed(
+                    "remote: Permission to acme/app.git denied to someone.\nfatal: unable to access \
+                     'https://github.com/acme/app.git/': The requested URL returned error: 403",
+                ),
+            ),
+            // git goes through the sandbox's proxy, which finds the hosts: this one is not there.
+            (
+                "cd /tmp && git clone https://githb.com/acme/app.git",
+                failed(
+                    "Cloning into 'app'...\nfatal: unable to access 'https://githb.com/acme/app.git/': \
+                     Could not resolve host: githb.com",
+                ),
+            ),
+            // No process has that number.
+            ("kill 99999 && echo stopped", failed("kill 99999 failed: no such process")),
+            (
+                "kill -TERM 99999; echo $?",
+                failed("bash: kill: (99999) - No such process"),
+            ),
+            // The browser is not installed.
+            (
+                "cd app && npx playwright test",
+                failed(
+                    "browserType.launch: Executable doesn't exist at /u/Library/Caches/ms-playwright/\
+                     chromium-1140/chrome-mac/Chromium.app\nLooks like Playwright was just installed or \
+                     updated. Please run: npx playwright install",
+                ),
+            ),
+        ] {
+            if let Some(said) = sentence(line, &output, &place) {
+                blamed.push(format!("{line}: {said}"));
+            }
+        }
+        assert!(blamed.is_empty(), "{}", blamed.join("\n"));
+    }
+
+    /// The same commands, where the sandbox did stop them, keep their sentence.
+    #[test]
+    fn what_the_sandbox_caused_is_still_blamed_on_it() {
+        let place = place(&[]);
+        for (line, output, said) in [
+            (
+                "git push",
+                failed("ssh: connect to host github.com port 22: Operation not permitted"),
+                "Sandbox blocked the login for `git push`; not a login problem, it works outside the sandbox.",
+            ),
+            (
+                "cd app && kill 4242 2>&1 | tail -1",
+                worked("kill 4242 failed: operation not permitted"),
+                "Sandbox lets `kill` reach only this command's own processes; others were not reached, it \
+                 works outside the sandbox.",
+            ),
+            (
+                "pkill -f vite",
+                failed(""),
+                "Sandbox lets `pkill` reach only this command's own processes; others were not reached, it \
+                 works outside the sandbox.",
+            ),
+            (
+                "git fetch origin",
+                failed("fatal: unable to access 'https://github.com/acme/app.git/': CONNECT tunnel failed, \
+                        response 403"),
+                "Sandbox blocked the login for `git fetch`; not a login problem, it works outside the sandbox.",
+            ),
+        ] {
+            assert_eq!(sentence(line, &output, &place).as_deref(), Some(said), "{line}");
+        }
+    }
+
     #[test]
     fn a_line_that_leaves_by_itself_gets_none() {
         let place = place(&["git push *", "gh pr *"]);
@@ -459,9 +628,52 @@ mod tests {
         format!("Error: error sending request for url ({url})")
     }
 
+    /// The hosts the plugin's block closes at `tier`, as `sandbox.network.deniedDomains` has them.
+    fn closing(tier: crate::policy::tier::Tier) -> Place {
+        let mut place = place(&[]);
+        let closed = crate::firewall::domain::builtin().deny_domains_at(tier);
+        place.settings.denied_hosts = closed.into_iter().map(str::to_string).collect();
+        place
+    }
+
+    #[test]
+    fn an_rpc_host_the_settings_leave_open_gets_none() {
+        use crate::policy::tier::Tier;
+        let devnet = unreached("https://api.devnet.solana.com/");
+        let mainnet = unreached("https://api.mainnet-beta.solana.com/");
+        // At Relaxed the block closes mainnet only.
+        let relaxed = closing(Tier::Relaxed);
+        let said = sentence(
+            "solana balance --url devnet 2>&1 | tail -1",
+            &worked(&devnet),
+            &relaxed,
+        );
+        assert_eq!(said, None);
+        let said = sentence(
+            "solana balance -um 2>&1 | tail -1",
+            &worked(&mainnet),
+            &relaxed,
+        );
+        assert_eq!(said.as_deref(), Some(CLUSTER));
+        let medium = closing(Tier::Medium);
+        let said = sentence(
+            "solana balance --url devnet 2>&1 | tail -1",
+            &worked(&devnet),
+            &medium,
+        );
+        assert_eq!(said.as_deref(), Some(CLUSTER));
+        // Nothing closed: a host that was not reached was not reached for another cause.
+        let said = sentence(
+            "solana balance -um 2>&1 | tail -1",
+            &worked(&mainnet),
+            &place(&[]),
+        );
+        assert_eq!(said, None);
+    }
+
     #[test]
     fn a_closed_rpc_host_is_explained() {
-        let place = place(&[]);
+        let place = closing(crate::policy::tier::Tier::High);
         let devnet = unreached("https://api.devnet.solana.com/");
         let said = sentence("solana balance 2>&1 | tail -1", &worked(&devnet), &place);
         assert_eq!(said.as_deref(), Some(CLUSTER));
@@ -474,7 +686,7 @@ mod tests {
 
     #[test]
     fn an_rpc_host_that_stays_open_gets_none() {
-        let place = place(&[]);
+        let place = closing(crate::policy::tier::Tier::High);
         for url in [
             "http://127.0.0.1:8899/",
             "https://rpc.ankr.com/solana",
@@ -587,6 +799,37 @@ mod tests {
             .iter()
             .map(|f| format!("error: unable to unlink old '{f}': Operation not permitted"));
         lines.collect::<Vec<_>>().join("\n") + "\nSwitched to branch 'feature'"
+    }
+
+    /// Timing assertions run where `SAFE_AI_SKILL_PERF` is set, as in the integration tests.
+    fn perf_assertions_enabled() -> bool {
+        std::env::var_os("SAFE_AI_SKILL_PERF").is_some()
+    }
+
+    /// git names each file it could not replace on a line of its own; a checkout of a branch far away names
+    /// tens of thousands. The sentence is said in time linear in the output, long before the hook's 10 s run out,
+    /// and says the same.
+    #[test]
+    fn many_files_git_names_are_read_in_linear_time() {
+        let names: Vec<String> = (0..20_000)
+            .map(|i| format!(".claude/skills/s{i}/SKILL.md"))
+            .collect();
+        let mut files: Vec<&str> = names.iter().map(String::as_str).collect();
+        // Each name once, as it comes first.
+        files.extend(["a", ".claude/skills/s1/SKILL.md", "b"]);
+        let output = unlink(&files);
+        let started = std::time::Instant::now();
+        let said = sentence("git checkout main", &worked(&output), &place(&[]));
+        let took = started.elapsed();
+        let three = "`.claude/skills/s0/SKILL.md`, `.claude/skills/s1/SKILL.md`, \
+                     `.claude/skills/s2/SKILL.md` and 19999 more, files Claude Code protects";
+        assert!(
+            said.as_deref().is_some_and(|s| s.contains(three)),
+            "{said:?}"
+        );
+        if perf_assertions_enabled() {
+            assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+        }
     }
 
     #[test]

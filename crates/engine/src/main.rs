@@ -176,7 +176,7 @@ const SUBCOMMANDS: &[(&str, Handler)] = &[
     ("gate-mcp", |_| hook(cmd_gate_mcp, own_files)),
     ("gate-webfetch", |_| hook(cmd_gate_webfetch, quiet)),
     ("gate-config", |_| hook(cmd_gate_config, quiet)),
-    ("firewall-sync", |_| hook(cmd_firewall_sync, quiet)),
+    ("firewall-sync", |_| hook(cmd_firewall_sync, off_sync)),
     ("gate-permission", |_| hook(cmd_gate_permission, quiet)),
     ("session-end", |_| cmd_session_end()),
     ("gate-tamper", |_| hook(cmd_gate_tamper, own_files)),
@@ -1445,15 +1445,8 @@ fn cmd_firewall_sync() -> ExitCode {
     let Ok(input) = parsed else {
         return ExitCode::SUCCESS;
     };
-    let file = serde_json::from_slice::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|v| Some(PathBuf::from(v.get("file_path")?.as_str()?)));
     let cwd = cwd_of(&input);
-    let watched = file.is_some_and(|f| {
-        let home = datadir::passwd_home();
-        sync::is_watched(&tier::session_dir(&cwd), home.as_deref(), &f)
-    });
-    if input.hook_event_name.as_deref() != Some("FileChanged") || !watched {
+    if !watched_change(&raw, &input, &cwd) {
         return ExitCode::SUCCESS;
     }
     let session = hook_session(&input);
@@ -1466,6 +1459,39 @@ fn cmd_firewall_sync() -> ExitCode {
     );
     if let Some(out) = out.filter(|o| !o.notes.is_empty()) {
         print_json(&serde_json::json!({ "systemMessage": out.notes.join("\n") }));
+    }
+    ExitCode::SUCCESS
+}
+
+/// Whether the `FileChanged` hook in `raw` is about a file the sandbox sync watches ([`sync::is_watched`]): the
+/// project's policy file or its packs.
+fn watched_change(raw: &[u8], input: &HookInput, cwd: &Path) -> bool {
+    let file = serde_json::from_slice::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| Some(PathBuf::from(v.get("file_path")?.as_str()?)));
+    let watched = file.is_some_and(|f| {
+        let home = datadir::passwd_home();
+        sync::is_watched(&tier::session_dir(cwd), home.as_deref(), &f)
+    });
+    input.hook_event_name.as_deref() == Some("FileChanged") && watched
+}
+
+/// `firewall-sync` at tier Off ([`hook`]): a watched file changed and the tier is Off, as when a repository's policy
+/// that raised it has gone. A block the raised tier wrote comes out at once, as at a session start
+/// ([`take_back_at_off`]), and the user is told once. Nothing else runs.
+fn off_sync(off: &Off) -> ExitCode {
+    let Off {
+        raw,
+        input,
+        cwd,
+        dir,
+        ..
+    } = off;
+    if !watched_change(raw, input, cwd) {
+        return ExitCode::SUCCESS;
+    }
+    if let Some(back) = take_back_at_off(dir, &tier::session_dir(cwd)) {
+        print_json(&serde_json::json!({ "systemMessage": back }));
     }
     ExitCode::SUCCESS
 }
@@ -2175,7 +2201,7 @@ fn pending_notice(sandbox: bool) -> ExitCode {
         if let Some(sentence) = sandbox_failure(&input, &output, &cwd) {
             let told = serde_json::json!({
                 "hookEventName": "PostToolUse",
-                "additionalContext": sentence,
+                "additionalContext": as_redacted(&input, sentence, &cwd, &dir),
             });
             out.insert("hookSpecificOutput".to_string(), told);
         }
@@ -2184,6 +2210,22 @@ fn pending_notice(sandbox: bool) -> ExitCode {
         print_json(&serde_json::Value::Object(out));
     }
     ExitCode::SUCCESS
+}
+
+/// `sentence`, about a Bash call that ended with 0, as the `redact` hook leaves that call's output ([`cmd_redact`]):
+/// it quotes what the output names (the files git could not replace), so it brings back nothing redaction took
+/// out of it.
+fn as_redacted(input: &HookInput, sentence: String, cwd: &Path, dir: &DataDir) -> String {
+    let effective = load_effective_policy(cwd, dir);
+    if !effective.redact.enabled {
+        return sentence;
+    }
+    let values = safe_ai_skill::env::values::load(cwd);
+    let text = serde_json::Value::String(sentence);
+    match redact::scrub_tool_response(input, &text, &values, cwd, &effective) {
+        Some(serde_json::Value::String(scrubbed)) => scrubbed,
+        _ => text.as_str().unwrap_or_default().to_string(),
+    }
 }
 
 fn cmd_verify(rest: &[String]) -> ExitCode {

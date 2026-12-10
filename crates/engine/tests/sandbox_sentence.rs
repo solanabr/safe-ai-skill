@@ -251,6 +251,40 @@ fn the_network_of_the_sandbox_is_explained() {
     assert_eq!(answer, told("PostToolUseFailure", login));
 }
 
+/// `solana` is told that the sandbox closed its RPC host only where the settings close it: the plugin's block closes
+/// mainnet's at every tier and devnet's from Medium, in `sandbox.network.deniedDomains`.
+#[test]
+fn an_rpc_host_is_closed_where_the_settings_close_it() {
+    let w = World::new("sentence-cluster");
+    let unreached = |url: &str| format!("Error: error sending request for url ({url})");
+    let cluster =
+        "Sandbox blocked `solana` from the cluster's RPC host; not a network problem, it works \
+                   outside the sandbox.";
+    let devnet = unreached("https://api.devnet.solana.com/");
+    let mainnet = unreached("https://api.mainnet-beta.solana.com/");
+    let input = json!({ "command": "solana balance 2>&1 | tail -1" });
+    for (denied, host, said) in [
+        (r#"["api.mainnet-beta.solana.com"]"#, &devnet, None),
+        (
+            r#"["api.mainnet-beta.solana.com"]"#,
+            &mainnet,
+            Some(cluster),
+        ),
+        (
+            r#"["api.mainnet-beta.solana.com","api.devnet.solana.com"]"#,
+            &devnet,
+            Some(cluster),
+        ),
+    ] {
+        w.settings(&format!(
+            r#"{{"sandbox":{{"enabled":true,"network":{{"deniedDomains":{denied}}}}}}}"#
+        ));
+        let answer = w.after(RELAXED, input.clone(), host, false);
+        let want = said.map_or(Value::Null, |said| told("PostToolUse", said));
+        assert_eq!(answer, want, "{denied} {host}");
+    }
+}
+
 #[test]
 fn a_failure_of_another_cause_or_outside_gets_nothing() {
     let w = World::new("sentence-none");
@@ -294,6 +328,35 @@ fn a_secret_and_the_sandbox_are_told_in_one_answer() {
     let told = told.unwrap_or_default();
     assert!(told.contains("could not be redacted"), "{answer}");
     assert!(told.ends_with(DOCKER), "{answer}");
+}
+
+/// After a call that ended with 0 the redact hook has taken the secrets out of what the model sees, and the sentence
+/// that names the files git could not replace takes them out as well: git's words, which name them, are the
+/// command's own output.
+#[test]
+fn the_files_git_names_are_told_as_redaction_leaves_them() {
+    let w = World::new("sentence-unlink");
+    std::fs::write(w.proj.join(".env"), "HELIUS_API_KEY=abcd1234efgh5678\n").unwrap();
+    let token = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+    let input = json!({ "command": "git stash pop; sed -n 's/^token: //p' config/app.yml" });
+    for name in [token, "abcd1234efgh5678"] {
+        let output = format!("error: unable to unlink old '{name}': Operation not permitted");
+        let answer = w.after(RELAXED, input.clone(), &output, false);
+        let told = answer["hookSpecificOutput"]["additionalContext"].as_str();
+        let told = told.unwrap_or_default();
+        assert!(
+            told.starts_with("Sandbox blocked `git stash` from replacing `"),
+            "{answer}"
+        );
+        assert!(!told.contains(name), "{told}");
+    }
+    let output = "error: unable to unlink old '.mcp.json': Operation not permitted";
+    let answer = w.after(RELAXED, input, output, false);
+    let told = answer["hookSpecificOutput"]["additionalContext"].as_str();
+    assert!(
+        told.is_some_and(|t| t.contains("from replacing `.mcp.json`, a file Claude Code protects")),
+        "{answer}"
+    );
 }
 
 #[test]

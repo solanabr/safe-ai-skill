@@ -8,11 +8,11 @@
 //!   (`python -c`, `node -e`, heredoc code), MCP destination arguments (`href`, keys ending in
 //!   `url`/`uri`/`endpoint`/`webhook`, strings in arrays included), executor shell
 //!   code, browser scripts (`browser_evaluate`, `browser_run_code`, `javascript_tool`) and
-//!   WebFetch ([`decide_webfetch`]).
+//!   WebFetch ([`decide_webfetch`], which also reads the URL as Claude Code does: [`weburl`]).
 //! - **Hosts** are normalised: lowercase, userinfo, port and trailing dots stripped, percent
-//!   escapes decoded, fullwidth forms folded to ASCII. Real IDN-to-punycode needs the `idna`
-//!   crate, which is not a dependency: a host still non-ASCII after folding is compared as is
-//!   (every listed host is ASCII, so a homoglyph names a different domain anyway).
+//!   escapes decoded, fullwidth forms folded to ASCII. Outside WebFetch a host still non-ASCII
+//!   after folding is compared as is (every listed host is ASCII, so a homoglyph names a
+//!   different domain anyway).
 //! - **Verdicts.** A listed host denies; a GET from a paste or file-drop host ([`PASTE_HOSTS`])
 //!   asks, since the request carries no body, and so does any request to an ngrok or Cloudflare
 //!   quick tunnel below Medium ([`TUNNEL_HOSTS`]), where developers serve their own work. Secret-shaped data ([`crate::redact`] detectors,
@@ -47,6 +47,7 @@ use crate::{bip39, redact, seedphrase};
 
 mod folders;
 mod sends;
+mod weburl;
 
 /// Shortest base64 or hex run treated as an encoded blob.
 pub const BLOB_MIN: usize = 64;
@@ -311,7 +312,7 @@ const SSH_VALUE_FLAGS: &[&str] = &[
 #[derive(Debug, Clone, Default)]
 struct Dest {
     host: String,
-    /// Path, query and fragment as written.
+    /// Path, query and fragment as written, after a userinfo that holds a key ([`with_login`]).
     rest: String,
 }
 
@@ -470,16 +471,27 @@ pub fn decide_mcp(
 }
 
 /// The verdict for a WebFetch of `url` (a GET; `prompt` goes to a model, not the network);
-/// `None` is no opinion.
+/// `None` is no opinion. The URL is judged as Claude Code reads it, and as the other gates read
+/// one where that differs ([`both_readings`]).
 pub fn decide_webfetch(url: &str, prompt: &str, policy: &Policy, tier: Tier) -> Option<Verdict> {
     let _ = prompt;
     let request = Request {
-        dests: parse_url(url).into_iter().collect(),
+        dests: both_readings(url),
         plain_get: true,
         ..Request::default()
     };
     let mut budget = MAX_DECODE_BYTES;
     judge(&request, policy, tier, &mut budget)
+}
+
+/// The destination of the URL `url` as the WHATWG parser reads it ([`weburl`]), as Claude Code's
+/// WebFetch and a server in JavaScript do, and as [`parse_url`] reads it where that differs: each
+/// is judged, so the stricter verdict holds.
+fn both_readings(url: &str) -> Vec<Dest> {
+    let read = weburl::parse(url);
+    let same = |raw: &Dest| matches!(&read, Some(r) if r.host == raw.host && r.rest == raw.rest);
+    let raw = parse_url(url).filter(|raw| !same(raw));
+    read.into_iter().chain(raw).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -562,6 +574,12 @@ fn judge(request: &Request, policy: &Policy, tier: Tier, budget: &mut usize) -> 
         .iter()
         .filter(|d| !is_dev_host(&d.host))
         .collect();
+    if let Some(host) = wallet_key_to_service(request, outside.is_empty()) {
+        return Some(Verdict::Deny(format!(
+            "This request sends secret-shaped data (a key, token or keypair) to `{host}`; \
+             remove the secret from the URL or body."
+        )));
+    }
     let Some(first) = outside.first() else {
         return held.or(tunnel);
     };
@@ -1249,10 +1267,11 @@ pub(crate) fn code_hosts(code: &str) -> impl Iterator<Item = String> {
         .map(|dest| dest.host)
 }
 
-/// An MCP `url` argument: a GET unless a sibling names another method or a body.
+/// An MCP `url` argument: a GET unless a sibling names another method or a body. Its URL is read
+/// both ways ([`both_readings`]): the server may read it as WebFetch does.
 fn url_request(url: &str, siblings: Option<&Map<String, Value>>) -> Request {
     let mut r = Request {
-        dests: parse_url(url).into_iter().collect(),
+        dests: both_readings(url),
         ..Request::default()
     };
     if let Some(map) = siblings {
@@ -1371,8 +1390,18 @@ fn parse_url(word: &str) -> Option<Dest> {
     let host = normalize_host(host)?;
     Some(Dest {
         host,
-        rest: rest.to_string(),
+        rest: with_login(authority.rsplit_once('@').map(|(login, _)| login), rest),
     })
+}
+
+/// `rest`, after the userinfo of its URL (`user:password`) when that holds a key, a token or the key of a
+/// wallet ([`is_secret`]): it goes out as a login, and is judged as the rest is. Any other login is left out, so
+/// that a random password is no blob.
+fn with_login(userinfo: Option<&str>, rest: &str) -> String {
+    match userinfo {
+        Some(login) if is_secret(login) => format!("{login}@{rest}"),
+        _ => rest.to_string(),
+    }
 }
 
 /// A schemeless `host[:port][/rest]` word as curl, wget and httpie accept it.
@@ -1391,7 +1420,7 @@ fn parse_bare(word: &str) -> Option<Dest> {
             || host.parse::<std::net::Ipv4Addr>().is_ok());
     looks_like_host.then(|| Dest {
         host,
-        rest: rest.to_string(),
+        rest: with_login(authority.rsplit_once('@').map(|(login, _)| login), rest),
     })
 }
 
@@ -1512,6 +1541,31 @@ fn holds_key_array(text: &str) -> bool {
         rest = &rest[to..];
     }
     false
+}
+
+/// The developer service that `request` sends the key of a wallet to ([`holds_wallet_key`]): in its URL, or in
+/// its body or headers when only such services get them (`only_services`). No service takes one, and anyone can
+/// have a subdomain at a Solana RPC provider. This machine is none: nothing sent to it leaves.
+fn wallet_key_to_service(request: &Request, only_services: bool) -> Option<String> {
+    let bounded = |text: &str| {
+        let mut end = text.len().min(MAX_DECODE_BYTES);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        percent_decode(&text[..end])
+    };
+    let mut served = request
+        .dests
+        .iter()
+        .filter(|d| is_dev_host(&d.host) && !envread::is_this_machine(&d.host));
+    let first = served.clone().next()?;
+    if let Some(dest) = served.find(|d| holds_wallet_key(&bounded(&d.rest))) {
+        return Some(dest.host.clone());
+    }
+    let sent = holds_wallet_key(&bounded(&request.body))
+        || holds_wallet_key(&request.headers)
+        || holds_key_array(&request.headers);
+    (only_services && sent).then(|| first.host.clone())
 }
 
 /// What `text` carries, decoding base64 and hex runs up to [`MAX_DECODE_DEPTH`] levels while

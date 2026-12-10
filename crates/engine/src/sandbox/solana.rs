@@ -15,9 +15,7 @@ use std::time::{Duration, Instant};
 
 use super::line::Place;
 use crate::context;
-use crate::firewall::domain;
 use crate::gates::exfil;
-use crate::policy::tier::Tier;
 
 /// What avm 1.x prints when it could not make the version the active one, and stops: "Failed to activate Solana 3.1.9
 /// with `agave-install`". In lowercase, as [`super::failure`] compares.
@@ -34,18 +32,17 @@ pub(super) const WENT_ON: &[&str] = &[
 /// What the Solana CLI, `spl-token` and `anchor deploy` print before the URL of an RPC host they couldn't reach.
 const UNREACHED: &str = "error sending request for url (";
 
-/// Whether `output` (in lowercase) shows a request that didn't reach one of the RPC hosts the Solana data closes
-/// inside. A host it leaves open, such as a local validator, may be down instead. The commands that print it run
-/// inside at High, where every one of them is closed, and at Medium when a line does not leave the sandbox whole.
-pub(super) fn names_a_closed_host(output: &str) -> bool {
-    let closed = domain::builtin().deny_domains_at(Tier::High);
+/// Whether `output` (in lowercase) shows a request that didn't reach one of the RPC hosts that `closed` names, as
+/// `sandbox.network.deniedDomains` does: the Solana data closes mainnet's at every tier and devnet's and testnet's
+/// from Medium. A host it leaves open, such as a local validator, may be down instead.
+pub(super) fn names_a_closed_host<S: AsRef<str>>(output: &str, closed: &[S]) -> bool {
     output.match_indices(UNREACHED).any(|(at, _)| {
         let url = &output[at + UNREACHED.len()..];
         let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
         let host = rest.split(['/', ':', ')', '?']).next().unwrap_or_default();
         closed
             .iter()
-            .any(|pattern| exfil::host_matches(host, pattern))
+            .any(|pattern| exfil::host_matches(host, pattern.as_ref()))
     })
 }
 
