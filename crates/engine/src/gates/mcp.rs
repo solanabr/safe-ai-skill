@@ -188,7 +188,15 @@ pub fn decide(
         unread.extend(action_tokens.iter().cloned());
         wallet_ctx && names_defi_verb(&unread, pattern)
     };
-    let signal = payload.and_then(payload_signal);
+    // A call that only reads (`getQuote`, a routed `getTokenAccounts`): its amounts are a query.
+    let reads = if actions.is_empty() {
+        without_read_prefix(tool_tokens.clone()).is_empty()
+    } else {
+        actions
+            .iter()
+            .all(|a| without_read_prefix(name_tokens(a)).is_empty())
+    };
+    let signal = payload.and_then(|p| payload_signal(p, reads));
     // Staking verbs gate even when a user-trimmed pattern lacks them; `undelegate` (also a DNS
     // word) counts only on a call the pattern already gates.
     let staking = is_staking(&class_tokens)
@@ -380,48 +388,150 @@ const MAX_NEST: usize = 4;
 /// Largest string-encoded JSON object (`"args": "{…}"`) parsed while searching.
 const MAX_NESTED_JSON: usize = 64 * 1024;
 
+/// What an amount key counts in.
+#[derive(Clone, Copy, PartialEq)]
+enum AmountUnit {
+    Sol,
+    /// Divided by 1e9.
+    Lamports,
+    /// Not known: never compared with a SOL amount, so beside one the amount is ambiguous.
+    Unknown,
+}
+
+/// The keys the SOL amount a grant budgets is read from: SOL (`sol`, `amountSol`, `solAmount`,
+/// a bare `amount`) and lamports. `tokenAmount`, `inputAmount` and `value` name an amount of
+/// unknown units.
+const READ_AMOUNT_KEYS: &[(&str, AmountUnit)] = &[
+    ("sol", AmountUnit::Sol),
+    ("amountSol", AmountUnit::Sol),
+    ("solAmount", AmountUnit::Sol),
+    ("amount", AmountUnit::Sol),
+    ("lamports", AmountUnit::Lamports),
+    ("amountLamports", AmountUnit::Lamports),
+    ("lamportsAmount", AmountUnit::Lamports),
+    ("amountInLamports", AmountUnit::Lamports),
+    ("tokenAmount", AmountUnit::Unknown),
+    ("inputAmount", AmountUnit::Unknown),
+    ("value", AmountUnit::Unknown),
+];
+
+/// Words of a key that names an amount (`uiAmount`, `amount_in_sol`, `lamports_amount`,
+/// `valueCents`, `qty`).
+const AMOUNT_WORDS: &[&str] = &[
+    "amount", "amounts", "lamports", "lamport", "value", "qty", "quantity",
+];
+
+/// Words beside an amount word that make the key say something about an amount rather than give
+/// one (`amountUnit`, `amountDecimals`, `valueType`, `minAmountBps`).
+const NOT_AN_AMOUNT_WORDS: &[&str] = &[
+    "unit",
+    "decimals",
+    "decimal",
+    "currency",
+    "mint",
+    "address",
+    "account",
+    "type",
+    "mode",
+    "kind",
+    "format",
+    "symbol",
+    "price",
+    "bps",
+    "percent",
+    "percentage",
+    "pct",
+    "slippage",
+    "rate",
+    "ratio",
+    "id",
+    "key",
+    "name",
+    "label",
+];
+
+/// The unit of a key outside [`READ_AMOUNT_KEYS`] that names an amount, case, separators and
+/// camel case folded (`AMOUNT`, `uiAmount`, `amount_in_sol`, `AmountInSOL`, `inAmount`):
+/// lamports when it names them, SOL when it names SOL or is a bare or UI amount
+/// (`uiAmount`, `uiAmountString`), else unknown. A fee or tip ([`unbudgeted_fee`]) names none.
+fn named_amount_unit(key: &str) -> Option<AmountUnit> {
+    let words = name_tokens(key);
+    let has = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
+    let fee = has(FEE_WORDS) || (has(&["price"]) && has(&["compute", "cu"]));
+    if fee || has(NOT_AN_AMOUNT_WORDS) || !(has(AMOUNT_WORDS) || words == ["sol"]) {
+        return None;
+    }
+    Some(if has(&["lamports", "lamport"]) {
+        AmountUnit::Lamports
+    } else if has(&["sol"])
+        || words
+            .iter()
+            .all(|w| matches!(w.as_str(), "amount" | "ui" | "string"))
+    {
+        AmountUnit::Sol
+    } else {
+        AmountUnit::Unknown
+    })
+}
+
 /// Inspect a payload for value-moving keys, looking into nested [`NEST_KEYS`] objects (depth
 /// ≤ [`MAX_NEST`]). Returns `Some` only when BOTH an amount-like key AND a destination-like key
-/// (or a mint) are present — the signature of a transfer-style call. Only `sol`/`amountSol`/
-/// `solAmount`, `lamports` (÷1e9) and a bare `amount` yield a SOL amount; `inputAmount`,
-/// `tokenAmount` and `value` count as an amount of unknown units. The amount is ambiguous
-/// ([`PayloadSignal::ambiguous`]) when those disagree or one is not a number.
-fn payload_signal(payload: &Value) -> Option<PayloadSignal> {
-    let sol = find_all(payload, &["sol", "amountSol", "solAmount"]);
-    let lamports = find_all(
-        payload,
-        &[
-            "lamports",
-            "amountLamports",
-            "lamportsAmount",
-            "amountInLamports",
-        ],
-    );
-    let bare = find_all(payload, &["amount"]);
-    let unknown_units = find_all(payload, &["tokenAmount", "inputAmount", "value"]);
-    let has_amount =
-        !(sol.is_empty() && lamports.is_empty() && bare.is_empty() && unknown_units.is_empty());
+/// (or a mint) are present — the signature of a transfer-style call.
+///
+/// The SOL amount comes only from [`READ_AMOUNT_KEYS`]. On a call that does not only read
+/// (`reads` false), every other key that names an amount ([`named_amount_unit`]) counts too:
+/// a server may read it instead. The amount is ambiguous ([`PayloadSignal::ambiguous`]) when
+/// two SOL or lamport amounts differ, one is not a number, or one of unknown units sits beside
+/// a SOL amount.
+fn payload_signal(payload: &Value, reads: bool) -> Option<PayloadSignal> {
+    let mut has_amount = false;
+    // A key of [`READ_AMOUNT_KEYS`] in SOL or lamports: the amount is one a grant may budget.
+    let mut read_amount = false;
+    // SOL and lamport keys, and the values of those that are numbers, in SOL.
+    let mut sol_keys = 0usize;
+    let mut values: Vec<f64> = Vec::new();
+    let mut unknown_units = false;
+    walk_keys(payload, 0, &mut |key, value| {
+        let unit = match READ_AMOUNT_KEYS.iter().find(|(k, _)| *k == key) {
+            Some(&(_, unit)) => {
+                read_amount |= unit != AmountUnit::Unknown;
+                unit
+            }
+            None if reads => return,
+            None => match named_amount_unit(key) {
+                Some(unit) => unit,
+                None => return,
+            },
+        };
+        has_amount = true;
+        let scale = match unit {
+            AmountUnit::Unknown => {
+                unknown_units = true;
+                return;
+            }
+            AmountUnit::Sol => 1.0,
+            AmountUnit::Lamports => 1.0 / 1_000_000_000.0,
+        };
+        sol_keys += 1;
+        if let Some(n) = number(value) {
+            values.push(n * scale);
+        }
+    });
 
     // Every SOL-denominated value, whichever key holds it: the server may read any of them, so
-    // two that differ (`amount: 50` beside a decoy `lamports: 1`) leave the amount unknown.
-    let values: Vec<f64> = sol
+    // two that differ (`amount: 50` beside a decoy `lamports: 1`, `amount: 0.01` beside
+    // `uiAmount: 50`) leave the amount unknown.
+    let amount_sol = values
         .iter()
-        .filter_map(number)
-        .chain(
-            lamports
-                .iter()
-                .filter_map(number)
-                .map(|n| n / 1_000_000_000.0),
-        )
-        .chain(bare.iter().filter_map(number))
-        .collect();
-    let amount_sol = values.iter().copied().reduce(f64::max);
+        .copied()
+        .reduce(f64::max)
+        .filter(|_| read_amount);
     // So does an amount key that is not a number (`"amount": "max"` beside a decoy `sol`), or
     // an amount of unknown units beside a SOL one.
-    let unreadable = values.len() != sol.len() + lamports.len() + bare.len();
+    let unreadable = values.len() != sol_keys;
     let ambiguous = values.windows(2).any(|w| w[0] != w[1])
         || unreadable
-        || (amount_sol.is_some() && !unknown_units.is_empty());
+        || (amount_sol.is_some() && unknown_units);
 
     let destination = find_all(
         payload,
@@ -1765,6 +1875,46 @@ mod tests {
             m.program.as_deref(),
             Some("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v")
         );
+    }
+
+    #[test]
+    fn keys_that_name_an_amount_and_their_units() {
+        use AmountUnit::{Lamports, Sol, Unknown};
+        for (key, want) in [
+            ("uiAmount", Some(Sol)),
+            ("uiAmountString", Some(Sol)),
+            ("AMOUNT", Some(Sol)),
+            ("Amount", Some(Sol)),
+            ("amountInSol", Some(Sol)),
+            ("amount_in_sol", Some(Sol)),
+            ("amount-in-sol", Some(Sol)),
+            ("AmountInSOL", Some(Sol)),
+            ("sol_amount", Some(Sol)),
+            ("SOL", Some(Sol)),
+            ("lamports_amount", Some(Lamports)),
+            ("amountInLamports", Some(Lamports)),
+            ("inAmount", Some(Unknown)),
+            ("out_amount", Some(Unknown)),
+            ("minAmountOut", Some(Unknown)),
+            ("baseUnitsAmount", Some(Unknown)),
+            ("valueCents", Some(Unknown)),
+            ("qty", Some(Unknown)),
+            // Not an amount: a fee or tip, what an amount is in, or no amount at all.
+            ("jitoTipLamports", None),
+            ("prioritizationFeeLamports", None),
+            ("tipAmount", None),
+            ("computeUnitPriceMicroLamports", None),
+            ("amountUnit", None),
+            ("amountDecimals", None),
+            ("valueType", None),
+            ("slippageBps", None),
+            ("solMint", None),
+            ("isSol", None),
+            ("recipient", None),
+            ("decimals", None),
+        ] {
+            assert!(named_amount_unit(key) == want, "{key}");
+        }
     }
 
     #[test]
