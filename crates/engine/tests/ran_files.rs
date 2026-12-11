@@ -267,8 +267,9 @@ fn a_new_test_file_that_signs_on_mainnet_asks_before_anchor_test() {
             "cd . && anchor test",
         ],
     );
-    // The file is named as the system spells paths (`tests\drain.ts` on Windows).
-    let reason = w.reason(Tier::Relaxed, "anchor test").replace('\\', "/");
+    // The file is named as the system spells paths: `tests\drain.ts` on Windows, which the
+    // hook's JSON writes `tests\\drain.ts`.
+    let reason = w.reason(Tier::Relaxed, "anchor test").replace("\\\\", "/");
     assert!(
         reason.contains("tests/drain.ts")
             && reason.contains("sendAndConfirmTransaction")
