@@ -545,10 +545,6 @@ fn the_file_tools_get_what_deleting_a_program_keypair_gets() {
         ),
         (
             "Write",
-            json!({ "file_path": "./target/deploy/P-Keypair.json", "content": "[2]" }),
-        ),
-        (
-            "Write",
             json!({ "file_path": "keys/dev-keypair.json", "content": "[2]" }),
         ),
         (
@@ -575,6 +571,18 @@ fn the_file_tools_get_what_deleting_a_program_keypair_gets() {
     for (tool, input) in written {
         assert_eq!(file_codes(&w, tool, input.clone()), rm, "{tool}: {input}");
     }
+    // Where the file system ignores case (macOS, Windows) `P-Keypair.json` is the keypair above;
+    // where it doesn't (Linux) it is a new file, which keeps no opinion.
+    let other_case = json!({ "file_path": "./target/deploy/P-Keypair.json", "content": "[2]" });
+    let want = match w.proj.join("target/deploy/P-Keypair.json").exists() {
+        true => rm.as_str(),
+        false => "---",
+    };
+    assert_eq!(
+        file_codes(&w, "Write", other_case.clone()),
+        want,
+        "{other_case}"
+    );
     if TEST_HOOKS {
         let input = json!({ "hook_event_name": "PreToolUse", "cwd": w.proj.path(),
             "tool_name": "Write", "tool_input": { "file_path": &*program, "content": "[2]" } });
