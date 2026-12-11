@@ -524,7 +524,8 @@ mainnet counts, and on another machine or in a virtual machine of this one (`mul
 shell`, `lima`, `orb`, `orbctl run`, `colima ssh`: `elsewhere::MACHINES`) one that names no test cluster. The
 machines of `orb`, `orbctl` and `colima` share this machine's home folder (`elsewhere::Place::Shared`), so
 their command is also parsed as the line's own, with `Parsed::machine` set: a `sudo` or `doas` there is not
-one of `Parsed::wrappers`, and OrbStack's `mac` runs its command here.
+one of `Parsed::wrappers`, OrbStack's `mac` runs its command here, and `Parsed::runs_in_machine` tells the
+system and kill guards which commands act on the machine itself (power, devices, signals) rather than here.
 
 Files a line runs without spelling out their text are read by `gates/bash/ranfiles.rs` when they lie in
 the session's project or a temporary folder and are new or changed since the last commit: the content

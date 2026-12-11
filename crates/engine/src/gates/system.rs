@@ -13,6 +13,11 @@
 //!
 //! At Off safe-ai-skill is quiet, so the guard has no say there; from Relaxed up it refuses these.
 //! A program named by a relative path (`./scripts/reboot`) is the project's own and is left alone.
+//! In a virtual machine that shares this machine's home (`orb sudo reboot`, `colima ssh -- sudo
+//! mkfs.ext4 /dev/vdb`), turning the machine off, writing onto its devices, making a file system and
+//! the signals act on that machine and are left to it ([`shell::Parsed::runs_in_machine`]); a
+//! privilege tool the parser keeps and a crontab keep their rows, since a crontab's jobs run later
+//! and see the shared home.
 //! `kill <pid>` sends SIGTERM and passes at every tier; the kills that are refused at every tier
 //! (PID -1, a coding agent, every process) are the kill guard's ([`crate::gates::kill`]).
 //! Positions come from the shell parser, so a commit message naming `sudo` is data, and every line
@@ -170,6 +175,11 @@ struct Finding {
     reason: String,
     /// Whether it is `sudo` itself, which a CI run waives below Medium.
     sudo: bool,
+    /// Whether it acts on the machine the command runs on (turns it off, writes onto its devices,
+    /// signals its processes): in a virtual machine of this one, that machine's own
+    /// ([`shell::Parsed::runs_in_machine`]). A privilege tool and a crontab are not: the first is
+    /// the parser's to judge there, and the jobs of the second run later and see the shared home.
+    own: bool,
 }
 
 /// Decide a Bash `command` against the system guard (see the module docs). `None` when it does
@@ -203,7 +213,7 @@ pub fn decide(command: &str, _cwd: &Path, policy: &Policy, tier: Tier) -> Option
         return Some(Verdict::Deny(privilege(tool)));
     }
     (0..parsed.commands.len())
-        .filter_map(|at| judge(at, &line))
+        .filter_map(|at| judge(at, &line).filter(|f| !(f.own && parsed.runs_in_machine(at))))
         .find(|f| tier >= f.from && !(f.sudo && waived("sudo")))
         .map(|f| Verdict::Deny(f.reason))
 }
@@ -269,10 +279,12 @@ fn judge(at_command: usize, line: &Line<'_>) -> Option<Finding> {
         from: Tier::Off,
         reason,
         sudo: false,
+        own: true,
     };
     match program.as_str() {
         p if PRIVILEGE.contains(&p) => Some(Finding {
             sudo: p == "sudo",
+            own: false,
             ..always(privilege(p))
         }),
         "diskutil" => diskutil_erase(args).map(|verb| {
@@ -288,15 +300,21 @@ fn judge(at_command: usize, line: &Line<'_>) -> Option<Finding> {
         "telinit" => telinit_level(args)
             .filter(|level| POWER_RUNLEVELS.contains(&level.as_str()))
             .map(|level| always(power(&format!("telinit {level}")))),
-        "crontab" if installs_crontab(args) => Some(always(format!(
-            "safe-ai-skill system guard: `crontab {}` changes the user's crontab, whose jobs run \
-             later outside this session, and that is refused from tier relaxed up. If you want it, \
-             run it yourself (`crontab -l` lists it).",
-            shown(args)
-        ))),
+        "crontab" if installs_crontab(args) => Some(Finding {
+            own: false,
+            ..always(format!(
+                "safe-ai-skill system guard: `crontab {}` changes the user's crontab, whose jobs \
+                 run later outside this session, and that is refused from tier relaxed up. If you \
+                 want it, run it yourself (`crontab -l` lists it).",
+                shown(args)
+            ))
+        }),
         "launchctl" if as_another_user(args).is_some_and(|p| PRIVILEGE.contains(&p.as_str())) => {
             let tool = as_another_user(args).unwrap_or_default();
-            Some(always(privilege(&tool)))
+            Some(Finding {
+                own: false,
+                ..always(privilege(&tool))
+            })
         }
         "launchctl" => launch(args).map(|verb| {
             always(format!(
@@ -354,6 +372,7 @@ fn power(what: &str) -> String {
 fn kill_finding(what: &str) -> Finding {
     Finding {
         sudo: false,
+        own: true,
         from: Tier::Medium,
         reason: format!(
             "safe-ai-skill system guard: `{what}` kills processes with no chance to clean up or \

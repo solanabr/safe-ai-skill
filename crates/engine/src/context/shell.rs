@@ -1277,6 +1277,9 @@ pub struct Parsed {
     /// (`orb …`, `colima ssh -- …`): a `sudo` or `doas` there raises privileges in the machine, so it
     /// is not one of [`Parsed::wrappers`], and OrbStack's `mac …` runs its command here.
     pub(crate) machine: bool,
+    /// The indexes into [`Parsed::commands`] of the commands read while [`Parsed::machine`] held,
+    /// in order ([`Parsed::runs_in_machine`]).
+    pub(crate) in_machine: Vec<usize>,
     /// A shell or `source` runs, through a pipe, a here-string or a process substitution, code
     /// that holds the output of a command substitution the parser cannot resolve (#50): code no
     /// gate can read. A substitution that only prints a literal (`echo`, `printf`) is read in its
@@ -1314,6 +1317,13 @@ impl Parsed {
     pub fn is_claimed(&self, file: &str) -> bool {
         let mut all = self.streams.iter().flat_map(|s| &s.redirections);
         all.any(|r| r.target.as_ref().is_some_and(|w| w.text == file))
+    }
+
+    /// Whether `commands[index]` runs in a virtual machine that shares this machine's home folder
+    /// (`orb sudo reboot`, `colima ssh -- kill -9 1`): what it does to that machine itself is the
+    /// machine's, what it does to the home is this machine's.
+    pub fn runs_in_machine(&self, index: usize) -> bool {
+        self.in_machine.binary_search(&index).is_ok()
     }
 
     /// The redirections and pipe output of `commands[index]`, when the parser recorded them.
@@ -4799,6 +4809,9 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
         canonical: canonical_head && !indirect,
     };
     out.sets_unseen |= sets_unseen(&command);
+    if out.machine {
+        out.in_machine.push(out.commands.len());
+    }
     out.commands.push(command);
     out.order.recorded(out.commands.len());
     reads
@@ -5510,6 +5523,9 @@ fn launched_command(
         quoted: false,
     });
     out.steps.push(Step::Run(out.commands.len()));
+    if out.machine {
+        out.in_machine.push(out.commands.len());
+    }
     out.commands.push(SimpleCommand {
         words,
         indirect: true,

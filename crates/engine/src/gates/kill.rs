@@ -11,6 +11,9 @@
 //!
 //! Signal 0, which only checks that a process exists, and the list options (`kill -l`) are not a
 //! kill. Positions come from [`shell::parse`], so a commit message naming `pkill claude` is data.
+//! A kill run in a virtual machine that shares this machine's home (`orb kill -9 -1`, `colima ssh
+//! -- pkill node`) signals that machine's processes and is left to it
+//! ([`shell::Parsed::runs_in_machine`]); OrbStack's `mac kill …` runs here and is judged.
 //!
 //! Known misses: a PID or pattern held in a variable or read from a file, a PID piped in
 //! (`pgrep claude | xargs kill`), a kill from a script file, and a `pkill -f` regular
@@ -129,13 +132,20 @@ pub fn decide(command: &str, _cwd: &Path, _policy: &Policy, _tier: Tier) -> Opti
         return None;
     }
     let parsed = shell::parse(command);
-    let why = parsed.commands.iter().find_map(|cmd| {
-        let at = match is_killer(&cmd.program()) {
-            true => 0,
-            false => shellcmd::peel(&cmd.words, is_killer)?,
-        };
-        judge(&cmd.words[at..])
-    })?;
+    // A kill run in a virtual machine of this one signals that machine's processes.
+    let here = |&(at, _): &(usize, _)| !parsed.runs_in_machine(at);
+    let why = parsed
+        .commands
+        .iter()
+        .enumerate()
+        .filter(here)
+        .find_map(|(_, cmd)| {
+            let at = match is_killer(&cmd.program()) {
+                true => 0,
+                false => shellcmd::peel(&cmd.words, is_killer)?,
+            };
+            judge(&cmd.words[at..])
+        })?;
     Some(Verdict::Deny(format!(
         "safe-ai-skill kill guard: this {why}; that is denied at every tier, so signal one \
          process by its PID or a worker by its own name, or ask the user to run it themselves."

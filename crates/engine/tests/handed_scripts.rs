@@ -782,3 +782,46 @@ fn a_machine_that_shares_this_home_runs_its_command_here_too() {
         ],
     );
 }
+
+#[test]
+fn a_machine_restarts_and_signals_its_own_processes() {
+    // Turning a machine off, writing onto its devices and signalling its processes act on that
+    // machine, not this one: the system and kill guards leave them to it at every tier. What it
+    // does to the shared home is still judged here, and so are a crontab it installs (its jobs run
+    // later, outside the session, and see the home) and what `mac` runs here.
+    let w = world("shared-home-machine");
+    let own = [
+        "orb sudo reboot",
+        "orb sudo shutdown -h now",
+        "orb sudo systemctl reboot",
+        "orb -m vm sudo poweroff",
+        "colima ssh -- sudo reboot",
+        "echo 'sudo reboot' | orb",
+        "orb sudo mkfs.ext4 /dev/vdb",
+        "orb sudo dd if=/dev/zero of=/dev/vdb",
+        "orb kill -9 1234",
+        "orb pkill -9 node",
+        "orb sudo kill -9 -1",
+    ];
+    for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+        w.expect(tier, "", &own);
+    }
+    w.expect(
+        Tier::Relaxed,
+        "deny",
+        &[
+            "reboot",
+            "kill -9 -1",
+            "orb crontab -e",
+            "orb sudo crontab jobs.txt",
+            "orb mac reboot",
+            "orb mac kill -9 -1",
+            "orb sudo rm -rf ~/.ssh",
+        ],
+    );
+    w.expect(
+        Tier::Medium,
+        "deny",
+        &["kill -9 1234", "orb mac kill -9 1234"],
+    );
+}
