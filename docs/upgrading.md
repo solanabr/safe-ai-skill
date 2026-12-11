@@ -1,5 +1,6 @@
 # Upgrading
 
+- [From 1.3.9 to 1.3.10](#from-139-to-1310)
 - [From 1.3.8 to 1.3.9](#from-138-to-139)
 - [From 1.3.7 to 1.3.8](#from-137-to-138)
 - [From 1.3.6 to 1.3.7](#from-136-to-137)
@@ -15,6 +16,16 @@
 - [Moving from `safe-ai-skill@stbr`](#moving-from-safe-ai-skillstbr)
 
 The complete list of changes is in the [CHANGELOG](../CHANGELOG.md).
+
+## From 1.3.9 to 1.3.10
+
+There is nothing to approve again: the hooks are unchanged, and the sandbox block takes the new closed hosts at the next session start. A few new asks and denies reach daily work at Relaxed, more endpoints count as mainnet, and a confirmed grant stops at fees far above normal.
+
+1. **New asks and denies at Relaxed.** `cargo install --path <dir>`, and `cargo install --git` at `--rev` or `--branch`, ask (denied at High), and so do `avm install --path <dir>` and `avm install <commit>`; a release (a tag, a version, crates.io) installs as before. A request to a cloud metadata endpoint (`169.254.169.254`, `metadata.google.internal` and the other providers' addresses) asks, and is denied from Medium. Write, Edit and the Codex and Grok file tools are denied onto a `*-keypair.json` that exists, a program's `target/deploy` keypair included; writing a new keypair file stays silent. A token of a known format (`ghp_`, `AKIA`, `sk-` …) sent to a developer service that does not take it as its own is denied, and the system guard refuses more `diskutil` verbs that erase or delete.
+2. **Script and test files are read.** A script a line runs (`python3 x.py`, `npx tsx x.ts`, `uv run x.py`) that is new or changed since the last commit gets the verdict of the same code given inline, so one that sends a secret or uploads a folder holding key files is refused as `python3 -c` would be. With the Solana rules on, a new or changed script or `anchor test` file that names a mainnet endpoint and signs, sends or loads a keypair asks (denied at High). Committed files, and localnet, devnet and LiteSVM tests, keep their verdict.
+3. **Solana: more endpoints count as mainnet.** Helius's Sender, staked and Gatekeeper hosts, Shyft, PublicNode, NOWNodes, OnFinality, `solana.drpc.org` and the Solana part of Ankr, dRPC and ERPC were an unidentified cluster and are now mainnet. Jito's mainnet block engines and more providers' mainnet-only hosts are closed inside the sandbox, so a script that reaches mainnet through them runs outside, as it does for the other providers. A line that forwards a local port to a mainnet host (`ssh -L`, `socat`) makes a Solana command on a local cluster count as mainnet.
+4. **Grants.** A confirmed grant no longer covers a deploy, buffer or IDL write whose compute-unit price is above 1,000,000 micro-lamports or cannot be read, or an MCP value move that sets more than 0.01 SOL in fees and tips: these ask as without a grant. An MCP value move that names its amount under another key that disagrees (`uiAmount`, `inAmount` …) asks, grant or not.
+5. **OrbStack and Colima.** A command run through `orb`, `orbctl run` or `colima ssh` is also judged as run here, since those machines share your home folder: `orb crontab -e` is refused, and `orb mac …` is judged as on this Mac (`orb mac reboot` is refused). The machine's own `sudo`, restarts, devices and signals keep no opinion.
 
 ## From 1.3.8 to 1.3.9
 
