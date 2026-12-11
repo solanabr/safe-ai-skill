@@ -608,3 +608,39 @@ fn no_script_is_read_at_off() {
         "ask"
     );
 }
+
+#[test]
+fn a_new_script_on_another_mainnet_endpoint_or_in_a_machine_asks() {
+    // The mainnet endpoints the cluster reader knows count in a script's text, and a script an
+    // OrbStack or Colima machine runs from the shared home is read as one run here.
+    let main = main_ts();
+    let on = |host: &str| main.replace("https://api.mainnet-beta.solana.com", host);
+    let w = World::new(
+        "script-endpoints",
+        &[],
+        &[
+            ("scripts/main.ts", &main),
+            ("scripts/shyft.ts", &on("https://rpc.shyft.to?api_key=k")),
+            (
+                "scripts/publicnode.ts",
+                &on("https://solana-rpc.publicnode.com"),
+            ),
+            ("scripts/devnet.ts", &on("https://api.devnet.solana.com")),
+        ],
+    );
+    expect(
+        &w,
+        SCRIPT_MAINNET,
+        &[
+            "ts-node scripts/shyft.ts",
+            "ts-node scripts/publicnode.ts",
+            "orb ts-node scripts/main.ts",
+            "colima ssh -- ts-node scripts/main.ts",
+        ],
+    );
+    expect(
+        &w,
+        SILENT,
+        &["ts-node scripts/devnet.ts", "orb ts-node scripts/devnet.ts"],
+    );
+}
