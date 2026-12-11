@@ -169,6 +169,7 @@ echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
 export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
 cargo install --git https://github.com/coral-xyz/anchor avm --locked --force
 cargo install --git https://github.com/solana-foundation/anchor avm --locked
+cargo install --git https://github.com/otter-sec/anchor avm --locked
 avm install latest && avm use latest
 anchor --version
 anchor -V
