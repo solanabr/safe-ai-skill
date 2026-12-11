@@ -628,6 +628,8 @@ const VALUE_FLAGS: &[&str] = &[
     // `anchor deploy` / `anchor program deploy`.
     "--program-name",
     "--program-keypair",
+    // `anchor idl …`: the compute-unit price, in micro-lamports.
+    "--priority-fee",
 ];
 
 /// Long boolean flags of the same CLIs.
@@ -1152,6 +1154,11 @@ impl<'a> Argv<'a> {
     /// flags (see the `ambiguous_value` field).
     pub fn is_ambiguous(&self) -> bool {
         self.ambiguous_value || self.may_hold_flags
+    }
+
+    /// Whether a word may split into flags the line does not show (`"$@"`, `$(…)`).
+    pub fn may_hold_flags(&self) -> bool {
+        self.may_hold_flags
     }
 
     /// The cluster these arguments name, or `None` when they name none.
