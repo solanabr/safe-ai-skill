@@ -554,6 +554,9 @@ impl Reader {
 
     /// The code files one pattern or path names from `dir`.
     fn named_tests(&mut self, pattern: &str, dir: &Path, found: &mut Vec<PathBuf>) {
+        // Windows takes `/` for a separator, except after a `\\?\` prefix.
+        #[cfg(windows)]
+        let pattern = &pattern.replace('/', "\\");
         let Some(full) = context::named_file(pattern, Some(dir)).or_else(|| {
             let plain = !pattern.contains(['$', '`']) && !pattern.starts_with('~');
             plain.then(|| dir.join(pattern))
@@ -568,15 +571,24 @@ impl Reader {
             }
             return;
         }
-        // The folder before the first part with a glob in it.
-        let mut base = PathBuf::new();
-        for part in full.components() {
-            if part.as_os_str().to_string_lossy().contains(['*', '?', '[']) {
-                break;
+        // The folder before the first part of the pattern with a glob in it. Only the pattern's
+        // parts are globs: a `[` or `?` in `dir`, or in Windows' `\\?\` prefix, names itself.
+        let (mut base, tail) = match full.strip_prefix(dir) {
+            Ok(tail) => (dir.to_path_buf(), tail.to_path_buf()),
+            Err(_) => (PathBuf::new(), full.clone()),
+        };
+        let mut rest = Vec::new();
+        for part in tail.components() {
+            let text = part.as_os_str().to_string_lossy();
+            let literal = matches!(part, Component::Prefix(_) | Component::RootDir)
+                || !text.contains(['*', '?', '[']);
+            if rest.is_empty() && literal {
+                base.push(part);
+            } else {
+                rest.push(text.into_owned());
             }
-            base.push(part);
         }
-        let Ok(glob) = glob::Pattern::new(&full.to_string_lossy()) else {
+        let Ok(glob) = glob::Pattern::new(&rest.join("/")) else {
             return;
         };
         self.walk(&base, Some(&glob), None, found);
@@ -622,7 +634,11 @@ impl Reader {
                 (Some(language), Some(rust)) => (language == Language::Rust) == rust,
                 (Some(_), None) => true,
             };
-            if wanted && glob.is_none_or(|g| g.matches_path_with(path, options)) {
+            let matched = |g: &glob::Pattern| {
+                path.strip_prefix(root)
+                    .is_ok_and(|rel| g.matches_path_with(rel, options))
+            };
+            if wanted && glob.is_none_or(matched) {
                 found.push(path.to_path_buf());
             }
         }
@@ -911,7 +927,14 @@ mod tests {
 
     #[test]
     fn the_files_a_test_runner_is_given_are_found() {
-        let f = Fixture::new("globs", &[("README.md", "x\n")]);
+        // A `[` in the project's folder is part of its name, not of the pattern.
+        for tag in ["globs", "globs[1]"] {
+            files_a_test_runner_is_given(tag);
+        }
+    }
+
+    fn files_a_test_runner_is_given(tag: &str) {
+        let f = Fixture::new(tag, &[("README.md", "x\n")]);
         for rel in [
             "tests/a.ts",
             "tests/sub/b.ts",
@@ -929,7 +952,10 @@ mod tests {
             let mut got: Vec<String> = reader
                 .tests(&given, &f.repo)
                 .iter()
-                .map(|p| p.strip_prefix(&f.repo).unwrap().display().to_string())
+                .map(|p| {
+                    let rel = p.strip_prefix(&f.repo).unwrap().display().to_string();
+                    rel.replace('\\', "/")
+                })
                 .collect();
             got.sort();
             got
