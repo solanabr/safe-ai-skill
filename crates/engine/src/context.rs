@@ -1552,7 +1552,8 @@ mod tests {
             ("solana program deploy $1", Some(Network::Unknown)),
             ("solana program deploy ${X:-a b}", Some(Network::Unknown)),
             ("solana program deploy *", Some(Network::Unknown)),
-            ("solana program deploy {p.so,-um}", Some(Network::Unknown)),
+            // A brace list is the words it makes.
+            ("solana program deploy {p.so,-um}", Some(Network::Mainnet)),
             (
                 "cat args | xargs solana program deploy p.so",
                 Some(Network::Unknown),

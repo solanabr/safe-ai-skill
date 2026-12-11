@@ -484,9 +484,11 @@ It does not follow:
 
 - positional parameters that nothing on the line gives (a script's own `"$@"`), `${c:-cmd}`, one
   element of an array (run as code or as the program, it sets `Parsed::unread_code`), an alias
-  defined before the line or a zsh global alias (`set -- cmd; "$@"`, `bash -c '"$@"' _
-  cmd`, `printf -v`, `trap 'cmd' EXIT`, a lookup in the program word, `$(which env) cmd`, and an alias
-  the line defines, `Parsed::aliases`, are read);
+  defined before the line, which would need state kept between calls (`set -- cmd; "$@"`, `bash -c
+  '"$@"' _ cmd`, `printf -v`, `trap 'cmd' EXIT`, a lookup in the program word, `$(which env) cmd`,
+  and an alias the line defines, `Parsed::aliases`, are read: a zsh global one wherever it is a word,
+  and the word after one whose text ends in a blank; inside its own text an alias stands for nothing
+  more, `Parsed::expanding`);
 - a function called before the line defines it, or one that keeps its arguments in a list first;
 - a pipe into a shell when the line spells out only a part of what it carries;
 - a here-document whose body starts after the subshell that opens it has closed: the body is read as
@@ -494,14 +496,20 @@ It does not follow:
 - what an interpreter's own code does with its input (`python3 -c 'os.system(sys.stdin.read())'`);
 - a list that is filled from standard input (`mapfile -t cmds`);
 - the directory a here-document runs in (`pnpm --filter app exec bash <<EOF`);
-- in zsh, short forms after `))` and `]]` (`$=X`, `${=X}` and `=(cmd)` are read as `$X`, `${X}` and
-  `<(cmd)`; the `(e)` flag, a glob qualifier that runs code, a flag on the program word and a split
-  in double quotes set `Parsed::unread_code`, on which the on-chain gate asks whatever the line names);
+- in zsh, the `(e)` flag, a glob qualifier that runs code, a flag on the program word and a split in
+  double quotes: they set `Parsed::unread_code`, on which the on-chain gate asks whatever the line
+  names (`$=X`, `${=X}` and `=(cmd)` are read as `$X`, `${X}` and `<(cmd)`, and the short forms
+  `for ((…)) cmd` and `if [[ … ]] cmd` as running `cmd`: `Lexer::closed`);
+- a subscript that bash's arithmetic expands in a value from elsewhere (`read x < f; echo $((x))`).
+  One in a value the line spells out (`x='a[$(cmd)]'`) has its substitutions read as commands that may
+  run (`subscript_commands`), wherever the line reads the variable;
 - an ssh config file that the line writes before `ssh -F` reads it, and what a config pulls in with
   `Include`;
-- a process substitution inside `${…}`. A brace list in the program's place is expanded as bash
-  expands it (`{solana,balance}` is `solana balance`); one among the arguments is left to the gates
-  that read paths and options.
+- a process substitution inside a double-quoted `${…}`, which bash does not run either (one in an
+  unquoted `${…}` is read: `Lexer::scan_braced`);
+- a brace sequence (`{1..3}`), and a brace list larger than `brace_words` expands (it sets
+  `Parsed::unread_code`). Smaller lists are expanded as bash expands them, in the program's place
+  (`{solana,balance}` is `solana balance`) and among the arguments (`gh {repo,delete} o/r`).
 
 A script the line writes and runs counts for value-moving solana-family commands and for what it
 decodes into a shell. Where the line spells out the text written to a file it names and a shell runs
@@ -513,7 +521,10 @@ Behind a launcher (`find -exec`, `parallel`, `entr`, `script`) a shell, a solana
 quoted line count. Behind a program no list names, a shell counts, and a solana-family command that names
 mainnet or is complete (`--` before it, an amount, an address, a file). In a container only one that names
 mainnet counts, and on another machine or in a virtual machine of this one (`multipass exec`, `limactl
-shell`, `lima`: `elsewhere::MACHINES`) one that names no test cluster.
+shell`, `lima`, `orb`, `orbctl run`, `colima ssh`: `elsewhere::MACHINES`) one that names no test cluster. The
+machines of `orb`, `orbctl` and `colima` share this machine's home folder (`elsewhere::Place::Shared`), so
+their command is also parsed as the line's own, with `Parsed::machine` set: a `sudo` or `doas` there is not
+one of `Parsed::wrappers`, and OrbStack's `mac` runs its command here.
 
 Files a line runs without spelling out their text are read by `gates/bash/ranfiles.rs` when they lie in
 the session's project or a temporary folder and are new or changed since the last commit: the content
