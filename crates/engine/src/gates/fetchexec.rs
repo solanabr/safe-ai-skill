@@ -344,6 +344,13 @@ fn finding_verdict(
     }
 }
 
+/// The verdict of a script run against mainnet, with `reason`, for code the line does not show
+/// ([`crate::gates::bash::ran_files_verdict`]): an ask, a deny at High, `CONFIRM_MAINNET` when
+/// headless; `None` with the Solana rules off.
+pub(crate) fn mainnet_verdict(reason: String, policy: &Policy, tier: Tier) -> Option<Verdict> {
+    finding_verdict(Finding::Mainnet(reason), "", policy, tier)
+}
+
 /// The byte prefilter: whether `command`, lowercased with quotes and backslashes removed, holds
 /// a [`TRIGGERS`] word or ANSI-C quoting.
 fn may_concern(command: &str) -> bool {
@@ -2576,6 +2583,18 @@ fn script_run(cmd: &SimpleCommand) -> Option<(String, &[Word], bool)> {
     }
     let node = NODE_RUNNERS.contains(&runner.as_str());
     Some((format!("{runner} {script}"), words.get(at..)?, node))
+}
+
+/// The script file `cmd` runs ([`script_run`]), for a reader of its text
+/// ([`crate::gates::bash::ran_files_verdict`]): what to call the run, the word that names the file, and
+/// whether Python runs it (Node does otherwise). `None` for `cargo run`, inline code, a module and a
+/// subcommand.
+pub(crate) fn script_file(cmd: &SimpleCommand) -> Option<(String, &Word, bool)> {
+    let (what, words, node) = script_run(cmd)?;
+    if cmd.program() == "cargo" {
+        return None;
+    }
+    Some((what, words.first()?, !node))
 }
 
 /// The name of a variable that the line gives `commands[index]` a mainnet RPC URL or cluster through
