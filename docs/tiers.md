@@ -1095,8 +1095,8 @@ Three line-oriented files at the root of this repository in `policy/shared/`, pl
 
 | File | Records | Owner |
 |---|---|---|
-| `credentials.list` | `class os sb glob`; a leading `!` marks an exception (readable) | joint; the `sb` column (the lowest tier whose sandbox `denyRead` carries the entry) came from the kit's sandbox, which the kit no longer writes from its rule set 17 |
-| `exfil-hosts.list` | `tier host`; 70 / 79 / 84 cumulative by tier | kit (curation), seeded from `firewall.sh` |
+| `credentials.list` | `class os sb glob`; a leading `!` marks an exception (readable) | plugin; the `sb` column (the lowest tier whose sandbox `denyRead` carries the entry) came from the kit's sandbox, which the kit no longer writes from its rule set 17. This plugin's sandbox block closes the stores from that tier, the Medium ones already at Relaxed |
+| `exfil-hosts.list` | `tier host`; 70 / 79 / 84 cumulative by tier | plugin, seeded from the kit's `firewall.sh` |
 | `onchain-verbs.list` | `class cluster argv…` (`irreversible` or `recoverable`; `any` or `net`) | plugin |
 
 - **Provenance:** seeded once from the kit's `firewall.sh` at ai-kit `42755ab` (rule set 7) plus this plugin's lists. From then on `policy/shared/` is the source. Contract 1.1.0 added the cloud and infrastructure CLI token stores to `credentials.list`. The plugin's exfil tripwire reads `exfil-hosts.list` (#19). From its rule set 17 the kit carries no copy of them: its `firewall.sh` writes no credential, host or on-chain rule, and it runs no guard hook.

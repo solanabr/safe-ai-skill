@@ -902,7 +902,7 @@ A headless signal or `CONFIRM_MAINNET` that the project's own `.claude/settings.
 
 ### Shared lists
 
-Contract 1.2.1 contains **66 credential records, 84 outbound-host records and 43 on-chain verb records**, with counts and SHA-256 values in `MANIFEST`. These are list records, not a claim of that many independent protection mechanisms. The engine embeds crate-local copies; repository CI checks them against the canonical `policy/shared` files. Dependent gates conservatively ask when shared-list integrity/parsing fails. Kit pin disagreement is reported, not used to lower policy. [Shared manifest][manifest] · [List loader][lists]
+Contract 1.2.1 contains **66 credential records, 84 outbound-host records and 43 on-chain verb records**, with counts and SHA-256 values in `MANIFEST`. These are list records, not a claim of that many independent protection mechanisms. The engine embeds crate-local copies; repository CI checks them against the canonical `policy/shared` files. Dependent gates conservatively ask when shared-list integrity/parsing fails. SessionStart prints the contract version and the first 12 characters of the `MANIFEST` sha256; nothing compares them with a kit pin. [Shared manifest][manifest] · [List loader][lists]
 
 ## 24. Host integrations
 

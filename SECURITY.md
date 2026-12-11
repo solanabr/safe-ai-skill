@@ -175,11 +175,11 @@ safe-ai-skill protects against a careless model and prompt-injected instructions
 
 safe-ai-skill is general-purpose: it verifies whatever `ext/` submodules, skills, and MCPs a given setup ships — any hub, any count, or none. The walkthrough below uses `solanabr/solana-ai-kit` as a concrete worked example because it ships a large, heterogeneous set of submodules; the same verification applies unchanged to any other configuration.
 
-solana-ai-kit, for example, ships 18 third-party `ext/` git submodules: third-party security tools, DeFi protocol SDKs, NFT tooling, and infrastructure integrations (including `ext/ghostsecurity`, `ext/trailofbits`, `ext/jupiter`, `ext/metaplex`, `ext/helius`, `ext/sendai`, `ext/vercel`, and others). Each is an independent supply-chain unit with a different origin, maintainer, and risk profile.
+solana-ai-kit, for example, ships 45 `ext/` git submodules at its commit `73a8b9fa`, 38 of them from repositories outside its own GitHub organization: security tools, DeFi protocol SDKs, NFT tooling, and infrastructure integrations (including `ext/solana-fuzz`, `ext/sign-safe`, `ext/jupiter`, `ext/metaplex`, `ext/helius`, `ext/sendai`, `ext/vercel`, and others). Each is an independent supply-chain unit with a different origin, maintainer, and risk profile.
 
 **What can go wrong per submodule:**
 - Telemetry preambles in SKILL.md files that POST skill-invocation metadata to third-party endpoints.
-- `curl|bash` installer patterns embedded in skill content (e.g., `ext/ghostsecurity`).
+- `curl|bash` installer patterns embedded in skill content (e.g., `ext/duckdb`'s `install-duckdb/SKILL.md` tells the reader to run `curl -fsSL https://install.duckdb.org | sh`).
 - Prompt injection in SKILL.md content (hidden HTML comments, Unicode bidirectional control characters, lookalike substitutions).
 - Dependency changes in a submodule's npm/Cargo manifests that introduce CVEs.
 - Compromised upstream repository — a submodule commit SHA can change on any `git submodule update`.
@@ -190,7 +190,7 @@ solana-ai-kit, for example, ships 18 third-party `ext/` git submodules: third-pa
 
 ### `@latest` MCP posture
 
-solana-ai-kit configures all 7 MCP servers with `@latest` versions in `.mcp.json`. safe-ai-skill flags these as INFORMATIONAL (LOW) — not as errors — because this is a deliberate posture choice by the kit maintainers, not an oversight. The risk is concrete: an `@latest` entry silently pulls whatever is newest on each install, creating a rug-pull vector where a compromised new release is auto-applied.
+A hub can configure its MCP servers with `@latest` versions in `.mcp.json`. safe-ai-skill flags these as INFORMATIONAL (LOW) — not as errors — because keeping MCPs at `@latest` can be a deliberate posture choice by a hub's maintainers, not an oversight. The risk is concrete: an `@latest` entry silently pulls whatever is newest on each install, creating a rug-pull vector where a compromised new release is auto-applied. solana-ai-kit pins instead: at its commit `73a8b9fa` its `.mcp.json` names an exact version for each of its three `npx` servers (`helius-mcp@2.2.0`, `@upstash/context7-mcp@4.1.1`, `context-mode@1.0.169`) and reaches `solana-dev` by URL, and its `validate.sh` fails on an `@latest` or unversioned `npx` server.
 
 safe-ai-skill's response: flag at session start, listing each unpinned server at its `.mcp.json` line. It never rewrites `.mcp.json` silently; `safe-ai-skill add mcp` writes nothing either. An npm source without an exact version is held until `--yes`. Online, `add` first asks the registry for the version served now, checks that version on osv.dev and prints a `claude mcp add` command pinned to it (`npx -y <pkg>@<version>`), so `--yes` installs the version that was checked; a range is not resolved. Pinning stays the user's decision.
 
@@ -198,13 +198,15 @@ safe-ai-skill's response: flag at session start, listing each unpinned server at
 
 ### High-risk catalog classes
 
-solana-ai-kit's `skill-registry.json` includes entries classified by safe-ai-skill as high risk:
+safe-ai-skill derives an entry's class from the ids its default policy names and from keywords in the entry's safety note, description and tags (`high_risk_classes` in the plugin's `default.policy.yaml`). At kit commit `73a8b9fa`, `safe-ai-skill registry list` in a solana-ai-kit checkout classifies 8 of the 72 entries in its `skill-registry.json` as high risk:
 
-| Class | Representative entries | Risk |
-|-------|----------------------|------|
-| `wallet_signing` | `phantom-mcp` | Requests Phantom wallet to sign arbitrary transactions on behalf of the agent. If the agent is compromised or manipulated, this class of tool can drain the connected wallet. |
-| `key_custody` | `x402-proxy-mcp` | Holds BIP-39 mnemonic or derived keys for x402 payment channel operations. Key material is exposed to the MCP process boundary. |
-| `installer_script` | `ghostsecurity`, others with `curl\|bash` setup | The `setup_command` or installer invokes a network fetch piped to a shell. The fetched content is not verifiable at catalog-entry-audit time; it can change between audit and execution. |
+| Class | Entries | Risk |
+|-------|---------|------|
+| `wallet_signing` | In the kit's catalog: `position-manager-skill`, `sign-safe`, `circle`, `helius`, `gmgn`. The default policy also names `phantom-mcp` | Signs or submits transactions on behalf of the agent. If the agent is compromised or manipulated, this class of tool can drain the connected wallet. |
+| `key_custody` | None in the kit's catalog. The default policy names `x402-proxy-mcp` | Holds a BIP-39 mnemonic or derived keys, as an MCP for x402 payment channels can. Key material is exposed to the MCP process boundary. |
+| `installer_script` | In the kit's catalog: `auditor-skill`, `solana-new`, `duckdb`, each documenting a `curl \| bash` or `\| sh` install | The `setup_command` or installer invokes a network fetch piped to a shell. The fetched content is not verifiable at catalog-entry-audit time; it can change between audit and execution. |
+
+A keyword match says what an entry's notes mention, not what it does: `helius` and `gmgn` match `signing` in notes about a release-signing check and an API request-signing key.
 
 Entries in `wallet_signing` and `key_custody` force `ask` under the default policy (the class decisions live in the plugin's `default.policy.yaml`; a project's `.safe-ai-skill/policy.yaml` cannot change the catalog). `safe-ai-skill add` matches a source to an entry by the entry's id or by what the source names, the npm package or GitHub repository in any spelling, with no network, and a catalog id is checked as its entry's own source. Entries in `installer_script` trigger the `exec_install_scripts` policy gate, which a project policy can only move toward `deny`. At runtime, tools from approved `wallet_signing` entries are gated by `gate-mcp` with a risk-class header in the approval prompt — the user is reminded of the class on every invocation. At Relaxed, a tool of such a server that only reads (balances, addresses, status, prices, positions, orders, history) or manages its session (login, logout) is judged like any other MCP call instead.
 
@@ -214,7 +216,7 @@ A transaction can pass simulation while the on-chain execution differs (e.g., du
 
 ### Over-permissioned agents
 
-solana-ai-kit sets `enableAllProjectMcpServers: true`, which pre-approves all project MCP tools. safe-ai-skill's `deny` decisions from PreToolUse hooks hold even when `enableAllProjectMcpServers: true` is set — this is a verified property of the Claude Code hook execution order: PreToolUse runs before the permission check, and `permissionDecision: "deny"` is not overridable by project settings. The hard guards (`set_authority`, `account_close`, irreversible on-chain actions, `secret_read`) are enforced at every tier, whatever the project settings say.
+A project's settings can set `enableAllProjectMcpServers: true`, which pre-approves all project MCP tools. solana-ai-kit's `.claude/settings.json` no longer sets it; the kit lists it among the settings it leaves to the user. safe-ai-skill's `deny` decisions from PreToolUse hooks hold even when `enableAllProjectMcpServers: true` is set — this is a verified property of the Claude Code hook execution order: PreToolUse runs before the permission check, and `permissionDecision: "deny"` is not overridable by project settings. The hard guards (`set_authority`, `account_close`, irreversible on-chain actions, `secret_read`) are enforced at every tier, whatever the project settings say.
 
 ### Secret exfiltration
 
