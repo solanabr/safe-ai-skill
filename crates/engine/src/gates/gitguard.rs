@@ -23,7 +23,7 @@
 //! | E15 | `gh repo delete`, `gh issue delete`, `gh alias`, `gh api -X DELETE repos/O/R` | deny | deny | deny |
 //! | E7 | `git config` / `git -c` / `git clone -c` keys that name a program git runs (`core.hooksPath`, `core.sshCommand`, a `!` alias, …), a template directory (`init.templateDir`, `--template`, `GIT_TEMPLATE_DIR`), `config --edit`, a `--rename-section` onto their sections ([`decide_git_config_risk`]) | deny | deny | deny |
 //! | E7 | `git config` / `git -c` of an `alias.*` that names a git command, or a `credential.helper` that names an installed helper | ask | deny | deny |
-//! | E7 | a `git -c` the line does not spell out: a brace expansion nested in another or holding an expansion, `"$@"`, a variable or substitution whose value the line does not give where the subcommand stands or that spells `-c` as an option's value, a `-c` key that is such an expansion (a value the line gives is judged as spelled out, by the rows above) | – | ask | deny |
+//! | E7 | a `git -c` the line does not spell out: a brace expansion holding an expansion (the shell reader expands one of plain parts, nested too), `"$@"`, a variable or substitution whose value the line does not give where the subcommand stands or that spells `-c` as an option's value, a `-c` key that is such an expansion (a value the line gives is judged as spelled out, by the rows above) | – | ask | deny |
 //!
 //! Positions are read from [`shell::parse`], so a commit message or an issue body naming any of
 //! these is data. Strings git itself runs as shell code (`git submodule foreach CMD`, `git
@@ -2659,8 +2659,7 @@ mod tests {
             "git -c \"$K=x\" log",
             "git -c \"$KV\" log",
             "f() { git \"$@\"; }; f \"$X\" log",
-            // A brace group nested in another, or holding an expansion.
-            "git {-c,{core.pager=/tmp/x,y}} log",
+            // A brace group holding an expansion.
             "git -C {.,-c,\"$K\"} zz",
             // Splits at an `IFS` the line does not spell out, an expansion not followed here.
             "IFS=$X; v='.:-c:alias.zz=!echo PWNED'; git -C $v zz",
@@ -2686,8 +2685,9 @@ mod tests {
             "v='. -c alias.zz=!date'; git -C ${=v} zz",
             "v='. -c alias.zz=!date'; git -C $=v zz",
             "v='-c alias.zz=!date'; git $=v zz",
-            // A brace expansion spelled on the line, as bash expands it.
+            // A brace expansion spelled on the line, as bash expands it, nested too.
             "git {-c,core.pager=/tmp/x.sh} log",
+            "git {-c,{core.pager=/tmp/x,y}} log",
             "git -c core.fsmonitor=false {-c,core.pager=/tmp/x.sh} log",
             "git -C {.,-c,alias.zz=!cmd} zz",
             "git -C . {,-c} core.sshCommand=evil fetch",

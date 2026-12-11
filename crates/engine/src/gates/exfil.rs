@@ -19,8 +19,10 @@
 //!   also after base64, hex or percent decoding, at most [`MAX_DECODE_DEPTH`] levels and
 //!   [`MAX_DECODE_BYTES`]) in the URL or body to a host off [`DEV_HOSTS`] denies, and so does a
 //!   seed phrase whose checksum holds (a published test phrase passes) or a Solana keypair, also
-//!   in a header. A base64 or hex blob of [`BLOB_MIN`] characters or more (not a path of words and
-//!   addresses), or one decoding to a byte array, asks. Any other base58 run decoding to 64 bytes denies only under a key name
+//!   in a header. To a developer service, a credential of a format known by its prefix that the
+//!   service does not take as its own ([`OWN_CREDENTIALS`]) denies in the URL, the body or a
+//!   header, and a seed phrase or keypair always does. A base64 or hex blob of [`BLOB_MIN`]
+//!   characters or more (not a path of words and addresses), or one decoding to a byte array, asks. Any other base58 run decoding to 64 bytes denies only under a key name
 //!   (`secretKey`, `keypair` …), passes as a transaction signature, and otherwise asks as a blob.
 //! - **Files.** An MCP tool that uploads, and code that an MCP server runs, gives nothing away of what
 //!   Claude Code keeps of the sessions ([`records`]).
@@ -46,6 +48,7 @@ use crate::policy::Policy;
 use crate::{bip39, redact, seedphrase};
 
 mod folders;
+mod netaddr;
 mod sends;
 mod weburl;
 
@@ -127,6 +130,44 @@ const DEV_HOSTS: &[&str] = &[
     "helius.xyz",
     "solscan.io",
     "solana.fm",
+];
+
+/// The developer services that take credentials of a format the token catalog knows by its prefix
+/// ([`redact::token_prefixes`]) as their own: the services (each with its subdomains) and those prefixes, as the
+/// catalog spells them. Any other such credential is another service's, and so is every one sent to a developer
+/// service not listed here (the Solana RPC providers' keys have no such prefix). Each prefix ends with a NUL that
+/// [`takes_as_own`] takes off, as in the catalog: stored back to back, they would spell what secret scanners take for
+/// a key.
+const OWN_CREDENTIALS: &[(&[&str], &[&str])] = &[
+    (
+        &["github.com", "githubusercontent.com"],
+        &[
+            "ghp_\0",
+            "gho_\0",
+            "ghs_\0",
+            "ghu_\0",
+            "ghr_\0",
+            "github_pat_\0",
+        ],
+    ),
+    (
+        &["gitlab.com"],
+        &[
+            "glpat-\0",
+            "gldt-\0",
+            "glrt-\0",
+            "glptt-\0",
+            "glft-\0",
+            "glimt-\0",
+            "glagent-\0",
+            "gloas-\0",
+            "glsoat-\0",
+            "glffct-\0",
+            "glcbt-\0",
+        ],
+    ),
+    (&["npmjs.org", "npmjs.com", "yarnpkg.com"], &["npm_\0"]),
+    (&["pypi.org", "pythonhosted.org"], &["pypi-AgE\0"]),
 ];
 
 /// Programs whose positional words are URLs or bare hosts, by argument style.
@@ -339,6 +380,8 @@ struct Request {
     /// `wget` with only [`PLAIN_FETCH`] options and no expansion. `sends` can miss an upload
     /// spelled in a way it does not read.
     plain_get: bool,
+    /// `curl`, `wget` or httpie: its URLs are fetched, and where they go is judged ([`fetched_place`]).
+    fetches_urls: bool,
 }
 
 /// `curl` and `wget` options that change neither what is sent nor where the answer goes.
@@ -401,7 +444,9 @@ pub fn decide_bash(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Op
     let requests = bash_requests(command);
     let mut budget = MAX_DECODE_BYTES;
     let judged = requests.iter().map(|r| judge(r, policy, tier, &mut budget));
-    strictest(judged.chain([folder, sent]))
+    let fetched = requests.iter().filter(|r| r.fetches_urls);
+    let placed = fetched.map(|r| fetched_place(&r.dests, tier, false));
+    strictest(judged.chain(placed).chain([folder, sent]))
 }
 
 /// Whether an MCP tool gives the files it is told of to a site or a service: Playwright's
@@ -434,6 +479,7 @@ pub fn decide_mcp(
             k if is_url_key(k) => {
                 let request = url_request(value, siblings);
                 verdicts.push(judge(&request, policy, tier, &mut budget));
+                verdicts.push(fetched_place(&request.dests, tier, is_web_url(value)));
             }
             "command" | "cmd" => verdicts.push(decide_bash(value, cwd, policy, tier)),
             "code" | "script" | "function" | "text" | "expression" | "js" if browser_js => {
@@ -472,7 +518,7 @@ pub fn decide_mcp(
 
 /// The verdict for a WebFetch of `url` (a GET; `prompt` goes to a model, not the network);
 /// `None` is no opinion. The URL is judged as Claude Code reads it, and as the other gates read
-/// one where that differs ([`both_readings`]).
+/// one where that differs ([`both_readings`]), and so is where it goes ([`fetched_place`]).
 pub fn decide_webfetch(url: &str, prompt: &str, policy: &Policy, tier: Tier) -> Option<Verdict> {
     let _ = prompt;
     let request = Request {
@@ -481,7 +527,57 @@ pub fn decide_webfetch(url: &str, prompt: &str, policy: &Policy, tier: Tier) -> 
         ..Request::default()
     };
     let mut budget = MAX_DECODE_BYTES;
-    judge(&request, policy, tier, &mut budget)
+    let sent = judge(&request, policy, tier, &mut budget);
+    strictest([sent, fetched_place(&request.dests, tier, true)])
+}
+
+/// The verdict on where a fetch goes, by its host ([`netaddr::place`]). What a cloud metadata endpoint serves includes
+/// the credentials of the machine it runs on, so a fetch of one asks at Relaxed and is denied from Medium. From Medium
+/// a fetch of an address on a private or link-local network asks, where `private` says the fetch is one of a web page
+/// (WebFetch, an MCP `http(s)` URL), not a `curl` to a validator on the network or a database URL. This machine and any
+/// other host have no opinion here.
+fn fetched_place(dests: &[Dest], tier: Tier, private: bool) -> Option<Verdict> {
+    if tier < Tier::Relaxed {
+        return None;
+    }
+    let placed = || {
+        dests
+            .iter()
+            .filter_map(|d| Some((d, netaddr::place(&d.host)?)))
+    };
+    if let Some((dest, _)) = placed().find(|(_, place)| *place == netaddr::Place::Metadata) {
+        let host = &dest.host;
+        return Some(match tier {
+            Tier::Relaxed => Verdict::Ask(format!(
+                "This fetch goes to `{host}`, a cloud metadata endpoint: what it serves includes the \
+                 credentials of the machine it runs on. Approve only if the user asked for it."
+            )),
+            _ => Verdict::Deny(format!(
+                "safe-ai-skill blocks fetches from `{host}`, a cloud metadata endpoint: what it serves \
+                 includes the credentials of the machine it runs on."
+            )),
+        });
+    }
+    let (dest, _) = placed()
+        .next()
+        .filter(|_| private && tier >= Tier::Medium)?;
+    Some(Verdict::Ask(format!(
+        "This fetch goes to `{}`, an address on a private or link-local network that this machine can reach; \
+         approve only if the user asked for it.",
+        dest.host
+    )))
+}
+
+/// Whether `url` is an `http` or `https` URL, as the WHATWG parser reads it or as written.
+fn is_web_url(url: &str) -> bool {
+    let read = url::Url::parse(url)
+        .ok()
+        .map(|url| url.scheme().to_string());
+    let written = || {
+        let (scheme, _) = url.trim().split_once("://")?;
+        Some(scheme.to_ascii_lowercase())
+    };
+    matches!(read.or_else(written).as_deref(), Some("http" | "https"))
 }
 
 /// The destination of the URL `url` as the WHATWG parser reads it ([`weburl`]), as Claude Code's
@@ -574,10 +670,12 @@ fn judge(request: &Request, policy: &Policy, tier: Tier, budget: &mut usize) -> 
         .iter()
         .filter(|d| !is_dev_host(&d.host))
         .collect();
-    if let Some(host) = wallet_key_to_service(request, outside.is_empty()) {
+    let to_service = wallet_key_to_service(request, outside.is_empty())
+        .or_else(|| foreign_credential_to_service(request));
+    if let Some(host) = to_service {
         return Some(Verdict::Deny(format!(
             "This request sends secret-shaped data (a key, token or keypair) to `{host}`; \
-             remove the secret from the URL or body."
+             remove the secret from the URL, the headers or the body."
         )));
     }
     let Some(first) = outside.first() else {
@@ -887,6 +985,7 @@ fn push_dest(dests: &mut Vec<Dest>, word: &str, bare_ok: bool) {
 fn curl_request(words: &[&str]) -> Request {
     let mut r = Request {
         plain_get: is_literal(words),
+        fetches_urls: true,
         ..Request::default()
     };
     let mut proxies = Vec::new();
@@ -937,6 +1036,7 @@ fn curl_request(words: &[&str]) -> Request {
 fn wget_request(words: &[&str]) -> Request {
     let mut r = Request {
         plain_get: is_literal(words),
+        fetches_urls: true,
         ..Request::default()
     };
     let mut posts = false;
@@ -969,7 +1069,10 @@ fn wget_request(words: &[&str]) -> Request {
 }
 
 fn httpie_request(words: &[&str]) -> Request {
-    let mut r = Request::default();
+    let mut r = Request {
+        fetches_urls: true,
+        ..Request::default()
+    };
     let positional = positionals(
         words,
         &["-a", "--auth", "-o", "--output", "--session"],
@@ -1418,14 +1521,16 @@ fn parse_bare(word: &str) -> Option<Dest> {
     let looks_like_host = host.contains('.')
         && (tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
             || host.parse::<std::net::Ipv4Addr>().is_ok());
-    looks_like_host.then(|| Dest {
+    // A cloud metadata endpoint in another spelling of its address (`2852039166`, `0xa9fea9fe`), as curl reads it.
+    let metadata = || netaddr::place(&host) == Some(netaddr::Place::Metadata);
+    (looks_like_host || metadata()).then(|| Dest {
         host,
         rest: with_login(authority.rsplit_once('@').map(|(login, _)| login), rest),
     })
 }
 
-/// Lowercase; strip a port, brackets, trailing dots; decode percent escapes; fold fullwidth
-/// forms. `None` for an empty or non-host string.
+/// Lowercase; strip a port, brackets, an IPv6 zone, trailing dots; decode percent escapes; fold
+/// fullwidth forms. `None` for an empty or non-host string.
 fn normalize_host(raw: &str) -> Option<String> {
     let decoded = percent_decode(raw);
     let folded: String = decoded
@@ -1438,7 +1543,9 @@ fn normalize_host(raw: &str) -> Option<String> {
         .collect();
     let mut host = folded.trim().to_lowercase();
     if let Some(inner) = host.strip_prefix('[') {
-        host = inner.split(']').next().unwrap_or("").to_string();
+        // An IPv6 address and the interface it is reached through (`fe80::1%eth0`).
+        let address = inner.split(']').next().unwrap_or("");
+        host = address.split('%').next().unwrap_or("").to_string();
     } else if let Some((h, port)) = host.rsplit_once(':') {
         if port.chars().all(|c| c.is_ascii_digit()) && !h.contains(':') {
             host = h.to_string();
@@ -1476,13 +1583,16 @@ pub(crate) fn host_matches(host: &str, pattern: &str) -> bool {
     }
 }
 
+/// Whether `host` is `base` or one of its subdomains.
+fn is_under(host: &str, base: &str) -> bool {
+    host == base
+        || (host.len() > base.len()
+            && host.ends_with(base)
+            && host.as_bytes()[host.len() - base.len() - 1] == b'.')
+}
+
 pub(crate) fn is_dev_host(host: &str) -> bool {
-    let under = |base: &str| {
-        host == base
-            || (host.len() > base.len()
-                && host.ends_with(base)
-                && host.as_bytes()[host.len() - base.len() - 1] == b'.')
-    };
+    let under = |base: &str| is_under(host, base);
     if envread::is_this_machine(host) || DEV_HOSTS.iter().any(|h| under(h)) {
         return true;
     }
@@ -1565,17 +1675,7 @@ fn holds_keypair_bytes(text: &str) -> bool {
 /// its body or headers when only such services get them (`only_services`). No service takes one, and anyone can
 /// have a subdomain at a Solana RPC provider. This machine is none: nothing sent to it leaves.
 fn wallet_key_to_service(request: &Request, only_services: bool) -> Option<String> {
-    let bounded = |text: &str| {
-        let mut end = text.len().min(MAX_DECODE_BYTES);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        percent_decode(&text[..end])
-    };
-    let mut served = request
-        .dests
-        .iter()
-        .filter(|d| is_dev_host(&d.host) && !envread::is_this_machine(&d.host));
+    let mut served = request.dests.iter().filter(|d| is_service(&d.host));
     let first = served.clone().next()?;
     if let Some(dest) = served.find(|d| {
         let rest = bounded(&d.rest);
@@ -1589,6 +1689,48 @@ fn wallet_key_to_service(request: &Request, only_services: bool) -> Option<Strin
         || holds_wallet_key(&request.headers)
         || holds_key_array(&request.headers);
     (only_services && sent).then(|| first.host.clone())
+}
+
+/// The developer service that `request` sends another service's credential to: a token or key of a format the
+/// catalog knows by its prefix ([`redact::token_prefixes`]) that the service does not take as its own
+/// ([`OWN_CREDENTIALS`]), in its URL, or in the body or a header, which go to each destination. There it is judged as
+/// at any other host. This machine is none.
+fn foreign_credential_to_service(request: &Request) -> Option<String> {
+    let foreign = |host: &str, prefixes: &[&str]| prefixes.iter().any(|p| !takes_as_own(host, p));
+    let served = || request.dests.iter().filter(|d| is_service(&d.host));
+    served().next()?;
+    let mut to = served().filter(|d| foreign(&d.host, &redact::token_prefixes(&bounded(&d.rest))));
+    if let Some(dest) = to.next() {
+        return Some(dest.host.clone());
+    }
+    let mut sent = redact::token_prefixes(&bounded(&request.body));
+    sent.extend(redact::token_prefixes(&bounded(&request.headers)));
+    let dest = served().find(|d| foreign(&d.host, &sent));
+    dest.map(|d| d.host.clone())
+}
+
+/// Whether the developer service `host` takes a credential with the catalog prefix `prefix` as its own.
+fn takes_as_own(host: &str, prefix: &str) -> bool {
+    OWN_CREDENTIALS.iter().any(|(services, prefixes)| {
+        services.iter().any(|service| is_under(host, service))
+            && prefixes
+                .iter()
+                .any(|own| own.strip_suffix('\0') == Some(prefix))
+    })
+}
+
+/// Whether `host` is a developer service other than this machine, where what is sent leaves it.
+fn is_service(host: &str) -> bool {
+    is_dev_host(host) && !envread::is_this_machine(host)
+}
+
+/// `text` up to [`MAX_DECODE_BYTES`], percent escapes decoded.
+fn bounded(text: &str) -> String {
+    let mut end = text.len().min(MAX_DECODE_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    percent_decode(&text[..end])
 }
 
 /// What `text` carries, decoding base64 and hex runs up to [`MAX_DECODE_DEPTH`] levels while
@@ -1942,6 +2084,24 @@ mod tests {
         assert!(is_dev_host("solana-mainnet.g.alchemy.com"));
         assert!(!is_dev_host("eth-mainnet.g.alchemy.com"));
         assert!(!is_dev_host("github.com.evil.io"));
+    }
+
+    #[test]
+    fn each_own_credential_is_one_the_catalog_knows_for_a_developer_service() {
+        for (services, prefixes) in OWN_CREDENTIALS {
+            for service in *services {
+                assert!(DEV_HOSTS.contains(service), "{service}");
+            }
+            for prefix in *prefixes {
+                let known = prefix.strip_suffix('\0');
+                assert!(known.is_some_and(redact::is_token_prefix), "{prefix:?}");
+            }
+        }
+        assert!(takes_as_own("api.github.com", "ghp_"));
+        assert!(takes_as_own("registry.npmjs.org", "npm_"));
+        assert!(!takes_as_own("github.com.evil.io", "ghp_"));
+        assert!(!takes_as_own("mainnet.helius-rpc.com", "ghp_"));
+        assert!(!takes_as_own("gitlab.com", "ghp_"));
     }
 
     #[test]

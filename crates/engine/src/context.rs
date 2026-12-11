@@ -9,6 +9,7 @@
 //! cannot be read yields [`Network::Unknown`], or the CLI's own default where the CLI takes it.
 
 mod anchor_toml;
+mod forward;
 pub mod shell;
 mod unfollowed;
 
@@ -22,6 +23,7 @@ pub use anchor_toml::{
     anchor_commands, anchor_localnet, anchor_toml_file_network, network_from_anchor_toml,
     toolchain_solana_version,
 };
+pub(crate) use forward::mainnet_forward;
 pub(crate) use unfollowed::{expanded_names, sets_out_of_sight, sets_unfollowed};
 
 /// Where the CLI config is in the home folder, when no `-C` names another file.
@@ -431,18 +433,105 @@ const TEST_CLUSTER_HOSTS: &[(&str, Network)] = &[
     ("solana-devnet.drpc.org", Network::Devnet),
 ];
 
-/// Whether `host` is `known`, an entry of [`TEST_CLUSTER_HOSTS`].
+/// Hosts of RPC endpoints that serve Solana mainnet and nothing else, as their providers document them,
+/// whose names do not say `mainnet` (those that do are mainnet by that word). One that starts with a `-`
+/// has the name of a region before it.
+const MAINNET_HOSTS: &[&str] = &[
+    // Helius: Sender, its regional hosts, the staked and the Gatekeeper endpoints.
+    "sender.helius-rpc.com",
+    "-sender.helius-rpc.com",
+    "staked.helius-rpc.com",
+    "beta.helius-rpc.com",
+    "solana.drpc.org",
+    "rpc.shyft.to",
+    "solana-rpc.publicnode.com",
+    "sol.nownodes.io",
+    "solana.api.onfinality.io",
+];
+
+/// Hosts that serve several chains, and the first segment of the path that names Solana mainnet on
+/// them, as their providers document them: an empty one is the host's root.
+const MAINNET_PATHS: &[(&str, &str)] = &[
+    ("rpc.ankr.com", "solana"),
+    ("lb.drpc.live", "solana"),
+    ("lb.drpc.org", "solana"),
+    ("edge.erpc.global", ""),
+];
+
+/// Hosts that serve several chains and name Solana mainnet by a value in the query, with that key and
+/// value (dRPC's older form, `?network=solana&dkey=…`).
+const MAINNET_QUERIES: &[(&str, &str, &str)] = &[("lb.drpc.org", "network", "solana")];
+
+/// Whether `host` is `known`, an entry of [`TEST_CLUSTER_HOSTS`] or [`MAINNET_HOSTS`].
 fn is_endpoint_host(host: &str, known: &str) -> bool {
     match host.strip_suffix(known) {
-        Some(name) => known.starts_with('.') != name.is_empty(),
+        Some(name) => known.starts_with(['.', '-']) != name.is_empty(),
         None => false,
     }
 }
 
+/// Whether the URL `url` (lowercase, of `host`) reaches Solana mainnet at a host that does not say so
+/// ([`MAINNET_HOSTS`], [`MAINNET_PATHS`], [`MAINNET_QUERIES`]). The path and the query are read as the
+/// CLIs' URL parser and the server read them: without dot segments, `\` as `/`, escapes decoded,
+/// empty segments skipped.
+fn is_mainnet_endpoint(host: &str, url: &str) -> bool {
+    // A name may end with the root's dot.
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if MAINNET_HOSTS
+        .iter()
+        .any(|known| is_endpoint_host(host, known))
+    {
+        return true;
+    }
+    let by_path = MAINNET_PATHS.iter().filter(|(known, _)| *known == host);
+    let by_query = MAINNET_QUERIES.iter().filter(|(known, ..)| *known == host);
+    let (mut by_path, mut by_query) = (by_path.peekable(), by_query.peekable());
+    if by_path.peek().is_none() && by_query.peek().is_none() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let segments = parsed.path_segments().into_iter().flatten();
+    let first = segments.map(percent_decoded).find(|s| !s.is_empty());
+    let first = first.unwrap_or_default();
+    by_path.any(|(_, segment)| first == *segment)
+        || by_query.any(|(_, key, value)| {
+            let mut pairs = parsed.query_pairs();
+            pairs.any(|(k, v)| k == *key && v == *value)
+        })
+}
+
+/// `text` with each `%XX` decoded, as a server reads a segment of a URL's path.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (byte, hex) {
+            (b'%', Some(decoded)) => {
+                out.push(decoded);
+                i += 3;
+            }
+            _ => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_lowercase()
+}
+
 /// Map an RPC URL or cluster moniker to a [`Network`].
 ///
-/// Anything naming mainnet is mainnet (the riskier reading is always safe). Otherwise only
-/// exact hosts count: [`TEST_CLUSTER_HOSTS`], and `localhost`, `127.0.0.1`, `[::1]` or `0.0.0.0`
+/// Anything naming mainnet is mainnet (the riskier reading is always safe), and so are the mainnet
+/// endpoints whose names do not say so ([`is_mainnet_endpoint`]). Otherwise only exact hosts
+/// count: [`TEST_CLUSTER_HOSTS`], and `localhost`, `127.0.0.1`, `[::1]` or `0.0.0.0`
 /// with nothing after the host but a port (localnet). `devnet.attacker.example` is unknown,
 /// and so is a host without an `http(s)://` / `ws(s)://` scheme (`devnet.helius-rpc.com`):
 /// the CLIs do not take it as that endpoint, so it identifies nothing.
@@ -490,6 +579,7 @@ pub(crate) fn classify_url(raw: &str) -> Network {
         "localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0" if after.is_empty() || after == "/" => {
             Network::Localnet
         }
+        _ if is_mainnet_endpoint(host, &s) => Network::Mainnet,
         _ => TEST_CLUSTER_HOSTS
             .iter()
             .find(|(known, _)| is_endpoint_host(host, known))
@@ -538,6 +628,8 @@ const VALUE_FLAGS: &[&str] = &[
     // `anchor deploy` / `anchor program deploy`.
     "--program-name",
     "--program-keypair",
+    // `anchor idl …`: the compute-unit price, in micro-lamports.
+    "--priority-fee",
 ];
 
 /// Long boolean flags of the same CLIs.
@@ -1064,6 +1156,11 @@ impl<'a> Argv<'a> {
         self.ambiguous_value || self.may_hold_flags
     }
 
+    /// Whether a word may split into flags the line does not show (`"$@"`, `$(…)`).
+    pub fn may_hold_flags(&self) -> bool {
+        self.may_hold_flags
+    }
+
     /// The cluster these arguments name, or `None` when they name none.
     ///
     /// A URL flag (`--url`, `-u`, `--cluster`, Anchor's `--provider.cluster`) whose value names
@@ -1462,7 +1559,8 @@ mod tests {
             ("solana program deploy $1", Some(Network::Unknown)),
             ("solana program deploy ${X:-a b}", Some(Network::Unknown)),
             ("solana program deploy *", Some(Network::Unknown)),
-            ("solana program deploy {p.so,-um}", Some(Network::Unknown)),
+            // A brace list is the words it makes.
+            ("solana program deploy {p.so,-um}", Some(Network::Mainnet)),
             (
                 "cat args | xargs solana program deploy p.so",
                 Some(Network::Unknown),
@@ -1910,6 +2008,88 @@ mod tests {
                 "https://x.solana-mainnet.quiknode.pro/abc/",
                 Network::Mainnet,
             ),
+        ] {
+            assert_eq!(classify_url(url), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn mainnet_endpoints_of_rpc_providers_are_mainnet() {
+        for url in [
+            "https://sender.helius-rpc.com/fast",
+            "http://ams-sender.helius-rpc.com/fast",
+            "https://beta.helius-rpc.com/?api-key=k",
+            "wss://beta.helius-rpc.com/?api-key=k",
+            "https://staked.helius-rpc.com?api-key=k",
+            "https://solana.drpc.org",
+            "wss://solana.drpc.org/",
+            "https://rpc.shyft.to/?api_key=k",
+            "https://rpc.shyft.to?api_key=k",
+            "https://solana-rpc.publicnode.com",
+            "https://sol.nownodes.io/",
+            "https://solana.api.onfinality.io/public",
+            "https://rpc.ankr.com/solana/k",
+            "https://rpc.ankr.com/solana",
+            "wss://rpc.ankr.com/solana/ws/k",
+            "https://lb.drpc.live/solana/k",
+            "https://lb.drpc.org/solana/k",
+            "https://lb.drpc.org/ogrpc?network=solana&dkey=k",
+            "wss://lb.drpc.org/ogws?dkey=k&network=solana",
+            "https://edge.erpc.global?api-key=k",
+            "https://edge.erpc.global/?api-key=k",
+            // As a URL parser and the server read them: a port, a login, a trailing dot, case, `\` for
+            // `/`, dot segments, empty segments and escapes in the path or the query.
+            "https://rpc.shyft.to:443/?api_key=k",
+            "https://u:p@rpc.shyft.to/",
+            "https://rpc.shyft.to./?api_key=k",
+            "HTTPS://RPC.ANKR.COM/SOLANA/k",
+            "https://rpc.ankr.com\\solana\\k",
+            "https://rpc.ankr.com/eth/../solana/k",
+            "https://rpc.ankr.com/./solana/k",
+            "https://rpc.ankr.com/eth/%2e%2e/solana/k",
+            "https://rpc.ankr.com//solana/k",
+            "https://rpc.ankr.com/%73olana/k",
+            "https://lb.drpc.org/ogrpc?network=%73olana&dkey=k",
+        ] {
+            assert_eq!(classify_url(url), Network::Mainnet, "{url}");
+        }
+        for (url, want) in [
+            // The same providers' other networks and chains, and other hosts.
+            ("https://rpc.ankr.com/solana_devnet/k", Network::Unknown),
+            ("https://rpc.ankr.com/eth/k", Network::Unknown),
+            ("https://rpc.ankr.com/", Network::Unknown),
+            ("https://rpc.ankr.com/solana/../eth/k", Network::Unknown),
+            ("https://lb.drpc.live/ethereum/k", Network::Unknown),
+            (
+                "https://lb.drpc.org/ogrpc?network=ethereum&dkey=k",
+                Network::Unknown,
+            ),
+            ("https://lb.drpc.org/ogrpc?dkey=k", Network::Unknown),
+            (
+                "https://lb.drpc.live/ogrpc?network=solana",
+                Network::Unknown,
+            ),
+            ("https://edge.erpc.global/eth?api-key=k", Network::Unknown),
+            ("https://solana-devnet.drpc.org", Network::Devnet),
+            ("https://devnet-rpc.shyft.to/?api_key=k", Network::Unknown),
+            ("https://devnet.helius-rpc.com/?api-key=k", Network::Devnet),
+            (
+                "https://sender.helius-rpc.com.evil.example/fast",
+                Network::Unknown,
+            ),
+            ("https://evil.example/rpc.shyft.to", Network::Unknown),
+            (
+                "https://evil.example/?u=https://solana.drpc.org",
+                Network::Unknown,
+            ),
+            ("https://xsolana.drpc.org", Network::Unknown),
+            ("https://-sender.helius-rpc.com/fast", Network::Unknown),
+            ("https://go.getblock.io/token", Network::Unknown),
+            ("https://name.quiknode.pro/token/", Network::Unknown),
+            ("https://name.rpcpool.com/token", Network::Unknown),
+            // No scheme: the CLIs do not take it as that endpoint.
+            ("rpc.shyft.to", Network::Unknown),
+            ("rpc.ankr.com/solana/k", Network::Unknown),
         ] {
             assert_eq!(classify_url(url), want, "{url}");
         }

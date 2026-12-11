@@ -204,6 +204,71 @@ fn other_tools_that_erase_or_power_off_are_refused() {
     );
 }
 
+/// The other `diskutil` verbs that erase, delete, split or merge what a disk holds, or make a new
+/// file system or RAID set on one (`man diskutil` and its usage on macOS 26): under `apfs`
+/// (`ap`), `appleRAID` (`ar`) and `coreStorage` (`cs`), the deprecated RAID verbs, and after the
+/// leading `quiet`. Reading verbs and the ones that keep the data stay silent.
+#[test]
+fn every_diskutil_verb_that_erases_or_deletes_is_refused() {
+    check(
+        &[
+            "diskutil apfs deleteVolumeGroup 6B1A2B3C-0000-0000-0000-000000000000",
+            "diskutil apfs deleteSnapshot disk3s1 -name com.apple.TimeMachine.local",
+            "diskutil apfs deleteVolumeSnapshot disk3s1 -xid 42",
+            "diskutil ap deleteVolume disk3s5",
+            "diskutil AP deletesnapshot disk3s1 -uuid 6B1A2B3C-0000-0000-0000-000000000000",
+            "diskutil apfs create disk4s2 Scratch",
+            "diskutil apfs createContainer disk4s2",
+            "diskutil apfs createContainer -main disk4s2 -secondary disk5s2",
+            "diskutil cs delete 6B1A2B3C-0000-0000-0000-000000000000",
+            "diskutil coreStorage deleteLVG Pool",
+            "diskutil CS DELETE Pool",
+            "diskutil appleRAID delete disk5",
+            "diskutil ar delete disk5",
+            "diskutil AR create mirror M JHFS+ disk4 disk5",
+            "diskutil ar add member disk6 disk5",
+            "diskutil appleRAID repairMirror disk5 disk6",
+            "diskutil destroyRAID disk5",
+            "diskutil createRAID stripe S JHFS+ disk4 disk5",
+            "diskutil addToRAID spare disk6 disk5",
+            "diskutil repairMirror disk5 disk6",
+            "diskutil eraseOptical quick disk7",
+            "diskutil splitPartition disk4s2 JHFS+ a 10g JHFS+ b R",
+            "diskutil mergePartitions force JHFS+ x disk4s2 disk4s3",
+            "diskutil quiet eraseDisk APFS x disk4",
+            "diskutil quiet apfs deleteVolume disk3s5",
+            "diskutil quiet ar delete disk5",
+            "nohup diskutil apfs deleteSnapshot disk3s1 -xid 42",
+        ],
+        ["D"; 4],
+        x4,
+    );
+    check(
+        &[
+            "diskutil quiet list",
+            "diskutil ap list",
+            "diskutil apfs listVolumeGroups",
+            "diskutil apfs listSnapshots disk3s1",
+            "diskutil apfs resizeContainer disk3 0",
+            "diskutil apfs convert disk4s2 -dryrun",
+            "diskutil ar list",
+            "diskutil appleRAID enable mirror disk4s2",
+            "diskutil cs list",
+            "diskutil cs info disk4",
+            "diskutil resizeVolume disk4s2 0",
+            "diskutil resizeVolume disk4s2 limits",
+            "diskutil addPartition disk4s2 APFS x 0",
+            "diskutil image create blank -s 1g /tmp/x.dmg",
+            "diskutil verifyVolume /",
+            "diskutil quiet",
+            "diskutil ar",
+            "git commit -m 'diskutil ar delete disk5; diskutil apfs deleteSnapshot disk3s1'",
+        ],
+        ["-"; 4],
+        x4,
+    );
+}
+
 #[test]
 fn ordinary_commands_have_no_opinion() {
     check(
@@ -564,6 +629,12 @@ fn the_guards_reach_gate_bash_secrets() {
         assert_eq!(gate("crontab jobs.txt", tier), "deny", "{tier:?}");
         assert_eq!(gate("dd if=x of=/dev/disk2", tier), "deny", "{tier:?}");
         assert_eq!(gate("crontab -l", tier), "", "{tier:?}");
+        assert_eq!(
+            gate("diskutil quiet ar delete disk5", tier),
+            "deny",
+            "{tier:?}"
+        );
+        assert_eq!(gate("diskutil ap list", tier), "", "{tier:?}");
         let medium_up = if tier == T::Relaxed { "" } else { "deny" };
         assert_eq!(gate("pkill -f vitest", tier), medium_up, "{tier:?}");
         assert_eq!(gate("docker rm -f web", tier), medium_up, "{tier:?}");
@@ -573,6 +644,13 @@ fn the_guards_reach_gate_bash_secrets() {
         gate("git submodule foreach 'sudo make install'", T::Relaxed),
         "deny"
     );
+    // At Off the hook is quiet.
+    if common::TEST_HOOKS {
+        assert_eq!(
+            gate("diskutil apfs deleteSnapshot disk3s1 -xid 4", T::Off),
+            ""
+        );
+    }
 }
 
 /// Other writers' fixtures, read as a benign check: no Bash case that wants no opinion may fire

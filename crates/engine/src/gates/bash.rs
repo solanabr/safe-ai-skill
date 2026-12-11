@@ -46,6 +46,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::context::shell::{self, Parsed, SimpleCommand};
 use crate::context::{self, Argv, Context, Network};
 use crate::gate::{GateMeta, Scope};
+use crate::grants::MAX_GRANTED_CU_PRICE;
 use crate::headless::{self, Escape, Unattended};
 use crate::io::Decision;
 use crate::lists::{self, Verb, VerbCluster};
@@ -54,10 +55,12 @@ use crate::policy::Policy;
 use crate::spend::{self, SolMove, SpendLedger};
 
 mod memo;
+mod ranfiles;
 mod runs;
 mod writes;
 
 pub(crate) use memo::memo_verdict;
+pub(crate) use ranfiles::verdict as ran_files_verdict;
 pub(crate) use runs::{anchor_commands, AnchorCommand};
 pub(crate) use writes::solana_written;
 
@@ -1160,6 +1163,8 @@ enum Source {
     Expansion,
     /// An earlier command in the line changed the CLI config (described).
     ConfigChanged(String),
+    /// A local cluster, on a line that forwards a local port to this mainnet host.
+    Forwarded(String),
 }
 
 impl Source {
@@ -1197,6 +1202,9 @@ impl Source {
             Source::Expansion => "nothing: an expansion runs as the program".to_string(),
             Source::ConfigChanged(what) => {
                 format!("the CLI config as an earlier `{what}` in this command line leaves it")
+            }
+            Source::Forwarded(host) => {
+                format!("a local port that this command line forwards to `{host}`")
             }
         }
     }
@@ -1250,7 +1258,22 @@ fn command_cluster(
     let base = (!parsed.cwd_changed).then_some(ctx.project_dir.as_path());
     let explicit = context::explicit_network(argv, base);
     let cluster = cluster_from(explicit, cmd, program, ctx, parsed, config);
-    beside_variables(cluster, cmd, argv, parsed)
+    forwarded(beside_variables(cluster, cmd, argv, parsed), parsed, base)
+}
+
+/// A local cluster on a line that forwards a local port to a mainnet host
+/// ([`context::mainnet_forward`]) reaches that host: it is mainnet.
+fn forwarded(cluster: Cluster, parsed: &Parsed, base: Option<&Path>) -> Cluster {
+    if cluster.network != Network::Localnet {
+        return cluster;
+    }
+    match context::mainnet_forward(parsed, base) {
+        Some(host) => Cluster {
+            network: Network::Mainnet,
+            source: Source::Forwarded(host),
+        },
+        None => cluster,
+    }
 }
 
 /// What each word that is made of unquoted variables may hold: what the line gives them, and what the
@@ -1316,7 +1339,7 @@ fn lenient_cluster(
     let base = (!parsed.cwd_changed).then_some(ctx.project_dir.as_path());
     let explicit = context::lenient_explicit_network(argv, base);
     let cluster = cluster_from(explicit, cmd, program, ctx, parsed, config);
-    beside_variables(cluster, cmd, argv, parsed)
+    forwarded(beside_variables(cluster, cmd, argv, parsed), parsed, base)
 }
 
 /// The cluster the command's flags name (`explicit`), else the default for its program.
@@ -2786,8 +2809,9 @@ fn token_transfer_decision(argv: &Argv, ctx: &Context) -> (Decision, GateMeta) {
 /// `anchor deploy|upgrade|migrate`).
 ///
 /// `--final` makes the program immutable: irreversible (Class U, normally decided before
-/// this). Otherwise mainnet or an unidentified network → a grantable ask, a positively
-/// identified devnet/testnet/localnet → no opinion.
+/// this). Otherwise mainnet or an unidentified network → a grantable ask, unless its
+/// compute-unit price is one no grant covers ([`unbudgeted_price`]); a positively identified
+/// devnet/testnet/localnet → no opinion.
 fn deploy_decision(program: &str, ctx: &Context, argv: &Argv) -> (Decision, GateMeta) {
     if argv.has_flag("--final") {
         return irreversible_decision(
@@ -2803,16 +2827,50 @@ fn deploy_decision(program: &str, ctx: &Context, argv: &Argv) -> (Decision, Gate
     let mut meta = GateMeta::new(Scope::Deploy, false);
     meta.program = Some(program.to_string());
 
-    let decision = match ctx.network {
-        Network::Mainnet => Decision::Ask {
-            reason: "MAINNET DEPLOY — approve to proceed".to_string(),
-        },
-        Network::Unknown => Decision::Ask {
-            reason: "Deploy to an unidentified network — approve to proceed".to_string(),
-        },
-        Network::Devnet | Network::Testnet | Network::Localnet => Decision::Defer,
+    let what = match ctx.network {
+        Network::Mainnet => "MAINNET DEPLOY",
+        Network::Unknown => "Deploy to an unidentified network",
+        Network::Devnet | Network::Testnet | Network::Localnet => {
+            return (Decision::Defer, meta);
+        }
     };
-    (decision, meta)
+    let reason = match unbudgeted_price(argv) {
+        Some(why) => {
+            meta.hard_guard = true;
+            format!("{what} {why}, so no grant covers it — approve to proceed")
+        }
+        None => format!("{what} — approve to proceed"),
+    };
+    (Decision::Ask { reason }, meta)
+}
+
+/// Flags that set the compute-unit price of a deploy's transactions, in micro-lamports per unit:
+/// the `solana` CLI's (`anchor deploy|upgrade -- …` hands it on) and Anchor's IDL commands'.
+const CU_PRICE_FLAGS: &[&str] = &["--with-compute-unit-price", "--priority-fee"];
+
+/// Why no grant covers the compute-unit price `argv` sets: one above [`MAX_GRANTED_CU_PRICE`]
+/// (the highest counts when several are given), one the gate cannot read, or a word that may
+/// hold one. `None` when every price named is within it, or none is named.
+fn unbudgeted_price(argv: &Argv) -> Option<String> {
+    if argv.may_hold_flags() {
+        return Some("with words that may set a compute-unit price the gate cannot read".into());
+    }
+    let mut highest = 0u64;
+    for value in CU_PRICE_FLAGS
+        .iter()
+        .flat_map(|flag| argv.flag_values(flag))
+    {
+        match value.and_then(|v| v.parse::<u64>().ok()) {
+            Some(price) => highest = highest.max(price),
+            None => return Some("with a compute-unit price the gate cannot read".into()),
+        }
+    }
+    (highest > MAX_GRANTED_CU_PRICE).then(|| {
+        format!(
+            "at a compute-unit price of {highest} micro-lamports, above the \
+             {MAX_GRANTED_CU_PRICE} a grant covers"
+        )
+    })
 }
 
 /// `solana ping` signs and sends a transaction each round, paying its fee and any compute-unit price
@@ -3165,7 +3223,8 @@ fn ask_unread_code() -> (Decision, GateMeta) {
         Decision::Ask {
             reason: "This command runs code through a shell form the gate cannot read (a zsh \
                      `(e)` flag, a flag on the program, a glob qualifier that runs code, an \
-                     array element run as code) — approve to proceed"
+                     array element run as code, a brace list too large to expand) — approve to \
+                     proceed"
                 .to_string(),
         },
         GateMeta::unreadable(),
@@ -3572,6 +3631,99 @@ mod tests {
         assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
         assert!(!meta.hard_guard);
         assert_eq!(meta.scope, Scope::Deploy);
+    }
+
+    #[test]
+    fn no_grant_covers_a_deploy_at_a_price_above_the_granted_one() {
+        let cap = crate::grants::MAX_GRANTED_CU_PRICE;
+        let over = cap + 1;
+        let rows: Vec<(String, bool)> = vec![
+            ("solana program deploy ./p.so".into(), true),
+            (
+                format!("solana program deploy ./p.so --with-compute-unit-price {cap}"),
+                true,
+            ),
+            (
+                format!("solana program deploy ./p.so --with-compute-unit-price={cap}"),
+                true,
+            ),
+            (
+                format!("solana program deploy ./p.so --with-compute-unit-price {over}"),
+                false,
+            ),
+            (
+                format!("solana program write-buffer ./p.so --with-compute-unit-price={over}"),
+                false,
+            ),
+            (
+                format!("solana program-v4 deploy ./p.so --with-compute-unit-price {over}"),
+                false,
+            ),
+            (
+                format!("anchor deploy -- --with-compute-unit-price {over}"),
+                false,
+            ),
+            (
+                format!("anchor program deploy -- --with-compute-unit-price {cap}"),
+                true,
+            ),
+            (
+                format!("anchor upgrade p.so --program-id P -- --with-compute-unit-price {over}"),
+                false,
+            ),
+            (
+                format!("anchor idl upgrade P -f idl.json --priority-fee {over}"),
+                false,
+            ),
+            (
+                format!("anchor idl init P -f idl.json --priority-fee {cap}"),
+                true,
+            ),
+            // Given twice: the higher one counts.
+            (
+                format!(
+                    "solana program deploy ./p.so --with-compute-unit-price 1 \
+                     --with-compute-unit-price {over}"
+                ),
+                false,
+            ),
+            // A price the gate cannot read, or words that may hold one.
+            (
+                "solana program deploy ./p.so --with-compute-unit-price $PRICE".into(),
+                false,
+            ),
+            (
+                "solana program deploy ./p.so --with-compute-unit-price 1e6".into(),
+                false,
+            ),
+            (
+                "solana program deploy ./p.so --with-compute-unit-price".into(),
+                false,
+            ),
+            ("anchor deploy -- \"$@\"".into(), false),
+        ];
+        for network in [Network::Mainnet, Network::Unknown] {
+            let ctx = ctx_with(network, "deploy_price");
+            for (cmd, grantable) in &rows {
+                let (d, meta) = decide(cmd, &ctx, &policy());
+                assert!(matches!(d, Decision::Ask { .. }), "{cmd}: {d:?}");
+                assert_eq!(meta.scope, Scope::Deploy, "{cmd}");
+                assert_eq!(meta.hard_guard, !grantable, "{cmd} on {network:?}");
+            }
+        }
+        // The reason says why no grant covers it.
+        let ctx = ctx_with(Network::Mainnet, "deploy_price_reason");
+        let cmd = format!("solana program deploy ./p.so --with-compute-unit-price {over}");
+        let reason = decide(&cmd, &ctx, &policy()).0.reason().to_string();
+        assert!(
+            reason.contains(&over.to_string()) && reason.contains(&cap.to_string()),
+            "{reason}"
+        );
+        // On a test cluster the price costs test SOL: no opinion, as before.
+        let ctx = ctx_with(Network::Devnet, "deploy_price_dev");
+        let (d, meta) = decide(&cmd, &ctx, &policy());
+        assert_eq!(d, Decision::Defer);
+        assert!(!meta.hard_guard);
     }
 
     #[test]
