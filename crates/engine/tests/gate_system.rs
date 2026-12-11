@@ -161,6 +161,49 @@ fn persistence_devices_and_power_are_refused_at_every_tier() {
     );
 }
 
+/// The same erase or power-off through another tool or a sibling verb: `telinit` as `init`,
+/// `diskutil apfs` volume and container verbs, `diskutil reformat`.
+#[test]
+fn other_tools_that_erase_or_power_off_are_refused() {
+    check(
+        &[
+            "telinit 0",
+            "telinit 6",
+            "/sbin/telinit 0",
+            "telinit -t 5 6",
+            "nohup telinit 0",
+            "diskutil apfs eraseVolume disk3s1",
+            "diskutil apfs eraseVolume disk3s1 -name Data",
+            "diskutil apfs deleteVolume disk3s1",
+            "diskutil apfs deleteContainer disk3",
+            "diskutil APFS deletecontainer disk3",
+            "diskutil apfs deleteContainer -force disk3",
+            "diskutil reformat disk4s2",
+            "diskutil zeroDisk short disk4",
+            "diskutil secureErase freespace 0 disk4s2",
+            "diskutil partitionDisk disk4 1 GPT APFS Data 0b",
+        ],
+        ["D"; 4],
+        x4,
+    );
+    check(
+        &[
+            "telinit",
+            "telinit 3",
+            "telinit q",
+            "./telinit 0",
+            "diskutil apfs list",
+            "diskutil apfs listSnapshots disk3s1",
+            "diskutil apfs addVolume disk3 APFS Data",
+            "diskutil apfs unlockVolume disk3s1",
+            "diskutil apfs",
+            "git commit -m 'telinit 0; diskutil apfs deleteContainer disk3'",
+        ],
+        ["-"; 4],
+        x4,
+    );
+}
+
 #[test]
 fn ordinary_commands_have_no_opinion() {
     check(

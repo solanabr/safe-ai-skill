@@ -128,10 +128,10 @@ impl World {
     }
 }
 
-/// A runner given the wallet as its signer.
+/// A runner given the wallet as its signer. `anchor` given `ANCHOR_WALLET` is judged as given
+/// `--provider.wallet` (`tests/wallet_path_named.rs`).
 const SIGNER_RUNS: &[&str] = &[
     "ANCHOR_WALLET=~/.config/solana/id.json npx ts-mocha -p ./tsconfig.json -t 1000000 tests/**/*.ts",
-    "export ANCHOR_WALLET=~/.config/solana/id.json",
     "ts-node scripts/x.ts --keypair ~/.config/solana/id.json",
     "ANCHOR_PROVIDER_URL=http://127.0.0.1:8899 ANCHOR_WALLET=$HOME/.config/solana/id.json yarn run ts-mocha -p ./tsconfig.json -t 1000000 tests/**/*.ts",
     "export ANCHOR_WALLET=~/.config/solana/id.json && npx ts-mocha tests/a.ts",
@@ -144,8 +144,6 @@ const SIGNER_RUNS: &[&str] = &[
     "ANCHOR_WALLET=~/.config/solana/id.json bun x ts-mocha tests/a.ts",
     "ANCHOR_WALLET=~/.config/solana/id.json deno run --allow-read scripts/x.ts",
     "ANCHOR_WALLET=~/.config/solana/id.json npx ts-mocha tests/a.ts 2>&1 | tee test.log",
-    "ANCHOR_WALLET=~/.config/solana/id.json anchor test --skip-local-validator",
-    "export ANCHOR_WALLET=~/.config/solana/id.json && anchor run seed",
     "node scripts/x.js --wallet ~/.config/solana/id.json",
     "npx ts-node scripts/x.ts -k target/deploy/p-keypair.json",
     "ts-node scripts/x.ts --keypair=$HOME/.config/solana/id.json",

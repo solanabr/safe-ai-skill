@@ -671,18 +671,38 @@ fn what_a_session_ended_without_saying_is_for_the_next_one() {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn a_blocked_settings_change_nobody_saw_is_told_in_the_next_session() {
-    for headless in [false, true] {
+    // The project's local settings, and the user's own with bypass mode on.
+    let changes = [
+        (
+            "local_settings",
+            r#"{"disableAllHooks": true}"#,
+            "disableAllHooks",
+        ),
+        (
+            "user_settings",
+            r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+            "permissions.defaultMode",
+        ),
+    ];
+    let cases = changes
+        .into_iter()
+        .flat_map(|change| [false, true].map(|headless| (change, headless)));
+    for ((source, content, key), headless) in cases {
         let world = World::new(if headless {
             "rf-config-h"
         } else {
             "rf-config-end"
         });
-        let file = world.proj.join(".claude/settings.local.json");
-        std::fs::write(&file, r#"{"disableAllHooks": true}"#).unwrap();
+        let file = match source {
+            "user_settings" => world.home.join(".claude/settings.json"),
+            _ => world.proj.join(".claude/settings.local.json"),
+        };
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, content).unwrap();
         let change = json!({
             "session_id": "s1",
             "hook_event_name": "ConfigChange",
-            "source": "local_settings",
+            "source": source,
             "file_path": file,
             "cwd": world.proj.path(),
         });
@@ -718,9 +738,12 @@ fn a_blocked_settings_change_nobody_saw_is_told_in_the_next_session() {
             "an earlier session"
         };
         let said = format!("safe-ai-skill kept a settings change out of {place}: `");
-        assert!(msg.contains(&said), "{msg}");
-        assert!(msg.contains("sets `disableAllHooks`"), "{msg}");
-        assert!(msg.contains("starts with it there has it on"), "{msg}");
-        assert_eq!(world.prompt("s2"), None, "told once");
+        assert!(msg.contains(&said), "{source}: {msg}");
+        assert!(msg.contains(&format!("sets `{key}`")), "{source}: {msg}");
+        assert!(
+            msg.contains("starts with it there has it on"),
+            "{source}: {msg}"
+        );
+        assert_eq!(world.prompt("s2"), None, "{source}: told once");
     }
 }

@@ -101,6 +101,134 @@ pub fn cannot_work(command: &str, place: &Place) -> Vec<(String, Kind)> {
     found
 }
 
+/// What prints nothing that a failure may be told by: it changes the folder, waits, or prints the words the line
+/// gives it ([`alone`]).
+const SAYS_NOTHING: &[&str] = &[":", "cd", "echo", "false", "printf", "pwd", "sleep", "true"];
+
+/// Whether the commands of `command` that can't work inside ([`cannot_work`]) are all that may have failed or
+/// printed what any program prints that the sandbox has stopped: the others change the folder, wait, print the
+/// words they are given ([`SAYS_NOTHING`]), or read only what a pipe brings them (`| tail -3`). In
+/// `npm test && git push`, `npm` may have.
+pub fn alone(command: &str, place: &Place) -> bool {
+    let Some(line) = Line::read(command, place) else {
+        return false;
+    };
+    let parsed = &line.parsed;
+    let mut commands = parsed.commands.iter().enumerate();
+    commands.all(|(at, cmd)| {
+        let streams = parsed.streams_of(at);
+        let says_nothing = commands::plain_program(cmd).is_some_and(|p| SAYS_NOTHING.contains(&p));
+        // A command that another one runs (`npx playwright`) is that one's.
+        streams.is_some_and(|s| s.carried || s.pipes_in)
+            || says_nothing
+            || line.cannot(cmd).is_some()
+            || line.switching(cmd).is_some()
+            || line.checking_out(cmd).is_some()
+    })
+}
+
+/// What only prints what is there or waits, and connects nowhere: what it prints may be an old failure
+/// (`grep -rn ECONNREFUSED logs | head`). So do the `logs` of any program (`docker logs`, `vercel logs`).
+const QUIET: &[&str] = &[
+    "[",
+    "awk",
+    "bat",
+    "batcat",
+    "cat",
+    "column",
+    "cd",
+    "cut",
+    "diff",
+    "echo",
+    "egrep",
+    "false",
+    "fgrep",
+    "find",
+    "git",
+    "grep",
+    "head",
+    "jq",
+    "journalctl",
+    "less",
+    "ls",
+    "more",
+    "nl",
+    "printf",
+    "pwd",
+    "read",
+    "rg",
+    "sed",
+    "sleep",
+    "sort",
+    "tac",
+    "tail",
+    "tee",
+    "test",
+    "tr",
+    "true",
+    "uniq",
+    "wc",
+    "xargs",
+    "yq",
+    "zcat",
+    "zgrep",
+];
+
+/// What starts a server and talks to it in the same command: `anchor test` without
+/// `--skip-local-validator`, and the runners of a server and its tests (`start-server-and-test` has three names).
+const SERVING: &[&str] = &[
+    "anchor test",
+    "concurrently",
+    "server-test",
+    "start-server-and-test",
+    "start-test",
+];
+
+/// A line that runs inside, as the network of the sandbox concerns it ([`inside`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Inside {
+    /// A pipe may hide that a command in it failed: `curl localhost:3000 | jq`.
+    pub piped: bool,
+    /// A command in it may connect: one that doesn't only print what is there ([`QUIET`]).
+    pub connects: bool,
+    /// It may start a server of its own, on the `localhost` of what talks to it there: it runs something in the
+    /// background (`next dev &`), or a command that does both ([`SERVING`]).
+    pub serves: bool,
+}
+
+/// `command` as it runs inside: `None` for a line that Claude Code takes out by itself, and for one too long
+/// to read.
+pub fn inside(command: &str, place: &Place) -> Option<Inside> {
+    if command.len() > MAX_PARSE_BYTES {
+        return None;
+    }
+    let line = Line {
+        parsed: shell::parse(command),
+        place,
+    };
+    if line.leaves_by_itself() {
+        return None;
+    }
+    let parsed = &line.parsed;
+    let quiet = |cmd: &SimpleCommand| {
+        let logs = cmd.words.iter().take(3).any(|w| w.text == "logs");
+        logs || commands::plain_program(cmd).is_some_and(|p| QUIET.contains(&p))
+    };
+    let serving = |cmd: &SimpleCommand| {
+        let text = spelled(&cmd.words);
+        let elsewhere = cmd.words.iter().any(|w| w.text == "--skip-local-validator");
+        !elsewhere
+            && SERVING
+                .iter()
+                .any(|entry| super::names(&format!("{entry} *"), &text))
+    };
+    Some(Inside {
+        piped: parsed.streams.iter().any(|s| s.pipes_out),
+        connects: !parsed.commands.iter().all(quiet),
+        serves: parsed.background || parsed.commands.iter().any(serving),
+    })
+}
+
 /// Whether a Bash call asks to run outside the sandbox.
 pub fn asks(input: &Value) -> bool {
     input["dangerouslyDisableSandbox"] == Value::Bool(true)
@@ -301,7 +429,7 @@ mod tests {
                 &["anchor deploy"],
             ),
             ("cd programs && anchor test", &["anchor test"]),
-            ("surfpool start | head", &["surfpool"]),
+            ("surfpool start | head", &["surfpool start"]),
             ("solana-keygen pubkey k.json | head", &[]),
             ("cargo build-sbf | tail", &[]),
         ] {
@@ -395,6 +523,63 @@ mod tests {
             place.settings.closed = vec!["~/.ssh".into(), "~/.aws".into()];
             assert_eq!(names_in(line, &place), ["aws"], "{os:?}");
         }
+    }
+
+    #[test]
+    fn a_line_inside_is_read_for_the_network() {
+        let linux = place(Os::Linux, &[]);
+        let at = |line| inside(line, &linux);
+        let read = |piped, connects, serves| {
+            Some(Inside {
+                piped,
+                connects,
+                serves,
+            })
+        };
+        for (line, want) in [
+            ("curl localhost:3000", read(false, true, false)),
+            ("curl -s localhost:3000/api | jq .", read(true, true, false)),
+            ("cd app && npm test 2>&1 | tail -5", read(true, true, false)),
+            ("./scripts/seed.sh", read(false, true, false)),
+            (
+                "grep -rn ECONNREFUSED logs | head",
+                read(true, false, false),
+            ),
+            ("cd app && git log -p", read(false, false, false)),
+            ("docker compose logs api | tail", read(true, false, false)),
+            (
+                "npm run dev & sleep 3; curl localhost:3000",
+                read(false, true, true),
+            ),
+            (
+                "bash -c 'next dev & sleep 2; curl localhost:3000'",
+                read(false, true, true),
+            ),
+            ("cd anchor && anchor test", read(false, true, true)),
+            (
+                "anchor test --skip-local-validator",
+                read(false, true, false),
+            ),
+            (
+                "npx start-server-and-test dev 3000 test",
+                read(false, true, true),
+            ),
+            ("npx start-test 3000 'npm run e2e'", read(false, true, true)),
+            (
+                "pnpm concurrently 'pnpm:dev' 'pnpm:e2e'",
+                read(false, true, true),
+            ),
+            // `&&` and `&>` run nothing in the background.
+            (
+                "npm run build && npm start &> log",
+                read(false, true, false),
+            ),
+        ] {
+            assert_eq!(at(line), want, "{line}");
+        }
+        let kit = place(Os::Linux, KIT);
+        assert_eq!(inside("git push", &kit), None);
+        assert!(inside("git push | tail -3", &kit).is_some());
     }
 
     #[test]

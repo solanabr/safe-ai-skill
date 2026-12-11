@@ -217,6 +217,101 @@ pub(super) fn config(text: &str, out: &mut FileOut) {
     }
 }
 
+/// A source a `.cargo/config.toml` points elsewhere: `[source.<replaced>] replace-with =
+/// "<with>"`, or crates.io's own index set under `[registries.crates-io]` or `[registry]`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Redirect {
+    /// The source whose packages come from elsewhere: `crates-io`, a git URL, another name.
+    pub(crate) replaced: String,
+    /// The source or registry that takes its place; empty where an index is set in place.
+    pub(crate) with: String,
+    /// Where that one takes packages from: its `registry`, `local-registry`, `directory` or `git`
+    /// under `[source.<with>]`, its `index` under `[registries.<with>]`, or the index set.
+    pub(crate) from: Option<String>,
+}
+
+/// The kinds of `[source.<name>]` that say where its packages come from.
+const SOURCE_KINDS: &[&str] = &["registry", "local-registry", "directory", "git"];
+
+/// The source redirects `text`, a `.cargo/config.toml`, makes ([`Redirect`]): each
+/// `replace-with` under `[source]`, written as a table, a dotted key or an inline table, with
+/// where its replacement takes packages from; and an `index` set for crates.io itself. A
+/// registry of its own (`[registries.corp]`) points nothing elsewhere.
+pub(crate) fn source_redirects(text: &str) -> Vec<Redirect> {
+    let mut settings: Vec<(Vec<String>, String)> = Vec::new();
+    for e in entries(text).into_iter().filter(|e| !e.header) {
+        let mut path = key_path(e.table());
+        path.extend(key_path(&e.key));
+        if e.value.trim_start().starts_with('{') {
+            for key in SOURCE_KINDS.iter().chain(&["replace-with", "index"]) {
+                if let Some(value) = inline_get(&e.value, key) {
+                    let mut inner = path.clone();
+                    inner.push((*key).to_string());
+                    settings.push((inner, value.to_string()));
+                }
+            }
+        } else {
+            settings.push((path, unquote(&e.value).to_string()));
+        }
+    }
+    let defined = |name: &str| {
+        settings.iter().find_map(|(path, value)| {
+            let source = matches!(path.as_slice(), [s, n, kind]
+                if s == "source" && n == name && SOURCE_KINDS.contains(&kind.as_str()));
+            let registry = matches!(path.as_slice(), [r, n, k]
+                if r == "registries" && n == name && k == "index");
+            (source || registry).then(|| value.clone())
+        })
+    };
+    let mut out = Vec::new();
+    for (path, value) in &settings {
+        match path.as_slice() {
+            [s, replaced, k] if s == "source" && k == "replace-with" => out.push(Redirect {
+                replaced: replaced.clone(),
+                with: value.clone(),
+                from: defined(value),
+            }),
+            [r, n, k] if r == "registries" && n == "crates-io" && k == "index" => {
+                out.push(Redirect {
+                    replaced: "crates-io".to_string(),
+                    with: String::new(),
+                    from: Some(value.clone()),
+                })
+            }
+            [r, k] if r == "registry" && k == "index" => out.push(Redirect {
+                replaced: "crates-io".to_string(),
+                with: String::new(),
+                from: Some(value.clone()),
+            }),
+            _ => {}
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The parts of a dotted TOML key or table name, each without its quotes (`source."a.b"` is
+/// `source`, `a.b`).
+fn key_path(key: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    if key.trim().is_empty() {
+        return parts;
+    }
+    let (mut part, mut quote) = (String::new(), None);
+    for c in key.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => part.push(c),
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '.') => parts.push(std::mem::take(&mut part).trim().to_string()),
+            (None, c) => part.push(c),
+        }
+    }
+    parts.push(part.trim().to_string());
+    parts
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::{grade, Grade};

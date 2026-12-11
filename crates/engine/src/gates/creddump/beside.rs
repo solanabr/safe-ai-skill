@@ -45,6 +45,37 @@ const GIT_RUNS: &[&str] = &[
     "ASKPASS", "CONFIG", "DIFF", "EDITOR", "EXEC", "PAGER", "PROXY", "SSH", "VISUAL",
 ];
 
+/// Subcommands of `docker compose` that run only the services its file names, and show no file.
+const COMPOSE_PLAIN: &[&str] = &[
+    "down", "logs", "ps", "pull", "restart", "start", "stop", "up",
+];
+
+/// Options of `docker compose` before its subcommand that take the next word.
+const COMPOSE_VALUES: &[&str] = &[
+    "-f",
+    "--file",
+    "-p",
+    "--project-name",
+    "--profile",
+    "--env-file",
+    "--project-directory",
+    "--ansi",
+    "--progress",
+];
+
+/// Whether `docker compose` with `args` (after `compose`) runs a [`COMPOSE_PLAIN`] subcommand.
+fn compose_plain(args: &[&str]) -> bool {
+    let mut i = 0;
+    while let Some(word) = args.get(i) {
+        match *word {
+            w if COMPOSE_VALUES.contains(&w) => i += 2,
+            w if w.starts_with('-') => i += 1,
+            _ => break,
+        }
+    }
+    args.get(i).is_some_and(|sub| COMPOSE_PLAIN.contains(sub))
+}
+
 /// A line that exports a wallet.
 pub(super) struct Beside<'a> {
     parsed: &'a Parsed,
@@ -137,6 +168,16 @@ impl Beside<'_> {
                 builds.contains(&first) && !given(&["--config"])
             }
             "cp" | "date" | "mv" | "tsc" => true,
+            "docker" => args.first() == Some(&"compose") && compose_plain(&args[1..]),
+            "docker-compose" => compose_plain(args),
+            // A port check: no data, no program.
+            "nc" | "ncat" | "netcat" => {
+                letter('z')
+                    && !letter('e')
+                    && !letter('c')
+                    && !given(&["--exec", "--sh-exec", "--lua-exec"])
+            }
+            "ps" => !envread::ps_prints_env(cmd),
             "curl" => envread::all_local(args),
             "git" => self.is_plain_git(d, args),
             "jq" => !letter('f') && !args.iter().any(|w| w.to_ascii_lowercase().contains("env")),

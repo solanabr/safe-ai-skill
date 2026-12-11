@@ -134,7 +134,7 @@ pub fn confirm_prompt(
     now: u64,
     session: Option<&str>,
 ) -> Option<ConfirmOutcome> {
-    confirm_prompt_in(dir, prompt, now, session, crate::headless::session_check)
+    confirm_prompt_in(dir, prompt, now, session, crate::headless::code_check)
 }
 
 /// [`confirm_prompt`] with the session check given. On a confirmation line in a session that
@@ -149,9 +149,23 @@ pub fn confirm_prompt_in(
     session: Option<&str>,
     check: impl FnOnce() -> SessionCheck,
 ) -> Option<ConfirmOutcome> {
+    confirm_prompt_within(dir, prompt, now, session, check, confirm::Reach::All)
+}
+
+/// [`confirm_prompt_in`] taking only a request within `reach`. A session whose project is at Off
+/// confirms only a change to that project's own tier; told so, the user can raise the project's
+/// tier and type the same code again.
+pub fn confirm_prompt_within(
+    dir: &DataDir,
+    prompt: &str,
+    now: u64,
+    session: Option<&str>,
+    check: impl FnOnce() -> SessionCheck,
+    reach: confirm::Reach<'_>,
+) -> Option<ConfirmOutcome> {
     if matches!(confirm::classify(prompt), confirm::PromptForm::Line(_)) {
         match check() {
-            SessionCheck::Refused(why) => {
+            SessionCheck::Refused(why) | SessionCheck::NotHost(why) => {
                 return Some(user_only(format!(
                     "safe-ai-skill: nothing confirmed: {why}. Confirmation codes are accepted \
                      only in an interactive Claude Code session you started yourself; the \
@@ -162,7 +176,13 @@ pub fn confirm_prompt_in(
             SessionCheck::Interactive => {}
         }
     }
-    match confirm::confirm_attempt_for(dir, prompt, now, session.unwrap_or("")) {
+    match confirm::confirm_attempt_within(dir, prompt, now, session.unwrap_or(""), reach) {
+        Attempt::Beyond { summary } => Some(user_only(format!(
+            "safe-ai-skill: nothing confirmed: this project is at tier off, so a confirmation \
+             here takes only a change to this project's own tier, and `{summary}` reaches \
+             further. Raise this project's tier first (`safe-ai-skill tier relaxed --project`), \
+             then type the code again. The request is still pending."
+        ))),
         Attempt::NotThisSession => Some(user_only(
             "safe-ai-skill: nothing confirmed. No pending request belongs to this Claude Code \
              session: a code works only in the session that made the request or first showed \
@@ -220,10 +240,10 @@ fn user_only(text: String) -> ConfirmOutcome {
 
 /// The `systemMessage` announcing new confirmation codes of `session`, if any (user only).
 /// Nothing is announced without a session id, or unless the session is
-/// [`SessionCheck::Interactive`] ([`crate::headless::session_check`]): a code shown elsewhere
+/// [`SessionCheck::Interactive`] ([`crate::headless::code_check`]): a code shown elsewhere
 /// could reach an agent.
 pub fn announce(dir: &DataDir, now: u64, session: Option<&str>) -> Option<String> {
-    announce_in(dir, now, session, crate::headless::session_check)
+    announce_in(dir, now, session, crate::headless::code_check)
 }
 
 /// [`announce`] with the session check given.

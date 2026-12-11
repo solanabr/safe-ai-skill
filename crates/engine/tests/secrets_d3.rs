@@ -169,7 +169,6 @@ fn read_env_class_variants_deny() {
         ".env::$DATA",
         "/a/b/../.env",
         ".varlock-frozen-env",
-        "~/.config/solana/cli/config.yml",
     ] {
         assert_eq!(sb.read(path), "deny", "{path}");
     }

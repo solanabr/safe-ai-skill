@@ -1,11 +1,13 @@
-//! Codex-only pieces of the adapter: which `adapt codex` entries exist ([`route`]), the opt-in
-//! PostToolUse redaction block ([`redact_block`]), and the interactive-session check
-//! ([`interactive_reason`]).
+//! Codex-only pieces of the adapter: which `adapt codex` entries exist ([`route`]), the
+//! PostToolUse redaction block ([`redact_block`], on in the template), and the
+//! interactive-session check ([`interactive_reason`]).
 //!
 //! Contract (openai/codex `rust-v0.164.0`, `codex-rs/hooks/src`): PreToolUse honours only a
 //! `deny` with a reason (`engine/output_parser.rs` `parse_pre_tool_use`); PostToolUse can
 //! replace the model-visible result only by blocking it (`{"decision":"block","reason":…}`,
-//! `events/post_tool_use.rs`, applied in `core/src/tools/registry.rs` as an error result);
+//! `events/post_tool_use.rs`, applied in `core/src/tools/registry.rs`: the reason becomes the
+//! tool result the model gets, with no error mark on the Responses wire, checked live on
+//! 0.173.0 and 0.175.0);
 //! `SessionStart` takes `systemMessage` and `hookSpecificOutput.additionalContext`
 //! (`events/session_start.rs`). Every output object rejects unknown fields (`schema.rs`).
 
@@ -57,17 +59,19 @@ pub const SESSION_SCOPE: &str = "safe-ai-skill (Codex): this report covers the t
      MCP servers in Codex's config.toml are not scanned; the Bash, apply_patch and MCP gates \
      still apply.";
 
-/// Opening of the reason that carries a redacted result.
-pub const REDACTED_PREFIX: &str = "safe-ai-skill withheld this tool result because it contained \
-     secrets (opt-in redaction for Codex). The same output with the secrets replaced by \
-     placeholders follows; use it as the command's output:";
+/// Opening of the reason that carries a redacted result. Codex hands the model the reason as
+/// the tool result, without the exit-code header a normal result has, so it reads as the output
+/// and says that the exit status is not shown. Codex only: Claude Code's redaction rewrites the
+/// result in place.
+pub const REDACTED_PREFIX: &str =
+    "Output with secrets hidden by safe-ai-skill (exit status not shown):";
 
 /// The PostToolUse block for a result too large (or too malformed) to scan.
 pub fn withheld() -> Value {
     serde_json::json!({
         "decision": "block",
-        "reason": "safe-ai-skill withheld this tool result: it is too large to scan for secrets \
-                   (opt-in redaction for Codex). Narrow the command's output and run it again.",
+        "reason": "safe-ai-skill withheld this tool result: it is too large to scan for secrets. \
+                   Narrow the command's output and run it again.",
     })
 }
 
@@ -81,7 +85,7 @@ pub fn redact_block(updated: Option<Value>) -> Option<Value> {
     };
     Some(serde_json::json!({
         "decision": "block",
-        "reason": format!("{REDACTED_PREFIX}\n\n{text}"),
+        "reason": format!("{REDACTED_PREFIX}\n{text}"),
     }))
 }
 
@@ -1092,7 +1096,7 @@ mod tests {
             route("redact", &[BLOCK_WITH_REDACTION.to_string()]),
             Some(Route::RedactBlock)
         );
-        assert_eq!(route("redact", &[]), None, "redaction is opt-in only");
+        assert_eq!(route("redact", &[]), None, "only the block form exists");
         assert_eq!(route("gate-read", &[]), None);
         assert_eq!(route("gate-bash", &["x".to_string()]), None);
         assert_eq!(route("session-start", &["x".to_string()]), None);

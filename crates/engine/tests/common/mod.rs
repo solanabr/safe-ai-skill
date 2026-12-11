@@ -36,6 +36,95 @@ pub fn refused_sol(d: &safe_ai_skill::io::Decision) -> bool {
     matches!(d, safe_ai_skill::io::Decision::Deny { reason } if reason.starts_with("SOL transfer on "))
 }
 
+/// The Solana exceptions of the sandbox block at `tier`, as `(list, entry)`: what the embedded
+/// `sandbox.list` runs outside the sandbox or opens there. The block holds them only while the Solana
+/// switch is on.
+pub fn solana_exceptions(tier: Tier) -> Vec<(&'static str, String)> {
+    let list = safe_ai_skill::firewall::domain::builtin();
+    let mut commands = list.exclude_commands_at(tier);
+    match tier {
+        Tier::Relaxed => commands.extend(list.exclude_at_relaxed.iter().map(String::as_str)),
+        Tier::Medium => commands.extend(list.exclude_at_medium.iter().map(String::as_str)),
+        _ => {}
+    }
+    let mut out: Vec<(&str, String)> = commands
+        .into_iter()
+        .map(|c| ("sandbox.excludedCommands", c.to_string()))
+        .collect();
+    let writes = list.allow_write_at(tier).into_iter();
+    out.extend(writes.map(|p| ("sandbox.filesystem.allowWrite", p.to_string())));
+    if tier == Tier::High {
+        let reads = list.allow_read_entries().into_iter();
+        out.extend(reads.map(|p| ("sandbox.filesystem.allowRead", p)));
+    }
+    out
+}
+
+/// What the embedded `sandbox.list` closes in the block at `tier` with the Solana switch on or off, as
+/// `(list, entry)`: the default wallet (to reads at every tier while the switch is off), the keypairs
+/// beside it, where programs on the `PATH` come from, and Solana's RPC hosts.
+pub fn solana_protections(tier: Tier) -> Vec<(&'static str, String)> {
+    let list = safe_ai_skill::firewall::domain::protections();
+    let reads = list.deny_read_at(tier).into_iter();
+    let writes = list.deny_write_at(tier).into_iter();
+    let hosts = list.deny_domains_at(tier).into_iter();
+    reads
+        .map(|p| ("sandbox.filesystem.denyRead", p.to_string()))
+        .chain(writes.map(|p| ("sandbox.filesystem.denyWrite", p.to_string())))
+        .chain(hosts.map(|h| ("sandbox.network.deniedDomains", h.to_string())))
+        .collect()
+}
+
+/// Assert the Solana part of a sandbox block at `tier`, whose lists `has(list, entry)` reads: the
+/// exceptions only while the switch is `on`, and what the embedded list closes either way. Some by
+/// name, as docs/tiers.md gives them: with the switch off nothing runs outside for Solana, and the
+/// default wallet and the folders on the `PATH` stay closed.
+pub fn assert_solana_part(has: &dyn Fn(&str, &str) -> bool, tier: Tier, on: bool, case: &str) {
+    let case = format!("{case}: {tier:?}, switch on: {on}");
+    for (list, entry) in solana_exceptions(tier) {
+        assert_eq!(has(list, &entry), on, "{case}: {list} {entry}");
+    }
+    for (list, entry) in solana_protections(tier) {
+        assert!(has(list, &entry), "{case}: {list} {entry}");
+    }
+    let excluded = "sandbox.excludedCommands";
+    for command in ["anchor test*", "surfpool start*"] {
+        assert_eq!(has(excluded, command), on, "{case}: {command}");
+    }
+    let signs_outside = on && tier != Tier::High;
+    assert_eq!(has(excluded, "solana *"), signs_outside, "{case}");
+    assert_eq!(has(excluded, "anchor deploy*"), signs_outside, "{case}");
+    let writes = "sandbox.filesystem.allowWrite";
+    assert_eq!(has(writes, "~/.config/solana"), on, "{case}");
+    let reads = "sandbox.filesystem.allowRead";
+    assert_eq!(
+        has(reads, "~/.config/solana/cli/**"),
+        on && tier == Tier::High,
+        "{case}"
+    );
+    let wallet = "~/.config/solana/id.json";
+    assert!(has("sandbox.filesystem.denyRead", wallet), "{case}");
+    for closed in [
+        wallet,
+        "~/.avm/bin",
+        "~/.local/share/solana/install",
+        "~/.config/solana/install/config.yml",
+    ] {
+        assert!(
+            has("sandbox.filesystem.denyWrite", closed),
+            "{case}: {closed}"
+        );
+    }
+    let hosts = "sandbox.network.deniedDomains";
+    assert!(has(hosts, "api.mainnet-beta.solana.com"), "{case}");
+    assert!(has(hosts, "api.mainnet.solana.com"), "{case}");
+    assert_eq!(
+        has(hosts, "api.devnet.solana.com"),
+        tier >= Tier::Medium,
+        "{case}"
+    );
+}
+
 /// Whether these tests (and the binary under test) were built with `--features test-hooks`,
 /// which honours the trusted-data-dir and sandbox overrides [`Invocation`] sets.
 pub const TEST_HOOKS: bool = cfg!(feature = "test-hooks");
@@ -667,4 +756,17 @@ impl BashWorld {
             .collect();
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
+}
+
+/// Write the Solana CLI config in `home`, naming the RPC URL `url`, as `solana config set` writes it: the file the
+/// gates read for the cluster of a command that names none.
+pub fn write_cli_config(home: &Path, url: &str) {
+    let dir = home.join(".config/solana/cli");
+    std::fs::create_dir_all(&dir).expect("create the CLI config folder");
+    let keypair = home.join(".config/solana/id.json");
+    let text = format!(
+        "---\njson_rpc_url: \"{url}\"\nwebsocket_url: \"\"\nkeypair_path: {}\ncommitment: confirmed\n",
+        keypair.display()
+    );
+    std::fs::write(dir.join("config.yml"), text).expect("write the CLI config");
 }

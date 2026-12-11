@@ -53,6 +53,14 @@ use crate::policy::tier::Tier;
 use crate::policy::Policy;
 use crate::spend::{self, SolMove, SpendLedger};
 
+mod memo;
+mod runs;
+mod writes;
+
+pub(crate) use memo::memo_verdict;
+pub(crate) use runs::{anchor_commands, AnchorCommand};
+pub(crate) use writes::solana_written;
+
 /// Classify a bash command and decide.
 ///
 /// Returns the natural decision (before relaxation) and a [`GateMeta`] describing the
@@ -141,9 +149,16 @@ pub fn over_cap(policy: &Policy) -> (Decision, GateMeta) {
 }
 
 /// Substrings that send a command to the full gate (after line continuations, quotes and
-/// backslashes are removed): the family programs, `solana-keygen`, and `xargs` (whose
-/// replacement string can become the program).
-const TRIGGERS: &[&str] = &["solana", "spl-token", "anchor", "keygen", "xargs"];
+/// backslashes are removed): the family programs, `solana-keygen`, `surfpool` (a runbook signs),
+/// and `xargs` (whose replacement string can become the program).
+const TRIGGERS: &[&str] = &[
+    "solana",
+    "spl-token",
+    "anchor",
+    "keygen",
+    "surfpool",
+    "xargs",
+];
 
 /// Whether `command` could concern this gate or the wallet gate. Conservative: when in doubt,
 /// the full gate runs. It does when the command is over the work cap (any size over
@@ -175,7 +190,7 @@ pub fn may_concern(command: &str) -> bool {
     parsed.unparseable
         || parsed.opaque
         || parsed.write_then_run
-        || !parsed.scripts.is_empty()
+        || parsed.scripts.iter().any(|script| script.is_gated())
         || parsed.commands.iter().any(|c| {
             let program = c.program();
             c.is_family()
@@ -432,6 +447,11 @@ fn decide_parsed_at(
     if parsed.substituted_code {
         return unreadable_at(ask_substituted(), tier);
     }
+    // A shell form that runs code, or makes the program, in a way the parser does not read (zsh's
+    // `${(e)x}`, `*(e:'…':)`): whatever it names.
+    if parsed.unread_code {
+        return unreadable_at(ask_unread_code(), tier);
+    }
     // Without the Solana rules ([`Policy::solana`]) no solana-family command is judged: only
     // what no gate can read, above and below, is.
     let solana = policy.solana();
@@ -488,6 +508,13 @@ fn decide_parsed_at(
                 config.as_ref(),
                 &mut unvetted,
             )
+        } else if let Some(verdict) = solana
+            .then(|| runs::surfpool(command, cmd, parsed, ctx, policy))
+            .flatten()
+        {
+            // Nothing else on the line vouches for a runbook.
+            unvetted = true;
+            verdict
         } else if let Some(verdict) =
             dynamic_decision(command, cmd, parsed, ctx, policy, &placeholders)
         {
@@ -497,6 +524,7 @@ fn decide_parsed_at(
         } else {
             unvetted = true;
             let written = config_write(command, cmd, parsed, cd_dirs.as_deref());
+            let written = written.or_else(|| written_outside(cmd, policy));
             changes.extend(written.map(|c| (at, c)));
             continue;
         };
@@ -701,6 +729,13 @@ fn family_decision(
         Decision::Ask {
             reason: format!("{program} command redirects output to a file — approve to proceed"),
         }
+    } else {
+        decision
+    };
+    let decision = if decision == Decision::Allow && memo::memo_expands(cmd) {
+        // What the memo puts on chain is not spelled out: no allow vouches for it.
+        *unvetted = true;
+        Decision::Defer
     } else {
         decision
     };
@@ -1245,9 +1280,16 @@ fn beside_variables(
     argv: &Argv,
     parsed: &Parsed,
 ) -> Cluster {
-    let held = variable_values(cmd.words.get(1..).unwrap_or_default(), parsed);
+    let words = cmd.words.get(1..).unwrap_or_default();
+    let held = variable_values(words, parsed);
     if held.is_empty() || argv.cluster_flag_stands() {
         return cluster;
+    }
+    // One the line sets where the parser does not look (`A[0]=-um`) may hold any flags.
+    let taken = words.iter().filter(|w| w.dynamic && w.splits);
+    let mut names = taken.flat_map(|w| context::expanded_names(&w.text));
+    if names.any(|name| context::sets_out_of_sight(name, parsed)) {
+        cluster.network = context::riskier(cluster.network, Network::Unknown);
     }
     // `ARGS="$ARGS -um"` is no value spelled out.
     let unspelled = parsed
@@ -1725,7 +1767,8 @@ fn rewritten_toml(
 }
 
 /// The cluster the CLI config names by the time `cmd`, the line's command `at`, runs, and what changed it
-/// last: what the last of the `changes` that has surely run leaves, or what any after it may.
+/// last: what the last of the `changes` that has surely run leaves, or what any after it may. Changes to test
+/// clusters in every branch of an `if` with an `else` count as one that has surely run.
 fn changed_config(
     changes: &[(usize, (Network, String))],
     at: usize,
@@ -1736,6 +1779,16 @@ fn changed_config(
     let sure = changes
         .iter()
         .rposition(|(change, _)| parsed.ran_before(*change, at));
+    let branches = (sure.map_or(0, |s| s + 1)..changes.len())
+        .rev()
+        .find(|&from| {
+            let left = changes.get(from..).unwrap_or_default();
+            let commands: Vec<usize> = left.iter().map(|(change, _)| *change).collect();
+            left.iter()
+                .all(|(_, (network, _))| is_test_cluster(*network))
+                && parsed.one_ran_before(&commands, at)
+        });
+    let sure = branches.or(sure);
     let left = changes.get(sure.unwrap_or_default()..)?;
     let (_, (_, what)) = left.last()?;
     // `anchor` falls back on the config when its project names no cluster, which counts by itself.
@@ -1814,9 +1867,36 @@ fn config_write(
         let code = args.iter().map(|w| &w.text).chain(&parsed.stdin_code);
         shell::interpreter_at(&cmd.words).is_some() && code.into_iter().any(|c| holds_config(c))
     };
-    let by_redirect = cmd.writes_file && holds_config(command);
+    // Its own redirects: one that names the config, or one spelled with an expansion on a line that names it.
+    // Without them, the line.
+    let by_redirect = cmd.writes_file
+        && match parsed.streams_of(position(parsed, cmd)) {
+            Some(streams) => streams
+                .redirections
+                .iter()
+                .filter(|redirect| redirect.op.contains('>'))
+                .filter_map(|redirect| redirect.target.as_ref())
+                .any(|target| {
+                    names_config(&target.text) || (target.dynamic && holds_config(command))
+                }),
+            None => holds_config(command),
+        };
     (by_redirect || by_words() || by_code())
         .then(|| (Network::Unknown, format!("{program} onto the CLI config")))
+}
+
+/// Outside Claude Code's sandbox ([`TierContext::outside`](crate::policy::tier::TierContext)), where it may
+/// write any file, a program the gate does not know may rewrite the CLI config under whatever name: what
+/// reads it later reads a cluster that cannot be told. Inside, the line cannot reach mainnet, and the next
+/// call reads the config again.
+fn written_outside(cmd: &SimpleCommand, policy: &Policy) -> Option<(Network, String)> {
+    let known = !cmd.writes_file && only_reads(cmd);
+    (policy.runtime.outside && !known).then(|| {
+        (
+            Network::Unknown,
+            format!("{} outside the sandbox", cmd.program()),
+        )
+    })
 }
 
 /// Whether `cmd` leaves the files it names as they are: it prints them, or something about them.
@@ -2446,6 +2526,7 @@ fn classify_solana(argv: &Argv, ctx: &Context, policy: &Policy) -> (Decision, Ga
             Err(verdict) => verdict,
         },
         "close" => account_close_decision("solana", ctx),
+        "ping" => ping_decision(ctx),
         "program-v4" => match word_or_ask(argv, 1, "solana") {
             Ok(action) if action == "deploy" => deploy_decision("solana", ctx, argv),
             Ok(action) if action == "show" || action == "download" => readonly("solana"),
@@ -2730,6 +2811,26 @@ fn deploy_decision(program: &str, ctx: &Context, argv: &Argv) -> (Decision, Gate
             reason: "Deploy to an unidentified network — approve to proceed".to_string(),
         },
         Network::Devnet | Network::Testnet | Network::Localnet => Decision::Defer,
+    };
+    (decision, meta)
+}
+
+/// `solana ping` signs and sends a transaction each round, paying its fee and any compute-unit price
+/// it is given from the default signer: judged like a deploy, a hard guard. Mainnet or an
+/// unidentified network asks (a deny at High, [`class_c_at`]); a positively identified test network
+/// has no opinion below High and asks at High ([`test_cluster_write_at`]).
+fn ping_decision(ctx: &Context) -> (Decision, GateMeta) {
+    let mut meta = GateMeta::new(Scope::Deploy, true);
+    meta.program = Some("solana".to_string());
+    let decision = match ctx.network {
+        Network::Devnet | Network::Testnet | Network::Localnet => Decision::Defer,
+        network => Decision::Ask {
+            reason: format!(
+                "`solana ping` sends paid transactions on {}, at any compute-unit price it is \
+                 given — approve to proceed (no grant covers it)",
+                cluster_label(network)
+            ),
+        },
     };
     (decision, meta)
 }
@@ -3057,6 +3158,20 @@ fn ask_substituted() -> (Decision, GateMeta) {
     )
 }
 
+/// A shell form runs code, or makes the program, in a way the gate does not read
+/// ([`Parsed::unread_code`]). A hard-guard ask.
+fn ask_unread_code() -> (Decision, GateMeta) {
+    (
+        Decision::Ask {
+            reason: "This command runs code through a shell form the gate cannot read (a zsh \
+                     `(e)` flag, a flag on the program, a glob qualifier that runs code, an \
+                     array element run as code) — approve to proceed"
+                .to_string(),
+        },
+        GateMeta::unreadable(),
+    )
+}
+
 /// The program is an expansion that could be a solana-family program (`$(echo sol)ana`,
 /// `X=solana; $X …`, `$X transfer …`). A hard-guard ask.
 fn ask_dynamic_program() -> (Decision, GateMeta) {
@@ -3168,7 +3283,6 @@ pub(crate) fn is_solana_readonly(sub: &str) -> bool {
             | "logs"
             | "nonce"
             | "nonce-account"
-            | "ping"
             | "recent-prioritization-fees"
             | "rent"
             | "resolve-signer"

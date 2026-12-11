@@ -436,7 +436,7 @@ expect_codex_block() {
 }
 
 # Codex hooks (`adapt codex …`): Codex runs a call whose hook fails, so every failure is a
-# deny (PreToolUse) or a block (the opt-in redaction), printed with exit 0.
+# deny (PreToolUse) or a block (the redaction), printed with exit 0.
 codex_matrix() {
   for b in deny silent; do
     fresh

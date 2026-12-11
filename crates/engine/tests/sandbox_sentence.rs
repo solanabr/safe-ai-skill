@@ -195,6 +195,99 @@ fn a_quiet_command_that_found_nothing_is_explained() {
     assert_eq!(w.after(RELAXED, input, "41213", false), Value::Null);
 }
 
+/// What the model is told on Linux after a call that didn't reach a server on `localhost`.
+const LOCALHOST: &str =
+    "Sandbox on Linux gives each command its own localhost; the server may be running, in another \
+     command or outside. Start the server and what talks to it in one command, or run both outside the \
+     sandbox.";
+
+/// What the model is told after a call whose client didn't find a host by itself.
+const LOOKUP: &str =
+    "Sandbox lets the network out only through its proxy, which this client doesn't use, so it finds no \
+     host, even an allowed one; the host may be up, it works outside the sandbox.";
+
+/// A client that looks a host up by itself finds none in the sandbox, on Linux and on a Mac. On Linux and WSL2
+/// every sandboxed command has a `localhost` of its own as well; on a Mac, where it doesn't, nothing is said
+/// about that.
+#[test]
+fn the_network_of_the_sandbox_is_explained() {
+    let w = World::new("sentence-network");
+    let linux = cfg!(target_os = "linux");
+    let refused = "Error: failed to get recent blockhash: FetchError: request to \
+                   http://127.0.0.1:8899/ failed, reason: connect ECONNREFUSED 127.0.0.1:8899";
+    let not_found = "Error: getaddrinfo ENOTFOUND db.abcdefgh.supabase.co\n  code: 'ENOTFOUND',";
+    for (command, output, said, told_here) in [
+        ("npx tsx scripts/init.ts", refused, LOCALHOST, linux),
+        ("npx prisma migrate deploy", not_found, LOOKUP, true),
+    ] {
+        let want = |event: &str| match told_here {
+            true => told(event, said),
+            false => Value::Null,
+        };
+        let alone = json!({ "command": command });
+        let piped = json!({ "command": format!("{command} 2>&1 | tail -5") });
+        for tier in [Tier::Relaxed, Tier::High] {
+            let session = Session { tier, ..RELAXED };
+            let failed = w.after(session, alone.clone(), output, true);
+            assert_eq!(failed, want("PostToolUseFailure"), "{command} {tier:?}");
+            let hidden = w.after(session, piped.clone(), output, false);
+            assert_eq!(hidden, want("PostToolUse"), "{command} {tier:?}");
+        }
+        // Nothing hid the status of a call that worked.
+        assert_eq!(w.after(RELAXED, alone, output, false), Value::Null);
+        let outside = json!({ "command": command, "dangerouslyDisableSandbox": true });
+        assert_eq!(w.after(RELAXED, outside, output, true), Value::Null);
+    }
+    // The line started the validator, on the `localhost` of what talks to it.
+    let serving = "solana-test-validator -r >/dev/null 2>&1 & sleep 5 && npx tsx scripts/init.ts";
+    let answer = w.after(RELAXED, json!({ "command": serving }), refused, true);
+    assert_eq!(answer, Value::Null);
+    // `gh`, which can't work inside, is told as a login, once: on a Mac by its own rule (its login
+    // is in the keychain), on Linux by the settings' `gh pr *` entry, since a login in a file works there.
+    let gh = json!({ "command": "gh pr checks 1 | head; npx prisma migrate deploy" });
+    let output = format!("error connecting to api.github.com: Could not resolve host\n{not_found}");
+    let named = if linux { "`gh pr`" } else { "`gh`" };
+    let login = format!(
+        "Sandbox blocked the login for {named}; not a login problem, it works outside the sandbox."
+    );
+    let answer = w.after(RELAXED, gh, &output, true);
+    assert_eq!(answer, told("PostToolUseFailure", &login));
+}
+
+/// `solana` is told that the sandbox closed its RPC host only where the settings close it: the plugin's block closes
+/// mainnet's at every tier and devnet's from Medium, in `sandbox.network.deniedDomains`.
+#[test]
+fn an_rpc_host_is_closed_where_the_settings_close_it() {
+    let w = World::new("sentence-cluster");
+    let unreached = |url: &str| format!("Error: error sending request for url ({url})");
+    let cluster =
+        "Sandbox blocked `solana` from the cluster's RPC host; not a network problem, it works \
+                   outside the sandbox.";
+    let devnet = unreached("https://api.devnet.solana.com/");
+    let mainnet = unreached("https://api.mainnet-beta.solana.com/");
+    let input = json!({ "command": "solana balance 2>&1 | tail -1" });
+    for (denied, host, said) in [
+        (r#"["api.mainnet-beta.solana.com"]"#, &devnet, None),
+        (
+            r#"["api.mainnet-beta.solana.com"]"#,
+            &mainnet,
+            Some(cluster),
+        ),
+        (
+            r#"["api.mainnet-beta.solana.com","api.devnet.solana.com"]"#,
+            &devnet,
+            Some(cluster),
+        ),
+    ] {
+        w.settings(&format!(
+            r#"{{"sandbox":{{"enabled":true,"network":{{"deniedDomains":{denied}}}}}}}"#
+        ));
+        let answer = w.after(RELAXED, input.clone(), host, false);
+        let want = said.map_or(Value::Null, |said| told("PostToolUse", said));
+        assert_eq!(answer, want, "{denied} {host}");
+    }
+}
+
 #[test]
 fn a_failure_of_another_cause_or_outside_gets_nothing() {
     let w = World::new("sentence-none");
@@ -238,6 +331,35 @@ fn a_secret_and_the_sandbox_are_told_in_one_answer() {
     let told = told.unwrap_or_default();
     assert!(told.contains("could not be redacted"), "{answer}");
     assert!(told.ends_with(DOCKER), "{answer}");
+}
+
+/// After a call that ended with 0 the redact hook has taken the secrets out of what the model sees, and the sentence
+/// that names the files git could not replace takes them out as well: git's words, which name them, are the
+/// command's own output.
+#[test]
+fn the_files_git_names_are_told_as_redaction_leaves_them() {
+    let w = World::new("sentence-unlink");
+    std::fs::write(w.proj.join(".env"), "HELIUS_API_KEY=abcd1234efgh5678\n").unwrap();
+    let token = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+    let input = json!({ "command": "git stash pop; sed -n 's/^token: //p' config/app.yml" });
+    for name in [token, "abcd1234efgh5678"] {
+        let output = format!("error: unable to unlink old '{name}': Operation not permitted");
+        let answer = w.after(RELAXED, input.clone(), &output, false);
+        let told = answer["hookSpecificOutput"]["additionalContext"].as_str();
+        let told = told.unwrap_or_default();
+        assert!(
+            told.starts_with("Sandbox blocked `git stash` from replacing `"),
+            "{answer}"
+        );
+        assert!(!told.contains(name), "{told}");
+    }
+    let output = "error: unable to unlink old '.mcp.json': Operation not permitted";
+    let answer = w.after(RELAXED, input, output, false);
+    let told = answer["hookSpecificOutput"]["additionalContext"].as_str();
+    assert!(
+        told.is_some_and(|t| t.contains("from replacing `.mcp.json`, a file Claude Code protects")),
+        "{answer}"
+    );
 }
 
 #[test]

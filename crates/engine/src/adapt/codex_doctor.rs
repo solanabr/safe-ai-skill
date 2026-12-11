@@ -1,18 +1,23 @@
-//! `safe-ai-skill doctor --codex`: run each configured Codex hook the way Codex does and check
-//! that it answers.
+//! `safe-ai-skill doctor --codex`: check each configured Codex hook as Codex would load it, then
+//! run it the way Codex does and check that it answers.
 //!
-//! Codex runs a tool call unchecked when a hook command cannot start at all (exit 127 from
-//! `$SHELL -lc`: the shim is not on the login-shell `PATH`, its path went away with an update,
-//! a typo in the command). Nothing in the hook can catch that, so this check runs every
-//! safe-ai-skill entry found in `$CODEX_HOME/hooks.json` (or `~/.codex/hooks.json`) and in each
-//! `.codex/hooks.json` from the working dir up, with a probe payload that must be denied (and,
-//! for the gates, one that must pass).
+//! Codex runs a tool call unchecked when a hook command cannot start at all (exit 127 from the
+//! shell: no shim at the path, its path went away with an update, a typo in the command), and
+//! never runs a hook it skips. Nothing in the hook can catch either, so this check reads the
+//! hooks Codex reads for a session in the working dir (`hooks.json` and `[hooks]` in
+//! `config.toml`, in `$CODEX_HOME` or `~/.codex`, then in each project `.codex/` from the
+//! repository root down to the working dir), and fails a safe-ai-skill hook Codex would skip: the
+//! hooks feature turned off, a hook not approved in `/hooks` or turned off there, a hook on the
+//! wrong event or under a matcher that never fires for its tool, a file Codex can't read. Then
+//! it runs each one with a probe payload that must be denied (and, for the gates, one that must
+//! pass). Probes run with the Solana switch on, so their answers don't depend on it.
 //!
 //! Only commands of the template's shape are run (`<path>/safe-ai-skill adapt codex <entry>
 //! [--block-with-redaction] [|| <fallback>]`, the path made of plain characters), and only
 //! their `safe-ai-skill …` part, rebuilt here: a project's hook file can't make this run
 //! anything else. Probes are audited like any hook call.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -20,8 +25,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::codex_config::{self, Item, Value as Toml};
+use super::codex_matcher;
+
 /// Longest a probe may take when the hook sets no timeout.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Largest hooks or config file read.
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 /// One hook command found in a hooks file.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +45,47 @@ pub struct Entry {
     pub command: String,
     /// The hook's timeout.
     pub timeout: Duration,
+    /// Its `onFailure` (Codex 0.173 and later), when set.
+    pub on_failure: Option<String>,
+    /// Its group's matcher, when set.
+    pub matcher: Option<String>,
+    /// Codex's key for its approval state (`hooks/src/lib.rs` `hook_key`):
+    /// `<file>:<event in snake case>:<group index>:<handler index>`.
+    pub key: String,
+}
+
+/// The event and the tool names Codex matches an entry's hook against (`core/src/tools/
+/// hook_names.rs`: `apply_patch` also answers to `Write` and `Edit`; SessionStart matches its
+/// `source`), or `None` for an entry this check doesn't know.
+fn wiring(entry: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match entry {
+        "gate-bash" | "gate-bash-secrets" => Some(("PreToolUse", &["Bash"])),
+        "gate-tamper" => Some(("PreToolUse", &["apply_patch", "Write", "Edit"])),
+        "gate-mcp" => Some(("PreToolUse", &["mcp__server__tool"])),
+        "session-start" => Some(("SessionStart", &["startup"])),
+        "redact" => Some(("PostToolUse", &["Bash"])),
+        _ => None,
+    }
+}
+
+/// `PreToolUse` as `pre_tool_use` (`hooks/src/lib.rs` `hook_event_key_label`).
+fn event_label(event: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in event.chars().enumerate() {
+        if c.is_ascii_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+fn hook_key(file: &Path, event: &str, group: usize, handler: usize) -> String {
+    format!(
+        "{}:{}:{group}:{handler}",
+        file.display(),
+        event_label(event)
+    )
 }
 
 /// A configured command split into what this check runs: the program word and the `adapt
@@ -59,38 +111,79 @@ pub fn parse_command(command: &str) -> Option<(String, Vec<String>)> {
     }
 }
 
-/// The hooks files Codex reads for a session in `cwd`: the user's and each project layer.
-pub fn hook_files(home: Option<&Path>, codex_home: Option<&Path>, cwd: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    match (codex_home, home) {
-        (Some(c), _) => files.push(c.join("hooks.json")),
-        (None, Some(h)) => files.push(h.join(".codex").join("hooks.json")),
-        _ => {}
-    }
+/// The Codex config dirs a session in `cwd` reads, in Codex's order: the user's (`user`, from
+/// `$CODEX_HOME` or `~/.codex`), then each project `.codex/` from the project root down to `cwd`
+/// (`config/src/loader/mod.rs` `discover_project_layers`). The project root is the nearest
+/// directory at or above `cwd` holding a `.git` file, or a `.git` dir with a `HEAD`; without one,
+/// only `cwd` itself. A project `.codex/` that is the user's dir is not read twice.
+pub fn layer_dirs(user: Option<&Path>, cwd: &Path) -> Vec<PathBuf> {
+    let same = |a: &Path, b: &Path| {
+        a == b
+            || matches!(
+                (crate::localfs::canonicalize(a), crate::localfs::canonicalize(b)),
+                (Ok(x), Ok(y)) if x == y
+            )
+    };
+    let is_root = |dir: &Path| {
+        let git = dir.join(".git");
+        git.is_file() || git.join("HEAD").is_file()
+    };
+    let root = cwd.ancestors().find(|d| is_root(d)).unwrap_or(cwd);
+    let mut project: Vec<PathBuf> = Vec::new();
     for dir in cwd.ancestors() {
-        let f = dir.join(".codex").join("hooks.json");
-        if !files.contains(&f) {
-            files.push(f);
+        let codex = dir.join(".codex");
+        if codex.is_dir() && !user.is_some_and(|u| same(u, &codex)) {
+            project.push(codex);
+        }
+        if dir == root {
+            break;
         }
     }
-    files.into_iter().filter(|f| f.is_file()).collect()
+    project.reverse();
+    user.map(Path::to_path_buf)
+        .into_iter()
+        .chain(project)
+        .collect()
 }
 
-/// The commands in one hooks file that mention safe-ai-skill.
+/// The commands in one hooks file that mention safe-ai-skill. An error when Codex could not
+/// read the file at all (`config/src/hook_config.rs` `HooksFile`: unknown top-level keys and a
+/// hook without a known `type` fail the whole file).
 pub fn entries(file: &Path, text: &str) -> Result<Vec<Entry>, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
     let mut out = Vec::new();
+    if let Some(key) = v
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.keys())
+        .find(|k| *k != "description" && *k != "hooks")
+    {
+        return Err(format!(
+            "Codex can't read it: unknown top-level key `{key}` (only `description` and `hooks`)"
+        ));
+    }
     let Some(events) = v.get("hooks").and_then(Value::as_object) else {
         return Ok(out);
     };
     for (event, groups) in events {
-        for group in groups.as_array().into_iter().flatten() {
-            for hook in group
+        for (g, group) in groups.as_array().into_iter().flatten().enumerate() {
+            let matcher = group
+                .get("matcher")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            for (h, hook) in group
                 .get("hooks")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
+                .enumerate()
             {
+                let kind = hook.get("type").and_then(Value::as_str);
+                if !matches!(kind, Some("command" | "mcp_tool" | "prompt" | "agent")) {
+                    return Err(format!(
+                        "Codex can't read it: a {event} hook has no known `type` (\"command\")"
+                    ));
+                }
                 let Some(command) = hook.get("command").and_then(Value::as_str) else {
                     continue;
                 };
@@ -106,11 +199,177 @@ pub fn entries(file: &Path, text: &str) -> Result<Vec<Entry>, String> {
                     event: event.clone(),
                     command: command.to_string(),
                     timeout,
+                    on_failure: hook
+                        .get("onFailure")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    matcher: matcher.clone(),
+                    key: hook_key(file, event, g, h),
                 });
             }
         }
     }
     Ok(out)
+}
+
+/// The safe-ai-skill commands among the hooks a `config.toml` defines in array-of-tables form
+/// (`[[hooks.<Event>]]`, then `[[hooks.<Event>.hooks]]` per handler).
+pub fn toml_entries(file: &Path, items: &[Item]) -> Vec<Entry> {
+    struct Building {
+        event: String,
+        group: usize,
+        handler: usize,
+        matcher: Option<String>,
+        command: Option<String>,
+        timeout: Option<u64>,
+        on_failure: Option<String>,
+    }
+    let mut groups: HashMap<String, usize> = HashMap::new();
+    let mut handlers = 0usize;
+    let mut matcher: Option<String> = None;
+    let mut current: Option<Building> = None;
+    let mut out = Vec::new();
+    let finish = |b: Option<Building>, out: &mut Vec<Entry>| {
+        let Some(b) = b else {
+            return;
+        };
+        let Some(command) = b.command.filter(|c| c.contains("safe-ai-skill")) else {
+            return;
+        };
+        out.push(Entry {
+            file: file.to_path_buf(),
+            key: hook_key(file, &b.event, b.group, b.handler),
+            event: b.event,
+            command,
+            timeout: b.timeout.map_or(DEFAULT_TIMEOUT, Duration::from_secs),
+            on_failure: b.on_failure,
+            matcher: b.matcher,
+        });
+    };
+    let mut event: Option<String> = None;
+    for item in items {
+        match item {
+            Item::Table { path, array: true } if path.len() == 2 && path[0] == "hooks" => {
+                finish(current.take(), &mut out);
+                let n = groups.entry(path[1].clone()).or_insert(0);
+                *n += 1;
+                handlers = 0;
+                matcher = None;
+                event = Some(path[1].clone());
+            }
+            Item::Table { path, array: true }
+                if path.len() == 3
+                    && path[0] == "hooks"
+                    && path[2] == "hooks"
+                    && event.as_deref() == Some(path[1].as_str()) =>
+            {
+                finish(current.take(), &mut out);
+                current = Some(Building {
+                    event: path[1].clone(),
+                    group: groups.get(&path[1]).copied().unwrap_or(1).saturating_sub(1),
+                    handler: handlers,
+                    matcher: matcher.clone(),
+                    command: None,
+                    timeout: None,
+                    on_failure: None,
+                });
+                handlers += 1;
+            }
+            Item::Table { .. } => {
+                finish(current.take(), &mut out);
+                event = None;
+            }
+            Item::Pair { path, value } => {
+                let in_group = path.len() == 3 && path[0] == "hooks";
+                if in_group && event.as_deref() == Some(path[1].as_str()) && path[2] == "matcher" {
+                    if let Toml::Str(m) = value {
+                        matcher = Some(m.clone());
+                    }
+                }
+                let Some(b) = current.as_mut() else {
+                    continue;
+                };
+                if path.len() != 4 || path[0] != "hooks" || path[1] != b.event || path[2] != "hooks"
+                {
+                    continue;
+                }
+                match (path[3].as_str(), value) {
+                    ("command", Toml::Str(c)) => b.command = Some(c.clone()),
+                    ("timeout", Toml::Int(t)) => b.timeout = u64::try_from(*t).ok(),
+                    ("onFailure", Toml::Str(f)) => b.on_failure = Some(f.clone()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    finish(current.take(), &mut out);
+    out
+}
+
+/// What turns every Codex hook off in a `config.toml`: `hooks = false` (or the older
+/// `codex_hooks = false`) under `[features]` (`features/src/lib.rs`), and the same under a
+/// profile's `[profiles.<name>.features]`, which applies when Codex runs with that profile.
+fn hooks_turned_off(items: &[Item]) -> (Vec<String>, Vec<String>) {
+    let mut always = Vec::new();
+    let mut profiles = Vec::new();
+    for item in items {
+        let Item::Pair {
+            path,
+            value: Toml::Bool(false),
+        } = item
+        else {
+            continue;
+        };
+        let key = |k: &str| k == "hooks" || k == "codex_hooks";
+        match path.as_slice() {
+            [f, k] if f == "features" && key(k) => {
+                always.push(format!("`{k} = false` under [features]"))
+            }
+            [p, name, f, k] if p == "profiles" && f == "features" && key(k) => {
+                profiles.push(format!("`{k} = false` under [profiles.{name}.features]"));
+            }
+            _ => {}
+        }
+    }
+    (always, profiles)
+}
+
+/// An approval state from `[hooks.state."<key>"]` in the user's `config.toml`.
+#[derive(Default)]
+struct HookState {
+    enabled: Option<bool>,
+    trusted: bool,
+}
+
+fn hook_states(items: &[Item]) -> HashMap<String, HookState> {
+    let mut states: HashMap<String, HookState> = HashMap::new();
+    for item in items {
+        let Item::Pair { path, value } = item else {
+            continue;
+        };
+        let [h, s, key, field] = path.as_slice() else {
+            continue;
+        };
+        if h != "hooks" || s != "state" {
+            continue;
+        }
+        let state = states.entry(key.trim().to_string()).or_default();
+        match (field.as_str(), value) {
+            ("enabled", Toml::Bool(b)) => state.enabled = Some(*b),
+            ("trusted_hash", Toml::Str(hash)) if !hash.is_empty() => state.trusted = true,
+            _ => {}
+        }
+    }
+    states
+}
+
+/// `file`'s text, when it is a regular file of at most [`MAX_FILE_BYTES`].
+fn read_small(file: &Path) -> Option<Result<String, String>> {
+    let meta = std::fs::metadata(file).ok().filter(|m| m.is_file())?;
+    if meta.len() > MAX_FILE_BYTES {
+        return Some(Err(format!("larger than {MAX_FILE_BYTES} bytes; not read")));
+    }
+    Some(std::fs::read_to_string(file).map_err(|e| format!("unreadable: {e}")))
 }
 
 /// A probe: the payload and what a working hook answers.
@@ -217,17 +476,29 @@ fn probes(entry: &str, cwd: &Path) -> Vec<Probe> {
             payload: payload(cwd, "SessionStart", json!({"source": "startup"})),
             expect: Expect::SessionShape,
         }],
-        "redact" => vec![Probe {
-            what: "a result holding an API key is blocked",
-            payload: payload(
-                cwd,
-                "PostToolUse",
-                json!({"tool_name": "Bash", "tool_use_id": "doctor",
-                       "tool_input": {"command": "cat creds"},
-                       "tool_response": "key: AKIAIOSFODNN7EXAMPLE\n"}),
-            ),
-            expect: Expect::Block,
-        }],
+        "redact" => {
+            let result = |response: &str| {
+                payload(
+                    cwd,
+                    "PostToolUse",
+                    json!({"tool_name": "Bash", "tool_use_id": "doctor",
+                           "tool_input": {"command": "cat creds"},
+                           "tool_response": response}),
+                )
+            };
+            vec![
+                Probe {
+                    what: "a result holding an API key comes back with it hidden",
+                    payload: result("key: AKIAIOSFODNN7EXAMPLE\n"),
+                    expect: Expect::Block,
+                },
+                Probe {
+                    what: "a result without secrets passes",
+                    payload: result("a\nb\n"),
+                    expect: Expect::Pass,
+                },
+            ]
+        }
         _ => Vec::new(),
     }
 }
@@ -238,7 +509,8 @@ struct Ran {
     timed_out: bool,
 }
 
-/// Run `program adapt codex <args>` through `$SHELL -lc`, as Codex does, feeding `stdin`.
+/// Run `program adapt codex <args>` through `$SHELL -lc`, as Codex does, feeding `stdin`, with
+/// the Solana switch on so the probes' answers don't depend on it.
 fn run(program: &str, args: &[String], cwd: &Path, stdin: &str, timeout: Duration) -> Ran {
     let shell = std::env::var("SHELL")
         .ok()
@@ -249,6 +521,7 @@ fn run(program: &str, args: &[String], cwd: &Path, stdin: &str, timeout: Duratio
         .arg("-lc")
         .arg(&line)
         .current_dir(cwd)
+        .env(crate::policy::solana::ENV, "on")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -373,90 +646,121 @@ fn is_shim(program: &str, cwd: &Path) -> Option<bool> {
 pub fn report(home: Option<&Path>, codex_home: Option<&Path>, cwd: &Path) -> (String, bool) {
     let mut lines = vec!["safe-ai-skill doctor --codex: Codex hook check".to_string()];
     let mut ok = true;
-    let files = hook_files(home, codex_home, cwd);
-    if files.is_empty() {
-        lines.push(
-            "  FAIL no Codex hooks.json with safe-ai-skill found (user or project); copy \
-             adapters/codex/hooks.json (docs/adapters.md)"
-                .to_string(),
-        );
-        return (lines.join("\n") + "\n", false);
-    }
-    let mut wired: Vec<String> = Vec::new();
-    for file in &files {
-        lines.push(format!("  {}", file.display()));
-        let text = match std::fs::read_to_string(file) {
-            Ok(t) => t,
-            Err(e) => {
-                lines.push(format!("    FAIL unreadable: {e}"));
-                ok = false;
-                continue;
-            }
-        };
-        let found = match entries(file, &text) {
-            Ok(f) => f,
-            Err(e) => {
-                lines.push(format!("    FAIL {e}"));
-                ok = false;
-                continue;
-            }
-        };
-        for entry in found {
-            let Some((program, args)) = parse_command(&entry.command) else {
-                lines.push(format!(
-                    "    WARN not run (not of the template's shape): {}",
-                    entry.command
-                ));
-                continue;
-            };
-            let name = args.first().cloned().unwrap_or_default();
-            wired.push(name.clone());
-            if !entry.command.contains(" || ") && entry.event != "SessionStart" {
-                lines.push(format!(
-                    "    WARN {} {name}: no `|| printf …` fallback, so a command that cannot \
-                     start fails open",
-                    entry.event
-                ));
-            }
-            if is_shim(&program, cwd) == Some(false) {
-                lines.push(format!(
-                    "    FAIL {} {name}: `{program}` is not the safe-ai-skill shim (the npm \
-                     launcher or a bare engine?); an engine failure would fail open",
-                    entry.event
-                ));
-                ok = false;
-            }
-            let checks = probes(&name, cwd);
-            if checks.is_empty() {
-                lines.push(format!("    FAIL {} {name}: unknown entry", entry.event));
-                ok = false;
-            }
-            for probe in checks {
-                let ran = run(
-                    &program,
-                    &args,
-                    cwd,
-                    &probe.payload.to_string(),
-                    entry.timeout,
-                );
-                match judge(&ran, probe.expect) {
-                    None => lines.push(format!("    ok   {} {name}: {}", entry.event, probe.what)),
-                    Some(why) => {
+    let user = codex_home
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|h| h.join(".codex")));
+    // Approval state is read from the user's config only (`hooks/src/config_rules.rs`).
+    let states = user
+        .as_ref()
+        .and_then(|u| read_small(&u.join("config.toml")))
+        .and_then(Result::ok)
+        .map(|t| hook_states(&codex_config::items(&t)))
+        .unwrap_or_default();
+    let mut found: Vec<(Entry, usize)> = Vec::new();
+    for dir in layer_dirs(user.as_deref(), cwd) {
+        let config = dir.join("config.toml");
+        if let Some(read) = read_small(&config) {
+            let header = lines.len();
+            lines.push(format!("  {}", config.display()));
+            match read {
+                Ok(text) => {
+                    let items = codex_config::items(&text);
+                    let (always, profiles) = hooks_turned_off(&items);
+                    for what in always {
+                        lines.push(format!("    FAIL Codex hooks are turned off: {what}"));
                         ok = false;
+                    }
+                    for what in profiles {
                         lines.push(format!(
-                            "    FAIL {} {name}: {}: {why}",
-                            entry.event, probe.what
+                            "    WARN Codex hooks are turned off with that profile: {what}"
                         ));
                     }
+                    let in_toml = toml_entries(&config, &items);
+                    if in_toml.is_empty() && text.contains("safe-ai-skill adapt codex") {
+                        lines.push(
+                            "    WARN it names safe-ai-skill hooks in a form this check can't \
+                             read; keep them in hooks.json or as [[hooks.<Event>]] tables"
+                                .to_string(),
+                        );
+                    }
+                    found.extend(in_toml.into_iter().map(|e| (e, lines.len())));
+                }
+                Err(e) => {
+                    lines.push(format!("    FAIL {e}"));
+                    ok = false;
+                }
+            }
+            if lines.len() == header + 1 && !found.iter().any(|(e, _)| e.file == config) {
+                lines.pop();
+            }
+        }
+        let hooks = dir.join("hooks.json");
+        if let Some(read) = read_small(&hooks) {
+            lines.push(format!("  {}", hooks.display()));
+            match read.and_then(|text| entries(&hooks, &text)) {
+                Ok(f) => found.extend(f.into_iter().map(|e| (e, lines.len()))),
+                Err(e) => {
+                    lines.push(format!("    FAIL {e}"));
+                    ok = false;
                 }
             }
         }
     }
+    if found.is_empty() {
+        lines.push(
+            "  FAIL no Codex hook that runs safe-ai-skill found (hooks.json or config.toml, \
+             user or project); copy adapters/codex/hooks.json (docs/adapters.md)"
+                .to_string(),
+        );
+        return (lines.join("\n") + "\n", false);
+    }
+    // Each entry's lines go under its file's line.
+    let mut wired: Vec<String> = Vec::new();
+    let mut by_file: Vec<(usize, Vec<String>)> = Vec::new();
+    for (entry, at) in &found {
+        let mut out = Vec::new();
+        let (passed, name) = check(entry, &states, cwd, &mut out);
+        ok &= passed;
+        wired.extend(name);
+        by_file.push((*at, out));
+    }
+    for (at, out) in by_file.into_iter().rev() {
+        lines.splice(at..at, out);
+    }
     for gate in super::CODEX_GATES.iter().chain(["session-start"].iter()) {
         if !wired.iter().any(|w| w == gate) {
-            lines.push(format!("  WARN `{gate}` is not wired in any hooks file"));
+            lines.push(format!(
+                "  WARN `{gate}` is not wired where Codex would run it"
+            ));
         }
     }
+    if !wired.iter().any(|w| w == "redact") {
+        let program = found
+            .iter()
+            .find_map(|(e, _)| parse_command(&e.command).map(|(p, _)| p))
+            .unwrap_or_else(|| "~/.local/bin/safe-ai-skill".to_string());
+        let file = found
+            .iter()
+            .map(|(e, _)| e.file.clone())
+            .find(|f| f.ends_with("hooks.json"))
+            .unwrap_or_else(|| PathBuf::from("hooks.json"));
+        lines.push(format!(
+            "  WARN redaction is off: secrets in Bash and MCP results reach the model as they \
+             are. To turn it on, add this group to the \"hooks\" object of {}, then approve it \
+             with /hooks:",
+            file.display()
+        ));
+        lines.extend(
+            redaction_group(&program)
+                .lines()
+                .map(|l| format!("      {l}")),
+        );
+    }
+    lines.push(
+        "  note: approval is seen, not whether a hook changed after it; Codex skips a changed \
+         hook until it is approved again in /hooks."
+            .to_string(),
+    );
     lines.push(if ok {
         "  all hooks answered. Run this again after every safe-ai-skill or Codex update."
             .to_string()
@@ -465,6 +769,149 @@ pub fn report(home: Option<&Path>, codex_home: Option<&Path>, cwd: &Path) -> (St
             .to_string()
     });
     (lines.join("\n") + "\n", ok)
+}
+
+/// The template's PostToolUse group (the redaction), with `program` as the shim, as
+/// `"PostToolUse": [ … ]`.
+fn redaction_group(program: &str) -> String {
+    let group = json!([{
+        "matcher": "^(Bash|mcp__.*)$",
+        "hooks": [{
+            "type": "command",
+            "command": format!(
+                "{program} adapt codex redact --block-with-redaction || printf '%s\\n' \
+                 '{{\"decision\":\"block\",\"reason\":\"safe-ai-skill: the redaction hook \
+                 could not run; result withheld.\"}}'"
+            ),
+            "timeout": 10,
+            "onFailure": "block",
+        }],
+    }]);
+    let pretty = serde_json::to_string_pretty(&group).unwrap_or_default();
+    format!("\"PostToolUse\": {pretty}")
+}
+
+/// Check one entry and run its probes, pushing its lines to `lines`: whether it passed, and the
+/// entry it wires when Codex would run it.
+fn check(
+    entry: &Entry,
+    states: &HashMap<String, HookState>,
+    cwd: &Path,
+    lines: &mut Vec<String>,
+) -> (bool, Option<String>) {
+    let Some((program, args)) = parse_command(&entry.command) else {
+        lines.push(format!(
+            "    WARN not run (not of the template's shape): {}",
+            entry.command
+        ));
+        return (true, None);
+    };
+    let name = args.first().cloned().unwrap_or_default();
+    let event = &entry.event;
+    let mut ok = true;
+    let mut skipped = false;
+    let mut fail = |lines: &mut Vec<String>, line: String| {
+        lines.push(format!("    FAIL {event} {name}: {line}"));
+        ok = false;
+    };
+    if let Some((wanted, tools)) = wiring(&name) {
+        let matcher = entry.matcher.as_deref();
+        if event != wanted {
+            fail(
+                lines,
+                format!("on {event}, where it never does its job; wire it on {wanted}"),
+            );
+            skipped = true;
+        } else {
+            match codex_matcher::fires(matcher, tools) {
+                Some(true) => {}
+                Some(false) => {
+                    fail(
+                        lines,
+                        format!(
+                            "its matcher `{}` never fires for `{}`, so Codex never runs this hook",
+                            matcher.unwrap_or(""),
+                            tools[0]
+                        ),
+                    );
+                    skipped = true;
+                }
+                None => lines.push(format!(
+                    "    WARN {event} {name}: this check can't tell whether the matcher `{}` \
+                     fires for `{}` (Codex reads it as a regex)",
+                    matcher.unwrap_or(""),
+                    tools[0]
+                )),
+            }
+        }
+    }
+    match states.get(&entry.key) {
+        Some(s) if s.enabled == Some(false) => {
+            fail(lines, "turned off in /hooks, so Codex skips it".to_string());
+            skipped = true;
+        }
+        Some(s) if s.trusted => {}
+        _ => {
+            fail(
+                lines,
+                "not approved in Codex, which skips it until you approve it with /hooks"
+                    .to_string(),
+            );
+            skipped = true;
+        }
+    }
+    if !entry.command.contains(" || ") && event != "SessionStart" {
+        lines.push(format!(
+            "    WARN {event} {name}: no `|| printf …` fallback, so a command that cannot \
+             start fails open"
+        ));
+    }
+    let blocking = event == "PreToolUse" || event == "PostToolUse";
+    if blocking && entry.on_failure.as_deref() != Some("block") {
+        lines.push(format!(
+            "    WARN {event} {name}: no `onFailure: \"block\"`, so Codex 0.173 and later \
+             let the call through when this hook times out or crashes; add it as the \
+             template does, then approve the hooks again with /hooks"
+        ));
+    }
+    if !program.contains('/') {
+        fail(
+            lines,
+            format!(
+                "runs `{program}` by name, so a `{program}` put earlier on PATH would run \
+                 instead of the shim; call the shim by its path, as the template does \
+                 (`~/.local/bin/safe-ai-skill`), or run install.sh again, which rewrites it \
+                 in $CODEX_HOME/hooks.json"
+            ),
+        );
+    }
+    if is_shim(&program, cwd) == Some(false) {
+        fail(
+            lines,
+            format!(
+                "`{program}` is not the safe-ai-skill shim (the npm launcher or a bare \
+                 engine?); an engine failure would fail open"
+            ),
+        );
+    }
+    let checks = probes(&name, cwd);
+    if checks.is_empty() {
+        fail(lines, "unknown entry".to_string());
+    }
+    for probe in checks {
+        let ran = run(
+            &program,
+            &args,
+            cwd,
+            &probe.payload.to_string(),
+            entry.timeout,
+        );
+        match judge(&ran, probe.expect) {
+            None => lines.push(format!("    ok   {event} {name}: {}", probe.what)),
+            Some(why) => fail(lines, format!("{}: {why}", probe.what)),
+        }
+    }
+    (ok, (!skipped).then_some(name.clone()))
 }
 
 /// `safe-ai-skill doctor --codex`: exit 0 when every check passes, 1 otherwise.
@@ -528,5 +975,97 @@ mod tests {
             timed_out: false,
         };
         assert!(judge(&fallback, Expect::Deny).is_some());
+    }
+
+    #[test]
+    fn hooks_json_entries_carry_codex_keys_and_matchers() {
+        let file = Path::new("/h/.codex/hooks.json");
+        let text = r#"{"hooks": {"PreToolUse": [
+            {"matcher": "^Bash$", "hooks": [
+                {"type": "command", "command": "other-tool"},
+                {"type": "command", "command": "/b/safe-ai-skill adapt codex gate-bash", "onFailure": "block"}]},
+            {"matcher": "^mcp__.*", "hooks": [
+                {"type": "command", "command": "/b/safe-ai-skill adapt codex gate-mcp"}]}]}}"#;
+        let found = entries(file, text).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].key, "/h/.codex/hooks.json:pre_tool_use:0:1");
+        assert_eq!(found[0].matcher.as_deref(), Some("^Bash$"));
+        assert_eq!(found[0].on_failure.as_deref(), Some("block"));
+        assert_eq!(found[1].key, "/h/.codex/hooks.json:pre_tool_use:1:0");
+        assert!(entries(file, r#"{"hooks": {}, "extra": 1}"#).is_err());
+        let untyped = r#"{"hooks": {"PreToolUse": [{"hooks": [{"command": "x"}]}]}}"#;
+        assert!(entries(file, untyped).is_err());
+    }
+
+    #[test]
+    fn config_toml_hooks_states_and_switches() {
+        let file = Path::new("/h/.codex/config.toml");
+        let text = "[[hooks.PreToolUse]]\nmatcher = \"^Bash$\"\n\
+                    [[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"x\"\n\
+                    [[hooks.PreToolUse.hooks]]\ntype = \"command\"\n\
+                    command = \"/b/safe-ai-skill adapt codex gate-bash\"\ntimeout = 20\n\
+                    [[hooks.PreToolUse]]\n\
+                    [[hooks.PreToolUse.hooks]]\ntype = \"command\"\n\
+                    command = \"/b/safe-ai-skill adapt codex gate-mcp\"\n\
+                    [hooks.state.\"/h/.codex/hooks.json:pre_tool_use:0:0\"]\nenabled = false\n\
+                    trusted_hash = \"sha256:x\"\n\
+                    [profiles.fast.features]\nhooks = false\n";
+        let items = codex_config::items(text);
+        let found = toml_entries(file, &items);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].key, "/h/.codex/config.toml:pre_tool_use:0:1");
+        assert_eq!(found[0].matcher.as_deref(), Some("^Bash$"));
+        assert_eq!(found[0].timeout, Duration::from_secs(20));
+        assert_eq!(found[1].key, "/h/.codex/config.toml:pre_tool_use:1:0");
+        assert_eq!(found[1].matcher, None);
+        let states = hook_states(&items);
+        let s = &states["/h/.codex/hooks.json:pre_tool_use:0:0"];
+        assert_eq!((s.enabled, s.trusted), (Some(false), true));
+        let (always, profiles) = hooks_turned_off(&items);
+        assert!(always.is_empty());
+        assert_eq!(profiles.len(), 1);
+    }
+
+    #[test]
+    fn the_redaction_group_printed_is_the_templates() {
+        let template: Value =
+            serde_json::from_str(include_str!("../../../../adapters/codex/hooks.json")).unwrap();
+        let printed: Value = serde_json::from_str(&format!(
+            "{{{}}}",
+            redaction_group("~/.local/bin/safe-ai-skill")
+        ))
+        .unwrap();
+        assert_eq!(printed["PostToolUse"], template["hooks"]["PostToolUse"]);
+    }
+
+    #[test]
+    fn project_layers_stop_at_the_repository_root() {
+        let base = std::env::temp_dir().join(format!("codex-layers-{}", std::process::id()));
+        let repo = base.join("outer/repo");
+        let sub = repo.join("a/b");
+        for d in [
+            base.join("outer/.codex"),
+            repo.join(".codex"),
+            repo.join(".git"),
+            sub.join(".codex"),
+            base.join("home/.codex"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(repo.join(".git/HEAD"), "ref: x\n").unwrap();
+        let user = base.join("home/.codex");
+        assert_eq!(
+            layer_dirs(Some(&user), &sub),
+            [user.clone(), repo.join(".codex"), sub.join(".codex")]
+        );
+        // Without a repository only the working dir's own layer is read.
+        let _ = std::fs::remove_dir_all(repo.join(".git"));
+        assert_eq!(
+            layer_dirs(Some(&user), &sub),
+            [user.clone(), sub.join(".codex")]
+        );
+        // The user's dir is not read again as a project layer.
+        assert_eq!(layer_dirs(Some(&user), &base.join("home")), [user]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

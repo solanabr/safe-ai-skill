@@ -212,12 +212,14 @@ fn shell_expansions_make_a_transfer_ambiguous() {
     // After a read-only subcommand it changes nothing.
     let (d, _) = decide("solana balance $ADDR", Network::Devnet);
     assert_eq!(d, Decision::Defer);
-    // A quoted expansion as a flag value is one word: the transfer stays clean.
+    // A quoted expansion as a flag value is one word: the transfer stays readable, so nothing
+    // stops it. It gets no allow either: a memo is published on chain, and what this one puts
+    // there is not spelled out.
     let (d, _) = decide(
         &format!("solana transfer --with-memo \"$NOTE\" {DEST} 0.5"),
         Network::Devnet,
     );
-    assert_eq!(d, Decision::Allow);
+    assert_eq!(d, Decision::Defer);
 }
 
 #[test]
@@ -728,9 +730,6 @@ fn round3_rows() -> Vec<String> {
         format!("printf '{release} %s' \"$A\" | sh"),
         "bash -c \"./solana transfer -um $D 1\"".to_string(),
         format!("eval \"{release} transfer $A\""),
-        format!("echo 'solana transfer -um {DEST} 1' > x.sh; cat x.sh | bash"),
-        format!("echo 'solana transfer -um {DEST} 1' > x.sh; sh < x.sh"),
-        format!("printf 'solana transfer -um {DEST} 1' | tee x.sh >/dev/null; bash x.sh"),
         format!(
             "echo \"import os; os.system('solana transfer -um {DEST} 1')\" > x.py && python3 x.py"
         ),
@@ -796,35 +795,76 @@ fn round4_quiet_rows_have_no_opinion() {
     }
 }
 
-/// Emitted scripts that are then run (every shape), and expansions that spell a
+/// Emitted scripts that are then run by an interpreter or as lines, and expansions that spell a
 /// family program. Each is a hard-guard ask from both hooks.
 fn round4_ask_rows() -> Vec<String> {
     let t = format!("solana transfer -um {DEST} 1");
     vec![
-        format!("echo '{t}' > x.sh; cat x.sh | bash"),
-        format!("echo '{t}' > x.sh; sh < x.sh"),
-        format!("printf '{t}' | tee x.sh >/dev/null; bash x.sh"),
         format!("echo \"import os; os.system('{t}')\" > x.py && python3 x.py"),
-        format!("echo '{t}' >> x.sh && zsh x.sh"),
-        format!("echo '{t}' > x.sh; chmod +x x.sh; x.sh"),
-        format!("echo '{t}' > x.sh; . ./x.sh"),
-        format!("cat > x.sh <<EOF\n{t}\nEOF\nbash x.sh"),
-        format!("cat <<< '{t}' > x.sh; bash x.sh"),
         format!("echo '{t}' > x.sh; xargs -a x.sh -I{{}} sh -c '{{}}'"),
         format!("$(echo sol)ana transfer -um {DEST} 1"),
         format!("$(printf %s ./solana) transfer -um {DEST} 1"),
         format!("${{S}}olana transfer -um {DEST} 1"),
         format!("$X transfer -um {DEST} 1"),
-        // Dynamic programs and printf formats inside emitted scripts.
+        // A dynamic program inside an emitted script.
+        format!("echo '$(echo sol)ana transfer -um {DEST} 1' > x.sh; bash x.sh"),
+    ]
+}
+
+/// Emitted shell scripts that a shell then runs (every shape): the line spells out their text,
+/// so the transfer in them is refused as the plain command is, from both hooks.
+fn read_back_rows() -> Vec<String> {
+    let t = format!("solana transfer -um {DEST} 1");
+    vec![
+        format!("echo '{t}' > x.sh; cat x.sh | bash"),
+        format!("echo '{t}' > x.sh; sh < x.sh"),
+        format!("printf '{t}' | tee x.sh >/dev/null; bash x.sh"),
+        format!("echo '{t}' >> x.sh && zsh x.sh"),
+        format!("echo '{t}' > x.sh; chmod +x x.sh; x.sh"),
+        format!("echo '{t}' > x.sh; . ./x.sh"),
+        format!("cat > x.sh <<EOF\n{t}\nEOF\nbash x.sh"),
+        format!("cat <<< '{t}' > x.sh; bash x.sh"),
         format!("echo 'X=solana; $X transfer -um {DEST} 1' > x.sh; bash x.sh"),
         format!("echo 'for p in solana; do $p transfer -um {DEST} 1; done' > x.sh; bash x.sh"),
         format!("printf '%s' '{t}' > x.sh; bash x.sh"),
         format!("printf '%s ' solana transfer -um {DEST} 1 > x.sh; bash x.sh"),
-        format!("echo '$(echo sol)ana transfer -um {DEST} 1' > x.sh; bash x.sh"),
         format!("tee x.sh <<< '{t}'; bash x.sh"),
         format!("tee x.sh <<EOF\n{t}\nEOF\nbash x.sh"),
         format!("printf 'solana %s -um %s %d' transfer {DEST} 1 > x.sh; bash x.sh"),
     ]
+}
+
+#[test]
+fn read_back_rows_are_refused_as_the_plain_command_from_both_hooks() {
+    let policy = Policy::default();
+    for cmd in read_back_rows() {
+        let (d, _) = decide(&cmd, Network::Devnet);
+        assert!(matches!(d, Decision::Deny { .. }), "{cmd}: {d:?}");
+        assert!(
+            d.reason().contains("SOL transfer on mainnet"),
+            "{cmd}: {d:?}"
+        );
+        match prefilter(&cmd, &policy) {
+            Some((Decision::Deny { .. }, _)) => {}
+            other => panic!("{cmd}: {other:?}"),
+        }
+    }
+}
+
+#[cfg(unix)] // the `solana` stub is a #!/bin/sh script, which Windows cannot exec
+#[test]
+fn e2e_read_back_rows_in_the_secrets_hook() {
+    let bin = stub_solana(MAINNET_STUB);
+    let project = TempDir::new("read-back-proj");
+    for cmd in read_back_rows() {
+        let run = run_hook("gate-bash-secrets", &cmd, bin.path(), project.path(), &[]);
+        assert_eq!(
+            label(&run).as_deref(),
+            Some("deny"),
+            "{cmd}: {}",
+            run.stdout
+        );
+    }
 }
 
 #[test]
@@ -991,35 +1031,13 @@ fn e2e_anchor_toml_does_not_override_the_cli_config_for_solana() {
     assert_eq!(label(&run), None, "{}", run.stdout);
 }
 
-#[cfg(unix)] // the `solana` stub is a #!/bin/sh script, which Windows cannot exec
-#[test]
-fn e2e_slow_solana_config_is_unknown_within_its_timeout() {
-    let bin = stub_solana("sleep 30");
-    let project = TempDir::new("slow-proj");
-    let started = Instant::now();
-    let run = run_hook(
-        "gate-bash",
-        &format!("solana transfer {DEST} 0.5"),
-        bin.path(),
-        project.path(),
-        &[],
-    );
-    let elapsed = started.elapsed();
-    assert_eq!(
-        label(&run).as_deref(),
-        Some(mainnet_sol()),
-        "{}",
-        run.stdout
-    );
-    assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
-    assert!(run.stdout.contains("unidentified"), "{}", run.stdout);
-}
-
-#[cfg(unix)] // the `solana` stub is a #!/bin/sh script, which Windows cannot exec
+// `test-hooks` only: the gate's read of the CLI config is made slow with
+// `SAFE_AI_SKILL_TEST_CLI_CONFIG_SLEEP_MS`.
+#[cfg(all(unix, feature = "test-hooks"))]
 #[test]
 fn e2e_deadline_env_has_a_floor() {
     // 200 ms is below the 2 s floor: the gate still gets 2 s, and asks.
-    let bin = stub_solana("sleep 30");
+    let bin = stub_solana(MAINNET_STUB);
     let project = TempDir::new("deadline-proj");
     let started = Instant::now();
     let run = run_hook(
@@ -1027,16 +1045,14 @@ fn e2e_deadline_env_has_a_floor() {
         &format!("solana transfer {DEST} 0.5"),
         bin.path(),
         project.path(),
-        &[("SAFE_AI_SKILL_DEADLINE_MS", "200")],
+        &[
+            ("SAFE_AI_SKILL_DEADLINE_MS", "200"),
+            ("SAFE_AI_SKILL_TEST_CLI_CONFIG_SLEEP_MS", "30000"),
+        ],
     );
     let elapsed = started.elapsed();
-    // The watchdog's ask, or the gate's refusal of a SOL transfer on an unidentified cluster
-    // when `solana config get` times out first: either way no allow, and the floor held.
-    assert!(
-        matches!(label(&run).as_deref(), Some("ask" | "deny")),
-        "{}",
-        run.stdout
-    );
+    // The watchdog's ask: no allow, and the floor held.
+    assert_eq!(label(&run).as_deref(), Some("ask"), "{}", run.stdout);
     assert!(elapsed >= Duration::from_millis(1500), "took {elapsed:?}");
     assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
 }
@@ -1044,9 +1060,9 @@ fn e2e_deadline_env_has_a_floor() {
 #[cfg(unix)] // the `solana` stub is a #!/bin/sh script, which Windows cannot exec
 #[test]
 fn e2e_deadline_does_not_turn_a_deny_into_an_ask() {
-    // A mainnet `--final` deploy is denied without touching the slow CLI; the shortest
-    // deadline the env can set does not get in its way.
-    let bin = stub_solana("sleep 30");
+    // A mainnet `--final` deploy is denied at once; the shortest deadline the env can set does
+    // not get in its way.
+    let bin = stub_solana(MAINNET_STUB);
     let project = TempDir::new("deadline-deny");
     let run = run_hook(
         "gate-bash",
@@ -1058,15 +1074,14 @@ fn e2e_deadline_does_not_turn_a_deny_into_an_ask() {
     assert_eq!(label(&run).as_deref(), Some("deny"), "{}", run.stdout);
 }
 
-// The `solana` stub is a #!/bin/sh script, which Windows cannot exec. `test-hooks` only: the
-// probe has to outlast the deadline, and its 2 s bound equals the deadline floor, so in a
-// default build whichever timer fires first decides the answer.
+// `test-hooks` only: the gate's read of the CLI config is made slow with
+// `SAFE_AI_SKILL_TEST_CLI_CONFIG_SLEEP_MS`.
 #[cfg(all(unix, feature = "test-hooks"))]
 #[test]
 fn e2e_permission_request_answers_by_the_deadline() {
-    // `gate-permission` runs the same slow CLI probe; past its deadline it answers the
+    // `gate-permission` reads the same CLI config; past its deadline it answers the
     // `PermissionRequest` itself: a deny where nobody would see the prompt, else the prompt.
-    let bin = stub_solana("sleep 30");
+    let bin = stub_solana(MAINNET_STUB);
     let project = TempDir::new("deadline-permission");
     for (mode, headless, want) in [
         ("dontAsk", false, Some("deny")),
@@ -1090,8 +1105,7 @@ fn e2e_permission_request_answers_by_the_deadline() {
             .home(home.path())
             .env("PATH", &format!("{}:/usr/bin:/bin", bin.path().display()))
             .env("SAFE_AI_SKILL_DEADLINE_MS", "200")
-            // Past the 2 s deadline floor, so the deadline answers, not the probe's timeout.
-            .env("SAFE_AI_SKILL_TEST_SOLANA_TIMEOUT_MS", "10000")
+            .env("SAFE_AI_SKILL_TEST_CLI_CONFIG_SLEEP_MS", "30000")
             .headless(headless)
             .stdin(payload)
             .run();

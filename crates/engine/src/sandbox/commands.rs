@@ -207,7 +207,7 @@ fn kind(program: &str, git: Option<&Git>, name: &str) -> Kind {
 }
 
 /// The program of `cmd` as the line spells it: a name, and no path.
-fn plain_program(cmd: &SimpleCommand) -> Option<&str> {
+pub(super) fn plain_program(cmd: &SimpleCommand) -> Option<&str> {
     let first = cmd.words.first()?;
     let named = !first.dynamic && !first.text.contains(['/', '\\', '=', '~']);
     named.then_some(first.text.as_str())

@@ -76,6 +76,12 @@ impl World {
         }
     }
 
+    /// A session in `dir` whose environment leaves the Solana switch to the policy files.
+    fn session_by_files(&self, dir: &Path) -> Session<'_> {
+        self.session(dir)
+            .env(safe_ai_skill::policy::solana::ENV, "off")
+    }
+
     fn invocation(&self, args: &[&str], dir: &Path) -> Invocation<'_> {
         Invocation::new(args)
             .plugin_data(&self.data)
@@ -95,9 +101,15 @@ impl World {
 
     /// `safe-ai-skill firewall …` from a terminal in `dir`.
     fn cli(&self, dir: &Path, args: &[&str]) -> Value {
+        self.cli_switch(dir, args, true)
+    }
+
+    /// [`World::cli`] with `SAFE_AI_SKILL_SOLANA=on`, or without it, so that only a policy file turns
+    /// the Solana switch on.
+    fn cli_switch(&self, dir: &Path, args: &[&str], env_on: bool) -> Value {
         let mut all = vec!["firewall"];
         all.extend(args);
-        let run = self.invocation(&all, dir).cwd(dir).run();
+        let run = self.invocation(&all, dir).cwd(dir).solana(env_on).run();
         match run.stdout.trim() {
             "" => panic!("{args:?}: {}", run.stderr),
             _ => run.json(),
@@ -329,6 +341,15 @@ const POLICY: &str = ".safe-ai-skill/policy.yaml";
 fn kit(dir: &Path, tier: Tier) {
     std::fs::create_dir_all(dir.join(".claude")).unwrap();
     put(&dir.join(POLICY), &format!("tier: {}\n", tier.label()));
+}
+
+/// The project's policy at `dir`: it names `tier`, and turns the Solana switch on when `solana` says so.
+fn policy(dir: &Path, tier: Tier, solana: bool) {
+    let switch = if solana { "solana: on\n" } else { "" };
+    put(
+        &dir.join(POLICY),
+        &format!("tier: {}\n{switch}", tier.label()),
+    );
 }
 
 fn local(dir: &Path) -> PathBuf {
@@ -3290,12 +3311,15 @@ fn a_nested_kit_repository_leaves_the_switch_of_the_sessions_block_alone() {
     repo(&a);
     session(&a).start();
     assert!(has(&a, DENY_READ, "~/.ssh"), "{}", text(&local(&a)));
-    let opened = || has(&a, EXCLUDED, "surfpool *") || has(&a, ALLOW_WRITE, "~/.config/solana");
+    let opened =
+        || has(&a, EXCLUDED, "surfpool start*") || has(&a, ALLOW_WRITE, "~/.config/solana");
     assert!(!opened(), "{}", text(&local(&a)));
 
     let b = a.join("vendor/b");
     std::fs::create_dir_all(b.join(".git")).unwrap();
-    kit(&b, Tier::Relaxed);
+    std::fs::create_dir_all(b.join(".claude")).unwrap();
+    // The nested repository turns the switch on for itself.
+    policy(&b, Tier::Relaxed, true);
     for source in ["compact", "clear", "resume"] {
         let project = a.to_string_lossy();
         session(&b)
@@ -3304,4 +3328,134 @@ fn a_nested_kit_repository_leaves_the_switch_of_the_sessions_block_alone() {
         assert!(!opened(), "{source}: {}", text(&local(&a)));
     }
     assert!(!local(&b).exists());
+    // Where the hook stands the switch is on: the gates judge a Solana command there.
+    let project = a.to_string_lossy();
+    let there = session(&b).env("CLAUDE_PROJECT_DIR", &project);
+    let gate = there.tool("gate-bash", "Bash", j!({ "command": MAINNET_TRANSFER }));
+    assert_eq!(gate, common::mainnet_sol(Tier::Relaxed));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Solana switch, as the project's policy sets it.
+// ---------------------------------------------------------------------------------------------
+
+/// A SOL transfer on mainnet, which the Solana rules refuse or ask about and which has no opinion
+/// with the switch off.
+const MAINNET_TRANSFER: &str =
+    "solana transfer 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin 1 --url mainnet-beta";
+
+/// The Solana part of `dir`'s block at `tier` ([`common::assert_solana_part`]).
+fn assert_switch_of(dir: &Path, tier: Tier, on: bool, case: &str) {
+    let lists = |path: &str, entry: &str| has(dir, path, entry);
+    common::assert_solana_part(&lists, tier, on, case);
+}
+
+/// With the Solana switch off, the block a session start writes and the one `firewall apply` writes
+/// hold no Solana exception at any tier, Medium and High included, and keep the default wallet, the
+/// folders on the `PATH` and Solana's RPC hosts closed.
+#[test]
+fn with_the_switch_off_the_hooks_and_the_cli_write_no_solana_exception() {
+    for tier in ON {
+        let w = World::new("switch-off");
+        let started = w.dir("started");
+        policy(&started, tier, false);
+        let out = w.session_by_files(&started).start();
+        assert!(message(&out).contains("turned on"), "{tier:?}: {out}");
+        let applied = w.dir("applied");
+        let v = w.cli_switch(&applied, &["apply", tier.label(), "--project"], false);
+        assert_eq!(v["status"], "applied", "{tier:?}: {v}");
+        for (dir, how) in [(&started, "session start"), (&applied, "firewall apply")] {
+            assert_eq!(w.enforced(dir), tier.label(), "{how}");
+            assert_switch_of(dir, tier, false, how);
+            let check = w.cli_switch(dir, &["check"], false);
+            assert_eq!(check["status"], "ok", "{tier:?}: {how}: {check}");
+        }
+        let s = w.session_by_files(&started);
+        let gate = s.tool("gate-bash", "Bash", j!({ "command": MAINNET_TRANSFER }));
+        assert_eq!(gate, "none", "{tier:?}");
+    }
+}
+
+/// `solana: on` written into or taken out of the project's policy during a session, at every tier:
+/// the `FileChanged` sync, or the next session start, gives the block the Solana exceptions or takes
+/// them out at once, keeps its tier and what the list closes, and no code waits either way. The gates
+/// follow the same switch. Until the sync, `check` reports drift.
+#[test]
+fn the_block_and_the_gates_follow_the_switch_in_the_projects_policy() {
+    for tier in ON {
+        for first in [false, true] {
+            let w = World::new("switch-flip");
+            let p = w.dir("proj");
+            policy(&p, tier, first);
+            let s = w.session_by_files(&p);
+            s.start();
+            let follows = |on: bool, case: &str| {
+                assert_eq!(w.enforced(&p), tier.label(), "{case}");
+                assert_switch_of(&p, tier, on, case);
+                let check = w.cli_switch(&p, &["check"], false);
+                assert_eq!(check["status"], "ok", "{case}: {check}");
+                let gate = s.tool("gate-bash", "Bash", j!({ "command": MAINNET_TRANSFER }));
+                let want = if on {
+                    common::mainnet_sol(tier)
+                } else {
+                    "none"
+                };
+                assert_eq!(gate, want, "{case}");
+            };
+            follows(first, &format!("{tier:?}: first start"));
+            for (on, how) in [(!first, "FileChanged"), (first, "the next start")] {
+                let case = format!("{tier:?}: switch on: {on}, through {how}");
+                policy(&p, tier, on);
+                let check = w.cli_switch(&p, &["check"], false);
+                assert_eq!(check["status"], "drift", "{case}: {check}");
+                let out = match how {
+                    "FileChanged" => s.changed(&p.join(POLICY)),
+                    _ => w.session_by_files(&p).id("next").start(),
+                };
+                let said = message(&out);
+                assert!(said.contains("updated the sandbox block"), "{case}: {out}");
+                assert!(codes(said).is_empty(), "{case}: {out}");
+                follows(on, &case);
+                // Nothing waits for a code.
+                let next = s.prompt("next");
+                assert!(codes(message(&next)).is_empty(), "{case}: {next}");
+            }
+        }
+    }
+}
+
+/// A lowering parked with the switch on or off and confirmed after `solana: on` was added to the
+/// project's policy or taken out of it: the confirmed block has the exceptions only when the switch
+/// was on both when it was asked for and when it is confirmed, and says when it leaves them out; the
+/// next sync then gives the block what the switch says.
+#[test]
+fn a_lowering_confirmed_after_the_switch_flipped_takes_it_as_it_is_then() {
+    for parked_on in [true, false] {
+        let w = World::new("switch-confirm");
+        let p = w.dir("proj");
+        policy(&p, Tier::Medium, parked_on);
+        let s = w.session_by_files(&p);
+        s.start();
+        assert_switch_of(&p, Tier::Medium, parked_on, "parked");
+        let v = w.cli_switch(&p, &["apply", "relaxed", "--project"], false);
+        assert_eq!(v["status"], "pending", "{v}");
+        let now_on = !parked_on;
+        policy(&p, Tier::Medium, now_on);
+        let shown = code(message(&s.prompt("next"))).expect("a code");
+        let out = s.prompt(&format!("safe-ai-skill confirm {shown}"));
+        let said = message(&out);
+        let case = format!("parked with the switch on: {parked_on}");
+        assert_eq!(w.enforced(&p), "relaxed", "{case}");
+        assert_switch_of(&p, Tier::Relaxed, false, &case);
+        assert_eq!(
+            said.contains("Solana exceptions are left out"),
+            parked_on,
+            "{case}: {out}"
+        );
+        s.changed(&p.join(POLICY));
+        assert_eq!(w.enforced(&p), "relaxed", "{case}");
+        assert_switch_of(&p, Tier::Relaxed, now_on, &format!("{case}, synced"));
+        let check = w.cli_switch(&p, &["check"], false);
+        assert_eq!(check["status"], "ok", "{case}: {check}");
+    }
 }

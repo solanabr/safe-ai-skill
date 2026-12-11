@@ -22,9 +22,10 @@
 #     exits 0 with a stderr line; SessionStart adds a notice.
 #   - Codex hooks (`adapt codex <gate>`): Codex runs the call when a hook fails, so every
 #     failure above, and an engine exit other than 0 or an answer other than nothing or one
-#     deny line, prints Codex's deny JSON with exit 0. `adapt codex redact` (opt-in) blocks
-#     the result the same way; `adapt codex session-start` reports like SessionStart. Any other
-#     `adapt` entry denies too, and SAFE_AI_SKILL_DISABLE does not apply to `adapt`.
+#     deny line, prints Codex's deny JSON with exit 0. `adapt codex redact` (on in the
+#     shipped hooks) blocks the result the same way; `adapt codex session-start` reports like
+#     SessionStart. Any other `adapt` entry denies too, and SAFE_AI_SKILL_DISABLE does not
+#     apply to `adapt`.
 #   - opencode hooks (`adapt opencode <gate>`, run by the opencode plugin): the same deny JSON
 #     on every failure, and the engine's answer passes only when it is nothing, one deny line
 #     or (gate-read) one `updatedInput` line.
@@ -69,11 +70,11 @@ set -fu
 
 # sha256 of each prebuilt, stamped by scripts/stamp-shim.sh when release.yml vendors the
 # binaries. Empty: this release ships no prebuilt for that platform.
-sha256_darwin_arm64=840132389e7391a99fdaa7ba4ee11a860d86b754ae21d2e8e3db58a4bfd53e5e
-sha256_darwin_x64=9e181d5bb3edf49c00244059a85d19b69775f1c642e6803fc61e5f9549b04ffc
-sha256_linux_x64=beddc8d955d14888458a0703b7244b40aa88b936ddb395550bd702a721d91e92
-sha256_linux_arm64=18996fa4582163f1184dbbb4379c511d9d6dc15e9808e5a9982e9ba2f14312e8
-sha256_windows_x64=6b45e544045057c13b7ebe760a4c56e36130255db2bce961eaf04fcc6b9af985
+sha256_darwin_arm64=823b64103756eb2207b3402050840d2c603575417db4f33f9be57244e8f47924
+sha256_darwin_x64=f900750545e963b7b0be71434c957d00a323d4a1beddb5137d43558b25eb6cd9
+sha256_linux_x64=833ae359e9ee6cb991b66a43321669536bf03fb398248bc5f8946952f658858f
+sha256_linux_arm64=da5ddddd1f48c3b3b1454f4cc786289b2949d3170ba6f8ad9492073e3a8da6fc
+sha256_windows_x64=9805fe153f35905536d1d3075b9f4605e81f7ebbebf9b656bb1b428701af08f9
 
 case $0 in
   */*) self_dir=${0%/*} ;;

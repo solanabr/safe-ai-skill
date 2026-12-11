@@ -463,6 +463,45 @@ fn a_block_in_force_is_taken_out_once_at_off_and_comes_back_when_the_tier_rises(
     assert_eq!(w.enforced(), "relaxed");
 }
 
+/// A session that starts while a repository's policy raises the tier above Off writes the block of that tier and
+/// watches the policy. When the policy goes again the tier falls back to Off, and the block comes out with that
+/// change, as a session start at Off takes it out, not only at the next session start.
+#[test]
+fn a_block_a_raised_tier_wrote_comes_out_when_the_tier_falls_back_to_off() {
+    let w = World::new("fall");
+    w.set_tier(Tier::Off, false);
+    let policy = w.proj.join(".safe-ai-skill/policy.yaml");
+    put(&policy, "tier: high\n");
+    let said = message(&w.start()).to_string();
+    assert!(!said.contains("is off here"), "{said}");
+    assert_eq!(w.enforced(), "high");
+    let read_key = pre("Bash", json!({"command": "cat ~/.ssh/id_ed25519"}));
+    let run = w.hook(&["gate-bash-secrets"], read_key.clone());
+    assert!(run.stdout.contains("\"deny\""), "{}", run.stdout);
+
+    std::fs::remove_file(&policy).unwrap();
+    let changed = |event: &str| json!({"hook_event_name": "FileChanged", "event": event, "file_path": policy});
+    let run = w.hook(&["firewall-sync"], changed("unlink"));
+    let said = message(&parsed(&run)).to_string();
+    assert!(
+        said.contains("tier off took safe-ai-skill's sandbox block out of"),
+        "{said}"
+    );
+    assert_eq!(w.enforced(), "off");
+    let after = std::fs::read_to_string(w.settings()).unwrap_or_default();
+    assert!(!after.contains("\"enabled\": true"), "{after}");
+    // Off again: no other hook has an opinion, and the block is told once.
+    assert_eq!(verdict_of(&w.hook(&["gate-bash-secrets"], read_key)).0, "-");
+    let again = w.hook(&["firewall-sync"], changed("change"));
+    assert!(
+        again.stdout.trim().is_empty(),
+        "said once: {}",
+        again.stdout
+    );
+    let started = message(&w.start()).to_string();
+    assert!(!started.contains("took safe-ai-skill's"), "{started}");
+}
+
 #[test]
 fn confirming_tier_off_takes_the_block_out_at_once() {
     let w = World::new("confirm");
@@ -527,8 +566,9 @@ fn a_session_at_off_takes_out_only_its_own_projects_block() {
 }
 
 #[test]
-fn a_request_can_still_be_confirmed_at_off() {
+fn a_request_for_this_project_can_still_be_confirmed_at_off() {
     let w = World::new("channel");
+    let other = w.sibling("proj-other");
     let change = tierstate::Change {
         project: None,
         tier: Some(Tier::Off),
@@ -536,17 +576,51 @@ fn a_request_can_still_be_confirmed_at_off() {
         clear: false,
     };
     tierstate::apply(&w.dir(), &change, 0).unwrap();
+    let choice = |w: &World| tierstate::user_choice(&w.dir(), &tier::project_root(&w.proj));
+    let confirm = |code: &str| {
+        let said = w.prompt(&format!("safe-ai-skill confirm {code}"));
+        message(&said).to_string()
+    };
+
+    // A loosening for all projects, and a lowering for another project, are not taken here.
+    other.set_tier(Tier::Relaxed, true);
     let v = w.cli(&["tier", "--env-read", "tier"]);
     assert_eq!(v["status"], "pending", "{v}");
-    // The code comes after a Bash call, and the whole-prompt confirmation is answered.
-    let shown = code(message(&w.after_bash())).expect("a code");
-    let done = message(&w.prompt(&format!("safe-ai-skill confirm {shown}"))).to_string();
+    let global = code(message(&w.after_bash())).expect("a code");
+    let v = other.cli(&["tier", "off", "--project"]);
+    assert_eq!(v["status"], "pending", "{v}");
+    let elsewhere = code(message(&w.after_bash())).expect("a code");
+    for shown in [&global, &elsewhere] {
+        let said = confirm(shown);
+        assert!(said.contains("nothing confirmed"), "{said}");
+        assert!(said.contains("this project is at tier off"), "{said}");
+        assert!(said.contains("tier relaxed --project"), "{said}");
+    }
+    assert_eq!(choice(&w).env_read, Some(EnvRead::Deny));
+    assert_eq!(choice(&other).tier.map(|(t, _)| t), Some(Tier::Relaxed));
+    assert_eq!(
+        w.cli(&["status"])["pending"].as_array().map(Vec::len),
+        Some(2)
+    );
+
+    // One for this project is: the code comes after a Bash call, and the whole-prompt
+    // confirmation is answered.
+    let v = w.cli(&["tier", "--env-read", "tier", "--project"]);
+    assert_eq!(v["status"], "pending", "{v}");
+    let own = code(message(&w.after_bash())).expect("a code");
+    let done = confirm(&own);
     assert!(done.contains("you confirmed"), "{done}");
-    let choice = tierstate::user_choice(&w.dir(), &tier::project_root(&w.proj));
-    assert_eq!(choice.env_read, Some(EnvRead::Tier));
+    assert_eq!(choice(&w).env_read, Some(EnvRead::Tier));
     // An ordinary prompt gets nothing, one with a seed phrase included.
     assert_eq!(w.prompt("hello"), Value::Null);
     assert_eq!(w.prompt(&format!("my wallet: {SEED_PHRASE}")), Value::Null);
+
+    // Raised, this project's session takes the waiting request for all projects with its code.
+    let v = w.cli(&["tier", "relaxed", "--project"]);
+    assert_eq!(v["status"], "set", "{v}");
+    let done = confirm(&global);
+    assert!(done.contains("you confirmed"), "{done}");
+    assert_eq!(choice(&other).env_read, Some(EnvRead::Tier));
 }
 
 #[test]

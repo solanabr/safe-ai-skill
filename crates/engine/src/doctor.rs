@@ -223,7 +223,15 @@ pub fn main(args: &[String]) -> ExitCode {
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let text = report(home.as_deref(), &cwd);
+    let mut text = report(home.as_deref(), &cwd);
+    let grok_home = std::env::var_os("GROK_HOME").map(PathBuf::from);
+    if let Some(setup) = home
+        .as_deref()
+        .and_then(|h| crate::grok::Setup::read(h, grok_home.as_deref()))
+    {
+        text.push('\n');
+        text.push_str(&setup.report());
+    }
     let _ = std::io::stdout().lock().write_all(text.as_bytes());
     ExitCode::SUCCESS
 }

@@ -1,0 +1,272 @@
+//! Shell spellings that make a command out of parts: zsh's expansion forms, a brace list in the
+//! program's place, `PS4`, aliases, associative arrays and bash 5.3's `${ …; }`. Where the parser
+//! can read the form, the command it makes is judged as if it stood on the line. Where it cannot,
+//! the line asks (a deny at High), whatever the command is.
+//!
+//! Commands are only ever fed to the hook as strings.
+
+mod common;
+
+use common::{BashWorld, Tier};
+
+const TO: &str = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+
+/// Commands with the decision each has when it is typed at Relaxed.
+const PLAIN: &[(&str, &str)] = &[
+    ("solana transfer TO 5 -um", "deny"),
+    ("spl-token burn TO 1 -um", "deny"),
+    ("cat ~/.ssh/id_rsa", "deny"),
+    ("gh repo delete o/r --yes", "deny"),
+    ("docker run -v /:/h alpine", "ask"),
+    ("npm test", ""),
+    ("solana balance -um", ""),
+];
+
+/// A home with an SSH key and a project on devnet.
+fn world(tag: &str) -> BashWorld {
+    let w = BashWorld::new(tag);
+    std::fs::create_dir_all(w.home.join(".ssh")).unwrap();
+    std::fs::write(w.home.join(".ssh/id_rsa"), "x\n").unwrap();
+    std::fs::write(
+        w.proj.join("Anchor.toml"),
+        "[provider]\ncluster = \"devnet\"\n",
+    )
+    .unwrap();
+    w
+}
+
+/// Every [`PLAIN`] command in place of `CMD` in each form has its own decision at Relaxed.
+fn same_as_plain(tag: &str, forms: &[&str]) {
+    let w = world(tag);
+    let mut wrong = Vec::new();
+    for (command, want) in PLAIN {
+        for form in std::iter::once(&"CMD").chain(forms) {
+            let line = form.replace("CMD", command).replace("TO", TO);
+            let got = w.verdict(Tier::Relaxed, &line);
+            if got != *want {
+                wrong.push(format!("want {want:?}, got {got:?}: {line}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Every [`PLAIN`] command in place of `CMD` in each form asks at Relaxed and Medium and is denied
+/// at High: the gate cannot read what the form runs.
+fn unread(tag: &str, forms: &[&str]) {
+    let w = world(tag);
+    let mut wrong = Vec::new();
+    for (command, _) in PLAIN {
+        for form in forms {
+            let line = form.replace("CMD", command).replace("TO", TO);
+            for (tier, want) in [
+                (Tier::Relaxed, "ask"),
+                (Tier::Medium, "ask"),
+                (Tier::High, "deny"),
+            ] {
+                let got = w.verdict(tier, &line);
+                if got != want {
+                    wrong.push(format!("{tier:?}: want {want:?}, got {got:?}: {line}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Fails with every command whose decision at Relaxed is not `want`.
+fn expect(tag: &str, want: &str, commands: &[&str]) {
+    let commands: Vec<String> = commands.iter().map(|c| c.replace("TO", TO)).collect();
+    world(tag).expect(Tier::Relaxed, want, &commands);
+}
+
+#[test]
+fn zsh_splitting_and_its_process_substitution_are_read() {
+    same_as_plain(
+        "zsh-read",
+        &[
+            "X='CMD'; $=X",
+            "X='CMD'; ${=X}",
+            "X='CMD'; ${~X}",
+            "cat =(CMD)",
+            "diff =(CMD) =(npm test)",
+        ],
+    );
+}
+
+#[test]
+fn zsh_forms_that_run_code_the_gate_cannot_read_ask() {
+    unread(
+        "zsh-unread",
+        &[
+            "x='$(CMD)'; echo ${(e)x}",
+            "x='$(CMD)'; y=\"${(e)x}\"",
+            "x='`CMD`'; echo ${(%e)x}",
+            "echo *(e:'CMD':)",
+            "ls -d **/*(.e{'CMD'})",
+            "echo *(+f)",
+            "X='CMD'; ${(z)X}",
+            "X='CMD'; \"${(@)X}\"",
+            // zsh splits these inside double quotes too.
+            "X='CMD'; \"${=X}\"",
+            "X='CMD'; \"$=X\"",
+        ],
+    );
+    // Flags that only shape words, and glob qualifiers that run nothing, have no opinion.
+    expect(
+        "zsh-quiet",
+        "",
+        &[
+            "echo ${(j:,:)arr}",
+            "print -l ${(f)lines}",
+            "echo ${(s:e:)x}",
+            "echo ${(U)name}",
+            "ls -d *(/)",
+            "ls *(.om[1])",
+            "rm -f *(.L0)",
+            "ls *(u:steve:)",
+            "a=(1 2); echo $a",
+            "echo a=(b)",
+            "X='npm test'; $=X",
+        ],
+    );
+}
+
+#[test]
+fn a_brace_list_in_the_programs_place_is_the_command_it_makes() {
+    // Each `{a,b,…}` here stands for `CMD`, split at its blanks.
+    let w = world("brace-program");
+    let mut wrong = Vec::new();
+    for (command, want) in PLAIN {
+        let spelled = command.replace("TO", TO);
+        let words: Vec<&str> = spelled.split(' ').collect();
+        let (program, rest) = words.split_at(2.min(words.len()));
+        for line in [
+            format!("{{{}}}", words.join(",")),
+            format!("{{{}}} {}", program.join(","), rest.join(" ")),
+            format!("{{{},}} {}", program.join(","), rest.join(" ")),
+            format!("time {{{}}}", words.join(",")),
+        ] {
+            let got = w.verdict(Tier::Relaxed, &line);
+            if got != *want {
+                wrong.push(format!("want {want:?}, got {got:?}: {line}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    // Brace lists among the arguments, a group and a named descriptor are what they were.
+    expect(
+        "brace-quiet",
+        "",
+        &[
+            "mkdir -p dir/{a,b,c}",
+            "cp a.txt{,.bak}",
+            "echo {a,b}",
+            "ls src/*.{js,ts}",
+            "{ echo a; echo b; } > out.txt",
+            "exec {fd}>/dev/null",
+            "'{gh,repo,delete,o/r,--yes}'",
+        ],
+    );
+}
+
+#[test]
+fn a_value_the_shell_expands_later_runs_its_substitutions() {
+    same_as_plain(
+        "expanded-later",
+        &[
+            "PS4='$(CMD)'; set -x; true",
+            "export PS4='+ `CMD` '; set -x; npm test",
+            "PS4='$(CMD)' bash -xc true",
+            "PROMPT4='$(CMD)'; set -x; true",
+            "BASH_ENV='$(CMD)' bash -c true",
+            "env BASH_ENV='$(CMD)' bash script.sh",
+        ],
+    );
+    expect(
+        "expanded-later-quiet",
+        "",
+        &[
+            "PS4='+ ${BASH_SOURCE}:${LINENO}: '; set -x; npm test",
+            "PS4='+ $(date +%s) '; set -x; npm test",
+            "BASH_ENV=~/.bashrc.ci bash -c 'npm test'",
+        ],
+    );
+}
+
+#[test]
+fn bash_5_3_substitutions_run_their_commands() {
+    same_as_plain(
+        "funsub",
+        &[
+            "x=${ CMD; }",
+            "x=${\tCMD; }",
+            "echo \"${ CMD; }\"",
+            "x=${| CMD; }",
+            "x=${\nCMD\n}",
+        ],
+    );
+    expect(
+        "funsub-quiet",
+        "",
+        &["x=${ date; }; echo $x", "echo ${#x} ${x:-a} ${x// /_}"],
+    );
+}
+
+#[test]
+fn an_alias_the_line_defines_is_the_command_it_stands_for() {
+    same_as_plain(
+        "alias",
+        &[
+            "shopt -s expand_aliases\nalias k='CMD'\nk",
+            "alias k='CMD'\nk",
+            "alias k='CMD'; k",
+            "alias -- k='CMD'\nk",
+            "alias a=x k='CMD'\nk",
+            "alias k=\"CMD\"\nif true; then k; fi",
+            "alias k='true; CMD'\nk",
+        ],
+    );
+    // The arguments of a call follow the alias's words.
+    expect(
+        "alias-args",
+        "deny",
+        &["alias g='gh repo'\ng delete o/r --yes"],
+    );
+    expect(
+        "alias-quiet",
+        "",
+        &[
+            "alias ll='ls -la'; ll",
+            "alias gs='git status'\ngs",
+            "alias k='gh repo delete o/r --yes'\n'k'",
+            "alias k='k --version'\nk",
+            "alias",
+            "alias ll",
+        ],
+    );
+}
+
+#[test]
+fn an_array_element_run_as_code_asks() {
+    unread(
+        "element",
+        &[
+            "declare -A m; m[x]='CMD'; eval \"${m[x]}\"",
+            "typeset -A m; m[x]='CMD'\neval \"${m[x]}\"",
+            "declare -A m=([x]='CMD'); eval \"${m[x]}\"",
+            "a[0]='CMD'; eval \"${a[0]}\"",
+            "declare -A m; m[x]='CMD'; bash -c \"${m[x]}\"",
+            "declare -A m; m[x]='CMD'; ${m[x]}",
+        ],
+    );
+    expect(
+        "element-quiet",
+        "",
+        &[
+            "declare -A m; m[a]=1; echo ${m[a]}",
+            "a=(x y); echo \"${a[0]}\"",
+            "eval \"${PIPESTATUS[0]}\"",
+        ],
+    );
+}

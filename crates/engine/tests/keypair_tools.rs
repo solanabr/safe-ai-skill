@@ -1,6 +1,7 @@
 //! Solana tools that sign with a stored keypair: `metaboss`, `mplx`, `solana-verify`, `squads-multisig-cli` and
 //! `sugar`. At Relaxed the option that names it has no opinion on a test cluster. On mainnet, and on a
-//! cluster that cannot be told, the command asks. From Medium the key's path is denied. At Off the
+//! cluster that cannot be told, the command asks. From Medium the key's path is denied. Without a keypair
+//! option `metaboss` and `sugar` sign with the Solana CLI's default keypair, and judge as with it. At Off the
 //! hooks are off.
 
 mod common;
@@ -195,11 +196,143 @@ fn what_only_reads_or_names_no_stored_key_has_no_opinion() {
     );
     for command in [
         "sugar withdraw -k ./wallet.json -r MAINNET",
-        "sugar withdraw -r MAINNET",
         "metaboss decode mint -a A",
     ] {
         for tier in [Tier::Relaxed, Tier::High] {
             assert_eq!(w.hook(tier, &[], command), "", "{command} at {tier:?}");
+        }
+    }
+}
+
+/// Without `-k` both sign with the Solana CLI's default keypair, a stored one: on mainnet and on a cluster that
+/// cannot be told, as with `-k ~/.config/solana/id.json`. What signs nothing stays silent, and so does a test
+/// cluster, where no key path is named.
+#[test]
+fn without_a_keypair_option_the_default_keypair_signs() {
+    let w = World::new("tools-default", Some(DEVNET), None);
+    w.expect(
+        "ask",
+        &[
+            "metaboss burn one -a A -r MAINNET",
+            "metaboss burn-nft one -a A --rpc MAINNET",
+            "metaboss --rpc MAINNET burn one -a A",
+            "metaboss -T 30 -r MAINNET set update-authority -a A -n B",
+            "metaboss update uri -a A -r MAINNET -u https://example.com/1.json",
+            "metaboss collections verify -a A -c C -r MAINNET",
+            "metaboss mint one -d nft.json -r MAINNET",
+            "metaboss transfer asset -a A -R B -r MAINNET",
+            "sugar deploy -r MAINNET",
+            "sugar withdraw -r MAINNET",
+            "sugar guard withdraw -r MAINNET",
+            "sugar mint --rpc-url MAINNET",
+            "sugar upload -r MAINNET",
+            "sugar freeze thaw -r MAINNET",
+            "sugar config update -r MAINNET",
+            "sugar deploy -r https://rpc.example.com",
+            "cd app && sugar deploy -r MAINNET",
+        ],
+    );
+    let mainnet = World::new("tools-default-config", Some(MAINNET), None);
+    mainnet.expect("ask", &["sugar deploy", "metaboss burn one -a A"]);
+    let silent = [
+        "metaboss burn one -a A -r DEVNET",
+        "sugar deploy",
+        "sugar deploy -r DEVNET",
+        "metaboss decode mint -a A -r MAINNET",
+        "metaboss -r MAINNET decode mint -a A",
+        "metaboss snapshot holders -c C -r MAINNET",
+        "metaboss derive pda A",
+        "metaboss find missing-editions -a A -r MAINNET",
+        "metaboss collections get-items -c C -r MAINNET",
+        "metaboss check metadata-value -d d name=x",
+        "metaboss parse-errors file",
+        "metaboss --help",
+        "metaboss burn one --help",
+        "sugar show -r MAINNET",
+        "sugar verify -r MAINNET",
+        "sugar guard show -r MAINNET",
+        "sugar validate",
+        "sugar hash",
+        "sugar help deploy",
+        "sugar --version",
+    ];
+    for command in silent {
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            assert_eq!(w.hook(tier, &[], command), "", "{command} at {tier:?}");
+        }
+    }
+    // The Solana rules judge it, as no key path is named.
+    let off = Invocation::new(&["gate-bash-secrets"])
+        .plugin_data(w.data.path())
+        .home(w.home.path())
+        .solana(false)
+        .stdin(
+            json!({
+                "hook_event_name": "PreToolUse",
+                "cwd": w.proj.path(),
+                "tool_name": "Bash",
+                "tool_input": { "command": format!("sugar withdraw -r {MAINNET}") },
+            })
+            .to_string(),
+        )
+        .run();
+    assert_eq!(decision_label(&off), "");
+    // Headless it needs the mainnet escape, as with `-k`.
+    let ci = ("CI", "true");
+    assert_eq!(
+        w.hook(Tier::Relaxed, &[ci], "sugar withdraw -r MAINNET"),
+        "deny"
+    );
+}
+
+/// `spl-stake-pool` and `spl-single-pool` without a keypair option, and `solana-bench-tps` without `-i`, sign with
+/// the Solana CLI's default keypair too, and are judged as `metaboss` is without `-k`. Their keypair paths
+/// stay a credential path, denied at every tier as before.
+#[test]
+fn other_tools_that_sign_with_the_default_keypair() {
+    let w = World::new("tools-spl", Some(DEVNET), None);
+    w.expect(
+        "ask",
+        &[
+            "spl-stake-pool deposit-sol POOL 10 --url MAINNET",
+            "spl-stake-pool --url MAINNET withdraw-sol POOL TO 1",
+            "spl-stake-pool deposit-sol POOL 10 --url https://rpc.example.com",
+            "spl-single-pool deposit POOL --url mainnet-beta",
+            "spl-single-pool -u MAINNET manage initialize VOTE",
+            "solana-bench-tps -u mainnet-beta --tx-count 100000",
+        ],
+    );
+    let mainnet = World::new("tools-spl-config", Some(MAINNET), None);
+    mainnet.expect(
+        "ask",
+        &[
+            "spl-stake-pool deposit-sol POOL 10",
+            "spl-single-pool deposit POOL",
+            "solana-bench-tps --tx-count 10",
+        ],
+    );
+    for command in [
+        "spl-stake-pool deposit-sol POOL 10 --url DEVNET",
+        "spl-single-pool deposit POOL -u devnet",
+        "solana-bench-tps -u devnet",
+        "spl-stake-pool list POOL --url MAINNET",
+        "spl-stake-pool --url MAINNET list-all",
+        "spl-single-pool display POOL -u MAINNET",
+        "spl-single-pool -u MAINNET display POOL",
+        "solana-bench-tps --help",
+        "spl-stake-pool deposit-sol POOL 10 -k ./wallet.json --url MAINNET",
+        "solana-bench-tps -i ./bench.json -u MAINNET",
+    ] {
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            assert_eq!(w.hook(tier, &[], command), "", "{command} at {tier:?}");
+        }
+    }
+    for command in [
+        "spl-stake-pool deposit-sol POOL 10 -k KEY --url DEVNET",
+        "solana-bench-tps -i KEY -u devnet",
+    ] {
+        for tier in [Tier::Relaxed, Tier::High] {
+            assert_eq!(w.hook(tier, &[], command), "deny", "{command} at {tier:?}");
         }
     }
 }

@@ -479,6 +479,116 @@ fn public_byte_arrays_pass_and_key_arrays_are_redacted() {
     }
 }
 
+/// A keypair written as a byte array in other spellings is redacted: hex (`0x0c`), with a `u8` suffix
+/// (`12u8`, `0x0cu8`, `12_u8`) and Go's blank-separated `[12 34 …]`. Only a keypair counts in these
+/// spellings: 64 random bytes and a 32-byte id written the same way stay.
+#[test]
+fn a_keypair_array_in_other_spellings_is_redacted() {
+    let w = World::new();
+    let seed: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(7));
+    let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
+    let keypair: Vec<u8> = seed.iter().chain(public.as_bytes()).copied().collect();
+    let random: Vec<u8> = (0..64u8)
+        .map(|i| i.wrapping_mul(37).wrapping_add(11))
+        .collect();
+    type Spell = fn(&[u8]) -> String;
+    let spellings: [(&str, Spell); 6] = [
+        ("hex", |b| {
+            let v: Vec<String> = b.iter().map(|x| format!("0x{x:02x}")).collect();
+            format!("pub const ADMIN: [u8; 64] = [{}];\n", v.join(", "))
+        }),
+        ("hex, one per line", |b| {
+            let v: Vec<String> = b.iter().map(|x| format!("    0x{x:02X},\n")).collect();
+            format!("const ADMIN: [u8; 64] = [\n{}];\n", v.concat())
+        }),
+        ("u8 suffix", |b| {
+            let v: Vec<String> = b.iter().map(|x| format!("{x}u8")).collect();
+            format!("let key = [{}];\n", v.join(", "))
+        }),
+        ("hex with u8 suffix", |b| {
+            let v: Vec<String> = b.iter().map(|x| format!("0x{x:02x}u8")).collect();
+            format!("let key = [{}];\n", v.join(", "))
+        }),
+        ("_u8 suffix", |b| {
+            let v: Vec<String> = b.iter().map(|x| format!("{x}_u8")).collect();
+            format!("let key = [{}];\n", v.join(","))
+        }),
+        ("Go, blank-separated", |b| {
+            let v: Vec<String> = b.iter().map(u8::to_string).collect();
+            format!("[{}]\n", v.join(" "))
+        }),
+    ];
+    let mut shown = Vec::new();
+    for (form, spell) in &spellings {
+        let text = spell(&keypair);
+        match w.bash(Some("cat src/keys.rs"), &text) {
+            Some(out) if out.contains("***REDACTED:keypair***") => {}
+            _ => shown.push(*form),
+        }
+        if read(&w, "src/keys.rs", &text).is_none() {
+            shown.push(*form);
+        }
+        // The same spelling of 64 random bytes, and of a 32-byte id, stays.
+        for bytes in [&random[..], &keypair[..32]] {
+            let text = spell(bytes);
+            assert_eq!(
+                w.bash(Some("cat src/keys.rs"), &text),
+                None,
+                "{form}: {text}"
+            );
+        }
+    }
+    assert!(shown.is_empty(), "keypair shown in: {shown:?}");
+}
+
+/// Node's `<Buffer …>` of a key is redacted by the rule of byte arrays: 64 bytes that are a keypair, 64
+/// after a key name (also when Node shows the first 50 and `... 14 more bytes`), 32 after a seed or
+/// secret-key name. Other buffers stay.
+#[test]
+fn a_node_buffer_of_a_key_is_redacted() {
+    let w = World::new();
+    let hex = |bytes: &[u8]| {
+        let pairs: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        pairs.join(" ")
+    };
+    let seed = [7u8; 32];
+    let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
+    let keypair: Vec<u8> = seed.iter().chain(public.as_bytes()).copied().collect();
+    let random: Vec<u8> = (0..64u8)
+        .map(|i| i.wrapping_mul(37).wrapping_add(11))
+        .collect();
+    let shortened = |bytes: &[u8]| format!("<Buffer {} ... 14 more bytes>", hex(&bytes[..50]));
+    for stdout in [
+        format!("<Buffer {}>\n", hex(&keypair)),
+        format!(
+            "{{\n  secretKey: {},\n  publicKey: <Buffer {}>\n}}\n",
+            shortened(&random),
+            hex(public.as_bytes())
+        ),
+        format!("seed: <Buffer {}>\n", hex(&random[..32])),
+        format!("secret <Buffer {}>\n", hex(&random)),
+    ] {
+        let out = w.bash(Some("node show.js"), &stdout).expect(&stdout);
+        assert!(out.contains("***REDACTED:keypair***"), "{out}");
+        assert!(
+            !out.contains(&hex(&random[..8])) && !out.contains(&hex(&keypair[..8])),
+            "{out}"
+        );
+    }
+    let counting: Vec<u8> = (0..64u8).collect();
+    for stdout in [
+        format!("<Buffer {}>\n", hex(&random)),
+        format!("{}\n", shortened(&random)),
+        format!("hash: <Buffer {}>\n", hex(&random[..32])),
+        format!("publicKey: <Buffer {}>\n", hex(&random[..32])),
+        format!("signature: <Buffer {}>\n", hex(&random)),
+        format!("secretKey: <Buffer {}>\n", hex(&counting)),
+        "<Buffer 68 65 6c 6c 6f>\n<Buffer >\n".to_string(),
+    ] {
+        assert_eq!(w.bash(Some("node show.js"), &stdout), None, "{stdout}");
+    }
+}
+
 /// A Read or Grep of a tool result Claude Code saved to disk gets the Bash-output scrub,
 /// env-line pass included: the file holds some command's raw output.
 #[test]
@@ -1396,6 +1506,379 @@ fn a_secret_is_blanked_where_it_stands() {
                 .replace("{H}", "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")
         };
         assert_eq!(shown(&w, command, &fill(text)), want, "{command}");
+    }
+}
+
+/// A password option's value is blanked when a space or `=` joins it, as is MySQL's `-p<password>`. Help
+/// text, references, files, other options and a `-p` that is a port stay.
+#[test]
+fn a_password_option_is_blanked_with_a_space_too() {
+    let w = World::new();
+    let p = "hunter2-Blue!";
+    for (command, text, want) in [
+        (
+            "cat run.log",
+            format!("mysql -u root --password {p} -h db"),
+            "mysql -u root --password # -h db",
+        ),
+        (
+            "cat run.log",
+            format!("mysql -u root --password={p} -h db"),
+            "mysql -u root --password=# -h db",
+        ),
+        (
+            "cat run.log",
+            format!("docker login -u me --password \"{RANDOM}\" ghcr.io"),
+            "docker login -u me --password \"#\" ghcr.io",
+        ),
+        (
+            "cat run.log",
+            format!("  --db-password '{p}' \\"),
+            "  --db-password '#' \\",
+        ),
+        (
+            "cat run.log",
+            format!("./deploy --admin-pass\t{p}"),
+            "./deploy --admin-pass\t#",
+        ),
+        (
+            "ps aux",
+            format!("app  4242  0.0  node seed.js --password {p}"),
+            "app  4242  0.0  node seed.js --password #",
+        ),
+        (
+            "cat run.log",
+            format!("mysql -uroot -p{p} -h db app"),
+            "mysql -uroot -p# -h db app",
+        ),
+        (
+            "cat run.log",
+            format!("mysqldump -h db -u app -p'{p}' app > dump.sql"),
+            "mysqldump -h db -u app -p'#' app > dump.sql",
+        ),
+        (
+            "cat run.log",
+            format!("+ /usr/bin/mariadb-dump -uapp -p{RANDOM} app"),
+            "+ /usr/bin/mariadb-dump -uapp -p# app",
+        ),
+        (
+            "cat run.log",
+            format!("docker exec db mysqladmin -u root -p\"{p}\" status"),
+            "docker exec db mysqladmin -u root -p\"#\" status",
+        ),
+    ] {
+        assert_eq!(shown(&w, command, &text), want, "{text}");
+    }
+    for (command, stdout) in [
+        ("mysql --help", "  -p, --password[=name] Password to use when connecting to server.\n  -P, --port=#        Port number to use for connection.\n"),
+        ("docker login --help", "  -p, --password string   Password\n      --password-stdin    Take the password from stdin\n"),
+        ("cat README.md", "    --password <password>   The password to use\n    --password PASSWORD\n    --password TEXT  Password for the user\n"),
+        ("cat run.sh", "mysql --password \"$DB_PASSWORD\" -h db\nmysql --password $DB_PASSWORD\ndocker login --password ${{ secrets.GHCR_TOKEN }}\n"),
+        ("cat run.sh", "pg_dump --password-file /run/secrets/pw\nmysql --password -h db\nmysql --password\nmysql -u root -p\nmysql -u root -p app\n"),
+        ("cat run.sh", "mysql -uroot -proot app\nmysql -p$MYSQL_PWD app\nmysql -P3306 -h db\nmysql --password correcthorse\n"),
+        ("cat run.sh", "psql -h db -p5432 -U app\npsql -p 5432 app\nssh -p2222 box\npg_dump -p5432 app | mysql -uroot app\n"),
+        ("cat run.sh", "docker run -p3306:3306 mysql:8\ndocker run -p8080:80 -p127.0.0.1:5432:5432 app\n"),
+        ("cat debug.md", "mysqld runs as pid 123456:\nstrace -f -p123456\nps -o rss= -p123456\n"),
+        ("cat notes.md", "the --password flag takes the password\n"),
+    ] {
+        assert_eq!(w.bash(Some(command), stdout), None, "{command}: {stdout}");
+    }
+}
+
+/// The word `password` in code, a quoted key, a tuple or a log is no SQL keyword: what follows it up to the
+/// next quote stays. The statements that set a password are still blanked.
+#[test]
+fn password_in_code_and_quotes_is_no_sql() {
+    let w = World::new();
+    for (command, stdout) in [
+        ("cat app.py", "d2 = {'password': os.environ['APP_URL'], 'a': 'b'}\n"),
+        ("cat app.py", "client = Client(\n  password=cfg['password'],\n)\nrequests.post('https://api.example.com/x', json=d2)\n"),
+        ("cargo test", "curl -X POST $B/login -d \"p=$PASSWORD\": Ask { reason: \"Outbound POST to an unknown host\" }\n"),
+        ("cat tests.py", "gone(r, (\"password\",), cmd=\"kubectl get secret x -o yaml\")\n"),
+        ("cat cases.py", "    'password_field': 'password', || gone: 'password'\n    'password_field': 'password',\n    gone: 'password'\n"),
+        ("cat cli.py", "subprocess.run([\"mysql\", \"--password\", password_var, \"-h\", host])\n"),
+        ("cat ci.yml", "      - run: login --password \"$PW\" && login --password ${{ secrets.X }}\n"),
+        ("tool --help", "      --password string   the password\n"),
+        ("cat a.md", "the user's password 'Zq8vL2pR9xK4mW7n' is in the vault\nWITH PASSWORD 'Zq8vL2pR9xK4mW7n' in a sentence\n"),
+    ] {
+        assert_eq!(w.bash(Some(command), stdout), None, "{stdout}");
+    }
+    let marker = "***REDACTED:env***";
+    for (text, want) in [
+        (
+            "CREATE USER app WITH PASSWORD 'Zq8vL2pR9xK4mW7n';",
+            format!("CREATE USER app WITH PASSWORD '{marker}';"),
+        ),
+        (
+            "ALTER USER app PASSWORD 'Zq8!vR2mWx7#pL'",
+            format!("ALTER USER app PASSWORD '{marker}'"),
+        ),
+        (
+            "psql -c \"ALTER USER app PASSWORD 'Zq8!vR2mWx7#pL'\"",
+            format!("psql -c \"ALTER USER app PASSWORD '{marker}'\""),
+        ),
+        (
+            "CREATE USER x IDENTIFIED BY 'Zq8vL2pR9'",
+            format!("CREATE USER x IDENTIFIED BY '{marker}'"),
+        ),
+        (
+            "SET PASSWORD FOR x = 'Zq8vL2pR9'",
+            format!("SET PASSWORD FOR x = '{marker}'"),
+        ),
+    ] {
+        assert_eq!(
+            w.bash(Some("cat init.sql"), text).as_deref(),
+            Some(want.as_str()),
+            "{text}"
+        );
+    }
+}
+
+/// The password a SQL statement sets is blanked: `PASSWORD '…'`, `IDENTIFIED BY '…'` and `SET PASSWORD
+/// … = '…'`, in any case. A variable, a parameter, a template, a placeholder and the words around it stay.
+#[test]
+fn a_password_in_sql_is_blanked() {
+    let w = World::new();
+    let p = "hunter2-Blue!";
+    for (text, want) in [
+        (
+            format!("CREATE USER app WITH PASSWORD '{p}';"),
+            "CREATE USER app WITH PASSWORD '#';",
+        ),
+        (
+            format!("ALTER ROLE app WITH LOGIN PASSWORD '{RANDOM}';"),
+            "ALTER ROLE app WITH LOGIN PASSWORD '#';",
+        ),
+        (
+            format!("CREATE ROLE app LOGIN ENCRYPTED PASSWORD '{p}' VALID UNTIL 'infinity';"),
+            "CREATE ROLE app LOGIN ENCRYPTED PASSWORD '#' VALID UNTIL 'infinity';",
+        ),
+        (
+            format!("create user app with password \"{p}\";"),
+            "create user app with password \"#\";",
+        ),
+        (
+            format!("ALTER USER 'app'@'%' IDENTIFIED BY '{p}';"),
+            "ALTER USER 'app'@'%' IDENTIFIED BY '#';",
+        ),
+        (
+            format!(
+                "CREATE USER 'app'@'localhost' IDENTIFIED WITH caching_sha2_password BY '{p}';"
+            ),
+            "CREATE USER 'app'@'localhost' IDENTIFIED WITH caching_sha2_password BY '#';",
+        ),
+        (
+            format!("GRANT ALL ON app.* TO 'app'@'%' IDENTIFIED BY '{p}';"),
+            "GRANT ALL ON app.* TO 'app'@'%' IDENTIFIED BY '#';",
+        ),
+        (
+            format!("CREATE USER app IDENTIFIED BY {RANDOM};"),
+            "CREATE USER app IDENTIFIED BY #;",
+        ),
+        (
+            format!("SET PASSWORD FOR 'app'@'%' = '{p}';"),
+            "SET PASSWORD FOR 'app'@'%' = '#';",
+        ),
+        (
+            format!("SET PASSWORD = PASSWORD('{p}');"),
+            "SET PASSWORD = PASSWORD('#');",
+        ),
+        (
+            "ALTER USER app WITH PASSWORD 'it''s-Blue!9';".to_string(),
+            "ALTER USER app WITH PASSWORD '#';",
+        ),
+        (
+            format!("  -c \"ALTER USER app PASSWORD '{p}'\" \\"),
+            "  -c \"ALTER USER app PASSWORD '#'\" \\",
+        ),
+    ] {
+        assert_eq!(shown(&w, "cat init.sql", &text), want, "{text}");
+    }
+    let kept = "ALTER USER app PASSWORD NULL;\n\
+                CREATE USER app WITH PASSWORD :'pw';\n\
+                ALTER ROLE app PASSWORD $1;\n\
+                cur.execute(\"CREATE USER %s WITH PASSWORD %s\", (user, pw))\n\
+                CREATE USER app WITH PASSWORD '{{ db_password }}';\n\
+                CREATE USER app WITH PASSWORD '${DB_PASSWORD}';\n\
+                CREATE USER app WITH PASSWORD 'password';\n\
+                CREATE USER app IDENTIFIED BY 'changeme';\n\
+                CREATE USER app IDENTIFIED EXTERNALLY;\n\
+                CREATE USER app IDENTIFIED BY tiger;\n\
+                ALTER USER app PASSWORD EXPIRE;\n\
+                -- Set a PASSWORD for each role, then GRANT.\n\
+                password_encryption = 'scram-sha-256'\n";
+    assert_eq!(w.bash(Some("cat init.sql"), kept), None, "{kept}");
+}
+
+/// A checksum-valid seed phrase is blanked written with dashes, in a Markdown table and in columns, numbered
+/// or not, as it is with spaces. A published test phrase, prose and list words whose checksum fails stay.
+#[test]
+fn a_seed_phrase_in_other_layouts_is_redacted() {
+    let w = World::new();
+    let phrase = "session twin stem shop glass chat dune switch upset such noble wave";
+    let words: Vec<&str> = phrase.split(' ').collect();
+    let numbered = |i: usize| format!("{}. {}", i + 1, words[i]);
+    // Two columns read down: 1 and 7 on the first line.
+    let two: String = (0..6)
+        .map(|r| format!(" {:<14}{}\n", numbered(r), numbered(r + 6)))
+        .collect();
+    let two_bare: String = (0..6)
+        .map(|r| format!("{:<10}{}\n", words[r], words[r + 6]))
+        .collect();
+    let three: String = (0..4)
+        .map(|r| {
+            format!(
+                "{:<12}{:<12}{}\n",
+                numbered(r),
+                numbered(r + 4),
+                numbered(r + 8)
+            )
+        })
+        .collect();
+    let table: String = (0..12)
+        .map(|i| format!("| {} | {} |\n", i + 1, words[i]))
+        .collect();
+    let table_two: String = (0..6)
+        .map(|r| {
+            format!(
+                "| {} | {} | {} | {} |\n",
+                r + 1,
+                words[r],
+                r + 7,
+                words[r + 6]
+            )
+        })
+        .collect();
+    for text in [
+        format!("{}\n", words.join("-")),
+        format!("backup: {}\n", words.join("-")),
+        format!("| # | Word |\n|---|------|\n{table}"),
+        format!("| # | Word | # | Word |\n|---|---|---|---|\n{table_two}"),
+        two,
+        two_bare,
+        three,
+    ] {
+        for out in [
+            w.bash(Some("cat notes.md"), &text),
+            read(&w, "notes.md", &text),
+        ] {
+            let out = out.unwrap_or_else(|| panic!("not redacted:\n{text}"));
+            assert!(out.contains("***REDACTED:seed_phrase***"), "{out}");
+            for word in ["session", "dune", "wave"] {
+                assert!(!out.contains(word), "{word} in {out}");
+            }
+        }
+    }
+
+    let vector = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    let vector: Vec<&str> = vector.split(' ').collect();
+    let vector_two: String = (0..6)
+        .map(|r| format!("{}. {}   {}. {}\n", r + 1, vector[r], r + 7, vector[r + 6]))
+        .collect();
+    let failing: Vec<&str> = phrase.replace("wave", "zoo").leak().split(' ').collect();
+    let failing_two: String = (0..6)
+        .map(|r| {
+            format!(
+                "{}. {}   {}. {}\n",
+                r + 1,
+                failing[r],
+                r + 7,
+                failing[r + 6]
+            )
+        })
+        .collect();
+    for text in [
+        format!("{}\n", vector.join("-")),
+        vector_two,
+        format!("{}\n", failing.join("-")),
+        failing_two,
+        "| Read of `.env` | ask | ask | deny |\n| Write of `.env` | deny | deny | deny |\n"
+            .to_string(),
+        "a long-term roll-out of the opt-in wallet-adapter clean-up\n".to_string(),
+    ] {
+        assert_eq!(w.bash(Some("cat notes.md"), &text), None, "{text}");
+        assert_eq!(read(&w, "notes.md", &text), None, "{text}");
+    }
+}
+
+/// What `terraform output` prints of one output is blanked when its name is that of a secret or the
+/// project marks it `sensitive = true`; `terraform output -json` blanks the values it marks sensitive.
+/// Other outputs, a path, and output piped elsewhere stay.
+#[test]
+fn a_secret_terraform_output_is_blanked() {
+    let w = World::new();
+    let outputs = "output \"conn\" {\n  value     = \"${aws_db_instance.db.address}:5432\" # {\n  sensitive = true\n}\n\
+                   output \"public_ip\" {\n  value = aws_instance.web.public_ip\n  # sensitive = true\n}\n\
+                   output \"note\" {\n  value     = <<-EOT\n    sensitive = true\n  EOT\n  sensitive = false\n}\n";
+    std::fs::write(w.proj().join("main.tf"), outputs).unwrap();
+    std::fs::create_dir_all(w.proj().join("infra")).unwrap();
+    std::fs::write(
+        w.proj().join("infra/outputs.tf"),
+        "output \"signing\" {\n  description = \"the {signing} key\"\n  value       = tls_private_key.s.id\n  sensitive   = true\n}\n",
+    )
+    .unwrap();
+    let marker = "***REDACTED:env***";
+    for (command, stdout, want) in [
+        (
+            "terraform output -raw db_password",
+            RANDOM.to_string(),
+            marker.to_string(),
+        ),
+        (
+            "terraform output db_password",
+            "\"hunter2-Blue!\"\n".to_string(),
+            format!("{marker}\n"),
+        ),
+        (
+            "terraform output -json api_token",
+            format!("\"{RANDOM}\"\n"),
+            format!("{marker}\n"),
+        ),
+        (
+            "terraform output -raw conn",
+            RANDOM.to_string(),
+            marker.to_string(),
+        ),
+        (
+            "cd infra && terraform output -raw signing",
+            RANDOM.to_string(),
+            marker.to_string(),
+        ),
+        (
+            "terraform -chdir=infra output -no-color -raw signing",
+            RANDOM.to_string(),
+            marker.to_string(),
+        ),
+    ] {
+        assert_eq!(
+            w.bash(Some(command), &stdout).as_deref(),
+            Some(want.as_str()),
+            "{command}"
+        );
+    }
+    let json = format!(
+        "{{\n  \"conn\": {{\n    \"sensitive\": true,\n    \"type\": \"string\",\n    \"value\": \"{RANDOM}\"\n  }},\n  \"public_ip\": {{\n    \"sensitive\": false,\n    \"type\": \"string\",\n    \"value\": \"203.0.113.7\"\n  }}\n}}\n"
+    );
+    let out = w.bash(Some("terraform output -json"), &json).expect(&json);
+    assert!(!out.contains(RANDOM) && out.contains(marker), "{out}");
+    assert!(out.contains("\"value\": \"203.0.113.7\""), "{out}");
+    for (command, stdout) in [
+        ("terraform output -raw public_ip", "203.0.113.7"),
+        ("terraform output -raw note", RANDOM),
+        (
+            "terraform output -raw lb_address",
+            "lb-123.eu-west-1.elb.amazonaws.com",
+        ),
+        ("terraform output -raw db_password_length", "24"),
+        (
+            "terraform output -raw ssh_private_key_path",
+            "/home/ci/.ssh/id_ed25519",
+        ),
+        ("terraform output -raw db_password | wc -c", "17\n"),
+        ("terraform output -raw signing", RANDOM),
+        ("terraform plan", RANDOM),
+    ] {
+        assert_eq!(w.bash(Some(command), stdout), None, "{command}");
     }
 }
 

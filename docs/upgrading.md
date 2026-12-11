@@ -1,5 +1,6 @@
 # Upgrading
 
+- [From 1.3.8 to 1.3.9](#from-138-to-139)
 - [From 1.3.7 to 1.3.8](#from-137-to-138)
 - [From 1.3.6 to 1.3.7](#from-136-to-137)
 - [From 1.3.5 to 1.3.6](#from-135-to-136)
@@ -14,6 +15,17 @@
 - [Moving from `safe-ai-skill@stbr`](#moving-from-safe-ai-skillstbr)
 
 The complete list of changes is in the [CHANGELOG](../CHANGELOG.md).
+
+## From 1.3.8 to 1.3.9
+
+Codex users approve the changed hooks again, Grok Build runs the plugin as an experiment, a few new asks and denies reach daily work at Relaxed, and some everyday reads open up.
+
+1. **Codex: approve the hooks again with `/hooks`.** The template now runs the shim by its path (`~/.local/bin/safe-ai-skill`), and each PreToolUse hook sets `"onFailure": "block"`, so Codex 0.173 and later block a call whose hook fails. `install.sh` rewrites by-name commands in `$CODEX_HOME/hooks.json` (else `~/.codex/hooks.json`) to that path; a project's `.codex/hooks.json` you change yourself. Codex skips a changed hook until you approve it, so run `safe-ai-skill doctor --codex` afterwards. See [Install](adapters.md#install).
+2. **Codex: redaction is on in the template.** A new install hides secrets in Bash and MCP results before the model reads them. An existing `hooks.json` is left as it is: `install.sh` and `doctor --codex` say that redaction is off and print the group to add ([Redaction](adapters.md#redaction)).
+3. **Grok Build, experimental.** Grok runs the plugin's own hooks where the plugin is enabled for it: a user-scope install (what `install.sh` does), or, once you have answered Grok's `/import-claude`, `enabled = ["safe-ai-skill"]` under `[plugins]` in `~/.grok/config.toml`. A project-scope install, such as solana-ai-kit's, does not reach Grok 1.0.106 or later. In an interactive session trust the folder (`/hooks-trust`) or Grok runs no hooks. `safe-ai-skill doctor` says whether Grok loads the plugin. It has not been run in a live Grok session, and Grok has no `PermissionRequest`, `ConfigChange`, `FileChanged` or `UserPromptExpansion` hook and a sandbox of its own: [Turning it on](adapters.md#turning-it-on-for-grok), [Not covered](adapters.md#not-covered-grok).
+4. **New asks and denies at Relaxed.** A folder sent with `scp -r`, `rsync`, lftp `mirror -R` or `tar … | ssh` asks when it holds an env or key file the command does not exclude. Direct reads of key stores and password databases (`.kdbx`, `.ppk`, `.p12`, `.pfx`, `.jks`, `.keystore`) are denied like private keys; signing builds (`gradlew`, `fastlane`, `xcodebuild`, `keytool`) still work. With the Solana rules on, `surfpool run` stays inside the sandbox and asks before a runbook on mainnet or on a cluster its `txtx.yml` environment doesn't name (denied at High); only `surfpool start` runs outside. The sandbox closes `api.mainnet.solana.com`, as it closes `api.mainnet-beta.solana.com`.
+5. **If you script safe-ai-skill itself:** a Bash line that runs `pending-notice`, `prompt-guard` or `verify session` from interpreter code, `sh -c` or a script it writes is refused from Relaxed up, and these hooks show and take confirmation codes only when Claude Code runs them. Run by a script or a test harness they show no code, and the request stays pending.
+6. **What opens up.** The Solana CLI config (`~/.config/solana/cli/config.yml`) is readable at Medium and High too, with a key in its URL still blanked, and the installer's `install/config.yml` at every tier. `echo "${API_KEY:0:4}"` may print up to four leading characters to tell keys apart. `export ANCHOR_WALLET=~/.config/solana/id.json` before commands that can't use it has no opinion. `claude doctor`, `update`, `--version` and `--help` no longer ask when the line gives them stdin.
 
 ## From 1.3.7 to 1.3.8
 

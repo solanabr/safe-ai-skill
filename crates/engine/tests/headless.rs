@@ -44,12 +44,15 @@ struct World {
 }
 
 impl World {
+    /// A home whose CLI config names an RPC host that identifies no cluster.
     fn new(tag: &str) -> World {
-        World {
+        let w = World {
             home: TempDir::new(&format!("{tag}-home")),
             proj: TempDir::new(&format!("{tag}-proj")),
             data: TempDir::new(&format!("{tag}-data")),
-        }
+        };
+        common::write_cli_config(w.home.path(), "https://rpc.example.com");
+        w
     }
 
     fn invocation<'a>(&'a self, no_tools: &'a TempDir, command: &str) -> Invocation<'a> {
@@ -387,9 +390,10 @@ fn a_test_cluster_counts_only_when_a_plain_command_names_it() {
             format!("solana() {{ env \"$FUNCNAME\" \"${{@:1:3}}\" -um; }}; {all} -ud"),
             "plain command",
         ),
+        // An alias the line defines is read as the command it makes: here a mainnet transfer.
         (
             format!("alias solana='solana -um'; {all} -ud"),
-            "plain command",
+            "SOL transfer on mainnet",
         ),
         (format!("trap 'x' DEBUG; {all} -ud"), "plain command"),
         (

@@ -13,9 +13,10 @@
 //!    `uvx`, `uv tool run`, `pipx run`) of a package from a repository or a URL; from Medium, of
 //!    one from another registry and of any package the project does not declare;
 //! 5. `cargo install --git` from anything but the official Solana, Anza and Anchor orgs;
-//! 6. a Node script (`node`, `ts-node`, `tsx`, `bun`, `deno`, directly or behind a runner) run
-//!    while the command, `ANCHOR_PROVIDER_URL` or `Anchor.toml` names mainnet: it can send
-//!    transactions no other gate sees.
+//! 6. a script (Node's `node`, `ts-node`, `tsx`, `bun`, `deno`, directly or behind a runner, Python's
+//!    `python` and `python3`, `uv run` and `cargo run`) run while its arguments or a variable the line
+//!    gives it names mainnet, and a Node script also while `ANCHOR_PROVIDER_URL` or `Anchor.toml` does:
+//!    it can send transactions no other gate sees.
 //!
 //! Every finding asks (a deny at High). A headless run denies the ask, except that
 //! `CONFIRM_MAINNET` lets a mainnet script through ([`crate::headless`]). Forms 1–3 follow
@@ -56,7 +57,7 @@ const MAX_ANCESTORS: usize = 6;
 /// concern. A command holding none is no opinion without parsing.
 const TRIGGERS: &[&str] = &[
     "curl", "wget", "npx", "npm", "pnp", "yarn", "bun", "uv", "pipx", "cargo", "iex", "invoke-",
-    "node", "tsx", "deno", "go",
+    "node", "tsx", "deno", "go", "python",
 ];
 
 /// Hosts of the official installers a download-and-run is expected from: Anza's release CDN
@@ -262,8 +263,16 @@ const STDIN_INTERPRETERS: &[&str] = &[
     "powershell",
 ];
 
-/// Node script runners for the mainnet check.
-const SCRIPT_RUNNERS: &[&str] = &["node", "nodejs", "ts-node", "tsx", "esrun", "bun", "deno"];
+/// Script runners for the mainnet check, beside `uv run` and `cargo run` ([`script_run`]).
+const SCRIPT_RUNNERS: &[&str] = &[
+    "node", "nodejs", "ts-node", "tsx", "esrun", "bun", "deno", "python", "python3",
+];
+
+/// The runners of Node scripts, which in an Anchor project take its cluster (`AnchorProvider.env()`).
+const NODE_RUNNERS: &[&str] = &["node", "nodejs", "ts-node", "tsx", "esrun", "bun", "deno"];
+
+/// Options of a script that name its RPC endpoint or cluster, beside the CLIs' own ([`Argv::network`]).
+const SCRIPT_CLUSTER_FLAGS: &[&str] = &["--rpc", "--rpc-url", "--network", "-r"];
 
 /// What a scan found, strongest first.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -375,8 +384,9 @@ fn scan(text: &str, cwd: &Path, tier: Tier, depth: usize, out: &mut Vec<Finding>
             out.push(Finding::FetchRun(reason));
         }
         let words = effective_words(&cmd.words);
+        let env = assigned_before(&parsed, index);
         for reason in [
-            runner(words, cwd, tier, user_mcp_config),
+            runner(words, &env, cwd, tier, user_mcp_config),
             cargo_install(words, cwd, tier),
             go_fetch(words, cwd, tier),
             uv_run_with(words, cwd, tier),
@@ -386,7 +396,7 @@ fn scan(text: &str, cwd: &Path, tier: Tier, depth: usize, out: &mut Vec<Finding>
         {
             out.push(Finding::Unpinned(reason));
         }
-        if let Some(reason) = mainnet_script(cmd, text, cwd, provider_network(&parsed, index)) {
+        if let Some(reason) = mainnet_script(cmd, text, cwd, &parsed, index) {
             out.push(Finding::Mainnet(reason));
         }
         // Pipelines inside `bash -c '…'` are invisible to the parse's flat command list.
@@ -1255,6 +1265,66 @@ const REGISTRY_FLAGS: &[&str] = &[
     "-i",
 ];
 
+/// Variables that name the registry or index a runner fetches from, as [`REGISTRY_FLAGS`] do: npm's
+/// own are read whatever their case.
+const NPM_REGISTRY_VARIABLES: &[&str] = &[
+    "NPM_CONFIG_REGISTRY",
+    "YARN_REGISTRY",
+    "YARN_NPM_REGISTRY_SERVER",
+    "BUN_CONFIG_REGISTRY",
+];
+const PYTHON_REGISTRY_VARIABLES: &[&str] = &[
+    "UV_INDEX_URL",
+    "UV_DEFAULT_INDEX",
+    "UV_INDEX",
+    "UV_EXTRA_INDEX_URL",
+    "PIP_INDEX_URL",
+    "PIP_EXTRA_INDEX_URL",
+];
+
+/// Whether the assignment `word` names a registry other than [`USUAL_REGISTRIES`] for `eco`'s runners.
+fn names_other_registry(eco: Ecosystem, word: &Word) -> bool {
+    let Some((name, value)) = word.text.split_once('=') else {
+        return false;
+    };
+    let name = name.trim_end_matches('+').to_ascii_uppercase();
+    let variables = match eco {
+        Ecosystem::Npm => NPM_REGISTRY_VARIABLES,
+        Ecosystem::Python => PYTHON_REGISTRY_VARIABLES,
+    };
+    variables.contains(&name.as_str()) && (word.dynamic || !is_usual_registry(value))
+}
+
+/// The assignments in effect when the line's command `index` runs: the line's statements and exports
+/// before it, and its own prefix (`npm_config_registry=… npx x`, `env X=… npx x`).
+fn assigned_before(parsed: &shell::Parsed, index: usize) -> Vec<Word> {
+    let mut env = Vec::new();
+    for step in &parsed.steps {
+        match step {
+            shell::Step::Assign(word) => env.push(word.clone()),
+            shell::Step::Run(at) if *at == index => break,
+            shell::Step::Run(at) => {
+                let exported = parsed.commands.get(*at).filter(|cmd| {
+                    matches!(cmd.program().as_str(), "export" | "declare" | "typeset")
+                });
+                let words = exported.map(|cmd| cmd.words.iter().skip(1));
+                env.extend(
+                    words
+                        .into_iter()
+                        .flatten()
+                        .filter(|w| w.text.contains('='))
+                        .cloned(),
+                );
+            }
+            _ => {}
+        }
+    }
+    // Its own prefix, which a command it carries (`npx x`) shares.
+    let prefix = parsed.streams_of(index).map(|s| s.assignments.iter());
+    env.extend(prefix.into_iter().flatten().cloned());
+    env
+}
+
 /// Packages that run a script given as a path or a URL.
 const SCRIPT_RUNTIMES: &[&str] = &["tsx", "ts-node", "node", "deno", "bun", "vite-node", "esno"];
 
@@ -1309,11 +1379,13 @@ fn is_remote_spec(spec: &str) -> bool {
 /// declared ([`mcp_packages`]).
 fn runner(
     words: &[Word],
+    env: &[Word],
     cwd: &Path,
     tier: Tier,
     user_mcp: impl FnOnce() -> Option<serde_json::Value>,
 ) -> Option<String> {
-    let call = runner_call(words)?;
+    let mut call = runner_call(words)?;
+    call.other_registry |= env.iter().any(|w| names_other_registry(call.eco, w));
     let mut project: Option<Project> = None;
     let mut user_mcp = Some(user_mcp);
     let mut mcp: Option<Vec<(Ecosystem, String)>> = None;
@@ -2409,24 +2481,91 @@ fn official_git(url: &str) -> bool {
 // ---------------------------------------------------------------------------------------------
 // Mainnet scripts
 
-/// An ask reason when `cmd` runs a Node script while the cluster is mainnet: named by the
-/// command's own flags, a mainnet `ANCHOR_PROVIDER_URL` assignment on the line, or, unless the
-/// line gives the script a test cluster (`provider`, [`provider_network`]), the hook environment's
-/// `ANCHOR_PROVIDER_URL` or `Anchor.toml`'s `[provider] cluster`. The Solana CLI config is not
-/// consulted (it would need a process).
+/// An ask reason when `cmd`, the line's command `index`, runs a script while the cluster is mainnet:
+/// named by the script's own arguments ([`SCRIPT_CLUSTER_FLAGS`] too), a mainnet `ANCHOR_PROVIDER_URL`
+/// assignment on the line, a mainnet RPC URL or cluster in a variable the line gives the script
+/// ([`mainnet_variable`]), or, for a Node script only and unless the line gives it a test cluster
+/// ([`provider_network`]), the hook environment's `ANCHOR_PROVIDER_URL` or `Anchor.toml`'s `[provider]
+/// cluster`. The Solana CLI config is not consulted.
 fn mainnet_script(
     cmd: &SimpleCommand,
     text: &str,
     cwd: &Path,
-    provider: Option<Network>,
+    parsed: &shell::Parsed,
+    index: usize,
 ) -> Option<String> {
+    let (what, words, node) = script_run(cmd)?;
+    let named = |network: Option<Network>| network == Some(Network::Mainnet);
+    let source = if named(Argv::from_shell(words).network())
+        || named(context::flag_network(
+            words,
+            SCRIPT_CLUSTER_FLAGS,
+            text,
+            parsed,
+        )) {
+        "its arguments".to_string()
+    } else if provider_url_values(text).iter().any(|v| names_mainnet(v)) {
+        "ANCHOR_PROVIDER_URL".to_string()
+    } else if let Some(name) = mainnet_variable(parsed, index) {
+        name
+    } else if !node
+        || matches!(
+            provider_network(parsed, index),
+            Some(Network::Localnet | Network::Devnet | Network::Testnet)
+        )
+    {
+        return None;
+    } else if context::anchor_network(cwd, || Network::Unknown) == Network::Mainnet {
+        "Anchor.toml or ANCHOR_PROVIDER_URL".to_string()
+    } else {
+        return None;
+    };
+    Some(format!(
+        "`{what}` runs with a mainnet cluster (from {source}) and can send real transactions the \
+         firewall cannot inspect — point it at devnet, or approve to proceed."
+    ))
+}
+
+/// The script `cmd` runs, as what to call it and its words from the one that names it on, so that the
+/// later ones are its arguments: a script file of a [`SCRIPT_RUNNERS`] runner (`node scripts/send.js`),
+/// also behind a project runner, a `.py` file `uv run` runs, and the project's program `cargo run`
+/// runs, whose arguments follow `--`, and whether it is a Node script ([`NODE_RUNNERS`]). `None` for inline
+/// code, a module and a subcommand.
+fn script_run(cmd: &SimpleCommand) -> Option<(String, &[Word], bool)> {
+    let program = cmd.program();
+    let verb = |i: usize| cmd.words.get(i).map(|w| w.text.as_str());
+    if program == "cargo" {
+        // `cargo +nightly run`
+        let at = if verb(1).is_some_and(|w| w.starts_with('+')) {
+            2
+        } else {
+            1
+        };
+        if verb(at) != Some("run") {
+            return None;
+        }
+        let dashes = cmd.words.iter().position(|w| w.text == "--");
+        let words = dashes
+            .and_then(|at| cmd.words.get(at..))
+            .unwrap_or_default();
+        return Some(("cargo run".to_string(), words, false));
+    }
     let at = shell::interpreter_at(&cmd.words).unwrap_or(0);
+    if program == "uv" && at == 0 && verb(1) == Some("run") {
+        let script = cmd
+            .words
+            .iter()
+            .skip(2)
+            .position(|w| !w.text.starts_with('-') && w.text.ends_with(".py"))?;
+        let words = cmd.words.get(script + 2..)?;
+        return Some((format!("uv run {}", words.first()?.text), words, false));
+    }
     let words = cmd.words.get(at..)?;
     let runner = base_name(&words.first()?.text);
     if !SCRIPT_RUNNERS.contains(&runner.as_str()) {
         return None;
     }
-    // `node -e '…'` is inline code, not a script file.
+    // `node -e '…'` is inline code, `python3 -m x` a module: not a script file.
     let ProgramSource::Script(at) = program::source_at(&runner, words, 1) else {
         return None;
     };
@@ -2435,24 +2574,37 @@ fn mainnet_script(
         // `bun install`, `deno fmt`: subcommands, not scripts.
         return None;
     }
-    let source = if Argv::from_shell(words).network() == Some(Network::Mainnet) {
-        "its arguments"
-    } else if provider_url_values(text).iter().any(|v| names_mainnet(v)) {
-        "ANCHOR_PROVIDER_URL"
-    } else if matches!(
-        provider,
-        Some(Network::Localnet | Network::Devnet | Network::Testnet)
-    ) {
-        return None;
-    } else if context::anchor_network(cwd, || Network::Unknown) == Network::Mainnet {
-        "Anchor.toml or ANCHOR_PROVIDER_URL"
-    } else {
-        return None;
+    let node = NODE_RUNNERS.contains(&runner.as_str());
+    Some((format!("{runner} {script}"), words.get(at..)?, node))
+}
+
+/// The name of a variable that the line gives `commands[index]` a mainnet RPC URL or cluster through
+/// ([`names_mainnet_cluster`]): one of the command's prefix assignments (an `env` one too), or one an
+/// `export` before it sets. A script may read any of them.
+fn mainnet_variable(parsed: &shell::Parsed, index: usize) -> Option<String> {
+    let mainnet = |word: &Word| {
+        let (name, value) = word.text.split_once('=')?;
+        names_mainnet_cluster(value).then(|| name.to_string())
     };
-    Some(format!(
-        "`{runner} {script}` runs with a mainnet cluster (from {source}) and can send real \
-         transactions the firewall cannot inspect — point it at devnet, or approve to proceed."
-    ))
+    let prefix = parsed.streams_of(index).map(|s| s.assignments.as_slice());
+    let before = parsed.commands.get(..index).unwrap_or_default().iter();
+    let exported = before.filter(|c| c.program() == "export" && !c.indirect);
+    let exported = exported.flat_map(|c| c.words.iter().skip(1));
+    prefix
+        .unwrap_or_default()
+        .iter()
+        .chain(exported)
+        .find_map(mainnet)
+}
+
+/// Whether a variable's value names mainnet: the cluster's name, or an RPC URL that names it. Text that
+/// only mentions it (`mainnet-notes`, a key file's path) does not.
+fn names_mainnet_cluster(value: &str) -> bool {
+    let v = value.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+    let url = ["http://", "https://", "ws://", "wss://"]
+        .iter()
+        .any(|scheme| v.starts_with(scheme));
+    matches!(v.as_str(), "mainnet" | "mainnet-beta") || (url && v.contains("mainnet"))
 }
 
 /// The cluster the line itself gives `commands[index]` through `ANCHOR_PROVIDER_URL`: in the
@@ -2838,7 +2990,7 @@ mod tests {
             // The runner itself is recorded after the command it runs.
             let parsed = shell::parse(cmd);
             let words = &parsed.commands.last().unwrap().words;
-            runner(words, cwd, tier, || Some(user.clone()))
+            runner(words, &[], cwd, tier, || Some(user.clone()))
         };
         for cmd in [
             "npx -y @modelcontextprotocol/server-filesystem .",
@@ -3145,6 +3297,103 @@ mod tests {
             assert!(asks(&command), "{command}");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A script given mainnet by any variable the line sets for it, or by an RPC flag of its own: Node, Python,
+    /// `uv run` and `cargo run`. A test cluster there, and a value that only mentions mainnet, ask nothing.
+    /// In a project whose `Anchor.toml` names mainnet, a Node script takes that cluster (`AnchorProvider.env()`),
+    /// and asks. Python, `uv run` and `cargo run` do not read it: they ask only when their own flags or a
+    /// variable the line gives them names mainnet.
+    #[test]
+    fn only_node_scripts_take_the_cluster_of_anchor_toml() {
+        let dir = std::env::temp_dir().join(format!("fetchexec-anchor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Anchor.toml"),
+            "[provider]\ncluster = \"mainnet\"\nwallet = \"~/.config/solana/id.json\"\n",
+        )
+        .unwrap();
+        let letters = |command: &str| -> String {
+            [Tier::Relaxed, Tier::Medium, Tier::High]
+                .map(
+                    |tier| match decide(command, &dir, &Policy::default(), tier) {
+                        None => '-',
+                        Some(Verdict::Ask(_)) => '?',
+                        Some(Verdict::Deny(_)) => 'D',
+                        Some(other) => panic!("{other:?}"),
+                    },
+                )
+                .iter()
+                .collect()
+        };
+        let m = "https://api.mainnet-beta.solana.com";
+        for (command, want) in [
+            ("cargo run".to_string(), "---"),
+            ("cargo run --bin send".to_string(), "---"),
+            ("python3 scripts/send.py".to_string(), "---"),
+            ("uv run scripts/send.py".to_string(), "---"),
+            (format!("cargo run -- --rpc {m}"), "??D"),
+            (format!("SOLANA_RPC_URL={m} cargo run"), "??D"),
+            (
+                "python3 scripts/send.py --cluster mainnet-beta".to_string(),
+                "??D",
+            ),
+            ("node scripts/send.js".to_string(), "??D"),
+            ("npx tsx scripts/send.ts".to_string(), "??D"),
+        ] {
+            assert_eq!(letters(&command), want, "{command}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_script_given_mainnet_by_a_variable_or_an_rpc_flag() {
+        let m = "https://api.mainnet-beta.solana.com";
+        for command in [
+            format!("SOLANA_RPC_URL={m} node scripts/send.js"),
+            format!("export SOLANA_RPC_URL={m}; node scripts/send.js"),
+            format!("export A=1 SOLANA_RPC_URL={m} && npx tsx scripts/send.ts"),
+            "RPC_URL=https://api.mainnet.solana.com npx ts-node scripts/send.ts".to_string(),
+            "CLUSTER=mainnet-beta python scripts/x.py".to_string(),
+            format!("env RPC={m} node scripts/send.js"),
+            format!("node scripts/send.js --rpc {m}"),
+            format!("node scripts/send.js --rpc-url={m}"),
+            "node scripts/send.js --network mainnet-beta".to_string(),
+            "node scripts/send.js -r mainnet".to_string(),
+            "python3 scripts/send.py --cluster mainnet-beta".to_string(),
+            format!("ANCHOR_PROVIDER_URL={m} python3 scripts/send.py"),
+            format!("python3 scripts/send.py --rpc {m}"),
+            "uv run scripts/send.py --cluster mainnet-beta".to_string(),
+            "uv run python scripts/send.py --network mainnet".to_string(),
+            format!("SOLANA_RPC_URL={m} cargo run --bin send"),
+            "cargo run --bin send -- --url mainnet-beta".to_string(),
+            format!("cargo run --release -- --rpc {m}"),
+        ] {
+            assert!(ask(&command), "{command}");
+        }
+        let d = "https://api.devnet.solana.com";
+        for command in [
+            format!("SOLANA_RPC_URL={d} node scripts/send.js"),
+            format!("node scripts/send.js --rpc {d}"),
+            "node scripts/send.js --network devnet -r devnet".to_string(),
+            "python3 scripts/send.py --cluster devnet".to_string(),
+            format!("SOLANA_RPC_URL={d} cargo run --bin send"),
+            "cargo run --bin send -- --url devnet".to_string(),
+            "uv run scripts/send.py --cluster devnet".to_string(),
+            "MODE=m node scripts/x.js".to_string(),
+            "NOTES=mainnet-notes python3 scripts/x.py".to_string(),
+            // Not exported: the script does not get it.
+            format!("RPC={m}; node scripts/x.js"),
+            // Node's own option, before the script.
+            "node -r ts-node/register scripts/x.ts".to_string(),
+            "python3 -m http.server".to_string(),
+            "python3 -c 'print(\"mainnet\")'".to_string(),
+            "cargo run --release".to_string(),
+            format!("cargo test -- --url {m}"),
+            "uv run pytest".to_string(),
+        ] {
+            assert!(!ask(&command), "{command}");
+        }
     }
 
     #[test]

@@ -27,6 +27,7 @@ mod order;
 mod skip;
 mod variables;
 mod written;
+mod zsh;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -1207,6 +1208,8 @@ pub struct Parsed {
     /// Runs a command in the background or in a subshell, whose assignments do not reach the rest of
     /// the line (`x=1 &`, `( x=1 )`).
     pub forks: bool,
+    /// Runs a command in the background (`next dev &`).
+    pub background: bool,
     /// The literal values the command line assigns to `ANCHOR_PROVIDER_URL`, in source order.
     pub provider_urls: Vec<String>,
     /// Changes directory (`cd`, `pushd`, `popd`, `env -C`) before a later command.
@@ -1265,11 +1268,19 @@ pub struct Parsed {
     /// The positional parameters a `set --` or a `sh -c SCRIPT ARG0 ARG…` gives the commands being
     /// read, `$0` first: a command that names them is also read with them in place.
     pub(crate) positional: Option<Vec<Word>>,
+    /// The aliases the line defines (`alias k='…'`), by name with their text, in source order: a
+    /// later command that starts with the name runs the text.
+    pub(crate) aliases: Vec<(String, String)>,
     /// A shell or `source` runs, through a pipe, a here-string or a process substitution, code
     /// that holds the output of a command substitution the parser cannot resolve (#50): code no
     /// gate can read. A substitution that only prints a literal (`echo`, `printf`) is read in its
     /// place instead.
     pub substituted_code: bool,
+    /// The line runs code, or makes its program word, in a shell form the parser does not read:
+    /// zsh's `(e)` flag (`${(e)x}`), a zsh flag on the program word (`${(z)X}`), a split inside
+    /// double quotes (`"${=X}"`), a glob qualifier that runs code (`*(e:'…':)`, `*(+f)`). No gate
+    /// can tell what runs.
+    pub unread_code: bool,
     /// The scripts that a decoder (`base64 -d`) prints for a shell or an interpreter. `None` for one
     /// made of text the line does not spell out.
     pub decoded: Vec<Option<String>>,
@@ -1303,6 +1314,12 @@ impl Parsed {
 fn opaque(out: &mut Parsed, text: &str) {
     out.opaque = true;
     out.opaque_mention |= mentions_family(text);
+}
+
+/// Mark `out` as running code in a form the parser does not read ([`Parsed::unread_code`]).
+fn unread(out: &mut Parsed) {
+    out.opaque = true;
+    out.unread_code = true;
 }
 
 /// Mark `out` opaque because of code in another language, which counts as naming a solana-family
@@ -2012,6 +2029,7 @@ impl Lexer<'_> {
                     _ => {
                         self.i += 1;
                         self.out.forks = true;
+                        self.out.background = true;
                         line_reads =
                             line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
                         self.chained = false;
@@ -2047,7 +2065,10 @@ impl Lexer<'_> {
                     }
                     cmd.after_pipe = true;
                 }
-                '<' | '>' => self.redirection(&mut cmd, &mut heredocs),
+                // zsh's `=(…)` is a process substitution, as `<(…)` is.
+                '<' | '>' | '=' if c != '=' || self.peek_at(1) == Some('(') => {
+                    self.redirection(&mut cmd, &mut heredocs)
+                }
                 '(' if is_head(&cmd.words)
                     || cmd
                         .words
@@ -2823,6 +2844,10 @@ impl Lexer<'_> {
                             true => self.scan_elements(&body),
                             false => self.scan_expansions(&body),
                         }
+                        if !array && zsh::qualifier_runs_code(&body) {
+                            // zsh's `*(e:'…':)` runs the string for each file it matches.
+                            unread(self.out);
+                        }
                         let ends = array || body.trim().is_empty();
                         word.text.push('(');
                         word.text.push_str(&body);
@@ -2978,10 +3003,59 @@ impl Lexer<'_> {
             Some('{') => {
                 self.i += 1;
                 let body = self.brace_body(quoted)?;
+                // bash 5.3's `${ cmd; }` and `${| cmd; }` run `cmd` in the shell itself.
+                let funsub = match body.strip_prefix('|') {
+                    Some(code) => Some(code),
+                    None => body.starts_with([' ', '\t', '\n']).then_some(body.as_str()),
+                };
+                if let Some(code) = funsub {
+                    self.substitute(format!("${{{body}}}"), code);
+                    word.text.push_str(&format!("${{{body}}}"));
+                    word.dynamic = true;
+                    word.splits |= !quoted;
+                    return Some(());
+                }
                 self.scan_expansions(&body);
+                if zsh::flags(&body).is_some_and(|flags| flags.evaluates) {
+                    // `${(e)x}`: zsh runs the substitutions in the value.
+                    unread(self.out);
+                }
+                // zsh's `${=X}` splits X, also in double quotes; `${~X}` and `${^X}` glob and
+                // combine it. Unquoted, they are the `${X}` of sh.
+                let name = body.trim_start_matches(['=', '~', '^']);
+                let modified = name.len() < body.len() && zsh::starts_name(name);
+                let body = match modified {
+                    true => name,
+                    false => body.as_str(),
+                };
+                if modified && quoted {
+                    unread(self.out);
+                }
                 word.splits |= !quoted || body.starts_with('@') || body.contains("[@]");
                 word.text.push_str(&format!("${{{body}}}"));
                 word.dynamic = true;
+            }
+            Some('=')
+                if self
+                    .peek_at(1)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_') =>
+            {
+                // zsh's `$=X` splits X into words, as sh splits an unquoted `$X`; in double quotes
+                // too, which no word here can say.
+                self.i += 1;
+                if quoted {
+                    unread(self.out);
+                }
+                word.text.push('$');
+                while let Some(c) = self
+                    .peek()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                {
+                    word.text.push(c);
+                    self.i += 1;
+                }
+                word.dynamic = true;
+                word.splits = true;
             }
             Some('[') => {
                 // `$[ … ]`, the old spelling of `$(( … ))`.
@@ -3111,6 +3185,151 @@ fn literal_words(body: &str) -> Option<Vec<Word>> {
             return None;
         }
     }
+}
+
+/// The alias of the line that `words` start with, and its text: the name spelled out and unquoted, as
+/// bash and zsh expand one, and not one this command expands already.
+fn alias_of(out: &Parsed, words: &[Word], expanded: &[String]) -> Option<(String, String)> {
+    let first = words.first().filter(|w| !w.quoted && !w.dynamic)?;
+    if expanded.contains(&first.text) {
+        return None;
+    }
+    let mut defined = out.aliases.iter().rev();
+    defined.find(|(name, _)| *name == first.text).cloned()
+}
+
+/// Whether `name` may name an alias.
+fn is_alias_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(|c: char| c.is_whitespace() || "/$`'\"\\=;&|<>()".contains(c))
+}
+
+/// Whether `text`, code a shell runs or a program word, expands one element of an array the line
+/// gives elements (`m[x]='…'; eval "${m[x]}"`), which the parser does not follow. The whole list
+/// (`"${m[@]}"`) is read elsewhere.
+fn runs_element(out: &Parsed, text: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find("${") {
+        rest = &rest[at + 2..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let (name, after) = rest.split_at(end);
+        let one = after
+            .strip_prefix('[')
+            .is_some_and(|subscript| !subscript.starts_with(['@', '*']));
+        if one && !name.is_empty() && has_elements(out, name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the line gives the array `name` elements: `name[KEY]=…`, also as an argument of
+/// `declare`, or `name=(…)`.
+fn has_elements(out: &Parsed, name: &str) -> bool {
+    let element = format!("{name}[");
+    let lists = [format!("{name}=("), format!("{name}+=(")];
+    let gives = |word: &Word| {
+        let text = word.text.as_str();
+        (text.starts_with(&element) && text.contains("]="))
+            || lists.iter().any(|list| text.starts_with(list.as_str()))
+    };
+    let assigned = out.steps.iter().filter_map(|step| match step {
+        Step::Assign(word) => Some(word),
+        _ => None,
+    });
+    let words = out.commands.iter().flat_map(|c| &c.words);
+    words.chain(assigned).any(gives)
+}
+
+/// Most words a brace list in the program's place is expanded into ([`brace_program`]).
+const MAX_BRACE_WORDS: usize = 64;
+
+/// Longest program word that [`brace_program`] expands.
+const MAX_BRACE_TEXT: usize = 4096;
+
+/// `words` with a brace list in the program's place expanded, as bash and zsh do before anything
+/// else: `{gh,repo} delete` is `gh repo delete`. `None` when the program word holds no such list,
+/// holds an expansion, or its braces were quoted.
+fn brace_program(words: &[Word]) -> Option<Vec<Word>> {
+    let (first, rest) = words.split_first()?;
+    if !first.splits || first.dynamic || !first.text.contains('{') {
+        return None;
+    }
+    let made = brace_expand(&first.text)?.into_iter();
+    let made = made.filter(|text| !text.is_empty()).map(|text| Word {
+        text,
+        quoted: true,
+        ..Word::default()
+    });
+    Some(made.chain(rest.iter().cloned()).collect())
+}
+
+/// The words a brace expansion makes of `text`: one for each part of a comma list (`a{b,c}d` is
+/// `abd acd`), nested lists too. `None` when `text` holds no comma list, makes more than
+/// [`MAX_BRACE_WORDS`] words, or is longer than [`MAX_BRACE_TEXT`].
+fn brace_expand(text: &str) -> Option<Vec<String>> {
+    if text.len() > MAX_BRACE_TEXT || text.matches('{').count() > MAX_BRACE_WORDS {
+        return None;
+    }
+    let mut made = Vec::new();
+    // Texts still to expand, the next on top.
+    let mut pending = vec![text.to_string()];
+    let mut expanded = false;
+    while let Some(text) = pending.pop() {
+        match first_brace_list(&text) {
+            Some(parts) => {
+                expanded = true;
+                pending.extend(parts.into_iter().rev());
+            }
+            None => made.push(text),
+        }
+        if made.len() + pending.len() > MAX_BRACE_WORDS {
+            return None;
+        }
+    }
+    expanded.then_some(made)
+}
+
+/// `text` with its first comma list expanded, one text for each part (`a{b,c}{d,e}` is `ab{d,e}`
+/// and `ac{d,e}`); `None` when it holds none. An unmatched `{`, or a group with no comma, is text.
+fn first_brace_list(text: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut from = 0;
+    while let Some(open) = chars.iter().skip(from).position(|&c| c == '{') {
+        let open = from + open;
+        let mut depth = 0usize;
+        let mut bounds = vec![open];
+        let mut close = None;
+        for (at, &c) in chars.iter().enumerate().skip(open) {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close = Some(at);
+                        break;
+                    }
+                }
+                ',' if depth == 1 => bounds.push(at),
+                _ => {}
+            }
+        }
+        let Some(close) = close.filter(|_| bounds.len() > 1) else {
+            from = open + 1;
+            continue;
+        };
+        bounds.push(close);
+        let before: String = chars.iter().take(open).collect();
+        let after: String = chars.iter().skip(close + 1).collect();
+        let parts = bounds.windows(2).map(|part| {
+            let part: String = chars.iter().take(part[1]).skip(part[0] + 1).collect();
+            format!("{before}{part}{after}")
+        });
+        return Some(parts.collect());
+    }
+    None
 }
 
 /// Text the lexer cannot read, as words: quotes, escapes, parentheses, comments and
@@ -3487,6 +3706,7 @@ fn runs_output(out: &mut Parsed, output: Option<&Output>, depth: usize) {
 /// write that the line shows.
 fn runs_pipe(out: &mut Parsed, stdin: &Stdin, depth: usize) {
     executed(out, By::Shell, Some(&stdin.from));
+    written::read_back(out, &stdin.from, false, depth);
     match stdin.text.text() {
         Some(_) => out.opaque = true,
         None => opaque(out, &stdin.from),
@@ -3677,6 +3897,8 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
     let mut behind_env = false;
     // `xargs` makes its input a script.
     let mut from_input = Reads::Data;
+    // The aliases expanded in this command so far: one is not expanded again inside itself.
+    let mut aliased: Vec<String> = Vec::new();
 
     loop {
         // Reserved words and `NAME=value` prefixes. Before a command those last for it alone.
@@ -3703,6 +3925,35 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             }
         }
         words.drain(..skip);
+        // A brace list in the program's place is the words it makes (`{gh,repo,delete,o/r}`).
+        if let Some(made) = brace_program(&words) {
+            indirect = true;
+            words = made;
+            continue;
+        }
+        // An alias the line defined runs its text, with the command's arguments after it.
+        if let Some((name, text)) = alias_of(out, &words, &aliased) {
+            indirect = true;
+            aliased.push(name);
+            let rest = words.split_off(1);
+            match literal_words(&text).filter(|made| !made.is_empty()) {
+                Some(mut made) => {
+                    made.extend(rest);
+                    words = made;
+                    continue;
+                }
+                None => {
+                    // A list, a pipeline or a substitution: the shell reads the text as code.
+                    let mut line = vec![Word {
+                        text,
+                        ..Word::default()
+                    }];
+                    line.extend(rest);
+                    run_line(out, &carriers::joined(&line), &subs, depth);
+                    return Reads::Data;
+                }
+            }
+        }
         // `"$@"`, `$1` where the line gives them (`set --`, `sh -c '"$@"' _ CMD`), outside a function
         // (whose own they are not): the command they make.
         if let Some(params) = &out.positional {
@@ -3850,6 +4101,14 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
         // `$(echo … | base64 -d)`
         decoded_script(out, &carriers::joined(&words), &subs);
     }
+    if first.dynamic && first.text.starts_with("${(") {
+        // zsh's flags make the program's words (`${(z)X}`, `"${(@)X}"`) in ways not read here.
+        unread(out);
+    }
+    if first.dynamic && runs_element(out, &first.text) {
+        // `m[x]='…'; ${m[x]}`: an element of an array the line fills.
+        unread(out);
+    }
     let program = base_name(&first.text);
     if first.quoted || first.text != program {
         // A quoted, path-qualified, `=`-prefixed, `.exe` or non-lowercase program word.
@@ -3876,6 +4135,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
     if !family_program && (first.text.contains('/') || program.ends_with(".sh")) {
         // `./x`, `../x.sh`, `/tmp/x`: a file run as a program.
         executed(out, By::Itself, Some(&first.text));
+        written::read_back(out, &first.text, false, depth);
     }
     let carried = |words: Vec<Word>| Pending {
         inherited: Some(assignments.clone()),
@@ -3925,9 +4185,43 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             let text: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
             out.assigns_family |= mentions_family(&text.join(" "));
         }
+        "anchor" => match Argv::from_shell(&words).positionals.first().copied() {
+            // `anchor run S -- ARGS`: Anchor hands `bash -c` the script with the arguments joined
+            // to it, so they are shell code after it.
+            Some("run" | "r") => {
+                let dashes = args.iter().position(|w| w.text == "--");
+                let given = dashes.and_then(|at| args.get(at + 1..)).unwrap_or_default();
+                if !given.is_empty() {
+                    let mut line = vec![Word {
+                        text: "true".to_string(),
+                        ..Word::default()
+                    }];
+                    line.extend(given.iter().cloned());
+                    run_line(out, &carriers::joined(&line), &subs, depth);
+                }
+            }
+            // `anchor shell` is Node's REPL: what comes on its standard input is JavaScript.
+            Some("shell") => {
+                reads = Reads::Interpreter(Language::of("node"));
+                runs_input(out, reads, given, &herestrings, &subs, depth);
+            }
+            _ => {}
+        },
+        "alias" => {
+            for word in args.iter().filter(|w| !w.text.starts_with('-')) {
+                if let Some((name, text)) = word.text.split_once('=') {
+                    if is_alias_name(name) {
+                        out.aliases.push((name.to_string(), text.to_string()));
+                    }
+                }
+            }
+        }
         "source" | "." => {
             out.env_changed = true;
             executed(out, By::Shell, args.first().map(|w| w.text.as_str()));
+            if let Some(file) = args.first() {
+                written::read_back(out, &file.text, true, depth);
+            }
             for word in args.iter().filter(|w| w.dynamic) {
                 // `source <(echo 'cat .env')` / `. <(printf …)`: the current shell runs the
                 // producer's output as code. A `$(…)`/`$VAR` resolving to a filename is a
@@ -3949,6 +4243,9 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             let script = carriers::joined(script);
             if variables::is_line(out, &script.text) {
                 reads = Reads::Lines;
+            }
+            if script.dynamic && runs_element(out, &script.text) {
+                unread(out);
             }
             out.subshell = true;
             let code = run_script(out, &script, &subs, depth);
@@ -4006,6 +4303,9 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                     if variables::is_line(out, &script.text) {
                         reads = Reads::Lines;
                     }
+                    if script.dynamic && runs_element(out, &script.text) {
+                        unread(out);
+                    }
                     // The words after the script are its `$0`, `$1`, …
                     let after = args.iter().position(|w| std::ptr::eq(w, script));
                     let params = after.and_then(|at| args.get(at + 1..)).unwrap_or_default();
@@ -4031,6 +4331,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                 ShellInput::File(file) if only_checks(args, file) => {}
                 ShellInput::File(file) => {
                     executed(out, By::Shell, Some(&file.text));
+                    written::read_back(out, &file.text, false, depth);
                     if file.dynamic {
                         // `bash <(echo 'cat .env')`: the process substitution is the script.
                         runs_file(out, file, &procsubs, depth);
@@ -4040,6 +4341,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                     reads = Reads::Shell;
                     for file in input_files(&redirections) {
                         executed(out, By::Shell, Some(file));
+                        written::read_back(out, file, false, depth);
                     }
                     // `bash -s < <(…)`
                     let script = args
@@ -4142,6 +4444,21 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             }
             if stdin {
                 reads = Reads::Elsewhere(elsewhere::Place::Host);
+            }
+        }
+        // A command for a virtual machine of this one runs there, as on another host.
+        "multipass" | "limactl" | "lima" => {
+            if let Some((at, given)) = elsewhere::machine_command(&words) {
+                if given {
+                    let line = elsewhere::requoted(words.get(at..).unwrap_or_default());
+                    for code in variables::scripts(out, &line, &subs) {
+                        if elsewhere::runs(out, elsewhere::Place::Host, &code.text, depth) {
+                            reads = Reads::Elsewhere(elsewhere::Place::Host);
+                        }
+                    }
+                } else {
+                    reads = Reads::Elsewhere(elsewhere::Place::Host);
+                }
             }
         }
         // What they read from standard input is a script they run later.
@@ -4516,6 +4833,11 @@ fn assigned_command(out: &mut Parsed, word: &Word, subs: &[(String, Output)], de
         };
         run_line(out, &line, subs, depth);
     }
+    // The shell expands these later, substitutions included: `PS4` (zsh's `PROMPT4`) before each
+    // command `set -x` traces, `BASH_ENV` when bash starts a script.
+    if matches!(name, "PS4" | "PROMPT4" | "BASH_ENV") {
+        Lexer::new("", depth, out).scan_expansions(value);
+    }
 }
 
 /// Whether `words` are `anchor test` or `anchor run` on a cluster they do not name.
@@ -4861,6 +5183,7 @@ fn launch(
     }
     if let Some(file) = launched_file(args, program) {
         executed(out, By::Itself, Some(&file.text));
+        written::read_back(out, &file.text, false, depth);
     }
     let start = launched(args, program);
     if program == "find" {
@@ -6756,5 +7079,62 @@ mod tests {
             same_line_assignments("v='$HOME/x'"),
             [("v".to_string(), "$HOME/x".to_string())]
         );
+    }
+
+    #[test]
+    fn zsh_forms_are_read_or_marked_unread() {
+        assert_eq!(parse("$=X y").commands[0].words[0].text, "$X");
+        assert_eq!(parse("${=X} y").commands[0].words[0].text, "${X}");
+        assert!(!parse("X='a b'; $=X").unread_code);
+        let runs_gh = |line: &str| parse(line).commands.iter().any(|c| c.program() == "gh");
+        assert!(runs_gh("cat =(gh repo view)"));
+        assert!(!parse("a=(1 2); b=(x)").substitution);
+        for line in [
+            "echo ${(e)x}",
+            "echo \"${(e)x}\"",
+            "echo *(e:'x':)",
+            "${(z)X} y",
+            "\"${=X}\"",
+            "\"$=X\"",
+        ] {
+            assert!(parse(line).unread_code, "{line}");
+        }
+        for line in [
+            "echo ${(j:,:)x} *(.om[1])",
+            "ls *(u:steve:)",
+            "echo $=",
+            "f() { :; }",
+        ] {
+            assert!(!parse(line).unread_code, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_brace_list_expands_as_bash_expands_it() {
+        let made = |text: &str| brace_expand(text).map(|words| words.join(" "));
+        assert_eq!(made("{gh,repo,delete}").as_deref(), Some("gh repo delete"));
+        assert_eq!(made("a{b,c}d").as_deref(), Some("abd acd"));
+        assert_eq!(made("{a,{b,c}}").as_deref(), Some("a b c"));
+        assert_eq!(made("{a,b}{c,d}").as_deref(), Some("ac ad bc bd"));
+        assert_eq!(made("{x}{a,b}").as_deref(), Some("{x}a {x}b"));
+        assert_eq!(made("{gh,}").as_deref(), Some("gh "));
+        for text in ["{x}", "{", "a}b", "{a,b", "plain", "{}"] {
+            assert_eq!(made(text), None, "{text}");
+        }
+        let many = "{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b,c,d}";
+        assert_eq!(made(many), None);
+        // A long one is left as it is, in time and without deep recursion.
+        let huge = "{a,b}".repeat(40_000);
+        assert_eq!(made(&huge), None);
+        assert_eq!(parse(&huge).commands[0].words.len(), 1);
+        let words = |line: &str| parse(line).commands[0].words.clone();
+        let texts =
+            |line: &str| -> Vec<String> { words(line).into_iter().map(|w| w.text).collect() };
+        assert_eq!(
+            texts("{gh,repo} delete o/r"),
+            ["gh", "repo", "delete", "o/r"]
+        );
+        assert_eq!(texts("'{gh,repo}' delete"), ["{gh,repo}", "delete"]);
+        assert_eq!(texts("echo {a,b}"), ["echo", "{a,b}"]);
     }
 }

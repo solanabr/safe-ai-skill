@@ -22,20 +22,42 @@ sha256, and turns any engine failure into a block. Tracking issues: #23, #26.
      hooks to them.
 2. Copy [`adapters/codex/hooks.json`](../adapters/codex/hooks.json) to `<repo>/.codex/hooks.json`
    (project) or `~/.codex/hooks.json` (user). If the file already exists, merge the groups into
-   it. Codex runs each hook command with `$SHELL -lc`, so `safe-ai-skill` must be on the `PATH`
-   of a login shell. Otherwise, replace it in the commands with the shim's absolute path.
+   it. The template runs the shim by its path, `~/.local/bin/safe-ai-skill`, where `install.sh`
+   puts it. If you installed it elsewhere (`SAFE_AI_SKILL_BIN_DIR`), put that path in the
+   commands. Don't call it by name: Codex would then run the first `safe-ai-skill` on `PATH`,
+   and a file of that name in a directory earlier on `PATH` would run in place of the shim.
+   `doctor --codex` fails on a hook that runs it by name. From 1.3.9, `install.sh` rewrites
+   such commands in `$CODEX_HOME/hooks.json` (else `~/.codex/hooks.json`) to the path it
+   installed the shim at; project `.codex/hooks.json` files you change yourself.
 3. Start Codex and approve the hooks with `/hooks`. Codex skips untrusted hooks, and skips a
    hook again after it changes, until you re-approve it. Project `.codex/` layers load only in
-   trusted projects.
+   trusted projects. Each PreToolUse hook in the template sets `"onFailure": "block"`: from
+   Codex 0.173, a hook that times out, is killed, exits with a code other than 0 or 2, or
+   prints output Codex can't read then blocks the call instead of letting it run
+   (`hooks/src/events/common.rs` `apply_failure_policy`). Codex 0.164 to 0.172 ignore the key
+   (their hook handlers accept unknown fields). Adding it to a hooks file you already approved
+   changes those hooks, so approve them again with `/hooks`.
 4. Run `safe-ai-skill doctor --codex`, and run it again after every safe-ai-skill or Codex
-   update. It runs each configured safe-ai-skill hook the way Codex does, with a payload that
-   must be denied (and, for the gates, one that must pass). It fails (exit 1) on a hook that
-   cannot start, times out, answers wrongly or is not the shim.
+   update. It reads the hooks Codex reads for a session in the working dir: `hooks.json` and
+   `[[hooks.<Event>]]` tables in `config.toml`, in `$CODEX_HOME` (else `~/.codex`) and in each
+   project `.codex/` from the repository root down to the working dir. It runs each
+   safe-ai-skill hook the way Codex does, with a payload that must be denied (and, for the
+   gates, one that must pass), with the Solana switch on so the answers don't depend on yours.
+   It fails (exit 1) on a hook that cannot start, times out, answers wrongly, is not the shim
+   or runs it by name, and on one Codex would skip or never run: `hooks = false` (or
+   `codex_hooks = false`) under `[features]`, a hook not approved in `/hooks` or turned off
+   there, a hook on the wrong event or under a matcher that never fires for its tool (`Bash`,
+   `apply_patch` or its aliases `Write` and `Edit`, `mcp__…`), or a hooks file Codex can't
+   read. It sees that a hook was approved, not whether it changed since; Codex skips a changed
+   hook until you approve it again. A matcher regex it can't evaluate, a profile that turns
+   hooks off, a hook without `onFailure` and redaction being off are warnings; for the last it
+   prints the group to add.
 
-**When the hook command itself can't start, Codex runs the call.** Exit 127 from the login
-shell (the shim is not on its `PATH`, a path an update removed, a typo in the program name)
-marks the hook failed, and Codex runs the tool call unchecked; the shim never gets the chance
-to deny. The template therefore ends every PreToolUse command with `|| printf …`, which prints
+**When the hook command itself can't start, Codex before 0.173 runs the call.** Exit 127 from
+the shell (no shim at the path the hook names, a path an update removed, a typo in the program
+name) marks the hook failed. Codex 0.164 to 0.172, and any Codex for a hook without
+`"onFailure": "block"`, then run the tool call unchecked; from 0.173 the template's hooks block
+it instead. Either way the shim never gets the chance to deny. The template therefore ends every PreToolUse command with `|| printf …`, which prints
 a deny when the `safe-ai-skill` command fails to run. That fallback is plain shell: it does not
 help if `$SHELL` itself is broken, and it is only in the template's PreToolUse commands. A typo
 after `adapt` (`adapt codx gate-bash`) reaches the shim, which denies every call until the entry
@@ -51,14 +73,14 @@ shim and accepts its answers.
 
 | Codex call | Entry | Notes |
 |---|---|---|
-| `Bash` (shell and `exec_command`) | `gate-bash`, `gate-bash-secrets` | Same input as Claude Code (`tool_input.command`). A `tool_input.workdir`, if present, is where relative paths resolve; the session's project (tier, `.env` rules) stays the payload's `cwd`. |
+| `Bash` (shell and `exec_command`) | `gate-bash`, `gate-bash-secrets` | Same input as Claude Code (`tool_input.command`). Relative paths resolve against the payload's `cwd`, which from Codex 0.166 is the command's `workdir`. The session's project (tier, repo policy and its Solana switch, `.env` rules) is the directory Codex starts the hook in, which is the session's, so a `workdir` outside the repository keeps the project's policy. |
 | `apply_patch` tool | `gate-tamper` | Every file the patch adds, updates, deletes or moves to is checked. A patch touching more than 1000 files is denied unread. |
 | `apply_patch` run through the shell (heredoc, quoted argument, `$'…'`, piped) | `gate-bash-secrets` | Codex intercepts these and applies them as patches, so they get the same per-file checks. |
 | `mcp__<server>__<tool>` | `gate-mcp` | Receives the raw MCP arguments. |
 | Session start (`startup`, `resume`, `clear`, `compact`, `fork`) | `session-start` | The tier and state report, as `systemMessage` (shown to you) and `additionalContext` (given to the model). The supply-chain sweep is not run: it reads Claude Code's skill dirs and `.mcp.json`, which Codex does not load. Codex skills (`.agents/skills`, `$CODEX_HOME/skills`) and the MCP servers in Codex's `config.toml` are not scanned, and the report says so. |
-| Tool results (opt-in) | `redact --block-with-redaction` | See [Redaction](#redaction-opt-in). |
+| Bash and MCP results (PostToolUse) | `redact --block-with-redaction` | On in the template from 1.3.9. See [Redaction](#redaction). |
 
-**Which firewall checks reach Codex.** `gate-bash-secrets` carries the exfil tripwire, the tamper-content write checks, the download-and-run gate, the env-dump checks (`/proc/*/environ`, printing a secret variable, by its name or a credential in its value, a dump piped elsewhere) and the encoded-command gate for Bash, and `gate-bash` the on-chain gates, so these run under Codex like under Claude Code (every `ask` is a `deny`). `gate-mcp` carries the MCP exfil, staking and token-transfer checks and, from Medium, the refusal of context-mode, Playwright and Cloudflare tools by name ([MCP calls](tiers.md#mcp-calls)). `gate-bash-secrets` also carries the [git and `gh` guard](tiers.md#git-and-gh-guard), the nested-`claude` checks and the High download-and-run rules, so they run under Codex with every `ask` a `deny`. The `ConfigChange` guard (`gate-config`) is a Claude Code hook event only: neither adapter has it, and Claude Code's settings are protected there by the write-time denies instead. There is **no `gate-webfetch` entry** (`CODEX_GATES` is `gate-bash`, `gate-bash-secrets`, `gate-tamper`, `gate-mcp`): Codex runs no hooks for its hosted tools (web search), so the `WebFetch` exfil check has nothing to attach to. A bare `printenv`/`env` dump passes with its secret values visible to the model unless the opt-in `redact` hook is on, because the value blanking is a redaction (PostToolUse) step.
+**Which firewall checks reach Codex.** `gate-bash-secrets` carries the exfil tripwire, the tamper-content write checks, the download-and-run gate, the env-dump checks (`/proc/*/environ`, printing a secret variable, by its name or a credential in its value, a dump piped elsewhere) and the encoded-command gate for Bash, and `gate-bash` the on-chain gates, so these run under Codex like under Claude Code (every `ask` is a `deny`). `gate-mcp` carries the MCP exfil, staking and token-transfer checks and, from Medium, the refusal of context-mode, Playwright and Cloudflare tools by name ([MCP calls](tiers.md#mcp-calls)). `gate-bash-secrets` also carries the [git and `gh` guard](tiers.md#git-and-gh-guard), the nested-`claude` checks and the High download-and-run rules, so they run under Codex with every `ask` a `deny`. The `ConfigChange` guard (`gate-config`) is a Claude Code hook event only: neither adapter has it, and Claude Code's settings are protected there by the write-time denies instead. There is **no `gate-webfetch` entry** (`CODEX_GATES` is `gate-bash`, `gate-bash-secrets`, `gate-tamper`, `gate-mcp`): Codex runs no hooks for its hosted tools (web search), so the `WebFetch` exfil check has nothing to attach to. A bare `printenv`/`env` dump passes, and its secret values reach the model only when the `redact` hook is off (it is on in the template), because the value blanking is a redaction (PostToolUse) step.
 
 `gate-bash-secrets` also carries the [container privilege guard](tiers.md#container-privilege-guard), the git-staging half of [key-file hygiene](tiers.md#key-file-hygiene), [writes to `~/.ssh`](tiers.md#writes-to-ssh), [history reads](tiers.md#shell-and-repl-history), [catastrophic deletes](tiers.md#catastrophic-deletes), [container volume cleanup](tiers.md#container-volume-cleanup), [package publishes](tiers.md#package-publish), [process kills](tiers.md#process-kill) and [system commands](tiers.md#system-commands), so `docker run --privileged`, `git add` of a key file, `rm -rf ~`, `npm publish`, `kill -9 -1` and `sudo` are judged under Codex too (every `ask` a `deny`). An `apply_patch` that writes into `~/.ssh` is denied as the file tools are. The `PermissionRequest` hook (`gate-permission`) and the `session-end` hook have no Codex entry, so there is no permission re-check and no [session report](tiers.md#session-report) or recap. The session start runs the key-file notice, except at Off.
 
@@ -85,7 +107,10 @@ Literal paths inside interpreter code (`python3 -c "os.remove('…')"`) count to
   `$CLAUDE_CONFIG_DIR`'s. Claude Code guards these in its own sessions, but nothing does under
   Codex.
 - The shim, the per-platform engines beside it and the old wrapper: next to the running engine
-  and on `PATH`.
+  and on `PATH`. The two names a hook can call by name, `safe-ai-skill` and
+  `safe-ai-skill-codex`, are guarded in every directory on `PATH` even where no such file is
+  there yet, so a write that would put one there is denied. Removing such a directory, or
+  writing other files into it, is not.
 - safe-ai-skill's data dir ([below](#state-tiers-grants-and-audit)), and, for recursive
   removes and moves, the directories above it (`rm -rf ~/.local/share`).
 - Shell startup files ([shared with opencode](#shell-startup-files)), because Codex runs its
@@ -162,8 +187,9 @@ because it does not wrap Codex.
 ### Failures deny
 
 Codex runs the call when a hook exits with anything but 0 or 2, is killed, or prints JSON it
-cannot parse (`events/pre_tool_use.rs` `parse_completed`). So the shim turns each of these into
-Codex's deny JSON, printed with exit 0:
+cannot parse (`events/pre_tool_use.rs` `parse_completed`), unless the hook sets
+`"onFailure": "block"` (Codex 0.173 and later), as the template does. So the shim turns each of
+these into Codex's deny JSON, printed with exit 0:
 
 - no engine for the platform;
 - an engine that is not executable, or not an executable for this machine;
@@ -253,31 +279,46 @@ without a terminal (`engine/command_runner.rs`). So under Codex no code is annou
 confirmed. With only Codex installed you can raise the tier and read `status` and the audit
 log. Relaxing anything needs a Claude Code session on the same data dir.
 
-## Redaction (opt-in)
+## Redaction
 
 Codex PostToolUse cannot rewrite a tool result: `updatedMCPToolOutput` is rejected, and no
 `updatedToolOutput` exists (`output_parser.rs`). A hook can only block it:
-`{"decision":"block","reason":…}` makes Codex hand the model the reason in place of the result,
-as an error (`core/src/tools/registry.rs`). `adapt codex redact --block-with-redaction` uses
-that. When a result holds secrets (the patterns and known `.env` values of the Claude Code
-`redact` hook), it blocks the result and puts the redacted text in the reason. A result without
-secrets passes untouched. To turn it on, add this group to your `hooks.json`:
+`{"decision":"block","reason":…}` makes Codex hand the model the reason in place of the result
+(`core/src/tools/registry.rs`). `adapt codex redact --block-with-redaction` uses that. When a
+Bash or MCP result holds secrets (the patterns and known `.env` values of the Claude Code
+`redact` hook), it blocks the result and puts the redacted text in the reason, opened by
+"Output with secrets hidden by safe-ai-skill (exit status not shown):". A result without
+secrets passes untouched.
+
+The template has this group from 1.3.9. A `hooks.json` copied from an earlier template doesn't:
+nothing is added to it, but `install.sh` and `doctor --codex` say redaction is off and print the
+group to add (with the shim's path from your setup), then approve it with `/hooks`:
 
 ```json
 "PostToolUse": [
   {
     "matcher": "^(Bash|mcp__.*)$",
     "hooks": [
-      { "type": "command", "command": "safe-ai-skill adapt codex redact --block-with-redaction || printf '%s\\n' '{\"decision\":\"block\",\"reason\":\"safe-ai-skill: the redaction hook could not run; result withheld.\"}'", "timeout": 10 }
+      { "type": "command", "command": "~/.local/bin/safe-ai-skill adapt codex redact --block-with-redaction || printf '%s\\n' '{\"decision\":\"block\",\"reason\":\"safe-ai-skill: the redaction hook could not run; result withheld.\"}'", "timeout": 10, "onFailure": "block" }
     ]
   }
 ]
 ```
 
-The cost:
+What a live run on Codex 0.173.0 and 0.175.0 showed (a fake model endpoint, `codex exec`):
 
-- The model sees every redacted result as a failed call, with the output in the error text.
-  Some models retry, or work around a "failure" that did not happen.
+- **No failed call reaches the model.** The model gets the reason as the plain tool result
+  (`function_call_output`); the Responses input carries no error flag. Only Codex's own log
+  counts the call as an error. The turn goes on, and later tool calls run.
+- **The exit-code header is lost.** A normal result starts with Codex's header (`Process exited
+  with code N`, wall time); a redacted one doesn't, and the hook payload has no exit code to put
+  back. Hence "(exit status not shown)".
+- **The raw output stays in Codex's own records.** Redaction hides it from the model only. The
+  `codex exec --json` events and the session rollout under `$CODEX_HOME/sessions` still hold the
+  unredacted output, on screen and on disk.
+
+The other limits:
+
 - The command has already run. Redaction hides its output from the model; it does not undo its
   effects.
 - Codex sends no PostToolUse for a command still running (an `exec_command` that returns a
@@ -285,7 +326,8 @@ The cost:
   that never complete is not scanned.
 - If the engine fails, or the result is too large to scan (over 8 MiB), the result is withheld
   (blocked with a short reason), not passed. A scan that outlives the hook's `timeout` is
-  killed by Codex, and the result then passes.
+  killed by Codex, and the result then passes, except from Codex 0.173 with
+  `"onFailure": "block"`, which withholds it.
   Without the flag the entry is a usage error, so this hook blocks every result until the
   config is fixed.
 - `redact.enabled: false` in the policy turns it off, as for Claude Code.
@@ -294,10 +336,13 @@ The cost:
 
 ## Not covered
 
-- **The Codex hook timeout.** If Codex kills the shim at its `timeout`, Codex runs the call. The
-  engine answers within 8 seconds, and the template's timeouts (10–20 s) leave room for that.
-- **A hook command that cannot start.** Covered by the template's `|| printf` fallback and by
-  `doctor --codex` ([above](#install)), not by the shim.
+- **The Codex hook timeout, before Codex 0.173.** If Codex kills the shim at its `timeout`,
+  Codex 0.164 to 0.172 run the call. The engine answers within 8 seconds, and the template's
+  timeouts (10–20 s) leave room for that. From 0.173 the template's `"onFailure": "block"`
+  blocks the call instead; `doctor --codex` warns about a hook without it.
+- **A hook command that cannot start.** Covered by the template's `|| printf` fallback, by
+  `"onFailure": "block"` from Codex 0.173 and by `doctor --codex` ([above](#install)), not by
+  the shim.
 - **Codex skills and MCP servers.** The session start does not scan `.agents/skills`,
   `$CODEX_HOME/skills` or the MCP servers in `config.toml`.
 - **Hooks wired to something other than the shim.** The npm launcher, a `cargo install`
@@ -390,7 +435,7 @@ call (`packages/opencode/src/plugin/index.ts` `trigger`, `src/session/tools.ts`)
 | `glob` `{pattern, path?}` | `gate-read` | Lists names only: no opinion, as in Claude Code. |
 | `write` `{filePath, content}`, `edit` `{filePath, oldString, newString}` | `gate-tamper` | camelCase → `file_path`, `content`, `old_string`, `new_string`. |
 | `apply_patch` `{patchText}` | `gate-tamper` | Every file the patch adds, updates, deletes or moves to is checked; over 1000 files is denied unread. |
-| MCP tools `<server>_<tool>`, plugin and custom tools | `gate-mcp` | See [MCP names](#mcp-names). |
+| MCP tools `<server>_<tool>`, plugin and custom tools | `gate-mcp` | See [MCP names](#mcp-names). A tool id that is neither built in nor a configured MCP server's, and whose arguments carry a command or a file path, is denied at every tier (not at Off): see [Unknown tools](#unknown-tools). |
 | `read_mcp_resource` `{server, uri}` | `gate-mcp` | As `mcp__<server>__read_mcp_resource`; a path-like `uri` gets the read check. |
 | `task`, `todowrite`, `question`, `webfetch`, `websearch`, `skill`, `lsp`, `plan_exit`, `execute`, `list_mcp_resources`, `list_mcp_resource_templates`, `invalid` | none | |
 
@@ -449,6 +494,17 @@ plus the names opencode hands the plugin's `config` hook. When exactly one serve
 prefixes the tool name, the split is used. When none or several do, the server is unknown and
 the whole name stands in for both the server and the tool, so the high-risk and value-moving
 word checks see every part of it.
+
+### Unknown tools
+
+A tool id that is not one of opencode's built-in tools above and that no configured MCP server
+name prefixes is one safe-ai-skill doesn't know: a plugin's or custom tool, or a built-in that
+a new opencode renamed (opencode 2 calls `bash` `shell` and `apply_patch` `patch`, and its
+`read` and `write` take `path`). When such a tool's arguments carry a command or a file path, a
+non-empty top-level `command`, `commands`, `cmd`, `script`, `path`, `paths`, `filePath`,
+`file`, `files`, `filename`, `patch`, `patchText`, `workdir`, `cwd`, `dir` or `directory`
+(any case, `_` and `-` ignored), the call is denied at every tier, since no gate reads those
+arguments. At Off it is not. An unknown tool without such arguments still gets the MCP checks.
 
 ### What guards the guard
 
@@ -533,7 +589,180 @@ redirected to a file. A command that writes a file named `safe-ai-skill` by a ba
     server/tool boundary.
 - **MCP servers from config the engine cannot read.** Remote (`.well-known/opencode`),
   account, and managed (`/Library/Application Support/opencode`, MDM) configs reach the engine
-  only through the plugin's `config` hook. Without them, the name is judged as unknown.
+  only through the plugin's `config` hook. Without them, the name is judged as unknown, and a
+  call whose arguments carry a command or a file path is denied ([Unknown tools](#unknown-tools)).
 - **Windows.** Untested.
 - **State.** As under Codex ([State](#state-tiers-grants-and-audit)): the Claude Code plugin's
   data dir when it exists, else the standalone dir. Confirmations need a Claude Code session.
+
+# Grok Build (experimental)
+
+> **Experimental.** Not part of the support contract. The mapping follows the user guide that
+> Grok Build 2.0.15 (`grok 2.0.15 … public 1.0.106`) bundles, `docs/user-guide/10-hooks.md`,
+> and the tool input names in that binary. It has not been run inside a live Grok session: the
+> tests feed the engine the payloads that guide documents.
+
+Grok Build (xAI's `grok` CLI) runs the hooks of a Claude Code plugin enabled in
+`~/.claude/settings.json`, so safe-ai-skill's own `hooks.json` runs under Grok as it is; there
+is no `adapt grok` entry. Grok answers `ask`, `deny` and `allow` as Claude Code does.
+
+## Turning it on for Grok
+
+Grok runs safe-ai-skill's hooks only where the plugin is enabled for it (its user guide,
+`08-skills.md` and `09-plugins.md`):
+
+1. **A user-scope Claude Code install.** `install.sh` installs the plugin at user scope and
+   enables it in `~/.claude/settings.json`; Grok reads `~/.claude/plugins/` and follows
+   `enabledPlugins` there (a `false` under any `safe-ai-skill@…` key wins). A project-scope
+   install (`claude plugin install --scope project`, which solana-ai-kit's installer uses) does
+   not reach Grok 1.0.106 or later: Grok ignores a project's `enabledPlugins`.
+2. **After `/import-claude`.** Once you confirm or dismiss Grok's `/import-claude`, Grok stops
+   reading `enabledPlugins`. Add the plugin to `~/.grok/config.toml` yourself:
+
+   ```toml
+   [plugins]
+   enabled = ["safe-ai-skill"]
+   ```
+3. **Grok's own plugin install.** `grok plugin marketplace add solanabr/safe-ai-skill`, then
+   `grok plugin install safe-ai-skill --trust`. Grok reads the repository's
+   `.claude-plugin/marketplace.json` and the plugin's `hooks/hooks.json`, and installing adds
+   the plugin to `[plugins] enabled`. Untested here.
+
+In an interactive session Grok holds every hook back, safe-ai-skill's included, until you trust
+the folder (`/hooks-trust`, or `grok --trust`); `grok -p` counts it as trusted for your own and
+your plugins' hooks.
+
+`safe-ai-skill doctor` adds a Grok Build part when there is a Grok folder (`$GROK_HOME`, else
+`~/.grok`): whether safe-ai-skill is enabled for Grok by these files, and what Grok does not
+cover. `safe-ai-skill status` has the same under `grok` (`null` without a Grok folder). Neither
+can see whether `/import-claude` has run. A session start under Grok says in one line what is
+not covered there.
+
+## How it reads Grok's calls
+
+Grok's hook input is not Claude Code's. The engine tells it by Grok's camelCase
+`hookEventName` or `toolName`, which Claude Code and Codex never send, and reads it in Claude
+Code's shape, so every gate sees the input it sees from Claude Code:
+
+| Grok | Read as |
+|---|---|
+| `hookEventName` (`pre_tool_use`), `sessionId`, `permissionMode`, `toolUseId`, `toolResult`, `workspaceRoot` (when `cwd` is missing) | `hook_event_name` (`PreToolUse`), `session_id`, `permission_mode`, `tool_use_id`, `tool_response`, `cwd`. The camelCase value wins over a snake_case copy, which Grok 1.0.62 and later also send |
+| `run_terminal_command`, `Shell` (Cursor preset) | `Bash`. A `cwd` or `working_directory` in the call is where relative paths resolve, as Codex's `workdir` is |
+| `read_file` (`target_file`), `hashline_read`, the Cursor preset's `Read` (`path`) | `Read` (`file_path`) |
+| `search_replace`, `StrReplace` (`path`), `hashline_edit` | `Edit` (`file_path`) |
+| `write`, the Cursor preset's `Write` (`path`, `contents`) | `Write` (`file_path`, `content`) |
+| `EditNotebook` (`target_notebook`) | `NotebookEdit` (`notebook_path`) |
+| `grep`, `hashline_grep` | `Grep` |
+| `list_dir`, `List` | `Glob` |
+| `web_fetch`, `Fetch` | `WebFetch` |
+| `spawn_subagent` | `Task` |
+| An MCP tool, `server__tool` | `mcp__server__tool` |
+| SessionStart source `new`, `load` | `startup`, `resume` |
+
+**Calls it cannot read.** Grok cuts a tool input whose JSON passes 128 KiB: each string longer
+than a shared length (the longest that fits, never under 4 KiB) ends in a short tag and
+`[truncated]`, and `toolInputTruncated` is set. A path of 4 KiB or less is never cut. When a gate
+reads a cut string (a shell command, a path, a URL) or the whole input (an MCP call, a search),
+the call is asked about at Relaxed and Medium and denied at High. A Write or Edit whose path is
+whole and whose text was cut is judged by its path as usual; on top, where what the file says
+decides (Claude Code's settings and hooks, git hooks and config, safe-ai-skill's project policy,
+env files, shell startup files, Grok's own files) it is asked about, denied at High, and
+elsewhere it gets no opinion at Relaxed and Medium and an ask at High. A cut in a string no gate
+reads, such as a command's description, changes nothing. At Off nothing is said. A call that
+gives a key twice with different values (`target_file` and `file_path`), or a tool that Grok
+matched to one of safe-ai-skill's gates but that safe-ai-skill does not know, is asked about, as
+is a call without the key the gate reads, under every client ([tiers](tiers.md#behaviour-per-gate)).
+
+## What Grok does with the answers
+
+- **PreToolUse.** Grok reads `hookSpecificOutput.permissionDecision` (`allow`, `ask`, `deny`)
+  and `permissionDecisionReason` as Claude Code does, so no ask is turned into a deny here. An
+  `ask` reaches Grok's permission prompt even in always-approve or auto mode, a saved grant or
+  a command Grok takes for safe; a client that answers every prompt by itself still approves
+  it, as under Claude Code's `bypassPermissions`. A deny's reason is the line Grok shows.
+- **Redaction.** Grok replaces what the model reads with `updatedToolOutput`: a string as it
+  is, on any tool; on a built-in tool, an object only in Grok's own tagged shape
+  (`{"type": "Bash", …, "output_for_prompt": …}`), else the replacement is dropped and the
+  original stands. `redact` scrubs Grok's `toolResult` in place, so a tagged result comes back
+  tagged and a text result (one too large to send typed) as text; a built-in result in any other
+  shape comes back as its JSON text, so a secret is never left in place. An MCP result comes
+  back in its own shape. As under Claude Code, the transcript keeps the original.
+- **Failures.** Grok denies on exit 2 and runs the call on any other failure unless the handler
+  fails closed; it reads Claude Code's `"onFailure": "block"` as its `failClosed` (its hooks
+  guide, "Key Fields", from 1.0.106). The plugin shim answers an engine crash with a deny
+  (exit 2) for `gate-bash`, `gate-mcp` and `gate-skill`, and with the engine's ask, or an ask of
+  its own, at exit 0 for the other gates, as it does for Claude Code.
+
+## Which hooks run
+
+The plugin's `hooks.json` serves both clients. Grok maps Claude Code's tool names in a matcher
+to its own (`Bash` to `run_terminal_command` and `Shell`, `Read` to `read_file`, `Edit`,
+`Write` and `MultiEdit` to `search_replace`, `Glob` to `list_dir`; `mcp__.*` to every MCP tool),
+so the gates run on Grok's tools without a matcher of their own, with two exceptions:
+
+- **Session start.** Grok's sources are `new` (a fresh session, `/new` and `/clear` included)
+  and `load` (a saved session reopened); Claude Code's never match there. The `verify session`
+  matcher lists both, so the tier and state report, the sandbox sync and the key-file notice run
+  under Grok; the engine reads `new` as `startup` and `load` as `resume`. Grok shows the
+  report's `systemMessage` and passes nothing to the model at session start.
+- **Web fetch.** Grok's alias list has no `WebFetch`, so the `gate-webfetch` matcher also
+  names `web_fetch`.
+
+Grok skips `PermissionRequest`, `ConfigChange`, `FileChanged` and `UserPromptExpansion`, which
+it does not have.
+
+## What guards the guard (Grok)
+
+An agent under Grok could turn safe-ai-skill off through Grok's own files, so the tamper gate
+(`gate-tamper` for the file tools, `gate-bash-secrets` for Bash) judges a write to them as it
+judges the matching Claude Code file. In `~/.grok`, `$GROK_HOME`, a project's `.grok/` and
+`/etc/grok`:
+
+| File | Matching Claude Code file | Relaxed | Medium | High |
+|---|---|---|---|---|
+| `disabled-hooks`, `requirements.toml`, `managed_config.toml` (hooks turned off; the organisation's enforced config) | managed settings | deny | deny | deny |
+| `config.toml`, `hooks-paths`, `sandbox.toml`, `trusted_folders.toml`, a file in `hooks/` (hooks, plugins enabled or disabled, sandbox profiles, folder trust) | a settings change that adds what Claude Code runs | ask | deny | deny |
+| … text that names safe-ai-skill (`[plugins] disabled = ["safe-ai-skill"]`) or sets `hooks = false` (`[compat.claude]`), written by a file tool | turning the plugin or a guard hook off | deny | deny | deny |
+| `plugins/` | `~/.claude/plugins` | n/o | n/o | deny |
+| safe-ai-skill's own plugin in `plugins/` | its installed plugin | deny | deny | deny |
+| `grok plugin disable`, `uninstall`, `remove` or `rm` of safe-ai-skill | `claude plugin disable` of it | deny | deny | deny |
+
+In Bash this covers a redirect, `tee`, an in-place edit (`sed -i`, `perl -pi`, `ruby -i`),
+`truncate`, `dd of=` or a copy onto one of these files (a new file in `hooks/` included), and a
+delete, move or `chmod` of one, or of a folder in a Grok folder that holds one (`rm -rf
+~/.grok`). A copy into a folder that holds a Grok folder counts by what it brings there, as for
+Claude Code's files: `cp -r dotfiles/. ~/` is judged by the `dotfiles/.grok/…` files it would put
+in place, and gets no opinion without any; a single file copied into `~` is untouched. `cd` is
+followed 256 folders deep; a line that goes deeper and then writes or removes through a relative
+path is asked about, from Relaxed up.
+
+These hold under every host, Claude Code and Codex included, so an agent there cannot turn
+safe-ai-skill off for later Grok sessions. At Off none of them applies. Unlike Claude Code's settings, Grok's TOML is not read: any change to its
+config asks or is denied, a plain value (`model`, `theme`) included.
+
+## Not covered (Grok)
+
+- **Not run in a live Grok session.** The mapping follows the user guide that Grok 2.0.15 bundles
+  and the tool input names in that binary. A local model endpoint for a test run needs a port
+  bind, which the sandbox this was built in refuses.
+- **Hooks Grok does not have.** No `PermissionRequest` (no permission re-check), `ConfigChange`
+  (no settings-change guard), `FileChanged` (no sandbox sync on a settings change) or
+  `UserPromptExpansion` (a typed slash command is checked at `UserPromptSubmit` only). Grok's
+  `PermissionDenied` is passive.
+- **Grok's sandbox is its own.** Claude Code's `sandbox` settings, which safe-ai-skill writes and
+  keeps, do not apply in Grok; Grok's sandbox is chosen by `--sandbox`, `GROK_SANDBOX`,
+  `[sandbox] profile` or `requirements.toml`, and is off by default. The sandbox failure notes
+  are about Claude Code's sandbox, so a failed Grok command gets none, and the tier line says
+  `(hooks only)`.
+- **Session start and prompts.** Grok shows a SessionStart `systemMessage` and gives the model
+  nothing then, and drops the note of a `UserPromptSubmit` hook that lets the prompt through.
+- **Fail-open before 1.0.106.** Grok 1.0.62 (solana-ai-kit's CI pin) has no `failClosed` and
+  ignores `onFailure: "block"`: a hook that cannot start lets the call run.
+- **Grok's other tools.** A tool Grok does not match to one of the plugin's matchers is not
+  gated (`web_search`, `todo_write`, Grok's skill tool, image and video tools). One it matches
+  but safe-ai-skill does not know is asked about.
+- **Computed paths.** A shell command that writes to a path it computes (a variable other than
+  `$HOME`, a script file) is not seen.
+- **`/import-claude` and Grok's own switches.** A slash command, a folder-trust prompt or the
+  Plugins tab is the user's, as Claude Code's menus are. `GROK_FOLDER_TRUST=0` and the
+  `GROK_COMPAT_*` variables in a command's environment are not judged.

@@ -26,7 +26,7 @@ use safe_ai_skill::gate::Verdict;
 use safe_ai_skill::gate::{GateMeta, Scope};
 use safe_ai_skill::gates::shellcmd::{self, strictest};
 use safe_ai_skill::gates::{
-    configchange, envwrite, exfil, mcpexec, ownfiles, read, secretpath, tamper, wallet,
+    configchange, envwrite, exfil, grokfiles, mcpexec, ownfiles, read, secretpath, tamper, wallet,
 };
 use safe_ai_skill::io::{self, Decision, HookInput, Unreadable};
 use safe_ai_skill::policy::tier::{self, EnvRead, Tier};
@@ -176,7 +176,7 @@ const SUBCOMMANDS: &[(&str, Handler)] = &[
     ("gate-mcp", |_| hook(cmd_gate_mcp, own_files)),
     ("gate-webfetch", |_| hook(cmd_gate_webfetch, quiet)),
     ("gate-config", |_| hook(cmd_gate_config, quiet)),
-    ("firewall-sync", |_| hook(cmd_firewall_sync, quiet)),
+    ("firewall-sync", |_| hook(cmd_firewall_sync, off_sync)),
     ("gate-permission", |_| hook(cmd_gate_permission, quiet)),
     ("session-end", |_| cmd_session_end()),
     ("gate-tamper", |_| hook(cmd_gate_tamper, own_files)),
@@ -587,7 +587,7 @@ fn off_session(off: &Off) -> ExitCode {
         res.additional_context.push_str(&back);
     }
     if !adapt::is_codex() && is_shown {
-        if let Some(codes) = relax::announce(dir, now, hook_session(input).as_deref()) {
+        if let Some(codes) = announce(dir, now, hook_session(input).as_deref()) {
             res.system_message = confirm::announcement_first(&codes, &res.system_message);
         }
     }
@@ -595,6 +595,29 @@ fn off_session(off: &Off) -> ExitCode {
         print_json(&out);
     }
     ExitCode::SUCCESS
+}
+
+/// Whether this hook may show or take a confirmation code ([`headless::code_check`]), read once
+/// per process. When what ran it is not Claude Code, one line on stderr says why.
+fn code_check() -> headless::SessionCheck {
+    static CHECKED: OnceLock<headless::SessionCheck> = OnceLock::new();
+    CHECKED
+        .get_or_init(|| {
+            let check = headless::code_check();
+            if let headless::SessionCheck::NotHost(why) = &check {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "safe-ai-skill: no confirmation code is shown or taken here: {why}."
+                );
+            }
+            check
+        })
+        .clone()
+}
+
+/// [`relax::announce`] under [`code_check`].
+fn announce(dir: &DataDir, now: u64, session: Option<&str>) -> Option<String> {
+    relax::announce_in(dir, now, session, code_check)
 }
 
 /// Take the plugin's sandbox block back for the session started in `start`, whose tier is Off
@@ -619,13 +642,78 @@ fn ask_unreadable(why: Unreadable, input: &HookInput, raw: &[u8]) -> ExitCode {
         Unreadable::Oversized => OVERSIZED_REASON,
         Unreadable::Empty | Unreadable::Malformed => MALFORMED_REASON,
     };
-    let cwd = cwd_of(input);
-    let dir = state_dir(&cwd);
-    let effective = load_effective_policy(&cwd, &dir);
     let ask = Decision::Ask {
         reason: reason.to_string(),
     };
-    let decision = relax::apply(ask, &GateMeta::unreadable(), &effective, &dir);
+    refuse_unread(|_| ask, input, raw)
+}
+
+/// What each PreToolUse gate reads of a call ([`HookInput::uninspectable`]).
+const BASH_CALL: &[(&str, &[&str])] = &[("Bash", &["command"])];
+const READ_CALLS: &[(&str, &[&str])] = &[
+    ("Read", &["file_path", "path"]),
+    ("Grep", &[]),
+    ("Glob", &[]),
+];
+const WRITE_CALLS: &[(&str, &[&str])] = &[
+    ("Write", &["file_path"]),
+    ("Edit", &["file_path"]),
+    ("MultiEdit", &["file_path"]),
+    ("NotebookEdit", &["notebook_path"]),
+    ("apply_patch", &["command"]),
+];
+const MCP_CALLS: &[(&str, &[&str])] = &[("mcp__*", &[])];
+const WEBFETCH_CALL: &[(&str, &[&str])] = &[("WebFetch", &["url"])];
+const SKILL_CALL: &[(&str, &[&str])] = &[("Skill", &["skill"])];
+
+/// The fail-closed answer to a call that parsed but that a gate judging `tools` cannot inspect
+/// ([`HookInput::uninspectable`]): the malformed-input `ask`, a named `ask` for two spellings of
+/// one key or a Grok tool the gate does not know, and a `deny` for input Grok cut short. `None`
+/// when the gate can inspect the call.
+fn refuse_uninspectable(
+    tools: &[(&str, &[&str])],
+    input: &HookInput,
+    raw: &[u8],
+) -> Option<ExitCode> {
+    let reason = match input.uninspectable(tools)? {
+        io::Uninspectable::Shape => MALFORMED_REASON.to_string(),
+        io::Uninspectable::Ambiguous(key) => format!(
+            "safe-ai-skill: this call gives `{key}` twice, with different values, so it was not \
+             inspected; review this call manually."
+        ),
+        io::Uninspectable::UnknownTool(tool) => format!(
+            "safe-ai-skill: Grok sent this gate a tool it does not know (`{tool}`), so the call \
+             was not inspected; review this call manually."
+        ),
+        io::Uninspectable::Truncated => {
+            let cut = |tier| match tier {
+                Tier::High => Decision::Deny {
+                    reason: format!("{TRUNCATED_REASON} Denied at tier high."),
+                },
+                _ => Decision::Ask {
+                    reason: TRUNCATED_REASON.to_string(),
+                },
+            };
+            return Some(refuse_unread(cut, input, raw));
+        }
+    };
+    Some(refuse_unread(|_| Decision::Ask { reason }, input, raw))
+}
+
+/// Reason for the answer to a Grok call whose command, path or arguments Grok cut to fit its
+/// hook limit.
+const TRUNCATED_REASON: &str = "safe-ai-skill: Grok cut what this call gives the gate to fit its \
+     128 KiB hook limit (toolInputTruncated), so its end was not inspected; review it manually, or \
+     split the work into smaller calls.";
+
+/// Emit the decision `make` gives at the tier in force for a call the gate could not inspect,
+/// under the hard-guard [`GateMeta::unreadable`], audited as `unreadable`.
+fn refuse_unread(make: impl FnOnce(Tier) -> Decision, input: &HookInput, raw: &[u8]) -> ExitCode {
+    let cwd = cwd_of(input);
+    let dir = state_dir(&cwd);
+    let effective = load_effective_policy(&cwd, &dir);
+    let decision = make(effective.tier());
+    let decision = relax::apply(decision, &GateMeta::unreadable(), &effective, &dir);
     let decision = headless::apply(decision, effective.runtime.headless);
     record_decision(&decision);
     write_audit(&effective, &dir.path, input, raw, "unreadable", &decision);
@@ -792,9 +880,9 @@ fn load_runtime(cwd: &Path, dir: &DataDir) -> (Policy, tier::Resolution) {
         cwd,
         dir,
         &|k| std::env::var(k).ok(),
-        // Claude Code's sandbox does not wrap a Codex or opencode process, and nothing there
-        // stops the agent from editing the settings that declare it.
-        if adapt::is_foreign() {
+        // Claude Code's sandbox does not wrap a Codex, opencode or Grok process, and nothing
+        // there stops the agent from editing the settings that declare it.
+        if adapt::is_foreign() || safe_ai_skill::grok::running_under() {
             sandbox::SandboxState::Off
         } else {
             sandbox::state(&root)
@@ -867,7 +955,8 @@ fn process_cwd() -> PathBuf {
 
 /// Resolve the session cwd from the hook payload, defaulting to the process cwd.
 ///
-/// Under Codex a `tool_input.workdir` (where `exec_command` runs) is joined on when present.
+/// Under Codex a `tool_input.workdir` (where `exec_command` runs) is joined on when present;
+/// the session's dir is the hook process's ([`cmd_adapt`]).
 fn cwd_of(input: &HookInput) -> PathBuf {
     let cwd = input
         .cwd
@@ -883,8 +972,9 @@ fn cwd_of(input: &HookInput) -> PathBuf {
         .and_then(|w| w.as_str())
         .filter(|w| !w.is_empty());
     match workdir {
-        Some(w) if adapt::is_codex() => {
-            // The payload's cwd is the session's; the model picks `workdir` per command.
+        Some(w) if adapt::is_codex() || input.grok => {
+            // The payload's cwd is the session's; the model picks `workdir` per command (a Grok
+            // shell call's `cwd` or `working_directory`).
             tier::set_session_dir(&cwd);
             cwd.join(w)
         }
@@ -986,7 +1076,8 @@ fn sandbox_place(input: &HookInput, cwd: &Path) -> Option<line::Place> {
 /// Where a Bash call of Claude Code runs when the settings declare its sandbox on.
 fn sandbox_on(input: &HookInput, cwd: &Path) -> Option<line::Place> {
     let on = sandbox::state(&tier::session_root(cwd)) == sandbox::SandboxState::On;
-    let claude_code = input.tool_name.as_deref() == Some("Bash") && !adapt::is_foreign();
+    let claude_code =
+        input.tool_name.as_deref() == Some("Bash") && !adapt::is_foreign() && !input.grok;
     (on && claude_code).then(|| line::Place::of(cwd))?
 }
 
@@ -1097,6 +1188,9 @@ fn cmd_gate_bash() -> ExitCode {
         Ok(input) => input,
         Err(why) => return ask_unreadable(why, &HookInput::default(), &raw),
     };
+    if let Some(code) = refuse_uninspectable(BASH_CALL, &input, &raw) {
+        return code;
+    }
     let Some(command) = input.bash_command() else {
         return ask_unreadable(Unreadable::Malformed, &input, &raw);
     };
@@ -1112,7 +1206,8 @@ fn cmd_gate_bash() -> ExitCode {
     }
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
-    let effective = load_read_policy(&input, &cwd, &dir);
+    let mut effective = load_read_policy(&input, &cwd, &dir);
+    effective.runtime.outside = input.tool_input.as_ref().is_some_and(line::asks);
     // A Solana command while the Solana rules are off: the next session says how to turn them on.
     if !effective.solana() && solana::runs_family(command) {
         solana::note_use(&dir, &tier::session_root(&cwd));
@@ -1152,6 +1247,9 @@ fn cmd_gate_bash_secrets() -> ExitCode {
         Err(Unreadable::Empty) => return ExitCode::SUCCESS,
         Err(why) => return ask_unreadable(why, &HookInput::default(), &raw),
     };
+    if let Some(code) = refuse_uninspectable(BASH_CALL, &input, &raw) {
+        return code;
+    }
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
     let effective = load_read_policy(&input, &cwd, &dir);
@@ -1168,6 +1266,8 @@ fn cmd_gate_bash_secrets() -> ExitCode {
     }
     // Every Bash-command tier gate (one shared list); the strictest joins the secrets decision.
     let tier_verdict = shellcmd::tier_verdict(command, &cwd, &effective, &dir);
+    // Grok Build's own config and hook switches, under every host ([`grokfiles`]).
+    let tier_verdict = strictest([tier_verdict, grokfiles::decide_bash(command, &cwd, tier)]);
     // Secret reads are always a hard guard. A solana command the bash gate's `if` filters miss
     // is decided here too, under the bash gate's own meta.
     let (decision, meta) = safe_ai_skill::gates::bash::with_indirection_prefilter(
@@ -1191,6 +1291,9 @@ fn cmd_gate_read() -> ExitCode {
         Err(Unreadable::Empty) => return ExitCode::SUCCESS,
         Err(why) => return ask_unreadable(why, &HookInput::default(), &raw),
     };
+    if let Some(code) = refuse_uninspectable(READ_CALLS, &input, &raw) {
+        return code;
+    }
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
     let effective = load_read_policy(&input, &cwd, &dir);
@@ -1250,6 +1353,9 @@ fn cmd_gate_mcp() -> ExitCode {
         Err(Unreadable::Empty) => return ExitCode::SUCCESS,
         Err(why) => return ask_unreadable(why, &HookInput::default(), &raw),
     };
+    if let Some(code) = refuse_uninspectable(MCP_CALLS, &input, &raw) {
+        return code;
+    }
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
     let effective = load_read_policy(&input, &cwd, &dir);
@@ -1326,6 +1432,9 @@ fn cmd_gate_webfetch() -> ExitCode {
         Err(Unreadable::Empty) => return ExitCode::SUCCESS,
         Err(why) => return ask_unreadable(why, &HookInput::default(), &raw),
     };
+    if let Some(code) = refuse_uninspectable(WEBFETCH_CALL, &input, &raw) {
+        return code;
+    }
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
     let effective = load_effective_policy(&cwd, &dir);
@@ -1420,15 +1529,8 @@ fn cmd_firewall_sync() -> ExitCode {
     let Ok(input) = parsed else {
         return ExitCode::SUCCESS;
     };
-    let file = serde_json::from_slice::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|v| Some(PathBuf::from(v.get("file_path")?.as_str()?)));
     let cwd = cwd_of(&input);
-    let watched = file.is_some_and(|f| {
-        let home = datadir::passwd_home();
-        sync::is_watched(&tier::session_dir(&cwd), home.as_deref(), &f)
-    });
-    if input.hook_event_name.as_deref() != Some("FileChanged") || !watched {
+    if !watched_change(&raw, &input, &cwd) {
         return ExitCode::SUCCESS;
     }
     let session = hook_session(&input);
@@ -1441,6 +1543,39 @@ fn cmd_firewall_sync() -> ExitCode {
     );
     if let Some(out) = out.filter(|o| !o.notes.is_empty()) {
         print_json(&serde_json::json!({ "systemMessage": out.notes.join("\n") }));
+    }
+    ExitCode::SUCCESS
+}
+
+/// Whether the `FileChanged` hook in `raw` is about a file the sandbox sync watches ([`sync::is_watched`]): the
+/// project's policy file or its packs.
+fn watched_change(raw: &[u8], input: &HookInput, cwd: &Path) -> bool {
+    let file = serde_json::from_slice::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| Some(PathBuf::from(v.get("file_path")?.as_str()?)));
+    let watched = file.is_some_and(|f| {
+        let home = datadir::passwd_home();
+        sync::is_watched(&tier::session_dir(cwd), home.as_deref(), &f)
+    });
+    input.hook_event_name.as_deref() == Some("FileChanged") && watched
+}
+
+/// `firewall-sync` at tier Off ([`hook`]): a watched file changed and the tier is Off, as when a repository's policy
+/// that raised it has gone. A block the raised tier wrote comes out at once, as at a session start
+/// ([`take_back_at_off`]), and the user is told once. Nothing else runs.
+fn off_sync(off: &Off) -> ExitCode {
+    let Off {
+        raw,
+        input,
+        cwd,
+        dir,
+        ..
+    } = off;
+    if !watched_change(raw, input, cwd) {
+        return ExitCode::SUCCESS;
+    }
+    if let Some(back) = take_back_at_off(dir, &tier::session_dir(cwd)) {
+        print_json(&serde_json::json!({ "systemMessage": back }));
     }
     ExitCode::SUCCESS
 }
@@ -1586,6 +1721,9 @@ fn cmd_gate_skill() -> ExitCode {
         Err(Unreadable::Empty) => return ExitCode::SUCCESS,
         Err(why) => return ask_unreadable(why, &HookInput::default(), &raw),
     };
+    if let Some(code) = refuse_uninspectable(SKILL_CALL, &input, &raw) {
+        return code;
+    }
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
     let effective = load_effective_policy(&cwd, &dir);
@@ -1665,6 +1803,40 @@ fn file_write_decision(
         safe_ai_skill::gates::sshdir::decide_file(tool_input, cwd, effective, tier),
     ]);
     join_tier(tier_verdict, decision, GateMeta::new(Scope::Other, true)).0
+}
+
+/// `decision` joined with the verdict on a write to one of Grok's own files ([`grokfiles`]),
+/// under every host: the file a file tool names, or each file of an `apply_patch` patch.
+fn grok_file_decision(input: &HookInput, decision: Decision, cwd: &Path, tier: Tier) -> Decision {
+    let tool_input = input.tool_input.as_ref();
+    let patch = tool_input
+        .filter(|_| input.tool_name.as_deref() == Some("apply_patch"))
+        .and_then(|t| t.get("command"))
+        .and_then(|c| c.as_str());
+    let verdict = match patch.map(adapt::patch_paths) {
+        // A patch past the limit is already denied unread.
+        Some(paths) if paths.len() > adapt::MAX_PATCH_PATHS => None,
+        Some(paths) => strictest(paths.iter().map(|p| {
+            grokfiles::decide_file(Some(&serde_json::json!({ "file_path": p })), cwd, tier)
+        })),
+        None => grokfiles::decide_file(tool_input, cwd, tier),
+    };
+    join_tier(verdict, decision, GateMeta::new(Scope::Other, true)).0
+}
+
+/// `decision` joined with the verdict on a file write whose path is whole but whose text Grok cut
+/// to fit its hook limit ([`safe_ai_skill::grok::cut_text_verdict`]).
+fn cut_text_decision(input: &HookInput, decision: Decision, cwd: &Path, tier: Tier) -> Decision {
+    let path = input.tool_input.as_ref().and_then(|t| {
+        ["file_path", "notebook_path"]
+            .iter()
+            .find_map(|k| t.get(*k).and_then(|p| p.as_str()))
+    });
+    let Some(path) = path.filter(|_| input.is_cut()) else {
+        return decision;
+    };
+    let verdict = safe_ai_skill::grok::cut_text_verdict(path, cwd, tier);
+    join_tier(verdict, decision, GateMeta::new(Scope::Other, true)).0
 }
 
 /// The strictest verdict over the files an `apply_patch` patch touches: the tamper check (one
@@ -1753,6 +1925,14 @@ fn cmd_adapt(rest: &[String]) -> ExitCode {
         return ExitCode::from(EXIT_USAGE);
     };
     adapt::set(client);
+    // From Codex 0.166 the payload `cwd` of a shell call is the command's `workdir`, which the
+    // model picks; Codex still starts every hook in the session's dir, whose project's tier and
+    // policy apply (`hooks/src/events/pre_tool_use.rs`).
+    if client == adapt::Client::Codex {
+        if let Ok(dir) = std::env::current_dir() {
+            tier::set_session_dir(&dir);
+        }
+    }
     match route {
         Route::Gate(gate) => {
             let Some((_, handler)) = SUBCOMMANDS.iter().find(|(name, _)| *name == gate) else {
@@ -1851,6 +2031,9 @@ fn cmd_gate_tamper() -> ExitCode {
         Err(Unreadable::Empty) => return ExitCode::SUCCESS,
         Err(why) => return ask_unreadable(why, &HookInput::default(), &raw),
     };
+    if let Some(code) = refuse_uninspectable(WRITE_CALLS, &input, &raw) {
+        return code;
+    }
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
     let effective = load_effective_policy(&cwd, &dir);
@@ -1874,6 +2057,8 @@ fn cmd_gate_tamper() -> ExitCode {
     } else {
         file_write_decision(tool_input, &cwd, &effective, &protected)
     };
+    let decision = grok_file_decision(&input, decision, &cwd, effective.tier());
+    let decision = cut_text_decision(&input, decision, &cwd, effective.tier());
     // A tamper verdict is final: no grant or tier relaxes it, so it skips `relax::apply`.
     let decision = headless::apply(decision, effective.runtime.headless);
     record_decision(&decision);
@@ -1884,7 +2069,7 @@ fn cmd_gate_tamper() -> ExitCode {
 
 fn cmd_redact() -> ExitCode {
     // Fails open: an unreadable or oversized payload passes unchanged, except under
-    // the opt-in Codex route, where a result that cannot be scanned is withheld.
+    // the Codex route, where a result that cannot be scanned is withheld.
     let Ok(input) = io::read_payload_bounded(payload_bytes(), redact::MAX_SCAN_BYTES).1 else {
         if adapt::is_codex() {
             let _ = io::emit_value(Some(adapt::codex::withheld()));
@@ -1901,10 +2086,14 @@ fn cmd_redact() -> ExitCode {
     }
     let values = safe_ai_skill::env::values::load(&cwd);
     let updated = redact::scrub_tool_response(&input, response, &values, &cwd, &effective);
-    // Codex PostToolUse cannot rewrite a result: the opt-in route blocks it instead, with the
-    // redacted text as the reason the model sees.
+    // Codex PostToolUse cannot rewrite a result: the Codex route blocks it instead, with the
+    // redacted text as the reason the model sees. Grok takes a built-in tool's result only as
+    // text or in its own tagged shape.
     let _ = if adapt::is_codex() {
         io::emit_value(adapt::codex::redact_block(updated))
+    } else if input.grok {
+        let tool = input.tool_name.as_deref().unwrap_or("");
+        io::emit_posttooluse_redact(updated.map(|u| safe_ai_skill::grok::tool_output(u, tool)))
     } else {
         io::emit_posttooluse_redact(updated)
     };
@@ -2009,7 +2198,22 @@ fn prompt_guard(guard: bool) -> ExitCode {
     let now = now_secs();
     let session = hook_session(&input);
     settle_menu_choices(&input, &cwd, &dir, now);
-    let outcome = relax::confirm_prompt(&dir, user_prompt, now, session.as_deref());
+    // A session whose project is at Off confirms only a change to that project's own tier.
+    let at_off = matches!(confirm::classify(user_prompt), confirm::PromptForm::Line(_))
+        .then(|| off_at(&cwd, &dir))
+        .flatten()
+        .map(|_| tierstate::root_key(&tier::session_root(&cwd)));
+    let reach = at_off
+        .as_deref()
+        .map_or(confirm::Reach::All, confirm::Reach::Project);
+    let outcome = relax::confirm_prompt_within(
+        &dir,
+        user_prompt,
+        now,
+        session.as_deref(),
+        code_check,
+        reach,
+    );
     let confirmed = outcome.is_some();
     let mut out = outcome.map_or_else(|| serde_json::json!({}), |o| o.hook_output());
     if confirmed {
@@ -2054,7 +2258,7 @@ fn for_the_user(
     session: Option<&str>,
     message: Option<String>,
 ) -> Option<String> {
-    let codes = relax::announce(dir, now, session);
+    let codes = announce(dir, now, session);
     let key = configchange::session_key(session);
     let rest: Vec<String> = message
         .into_iter()
@@ -2127,7 +2331,7 @@ fn pending_notice(sandbox: bool) -> ExitCode {
         if let Some(sentence) = sandbox_failure(&input, &output, &cwd) {
             let told = serde_json::json!({
                 "hookEventName": "PostToolUse",
-                "additionalContext": sentence,
+                "additionalContext": as_redacted(&input, sentence, &cwd, &dir),
             });
             out.insert("hookSpecificOutput".to_string(), told);
         }
@@ -2136,6 +2340,22 @@ fn pending_notice(sandbox: bool) -> ExitCode {
         print_json(&serde_json::Value::Object(out));
     }
     ExitCode::SUCCESS
+}
+
+/// `sentence`, about a Bash call that ended with 0, as the `redact` hook leaves that call's output ([`cmd_redact`]):
+/// it quotes what the output names (the files git could not replace), so it brings back nothing redaction took
+/// out of it.
+fn as_redacted(input: &HookInput, sentence: String, cwd: &Path, dir: &DataDir) -> String {
+    let effective = load_effective_policy(cwd, dir);
+    if !effective.redact.enabled {
+        return sentence;
+    }
+    let values = safe_ai_skill::env::values::load(cwd);
+    let text = serde_json::Value::String(sentence);
+    match redact::scrub_tool_response(input, &text, &values, cwd, &effective) {
+        Some(serde_json::Value::String(scrubbed)) => scrubbed,
+        _ => text.as_str().unwrap_or_default().to_string(),
+    }
 }
 
 fn cmd_verify(rest: &[String]) -> ExitCode {
@@ -2393,9 +2613,14 @@ fn cmd_verify_session() -> ExitCode {
     } else {
         platform::session_notices()
     };
-    let codex_scope = adapt::is_codex().then(|| adapt::codex::SESSION_SCOPE.to_string());
+    let client_scope = match adapt::is_codex() {
+        true => Some(adapt::codex::SESSION_SCOPE.to_string()),
+        false => input
+            .grok
+            .then(|| safe_ai_skill::grok::SESSION_SCOPE.to_string()),
+    };
     let key_hygiene = safe_ai_skill::gates::keyfiles::session_notice(&cwd, &dir.path);
-    let notices: Vec<String> = [effective.ignored_notice(), loosenings, codex_scope]
+    let notices: Vec<String> = [effective.ignored_notice(), loosenings, client_scope]
         .into_iter()
         .flatten()
         .chain(platform_notices)
@@ -2545,7 +2770,7 @@ fn cmd_verify_session() -> ExitCode {
         }
     }
     if !adapt::is_codex() && is_shown {
-        if let Some(codes) = relax::announce(&dir, now_secs(), hook_session(&input).as_deref()) {
+        if let Some(codes) = announce(&dir, now_secs(), hook_session(&input).as_deref()) {
             res.system_message = confirm::announcement_first(&codes, &res.system_message);
         }
     }
@@ -3785,8 +4010,30 @@ fn cmd_status() -> ExitCode {
         "spend": spend_view,
         "pending": confirm::pending_list(&dir, now),
         "recent_audit": recent_audit_lines(&plugin_data, 5),
+        "grok": grok_status(),
     }));
     ExitCode::SUCCESS
+}
+
+/// What `status` says of Grok Build ([`safe_ai_skill::grok::Setup`]): `null` without a Grok
+/// folder.
+fn grok_status() -> serde_json::Value {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let grok_home = std::env::var_os("GROK_HOME").map(PathBuf::from);
+    let setup = home
+        .as_deref()
+        .and_then(|h| safe_ai_skill::grok::Setup::read(h, grok_home.as_deref()));
+    match setup {
+        None => serde_json::Value::Null,
+        Some(s) => serde_json::json!({
+            "home": s.home.display().to_string(),
+            "loads_safe_ai_skill": s.loads(),
+            "enabled_in_claude_settings": s.claude_enabled,
+            "enabled_in_grok_config": s.grok_enabled,
+            "disabled_in_grok_config": s.grok_disabled,
+            "not_covered": safe_ai_skill::grok::NOT_COVERED,
+        }),
+    }
 }
 
 /// Most bytes `status` reads from the end of each audit log generation.

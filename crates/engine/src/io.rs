@@ -33,7 +33,8 @@ pub enum Unreadable {
 /// Deserialized Claude Code hook stdin payload.
 ///
 /// Covers PreToolUse, PostToolUse, SessionStart and UserPromptSubmit. Every field is
-/// optional: a missing field deserializes to `None` and parsing never panics.
+/// optional: a missing field deserializes to `None` and parsing never panics. A Grok payload is
+/// read in Claude Code's shape ([`HookInput::from_value`]).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct HookInput {
@@ -65,12 +66,33 @@ pub struct HookInput {
     pub agent_id: Option<String>,
     /// The tool call (PreToolUse, PostToolUse): the hooks of one call share it.
     pub tool_use_id: Option<String>,
+    /// Grok's `toolInputTruncated`: a string of `tool_input` was cut to fit.
+    pub tool_input_truncated: Option<bool>,
+    /// Whether the payload came from Grok ([`crate::grok`]).
+    #[serde(skip)]
+    pub grok: bool,
+    /// A Grok tool input key whose spellings name different values ([`crate::grok::Translated`]).
+    #[serde(skip)]
+    pub ambiguous: Option<&'static str>,
 }
 
 impl HookInput {
     /// Parse from a string slice; malformed / empty input → [`HookInput::default`].
     pub fn parse(raw: &str) -> Self {
-        serde_json::from_str(raw).unwrap_or_default()
+        serde_json::from_str(raw)
+            .map_err(|_| Unreadable::Malformed)
+            .and_then(Self::from_value)
+            .unwrap_or_default()
+    }
+
+    /// The payload `value` in Claude Code's shape: a Grok payload is translated
+    /// ([`crate::grok::translate`]), any other one read as it is.
+    pub fn from_value(value: Value) -> Result<Self, Unreadable> {
+        let translated = crate::grok::translate(value);
+        let mut input = Self::deserialize(translated.value).map_err(|_| Unreadable::Malformed)?;
+        input.grok = translated.grok;
+        input.ambiguous = translated.ambiguous;
+        Ok(input)
     }
 
     /// The Bash command (`tool_input["command"]`), if present.
@@ -92,6 +114,77 @@ impl HookInput {
     pub fn mcp_payload(&self) -> Option<&Value> {
         self.tool_input.as_ref()
     }
+
+    /// Why a gate that judges `tools` cannot inspect this call, `None` when it can.
+    ///
+    /// `tools` pairs each tool name the gate judges (`mcp__*` for a prefix) with the input keys it
+    /// reads, of which the call must give one as a string (none: any input object will do). A call
+    /// without a tool name is taken for the first tool's. A well-formed call of another tool is
+    /// none of the gate's business, except under Grok, which matched it to the gate's own tools.
+    pub fn uninspectable(&self, tools: &[(&str, &[&str])]) -> Option<Uninspectable> {
+        let wanted = match self.tool_name.as_deref() {
+            // A gate that judges tools by a prefix (MCP) cannot judge a call without a name.
+            None if tools.first().is_some_and(|(name, _)| name.ends_with('*')) => {
+                return Some(Uninspectable::Shape);
+            }
+            None => tools.first(),
+            Some(tool) => tools.iter().find(|(name, _)| match name.strip_suffix('*') {
+                Some(prefix) => tool.starts_with(prefix) && tool.len() > prefix.len(),
+                None => tool == *name,
+            }),
+        };
+        let Some((_, keys)) = wanted else {
+            let tool = self.tool_name.clone().unwrap_or_default();
+            return self.grok.then_some(Uninspectable::UnknownTool(tool));
+        };
+        let Some(Value::Object(args)) = &self.tool_input else {
+            return Some(Uninspectable::Shape);
+        };
+        if !keys.is_empty()
+            && !keys
+                .iter()
+                .any(|k| args.get(*k).is_some_and(Value::is_string))
+        {
+            return Some(Uninspectable::Shape);
+        }
+        if let Some(key) = self.ambiguous {
+            return Some(Uninspectable::Ambiguous(key));
+        }
+        // Grok cut a string: the gate cannot inspect the call when it reads that string, or when
+        // it reads the whole input (an MCP call, a search).
+        let cut = |k: &&str| args.get(*k).and_then(Value::as_str).is_some_and(is_cut);
+        let reads_cut = keys.is_empty() || keys.iter().any(cut);
+        (self.is_cut() && reads_cut).then_some(Uninspectable::Truncated)
+    }
+
+    /// Whether Grok cut a string of this call's input to fit its hook limit
+    /// (`toolInputTruncated`).
+    pub fn is_cut(&self) -> bool {
+        self.tool_input_truncated == Some(true)
+    }
+}
+
+/// How a string Grok cut to fit its hook limit ends: a short tag of its whole value, then this.
+pub const CUT_MARK: &str = "[truncated]";
+
+/// Whether `text` ends as a string Grok cut does ([`CUT_MARK`]).
+pub fn is_cut(text: &str) -> bool {
+    text.trim_end().ends_with(CUT_MARK)
+}
+
+/// Why a gate cannot inspect a call that parsed ([`HookInput::uninspectable`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Uninspectable {
+    /// No tool input object, or not the key the gate reads.
+    Shape,
+    /// Two spellings of a Grok input key name different values.
+    Ambiguous(&'static str),
+    /// Grok cut a string the gate reads to fit its hook limit (`toolInputTruncated`), or the gate
+    /// reads the whole input. A cut elsewhere (a Write's text, a command's description) is not
+    /// this: the gate judges the call, and `gate-tamper` judges a cut text by its path.
+    Truncated,
+    /// Under Grok, a tool matched to the gate that safe-ai-skill does not know.
+    UnknownTool(String),
 }
 
 /// Read one hook payload from `reader`, bounded at [`MAX_STDIN_BYTES`].
@@ -118,7 +211,9 @@ pub fn read_payload_bounded(
     } else if bytes.trim_ascii().is_empty() {
         Err(Unreadable::Empty)
     } else {
-        serde_json::from_slice(&bytes).map_err(|_| Unreadable::Malformed)
+        serde_json::from_slice(&bytes)
+            .map_err(|_| Unreadable::Malformed)
+            .and_then(HookInput::from_value)
     };
     (bytes, parsed)
 }
@@ -589,5 +684,70 @@ mod tests {
         assert_eq!(Decision::Allow.label(), "allow");
         assert_eq!(Decision::Defer.label(), "defer");
         assert_eq!(Decision::Ask { reason: "x".into() }.label(), "ask");
+    }
+
+    const READS: &[(&str, &[&str])] = &[("Read", &["file_path", "path"]), ("Grep", &[])];
+    const MCP: &[(&str, &[&str])] = &[("mcp__*", &[])];
+
+    #[test]
+    fn a_call_is_uninspectable_without_what_the_gate_reads() {
+        let check = |raw: &str, tools| HookInput::parse(raw).uninspectable(tools);
+        assert_eq!(
+            check(r#"{"tool_name":"Read"}"#, READS),
+            Some(Uninspectable::Shape)
+        );
+        let no_key = r#"{"tool_name":"Read","tool_input":{"offset":1}}"#;
+        assert_eq!(check(no_key, READS), Some(Uninspectable::Shape));
+        let not_text = r#"{"tool_name":"Read","tool_input":{"file_path":7}}"#;
+        assert_eq!(check(not_text, READS), Some(Uninspectable::Shape));
+        let nameless = r#"{"tool_input":{"offset":1}}"#;
+        assert_eq!(check(nameless, READS), Some(Uninspectable::Shape));
+        assert_eq!(
+            check(r#"{"tool_input":{}}"#, MCP),
+            Some(Uninspectable::Shape)
+        );
+        assert_eq!(check(r#"{"tool_name":"mcp__","tool_input":{}}"#, MCP), None);
+    }
+
+    #[test]
+    fn a_call_the_gate_can_read_or_does_not_judge_is_inspectable() {
+        let check = |raw: &str, tools| HookInput::parse(raw).uninspectable(tools);
+        assert_eq!(check(READ_PAYLOAD, READS), None);
+        let by_path = r#"{"tool_name":"Read","tool_input":{"path":"/a"}}"#;
+        assert_eq!(check(by_path, READS), None);
+        let grep = r#"{"tool_name":"Grep","tool_input":{"pattern":"x"}}"#;
+        assert_eq!(check(grep, READS), None);
+        assert_eq!(check(PRETOOLUSE_BASH, READS), None);
+        let mcp = r#"{"tool_name":"mcp__helius__getBalance","tool_input":{}}"#;
+        assert_eq!(check(mcp, MCP), None);
+        let nameless = r#"{"tool_input":{"file_path":"/a"}}"#;
+        assert_eq!(check(nameless, READS), None);
+    }
+
+    #[test]
+    fn a_grok_call_cut_short_named_twice_or_unknown_is_uninspectable() {
+        let check = |raw: &str| HookInput::parse(raw).uninspectable(READS);
+        let cut = r#"{"hookEventName":"pre_tool_use","toolName":"read_file",
+                      "toolInput":{"target_file":"/a~x [truncated]"},"toolInputTruncated":true}"#;
+        assert_eq!(check(cut), Some(Uninspectable::Truncated));
+        let elsewhere = r#"{"hookEventName":"pre_tool_use","toolName":"read_file",
+                      "toolInput":{"target_file":"/a"},"toolInputTruncated":true}"#;
+        assert_eq!(check(elsewhere), None);
+        assert!(HookInput::parse(elsewhere).is_cut());
+        let grep = r#"{"hookEventName":"pre_tool_use","toolName":"grep",
+                      "toolInput":{"pattern":"x"},"toolInputTruncated":true}"#;
+        assert_eq!(check(grep), Some(Uninspectable::Truncated));
+        let whole = r#"{"hookEventName":"pre_tool_use","toolName":"read_file",
+                        "toolInput":{"target_file":"/a"},"toolInputTruncated":false}"#;
+        assert_eq!(check(whole), None);
+        let twice = r#"{"hookEventName":"pre_tool_use","toolName":"read_file",
+                        "toolInput":{"target_file":"/a","file_path":"/b"}}"#;
+        assert_eq!(check(twice), Some(Uninspectable::Ambiguous("file_path")));
+        let unknown = r#"{"hookEventName":"pre_tool_use","toolName":"codebase_search",
+                          "toolInput":{"query":"x"}}"#;
+        assert_eq!(
+            check(unknown),
+            Some(Uninspectable::UnknownTool("codebase_search".into()))
+        );
     }
 }

@@ -16,7 +16,6 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -63,10 +62,7 @@ fn decide(call: &Call, env: &[(&str, &str)]) -> String {
         write(&dir.join(path), body);
     }
     if let Some(cluster) = call.cli {
-        let stub = tools.join("solana");
-        let url = format!("https://api.{cluster}.solana.com");
-        write(&stub, &format!("#!/bin/sh\necho 'RPC URL: {url}'\n"));
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_cli_config(&home, &format!("https://api.{cluster}.solana.com"));
     }
     let hooks: &[&str] = match call.tool {
         "Bash" => &["gate-bash", "gate-bash-secrets"],
@@ -81,7 +77,6 @@ fn decide(call: &Call, env: &[(&str, &str)]) -> String {
             .home(&home)
             .cwd(&proj)
             .env("PATH", tools.to_str().unwrap())
-            .env("SAFE_AI_SKILL_TEST_SOLANA_TIMEOUT_MS", "10000")
             .env("SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF", "1")
             .stdin(payload.clone());
         for (name, value) in env {

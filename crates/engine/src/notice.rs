@@ -76,7 +76,7 @@ pub fn off_line(resolution: &Resolution) -> String {
     };
     format!(
         "safe-ai-skill is off here: tier off ({}). No hook checks, asks about, blocks or redacts \
-         anything, but safe-ai-skill still guards its own files, and it does not keep up its \
+         anything, except tool calls that name safe-ai-skill's own files. It does not keep up its \
          sandbox block. `safe-ai-skill tier relaxed{project}` turns it back on.",
         resolution.source.label()
     )
@@ -338,5 +338,40 @@ mod tests {
         assert!(line.contains("lists: contract 1.2.1 "), "{line}");
         ctx.sandbox = SandboxState::On;
         assert!(tier_line(&resolution, &ctx).contains("tier: relaxed (default); sandbox: on"));
+    }
+
+    #[test]
+    fn the_off_line_does_not_promise_a_boundary() {
+        let resolution = |source| Resolution {
+            tier: Tier::Off,
+            source,
+            user: Tier::Off,
+            user_source: source,
+            env_read: EnvRead::Tier,
+            notes: Vec::new(),
+            solana: None,
+        };
+        let line = off_line(&resolution(TierSource::UserGlobal));
+        assert!(
+            line.starts_with("safe-ai-skill is off here: tier off (your setting)."),
+            "{line}"
+        );
+        assert!(!line.contains("still guards its own files"), "{line}");
+        assert!(
+            line.contains(
+                "except tool calls that name safe-ai-skill's own files. It does not \
+                           keep up its sandbox block. `"
+            ),
+            "{line}"
+        );
+        assert!(
+            line.ends_with("`safe-ai-skill tier relaxed` turns it back on."),
+            "{line}"
+        );
+        let line = off_line(&resolution(TierSource::UserProject));
+        assert!(
+            line.ends_with("`safe-ai-skill tier relaxed --project` turns it back on."),
+            "{line}"
+        );
     }
 }

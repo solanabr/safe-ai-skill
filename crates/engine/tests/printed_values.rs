@@ -348,7 +348,7 @@ fn asking_whether_it_is_set_prints_no_value() {
         "deny",
         &[
             "echo \"${API_KEY:-none}\"",
-            "echo \"${API_KEY:0:4}\"",
+            "echo \"${API_KEY:0:8}\"",
             "echo \"$(printenv API_KEY)\"",
             "echo \"$(cat <<< \"$API_KEY\")\"",
             "echo \"$(jq -n --arg k \"$API_KEY\" '$k')\"",

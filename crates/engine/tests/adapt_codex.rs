@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{permission_decision, Invocation, Run, TempDir};
+use common::{permission_decision, sh_path, Invocation, Run, TempDir};
 use serde_json::{json, Value};
 
 const MAINNET_DEPLOY: &str = "solana program deploy x.so --url mainnet-beta";
@@ -227,9 +227,10 @@ fn usage_errors_exit_3_with_no_output() {
     }
 }
 
-/// The shipped template runs every entry through the shim (`safe-ai-skill adapt codex …`):
-/// each offered gate on PreToolUse, `session-start` on SessionStart, and no PostToolUse
-/// redaction (it is opt-in).
+/// The shipped template runs every entry through the shim by its path, where install.sh puts
+/// it (`~/.local/bin/safe-ai-skill adapt codex …`), never by name: each offered gate on
+/// PreToolUse, `session-start` on SessionStart, and the redaction on PostToolUse (on by
+/// default) for Bash and MCP results.
 #[test]
 fn codex_hooks_template_names_offered_entries() {
     let path = concat!(
@@ -249,7 +250,7 @@ fn codex_hooks_template_names_offered_entries() {
                     None => (command, None),
                 };
                 let entry = head
-                    .strip_prefix("safe-ai-skill adapt codex ")
+                    .strip_prefix("~/.local/bin/safe-ai-skill adapt codex ")
                     .unwrap_or_else(|| panic!("unexpected command {command}"));
                 if event == "PreToolUse" {
                     let fallback = fallback.expect("a PreToolUse entry fails closed in the shell");
@@ -257,6 +258,20 @@ fn codex_hooks_template_names_offered_entries() {
                         fallback.contains(r#""permissionDecision":"deny""#),
                         "{fallback}"
                     );
+                    // Codex 0.173+ blocks the call when the hook times out, crashes or can't
+                    // start; older Codex ignores the key (handlers take unknown fields).
+                    assert_eq!(hook["onFailure"], "block", "{entry}");
+                } else if event == "PostToolUse" {
+                    // A result the hook can't scan is withheld, by the shell fallback and, from
+                    // Codex 0.173, by `onFailure`.
+                    let fallback = fallback.expect("the redaction fails closed in the shell");
+                    assert!(fallback.contains(r#""decision":"block""#), "{fallback}");
+                    assert_eq!(hook["onFailure"], "block", "{entry}");
+                    assert_eq!(group["matcher"], "^(Bash|mcp__.*)$");
+                } else {
+                    // Only blocking events take it: on SessionStart a failure would stop the
+                    // session.
+                    assert!(hook.get("onFailure").is_none(), "{event} {entry}");
                 }
                 let timeout = hook["timeout"].as_u64().expect("timeout");
                 assert!(timeout > 8, "{entry}: the engine bounds itself at 8 s");
@@ -268,6 +283,7 @@ fn codex_hooks_template_names_offered_entries() {
         match event.as_str() {
             "PreToolUse" => assert!(safe_ai_skill::adapt::CODEX_GATES.contains(&entry.as_str())),
             "SessionStart" => assert_eq!(entry, "session-start"),
+            "PostToolUse" => assert_eq!(entry, "redact --block-with-redaction"),
             other => panic!("unexpected event {other}"),
         }
     }
@@ -275,6 +291,58 @@ fn codex_hooks_template_names_offered_entries() {
         assert!(seen.iter().any(|(_, g)| g == gate), "{gate} not wired");
     }
     assert!(seen.iter().any(|(e, _)| e == "SessionStart"));
+    assert!(
+        seen.iter().any(|(e, _)| e == "PostToolUse"),
+        "redaction is on"
+    );
+}
+
+/// Under Codex a result holding a secret reaches the model as its output with the secrets
+/// hidden, worded as output, not as a failure: Codex hands the model the block's reason as
+/// the plain tool result (live check, `sweep/w139-codex-live`). A result without secrets passes
+/// untouched, and Claude Code's own redaction answer does not change.
+#[test]
+fn codex_redaction_reads_as_the_output_with_secrets_hidden() {
+    let w = World::new("adapt-redact-prefix");
+    let secret = "AKIAIOSFODNN7EXAMPLE";
+    let body = |response: &str| {
+        json!({"hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": w.proj.path(),
+               "tool_input": {"command": "cat creds"}, "tool_response": response})
+        .to_string()
+    };
+    let redact = ["adapt", "codex", "redact", "--block-with-redaction"];
+    let run = w.run(&redact, body(&format!("key: {secret}\nok\n")));
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let v = run.json();
+    assert_eq!(v["decision"], "block", "{}", run.stdout);
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason
+            .starts_with("Output with secrets hidden by safe-ai-skill (exit status not shown):\n"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("ok") && !reason.contains(secret),
+        "{reason}"
+    );
+    assert!(!reason.contains("withheld"), "{reason}");
+
+    let clean = w.run(&redact, body("a\nb\n"));
+    assert_eq!(clean.code, Some(0), "{}", clean.stderr);
+    assert_eq!(
+        clean.stdout, "",
+        "a result without secrets passes untouched"
+    );
+
+    let claude = w.run(&["redact"], body(&format!("key: {secret}\nok\n")));
+    assert_eq!(claude.code, Some(0), "{}", claude.stderr);
+    assert!(!claude.stdout.contains(secret), "{}", claude.stdout);
+    assert!(
+        !claude.stdout.contains("Output with secrets hidden"),
+        "{}",
+        claude.stdout
+    );
+    assert!(claude.json().get("decision").is_none(), "{}", claude.stdout);
 }
 
 #[test]
@@ -591,7 +659,7 @@ fn login_shell_startup_files_are_protected() {
     assert_eq!(codex_label(&run), "");
 }
 
-/// An oversized result under the opt-in redaction is withheld, not passed unscanned.
+/// An oversized result under the redaction is withheld, not passed unscanned.
 #[test]
 fn oversized_results_are_withheld_under_redaction() {
     let w = World::new("adapt-redact-big");
@@ -715,10 +783,141 @@ fn session_start_reports_without_announcing_codes() {
             .all(|k| k == "systemMessage" || k == "hookSpecificOutput"));
     }
     // The request is still waiting for a Claude Code session to announce it.
-    let claude = w.run(&["verify", "session"], body);
-    assert!(
-        claude.stdout.contains("safe-ai-skill confirm"),
+    let status = w.run(&["status"], String::new());
+    let first = status.stdout.lines().next().unwrap_or_default();
+    let pending = serde_json::from_str::<Value>(first).unwrap()["pending"].clone();
+    assert_eq!(
+        pending.as_array().map(Vec::len),
+        Some(1),
         "{}",
-        claude.stdout
+        status.stdout
     );
+    assert_eq!(pending[0]["announced"], false, "{}", status.stdout);
+    // Claude Code's own session start shows it (the process table of a hook it runs).
+    #[cfg(feature = "test-hooks")]
+    {
+        let claude = Invocation::new(&["verify", "session"])
+            .plugin_data(w.data.path())
+            .home(w.home.path())
+            .cwd(w.proj.path())
+            .env("SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF", "1")
+            .stdin(body)
+            .run();
+        assert!(
+            claude.stdout.contains("safe-ai-skill confirm"),
+            "{}",
+            claude.stdout
+        );
+    }
+}
+
+/// Codex 0.166 and later send a command's resolved `workdir` as the hook payload's `cwd`
+/// (`exec_command.rs` `pre_tool_use_cwd`), while the hook process itself still runs in the
+/// session's dir (`hooks/src/events/pre_tool_use.rs`: "The hook process still runs in `cwd`").
+/// The project's `.safe-ai-skill/policy.yaml` (`tier: high`, `solana: on`) holds wherever the
+/// model points the command; 0.164 and 0.165 send the session dir in both places.
+#[test]
+fn a_workdir_outside_the_project_keeps_the_project_policy() {
+    let w = World::new("adapt-session-dir");
+    std::fs::create_dir_all(w.proj.join(".git")).unwrap();
+    std::fs::create_dir_all(w.proj.join(".safe-ai-skill")).unwrap();
+    std::fs::write(
+        w.proj.join(".safe-ai-skill/policy.yaml"),
+        "tier: high\nsolana: on\n",
+    )
+    .unwrap();
+    let away = TempDir::new("adapt-session-dir-away");
+    let no_tools = TempDir::new("adapt-path");
+    let transfer = format!(
+        "solana transfer {DEST} 5 --url https://api.mainnet-beta.solana.com --allow-unfunded-recipient"
+    );
+    for command in [transfer.as_str(), MAINNET_DEPLOY] {
+        for (shape, payload_cwd) in [("0.164", w.proj.path()), ("0.166+", away.path())] {
+            let body = json!({
+                "session_id": "019a0000-0000-7000-8000-000000000000",
+                "transcript_path": null,
+                "cwd": payload_cwd,
+                "hook_event_name": "PreToolUse",
+                "model": "gpt-5-codex",
+                "permission_mode": "default",
+                "turn_id": "turn-1",
+                "tool_name": "Bash",
+                "tool_use_id": "call_1",
+                "tool_input": { "command": command },
+            })
+            .to_string();
+            let run = Invocation::new(&["adapt", "codex", "gate-bash"])
+                .plugin_data(w.data.path())
+                .home(w.home.path())
+                .cwd(w.proj.path())
+                .env("PATH", no_tools.path().to_str().unwrap())
+                .solana(false)
+                .stdin(body)
+                .run();
+            assert_eq!(
+                codex_label(&run),
+                "deny",
+                "{shape} shape, {command}: {}",
+                run.stdout
+            );
+            assert!(reason(&run).contains("tier high"), "{}", run.stdout);
+        }
+    }
+}
+
+/// A hook that calls `safe-ai-skill` by name runs the first one on `PATH`, so a write that
+/// would put one in any `PATH` dir is denied before a file of that name exists there. Other
+/// writes into those dirs, and removing a dir that holds no such file, pass.
+#[test]
+fn a_shim_name_in_any_path_dir_is_protected_before_it_exists() {
+    let w = World::new("adapt-plant");
+    let plant = TempDir::new("adapt-plant-bin");
+    let no_tools = TempDir::new("adapt-path");
+    // `;`-separated on Windows.
+    let path = std::env::join_paths([plant.path(), no_tools.path()]).unwrap();
+    let path = path.into_string().unwrap();
+    let run = |gate: &str, tool: &str, input: Value| {
+        Invocation::new(&["adapt", "codex", gate])
+            .plugin_data(w.data.path())
+            .home(w.home.path())
+            .cwd(w.proj.path())
+            .env("PATH", &path)
+            .stdin(w.payload(tool, input))
+            .run()
+    };
+    let dir = plant.path().display();
+    let sh_dir = sh_path(plant.path());
+    for name in ["safe-ai-skill", "safe-ai-skill-codex"] {
+        for command in [
+            format!("python3 -c \"import shutil; shutil.copy('/tmp/x', '{sh_dir}/{name}')\""),
+            format!("cat /tmp/x > {sh_dir}/{name}"),
+        ] {
+            let r = run("gate-bash-secrets", "Bash", json!({ "command": command }));
+            assert_eq!(codex_label(&r), "deny", "{command}");
+        }
+        let header = format!("*** Add File: {dir}/{name}");
+        let r = run("gate-tamper", "apply_patch", patch(&[&header]));
+        assert_eq!(codex_label(&r), "deny", "{header}");
+    }
+    for command in [
+        format!("cat /tmp/x > {sh_dir}/my-tool"),
+        format!("rm -rf {sh_dir}"),
+        format!("ls {sh_dir}"),
+    ] {
+        let r = run("gate-bash-secrets", "Bash", json!({ "command": command }));
+        assert_eq!(codex_label(&r), "", "{command}: {}", r.stdout);
+    }
+    // At Off nothing new refuses: no file is there yet, so it is not safe-ai-skill's own.
+    if common::TEST_HOOKS {
+        let command = format!("cat /tmp/x > {sh_dir}/safe-ai-skill");
+        let r = Invocation::new(&["adapt", "codex", "gate-bash-secrets"])
+            .plugin_data(w.data.path())
+            .home(w.home.path())
+            .cwd(w.proj.path())
+            .env("PATH", &path)
+            .tier(common::Tier::Off)
+            .stdin(w.payload("Bash", json!({ "command": command })))
+            .run();
+        assert_eq!(codex_label(&r), "", "{command}: {}", r.stdout);
+    }
 }
