@@ -85,8 +85,10 @@ fn core_worktree(config: &str) -> Option<String> {
     found
 }
 
+/// `path` resolved, where it is not on a network share that is not looked up
+/// ([`crate::localfs`]): the hooks follow a `.git` file on every call.
 fn real(path: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(path).ok().map(simplified)
+    crate::localfs::canonicalize(path).ok().map(simplified)
 }
 
 fn read(path: &Path, cap: u64) -> Option<String> {

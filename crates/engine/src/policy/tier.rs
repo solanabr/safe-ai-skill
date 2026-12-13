@@ -22,10 +22,13 @@
 //!    another project (a nested repository, say), that project's own resolution (its `projects`
 //!    entry, else `global`, else `base`), and the hints of another overlay the cwd
 //!    would use. A call never gets less than its own directory would give it.
+//! 5. A linked worktree takes its main checkout's as a floor ([`main_checkout`]): the main
+//!    checkout's `projects` entry and its overlay's hints raise the result, named as the main
+//!    checkout's. The worktree may lack the overlay, which projects often leave out of git.
 //!
 //! `env_read` resolves the same way: the user value from `tier.json` (loosened back to `tier`
-//! only through a confirmation), else the base policy's; a repo value, or the other project's
-//! own value, may only tighten it.
+//! only through a confirmation), else the base policy's; a repo value, the other project's own
+//! value, or the main checkout's, may only tighten it.
 //!
 //! Notes reach the model at SessionStart, so they echo only known words, never file text.
 
@@ -125,6 +128,10 @@ pub enum TierSource {
     RepoPolicy,
     /// `SAFE_AI_SKILL_TIER` / `SAFE_AI_SKILL_PROFILE` (raise-only).
     Env,
+    /// The main checkout's `tier.json` `projects[root]`, a floor for a linked worktree of it.
+    MainProject,
+    /// The main checkout's `.safe-ai-skill/policy.yaml`, a floor for a linked worktree of it.
+    MainPolicy,
     /// `tier.json` was deleted after a tier was set: High until the user sets one again.
     StateDeleted,
     /// `tier.json` failed authentication: High until the user sets a tier again.
@@ -140,6 +147,8 @@ impl TierSource {
             TierSource::UserProject => "your project setting",
             TierSource::RepoPolicy => "repo .safe-ai-skill/policy.yaml",
             TierSource::Env => "env",
+            TierSource::MainProject => "your project setting for the main checkout",
+            TierSource::MainPolicy => "main checkout .safe-ai-skill/policy.yaml",
             TierSource::StateDeleted => "tier.json deleted",
             TierSource::StateTampered => "tier.json failed authentication",
         }
@@ -329,6 +338,23 @@ pub fn is_worktree_of(dir: &Path, root: &Path) -> bool {
         })
 }
 
+/// The main checkout of the linked worktree at `root` (`git worktree add`, `claude --worktree`):
+/// the `gitdir:` its `.git` file names, that directory's `commondir`, and the checkout holding
+/// that `.git`, as far as the git directory confirms it ([`crate::firewall::gitlink`]). Read from
+/// the files; no git is run. `None` for any other checkout, and for a worktree of a bare
+/// repository, whose main checkout has no files, or of one that is gone.
+pub fn main_checkout(root: &Path) -> Option<PathBuf> {
+    use crate::firewall::gitlink::{self, Link};
+    let top = crate::firewall::target::simplified(crate::localfs::canonicalize(root).ok()?);
+    let Link::Worktree(common) = gitlink::of(&top) else {
+        return None;
+    };
+    // A repository with files of its own has an index.
+    let checkout = common.file_name() == Some(".git".as_ref())
+        && std::fs::symlink_metadata(common.join("index")).is_ok_and(|m| m.is_file());
+    common.parent().filter(|_| checkout).map(Path::to_path_buf)
+}
+
 /// The inputs of [`resolve_from`], gathered from files and the environment by [`resolve`].
 #[derive(Debug, Clone)]
 pub struct Inputs {
@@ -346,6 +372,9 @@ pub struct Inputs {
     pub env: Vec<RawHint>,
     /// What applies where the call stands, when that differs from the session.
     pub other: OtherProject,
+    /// What applies to the main checkout, when the session's project is a linked worktree of it
+    /// ([`main_checkout`]): a floor, named as the main checkout's.
+    pub main: OtherProject,
 }
 
 /// What applies where a call stands when that differs from the session: the project of its
@@ -392,8 +421,8 @@ impl OtherProject {
 }
 
 /// Resolve the effective tier and `env_read` for the session's project at `root`
-/// ([`session_root`]); what applies where the call stands may only raise the result
-/// ([`OtherProject`]).
+/// ([`session_root`]); what applies where the call stands (`other`) and, for a linked worktree,
+/// what applies to its main checkout (`main`) may only raise the result ([`OtherProject`]).
 ///
 /// `base`, `base_env_read`, the repo hints and the repo `env_read` come from the loaded
 /// policy (`policy`, the session's); `env` looks up an environment variable.
@@ -403,6 +432,7 @@ pub fn resolve(
     policy: &crate::policy::Policy,
     env: &dyn Fn(&str) -> Option<String>,
     other: OtherProject,
+    main: OtherProject,
 ) -> Resolution {
     resolve_from(Inputs {
         base: policy.base_tier,
@@ -412,6 +442,7 @@ pub fn resolve(
         repo_env_read: policy.repo_env_read,
         env: env_hints(env),
         other,
+        main,
     })
 }
 
@@ -425,6 +456,7 @@ impl Default for Inputs {
             repo_env_read: None,
             env: Vec::new(),
             other: OtherProject::default(),
+            main: OtherProject::default(),
         }
     }
 }
@@ -479,8 +511,25 @@ pub fn resolve_from(inputs: Inputs) -> Resolution {
         .into_iter()
         .chain(other.repo.iter().map(|h| (TierSource::RepoPolicy, h.tier)))
         .filter_map(|(source, t)| Some((source, t?)));
+    // The main checkout's raises the same way, named as the main checkout's. Only a choice made
+    // for it is read ([`OtherProject::read`]): the user's global one is the session's already.
+    let main = &inputs.main;
+    let main_user = (main.user.as_ref())
+        .and_then(|c| c.tier)
+        .map(|(t, source)| {
+            let source = match source {
+                TierSource::UserProject => TierSource::MainProject,
+                other => other,
+            };
+            (source, Some(t))
+        });
+    let main_hints = main_user
+        .into_iter()
+        .chain(main.repo.iter().map(|h| (TierSource::MainPolicy, h.tier)))
+        .filter_map(|(source, t)| Some((source, t?)));
     let (mut tier, mut source) = (user, user_source);
-    let raises = hints.iter().map(|&(s, _, t)| (s, t)).chain(other_hints);
+    let raises = hints.iter().map(|&(s, _, t)| (s, t));
+    let raises = raises.chain(other_hints).chain(main_hints);
     for (hint_source, t) in raises {
         if t > tier {
             tier = t;
@@ -514,6 +563,8 @@ pub fn resolve_from(inputs: Inputs) -> Resolution {
         inputs.repo_env_read,
         (other.user.as_ref()).map(|c| c.env_read.unwrap_or(inputs.base_env_read)),
         other.repo_env_read,
+        (main.user.as_ref()).and_then(|c| c.env_read),
+        main.repo_env_read,
     ];
     for value in tighter.into_iter().flatten() {
         env_read = env_read.min(value);
@@ -988,6 +1039,120 @@ mod tests {
     }
 
     #[test]
+    fn the_main_checkouts_settings_are_a_named_floor() {
+        let mut i = inputs();
+        i.main.repo = vec![hint("tier", Some(Tier::Medium))];
+        let r = resolve_from(i);
+        assert_eq!((r.tier, r.source), (Tier::Medium, TierSource::MainPolicy));
+        let mut i = inputs();
+        i.main.user = Some(chosen(Tier::High, TierSource::UserProject, None));
+        let r = resolve_from(i);
+        assert_eq!((r.tier, r.source), (Tier::High, TierSource::MainProject));
+
+        // It never lowers the worktree's own.
+        let mut i = inputs();
+        i.user = chosen(Tier::High, TierSource::UserProject, None);
+        i.main.repo = vec![hint("tier", Some(Tier::Relaxed))];
+        i.main.user = Some(chosen(Tier::Off, TierSource::UserProject, None));
+        let r = resolve_from(i);
+        assert_eq!((r.tier, r.source), (Tier::High, TierSource::UserProject));
+        assert!(r.notes.is_empty(), "{:?}", r.notes);
+
+        // A policy's tier is a floor over the user's own Off; nothing else is.
+        let mut i = inputs();
+        i.user = chosen(Tier::Off, TierSource::UserGlobal, None);
+        i.main.repo = vec![hint("tier", Some(Tier::Medium))];
+        let r = resolve_from(i);
+        assert_eq!(r.tier, Tier::Medium);
+        assert!(
+            r.notes.iter().any(|n| n.contains("main checkout")),
+            "{:?}",
+            r.notes
+        );
+        let mut i = inputs();
+        i.user = chosen(Tier::Off, TierSource::UserGlobal, None);
+        i.main.repo = vec![hint("tier", Some(Tier::Off)), hint("tier", None)];
+        let r = resolve_from(i);
+        assert_eq!((r.tier, r.source), (Tier::Off, TierSource::UserGlobal));
+        assert!(r.notes.is_empty(), "{:?}", r.notes);
+    }
+
+    #[test]
+    fn the_main_checkouts_env_read_only_tightens() {
+        let project = TierSource::UserProject;
+        let mut i = inputs();
+        i.main.repo_env_read = Some(EnvRead::Deny);
+        assert_eq!(resolve_from(i).env_read, EnvRead::Deny);
+        let mut i = inputs();
+        i.main.user = Some(chosen(Tier::Relaxed, project, Some(EnvRead::Deny)));
+        assert_eq!(resolve_from(i).env_read, EnvRead::Deny);
+        let mut i = inputs();
+        i.user.env_read = Some(EnvRead::Deny);
+        i.main.user = Some(chosen(Tier::Relaxed, project, Some(EnvRead::Tier)));
+        i.main.repo_env_read = Some(EnvRead::Tier);
+        assert_eq!(resolve_from(i).env_read, EnvRead::Deny);
+        let mut i = inputs();
+        i.base_env_read = EnvRead::Deny;
+        i.user.env_read = Some(EnvRead::Tier);
+        i.main.user = Some(chosen(Tier::Relaxed, project, None));
+        assert_eq!(
+            resolve_from(i).env_read,
+            EnvRead::Tier,
+            "a main checkout without a choice of its own adds no base value"
+        );
+    }
+
+    /// A checkout laid out as `git worktree add` leaves it, in `base`: the main checkout `main`,
+    /// with `index` when it has files, and its linked worktree `wt`.
+    fn linked(base: &Path, index: bool) -> (PathBuf, PathBuf) {
+        let (main, wt) = (base.join("main"), base.join("wt"));
+        let admin = main.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        if index {
+            std::fs::write(main.join(".git/index"), "").unwrap();
+        }
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap();
+        (canon(&main), canon(&wt))
+    }
+
+    #[test]
+    fn a_linked_worktree_finds_its_main_checkout() {
+        let base = std::env::temp_dir().join(format!("tier_main_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (main, wt) = linked(&base.join("plain"), true);
+        assert_eq!(main_checkout(&wt), Some(main.clone()));
+        assert_eq!(main_checkout(&main), None, "the main checkout itself");
+        let (_, wt) = linked(&base.join("bare"), false);
+        assert_eq!(main_checkout(&wt), None, "a main repository without files");
+        // A `.git` file that names a git dir which does not name it back.
+        let stray = base.join("stray");
+        std::fs::create_dir_all(&stray).unwrap();
+        let admin = main.join(".git/worktrees/wt");
+        std::fs::write(stray.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        assert_eq!(main_checkout(&stray), None);
+        // A submodule.
+        let sub = main.join("sub");
+        std::fs::create_dir_all(main.join(".git/modules/sub")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            main.join(".git/modules/sub/config"),
+            "[core]\n\tworktree = ../../../sub\n",
+        )
+        .unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        assert_eq!(main_checkout(&sub), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn the_session_dir_fixes_the_root() {
         let base = std::env::temp_dir().join(format!("tier_session_{}", std::process::id()));
         let (a, sub, plain) = (base.join("a"), base.join("a/sub"), base.join("a/plain"));
@@ -1025,12 +1190,13 @@ mod tests {
         let (root, sub_root) = (project_root(&a), project_root(&sub));
         let none = |_: &str| None;
         let other = |p: &Path| OtherProject::read(&dir, &root, Some(p), Some(p));
-        let r = resolve(&root, &dir, &policy, &none, other(&sub_root));
+        let no = OtherProject::default;
+        let r = resolve(&root, &dir, &policy, &none, other(&sub_root), no());
         assert_eq!((r.tier, r.source), (Tier::High, TierSource::RepoPolicy));
-        let r = resolve(&root, &dir, &policy, &none, OtherProject::default());
+        let r = resolve(&root, &dir, &policy, &none, no(), no());
         assert_eq!(r.tier, Tier::Relaxed);
         let sub_policy = crate::policy::Policy::load(&sub_root);
-        let r = resolve(&sub_root, &dir, &sub_policy, &none, other(&root));
+        let r = resolve(&sub_root, &dir, &sub_policy, &none, other(&root), no());
         assert_eq!(r.tier, Tier::High);
         let _ = std::fs::remove_dir_all(&base);
     }

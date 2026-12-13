@@ -128,11 +128,39 @@ fn kept_up(cwd: &Path) -> Result<Option<(Tier, Vec<String>)>, String> {
     Ok((tier != Tier::Off).then_some((tier, wrong)))
 }
 
+/// Where the tier and the Solana switch come from, when that is the main checkout of the linked
+/// worktree the session's project is ([`crate::policy::tier::main_checkout`]).
+fn main_checkout_line(cwd: &Path) -> Option<String> {
+    use crate::policy::tier::{self, TierSource};
+    let main = tier::main_checkout(&tier::session_root(cwd))?;
+    let dir = crate::datadir::data_dir_with_cwd(Some(cwd)).ok()?;
+    let env = |k: &str| std::env::var(k).ok();
+    let off = crate::sandbox::SandboxState::Off;
+    let (_, r) = crate::policy::load_runtime(cwd, &dir, &env, off, false);
+    let main_tier = matches!(r.source, TierSource::MainProject | TierSource::MainPolicy);
+    let main_switch = r.solana == Some(crate::policy::solana::Source::MainCheckout);
+    let switch = match r.solana {
+        Some(source) => format!("on ({})", source.label()),
+        None => "off".to_string(),
+    };
+    (main_tier || main_switch).then(|| {
+        format!(
+            "worktree: a linked worktree of the main checkout {}, whose tier and Solana rules hold \
+             here as a floor: tier {} ({}), Solana rules {switch}\n\n",
+            main.display(),
+            r.tier.label(),
+            r.source.label(),
+        )
+    })
+}
+
 /// The doctor report text for `home` / `cwd`.
 pub fn report(home: Option<&Path>, cwd: &Path) -> String {
     let state = read_state(&settings_files(home, cwd));
     let enabled = matches!(state.enabled, Some((_, true)));
-    let mut out = String::from("safe-ai-skill doctor\n\nsecrets:\n");
+    let mut out = String::from("safe-ai-skill doctor\n\n");
+    out.extend(main_checkout_line(cwd));
+    out.push_str("secrets:\n");
     let kept_up = kept_up(cwd);
     let about: Vec<String> = match &kept_up {
         Ok(None) => Vec::new(),
