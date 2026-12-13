@@ -2,15 +2,19 @@
 //! ([`verdict`]):
 //!
 //! - **Scripts.** The file an interpreter runs ([`fetchexec::script_file`]: `python3 x.py`,
-//!   `node x.js`, `npx tsx x.ts`, `ts-node`, `bun x.ts`, `deno run x.ts`, `uv run x.py`), a shell
-//!   runs (`bash x.sh`, `sh -e x.sh`) or reads (`source x.sh`, `. x.sh`), or one run as a program
-//!   (`./x.sh`, by its `#!` line or extension: [`ran_script`]), on the line, in shell code it hands
-//!   a shell, in a shell script read so, or in a command `Anchor.toml` has an `anchor` command run. Its text gets the rules of
-//!   the same code given inline ([`inline_rules`]: `python3 -c`, `node -e`, a shell script's text
-//!   as typed): those of [`exfil::decide_bash`] (what it sends of the environment, the folders it
-//!   uploads, wallet keys sent to a service) and those on the secrets it can send ([`keys_sent`]:
-//!   a key file it names, and for a shell script what the secret gates say of it). Python and Node
-//!   get the mainnet rule below too.
+//!   `node x.js`, `npx tsx x.ts`, `ts-node`, `bun x.ts`, `deno run x.ts`, `uv run x.py`), or one run
+//!   as a program whose `#!` line or extension says Python or Node ([`ran_script`]), on the line,
+//!   in shell code it hands a shell, or in a command `Anchor.toml` has an `anchor` command run. Its
+//!   text gets the rules of the same code given inline ([`inline_rules`]: `python3 -c`, `node -e`):
+//!   those of [`exfil::decide_bash`] (what it sends of the environment, the folders it uploads,
+//!   wallet keys sent to a service) and the key files it names and can send ([`keys_sent`]), and
+//!   the mainnet rule below.
+//! - **Shell scripts.** One a shell runs (`bash x.sh`, `sh -e x.sh`) or reads (`source x.sh`,
+//!   `. x.sh`), run as a program (`./x.sh`, a `#!` shell file), or run by another one, is read from
+//!   Medium and in a headless run ([`reads`]), for findings only ([`shell_finding`]): a send of a
+//!   key file or secret, and a mainnet on-chain action. A finding asks at Medium and is denied at
+//!   High and headless; nothing else in the script has an opinion (#94). The scripts and
+//!   `Anchor.toml` commands it runs are read too.
 //! - **Tests.** The files a test runner in an `Anchor.toml` command runs (`scripts.test` for
 //!   `anchor test`, the entry `anchor run <name>` names, the hooks): the files and folders its
 //!   arguments name, or, given none, the code files under the folder's `tests/` and `test/` (and
@@ -38,10 +42,12 @@ use std::time::{Duration, Instant};
 use super::AnchorCommand;
 use crate::context::shell::{self, base_name, SimpleCommand, Word};
 use crate::context::{self, Network};
+use crate::gate::Scope;
 use crate::gate::Verdict;
 use crate::gates::envread::{self, calls};
-use crate::gates::{creddump, exfil, fetchexec, keyfiles, targets};
-use crate::policy::tier;
+use crate::gates::{creddump, exfil, fetchexec, keyfiles, secrets, targets};
+use crate::io::Decision;
+use crate::policy::tier::{self, Tier};
 use crate::policy::Policy;
 use crate::verify::gitobj;
 
@@ -77,15 +83,17 @@ const PACKAGE_FOLDERS: &[&str] = &["node_modules", "site-packages"];
 const SKIPPED_FOLDERS: &[&str] = &["node_modules", ".git", "target", ".anchor"];
 /// Most shell scripts in a row whose own scripts are read (`bash a.sh` runs `bash b.sh` …).
 const MAX_NESTED: usize = 8;
-/// Whether shell scripts are read (`bash x.sh`, `source x.sh`, `./x.sh`, a `#!` shell file, the
-/// scripts one runs). Not in 1.3.11 (#94): a script holds every branch it may take, and judging all
-/// of its text as one typed line gives ordinary tool scripts the verdicts of branches they do not
-/// run. Python and Node scripts are read.
-const READS_SHELL_SCRIPTS: bool = false;
+/// Whether a shell script's commands are judged by every Bash gate as typed, at every tier (handed
+/// back as [`ShellRun`]s). Not in 1.3.11 (#94): a script holds every branch it may take, and judging
+/// all of its text as one typed line gives ordinary tool scripts the verdicts of branches they do
+/// not run. Shell scripts are read for findings instead ([`shell_finding`]).
+const FULL_SHELL_PARITY: bool = false;
 
-/// Whether a script of `kind` is read ([`READS_SHELL_SCRIPTS`]).
-fn reads(kind: Kind) -> bool {
-    kind != Kind::Shell || READS_SHELL_SCRIPTS
+/// Whether a script of `kind` is read under `policy`: Python and Node ones always; shell scripts
+/// from Medium, and in a headless run ([`FULL_SHELL_PARITY`] reads them at every tier).
+fn reads(kind: Kind, policy: &Policy) -> bool {
+    let shell_read = policy.tier() >= Tier::Medium || policy.runtime.headless;
+    kind != Kind::Shell || FULL_SHELL_PARITY || shell_read
 }
 
 /// Most shell scripts whose text the Bash gates judge for one call; past it the rest are not judged.
@@ -184,14 +192,14 @@ pub(crate) fn verdict(
             };
             for dir in &dirs.current {
                 if let Some((what, word, kind)) = &script {
-                    if kind.is_some_and(|kind| !reads(kind)) {
+                    if kind.is_some_and(|kind| !reads(kind, policy)) {
                         continue;
                     }
                     let file = named(word, dir).and_then(|path| reader.read(&path));
                     let kind = file
                         .as_ref()
                         .and_then(|f| kind.or_else(|| kind_of(&word.text, f)))
-                        .filter(|kind| reads(*kind));
+                        .filter(|kind| reads(*kind, policy));
                     let file = file
                         .zip(kind)
                         .filter(|(f, k)| judged.insert((f.real.clone(), Some(*k))));
@@ -202,15 +210,17 @@ pub(crate) fn verdict(
                         found.push(judge_script(&file, what, kind, run, dir, policy));
                         continue;
                     }
-                    // A shell script's commands are judged as typed; the scripts it runs are read
-                    // as those of `bash -c` are, and so are the commands `Anchor.toml` has its
-                    // `anchor` commands run.
+                    // A shell script is judged for findings ([`shell_verdict`]), or with full
+                    // parity as typed; the scripts it runs are read as those of `bash -c` are, and
+                    // so are the commands `Anchor.toml` has its `anchor` commands run.
                     let by = run.map_or(String::new(), |run| format!("{}. ", run.source));
                     let source = format!(
                         "{by}`{}` (new or changed since the last commit), which `{what}` runs",
                         file.shown
                     );
-                    if shells.len() < MAX_SHELL_RUNS {
+                    if !FULL_SHELL_PARITY {
+                        found.push(shell_verdict(&file.text, dir, &source, policy));
+                    } else if shells.len() < MAX_SHELL_RUNS {
                         shells.push(ShellRun {
                             text: file.text.clone(),
                             dir: dir.to_path_buf(),
@@ -220,19 +230,22 @@ pub(crate) fn verdict(
                     if depth >= MAX_NESTED {
                         continue;
                     }
-                    if may_run_a_script(&file.text) {
-                        texts.push((
-                            file.text.clone(),
-                            dir.to_path_buf(),
-                            held.clone(),
-                            depth + 1,
-                        ));
+                    // Line by line: the parser is not given a whole script, which can hold more
+                    // than it reads within the hook's time.
+                    let lines = logical_lines(&file.text);
+                    for line in lines.iter().filter(|line| may_run_a_script(line)) {
+                        texts.push((line.clone(), dir.to_path_buf(), held.clone(), depth + 1));
                     }
-                    let anchored = policy
-                        .solana()
-                        .then(|| super::anchor_commands(&file.text, dir));
-                    for cmd in anchored.flatten().unwrap_or_default() {
-                        if shells.len() < MAX_SHELL_RUNS {
+                    let anchor_lines = lines.iter().filter(|line| has_word(line, &["anchor"]));
+                    let anchored = anchor_lines
+                        .filter(|_| policy.solana())
+                        .filter_map(|line| super::anchor_commands(line, dir))
+                        .flatten();
+                    for cmd in anchored {
+                        let by_anchor = format!("{source}. {}", cmd.source);
+                        if !FULL_SHELL_PARITY {
+                            found.push(shell_verdict(&cmd.text, &cmd.dir, &by_anchor, policy));
+                        } else if shells.len() < MAX_SHELL_RUNS {
                             shells.push(ShellRun {
                                 text: cmd.text.clone(),
                                 dir: cmd.dir.clone(),
@@ -576,6 +589,232 @@ fn is_keypair(path: &str) -> bool {
     parts.windows(2).any(|pair| pair == [".config", "solana"])
         || name == "id.json"
         || name.ends_with("keypair.json")
+}
+
+/// The verdict on shell code `text`, run in `dir` by what `source` says, when it holds a finding
+/// ([`shell_finding`]): an ask at Medium, a deny at High and in a headless run.
+fn shell_verdict(text: &str, dir: &Path, source: &str, policy: &Policy) -> Option<Verdict> {
+    let finding = shell_finding(text, dir, policy)?;
+    let reason = format!("{source}: {finding}");
+    Some(
+        match policy.tier() >= Tier::High || policy.runtime.headless {
+            true => Verdict::Deny(reason),
+            false => Verdict::Ask(reason),
+        },
+    )
+}
+
+/// What shell code `text` is found to do, judged as a line typed at Relaxed would be, when it is
+/// one of two things ([`mainnet_action`], [`sent_secret`]): a mainnet on-chain action, or a send of a
+/// key file, its contents or another secret. Every other rule of the Bash gates is no finding here.
+fn shell_finding(text: &str, dir: &Path, policy: &Policy) -> Option<String> {
+    let mut typed = policy.clone();
+    typed.runtime.tier = Tier::Relaxed;
+    typed.runtime.headless = false;
+    typed.runtime.strict = false;
+    mainnet_action(text, dir, &typed).or_else(|| sent_secret(text, dir, &typed))
+}
+
+/// The on-chain gate's reason when it asks about or refuses a transfer, a swap, a deploy or
+/// upgrade, an authority change or an irreversible action in `text`, as typed at Relaxed: on
+/// mainnet or a cluster that cannot be told; a test cluster's has no opinion there. With the
+/// Solana rules on.
+fn mainnet_action(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
+    if !typed.solana() {
+        return None;
+    }
+    // The lines with a Solana command, and those that set what they run with (a folder, a
+    // variable): the parser is not given a whole script.
+    let lines = logical_lines(text);
+    if !lines.iter().any(|line| has_word(line, ON_CHAIN)) {
+        return None;
+    }
+    let setting = |line: &String| {
+        let first = line.split_whitespace().next().unwrap_or_default();
+        matches!(first, "cd" | "pushd" | "popd" | "export")
+            || first.split_once('=').is_some_and(|(name, _)| is_name(name))
+    };
+    let kept: Vec<&str> = lines
+        .iter()
+        .filter(|line| has_word(line, ON_CHAIN) || setting(line))
+        .map(String::as_str)
+        .collect();
+    let text = kept.join("\n");
+    if text.len() > MAX_JUDGED_BYTES {
+        return None;
+    }
+    let ctx = crate::context::Context::build_gated(&text, dir, None, true);
+    let (decision, meta) = super::decide(&text, &ctx, typed);
+    let on_chain = matches!(
+        meta.scope,
+        Scope::Transfer | Scope::Swap | Scope::Deploy | Scope::Authority | Scope::Destructive
+    );
+    match decision {
+        Decision::Ask { reason } | Decision::Deny { reason } if on_chain => Some(reason),
+        _ => None,
+    }
+}
+
+/// The reason the send rules of typed commands, at Relaxed, give for shell code `text` that sends a
+/// key file, its contents or a secret. The statements with a network program in them (a pipeline
+/// and what it is given) are judged together, by the key-path check ([`creddump::decide`]: its
+/// denies, for a key file a request names, piped or uploaded, and env values sent away) and the
+/// exfil tripwire ([`exfil::decide_bash`]: secrets in a request, the environment, folders). The
+/// statements whose interpreter code may send: the exfil tripwire, and a key file the code names
+/// whose text it can send ([`sent_directly`], [`calls::sends_text_of`]); naming one is no finding.
+fn sent_secret(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
+    let reason = |verdict: Option<Verdict>| match verdict {
+        Some(Verdict::Ask(reason) | Verdict::Deny(reason)) => Some(reason),
+        _ => None,
+    };
+    let mut sending = Vec::new();
+    let mut coded = Vec::new();
+    for stages in creddump::split_statements(text) {
+        let statement = stages.join(" | ");
+        if statement.len() > MAX_JUDGED_BYTES {
+            continue;
+        }
+        let parsed = shell::parse(&statement);
+        let sinks = parsed.commands.iter().any(|cmd| {
+            let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+            let dynamic = cmd.words.iter().skip(1).any(|w| w.dynamic);
+            envread::is_network_sink(&words, dynamic)
+        }) || parsed
+            .output_files
+            .iter()
+            .any(|f| envread::is_socket_path(f))
+            || names_a_network_program(&statement);
+        let code = parsed
+            .commands
+            .iter()
+            .any(|cmd| shell::interpreter_at(&cmd.words).is_some())
+            || !parsed.stdin_code.is_empty();
+        if sinks {
+            sending.push(statement);
+        } else if code && may_send(&statement) {
+            coded.push((statement, parsed));
+        }
+    }
+    // The upload and POST checks, one statement at a time: a state-file check of the same gate on
+    // another statement must not hide them.
+    for statement in &sending {
+        if let Some(found) = secrets_send(statement, dir, typed) {
+            return Some(found);
+        }
+    }
+    if !sending.is_empty() {
+        let sending = sending.join("\n");
+        if sending.len() > MAX_JUDGED_BYTES {
+            return None;
+        }
+        let named = creddump::decide(&sending, dir, typed, Tier::Relaxed)
+            .filter(|v| matches!(v, Verdict::Deny(_)));
+        let found = reason(named)
+            .or_else(|| reason(exfil::decide_bash(&sending, dir, typed, Tier::Relaxed)));
+        if found.is_some() {
+            return found;
+        }
+    }
+    for (statement, parsed) in &coded {
+        if let Some(found) = reason(exfil::decide_bash(statement, dir, typed, Tier::Relaxed)) {
+            return Some(found);
+        }
+        let read = creddump::code_as_read(statement);
+        let paths = creddump::code_paths(parsed, dir).unwrap_or_default();
+        let sent = paths.iter().find(|path| {
+            creddump::code_path_deny(path, dir).is_some()
+                && (sent_directly(&read, path) || calls::sends_text_of(&read, path))
+        });
+        if let Some(path) = sent {
+            return Some(format!("its code sends the key file `{path}` it reads."));
+        }
+    }
+    None
+}
+
+/// The secrets gate's decision on `statement` when it is one of its send rules: a secret file
+/// uploaded, a POST that sends a secret or what the commands before it print, a secret file `scp`,
+/// `sftp` or `rsync` copies away. Its other rules (state files, reads) are no finding.
+fn secrets_send(statement: &str, dir: &Path, typed: &Policy) -> Option<String> {
+    let reason = match secrets::decide(statement, dir, typed) {
+        Decision::Deny { reason } | Decision::Ask { reason } => reason,
+        _ => return None,
+    };
+    let copied = reason
+        .strip_prefix("Reading secret file `")
+        .and_then(|rest| {
+            let (file, rest) = rest.split_once('`')?;
+            let away = ["`scp`", "`sftp`", "`rsync`"]
+                .iter()
+                .any(|p| rest.contains(p));
+            (away && !file.contains(' ')).then_some(())
+        });
+    let sends =
+        reason.starts_with("Uploading secret file") || reason.starts_with("Outbound POST to");
+    (sends || copied.is_some()).then_some(reason)
+}
+
+/// Programs whose commands the on-chain gate judges.
+const ON_CHAIN: &[&str] = &[
+    "solana",
+    "spl-token",
+    "anchor",
+    "solana-keygen",
+    "metaboss",
+    "sugar",
+];
+
+/// Most bytes of shell code one gate is given for a shell script's findings; past it, not judged.
+const MAX_JUDGED_BYTES: usize = 32 * 1024;
+
+/// The logical lines of shell code: a line ending in `\` goes on in the next, blank lines and
+/// comments left out, each at most [`MAX_JUDGED_BYTES`].
+fn logical_lines(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for raw in text.lines() {
+        match raw.strip_suffix('\\') {
+            Some(start) => line.push_str(start),
+            None => {
+                line.push_str(raw);
+                let done = std::mem::take(&mut line);
+                let trimmed = done.trim();
+                let kept = !trimmed.is_empty() && !trimmed.starts_with('#');
+                if kept && done.len() <= MAX_JUDGED_BYTES {
+                    lines.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    lines
+}
+
+/// Whether `text` has one of `words` as a word of its own.
+fn has_word(text: &str, words: &[&str]) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    text.split(|c: char| !part(c))
+        .any(|word| words.contains(&word))
+}
+
+/// Whether `text` names a shell variable.
+fn is_name(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether `text` has the name of a network program as a word: one in shell code the parser keeps
+/// whole (`bash -c "curl … $X"`) still sends.
+fn names_a_network_program(text: &str) -> bool {
+    const PROGRAMS: &[&str] = &[
+        "curl", "wget", "nc", "ncat", "netcat", "socat", "telnet", "scp", "sftp", "rsync", "ftp",
+        "lftp", "aria2c",
+    ];
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    text.split(|c: char| !part(c))
+        .any(|word| PROGRAMS.contains(&word))
 }
 
 /// `text` as one single-quoted shell word.
