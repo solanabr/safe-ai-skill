@@ -11,9 +11,9 @@
 //!   the mainnet rule below.
 //! - **Shell scripts.** One a shell runs (`bash x.sh`, `sh -e x.sh`) or reads (`source x.sh`,
 //!   `. x.sh`), run as a program (`./x.sh`, a `#!` shell file), or run by another one, is read from
-//!   Medium and in a headless run ([`reads`]), for findings only ([`shell_finding`]): a send of a
-//!   key file or secret, and a mainnet on-chain action. A finding asks at Medium and is denied at
-//!   High and headless; nothing else in the script has an opinion (#94). The scripts and
+//!   Medium, headless or not ([`reads`]), for findings only ([`shell_finding`]): a send of a key
+//!   file or secret, and a mainnet on-chain action. A finding asks at Medium and is denied at High
+//!   and in a headless run; nothing else in the script has an opinion (#94). The scripts and
 //!   `Anchor.toml` commands it runs are read too.
 //! - **Tests.** The files a test runner in an `Anchor.toml` command runs (`scripts.test` for
 //!   `anchor test`, the entry `anchor run <name>` names, the hooks): the files and folders its
@@ -90,10 +90,9 @@ const MAX_NESTED: usize = 8;
 const FULL_SHELL_PARITY: bool = false;
 
 /// Whether a script of `kind` is read under `policy`: Python and Node ones always; shell scripts
-/// from Medium, and in a headless run ([`FULL_SHELL_PARITY`] reads them at every tier).
+/// from Medium, headless or not ([`FULL_SHELL_PARITY`] reads them at every tier).
 fn reads(kind: Kind, policy: &Policy) -> bool {
-    let shell_read = policy.tier() >= Tier::Medium || policy.runtime.headless;
-    kind != Kind::Shell || FULL_SHELL_PARITY || shell_read
+    kind != Kind::Shell || FULL_SHELL_PARITY || policy.tier() >= Tier::Medium
 }
 
 /// Most shell scripts whose text the Bash gates judge for one call; past it the rest are not judged.
@@ -767,17 +766,32 @@ const ON_CHAIN: &[&str] = &[
 /// Most bytes of shell code one gate is given for a shell script's findings; past it, not judged.
 const MAX_JUDGED_BYTES: usize = 32 * 1024;
 
-/// The logical lines of shell code: a line ending in `\` goes on in the next, blank lines and
-/// comments left out, each at most [`MAX_JUDGED_BYTES`].
+/// The logical lines of shell code: a line ending in `\\` goes on in the next, blank lines,
+/// comments and the bodies of here-documents (text, not commands) left out, each at most
+/// [`MAX_JUDGED_BYTES`].
 fn logical_lines(text: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
+    // The ends of the here-documents still open, and whether each may be indented with tabs.
+    let mut bodies: Vec<(String, bool)> = Vec::new();
     for raw in text.lines() {
+        if let Some((end, tabs)) = bodies.first() {
+            let body = if *tabs {
+                raw.trim_start_matches('\t')
+            } else {
+                raw
+            };
+            if body == end {
+                bodies.remove(0);
+            }
+            continue;
+        }
         match raw.strip_suffix('\\') {
             Some(start) => line.push_str(start),
             None => {
                 line.push_str(raw);
                 let done = std::mem::take(&mut line);
+                bodies.extend(heredoc_ends(&done));
                 let trimmed = done.trim();
                 let kept = !trimmed.is_empty() && !trimmed.starts_with('#');
                 if kept && done.len() <= MAX_JUDGED_BYTES {
@@ -787,6 +801,34 @@ fn logical_lines(text: &str) -> Vec<String> {
         }
     }
     lines
+}
+
+/// The words that end the here-documents a line opens (`<<EOF`, `<<-'EOF'`, `<< "END"`), each with
+/// whether its lines may start with tabs (`<<-`). A here-string (`<<<`) opens none.
+fn heredoc_ends(line: &str) -> Vec<(String, bool)> {
+    let mut ends = Vec::new();
+    let mut rest = line;
+    while let Some(at) = rest.find("<<") {
+        let after = &rest[at + 2..];
+        if after.starts_with('<') {
+            rest = after.trim_start_matches('<');
+            continue;
+        }
+        let tabs = after.starts_with('-');
+        let word = after.trim_start_matches('-').trim_start();
+        let quote = word.chars().next().filter(|c| matches!(c, '\'' | '"'));
+        let word = word.trim_start_matches(['\'', '"']);
+        let end: String = word
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .collect();
+        let used = end.len() + usize::from(quote.is_some()) * 2;
+        if !end.is_empty() {
+            ends.push((end, tabs));
+        }
+        rest = word.get(used.min(word.len())..).unwrap_or_default();
+    }
+    ends
 }
 
 /// Whether `text` has one of `words` as a word of its own.

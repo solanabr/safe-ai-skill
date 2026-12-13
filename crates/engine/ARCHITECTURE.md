@@ -537,12 +537,12 @@ extension says Python or Node (`ranfiles::ran_script`); and the test files a tes
 the same code given with `-c` or `-e`, for code that signs or sends on mainnet, and for a credential path
 it names (`creddump::code_path_deny`; a Solana keypair only when the code can send it: a line naming it
 sends, or no signer is made of it and `envread::calls::sends_text_of` says its text can reach a request).
-Shell script files are read from Medium and in a headless run (`ranfiles::reads`) for findings only
+Shell script files are read from Medium, headless or not (`ranfiles::reads`), for findings only
 (`ranfiles::shell_finding`, #94): a send of a key file or secret by the send rules of typed commands
 (`creddump::decide` denies, `secrets::decide`'s upload and POST rules, `exfil::decide_bash`), and an on-chain
 action the on-chain gate refuses or asks about as typed at Relaxed (`bash::decide`, on the lines with a
 Solana command and those that set its folder or variables); a finding asks at Medium and is denied at High
-and headless. A long script is split into logical lines before any is parsed. Full parity, every gate as
+and headless. A long script is split into logical lines, here-document bodies left out, before any is parsed. Full parity, every gate as
 typed through `ranfiles::ShellRun` and `shellcmd::recovered_verdict`, stays behind
 `ranfiles::FULL_SHELL_PARITY`. A file is read once a line and judged
 once for each way it runs. Reading stops at 1024 files, 256 KiB a file and 1.5 seconds a line.
