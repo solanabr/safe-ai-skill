@@ -34,6 +34,35 @@ const MAX_GRANT_SECS: u64 = 30 * 86_400;
 /// them.
 pub const GRANTABLE_SCOPES: [Scope; 3] = [Scope::Transfer, Scope::Swap, Scope::Deploy];
 
+/// The highest compute-unit price, in micro-lamports per compute unit, a grant covers. A deploy,
+/// buffer or IDL write naming a higher one (`--with-compute-unit-price`, Anchor's
+/// `--priority-fee`), or one the gate cannot read, asks whatever grant exists; so does an MCP
+/// call naming one.
+///
+/// 1,000,000 (one lamport per unit) is 100 times the price Solana's deploy guide uses on a
+/// congested network (`--with-compute-unit-price 10000`, solana.com/docs/programs/deploying),
+/// 25 times Helius's Medium level (about 40,000, helius.dev/docs/priority-fee-api), and Helius's
+/// VeryHigh in its API example. A deploy pays the price on every transaction it sends: the CLI
+/// writes the program about 960 bytes per transaction and gives each write the 2,670 units it
+/// simulates (2,370 for the loader's write and 150 for each compute-budget instruction; agave
+/// `cli/tests/program.rs`). A typical 500 KB program takes about 521 writes, so at this price
+/// it pays 521 × 2,670 × 1,000,000 / 10^6 ≈ 1.4 million lamports (0.0014 SOL) in priority
+/// fees, and a 10 MiB one, the largest account the runtime allows (about 10,900 writes),
+/// about 0.03 SOL. The fee grows with the price: 1.4 SOL for the 500 KB program at 10^9,
+/// about 1,400 SOL at 10^12.
+pub const MAX_GRANTED_CU_PRICE: u64 = 1_000_000;
+
+/// The most fee and tip, in lamports, one MCP call may name and still be covered by a grant:
+/// 0.01 SOL. A call naming more (`jitoTipLamports`, `prioritizationFeeLamports`,
+/// `priorityFee`), a compute-unit price above [`MAX_GRANTED_CU_PRICE`], or a fee the gate cannot
+/// read, asks whatever grant exists.
+///
+/// It is the highest ceiling the wallet and trading servers surveyed set by default: Solana Agent
+/// Kit caps the priority fee of its Jupiter trades at `maxLamports: 10000000`
+/// (`plugin-token/src/jupiter/tools/trade.ts`), and Helius's MCP keeps 5,000,000 lamports back
+/// for the priority fee and tip of a SOL send (`helius-mcp` `dist/tools/transfers.js`).
+pub const MAX_GRANTED_FEE_LAMPORTS: u64 = 10_000_000;
+
 /// Why no grant can cover `scope`, when it is a hard guard. 1.3.0 accepted `authority` and
 /// `destructive` grants, which relaxed nothing; a `grants.json` or pending request from then
 /// can still name them.

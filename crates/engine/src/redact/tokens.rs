@@ -206,6 +206,11 @@ fn starts_word(bytes: &[u8], at: usize) -> bool {
 /// The end of the token that starts at `at`, when one of [`FORMATS`] does. One that spells a placeholder
 /// (`sk_test_your_key_here`) is none.
 fn token_at(text: &str, at: usize) -> Option<usize> {
+    format_at(text, at).map(|(_, end)| end)
+}
+
+/// The prefix and the end of the token that starts at `at` ([`token_at`]).
+fn format_at(text: &str, at: usize) -> Option<(&'static str, usize)> {
     let bytes = text.as_bytes();
     formats().find_map(|(prefix, chars, fewest, most)| {
         if !bytes[at..].starts_with(prefix.as_bytes()) {
@@ -221,7 +226,7 @@ fn token_at(text: &str, at: usize) -> Option<usize> {
             && !bytes.get(start + len).is_some_and(goes_on)
             && has_parts(prefix, body)
             && !spells_placeholder(body);
-        whole.then_some(start + len)
+        whole.then_some((prefix, start + len))
     })
 }
 
@@ -345,6 +350,24 @@ pub(super) fn any(text: &str) -> bool {
     any
 }
 
+/// The prefix of every token in `text` that has one of [`FORMATS`], in order. A bot token has none, and the key in
+/// the URL of a webhook or an RPC provider ([`URL_KEYS`]) is not looked for.
+pub(super) fn prefixes(text: &str) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    scan(text, &mut |start, end| {
+        let format = format_at(text, start).filter(|(_, at)| *at == end);
+        found.extend(format.map(|(prefix, _)| prefix));
+        true
+    });
+    found
+}
+
+/// Whether `prefix` is that of one of [`FORMATS`].
+#[cfg(test)]
+pub(super) fn is_prefix(prefix: &str) -> bool {
+    formats().any(|(known, ..)| known == prefix)
+}
+
 /// Whether `word` starts with a token known by its shape.
 pub(super) fn starts(word: &str) -> bool {
     !word.is_empty() && (token_at(word, 0).or_else(|| bot_token_at(word, 0))).is_some()
@@ -438,6 +461,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn each_token_is_told_by_its_prefix() {
+        let mut text = String::new();
+        let mut want = Vec::new();
+        for (prefix, chars, fewest, _) in formats() {
+            let token = format!("{prefix}{}", shaped(prefix, chars, fewest));
+            assert_eq!(prefixes(&token), [prefix], "{token}");
+            text.push_str(&format!("k=\"{token}\"\n"));
+            want.push(prefix);
+        }
+        assert_eq!(prefixes(&text), want);
+        let telegram = format!("{}:A{}", "7123456789", body(Word, 34));
+        let quiknode = format!("https://a.quiknode.pro/{}/", body(Hex, 40));
+        assert!(prefixes(&format!("{telegram} {quiknode}")).is_empty());
     }
 
     #[test]

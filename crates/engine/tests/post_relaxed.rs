@@ -172,12 +172,22 @@ fn code_and_data_in_a_word_are_read_in_time() {
         format!("echo '{rules}' > a.css"),
         format!("export PATH={paths} && node x.js {paths}"),
         format!("sed -i 's/use a::{{b,c,d}}/use a::{{b,c}}/' {files}"),
-        format!("cp src/{} dst/", "{a,b,c,d}".repeat(12)),
     ] {
         for tier in tiers().into_iter().filter(|tier| *tier < Tier::Medium) {
             let start: String = command.chars().take(60).collect();
             assert_eq!(w.bash(tier, &command), "", "{tier:?} {start}");
         }
+    }
+    // A brace list that makes more words than the reader expands asks, a deny at High: the words
+    // may hide a command.
+    let bomb = format!("cp src/{} dst/", "{a,b,c,d}".repeat(12));
+    for tier in tiers() {
+        let want = match tier {
+            Tier::Off => "",
+            Tier::High => "deny",
+            _ => "ask",
+        };
+        assert_eq!(w.bash(tier, &bomb), want, "{tier:?} brace list");
     }
 }
 

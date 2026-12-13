@@ -12,7 +12,10 @@
 //! 4. one-shot package runners (`npx`, `npm exec`, `pnpm dlx`, `pnpx`, `yarn dlx`, `bunx`,
 //!    `uvx`, `uv tool run`, `pipx run`) of a package from a repository or a URL; from Medium, of
 //!    one from another registry and of any package the project does not declare;
-//! 5. `cargo install --git` from anything but the official Solana, Anza and Anchor orgs;
+//! 5. `cargo install` of code that is not a release: a folder (`--path`), `--git` from anything
+//!    but the official Solana, Anza and Anchor orgs, or from one of them at a commit or a branch
+//!    (`--rev`, `--branch`); and `avm install` of a folder or a commit, which avm builds the same
+//!    way;
 //! 6. a script (Node's `node`, `ts-node`, `tsx`, `bun`, `deno`, directly or behind a runner, Python's
 //!    `python` and `python3`, `uv run` and `cargo run`) run while its arguments or a variable the line
 //!    gives it names mainnet, and a Node script also while `ANCHOR_PROVIDER_URL` or `Anchor.toml` does:
@@ -57,7 +60,7 @@ const MAX_ANCESTORS: usize = 6;
 /// concern. A command holding none is no opinion without parsing.
 const TRIGGERS: &[&str] = &[
     "curl", "wget", "npx", "npm", "pnp", "yarn", "bun", "uv", "pipx", "cargo", "iex", "invoke-",
-    "node", "tsx", "deno", "go", "python",
+    "node", "tsx", "deno", "go", "python", "avm",
 ];
 
 /// Hosts of the official installers a download-and-run is expected from: Anza's release CDN
@@ -150,9 +153,13 @@ const HIGH_NPM_ALLOW: &[&str] = &[
 /// Crates High lets `cargo install` fetch undeclared (the kit's `rust|shank-cli`).
 const HIGH_CRATE_ALLOW: &[&str] = &["shank-cli"];
 
-/// The one `cargo install --git` High allows: the kit's `rust|avm --git
-/// https://github.com/solana-foundation/anchor`, matched whole.
-const HIGH_CARGO_GIT_ALLOW: (&str, &str) = ("avm", "https://github.com/solana-foundation/anchor");
+/// The `cargo install --git` High allows, matched whole: the kit's `rust|avm --git
+/// https://github.com/solana-foundation/anchor`, and the same repository at the URL GitHub
+/// redirects that one to (`otter-sec/anchor`, [`CARGO_GIT_ORGS`]).
+const HIGH_CARGO_GIT_ALLOW: &[(&str, &str)] = &[
+    ("avm", "https://github.com/solana-foundation/anchor"),
+    ("avm", "https://github.com/otter-sec/anchor"),
+];
 
 /// `cargo install` options whose next word is their value (the kit's `rust_optarg`).
 const CARGO_VALUE_FLAGS: &[&str] = &[
@@ -234,11 +241,20 @@ const GATED_PROGRAMS: &[&str] = &[
     "cargo",
     "cargo-binstall",
     "go",
+    "avm",
 ];
 
 /// GitHub organizations `cargo install --git` may build from: Solana Labs, Anza, Anchor
-/// (`coral-xyz/anchor avm`) and the Solana Foundation.
-const CARGO_GIT_ORGS: &[&str] = &["solana-labs", "anza-xyz", "coral-xyz", "solana-foundation"];
+/// (`coral-xyz/anchor avm`), the Solana Foundation, and `otter-sec`, where Anchor lives now:
+/// GitHub redirects `github.com/coral-xyz/anchor` and `github.com/solana-foundation/anchor` to
+/// `github.com/otter-sec/anchor` (checked 2026-12-10), and avm builds from there.
+const CARGO_GIT_ORGS: &[&str] = &[
+    "solana-labs",
+    "anza-xyz",
+    "coral-xyz",
+    "solana-foundation",
+    "otter-sec",
+];
 
 /// Shells. Their stdin forms are the secrets gate's; here they only run fetched files or code.
 const SHELLS: &[&str] = &[
@@ -344,6 +360,13 @@ fn finding_verdict(
     }
 }
 
+/// The verdict of a script run against mainnet, with `reason`, for code the line does not show
+/// ([`crate::gates::bash::ran_files_verdict`]): an ask, a deny at High, `CONFIRM_MAINNET` when
+/// headless; `None` with the Solana rules off.
+pub(crate) fn mainnet_verdict(reason: String, policy: &Policy, tier: Tier) -> Option<Verdict> {
+    finding_verdict(Finding::Mainnet(reason), "", policy, tier)
+}
+
 /// The byte prefilter: whether `command`, lowercased with quotes and backslashes removed, holds
 /// a [`TRIGGERS`] word or ANSI-C quoting.
 fn may_concern(command: &str) -> bool {
@@ -388,6 +411,7 @@ fn scan(text: &str, cwd: &Path, tier: Tier, depth: usize, out: &mut Vec<Finding>
         for reason in [
             runner(words, &env, cwd, tier, user_mcp_config),
             cargo_install(words, cwd, tier),
+            avm_install(words),
             go_fetch(words, cwd, tier),
             uv_run_with(words, cwd, tier),
         ]
@@ -2170,11 +2194,13 @@ fn is_value_word(word: &str) -> bool {
 /// `cargo install`, `cargo binstall` and `cargo-binstall` (the kit's `rust_scan`,
 /// `fetch-exec-guard.awk:244-268`).
 ///
-/// A `--git` source asks at Relaxed and Medium unless it is an official org's repository
-/// ([`official_git`]); at High only [`HIGH_CARGO_GIT_ALLOW`] passes. A registry crate, and an
+/// Code that is not a release asks at Relaxed and Medium and is denied at High: a folder
+/// (`--path`), a `--git` source that is not an official org's repository ([`official_git`]; at
+/// High only [`HIGH_CARGO_GIT_ALLOW`] passes), and one that is, at a commit or a branch (`--rev`,
+/// `--branch`). Its default branch and `--tag` keep the org's verdict. A registry crate, and an
 /// `--index`/`--registry` source, are no opinion at Relaxed and Medium (the kit reports and
 /// passes) and denied at High unless the project declares the crate (Cargo.toml dependencies,
-/// Cargo.lock) or it is on [`HIGH_CRATE_ALLOW`]. `--path`, `--list` and a bare `--version` fetch
+/// Cargo.lock) or it is on [`HIGH_CRATE_ALLOW`]. `--list` and a bare `--version` install
 /// nothing.
 fn cargo_install(words: &[Word], cwd: &Path, tier: Tier) -> Option<String> {
     let program = base_name(&words.first()?.text);
@@ -2189,9 +2215,13 @@ fn cargo_install(words: &[Word], cwd: &Path, tier: Tier) -> Option<String> {
         _ => return None,
     };
     let rest: Vec<&Word> = rest.collect();
+    if rest.iter().any(|w| w.text == "--list") {
+        return None;
+    }
     let mut git: Option<&Word> = None;
     let mut git_text = String::new();
     let mut registry = false;
+    let mut moving: Option<(&str, String)> = None;
     let mut crates: Vec<&Word> = Vec::new();
     let mut i = 0;
     while let Some(word) = rest.get(i) {
@@ -2200,13 +2230,29 @@ fn cargo_install(words: &[Word], cwd: &Path, tier: Tier) -> Option<String> {
         if text == "--" {
             continue;
         }
-        if text == "--path" || text.starts_with("--path=") || text == "--list" {
-            return None;
-        }
         let (name, attached) = match text.split_once('=') {
             Some((n, v)) if n.starts_with("--") => (n, Some(v)),
             _ => (text, None),
         };
+        if name == "--path" {
+            let dir = attached.or_else(|| rest.get(i).map(|w| w.text.as_str()));
+            return Some(format!(
+                "`{runner} --path {}` builds and installs code from that folder, not a release \
+                 — check the source, or approve to proceed.",
+                dir.unwrap_or_default()
+            ));
+        }
+        if matches!(name, "--rev" | "--branch") {
+            let value = match attached {
+                Some(v) => v.to_string(),
+                None => {
+                    i += 1;
+                    rest.get(i - 1).map(|w| w.text.clone()).unwrap_or_default()
+                }
+            };
+            moving = Some((name, value));
+            continue;
+        }
         if matches!(name, "--git" | "--index" | "--registry") {
             let value = match attached {
                 Some(v) => Some((v.to_string(), *word)),
@@ -2248,18 +2294,23 @@ fn cargo_install(words: &[Word], cwd: &Path, tier: Tier) -> Option<String> {
                 && crates.len() == 1
                 && crates
                     .iter()
-                    .all(|c| (c.text.as_str(), url) == HIGH_CARGO_GIT_ALLOW && !c.dynamic)
+                    .all(|c| HIGH_CARGO_GIT_ALLOW.contains(&(c.text.as_str(), url)) && !c.dynamic)
         } else {
             !git_word.dynamic && official_git(url)
         };
-        if allowed {
-            return None;
+        if !allowed {
+            return Some(format!(
+                "`{runner} --git` builds and installs code from {url}, which is not a Solana \
+                 Labs, Anza, Anchor or Solana Foundation repository the firewall allows — check \
+                 the source, or approve to proceed."
+            ));
         }
-        return Some(format!(
-            "`{runner} --git` builds and installs code from {url}, which is not a Solana Labs, \
-             Anza, Anchor or Solana Foundation repository the firewall allows — check the \
-             source, or approve to proceed."
-        ));
+        return moving.map(|(flag, value)| {
+            format!(
+                "`{runner} --git {url} {flag} {value}` builds a commit or a branch of that \
+                 repository, not a release — check the source, or approve to proceed."
+            )
+        });
     }
     if !high {
         return None;
@@ -2280,6 +2331,80 @@ fn cargo_install(words: &[Word], cwd: &Path, tier: Tier) -> Option<String> {
          not declare — add it as a dependency, or drop to medium.",
         undeclared.text
     ))
+}
+
+/// `avm install` (or its alias `i`) of code no Anchor release names: a folder (`--path <dir>`,
+/// built with `cargo install --path <dir>/cli`) or a commit (a SHA, `<version>-<sha>`, or any
+/// other name GitHub resolves to one, a branch or a pull request's head among them, built with
+/// `cargo install --git … --rev`), and a target the line does not spell out. avm then makes what
+/// it built the `anchor` that later commands run (solana-foundation/anchor `avm/src/main.rs`
+/// `parse_install_target`, `avm/src/lib.rs` `install_version`). A release has no opinion:
+/// `latest`, `latest-pre-release` or a version, also with an `rc.`, `beta.` or `alpha.`
+/// pre-release, and also with `--from-source`, which builds that release's tag.
+fn avm_install(words: &[Word]) -> Option<String> {
+    if base_name(&words.first()?.text) != "avm" {
+        return None;
+    }
+    let mut rest = words.iter().skip(1);
+    if !matches!(rest.next()?.text.as_str(), "install" | "i") {
+        return None;
+    }
+    let mut target: Option<&Word> = None;
+    while let Some(word) = rest.next() {
+        let text = word.text.as_str();
+        let dir = match text.strip_prefix("--path=") {
+            Some(dir) => Some(dir),
+            None if text == "--path" => Some(rest.next().map_or("", |w| w.text.as_str())),
+            None => None,
+        };
+        if let Some(dir) = dir {
+            return Some(format!(
+                "`avm install --path {dir}` builds the Anchor CLI from that folder and makes it \
+                 the `anchor` later commands run, which is not a release the firewall allows — \
+                 check the source, or approve to proceed."
+            ));
+        }
+        if matches!(text, "-h" | "--help") {
+            return None;
+        }
+        if target.is_none() && (word.dynamic || !text.starts_with('-')) {
+            target = Some(word);
+        }
+    }
+    let target = target?;
+    if !target.dynamic && avm_release(&target.text) {
+        return None;
+    }
+    Some(format!(
+        "`avm install {}` builds the Anchor CLI from a commit, not a release, and makes it the \
+         `anchor` later commands run — check the source, or approve to proceed.",
+        target.text
+    ))
+}
+
+/// Whether avm reads `target` as a release rather than a commit: `latest`,
+/// `latest-pre-release`, or `MAJOR.MINOR.PATCH` with no pre-release or one that starts with
+/// `rc.`, `beta.` or `alpha.` (avm's `is_pre_release`), build metadata allowed.
+fn avm_release(target: &str) -> bool {
+    if matches!(target, "latest" | "latest-pre-release") {
+        return true;
+    }
+    let version = target.split_once('+').map_or(target, |(v, _)| v);
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let numbers: Vec<&str> = core.split('.').collect();
+    let numeric = numbers.len() == 3
+        && numbers
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    numeric
+        && pre.is_none_or(|pre| {
+            ["rc.", "beta.", "alpha."]
+                .iter()
+                .any(|tag| pre.starts_with(tag))
+        })
 }
 
 /// `Cargo.toml` dependency keys and `Cargo.lock` package names from the cwd upwards.
@@ -2578,6 +2703,18 @@ fn script_run(cmd: &SimpleCommand) -> Option<(String, &[Word], bool)> {
     Some((format!("{runner} {script}"), words.get(at..)?, node))
 }
 
+/// The script file `cmd` runs ([`script_run`]), for a reader of its text
+/// ([`crate::gates::bash::ran_files_verdict`]): what to call the run, the word that names the file, and
+/// whether Python runs it (Node does otherwise). `None` for `cargo run`, inline code, a module and a
+/// subcommand.
+pub(crate) fn script_file(cmd: &SimpleCommand) -> Option<(String, &Word, bool)> {
+    let (what, words, node) = script_run(cmd)?;
+    if cmd.program() == "cargo" {
+        return None;
+    }
+    Some((what, words.first()?, !node))
+}
+
 /// The name of a variable that the line gives `commands[index]` a mainnet RPC URL or cluster through
 /// ([`names_mainnet_cluster`]): one of the command's prefix assignments (an `env` one too), or one an
 /// `export` before it sets. A script may read any of them.
@@ -2597,14 +2734,15 @@ fn mainnet_variable(parsed: &shell::Parsed, index: usize) -> Option<String> {
         .find_map(mainnet)
 }
 
-/// Whether a variable's value names mainnet: the cluster's name, or an RPC URL that names it. Text that
-/// only mentions it (`mainnet-notes`, a key file's path) does not.
+/// Whether a variable's value names mainnet: the cluster's name, or an RPC URL that the context's URL
+/// classifier reads as mainnet. Text that only mentions it (`mainnet-notes`, a key file's path) does not.
 fn names_mainnet_cluster(value: &str) -> bool {
     let v = value.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
     let url = ["http://", "https://", "ws://", "wss://"]
         .iter()
         .any(|scheme| v.starts_with(scheme));
-    matches!(v.as_str(), "mainnet" | "mainnet-beta") || (url && v.contains("mainnet"))
+    matches!(v.as_str(), "mainnet" | "mainnet-beta")
+        || (url && context::classify_url(&v) == Network::Mainnet)
 }
 
 /// The cluster the line itself gives `commands[index]` through `ANCHOR_PROVIDER_URL`: in the
@@ -2660,10 +2798,9 @@ fn provider_url_values(text: &str) -> Vec<String> {
 }
 
 /// Whether an RPC URL or cluster moniker names mainnet, as the context's URL classifier reads
-/// it (a moniker, or `mainnet` anywhere in the URL).
+/// it (a moniker, `mainnet` anywhere in the URL, or a mainnet endpoint that does not say so).
 fn names_mainnet(value: &str) -> bool {
-    let v = value.trim().to_ascii_lowercase();
-    matches!(v.as_str(), "m" | "mainnet" | "mainnet-beta") || v.contains("mainnet")
+    context::classify_url(value) == Network::Mainnet
 }
 
 /// Whether a `bun`/`deno` argument names a script file rather than a subcommand.
@@ -3156,6 +3293,227 @@ mod tests {
         assert!(!ask("cargo install ripgrep"));
     }
 
+    /// `cargo install` of code that is not a release: a folder (`--path`), or an
+    /// allowlisted repository at a commit or a branch (`--rev`, `--branch`), asks and is denied
+    /// at High. `--tag`, `--version`, a crates.io crate and an allowlisted repository's default
+    /// branch keep their verdicts.
+    #[test]
+    fn cargo_install_of_what_is_not_a_release() {
+        let built = [
+            "cargo install --path .",
+            "cargo install --path ./cli --locked",
+            "cargo install --locked --path=crates/cli",
+            "cargo install --force --path \"$DIR\"",
+            "nice -n 5 cargo install --path .",
+            "cd cli && cargo install --path .",
+            "cargo +nightly install --path .",
+            "cargo install --git https://github.com/solana-foundation/anchor --rev \
+             e1afcbf71e0f2e10fae14525934a6a68479167b9 anchor-cli",
+            "cargo install --git https://github.com/coral-xyz/anchor --rev=e1afcbf avm --locked",
+            "cargo install --git https://github.com/solana-foundation/anchor --branch master avm",
+            "cargo install --branch=feature --git https://github.com/anza-xyz/agave solana-cli",
+            "cargo install --git https://github.com/solana-foundation/anchor avm --rev e1afcbf",
+        ];
+        for cmd in built {
+            for tier in [Tier::Relaxed, Tier::Medium] {
+                assert!(ask_at(cmd, tier), "{cmd} at {tier:?}");
+            }
+            assert!(matches!(high(cmd), Some(Verdict::Deny(_))), "{cmd}");
+        }
+        let kept = [
+            "cargo install --git https://github.com/solana-foundation/anchor --tag v0.31.1 anchor-cli",
+            "cargo install --git https://github.com/coral-xyz/anchor avm --locked --force",
+            "cargo install anchor-cli --version 0.31.1",
+            "cargo install --locked anchor-cli",
+            "cargo install --list",
+            "cargo build --release",
+        ];
+        for cmd in kept {
+            for tier in [Tier::Relaxed, Tier::Medium] {
+                let dir = std::env::temp_dir();
+                assert_eq!(
+                    decide(cmd, &dir, &Policy::default(), tier),
+                    None,
+                    "{cmd} at {tier:?}"
+                );
+            }
+        }
+        for cmd in [
+            "cargo install --git https://github.com/solana-foundation/anchor avm",
+            "cargo install --git https://github.com/solana-foundation/anchor avm --tag v1.1.2",
+            "cargo install --list",
+        ] {
+            assert_eq!(high(cmd), None, "{cmd}");
+        }
+        let reason = |cmd: &str| match decide(
+            cmd,
+            &std::env::temp_dir(),
+            &Policy::default(),
+            Tier::Relaxed,
+        ) {
+            Some(Verdict::Ask(r)) => r,
+            other => panic!("{other:?}"),
+        };
+        assert!(reason("cargo install --path ./cli").contains("./cli"));
+        let rev =
+            reason("cargo install --git https://github.com/coral-xyz/anchor --rev e1afcbf avm");
+        assert!(rev.contains("--rev e1afcbf"), "{rev}");
+    }
+
+    /// GitHub serves the Anchor repository as `otter-sec/anchor`, where its old URLs redirect: a
+    /// `--git` from there gets what the old URLs get.
+    #[test]
+    fn otter_sec_is_an_allowlisted_org() {
+        for url in [
+            "https://github.com/otter-sec/anchor",
+            "https://github.com/otter-sec/anchor.git",
+            "git@github.com:otter-sec/anchor.git",
+            "ssh://git@github.com/Otter-Sec/anchor",
+        ] {
+            assert!(official_git(url), "{url}");
+        }
+        for url in [
+            "https://github.com/otter-sec-evil/anchor",
+            "https://github.com/otter-sec@evil.io/anchor",
+            "https://gitlab.com/otter-sec/anchor",
+        ] {
+            assert!(!official_git(url), "{url}");
+        }
+        let kind = |cmd: &str, tier: Tier| match decide(
+            cmd,
+            &std::env::temp_dir(),
+            &Policy::default(),
+            tier,
+        ) {
+            None => "-",
+            Some(Verdict::Ask(_)) => "?",
+            Some(Verdict::Deny(_)) => "D",
+            Some(_) => "A",
+        };
+        for form in [
+            "cargo install --git {} avm --locked",
+            "cargo install --git {} --tag v0.31.1 anchor-cli",
+            "cargo install --git {} --rev e1afcbf anchor-cli",
+            "cargo install --git {} --branch master avm",
+        ] {
+            let at = |org: &str, tier| {
+                kind(
+                    &form.replace("{}", &format!("https://github.com/{org}/anchor")),
+                    tier,
+                )
+            };
+            for tier in [Tier::Relaxed, Tier::Medium] {
+                assert_eq!(
+                    at("otter-sec", tier),
+                    at("coral-xyz", tier),
+                    "{form} {tier:?}"
+                );
+                assert_eq!(
+                    at("otter-sec", tier),
+                    at("solana-foundation", tier),
+                    "{form}"
+                );
+            }
+            assert_eq!(
+                at("otter-sec", Tier::High),
+                at("solana-foundation", Tier::High),
+                "{form}"
+            );
+        }
+        // At High the version manager passes from both URLs of Anchor's repository, the old
+        // `coral-xyz` one aside, and never at a commit or a branch.
+        let avm = |org: &str| format!("cargo install --git https://github.com/{org}/anchor avm");
+        assert_eq!(kind(&avm("otter-sec"), Tier::High), "-");
+        assert_eq!(kind(&avm("solana-foundation"), Tier::High), "-");
+        assert_eq!(kind(&avm("coral-xyz"), Tier::High), "D");
+        assert_eq!(
+            kind(&format!("{} --rev e1afcbf", avm("otter-sec")), Tier::High),
+            "D"
+        );
+        assert_eq!(
+            kind(
+                "cargo install --git https://github.com/otter-sec/anchor avm",
+                Tier::Relaxed
+            ),
+            "-"
+        );
+    }
+
+    /// `avm install` from a folder or a commit builds that code as `anchor`, as `cargo install
+    /// --git` outside the allowlist does: ask, denied at High. A release (a version, with or
+    /// without `--from-source`) and the other verbs keep no opinion.
+    #[test]
+    fn avm_install_of_a_folder_or_a_commit() {
+        let built = [
+            "avm install --path ./anchor",
+            "avm install --path=../anchor --force",
+            "avm i --path /tmp/anchor",
+            "avm install --force --path ../anchor",
+            "~/.cargo/bin/avm install --path ./anchor",
+            "nice -n 5 ~/.avm/bin/avm install --path ./anchor",
+            "flock /tmp/l ~/.cargo/bin/avm install --path ./anchor",
+            "cd /tmp && avm install --path anchor",
+            "avm install 0.28.0-6cf200493a307c01487c7b492b4893e0d6f6cb23",
+            "avm install e1afcbf71e0f2e10fae14525934a6a68479167b9",
+            "avm install e1afcbf",
+            "avm install --force 1.0.0-e1afcbf",
+            "avm install master",
+            "avm install refs/pull/4000/head",
+            "avm install \"$REV\"",
+            "avm install $(cat rev.txt)",
+        ];
+        for cmd in built {
+            for tier in [Tier::Relaxed, Tier::Medium] {
+                assert!(ask_at(cmd, tier), "{cmd} at {tier:?}");
+            }
+            assert!(matches!(high(cmd), Some(Verdict::Deny(_))), "{cmd}");
+        }
+        let release = [
+            "avm install 1.1.2",
+            "avm install 0.30.1 --from-source",
+            "avm install --from-source 0.31.1",
+            "avm install 1.0.0-rc.3",
+            "avm install 1.0.0-beta.1 --force",
+            "avm install 1.0.0-alpha.2",
+            "avm install latest",
+            "avm install latest-pre-release",
+            "avm install 0.32.1 --verify",
+            "avm i 1.1.2",
+            "avm install",
+            "avm install --help",
+            "avm install -h",
+            "avm use 1.1.2",
+            "avm list",
+            "avm ls",
+            "avm update",
+            "avm self-update",
+            "avm --version",
+            "echo avm install --path ./anchor",
+            "git commit -m 'avm install --path ./anchor'",
+            "cargo install --git https://github.com/solana-foundation/anchor avm --locked",
+        ];
+        for cmd in release {
+            for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+                let dir = std::env::temp_dir();
+                assert_eq!(
+                    decide(cmd, &dir, &Policy::default(), tier),
+                    None,
+                    "{cmd} at {tier:?}"
+                );
+            }
+        }
+        let reason = match decide(
+            "avm install --path ./anchor",
+            &std::env::temp_dir(),
+            &Policy::default(),
+            Tier::Relaxed,
+        ) {
+            Some(Verdict::Ask(r)) => r,
+            other => panic!("{other:?}"),
+        };
+        assert!(reason.contains("./anchor"), "{reason}");
+    }
+
     #[test]
     fn mainnet_scripts() {
         assert!(ask("node scripts/send.js --cluster mainnet-beta"));
@@ -3505,6 +3863,7 @@ mod tests {
             "cargo install avm",
             "cargo install --git https://github.com/coral-xyz/anchor avm",
             "npx -y @solana/some-tool",
+            "cargo install --path .",
         ];
         for cmd in denied {
             assert!(matches!(high(cmd), Some(Verdict::Deny(_))), "{cmd}");
@@ -3512,9 +3871,9 @@ mod tests {
         let passed = [
             "cargo install shank-cli",
             "cargo install --git https://github.com/solana-foundation/anchor avm",
+            "cargo install --git https://github.com/otter-sec/anchor avm",
             "npx create-solana-dapp@latest my-app",
             "npx -y codama run js",
-            "cargo install --path .",
             "cargo install --list",
             "go install ./cmd/x",
             "go run .",

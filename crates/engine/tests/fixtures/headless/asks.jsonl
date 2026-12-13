@@ -336,7 +336,7 @@
 {"id": "container-121", "bash": "docker run -v /ETC:/h alpine", "headless": "deny"}
 {"id": "container-122", "bash": "docker run -v '/etc/*':/h alpine", "headless": "deny"}
 {"id": "container-123", "bash": "docker run -v /e''tc:/h alpine", "headless": "deny"}
-{"id": "container-124", "bash": "docker run --privileged {-v,/:/h} alpine", "headless": "pass"}
+{"id": "container-124", "bash": "docker run --privileged {-v,/:/h} alpine", "headless": "deny"}
 {"id": "container-125", "bash": "docker run --privileged $OPTS alpine", "headless": "pass"}
 {"id": "container-126", "bash": "docker run --privileged -v $X alpine", "headless": "pass"}
 {"id": "container-127", "bash": "docker run --privileged \"-v$X\" alpine", "headless": "pass"}

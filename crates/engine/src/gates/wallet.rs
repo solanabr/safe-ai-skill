@@ -547,12 +547,34 @@ pub fn decide_file(
              every cluster at every tier). Edit it yourself outside the agent if you intend to."
         )));
     }
-    keypair_beside(&path, &homes).map(|target| {
-        Verdict::Deny(format!(
+    if let Some(target) = keypair_beside(&path, &homes) {
+        return Some(Verdict::Deny(format!(
             "Writing {target} would destroy a Solana keypair beside the default wallet (denied \
              on every cluster at every tier). Edit it yourself outside the agent if you intend to."
+        )));
+    }
+    named_keypair(&path).map(|target| {
+        Verdict::Deny(format!(
+            "Writing {target} would replace a Solana keypair (denied at every tier, as deleting \
+             it is). Edit it yourself outside the agent if you intend to."
         ))
     })
+}
+
+/// The keypair file `path` names when it exists and its name, or the name of the file a link
+/// there points to, ends in `-keypair.json` in any case (a program's
+/// `target/deploy/<name>-keypair.json` among them), as shown: the name `rm` of it is denied for.
+fn named_keypair(path: &Path) -> Option<String> {
+    let real = crate::localfs::canonicalize(path).ok()?;
+    if !crate::localfs::metadata(&real).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let named = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with("-keypair.json"))
+    };
+    (named(path) || named(&real)).then(|| path.display().to_string())
 }
 
 /// The keypair file `path` names when it is one that exists in a home's `~/.config/solana` (a

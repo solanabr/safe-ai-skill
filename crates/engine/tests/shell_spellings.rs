@@ -133,6 +133,112 @@ fn zsh_forms_that_run_code_the_gate_cannot_read_ask() {
 }
 
 #[test]
+fn zsh_short_loops_and_conditions_run_their_body() {
+    // zsh runs the command after `for ((…))` and after a `[[ … ]]` test as the body.
+    same_as_plain(
+        "short-forms",
+        &[
+            "for ((i=0;i<1;i++)) CMD",
+            "for ((i=0; i<1; i++)) CMD",
+            "for ((i=0;i<1;i++)) do CMD; done",
+            "for ((i=0;i<1;i++)) (CMD)",
+            "if [[ -n a ]] CMD",
+            "if [[ -n a ]] (CMD)",
+            "if [[ a < b ]] CMD",
+            "if [[ -n a || -z b ]] CMD",
+            "if ! [[ -z a ]] CMD",
+            "if [[ -n a ]] && [[ -n b ]] CMD",
+            "if [[ -n a ]] then CMD; fi",
+            "if true; then if [[ -n a ]] CMD; fi",
+            "while [[ -n a ]] do CMD; break; done",
+            "until [[ -n a ]] CMD",
+            "f() { if [[ -n a ]] CMD; }; f",
+        ],
+    );
+    expect(
+        "short-forms-quiet",
+        "",
+        &[
+            "for ((i=0;i<3;i++)); do echo $i; done",
+            "for ((i=0;i<3;i++)) echo $i",
+            "if [[ -f Cargo.toml ]] cargo --version",
+            "[[ -n a ]] && npm test",
+            "if [[ $x == y ]]; then npm test; fi",
+            "[[ $x =~ ^(a|b)$ ]] && echo y",
+        ],
+    );
+}
+
+#[test]
+fn a_process_substitution_in_an_unquoted_expansion_runs() {
+    // bash runs `<(…)` and `>(…)` in the words of an unquoted `${…}`, zsh `=(…)`.
+    same_as_plain(
+        "braced-procsub",
+        &[
+            "cat ${x:-<(CMD)}",
+            "cat ${x-<(CMD)}",
+            "x=1; cat ${x:+<(CMD)}",
+            "cat ${x:=<(CMD)}",
+            "x=abc; echo ${x#<(CMD)}",
+            "echo ${x:->(CMD)}",
+            "echo ${x:-${y:-<(CMD)}}",
+            "cat ${x:-=(CMD)}",
+            "y=${x:-<(CMD)}",
+        ],
+    );
+    expect(
+        "braced-procsub-quiet",
+        "",
+        &[
+            "echo \"${x:-<(npm test)}\"",
+            "echo ${x:-'<(npm test)'}",
+            "echo ${x:=(a b)}",
+            "diff <(npm test) ${x:-<(npm test)}",
+        ],
+    );
+}
+
+#[test]
+fn a_value_whose_subscript_runs_a_command_counts_as_running_it() {
+    // bash expands the subscripts in a value that its arithmetic reads (`$((x))`, `let x`,
+    // `[[ x -eq 0 ]]`, `${a[x]}`), so `x='a[$(cmd)]'` runs `cmd` there.
+    same_as_plain(
+        "arith-subscript",
+        &[
+            "x='a[$(CMD)]'; echo $((x))",
+            "x='a[$(CMD)]'; (( x ))",
+            "x='a[$(CMD)]'; echo $[x]",
+            "x='a[$(CMD)]'; let x",
+            "x='a[`CMD`]'; echo $((x+1))",
+            "x='a[$(CMD)]'; y=x; echo $((y))",
+            "x='a[$(CMD)]'; [[ x -eq 0 ]]",
+            "x='b[$(CMD)]'; a=(1 2); echo ${a[x]}",
+            "x='a[\"$(CMD)\"]'; echo $((x))",
+            "x='a[b[$(CMD)]]'; echo $((x))",
+            "x=\"a[\\$(CMD)]\"; echo $((x))",
+            "x+='a[$(CMD)]'; echo $((x))",
+            "export x='a[$(CMD)]'; echo $((x))",
+            "declare x='a[$(CMD)]'; echo $((x))",
+            "x=('a[$(CMD)]'); echo $((x[0]))",
+            "for x in 'a[$(CMD)]'; do echo $((x)); done",
+            "read x <<< 'a[$(CMD)]'; echo $((x))",
+            "printf -v x '%s' 'a[$(CMD)]'; echo $((x))",
+        ],
+    );
+    expect(
+        "arith-subscript-quiet",
+        "",
+        &[
+            "x='a[1]'; echo $((x))",
+            "n=$(wc -l < f); echo $((n+1))",
+            "tag=\"build[$(git rev-parse --short HEAD)]\"; echo \"$tag\"",
+            "i=0; a=(1 2); echo ${a[i]}",
+            "x='[1,2,3]'; echo \"$x\"",
+        ],
+    );
+}
+
+#[test]
 fn a_brace_list_in_the_programs_place_is_the_command_it_makes() {
     // Each `{a,b,…}` here stands for `CMD`, split at its blanks.
     let w = world("brace-program");
@@ -154,7 +260,7 @@ fn a_brace_list_in_the_programs_place_is_the_command_it_makes() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
-    // Brace lists among the arguments, a group and a named descriptor are what they were.
+    // Brace lists that make harmless arguments, a group and a named descriptor have no opinion.
     expect(
         "brace-quiet",
         "",
@@ -168,6 +274,55 @@ fn a_brace_list_in_the_programs_place_is_the_command_it_makes() {
             "'{gh,repo,delete,o/r,--yes}'",
         ],
     );
+}
+
+#[test]
+fn brace_lists_among_the_arguments_are_the_words_they_make() {
+    // bash and zsh expand each brace list among a command's words before it runs.
+    expect(
+        "brace-args",
+        "deny",
+        &[
+            "gh {repo,delete} o/r --yes",
+            "gh repo {delete,} o/r --yes",
+            "gh {repo,{delete,}} o/r --yes",
+            "gh repo delete {o/r,--yes}",
+            "nice gh {repo,delete} o/r --yes",
+            "solana {transfer,TO} 5 -um",
+            "solana transfer TO 5 {-um,}",
+            "spl-token {burn,TO} 1 -um",
+            "cat {~/.ssh/id_rsa,x}",
+            "cat ~/.ssh/{id_rsa,config}",
+        ],
+    );
+    expect(
+        "brace-args-quiet",
+        "",
+        &[
+            "mkdir -p p/{a,b,c}/{d,e,f,g}/{h,i,j,k,l,m}",
+            "touch file{1..3}.txt",
+            "echo {1..200}",
+            "git log --format='{a,b}'",
+            "echo \"{gh,repo,delete}\" o/r",
+        ],
+    );
+    // A list the parser does not expand asks, and is denied at High.
+    let w = world("brace-bomb");
+    let mut wrong = Vec::new();
+    for line in [
+        format!("echo {}", "{a,b}".repeat(9)),
+        format!("gh {{repo,delete}}{} o/r --yes", "{,}".repeat(9)),
+        format!("echo {}", "{a,b}".repeat(2000)),
+    ] {
+        for (tier, want) in [(Tier::Relaxed, "ask"), (Tier::High, "deny")] {
+            let got = w.verdict(tier, &line);
+            if got != want {
+                let shown: String = line.chars().take(60).collect();
+                wrong.push(format!("{tier:?}: want {want:?}, got {got:?}: {shown}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 #[test]
@@ -243,6 +398,37 @@ fn an_alias_the_line_defines_is_the_command_it_stands_for() {
             "alias k='k --version'\nk",
             "alias",
             "alias ll",
+        ],
+    );
+}
+
+#[test]
+fn zsh_global_aliases_and_aliases_ending_in_a_blank_are_read() {
+    // A zsh global alias stands for its text wherever it is a word; an alias whose text ends in a
+    // blank makes the next word an alias too.
+    same_as_plain(
+        "alias-forms",
+        &[
+            "alias -g X='; CMD'\necho hi X",
+            "alias -g X='; CMD'; echo hi X",
+            "alias -g X='CMD'\nX",
+            "alias -g -- X='; CMD'\necho X",
+            "alias -g X='| sh'\necho 'CMD' X",
+            "alias -g X=Y; alias -g Y='; CMD'\necho X",
+            "alias e='echo ' k='; CMD'\ne k",
+            "alias a='echo ' b='echo ' c='; CMD'\na b c",
+            "alias s='nice ' k='CMD'\ns k",
+        ],
+    );
+    expect(
+        "alias-forms-quiet",
+        "",
+        &[
+            "alias -g L='| head'\nls L",
+            "alias -g X='; gh repo delete o/r --yes'\necho 'X' \"X\" \\X",
+            "alias e='echo' k='; gh repo delete o/r --yes'\ne k",
+            "alias -g G='gh repo delete o/r --yes'\necho G",
+            "alias k='k; npm test'\nk",
         ],
     );
 }
