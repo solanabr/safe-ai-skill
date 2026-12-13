@@ -402,12 +402,15 @@ fn keys_sent(
     };
     let signs = signs_with_it(text);
     let sends = may_send(text);
+    // The paths as the scan reads them: `os.homedir() + "/x"` is `"~/x"` there.
+    let read = creddump::code_as_read(text);
     paths
         .iter()
         .filter(|path| {
             !is_keypair(path)
                 || (sends
-                    && (sent_directly(text, path) || (!signs && calls::sends_text_of(text, path))))
+                    && (sent_directly(&read, path)
+                        || (!signs && calls::sends_text_of(&read, path))))
         })
         .find_map(|path| creddump::code_path_deny(path, dir))
         .map(Verdict::Deny)

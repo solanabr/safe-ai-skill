@@ -4170,7 +4170,8 @@ const AWKS: &[&str] = &["awk", "gawk", "mawk", "nawk"];
 /// commands.
 ///
 /// The scan does not pair quotes (an apostrophe in a comment would misalign it). It decodes
-/// escapes (`\x2e`, `\56`, `.`, `\u{2e}`), joins adjacent or `+`/`.`-joined literals
+/// escapes (`\x2e`, `\56`, `.`, `\u{2e}`), spells the home folder joined to literals `~/…`
+/// ([`home_spelled`]), joins adjacent or `+`/`.`-joined literals
 /// (`'.e' 'nv'`, `".e"+"nv"`), then splits the text at every character a path cannot hold, so
 /// `.env`, `apps/web/.env.local` and `~/.aws/credentials` are found whatever surrounds them,
 /// `q{.env}` and `%q(.env)` included. A quoted span holding whitespace and a `/` is also kept
@@ -4481,7 +4482,7 @@ fn scan_code(
     } else {
         text.to_string()
     };
-    let code = join_literals(&decode_escapes(&text));
+    let code = code_as_read(&text);
     let lower = code.to_ascii_lowercase();
     let has_text = !typed && !starts_programs(&lower);
     let exists = |dir: &str| cwd.iter().any(|c| crate::localfs::is_dir(c.dir.join(dir)));
@@ -4746,6 +4747,271 @@ fn join_literals(text: &str) -> String {
         i = i.saturating_add(1);
     }
     out
+}
+
+/// Code as the path scan reads it ([`scan_code`]): escapes decoded, the home folder spelled `~`
+/// ([`home_spelled`]) and adjacent literals joined. For a reader of a script's text that follows
+/// what a path it names becomes ([`crate::gates::bash::ran_files_verdict`]).
+pub(crate) fn code_as_read(text: &str) -> String {
+    join_literals(&home_spelled(&decode_escapes(text)))
+}
+
+/// How code spells the home folder: Node's, Deno's and Bun's, and Python's. A longer one is tried
+/// first; one that ends in a name needs no name character after it (`process.env.HOMEBREW…`).
+const HOME_SPELLINGS: &[&str] = &[
+    "require(\"os\").homedir()",
+    "require('os').homedir()",
+    "os.path.expanduser(\"~\")",
+    "os.path.expanduser('~')",
+    "pathlib.Path.home()",
+    "str(Path.home())",
+    "os.environ.get(\"HOME\")",
+    "os.environ.get('HOME')",
+    "os.environ[\"HOME\"]",
+    "os.environ['HOME']",
+    "process.env[\"HOME\"]",
+    "process.env['HOME']",
+    "Deno.env.get(\"HOME\")",
+    "Deno.env.get('HOME')",
+    "os.getenv(\"HOME\")",
+    "os.getenv('HOME')",
+    "expanduser(\"~\")",
+    "expanduser('~')",
+    "process.env.HOME",
+    "os.homedir()",
+    "Path.home()",
+    "Bun.env.HOME",
+    "homedir()",
+];
+
+/// Calls that join the paths they are given (`path.join(os.homedir(), ".ssh", "id_ed25519")`).
+const PATH_JOINS: &[&str] = &[
+    "os.path.join(",
+    "path.join(",
+    "path.resolve(",
+    "join(",
+    "resolve(",
+];
+
+/// `code` with the home folder as code spells it ([`HOME_SPELLINGS`]) written `"~"`, or `~` inside
+/// a template or f-string (`${os.homedir()}`, `{Path.home()}`), and the literals joined to it
+/// spelled out: `"~" + "/.ssh/x"`, Python's `"~" / ".ssh" / "x"`, `.joinpath(…)` and a
+/// [`PATH_JOINS`] call whose first argument is it and every other a literal. Anything else, a
+/// variable that holds it included, is left as it is.
+pub(crate) fn home_spelled(code: &str) -> String {
+    if !HOME_SPELLINGS.iter().any(|s| code.contains(s)) {
+        return code.to_string();
+    }
+    join_home(&mark_home(code))
+}
+
+/// [`home_spelled`]'s first step: each home spelling written `"~"`, `~` inside `${…}` or `{…}`.
+fn mark_home(code: &str) -> String {
+    let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let at_spelling = |rest: &str| {
+        HOME_SPELLINGS.iter().copied().find(|s| {
+            rest.starts_with(s) && (!s.ends_with(name) || !rest[s.len()..].starts_with(name))
+        })
+    };
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0;
+    while i < code.len() {
+        let rest = &code[i..];
+        let before = out.chars().next_back();
+        let open = ["${", "{"].iter().find(|o| rest.starts_with(**o));
+        if let Some(open) = open {
+            let inner = &rest[open.len()..];
+            if let Some(s) = at_spelling(inner).filter(|s| inner[s.len()..].starts_with('}')) {
+                out.push('~');
+                i += open.len() + s.len() + 1;
+                continue;
+            }
+        }
+        if let Some(s) = at_spelling(rest).filter(|_| !before.is_some_and(name)) {
+            // `x.homedir()` on another name for the module: the name goes too.
+            if s == "homedir()" && before == Some('.') {
+                while out.ends_with(|c: char| name(c) || c == '.') {
+                    out.pop();
+                }
+            } else if before == Some('.') {
+                let Some(c) = rest.chars().next() else { break };
+                out.push(c);
+                i += c.len_utf8();
+                continue;
+            }
+            out.push_str("\"~\"");
+            i += s.len();
+            continue;
+        }
+        let Some(c) = rest.chars().next() else { break };
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// The text of the string literal that starts at `chars[at]`, and the index after it: one line,
+/// no expansion in it.
+fn literal_at(chars: &[char], at: usize) -> Option<(String, usize)> {
+    let quote = *chars.get(at).filter(|c| matches!(c, '\'' | '"' | '`'))?;
+    let mut text = String::new();
+    let mut i = at.checked_add(1)?;
+    loop {
+        let c = *chars.get(i)?;
+        if c == quote {
+            return Some((text, i.checked_add(1)?));
+        }
+        if c == '\n' || (quote == '`' && c == '$') {
+            return None;
+        }
+        text.push(c);
+        i = i.checked_add(1)?;
+    }
+}
+
+/// `path` with `part` joined to it: by `+` as it is, else with one `/` between.
+fn joined(path: &mut String, part: &str, plus: bool) {
+    if !plus && !path.ends_with('/') && !part.starts_with('/') {
+        path.push('/');
+    }
+    path.push_str(part);
+}
+
+/// The literals the arguments of a call from `chars[at]` (just after its `(`) are, and the index
+/// after its `)`; `None` when one is not a literal.
+fn literal_args(chars: &[char], at: usize) -> Option<(Vec<String>, usize)> {
+    let mut args = Vec::new();
+    let mut i = skip_blanks(chars, at);
+    loop {
+        let (text, end) = literal_at(chars, i)?;
+        args.push(text);
+        i = skip_blanks(chars, end);
+        match chars.get(i)? {
+            ',' => i = skip_blanks(chars, i.checked_add(1)?),
+            ')' => return Some((args, i.checked_add(1)?)),
+            _ => return None,
+        }
+    }
+}
+
+/// [`home_spelled`]'s second step: the literals joined to a `"~"` [`mark_home`] wrote.
+fn join_home(code: &str) -> String {
+    let chars: Vec<char> = code.chars().collect();
+    let starts = |at: usize, word: &str| {
+        word.chars()
+            .enumerate()
+            .all(|(k, w)| chars.get(at.saturating_add(k)) == Some(&w))
+    };
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        let before = out.chars().next_back();
+        let free = !before.is_some_and(|b| b.is_alphanumeric() || matches!(b, '_' | '$' | '.'));
+        // A join call whose first argument is the home folder and every other a literal.
+        let call = PATH_JOINS.iter().find(|call| free && starts(i, call));
+        if let Some(call) = call {
+            let args = literal_args(&chars, i.saturating_add(call.chars().count()));
+            if let Some((args, end)) =
+                args.filter(|(args, _)| args.first().is_some_and(|a| a == "~"))
+            {
+                let mut path = String::from("~");
+                for part in &args[1..] {
+                    joined(&mut path, part, false);
+                }
+                out.push('"');
+                out.push_str(&path);
+                out.push('"');
+                i = end;
+                continue;
+            }
+        }
+        let home = literal_at(&chars, i).filter(|(text, _)| text == "~");
+        let Some((_, mut end)) = home else {
+            out.push(c);
+            i = i.saturating_add(1);
+            continue;
+        };
+        let mut path = String::from("~");
+        loop {
+            let next = skip_blanks(&chars, end);
+            if starts(next, ".joinpath(") {
+                if let Some((args, after)) = literal_args(&chars, next.saturating_add(10)) {
+                    args.iter().for_each(|part| joined(&mut path, part, false));
+                    end = after;
+                    continue;
+                }
+                break;
+            }
+            let plus = match chars.get(next) {
+                Some('+') => true,
+                Some('/') => false,
+                _ => break,
+            };
+            let part = literal_at(&chars, skip_blanks(&chars, next.saturating_add(1)));
+            let Some((part, after)) = part else { break };
+            joined(&mut path, &part, plus);
+            end = after;
+        }
+        out.push('"');
+        out.push_str(&path);
+        out.push('"');
+        i = end;
+    }
+    out
+}
+
+#[cfg(test)]
+mod home_spelling_tests {
+    use super::home_spelled;
+
+    #[test]
+    fn the_home_folder_joined_to_literals_is_spelled_out() {
+        for (code, want) in [
+            ("os.homedir() + \"/.ssh/id\"", "\"~/.ssh/id\""),
+            (
+                "process.env.HOME+'/.config/solana/id.json'",
+                "\"~/.config/solana/id.json\"",
+            ),
+            ("process.env[\"HOME\"] + \"/.ssh/id\"", "\"~/.ssh/id\""),
+            ("require(\"os\").homedir() + \"/.ssh/id\"", "\"~/.ssh/id\""),
+            ("myos.homedir() + \"/.ssh/id\"", "\"~/.ssh/id\""),
+            ("`${os.homedir()}/.ssh/id`", "`~/.ssh/id`"),
+            ("f\"{Path.home()}/.ssh/id\"", "f\"~/.ssh/id\""),
+            (
+                "path.join(os.homedir(), \".config\", \"solana\", \"id.json\")",
+                "\"~/.config/solana/id.json\"",
+            ),
+            ("path.resolve(os.homedir(), '.ssh', 'id')", "\"~/.ssh/id\""),
+            ("join(homedir(), \".ssh\", \"id\")", "\"~/.ssh/id\""),
+            (
+                "os.path.join(os.path.expanduser(\"~\"), \".ssh\", \"id\")",
+                "\"~/.ssh/id\"",
+            ),
+            ("Path.home() / \".ssh\" / \"id\"", "\"~/.ssh/id\""),
+            ("Path.home().joinpath(\".ssh\", \"id\")", "\"~/.ssh/id\""),
+            ("os.environ['HOME'] + '/.ssh/id'", "\"~/.ssh/id\""),
+            ("os.getenv(\"HOME\") + \"/.ssh/id\"", "\"~/.ssh/id\""),
+            ("Deno.env.get(\"HOME\") + \"/.ssh/id\"", "\"~/.ssh/id\""),
+            ("Bun.env.HOME + \"/.ssh/id\"", "\"~/.ssh/id\""),
+        ] {
+            assert_eq!(home_spelled(code), want, "{code}");
+        }
+    }
+
+    #[test]
+    fn other_code_is_left_as_it_is() {
+        for code in [
+            "process.env.HOMEBREW_PREFIX + \"/bin\"",
+            "const h = os.homedir(); h + \"/.ssh/id\"",
+            "path.join(os.homedir(), dir, \"id\")",
+            "a.path.join(x, \"y\")",
+            "print(1 / 2)",
+        ] {
+            let got = home_spelled(code);
+            assert!(!got.contains("~/"), "{code} -> {got}");
+        }
+        assert_eq!(home_spelled("x = 1"), "x = 1");
+    }
 }
 
 /// The first index at or after `from` that is not a space or tab.
