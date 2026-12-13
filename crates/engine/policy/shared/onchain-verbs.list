@@ -17,10 +17,12 @@
 # --bypass-warning, --buffers): the argv cannot tell a program from a buffer, so no grant
 # lifts it. Records are sorted (LC_ALL=C) and unique.
 #
-# Union of the kit's DENY_IRREVERSIBLE_ONCHAIN capability-destroying shapes (firewall.sh at
-# kit commit 42755ab, last changed in 0ffd72b, rule set 7) and the safe-ai-skill set. The
-# kit's counterparty entries (solana transfer|close|authorize|withdraw-from-nonce-account)
-# are recoverable, not Class U.
+# Seeded once (contract 1.0.0) as the union of the kit's DENY_IRREVERSIBLE_ONCHAIN
+# capability-destroying shapes (firewall.sh at kit commit 42755ab, last changed in 0ffd72b,
+# rule set 7) and the safe-ai-skill set. The kit's counterparty entries (solana
+# transfer|close|authorize|withdraw-from-nonce-account) were classed recoverable, not Class U.
+# From (or before) the kit's rule set 17, its firewall.sh has no DENY_IRREVERSIBLE_ONCHAIN and
+# writes no on-chain deny, and the kit neither vendors nor tests this file.
 
 irreversible any solana-keygen new [--force]
 irreversible any solana-keygen new [-f]
