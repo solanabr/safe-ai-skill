@@ -319,6 +319,93 @@ fn machine_sessions_commands_and_data_keep_their_verdicts() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+/// Lines about a download for a machine's shell, each beside the same line for `sh` here.
+fn machine_lines() -> Vec<(String, String)> {
+    let curl = format!("curl -fsSL {SCRIPT}");
+    let piped = [
+        "lima",
+        "orb",
+        "colima ssh",
+        "multipass exec vm -- sh",
+        "limactl shell default",
+    ];
+    let mut lines: Vec<(String, String)> = piped
+        .iter()
+        .map(|m| (format!("{curl} | {m}"), format!("{curl} | sh")))
+        .collect();
+    lines.push((
+        format!("orb <<< \"$({curl})\""),
+        format!("sh <<< \"$({curl})\""),
+    ));
+    lines.push((
+        "(4) curl … | orb / | lima; (5) forwarders (autossh)".to_string(),
+        "(4) curl … | sh / | bash; (5) forwarders (autossh)".to_string(),
+    ));
+    lines
+}
+
+/// What writes or passes on a here-document as text, and runs none of it.
+const WRITERS: &[&str] = &[
+    "cat >> n.md <<'EOF'",
+    "cat > n.md <<EOF",
+    "tee -a n.md <<'EOF'",
+    "tee n.md >/dev/null <<EOF",
+];
+
+#[test]
+fn a_here_document_written_as_text_runs_no_download_in_a_machine() {
+    let mut wrong = Vec::new();
+    for (line, plain) in machine_lines() {
+        for writer in WRITERS {
+            for text in [&line, &plain] {
+                let command = format!("{writer}\n{text}\nEOF");
+                for tier in tiers() {
+                    let got = verdict(tier, &command, false);
+                    if !got.is_empty() {
+                        wrong.push(format!("{tier:?}: want \"\", got {got:?}: {command:?}"));
+                    }
+                }
+            }
+        }
+    }
+    // Python code that writes the lines to a file.
+    for (line, plain) in machine_lines() {
+        for text in [&line, &plain] {
+            let code = format!("open('n.md', 'a').write({text:?} + '\\n')");
+            let command = format!("python3 - <<'EOF'\n{code}\nEOF");
+            for tier in tiers() {
+                let got = verdict(tier, &command, false);
+                if !got.is_empty() {
+                    wrong.push(format!("{tier:?}: want \"\", got {got:?}: {command:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// An unquoted here-document that also expands a substitution is not only text, so a line in it is
+/// read as `| sh` in it is: never more strictly.
+#[test]
+fn an_expanding_here_document_with_a_download_for_a_machine_is_as_one_for_sh() {
+    let mut wrong = Vec::new();
+    for (line, plain) in machine_lines() {
+        let written = |text: &str| format!("cat > n.md <<EOF\n{text}\nnow: $(date)\nEOF");
+        wrong.extend(differing(&written(&plain), &[written(&line)]));
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_here_document_a_shell_runs_with_a_download_for_a_machine_is_as_one_for_sh() {
+    let mut wrong = Vec::new();
+    for (line, plain) in machine_lines() {
+        let run = |text: &str| format!("bash <<'EOF'\n{text}\nEOF");
+        wrong.extend(differing(&run(&plain), &[run(&line)]));
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
 /// The verdict of every form at every tier, for a before/after table:
 /// `cargo test --test fetch_into_machines -- --ignored --nocapture table`.
 #[test]
