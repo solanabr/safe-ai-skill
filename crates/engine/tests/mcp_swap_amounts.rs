@@ -25,6 +25,19 @@ use serde_json::{json, Value};
 const WSOL: &str = "So11111111111111111111111111111111111111112";
 const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const BONK: &str = "DezXAZ8z7PnrnRJjz3wXBoRgixCaDV8Z7PnrnRJjz3w";
+const WBTC: &str = "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh";
+const WALLET: &str = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+
+/// A PumpPortal trade (`pumpportal.fun/api/trade-local`): `amount` is SOL when
+/// `denominatedInSol` is `"true"`, tokens when `"false"`; `priorityFee` is in SOL.
+fn pumpportal(action: &str, denominated_in_sol: Value) -> Call {
+    (
+        "mcp__pumpportal__trade",
+        json!({"publicKey": WALLET, "action": action, "mint": BONK, "amount": 0.5,
+               "denominatedInSol": denominated_in_sol, "slippage": 10,
+               "priorityFee": 0.005, "pool": "auto"}),
+    )
+}
 
 /// A swap grant: at most 1 SOL per call, 5 SOL in all.
 fn grant_swap(path: &Path) {
@@ -125,12 +138,15 @@ fn sol_in() -> Vec<Call> {
             json!({"sellTokenIsNative": true, "sellChainId": "solana:mainnet",
                    "outputMint": USDC, "amount": 0.5, "exactOut": false}),
         ),
-        // No input named: an amount whose key names SOL or lamports says what is spent.
+        // No input named: an amount whose key names SOL or lamports says what is spent, as does
+        // PumpPortal's `denominatedInSol` on a buy.
         ("mcp__pump__buy", json!({"mint": BONK, "solAmount": 0.5})),
         (
             "mcp__pump__buy",
             json!({"outputMint": BONK, "amountInLamports": 500_000_000}),
         ),
+        pumpportal("buy", json!("true")),
+        pumpportal("buy", json!(true)),
     ]
 }
 
@@ -173,11 +189,32 @@ fn token_in() -> Vec<Call> {
             "mcp__dex__swap",
             json!({"sellTokenIsNative": false, "outputMint": WSOL, "amount": 0.5}),
         ),
-        // Native on another chain is not SOL.
+        // Native is SOL only where the call names Solana as its chain.
         (
             "mcp__dex__swap",
             json!({"src_token": "native", "src_chain": "eip155:8453", "outputMint": USDC,
                    "amount": 0.5}),
+        ),
+        (
+            "mcp__base__swap",
+            json!({"tokenIn": "native", "tokenOut": "0xabc", "amount": 0.9}),
+        ),
+        (
+            "mcp__dex__swap",
+            json!({"tokenIn": "native", "tokenOut": "0xabc", "amount": 0.9,
+                   "caip2": "eip155:8453"}),
+        ),
+        // A sell, or SOL as the output, spends the token.
+        ("mcp__pump__sell", json!({"mint": BONK, "solAmount": 0.5})),
+        (
+            "mcp__jup__swap",
+            json!({"outputMint": WSOL, "lamports": 500_000_000}),
+        ),
+        pumpportal("sell", json!("true")),
+        // A bare `src` is the input.
+        (
+            "mcp__dex__swap",
+            json!({"src": WBTC, "dst": BONK, "amount": 0.5, "inputMint": WSOL}),
         ),
         // A SOL input beside another, or a token input deeper down: which the server spends is
         // its choice.
@@ -228,6 +265,49 @@ fn exact_out() -> Vec<Call> {
         swap(json!({"quoteResponse": {"swapMode": "ExactOut", "otherAmountThreshold": "1000"}})),
         swap(json!({"args": {"swapMode": "ExactOut"}})),
         swap(json!({"swap_type": "ExactOut"})),
+        swap(json!({"swapType": "BaseOut"})),
+        swap(json!({"isBaseInput": false})),
+        swap(json!({"fixedOutput": true})),
+        swap(json!({"EXACTOUT": true})),
+        swap(json!({"amountMode": "out"})),
+        swap(json!({"direction": "to"})),
+        swap(json!({"tradeType": 1})),
+        // Exact output in the tool or action name.
+        (
+            "mcp__meteora__swapExactOut",
+            json!({"inputMint": WSOL, "outputMint": WBTC, "amount": 0.5}),
+        ),
+        (
+            "mcp__ray__swap_base_out",
+            json!({"inputMint": WSOL, "outputMint": WBTC, "amount": 0.5}),
+        ),
+        (
+            "mcp__dex__route",
+            json!({"action": "swapExactOut", "inputMint": WSOL, "outputMint": WBTC,
+                   "amount": 0.5}),
+        ),
+        // PumpPortal's amount in tokens: what the buy buys.
+        pumpportal("buy", json!("false")),
+    ]
+}
+
+/// SOL-in swaps that also name an amount where the gate reads none (a quote, a list, a JSON
+/// string under another key): the server may spend that one, so no grant covers them.
+fn hidden_amount() -> Vec<Call> {
+    let swap = |extra: Value| {
+        let mut input = json!({"inputMint": WSOL, "outputMint": BONK, "amount": 0.001});
+        for (k, v) in extra.as_object().unwrap() {
+            input[k] = v.clone();
+        }
+        ("mcp__jup__swap", input)
+    };
+    vec![
+        swap(
+            json!({"quoteResponse": {"inputMint": WSOL, "inAmount": "50000000000",
+                                      "swapMode": "ExactIn"}}),
+        ),
+        swap(json!({"orders": [{"amount": 0.9}, {"amount": 0.9}]})),
+        swap(json!({"extra": "{\"amount\": 50}"})),
     ]
 }
 
@@ -237,7 +317,7 @@ fn unnamed_input() -> Vec<Call> {
     vec![
         ("mcp__jup__swap", json!({"outputMint": BONK, "amount": 0.5})),
         ("mcp__jup__swap", json!({"mint": USDC, "amount": 0.5})),
-        ("mcp__pump__sell", json!({"mint": BONK, "amount": 0.5})),
+        ("mcp__pump__buy", json!({"mint": BONK, "amount": 0.5})),
         (
             "mcp__dex__swap",
             json!({"outputMint": BONK, "uiAmount": 0.5}),
@@ -286,6 +366,19 @@ fn an_exact_output_swap_is_never_covered_by_a_grant() {
 }
 
 #[test]
+fn a_swap_naming_an_amount_the_gate_does_not_read_is_never_covered_by_a_grant() {
+    for tier in [Tier::Relaxed, Tier::Medium] {
+        for (tool, input) in hidden_amount() {
+            assert_eq!(
+                lib(tool, &input, tier),
+                ["ask", "ask"],
+                "{tool} {input} at {tier:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_swap_naming_no_input_with_a_bare_amount_is_never_covered_by_a_grant() {
     for tier in [Tier::Relaxed, Tier::Medium] {
         for (tool, input) in unnamed_input() {
@@ -314,6 +407,7 @@ fn the_ask_says_why_no_grant_covers_the_swap() {
         (token_in()[0].clone(), "spends a token, not SOL"),
         (exact_out()[0].clone(), "exact-output swap"),
         (unnamed_input()[0].clone(), "names no input"),
+        (hidden_amount()[0].clone(), "where the gate reads none"),
     ];
     for ((tool, input), want) in rows {
         let (d, meta) = mcp::decide(tool, Some(&input), &ctx, &policy);
@@ -391,13 +485,20 @@ mod binary {
     fn e2e_a_swap_grant_covers_only_a_swap_that_spends_sol() {
         let plain = World::new("swap-plain", false);
         let granted = World::new("swap-grant", true);
+        let covered: Vec<Call> = sol_in()
+            .into_iter()
+            .take(3)
+            .chain([pumpportal("buy", json!("true"))])
+            .collect();
         let uncovered: Vec<Call> = token_in()
             .into_iter()
             .take(3)
             .chain(exact_out().into_iter().take(3))
             .chain(unnamed_input().into_iter().take(2))
+            .chain(hidden_amount().into_iter().take(1))
+            .chain([pumpportal("buy", json!("false"))])
             .collect();
-        for (tool, input) in sol_in().iter().take(3).chain(uncovered.iter()) {
+        for (tool, input) in covered.iter().chain(uncovered.iter()) {
             for solana in [true, false] {
                 let got = x4(|t| plain.mcp(solana, t, tool, input));
                 assert_eq!(
@@ -410,7 +511,7 @@ mod binary {
             let got = x4(|t| granted.mcp(false, t, tool, input));
             assert_eq!(got, ["", "ask", "ask", "deny"], "{tool} {input}");
         }
-        for (tool, input) in sol_in().iter().take(3) {
+        for (tool, input) in &covered {
             let got = x4(|t| granted.mcp(true, t, tool, input));
             assert_eq!(got, ["", "allow", "allow", "deny"], "{tool} {input}");
         }

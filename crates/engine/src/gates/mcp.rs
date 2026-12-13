@@ -237,7 +237,9 @@ pub fn decide(
     let guarded = matches!(scope, Scope::Authority | Scope::Destructive | Scope::Deploy);
     // A swap's amount is SOL only when the swap spends SOL ([`swap_spend`]). Its side keys
     // (`inputMint`, `output_mint`, `src_token`) stand in for the mint a value-moving payload names.
-    let spend = (scope == Scope::Swap).then(|| swap_spend(payload, &kinds));
+    let server_tokens = name_tokens(server_segment(tool_name));
+    let spend =
+        (scope == Scope::Swap).then(|| swap_spend(payload, &kinds, &call_tokens, &server_tokens));
     let signal = match signal {
         None if spend.is_some() => payload.and_then(|p| payload_signal(p, reads, true)),
         signal => signal,
@@ -248,7 +250,6 @@ pub fn decide(
     // `send_ETH`), when its server does and the call does not name SOL (`mcp__spl__transfer`),
     // or when its payload names a mint (the wSOL mint too: an SPL transfer of wrapped SOL is
     // still a token transfer), a token amount or account, or a token program.
-    let server_tokens = name_tokens(server_segment(tool_name));
     let token_units = is_token_transfer(&class_tokens)
         || (scope == Scope::Transfer
             && (has_token_word(&call_tokens)
@@ -275,7 +276,7 @@ pub fn decide(
             Some(Spend::Unnamed) => {
                 read.filter(|_| signal.as_ref().is_some_and(|s| s.amount_names_sol))
             }
-            Some(Spend::Token | Spend::ExactOut) => None,
+            Some(Spend::Token | Spend::ExactOut | Spend::Hidden) => None,
         }
     };
 
@@ -309,6 +310,10 @@ pub fn decide(
         Some(Spend::ExactOut) => {
             "; an exact-output swap names what it buys, not the SOL it spends, so no grant \
              covers it"
+        }
+        Some(Spend::Hidden) => {
+            "; it names an amount where the gate reads none (in a nested object or a list), so no \
+             grant covers it"
         }
         Some(Spend::Unnamed) if read.is_some() && amount.is_none() => {
             "; it names no input mint and its amount names no unit, so no grant covers it"
@@ -619,7 +624,7 @@ fn payload_signal(payload: &Value, reads: bool, swap: bool) -> Option<PayloadSig
 /// The wrapped SOL mint, which a swap spends as SOL.
 const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
 
-/// What a swap spends, as far as its payload says ([`swap_spend`]).
+/// What a swap spends, as far as its call says ([`swap_spend`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Spend {
     /// SOL or wSOL: its amount is read as for a SOL transfer.
@@ -630,6 +635,9 @@ enum Spend {
     /// An exact-output swap, or one whose direction the gate cannot read: its amount is what it
     /// buys, and no real swap schema names a bound on the SOL it spends.
     ExactOut,
+    /// It names an amount where the gate does not read amounts (`quoteResponse.inAmount`, a
+    /// list), which the server may spend instead.
+    Hidden,
     /// No input named: only an amount whose key names SOL or lamports is read.
     Unnamed,
 }
@@ -642,7 +650,8 @@ enum Side {
 }
 
 /// Words of a key naming the token a swap spends (`inputMint`, `input_mint`, `fromToken`,
-/// `src_token`, `tokenIn`, `sellTokenMint`) or gets (`outputMint`, `dst_token`, `buyTokenMint`).
+/// `src_token`, `tokenIn`, `sellTokenMint`, `inputSymbol`) or gets (`outputMint`, `dst_token`,
+/// `buyTokenMint`).
 const INPUT_SIDE_WORDS: &[&str] = &["input", "in", "from", "src", "source", "sell"];
 const OUTPUT_SIDE_WORDS: &[&str] = &["output", "out", "to", "dst", "destination", "buy"];
 const SIDE_TOKEN_WORDS: &[&str] = &[
@@ -652,9 +661,12 @@ const SIDE_TOKEN_WORDS: &[&str] = &[
 const SIDE_OTHER_WORDS: &[&str] = &["address", "addr", "id", "is", "native"];
 
 /// The side whose token a key names, and whether the key is a native-token flag
-/// (`sellTokenIsNative`), from its words ([`name_tokens`]). A key with any other word
-/// (`fromTokenAccount`, `inAmount`, `toAddress`) names none.
+/// (`sellTokenIsNative`), from its words ([`name_tokens`]). A bare `src` is the input; a key with
+/// any other word (`fromTokenAccount`, `inAmount`, `toAddress`) names none.
 fn side_token_key(words: &[String]) -> Option<(Side, bool)> {
+    if words.len() == 1 && words[0] == "src" {
+        return Some((Side::Input, false));
+    }
     let has = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
     let known = words.iter().all(|w| {
         [
@@ -678,13 +690,16 @@ fn side_token_key(words: &[String]) -> Option<(Side, bool)> {
 }
 
 /// What a side key's value names.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum SideValue {
     /// Nothing: no value.
     Nothing,
     /// The wSOL mint.
     Sol,
-    /// The chain's native token (`"native"`, `"SOL"`, a native flag set): SOL on Solana only.
+    /// SOL by name (`"SOL"`, `"wSOL"`, `"solana"`): SOL unless the call names another chain.
+    SolText,
+    /// The chain's native token (`"native"`, a native flag set): SOL only where the call names
+    /// Solana as its chain.
     Native,
     /// Another token, a native flag set to false, or a value the gate cannot read.
     Token,
@@ -704,23 +719,21 @@ fn side_value(flag: bool, value: &Value) -> SideValue {
         Value::String(s) => {
             let s = s.trim();
             if s == WSOL_MINT {
-                SideValue::Sol
-            } else if matches!(
-                s.to_ascii_lowercase().as_str(),
-                "sol" | "wsol" | "native" | "solana"
-            ) {
-                SideValue::Native
-            } else {
-                SideValue::Token
+                return SideValue::Sol;
+            }
+            match s.to_ascii_lowercase().as_str() {
+                "sol" | "wsol" | "solana" => SideValue::SolText,
+                "native" => SideValue::Native,
+                _ => SideValue::Token,
             }
         }
         _ => SideValue::Token,
     }
 }
 
-/// Words of a key giving a swap's direction (`swapMode`, `swap_direction`, `fixedSide`, `mode`),
-/// and the words such a key may have.
-const DIRECTION_WORDS: &[&str] = &["mode", "direction", "side"];
+/// Words of a key giving a swap's direction (`swapMode`, `swap_direction`, `fixedSide`,
+/// `swapType`, `amountMode`, `mode`), and the words such a key may have.
+const DIRECTION_WORDS: &[&str] = &["mode", "direction", "side", "type"];
 const DIRECTION_KEY_WORDS: &[&str] = &[
     "swap",
     "trade",
@@ -728,80 +741,196 @@ const DIRECTION_KEY_WORDS: &[&str] = &[
     "order",
     "fixed",
     "exact",
+    "base",
+    "amount",
     "mode",
     "direction",
     "side",
+    "type",
 ];
-/// The words an exact-side flag may have (`exactOut`, `isExactIn`, `exact_amount_out`).
-const EXACT_FLAG_WORDS: &[&str] = &[
-    "is", "exact", "in", "input", "out", "output", "swap", "amount",
+/// Exact-output and exact-input words run together, as values (`ExactOut`, `exact-amount-out`,
+/// Raydium's `BaseOut`) and as flags (`exactOut`, `EXACTOUT`, `isBaseInput`, `fixedOutput`).
+const EXACT_OUT_FORMS: &[&str] = &[
+    "exactout",
+    "exactoutput",
+    "exactamountout",
+    "baseout",
+    "baseoutput",
+    "fixedout",
+    "fixedoutput",
+];
+const EXACT_IN_FORMS: &[&str] = &[
+    "exactin",
+    "exactinput",
+    "exactamountin",
+    "basein",
+    "baseinput",
+    "fixedin",
+    "fixedinput",
 ];
 
-/// Whether a key and its value make a swap an exact-output one: a value of `ExactOut`,
-/// `exact_out`, `exact-amount-out` or `exactOutput` under any key; a direction key of `out`; an
-/// exact-output flag set (`exactOut: true`); or an exact-input flag cleared (`isExactIn: false`).
-/// A key only about a swap's direction (`swapMode`, `swap_direction`, `fixedSide`) whose value is
-/// neither direction leaves the direction unread, and counts too; a bare `mode` or `side`
-/// (`"mode": "fast"`) does not.
+/// Whether a key and its value make a swap an exact-output one: an exact-output value under any
+/// key (`"swapMode": "ExactOut"`, `"swap_direction": "exact-amount-out"`, `"swapType":
+/// "BaseOut"`); an exact-output flag set (`exactOut: true`, `EXACTOUT`, `fixedOutput`) or an
+/// exact-input one cleared (`isExactIn: false`, `isBaseInput: false`); or a direction key of
+/// `out`, `output` or `to` (`amountMode`, `direction`). A key about a swap's or trade's direction
+/// (`swapMode`, `fixedSide`, `tradeType`) whose value is neither direction leaves it unread, and
+/// counts too; a bare `mode`, `side` or `type` (`"mode": "fast"`) does not.
 fn says_exact_out(words: &[String], value: &Value) -> bool {
     let has = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
     let within = |set: &[&str]| words.iter().all(|w| set.contains(&w.as_str()));
     if value.is_null() || words.is_empty() {
         return false;
     }
-    let direction = value.as_str().map(|s| {
+    let folded = value.as_str().map(|s| {
         s.chars()
             .filter(char::is_ascii_alphanumeric)
             .collect::<String>()
             .to_ascii_lowercase()
     });
-    if direction
+    let starts = |forms: &[&str], d: &str| forms.iter().any(|f| d.starts_with(f));
+    if folded
         .as_deref()
-        .is_some_and(|d| d.starts_with("exactout") || d == "exactamountout")
+        .is_some_and(|d| starts(EXACT_OUT_FORMS, d))
     {
         return true;
     }
-    if within(DIRECTION_KEY_WORDS) && has(DIRECTION_WORDS) {
-        return match direction.as_deref() {
-            Some("out" | "output") => true,
-            Some("in" | "input" | "exactamountin") => false,
-            Some(d) if d.starts_with("exactin") => false,
-            _ => has(&["swap", "fixed", "exact"]),
-        };
+    let joined: String = words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !matches!(*w, "is" | "swap"))
+        .collect();
+    if EXACT_OUT_FORMS.contains(&joined.as_str()) {
+        return truthy(value);
     }
-    if within(EXACT_FLAG_WORDS) && has(&["exact"]) {
-        if has(&["out", "output"]) {
-            return truthy(value);
-        }
-        if has(&["in", "input"]) {
-            return !truthy(value);
-        }
+    if EXACT_IN_FORMS.contains(&joined.as_str()) {
+        return !truthy(value);
+    }
+    if within(DIRECTION_KEY_WORDS) && has(DIRECTION_WORDS) {
+        return match folded.as_deref() {
+            Some("out" | "output" | "to") => true,
+            Some("in" | "input" | "from") => false,
+            Some(d) if starts(EXACT_IN_FORMS, d) => false,
+            _ => has(&["swap", "trade", "fixed", "exact", "base"]),
+        };
     }
     false
 }
 
-/// What a swap spends ([`Spend`]). The direction and a token input are read from every key of the
-/// payload ([`payload_kinds`]); a SOL input only where its amount is read ([`walk_keys`]).
-fn swap_spend(payload: Option<&Value>, kinds: &PayloadKinds) -> Spend {
-    if kinds.exact_out {
+/// Whether a tool or action name makes the swap an exact-output one (`swapExactOut`,
+/// `swap_base_out`, `swapBaseOutput`, `buyexactout`).
+fn names_exact_out(tokens: &[String]) -> bool {
+    tokens.windows(2).any(|w| {
+        matches!(w[0].as_str(), "exact" | "base" | "fixed")
+            && matches!(w[1].as_str(), "out" | "output")
+    }) || tokens.iter().any(|t| {
+        ["exactout", "baseout", "fixedout"]
+            .iter()
+            .any(|f| t.contains(f))
+    })
+}
+
+/// Whether a key names an amount ([`READ_AMOUNT_KEYS`], [`named_amount_unit`]).
+fn names_amount(key: &str) -> bool {
+    READ_AMOUNT_KEYS.iter().any(|(k, _)| *k == key) || named_amount_unit(key).is_some()
+}
+
+/// Whether a payload names an amount where [`payload_signal`] does not read amounts: under a key
+/// other than [`NEST_KEYS`] (`quoteResponse.inAmount`), in a list, or deeper than [`MAX_NEST`]. A
+/// fee's own keys are [`unbudgeted_fee`]'s; a payload too large to read counts.
+fn hidden_amount(payload: &Value) -> bool {
+    let mut read = 0usize;
+    walk_keys(payload, 0, &mut |key, _| {
+        read += usize::from(names_amount(key))
+    });
+    let mut all = 0usize;
+    let mut budget = MAX_SCAN_NODES;
+    count_amounts(payload, 0, &mut budget, &mut all);
+    budget == 0 || all > read
+}
+
+fn count_amounts(v: &Value, depth: usize, budget: &mut usize, n: &mut usize) {
+    if depth > MAX_SCAN_DEPTH || *budget == 0 {
+        *budget = 0;
+        return;
+    }
+    *budget -= 1;
+    match v {
+        Value::Object(obj) => {
+            for (key, val) in obj {
+                *n += usize::from(names_amount(key));
+                if !name_tokens(key)
+                    .iter()
+                    .any(|w| FEE_WORDS.contains(&w.as_str()))
+                {
+                    count_amounts(val, depth + 1, budget, n);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                count_amounts(item, depth + 1, budget, n);
+            }
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if s.len() <= MAX_NESTED_JSON && (t.starts_with('{') || t.starts_with('[')) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(t) {
+                    count_amounts(&parsed, depth + 1, budget, n);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What a swap spends ([`Spend`]). The direction, a token input, SOL as the output and the chain
+/// are read from every key of the payload ([`payload_kinds`]) and from the tool and action names
+/// (`call`; a `sell` spends the token it names) and the server's (`server`, another chain's);
+/// a SOL input only where its amount is read ([`walk_keys`]).
+fn swap_spend(
+    payload: Option<&Value>,
+    kinds: &PayloadKinds,
+    call: &[String],
+    server: &[String],
+) -> Spend {
+    let other_chain =
+        kinds.other_chain || server.iter().any(|t| OTHER_CHAINS.contains(&t.as_str()));
+    let native_sol = kinds.solana_chain && !other_chain;
+    if kinds.exact_out || names_exact_out(call) {
         return Spend::ExactOut;
     }
-    if kinds.input_token || (kinds.input_native && kinds.other_chain) {
+    if kinds.input_token
+        || (kinds.input_native && !native_sol)
+        || (kinds.input_sol_text && other_chain)
+    {
         return Spend::Token;
     }
-    let mut sol = false;
+    if payload.is_some_and(hidden_amount) {
+        return Spend::Hidden;
+    }
+    let mut sol_input = false;
     if let Some(p) = payload {
         walk_keys(p, 0, &mut |key, value| {
             if let Some((Side::Input, flag)) = side_token_key(&name_tokens(key)) {
-                sol |= match side_value(flag, value) {
+                sol_input |= match side_value(flag, value) {
                     SideValue::Sol => true,
-                    SideValue::Native => !kinds.other_chain,
+                    SideValue::SolText => !other_chain,
+                    SideValue::Native => native_sol,
                     SideValue::Nothing | SideValue::Token => false,
                 };
             }
         });
     }
-    if sol {
+    // Naming no SOL input, a `sell`, or a swap whose output is SOL, spends a token.
+    if !sol_input && (call.iter().any(|t| t == "sell") || kinds.output_sol) {
+        return Spend::Token;
+    }
+    // PumpPortal's `denominatedInSol`: `"false"` gives the amount in tokens, what a buy buys;
+    // `"true"` in SOL.
+    if kinds.denominated_token {
+        Spend::ExactOut
+    } else if sol_input || kinds.denominated_sol {
         Spend::Sol
     } else {
         Spend::Unnamed
@@ -1559,6 +1688,10 @@ const TOKEN_KEY_WORDS: &[&str] = &[
 /// Key words that name a chain: a value other than Solana's makes a transfer another chain's.
 const CHAIN_KEY_WORDS: &[&str] = &["chain", "network", "blockchain"];
 
+/// Chain ids of other chains (CAIP-2 namespaces), under any key (`"caip2": "eip155:8453"`): a
+/// swap naming one spends no SOL as `native`.
+const OTHER_CHAIN_IDS: &[&str] = &["eip155:", "bip122:", "cosmos:", "tron:", "sui:", "aptos:"];
+
 /// Key words of a send-everything flag (`sendMax`, `send_max`, `useMax`, `entireBalance`).
 const SEND_ALL_WORDS: &[&str] = &["all", "max", "entire", "whole", "everything"];
 
@@ -1625,13 +1758,23 @@ struct PayloadKinds {
     opaque: bool,
     /// A send-everything flag is set ([`SEND_ALL_WORDS`]): the amount says nothing.
     send_all: bool,
-    /// A chain key names a chain other than Solana (`"src_chain": "eip155:8453"`).
+    /// A chain key names a chain other than Solana (`"src_chain": "eip155:8453"`), or a value is
+    /// another chain's id ([`OTHER_CHAIN_IDS`]).
     other_chain: bool,
+    /// A chain key names Solana (`"src_chain": "solana:mainnet"`).
+    solana_chain: bool,
     /// A swap's input key names a token other than SOL, or a value the gate cannot read
     /// ([`side_value`]).
     input_token: bool,
-    /// A swap's input key names the native token (`"native"`, `"SOL"`, a native flag set).
+    /// A swap's input key names the native token (`"native"`, a native flag set).
     input_native: bool,
+    /// A swap's input key names SOL by name (`"SOL"`, `"wSOL"`).
+    input_sol_text: bool,
+    /// A swap's output key names SOL, wSOL or the native token.
+    output_sol: bool,
+    /// A flag says the amount is in SOL (`denominatedInSol: "true"`), or in tokens (`"false"`).
+    denominated_sol: bool,
+    denominated_token: bool,
     /// A key makes the swap an exact-output one, or gives a direction the gate cannot read
     /// ([`says_exact_out`]).
     exact_out: bool,
@@ -1668,6 +1811,9 @@ fn scan_value(v: &Value, depth: usize, budget: &mut usize, kinds: &mut PayloadKi
             let t = s.trim();
             if TOKEN_PROGRAMS.contains(&t) {
                 kinds.token = true;
+            }
+            if OTHER_CHAIN_IDS.iter().any(|p| t.starts_with(p)) {
+                kinds.other_chain = true;
             }
             if s.len() <= MAX_NESTED_JSON && (t.starts_with('{') || t.starts_with('[')) {
                 if let Ok(parsed) = serde_json::from_str::<Value>(t) {
@@ -1719,19 +1865,34 @@ fn note_key(key: &str, val: &Value, kinds: &mut PayloadKinds) {
                     | "localhost"
             )
     });
-    if has(CHAIN_KEY_WORDS) && !solana_net {
-        kinds.token = true;
-        kinds.other_chain = true;
+    if has(CHAIN_KEY_WORDS) {
+        if solana_net {
+            kinds.solana_chain = true;
+        } else {
+            kinds.token = true;
+            kinds.other_chain = true;
+        }
     }
-    if let Some((Side::Input, flag)) = side_token_key(&words) {
-        match side_value(flag, val) {
-            SideValue::Token => kinds.input_token = true,
-            SideValue::Native => kinds.input_native = true,
-            SideValue::Sol | SideValue::Nothing => {}
+    if let Some((side, flag)) = side_token_key(&words) {
+        match (side, side_value(flag, val)) {
+            (Side::Input, SideValue::Token) => kinds.input_token = true,
+            (Side::Input, SideValue::Native) => kinds.input_native = true,
+            (Side::Input, SideValue::SolText) => kinds.input_sol_text = true,
+            (Side::Output, SideValue::Sol | SideValue::SolText | SideValue::Native) => {
+                kinds.output_sol = true;
+            }
+            _ => {}
         }
     }
     if says_exact_out(&words, val) {
         kinds.exact_out = true;
+    }
+    if has(&["denominated"]) && has(&["sol"]) {
+        if truthy(val) {
+            kinds.denominated_sol = true;
+        } else {
+            kinds.denominated_token = true;
+        }
     }
     let send_all = has(SEND_ALL_WORDS)
         && (words.len() == 1
@@ -2814,6 +2975,7 @@ mod tests {
             "inputSymbol",
             "fromTicker",
             "inputMints",
+            "src",
         ] {
             assert!(side(key) == Some((Side::Input, false)), "{key}");
         }
@@ -2849,9 +3011,9 @@ mod tests {
                 json!("So11111111111111111111111111111111111111112"),
                 SideValue::Sol,
             ),
-            (json!(" SOL "), SideValue::Native),
+            (json!(" SOL "), SideValue::SolText),
+            (json!("wSOL"), SideValue::SolText),
             (json!("native"), SideValue::Native),
-            (json!("wSOL"), SideValue::Native),
             (
                 json!("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"),
                 SideValue::Token,
@@ -2883,12 +3045,21 @@ mod tests {
             ("exact_out", json!("true")),
             ("isExactIn", json!(false)),
             ("exactAmountOut", json!(5)),
+            ("EXACTOUT", json!(true)),
+            ("isBaseInput", json!(false)),
+            ("baseIn", json!(false)),
+            ("fixedOutput", json!(true)),
+            ("amountMode", json!("out")),
+            ("amountType", json!("output")),
+            ("direction", json!("to")),
             // An exact-output value under any key.
             ("swap_type", json!("ExactOut")),
+            ("swapType", json!("BaseOut")),
             ("routeMode", json!("exact-amount-out")),
-            // A swap direction the gate cannot read.
+            // A swap or trade direction the gate cannot read.
             ("swapMode", json!("Auto")),
             ("swapMode", json!(2)),
+            ("tradeType", json!(1)),
             ("swap_direction", json!(["out"])),
         ] {
             assert!(out(key, v.clone()), "{key}: {v}");
@@ -2896,18 +3067,60 @@ mod tests {
         for (key, v) in [
             ("swapMode", json!("ExactIn")),
             ("swap_direction", json!("exact-amount-in")),
+            ("swapType", json!("BaseIn")),
             ("fixedSide", json!("in")),
             ("swapMode", json!(null)),
             ("exactOut", json!(false)),
             ("exactIn", json!(true)),
+            ("isBaseInput", json!(true)),
             ("mode", json!("fast")),
             ("mode", json!("route")),
             ("side", json!("buy")),
-            ("amountMode", json!("out")),
+            ("type", json!("swap")),
+            ("orderType", json!("market")),
             ("routeMode", json!("out")),
             ("swap_type", json!("ExactIn")),
         ] {
             assert!(!out(key, v.clone()), "{key}: {v}");
+        }
+
+        let tokens = |s: &str| name_tokens(s);
+        for name in [
+            "swapExactOut",
+            "swap_base_out",
+            "swapBaseOutput",
+            "buyexactout",
+            "exactOutputSingle",
+        ] {
+            assert!(names_exact_out(&tokens(name)), "{name}");
+        }
+        for name in [
+            "swap",
+            "swapExactIn",
+            "swap_base_in",
+            "getOutput",
+            "checkout",
+        ] {
+            assert!(!names_exact_out(&tokens(name)), "{name}");
+        }
+
+        let wsol = "So11111111111111111111111111111111111111112";
+        for payload in [
+            json!({ "amount": 0.001, "quoteResponse": { "inAmount": "50000000000" } }),
+            json!({ "amount": 0.9, "orders": [{ "amount": 0.9 }] }),
+            json!({ "amount": 0.9, "extra": "{\"uiAmount\": 50}" }),
+            json!({ "a": { "b": { "c": { "d": { "e": { "amount": 1 } } } } } }),
+        ] {
+            assert!(hidden_amount(&payload), "{payload}");
+        }
+        for payload in [
+            json!({ "inputMint": wsol, "amount": 0.5 }),
+            json!({ "args": { "amount": 0.5 }, "params": "{\"lamports\": 5}" }),
+            json!({ "amount": 0.5, "prioritizationFeeLamports":
+                { "priorityLevelWithMaxLamports": { "maxLamports": 1000 } } }),
+            json!({ "amount": 0.5, "quoteResponse": { "inputMint": wsol, "swapMode": "ExactIn" } }),
+        ] {
+            assert!(!hidden_amount(&payload), "{payload}");
         }
     }
 
