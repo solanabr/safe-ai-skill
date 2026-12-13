@@ -550,12 +550,35 @@ pub fn protections() -> &'static SandboxData {
             .deny_read_at_relaxed
             .iter()
             .map(|p| (Tier::Relaxed, p.clone()));
+        // A domain the list opens at Relaxed though it holds hosts closed at every tier (`*.helius-rpc.com`
+        // and `mainnet.helius-rpc.com`) is opened for Solana work, and its mainnet names that cannot be
+        // listed open with it. Off, nothing judges a Solana command outside: it is closed at every tier.
+        let deny_domains = all.deny_domains.iter().map(|(tier, host)| {
+            let tier = match holds_closed_host(host, &all.deny_domains) {
+                true => Tier::Relaxed,
+                false => *tier,
+            };
+            (tier, host.clone())
+        });
         SandboxData {
             deny_read: all.deny_read.iter().cloned().chain(relaxed).collect(),
             deny_write: all.deny_write.clone(),
-            deny_domains: all.deny_domains.clone(),
+            deny_domains: deny_domains.collect(),
             ..SandboxData::default()
         }
+    })
+}
+
+/// Whether the domain of `entry` (a host or a `*.` domain) holds another host that `list` closes at every
+/// tier.
+fn holds_closed_host(entry: &str, list: &[(Tier, String)]) -> bool {
+    let domain = entry.strip_prefix("*.").unwrap_or(entry);
+    list.iter().any(|(tier, host)| {
+        let name = host.strip_prefix("*.").unwrap_or(host);
+        *tier == Tier::Relaxed
+            && name
+                .strip_suffix(domain)
+                .is_some_and(|sub| sub.ends_with('.'))
     })
 }
 
@@ -981,12 +1004,26 @@ mod tests {
             "api.mainnet-beta.solana.com",
             "solana-mainnet.g.alchemy.com",
             "*.solana-mainnet.quiknode.pro",
-            "*.helius-rpc.com",
+            "mainnet.helius-rpc.com",
+            "*.mainnet.rpcpool.com",
         ] {
             for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
                 assert!(b.deny_domains_at(tier).contains(&host), "{host} {tier:?}");
             }
         }
+        // A domain shared by a provider's mainnet and test-cluster names is open at Relaxed, and closed
+        // at every tier with the Solana rules off ([`protections`]).
+        for host in ["*.helius-rpc.com", "helius-rpc.com", "*.rpcpool.com"] {
+            assert!(!b.deny_domains_at(Tier::Relaxed).contains(&host), "{host}");
+            assert!(b.deny_domains_at(Tier::Medium).contains(&host), "{host}");
+            let off = protections();
+            assert!(off.deny_domains_at(Tier::Relaxed).contains(&host), "{host}");
+        }
+        let off = protections();
+        assert!(!off
+            .deny_domains_at(Tier::Relaxed)
+            .contains(&"api.devnet.solana.com"));
+        assert!(off.deny_domains_at(Tier::Off).is_empty());
         for host in [
             "api.devnet.solana.com",
             "api.testnet.solana.com",
