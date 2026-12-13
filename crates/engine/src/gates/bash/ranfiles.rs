@@ -77,6 +77,17 @@ const PACKAGE_FOLDERS: &[&str] = &["node_modules", "site-packages"];
 const SKIPPED_FOLDERS: &[&str] = &["node_modules", ".git", "target", ".anchor"];
 /// Most shell scripts in a row whose own scripts are read (`bash a.sh` runs `bash b.sh` …).
 const MAX_NESTED: usize = 8;
+/// Whether shell scripts are read (`bash x.sh`, `source x.sh`, `./x.sh`, a `#!` shell file, the
+/// scripts one runs). Not in 1.3.11 (#94): a script holds every branch it may take, and judging all
+/// of its text as one typed line gives ordinary tool scripts the verdicts of branches they do not
+/// run. Python and Node scripts are read.
+const READS_SHELL_SCRIPTS: bool = false;
+
+/// Whether a script of `kind` is read ([`READS_SHELL_SCRIPTS`]).
+fn reads(kind: Kind) -> bool {
+    kind != Kind::Shell || READS_SHELL_SCRIPTS
+}
+
 /// Most shell scripts whose text the Bash gates judge for one call; past it the rest are not judged.
 const MAX_SHELL_RUNS: usize = 64;
 /// Shells that run the script file they are given.
@@ -173,10 +184,14 @@ pub(crate) fn verdict(
             };
             for dir in &dirs.current {
                 if let Some((what, word, kind)) = &script {
+                    if kind.is_some_and(|kind| !reads(kind)) {
+                        continue;
+                    }
                     let file = named(word, dir).and_then(|path| reader.read(&path));
                     let kind = file
                         .as_ref()
-                        .and_then(|f| kind.or_else(|| kind_of(&word.text, f)));
+                        .and_then(|f| kind.or_else(|| kind_of(&word.text, f)))
+                        .filter(|kind| reads(*kind));
                     let file = file
                         .zip(kind)
                         .filter(|(f, k)| judged.insert((f.real.clone(), Some(*k))));
