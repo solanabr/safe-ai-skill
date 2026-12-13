@@ -86,16 +86,17 @@ pub const SOLANA_RPC_HOSTS: &[&str] = &[
 pub const SOLANA_RPC_ALCHEMY: &str = ".alchemy.com";
 
 /// Whether `host` (lower case, without a port or the root's dot) is one of Triton's Solana hosts.
-/// Triton serves Sui and Monad under the same domain (`<name>.<network>.sui.rpcpool.com`,
-/// `<name>.<network>.monad.rpcpool.com`), so only one label before `.rpcpool.com` counts (an
-/// endpoint's name, a city, Riptide, Preconfirmations) or a name and a Solana cluster
-/// (`<name>.mainnet.rpcpool.com`, `.devnet.`, `.testnet.`).
+/// Triton serves Sui and Monad under the same domain, their hosts named by the chain
+/// (`<name>.<network>.sui.rpcpool.com`, `<name>.sui.rpcpool.com`,
+/// `<name>.<network>.monad.rpcpool.com`), so only one label before `.rpcpool.com` that is not a
+/// chain counts (an endpoint's name, a city, Riptide, Preconfirmations) or a name and a Solana
+/// cluster (`<name>.mainnet.rpcpool.com`, `.devnet.`, `.testnet.`).
 pub fn is_solana_triton_host(host: &str) -> bool {
     let Some(name) = host.strip_suffix(".rpcpool.com") else {
         return false;
     };
     match name.rsplit_once('.') {
-        None => !name.is_empty(),
+        None => !name.is_empty() && !matches!(name, "sui" | "monad"),
         Some((endpoint, cluster)) => {
             !endpoint.is_empty() && matches!(cluster, "mainnet" | "devnet" | "testnet")
         }
@@ -7148,6 +7149,8 @@ mod tests {
             "https://.rpcpool.com",
             "https://.devnet.rpcpool.com",
             "https://evilrpcpool.com",
+            "https://sui.rpcpool.com",
+            "https://monad.rpcpool.com",
         ] {
             assert!(solana_rpc_host(url).is_none(), "{url}");
         }
