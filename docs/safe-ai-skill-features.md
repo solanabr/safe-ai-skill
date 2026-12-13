@@ -1,8 +1,8 @@
 # Safe AI Skill comprehensive feature report
 
-**Version:** 1.3.10  
-**As of:** 11 December 2026  
-**Source:** upstream commit [`7343fb770c91bf63a97a421133856a2ca2b52156`][snapshot]
+**Version:** 1.3.11  
+**As of:** 13 December 2026  
+**Source:** upstream commit [`c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1`][snapshot]
 
 Safe AI Skill is a local security engine for AI development tools. Its main product is a Claude Code plugin backed by a Rust CLI. It inspects tool calls, protects credentials, controls risky operations, scans installed skill packs, records trust decisions, and turns on and keeps up Claude Code's sandbox. It works with general skills, MCP servers and agents; Solana transaction protection is one specialized part of the product, off unless a Solana project or setting turns it on.
 
@@ -52,7 +52,7 @@ This report uses immutable links to the source, so every statement can be checke
 | Runtime firewall | Credentials, outbound data, downloaded code, Git, containers, deletes, kills, publishes and tamper checks; Solana checks | Active; Solana checks off unless switched on |
 | Sandbox settings manager | Claude Code's sandbox block in the project's `.claude/settings.local.json`, written and kept up by the hooks from Relaxed upward | Active |
 | Supply-chain verifier | Static rules, dependency inventory, Git-history inspection, content pins, trust and pack access controls | Active |
-| Shared policy lists | Versioned credential paths, outbound destinations and on-chain verbs | Active; contract 1.2.1 in this snapshot |
+| Shared policy lists | Versioned credential paths, outbound destinations and on-chain verbs | Active; contract 1.2.2 in this snapshot |
 | Codex adapter | Selected shell, patch and MCP gates; result redaction (on in the template) | Experimental |
 | opencode plugin | Selected shell, read, edit, patch and MCP gates | Experimental |
 | Session key generator | Local Ed25519 keypair and cap metadata | Active CLI; no runtime cap enforcement |
@@ -170,7 +170,7 @@ The table and the rest of this report describe the tiers the hooks act at: none 
 
 The on-chain rows hold with the Solana switch on (section 4); with it off they have no opinion. This is a summary, not a rule that every ask becomes deny at High. Some outbound-data and configuration-change asks remain asks there. Relaxed keeps prompts for considerable risks: a `curl` or `wget` POST without secret material, a one-shot runner of an undeclared package, host networking alone and undoing an edit on named files are gated from Medium. Project env writes deliberately reopen at High because raw reads are denied; host editing requirements still apply. `env_read: deny` overrides the ordinary project-env and the Solana CLI configuration read rows at every tier. [Tier behavior][tiers]
 
-Tier resolution starts with Relaxed, then uses the authenticated user choice for the canonical root of the session's project or the global choice. That project is the one the session started in: after a `cd` into a subdirectory, a nested repository or a worktree its tier and repository policy still apply, and what applies there can only raise the tier or tighten env reads. Two inputs can only raise it: the project's `.safe-ai-skill/policy.yaml` (where solana-ai-kit's `/firewall` writes the project's tier) and `SAFE_AI_SKILL_TIER`. So a cloned repository cannot put the plugin at Off, and where one of them raises the tier the hooks act at the raised tier. Lower hints are ignored and reported. Only authenticated user state can select below the base tier, and lowering requires confirmation.
+Tier resolution starts with Relaxed, then uses the authenticated user choice for the canonical root of the session's project or the global choice. That project is the one the session started in: after a `cd` into a subdirectory, a nested repository or a worktree its tier and repository policy still apply, and what applies there can only raise the tier or tighten env reads. A session that starts in a linked worktree takes the main checkout's tier, Solana switch and policy tightenings as a floor, which a policy of the worktree's own can only raise. Two inputs can only raise it: the project's `.safe-ai-skill/policy.yaml` (where solana-ai-kit's `/firewall` writes the project's tier) and `SAFE_AI_SKILL_TIER`. So a cloned repository cannot put the plugin at Off, and where one of them raises the tier the hooks act at the raised tier. Lower hints are ignored and reported. Only authenticated user state can select below the base tier, and lowering requires confirmation.
 
 Repository policy is a tightening overlay, read from the directory the session started in or, when it has none, from the Git toplevel: it can reduce caps, add deny entries, remove readable exceptions, raise the tier, stop changed packs from being re-pinned (`supply_chain.drift: block`) and add permitted scan roots. It cannot disable audit/redaction, replace catalog classifications, loosen grants, or redirect scanning arbitrarily. Invalid YAML, and anything but a regular UTF-8 file of at most 256 KiB, is ignored with a notice; ill-typed values apply a conservative tightening fallback. A tier state that fails authentication, or disappears despite its generation record, raises the effective posture to High. [Tier resolver][tier-source] · [Policy ratchet][ratchet]
 
@@ -200,7 +200,7 @@ The on-chain gate covers recognizable `solana`, `spl-token` and `anchor` command
 | Default-wallet deletion, overwrite or forced replacement (also an account's data dumped over it by `solana program dump`, `program-v4 download` or `account --output-file`) | Deny at every tier |
 | Another keypair that exists in `~/.config/solana` replaced by `solana-keygen new\|recover --force` or written by Write, Edit or NotebookEdit | Deny at every tier; a forced keygen over a keypair elsewhere (`target/deploy/*-keypair.json`) gets what deleting it gets, and so does a file-tool write (Write, Edit, MultiEdit, NotebookEdit, Codex's `apply_patch`, Grok's file tools) onto a `*-keypair.json` that exists, a program's keypair included: deny at every tier; a new file has no opinion |
 
-Network detection combines explicit command flags/config selection, relevant Anchor configuration and the Solana CLI configuration file, read from disk, so that a busy machine cannot leave the network unidentified. Exact recognized hosts determine known networks, among them the devnet endpoints of Helius, Alchemy, QuickNode, Triton, Chainstack and dRPC; unresolved or ambiguous destinations are Unknown. Mainnet is a URL that names it, and also a mainnet endpoint whose name does not: those of Helius's Sender, staked and Gatekeeper hosts, dRPC, Shyft, PublicNode, NOWNodes and OnFinality, and the Solana part of a host that serves several chains (Ankr's and dRPC's `/solana` path, dRPC's `?network=solana`, ERPC's root), so a command or a script given one is judged as on mainnet. A local port that the same line forwards to a mainnet host (`ssh -L`, `-o LocalForward`, the `LocalForward` of an `-F` file, `socat TCP-LISTEN:…`) makes a local cluster on that line mainnet; a forward that an earlier call set up is not seen. A `cd`, a replaced or edited `Anchor.toml` and a `solana config set` earlier on the line are followed: where one may not run, the riskier network counts, and where one cannot be read, the network is Unknown. A switch made by another program (`make use-mainnet`, `git checkout`) is not seen inside the sandbox; in a call sent outside it, such a program before the command leaves the network Unknown. A variable the line sets where the parser does not follow it (an array element, a trap, arithmetic, `declare -n`) names no known network. `localnet` is a test network only while its validator listens on this machine. Anchor environment settings can increase apparent risk, not turn a recognized mainnet operation into a safe test-network action.
+Network detection combines explicit command flags/config selection, relevant Anchor configuration and the Solana CLI configuration file, read from disk, so that a busy machine cannot leave the network unidentified. Exact recognized hosts determine known networks, among them the devnet endpoints of Helius (RPC, secure URLs, LaserStream and the REST API), Alchemy, QuickNode, Triton, Chainstack and dRPC; unresolved or ambiguous destinations are Unknown. Mainnet is a URL that names it, and also a mainnet endpoint whose name does not: those of Helius's Sender, staked and Gatekeeper hosts, Triton's city, Riptide and Preconfirmations hosts, dRPC, Shyft, PublicNode, NOWNodes and OnFinality, and the Solana part of a host that serves several chains (Ankr's and dRPC's `/solana` path, dRPC's `?network=solana`, ERPC's root), so a command or a script given one is judged as on mainnet. A local port that the same line forwards to a mainnet host (`ssh -L`, `-o LocalForward`, the `LocalForward` of an `-F` file, `autossh`, `socat TCP-LISTEN:…`, `caddy reverse-proxy` and the upstreams of the config `caddy run` loads, `gost -L`, `chisel client`, `cloudflared access tcp`, and the rules of the rinetd config file) makes a local cluster on that line mainnet; a forward that an earlier call set up is not seen. A `cd`, a replaced or edited `Anchor.toml` and a `solana config set` earlier on the line are followed: where one may not run, the riskier network counts, and where one cannot be read, the network is Unknown. A switch made by another program (`make use-mainnet`, `git checkout`) is not seen inside the sandbox; in a call sent outside it, such a program before the command leaves the network Unknown. A variable the line sets where the parser does not follow it (an array element, a trap, arithmetic, `declare -n`) names no known network. `localnet` is a test network only while its validator listens on this machine. Anchor environment settings can increase apparent risk, not turn a recognized mainnet operation into a safe test-network action.
 
 The wallet guard protects the configured default wallet against recognized filesystem destruction and forced key-generation/recovery replacement. Where no wallet exists yet, `solana-keygen` may make one. It is not a blanket ban on all filesystem deletion; recursive deletes of what nothing brings back are a gate of their own (section 13). The engine neither signs nor submits the transactions it inspects. [On-chain gate][bash-gate] · [Wallet guard][wallet] · [Network context][context]
 
@@ -247,9 +247,9 @@ deploy close unstake deactivate order position liquidity repay supply claim
 vote proposal payment payments
 ```
 
-Verbs that are everyday words elsewhere (`send`, `sign`, `mint`, `upgrade`, `drain`, `burn`, `deposit`, `execute`, `submit`, `authority`, `launch`, `deploy` and `close`) require wallet, on-chain or payment context in the server, tool or action name, so a chat or mail tool's `send_message` has no opinion. The DeFi and payment verbs (`order`, `position`, `liquidity`, `repay`, `supply`, `claim`, `vote`, `proposal`, `payment`, `payments`) need that context too, and count only in the tool's own name or action and not after a read verb there: `place_perp_order`, `add_liquidity` and `request_payment` ask, `get_position` and `list_payments` don't. The others, and a change of a mint, freeze or upgrade authority, count on any tool. Read-prefixed routed actions are treated differently from value-moving verbs. Payloads can independently reveal transfer amounts, destinations, mint/token units, authority changes or opaque transactions. Beside the keys a grant budgets (`amount`, `sol`, `lamports` and their spellings), any other key of a value move that names an amount (`uiAmount`, `amountInSol`, `inAmount`, case and separators folded) must agree with it, or no grant covers the call; on a read only the budgeted keys count.
+Verbs that are everyday words elsewhere (`send`, `sign`, `mint`, `upgrade`, `drain`, `burn`, `deposit`, `execute`, `submit`, `authority`, `launch`, `deploy` and `close`) require wallet, on-chain or payment context in the server, tool or action name, so a chat or mail tool's `send_message` has no opinion. The DeFi and payment verbs (`order`, `position`, `liquidity`, `repay`, `supply`, `claim`, `vote`, `proposal`, `payment`, `payments`) need that context too, and count only in the tool's own name or action and not after a read verb there: `place_perp_order`, `add_liquidity` and `request_payment` ask, `get_position` and `list_payments` don't. The others, and a change of a mint, freeze or upgrade authority, count on any tool. Read-prefixed routed actions are treated differently from value-moving verbs. Payloads can independently reveal transfer amounts, destinations, mint/token units, authority changes or opaque transactions. Beside the keys a grant budgets (`amount`, `sol`, `lamports` and their spellings), any other key of a value move that names an amount (`uiAmount`, `amountInSol`, `inAmount`, case and separators folded) must agree with it, or no grant covers the call; on a read only the budgeted keys count. A swap's amount counts as SOL only when its input (`inputMint`, `input_mint`, `src_token`, `sellTokenMint` and their spellings) is SOL or wSOL, or native SOL on a chain the call names as Solana; a swap that names no input counts only an amount whose key names SOL or lamports, or one PumpPortal's `denominatedInSol` puts in SOL. A sell, an exact-output swap, and one that names an amount the gate does not read (in a nested quote or a list) are never covered by a grant.
 
-Calls generally ask and are denied at High. Staking/delegation, token transfers, authority/destructive operations, MCP deploy/upgrade, opaque prebuilt transactions, send-all forms, unreadable SOL amounts, conflicting amount representations (under any key that names an amount) and fees or tips above what a grant covers (more than 0.01 SOL, a compute-unit price above 1,000,000 micro-lamports, or a fee that cannot be read) are non-relaxable. SOL and token units are not interchangeable. Only eligible, unambiguous scopes can match a confirmed grant.
+Calls generally ask and are denied at High. Staking/delegation, token transfers, swaps that spend another token, exact-output swaps, authority/destructive operations, MCP deploy/upgrade, opaque prebuilt transactions, send-all forms, unreadable SOL amounts, conflicting amount representations (under any key that names an amount) and fees or tips above what a grant covers (more than 0.01 SOL, a compute-unit price above 1,000,000 micro-lamports, or a fee that cannot be read) are non-relaxable. SOL and token units are not interchangeable. Only eligible, unambiguous scopes can match a confirmed grant.
 
 A wallet or payment surface of any chain is general, so these checks also apply with the Solana switch off, and a call asks as it does with it on. Two parts depend on the switch: a grant relaxes a plain SOL send only with it on (off, every value-moving call is a hard guard and nothing is debited), and an authority name that only a Solana token or program has (`setMintAuthority`) makes a tool a wallet surface only with it on. [MCP gate][mcp]
 
@@ -362,7 +362,7 @@ The outbound-data gate inspects Bash networking commands, interpreter snippets, 
 | Destination on the tier's shared exfiltration list | Deny, except plain reads from designated paste/file-drop services ask |
 | Request to an ngrok or Cloudflare quick tunnel (`*.ngrok-free.app`, `*.ngrok.app`, `*.ngrok.io`, `*.trycloudflare.com`) | Ask at Relaxed, so a user can reach their own; deny from Medium. Secret-shaped data sent to one, and the other tunnel services on the list, stay denied |
 | Recognizable secret-shaped URL/body data (a URL's userinfo included), or a seed phrase, base58 Solana keypair or 64-byte key array in a header, to a non-exempt destination; a seed phrase, base58 keypair or 64-byte key array to an exempt developer service too (the array in a body or URL only when its first 32 bytes derive the last 32; an RPC provider's subdomain included), and so is a token of a format known by its prefix (`ghp_`, `AKIA`, `sk-` …) in the URL, body or a header of a developer service that does not take it as its own (GitHub's to GitHub, GitLab's to `gitlab.com`, npm's to the npm and Yarn registries, PyPI's to PyPI), this machine aside | Deny at every tier |
-| Interpreter code (`node -e`, `python3 -c`, a script file it runs that is new or changed since the last commit) or httpie (`http`, `xh`) that sends a secret, also copied to another variable first | As the same `curl` request: a secret-named variable or the environment in a body asks at every tier, the key of a wallet in any part denies, a credential in a header has no opinion |
+| Interpreter code (`node -e`, `python3 -c`, a Python or Node script file it runs that is new or changed since the last commit; a new shell script it runs, from Medium, for a key file or secret it sends: an ask at Medium, a deny at High) or httpie (`http`, `xh`) that sends a secret, also copied to another variable first | As the same `curl` request: a secret-named variable or the environment in a body asks at every tier, the key of a wallet in any part denies, a credential in a header has no opinion |
 | Large encoded data sent to a non-exempt destination | Ask; a `curl` or `wget` POST follows its own rows below |
 | A WebFetch, MCP URL argument, or `curl`, `wget` or httpie request to a cloud metadata endpoint (`169.254.169.254` and its decimal, hex, octal, short and IPv6-mapped spellings, `fd00:ec2::254`, `169.254.170.2`, `metadata.google.internal`, `100.100.100.200`, `168.63.129.16` and the other providers' documented addresses) | Ask at Relaxed, deny from Medium; other programs (`ssh`, `nc`, interpreter code) are not judged this way |
 | A WebFetch or MCP `http(s)` URL argument to an address on a private or link-local network (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `fc00::/7`, `fe80::/10`) | Ask from Medium, no opinion at Relaxed; another scheme (a database URL), a Bash command and this machine keep no opinion |
@@ -392,7 +392,7 @@ A registry keeps what it publishes, and it is a host every other check lets thro
 
 ### Download-and-run
 
-The engine recognizes visible download-and-execute flows, including a downloaded file run later in the same command, a fetched body fed to a shell/interpreter and common PowerShell download/execution idioms when present in inspected command text.
+The engine recognizes visible download-and-execute flows, including a downloaded file run later in the same command, a fetched body fed to a shell/interpreter (also one a virtual machine runs on its standard input: `curl … | orb`, `| lima`, `| colima ssh`, `| multipass exec vm -- sh`, or gets in a here-string, a `< <(curl …)` or a `-c` script) and common PowerShell download/execution idioms when present in inspected command text.
 
 It also checks one-shot package runners: `npx`, `npm exec`, `pnpm dlx`, `pnpx`, `yarn dlx`, `bunx`, `uvx`, `uv tool run` and `pipx run`. At Relaxed only a package from a repository, a URL or an alias asks; from Medium, so does one from another registry (a flag, or a variable the line sets such as `npm_config_registry`) or one that the project's manifests and lockfiles do not declare. Shipped package, organization, installer-host and official-installer exceptions reduce prompts for selected developer tooling.
 
@@ -718,12 +718,12 @@ The block goes where Claude Code reads the local settings file: at the repositor
 | Level | Main managed settings |
 |---|---|
 | Relaxed and up | `sandbox.enabled: true`; read denies for credential stores, the logins of git, npm, cargo, `gh`, docker, kubectl and the cloud CLIs, browser stores, shell histories and persistence files; the exfiltration list and Solana's mainnet RPC hosts as `sandbox.network.deniedDomains`; where programs on the `PATH` come from (`~/.cargo/bin`, `~/.avm/bin`, Solana's `install` folder) closed to writes; `env.NODE_USE_ENV_PROXY`, so that Node uses the sandbox's network; on a Mac the system's file watcher, so that dev servers see a change; on Linux and WSL2 empty folders beneath the names Claude Code protects, so that `git add -A` works; usability allowances, the repository's git directory among them; `git push`, `pull` and `fetch`, `gh pr`, `run` and `issue` and the plugin's state commands outside the sandbox |
-| Relaxed only | Commands that cannot work inside run outside from the start when nothing else is in their line: `docker`, `gh`, `ssh`, `scp`, `brew`, `kubectl`, the cloud CLIs, `playwright`, `vercel`, the process tools, the parts of `git` that write `.git/config` or need a login, and more. Every host is open but the denied ones (`allowedDomains: ["*"]`), devnet's and testnet's RPC hosts among them. The default Solana wallet is closed to reads. On a Mac, `enableWeakerNetworkIsolation` lets programs written in Go check TLS, and Claude Code's temp folder is open to Unix sockets |
+| Relaxed only | Commands that cannot work inside run outside from the start when nothing else is in their line: `docker`, `gh`, `ssh`, `scp`, `brew`, `kubectl`, the cloud CLIs, `playwright`, `vercel`, the process tools, the parts of `git` that write `.git/config` or need a login, and more. Every host is open but the denied ones (`allowedDomains: ["*"]`), devnet's and testnet's RPC hosts among them, Helius's, Triton's, Syndica's and extrnode's included. The default Solana wallet is closed to reads. On a Mac, `enableWeakerNetworkIsolation` lets programs written in Go check TLS, and Claude Code's temp folder is open to Unix sockets |
 | Medium | Claude transcripts, the RPC hosts of devnet and testnet and the Solana keypair files (`~/.config/solana/*.json`) closed too; none of Relaxed's other exceptions, so a host the block does not name asks; with the Solana switch on, `solana`, `spl-token`, `anchor deploy`, `anchor upgrade` and the IDL writes run outside to sign |
 | High | A `~/` read fence with allowances for the project, temp and toolchain folders; `permissions.blockReadsOutsideWorkingDirectories`; a `Bash(bash -c *)` permission deny; `permissions.ask` for the Workflow tool and for a Bash call with `dangerouslyDisableSandbox`; `Edit` denies of the project's Claude Code settings and `.mcp.json`; the project's env files (`.env`, `.env.local`, `.env.*.local`, `.env.development`, `.env.production`, `.env.staging`, `.env.test`) closed to sandboxed reads; `sandbox.failIfUnavailable`, so that Claude Code does not start without a working sandbox, where it has one for the OS |
 | Off | Remove previously owned settings (`firewall apply off`, confirming `tier off`, a session start at Off); never write `sandbox.enabled: false` |
 
-Solana's mainnet RPC hosts are closed at every tier: Solana's own (`api.mainnet-beta.solana.com` and `api.mainnet.solana.com`), those of QuickNode, Alchemy (its streaming hosts too), Chainstack (its Yellowstone gRPC host too), dRPC, Shyft, PublicNode (RPC and gRPC), OnFinality, Infura, Tatum (RPC and gRPC) and Validation Cloud, every host of Helius, Triton, Syndica and extrnode, whose names serve mainnet and the test clusters alike, and Jito's mainnet block engines (`mainnet.block-engine.jito.wtf` and its regional hosts). A provider's host is closed when its docs give it for Solana mainnet alone. Inside, web3.js 1 and Anchor's client can see a transaction land and still report that it failed, and a second try sends it again. Closed, a script that sends to mainnet fails before it sends anything, and runs outside, where the plugin's gates read it. At Relaxed every host the block does not name is open inside: other providers' mainnet endpoints, and hosts that serve several chains under one name (Ankr's, dRPC's `lb.drpc.live`, GetBlock's), which can't be closed for Solana alone. From Medium such a host asks.
+Solana's mainnet RPC hosts are closed at every tier: Solana's own (`api.mainnet-beta.solana.com` and `api.mainnet.solana.com`), those of QuickNode, Alchemy (its streaming hosts too), Chainstack (its Yellowstone gRPC host too), dRPC, Shyft, PublicNode (RPC and gRPC), OnFinality, Infura, Tatum (RPC and gRPC) and Validation Cloud, the mainnet names of Helius, Triton (`*.mainnet.rpcpool.com`, its city, Riptide and Preconfirmations hosts), Syndica and extrnode, and Jito's mainnet block engines (`mainnet.block-engine.jito.wtf` and its regional hosts). A provider's host is closed when its docs give it for Solana mainnet alone. The whole domains of Helius, Triton, Syndica and extrnode, whose names serve mainnet and the test clusters alike, are closed from Medium on, and at every tier with the Solana rules off; at Relaxed they are open, so a script or a test on their devnet runs inside, and so are the mainnet names that can't be listed (a Helius project's `<name>-fast-mainnet` URL, a Triton endpoint named without a cluster). Inside, web3.js 1 and Anchor's client can see a transaction land and still report that it failed, and a second try sends it again. Closed, a script that sends to mainnet fails before it sends anything, and runs outside, where the plugin's gates read it. At Relaxed every host the block does not name is open inside: other providers' mainnet endpoints, and hosts that serve several chains under one name (Ankr's, dRPC's `lb.drpc.live`, GetBlock's), which can't be closed for Solana alone. From Medium such a host asks.
 
 With the Solana switch on, the block adds the exceptions Solana work needs: the toolchain folders, `surfpool start` and `anchor test` outside the sandbox, at Relaxed and Medium also `solana`, `spl-token`, `anchor deploy`, `anchor upgrade` and the IDL writes (`anchor idl init`, `upgrade`, `write-buffer`, `set-buffer`, `set-authority`, `close`, `erase-authority`), which sign with the wallet, and at Relaxed the builds in Docker. `firewall apply` adds them to a block written without them only with the user's confirmation code, unless a file turns the switch on (`solana: on` in a policy file). They are data, an embedded `sandbox.list` in the pack format, not the engine's code. A kit can ship its own under `.safe-ai-skill/packs/<id>/`: it can add denies and leave exceptions out, and an exception the embedded list doesn't have is not applied. A project's packs may hold 512 sandbox records together, of up to 512 bytes. With the switch off the block keeps only what the list closes: the RPC hosts, the default wallet (closed to reads and writes at every tier then), and the Solana folders on the `PATH`. The block follows the switch of the project that holds it, also within a session.
 
@@ -902,7 +902,7 @@ A headless signal or `CONFIRM_MAINNET` that the project's own `.claude/settings.
 
 ### Shared lists
 
-Contract 1.2.1 contains **66 credential records, 84 outbound-host records and 43 on-chain verb records**, with counts and SHA-256 values in `MANIFEST`. These are list records, not a claim of that many independent protection mechanisms. The engine embeds crate-local copies; repository CI checks them against the canonical `policy/shared` files. Dependent gates conservatively ask when shared-list integrity/parsing fails. SessionStart prints the contract version and the first 12 characters of the `MANIFEST` sha256; nothing compares them with a kit pin. [Shared manifest][manifest] · [List loader][lists]
+Contract 1.2.2 contains **66 credential records, 84 outbound-host records and 43 on-chain verb records**, with counts and SHA-256 values in `MANIFEST`. These are list records, not a claim of that many independent protection mechanisms. The engine embeds crate-local copies; repository CI checks them against the canonical `policy/shared` files. Dependent gates conservatively ask when shared-list integrity/parsing fails. SessionStart prints the contract version and the first 12 characters of the `MANIFEST` sha256; nothing compares them with a kit pin. [Shared manifest][manifest] · [List loader][lists]
 
 ## 24. Host integrations
 
@@ -1091,103 +1091,113 @@ Compared with 1.3.2, this version includes:
 4. New asks and denies: `cargo install --path` and of a commit, `avm install` of a path or commit, cloud metadata endpoints, writes onto an existing keypair file, known-format tokens to a developer service that is not theirs, and more `diskutil` verbs; Anchor's `otter-sec` home gets what its old URLs get.
 5. The shell reader follows more zsh and bash forms and brace lists among arguments; a command run in an OrbStack or Colima machine is also judged as run here, its own `sudo`, restarts, devices and signals left to it.
 
+**From 1.3.11**
+
+1. Python and Node scripts a line runs that name a credential path, also built from the home folder (`os.homedir()`, `process.env.HOME`, `Path.home()`), get the inline deny; a Solana keypair counts when the code can send it. From Medium, shell scripts are read for key sends and mainnet actions only: ask at Medium, deny at High.
+2. A session started in a linked worktree takes the main checkout's tier, Solana switch and policy as a floor.
+3. A download handed to a virtual machine's shell (`curl … | orb`, `| lima`, `| colima ssh`, `| multipass exec`, a here-string or `-c` code there) gets the verdict of `curl … | sh`.
+4. autossh, Caddy, gost, chisel, cloudflared and rinetd forwards make a local port mainnet, as `ssh -L` and `socat` do.
+5. A swap grant counts an MCP swap's amount as SOL only when the swap spends SOL; a token-in, exact-output or unreadable swap asks under a grant.
+6. Helius's devnet secure URLs, LaserStream and REST API hosts count as devnet; Triton's city, Riptide and Preconfirmations hosts and Helius's `fs-beta` count as mainnet; Triton's Sui and Monad hosts no longer count as Solana. At Relaxed the sandbox lets scripts reach these providers' devnet hosts; their mainnet hosts stay closed.
+7. npm: when npm skips the install script (npm 12 blocks those nobody approved), the first command downloads the binary and checks it against `SHA256SUMS`.
+
 Most of these changes refine existing features. The sandbox is Claude Code's own, which the plugin now configures by itself. They do not introduce a new tier model, activate the Rugcheck/Squads helpers or eliminate the host and static-analysis boundaries described above. [Changelog][changelog]
 
-[snapshot]: https://github.com/solanabr/safe-ai-skill/commit/7343fb770c91bf63a97a421133856a2ca2b52156
-[architecture]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/ARCHITECTURE.md
-[cli]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/docs/cli.md
-[hooks]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/plugins/safe-ai-skill/hooks/hooks.json
-[main]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/main.rs
-[shim]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/plugins/safe-ai-skill/bin/safe-ai-skill
-[tiers]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/docs/tiers.md
+[snapshot]: https://github.com/solanabr/safe-ai-skill/commit/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1
+[architecture]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/ARCHITECTURE.md
+[cli]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/docs/cli.md
+[hooks]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/plugins/safe-ai-skill/hooks/hooks.json
+[main]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/main.rs
+[shim]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/plugins/safe-ai-skill/bin/safe-ai-skill
+[tiers]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/docs/tiers.md
 [tiers-off]: tiers.md#names-order-and-off
-[tier-source]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/policy/tier.rs
-[ratchet]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/policy/ratchet.rs
-[bash-gate]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/bash.rs
-[wallet]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/wallet.rs
-[context]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/context.rs
-[solana-switch]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/policy/solana.rs
-[tamper-fix]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/tamper.rs
-[spend]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/spend.rs
-[mcp]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/mcp.rs
-[mcpexec]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/mcpexec.rs
-[shellcmd]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/shellcmd.rs
-[credpaths]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/credpaths.rs
-[creddump]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/creddump.rs
-[credentials]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/policy/shared/credentials.list
-[secretpath]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/secretpath.rs
-[history-gate]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/history.rs
-[redact]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/redact.rs
-[env-values]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/env/values.rs
-[envread]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/envread.rs
-[promptguard]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/promptguard.rs
-[bip39]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/bip39.rs
-[env]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/env/mod.rs
-[env-schema]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/env/schema.rs
-[exfil]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/exfil.rs
-[secrets]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/secrets.rs
-[exfil-list]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/policy/shared/exfil-hosts.list
-[publish]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/publish.rs
-[fetchexec]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/fetchexec.rs
-[encoded]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/encoded.rs
-[shell-parser]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/context/shell.rs
-[gitguard]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/gitguard.rs
-[keyfiles]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/keyfiles.rs
-[containers]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/containers.rs
-[volumes]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/volumes.rs
-[wipe]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/wipe.rs
-[kill]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/kill.rs
-[tamper]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/tamper.rs
-[sshdir]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/sshdir.rs
-[fw-guard]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/firewall/guard.rs
-[configchange]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/configchange.rs
-[refusals]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/refusals.rs
-[told]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/told.rs
-[permreq]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/permreq.rs
-[confirm]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/confirm.rs
-[grants]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/grants.rs
-[relax]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/relax.rs
-[headless]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/headless.rs
-[rules]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/rules/mod.rs
-[scanner]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/docs/scanner-coverage.md
-[verify-state]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/state.rs
-[deps]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/rules/deps/mod.rs
-[deppin]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/deppin.rs
-[history]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/history.rs
-[gitobj]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/gitobj.rs
-[verify]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/mod.rs
-[enforce]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/enforce.rs
-[trust]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/trust.rs
-[verify-check]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/check.rs
-[provenance]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/provenance.rs
-[osv]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/osv.rs
-[registry]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/registry.rs
-[firewall]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/firewall/mod.rs
-[fw-sync]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/firewall/sync.rs
-[fw-list]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/policy/builtin-solana/sandbox.list
-[sandbox]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/sandbox.rs
-[sb-failure]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/sandbox/failure.rs
-[doctor]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/doctor.rs
-[codex-doctor]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/adapt/codex_doctor.rs
-[notice]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/notice.rs
-[datadir]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/datadir.rs
-[statefile]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/statefile.rs
-[audit]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/audit.rs
-[report]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/report.rs
-[policy]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/plugins/safe-ai-skill/policy/default.policy.yaml
-[manifest]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/policy/shared/MANIFEST
-[lists]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/lists.rs
-[adapters]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/docs/adapters.md
-[codex-hooks]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/adapters/codex/hooks.json
-[opencode-plugin]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/adapters/opencode/safe-ai-skill.js
-[readme]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/README.md
-[installer]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/install.sh
-[localfs]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/localfs.rs
-[upgrading]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/docs/upgrading.md
-[migrate]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/migrate.rs
-[changelog]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/CHANGELOG.md
-[tests]: https://github.com/solanabr/safe-ai-skill/tree/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/tests
-[scripts]: https://github.com/solanabr/safe-ai-skill/tree/7343fb770c91bf63a97a421133856a2ca2b52156/scripts
-[workflows]: https://github.com/solanabr/safe-ai-skill/tree/7343fb770c91bf63a97a421133856a2ca2b52156/.github/workflows
-[releasing]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/docs/RELEASING.md
-[security]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/SECURITY.md
+[tier-source]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/policy/tier.rs
+[ratchet]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/policy/ratchet.rs
+[bash-gate]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/bash.rs
+[wallet]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/wallet.rs
+[context]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/context.rs
+[solana-switch]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/policy/solana.rs
+[tamper-fix]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/tamper.rs
+[spend]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/spend.rs
+[mcp]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/mcp.rs
+[mcpexec]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/mcpexec.rs
+[shellcmd]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/shellcmd.rs
+[credpaths]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/credpaths.rs
+[creddump]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/creddump.rs
+[credentials]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/policy/shared/credentials.list
+[secretpath]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/secretpath.rs
+[history-gate]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/history.rs
+[redact]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/redact.rs
+[env-values]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/env/values.rs
+[envread]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/envread.rs
+[promptguard]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/promptguard.rs
+[bip39]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/bip39.rs
+[env]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/env/mod.rs
+[env-schema]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/env/schema.rs
+[exfil]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/exfil.rs
+[secrets]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/secrets.rs
+[exfil-list]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/policy/shared/exfil-hosts.list
+[publish]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/publish.rs
+[fetchexec]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/fetchexec.rs
+[encoded]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/encoded.rs
+[shell-parser]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/context/shell.rs
+[gitguard]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/gitguard.rs
+[keyfiles]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/keyfiles.rs
+[containers]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/containers.rs
+[volumes]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/volumes.rs
+[wipe]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/wipe.rs
+[kill]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/kill.rs
+[tamper]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/tamper.rs
+[sshdir]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/sshdir.rs
+[fw-guard]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/firewall/guard.rs
+[configchange]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/configchange.rs
+[refusals]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/refusals.rs
+[told]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/told.rs
+[permreq]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/gates/permreq.rs
+[confirm]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/confirm.rs
+[grants]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/grants.rs
+[relax]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/relax.rs
+[headless]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/headless.rs
+[rules]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/verify/rules/mod.rs
+[scanner]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/docs/scanner-coverage.md
+[verify-state]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/verify/state.rs
+[deps]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/verify/rules/deps/mod.rs
+[deppin]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/verify/deppin.rs
+[history]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/verify/history.rs
+[gitobj]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/verify/gitobj.rs
+[verify]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/verify/mod.rs
+[enforce]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/verify/enforce.rs
+[trust]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/verify/trust.rs
+[verify-check]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/verify/check.rs
+[provenance]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/verify/provenance.rs
+[osv]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/verify/osv.rs
+[registry]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/registry.rs
+[firewall]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/firewall/mod.rs
+[fw-sync]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/firewall/sync.rs
+[fw-list]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/policy/builtin-solana/sandbox.list
+[sandbox]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/sandbox.rs
+[sb-failure]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/sandbox/failure.rs
+[doctor]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/doctor.rs
+[codex-doctor]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/adapt/codex_doctor.rs
+[notice]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/notice.rs
+[datadir]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/datadir.rs
+[statefile]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/statefile.rs
+[audit]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/audit.rs
+[report]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/report.rs
+[policy]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/plugins/safe-ai-skill/policy/default.policy.yaml
+[manifest]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/policy/shared/MANIFEST
+[lists]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/lists.rs
+[adapters]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/docs/adapters.md
+[codex-hooks]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/adapters/codex/hooks.json
+[opencode-plugin]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/adapters/opencode/safe-ai-skill.js
+[readme]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/README.md
+[installer]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/install.sh
+[localfs]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/localfs.rs
+[upgrading]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/docs/upgrading.md
+[migrate]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/src/migrate.rs
+[changelog]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/CHANGELOG.md
+[tests]: https://github.com/solanabr/safe-ai-skill/tree/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/crates/engine/tests
+[scripts]: https://github.com/solanabr/safe-ai-skill/tree/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/scripts
+[workflows]: https://github.com/solanabr/safe-ai-skill/tree/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/.github/workflows
+[releasing]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/docs/RELEASING.md
+[security]: https://github.com/solanabr/safe-ai-skill/blob/c8ebe68d3095b0fcbc83ade404d5fbec1a585ef1/SECURITY.md

@@ -40,7 +40,7 @@ use serde_json::{Map, Value};
 use crate::context::shell;
 use crate::gate::Verdict;
 use crate::gates::creddump::records;
-use crate::gates::secrets::{SOLANA_RPC_ALCHEMY, SOLANA_RPC_HOSTS};
+use crate::gates::secrets::{is_solana_triton_host, SOLANA_RPC_ALCHEMY, SOLANA_RPC_HOSTS};
 use crate::gates::{creddump, envread};
 use crate::headless::{self, Unattended};
 use crate::policy::tier::{Tier, TierContext};
@@ -1604,6 +1604,7 @@ pub(crate) fn is_dev_host(host: &str) -> bool {
     }
     host.strip_suffix(SOLANA_RPC_ALCHEMY)
         .is_some_and(|sub| sub.starts_with("solana-") && !sub.ends_with('.'))
+        || is_solana_triton_host(host)
 }
 
 // ---------------------------------------------------------------------------

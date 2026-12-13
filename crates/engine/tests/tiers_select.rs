@@ -56,8 +56,8 @@ impl World {
                 .find(|(key, _)| *key == k)
                 .map(|(_, v)| v.to_string())
         };
-        let other = tier::OtherProject::default();
-        tier::resolve(&tier::project_root(cwd), dir, &policy, &lookup, other)
+        let (other, main) = (tier::OtherProject::default(), tier::OtherProject::default());
+        tier::resolve(&tier::project_root(cwd), dir, &policy, &lookup, other, main)
     }
 
     fn resolve(&self, env: &[(&str, &str)]) -> Resolution {

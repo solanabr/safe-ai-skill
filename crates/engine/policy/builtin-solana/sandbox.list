@@ -42,12 +42,16 @@
 # client can see a transaction land and still say that it failed, since they wait for a WebSocket that doesn't go
 # through the sandbox's proxy, and a second try sends it again. Closed, a script fails before it sends and runs
 # outside, where the gates read it. Mainnet's are closed at every tier. Devnet's and testnet's are open at Relaxed,
-# where a transaction sent twice costs test funds alone, and closed from Medium on. A provider whose one name serves
-# mainnet and the test clusters alike stays closed at every tier. `solana`, `spl-token` and the deploys of `anchor`
-# leave at Relaxed. The providers' hosts that serve other chains too are named by their Solana part. A host that
-# serves other chains under one name (Ankr's, dRPC's `lb.drpc.live`, GetBlock's, QuickNode's names without a cluster)
-# cannot be closed for Solana alone, and at Relaxed, where every host is open, it and the hosts this list does not
-# name (a provider's whose docs do not say which network it serves) stay open inside.
+# where a transaction sent twice costs test funds alone, and closed from Medium on. The domains that Helius, Triton,
+# Syndica and extrnode share between mainnet and the test clusters are open at Relaxed, so a script or a test on their
+# devnet runs inside, and closed from Medium on; their mainnet names are closed at every tier. A `*.` entry closes
+# every name below it, so the mainnet names that cannot be listed (a Helius project's `<name>-fast-mainnet` URL, a
+# Triton endpoint named without a cluster) are open inside at Relaxed. With the Solana rules off, nothing judges a
+# Solana command outside, and these domains stay closed at every tier (`firewall/domain.rs`, `protections`). `solana`,
+# `spl-token` and the deploys of `anchor` leave at Relaxed. The providers' hosts that serve other chains too are named
+# by their Solana part. A host that serves other chains under one name (Ankr's, dRPC's `lb.drpc.live`, GetBlock's,
+# QuickNode's names without a cluster) cannot be closed for Solana alone, and at Relaxed, where every host is open, it
+# and the hosts this list does not name (a provider's whose docs do not say which network it serves) stay open inside.
 
 [allow-read]
 ~/.anchor
@@ -62,39 +66,89 @@ relaxed ~/.cache/solana
 relaxed ~/.config/solana
 
 [deny-domains]
-*.extrnode.com
-*.helius-rpc.com
 *.mainnet.block-engine.jito.wtf
-*.rpcpool.com
+*.mainnet.rpcpool.com
 *.solana-mainnet.quiknode.pro
-*.syndica.io
+ams-sender.helius-rpc.com
+ams.rpcpool.com
+api-mainnet.helius-rpc.com
 api.mainnet-beta.solana.com
 api.mainnet.solana.com
-helius-rpc.com
+beta.helius-rpc.com
+chainstream.api.syndica.io
+ewr-sender.helius-rpc.com
+fra-sender.helius-rpc.com
+fra.rpcpool.com
+fs-beta.helius-rpc.com
+laserstream-mainnet-ams.helius-rpc.com
+laserstream-mainnet-ewr-untruncated.helius-rpc.com
+laserstream-mainnet-ewr.helius-rpc.com
+laserstream-mainnet-fra-untruncated.helius-rpc.com
+laserstream-mainnet-fra.helius-rpc.com
+laserstream-mainnet-lax.helius-rpc.com
+laserstream-mainnet-lon.helius-rpc.com
+laserstream-mainnet-pitt.helius-rpc.com
+laserstream-mainnet-sgp.helius-rpc.com
+laserstream-mainnet-slc.helius-rpc.com
+laserstream-mainnet-tyo.helius-rpc.com
+laserstream-mainnet.helius-rpc.com
+lon-sender.helius-rpc.com
+lon.rpcpool.com
+mainnet-backup.helius-rpc.com
 mainnet.block-engine.jito.wtf
+mainnet.global.z2.helius-rpc.com
+mainnet.helius-rpc.com
 mainnet.solana.validationcloud.io
+medium *.extrnode.com
+medium *.helius-rpc.com
+medium *.rpcpool.com
 medium *.solana-devnet.quiknode.pro
 medium *.solana-testnet.quiknode.pro
+medium *.syndica.io
 medium api.devnet.solana.com
 medium api.testnet.solana.com
+medium helius-rpc.com
 medium solana-devnet.core.chainstack.com
 medium solana-devnet.drpc.org
 medium solana-devnet.g.alchemy.com
+nyc.rpcpool.com
+pit.rpcpool.com
+preconfs.rpcpool.com
+riptide-ams.rpcpool.com
+riptide-fra.rpcpool.com
+riptide-lon.rpcpool.com
+riptide-nyc.rpcpool.com
+riptide-pit.rpcpool.com
+riptide-sgp.rpcpool.com
+riptide-slc.rpcpool.com
+riptide-tyo.rpcpool.com
+riptide.rpcpool.com
 rpc.shyft.to
+sender.helius-rpc.com
+sg-sender.helius-rpc.com
+sgp.rpcpool.com
+slc-sender.helius-rpc.com
+slc.rpcpool.com
 solana-mainnet-ewr.streaming.alchemy.com
 solana-mainnet-fra.streaming.alchemy.com
 solana-mainnet-grpc.gateway.tatum.io
 solana-mainnet-slc.streaming.alchemy.com
 solana-mainnet-tyo.streaming.alchemy.com
+solana-mainnet.api.syndica.io
+solana-mainnet.chainstream.syndica.io
 solana-mainnet.core.chainstack.com
 solana-mainnet.g.alchemy.com
 solana-mainnet.gateway.tatum.io
 solana-mainnet.infura.io
+solana-mainnet.rpc.extrnode.com
 solana-mainnet.streaming.alchemy.com
 solana-rpc.publicnode.com
 solana-yellowstone-grpc.publicnode.com
 solana.api.onfinality.io
 solana.drpc.org
+staked.helius-rpc.com
+tyo-sender.helius-rpc.com
+tyo.rpcpool.com
 yellowstone-solana-mainnet.core.chainstack.com
 
 [deny-read]

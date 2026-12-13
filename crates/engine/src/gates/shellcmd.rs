@@ -158,7 +158,8 @@ pub fn recovered_scripts(command: &str) -> Option<Vec<String>> {
 /// With the Solana rules on, so is each command `Anchor.toml` has the line's `anchor` commands
 /// run ([`bash::anchor_commands`]), in the folder of that file. The script files the line, its
 /// scripts and those commands have an interpreter run are read, and the test files of their test
-/// runners ([`bash::ran_files_verdict`]).
+/// runners ([`bash::ran_files_verdict`]); a new or changed shell script among them is judged here as its
+/// commands would be typed, in the folder it runs in.
 pub fn recovered_verdict(
     command: &str,
     cwd: &Path,
@@ -185,7 +186,16 @@ pub fn recovered_verdict(
         ]
         .map(|v| v.map(|v| run_by(v, &run.source)))
     });
-    let files = bash::ran_files_verdict(command, &scripts, &anchor, cwd, policy);
+    let (files, shells) = bash::ran_files_verdict(command, &scripts, &anchor, cwd, policy);
+    // A new or changed shell script the line runs: its commands as typed, where it runs.
+    let run_by_file = shells.iter().flat_map(|run| {
+        let at = run.dir.as_path();
+        [
+            verdicts(&run.text, at, policy, dir, Level::Inner, Origin::Part),
+            encoded_verdict(&run.text, at, policy, dir),
+        ]
+        .map(|v| v.map(|v| run_by(v, &run.source)))
+    });
     strictest(
         scripts
             .iter()
@@ -196,6 +206,7 @@ pub fn recovered_verdict(
                 ]
             })
             .chain(run_by_anchor)
+            .chain(run_by_file)
             .chain([files]),
     )
 }

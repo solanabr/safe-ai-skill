@@ -140,7 +140,7 @@ impl Pins {
         entry: &mut PackEntry,
         sweep_until: Option<Instant>,
     ) -> usize {
-        self.observe_within(canonical, entry, sweep_until, WALK_BUDGET)
+        self.observe_within(canonical, entry, sweep_until, super::allowance(WALK_BUDGET))
     }
 
     /// [`Self::observe`] with an explicit snapshot allowance (tests shrink it).

@@ -68,7 +68,7 @@ pub enum Os {
     Windows,
 }
 
-/// The lowest kit tier whose sandbox `denyRead` carries an entry. Hook consumers ignore it.
+/// The lowest tier whose sandbox `denyRead` carries an entry. Hook consumers ignore it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SbTier {
     /// From Relaxed.

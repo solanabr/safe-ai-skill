@@ -37,6 +37,7 @@ use crate::gates::bash::{is_solana_readonly, is_spl_readonly};
 use crate::gates::encoded::{self, Decoder};
 
 use carriers::{Carried, Runs as CarriedRuns};
+pub(crate) use elsewhere::{machine_runs_input, machine_runs_shell, machine_words};
 use functions::Body;
 pub use inline::{
     code_moves_value, starts_any_program, starts_program_as, starts_program_in,

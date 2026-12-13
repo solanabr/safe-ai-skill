@@ -4,6 +4,41 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 ---
 
+## [1.3.11] — 2026-12-13
+
+### Changed
+
+- **A Python or Node script a line runs gets the deny the same code gets inline when it names a credential path,** as it already did for the secrets it sends. This covers a new or changed script that `python3`, `uv run`, `node`, `tsx`, `ts-node`, `bun`, `deno run` or an `anchor run` entry runs, and `./x.py` by its `#!` line. A Solana keypair counts when the code can send it, not when the code loads it to sign. A file a line runs more than once is judged for each way it runs. Committed scripts keep their verdict.
+- **From Medium, a new or changed shell script a line runs is read for two things.** The first is a command that sends a key file, its contents or another secret (`curl -F f=@~/.ssh/id_ed25519`, `scp`, an env file or a secret-named variable posted). The second is a Solana transfer, deploy or upgrade, authority change or irreversible action on mainnet or on a cluster that can't be told. Either asks at Medium and is denied at High, and in a headless run from Medium. Nothing else in a script counts, here-document text included, so a tool script that only names such paths, or holds rules about them, stays silent. At Off and Relaxed shell scripts are not read. This covers `bash`, `sh`, `zsh`, `source`, `.`, `./x.sh`, a `#!` shell file and a script another script runs.
+- **A session that starts in a linked worktree takes the main checkout's tier, Solana switch and policy as a floor:** one from `claude --worktree`, from a workspace tool's worktree, or from `git worktree add` and a session there. A session moved into a worktree already did this. The worktree's own `.safe-ai-skill/policy.yaml` can only raise the floor. `status`, `tier` and `doctor` say when a setting comes from the main checkout, and the sandbox block follows it.
+- **The test files that `anchor test` and `anchor run` start get the rules of the same code given inline,** for the environment values and key files they send.
+- **A key path that code builds from the home folder is read as the path it names:** `os.homedir()`, `process.env.HOME`, `path.join(os.homedir(), …)`, `Path.home() / …`, `os.environ["HOME"]`, `os.getenv("HOME")` and the like, in inline code and in scripts. A `node -e` line that loads the wallet this way gets what the same code with `~` gets.
+- **A download piped into a virtual machine's shell or interpreter gets the verdict of `curl … | sh`** at every tier: `| orb`, `| orbctl shell`, `| lima`, `| limactl shell <vm>`, `| colima ssh`, `| multipass exec <vm> -- sh` and `| multipass shell <vm>`. So does a download handed to such a machine's shell another way: in a here-string (`orb <<< "$(curl …)"`), through `< <(curl …)`, from a function or a variable, or as `-c` code (`orb bash -c "$(curl …)"`). Data piped into a machine, and a machine's own sessions and commands, keep their verdicts. `multipass exec` options after the machine's name, and the flags of `lima` and `limactl shell`, are read as those tools read them.
+- **More forwarders count for a local port forwarded to mainnet:** autossh; `caddy reverse-proxy`, and the upstreams of the Caddyfile or JSON config that `caddy run`, `start` or `reload` loads; `gost -L`, with `-F` nodes and a `-C` config; `chisel client`; `cloudflared access tcp`; and the rules of a rinetd config file. They are read as `ssh -L` and `socat` already are, so a Solana command on a local cluster on the same line is judged as on mainnet. A forward that an earlier call set up is still not seen.
+- **A swap grant counts an MCP swap's amount as SOL only when the swap spends SOL,** that is, when its input is SOL or wSOL. Under a grant, these now ask, and the ask says why:
+  - a swap that spends another token;
+  - an exact-output swap or a sell;
+  - a swap whose input or amount the gate can't read.
+
+  Snake_case swap keys (`input_mint`, `output_mint`) and PumpPortal's `denominatedInSol` are now read, so a SOL buy through such a tool can be covered by a grant.
+- **More of Helius's devnet hosts are read as devnet:** a project's secure URL (`<name>-fast-devnet.helius-rpc.com`), LaserStream's devnet hosts and the devnet REST API hosts. They counted as an unidentified cluster before.
+- **More Triton and Helius hosts are read as mainnet:** Triton's city, Riptide and Preconfirmations hosts, and Helius's `fs-beta` host.
+- **Triton's Sui and Monad hosts no longer count as Solana RPC hosts** for the exemptions those hosts get: an inline JSON-RPC POST, and the developer-service list. The sandbox keeps their mainnet hosts closed.
+- **At Relaxed the sandbox lets scripts reach Helius's, Triton's, Syndica's and extrnode's devnet and testnet hosts.** Their mainnet hosts stay closed at every tier, and the rest of their domains close from Medium, as before.
+
+### Fixed
+
+- **Text that `cat` or `tee` writes from a here-document is not read as commands by the download-and-run check:** a `curl … | python3` line in such text no longer asks, as a `curl … | sh` line already didn't. A here-document that a shell, `ssh` or a virtual machine runs keeps its verdict.
+- **npm installs work when npm does not run the install script.** npm 12, npm's default since July 2026, blocks install scripts nobody approved, and `--ignore-scripts` skips them. Either way, `npm install -g @stbr/safe-ai-skill` was left without its binary. The first `safe-ai-skill` command now downloads the binary and checks it against `SHA256SUMS`, as the install script does. The npm README gives the commands that let npm run the script: `npm install -g --allow-scripts=@stbr/safe-ai-skill @stbr/safe-ai-skill`, or `npm install-scripts approve @stbr/safe-ai-skill`.
+
+### Documentation
+
+- **The shared lists' headers no longer say that solana-ai-kit keeps its own copies.** From its rule set 17, the kit has no credential, host or on-chain lists, and it neither vendors nor tests these files. Only comments changed: the shared-list contract is now 1.2.2, the MANIFEST hashes change, and the records don't.
+
+### Tooling & CI
+
+- **The drift tests no longer depend on how fast the machine is.** A slow Windows runner had run out of the sweep's time budget.
+
 ## [1.3.10] — 2026-12-11
 
 ### Changed

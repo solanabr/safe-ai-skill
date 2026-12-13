@@ -96,6 +96,34 @@ its SHA-256 against the published `SHA256SUMS` file, and marks it executable.
 The install fails loudly if the download or checksum verification fails — this
 is a security tool; a broken silent install is unacceptable.
 
+### When npm doesn't run the install script
+
+npm 12 blocks the install scripts of packages you haven't approved. npm 11.16 and
+later 11.x releases still run them and print a warning. `--ignore-scripts` skips
+them on any version. In each case the first `safe-ai-skill` command does what
+`postinstall` would have done: it downloads the binary from the same release,
+checks it against the same `SHA256SUMS` and runs nothing on a mismatch. It needs
+write access to the package's folder and the network once.
+
+To let npm run the script at install time:
+
+```bash
+# Global install, this time only
+npm install -g --allow-scripts=@stbr/safe-ai-skill @stbr/safe-ai-skill
+
+# Global installs from now on (this replaces your allow-scripts list, so name the
+# packages already on it too)
+npm config set allow-scripts=@stbr/safe-ai-skill --location=user
+
+# In a project: approve it, then run the script now if npm skipped it
+npm install-scripts approve @stbr/safe-ai-skill
+npm rebuild @stbr/safe-ai-skill
+```
+
+`npm install-scripts approve` writes to the project's `package.json`, so it
+doesn't work for `npm install -g`. It approves the installed version only, so
+approve again after an upgrade.
+
 Supported platforms: macOS arm64, macOS x64, Linux x64, Linux arm64, Windows x64
 (also used on ARM). The Linux binaries are static (musl), so they run on any
 distribution, Alpine included.
@@ -109,7 +137,7 @@ cargo install safe-ai-skill --version <version> --locked
 
 Or build from the matching release tag:
 ```bash
-git clone --branch v1.3.10 https://github.com/solanabr/safe-ai-skill && cd safe-ai-skill
+git clone --branch v1.3.11 https://github.com/solanabr/safe-ai-skill && cd safe-ai-skill
 cargo install --locked --path crates/engine
 ```
 

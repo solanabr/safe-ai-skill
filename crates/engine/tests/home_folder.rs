@@ -268,5 +268,6 @@ fn a_copy_of_many_patterns_is_answered_at_once() {
     let start = std::time::Instant::now();
     let got = w.verdict(Tier::Relaxed, "mv src/{a,b,c,d}{1,2,3,4}{w,x,y,z}/* ~/out/");
     assert_eq!(got, "");
-    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    // A debug build on a shared CI runner took 3.1 s; a walk of every combination takes minutes.
+    assert!(start.elapsed() < std::time::Duration::from_secs(6));
 }

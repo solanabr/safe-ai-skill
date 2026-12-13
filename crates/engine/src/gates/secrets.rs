@@ -66,8 +66,8 @@ const WRAPPERS: &[&str] = &["sudo", "env", "command", "exec", "time", "nohup", "
 /// destination is one of them has no opinion below High and asks at High; one that holds a secret
 /// asks at every tier ([`rpc_secret`]). An entry matches the host exactly; an entry starting with
 /// `.` matches at a label boundary (`x.helius-rpc.com`, not `evilhelius-rpc.com`). Alchemy serves
-/// much more than Solana, so only its `solana-*` hosts count ([`SOLANA_RPC_ALCHEMY`]). Keep this
-/// list small.
+/// much more than Solana, so only its `solana-*` hosts count ([`SOLANA_RPC_ALCHEMY`]), and so does
+/// Triton ([`is_solana_triton_host`]). Keep this list small.
 pub const SOLANA_RPC_HOSTS: &[&str] = &[
     "api.mainnet-beta.solana.com",
     "api.devnet.solana.com",
@@ -77,7 +77,6 @@ pub const SOLANA_RPC_HOSTS: &[&str] = &[
     "helius-rpc.com",
     ".helius-rpc.com",
     ".quiknode.pro",
-    ".rpcpool.com",
     ".ankr.com",
     ".syndica.io",
     ".extrnode.com",
@@ -85,6 +84,24 @@ pub const SOLANA_RPC_HOSTS: &[&str] = &[
 
 /// The suffix of Alchemy's Solana hosts; the host's first label must start with `solana-`.
 pub const SOLANA_RPC_ALCHEMY: &str = ".alchemy.com";
+
+/// Whether `host` (lower case, without a port or the root's dot) is one of Triton's Solana hosts.
+/// Triton serves Sui and Monad under the same domain, their hosts named by the chain
+/// (`<name>.<network>.sui.rpcpool.com`, `<name>.sui.rpcpool.com`,
+/// `<name>.<network>.monad.rpcpool.com`), so only one label before `.rpcpool.com` that is not a
+/// chain counts (an endpoint's name, a city, Riptide, Preconfirmations) or a name and a Solana
+/// cluster (`<name>.mainnet.rpcpool.com`, `.devnet.`, `.testnet.`).
+pub fn is_solana_triton_host(host: &str) -> bool {
+    let Some(name) = host.strip_suffix(".rpcpool.com") else {
+        return false;
+    };
+    match name.rsplit_once('.') {
+        None => !name.is_empty() && !matches!(name, "sui" | "monad"),
+        Some((endpoint, cluster)) => {
+            !endpoint.is_empty() && matches!(cluster, "mainnet" | "devnet" | "testnet")
+        }
+    }
+}
 
 /// curl flags that send the request somewhere other than the URL host, read more URLs or
 /// options from elsewhere, or start another request: a POST using one is never quiet.
@@ -666,8 +683,9 @@ fn wrapper(program: &str) -> Option<Wrapper> {
 }
 
 /// Whether a pipe segment runs its input as shell code: a shell ([`shell_arguments`]) that is not
-/// given a script file, which reads it as data (`curl … | bash scripts/parse.sh`). The name of one is
-/// spelled out at its end (`$S/parse.sh`, but not `$X`).
+/// given a script file, which reads it as data (`curl … | bash scripts/parse.sh`), or a virtual
+/// machine that runs it in a shell there ([`machine_runs_its_input`]). The name of one is spelled out
+/// at its end (`$S/parse.sh`, but not `$X`).
 fn runs_its_input(seg: &str) -> bool {
     // To the end of the simple command, and of the quoted text it stands in (`trap '… | sh' EXIT`).
     let seg = seg.split([';', '&', '\n', ')']).next().unwrap_or_default();
@@ -676,7 +694,7 @@ fn runs_its_input(seg: &str) -> bool {
     let end = ends.filter_map(|quote| seg.find(quote)).min();
     let seg = seg.get(..end.unwrap_or(seg.len())).unwrap_or_default();
     let Some(args) = shell_arguments(seg) else {
-        return false;
+        return machine_runs_its_input(seg);
     };
     let redirects = |word: &&&str| {
         let word = word.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -692,6 +710,17 @@ fn runs_its_input(seg: &str) -> bool {
         Code::File(file) => !is_spelled_out(file),
         Code::Inline | Code::Stdin => true,
     }
+}
+
+/// Whether a pipe segment runs a virtual machine that runs its input as a shell's script there: the
+/// shell it starts, or one it is given (`orb`, `lima`, `colima ssh`, `multipass exec vm -- sh`;
+/// [`crate::context::shell::machine_runs_shell`]).
+fn machine_runs_its_input(seg: &str) -> bool {
+    let parsed = crate::context::shell::parse(seg);
+    parsed
+        .commands
+        .iter()
+        .any(|cmd| crate::context::shell::machine_runs_shell(&cmd.words))
 }
 
 /// Whether the last part of a path has no expansion in it.
@@ -6075,7 +6104,8 @@ fn solana_rpc_host(word: &str) -> Option<String> {
         None => host == *h,
     }) || host
         .strip_suffix(SOLANA_RPC_ALCHEMY)
-        .is_some_and(|sub| sub.starts_with("solana-") && !sub.ends_with('.'));
+        .is_some_and(|sub| sub.starts_with("solana-") && !sub.ends_with('.'))
+        || is_solana_triton_host(host);
     known.then(|| host.to_string())
 }
 
@@ -7099,6 +7129,50 @@ mod tests {
             "",
         ] {
             assert!(solana_rpc_host(host).is_none(), "{host}");
+        }
+    }
+
+    #[test]
+    fn triton_counts_only_by_its_solana_names() {
+        for url in [
+            "https://acme.rpcpool.com/tok",
+            "https://nyc.rpcpool.com/tok",
+            "https://riptide.rpcpool.com",
+            "https://acme.mainnet.rpcpool.com/tok",
+            "https://acme.devnet.rpcpool.com/tok",
+            "https://acme.testnet.rpcpool.com/tok",
+            "https://a.b.devnet.rpcpool.com/tok",
+            "https://ACME.DEVNET.RPCPOOL.COM./tok",
+        ] {
+            assert!(solana_rpc_host(url).is_some(), "{url}");
+            let host = solana_rpc_host(url).unwrap_or_default();
+            assert!(crate::gates::exfil::is_dev_host(&host), "{url}");
+        }
+        for url in [
+            "https://acme.mainnet.sui.rpcpool.com/graphql",
+            "https://acme.testnet.sui.rpcpool.com",
+            "https://acme.sui.rpcpool.com",
+            "https://archive-acme.sui.rpcpool.com",
+            "https://archive.mainnet.sui.rpcpool.com",
+            "https://acme.mainnet.monad.rpcpool.com/tok",
+            "https://acme.testnet.monad.rpcpool.com/tok",
+            "https://acme.shared.rpcpool.com/tok",
+            "https://rpcpool.com",
+            "https://.rpcpool.com",
+            "https://.devnet.rpcpool.com",
+            "https://evilrpcpool.com",
+            "https://sui.rpcpool.com",
+            "https://monad.rpcpool.com",
+        ] {
+            assert!(solana_rpc_host(url).is_none(), "{url}");
+        }
+        for host in [
+            "acme.mainnet.sui.rpcpool.com",
+            "acme.testnet.monad.rpcpool.com",
+            "acme.shared.rpcpool.com",
+            "rpcpool.com",
+        ] {
+            assert!(!crate::gates::exfil::is_dev_host(host), "{host}");
         }
     }
 

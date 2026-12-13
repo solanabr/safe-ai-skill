@@ -187,8 +187,12 @@ fn a_tier_file_of_the_session_checkout_holds_in_its_worktree() {
     for (what, got) in w.env_reads(Tier::Relaxed, &feat, &root) {
         assert_eq!(got, "deny", "{what}, with the session's checkout at high");
     }
-    // A session started in the worktree is rooted there: the worktree's own tier applies.
+    // A session started in the worktree is rooted there. Its repository's main checkout has no
+    // files of its own here (no index, as in a bare repository): the worktree's own tier applies.
     assert_eq!(w.deploy(&feat, &feat), "ask", "a session in the worktree");
+    // Where the main checkout has files, its tier is the worktree's floor.
+    std::fs::write(root.join(".git/index"), "").unwrap();
+    assert_eq!(w.deploy(&feat, &feat), "deny", "a session in the worktree");
 }
 
 /// The user's own per-project choice, which needs a trusted data dir.
