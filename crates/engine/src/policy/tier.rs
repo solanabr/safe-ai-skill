@@ -1119,7 +1119,10 @@ mod tests {
         )
         .unwrap();
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
-        let canon = |p: &Path| std::fs::canonicalize(p).unwrap();
+        // The path form `main_checkout` answers in: without Windows' `\\?\` prefix.
+        let canon = |p: &Path| {
+            crate::firewall::target::simplified(crate::localfs::canonicalize(p).unwrap())
+        };
         (canon(&main), canon(&wt))
     }
 
