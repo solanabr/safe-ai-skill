@@ -4148,6 +4148,15 @@ fn file_hit(
         .map(|(hit, matched)| (format!("{what} {hit}"), matched)))
 }
 
+/// The deny a line gets for code that names `path` ([`code_paths`]), when that is a credential
+/// path: the reason [`decide`] gives. For a reader of the code of a file a line runs
+/// ([`crate::gates::bash::ran_files_verdict`]).
+pub(crate) fn code_path_deny(path: &str, hook_cwd: &Path) -> Option<String> {
+    let files = [path.to_string()];
+    let (what, matched) = file_hit("code", &files, hook_cwd).ok().flatten()?;
+    Some(path_reason(&what, matched))
+}
+
 // ---------------------------------------------------------------------------------------
 // Interpreter code
 // ---------------------------------------------------------------------------------------
