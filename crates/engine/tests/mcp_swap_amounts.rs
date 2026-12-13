@@ -190,6 +190,10 @@ fn token_in() -> Vec<Call> {
             "mcp__jup__swap",
             json!({"inputMint": WSOL, "input_mint": USDC, "outputMint": BONK, "amount": 0.5}),
         ),
+        (
+            "mcp__jup__swap",
+            json!({"inputMint": WSOL, "inputSymbol": "USDC", "outputMint": BONK, "amount": 0.5}),
+        ),
         // An input the gate cannot read.
         (
             "mcp__jup__swap",
@@ -223,6 +227,7 @@ fn exact_out() -> Vec<Call> {
         swap(json!({"swapMode": 2})),
         swap(json!({"quoteResponse": {"swapMode": "ExactOut", "otherAmountThreshold": "1000"}})),
         swap(json!({"args": {"swapMode": "ExactOut"}})),
+        swap(json!({"swap_type": "ExactOut"})),
     ]
 }
 

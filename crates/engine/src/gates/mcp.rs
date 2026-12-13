@@ -645,7 +645,9 @@ enum Side {
 /// `src_token`, `tokenIn`, `sellTokenMint`) or gets (`outputMint`, `dst_token`, `buyTokenMint`).
 const INPUT_SIDE_WORDS: &[&str] = &["input", "in", "from", "src", "source", "sell"];
 const OUTPUT_SIDE_WORDS: &[&str] = &["output", "out", "to", "dst", "destination", "buy"];
-const SIDE_TOKEN_WORDS: &[&str] = &["mint", "token", "asset", "currency", "coin"];
+const SIDE_TOKEN_WORDS: &[&str] = &[
+    "mint", "mints", "token", "tokens", "asset", "assets", "currency", "coin", "symbol", "ticker",
+];
 /// Other words such a key may have (`inputMintAddress`, `fromTokenId`, `sellTokenIsNative`).
 const SIDE_OTHER_WORDS: &[&str] = &["address", "addr", "id", "is", "native"];
 
@@ -735,30 +737,35 @@ const EXACT_FLAG_WORDS: &[&str] = &[
     "is", "exact", "in", "input", "out", "output", "swap", "amount",
 ];
 
-/// Whether a key and its value make a swap an exact-output one: a direction of `ExactOut`,
-/// `exact_out`, `exact-amount-out`, `exactOutput` or `out`; an exact-output flag set
-/// (`exactOut: true`); or an exact-input flag cleared (`isExactIn: false`). A key only about a
-/// swap's direction (`swapMode`, `swap_direction`, `fixedSide`) whose value is neither direction
-/// leaves the direction unread, and counts too; a bare `mode` or `side` (`"mode": "fast"`) does
-/// not.
+/// Whether a key and its value make a swap an exact-output one: a value of `ExactOut`,
+/// `exact_out`, `exact-amount-out` or `exactOutput` under any key; a direction key of `out`; an
+/// exact-output flag set (`exactOut: true`); or an exact-input flag cleared (`isExactIn: false`).
+/// A key only about a swap's direction (`swapMode`, `swap_direction`, `fixedSide`) whose value is
+/// neither direction leaves the direction unread, and counts too; a bare `mode` or `side`
+/// (`"mode": "fast"`) does not.
 fn says_exact_out(words: &[String], value: &Value) -> bool {
     let has = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
     let within = |set: &[&str]| words.iter().all(|w| set.contains(&w.as_str()));
     if value.is_null() || words.is_empty() {
         return false;
     }
+    let direction = value.as_str().map(|s| {
+        s.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase()
+    });
+    if direction
+        .as_deref()
+        .is_some_and(|d| d.starts_with("exactout") || d == "exactamountout")
+    {
+        return true;
+    }
     if within(DIRECTION_KEY_WORDS) && has(DIRECTION_WORDS) {
-        let direction = value.as_str().map(|s| {
-            s.chars()
-                .filter(char::is_ascii_alphanumeric)
-                .collect::<String>()
-                .to_ascii_lowercase()
-        });
         return match direction.as_deref() {
-            Some(d) if d == "out" || d == "output" || d.starts_with("exactout") => true,
-            Some("exactamountout") => true,
-            Some(d) if d == "in" || d == "input" || d.starts_with("exactin") => false,
-            Some("exactamountin") => false,
+            Some("out" | "output") => true,
+            Some("in" | "input" | "exactamountin") => false,
+            Some(d) if d.starts_with("exactin") => false,
             _ => has(&["swap", "fixed", "exact"]),
         };
     }
@@ -2804,6 +2811,9 @@ mod tests {
             "sellTokenMint",
             "inputMintAddress",
             "fromCurrency",
+            "inputSymbol",
+            "fromTicker",
+            "inputMints",
         ] {
             assert!(side(key) == Some((Side::Input, false)), "{key}");
         }
@@ -2873,6 +2883,9 @@ mod tests {
             ("exact_out", json!("true")),
             ("isExactIn", json!(false)),
             ("exactAmountOut", json!(5)),
+            // An exact-output value under any key.
+            ("swap_type", json!("ExactOut")),
+            ("routeMode", json!("exact-amount-out")),
             // A swap direction the gate cannot read.
             ("swapMode", json!("Auto")),
             ("swapMode", json!(2)),
@@ -2891,7 +2904,8 @@ mod tests {
             ("mode", json!("route")),
             ("side", json!("buy")),
             ("amountMode", json!("out")),
-            ("routeMode", json!("ExactOut")),
+            ("routeMode", json!("out")),
+            ("swap_type", json!("ExactIn")),
         ] {
             assert!(!out(key, v.clone()), "{key}: {v}");
         }
