@@ -3,15 +3,17 @@
 //
 // Downloads the safe-ai-skill binary for the current platform from the GitHub Release
 // that matches this package version, verifies its SHA-256 against the
-// published SHA256SUMS file, marks it executable, and writes a thin
-// bin/cli.js launcher stub if one is not already present.
+// published SHA256SUMS file and marks it executable. bin/cli.js runs the same
+// download on first use when npm did not run this script (npm 12 blocks install
+// scripts a project or user has not approved; --ignore-scripts skips them).
 //
 // Design notes
 // ─────────────────────────────────────────────────────────────────────────────
 // • Zero runtime npm dependencies. Uses Node's built-in https and fs modules
 //   (Node 18+ has global fetch; we use https for reliability in older CI).
 // • The binary is placed at <package-root>/bin/safe-ai-skill-<plat> and the launcher
-//   at bin/cli.js discovers it via __dirname at exec time.
+//   at bin/cli.js discovers it via __dirname at exec time. It is written to a
+//   temporary file and renamed into place, so a launcher never runs half a binary.
 // • We FAIL LOUDLY on any download or checksum error. This is a security
 //   tool; a broken silent install is worse than a loud failing install.
 //
@@ -32,10 +34,10 @@ const https = require("https");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const { execFileSync } = require("child_process");
 
 // ── constants ─────────────────────────────────────────────────────────────
 
+const PKG_NAME = require("../package.json").name;
 const PKG_VERSION = require("../package.json").version;
 const GITHUB_REPO = "solanabr/safe-ai-skill";
 const RELEASE_TAG = `v${PKG_VERSION}`;
@@ -60,6 +62,19 @@ function detectPlatform() {
   return null;
 }
 
+/** The platform binary's file name, or null on an unsupported platform. */
+function binaryName() {
+  const plat = detectPlatform();
+  if (!plat) return null;
+  return `safe-ai-skill-${plat}${process.platform === "win32" ? ".exe" : ""}`;
+}
+
+/** Where the platform binary lives in this package, or null on an unsupported platform. */
+function binaryPath() {
+  const name = binaryName();
+  return name ? path.join(BIN_DIR, name) : null;
+}
+
 // ── https helpers ─────────────────────────────────────────────────────────
 
 /**
@@ -70,6 +85,7 @@ function download(url, maxRedirects = 5) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, { timeout: 60_000 }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
         if (maxRedirects <= 0) {
           reject(new Error(`Too many redirects downloading ${url}`));
           return;
@@ -78,6 +94,7 @@ function download(url, maxRedirects = 5) {
         return;
       }
       if (res.statusCode !== 200) {
+        res.resume();
         reject(new Error(`HTTP ${res.statusCode} downloading ${url}`));
         return;
       }
@@ -118,108 +135,145 @@ function sha256hex(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
 }
 
-// ── main ──────────────────────────────────────────────────────────────────
+// ── install ───────────────────────────────────────────────────────────────
 
-async function main() {
-  const plat = detectPlatform();
-  if (!plat) {
-    console.error(
+/** A failure whose message is written for the user. */
+class InstallError extends Error {}
+
+/** Write `data` to `dest` through a temporary file in the same directory and a rename. */
+function writeAtomic(dest, data, mode) {
+  const tmp = `${dest}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmp, data, { mode, flag: "wx" });
+    fs.renameSync(tmp, dest);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch (_) { /* never written */ }
+    throw err;
+  }
+}
+
+/**
+ * Make sure the verified platform binary is in place; returns its path. Messages go to `log`.
+ * Throws an InstallError when the platform is unsupported, a download fails, the checksum does
+ * not match (nothing is written) or the binary cannot be written.
+ */
+async function ensureBinary(log) {
+  const name = binaryName();
+  if (!name) {
+    throw new InstallError(
       `safe-ai-skill: unsupported platform ${process.platform}/${process.arch}.\n` +
       `Install cargo and run: cargo install safe-ai-skill --version ${PKG_VERSION} --locked`
     );
-    process.exit(1);
   }
+  const dest = path.join(BIN_DIR, name);
+  const binaryUrl = `${RELEASE_BASE}/${name}`;
+  const sumsUrl   = `${RELEASE_BASE}/SHA256SUMS`;
 
-  const exe = process.platform === "win32" ? ".exe" : "";
-  const binaryName = `safe-ai-skill-${plat}${exe}`;
-  const binaryPath = path.join(BIN_DIR, binaryName);
-  const binaryUrl  = `${RELEASE_BASE}/${binaryName}`;
-  const sumsUrl    = `${RELEASE_BASE}/SHA256SUMS`;
-
-  // Skip download if binary already present (e.g. re-running npm install in CI).
-  if (!fs.existsSync(binaryPath)) {
-    console.log(`safe-ai-skill: downloading ${binaryName} from GitHub Release ${RELEASE_TAG}…`);
-
-    let binaryBuf;
-    let sumsBuf;
-
-    try {
-      [binaryBuf, sumsBuf] = await Promise.all([download(binaryUrl), download(sumsUrl)]);
-    } catch (err) {
-      console.error(
-        `\nsafe-ai-skill: INSTALL FAILED — could not download release assets.\n` +
-        `  URL: ${binaryUrl}\n` +
-        `  Error: ${err.message}\n\n` +
-        `Troubleshooting:\n` +
-        `  • Check your internet connection.\n` +
-        `  • Verify that release ${RELEASE_TAG} exists at\n` +
-        `    https://github.com/${GITHUB_REPO}/releases\n` +
-        `  • As a fallback, install via cargo: cargo install safe-ai-skill --version ${PKG_VERSION} --locked\n`
-      );
-      process.exit(1);
-    }
-
-    // Verify checksum before writing to disk.
-    const sumsText = sumsBuf.toString("utf8");
-    const expectedHex = parseSumsFile(sumsText).get(binaryName);
-    if (!expectedHex) {
-      console.error(
-        `safe-ai-skill: INSTALL FAILED — ${binaryName} not found in SHA256SUMS.\n` +
-        `SHA256SUMS content:\n${sumsText}`
-      );
-      process.exit(1);
-    }
-
-    const actualHex = sha256hex(binaryBuf);
-    if (actualHex !== expectedHex) {
-      console.error(
-        `safe-ai-skill: INSTALL FAILED — checksum mismatch for ${binaryName}.\n` +
-        `  Expected: ${expectedHex}\n` +
-        `  Got:      ${actualHex}\n\n` +
-        `The downloaded binary did not match the published checksum. This may\n` +
-        `indicate a network issue, a tampered artifact, or an out-of-date release.\n` +
-        `Do NOT use this binary. Re-run the install or use: cargo install safe-ai-skill --version ${PKG_VERSION} --locked`
-      );
-      process.exit(1);
-    }
-
-    // Write verified binary and checksums side-car.
-    fs.mkdirSync(BIN_DIR, { recursive: true });
-    fs.writeFileSync(binaryPath, binaryBuf, { mode: 0o755 });
-    fs.writeFileSync(CHECKSUMS_FILE, sumsText, "utf8");
-
-    console.log(`safe-ai-skill: installed ${binaryName} (checksum verified).`);
-  } else {
-    // Binary already present; re-verify the stored checksum.
+  // Binary already present (e.g. re-running npm install in CI): re-verify the stored checksum.
+  if (fs.existsSync(dest)) {
     if (fs.existsSync(CHECKSUMS_FILE)) {
-      const sumsText = fs.readFileSync(CHECKSUMS_FILE, "utf8");
-      const expectedHex = parseSumsFile(sumsText).get(binaryName);
+      const expectedHex = parseSumsFile(fs.readFileSync(CHECKSUMS_FILE, "utf8")).get(name);
       if (expectedHex) {
-        const actualHex = sha256hex(fs.readFileSync(binaryPath));
+        const actualHex = sha256hex(fs.readFileSync(dest));
         if (actualHex !== expectedHex) {
-          console.error(
-            `safe-ai-skill: INTEGRITY ERROR — cached ${binaryName} checksum mismatch.\n` +
+          fs.unlinkSync(dest);
+          throw new InstallError(
+            `safe-ai-skill: INTEGRITY ERROR — cached ${name} checksum mismatch.\n` +
             `  Expected: ${expectedHex}\n` +
             `  Got:      ${actualHex}\n` +
-            `Deleting corrupted binary; re-run npm install to re-download.`
+            `Deleted the corrupted binary; re-run npm install (or safe-ai-skill) to re-download it.`
           );
-          fs.unlinkSync(binaryPath);
-          process.exit(1);
         }
       }
     }
-    console.log(`safe-ai-skill: ${binaryName} already present.`);
+    log(`safe-ai-skill: ${name} already present.`);
+    return dest;
+  }
+
+  log(`safe-ai-skill: downloading ${name} from GitHub Release ${RELEASE_TAG}…`);
+
+  let binaryBuf;
+  let sumsBuf;
+  try {
+    [binaryBuf, sumsBuf] = await Promise.all([download(binaryUrl), download(sumsUrl)]);
+  } catch (err) {
+    throw new InstallError(
+      `\nsafe-ai-skill: INSTALL FAILED — could not download release assets.\n` +
+      `  URL: ${binaryUrl}\n` +
+      `  Error: ${err.message}\n\n` +
+      `Troubleshooting:\n` +
+      `  • Check your internet connection.\n` +
+      `  • Verify that release ${RELEASE_TAG} exists at\n` +
+      `    https://github.com/${GITHUB_REPO}/releases\n` +
+      `  • As a fallback, install via cargo: cargo install safe-ai-skill --version ${PKG_VERSION} --locked\n`
+    );
+  }
+
+  // Verify checksum before writing to disk.
+  const sumsText = sumsBuf.toString("utf8");
+  const expectedHex = parseSumsFile(sumsText).get(name);
+  if (!expectedHex) {
+    throw new InstallError(
+      `safe-ai-skill: INSTALL FAILED — ${name} not found in SHA256SUMS.\n` +
+      `SHA256SUMS content:\n${sumsText}`
+    );
+  }
+
+  const actualHex = sha256hex(binaryBuf);
+  if (actualHex !== expectedHex) {
+    throw new InstallError(
+      `safe-ai-skill: INSTALL FAILED — checksum mismatch for ${name}.\n` +
+      `  Expected: ${expectedHex}\n` +
+      `  Got:      ${actualHex}\n\n` +
+      `The downloaded binary did not match the published checksum. This may\n` +
+      `indicate a network issue, a tampered artifact, or an out-of-date release.\n` +
+      `Do NOT use this binary. Re-run the install or use: cargo install safe-ai-skill --version ${PKG_VERSION} --locked`
+    );
+  }
+
+  // Write the checksums side-car, then the verified binary.
+  try {
+    fs.mkdirSync(BIN_DIR, { recursive: true });
+    writeAtomic(CHECKSUMS_FILE, sumsText, 0o644);
+    writeAtomic(dest, binaryBuf, 0o755);
+  } catch (err) {
+    // Another first run put the same verified binary in place (Windows refuses to replace a
+    // binary that is running).
+    if (fs.existsSync(dest) && sha256hex(fs.readFileSync(dest)) === expectedHex) {
+      return dest;
+    }
+    throw new InstallError(
+      `safe-ai-skill: INSTALL FAILED — cannot write ${BIN_DIR}: ${err.message}\n` +
+      `Reinstall with npm allowed to run this package's install script (it runs as the user\n` +
+      `who installs), or use: cargo install safe-ai-skill --version ${PKG_VERSION} --locked`
+    );
   }
 
   // Ensure executable bit (in case fs lost it on Windows-style FS).
   try {
-    fs.chmodSync(binaryPath, 0o755);
+    fs.chmodSync(dest, 0o755);
   } catch (_) {
     // Best-effort; may be a read-only fs (e.g. in some CI caches).
   }
+
+  log(`safe-ai-skill: installed ${name} (checksum verified).`);
+  return dest;
 }
 
-main().catch((err) => {
-  console.error(`safe-ai-skill: unexpected install error: ${err.message}`);
-  process.exit(1);
-});
+// ── main ──────────────────────────────────────────────────────────────────
+
+/** What to tell the user for an error `ensureBinary` threw. */
+function describeError(err) {
+  return err instanceof InstallError
+    ? err.message
+    : `safe-ai-skill: unexpected install error: ${err.message}`;
+}
+
+module.exports = { PKG_NAME, PKG_VERSION, binaryPath, ensureBinary, describeError };
+
+if (require.main === module) {
+  ensureBinary((msg) => console.log(msg)).catch((err) => {
+    console.error(describeError(err));
+    process.exit(1);
+  });
+}
