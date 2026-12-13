@@ -392,7 +392,7 @@ A registry keeps what it publishes, and it is a host every other check lets thro
 
 ### Download-and-run
 
-The engine recognizes visible download-and-execute flows, including a downloaded file run later in the same command, a fetched body fed to a shell/interpreter (also one a virtual machine runs on its standard input: `curl … | orb`, `| lima`, `| colima ssh`, `| multipass exec vm -- sh`) and common PowerShell download/execution idioms when present in inspected command text.
+The engine recognizes visible download-and-execute flows, including a downloaded file run later in the same command, a fetched body fed to a shell/interpreter (also one a virtual machine runs on its standard input: `curl … | orb`, `| lima`, `| colima ssh`, `| multipass exec vm -- sh`, or gets in a here-string, a `< <(curl …)` or a `-c` script) and common PowerShell download/execution idioms when present in inspected command text.
 
 It also checks one-shot package runners: `npx`, `npm exec`, `pnpm dlx`, `pnpx`, `yarn dlx`, `bunx`, `uvx`, `uv tool run` and `pipx run`. At Relaxed only a package from a repository, a URL or an alias asks; from Medium, so does one from another registry (a flag, or a variable the line sets such as `npm_config_registry`) or one that the project's manifests and lockfiles do not declare. Shipped package, organization, installer-host and official-installer exceptions reduce prompts for selected developer tooling.
 
