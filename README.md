@@ -131,6 +131,8 @@ npm install -g @stbr/safe-ai-skill    # command: safe-ai-skill (or npx @stbr/saf
 
 `postinstall` downloads the binary for the package's release tag and aborts on a checksum mismatch. It installs the binary only, with no shim; use `install.sh` for Codex.
 
+npm 12 doesn't run install scripts you haven't approved (npm 11.16 and later 11.x releases run them and warn), and `--ignore-scripts` skips them. When the script didn't run, the first `safe-ai-skill` command downloads and checks the binary the same way. To let npm run it at install time instead, use `npm install -g --allow-scripts=@stbr/safe-ai-skill @stbr/safe-ai-skill`, or, in a project, `npm install-scripts approve @stbr/safe-ai-skill`.
+
 From 1.3.1, every release is also published to crates.io (before that it carried only 1.0.0). Name the release, so cargo doesn't pick another one, and build with its lockfile:
 
 ```bash
