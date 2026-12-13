@@ -530,11 +530,17 @@ system and kill guards which commands act on the machine itself (power, devices,
 Files a line runs without spelling out their text are read by `gates/bash/ranfiles.rs` when they lie in
 the session's project or a temporary folder and are new or changed since the last commit: the content
 against the blob `HEAD` holds at that path, read with `verify::gitobj` (git is never run; every doubt
-counts as changed). These are the script files an interpreter runs on the line, in its scripts or in an
-`Anchor.toml` command (`fetchexec::script_file`), judged by the exfil gate as the same code given with
-`-c` or `-e`, and the test files a test runner of an `Anchor.toml` command runs
-(`bash::anchor_commands`); both are judged for code that signs or sends on mainnet. Reading stops at
-1024 files, 256 KiB a file and 1.5 seconds a line.
+counts as changed). These are the script files a line runs, in its scripts or in an `Anchor.toml`
+command: an interpreter's (`fetchexec::script_file`), a shell's or what `source` reads, and a file run as
+a program, by its `#!` line or extension (`ranfiles::ran_script`), also those a shell script read so
+runs; and the test files a test runner of an
+`Anchor.toml` command runs (`bash::anchor_commands`). Python and Node code is judged by the exfil gate as
+the same code given with `-c` or `-e`, for code that signs or sends on mainnet, and for a credential path
+it names (`creddump::code_path_deny`; a Solana keypair only when the code can send it: a line naming it
+sends, or no signer is made of it and `envread::calls::sends_text_of` says its text can reach a request).
+A shell script is judged by the exfil gate as typed, and by the denies of `secrets::decide` and
+`creddump::decide`, with their asks when it reaches the network. A file is read once a line and judged
+once for each way it runs. Reading stops at 1024 files, 256 KiB a file and 1.5 seconds a line.
 
 ### `gate`
 ```rust
