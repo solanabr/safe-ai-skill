@@ -43,10 +43,10 @@ const BASE_DENY_READ: &[&str] = &[
 ];
 
 /// The recommended `denyRead` globs: [`BASE_DENY_READ`] plus one per shared-list credential
-/// record with `sb` = relaxed (the kit's Relaxed sandbox carries the same entries), generated
-/// from [`crate::lists::credentials`] for this OS. Host tokens (`~/.npmrc`, `gh/hosts.yml`,
-/// `~/.docker/config.json`, …) are sandbox-denied only from Medium, because denying them at
-/// Relaxed breaks subprocess `gh`, `npm`, `git` and `docker`: see [`MEDIUM_DENY_READ`].
+/// record with `sb` = relaxed, generated from [`crate::lists::credentials`] for this OS. Host
+/// tokens (`~/.npmrc`, `gh/hosts.yml`, `~/.docker/config.json`, …) are sandbox-denied only
+/// from Medium, because denying them at Relaxed breaks subprocess `gh`, `npm`, `git` and
+/// `docker`: see [`MEDIUM_DENY_READ`].
 pub static RECOMMENDED_DENY_READ: LazyLock<Vec<String>> = LazyLock::new(|| {
     let mut all: Vec<String> = BASE_DENY_READ.iter().map(|g| g.to_string()).collect();
     for glob in credpaths::sandbox_deny_read(SbTier::Relaxed) {
