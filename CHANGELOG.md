@@ -28,6 +28,7 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 ### Fixed
 
+- **Text that `cat` or `tee` writes from a here-document is not read as commands by the download-and-run check:** a `curl … | python3` line in such text no longer asks, as a `curl … | sh` line already didn't. A here-document that a shell, `ssh` or a virtual machine runs keeps its verdict.
 - **npm installs work when npm does not run the install script.** npm 12, npm's default since July 2026, blocks install scripts nobody approved, and `--ignore-scripts` skips them. Either way, `npm install -g @stbr/safe-ai-skill` was left without its binary. The first `safe-ai-skill` command now downloads the binary and checks it against `SHA256SUMS`, as the install script does. The npm README gives the commands that let npm run the script: `npm install -g --allow-scripts=@stbr/safe-ai-skill @stbr/safe-ai-skill`, or `npm install-scripts approve @stbr/safe-ai-skill`.
 
 ### Documentation
