@@ -931,6 +931,29 @@ const UNSCANNED_NAME_WALK: std::time::Duration = std::time::Duration::from_milli
 /// Rule id of the HIGH finding for a pack that was not fully scanned.
 const SCAN_BUDGET_RULE: &str = state::SCAN_BUDGET_RULE;
 
+/// `budget`, or ten minutes on a unit-test thread that called [`unhurried`]. Outside unit tests
+/// it is always `budget`.
+fn allowance(budget: std::time::Duration) -> std::time::Duration {
+    #[cfg(test)]
+    if UNHURRIED.with(std::cell::Cell::get) {
+        return std::time::Duration::from_secs(600);
+    }
+    budget
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by [`unhurried`].
+    static UNHURRIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For the rest of this test thread, the sweep's, a pack's and a walk's time allowances are
+/// [`allowance`]'s ten minutes, so what a test finds does not depend on how busy the machine is.
+#[cfg(test)]
+fn unhurried() {
+    UNHURRIED.with(|u| u.set(true));
+}
+
 /// The pack scanner the state machine grades with (see [`grading`]).
 /// It gets the deadline its scan must stop by (`None`: unbounded).
 pub type Scanner = fn(&Path, Option<std::time::Instant>) -> grading::PackReport;
@@ -1415,7 +1438,7 @@ fn evaluate(st: &mut State, pack: &Pack, env: &Env, input: EvalInput) -> Option<
         ),
         None => {
             let walked = names.unwrap_or_else(|| {
-                let mut until = std::time::Instant::now() + NAME_WALK_BUDGET;
+                let mut until = std::time::Instant::now() + allowance(NAME_WALK_BUDGET);
                 for d in [deadline, soft_deadline].into_iter().flatten() {
                     until = until.min(d);
                 }
@@ -1425,8 +1448,9 @@ fn evaluate(st: &mut State, pack: &Pack, env: &Env, input: EvalInput) -> Option<
                 grading::PackReport::default()
             } else {
                 // In a sweep one pack leaves time for the others; at the Skill gate it is alone.
-                let pack_until = soft_deadline
-                    .and_then(|_| std::time::Instant::now().checked_add(rules::PACK_BUDGET));
+                let pack_until = soft_deadline.and_then(|_| {
+                    std::time::Instant::now().checked_add(allowance(rules::PACK_BUDGET))
+                });
                 let until = [deadline, soft_deadline, pack_until]
                     .into_iter()
                     .flatten()
@@ -2071,7 +2095,7 @@ fn session_budget() -> std::time::Duration {
     {
         return std::time::Duration::from_millis(ms);
     }
-    SWEEP_SCAN_BUDGET
+    allowance(SWEEP_SCAN_BUDGET)
 }
 
 /// [`run_session`] with an explicit user skills dir and scanner.
@@ -3493,7 +3517,10 @@ fn approve_entry(
     let key = state::key_of(path);
     let now = now_secs();
     let sweeps = st.sweeps;
-    let walked = state::skill_names_until(path, Some(std::time::Instant::now() + NAME_WALK_BUDGET));
+    let walked = state::skill_names_until(
+        path,
+        Some(std::time::Instant::now() + allowance(NAME_WALK_BUDGET)),
+    );
     let entry = st.packs.entry(key.clone()).or_insert_with(|| PackEntry {
         kind,
         tree_hash: hash.to_string(),

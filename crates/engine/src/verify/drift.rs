@@ -147,7 +147,7 @@ pub(super) fn request_batch(dir: &DataDir, drifted: &[Drifted]) -> Option<Pendin
     if drifted.is_empty() {
         return None;
     }
-    let deadline = Instant::now() + FLAG_BUDGET;
+    let deadline = Instant::now() + super::allowance(FLAG_BUDGET);
     let mut listed: Vec<String> = Vec::new();
     let mut used = 0usize;
     for d in drifted {
@@ -384,8 +384,10 @@ mod tests {
         p
     }
 
-    /// An empty project and its trusted data dir.
+    /// An empty project and its trusted data dir. What these tests find must not depend on how
+    /// busy the machine is: a slow CI runner once ran out of the sweep's 20 s with 30 packs.
     fn fresh(tag: &str) -> (DataDir, PathBuf) {
+        unhurried();
         let project = tempdir(tag);
         let d = DataDir {
             path: tempdir(&format!("{tag}-data")),
@@ -453,8 +455,16 @@ mod tests {
             &policy(tier),
             name,
             scan,
-            enforce::Limits::default(),
+            limits(),
         )
+    }
+
+    fn limits() -> enforce::Limits {
+        let limits = enforce::Limits::default();
+        enforce::Limits {
+            budget: allowance(limits.budget),
+            ..limits
+        }
     }
 
     fn entry(d: &DataDir, dir: &Path) -> PackEntry {
@@ -642,6 +652,29 @@ mod tests {
             "{}",
             r.additional_context
         );
+    }
+
+    #[test]
+    fn these_tests_give_a_scan_minutes_not_seconds() {
+        static LEFT: std::sync::Mutex<Vec<std::time::Duration>> = std::sync::Mutex::new(Vec::new());
+        fn timed(path: &Path, deadline: Option<Instant>) -> grading::PackReport {
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            LEFT.lock()
+                .unwrap()
+                .push(left.unwrap_or(std::time::Duration::MAX));
+            scan(path, deadline)
+        }
+        let (d, project) = fresh("unhurried");
+        pack(&project, "calm");
+        sweep(
+            &d,
+            &project,
+            &no_user_skills(),
+            &policy(Tier::Relaxed),
+            timed,
+        );
+        let left = LEFT.lock().unwrap().pop().unwrap();
+        assert!(left > std::time::Duration::from_secs(60), "{left:?}");
     }
 
     #[test]
@@ -899,15 +932,8 @@ mod tests {
         let r = swept(&d);
         assert_eq!(r.blocked, vec![".claude/skills/calm".to_string()]);
         assert!(r.system_message.contains("one approval"), "{r:?}");
-        let gate = enforce::skill_verdict_in(
-            &d,
-            &project,
-            &no_user_skills(),
-            &p,
-            "calm",
-            scan,
-            enforce::Limits::default(),
-        );
+        let gate =
+            enforce::skill_verdict_in(&d, &project, &no_user_skills(), &p, "calm", scan, limits());
         assert!(is_deny(&gate), "{gate:?}");
     }
 
