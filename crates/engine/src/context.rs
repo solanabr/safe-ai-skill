@@ -452,6 +452,26 @@ const MAINNET_HOSTS: &[&str] = &[
     "staked.helius-rpc.com",
     "beta.helius-rpc.com",
     "fs-beta.helius-rpc.com",
+    // Triton: its city hosts, Riptide's and the Preconfirmations host. Its other names serve Sui
+    // and Monad too, or name the cluster.
+    "ams.rpcpool.com",
+    "fra.rpcpool.com",
+    "lon.rpcpool.com",
+    "nyc.rpcpool.com",
+    "pit.rpcpool.com",
+    "sgp.rpcpool.com",
+    "slc.rpcpool.com",
+    "tyo.rpcpool.com",
+    "riptide.rpcpool.com",
+    "riptide-ams.rpcpool.com",
+    "riptide-fra.rpcpool.com",
+    "riptide-lon.rpcpool.com",
+    "riptide-nyc.rpcpool.com",
+    "riptide-pit.rpcpool.com",
+    "riptide-sgp.rpcpool.com",
+    "riptide-slc.rpcpool.com",
+    "riptide-tyo.rpcpool.com",
+    "preconfs.rpcpool.com",
     "solana.drpc.org",
     "rpc.shyft.to",
     "solana-rpc.publicnode.com",
@@ -2182,6 +2202,57 @@ mod tests {
             ),
             ("wss://fs-beta.helius-rpc.com/?api-key=k", Network::Mainnet),
             ("https://staked.helius-rpc.com", Network::Mainnet),
+        ] {
+            assert_eq!(classify_url(url), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn triton_hosts_by_chain_and_cluster() {
+        for (url, want) in [
+            // Solana: `<name>.<cluster>.rpcpool.com`.
+            ("https://acme.mainnet.rpcpool.com/tok", Network::Mainnet),
+            ("https://acme.devnet.rpcpool.com/tok", Network::Devnet),
+            ("wss://acme.devnet.rpcpool.com/tok", Network::Devnet),
+            ("https://acme.testnet.rpcpool.com/tok", Network::Testnet),
+            // City hosts, Riptide's and the Preconfirmations host serve Solana mainnet alone.
+            ("https://ams.rpcpool.com/tok", Network::Mainnet),
+            ("https://fra.rpcpool.com/tok", Network::Mainnet),
+            ("https://lon.rpcpool.com/tok", Network::Mainnet),
+            ("https://nyc.rpcpool.com/tok", Network::Mainnet),
+            ("https://pit.rpcpool.com/tok", Network::Mainnet),
+            ("https://sgp.rpcpool.com/tok", Network::Mainnet),
+            ("https://slc.rpcpool.com/tok", Network::Mainnet),
+            ("https://tyo.rpcpool.com/tok", Network::Mainnet),
+            ("https://riptide.rpcpool.com:443", Network::Mainnet),
+            ("https://riptide-ams.rpcpool.com:443", Network::Mainnet),
+            ("https://riptide-fra.rpcpool.com:443", Network::Mainnet),
+            ("https://riptide-lon.rpcpool.com:443", Network::Mainnet),
+            ("https://riptide-nyc.rpcpool.com:443", Network::Mainnet),
+            ("https://riptide-pit.rpcpool.com:443", Network::Mainnet),
+            ("https://riptide-sgp.rpcpool.com:443", Network::Mainnet),
+            ("https://riptide-slc.rpcpool.com:443", Network::Mainnet),
+            ("https://riptide-tyo.rpcpool.com:443", Network::Mainnet),
+            ("https://preconfs.rpcpool.com", Network::Mainnet),
+            // Sui's and Monad's networks are no Solana cluster; a name that says mainnet is
+            // mainnet, as anywhere.
+            ("https://acme.testnet.sui.rpcpool.com", Network::Unknown),
+            ("https://acme.devnet.sui.rpcpool.com", Network::Unknown),
+            ("https://seal.testnet.sui.rpcpool.com", Network::Unknown),
+            (
+                "https://acme.testnet.monad.rpcpool.com/tok",
+                Network::Unknown,
+            ),
+            ("https://acme.sui.rpcpool.com", Network::Unknown),
+            ("https://archive-acme.sui.rpcpool.com", Network::Unknown),
+            ("https://acme.mainnet.sui.rpcpool.com", Network::Mainnet),
+            // A name without a cluster may serve any chain.
+            ("https://acme.rpcpool.com/tok", Network::Unknown),
+            ("https://acme.shared.rpcpool.com/tok", Network::Unknown),
+            ("https://devnet.rpcpool.com/tok", Network::Unknown),
+            ("https://x.nyc.rpcpool.com/tok", Network::Unknown),
+            ("https://nyc.rpcpool.com.evil.example/tok", Network::Unknown),
+            ("https://riptide-xyz.rpcpool.com", Network::Unknown),
         ] {
             assert_eq!(classify_url(url), want, "{url}");
         }

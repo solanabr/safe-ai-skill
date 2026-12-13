@@ -43,7 +43,9 @@
 # through the sandbox's proxy, and a second try sends it again. Closed, a script fails before it sends and runs
 # outside, where the gates read it. Mainnet's are closed at every tier. Devnet's and testnet's are open at Relaxed,
 # where a transaction sent twice costs test funds alone, and closed from Medium on. A provider whose one name serves
-# mainnet and the test clusters alike stays closed at every tier. `solana`, `spl-token` and the deploys of `anchor`
+# mainnet and the test clusters alike stays closed at every tier, and so do Helius's devnet hosts and Triton's Sui and
+# Monad hosts: a `*.` entry closes every name below it, and Helius's secure URLs and Triton's names without a cluster
+# may serve Solana mainnet. `solana`, `spl-token` and the deploys of `anchor`
 # leave at Relaxed. The providers' hosts that serve other chains too are named by their Solana part. A host that
 # serves other chains under one name (Ankr's, dRPC's `lb.drpc.live`, GetBlock's, QuickNode's names without a cluster)
 # cannot be closed for Solana alone, and at Relaxed, where every host is open, it and the hosts this list does not

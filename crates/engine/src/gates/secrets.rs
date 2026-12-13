@@ -66,8 +66,8 @@ const WRAPPERS: &[&str] = &["sudo", "env", "command", "exec", "time", "nohup", "
 /// destination is one of them has no opinion below High and asks at High; one that holds a secret
 /// asks at every tier ([`rpc_secret`]). An entry matches the host exactly; an entry starting with
 /// `.` matches at a label boundary (`x.helius-rpc.com`, not `evilhelius-rpc.com`). Alchemy serves
-/// much more than Solana, so only its `solana-*` hosts count ([`SOLANA_RPC_ALCHEMY`]). Keep this
-/// list small.
+/// much more than Solana, so only its `solana-*` hosts count ([`SOLANA_RPC_ALCHEMY`]), and so does
+/// Triton ([`is_solana_triton_host`]). Keep this list small.
 pub const SOLANA_RPC_HOSTS: &[&str] = &[
     "api.mainnet-beta.solana.com",
     "api.devnet.solana.com",
@@ -77,7 +77,6 @@ pub const SOLANA_RPC_HOSTS: &[&str] = &[
     "helius-rpc.com",
     ".helius-rpc.com",
     ".quiknode.pro",
-    ".rpcpool.com",
     ".ankr.com",
     ".syndica.io",
     ".extrnode.com",
@@ -85,6 +84,23 @@ pub const SOLANA_RPC_HOSTS: &[&str] = &[
 
 /// The suffix of Alchemy's Solana hosts; the host's first label must start with `solana-`.
 pub const SOLANA_RPC_ALCHEMY: &str = ".alchemy.com";
+
+/// Whether `host` (lower case, without a port or the root's dot) is one of Triton's Solana hosts.
+/// Triton serves Sui and Monad under the same domain (`<name>.<network>.sui.rpcpool.com`,
+/// `<name>.<network>.monad.rpcpool.com`), so only one label before `.rpcpool.com` counts (an
+/// endpoint's name, a city, Riptide, Preconfirmations) or a name and a Solana cluster
+/// (`<name>.mainnet.rpcpool.com`, `.devnet.`, `.testnet.`).
+pub fn is_solana_triton_host(host: &str) -> bool {
+    let Some(name) = host.strip_suffix(".rpcpool.com") else {
+        return false;
+    };
+    match name.rsplit_once('.') {
+        None => !name.is_empty(),
+        Some((endpoint, cluster)) => {
+            !endpoint.is_empty() && matches!(cluster, "mainnet" | "devnet" | "testnet")
+        }
+    }
+}
 
 /// curl flags that send the request somewhere other than the URL host, read more URLs or
 /// options from elsewhere, or start another request: a POST using one is never quiet.
@@ -6075,7 +6091,8 @@ fn solana_rpc_host(word: &str) -> Option<String> {
         None => host == *h,
     }) || host
         .strip_suffix(SOLANA_RPC_ALCHEMY)
-        .is_some_and(|sub| sub.starts_with("solana-") && !sub.ends_with('.'));
+        .is_some_and(|sub| sub.starts_with("solana-") && !sub.ends_with('.'))
+        || is_solana_triton_host(host);
     known.then(|| host.to_string())
 }
 
@@ -7099,6 +7116,48 @@ mod tests {
             "",
         ] {
             assert!(solana_rpc_host(host).is_none(), "{host}");
+        }
+    }
+
+    #[test]
+    fn triton_counts_only_by_its_solana_names() {
+        for url in [
+            "https://acme.rpcpool.com/tok",
+            "https://nyc.rpcpool.com/tok",
+            "https://riptide.rpcpool.com",
+            "https://acme.mainnet.rpcpool.com/tok",
+            "https://acme.devnet.rpcpool.com/tok",
+            "https://acme.testnet.rpcpool.com/tok",
+            "https://a.b.devnet.rpcpool.com/tok",
+            "https://ACME.DEVNET.RPCPOOL.COM./tok",
+        ] {
+            assert!(solana_rpc_host(url).is_some(), "{url}");
+            let host = solana_rpc_host(url).unwrap_or_default();
+            assert!(crate::gates::exfil::is_dev_host(&host), "{url}");
+        }
+        for url in [
+            "https://acme.mainnet.sui.rpcpool.com/graphql",
+            "https://acme.testnet.sui.rpcpool.com",
+            "https://acme.sui.rpcpool.com",
+            "https://archive-acme.sui.rpcpool.com",
+            "https://archive.mainnet.sui.rpcpool.com",
+            "https://acme.mainnet.monad.rpcpool.com/tok",
+            "https://acme.testnet.monad.rpcpool.com/tok",
+            "https://acme.shared.rpcpool.com/tok",
+            "https://rpcpool.com",
+            "https://.rpcpool.com",
+            "https://.devnet.rpcpool.com",
+            "https://evilrpcpool.com",
+        ] {
+            assert!(solana_rpc_host(url).is_none(), "{url}");
+        }
+        for host in [
+            "acme.mainnet.sui.rpcpool.com",
+            "acme.testnet.monad.rpcpool.com",
+            "acme.shared.rpcpool.com",
+            "rpcpool.com",
+        ] {
+            assert!(!crate::gates::exfil::is_dev_host(host), "{host}");
         }
     }
 
