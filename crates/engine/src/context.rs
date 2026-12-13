@@ -420,11 +420,19 @@ fn cli_config_network(path: &Path) -> Network {
 }
 
 /// Hosts of RPC endpoints that serve one test cluster and nothing else, as their providers document
-/// them. One that starts with a dot has the name of the customer's endpoint before it.
+/// them. One that starts with a dot has the name of the customer's endpoint before it, and one that
+/// starts with a `-` the name of a project, one label ([`is_test_cluster_host`]).
 const TEST_CLUSTER_HOSTS: &[(&str, Network)] = &[
     ("api.devnet.solana.com", Network::Devnet),
     ("api.testnet.solana.com", Network::Testnet),
+    // Helius: RPC and WebSocket, a project's secure URL, LaserStream's gRPC, and the REST API as
+    // its SDKs name it.
     ("devnet.helius-rpc.com", Network::Devnet),
+    ("-fast-devnet.helius-rpc.com", Network::Devnet),
+    ("laserstream-devnet.helius-rpc.com", Network::Devnet),
+    ("laserstream-devnet-ewr.helius-rpc.com", Network::Devnet),
+    ("api-devnet.helius-rpc.com", Network::Devnet),
+    ("api-devnet.helius.xyz", Network::Devnet),
     ("solana-devnet.g.alchemy.com", Network::Devnet),
     (".solana-devnet.quiknode.pro", Network::Devnet),
     (".devnet.rpcpool.com", Network::Devnet),
@@ -437,11 +445,33 @@ const TEST_CLUSTER_HOSTS: &[(&str, Network)] = &[
 /// whose names do not say `mainnet` (those that do are mainnet by that word). One that starts with a `-`
 /// has the name of a region before it.
 const MAINNET_HOSTS: &[&str] = &[
-    // Helius: Sender, its regional hosts, the staked and the Gatekeeper endpoints.
+    // Helius: Sender, its regional hosts, the staked and the Gatekeeper endpoints, and Parsed
+    // Streams' `describeProgram` host.
     "sender.helius-rpc.com",
     "-sender.helius-rpc.com",
     "staked.helius-rpc.com",
     "beta.helius-rpc.com",
+    "fs-beta.helius-rpc.com",
+    // Triton: its city hosts, Riptide's and the Preconfirmations host. Its other names serve Sui
+    // and Monad too, or name the cluster.
+    "ams.rpcpool.com",
+    "fra.rpcpool.com",
+    "lon.rpcpool.com",
+    "nyc.rpcpool.com",
+    "pit.rpcpool.com",
+    "sgp.rpcpool.com",
+    "slc.rpcpool.com",
+    "tyo.rpcpool.com",
+    "riptide.rpcpool.com",
+    "riptide-ams.rpcpool.com",
+    "riptide-fra.rpcpool.com",
+    "riptide-lon.rpcpool.com",
+    "riptide-nyc.rpcpool.com",
+    "riptide-pit.rpcpool.com",
+    "riptide-sgp.rpcpool.com",
+    "riptide-slc.rpcpool.com",
+    "riptide-tyo.rpcpool.com",
+    "preconfs.rpcpool.com",
     "solana.drpc.org",
     "rpc.shyft.to",
     "solana-rpc.publicnode.com",
@@ -468,6 +498,13 @@ fn is_endpoint_host(host: &str, known: &str) -> bool {
         Some(name) => known.starts_with(['.', '-']) != name.is_empty(),
         None => false,
     }
+}
+
+/// Whether `host` is `known`, an entry of [`TEST_CLUSTER_HOSTS`]: the name before one that starts
+/// with a `-` is one label.
+fn is_test_cluster_host(host: &str, known: &str) -> bool {
+    is_endpoint_host(host, known)
+        && !(known.starts_with('-') && host.strip_suffix(known).is_some_and(|n| n.contains('.')))
 }
 
 /// Whether the URL `url` (lowercase, of `host`) reaches Solana mainnet at a host that does not say so
@@ -582,7 +619,7 @@ pub(crate) fn classify_url(raw: &str) -> Network {
         _ if is_mainnet_endpoint(host, &s) => Network::Mainnet,
         _ => TEST_CLUSTER_HOSTS
             .iter()
-            .find(|(known, _)| is_endpoint_host(host, known))
+            .find(|(known, _)| is_test_cluster_host(host, known))
             .map_or(Network::Unknown, |&(_, network)| network),
     }
 }
@@ -2090,6 +2127,132 @@ mod tests {
             // No scheme: the CLIs do not take it as that endpoint.
             ("rpc.shyft.to", Network::Unknown),
             ("rpc.ankr.com/solana/k", Network::Unknown),
+        ] {
+            assert_eq!(classify_url(url), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn helius_devnet_hosts_are_devnet() {
+        for url in [
+            "https://devnet.helius-rpc.com/?api-key=k",
+            // A project's secure URL.
+            "https://123-xyz-fast-devnet.helius-rpc.com",
+            "https://abc-fast-devnet.helius-rpc.com/",
+            "wss://abc-fast-devnet.helius-rpc.com",
+            // LaserStream's gRPC hosts.
+            "https://laserstream-devnet-ewr.helius-rpc.com",
+            "https://laserstream-devnet-ewr.helius-rpc.com:443",
+            "https://laserstream-devnet.helius-rpc.com:443",
+            // The REST API's, as Helius's SDKs name it.
+            "https://api-devnet.helius-rpc.com/v0/transactions?api-key=k",
+            "https://api-devnet.helius.xyz/v0/transactions?api-key=k",
+        ] {
+            assert_eq!(classify_url(url), Network::Devnet, "{url}");
+        }
+        for (url, want) in [
+            // A secure URL's name is one label.
+            ("https://-fast-devnet.helius-rpc.com", Network::Unknown),
+            ("https://fast-devnet.helius-rpc.com", Network::Unknown),
+            ("https://a.b-fast-devnet.helius-rpc.com", Network::Unknown),
+            (
+                "https://abc-fast-devnet.helius-rpc.com.evil.example",
+                Network::Unknown,
+            ),
+            (
+                "https://evil.example/abc-fast-devnet.helius-rpc.com",
+                Network::Unknown,
+            ),
+            // Hosts Helius does not give for devnet.
+            (
+                "https://laserstream-devnet-fra.helius-rpc.com",
+                Network::Unknown,
+            ),
+            (
+                "https://x.laserstream-devnet.helius-rpc.com",
+                Network::Unknown,
+            ),
+            ("https://x.api-devnet.helius.xyz", Network::Unknown),
+            (
+                "https://api-devnet.helius.xyz.evil.example",
+                Network::Unknown,
+            ),
+            ("https://eclipse.helius-rpc.com", Network::Unknown),
+            // Helius's mainnet hosts stay mainnet.
+            (
+                "https://abc-456-fast-mainnet.helius-rpc.com",
+                Network::Mainnet,
+            ),
+            (
+                "https://mainnet-fast-devnet.helius-rpc.com",
+                Network::Mainnet,
+            ),
+            (
+                "https://laserstream-mainnet-ewr.helius-rpc.com",
+                Network::Mainnet,
+            ),
+            (
+                "https://api-mainnet.helius-rpc.com/v0/webhooks",
+                Network::Mainnet,
+            ),
+            ("https://mainnet.global.z2.helius-rpc.com", Network::Mainnet),
+            (
+                "https://beta.helius-rpc.com/fast?api-key=k",
+                Network::Mainnet,
+            ),
+            ("wss://fs-beta.helius-rpc.com/?api-key=k", Network::Mainnet),
+            ("https://staked.helius-rpc.com", Network::Mainnet),
+        ] {
+            assert_eq!(classify_url(url), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn triton_hosts_by_chain_and_cluster() {
+        for (url, want) in [
+            // Solana: `<name>.<cluster>.rpcpool.com`.
+            ("https://acme.mainnet.rpcpool.com/tok", Network::Mainnet),
+            ("https://acme.devnet.rpcpool.com/tok", Network::Devnet),
+            ("wss://acme.devnet.rpcpool.com/tok", Network::Devnet),
+            ("https://acme.testnet.rpcpool.com/tok", Network::Testnet),
+            // City hosts, Riptide's and the Preconfirmations host serve Solana mainnet alone.
+            ("https://ams.rpcpool.com/tok", Network::Mainnet),
+            ("https://fra.rpcpool.com/tok", Network::Mainnet),
+            ("https://lon.rpcpool.com/tok", Network::Mainnet),
+            ("https://nyc.rpcpool.com/tok", Network::Mainnet),
+            ("https://pit.rpcpool.com/tok", Network::Mainnet),
+            ("https://sgp.rpcpool.com/tok", Network::Mainnet),
+            ("https://slc.rpcpool.com/tok", Network::Mainnet),
+            ("https://tyo.rpcpool.com/tok", Network::Mainnet),
+            ("https://riptide.rpcpool.com:443", Network::Mainnet),
+            ("https://riptide-ams.rpcpool.com:443", Network::Mainnet),
+            ("https://riptide-fra.rpcpool.com:443", Network::Mainnet),
+            ("https://riptide-lon.rpcpool.com:443", Network::Mainnet),
+            ("https://riptide-nyc.rpcpool.com:443", Network::Mainnet),
+            ("https://riptide-pit.rpcpool.com:443", Network::Mainnet),
+            ("https://riptide-sgp.rpcpool.com:443", Network::Mainnet),
+            ("https://riptide-slc.rpcpool.com:443", Network::Mainnet),
+            ("https://riptide-tyo.rpcpool.com:443", Network::Mainnet),
+            ("https://preconfs.rpcpool.com", Network::Mainnet),
+            // Sui's and Monad's networks are no Solana cluster; a name that says mainnet is
+            // mainnet, as anywhere.
+            ("https://acme.testnet.sui.rpcpool.com", Network::Unknown),
+            ("https://acme.devnet.sui.rpcpool.com", Network::Unknown),
+            ("https://seal.testnet.sui.rpcpool.com", Network::Unknown),
+            (
+                "https://acme.testnet.monad.rpcpool.com/tok",
+                Network::Unknown,
+            ),
+            ("https://acme.sui.rpcpool.com", Network::Unknown),
+            ("https://archive-acme.sui.rpcpool.com", Network::Unknown),
+            ("https://acme.mainnet.sui.rpcpool.com", Network::Mainnet),
+            // A name without a cluster may serve any chain.
+            ("https://acme.rpcpool.com/tok", Network::Unknown),
+            ("https://acme.shared.rpcpool.com/tok", Network::Unknown),
+            ("https://devnet.rpcpool.com/tok", Network::Unknown),
+            ("https://x.nyc.rpcpool.com/tok", Network::Unknown),
+            ("https://nyc.rpcpool.com.evil.example/tok", Network::Unknown),
+            ("https://riptide-xyz.rpcpool.com", Network::Unknown),
         ] {
             assert_eq!(classify_url(url), want, "{url}");
         }
