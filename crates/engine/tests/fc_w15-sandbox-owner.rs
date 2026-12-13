@@ -2336,6 +2336,49 @@ fn with_the_switch_off_the_block_keeps_what_the_list_closes_and_lets_nothing_out
     }
 }
 
+/// At Relaxed with the Solana switch on, the block a first session start and `firewall apply` write
+/// leaves open the domains Helius, Triton, Syndica and extrnode share between mainnet and the test
+/// clusters, so a script on their devnet runs inside, and closes their mainnet names. From Medium, or
+/// with the switch off, the domains are closed too.
+#[test]
+fn the_providers_shared_domains_open_at_relaxed_only_with_the_switch_on() {
+    let domains = [
+        "*.helius-rpc.com",
+        "helius-rpc.com",
+        "*.rpcpool.com",
+        "*.syndica.io",
+        "*.extrnode.com",
+    ];
+    let mainnet = [
+        "mainnet.helius-rpc.com",
+        "sender.helius-rpc.com",
+        "laserstream-mainnet-ewr.helius-rpc.com",
+        "*.mainnet.rpcpool.com",
+        "nyc.rpcpool.com",
+        "solana-mainnet.api.syndica.io",
+        "solana-mainnet.rpc.extrnode.com",
+    ];
+    for tier in ON {
+        for on in [true, false] {
+            let first = Env::applied_with(&format!("shared-first-{on}"), tier, on);
+            let cli = Env::new(&format!("shared-apply-{on}-{}", tier.label()));
+            cli.switch(on);
+            cli.user_applies(tier);
+            for (case, e) in [("first session", &first), ("firewall apply", &cli)] {
+                let hosts = e.list("sandbox.network.deniedDomains");
+                let has = |h: &str| hosts.iter().any(|x| x == h);
+                let closed = tier >= Tier::Medium || !on;
+                for h in domains {
+                    assert_eq!(has(h), closed, "{case}: {h} at {tier:?}, switch {on}");
+                }
+                for h in mainnet {
+                    assert!(has(h), "{case}: {h} at {tier:?}, switch {on}");
+                }
+            }
+        }
+    }
+}
+
 /// The switch flipped both ways through the sync, at every tier: the block gains or loses the Solana
 /// exceptions at once, keeps its tier and what the list closes, and nothing waits for a code. Until
 /// the sync, `check` says the block was written for other rules.

@@ -101,7 +101,105 @@ const MAINNET_ONLY_HOSTS: &[&str] = &[
     "solana-mainnet-slc.streaming.alchemy.com",
     "solana-mainnet-fra.streaming.alchemy.com",
     "solana-mainnet-tyo.streaming.alchemy.com",
+    // Helius: RPC and WebSocket, the backup and Z2 routes, the staked host, Sender and its regions,
+    // Gatekeeper, Parsed Streams' discovery host, the REST API, and LaserStream's gRPC hosts.
+    "mainnet.helius-rpc.com",
+    "mainnet-backup.helius-rpc.com",
+    "mainnet.global.z2.helius-rpc.com",
+    "staked.helius-rpc.com",
+    "sender.helius-rpc.com",
+    "slc-sender.helius-rpc.com",
+    "ewr-sender.helius-rpc.com",
+    "lon-sender.helius-rpc.com",
+    "fra-sender.helius-rpc.com",
+    "ams-sender.helius-rpc.com",
+    "sg-sender.helius-rpc.com",
+    "tyo-sender.helius-rpc.com",
+    "beta.helius-rpc.com",
+    "fs-beta.helius-rpc.com",
+    "api-mainnet.helius-rpc.com",
+    "laserstream-mainnet.helius-rpc.com",
+    "laserstream-mainnet-ewr.helius-rpc.com",
+    "laserstream-mainnet-pitt.helius-rpc.com",
+    "laserstream-mainnet-slc.helius-rpc.com",
+    "laserstream-mainnet-lax.helius-rpc.com",
+    "laserstream-mainnet-lon.helius-rpc.com",
+    "laserstream-mainnet-ams.helius-rpc.com",
+    "laserstream-mainnet-fra.helius-rpc.com",
+    "laserstream-mainnet-tyo.helius-rpc.com",
+    "laserstream-mainnet-sgp.helius-rpc.com",
+    "laserstream-mainnet-ewr-untruncated.helius-rpc.com",
+    "laserstream-mainnet-fra-untruncated.helius-rpc.com",
+    // Triton: every endpoint's mainnet name, the city hosts, Riptide's and the Preconfirmations host.
+    "*.mainnet.rpcpool.com",
+    "ams.rpcpool.com",
+    "fra.rpcpool.com",
+    "lon.rpcpool.com",
+    "nyc.rpcpool.com",
+    "pit.rpcpool.com",
+    "sgp.rpcpool.com",
+    "slc.rpcpool.com",
+    "tyo.rpcpool.com",
+    "riptide.rpcpool.com",
+    "riptide-ams.rpcpool.com",
+    "riptide-fra.rpcpool.com",
+    "riptide-lon.rpcpool.com",
+    "riptide-nyc.rpcpool.com",
+    "riptide-pit.rpcpool.com",
+    "riptide-sgp.rpcpool.com",
+    "riptide-slc.rpcpool.com",
+    "riptide-tyo.rpcpool.com",
+    "preconfs.rpcpool.com",
+    // Syndica's RPC and ChainStream hosts, and extrnode's load balancer.
+    "solana-mainnet.api.syndica.io",
+    "solana-mainnet.chainstream.syndica.io",
+    "chainstream.api.syndica.io",
+    "solana-mainnet.rpc.extrnode.com",
 ];
+
+/// The domains of the providers whose names for mainnet and the test clusters share one domain.
+const PROVIDER_DOMAINS: &[&str] = &[
+    "*.helius-rpc.com",
+    "helius-rpc.com",
+    "*.rpcpool.com",
+    "*.syndica.io",
+    "*.extrnode.com",
+];
+
+/// At Relaxed, with the Solana rules on, the providers' whole domains are open inside, so a script or a
+/// test on their devnet runs there; their mainnet names stay closed. From Medium the domains are closed.
+/// With the rules off nothing judges a Solana command outside, and the domains stay closed at every tier.
+#[test]
+fn the_providers_domains_open_at_relaxed_while_their_mainnet_names_stay_closed() {
+    let data = safe_ai_skill::firewall::domain::builtin();
+    let off = safe_ai_skill::firewall::domain::protections();
+    for host in PROVIDER_DOMAINS {
+        assert!(
+            !data.deny_domains_at(Tier::Relaxed).contains(host),
+            "{host}"
+        );
+        for tier in [Tier::Medium, Tier::High] {
+            assert!(
+                data.deny_domains_at(tier).contains(host),
+                "{host} at {tier:?}"
+            );
+        }
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            assert!(
+                off.deny_domains_at(tier).contains(host),
+                "{host} at {tier:?}, off"
+            );
+        }
+    }
+    // Other domains the list closes from Medium stay open at Relaxed with the rules off, as before.
+    for host in ["api.devnet.solana.com", "*.solana-devnet.quiknode.pro"] {
+        assert!(
+            !off.deny_domains_at(Tier::Relaxed).contains(&host),
+            "{host}"
+        );
+        assert!(off.deny_domains_at(Tier::Medium).contains(&host), "{host}");
+    }
+}
 
 #[test]
 fn the_block_closes_the_providers_mainnet_only_hosts_inside_at_every_tier() {

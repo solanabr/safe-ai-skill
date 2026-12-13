@@ -62,16 +62,32 @@ pub fn solana_exceptions(tier: Tier) -> Vec<(&'static str, String)> {
 
 /// What the embedded `sandbox.list` closes in the block at `tier` with the Solana switch on or off, as
 /// `(list, entry)`: the default wallet (to reads at every tier while the switch is off), the keypairs
-/// beside it, where programs on the `PATH` come from, and Solana's RPC hosts.
+/// beside it, where programs on the `PATH` come from, and Solana's RPC hosts. A host closed only while
+/// the switch is off is in [`hosts_closed_while_off`].
 pub fn solana_protections(tier: Tier) -> Vec<(&'static str, String)> {
     let list = safe_ai_skill::firewall::domain::protections();
     let reads = list.deny_read_at(tier).into_iter();
     let writes = list.deny_write_at(tier).into_iter();
-    let hosts = list.deny_domains_at(tier).into_iter();
+    let on = safe_ai_skill::firewall::domain::builtin().deny_domains_at(tier);
+    let hosts = list
+        .deny_domains_at(tier)
+        .into_iter()
+        .filter(move |h| on.contains(h));
     reads
         .map(|p| ("sandbox.filesystem.denyRead", p.to_string()))
         .chain(writes.map(|p| ("sandbox.filesystem.denyWrite", p.to_string())))
         .chain(hosts.map(|h| ("sandbox.network.deniedDomains", h.to_string())))
+        .collect()
+}
+
+/// The hosts the block closes at `tier` only while the Solana switch is off: the domains a provider shares
+/// between mainnet and the test clusters, open at Relaxed for Solana work.
+pub fn hosts_closed_while_off(tier: Tier) -> Vec<String> {
+    let on = safe_ai_skill::firewall::domain::builtin().deny_domains_at(tier);
+    let off = safe_ai_skill::firewall::domain::protections().deny_domains_at(tier);
+    off.into_iter()
+        .filter(|h| !on.contains(h))
+        .map(str::to_string)
         .collect()
 }
 
@@ -86,6 +102,10 @@ pub fn assert_solana_part(has: &dyn Fn(&str, &str) -> bool, tier: Tier, on: bool
     }
     for (list, entry) in solana_protections(tier) {
         assert!(has(list, &entry), "{case}: {list} {entry}");
+    }
+    for host in hosts_closed_while_off(tier) {
+        let closed = has("sandbox.network.deniedDomains", &host);
+        assert_eq!(closed, !on, "{case}: {host}");
     }
     let excluded = "sandbox.excludedCommands";
     for command in ["anchor test*", "surfpool start*"] {
