@@ -1,8 +1,8 @@
 # Safe AI Skill comprehensive feature report
 
-**Version:** 1.3.10  
-**As of:** 11 December 2026  
-**Source:** upstream commit [`7343fb770c91bf63a97a421133856a2ca2b52156`][snapshot]
+**Version:** 1.3.11  
+**As of:** 13 December 2026  
+**Source:** upstream commit [`9cff8fb153495a711930e7ce76a3ed703a84b63b`][snapshot]
 
 Safe AI Skill is a local security engine for AI development tools. Its main product is a Claude Code plugin backed by a Rust CLI. It inspects tool calls, protects credentials, controls risky operations, scans installed skill packs, records trust decisions, and turns on and keeps up Claude Code's sandbox. It works with general skills, MCP servers and agents; Solana transaction protection is one specialized part of the product, off unless a Solana project or setting turns it on.
 
@@ -1091,103 +1091,112 @@ Compared with 1.3.2, this version includes:
 4. New asks and denies: `cargo install --path` and of a commit, `avm install` of a path or commit, cloud metadata endpoints, writes onto an existing keypair file, known-format tokens to a developer service that is not theirs, and more `diskutil` verbs; Anchor's `otter-sec` home gets what its old URLs get.
 5. The shell reader follows more zsh and bash forms and brace lists among arguments; a command run in an OrbStack or Colima machine is also judged as run here, its own `sudo`, restarts, devices and signals left to it.
 
+**From 1.3.11**
+
+1. Shell scripts a line runs are read too, when new or changed since the last commit: each command gets its typed verdict, the Solana rules included. Python and Node code that names a credential path, also built from the home folder (`os.homedir()`, `process.env.HOME`, `Path.home()`), gets the inline deny; a Solana keypair counts when the code can send it.
+2. A download handed to a virtual machine's shell (`curl … | orb`, `| lima`, `| colima ssh`, `| multipass exec`, a here-string or `-c` code there) gets the verdict of `curl … | sh`.
+3. autossh, Caddy, gost, chisel, cloudflared and rinetd forwards make a local port mainnet, as `ssh -L` and `socat` do.
+4. A swap grant counts an MCP swap's amount as SOL only when the swap spends SOL; a token-in, exact-output or unreadable swap asks under a grant.
+5. Helius's devnet secure URLs, LaserStream and REST API hosts count as devnet; Triton's city, Riptide and Preconfirmations hosts and Helius's `fs-beta` count as mainnet; Triton's Sui and Monad hosts no longer count as Solana.
+6. npm: when npm skips the install script (npm 12 blocks those nobody approved), the first command downloads the binary and checks it against `SHA256SUMS`.
+
 Most of these changes refine existing features. The sandbox is Claude Code's own, which the plugin now configures by itself. They do not introduce a new tier model, activate the Rugcheck/Squads helpers or eliminate the host and static-analysis boundaries described above. [Changelog][changelog]
 
-[snapshot]: https://github.com/solanabr/safe-ai-skill/commit/7343fb770c91bf63a97a421133856a2ca2b52156
-[architecture]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/ARCHITECTURE.md
-[cli]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/docs/cli.md
-[hooks]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/plugins/safe-ai-skill/hooks/hooks.json
-[main]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/main.rs
-[shim]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/plugins/safe-ai-skill/bin/safe-ai-skill
-[tiers]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/docs/tiers.md
+[snapshot]: https://github.com/solanabr/safe-ai-skill/commit/9cff8fb153495a711930e7ce76a3ed703a84b63b
+[architecture]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/ARCHITECTURE.md
+[cli]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/docs/cli.md
+[hooks]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/plugins/safe-ai-skill/hooks/hooks.json
+[main]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/main.rs
+[shim]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/plugins/safe-ai-skill/bin/safe-ai-skill
+[tiers]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/docs/tiers.md
 [tiers-off]: tiers.md#names-order-and-off
-[tier-source]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/policy/tier.rs
-[ratchet]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/policy/ratchet.rs
-[bash-gate]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/bash.rs
-[wallet]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/wallet.rs
-[context]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/context.rs
-[solana-switch]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/policy/solana.rs
-[tamper-fix]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/tamper.rs
-[spend]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/spend.rs
-[mcp]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/mcp.rs
-[mcpexec]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/mcpexec.rs
-[shellcmd]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/shellcmd.rs
-[credpaths]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/credpaths.rs
-[creddump]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/creddump.rs
-[credentials]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/policy/shared/credentials.list
-[secretpath]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/secretpath.rs
-[history-gate]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/history.rs
-[redact]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/redact.rs
-[env-values]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/env/values.rs
-[envread]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/envread.rs
-[promptguard]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/promptguard.rs
-[bip39]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/bip39.rs
-[env]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/env/mod.rs
-[env-schema]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/env/schema.rs
-[exfil]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/exfil.rs
-[secrets]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/secrets.rs
-[exfil-list]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/policy/shared/exfil-hosts.list
-[publish]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/publish.rs
-[fetchexec]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/fetchexec.rs
-[encoded]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/encoded.rs
-[shell-parser]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/context/shell.rs
-[gitguard]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/gitguard.rs
-[keyfiles]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/keyfiles.rs
-[containers]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/containers.rs
-[volumes]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/volumes.rs
-[wipe]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/wipe.rs
-[kill]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/kill.rs
-[tamper]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/tamper.rs
-[sshdir]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/sshdir.rs
-[fw-guard]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/firewall/guard.rs
-[configchange]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/configchange.rs
-[refusals]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/refusals.rs
-[told]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/told.rs
-[permreq]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/gates/permreq.rs
-[confirm]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/confirm.rs
-[grants]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/grants.rs
-[relax]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/relax.rs
-[headless]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/headless.rs
-[rules]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/rules/mod.rs
-[scanner]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/docs/scanner-coverage.md
-[verify-state]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/state.rs
-[deps]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/rules/deps/mod.rs
-[deppin]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/deppin.rs
-[history]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/history.rs
-[gitobj]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/gitobj.rs
-[verify]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/mod.rs
-[enforce]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/enforce.rs
-[trust]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/trust.rs
-[verify-check]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/check.rs
-[provenance]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/provenance.rs
-[osv]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/verify/osv.rs
-[registry]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/registry.rs
-[firewall]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/firewall/mod.rs
-[fw-sync]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/firewall/sync.rs
-[fw-list]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/policy/builtin-solana/sandbox.list
-[sandbox]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/sandbox.rs
-[sb-failure]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/sandbox/failure.rs
-[doctor]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/doctor.rs
-[codex-doctor]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/adapt/codex_doctor.rs
-[notice]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/notice.rs
-[datadir]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/datadir.rs
-[statefile]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/statefile.rs
-[audit]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/audit.rs
-[report]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/report.rs
-[policy]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/plugins/safe-ai-skill/policy/default.policy.yaml
-[manifest]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/policy/shared/MANIFEST
-[lists]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/lists.rs
-[adapters]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/docs/adapters.md
-[codex-hooks]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/adapters/codex/hooks.json
-[opencode-plugin]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/adapters/opencode/safe-ai-skill.js
-[readme]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/README.md
-[installer]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/install.sh
-[localfs]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/localfs.rs
-[upgrading]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/docs/upgrading.md
-[migrate]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/src/migrate.rs
-[changelog]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/CHANGELOG.md
-[tests]: https://github.com/solanabr/safe-ai-skill/tree/7343fb770c91bf63a97a421133856a2ca2b52156/crates/engine/tests
-[scripts]: https://github.com/solanabr/safe-ai-skill/tree/7343fb770c91bf63a97a421133856a2ca2b52156/scripts
-[workflows]: https://github.com/solanabr/safe-ai-skill/tree/7343fb770c91bf63a97a421133856a2ca2b52156/.github/workflows
-[releasing]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/docs/RELEASING.md
-[security]: https://github.com/solanabr/safe-ai-skill/blob/7343fb770c91bf63a97a421133856a2ca2b52156/SECURITY.md
+[tier-source]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/policy/tier.rs
+[ratchet]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/policy/ratchet.rs
+[bash-gate]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/bash.rs
+[wallet]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/wallet.rs
+[context]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/context.rs
+[solana-switch]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/policy/solana.rs
+[tamper-fix]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/tamper.rs
+[spend]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/spend.rs
+[mcp]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/mcp.rs
+[mcpexec]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/mcpexec.rs
+[shellcmd]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/shellcmd.rs
+[credpaths]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/credpaths.rs
+[creddump]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/creddump.rs
+[credentials]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/policy/shared/credentials.list
+[secretpath]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/secretpath.rs
+[history-gate]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/history.rs
+[redact]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/redact.rs
+[env-values]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/env/values.rs
+[envread]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/envread.rs
+[promptguard]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/promptguard.rs
+[bip39]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/bip39.rs
+[env]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/env/mod.rs
+[env-schema]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/env/schema.rs
+[exfil]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/exfil.rs
+[secrets]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/secrets.rs
+[exfil-list]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/policy/shared/exfil-hosts.list
+[publish]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/publish.rs
+[fetchexec]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/fetchexec.rs
+[encoded]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/encoded.rs
+[shell-parser]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/context/shell.rs
+[gitguard]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/gitguard.rs
+[keyfiles]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/keyfiles.rs
+[containers]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/containers.rs
+[volumes]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/volumes.rs
+[wipe]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/wipe.rs
+[kill]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/kill.rs
+[tamper]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/tamper.rs
+[sshdir]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/sshdir.rs
+[fw-guard]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/firewall/guard.rs
+[configchange]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/configchange.rs
+[refusals]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/refusals.rs
+[told]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/told.rs
+[permreq]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/gates/permreq.rs
+[confirm]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/confirm.rs
+[grants]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/grants.rs
+[relax]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/relax.rs
+[headless]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/headless.rs
+[rules]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/verify/rules/mod.rs
+[scanner]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/docs/scanner-coverage.md
+[verify-state]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/verify/state.rs
+[deps]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/verify/rules/deps/mod.rs
+[deppin]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/verify/deppin.rs
+[history]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/verify/history.rs
+[gitobj]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/verify/gitobj.rs
+[verify]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/verify/mod.rs
+[enforce]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/verify/enforce.rs
+[trust]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/verify/trust.rs
+[verify-check]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/verify/check.rs
+[provenance]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/verify/provenance.rs
+[osv]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/verify/osv.rs
+[registry]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/registry.rs
+[firewall]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/firewall/mod.rs
+[fw-sync]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/firewall/sync.rs
+[fw-list]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/policy/builtin-solana/sandbox.list
+[sandbox]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/sandbox.rs
+[sb-failure]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/sandbox/failure.rs
+[doctor]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/doctor.rs
+[codex-doctor]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/adapt/codex_doctor.rs
+[notice]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/notice.rs
+[datadir]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/datadir.rs
+[statefile]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/statefile.rs
+[audit]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/audit.rs
+[report]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/report.rs
+[policy]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/plugins/safe-ai-skill/policy/default.policy.yaml
+[manifest]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/policy/shared/MANIFEST
+[lists]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/lists.rs
+[adapters]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/docs/adapters.md
+[codex-hooks]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/adapters/codex/hooks.json
+[opencode-plugin]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/adapters/opencode/safe-ai-skill.js
+[readme]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/README.md
+[installer]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/install.sh
+[localfs]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/localfs.rs
+[upgrading]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/docs/upgrading.md
+[migrate]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/src/migrate.rs
+[changelog]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/CHANGELOG.md
+[tests]: https://github.com/solanabr/safe-ai-skill/tree/9cff8fb153495a711930e7ce76a3ed703a84b63b/crates/engine/tests
+[scripts]: https://github.com/solanabr/safe-ai-skill/tree/9cff8fb153495a711930e7ce76a3ed703a84b63b/scripts
+[workflows]: https://github.com/solanabr/safe-ai-skill/tree/9cff8fb153495a711930e7ce76a3ed703a84b63b/.github/workflows
+[releasing]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/docs/RELEASING.md
+[security]: https://github.com/solanabr/safe-ai-skill/blob/9cff8fb153495a711930e7ce76a3ed703a84b63b/SECURITY.md
