@@ -1,5 +1,6 @@
 # Upgrading
 
+- [From 1.3.10 to 1.3.11](#from-1310-to-1311)
 - [From 1.3.9 to 1.3.10](#from-139-to-1310)
 - [From 1.3.8 to 1.3.9](#from-138-to-139)
 - [From 1.3.7 to 1.3.8](#from-137-to-138)
@@ -16,6 +17,17 @@
 - [Moving from `safe-ai-skill@stbr`](#moving-from-safe-ai-skillstbr)
 
 The complete list of changes is in the [CHANGELOG](../CHANGELOG.md).
+
+## From 1.3.10 to 1.3.11
+
+There is nothing to approve again: the hooks are unchanged. Scripts get the verdicts their commands get typed, a swap grant covers only swaps that spend SOL, and npm installs work on npm 12.
+
+1. **Scripts get the verdict of the same commands typed.** A script a line runs that is new or changed since the last commit is read: a shell script (`bash x.sh`, `./x.sh`, `source x.sh`, also one another script runs) as well as Python and Node code. A shell script gets, for each of its commands, what that command gets typed, with the Solana rules too: a SOL transfer to mainnet in it is refused, and a mainnet deploy asks. Python and Node code that names a credential path is denied as the same `python3 -c` code is, also when it builds the path from the home folder (`os.homedir()`, `process.env.HOME`, `Path.home()`). A script that loads the Solana wallet to sign stays silent. A command that names a credential store outside its own tool's use is denied typed and so now in a new script too, for example `kubectl --kubeconfig ~/.kube/config` or `export KUBECONFIG=~/.kube/config` (plain `kubectl` works). Committed scripts keep their verdict.
+2. **A download handed to a virtual machine's shell gets the verdict of `curl … | sh`:** `curl … | orb`, `| lima`, `| colima ssh`, `| multipass exec vm -- sh`, a here-string or `-c` code in the machine. It asks at Relaxed and Medium and is denied at High.
+3. **More forwarders make a local port mainnet:** autossh, Caddy, gost, chisel, cloudflared and rinetd, read like `ssh -L` and `socat`.
+4. **Grants.** A swap grant covers an MCP swap only when the swap spends SOL. A swap that spends another token, an exact-output swap, and one whose input or amount can't be read ask, grant or not. To keep a buy covered, the tool has to name its SOL input (`inputMint` set to wSOL) or its SOL amount.
+5. **Solana hosts.** Helius's devnet secure URLs, LaserStream and REST API hosts count as devnet. Triton's city, Riptide and Preconfirmations hosts, and Helius's `fs-beta`, count as mainnet. Triton's Sui and Monad hosts no longer count as Solana.
+6. **npm.** On npm 12, which blocks install scripts nobody approved, `npm install -g @stbr/safe-ai-skill` left no binary up to 1.3.10. From 1.3.11 the first `safe-ai-skill` command downloads it and checks it against the release's `SHA256SUMS`. To have npm run the install script instead, use `npm install -g --allow-scripts=@stbr/safe-ai-skill @stbr/safe-ai-skill`.
 
 ## From 1.3.9 to 1.3.10
 

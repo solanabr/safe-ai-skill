@@ -4,6 +4,37 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 ---
 
+## [1.3.11] — unreleased
+
+### Changed
+
+- **A script a line runs is judged like the same code given inline, shell scripts included.** A new or changed script that `bash`, `sh`, `zsh`, `source`, `.` or `./x.sh` runs, or that another script runs, gets for each of its commands the verdict that command gets typed, the Solana rules included: a SOL transfer to mainnet in it is refused, and a deploy asks as it does typed. Python and Node scripts that name a credential path get the deny the same `python3 -c` or `node -e` code gets. A Solana keypair counts when the code can send it, not when the code loads it to sign. Committed scripts keep their verdict.
+- **The test files that `anchor test` and `anchor run` start get the rules of the same code given inline,** for the environment values and key files they send.
+- **A key path that code builds from the home folder is read as the path it names:** `os.homedir()`, `process.env.HOME`, `path.join(os.homedir(), …)`, `Path.home() / …`, `os.environ["HOME"]`, `os.getenv("HOME")` and the like, in inline code and in scripts. A `node -e` line that loads the wallet this way gets what the same code with `~` gets.
+- **A download piped into a virtual machine's shell or interpreter gets the verdict of `curl … | sh`** at every tier: `| orb`, `| orbctl shell`, `| lima`, `| limactl shell <vm>`, `| colima ssh`, `| multipass exec <vm> -- sh` and `| multipass shell <vm>`. So does a download handed to such a machine's shell another way: in a here-string (`orb <<< "$(curl …)"`), through `< <(curl …)`, from a function or a variable, or as `-c` code (`orb bash -c "$(curl …)"`). Data piped into a machine, and a machine's own sessions and commands, keep their verdicts. `multipass exec` options after the machine's name, and the flags of `lima` and `limactl shell`, are read as those tools read them.
+- **More forwarders count for a local port forwarded to mainnet:** autossh; `caddy reverse-proxy`, and the upstreams of the Caddyfile or JSON config that `caddy run`, `start` or `reload` loads; `gost -L`, with `-F` nodes and a `-C` config; `chisel client`; `cloudflared access tcp`; and the rules of a rinetd config file. They are read as `ssh -L` and `socat` already are, so a Solana command on a local cluster on the same line is judged as on mainnet. A forward that an earlier call set up is still not seen.
+- **A swap grant counts an MCP swap's amount as SOL only when the swap spends SOL,** that is, when its input is SOL or wSOL. Under a grant, these now ask, and the ask says why:
+  - a swap that spends another token;
+  - an exact-output swap or a sell;
+  - a swap whose input or amount the gate can't read.
+
+  Snake_case swap keys (`input_mint`, `output_mint`) and PumpPortal's `denominatedInSol` are now read, so a SOL buy through such a tool can be covered by a grant.
+- **More of Helius's devnet hosts are read as devnet:** a project's secure URL (`<name>-fast-devnet.helius-rpc.com`), LaserStream's devnet hosts and the devnet REST API hosts. They counted as an unidentified cluster before.
+- **More Triton and Helius hosts are read as mainnet:** Triton's city, Riptide and Preconfirmations hosts, and Helius's `fs-beta` host.
+- **Triton's Sui and Monad hosts no longer count as Solana RPC hosts** for the exemptions those hosts get: an inline JSON-RPC POST, and the developer-service list. The sandbox keeps `*.rpcpool.com` closed.
+
+### Fixed
+
+- **npm installs work when npm does not run the install script.** npm 12, npm's default since July 2026, blocks install scripts nobody approved, and `--ignore-scripts` skips them. Either way, `npm install -g @stbr/safe-ai-skill` was left without its binary. The first `safe-ai-skill` command now downloads the binary and checks it against `SHA256SUMS`, as the install script does. The npm README gives the commands that let npm run the script: `npm install -g --allow-scripts=@stbr/safe-ai-skill @stbr/safe-ai-skill`, or `npm install-scripts approve @stbr/safe-ai-skill`.
+
+### Documentation
+
+- **The shared lists' headers no longer say that solana-ai-kit keeps its own copies.** From its rule set 17, the kit has no credential, host or on-chain lists, and it neither vendors nor tests these files. Only comments changed: the shared-list contract is now 1.2.2, the MANIFEST hashes change, and the records don't.
+
+### Tooling & CI
+
+- **The drift tests no longer depend on how fast the machine is.** A slow Windows runner had run out of the sweep's time budget.
+
 ## [1.3.10] — 2026-12-11
 
 ### Changed
