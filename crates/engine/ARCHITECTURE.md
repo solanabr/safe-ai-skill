@@ -531,16 +531,20 @@ Files a line runs without spelling out their text are read by `gates/bash/ranfil
 the session's project or a temporary folder and are new or changed since the last commit: the content
 against the blob `HEAD` holds at that path, read with `verify::gitobj` (git is never run; every doubt
 counts as changed). These are the script files a line runs, in its scripts or in an `Anchor.toml`
-command: an interpreter's (`fetchexec::script_file`), a shell's or what `source` reads, and a file run as
-a program, by its `#!` line or extension (`ranfiles::ran_script`), also those a shell script read so
-runs; and the test files a test runner of an
+command: an interpreter's (`fetchexec::script_file`), and a file run as a program whose `#!` line or
+extension says Python or Node (`ranfiles::ran_script`); and the test files a test runner of an
 `Anchor.toml` command runs (`bash::anchor_commands`). Python and Node code is judged by the exfil gate as
 the same code given with `-c` or `-e`, for code that signs or sends on mainnet, and for a credential path
 it names (`creddump::code_path_deny`; a Solana keypair only when the code can send it: a line naming it
 sends, or no signer is made of it and `envread::calls::sends_text_of` says its text can reach a request).
-A shell script is handed back (`ranfiles::ShellRun`, at most 64 a line) for `shellcmd::recovered_verdict`
-to judge with every Bash gate as typed, in the folder it runs in, as it judges an `Anchor.toml` command;
-the `Anchor.toml` commands its `anchor` commands run are followed. A file is read once a line and judged
+Shell script files are read from Medium, headless or not (`ranfiles::reads`), for findings only
+(`ranfiles::shell_finding`, #94): a send of a key file or secret by the send rules of typed commands
+(`creddump::decide` denies, `secrets::decide`'s upload and POST rules, `exfil::decide_bash`), and an on-chain
+action the on-chain gate refuses or asks about as typed at Relaxed (`bash::decide`, on the lines with a
+Solana command and those that set its folder or variables); a finding asks at Medium and is denied at High
+and headless. A long script is split into logical lines, here-document bodies left out, before any is parsed. Full parity, every gate as
+typed through `ranfiles::ShellRun` and `shellcmd::recovered_verdict`, stays behind
+`ranfiles::FULL_SHELL_PARITY`. A file is read once a line and judged
 once for each way it runs. Reading stops at 1024 files, 256 KiB a file and 1.5 seconds a line.
 
 ### `gate`
