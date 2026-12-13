@@ -244,21 +244,45 @@ pub(super) fn machine_command(words: &[Word]) -> Option<(usize, bool)> {
     Some((at, at < words.len()))
 }
 
+/// The command that `words`, one of [`MACHINES`], run in their machine (`bash -c S` of `orb bash -c
+/// S`, `sh -c S` of `multipass exec vm -- sh -c S`); `None` for one that runs none.
+pub(crate) fn machine_words(words: &[Word]) -> Option<&[Word]> {
+    match machine_command(words)? {
+        (at, true) => words.get(at..),
+        _ => None,
+    }
+}
+
 /// The program of `words`, one of [`MACHINES`], when what it reads from its standard input runs as
 /// code in its machine: in the login shell it starts when given no command (`orb`, `lima`, `colima
 /// ssh`, `multipass shell vm`), or in a command that reads its script there (`orb bash`, `multipass
 /// exec vm -- sh -s`, `limactl shell default python3 -`). A command given a script file reads it
 /// as data (`lima bash parse.sh`).
 pub(crate) fn machine_runs_input(words: &[Word]) -> Option<String> {
-    let (at, given) = machine_command(words)?;
+    let reads = machine_reads(words)?;
     let program = base_name(&words.first()?.text);
+    (reads > Reads::Data).then_some(program)
+}
+
+/// Whether `words`, one of [`MACHINES`], run what they read from standard input as a shell's script
+/// in their machine ([`machine_runs_input`], an interpreter's code left out).
+pub(crate) fn machine_runs_shell(words: &[Word]) -> bool {
+    matches!(
+        machine_reads(words),
+        Some(Reads::Elsewhere(_) | Reads::Shell | Reads::Lines)
+    )
+}
+
+/// What the machine of `words`, one of [`MACHINES`], reads from their standard input: a login
+/// shell's script when they give it no command, else what the command reads.
+fn machine_reads(words: &[Word]) -> Option<Reads> {
+    let (at, given) = machine_command(words)?;
     if !given {
-        return Some(program);
+        return Some(Reads::Shell);
     }
     let code = requoted(words.get(at..).unwrap_or_default());
     let mut there = Parsed::default();
-    let script = parse_into(&code.text, 1, true, &mut there);
-    (script.reads > Reads::Data).then_some(program)
+    Some(parse_into(&code.text, 1, true, &mut there).reads)
 }
 
 /// `words` as a line that a shell reads back into the same words: a word that had quotes quoted where
@@ -293,7 +317,7 @@ mod tests {
     use super::*;
 
     /// The words of the command for a virtual machine on `line`.
-    fn machine_words(line: &str) -> Vec<Word> {
+    fn words_of(line: &str) -> Vec<Word> {
         let parsed = super::super::parse(line);
         let machine = parsed.commands.into_iter().find(|cmd| {
             let program = cmd.program();
@@ -344,7 +368,7 @@ mod tests {
             ("multipass shell --timeout 30 vm", Some("")),
             ("multipass list", None),
         ] {
-            let words = machine_words(line);
+            let words = words_of(line);
             let got = machine_command(&words).map(|(at, given)| match given {
                 true => requoted(words.get(at..).unwrap_or_default()).text,
                 false => String::new(),
@@ -365,7 +389,7 @@ mod tests {
             "multipass exec vm -- sh",
             "multipass shell vm",
         ] {
-            let words = machine_words(line);
+            let words = words_of(line);
             assert!(machine_runs_input(&words).is_some(), "{line}");
         }
         for line in [
@@ -377,8 +401,38 @@ mod tests {
             "orb list",
             "colima start",
         ] {
-            let words = machine_words(line);
+            let words = words_of(line);
             assert!(machine_runs_input(&words).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn what_a_machine_runs_as_a_shells_script_and_the_command_it_is_given() {
+        for line in [
+            "orb",
+            "lima bash",
+            "multipass exec vm -- sh -s",
+            "colima ssh",
+        ] {
+            assert!(machine_runs_shell(&words_of(line)), "{line}");
+        }
+        for line in [
+            "lima python3 -",
+            "orb uname -a",
+            "orb list",
+            "lima bash x.sh",
+        ] {
+            assert!(!machine_runs_shell(&words_of(line)), "{line}");
+        }
+        for (line, want) in [
+            ("orb bash -c x", Some("bash -c x")),
+            ("multipass exec vm -- sh -c x", Some("sh -c x")),
+            ("lima", None),
+            ("orb list", None),
+        ] {
+            let words = words_of(line);
+            let got = machine_words(&words).map(|words| requoted(words).text);
+            assert_eq!(got.as_deref(), want, "{line}");
         }
     }
 }

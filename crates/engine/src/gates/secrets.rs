@@ -683,8 +683,9 @@ fn wrapper(program: &str) -> Option<Wrapper> {
 }
 
 /// Whether a pipe segment runs its input as shell code: a shell ([`shell_arguments`]) that is not
-/// given a script file, which reads it as data (`curl … | bash scripts/parse.sh`). The name of one is
-/// spelled out at its end (`$S/parse.sh`, but not `$X`).
+/// given a script file, which reads it as data (`curl … | bash scripts/parse.sh`), or a virtual
+/// machine that runs it in a shell there ([`machine_runs_its_input`]). The name of one is spelled out
+/// at its end (`$S/parse.sh`, but not `$X`).
 fn runs_its_input(seg: &str) -> bool {
     // To the end of the simple command, and of the quoted text it stands in (`trap '… | sh' EXIT`).
     let seg = seg.split([';', '&', '\n', ')']).next().unwrap_or_default();
@@ -693,7 +694,7 @@ fn runs_its_input(seg: &str) -> bool {
     let end = ends.filter_map(|quote| seg.find(quote)).min();
     let seg = seg.get(..end.unwrap_or(seg.len())).unwrap_or_default();
     let Some(args) = shell_arguments(seg) else {
-        return false;
+        return machine_runs_its_input(seg);
     };
     let redirects = |word: &&&str| {
         let word = word.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -709,6 +710,17 @@ fn runs_its_input(seg: &str) -> bool {
         Code::File(file) => !is_spelled_out(file),
         Code::Inline | Code::Stdin => true,
     }
+}
+
+/// Whether a pipe segment runs a virtual machine that runs its input as a shell's script there: the
+/// shell it starts, or one it is given (`orb`, `lima`, `colima ssh`, `multipass exec vm -- sh`;
+/// [`crate::context::shell::machine_runs_shell`]).
+fn machine_runs_its_input(seg: &str) -> bool {
+    let parsed = crate::context::shell::parse(seg);
+    parsed
+        .commands
+        .iter()
+        .any(|cmd| crate::context::shell::machine_runs_shell(&cmd.words))
 }
 
 /// Whether the last part of a path has no expansion in it.
