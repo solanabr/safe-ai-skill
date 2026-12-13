@@ -27,6 +27,11 @@ const ENDPOINTS: &[&str] = &[
     "https://solana.api.onfinality.io/public",
     "https://rpc.ankr.com/solana/k",
     "https://edge.erpc.global?api-key=k",
+    "wss://fs-beta.helius-rpc.com/?api-key=k",
+    "https://nyc.rpcpool.com/tok",
+    "https://riptide.rpcpool.com",
+    "https://riptide-fra.rpcpool.com",
+    "https://preconfs.rpcpool.com",
 ];
 
 #[test]
@@ -163,4 +168,69 @@ fn the_same_providers_other_networks_and_chains_stay_as_they_were() {
     let devnet =
         format!("docker exec app solana transfer {DEST} 1 --url https://solana-devnet.drpc.org");
     w.expect(Tier::Relaxed, "", &[devnet]);
+}
+
+/// Helius's and Triton's test-cluster hosts are that cluster: a deploy there has no opinion below
+/// High and asks at High. Sui's and Monad's networks at Triton, and Triton's names without a cluster,
+/// stay unidentified: a deploy asks, and is denied at High.
+#[test]
+fn helius_and_triton_test_cluster_hosts_are_test_clusters() {
+    let w = BashWorld::new("test-cluster-endpoints");
+    let deploy = |url: &&str| format!("solana program deploy target/deploy/p.so --url '{url}'");
+    let test_clusters: Vec<String> = [
+        "https://abc-fast-devnet.helius-rpc.com",
+        "https://laserstream-devnet.helius-rpc.com",
+        "https://laserstream-devnet-ewr.helius-rpc.com",
+        "https://api-devnet.helius-rpc.com",
+        "https://api-devnet.helius.xyz",
+        "https://acme.devnet.rpcpool.com/tok",
+        "https://acme.testnet.rpcpool.com/tok",
+    ]
+    .iter()
+    .map(deploy)
+    .collect();
+    w.expect(Tier::Relaxed, "", &test_clusters);
+    w.expect(Tier::Medium, "", &test_clusters);
+    w.expect(Tier::High, "ask", &test_clusters);
+    let unidentified: Vec<String> = [
+        "https://a.b-fast-devnet.helius-rpc.com",
+        "https://acme.testnet.sui.rpcpool.com",
+        "https://acme.testnet.monad.rpcpool.com/tok",
+        "https://acme.rpcpool.com/tok",
+        "https://acme.shared.rpcpool.com/tok",
+    ]
+    .iter()
+    .map(deploy)
+    .collect();
+    w.expect(Tier::Relaxed, "ask", &unidentified);
+    w.expect(Tier::Medium, "ask", &unidentified);
+    w.expect(Tier::High, "deny", &unidentified);
+}
+
+/// An inline JSON-RPC POST to one of Triton's Solana hosts has no opinion at Medium; to its Sui or
+/// Monad hosts it asks there, as to any other host.
+#[test]
+fn an_inline_post_counts_only_tritons_solana_hosts() {
+    let w = BashWorld::new("triton-post");
+    let post =
+        |url: &&str| format!(r#"curl -d '{{"jsonrpc":"2.0","id":1,"method":"getHealth"}}' {url}"#);
+    let solana: Vec<String> = [
+        "https://acme.mainnet.rpcpool.com/tok",
+        "https://acme.devnet.rpcpool.com/tok",
+        "https://acme.rpcpool.com/tok",
+    ]
+    .iter()
+    .map(post)
+    .collect();
+    w.expect(Tier::Medium, "", &solana);
+    let others: Vec<String> = [
+        "https://acme.mainnet.sui.rpcpool.com",
+        "https://acme.testnet.monad.rpcpool.com/tok",
+        "https://acme.shared.rpcpool.com/tok",
+    ]
+    .iter()
+    .map(post)
+    .collect();
+    w.expect(Tier::Relaxed, "", &others);
+    w.expect(Tier::Medium, "ask", &others);
 }
