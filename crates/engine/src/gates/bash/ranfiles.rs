@@ -40,9 +40,8 @@ use crate::context::shell::{self, base_name, SimpleCommand, Word};
 use crate::context::{self, Network};
 use crate::gate::Verdict;
 use crate::gates::envread::{self, calls};
-use crate::gates::{creddump, exfil, fetchexec, keyfiles, secrets, targets};
-use crate::io::Decision;
-use crate::policy::tier::{self, Tier};
+use crate::gates::{creddump, exfil, fetchexec, keyfiles, targets};
+use crate::policy::tier;
 use crate::policy::Policy;
 use crate::verify::gitobj;
 
@@ -78,6 +77,8 @@ const PACKAGE_FOLDERS: &[&str] = &["node_modules", "site-packages"];
 const SKIPPED_FOLDERS: &[&str] = &["node_modules", ".git", "target", ".anchor"];
 /// Most shell scripts in a row whose own scripts are read (`bash a.sh` runs `bash b.sh` …).
 const MAX_NESTED: usize = 8;
+/// Most shell scripts whose text the Bash gates judge for one call; past it the rest are not judged.
+const MAX_SHELL_RUNS: usize = 64;
 /// Shells that run the script file they are given.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh"];
 
@@ -130,29 +131,36 @@ pub(crate) fn verdict(
     anchor: &[AnchorCommand],
     cwd: &Path,
     policy: &Policy,
-) -> Option<Verdict> {
+) -> (Option<Verdict>, Vec<ShellRun>) {
     let typed = std::iter::once(line)
         .chain(scripts.iter().map(String::as_str))
         .filter(|text| may_run_a_script(text))
         .map(|text| (text.to_string(), cwd.to_path_buf(), None, 0));
-    let anchored = anchor
-        .iter()
-        .map(|run| (run.text.clone(), run.dir.clone(), Some(run), 0));
+    let anchored = anchor.iter().map(|run| {
+        (
+            run.text.clone(),
+            run.dir.clone(),
+            Some(Rc::new(run.clone())),
+            0,
+        )
+    });
     // Each text, the folder it runs in, the `Anchor.toml` command it is part of, and how many
     // shell scripts read before lead to it.
-    let mut texts: Vec<(String, PathBuf, Option<&AnchorCommand>, usize)> =
+    let mut texts: Vec<(String, PathBuf, Option<Rc<AnchorCommand>>, usize)> =
         typed.chain(anchored).collect();
     if texts.is_empty() {
-        return None;
+        return (None, Vec::new());
     }
     // Values of variables are read from the project's env files, as for a line.
     let _project = crate::gates::envread::Project::enter(cwd);
     let mut reader = Reader::new(cwd);
     let mut found = Vec::new();
+    let mut shells = Vec::new();
     // A file is judged once for each way it runs, whatever line runs it first.
     let mut judged: HashSet<(PathBuf, Option<Kind>)> = HashSet::new();
-    while let Some((text, dir, run, depth)) = texts.pop() {
+    while let Some((text, dir, held, depth)) = texts.pop() {
         let dir = dir.as_path();
+        let run = held.as_deref();
         let parsed = shell::parse(&text);
         for cmd in &parsed.commands {
             let script = ran_script(cmd);
@@ -172,13 +180,60 @@ pub(crate) fn verdict(
                     let file = file
                         .zip(kind)
                         .filter(|(f, k)| judged.insert((f.real.clone(), Some(*k))));
-                    if let Some((file, kind)) = file {
+                    let Some((file, kind)) = file else {
+                        continue;
+                    };
+                    if kind != Kind::Shell {
                         found.push(judge_script(&file, what, kind, run, dir, policy));
-                        // The scripts a shell script runs are read as those of `bash -c` are.
-                        let more = kind == Kind::Shell && depth < MAX_NESTED;
-                        if more && may_run_a_script(&file.text) {
-                            texts.push((file.text.clone(), dir.to_path_buf(), run, depth + 1));
+                        continue;
+                    }
+                    // A shell script's commands are judged as typed; the scripts it runs are read
+                    // as those of `bash -c` are, and so are the commands `Anchor.toml` has its
+                    // `anchor` commands run.
+                    let by = run.map_or(String::new(), |run| format!("{}. ", run.source));
+                    let source = format!(
+                        "{by}`{}` (new or changed since the last commit), which `{what}` runs",
+                        file.shown
+                    );
+                    if shells.len() < MAX_SHELL_RUNS {
+                        shells.push(ShellRun {
+                            text: file.text.clone(),
+                            dir: dir.to_path_buf(),
+                            source: source.clone(),
+                        });
+                    }
+                    if depth >= MAX_NESTED {
+                        continue;
+                    }
+                    if may_run_a_script(&file.text) {
+                        texts.push((
+                            file.text.clone(),
+                            dir.to_path_buf(),
+                            held.clone(),
+                            depth + 1,
+                        ));
+                    }
+                    let anchored = policy
+                        .solana()
+                        .then(|| super::anchor_commands(&file.text, dir));
+                    for cmd in anchored.flatten().unwrap_or_default() {
+                        if shells.len() < MAX_SHELL_RUNS {
+                            shells.push(ShellRun {
+                                text: cmd.text.clone(),
+                                dir: cmd.dir.clone(),
+                                source: format!("{source}. {}", cmd.source),
+                            });
                         }
+                        let cmd = AnchorCommand {
+                            source: format!("{source}. {}", cmd.source),
+                            ..cmd
+                        };
+                        texts.push((
+                            cmd.text.clone(),
+                            cmd.dir.clone(),
+                            Some(Rc::new(cmd)),
+                            depth + 1,
+                        ));
                     }
                 }
                 let (Some(run), Some(given)) = (run, &given) else {
@@ -194,7 +249,18 @@ pub(crate) fn verdict(
             }
         }
     }
-    crate::gates::shellcmd::strictest(found)
+    (crate::gates::shellcmd::strictest(found), shells)
+}
+
+/// A new or changed shell script a line runs ([`verdict`]), for the Bash gates to judge its text as
+/// typed in the folder it runs in (`shellcmd::recovered_verdict`).
+pub(crate) struct ShellRun {
+    /// The script's text.
+    pub(crate) text: String,
+    /// The folder it runs in.
+    pub(crate) dir: PathBuf,
+    /// What runs it, for the reason.
+    pub(crate) source: String,
 }
 
 /// Whether a line or a script may run a script file: it names an interpreter
@@ -327,17 +393,14 @@ fn judge_script(
         )
     };
     let code = inline_rules(&file.text, kind, dir, policy).map(|v| reworded(v, said));
-    let mainnet = (kind != Kind::Shell)
-        .then(|| mainnet_signer(&file.text))
-        .flatten()
-        .and_then(|(endpoint, call)| {
-            let reason = said(format!(
-                "it signs or sends (`{call}`) on mainnet (`{endpoint}`) and can send real \
+    let mainnet = mainnet_signer(&file.text).and_then(|(endpoint, call)| {
+        let reason = said(format!(
+            "it signs or sends (`{call}`) on mainnet (`{endpoint}`) and can send real \
                  transactions the firewall cannot inspect — point it at devnet, or approve to \
                  proceed."
-            ));
-            fetchexec::mainnet_verdict(reason, policy, policy.tier())
-        });
+        ));
+        fetchexec::mainnet_verdict(reason, policy, policy.tier())
+    });
     crate::gates::shellcmd::strictest([code, mainnet])
 }
 
@@ -357,43 +420,19 @@ fn inline_rules(text: &str, kind: Kind, dir: &Path, policy: &Policy) -> Option<V
     let tier = policy.tier();
     let inline = kind.inline(text);
     let exfil = exfil::decide_bash(&inline, dir, policy, tier);
-    let keys = keys_sent(text, &inline, kind, dir, policy, tier);
+    let keys = keys_sent(text, &inline, dir);
     crate::gates::shellcmd::strictest([exfil, keys])
         .filter(|v| matches!(v, Verdict::Ask(_) | Verdict::Deny(_)))
 }
 
-/// What the code `text` given inline gets for the key files and secrets it names and can send.
-///
-/// - **Python and Node.** The deny for naming a credential path ([`creddump::code_path_deny`]), as
-///   the same code given inline gets it. A Solana keypair ([`is_keypair`]) counts only when the code
-///   may send ([`may_send`]) and a line that names it sends ([`sent_directly`]), or the code makes
-///   no signer of it ([`SIGNS`]) and can send its text ([`calls::sends_text_of`]): code that loads
-///   the wallet to sign and calls a service is ordinary work. Past the bound of the paths code is
-///   searched for, code that names a key file asks, as inline.
-/// - **Shell.** What the secret gates say of its text as typed ([`secrets::decide`]: uploads and
-///   posts; [`creddump::decide`]: key paths, with the Solana CLI's keypair options open, env values
-///   sent away): their denies, and their asks when the script reaches the network
-///   ([`shell_reaches_network`]).
-fn keys_sent(
-    text: &str,
-    inline: &str,
-    kind: Kind,
-    dir: &Path,
-    policy: &Policy,
-    tier: Tier,
-) -> Option<Verdict> {
-    if kind == Kind::Shell {
-        // Its asks (a POST of a secret, a read the tier asks about) only when it can send.
-        let sends = shell_reaches_network(text);
-        let kept = |v: &Verdict| matches!(v, Verdict::Deny(_)) || sends;
-        let sent = match secrets::decide(text, dir, policy) {
-            Decision::Deny { reason } => Some(Verdict::Deny(reason)),
-            Decision::Ask { reason } => Some(Verdict::Ask(reason)),
-            _ => None,
-        };
-        let named = creddump::decide(text, dir, policy, tier);
-        return crate::gates::shellcmd::strictest([sent.filter(kept), named.filter(kept)]);
-    }
+/// What Python or Node code `text`, given `inline`, gets for the key files it names and can send:
+/// the deny for naming a credential path ([`creddump::code_path_deny`]), as the same code given
+/// inline gets it. A Solana keypair ([`is_keypair`]) counts only when the code may send
+/// ([`may_send`]) and a line that names it sends ([`sent_directly`]), or the code makes no signer
+/// of it ([`SIGNS`]) and can send its text ([`calls::sends_text_of`]): code that loads the wallet
+/// to sign and calls a service is ordinary work. Past the bound of the paths code is searched for,
+/// code that names a key file asks, as inline.
+fn keys_sent(text: &str, inline: &str, dir: &Path) -> Option<Verdict> {
     let paths = match creddump::code_paths(&shell::parse(inline), dir) {
         Ok(paths) => paths,
         // More paths than are searched: the line asks, as the same code given inline does, when
@@ -522,23 +561,6 @@ fn is_keypair(path: &str) -> bool {
     parts.windows(2).any(|pair| pair == [".config", "solana"])
         || name == "id.json"
         || name.ends_with("keypair.json")
-}
-
-/// Whether a shell script can send to another machine: a network program in it
-/// ([`envread::is_network_sink`]), a redirect to a network socket, or a network client in code it
-/// gives an interpreter ([`envread::code_reaches_network`]).
-fn shell_reaches_network(text: &str) -> bool {
-    let parsed = shell::parse(text);
-    let sink = parsed.commands.iter().any(|cmd| {
-        let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
-        let dynamic = cmd.words.iter().skip(1).any(|w| w.dynamic);
-        envread::is_network_sink(&words, dynamic)
-    });
-    sink || parsed
-        .output_files
-        .iter()
-        .any(|f| envread::is_socket_path(f))
-        || envread::code_reaches_network(text)
 }
 
 /// `text` as one single-quoted shell word.

@@ -538,8 +538,9 @@ runs; and the test files a test runner of an
 the same code given with `-c` or `-e`, for code that signs or sends on mainnet, and for a credential path
 it names (`creddump::code_path_deny`; a Solana keypair only when the code can send it: a line naming it
 sends, or no signer is made of it and `envread::calls::sends_text_of` says its text can reach a request).
-A shell script is judged by the exfil gate as typed, and by the denies of `secrets::decide` and
-`creddump::decide`, with their asks when it reaches the network. A file is read once a line and judged
+A shell script is handed back (`ranfiles::ShellRun`, at most 64 a line) for `shellcmd::recovered_verdict`
+to judge with every Bash gate as typed, in the folder it runs in, as it judges an `Anchor.toml` command;
+the `Anchor.toml` commands its `anchor` commands run are followed. A file is read once a line and judged
 once for each way it runs. Reading stops at 1024 files, 256 KiB a file and 1.5 seconds a line.
 
 ### `gate`

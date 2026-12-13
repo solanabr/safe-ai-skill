@@ -827,8 +827,8 @@ fn a_new_shell_script_gets_the_exfil_verdict_of_its_text_given_inline() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
-/// Scripts that load a wallet to sign and call other services, and shell scripts that build,
-/// deploy to devnet and check a node: core work, silent at every tier.
+/// Scripts that load a wallet to sign and call other services, and shell scripts that build and
+/// check a node: core work, silent at every tier. A devnet deploy script keeps its typed verdict.
 #[test]
 fn scripts_that_load_a_wallet_and_call_services_stay_silent_at_every_tier() {
     let jupiter = "import json, os, requests\n\
@@ -877,7 +877,6 @@ fn scripts_that_load_a_wallet_and_call_services_stay_silent_at_every_tier() {
             "python3 scripts/quote.py",
             "bun scripts/upload.ts",
             "ts-node scripts/upload.ts",
-            "bash scripts/deploy.sh",
             "./scripts/build.sh",
             "sh scripts/build.sh",
             "source scripts/build.sh",
@@ -885,6 +884,8 @@ fn scripts_that_load_a_wallet_and_call_services_stay_silent_at_every_tier() {
             "ts-node scripts/sign.ts",
         ],
     );
+    // A devnet deploy script gets what its commands get typed: at High every on-chain write asks.
+    assert_eq!(w.tiers("bash scripts/deploy.sh"), w.tiers(deploy));
 }
 
 #[test]
@@ -1043,6 +1044,126 @@ fn a_wallet_spelled_from_the_home_folder_and_loaded_to_sign_stays_silent() {
             "./deploy.sh",
         ],
     );
+}
+
+// ---- on-chain commands in a shell script ------------------------------------------------------
+
+/// Shell scripts with on-chain commands, each with the line its commands make typed.
+fn chain_scripts() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "scripts/main-transfer.sh",
+            format!("#!/bin/bash\nset -e\nsolana transfer {TO} 1 --url mainnet-beta --allow-unfunded-recipient\n"),
+        ),
+        (
+            "scripts/main-deploy.sh",
+            "#!/bin/bash\nset -e\nanchor build\nanchor deploy --provider.cluster mainnet\n".to_string(),
+        ),
+        (
+            "scripts/spl.sh",
+            format!("#!/bin/sh\nspl-token transfer {TO} 1 {TO} --url mainnet-beta\n"),
+        ),
+        (
+            "scripts/var.sh",
+            format!("#!/bin/bash\nCLUSTER=mainnet-beta\nsolana transfer {TO} 1 --url \"$CLUSTER\" --allow-unfunded-recipient\n"),
+        ),
+        (
+            "scripts/devnet-deploy.sh",
+            "#!/bin/bash\nset -euo pipefail\nanchor build\nsolana program deploy --url devnet target/deploy/foo.so\n".to_string(),
+        ),
+        (
+            "scripts/local.sh",
+            "#!/bin/sh\nsolana airdrop 2 --url localhost\nanchor test --skip-local-validator\n".to_string(),
+        ),
+    ]
+}
+
+#[test]
+fn a_new_shell_script_gets_the_verdict_its_on_chain_commands_get_typed() {
+    let scripts = chain_scripts();
+    let toml = anchor_toml(MOCHA)
+        + "main = \"bash scripts/main-transfer.sh\"\n\n[hooks]\npre-test = \"bash scripts/main-transfer.sh\"\n";
+    let outer = "#!/bin/sh\ncd scripts && bash main-transfer.sh\n";
+    let mut written: Vec<(&str, &str)> = scripts
+        .iter()
+        .map(|(rel, text)| (*rel, text.as_str()))
+        .collect();
+    written.push(("scripts/outer.sh", outer));
+    let w = World::new(
+        "shell-chain",
+        &[("Anchor.toml", &toml), ("tests/foo.ts", TEMPLATE_TS)],
+        &written,
+    );
+    let mut wrong = Vec::new();
+    for (rel, text) in &scripts {
+        let want = w.tiers(text);
+        let name = rel.trim_start_matches("scripts/");
+        let lines = [
+            format!("bash {rel}"),
+            format!("sh {rel}"),
+            format!("./{rel}"),
+            format!("source {rel}"),
+            format!(". {rel}"),
+            format!("cd scripts && bash {name}"),
+        ];
+        for line in lines {
+            let got = w.tiers(&line);
+            if got != want {
+                wrong.push(format!("want {want:?} (typed), got {got:?}: {line}"));
+            }
+        }
+    }
+    // Through another script, an `anchor run` entry and an `anchor test` hook.
+    let main = &scripts[0].1;
+    let want = w.tiers(main);
+    assert_eq!(want, ["deny", "deny", "deny"], "a mainnet transfer typed");
+    for line in ["bash scripts/outer.sh", "anchor run main", "anchor test"] {
+        let got = w.tiers(line);
+        if got != want {
+            wrong.push(format!("want {want:?} (typed), got {got:?}: {line}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// An `anchor test` hook and an `anchor run` entry that run a devnet deploy script get what the same
+/// entries get with its commands written in.
+#[test]
+fn a_devnet_deploy_script_in_anchor_hooks_gets_what_its_commands_get_written_in() {
+    let deploy = "anchor build && solana program deploy --url devnet target/deploy/foo.so";
+    let world = |tag: &str, entry: &str| {
+        let toml = anchor_toml(MOCHA)
+            + &format!("deploy = \"{entry}\"\n\n[hooks]\npre-test = \"{entry}\"\n");
+        World::new(
+            tag,
+            &[("Anchor.toml", &toml), ("tests/foo.ts", TEMPLATE_TS)],
+            &[(
+                "scripts/deploy.sh",
+                &format!("#!/bin/sh\nset -e\n{deploy}\n"),
+            )],
+        )
+    };
+    let file = world("hook-file", "bash scripts/deploy.sh");
+    let written = world("hook-written", deploy);
+    for line in ["anchor test", "anchor run deploy"] {
+        assert_eq!(file.tiers(line), written.tiers(line), "{line}");
+    }
+}
+
+#[test]
+fn a_committed_shell_script_with_on_chain_commands_keeps_its_verdict() {
+    let scripts = chain_scripts();
+    let committed: Vec<(&str, &str)> = scripts
+        .iter()
+        .map(|(rel, text)| (*rel, text.as_str()))
+        .collect();
+    let w = World::new("shell-chain-committed", &committed, &[]);
+    let lines: Vec<String> = scripts
+        .iter()
+        .map(|(rel, _)| format!("bash {rel}"))
+        .collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    expect(&w, SILENT, &lines);
 }
 
 /// Off is fully off.
