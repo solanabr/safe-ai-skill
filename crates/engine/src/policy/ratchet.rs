@@ -82,6 +82,28 @@ pub(super) fn apply_project_overlay(policy: &mut Policy, base: &Yaml, text: &str
     }
 }
 
+/// Raise `policy` to `floor`, another overlay loaded over the same base (the main checkout's, for a
+/// linked worktree): each field keeps the stricter of the two, by [`ratchet`]'s own comparisons.
+/// Where `floor` asks for less, `policy` keeps its own and nothing is noted. The scan dirs `policy`
+/// lists keep their order and `floor`'s follow; the ones `floor` added join
+/// [`Policy::project_scan_dirs`], for [`Policy::load`]'s check on disk. The tier hints and the
+/// Solana switch stay the caller's, which names where they came from.
+pub(super) fn raise_to(policy: &mut Policy, floor: &Policy) {
+    let own_dirs = policy.supply_chain.verify_skills_dirs.clone();
+    let mut added = std::mem::take(&mut policy.project_scan_dirs);
+    let _ = ratchet(policy, floor);
+    added.extend(std::mem::take(&mut policy.project_scan_dirs));
+    policy.project_scan_dirs = added;
+    let dirs = &mut policy.supply_chain.verify_skills_dirs;
+    let mut ordered = own_dirs;
+    for dir in dirs.iter() {
+        if !ordered.contains(dir) {
+            ordered.push(dir.clone());
+        }
+    }
+    *dirs = ordered;
+}
+
 /// What rewriting a project overlay from `before` to `after` gives up, each text loaded over
 /// `base_src` as [`Policy::from_sources`] loads it (ignored when it is not a YAML mapping,
 /// failing closed when ill-typed): the fields `before` holds stricter, by [`ratchet`]'s own

@@ -490,9 +490,10 @@ impl Default for Policy {
 /// whatever the call's `cwd`) and resolve its runtime tier context: the tier and `env_read`
 /// ([`tier::resolve`]), with `sandbox` and `headless` as given. Where the call's `cwd` is in
 /// another project, or would use another overlay, that may only raise them
-/// ([`tier::OtherProject`]): no call gets less than its own directory gives it. Returns the
-/// policy (with [`Policy::runtime`] set) and the resolution, whose notes SessionStart and
-/// `status` print.
+/// ([`tier::OtherProject`]): no call gets less than its own directory gives it. A linked worktree
+/// takes its main checkout's tier, Solana switch and overlay as a floor ([`tier::main_checkout`],
+/// [`Policy::load_over`]). Returns the policy (with [`Policy::runtime`] set) and the resolution,
+/// whose notes SessionStart and `status` print.
 pub fn load_runtime(
     cwd: &Path,
     dir: &DataDir,
@@ -503,7 +504,10 @@ pub fn load_runtime(
     let session = tier::session_dir(cwd);
     let root = tier::project_root(&session);
     let overlay = overlay_dir(&session, &root);
-    let mut policy = Policy::load(&overlay);
+    // A linked worktree takes its main checkout's as a floor: the overlay there may be one git
+    // ignores, which the worktree then lacks.
+    let main = tier::main_checkout(&root);
+    let mut policy = Policy::load_over(&overlay, main.as_deref());
     crate::gates::credpaths::use_key_material_extra(&policy.secrets.key_material_extra_globs);
     let here = tier::project_root(cwd);
     let own_overlay = overlay_dir(cwd, &here);
@@ -513,11 +517,21 @@ pub fn load_runtime(
         (here != root).then_some(here.as_path()),
         (own_overlay != overlay).then_some(own_overlay.as_path()),
     );
-    let mut resolution = tier::resolve(&root, dir, &policy, env, other);
-    // The Solana switch, for the session's project and for where the call stands: either may
-    // only turn it on.
+    let floor = main
+        .as_deref()
+        .map_or_else(tier::OtherProject::default, |main| {
+            tier::OtherProject::read(dir, &root, Some(main), Some(main))
+        });
+    let mut resolution = tier::resolve(&root, dir, &policy, env, other, floor);
+    // The Solana switch, for the session's project, for where the call stands and for the main
+    // checkout of a linked worktree: each may only turn it on.
     let own_solana = own_overlay != overlay && project_overlay_solana(&own_overlay);
-    resolution.solana = solana::resolve(policy.repo_solana || own_solana, env);
+    let project = policy.repo_solana || own_solana;
+    let main_solana = main.as_deref().is_some_and(project_overlay_solana);
+    resolution.solana = match (project, main_solana) {
+        (false, true) => Some(solana::Source::MainCheckout),
+        _ => solana::resolve(project, env),
+    };
     policy.runtime = TierContext {
         solana: resolution.solana.is_some(),
         tier: resolution.tier,
@@ -626,19 +640,49 @@ impl Policy {
     /// becomes `ask`). Scan dirs the project added are kept only when they resolve, on disk, to
     /// a directory strictly inside `dir`. The tier is resolved separately ([`load_runtime`]).
     pub fn load(dir: &Path) -> Policy {
+        Policy::load_over(dir, None)
+    }
+
+    /// [`Policy::load`] over a floor: the overlay in `floor` (the main checkout's, for a linked
+    /// worktree: [`tier::main_checkout`]) is loaded the same way, and the one in `dir` may only
+    /// tighten what that gives ([`ratchet::raise_to`]). What the floor's overlay asked for and did
+    /// not get is noted as the main checkout's. Its scan dirs are checked in `dir`.
+    pub fn load_over(dir: &Path, floor: Option<&Path>) -> Policy {
         let base_src = plugin_default_src().unwrap_or_else(|| DEFAULT_POLICY_YAML.to_string());
+        let mut policy = Policy::from_overlay_in(&base_src, dir);
+        if let Some(floor) = floor {
+            let below = Policy::from_overlay_in(&base_src, floor);
+            ratchet::raise_to(&mut policy, &below);
+            // The base policy's own notes are in both.
+            for note in &below.ignored_overrides {
+                let named = format!("{note} (main checkout)");
+                if !policy
+                    .ignored_overrides
+                    .iter()
+                    .any(|n| *n == *note || *n == named)
+                {
+                    policy.ignored_overrides.push(named);
+                }
+            }
+        }
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+        policy.confine_project_dirs(dir, home.as_deref().map(Path::new));
+        policy
+    }
+
+    /// The base policy `base_src` with the overlay in `dir`, before its scan dirs are checked on
+    /// disk.
+    fn from_overlay_in(base_src: &str, dir: &Path) -> Policy {
         let (overlay, unusable) = match project_overlay(dir) {
             Ok(text) => (text, false),
             Err(()) => (None, true),
         };
-        let mut policy = Policy::from_sources(&base_src, overlay.as_deref());
+        let mut policy = Policy::from_sources(base_src, overlay.as_deref());
         if unusable {
             policy.ignored_overrides.push(format!(
                 "{PROJECT_POLICY}: not a regular UTF-8 file of at most 256 KiB; ignored"
             ));
         }
-        let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
-        policy.confine_project_dirs(dir, home.as_deref().map(Path::new));
         policy
     }
 
@@ -1074,6 +1118,66 @@ mod tests {
         let p = Policy::load(&dir);
         assert_eq!(p.spend.per_tx_sol_max, 0.1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_overlay_over_a_floor_may_only_tighten_it() {
+        let base = std::env::temp_dir().join(format!("safe_ai_skill_floor_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (main, wt) = (base.join("main"), base.join("wt"));
+        let overlay = |dir: &Path, text: &str| {
+            fs::create_dir_all(dir.join(".safe-ai-skill")).unwrap();
+            fs::write(dir.join(".safe-ai-skill/policy.yaml"), text).unwrap();
+        };
+        overlay(
+            &main,
+            "secrets:\n  env_read: deny\nspend:\n  per_tx_sol_max: 0.1\n  daily_sol_max: 50\n\
+             supply_chain:\n  verify_skills_dirs: [\".claude/skills\", \"tools/skills\"]\n",
+        );
+        overlay(&wt, "spend:\n  per_tx_sol_max: 0.5\n  daily_sol_max: 2\n");
+        fs::create_dir_all(wt.join("tools/skills")).unwrap();
+        let p = Policy::load_over(&wt, Some(&main));
+        assert_eq!(p.secrets.env_read, "deny");
+        assert_eq!(p.spend.per_tx_sol_max, 0.1, "the floor's lower cap");
+        assert_eq!(p.spend.daily_sol_max, 2.0, "the worktree's own lower cap");
+        let skills = fs::canonicalize(wt.join("tools/skills")).unwrap();
+        let dirs = &p.supply_chain.verify_skills_dirs;
+        assert_eq!(
+            dirs.last(),
+            Some(&skills.to_string_lossy().into_owned()),
+            "{dirs:?}"
+        );
+        assert_eq!(
+            dirs[..dirs.len() - 1],
+            super::base().supply_chain.verify_skills_dirs[..]
+        );
+        // What the floor asked for and did not get is noted as the main checkout's, once.
+        assert_eq!(
+            p.ignored_overrides,
+            vec!["spend.daily_sol_max: kept at 5 (a project may only lower it) (main checkout)"]
+        );
+        // Without a floor, the overlay alone.
+        let alone = Policy::load(&wt);
+        assert_eq!(alone.secrets.env_read, "tier");
+        assert_eq!(alone.spend.per_tx_sol_max, 0.5);
+        assert!(
+            alone.ignored_overrides.is_empty(),
+            "{:?}",
+            alone.ignored_overrides
+        );
+        // A floor overlay that cannot be read is noted and gives nothing.
+        fs::remove_file(main.join(".safe-ai-skill/policy.yaml")).unwrap();
+        fs::create_dir_all(main.join(".safe-ai-skill/policy.yaml")).unwrap();
+        let p = Policy::load_over(&wt, Some(&main));
+        assert_eq!(p.spend.per_tx_sol_max, 0.5);
+        assert_eq!(
+            p.ignored_overrides,
+            vec![format!(
+                "{PROJECT_POLICY}: not a regular UTF-8 file of at most 256 KiB; ignored \
+                 (main checkout)"
+            )]
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

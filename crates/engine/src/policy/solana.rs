@@ -8,7 +8,8 @@
 //!
 //! Any one source turns the switch on ([`resolve`]); nothing turns it off once one does:
 //!
-//! - `solana: on` in the project's `.safe-ai-skill/policy.yaml`;
+//! - `solana: on` in the project's `.safe-ai-skill/policy.yaml`, or, in a linked worktree, in the
+//!   main checkout's;
 //! - `solana: on` in the user's `~/.safe-ai-skill/policy.yaml` (`install.sh --solana` writes it);
 //! - `SAFE_AI_SKILL_SOLANA=on` in the hook's environment.
 //!
@@ -44,6 +45,9 @@ const MAX_USER_CONFIG_BYTES: u64 = 256 * 1024;
 pub enum Source {
     /// `solana: on` in the project's `.safe-ai-skill/policy.yaml`.
     Project,
+    /// `solana: on` in the main checkout's `.safe-ai-skill/policy.yaml`, for a linked worktree of it
+    /// ([`crate::policy::tier::main_checkout`]).
+    MainCheckout,
     /// `solana: on` in `~/.safe-ai-skill/policy.yaml`.
     User,
     /// [`ENV`].
@@ -55,6 +59,7 @@ impl Source {
     pub fn label(self) -> &'static str {
         match self {
             Source::Project => "repo .safe-ai-skill/policy.yaml",
+            Source::MainCheckout => "main checkout .safe-ai-skill/policy.yaml",
             Source::User => "user ~/.safe-ai-skill/policy.yaml",
             Source::Env => "env SAFE_AI_SKILL_SOLANA",
         }
