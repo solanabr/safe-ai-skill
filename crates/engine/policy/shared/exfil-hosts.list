@@ -7,10 +7,10 @@
 #
 # Seeded once (contract 1.0.0) from solanabr/solana-ai-kit .claude/bin/firewall.sh at kit
 # commit 42755ab (the file last changed in 0ffd72b; RULE_SET_VERSION 7). From then on this file
-# is the source for safe-ai-skill. The kit does not vendor it yet: its firewall.sh keeps its
-# own copy, which nothing keeps in step with this file.
-# relaxed = DOMAINS_EXFIL_SINKS + DOMAINS_TUNNELS + DOMAINS_PASTE_AND_DROPS;
-# medium = DOMAINS_MEDIUM; high = DOMAINS_HIGH.
+# is the source for safe-ai-skill. The seed took relaxed from the kit's DOMAINS_EXFIL_SINKS +
+# DOMAINS_TUNNELS + DOMAINS_PASTE_AND_DROPS, medium from DOMAINS_MEDIUM, high from DOMAINS_HIGH.
+# From (or before) the kit's rule set 17, its firewall.sh has no host arrays and writes no
+# host deny, and the kit neither vendors nor tests this file.
 
 high *.fly.dev
 high *.netlify.app

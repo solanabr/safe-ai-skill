@@ -52,7 +52,7 @@ This report uses immutable links to the source, so every statement can be checke
 | Runtime firewall | Credentials, outbound data, downloaded code, Git, containers, deletes, kills, publishes and tamper checks; Solana checks | Active; Solana checks off unless switched on |
 | Sandbox settings manager | Claude Code's sandbox block in the project's `.claude/settings.local.json`, written and kept up by the hooks from Relaxed upward | Active |
 | Supply-chain verifier | Static rules, dependency inventory, Git-history inspection, content pins, trust and pack access controls | Active |
-| Shared policy lists | Versioned credential paths, outbound destinations and on-chain verbs | Active; contract 1.2.1 in this snapshot |
+| Shared policy lists | Versioned credential paths, outbound destinations and on-chain verbs | Active; contract 1.2.2 in this snapshot |
 | Codex adapter | Selected shell, patch and MCP gates; result redaction (on in the template) | Experimental |
 | opencode plugin | Selected shell, read, edit, patch and MCP gates | Experimental |
 | Session key generator | Local Ed25519 keypair and cap metadata | Active CLI; no runtime cap enforcement |
@@ -902,7 +902,7 @@ A headless signal or `CONFIRM_MAINNET` that the project's own `.claude/settings.
 
 ### Shared lists
 
-Contract 1.2.1 contains **66 credential records, 84 outbound-host records and 43 on-chain verb records**, with counts and SHA-256 values in `MANIFEST`. These are list records, not a claim of that many independent protection mechanisms. The engine embeds crate-local copies; repository CI checks them against the canonical `policy/shared` files. Dependent gates conservatively ask when shared-list integrity/parsing fails. SessionStart prints the contract version and the first 12 characters of the `MANIFEST` sha256; nothing compares them with a kit pin. [Shared manifest][manifest] · [List loader][lists]
+Contract 1.2.2 contains **66 credential records, 84 outbound-host records and 43 on-chain verb records**, with counts and SHA-256 values in `MANIFEST`. These are list records, not a claim of that many independent protection mechanisms. The engine embeds crate-local copies; repository CI checks them against the canonical `policy/shared` files. Dependent gates conservatively ask when shared-list integrity/parsing fails. SessionStart prints the contract version and the first 12 characters of the `MANIFEST` sha256; nothing compares them with a kit pin. [Shared manifest][manifest] · [List loader][lists]
 
 ## 24. Host integrations
 
