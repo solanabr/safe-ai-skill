@@ -479,6 +479,8 @@ struct Rule {
 /// Largest ignore file read, and most rules taken from one.
 const MAX_IGNORE_FILE: u64 = 256 * 1024;
 const MAX_RULES: usize = 2048;
+/// Longest pattern kept; a longer one is left out.
+const MAX_PATTERN: usize = 512;
 
 fn load_rules(path: &Path, base: &str, out: &mut Vec<Rule>) {
     let Some(bytes) = read_capped(path, MAX_IGNORE_FILE) else {
@@ -501,7 +503,7 @@ fn rule(line: &str, base: &str) -> Option<Rule> {
     };
     let dir_only = line.ends_with('/');
     let line = line.trim_end_matches('/');
-    if line.is_empty() || line.len() > 512 {
+    if line.is_empty() || line.len() > MAX_PATTERN {
         return None;
     }
     Some(Rule {

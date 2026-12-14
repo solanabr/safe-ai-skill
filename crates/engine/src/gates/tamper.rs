@@ -137,7 +137,7 @@ use crate::datadir::DataDir;
 use crate::firewall::client;
 use crate::firewall::guard::{self, Managed, Session};
 use crate::gate::Verdict;
-use crate::gates::keyfiles::discard::{self, RestoreFrom, Restored, Stashed};
+use crate::gates::keyfiles::discard::{self, Along, RestoreFrom, Restored, Stashed};
 use crate::gates::sshdir;
 use crate::io::Decision;
 use crate::policy::tier::{is_worktree_of, project_root, session_dir_in, Tier};
@@ -6127,6 +6127,10 @@ fn decide_line_writes(
     let claude = || guarded.iter().filter(|path| folders::counts(path));
     let holds = |to: &Path| claude().chain(&surfaces).any(|path| path.starts_with(to));
     let mut budget = MAX_LINE_EXPANSIONS;
+    let git_moved = command.contains("GIT_")
+        || discard::GIT_VARS
+            .iter()
+            .any(|v| std::env::var_os(v).is_some());
     for (at, cmd) in parsed.commands.iter().enumerate() {
         let program = cmd.program();
         if matches!(program.as_str(), "cd" | "pushd") {
@@ -6144,10 +6148,10 @@ fn decide_line_writes(
         }
         let cmd = with_braces_expanded(cmd, &mut budget);
         if let Some(stash) = Stash::of(&cmd) {
-            touches.extend(stash_touches(&stash, &places, cwd, homes));
+            touches.extend(stash_touches(&stash, &places, cwd, homes, git_moved));
         }
         if let Some(restore) = Restore::of(&cmd) {
-            touches.extend(restore_touches(&restore, &places, cwd, homes));
+            touches.extend(restore_touches(&restore, &places, cwd, homes, git_moved));
         }
         let resolve = |word: &str| places.resolve(word, homes);
         copies.extend(folders::copied(&cmd, dots, &resolve, &holds));
@@ -7115,6 +7119,15 @@ fn git_parts(cmd: &SimpleCommand) -> Option<(&str, &[Word], Option<String>)> {
     None
 }
 
+/// Whether the options a `git` command gives before its subcommand `sub` point it at another
+/// repository or work tree (`--git-dir`, `--work-tree`).
+fn git_elsewhere(cmd: &SimpleCommand, sub: &str) -> bool {
+    let options = cmd.words.iter().skip(1).take_while(|w| w.text != sub);
+    options
+        .map(|w| w.text.split_once('=').map_or(w.text.as_str(), |(o, _)| o))
+        .any(|o| matches!(o, "--git-dir" | "--work-tree"))
+}
+
 /// `word` as a path below the `-C` directory `dir`.
 fn below_dir(word: &Word, dir: Option<&str>) -> Word {
     let mut word = word.clone();
@@ -7173,10 +7186,13 @@ fn git_touches(cmd: &SimpleCommand) -> Vec<(Word, Op)> {
 struct Stash {
     /// The `-C` directory.
     dir: Option<String>,
-    /// `-u` or `-a`: untracked files go too.
-    untracked: bool,
+    /// The untracked files that go too: none, the ones git does not ignore (`-u`), or all
+    /// (`-a`).
+    along: Along,
     /// The pathspecs it is limited to; `None` for ones the line does not show.
     specs: Option<Vec<Word>>,
+    /// `--git-dir` or `--work-tree` points git at another repository or work tree.
+    elsewhere: bool,
 }
 
 impl Stash {
@@ -7194,8 +7210,9 @@ impl Stash {
         };
         let mut stash = Stash {
             dir,
-            untracked: false,
+            along: Along::Tracked,
             specs: Some(Vec::new()),
+            elsewhere: git_elsewhere(cmd, sub),
         };
         let mut options = true;
         let mut words = rest.iter();
@@ -7207,8 +7224,10 @@ impl Stash {
                 let (long, value) = text[2..].split_once('=').unzip();
                 let long = long.unwrap_or(&text[2..]);
                 let names = |name: &str| !long.is_empty() && name.starts_with(long);
-                if names("include-untracked") || names("all") {
-                    stash.untracked = true;
+                if names("all") {
+                    stash.along = Along::All;
+                } else if names("include-untracked") {
+                    stash.along = stash.along.max(Along::Untracked);
                 } else if names("pathspec-from-file") {
                     stash.specs = None;
                 }
@@ -7217,7 +7236,11 @@ impl Stash {
                 }
             } else if options && text.starts_with('-') && text.len() > 1 {
                 if text.contains(['u', 'a']) {
-                    stash.untracked = true;
+                    stash.along = stash.along.max(Along::Untracked);
+                }
+                // Short options up to `-m`, whose message is the rest of the word or the next.
+                if text[1..].split('m').next().is_some_and(|f| f.contains('a')) {
+                    stash.along = Along::All;
                 }
                 if text.ends_with('m') {
                     words.next();
@@ -7250,8 +7273,20 @@ impl Stash {
 }
 
 /// The touches a `git stash` makes on the project's `policy.yaml` files: the text `HEAD` holds
-/// for one that is tracked, a delete for one it takes away or cannot read.
-fn stash_touches(stash: &Stash, places: &Places, cwd: &Path, homes: &ConfigHomes) -> Vec<Touch> {
+/// for one that is tracked, a delete for one it takes away or cannot read. Whether git ignores
+/// an untracked one is read from the repository at the line's directory, so with another
+/// (`--git-dir`, `--work-tree`, a `GIT_*` variable: `moved`) `-u` is taken as `-a`.
+fn stash_touches(
+    stash: &Stash,
+    places: &Places,
+    cwd: &Path,
+    homes: &ConfigHomes,
+    moved: bool,
+) -> Vec<Touch> {
+    let along = match stash.along {
+        Along::Untracked if stash.elsewhere || moved => Along::All,
+        along => along,
+    };
     let here = places.here.as_ref().map(|h| match &stash.dir {
         Some(dir) => lexical_path(&h.join(dir)),
         None => h.clone(),
@@ -7270,7 +7305,7 @@ fn stash_touches(stash: &Stash, places: &Places, cwd: &Path, homes: &ConfigHomes
             .clone()
             .or_else(|| file.parent().map(Path::to_path_buf));
         let Some(dir) = dir else { continue };
-        let op = match crate::gates::keyfiles::discard::stashed(&dir, &file, stash.untracked) {
+        let op = match discard::stashed(&dir, &file, along) {
             Stashed::Stays => continue,
             Stashed::Head(text) => Op::Write(Content::Known(Rc::from(text))),
             Stashed::Goes | Stashed::Unknown => Op::Delete,
@@ -7296,9 +7331,10 @@ fn has_project_policy(cwd: &Path, homes: &ConfigHomes) -> bool {
         .any(|root| crate::localfs::exists(root.join(".safe-ai-skill/policy.yaml")))
 }
 
-/// A git command that puts work-tree files back from a commit or a stash: `stash pop`/`apply`,
-/// `checkout <rev> [--] <paths>`, `restore --source=<rev>` of the work tree, and `reset
-/// --hard`/`--merge`/`--keep [<rev>]`. A restore from the index is not read here.
+/// A git command that puts work-tree files back from a commit or a stash: `stash
+/// pop`/`apply`/`branch`, `checkout <rev> [--] <paths>`, `restore --source=<rev>` of the work
+/// tree, and `reset --hard`/`--merge`/`--keep [<rev>]`. A restore from the index is not read
+/// here.
 struct Restore<'a> {
     /// The `-C` directory.
     dir: Option<String>,
@@ -7308,6 +7344,8 @@ struct Restore<'a> {
     specs: Option<Vec<Word>>,
     /// A tracked file the source lacks goes ([`discard::restored`]).
     removes: bool,
+    /// `--git-dir` or `--work-tree` points git at another repository or work tree.
+    elsewhere: bool,
 }
 
 /// What a restore form reads of its arguments: the source, the pathspecs, whether a file the
@@ -7329,16 +7367,24 @@ impl<'a> Restore<'a> {
             from,
             specs,
             removes,
+            elsewhere: git_elsewhere(cmd, sub),
         })
     }
 
-    /// `git stash pop`/`apply [--index] [-q] [<stash>]`: the whole tree.
+    /// `git stash pop`/`apply [--index] [-q] [<stash>]`, and `git stash branch <branch>
+    /// [<stash>]`, which applies the stash onto the commit it was made on: the whole tree.
     fn stash(args: &'a [Word]) -> Option<RestoreParts<'a>> {
         let (verb, rest) = args.split_first()?;
-        if !matches!(verb.text.as_str(), "pop" | "apply") {
-            return None;
-        }
-        let named = rest.iter().find(|w| !w.text.starts_with('-'));
+        let mut named = rest.iter().filter(|w| !w.text.starts_with('-'));
+        let named = match verb.text.as_str() {
+            "pop" | "apply" => named.next(),
+            // The branch name comes first: without one git refuses.
+            "branch" => {
+                named.next()?;
+                named.next()
+            }
+            _ => return None,
+        };
         let from = RestoreFrom::Stash(named.map(|w| w.text.as_str()));
         Some((from, Some(Vec::new()), false))
     }
@@ -7455,13 +7501,17 @@ impl<'a> Restore<'a> {
 }
 
 /// The touches a git restore makes on the project's `policy.yaml` files ([`discard::restored`]):
-/// the text it brings back, a delete, or a write the check cannot read.
+/// the text it brings back, a delete, or a write the check cannot read. A stash is read from
+/// the repository at the line's directory, so one taken from another (`--git-dir`,
+/// `--work-tree`, a `GIT_*` variable: `moved`) is not read.
 fn restore_touches(
     restore: &Restore<'_>,
     places: &Places,
     cwd: &Path,
     homes: &ConfigHomes,
+    moved: bool,
 ) -> Vec<Touch> {
+    let unread = (restore.elsewhere || moved) && matches!(restore.from, RestoreFrom::Stash(_));
     let here = places.here.as_ref().map(|h| match &restore.dir {
         Some(dir) => lexical_path(&h.join(dir)),
         None => h.clone(),
@@ -7480,7 +7530,11 @@ fn restore_touches(
             .clone()
             .or_else(|| file.parent().map(Path::to_path_buf));
         let Some(dir) = dir else { continue };
-        let op = match discard::restored(&dir, &file, restore.from, restore.removes) {
+        let restored = match unread {
+            true => Restored::Unknown,
+            false => discard::restored(&dir, &file, restore.from, restore.removes),
+        };
+        let op = match restored {
             Restored::Stays => continue,
             Restored::Text(text) => Op::Write(Content::Known(Rc::from(text))),
             Restored::Goes => Op::Delete,
@@ -10464,6 +10518,270 @@ mod tests {
             own_files_bash("git stash apply stash@{1}", &dir),
             Decision::Defer
         ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A repository for the test `name` whose `.safe-ai-skill/policy.yaml` is tightened
+    /// (`KIT_POLICY` and `tier: high`), committed, or gitignored as solana-ai-kit does when
+    /// `ignored`; git run under a throwaway home.
+    fn stash_project(name: &str, ignored: bool) -> (PathBuf, PathBuf, impl Fn(&[&str]) -> String) {
+        let (dir, file) = policy_project(name, &format!("{KIT_POLICY}tier: high\n"));
+        let (home, cwd) = (dir.clone(), dir.clone());
+        let git = move |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&cwd)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", &home)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        std::fs::write(dir.join("README.md"), "# r\n").unwrap();
+        if ignored {
+            std::fs::write(dir.join(".gitignore"), ".safe-ai-skill/\n").unwrap();
+        }
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        (dir, file, git)
+    }
+
+    /// What git takes back to the stash: `pop`, `apply` and `branch`, in each spelling.
+    const UNSTASH: &[&str] = &[
+        "git stash pop",
+        "git stash apply",
+        "git stash pop --index",
+        "git stash pop stash@{0}",
+        "git stash apply -q 0",
+        "git stash branch wip",
+        "git stash branch wip stash@{0}",
+        "cd .safe-ai-skill && git stash pop",
+        "git -C .safe-ai-skill stash apply",
+    ];
+
+    #[test]
+    fn a_stash_pop_with_no_stash_has_no_opinion() {
+        for ignored in [false, true] {
+            let (dir, _, git) = stash_project(&format!("nostash_{ignored}"), ignored);
+            assert_eq!(git(&["stash", "list"]), "");
+            let homes = ConfigHomes::default();
+            for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+                let bash = |cmd: &str| decide_bash_writes_at(cmd, &dir, &homes, tier);
+                let older = ["git stash pop stash@{1}", "git stash apply 3"];
+                for cmd in UNSTASH.iter().chain(&older) {
+                    assert_eq!(shape(&bash(cmd)), None, "{ignored} {tier:?} {cmd}");
+                }
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stash_that_leaves_the_policy_alone_has_no_opinion() {
+        for ignored in [false, true] {
+            let (dir, _, git) = stash_project(&format!("otherstash_{ignored}"), ignored);
+            let homes = ConfigHomes::default();
+            let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+            std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+            git(&["stash", "-q"]);
+            // Untracked files along: with the policy ignored, `-u` leaves it out.
+            std::fs::write(dir.join("notes.md"), "n\n").unwrap();
+            git(&["stash", "-q", "-u"]);
+            for cmd in UNSTASH.iter().chain(&["git stash apply stash@{1}"]) {
+                assert_eq!(bash(cmd), None, "{ignored} {cmd}");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stash_whose_untracked_files_hold_the_policy_asks() {
+        // Ignored, it goes into a stash only with `-a`; untracked, with `-u` too.
+        for (ignored, flag) in [(true, "-a"), (false, "-u")] {
+            let (dir, file, git) = stash_project(&format!("untrackedstash_{ignored}"), ignored);
+            if !ignored {
+                git(&["rm", "-q", "--cached", ".safe-ai-skill/policy.yaml"]);
+                git(&["commit", "-q", "-m", "untrack"]);
+            }
+            std::fs::write(&file, KIT_POLICY).unwrap();
+            git(&["stash", "-q", flag]);
+            assert!(!file.exists(), "{flag}");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, format!("{KIT_POLICY}tier: high\n")).unwrap();
+            let homes = ConfigHomes::default();
+            for tier in [Tier::Relaxed, Tier::High] {
+                for cmd in UNSTASH {
+                    let got = decide_bash_writes_at(cmd, &dir, &homes, tier);
+                    assert_eq!(shape(&got), Some("ask"), "{flag} {tier:?} {cmd}");
+                }
+            }
+            assert!(matches!(
+                own_files_bash("git stash pop", &dir),
+                Decision::Defer
+            ));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stash_branch_that_brings_back_a_looser_policy_asks() {
+        let (dir, file, git) = stash_project("branchstash", false);
+        let homes = ConfigHomes::default();
+        let bash = |cmd: &str| decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed);
+        std::fs::write(&file, KIT_POLICY).unwrap();
+        git(&["stash", "-q"]);
+        for cmd in UNSTASH {
+            assert_eq!(shape(&bash(cmd)), Some("ask"), "{cmd}");
+        }
+        match bash("git stash branch wip") {
+            Some(Verdict::Ask(why)) => assert!(why.contains("`tier`"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        // No branch name: git refuses.
+        assert_eq!(shape(&bash("git stash branch")), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stash_from_another_repository_keeps_the_ask() {
+        let (dir, _, _) = stash_project("elsewherestash", true);
+        let homes = ConfigHomes::default();
+        let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+        assert_eq!(bash("git stash pop"), None);
+        for cmd in [
+            "git --git-dir=../other/.git stash pop",
+            "git --git-dir ../other/.git stash apply 0",
+            "git --work-tree=. stash pop stash@{0}",
+            "GIT_DIR=../other/.git git stash pop",
+            "env GIT_DIR=../other/.git git stash apply",
+            "export GIT_DIR=../other/.git; git stash branch wip",
+        ] {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stash_of_untracked_files_leaves_an_ignored_policy() {
+        let (dir, file, _) = stash_project("ignoredpush", true);
+        let homes = ConfigHomes::default();
+        let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+        let leaves = [
+            "git stash -u",
+            "git stash push -u -m wip",
+            "git stash --include-untracked",
+            "git stash push -u -- .safe-ai-skill",
+            "git stash save -u wip",
+            "git stash -qu",
+            "git stash -mall",
+        ];
+        for cmd in leaves {
+            assert_eq!(bash(cmd), None, "{cmd}");
+        }
+        for cmd in [
+            "git stash -a",
+            "git stash --all",
+            "git stash push -ua",
+            "git stash -qa -m wip",
+            "git stash -am wip",
+            // Another repository's ignore rules are not read.
+            "git --git-dir=.git stash -u",
+            "git --work-tree=. stash push -u",
+            "GIT_DIR=.git git stash -u",
+        ] {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        assert!(matches!(
+            own_files_bash("git stash -a", &dir),
+            Decision::Defer
+        ));
+        // A `.gitignore` this check does not read whole keeps the ask: a backslash escape, a
+        // POSIX class, a pattern longer than the reader keeps.
+        let gitignore = dir.join(".gitignore");
+        let long = format!(".safe-ai-skill/\n!{}\n", "x".repeat(600));
+        let doubts = [
+            ".safe-ai-skill/\n\\#notes\n",
+            ".safe-ai-skill/\n[[:alpha:]]x\n",
+            &long,
+        ];
+        for text in doubts {
+            std::fs::write(&gitignore, text).unwrap();
+            assert_eq!(bash("git stash -u"), Some("ask"), "{text}");
+        }
+        // What a `.gitignore` decides, the sources below it can't change: an `excludesFile` of
+        // the repository's own is not read for it. Where no `.gitignore` rule matches, they
+        // decide, and that one keeps the ask.
+        std::fs::write(&gitignore, ".safe-ai-skill/\n").unwrap();
+        let config = dir.join(".git/config");
+        let kept = std::fs::read_to_string(&config).unwrap();
+        let excludes = format!("{kept}[core]\n\texcludesFile = ~/.gitignore_global\n");
+        std::fs::write(&config, excludes).unwrap();
+        assert_eq!(bash("git stash -u"), None);
+        std::fs::write(&gitignore, "").unwrap();
+        assert_eq!(bash("git stash -u"), Some("ask"));
+        // An include of the repository's own config is not read through.
+        std::fs::write(&gitignore, ".safe-ai-skill/\n").unwrap();
+        let include = format!("{kept}[include]\n\tpath = extra.gitconfig\n");
+        std::fs::write(&config, include).unwrap();
+        assert_eq!(bash("git stash -u"), Some("ask"));
+        std::fs::write(&config, &kept).unwrap();
+        assert_eq!(bash("git stash -u"), None);
+        // Its folder's contents ignored, and the policy taken back out: `-u` takes it.
+        std::fs::write(&gitignore, ".safe-ai-skill/*\n").unwrap();
+        let nested = file.with_file_name(".gitignore");
+        std::fs::write(&nested, "!policy.yaml\n").unwrap();
+        assert_eq!(bash("git stash -u"), Some("ask"));
+        // Taken back by a `.gitignore`: the ask stays, even where a lower source ignores its
+        // folder (`info/exclude` here), which git would follow.
+        let exclude = dir.join(".git/info/exclude");
+        let excluded = std::fs::read_to_string(&exclude).unwrap_or_default();
+        std::fs::write(&exclude, format!("{excluded}.safe-ai-skill/\n")).unwrap();
+        std::fs::write(&gitignore, "!.safe-ai-skill/policy.yaml\n").unwrap();
+        assert_eq!(bash("git stash -u"), Some("ask"));
+        std::fs::write(&exclude, excluded).unwrap();
+        // The folder itself ignored: git does not look inside, whatever it says.
+        std::fs::write(&gitignore, ".safe-ai-skill/\n").unwrap();
+        assert_eq!(bash("git stash -u"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stash_the_check_cannot_read_keeps_the_ask() {
+        let (dir, _, git) = stash_project("oddstash", true);
+        let homes = ConfigHomes::default();
+        let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+        let git_dir = dir.join(".git");
+        // A branch named `stash` is where git looks `stash@{0}` up without `refs/stash`.
+        git(&["branch", "stash"]);
+        assert_eq!(bash("git stash pop"), None);
+        for cmd in ["git stash pop stash@{0}", "git stash branch wip stash@{0}"] {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        git(&["branch", "-q", "-D", "stash"]);
+        assert_eq!(bash("git stash pop stash@{0}"), None);
+        // A ref store this check does not read.
+        std::fs::create_dir(git_dir.join("reftable")).unwrap();
+        assert_eq!(bash("git stash pop"), Some("ask"));
+        std::fs::remove_dir(git_dir.join("reftable")).unwrap();
+        let config = std::fs::read_to_string(git_dir.join("config")).unwrap();
+        let reftable = format!("{config}[extensions]\n\trefStorage = reftable\n");
+        std::fs::write(git_dir.join("config"), reftable).unwrap();
+        assert_eq!(bash("git stash pop"), Some("ask"));
+        std::fs::write(git_dir.join("config"), &config).unwrap();
+        assert_eq!(bash("git stash pop"), None);
+        // A stash ref that names another ref, which is not there.
+        std::fs::write(git_dir.join("refs/stash"), "ref: refs/heads/nope\n").unwrap();
+        assert_eq!(bash("git stash pop"), Some("ask"));
+        // A stash whose commit is not in the object store.
+        let missing = "0123456789abcdef0123456789abcdef01234567\n";
+        std::fs::write(git_dir.join("refs/stash"), missing).unwrap();
+        for cmd in ["git stash pop", "git stash apply 0", "git stash branch wip"] {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

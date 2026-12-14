@@ -35,8 +35,8 @@ use std::time::{Instant, UNIX_EPOCH};
 
 use super::clean::Clean;
 use super::{
-    common_dir, find_root, git_dir, is_ignored, load_rules, read_capped, Repo, Rule, Scope,
-    SESSION_CAPS,
+    common_dir, find_root, git_dir, is_ignored, last_match, load_rules, read_capped, Repo, Rule,
+    Scope, SESSION_CAPS,
 };
 use crate::context::shell::{self, SimpleCommand, Step, Word};
 use crate::gates::gitguard;
@@ -48,7 +48,7 @@ const MAX_ENTRIES: usize = 200_000;
 /// Deepest folder level walked below a `git clean` scope.
 const MAX_DEPTH: usize = 32;
 /// Environment variables that move git to another repository, work tree or index.
-const GIT_VARS: &[&str] = &[
+pub(crate) const GIT_VARS: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -605,6 +605,14 @@ fn restore_source(rest: &[Word]) -> Option<Source<'_>> {
 /// The work tree a git command in `dir` works on, `dir` resolved, and the index, when this
 /// module can read them whole.
 fn open(dir: &Path) -> Option<(PathBuf, PathBuf, IndexSnapshot)> {
+    open_with(dir, true)
+}
+
+/// [`open`]. `lower`: the check also reads the ignore sources below the work tree's
+/// `.gitignore` files (`info/exclude`, `core.excludesFile`), so a config that may name ones this
+/// module does not read (an `excludesFile` of the repository's own, an include or an
+/// `excludesFile` of a global or system one) keeps it from reading.
+fn open_with(dir: &Path, lower: bool) -> Option<(PathBuf, PathBuf, IndexSnapshot)> {
     let base = crate::localfs::canonicalize(dir).ok()?;
     if crate::localfs::is_foreign(&base) {
         return None;
@@ -626,10 +634,10 @@ fn open(dir: &Path) -> Option<(PathBuf, PathBuf, IndexSnapshot)> {
         line.starts_with("worktree=")
             || line.starts_with("[include")
             || line == "objectformat=sha256"
-            || line.starts_with("excludesfile=")
+            || (lower && line.starts_with("excludesfile="))
             || (super::FOLDS_CASE && line == "ignorecase=false")
     };
-    if configs.iter().any(|c| config_has(c, unread)) || other_global_ignore() {
+    if configs.iter().any(|c| config_has(c, unread)) || (lower && other_global_ignore()) {
         return None;
     }
     let index = gittracked::index_snapshot(&root, MAX_ENTRIES)?;
@@ -696,15 +704,20 @@ fn is_repository(git: &Path, common: &Path) -> bool {
 }
 
 /// Whether the `.gitignore` at `path` may be read otherwise by git than by the parent's reader: a
-/// symbolic link (which git leaves unread inside the work tree), a backslash escape, or more
-/// than that reader takes in (bytes or lines).
+/// symbolic link (which git leaves unread inside the work tree), a backslash escape, a POSIX
+/// character class (`[[:alpha:]]`, which that reader's sets don't take), or more than that
+/// reader takes in (bytes, lines, or a pattern longer than it keeps).
 fn ignore_in_doubt(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => true,
         Ok(meta) if !meta.is_file() => true,
         Ok(_) => read_capped(path, super::MAX_IGNORE_FILE).is_none_or(|bytes| {
-            bytes.contains(&b'\\') || bytes.split(|b| *b == b'\n').count() > super::MAX_RULES
+            let lines = || bytes.split(|b| *b == b'\n');
+            bytes.contains(&b'\\')
+                || bytes.windows(2).any(|w| w == b"[:")
+                || lines().count() > super::MAX_RULES
+                || lines().any(|line| line.len() > super::MAX_PATTERN)
         }),
     }
 }
@@ -722,9 +735,21 @@ pub(crate) enum Stashed {
     Unknown,
 }
 
+/// The untracked files a `git stash` takes along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Along {
+    /// None.
+    Tracked,
+    /// The ones git does not ignore (`-u`, `--include-untracked`).
+    Untracked,
+    /// Every one, ignored ones too (`-a`, `--all`).
+    All,
+}
+
 /// What a `git stash` (`push`, `save`) run in `dir` leaves in the work-tree file `file`, read from
-/// the object store and the index without running git. `untracked`: `-u` or `-a`.
-pub(crate) fn stashed(dir: &Path, file: &Path, untracked: bool) -> Stashed {
+/// the object store, the index and the ignore rules without running git. `along`: the untracked
+/// files it takes too; with `-u` an ignored file stays only where [`surely_ignored`] says so.
+pub(crate) fn stashed(dir: &Path, file: &Path, along: Along) -> Stashed {
     let Ok(base) = dir.canonicalize() else {
         return Stashed::Unknown;
     };
@@ -765,8 +790,11 @@ pub(crate) fn stashed(dir: &Path, file: &Path, untracked: bool) -> Stashed {
             let path = parts.join("/");
             match index.entries.iter().any(|e| e.path == path.as_bytes()) {
                 true => Stashed::Goes,
-                false if untracked => Stashed::Goes,
-                false => Stashed::Stays,
+                false => match along {
+                    Along::Tracked => Stashed::Stays,
+                    Along::Untracked if surely_ignored(&root, &path) => Stashed::Stays,
+                    Along::Untracked | Along::All => Stashed::Goes,
+                },
             }
         }
         Err(()) => Stashed::Unknown,
@@ -911,13 +939,18 @@ fn from_commit(objects: &mut Objects, rev: &str, parts: &[&str]) -> Result<Optio
     objects.blob(&commit, parts)
 }
 
-/// What applying the stash `which` leaves in the file at `parts`, which holds `now`.
+/// What applying the stash `which` leaves in the file at `parts`, which holds `now`. Where there
+/// is no such stash git refuses, and the file stays ([`Objects::no_stash`]); a stash whose
+/// untracked files (`-u`, `-a`) hold one at `parts` puts back a copy this check does not follow.
 fn from_stash(
     objects: &mut Objects,
     which: Option<&str>,
     parts: &[&str],
     now: &str,
 ) -> Result<Restored, ()> {
+    if objects.no_stash(which)? {
+        return Ok(Restored::Stays);
+    }
     let id = match which {
         None => objects.stash_entry(0)?,
         Some(n) if n.bytes().all(|b| b.is_ascii_digit()) => {
@@ -926,6 +959,12 @@ fn from_stash(
         Some(rev) => objects.resolve(rev)?,
     };
     let stash = objects.commit(&id)?;
+    if let Some(untracked) = stash.parents.get(2) {
+        let untracked = objects.commit(untracked)?;
+        if objects.blob(&untracked, parts)?.is_some() {
+            return Ok(Restored::Unknown);
+        }
+    }
     let made_on = objects.commit(stash.parents.first().ok_or(())?)?;
     let (then, put) = (objects.blob(&made_on, parts)?, objects.blob(&stash, parts)?);
     Ok(match (then, put) {
@@ -1194,6 +1233,51 @@ impl Objects {
         Ok(refs.iter().find(|(n, _)| n == name).map(|(_, id)| *id))
     }
 
+    /// Whether git finds no stash for `which` (the newest for `None`, `N`, `stash@{N}`), and so
+    /// applies none: no ref it looks the stash up in is there at all ([`Objects::ref_absent`]),
+    /// as git tries them for `refs/stash@{N}` and `stash@{N}`. A ref store this module does not
+    /// read (reftable) is never taken for an empty one, nor is any other revision.
+    fn no_stash(&mut self, which: Option<&str>) -> Result<bool, ()> {
+        let reftable = |line: &str| line.starts_with("refstorage=") && line != "refstorage=files";
+        if std::fs::symlink_metadata(self.common.join("reftable")).is_ok()
+            || config_has(&self.common.join("config"), reftable)
+        {
+            return Ok(false);
+        }
+        let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        let entry = |rev: &str| rev.strip_prefix("stash@{")?.strip_suffix('}').map(digits);
+        let looked_up = match which {
+            None => return self.ref_absent("refs/stash"),
+            Some(n) if digits(n) => "refs/stash",
+            Some(rev) if entry(rev) == Some(true) => "stash",
+            Some(_) => return Ok(false),
+        };
+        let rules = ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"];
+        let names = rules
+            .iter()
+            .map(|prefix| format!("{prefix}{looked_up}"))
+            .chain(std::iter::once(format!("refs/remotes/{looked_up}/HEAD")));
+        for name in names {
+            if !self.ref_absent(&name)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether nothing at all stands for the ref `name`: no file, folder or link of that name in
+    /// the git dir or the common one (a link or a dangling symbolic ref included), and no line
+    /// for it in `packed-refs`.
+    fn ref_absent(&mut self, name: &str) -> Result<bool, ()> {
+        for base in [&self.git, &self.common] {
+            match std::fs::symlink_metadata(base.join(name)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(self.packed_ref(name)?.is_none())
+    }
+
     /// Stash `n`: the ref for 0, else the entry `n` back in its reflog.
     fn stash_entry(&mut self, n: usize) -> Result<gitobj::ObjectId, ()> {
         if n == 0 {
@@ -1443,6 +1527,80 @@ fn cleans_nothing(clean: &Clean, dir: &Path, deadline: Instant) -> bool {
     }
     let rules = Repo::open(&root).base_rules;
     scopes.iter().all(|scope| walk.scope(&rules, &scope.rel))
+}
+
+/// Whether git surely ignores the untracked file `rel` (repository-relative) of the work tree
+/// that `dir` is in: as the work tree's `.gitignore` files say ([`gitignore_decides`]), and where
+/// none of them matches, as [`cleans_nothing`] reads the ignore rules (an ignored folder on its
+/// way, or the last rule that matches it). False where it doesn't, or where those rules can't
+/// be read whole.
+fn surely_ignored(dir: &Path, rel: &str) -> bool {
+    if let Some(ignored) = gitignore_decides(dir, rel) {
+        return ignored;
+    }
+    let Some((root, _, index)) = open(dir) else {
+        return false;
+    };
+    if ignore_in_doubt(&root.join(".gitignore")) {
+        return false;
+    }
+    let gitlink = |e: &&IndexStat| e.mode & 0o170000 == 0o160000;
+    let mut walk = Untracked {
+        root: &root,
+        tracked: index.entries.iter().map(|e| e.path.as_slice()).collect(),
+        gitlinks: index
+            .entries
+            .iter()
+            .filter(gitlink)
+            .map(|e| e.path.as_slice())
+            .collect(),
+        all: false,
+        nested: false,
+        deadline: Instant::now() + SESSION_CAPS.time,
+        entries: 0,
+    };
+    let rules = Repo::open(&root).base_rules;
+    // The clean keeps what is tracked or ignored, and `rel` is not tracked.
+    !walk.tracked.contains(rel.as_bytes()) && walk.scope(&rules, rel)
+}
+
+/// What the work tree's own `.gitignore` files say of the untracked file `rel`
+/// (repository-relative) of the work tree that `dir` is in. Their patterns rank above
+/// `info/exclude` and `core.excludesFile` (gitignore(5)), so where one matches `rel` or a folder
+/// on its way, those can't change it, wherever a config names them (an include of a global one,
+/// an `excludesFile` of the repository's own): `Some(true)` for ignored. `Some(false)` where one
+/// takes `rel` back (`!policy.yaml`), which a folder a lower source ignores still overrides, and
+/// where they can't be read whole; `None` where none matches, and the lower sources decide.
+fn gitignore_decides(dir: &Path, rel: &str) -> Option<bool> {
+    let Some((root, _, _)) = open_with(dir, false) else {
+        return Some(false);
+    };
+    let mut rules = Vec::new();
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut at = String::new();
+    for (i, part) in parts.iter().enumerate() {
+        let folder = match at.is_empty() {
+            true => root.clone(),
+            false => root.join(&at),
+        };
+        let gitignore = folder.join(".gitignore");
+        let nested = !at.is_empty() && std::fs::symlink_metadata(folder.join(".git")).is_ok();
+        if nested || ignore_in_doubt(&gitignore) {
+            return Some(false);
+        }
+        load_rules(&gitignore, &at, &mut rules);
+        at = match at.is_empty() {
+            true => part.to_string(),
+            false => format!("{at}/{part}"),
+        };
+        let last = i + 1 == parts.len();
+        match last_match(&rules, &at, !last) {
+            Some(true) => return Some(true),
+            Some(false) if last => return Some(false),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A bounded walk for a file `git clean` removes.
