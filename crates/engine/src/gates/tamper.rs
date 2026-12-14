@@ -177,7 +177,7 @@ pub struct TooComplex;
 
 impl Default for Budget {
     fn default() -> Self {
-        Budget::new(WORK_UNITS, WORK_TIME)
+        Budget::new(WORK_UNITS, crate::gate::allowance(WORK_TIME))
     }
 }
 
