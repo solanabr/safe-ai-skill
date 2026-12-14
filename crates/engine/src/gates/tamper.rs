@@ -7296,9 +7296,10 @@ fn has_project_policy(cwd: &Path, homes: &ConfigHomes) -> bool {
         .any(|root| crate::localfs::exists(root.join(".safe-ai-skill/policy.yaml")))
 }
 
-/// A git command that puts work-tree files back from a commit or a stash: `stash pop`/`apply`,
-/// `checkout <rev> [--] <paths>`, `restore --source=<rev>` of the work tree, and `reset
-/// --hard`/`--merge`/`--keep [<rev>]`. A restore from the index is not read here.
+/// A git command that puts work-tree files back from a commit or a stash: `stash
+/// pop`/`apply`/`branch`, `checkout <rev> [--] <paths>`, `restore --source=<rev>` of the work
+/// tree, and `reset --hard`/`--merge`/`--keep [<rev>]`. A restore from the index is not read
+/// here.
 struct Restore<'a> {
     /// The `-C` directory.
     dir: Option<String>,
@@ -7332,13 +7333,20 @@ impl<'a> Restore<'a> {
         })
     }
 
-    /// `git stash pop`/`apply [--index] [-q] [<stash>]`: the whole tree.
+    /// `git stash pop`/`apply [--index] [-q] [<stash>]`, and `git stash branch <branch>
+    /// [<stash>]`, which applies the stash onto the commit it was made on: the whole tree.
     fn stash(args: &'a [Word]) -> Option<RestoreParts<'a>> {
         let (verb, rest) = args.split_first()?;
-        if !matches!(verb.text.as_str(), "pop" | "apply") {
-            return None;
-        }
-        let named = rest.iter().find(|w| !w.text.starts_with('-'));
+        let mut named = rest.iter().filter(|w| !w.text.starts_with('-'));
+        let named = match verb.text.as_str() {
+            "pop" | "apply" => named.next(),
+            // The branch name comes first: without one git refuses.
+            "branch" => {
+                named.next()?;
+                named.next()
+            }
+            _ => return None,
+        };
         let from = RestoreFrom::Stash(named.map(|w| w.text.as_str()));
         Some((from, Some(Vec::new()), false))
     }
@@ -10464,6 +10472,164 @@ mod tests {
             own_files_bash("git stash apply stash@{1}", &dir),
             Decision::Defer
         ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A repository for the test `name` whose `.safe-ai-skill/policy.yaml` is tightened
+    /// (`KIT_POLICY` and `tier: high`), committed, or gitignored as solana-ai-kit does when
+    /// `ignored`; git run under a throwaway home.
+    fn stash_project(name: &str, ignored: bool) -> (PathBuf, PathBuf, impl Fn(&[&str]) -> String) {
+        let (dir, file) = policy_project(name, &format!("{KIT_POLICY}tier: high\n"));
+        let (home, cwd) = (dir.clone(), dir.clone());
+        let git = move |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&cwd)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", &home)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        std::fs::write(dir.join("README.md"), "# r\n").unwrap();
+        if ignored {
+            std::fs::write(dir.join(".gitignore"), ".safe-ai-skill/\n").unwrap();
+        }
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        (dir, file, git)
+    }
+
+    /// What git takes back to the stash: `pop`, `apply` and `branch`, in each spelling.
+    const UNSTASH: &[&str] = &[
+        "git stash pop",
+        "git stash apply",
+        "git stash pop --index",
+        "git stash pop stash@{0}",
+        "git stash apply -q 0",
+        "git stash branch wip",
+        "git stash branch wip stash@{0}",
+        "cd .safe-ai-skill && git stash pop",
+        "git -C .safe-ai-skill stash apply",
+    ];
+
+    #[test]
+    fn a_stash_pop_with_no_stash_has_no_opinion() {
+        for ignored in [false, true] {
+            let (dir, _, git) = stash_project(&format!("nostash_{ignored}"), ignored);
+            assert_eq!(git(&["stash", "list"]), "");
+            let homes = ConfigHomes::default();
+            for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+                let bash = |cmd: &str| decide_bash_writes_at(cmd, &dir, &homes, tier);
+                let older = ["git stash pop stash@{1}", "git stash apply 3"];
+                for cmd in UNSTASH.iter().chain(&older) {
+                    assert_eq!(shape(&bash(cmd)), None, "{ignored} {tier:?} {cmd}");
+                }
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stash_that_leaves_the_policy_alone_has_no_opinion() {
+        for ignored in [false, true] {
+            let (dir, _, git) = stash_project(&format!("otherstash_{ignored}"), ignored);
+            let homes = ConfigHomes::default();
+            let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+            std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+            git(&["stash", "-q"]);
+            // Untracked files along: with the policy ignored, `-u` leaves it out.
+            std::fs::write(dir.join("notes.md"), "n\n").unwrap();
+            git(&["stash", "-q", "-u"]);
+            for cmd in UNSTASH.iter().chain(&["git stash apply stash@{1}"]) {
+                assert_eq!(bash(cmd), None, "{ignored} {cmd}");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stash_whose_untracked_files_hold_the_policy_asks() {
+        // Ignored, it goes into a stash only with `-a`; untracked, with `-u` too.
+        for (ignored, flag) in [(true, "-a"), (false, "-u")] {
+            let (dir, file, git) = stash_project(&format!("untrackedstash_{ignored}"), ignored);
+            if !ignored {
+                git(&["rm", "-q", "--cached", ".safe-ai-skill/policy.yaml"]);
+                git(&["commit", "-q", "-m", "untrack"]);
+            }
+            std::fs::write(&file, KIT_POLICY).unwrap();
+            git(&["stash", "-q", flag]);
+            assert!(!file.exists(), "{flag}");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, format!("{KIT_POLICY}tier: high\n")).unwrap();
+            let homes = ConfigHomes::default();
+            for tier in [Tier::Relaxed, Tier::High] {
+                for cmd in UNSTASH {
+                    let got = decide_bash_writes_at(cmd, &dir, &homes, tier);
+                    assert_eq!(shape(&got), Some("ask"), "{flag} {tier:?} {cmd}");
+                }
+            }
+            assert!(matches!(
+                own_files_bash("git stash pop", &dir),
+                Decision::Defer
+            ));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stash_branch_that_brings_back_a_looser_policy_asks() {
+        let (dir, file, git) = stash_project("branchstash", false);
+        let homes = ConfigHomes::default();
+        let bash = |cmd: &str| decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed);
+        std::fs::write(&file, KIT_POLICY).unwrap();
+        git(&["stash", "-q"]);
+        for cmd in UNSTASH {
+            assert_eq!(shape(&bash(cmd)), Some("ask"), "{cmd}");
+        }
+        match bash("git stash branch wip") {
+            Some(Verdict::Ask(why)) => assert!(why.contains("`tier`"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        // No branch name: git refuses.
+        assert_eq!(shape(&bash("git stash branch")), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stash_the_check_cannot_read_keeps_the_ask() {
+        let (dir, _, git) = stash_project("oddstash", true);
+        let homes = ConfigHomes::default();
+        let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+        let git_dir = dir.join(".git");
+        // A branch named `stash` is where git looks `stash@{0}` up without `refs/stash`.
+        git(&["branch", "stash"]);
+        assert_eq!(bash("git stash pop"), None);
+        for cmd in ["git stash pop stash@{0}", "git stash branch wip stash@{0}"] {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        git(&["branch", "-q", "-D", "stash"]);
+        assert_eq!(bash("git stash pop stash@{0}"), None);
+        // A ref store this check does not read.
+        std::fs::create_dir(git_dir.join("reftable")).unwrap();
+        assert_eq!(bash("git stash pop"), Some("ask"));
+        std::fs::remove_dir(git_dir.join("reftable")).unwrap();
+        let config = std::fs::read_to_string(git_dir.join("config")).unwrap();
+        let reftable = format!("{config}[extensions]\n\trefStorage = reftable\n");
+        std::fs::write(git_dir.join("config"), reftable).unwrap();
+        assert_eq!(bash("git stash pop"), Some("ask"));
+        std::fs::write(git_dir.join("config"), &config).unwrap();
+        assert_eq!(bash("git stash pop"), None);
+        // A stash whose commit is not in the object store.
+        let missing = "0123456789abcdef0123456789abcdef01234567\n";
+        std::fs::write(git_dir.join("refs/stash"), missing).unwrap();
+        for cmd in ["git stash pop", "git stash apply 0", "git stash branch wip"] {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

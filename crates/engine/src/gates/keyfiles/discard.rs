@@ -911,13 +911,18 @@ fn from_commit(objects: &mut Objects, rev: &str, parts: &[&str]) -> Result<Optio
     objects.blob(&commit, parts)
 }
 
-/// What applying the stash `which` leaves in the file at `parts`, which holds `now`.
+/// What applying the stash `which` leaves in the file at `parts`, which holds `now`. Where there
+/// is no such stash git refuses, and the file stays ([`Objects::no_stash`]); a stash whose
+/// untracked files (`-u`, `-a`) hold one at `parts` puts back a copy this check does not follow.
 fn from_stash(
     objects: &mut Objects,
     which: Option<&str>,
     parts: &[&str],
     now: &str,
 ) -> Result<Restored, ()> {
+    if objects.no_stash(which)? {
+        return Ok(Restored::Stays);
+    }
     let id = match which {
         None => objects.stash_entry(0)?,
         Some(n) if n.bytes().all(|b| b.is_ascii_digit()) => {
@@ -926,6 +931,12 @@ fn from_stash(
         Some(rev) => objects.resolve(rev)?,
     };
     let stash = objects.commit(&id)?;
+    if let Some(untracked) = stash.parents.get(2) {
+        let untracked = objects.commit(untracked)?;
+        if objects.blob(&untracked, parts)?.is_some() {
+            return Ok(Restored::Unknown);
+        }
+    }
     let made_on = objects.commit(stash.parents.first().ok_or(())?)?;
     let (then, put) = (objects.blob(&made_on, parts)?, objects.blob(&stash, parts)?);
     Ok(match (then, put) {
@@ -1192,6 +1203,38 @@ impl Objects {
         }
         let refs = self.packed.as_deref().unwrap_or_default();
         Ok(refs.iter().find(|(n, _)| n == name).map(|(_, id)| *id))
+    }
+
+    /// Whether git finds no stash for `which` (the newest for `None`, `N`, `stash@{N}`), and so
+    /// applies none: no ref it looks the stash up in exists, as git tries them for
+    /// `refs/stash@{N}` and `stash@{N}`. A ref store this module does not read (reftable) is
+    /// never taken for an empty one, nor is any other revision.
+    fn no_stash(&mut self, which: Option<&str>) -> Result<bool, ()> {
+        let reftable = |line: &str| line.starts_with("refstorage=") && line != "refstorage=files";
+        if std::fs::symlink_metadata(self.common.join("reftable")).is_ok()
+            || config_has(&self.common.join("config"), reftable)
+        {
+            return Ok(false);
+        }
+        let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        let entry = |rev: &str| rev.strip_prefix("stash@{")?.strip_suffix('}').map(digits);
+        let looked_up = match which {
+            None => return Ok(self.read_ref("refs/stash")?.is_none()),
+            Some(n) if digits(n) => "refs/stash",
+            Some(rev) if entry(rev) == Some(true) => "stash",
+            Some(_) => return Ok(false),
+        };
+        let rules = ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"];
+        let names = rules
+            .iter()
+            .map(|prefix| format!("{prefix}{looked_up}"))
+            .chain(std::iter::once(format!("refs/remotes/{looked_up}/HEAD")));
+        for name in names {
+            if self.read_ref(&name)?.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Stash `n`: the ref for 0, else the entry `n` back in its reflog.
