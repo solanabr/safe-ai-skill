@@ -10699,16 +10699,34 @@ mod tests {
             own_files_bash("git stash -a", &dir),
             Decision::Defer
         ));
-        // Rules this check does not read whole keep the ask: a backslash escape, an
-        // `excludesFile` of the repository's own.
+        // A `.gitignore` this check does not read whole keeps the ask: a backslash escape, a
+        // POSIX class, a pattern longer than the reader keeps.
         let gitignore = dir.join(".gitignore");
-        std::fs::write(&gitignore, ".safe-ai-skill/\n\\#notes\n").unwrap();
-        assert_eq!(bash("git stash -u"), Some("ask"));
+        let long = format!(".safe-ai-skill/\n!{}\n", "x".repeat(600));
+        let doubts = [
+            ".safe-ai-skill/\n\\#notes\n",
+            ".safe-ai-skill/\n[[:alpha:]]x\n",
+            &long,
+        ];
+        for text in doubts {
+            std::fs::write(&gitignore, text).unwrap();
+            assert_eq!(bash("git stash -u"), Some("ask"), "{text}");
+        }
+        // What a `.gitignore` decides, the sources below it can't change: an `excludesFile` of
+        // the repository's own is not read for it. Where no `.gitignore` rule matches, they
+        // decide, and that one keeps the ask.
         std::fs::write(&gitignore, ".safe-ai-skill/\n").unwrap();
         let config = dir.join(".git/config");
         let kept = std::fs::read_to_string(&config).unwrap();
         let excludes = format!("{kept}[core]\n\texcludesFile = ~/.gitignore_global\n");
         std::fs::write(&config, excludes).unwrap();
+        assert_eq!(bash("git stash -u"), None);
+        std::fs::write(&gitignore, "").unwrap();
+        assert_eq!(bash("git stash -u"), Some("ask"));
+        // An include of the repository's own config is not read through.
+        std::fs::write(&gitignore, ".safe-ai-skill/\n").unwrap();
+        let include = format!("{kept}[include]\n\tpath = extra.gitconfig\n");
+        std::fs::write(&config, include).unwrap();
         assert_eq!(bash("git stash -u"), Some("ask"));
         std::fs::write(&config, &kept).unwrap();
         assert_eq!(bash("git stash -u"), None);
@@ -10717,6 +10735,14 @@ mod tests {
         let nested = file.with_file_name(".gitignore");
         std::fs::write(&nested, "!policy.yaml\n").unwrap();
         assert_eq!(bash("git stash -u"), Some("ask"));
+        // Taken back by a `.gitignore`: the ask stays, even where a lower source ignores its
+        // folder (`info/exclude` here), which git would follow.
+        let exclude = dir.join(".git/info/exclude");
+        let excluded = std::fs::read_to_string(&exclude).unwrap_or_default();
+        std::fs::write(&exclude, format!("{excluded}.safe-ai-skill/\n")).unwrap();
+        std::fs::write(&gitignore, "!.safe-ai-skill/policy.yaml\n").unwrap();
+        assert_eq!(bash("git stash -u"), Some("ask"));
+        std::fs::write(&exclude, excluded).unwrap();
         // The folder itself ignored: git does not look inside, whatever it says.
         std::fs::write(&gitignore, ".safe-ai-skill/\n").unwrap();
         assert_eq!(bash("git stash -u"), None);

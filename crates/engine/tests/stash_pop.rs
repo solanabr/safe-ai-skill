@@ -8,7 +8,7 @@ mod common;
 
 use std::process::Command;
 
-use common::{decision_label, Invocation, TempDir, Tier, TEST_HOOKS};
+use common::{decision_label, sh_path, Invocation, TempDir, Tier, TEST_HOOKS};
 
 /// A project policy that tightens two reads, and one that gives up the second.
 const TIGHT: &str =
@@ -71,6 +71,21 @@ impl Project {
         let file = self.proj.join(".safe-ai-skill/policy.yaml");
         std::fs::create_dir_all(file.parent().expect("a folder")).expect("create .safe-ai-skill");
         std::fs::write(file, text).expect("write policy.yaml");
+    }
+
+    /// A global git config under the throwaway home that, through `head` (`[include]` or
+    /// `[includeIf …]`, `{extra}` standing for the included file and `{proj}` for the project),
+    /// takes in one whose `core.excludesFile` says `excludes`.
+    fn global_include(&self, head: &str, excludes: &str) {
+        let ignore = self.home.join("global-ignore");
+        let extra = self.home.join("extra.gitconfig");
+        std::fs::write(&ignore, excludes).expect("write the excludes file");
+        let named = format!("[core]\n\texcludesFile = {}\n", sh_path(&ignore));
+        std::fs::write(&extra, named).expect("write the included config");
+        let head = head
+            .replace("{extra}", &sh_path(&extra))
+            .replace("{proj}", &sh_path(self.proj.path()));
+        std::fs::write(self.home.join(".gitconfig"), head).expect("write .gitconfig");
     }
 
     /// The stricter decision of the two Bash hooks on `command`: `D`, `A` or `-`.
@@ -205,4 +220,28 @@ fn a_stash_of_untracked_files_takes_a_policy_git_does_not_ignore() {
         ],
     );
     project.expect("---/-", &["git stash push -u -- README.md", "git stash"]);
+}
+
+#[test]
+fn a_global_include_leaves_it_to_the_projects_gitignore() {
+    for head in [
+        "[include]\n\tpath = {extra}\n",
+        "[includeIf \"gitdir:{proj}/\"]\n\tpath = {extra}\n",
+    ] {
+        // Gitignored by the project; the global excludes file would take it back, but it
+        // ranks below the project's `.gitignore`.
+        let project = Project::new(true);
+        project.global_include(head, "!.safe-ai-skill/\n!policy.yaml\n");
+        project.expect("---/-", &["git stash -u", "git stash --include-untracked"]);
+        project.expect("AAA/D", &["git stash -a"]);
+    }
+}
+
+#[test]
+fn a_policy_only_a_global_excludes_file_ignores_keeps_the_ask() {
+    let project = Project::new(false);
+    project.git(&["rm", "-q", "--cached", ".safe-ai-skill/policy.yaml"]);
+    project.git(&["commit", "-q", "-m", "untrack"]);
+    project.global_include("[include]\n\tpath = {extra}\n", ".safe-ai-skill/\n");
+    project.expect("AAA/D", &["git stash -u", "git stash --include-untracked"]);
 }

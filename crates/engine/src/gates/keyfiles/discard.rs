@@ -35,8 +35,8 @@ use std::time::{Instant, UNIX_EPOCH};
 
 use super::clean::Clean;
 use super::{
-    common_dir, find_root, git_dir, is_ignored, load_rules, read_capped, Repo, Rule, Scope,
-    SESSION_CAPS,
+    common_dir, find_root, git_dir, is_ignored, last_match, load_rules, read_capped, Repo, Rule,
+    Scope, SESSION_CAPS,
 };
 use crate::context::shell::{self, SimpleCommand, Step, Word};
 use crate::gates::gitguard;
@@ -605,6 +605,14 @@ fn restore_source(rest: &[Word]) -> Option<Source<'_>> {
 /// The work tree a git command in `dir` works on, `dir` resolved, and the index, when this
 /// module can read them whole.
 fn open(dir: &Path) -> Option<(PathBuf, PathBuf, IndexSnapshot)> {
+    open_with(dir, true)
+}
+
+/// [`open`]. `lower`: the check also reads the ignore sources below the work tree's
+/// `.gitignore` files (`info/exclude`, `core.excludesFile`), so a config that may name ones this
+/// module does not read (an `excludesFile` of the repository's own, an include or an
+/// `excludesFile` of a global or system one) keeps it from reading.
+fn open_with(dir: &Path, lower: bool) -> Option<(PathBuf, PathBuf, IndexSnapshot)> {
     let base = crate::localfs::canonicalize(dir).ok()?;
     if crate::localfs::is_foreign(&base) {
         return None;
@@ -626,10 +634,10 @@ fn open(dir: &Path) -> Option<(PathBuf, PathBuf, IndexSnapshot)> {
         line.starts_with("worktree=")
             || line.starts_with("[include")
             || line == "objectformat=sha256"
-            || line.starts_with("excludesfile=")
+            || (lower && line.starts_with("excludesfile="))
             || (super::FOLDS_CASE && line == "ignorecase=false")
     };
-    if configs.iter().any(|c| config_has(c, unread)) || other_global_ignore() {
+    if configs.iter().any(|c| config_has(c, unread)) || (lower && other_global_ignore()) {
         return None;
     }
     let index = gittracked::index_snapshot(&root, MAX_ENTRIES)?;
@@ -696,15 +704,20 @@ fn is_repository(git: &Path, common: &Path) -> bool {
 }
 
 /// Whether the `.gitignore` at `path` may be read otherwise by git than by the parent's reader: a
-/// symbolic link (which git leaves unread inside the work tree), a backslash escape, or more
-/// than that reader takes in (bytes or lines).
+/// symbolic link (which git leaves unread inside the work tree), a backslash escape, a POSIX
+/// character class (`[[:alpha:]]`, which that reader's sets don't take), or more than that
+/// reader takes in (bytes, lines, or a pattern longer than it keeps).
 fn ignore_in_doubt(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => true,
         Ok(meta) if !meta.is_file() => true,
         Ok(_) => read_capped(path, super::MAX_IGNORE_FILE).is_none_or(|bytes| {
-            bytes.contains(&b'\\') || bytes.split(|b| *b == b'\n').count() > super::MAX_RULES
+            let lines = || bytes.split(|b| *b == b'\n');
+            bytes.contains(&b'\\')
+                || bytes.windows(2).any(|w| w == b"[:")
+                || lines().count() > super::MAX_RULES
+                || lines().any(|line| line.len() > super::MAX_PATTERN)
         }),
     }
 }
@@ -1517,10 +1530,14 @@ fn cleans_nothing(clean: &Clean, dir: &Path, deadline: Instant) -> bool {
 }
 
 /// Whether git surely ignores the untracked file `rel` (repository-relative) of the work tree
-/// that `dir` is in, as [`cleans_nothing`] reads the ignore rules: an ignored folder on its way,
-/// or the last rule that matches it along the `.gitignore` files. False where it doesn't, or
-/// where those rules can't be read whole.
+/// that `dir` is in: as the work tree's `.gitignore` files say ([`gitignore_decides`]), and where
+/// none of them matches, as [`cleans_nothing`] reads the ignore rules (an ignored folder on its
+/// way, or the last rule that matches it). False where it doesn't, or where those rules can't
+/// be read whole.
 fn surely_ignored(dir: &Path, rel: &str) -> bool {
+    if let Some(ignored) = gitignore_decides(dir, rel) {
+        return ignored;
+    }
     let Some((root, _, index)) = open(dir) else {
         return false;
     };
@@ -1545,6 +1562,45 @@ fn surely_ignored(dir: &Path, rel: &str) -> bool {
     let rules = Repo::open(&root).base_rules;
     // The clean keeps what is tracked or ignored, and `rel` is not tracked.
     !walk.tracked.contains(rel.as_bytes()) && walk.scope(&rules, rel)
+}
+
+/// What the work tree's own `.gitignore` files say of the untracked file `rel`
+/// (repository-relative) of the work tree that `dir` is in. Their patterns rank above
+/// `info/exclude` and `core.excludesFile` (gitignore(5)), so where one matches `rel` or a folder
+/// on its way, those can't change it, wherever a config names them (an include of a global one,
+/// an `excludesFile` of the repository's own): `Some(true)` for ignored. `Some(false)` where one
+/// takes `rel` back (`!policy.yaml`), which a folder a lower source ignores still overrides, and
+/// where they can't be read whole; `None` where none matches, and the lower sources decide.
+fn gitignore_decides(dir: &Path, rel: &str) -> Option<bool> {
+    let Some((root, _, _)) = open_with(dir, false) else {
+        return Some(false);
+    };
+    let mut rules = Vec::new();
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut at = String::new();
+    for (i, part) in parts.iter().enumerate() {
+        let folder = match at.is_empty() {
+            true => root.clone(),
+            false => root.join(&at),
+        };
+        let gitignore = folder.join(".gitignore");
+        let nested = !at.is_empty() && std::fs::symlink_metadata(folder.join(".git")).is_ok();
+        if nested || ignore_in_doubt(&gitignore) {
+            return Some(false);
+        }
+        load_rules(&gitignore, &at, &mut rules);
+        at = match at.is_empty() {
+            true => part.to_string(),
+            false => format!("{at}/{part}"),
+        };
+        let last = i + 1 == parts.len();
+        match last_match(&rules, &at, !last) {
+            Some(true) => return Some(true),
+            Some(false) if last => return Some(false),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A bounded walk for a file `git clean` removes.
