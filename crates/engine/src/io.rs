@@ -338,21 +338,36 @@ pub fn emit_pretooluse_told(d: &Decision, told: Option<String>) -> std::io::Resu
     write_opinion(render_pretooluse_told(d, crate::adapt::current(), told))
 }
 
-/// Build a PreToolUse input rewrite with no permission decision (no I/O):
-/// `{"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":…}}`. Claude Code
-/// applies `updatedInput` without an `allow`, so the normal permission flow still decides.
-pub fn render_updated_input(updated: Value) -> Value {
-    json!({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "updatedInput": updated,
-        }
-    })
+/// Build a PreToolUse input rewrite (no I/O):
+/// `{"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":…}}`, with
+/// `"permissionDecision":"allow"` under Claude Code when `unasked`: a call Claude Code runs
+/// without asking anyone. Claude Code applies `updatedInput` without a decision too, and the
+/// normal permission flow then decides, but in auto mode it can deny a call whose input a hook
+/// changed after the review ("With no `permissionDecision`, auto mode can deny the changed
+/// call", hooks reference). Every other client gets the rewrite alone.
+pub fn render_updated_input(updated: Value, unasked: bool) -> Value {
+    render_updated_input_for(updated, unasked, crate::adapt::current())
+}
+
+/// [`render_updated_input`] under `client`'s output contract.
+pub fn render_updated_input_for(
+    updated: Value,
+    unasked: bool,
+    client: crate::adapt::Client,
+) -> Value {
+    let mut inner = json!({
+        "hookEventName": "PreToolUse",
+        "updatedInput": updated,
+    });
+    if unasked && client == crate::adapt::Client::ClaudeCode {
+        inner["permissionDecision"] = Value::String(Decision::Allow.label().to_string());
+    }
+    json!({ "hookSpecificOutput": inner })
 }
 
 /// Emit a PreToolUse input rewrite (see [`render_updated_input`]) and flush.
-pub fn emit_updated_input(updated: Value) -> std::io::Result<()> {
-    write_json(&render_updated_input(updated))
+pub fn emit_updated_input(updated: Value, unasked: bool) -> std::io::Result<()> {
+    write_json(&render_updated_input(updated, unasked))
 }
 
 /// Build the PostToolUse redaction JSON value (no I/O).
@@ -625,11 +640,35 @@ mod tests {
 
     #[test]
     fn render_updated_input_has_no_decision() {
-        let v = render_updated_input(json!({ "pattern": "x", "glob": "!{a}" }));
-        let inner = &v["hookSpecificOutput"];
-        assert_eq!(inner["hookEventName"], "PreToolUse");
-        assert_eq!(inner["updatedInput"]["glob"], "!{a}");
-        assert!(inner.get("permissionDecision").is_none());
+        use crate::adapt::Client;
+        let input = || json!({ "pattern": "x", "glob": "!{a}" });
+        for client in [Client::ClaudeCode, Client::Codex, Client::OpenCode] {
+            let v = render_updated_input_for(input(), false, client);
+            let inner = &v["hookSpecificOutput"];
+            assert_eq!(inner["hookEventName"], "PreToolUse");
+            assert_eq!(inner["updatedInput"]["glob"], "!{a}");
+            assert!(inner.get("permissionDecision").is_none(), "{client:?}");
+        }
+    }
+
+    #[test]
+    fn a_rewrite_claude_code_runs_unasked_carries_allow_there_only() {
+        use crate::adapt::Client;
+        let input = || json!({ "pattern": "x", "glob": "!{a}" });
+        let v = render_updated_input_for(input(), true, Client::ClaudeCode);
+        assert_eq!(
+            v,
+            json!({ "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow",
+                "updatedInput": { "pattern": "x", "glob": "!{a}" },
+            }})
+        );
+        // opencode copies the args and has no `allow`; Codex has no Grep.
+        for client in [Client::Codex, Client::OpenCode] {
+            let v = render_updated_input_for(input(), true, client);
+            assert!(v["hookSpecificOutput"].get("permissionDecision").is_none());
+        }
     }
 
     #[test]

@@ -16,11 +16,13 @@
 //! 6. otherwise no opinion.
 //!
 //! Grep is judged on `path` and `glob`, never on its regex `pattern`. A directory Grep gets an
-//! `updatedInput` that appends env/key exclusions to `glob` (no permission decision: Claude
-//! Code 2.1.304 applies it without `allow`, as observed). Glob is never gated.
-//! MCP tools get the path check on every single-line string argument.
+//! `updatedInput` that appends env/key exclusions to `glob`, with `allow` where Claude Code runs
+//! the search without asking anyone ([`rewrite_runs_unasked`]) and with no permission decision
+//! elsewhere. Glob is never gated. MCP tools get the path check on every single-line string
+//! argument.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use glob::{MatchOptions, Pattern};
 use serde_json::Value;
@@ -680,6 +682,44 @@ fn decide_grep(input: Option<&Value>, cwd: &Path, policy: &Policy) -> ReadVerdic
     ReadVerdict::Rewrite(Value::Object(updated))
 }
 
+/// Whether Claude Code runs the directory Grep `input` (from `cwd`) without asking anyone, so
+/// that its rewrite may carry `allow`: the root, as given (made absolute, `..` folded) and as
+/// resolved, lies in the directory the session started in ([`crate::policy::tier::session_dir`]),
+/// which is neither a home nor above one, and the root is on no network share. Claude Code's
+/// file tools need no approval in their working directory in any permission mode and still
+/// prompt for paths outside it, so an `allow` there would skip the user's own flow. A Grep
+/// anywhere else keeps a rewrite with no decision. Deny and ask rules apply over an `allow`.
+pub fn rewrite_runs_unasked(input: Option<&Value>, cwd: &Path) -> bool {
+    let path = input
+        .and_then(|i| i.get("path"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let homes = secretpath::homes_resolved();
+    let target = match path.trim().is_empty() {
+        true => cwd.to_path_buf(),
+        false => absolute(path, cwd, &homes),
+    };
+    let session = crate::policy::tier::session_dir(cwd);
+    if crate::localfs::is_foreign(&target) || crate::localfs::is_foreign(&session) {
+        return false;
+    }
+    let (Ok(real), Ok(project)) = (
+        crate::localfs::canonicalize(&target),
+        crate::localfs::canonicalize(&session),
+    ) else {
+        return false;
+    };
+    let broad = project.parent().is_none()
+        || homes
+            .iter()
+            .filter_map(|h| crate::localfs::canonicalize(h).ok())
+            .any(|home| home.starts_with(&project));
+    let given = crate::adapt::lexical(&target);
+    !broad
+        && real.starts_with(&project)
+        && (given.starts_with(crate::adapt::lexical(&session)) || given.starts_with(&project))
+}
+
 /// The ` !{…}` negated brace group appended to a Grep's glob over `dir`
 /// ([`credpaths::grep_exclusions`]).
 pub fn grep_exclusion(dir: &Path) -> String {
@@ -696,9 +736,13 @@ fn grep_exclusion_as(dir: &Path, given: &Path) -> String {
 }
 
 /// [`grep_exclusion_as`] with the `**/.env.*` rule narrowed so the templates the policy keeps
-/// readable stay searchable ([`searchable_templates`], [`credpaths::env_dot_exclusions`]).
+/// readable stay searchable ([`searchable_templates`], [`credpaths::env_dot_exclusions`]), and
+/// `.env.schema` too when every one the search can reach passes its guard ([`schemas_searchable`]).
 fn grep_exclusion_searching_templates(dir: &Path, given: &Path, policy: &Policy) -> String {
-    let templates = searchable_templates(policy);
+    let mut templates = searchable_templates(policy);
+    if schemas_searchable(dir, policy) {
+        templates.push(SCHEMA);
+    }
     let alts: Vec<String> = credpaths::grep_exclusions_as(dir, given)
         .into_iter()
         .flat_map(|g| {
@@ -714,19 +758,66 @@ fn grep_exclusion_searching_templates(dir: &Path, given: &Path, policy: &Policy)
 }
 
 /// The env templates (`.env.example|.sample|.template|.dist`) a directory Grep may search: those
-/// the policy's `allow_read_globs` keep readable wherever they sit, matched as written (the
-/// allow-list is case-sensitive). A `.env.schema` is not one: it can hold values, and its content
-/// guard ([`guard_env_schema`]) runs on a Read, not inside a directory search.
+/// the policy's `allow_read_globs` keep readable wherever they sit ([`kept_readable`]). A
+/// `.env.schema` can hold values, so it is searched only after its guard ([`schemas_searchable`]).
 fn searchable_templates(policy: &Policy) -> Vec<&'static str> {
     secretpath::TEMPLATES
         .iter()
         .copied()
-        .filter(|name| {
-            [format!("/p/{name}"), format!("/p/a/b/{name}")]
-                .iter()
-                .all(|probe| allowed(probe, policy))
-        })
+        .filter(|name| kept_readable(name, policy))
         .collect()
+}
+
+/// Whether the policy's `allow_read_globs` keep the file `name` readable wherever it sits,
+/// matched as written (the allow-list is case-sensitive).
+fn kept_readable(name: &str, policy: &Policy) -> bool {
+    [format!("/p/{name}"), format!("/p/a/b/{name}")]
+        .iter()
+        .all(|probe| allowed(probe, policy))
+}
+
+/// varlock's schema, as written: the one spelling a directory Grep may search.
+const SCHEMA: &str = ".env.schema";
+
+/// Most entries under a directory Grep's root that [`schemas_searchable`] looks at.
+const MAX_SCHEMA_SURVEY_ENTRIES: usize = 20_000;
+
+/// Longest [`schemas_searchable`] looks.
+const MAX_SCHEMA_SURVEY_TIME: Duration = Duration::from_millis(50);
+
+/// Whether a directory Grep over `root` (resolved) may search `.env.schema`, as a Read may read
+/// one: the policy keeps it readable ([`kept_readable`]) and every `.env.schema` under `root`
+/// passes its content guard ([`guard_env_schema`]), followed to the file it names. Links are not
+/// followed and ignore files are not read, so an ignored schema counts. A walk that cannot see
+/// everything (a link to a directory, an unreadable entry, a network share, past
+/// [`MAX_SCHEMA_SURVEY_ENTRIES`] or [`MAX_SCHEMA_SURVEY_TIME`]) keeps every schema out.
+fn schemas_searchable(root: &Path, policy: &Policy) -> bool {
+    if !kept_readable(SCHEMA, policy) || crate::localfs::is_foreign(root) {
+        return false;
+    }
+    let started = Instant::now();
+    let walk = walkdir::WalkDir::new(root).follow_links(false);
+    for (seen, entry) in walk.into_iter().enumerate() {
+        let late = seen % 64 == 0 && started.elapsed() > MAX_SCHEMA_SURVEY_TIME;
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if seen >= MAX_SCHEMA_SURVEY_ENTRIES || late {
+            return false;
+        }
+        let path = entry.path();
+        if entry.path_is_symlink() && crate::localfs::metadata(path).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+        if entry.file_name() != SCHEMA {
+            continue;
+        }
+        let guarded = crate::localfs::canonicalize(path).map(|real| guard_env_schema(&real));
+        if !matches!(guarded, Ok(Decision::Defer)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// [`grep_exclusion`] without the project env globs (`**/.env`, `**/.env.*`), for an env Grep
@@ -1495,6 +1586,52 @@ mod tests {
         let mut none = policy();
         none.secrets.allow_read_globs.clear();
         assert!(rewrite(&none).contains(",**/.[eE][nN][vV].*,"));
+    }
+
+    #[test]
+    fn a_directory_grep_searches_schemas_only_when_each_passes_its_guard() {
+        let p = Project::new("schema");
+        let glob = |policy: &Policy| -> String {
+            let input = serde_json::json!({"pattern": "KEY", "path": p.0.to_string_lossy()});
+            match decide_tool("Grep", Some(&input), &p.0, policy) {
+                ReadVerdict::Rewrite(v) => v["glob"].as_str().unwrap_or_default().to_string(),
+                other => panic!("{other:?}"),
+            }
+        };
+        // `.env.s` then neither `a` (sample) nor `c` (schema); `.env.schema` and nothing after.
+        let searched = |g: &str| {
+            g.contains("**/.[e][n][v].[s][!ac]*")
+                && g.contains("**/.[e][n][v].[s][c][h][e][m][a]?*")
+                && !g.contains("**/.[e][n][v].[s][c][h][e][m][a],")
+        };
+        let left_out = |g: &str| g.contains("**/.[e][n][v].[s][!a]*") && !g.contains("[s][c]");
+        std::fs::write(p.0.join(".env.schema"), "# @required\nHELIUS_KEY=\n").unwrap();
+        std::fs::create_dir_all(p.0.join("a/b")).unwrap();
+        std::fs::write(p.0.join("a/b/.env.schema"), "K=placeholder\n").unwrap();
+        let g = glob(&policy());
+        assert!(searched(&g), "{g}");
+        // One schema anywhere below with a value keeps them all out, as its Read is denied.
+        let value = "# @sensitive\nK=abcdefghijklmnopqrstuvwxyz0123456789\n";
+        std::fs::write(p.0.join("a/b/.env.schema"), value).unwrap();
+        let g = glob(&policy());
+        assert!(left_out(&g), "{g}");
+        std::fs::write(p.0.join("a/b/.env.schema"), "K=\n").unwrap();
+        assert!(searched(&glob(&policy())));
+        // So does a policy that no longer keeps `.env.schema` readable.
+        let mut narrowed = policy();
+        narrowed
+            .secrets
+            .allow_read_globs
+            .retain(|g| g != "**/.env.schema");
+        let g = glob(&narrowed);
+        assert!(left_out(&g), "{g}");
+        // And a walk that cannot see all: a link to a folder.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(p.0.join("a"), p.0.join("a-link")).unwrap();
+            let g = glob(&policy());
+            assert!(left_out(&g), "{g}");
+        }
     }
 
     #[test]

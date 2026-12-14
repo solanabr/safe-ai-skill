@@ -75,7 +75,8 @@ fn entries_for(tool: &str) -> Vec<String> {
 }
 
 /// The exact outcome of one entry: `""`, `allow`, `ask`, `deny`, or `update` (an
-/// `updatedInput` with no decision). Panics on any other stdout, a non-zero exit or `defer`.
+/// `updatedInput` with no decision, or with `allow`). Panics on any other stdout, a non-zero exit
+/// or `defer`.
 fn outcome(run: &Run, event: &str) -> String {
     assert_eq!(run.code, Some(0), "exit {:?}: {}", run.code, run.stderr);
     assert!(
@@ -103,6 +104,8 @@ fn outcome(run: &Run, event: &str) -> String {
     let hso = &v["hookSpecificOutput"];
     assert_eq!(hso["hookEventName"], event, "{}", run.stdout);
     match hso.get("permissionDecision").and_then(Value::as_str) {
+        // A Grep's exclusion rewrite carries `allow` in the session's project.
+        Some("allow") if hso.get("updatedInput").is_some() => "update".to_string(),
         Some("allow") => "allow".to_string(),
         Some(d @ ("ask" | "deny")) => {
             let reason = hso["permissionDecisionReason"].as_str().unwrap_or("");
