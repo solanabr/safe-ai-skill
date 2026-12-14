@@ -472,30 +472,40 @@ fn named_agent(pattern: &str) -> Option<&'static str> {
 
 /// The [`AGENTS`] entry that `text` (a pattern, lowercased and with its escapes read) names as
 /// a program. Each of its words, split at white space, quotes, `|` and parentheses, is read as a
-/// path: its program is its last part, or the parts from the last plain name on when regular
-/// expression pieces follow it (`claude/.*`), and an agent's name counts anywhere there
-/// (`claude --resume`, `node .*claude`, `~/.local/bin/claude`). A folder before it counts only
-/// as an install name (`@anthropic-ai/claude-code/cli.js`), a name with a version or platform
-/// suffix, an app bundle (`/Applications/Orca.app/Contents/MacOS`), or the native installer's
-/// `claude/versions`; a folder that is only an agent's name (`.claude/worktrees/…`,
-/// `orca/workspaces/…`) does not.
+/// path: its program is its last plain name that is no version number, with the parts after
+/// it (`claude/.*`, `claude/versions/2.1.300`), and an agent's name counts anywhere there
+/// (`claude --resume`, `node .*claude`, `~/.local/bin/claude`). A folder before it does not
+/// count where it is named exactly after an agent (`.claude/worktrees/…`, `orca/app/…`), unless
+/// it is the agent's own: a package in an npm scope (`@openai/codex/…`), a Homebrew cask or
+/// formula (`Caskroom/codex/…`), or the native installer's `claude/versions`. Any other folder
+/// that names one counts: an install name (`@anthropic-ai/claude-code/cli.js`), a name with a
+/// version or platform suffix, an app bundle (`Orca.app/Contents/MacOS`), and a part with
+/// regular expression pieces (`Orca[.]app`).
 fn program_agent(text: &[char]) -> Option<&'static str> {
     let text: String = text.iter().collect();
     let apart = |c: char| c.is_whitespace() || matches!(c, '|' | '(' | ')' | '"' | '\'' | '`');
     text.split(apart).find_map(|word| {
         let parts: Vec<&str> = word.split('/').filter(|p| !p.is_empty()).collect();
-        let program = parts.iter().rposition(|p| plain_name(p)).unwrap_or(0);
+        let program = parts
+            .iter()
+            .rposition(|p| plain_name(p) && !version_number(p))
+            .unwrap_or(0);
         parts.iter().enumerate().find_map(|(at, part)| {
             let chars: Vec<char> = part.chars().collect();
-            words(&chars).iter().find_map(|w| {
-                let agent = agent_word(w)?;
-                let folder_named = at < program
-                    && w == agent
-                    && !agent.contains('-')
-                    && parts.get(at + 1) != Some(&"versions")
-                    && *part != format!("{agent}.app");
-                (!folder_named).then_some(agent)
-            })
+            let words = words(&chars);
+            let agent = words.iter().find_map(|w| agent_word(w))?;
+            let folder = at < program
+                && plain_name(part)
+                && !agent.contains('-')
+                && words.len() == 1
+                && words[0] == agent;
+            let before = at.checked_sub(1).and_then(|i| parts.get(i));
+            let own = parts
+                .get(at + 1)
+                .is_some_and(|next| "versions".starts_with(next))
+                || before
+                    .is_some_and(|b| b.starts_with('@') || matches!(*b, "caskroom" | "cellar"));
+            (!folder || own).then_some(agent)
         })
     })
 }
@@ -505,6 +515,12 @@ fn program_agent(text: &[char]) -> Option<&'static str> {
 fn plain_name(part: &str) -> bool {
     part.chars().any(|c| c.is_ascii_alphanumeric())
         && !part.contains(['*', '+', '?', '{', '}', '[', ']', '\\'])
+}
+
+/// Whether a part of a path is a version number (`2`, `2.1.300`).
+fn version_number(part: &str) -> bool {
+    part.split('.')
+        .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The words of `text`: runs of letters, digits, `-` and `_`, and a `.` between two digits,
@@ -797,6 +813,25 @@ mod tests {
             "pkill -f '(claude|codex)/'",
             "pkill -f '/Users/me/.local/bin/claude$'",
             "kill $(pgrep -f /Users/me/.local/share/claude/versions/2.1.300)",
+            // The agent's own folders, also as a regular expression reaches them.
+            "pkill -f '@openai/codex/node_modules'",
+            "pkill -f '@openai/codex/.*/bin/'",
+            "kill $(pgrep -f @openai/codex/node_modules)",
+            "pkill -f 'Caskroom/codex/.*/bin'",
+            "pkill -f /opt/homebrew/Cellar/opencode/1.0/libexec",
+            "pkill -f 'claude/versions?/2'",
+            "pkill -f 'share/claude/.*/2.1'",
+            "pkill -f 'claude/[^/]+/2'",
+            "pkill -f .local/share/claude/version",
+            "pkill -f 'Orca[.]app/Contents/MacOS'",
+            "pkill -f 'Orca.?app/Contents/MacOS'",
+            "pkill -f 'Orca.Helper.*/Contents/MacOS'",
+            "pkill -f Orca.Agents.app/Contents/MacOS",
+            "killall -r 'Orca.Helper.*/Contents'",
+            "pkill -f 'OpenCode[.]app/Contents/MacOS'",
+            "pkill -f 'Claude.Helper.*/Contents/MacOS'",
+            "pkill -f Caskroom/claude.code/2.1",
+            "pkill -f anthropic.claude.code-2.1.278-darwin-arm64/resources",
         ] {
             assert_eq!(v(cmd), "D", "{cmd}");
         }
