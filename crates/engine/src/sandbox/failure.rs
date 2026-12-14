@@ -218,6 +218,56 @@ fn new_branch(command: &str) -> Option<String> {
     })
 }
 
+/// What git prints, in lowercase, where the sandbox kept a clone from writing: the folder of the clone, outside those
+/// the sandbox opens, and on a Mac a sample hook for the new repository's `.git/hooks`, which Claude Code protects in
+/// any folder.
+const NO_WORK_TREE: &str = "could not create work tree dir '";
+const NO_COPY: &str = "cannot copy '";
+
+/// Where git puts the sample hooks of a new repository, under its folder.
+const HOOKS: &str = "/.git/hooks/";
+
+/// What Claude is told about a `git clone` that the sandbox kept from writing its folder, `{dir}`.
+const CLONE: &str =
+    "Sandbox blocked `git clone` from writing `{dir}`; not a file permission problem, it works \
+                     outside the sandbox.";
+
+/// The folder of a clone that git says the sandbox kept it from writing (`original`, and in lowercase `text`): the one
+/// it could not make, or the one whose `.git/hooks` it could not fill. A folder under the session's, `cwd`, from there.
+fn unwritten_clone(original: &str, text: &str, cwd: &Path) -> Option<String> {
+    let dir = original
+        .lines()
+        .zip(text.lines())
+        .find_map(|(line, lower)| {
+            if !UNWRITTEN.iter().any(|sign| lower.contains(sign)) {
+                return None;
+            }
+            let quoted = |at: usize| {
+                let rest = &line[at..];
+                rest.find('\'').map(|end| &rest[..end])
+            };
+            if let Some(at) = lower.find(NO_WORK_TREE) {
+                return quoted(at + NO_WORK_TREE.len());
+            }
+            // `cannot copy '<sample>' to '<folder>/.git/hooks/<sample>'`
+            let at = lower.find(NO_COPY)?;
+            let to = at + lower[at..].find("' to '")? + "' to '".len();
+            let path = quoted(to)?;
+            path.find(HOOKS).map(|end| &path[..end])
+        });
+    let dir = dir.filter(|dir| !dir.is_empty())?;
+    let under = Path::new(dir).strip_prefix(cwd).ok();
+    let under = under.filter(|rest| cwd.parent().is_some() && !rest.as_os_str().is_empty());
+    Some(under.map_or_else(|| dir.to_string(), |rest| rest.display().to_string()))
+}
+
+/// Whether `command` runs `git clone`.
+fn clones(command: &str) -> bool {
+    let parsed = shell::parse(command);
+    let mut gits = parsed.commands.iter().filter_map(line::git_words);
+    gits.any(|words| words.first() == Some(&"clone"))
+}
+
 /// Whether the command that a list names `name` is git.
 fn is_git(name: &str) -> bool {
     name == "git" || name.starts_with("git ")
@@ -279,9 +329,12 @@ pub fn sentence(command: &str, output: &Output, place: &Place) -> Option<String>
         git: false,
         closed: &place.settings.denied_hosts,
     };
+    // git's own words for the folder of a clone, on any line: no login.
+    let clone = unwritten_clone(output.text, &text, &place.cwd).filter(|_| clones(command));
     let mut shown = shown.into_iter().filter(|(name, kind)| {
         let git = is_git(name);
-        kind.shown(&text, &Reading { git, ..reading })
+        let cloned = *kind == Kind::Login && git && clone.is_some();
+        cloned || kind.shown(&text, &Reading { git, ..reading })
     });
     let Some((first, kind)) = shown.next() else {
         return by_the_output(command, output, &text, place)
@@ -298,6 +351,9 @@ pub fn sentence(command: &str, output: &Output, place: &Place) -> Option<String>
         _ => Vec::new(),
     };
     let mut told = said(kind, &names, &files);
+    if let Some(dir) = clone.filter(|_| kind == Kind::Login) {
+        told = CLONE.replace("{dir}", &dir);
+    }
     // A second try with the same `-b` fails outside too.
     let worktree = kind == Kind::Settings && names.iter().any(|n| n == "`git worktree add`");
     if let Some(branch) = new_branch(command).filter(|_| worktree && no_worktree(&text)) {
@@ -1724,6 +1780,166 @@ mod tests {
             ),
         ] {
             assert_eq!(sentence(line, &output, &place), None, "{line}");
+        }
+    }
+
+    /// What the model is told about a `git clone` that the sandbox kept from writing `dir`.
+    fn clone_kept(dir: &str) -> String {
+        format!(
+            "Sandbox blocked `git clone` from writing `{dir}`; not a file permission problem, it works outside the \
+             sandbox."
+        )
+    }
+
+    /// What git printed where it could not make the folder of a clone.
+    fn no_work_tree(dir: &str) -> String {
+        format!("fatal: could not create work tree dir '{dir}': Operation not permitted")
+    }
+
+    /// What git printed on a Mac where it could not copy a sample hook into the new repository's `.git/hooks`.
+    fn no_hooks(dir: &str) -> String {
+        format!(
+            "fatal: cannot copy '/Library/Developer/CommandLineTools/usr/share/git-core/templates/hooks/\
+             commit-msg.sample' to '{dir}/.git/hooks/commit-msg.sample': Operation not permitted"
+        )
+    }
+
+    /// What the probe of 1.3.12 printed inside: a clone into a folder outside the project, alone or not, and one into
+    /// the project, which can't fill its `.git/hooks`. Any line, as git's own words name the folder.
+    #[test]
+    fn a_clone_the_sandbox_kept_from_writing_is_explained() {
+        let kit = Place {
+            cwd: "/p".into(),
+            ..place(&["git clone *"])
+        };
+        let tests = "git clone https://github.com/a/b.git vendor/b 2>&1 | tail -2";
+        for (line, output, dir) in [
+            (
+                "git clone -q . ../clone",
+                failed(&no_work_tree("../clone")),
+                "../clone",
+            ),
+            (
+                "git clone -q . ~/tools",
+                failed(&no_work_tree("/home/u/tools")),
+                "/home/u/tools",
+            ),
+            (
+                "git clone -q . ../c2 && cd ../c2",
+                failed(&no_work_tree("../c2")),
+                "../c2",
+            ),
+            (
+                "git clone -q . ../c3 && npm --version",
+                failed(&no_work_tree("../c3")),
+                "../c3",
+            ),
+            (
+                "git clone -q . vendor/lib && cd vendor/lib && ls",
+                failed(&no_hooks("/p/vendor/lib")),
+                "vendor/lib",
+            ),
+            (tests, worked(&no_hooks("/p/vendor/b")), "vendor/b"),
+            (
+                "cd /w && git -C /w clone -q /p x && make",
+                failed(&no_hooks("/w/x")),
+                "/w/x",
+            ),
+            // Linux and WSL2.
+            (
+                "git clone -q https://github.com/a/b.git ../b && cd ../b",
+                failed("fatal: could not create work tree dir '../b': Read-only file system"),
+                "../b",
+            ),
+        ] {
+            assert_eq!(
+                sentence(line, &output, &kit),
+                Some(clone_kept(dir)),
+                "{line}"
+            );
+        }
+        // Under an entry for all of git, and on Linux where only the settings name it.
+        let all = Place {
+            cwd: "/p".into(),
+            ..place(&["git *"])
+        };
+        let refused = no_work_tree("../d");
+        let output = failed(&refused);
+        let line = "git clone -q . ../d && npm i";
+        assert_eq!(sentence(line, &output, &all), Some(clone_kept("../d")));
+        let linux = Place {
+            cwd: "/p".into(),
+            ..linux(&["git clone *"])
+        };
+        assert_eq!(sentence(line, &output, &linux), Some(clone_kept("../d")));
+        // Nothing is shortened against `/`.
+        let hooks = no_hooks("/p/vendor/lib");
+        let at_root = sentence(
+            "git clone -q . p/vendor/lib && ls",
+            &failed(&hooks),
+            &place(&["git clone *"]),
+        );
+        assert_eq!(at_root, Some(clone_kept("/p/vendor/lib")));
+    }
+
+    /// A clone that failed at its login or its host, or that the sandbox didn't stop, keeps what it was told before.
+    #[test]
+    fn a_clone_the_sandbox_did_not_keep_from_writing_keeps_its_sentence() {
+        let kit = Place {
+            cwd: "/p".into(),
+            ..place(&["git clone *"])
+        };
+        let login =
+            "Sandbox blocked the login for `git clone`; not a login problem, it works outside the sandbox.";
+        let key = "Cloning into 'b'...\ngit@github.com: Permission denied (publickey).\nfatal: Could not read from \
+                   remote repository.";
+        let proxy = "fatal: unable to access 'https://github.com/a/b.git/': CONNECT tunnel failed, response 403";
+        // A copy into the new repository that is not a hook.
+        let info = "fatal: cannot copy '/t/info/exclude' to '/p/vendor/b/.git/info/exclude': Operation not \
+                    permitted";
+        for (line, output) in [
+            (
+                "git clone --template= git@github.com:a/b.git vendor/b && cd vendor/b",
+                key,
+            ),
+            (
+                "git clone https://github.com/a/b.git vendor/b && cd vendor/b",
+                proxy,
+            ),
+            ("git clone -q . vendor/b && cd vendor/b", info),
+        ] {
+            let said = sentence(line, &failed(output), &kit);
+            assert_eq!(said.as_deref(), Some(login), "{line}");
+        }
+        let init = sentence(
+            "git init -q vendor/x && cd vendor/x",
+            &failed(&no_hooks("/p/vendor/x")),
+            &kit,
+        );
+        assert!(
+            init.as_deref().is_some_and(
+                |s| s.starts_with("Sandbox blocked `git init` from the repository's settings")
+            ),
+            "{init:?}"
+        );
+        for (line, output) in [
+            // Not the sandbox.
+            (
+                "git clone -q . ../x && npm --version",
+                failed("fatal: could not create work tree dir '../x': Permission denied"),
+            ),
+            // Claude Code takes it out.
+            (
+                "git clone -q . vendor/lib",
+                failed(&no_hooks("/p/vendor/lib")),
+            ),
+            // No clone on the line: a script's.
+            (
+                "git fetch && ./scripts/vendor.sh",
+                failed(&no_work_tree("../v")),
+            ),
+        ] {
+            assert_eq!(sentence(line, &output, &kit), None, "{line}");
         }
     }
 
