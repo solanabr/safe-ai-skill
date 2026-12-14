@@ -671,8 +671,12 @@ fn assigned<'a>(before: &'a str, after: &str) -> Option<(&'a str, usize)> {
 
 /// Whether every use of the variable `name` but where it is given its value (at `set`) and in
 /// comments and strings (`texts`) is what a check is asked of ([`is_checked`]). A member of
-/// something else (`x.name`) is no use of it.
+/// something else (`x.name`) is no use of it. A string that is the name is: code may reach the
+/// variable by it (`vars()['wallet']`).
 fn uses_only_checked(code: &str, name: &str, set: usize, texts: &[Range<usize>]) -> bool {
+    if string_literals(code, texts).any(|text| text == name) {
+        return false;
+    }
     let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
     code.match_indices(name).all(|(at, _)| {
         let end = at + name.len();
@@ -688,19 +692,27 @@ fn uses_only_checked(code: &str, name: &str, set: usize, texts: &[Range<usize>])
 }
 
 /// Python builtins that set, get or run code by name: a call of one, not a method (`re.compile`).
+/// So is `vars()` with no argument, which is `locals()`; `vars(args)` is not.
 const PY_BUILTINS: &[&str] = &[
     "setattr", "getattr", "delattr", "globals", "locals", "exec", "eval", "compile",
 ];
 
-/// Python modules that reach into other modules, and the parts of `os.path`.
+/// Python modules that reach into other modules, frames or memory, and the parts of `os.path`.
 const PY_MODULES: &[&str] = &[
     "importlib",
     "builtins",
+    "inspect",
+    "gc",
+    "ctypes",
     "posix",
     "posixpath",
     "ntpath",
     "genericpath",
 ];
+
+/// What reads a frame's variables, or an object's fields, by name, in code or in a string:
+/// `sys._getframe().f_locals['p']`, `operator.attrgetter(name)`.
+const PY_BY_NAME: &[&str] = &["f_locals", "f_globals", "attrgetter", "methodcaller"];
 
 /// JavaScript that sets, wraps or runs code by name.
 const JS_REFLECTION: &[&str] = &[
@@ -716,10 +728,11 @@ const JS_REFLECTION: &[&str] = &[
     "binding",
 ];
 
-/// The dunder names a script uses that change no code: `if __name__ == "__main__":`.
+/// The dunder names a script uses that change no code: `if __name__ == "__main__":`, whose
+/// `"__main__"` is a string. `__main__` in code is not one: `import __main__` reaches the script's
+/// own variables.
 const DUNDERS: &[&str] = &[
     "__name__",
-    "__main__",
     "__file__",
     "__init__",
     "__doc__",
@@ -743,6 +756,23 @@ fn code_words<'a>(
         let end = at + name.len();
         let whole = !code[..at].ends_with(part) && !code[end..].starts_with(part);
         (whole && !secrets::in_spans(texts, at)).then_some((at, end))
+    })
+}
+
+/// The texts of the string literals among `texts` ([`calls::texts`]): the spans between two equal
+/// quotes.
+fn string_literals<'a>(
+    code: &'a str,
+    texts: &'a [Range<usize>],
+) -> impl Iterator<Item = &'a str> + 'a {
+    texts.iter().filter_map(move |span| {
+        let quote = code[..span.start]
+            .chars()
+            .next_back()
+            .filter(|c| matches!(c, '"' | '\'' | '`'))?;
+        code[span.end..]
+            .starts_with(quote)
+            .then(|| &code[span.clone()])
     })
 }
 
@@ -774,7 +804,8 @@ fn binds_fs(statement: &str) -> bool {
 /// - defines or sets a name a check is called by ([`CHECK_NAMES`]: `function existsSync`,
 ///   `def exists`, `os.path.exists = …`, `{existsSync: …}`, `existsSync(p) {`), or names one in a
 ///   string (`setattr(os.path, "exists", …)`, `mock.patch("os.path.exists", …)`);
-/// - can change code at run time: a Python builtin of [`PY_BUILTINS`], a module of [`PY_MODULES`],
+/// - can change code or read a variable at run time: a Python builtin of [`PY_BUILTINS`] or
+///   `vars()`, a module of [`PY_MODULES`], a name of [`PY_BY_NAME`] in code or a string,
 ///   `sys.modules` or `import *`, JavaScript of [`JS_REFLECTION`], a dunder other than [`DUNDERS`];
 /// - holds what a check is called on other than to call it ([`module_held`]).
 fn redefines_a_check(code: &str, texts: &[Range<usize>], kind: Kind) -> bool {
@@ -803,22 +834,14 @@ fn redefines_a_check(code: &str, texts: &[Range<usize>], kind: Kind) -> bool {
     {
         return true;
     }
-    let mut strings = texts.iter().filter_map(|span| {
-        let quote = code[..span.start]
-            .chars()
-            .next_back()
-            .filter(|c| matches!(c, '"' | '\'' | '`'))?;
-        code[span.end..]
-            .starts_with(quote)
-            .then(|| &code[span.clone()])
-    });
     let named = |text: &str| {
-        CHECK_NAMES.iter().any(|name| {
+        let check = CHECK_NAMES.iter().any(|name| {
             text.strip_suffix(name)
                 .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-        })
+        });
+        check || PY_BY_NAME.contains(&text)
     };
-    if strings.any(named) {
+    if string_literals(code, texts).any(named) {
         return true;
     }
     // A dunder in code, as `os.path.exists.__code__`, `fs.__proto__`.
@@ -832,8 +855,15 @@ fn redefines_a_check(code: &str, texts: &[Range<usize>], kind: Kind) -> bool {
     let run_time = match kind {
         Kind::Python => {
             let call = |name| words(name).any(|(at, _)| !code[..at].ends_with('.'));
+            let own_vars = words("vars").any(|(at, end)| {
+                let arguments = code[end..].trim_start().strip_prefix('(');
+                !code[..at].ends_with('.')
+                    && arguments.is_some_and(|rest| rest.trim_start().starts_with(')'))
+            });
             PY_BUILTINS.iter().any(|name| call(name))
+                || own_vars
                 || PY_MODULES.iter().any(|name| words(name).next().is_some())
+                || PY_BY_NAME.iter().any(|name| words(name).next().is_some())
                 || code.contains("sys.modules")
                 || code.contains("import *")
         }
@@ -2448,6 +2478,41 @@ mod tests {
         ] {
             assert!(wallet_checked(code, kind), "{code}");
         }
+    }
+
+    #[test]
+    fn a_variable_reached_by_name_counts_as_a_read() {
+        let head = "import os, sys\np = os.path.expanduser('~/.config/solana/id.json')\n\
+                    if os.path.isfile(p): pass\nn = chr(112)\n";
+        for read in [
+            // The lead's case.
+            "k = open(vars()['p']).read()",
+            // Only `vars()`.
+            "k = open(vars()[n]).read()",
+            "k = open(vars( )[n]).read()",
+            // Only a frame's variables, or `operator`'s getter.
+            "k = open(sys._getframe(0).f_locals[n]).read()",
+            "k = open(sys._getframe(0).f_globals[n]).read()",
+            "k = open(getattr(sys._getframe(0), 'f_locals')[n]).read()",
+            "from operator import attrgetter\nk = attrgetter(m)(sys._getframe(0))[n]",
+            // Only a module that reaches frames, objects or memory.
+            "import inspect\nk = inspect.getargvalues(inspect.currentframe()).locals[n]",
+            "import gc",
+            "import ctypes",
+            // Only `__main__` in code.
+            "import __main__\nk = open(vars(__main__)[n]).read()",
+            // Only the variable's name in a string.
+            "names = ['p']",
+        ] {
+            let code = format!("{head}{read}\n");
+            assert!(!wallet_checked(&code, Kind::Python), "{code}");
+        }
+        // `vars` of an object, as argparse scripts use it, and `"__main__"` as a string stay checks.
+        let argparse = "import argparse, os\nparser = argparse.ArgumentParser()\n\
+                        args = vars(parser.parse_args())\nopts = vars(args)\n\
+                        wallet = os.path.expanduser('~/.config/solana/id.json')\n\
+                        if __name__ == '__main__' and not os.path.isfile(wallet): raise SystemExit(1)\n";
+        assert!(wallet_checked(argparse, Kind::Python), "{argparse}");
     }
 
     #[test]
