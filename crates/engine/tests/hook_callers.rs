@@ -146,9 +146,19 @@ fn searching_for_a_code_hook_has_no_opinion() {
             .tier(Tier::High)
             .stdin(payload.to_string())
             .run();
-        // A Grep may come back with the env files left out, never with a decision.
+        // A Grep may come back with the env files left out (with `allow`, in the session's
+        // project), never asked about or denied.
+        let decision = match run.stdout.trim() {
+            "" => String::new(),
+            out => serde_json::from_str::<serde_json::Value>(out).unwrap()["hookSpecificOutput"]
+                ["permissionDecision"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        };
+        let rewrite = run.stdout.contains("updatedInput");
         assert!(
-            !run.stdout.contains("permissionDecision"),
+            decision.is_empty() || (rewrite && decision == "allow"),
             "{tool}: {}",
             run.stdout
         );

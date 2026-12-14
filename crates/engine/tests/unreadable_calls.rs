@@ -209,7 +209,12 @@ fn claude_codes_real_payloads_are_judged_as_before() {
         ("gate-skill", "Skill", json!({ "skill": "pdf" })),
     ] {
         let run = w.run(&[gate], w.claude(tool, input.clone()));
-        assert_eq!(verdict(&run), "", "{gate} {tool} {input}: {}", run.stdout);
+        // A directory Grep in the project gets the exclusion rewrite, which carries `allow`.
+        let want = match run.stdout.contains("updatedInput") {
+            true => "allow",
+            false => "",
+        };
+        assert_eq!(verdict(&run), want, "{gate} {tool} {input}: {}", run.stdout);
     }
 }
 

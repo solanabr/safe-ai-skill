@@ -1,6 +1,7 @@
 //! A directory Grep searches the env templates the policy keeps readable (`.env.example`,
-//! `.env.sample`, `.env.template`, `.env.dist`, as written) and still leaves out every env file,
-//! `.env.schema` and every other spelling. Judged by running the rewritten glob through ripgrep
+//! `.env.sample`, `.env.template`, `.env.dist`, as written), and `.env.schema` when every one under
+//! the root passes the content guard a Read of it passes, and still leaves out every env file and
+//! every other spelling. Judged by running the rewritten glob through ripgrep
 //! the way Claude Code's Grep tool does (`--hidden --no-follow`, the glob field split on
 //! whitespace, a braced token kept whole), with the search root as ripgrep's cwd (target `.`,
 //! paths printed relative) and as an absolute target.
@@ -161,8 +162,14 @@ fn a_directory_grep_searches_the_templates_and_no_env_file() {
         return;
     };
     let w = World::new("grep-tmpl");
-    let templates = [".env.example", ".env.sample", ".env.template", ".env.dist"];
-    let cases: [(Option<&str>, BTreeSet<String>); 4] = [
+    let templates = [
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+        ".env.dist",
+        ".env.schema",
+    ];
+    let cases: [(Option<&str>, BTreeSet<String>); 5] = [
         (None, {
             let mut all: Vec<&str> = templates.to_vec();
             all.extend(["main.rs", "notes.md"]);
@@ -171,6 +178,7 @@ fn a_directory_grep_searches_the_templates_and_no_env_file() {
         (Some("*.rs"), expect(&["main.rs"])),
         (Some("*.example"), expect(&[".env.example"])),
         (Some("**/*.sample"), expect(&[".env.sample"])),
+        (Some("*.schema"), expect(&[".env.schema"])),
     ];
     for (user_glob, want) in cases {
         let field = w.rewritten(user_glob);
@@ -180,6 +188,42 @@ fn a_directory_grep_searches_the_templates_and_no_env_file() {
                 found, want,
                 "glob {user_glob:?}, relative {relative}: field {field}"
             );
+        }
+    }
+}
+
+#[test]
+fn a_schema_its_guard_denies_keeps_every_schema_out() {
+    let Some(rg) = ripgrep() else {
+        eprintln!("skipped: no ripgrep (set SAFE_AI_SKILL_TEST_RG)");
+        return;
+    };
+    let mut want: Vec<&str> = vec![".env.example", ".env.sample", ".env.template", ".env.dist"];
+    want.extend(["main.rs", "notes.md"]);
+    /// What spoils a tree's deepest folder.
+    type Spoil = fn(&Path);
+    // A schema with a value in it, one named so that is another file, and a link to a folder.
+    let bad: [(&str, Spoil); 3] = [
+        ("value", |deep| {
+            let secret = "# @sensitive\nHELIUS_KEY=abcdefghijklmnopqrstuvwxyz0123456789\n";
+            std::fs::write(deep.join(".env.schema"), secret).unwrap()
+        }),
+        ("link", |deep| {
+            std::fs::remove_file(deep.join(".env.schema")).unwrap();
+            std::os::unix::fs::symlink(deep.join(".env"), deep.join(".env.schema")).unwrap();
+        }),
+        ("folder", |deep| {
+            std::fs::create_dir(deep.join("linked")).unwrap();
+            std::os::unix::fs::symlink(deep.join("linked"), deep.join("dir-link")).unwrap();
+        }),
+    ];
+    for (what, spoil) in bad {
+        let w = World::new(&format!("grep-schema-{what}"));
+        spoil(&w.root.join("sub/deep"));
+        let field = w.rewritten(None);
+        for relative in [true, false] {
+            let found = search(&rg, &field, w.root.path(), relative);
+            assert_eq!(found, expect(&want), "{what}, relative {relative}: {field}");
         }
     }
 }
