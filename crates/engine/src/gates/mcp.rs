@@ -105,7 +105,7 @@ pub fn decide_name(tool_name: &str, tier: Tier) -> Option<Verdict> {
 
 /// Whether the server segment `seg` is `name`, as added or under a plugin prefix
 /// (`plugin_<plugin>_<name>`).
-fn server_is(seg: &str, name: &str) -> bool {
+pub(crate) fn server_is(seg: &str, name: &str) -> bool {
     seg == name
         || (seg.starts_with("plugin_")
             && seg.len() > name.len()

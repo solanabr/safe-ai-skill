@@ -1401,7 +1401,7 @@ fn cmd_gate_mcp() -> ExitCode {
     // Code the server runs gets the Bash checks, under a hard guard (no grant lifts it): it
     // wins when it is stricter, and on an ask/ask tie when the other ask is grantable.
     let code = payload.filter(|_| !mcpexec::only_reads_code(&tool));
-    let (exec, exec_meta) = mcpexec::decide(code, &cwd, &effective, &dir);
+    let (exec, exec_meta) = mcpexec::decide(&tool, code, &cwd, &effective, &dir);
     let exec_wins = decision_rank(&exec) > decision_rank(&decision)
         || (matches!(
             (&exec, &decision),

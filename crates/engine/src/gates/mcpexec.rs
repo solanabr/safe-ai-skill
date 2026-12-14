@@ -12,6 +12,10 @@
 //!   and is a write by the env-write tier rule when the code shows a file write. A
 //!   Solana-family mention anywhere is opaque, as for `python -c` in Bash: ask, deny at High.
 //!
+//! - Playwright's code runner (`browser_run_code_unsafe`) takes JavaScript in a `code` without
+//!   a `language`: it gets the shell decisions as such a `code` does, and where the shell parser
+//!   cannot read it, a reason that says JavaScript runs ([`as_page_code`]).
+//!
 //! Only `ask`/`deny` count: an executor call is never allowed here, and the caller keeps the
 //! verdict under a hard guard so no grant lifts it. The exfil host tripwire is not part of this
 //! (deferred with the Bash one, #19).
@@ -24,7 +28,7 @@ use crate::context::shell;
 use crate::context::Context;
 use crate::datadir::DataDir;
 use crate::gate::{GateMeta, Scope, Verdict};
-use crate::gates::{bash, envread, envwrite, read, secretpath, secrets, shellcmd, tamper};
+use crate::gates::{bash, envread, envwrite, mcp, read, secretpath, secrets, shellcmd, tamper};
 use crate::io::Decision;
 use crate::policy::tier::Tier;
 use crate::policy::Policy;
@@ -55,9 +59,26 @@ pub fn only_reads_code(tool: &str) -> bool {
     tool.ends_with("__program_autofixer")
 }
 
-/// The verdict for the code in an MCP payload, with a hard-guard meta; `Defer` when there is
-/// no code or none of it concerns a gate. Gate state (the spend ledger, pack state) is in `dir`.
+/// Whether `tool` is Playwright's code runner, whose `code` is JavaScript that the Playwright server
+/// process runs with the browser page: `browser_run_code_unsafe` of the `playwright` server, as added or
+/// under a plugin prefix.
+fn runs_page_code(tool: &str) -> bool {
+    let call = tool
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"));
+    call.is_some_and(|(server, name)| {
+        name == "browser_run_code_unsafe" && mcp::server_is(server, "playwright")
+    })
+}
+
+/// What the gate says of JavaScript that Playwright's code runner runs and the gate cannot read.
+const PAGE_CODE: &str = "safe-ai-skill: `browser_run_code_unsafe` runs this JavaScript in the \
+                         Playwright server process, and the gate cannot read the code";
+
+/// The verdict for the code in an MCP payload of `tool`, with a hard-guard meta; `Defer` when there
+/// is no code or none of it concerns a gate. Gate state (the spend ledger, pack state) is in `dir`.
 pub fn decide(
+    tool: &str,
     payload: Option<&Value>,
     cwd: &Path,
     policy: &Policy,
@@ -68,13 +89,14 @@ pub fn decide(
         Some(value) => collect(value, 0, &mut codes),
         None => true,
     };
+    let page = runs_page_code(tool);
     let mut best = (Decision::Defer, GateMeta::new(Scope::Other, true));
     let mut checked = 0usize;
     for code in codes {
         let verdict = match code {
             Code::Shell(command) => {
                 checked += 1;
-                shell_verdict(command, cwd, policy, dir)
+                shell_verdict(command, cwd, policy, dir, page)
             }
             Code::Other(language, text) => {
                 other_verdict(language, text, cwd, policy, dir, &mut checked)
@@ -113,12 +135,14 @@ pub fn code_parts(payload: &Value) -> (Vec<&str>, Vec<&str>, bool) {
     (shell, literals, complete)
 }
 
-/// The Bash entries' decisions for one shell `command` (strictest; an allow counts as none).
+/// The Bash entries' decisions for one shell `command` (strictest; an allow counts as none). A
+/// `page` command is the JavaScript of Playwright's code runner ([`as_page_code`]).
 fn shell_verdict(
     command: &str,
     cwd: &Path,
     policy: &Policy,
     dir: &DataDir,
+    page: bool,
 ) -> (Decision, GateMeta) {
     if command.trim().is_empty() {
         return (Decision::Defer, GateMeta::unknown());
@@ -130,7 +154,14 @@ fn shell_verdict(
     }
     if bash::may_concern(command) {
         let ctx = Context::build_gated(command, cwd, Some(dir), policy.solana());
-        best = stricter(best, bash::decide_inner(command, &ctx, policy));
+        let verdict = bash::decide_inner(command, &ctx, policy);
+        best = stricter(
+            best,
+            match page {
+                true => as_page_code(command, verdict),
+                false => verdict,
+            },
+        );
     }
     let tier_verdict = shellcmd::strictest([
         shellcmd::blocked_pack_verdict(dir, command, cwd, tier),
@@ -152,6 +183,27 @@ fn shell_verdict(
         policy,
     );
     stricter(best, secret)
+}
+
+/// The Bash gate's verdict on the JavaScript of Playwright's code runner, which it reads as shell code:
+/// kept as it is, but when it is the one about a shell form the parser cannot read
+/// ([`shell::Parsed::unread_code`], [`shell::Parsed::substituted_code`]), its reason says what runs
+/// ([`PAGE_CODE`]).
+fn as_page_code(code: &str, (decision, meta): (Decision, GateMeta)) -> (Decision, GateMeta) {
+    let parsed = shell::parse(code);
+    if !parsed.unread_code && !parsed.substituted_code {
+        return (decision, meta);
+    }
+    let decision = match decision {
+        Decision::Ask { .. } => Decision::Ask {
+            reason: format!("{PAGE_CODE} — approve to proceed"),
+        },
+        Decision::Deny { .. } => Decision::Deny {
+            reason: format!("{PAGE_CODE} — denied at tier high"),
+        },
+        other => other,
+    };
+    (decision, meta)
 }
 
 /// Code in another language: whether it runs a value-moving solana-family command, then each string
@@ -202,7 +254,7 @@ fn other_verdict(
         }
         best = stricter(best, (path, GateMeta::new(Scope::SecretRead, true)));
         if literal.contains(char::is_whitespace) && starts {
-            best = stricter(best, shell_verdict(literal, cwd, policy, dir));
+            best = stricter(best, shell_verdict(literal, cwd, policy, dir, false));
         }
         if matches!(best.0, Decision::Deny { .. }) {
             break;
@@ -373,7 +425,15 @@ mod tests {
     }
 
     fn verdict_with(payload: Value, policy: &Policy) -> Decision {
+        tool_verdict(EXECUTOR, payload, policy)
+    }
+
+    /// A code executor that takes shell code (context-mode's).
+    const EXECUTOR: &str = "mcp__context-mode__ctx_execute";
+
+    fn tool_verdict(tool: &str, payload: Value, policy: &Policy) -> Decision {
         let (d, meta) = decide(
+            tool,
             Some(&payload),
             &cwd(),
             policy,
@@ -486,8 +546,55 @@ mod tests {
         assert_eq!(label(payload.clone()), "ask");
         let mut high = Policy::default();
         high.runtime.tier = Tier::High;
-        let (d, _) = decide(Some(&payload), &cwd(), &high, &crate::datadir::unresolved());
+        let (d, _) = decide(
+            EXECUTOR,
+            Some(&payload),
+            &cwd(),
+            &high,
+            &crate::datadir::unresolved(),
+        );
         assert_eq!(d.label(), "deny");
+    }
+
+    /// Playwright's code runner gets the verdict that the same `code` gets as shell code, at every
+    /// tier; where the shell parser cannot read it, its reason says that JavaScript runs in the
+    /// Playwright server process, not that a shell form does (#96). Shell code, and a tool of that
+    /// name on another server, keep the shell form's reason.
+    #[test]
+    fn page_code_keeps_its_verdict_with_a_reason_about_javascript() {
+        let deposit = json!({ "code": "async (page) => { await page.getByRole('button', { name: 'Deposit' }).click(); return await page.title(); }" });
+        let title = json!({ "code": "async (page) => { return await page.title(); }" });
+        let tools = [
+            "mcp__playwright__browser_run_code_unsafe",
+            "mcp__plugin_playwright_playwright__browser_run_code_unsafe",
+        ];
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut policy = Policy::default();
+            policy.runtime.tier = tier;
+            let shell = tool_verdict(EXECUTOR, deposit.clone(), &policy);
+            assert_ne!(shell.label(), "defer", "{tier:?}");
+            assert!(
+                !shell.reason().contains("JavaScript"),
+                "{tier:?}: {shell:?}"
+            );
+            for tool in tools {
+                let page = tool_verdict(tool, deposit.clone(), &policy);
+                assert_eq!(page.label(), shell.label(), "{tier:?} {tool}");
+                assert!(page.reason().starts_with(PAGE_CODE), "{tier:?}: {page:?}");
+                assert_eq!(
+                    tool_verdict(tool, title.clone(), &policy),
+                    tool_verdict(EXECUTOR, title.clone(), &policy),
+                    "{tier:?} {tool}"
+                );
+            }
+            let other = "mcp__browser__browser_run_code_unsafe";
+            assert_eq!(tool_verdict(other, deposit.clone(), &policy), shell);
+        }
+        // A secret path in the code keeps its own reason.
+        let key =
+            json!({ "code": "async (page) => { await page.goto('x'); } ; cat ~/.ssh/id_rsa" });
+        let page = tool_verdict(tools[0], key.clone(), &Policy::default());
+        assert_eq!(page, verdict(key));
     }
 
     #[test]
