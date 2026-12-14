@@ -4,6 +4,9 @@
 # install the tarball, let scripts/postinstall.js download the real release
 # binary, verify its SHA-256 against the published SHA256SUMS, and exec it.
 #
+# Two more legs: npm 12, which skips the install script, so the first run downloads and
+# verifies; and an install through a local proxy, on the oldest supported Node.
+#
 # This depends on published GitHub Release assets (the binaries + SHA256SUMS for
 # the package's version tag), so it does NOT run on every PR. It runs:
 #   • from release.yml right after it publishes (a release created with
@@ -89,6 +92,134 @@ jobs:
       - name: Smoke — exec the installed CLI
         run: |
           out=$(safe-ai-skill status)
+          echo "$out"
+          echo "$out" | grep -q '"command":"status"'
+
+  # npm 12 blocks the install scripts nobody approved, so the binary is fetched by the first run:
+  # it downloads it from the release and checks it against SHA256SUMS; the second run only execs
+  # it. npm 12 needs Node ^22.22.2, ^24.15.0 or >=26.
+  npm12-install:
+    name: npm 12 install + first-run download / ${{ matrix.os }}
+    needs: release-present
+    if: needs.release-present.outputs.run == 'true'
+    timeout-minutes: 20
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Use npm 12
+        run: |
+          npm install -g npm@12
+          npm --version | grep -q '^12\.'
+
+      - name: Pack the npm wrapper
+        working-directory: npm
+        run: |
+          tarball=$(npm pack | tail -n1)
+          echo "TARBALL=$PWD/$tarball" >> "$GITHUB_ENV"
+
+      - name: Install globally (npm 12 skips the install script)
+        run: |
+          prefix="$RUNNER_TEMP/npm-global"
+          mkdir -p "$prefix"
+          npm install -g --prefix "$prefix" --no-audit --no-fund "$TARBALL"
+          pkg="$prefix/lib/node_modules/@stbr/safe-ai-skill"
+          if [ "$(ls "$pkg/bin")" != "cli.js" ]; then
+            ls -la "$pkg/bin"
+            echo "::error::npm 12 ran the install script, so this job no longer tests the first-run download"
+            exit 1
+          fi
+          echo "PKG=$pkg" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+
+      - name: First run downloads and verifies the binary
+        run: |
+          out=$(safe-ai-skill status 2>"$RUNNER_TEMP/first.err") || { cat "$RUNNER_TEMP/first.err"; exit 1; }
+          cat "$RUNNER_TEMP/first.err"
+          echo "$out"
+          echo "$out" | grep -q '"command":"status"'
+          grep -q 'fetching it now' "$RUNNER_TEMP/first.err"
+          grep -q '(checksum verified)' "$RUNNER_TEMP/first.err"
+          test -f "$PKG/bin/SHA256SUMS"
+
+      - name: Second run execs the installed binary without a download
+        run: |
+          out=$(safe-ai-skill status 2>"$RUNNER_TEMP/second.err") || { cat "$RUNNER_TEMP/second.err"; exit 1; }
+          cat "$RUNNER_TEMP/second.err"
+          echo "$out" | grep -q '"command":"status"'
+          if grep -q 'downloading' "$RUNNER_TEMP/second.err"; then
+            echo "::error::the second run downloaded the binary again"
+            exit 1
+          fi
+
+  # Behind a proxy (Claude Code's sandbox reaches the internet only through one) the install
+  # script downloads through it: every hop, github.com and the release's redirect host, is a
+  # CONNECT carrying the proxy's credentials. npm/test/fake-proxy.js is the proxy. Node 18 is the
+  # oldest Node the package supports and has no proxy support of its own.
+  npm-install-proxy:
+    name: npm install through a proxy / ${{ matrix.os }}
+    needs: release-present
+    if: needs.release-present.outputs.run == 'true'
+    timeout-minutes: 20
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "18"
+
+      - name: Pack the npm wrapper
+        working-directory: npm
+        run: |
+          tarball=$(npm pack | tail -n1)
+          echo "TARBALL=$PWD/$tarball" >> "$GITHUB_ENV"
+
+      - name: Install through the proxy (runs postinstall download + checksum verify)
+        run: |
+          set -eu
+          node npm/test/fake-proxy.js "$RUNNER_TEMP/connects" tunnel e2e-user:e2e-pass >"$RUNNER_TEMP/proxy.port" &
+          proxy_pid=$!
+          tries=0
+          until [ -s "$RUNNER_TEMP/proxy.port" ]; do
+            tries=$((tries + 1))
+            if [ "$tries" -gt 100 ]; then echo "::error::the proxy did not start"; exit 1; fi
+            sleep 0.1
+          done
+          prefix="$RUNNER_TEMP/npm-global"
+          mkdir -p "$prefix"
+          HTTPS_PROXY="http://e2e-user:e2e-pass@127.0.0.1:$(cat "$RUNNER_TEMP/proxy.port")" \
+            npm install -g --prefix "$prefix" --no-audit --no-fund --no-update-notifier "$TARBALL" \
+            >"$RUNNER_TEMP/install.log" 2>&1 || { cat "$RUNNER_TEMP/install.log"; exit 1; }
+          kill "$proxy_pid" || :
+          wait "$proxy_pid" 2>/dev/null || :
+          cat "$RUNNER_TEMP/install.log"
+          cat "$RUNNER_TEMP/connects"
+          # Binary and SHA256SUMS: one CONNECT each to github.com, then each to the host the
+          # release redirects to.
+          test "$(grep -c '^github\.com:443 ' "$RUNNER_TEMP/connects")" -eq 2
+          test "$(grep -vc '^github\.com:443 ' "$RUNNER_TEMP/connects")" -ge 2
+          if grep -v ' auth-ok$' "$RUNNER_TEMP/connects"; then
+            echo "::error::a CONNECT came without the proxy's credentials"
+            exit 1
+          fi
+          if grep -q 'e2e-pass' "$RUNNER_TEMP/install.log"; then
+            echo "::error::the proxy password was printed"
+            exit 1
+          fi
+          out=$("$prefix/bin/safe-ai-skill" status)
           echo "$out"
           echo "$out" | grep -q '"command":"status"'
 
