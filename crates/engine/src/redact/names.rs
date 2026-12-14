@@ -387,6 +387,24 @@ pub(crate) fn names_wallet_key(name: &str) -> bool {
     }
 }
 
+/// Letters of a name that says its value is private: a private key, a secret, a seed, a mnemonic, a
+/// keypair, a phrase or a password.
+const PRIVATE_STEMS: &[&str] = &[
+    "PRIV", "SECRET", "SEED", "MNEMONIC", "KEYPAIR", "PHRASE", "PASS", "PWD", "SENHA",
+];
+
+/// Whether `name` says its value is private ([`PRIVATE_STEMS`], the words `SK` and `PW`, or the key of a
+/// wallet, [`names_wallet_key`]): `PRIVATE_KEY`, `SECRET_KEY`, `WALLET_SEED`, `privKey`. What code makes
+/// of such a value is no reason to show it.
+pub(super) fn names_private(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    PRIVATE_STEMS.iter().any(|stem| upper.contains(stem))
+        || words(name)
+            .iter()
+            .any(|word| matches!(word.as_str(), "SK" | "PW"))
+        || names_wallet_key(name)
+}
+
 /// Whether a URL under `name` can hold a key in its path (`RPC_URL`, `SLACK_WEBHOOK_URL`).
 pub(crate) fn names_keyed_url(name: &str) -> bool {
     const PARTS: &[&str] = &[

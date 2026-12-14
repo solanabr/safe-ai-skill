@@ -180,6 +180,98 @@ fn closures_reports_and_sentences_stay() {
     }
 }
 
+/// An arithmetic expansion makes a number (#96): the strings quoted after `PASS=$((PASS` in a test script,
+/// such as `'FAIL=$((FAIL'`, are not the password of `PASS`. A secret set on the same line, or written
+/// right after the expansion as part of the same value, is still blanked.
+#[test]
+fn an_arithmetic_expansion_holds_no_secret() {
+    let w = World::new();
+    for line in [
+        "for literal in 'TOTAL=$((TOTAL' 'PASS=$((PASS' 'FAIL=$((FAIL' 'echo \"  PASS' 'echo \"  FAIL'; do",
+        "for literal in 'TOTAL=$((TOTAL + 1))' 'PASS=$((PASS + 1))' 'FAIL=$((FAIL + 1))'; do",
+        "grep -c 'PASS=$((PASS + 1))' run.sh && grep -c 'FAIL=$((FAIL + 1))' run.sh",
+        "PASS=$((PASS+1)) 'FAIL=$((FAIL'",
+    ] {
+        for command in [
+            "cat tests/test_skip_accounting.sh",
+            "sed -n 375,390p tests/test_skip_accounting.sh",
+            "git diff",
+        ] {
+            let stdout = format!("{line}\n");
+            assert_eq!(w.bash(Some(command), &stdout), None, "{command}: {line}");
+        }
+    }
+    for (line, secret) in [
+        (
+            "PASS=$((PASS + 1)); DB_PASSWORD='Xk9mP2q#w8Lz'".to_string(),
+            "Xk9mP2q#w8Lz",
+        ),
+        (format!("API_KEY=$((0))'{RANDOM}'"), RANDOM),
+        (format!("PASS=$((PASS + 1)) API_TOKEN=\"{RANDOM}\""), RANDOM),
+    ] {
+        let out = w.bash(Some("cat t.sh"), &line).expect(&line);
+        assert!(!out.contains(secret), "{line}: {out}");
+    }
+}
+
+/// A public key that code makes of a string keeps the string, whatever its name (#96): web3.js
+/// `new PublicKey("…")`, `@solana/kit`'s `address("…")`, Rust's `pubkey!("…")`, `Pubkey::from_str("…")`
+/// and `Pubkey::from_str_const("…")`, Python's `Pubkey.from_string("…")`. An ed25519 seed looks just like
+/// a public key, so a 32-byte value is still blanked under a name that says private, secret or seed, and
+/// anywhere but as the one argument of such a call.
+#[test]
+fn a_public_key_made_in_code_stays() {
+    let w = World::new();
+    const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+    for line in [
+        format!("export const USDC_TOKEN = new PublicKey(\"{USDC}\");"),
+        format!("src/constants.ts:3:export const USDC_TOKEN = new PublicKey(\"{USDC}\");"),
+        format!("+export const USDC_TOKEN = new PublicKey(\"{USDC}\");"),
+        format!("const USDC_TOKEN = new anchor.web3.PublicKey( '{USDC}' );"),
+        format!("  USDC_TOKEN: new PublicKey(\"{USDC}\"),"),
+        format!("const AUTH_TOKEN = new PublicKey(\"{USDC}\");"),
+        format!("const USDC_TOKEN = address(\"{USDC}\");"),
+        format!("pub const USDC_TOKEN: Pubkey = pubkey!(\"{USDC}\");"),
+        format!("pub const USDC_TOKEN: Pubkey = solana_program::pubkey!(\"{USDC}\");"),
+        format!("let usdc_token = Pubkey::from_str(\"{USDC}\")?;"),
+        format!("pub const USDC_TOKEN: Pubkey = Pubkey::from_str_const(\"{USDC}\");"),
+        format!("USDC_TOKEN = Pubkey.from_string(\"{USDC}\")"),
+    ] {
+        for command in [
+            "cat src/constants.ts",
+            "grep -rn USDC_TOKEN src",
+            "git diff",
+        ] {
+            let stdout = format!("{line}\n");
+            assert_eq!(w.bash(Some(command), &stdout), None, "{command}: {line}");
+        }
+    }
+    let seed = bs58::encode(
+        (0..32u8)
+            .map(|i| i.wrapping_mul(29).wrapping_add(5))
+            .collect::<Vec<u8>>(),
+    )
+    .into_string();
+    for line in [
+        format!("const SECRET_KEY = new PublicKey(\"{seed}\");"),
+        format!("const PRIVATE_KEY = address(\"{seed}\");"),
+        format!("const privKey = new PublicKey(\"{seed}\");"),
+        format!("pub const WALLET_SEED: Pubkey = pubkey!(\"{seed}\");"),
+        format!("export const USDC_TOKEN = \"{seed}\";"),
+        format!("const USDC_TOKEN = new PublicKey(Buffer.from(\"{seed}\"));"),
+        format!("const USDC_TOKEN = new PublicKey(\"{seed}\", 1);"),
+        format!("const AUTH_TOKEN = bs58.decode(\"{seed}\");"),
+        format!("const AUTH_TOKEN = get_address(\"{seed}\");"),
+        format!("PRIVATE_KEY = \"{seed}\""),
+        format!("SECRET_KEY={seed}"),
+    ] {
+        let out = w
+            .bash(Some("cat src/keys.ts"), &format!("{line}\n"))
+            .expect(&line);
+        assert!(!out.contains(&seed), "{line}: {out}");
+    }
+}
+
 /// Values that are not code stay blanked in any Bash output.
 #[test]
 fn secret_values_in_command_output_stay_blanked() {
