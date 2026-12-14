@@ -107,7 +107,21 @@ fn case(command: &str, output: &str, failed: bool, said: Option<&str>) -> Case {
     }
 }
 
+/// What the model is told about a `git clone` that the sandbox kept from writing `dir`.
+fn clone_kept(dir: &str) -> String {
+    format!(
+        "Sandbox blocked `git clone` from writing `{dir}`; not a file permission problem, it works outside the \
+         sandbox."
+    )
+}
+
 fn cases(w: &World) -> Vec<Case> {
+    // git names the new repository's hooks under the folder the session is in.
+    let hooks = format!(
+        "fatal: cannot copy '/Library/Developer/CommandLineTools/usr/share/git-core/templates/hooks/\
+         commit-msg.sample' to '{}/vendor/lib/.git/hooks/commit-msg.sample': Operation not permitted",
+        w.proj.path().display()
+    );
     let wallet = w.home.join(".config/solana/id.json");
     let no_signer = format!(
         "Error: No default signer found, run \"solana-keygen new -o {}\" to create a new one",
@@ -173,6 +187,27 @@ fn cases(w: &World) -> Vec<Case> {
              Operation not permitted",
             true,
             None,
+        ),
+        // A clone the sandbox kept from writing: alone into a folder outside the project, and chained into the
+        // project, where it can't fill the new repository's `.git/hooks`.
+        case(
+            "git clone -q . ../clone",
+            "fatal: could not create work tree dir '../clone': Operation not permitted",
+            true,
+            Some(&clone_kept("../clone")),
+        ),
+        case(
+            "git clone -q . vendor/lib && cd vendor/lib && ls",
+            &hooks,
+            true,
+            Some(&clone_kept("vendor/lib")),
+        ),
+        // Its login keeps the sentence it had.
+        case(
+            "git clone --template= git@github.com:a/b.git vendor/b && cd vendor/b",
+            "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+            true,
+            Some("Sandbox blocked the login for `git clone`; not a login problem, it works outside the sandbox."),
         ),
         case("cd . && solana address", &no_signer, true, Some(&wallet_said)),
         case(

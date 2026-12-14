@@ -319,18 +319,25 @@ const WRITES_WHERE_IT_POINTS: &[&[&str]] = &[
     &["worktree", "move"],
 ];
 
-/// Whether `cmd` is git that writes where a word after its subcommand points away ([`WRITES_WHERE_IT_POINTS`]).
-fn writes_away(cmd: &SimpleCommand) -> bool {
-    if commands::plain_program(cmd) != Some("git") {
-        return false;
+/// The words of a git command from its subcommand on, past git's own options (`-C dir`, `-c key=value`); `None` for
+/// another program.
+pub(super) fn git_words(cmd: &SimpleCommand) -> Option<Vec<&str>> {
+    if commands::plain_program(cmd)? != "git" {
+        return None;
     }
     let words: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
-    // Past git's own options (`-C dir`, `-c key=value`).
     let mut at = 0;
     while let Some(word) = words.get(at).filter(|word| word.starts_with('-')) {
         at += if gitguard::git_optarg(word) { 2 } else { 1 };
     }
-    let words = words.get(at..).unwrap_or_default();
+    Some(words.get(at..).unwrap_or_default().to_vec())
+}
+
+/// Whether `cmd` is git that writes where a word after its subcommand points away ([`WRITES_WHERE_IT_POINTS`]).
+fn writes_away(cmd: &SimpleCommand) -> bool {
+    let Some(words) = git_words(cmd) else {
+        return false;
+    };
     WRITES_WHERE_IT_POINTS.iter().any(|sub| {
         let after = words.strip_prefix(*sub);
         after.is_some_and(|after| after.iter().any(|word| points_away(word)))
