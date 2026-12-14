@@ -6,7 +6,7 @@
 //! | What | Off | Relaxed | Medium | High |
 //! |---|---|---|---|---|
 //! | `kill` of PID -1 (`kill -9 -1`, `kill -KILL -1`, `kill -- -1`), `killall5` | deny | deny | deny | deny |
-//! | `pkill` or `killall` of a coding agent (`claude`, `codex`, `opencode`, `orca` or an install name, any case, as a word or path part: [`named_agent`]), or `kill` of the PIDs `pgrep`/`pidof` find for one | deny | deny | deny | deny |
+//! | `pkill` or `killall` of a coding agent (`claude`, `codex`, `opencode`, `orca` or an install name, any case, as the program a word or path names: [`named_agent`]), or `kill` of the PIDs `pgrep`/`pidof` find for one | deny | deny | deny | deny |
 //! | `pkill` or `killall` that selects every process: a pattern that matches any name (`.`, `.*`, `''`), `pkill -v` (all but the match), or a user, group, session or terminal with no pattern (`pkill -u "$USER"`, `killall -u me`) | deny | deny | deny | deny |
 //!
 //! Signal 0, which only checks that a process exists, and the list options (`kill -l`) are not a
@@ -16,8 +16,9 @@
 //! ([`shell::Parsed::runs_in_machine`]); OrbStack's `mac kill …` runs here and is judged.
 //!
 //! Known misses: a PID or pattern held in a variable or read from a file, a PID piped in
-//! (`pgrep claude | xargs kill`), a kill from a script file, and a `pkill -f` regular
-//! expression that reaches an agent without spelling its name as a word (`[c]laude`).
+//! (`pgrep claude | xargs kill`), a kill from a script file, a `pkill -f` regular expression
+//! that reaches an agent without spelling its name as a word (`[c]laude`), and a path that
+//! names an agent only as a folder it goes on from (`~/.claude/local`).
 
 use std::path::Path;
 
@@ -30,7 +31,9 @@ use crate::policy::Policy;
 
 /// Coding agents whose processes a name pattern may not target, and the package names their
 /// installs run under (`node_modules/@anthropic-ai/claude-code/cli.js`, the Agent SDKs,
-/// `node_modules/opencode-ai/bin/opencode`). Matched as whole words ([`named_agent`]).
+/// `node_modules/opencode-ai/bin/opencode`). Matched as whole words ([`named_agent`]); a
+/// name without `-` is matched in a folder only where the folder is the agent's own
+/// ([`program_agent`]).
 const AGENTS: &[&str] = &[
     "claude",
     "claude-code",
@@ -431,12 +434,14 @@ fn finds_agent(text: &str) -> bool {
 /// The coding agent a process name or pattern names, if any: one of its words, split at `/`,
 /// `.` (not one inside a version number), white space and regular-expression symbols and
 /// compared in any case, is in [`AGENTS`], alone or with a dotted version or platform suffix
-/// (`claude-code-2.1.300-darwin-arm64`, `codex-aarch64-apple-darwin`). A word that only
-/// contains an agent's name (`myclaudeproj`, `orca-whirlpools-keeper`, `orca_keeper`,
-/// `claude-501`) is not one. A backslash escape is read as the regular expression reads it:
-/// `\b`, `\s`, `\<` and the other class and boundary escapes split words, any other escaped
-/// character is itself. The words are also read with each `?`- or `*`-quantified character
-/// left out, as when it matches nothing (`claudes?`, `clau.*de`).
+/// (`claude-code-2.1.300-darwin-arm64`, `codex-aarch64-apple-darwin`), where it names the
+/// program ([`program_agent`]). A word that only contains an agent's name (`myclaudeproj`,
+/// `orca-whirlpools-keeper`, `orca_keeper`, `claude-501`) is not one, nor is a folder named
+/// after one that a path goes on from (`.claude/worktrees/lane-a/node_modules/.bin/next`). A
+/// backslash escape is read as the regular expression reads it: `\b`, `\s`, `\<` and the other
+/// class and boundary escapes split words, any other escaped character is itself. The words are
+/// also read with each `?`- or `*`-quantified character left out, as when it matches nothing
+/// (`claudes?`, `clau.*de`).
 fn named_agent(pattern: &str) -> Option<&'static str> {
     let mut text: Vec<char> = Vec::with_capacity(pattern.len());
     let mut chars = pattern.chars();
@@ -462,9 +467,44 @@ fn named_agent(pattern: &str) -> Option<&'static str> {
             i += 1;
         }
     }
-    [text, shortest]
-        .iter()
-        .find_map(|t| words(t).iter().find_map(|w| agent_word(w)))
+    [text, shortest].iter().find_map(|t| program_agent(t))
+}
+
+/// The [`AGENTS`] entry that `text` (a pattern, lowercased and with its escapes read) names as
+/// a program. Each of its words, split at white space, quotes, `|` and parentheses, is read as a
+/// path: its program is its last part, or the parts from the last plain name on when regular
+/// expression pieces follow it (`claude/.*`), and an agent's name counts anywhere there
+/// (`claude --resume`, `node .*claude`, `~/.local/bin/claude`). A folder before it counts only
+/// as an install name (`@anthropic-ai/claude-code/cli.js`), a name with a version or platform
+/// suffix, an app bundle (`/Applications/Orca.app/Contents/MacOS`), or the native installer's
+/// `claude/versions`; a folder that is only an agent's name (`.claude/worktrees/…`,
+/// `orca/workspaces/…`) does not.
+fn program_agent(text: &[char]) -> Option<&'static str> {
+    let text: String = text.iter().collect();
+    let apart = |c: char| c.is_whitespace() || matches!(c, '|' | '(' | ')' | '"' | '\'' | '`');
+    text.split(apart).find_map(|word| {
+        let parts: Vec<&str> = word.split('/').filter(|p| !p.is_empty()).collect();
+        let program = parts.iter().rposition(|p| plain_name(p)).unwrap_or(0);
+        parts.iter().enumerate().find_map(|(at, part)| {
+            let chars: Vec<char> = part.chars().collect();
+            words(&chars).iter().find_map(|w| {
+                let agent = agent_word(w)?;
+                let folder_named = at < program
+                    && w == agent
+                    && !agent.contains('-')
+                    && parts.get(at + 1) != Some(&"versions")
+                    && *part != format!("{agent}.app");
+                (!folder_named).then_some(agent)
+            })
+        })
+    })
+}
+
+/// Whether a part of a path pattern is a plain name: a letter or digit, and nothing a regular
+/// expression repeats or chooses with (`.*`, `x?`, `[a-z]`, `{2}`).
+fn plain_name(part: &str) -> bool {
+    part.chars().any(|c| c.is_ascii_alphanumeric())
+        && !part.contains(['*', '+', '?', '{', '}', '[', ']', '\\'])
 }
 
 /// The words of `text`: runs of letters, digits, `-` and `_`, and a `.` between two digits,
@@ -702,6 +742,61 @@ mod tests {
             "pkill -f 'Claude Helper'",
             "kill $(pgrep -f claude-code)",
             "kill -9 $(pgrep -f /Users/me/.local/bin/claude)",
+        ] {
+            assert_eq!(v(cmd), "D", "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_folder_named_after_an_agent_that_a_path_goes_on_from_is_silent() {
+        for cmd in [
+            "pkill -f \"/Users/me/app/.claude/worktrees/lane-a/node_modules/.bin/next dev\"",
+            "pkill -f /Users/me/app/.claude/worktrees/lane-a/node_modules/.bin/next",
+            "pkill -f \"/Users/me/Developer/MyClaudeProjects/app/node_modules/.bin/next dev\"",
+            "pkill -f \"/Users/me/orca/app/node_modules/.bin/next dev\"",
+            "pkill -f \"/Users/me/Library/Application Support/orca/workspaces/a/node_modules/.bin/vite\"",
+            "pkill -f '.claude/worktrees/.*/next dev'",
+            "pkill -f '^/Users/me/app/.claude/worktrees/lane-a/node_modules/.bin/next$'",
+            "pkill -9 -f 'solana-test-validator --ledger /Users/me/app/.claude/worktrees/lane-a/.anchor/test-ledger'",
+            "pkill -f ~/.codex/worktrees/a/node_modules/.bin/vitest",
+            "pkill -f .claude/hooks/format.sh",
+            "killall -r '/Users/me/.claude/worktrees/a/.bin/next'",
+            "kill $(pgrep -f /Users/me/app/.claude/worktrees/lane-a/node_modules/.bin/next)",
+        ] {
+            assert_eq!(v(cmd), "-", "{cmd}");
+        }
+    }
+
+    #[test]
+    fn an_agent_named_as_the_program_or_by_its_own_folder_is_denied() {
+        for cmd in [
+            "pkill claude",
+            "pkill -f claude",
+            "pkill -f \"claude --resume\"",
+            "killall claude",
+            "pkill -f /Users/me/.local/bin/claude",
+            "pkill -f \"node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js\"",
+            "pkill -f \"node /usr/local/bin/claude --resume\"",
+            "pkill -f claude-code",
+            "pkill -f codex",
+            "killall opencode",
+            "pkill -x orca",
+            "pkill -f ~/.local/share/claude/versions",
+            "pkill -f '/Users/me/.local/share/claude/versions/.*'",
+            "pkill -f '/Users/me/.local/share/claude/.*'",
+            "pkill -f '/Users/me/.local/share/claude/[0-9.]+'",
+            "pkill -f 'claude/.+'",
+            "pkill -f 'claude/x?'",
+            "pkill -f /Users/me/.claude/",
+            "pkill -f /Applications/Orca.app/Contents/MacOS",
+            "pkill -f /Applications/Claude.app/Contents/Frameworks",
+            "pkill -f /Users/me/dev/claude-code/bin/run",
+            "pkill -f /x/codex-aarch64-apple-darwin/bin/run",
+            "pkill -f 'next|claude'",
+            "pkill -f 'claude|/Users/me/app'",
+            "pkill -f '(claude|codex)/'",
+            "pkill -f '/Users/me/.local/bin/claude$'",
+            "kill $(pgrep -f /Users/me/.local/share/claude/versions/2.1.300)",
         ] {
             assert_eq!(v(cmd), "D", "{cmd}");
         }
