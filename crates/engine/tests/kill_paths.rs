@@ -115,6 +115,9 @@ fn a_kill_of_an_agent_stays_denied_at_every_tier() {
         "pkill -x orca",
         "pkill -f /Users/me/.local/share/claude/versions/2.1.300",
         "pkill -f /Applications/Orca.app/Contents/MacOS",
+        "pkill -f ~/.claude/local",
+        "pkill -f /Users/me/.claude/local/node_modules/.bin/claude",
+        "kill $(pgrep -f .claude/local)",
     ]
     .iter()
     .filter_map(|cmd| {

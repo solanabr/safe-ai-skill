@@ -18,7 +18,8 @@
 //! Known misses: a PID or pattern held in a variable or read from a file, a PID piped in
 //! (`pgrep claude | xargs kill`), a kill from a script file, a `pkill -f` regular expression
 //! that reaches an agent without spelling its name as a word (`[c]laude`), and a path that
-//! names an agent only as a folder it goes on from (`~/.claude/local`).
+//! names an agent only as a folder it goes on from to a helper of its own
+//! (`Application Support/orca/…`).
 
 use std::path::Path;
 
@@ -477,7 +478,8 @@ fn named_agent(pattern: &str) -> Option<&'static str> {
 /// (`claude --resume`, `node .*claude`, `~/.local/bin/claude`). A folder before it does not
 /// count where it is named exactly after an agent (`.claude/worktrees/…`, `orca/app/…`), unless
 /// it is the agent's own: a package in an npm scope (`@openai/codex/…`), a Homebrew cask or
-/// formula (`Caskroom/codex/…`), or the native installer's `claude/versions`. Any other folder
+/// formula (`Caskroom/codex/…`), the native installer's `claude/versions`, or the legacy local
+/// installer's `~/.claude/local`. Any other folder
 /// that names one counts: an install name (`@anthropic-ai/claude-code/cli.js`), a name with a
 /// version or platform suffix, an app bundle (`Orca.app/Contents/MacOS`), and a part with
 /// regular expression pieces (`Orca[.]app`).
@@ -500,11 +502,10 @@ fn program_agent(text: &[char]) -> Option<&'static str> {
                 && words.len() == 1
                 && words[0] == agent;
             let before = at.checked_sub(1).and_then(|i| parts.get(i));
-            let own = parts
-                .get(at + 1)
-                .is_some_and(|next| "versions".starts_with(next))
-                || before
-                    .is_some_and(|b| b.starts_with('@') || matches!(*b, "caskroom" | "cellar"));
+            let own = parts.get(at + 1).is_some_and(|next| {
+                "versions".starts_with(next) || (agent == "claude" && "local".starts_with(next))
+            }) || before
+                .is_some_and(|b| b.starts_with('@') || matches!(*b, "caskroom" | "cellar"));
             (!folder || own).then_some(agent)
         })
     })
@@ -820,6 +821,11 @@ mod tests {
             "pkill -f 'Caskroom/codex/.*/bin'",
             "pkill -f /opt/homebrew/Cellar/opencode/1.0/libexec",
             "pkill -f 'claude/versions?/2'",
+            "pkill -f ~/.claude/local",
+            "pkill -f /Users/me/.claude/local/node_modules/.bin/claude",
+            "pkill -f /Users/me/.claude/local/node_modules/@anthropic-ai",
+            "pkill -f '/Users/me/.claude/local/.*'",
+            "kill $(pgrep -f .claude/local)",
             "pkill -f 'share/claude/.*/2.1'",
             "pkill -f 'claude/[^/]+/2'",
             "pkill -f .local/share/claude/version",
