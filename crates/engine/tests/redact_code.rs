@@ -208,17 +208,38 @@ fn an_arithmetic_expansion_holds_no_secret() {
         ),
         (format!("API_KEY=$((0))'{RANDOM}'"), RANDOM),
         (format!("PASS=$((PASS + 1)) API_TOKEN=\"{RANDOM}\""), RANDOM),
+        (
+            "[ \"$out\" = ok ] && PASS=$((PASS+1)) || echo \"FAIL: $name password=Xk9mP2q#w8Lz\""
+                .to_string(),
+            "Xk9mP2q#w8Lz",
+        ),
     ] {
         let out = w.bash(Some("cat t.sh"), &line).expect(&line);
         assert!(!out.contains(secret), "{line}: {out}");
     }
 }
 
-/// A public key that code makes of a string keeps the string, whatever its name (#96): web3.js
-/// `new PublicKey("…")`, `@solana/kit`'s `address("…")`, Rust's `pubkey!("…")`, `Pubkey::from_str("…")`
-/// and `Pubkey::from_str_const("…")`, Python's `Pubkey.from_string("…")`. An ed25519 seed looks just like
-/// a public key, so a 32-byte value is still blanked under a name that says private, secret or seed, and
-/// anywhere but as the one argument of such a call.
+/// A long line of arithmetic expansions is scanned in linear time: what an expansion is read for is
+/// bounded like any value, open (`PASS=$((`) or closed (`PASS=$((1)) `).
+#[test]
+fn a_long_line_of_arithmetic_expansions_is_scanned_in_linear_time() {
+    let w = World::new();
+    for unit in ["PASS=$((", "PASS=$((1)) ", "password=$(("] {
+        let line = unit.repeat(120_000 / unit.len());
+        let started = std::time::Instant::now();
+        assert_eq!(w.bash(Some("cat t.sh"), &line), None, "{unit}");
+        let took = started.elapsed();
+        if common::perf_assertions_enabled() {
+            assert!(took < std::time::Duration::from_secs(2), "{unit}: {took:?}");
+        }
+    }
+}
+
+/// A public key that code makes of a string keeps the string under the name of a token, which can be an
+/// asset (#96): web3.js `new PublicKey("…")`, `@solana/kit`'s `address("…")`, Rust's `pubkey!("…")`,
+/// `Pubkey::from_str("…")` and `Pubkey::from_str_const("…")`, Python's `Pubkey.from_string("…")`. An
+/// ed25519 seed looks just like a public key, so a 32-byte value is still blanked under the name of a key
+/// or of anything private, and anywhere but as the one argument of such a call.
 #[test]
 fn a_public_key_made_in_code_stays() {
     let w = World::new();
@@ -256,6 +277,13 @@ fn a_public_key_made_in_code_stays() {
         format!("const SECRET_KEY = new PublicKey(\"{seed}\");"),
         format!("const PRIVATE_KEY = address(\"{seed}\");"),
         format!("const privKey = new PublicKey(\"{seed}\");"),
+        format!("const PRIVATE_TOKEN = new PublicKey(\"{seed}\");"),
+        format!("export const SIGNING_KEY = new PublicKey(\"{seed}\");"),
+        format!("const API_KEY = address(\"{seed}\");"),
+        format!("let master_key = Pubkey::from_str(\"{seed}\")?;"),
+        format!("const USDC_TOKEN = new EncryptedPublicKey(\"{seed}\");"),
+        format!("$API_TOKEN = $w->address(\"{seed}\");"),
+        format!("const USDC_TOKEN = wallet.address(\"{seed}\");"),
         format!("pub const WALLET_SEED: Pubkey = pubkey!(\"{seed}\");"),
         format!("export const USDC_TOKEN = \"{seed}\";"),
         format!("const USDC_TOKEN = new PublicKey(Buffer.from(\"{seed}\"));"),

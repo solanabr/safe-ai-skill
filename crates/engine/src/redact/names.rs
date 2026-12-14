@@ -393,16 +393,24 @@ const PRIVATE_STEMS: &[&str] = &[
     "PRIV", "SECRET", "SEED", "MNEMONIC", "KEYPAIR", "PHRASE", "PASS", "PWD", "SENHA",
 ];
 
-/// Whether `name` says its value is private ([`PRIVATE_STEMS`], the words `SK` and `PW`, or the key of a
-/// wallet, [`names_wallet_key`]): `PRIVATE_KEY`, `SECRET_KEY`, `WALLET_SEED`, `privKey`. What code makes
-/// of such a value is no reason to show it.
-pub(super) fn names_private(name: &str) -> bool {
+/// Whether `name` is that of a token that can be an asset: its last word, past a qualifier or a number,
+/// is `TOKEN` or `TOKENS` (`USDC_TOKEN`, `usdcToken`), and it says nothing private ([`PRIVATE_STEMS`],
+/// the words `SK` and `PW`, the key of a wallet, [`names_wallet_key`]). A public key in its value can be
+/// the token's mint; one under any other name of a secret (`SIGNING_KEY`, `PRIVATE_TOKEN`) can be a seed.
+pub(super) fn names_asset_token(name: &str) -> bool {
+    let words = words(name);
+    let numbered = |word: &str| word.bytes().all(|b| b.is_ascii_digit());
+    let last = words
+        .iter()
+        .rev()
+        .find(|word| !QUALIFIERS.has(word) && !numbered(word));
     let upper = name.to_ascii_uppercase();
-    PRIVATE_STEMS.iter().any(|stem| upper.contains(stem))
-        || words(name)
+    let private = PRIVATE_STEMS.iter().any(|stem| upper.contains(stem))
+        || words
             .iter()
             .any(|word| matches!(word.as_str(), "SK" | "PW"))
-        || names_wallet_key(name)
+        || names_wallet_key(name);
+    last.is_some_and(|word| matches!(word.as_str(), "TOKEN" | "TOKENS")) && !private
 }
 
 /// Whether a URL under `name` can hold a key in its path (`RPC_URL`, `SLACK_WEBHOOK_URL`).

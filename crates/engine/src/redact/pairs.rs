@@ -10,7 +10,7 @@ use super::literal::{
     is_app_password, is_public_material, is_secret_string, is_secret_value, is_secret_word,
     is_token, looks_like_secret, Source,
 };
-use super::names::{names_keyed_url, names_private, naming, Naming, Words};
+use super::names::{names_asset_token, names_keyed_url, naming, Naming, Words};
 use super::{contains_marker, is_base58_pubkey, markers, urls};
 
 /// Longest name read before a `=` or a `:`.
@@ -547,8 +547,8 @@ impl<'a> Scan<'a> {
         let (text, name) = (self.text, pair.name);
         let bytes = text.as_bytes();
         // `PASS=$((PASS + 1))` holds a number: the strings after it on the line are none of it.
-        if is_arithmetic(text, pair.value) {
-            return None;
+        if let Some(end) = arithmetic_end(text, pair.value) {
+            return Some(end);
         }
         let mut from = pair.value;
         // A YAML anchor: `&name value`.
@@ -589,7 +589,7 @@ impl<'a> Scan<'a> {
         if !found.is_empty() {
             for string in found {
                 // `USDC_TOKEN = new PublicKey("…")`
-                if makes_public_key(text, string) && !names_private(name) {
+                if makes_public_key(text, string) && names_asset_token(name) {
                     continue;
                 }
                 let string = default_at(text, string.0).unwrap_or(string);
@@ -772,17 +772,16 @@ fn closes_call(text: &str) -> bool {
     line.trim_start_matches([' ', '\t']).starts_with(')')
 }
 
-/// Whether the value at `from` is an arithmetic expansion, which makes a number: `$((…))` with the end of a
-/// word after it, or `$((` not closed on its line, as in a script quoted in a test (`'PASS=$((PASS'`). In
-/// `$((0))'…'` the value goes on in the string.
-fn is_arithmetic(text: &str, from: usize) -> bool {
-    let Some(body) = text[from..].strip_prefix("$((") else {
-        return false;
-    };
-    let line = &body[..line_end(body, 0)];
+/// Where the value at `from` ends when it is an arithmetic expansion, which makes a number: `$((…))` with the
+/// end of a word after it, or `$((` not closed within the value ([`window`]) or its line, as in a script
+/// quoted in a test (`'PASS=$((PASS'`), with its word. In `$((0))'…'` the value goes on in the string.
+fn arithmetic_end(text: &str, from: usize) -> Option<usize> {
+    let start = from + text[from..].strip_prefix("$((").map(|_| 3)?;
+    let bytes = text.as_bytes();
     let mut depth = 2usize;
-    for (at, byte) in line.bytes().enumerate() {
-        match byte {
+    for at in start..window(text, start) {
+        match bytes[at] {
+            b'\n' | 0 => break,
             b'(' => depth += 1,
             b')' => depth -= 1,
             _ => continue,
@@ -790,16 +789,17 @@ fn is_arithmetic(text: &str, from: usize) -> bool {
         if depth > 0 {
             continue;
         }
-        let mut rest = line[at + 1..].chars();
+        let mut rest = text[at + 1..].chars();
         let ends = |c: char| c.is_whitespace() || ";&|)".contains(c);
-        return match rest.next() {
+        let ended = match rest.next() {
             None => true,
             // The quote around a script: `'PASS=$((PASS + 1))' …`
             Some('\'' | '"') => rest.next().is_none_or(ends),
             Some(c) => ends(c) || "}`".contains(c),
         };
+        return ended.then_some(at + 1);
     }
-    true
+    Some(bare_end(text, start))
 }
 
 /// Whether the string `text[start..end]` is a public key that code makes of it: 32 bytes of base58, the
@@ -839,12 +839,18 @@ fn is_key_maker(callee: &str) -> bool {
         "Pubkey::from_str_const",
         "Pubkey.from_string",
     ];
-    if makers.iter().any(|name| named(name)) || (named("address") && !callee.ends_with(".address"))
-    {
+    // `address(…)` alone, not a method or a member of something else (`w.address`, `$w->address`).
+    let function = callee
+        .strip_suffix("address")
+        .is_some_and(|before| !before.ends_with(|c: char| word(c) || ".>:$@\\".contains(c)));
+    if makers.iter().any(|name| named(name)) || function {
         return true;
     }
-    // `new PublicKey`, `new web3.PublicKey`
-    let Some(path) = callee.strip_suffix("PublicKey") else {
+    // `new PublicKey`, `new web3.PublicKey`, not `new EncryptedPublicKey`
+    let Some(path) = callee
+        .strip_suffix("PublicKey")
+        .filter(|p| !p.ends_with(word))
+    else {
         return false;
     };
     let path = path.trim_end_matches(|c: char| word(c) || c == '.');
