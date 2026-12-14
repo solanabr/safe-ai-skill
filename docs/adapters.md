@@ -680,6 +680,8 @@ is a call without the key the gate reads, under every client ([tiers](tiers.md#b
   `ask` reaches Grok's permission prompt even in always-approve or auto mode, a saved grant or
   a command Grok takes for safe; a client that answers every prompt by itself still approves
   it, as under Claude Code's `bypassPermissions`. A deny's reason is the line Grok shows.
+  A directory Grep's exclusion rewrite comes without `allow` under Grok, since nothing shows
+  that Grok applies `updatedInput` together with an `allow`.
 - **Redaction.** Grok replaces what the model reads with `updatedToolOutput`: a string as it
   is, on any tool; on a built-in tool, an object only in Grok's own tagged shape
   (`{"type": "Bash", …, "output_for_prompt": …}`), else the replacement is dropped and the

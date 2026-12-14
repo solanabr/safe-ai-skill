@@ -4,6 +4,44 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 ---
 
+## [1.3.12] — 2026-12-14
+
+### Changed
+
+- **The note after a command that failed in Claude Code's sandbox covers more cases (#97, #88):**
+  - A command that couldn't write a path Claude Code protects (`.claude/agents`, `commands`, `skills`, `hooks`, `settings.json`, `.mcp.json`, `.gitmodules` and the others) is told which path, and that it has to run outside the sandbox with your approval. solana-ai-kit's `/update`, `/firewall`, `skills.sh add` and `install.sh` into a new folder met this.
+  - A `git worktree add` chained with another command is explained too. Where it had `-b`, Claude is told that the branch is there now and the next try leaves `-b` out.
+  - So is a lone `git worktree add`, `git clone`, `git init` or `git worktree move` into a folder outside the project: Claude Code keeps such a call inside even where the settings let the command out.
+  - A `git clone` that the sandbox kept from writing its folder is told which folder, on any line, where 1.3.11 named a login, or nothing.
+  - `No default signer found`, where the sandbox closes a wallet that is there, comes with a note not to make a new one.
+  - A request from curl, Node, Python or a Rust client to a Solana RPC host that the settings close names the host.
+  - On a Mac at Medium and High, a program written in Go that can't check a certificate is explained.
+- **Playwright's `browser_run_code_unsafe` asks with a reason that says its JavaScript runs in the Playwright server process (#96),** not that a shell form runs. Its verdict is unchanged at every tier.
+
+### Fixed
+
+- **Code that only checks that the Solana wallet exists is no longer refused.** A new or changed Python or Node script, or code typed with `node -e`, `python3 -c`, `bun -e`, `deno eval` and the like, that asks whether the default wallet is there or for its metadata (`fs.existsSync`, `fs.statSync`, `fs.accessSync`, `fs.promises.access`, `fs.stat`, `os.path.exists`, `os.path.isfile`, `Path(…).exists()`, `os.stat`, `os.access`) and then calls an RPC was denied at every tier in 1.3.11. It is silent now. Code that also reads the wallet, passes its path to anything else, or can change what a check does while it runs (`setattr`, `getattr`, `vars()`, `eval`, `Reflect`, `defineProperty` and the like) keeps its verdict, and so does code a shell runs from a word (`bash -c`).
+- **A directory Grep in the project is no longer turned down by Claude Code's auto mode (#93).** Its exclusion rewrite now carries `allow` where Claude Code runs the search without asking: in the session's project. Outside the project, for a search aimed at env or key files, under Grok, and at Off, the rewrite still carries no decision, and Claude Code's own permissions decide. Your deny and ask rules apply either way.
+- **A directory Grep reads its `path` as Claude Code does (#93):** blanks trimmed, `..` folded before links. A path such as `" ."` now gets the exclusion rewrite.
+- **A directory Grep searches `.env.schema` again (#93)** when every one under its root passes the content guard a Read of it passes and holds no credential in a URL or a comment. Otherwise every schema stays out.
+- **`git stash pop`, `apply` and `branch` have no opinion where there is no stash, or where the stash leaves `.safe-ai-skill/policy.yaml` alone (#91).** They used to ask, and headless runs denied them. A stash that brings back a looser policy still asks; so does a `-u` or `-a` stash that holds the file, and a stash taken from another repository (`--git-dir`, `GIT_DIR`).
+- **`git stash -u` has no opinion in a project whose `.gitignore` ignores `.safe-ai-skill/`,** as solana-ai-kit's does: git leaves an ignored file in place on `-u`. It asked at every tier, and headless runs denied it. `git stash -a`, which takes ignored files, still asks.
+- **A `pkill -f` or `killall` pattern that runs through a folder named after a coding agent gets the verdict of the program it names (#92):** `.claude/worktrees/lane-a/node_modules/.bin/next dev`, a project folder named `orca`. An agent named as the program, or by its own install folders (`@anthropic-ai/claude-code`, `@openai/codex`, `claude/versions`, `~/.claude/local`, `Orca.app`), stays denied at every tier.
+- **Bash output keeps a public key that code makes under a token's name (#96):** `USDC_TOKEN = new PublicKey("…")`, `address("…")`, `pubkey!("…")`, `Pubkey::from_str("…")`. A key's name, or one that says private, secret or seed, still has a 32-byte value masked.
+- **An arithmetic expansion in Bash output, such as a test script's `'PASS=$((PASS' 'FAIL=$((FAIL'`, is not taken for a password (#96).**
+- **With almost no file descriptors left (a very low `ulimit -n`), every hook answers as it does when the engine crashes:** Bash, MCP and Skill calls are blocked; other checked tool calls ask, and are denied when headless; a permission request is denied; a settings change and a slash command's expansion are blocked; SessionStart reports the firewall inactive. `SAFE_AI_SKILL_DISABLE=1` still turns the hooks off.
+- **The npm package downloads its binary through the proxy npm uses.** The install script and the first `safe-ai-skill` command use npm's `https-proxy` or `proxy` setting, then `https_proxy` / `HTTPS_PROXY`, and reach the hosts in npm's `noproxy` setting or `NO_PROXY` directly. This works on every supported Node, with credentials in the proxy URL and with `https://` proxies. Behind a proxy, as in Claude Code's sandbox, the download used to fail with `getaddrinfo ENOTFOUND github.com`. A `socks` proxy in those settings now stops the download with a message. Without a proxy, nothing changes.
+
+### Documentation
+
+- **Three statements that disagreed with the engine (#95).** The shared on-chain list's header no longer calls `solana program close --buffers` irreversible (shared lists contract 1.2.3, a comment change). `tier off` no longer mentions a kit file, which no release since 1.3.8 reads. docs/tiers.md now says Bash may read the folders that hold the plugin and its data, and `installed_plugins.json`, while any use of the data folder or the plugin's own folder stays refused.
+
+### Tooling & CI
+
+- **The npm install e2e installs with npm 12,** whose first run downloads and checks the binary, **and installs through a local proxy on Node 18.** The npm smoke tests how the proxy is chosen and that a refused tunnel fails the install.
+- **Three tests no longer depend on how busy the machine is (#85):** the opencode plugin test, the long `cd` chain test and the tier matrix. In test builds, the engine's time limits can be set long for them; release builds never read that setting.
+- **The sandbox check (`scripts/sandbox-check/check.py`) protects the repository's `.git/worktrees`, as Claude Code does,** and has a row for a chained `git worktree add`.
+
 ## [1.3.11] — 2026-12-13
 
 ### Changed
