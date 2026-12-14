@@ -65,6 +65,18 @@ impl World {
         tier: Tier,
         headless: bool,
     ) -> Value {
+        self.run_with(cwd, project, stdin, tier, headless, &[])
+    }
+
+    fn run_with(
+        &self,
+        cwd: &Path,
+        project: Option<&Path>,
+        stdin: String,
+        tier: Tier,
+        headless: bool,
+        env: &[(&str, &str)],
+    ) -> Value {
         let mut inv = Invocation::new(&["gate-read"])
             .plugin_data(self.data.path())
             .home(self.home.path())
@@ -76,6 +88,9 @@ impl World {
         }
         if let Some(project) = project {
             inv = inv.env("CLAUDE_PROJECT_DIR", &project.to_string_lossy());
+        }
+        for (k, v) in env {
+            inv = inv.env(k, v);
         }
         let run = inv.run();
         assert_eq!(run.code, Some(0), "{}", run.stderr);
@@ -167,6 +182,119 @@ fn a_directory_grep_claude_code_may_ask_about_keeps_no_decision() {
             assert_eq!(rewritten(&out), "", "link in, {case}");
         }
     }
+}
+
+/// A payload for a Grep of the `path` string as Claude wrote it, from `cwd`.
+fn grep_of(cwd: &Path, path: &str, glob: Option<&str>) -> String {
+    let mut input = json!({"pattern": "HELIUS_KEY", "path": path});
+    if let Some(glob) = glob {
+        input["glob"] = json!(glob);
+    }
+    json!({"hook_event_name": "PreToolUse", "tool_name": "Grep", "permission_mode": "auto",
+           "cwd": cwd, "tool_input": input})
+    .to_string()
+}
+
+/// Claude Code trims `path` and folds `..` before it follows a link: the gate judges that root.
+#[cfg(unix)]
+#[test]
+fn a_path_is_read_as_claude_code_reads_it() {
+    let w = World::new("grw-path");
+    let (proj, other) = (w.proj.path(), w.other.path());
+    // `link/../out` is `out`, a link out of the project, not `a/b/../out`, a folder in it.
+    std::fs::create_dir_all(proj.join("a/b")).unwrap();
+    std::fs::create_dir_all(proj.join("a/out")).unwrap();
+    std::os::unix::fs::symlink(proj.join("a/b"), proj.join("link")).unwrap();
+    std::os::unix::fs::symlink(other, proj.join("out")).unwrap();
+    std::fs::write(
+        other.join(".env.schema"),
+        "# @sensitive\nHELIUS_KEY=Zq8vN3xK7pL2mR9tW4yB6cD1fH5jS0aE\n",
+    )
+    .unwrap();
+    // `far/../src` is the project's `src` to Claude Code, and `<other>/src` to a reader that
+    // follows `far` first: no allow either.
+    std::os::unix::fs::symlink(other.join("src"), proj.join("far")).unwrap();
+    // ` ../<other>` is `../<other>`, not a folder named ` ..` in the project.
+    let name = other.file_name().unwrap().to_string_lossy().to_string();
+    std::fs::create_dir_all(proj.join(" ..").join(&name)).unwrap();
+    std::fs::write(proj.join(".env.schema"), "# @required\nHELIUS_KEY=\n").unwrap();
+    for (tier, headless) in TIERS {
+        let case = format!("{tier:?} headless {headless}");
+        let out = w.run(
+            proj,
+            Some(proj),
+            grep_of(proj, "link/../out", None),
+            tier,
+            headless,
+        );
+        assert_eq!(rewritten(&out), "", "link/../out, {case}");
+        let glob = out["updatedInput"]["glob"].as_str().unwrap_or_default();
+        assert!(!glob.contains("[s][!ac]*"), "a bad schema there: {glob}");
+        let out = w.run(
+            proj,
+            Some(proj),
+            grep_of(proj, "far/../src", None),
+            tier,
+            headless,
+        );
+        assert_eq!(rewritten(&out), "", "far/../src, {case}");
+        let spaced = format!(" ../{name}");
+        let out = w.run(
+            proj,
+            Some(proj),
+            grep_of(proj, &spaced, None),
+            tier,
+            headless,
+        );
+        assert_eq!(rewritten(&out), "", "{spaced:?}, {case}");
+        // A path of blanks around `.` is the project: it gets the rewrite, not silence.
+        for spelled in [" .", ". ", "\t.", "\u{feff}."] {
+            let out = w.run(
+                proj,
+                Some(proj),
+                grep_of(proj, spelled, None),
+                tier,
+                headless,
+            );
+            assert_eq!(rewritten(&out), "allow", "{spelled:?}, {case}");
+        }
+    }
+}
+
+/// No `allow` for a search aimed at env files, from a worktree for the project outside it, from
+/// a cwd outside the project, or when Grok started the hook.
+#[test]
+fn other_searches_claude_code_may_ask_about_keep_no_decision() {
+    let w = World::new("grw-more");
+    let (proj, other) = (w.proj.path(), w.other.path());
+    let tree = proj.join(".claude/worktrees/wt");
+    std::fs::create_dir_all(tree.join("src")).unwrap();
+    std::fs::write(tree.join(".env"), "HELIUS_KEY=placeholder\n").unwrap();
+    let src = proj.join("src");
+    let (src_s, tree_s, proj_s) = (
+        src.to_string_lossy().to_string(),
+        tree.to_string_lossy().to_string(),
+        proj.to_string_lossy().to_string(),
+    );
+    let relaxed = |cwd: &Path, payload: String, env: &[(&str, &str)]| {
+        w.run_with(cwd, Some(proj), payload, Tier::Relaxed, false, env)
+    };
+    // At Relaxed a search for project env files runs, rewritten, with no decision.
+    let out = relaxed(proj, grep_of(proj, &proj_s, Some(".env.local")), &[]);
+    assert_eq!(out["permissionDecision"], Value::Null, "{out}");
+    assert!(out["updatedInput"]["glob"].is_string(), "{out}");
+    // From a worktree under the project: the worktree is the working directory.
+    let out = relaxed(&tree, grep_of(&tree, &src_s, None), &[]);
+    assert_eq!(rewritten(&out), "", "project from its worktree");
+    let out = relaxed(&tree, grep_of(&tree, &tree_s, None), &[]);
+    assert_eq!(rewritten(&out), "allow", "the worktree itself");
+    // From a cwd outside the session's project.
+    let out = relaxed(other, grep_of(other, &proj_s, None), &[]);
+    assert_eq!(rewritten(&out), "", "cwd outside");
+    // Started by Grok, whatever the payload's shape.
+    let grok = [("GROK_HOOK_EVENT", "pre_tool_use")];
+    let out = relaxed(proj, grep_of(proj, &proj_s, None), &grok);
+    assert_eq!(rewritten(&out), "", "under Grok");
 }
 
 #[test]

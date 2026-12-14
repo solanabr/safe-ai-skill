@@ -611,25 +611,37 @@ fn schema_denied(why: &str) -> Decision {
 // Grep
 // ---------------------------------------------------------------------------------------
 
+/// Claude Code's `path` as its file tools read it: JavaScript's `trim()` (whitespace and U+FEFF,
+/// not U+0085).
+fn trimmed(path: &str) -> &str {
+    path.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+}
+
+/// The directory a Grep of `path` (already [`trimmed`]) from `cwd` searches, as Claude Code finds
+/// it: `~` expanded, made absolute, and `..` folded before any link is followed (Node's
+/// `path.normalize`). An empty `path` is the hook `cwd`.
+fn search_root(path: &str, cwd: &Path, homes: &[String]) -> PathBuf {
+    match path.is_empty() {
+        true => crate::adapt::lexical(cwd),
+        false => crate::adapt::lexical(&absolute(path, cwd, homes)),
+    }
+}
+
 fn decide_grep(input: Option<&Value>, cwd: &Path, policy: &Policy) -> ReadVerdict {
     let Some(input) = input.and_then(Value::as_object) else {
         return ReadVerdict::Decide(Decision::Defer);
     };
-    let path = input.get("path").and_then(Value::as_str).unwrap_or("");
+    let path = trimmed(input.get("path").and_then(Value::as_str).unwrap_or(""));
     let glob = input.get("glob").and_then(Value::as_str).unwrap_or("");
     let homes = secretpath::homes_resolved();
-    let target = if path.trim().is_empty() {
-        cwd.to_path_buf()
-    } else {
-        absolute(path, cwd, &homes)
-    };
+    let target = search_root(path, cwd, &homes);
 
     // A root on a network share that is not looked up may be a directory: it gets the full
     // exclusion list (ripgrep ignores `--glob` for a single file anyway).
     let foreign = crate::localfs::is_foreign(&target);
     if !foreign && !crate::localfs::is_dir(&target) {
         // A single file (or nothing): judged like a Read; the glob does not apply.
-        if path.trim().is_empty() {
+        if path.is_empty() {
             return ReadVerdict::Decide(Decision::Defer);
         }
         return ReadVerdict::Decide(decide_path_by(By::Tool, path, cwd, policy));
@@ -644,6 +656,16 @@ fn decide_grep(input: Option<&Value>, cwd: &Path, policy: &Policy) -> ReadVerdic
 
     let real = crate::localfs::canonicalize(&target).unwrap_or_else(|_| target.clone());
     if let Some(verdict) = credpaths::grep_root(&target, &real, &homes) {
+        return ReadVerdict::Decide(verdict.into());
+    }
+    // The root with its links followed before `..` is folded, which opencode's `realpath`
+    // searches: a store there is denied too.
+    let unfolded = match path.is_empty() {
+        true => target.clone(),
+        false => absolute(path, cwd, &homes),
+    };
+    let resolved = crate::localfs::canonicalize(&unfolded).unwrap_or_else(|_| unfolded.clone());
+    if let Some(verdict) = credpaths::grep_root(&unfolded, &resolved, &homes) {
         return ReadVerdict::Decide(verdict.into());
     }
     if !credpaths::lists_available() {
@@ -670,7 +692,9 @@ fn decide_grep(input: Option<&Value>, cwd: &Path, policy: &Policy) -> ReadVerdic
     let exclusion = if keep_env {
         grep_exclusion_keeping_env(&real, &target)
     } else {
-        grep_exclusion_searching_templates(&real, &target, policy)
+        let schemas = schemas_searchable(&real, policy)
+            && (resolved == real || schemas_searchable(&resolved, policy));
+        grep_exclusion_searching_templates(&real, &target, policy, schemas)
     };
     let new_glob = if glob.trim().is_empty() {
         exclusion
@@ -683,41 +707,65 @@ fn decide_grep(input: Option<&Value>, cwd: &Path, policy: &Policy) -> ReadVerdic
 }
 
 /// Whether Claude Code runs the directory Grep `input` (from `cwd`) without asking anyone, so
-/// that its rewrite may carry `allow`: the root, as given (made absolute, `..` folded) and as
-/// resolved, lies in the directory the session started in ([`crate::policy::tier::session_dir`]),
-/// which is neither a home nor above one, and the root is on no network share. Claude Code's
-/// file tools need no approval in their working directory in any permission mode and still
-/// prompt for paths outside it, so an `allow` there would skip the user's own flow. A Grep
-/// anywhere else keeps a rewrite with no decision. Deny and ask rules apply over an `allow`.
+/// that its rewrite may carry `allow`. Claude Code's file tools need no approval in their working
+/// directory in any permission mode and prompt for paths outside it, so an `allow` there would
+/// skip the user's own flow; a Grep anywhere else keeps a rewrite with no decision, and deny and
+/// ask rules apply over an `allow` anyway. The working directory is the one the session started
+/// in ([`crate::policy::tier::session_dir`]), neither a home nor above one, or the worktree under
+/// its `.claude/worktrees/` that the hook `cwd` is in; the `cwd` must lie in it. The root
+/// ([`search_root`]) must lie in it as spelled and as resolved, and so must the root with its links
+/// followed before `..` is folded; no network share. A search aimed at env or key files
+/// ([`glob_targets_secrets`]) gets no `allow`.
 pub fn rewrite_runs_unasked(input: Option<&Value>, cwd: &Path) -> bool {
-    let path = input
-        .and_then(|i| i.get("path"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let field = |k: &str| input.and_then(|i| i.get(k)).and_then(Value::as_str);
+    if glob_targets_secrets(field("glob").unwrap_or("")) {
+        return false;
+    }
+    let path = trimmed(field("path").unwrap_or(""));
     let homes = secretpath::homes_resolved();
-    let target = match path.trim().is_empty() {
+    let target = search_root(path, cwd, &homes);
+    let unfolded = match path.is_empty() {
         true => cwd.to_path_buf(),
         false => absolute(path, cwd, &homes),
     };
     let session = crate::policy::tier::session_dir(cwd);
-    if crate::localfs::is_foreign(&target) || crate::localfs::is_foreign(&session) {
+    if [&target, &unfolded, &session, &cwd.to_path_buf()]
+        .iter()
+        .any(|p| crate::localfs::is_foreign(p))
+    {
         return false;
     }
-    let (Ok(real), Ok(project)) = (
-        crate::localfs::canonicalize(&target),
-        crate::localfs::canonicalize(&session),
+    let canonical = |p: &Path| crate::localfs::canonicalize(p).ok();
+    let (Some(real), Some(resolved), Some(project), Some(here)) = (
+        canonical(&target),
+        canonical(&unfolded),
+        canonical(&session),
+        canonical(cwd),
     ) else {
         return false;
     };
     let broad = project.parent().is_none()
         || homes
             .iter()
-            .filter_map(|h| crate::localfs::canonicalize(h).ok())
+            .filter_map(|h| canonical(Path::new(h)))
             .any(|home| home.starts_with(&project));
-    let given = crate::adapt::lexical(&target);
-    !broad
-        && real.starts_with(&project)
-        && (given.starts_with(crate::adapt::lexical(&session)) || given.starts_with(&project))
+    if broad || !here.starts_with(&project) {
+        return false;
+    }
+    // A cwd in a worktree under the project's `.claude/worktrees/` narrows it to that worktree.
+    let worktrees = Path::new(".claude").join("worktrees");
+    let inner = here
+        .strip_prefix(project.join(&worktrees))
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .map(|name| worktrees.join(name));
+    let (work, spelled) = match &inner {
+        Some(rel) => (project.join(rel), crate::adapt::lexical(&session).join(rel)),
+        None => (project.clone(), crate::adapt::lexical(&session)),
+    };
+    real.starts_with(&work)
+        && resolved.starts_with(&work)
+        && (target.starts_with(&spelled) || target.starts_with(&work))
 }
 
 /// The ` !{…}` negated brace group appended to a Grep's glob over `dir`
@@ -737,10 +785,15 @@ fn grep_exclusion_as(dir: &Path, given: &Path) -> String {
 
 /// [`grep_exclusion_as`] with the `**/.env.*` rule narrowed so the templates the policy keeps
 /// readable stay searchable ([`searchable_templates`], [`credpaths::env_dot_exclusions`]), and
-/// `.env.schema` too when every one the search can reach passes its guard ([`schemas_searchable`]).
-fn grep_exclusion_searching_templates(dir: &Path, given: &Path, policy: &Policy) -> String {
+/// `.env.schema` too with `schemas` ([`schemas_searchable`] for every root the search may be).
+fn grep_exclusion_searching_templates(
+    dir: &Path,
+    given: &Path,
+    policy: &Policy,
+    schemas: bool,
+) -> String {
     let mut templates = searchable_templates(policy);
-    if schemas_searchable(dir, policy) {
+    if schemas {
         templates.push(SCHEMA);
     }
     let alts: Vec<String> = credpaths::grep_exclusions_as(dir, given)
@@ -787,8 +840,10 @@ const MAX_SCHEMA_SURVEY_TIME: Duration = Duration::from_millis(50);
 
 /// Whether a directory Grep over `root` (resolved) may search `.env.schema`, as a Read may read
 /// one: the policy keeps it readable ([`kept_readable`]) and every `.env.schema` under `root`
-/// passes its content guard ([`guard_env_schema`]), followed to the file it names. Links are not
-/// followed and ignore files are not read, so an ignored schema counts. A walk that cannot see
+/// passes its content guard ([`guard_env_schema`]), followed to the file it names, and holds
+/// nothing redaction would blank ([`redact::scrub`]) and no credential in a URL or a comment
+/// ([`schema_holds_credentials`]). Links are not followed and ignore files are not read, so an
+/// ignored schema counts. A walk that cannot see
 /// everything (a link to a directory, an unreadable entry, a network share, past
 /// [`MAX_SCHEMA_SURVEY_ENTRIES`] or [`MAX_SCHEMA_SURVEY_TIME`]) keeps every schema out.
 fn schemas_searchable(root: &Path, policy: &Policy) -> bool {
@@ -812,12 +867,75 @@ fn schemas_searchable(root: &Path, policy: &Policy) -> bool {
         if entry.file_name() != SCHEMA {
             continue;
         }
-        let guarded = crate::localfs::canonicalize(path).map(|real| guard_env_schema(&real));
-        if !matches!(guarded, Ok(Decision::Defer)) {
+        let Ok(real) = crate::localfs::canonicalize(path) else {
+            return false;
+        };
+        if guard_env_schema(&real) != Decision::Defer {
+            return false;
+        }
+        // A search prints every match beside the others, so what the guard lets a Read show is
+        // not enough here: nothing redaction would blank, and no credential in a URL or comment.
+        let Ok(bytes) = std::fs::read(&real) else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        if redact::scrub(&text).is_some() || schema_holds_credentials(&text) {
             return false;
         }
     }
     true
+}
+
+/// Query parameter names (any case, as parts) a URL carries a credential under.
+const CREDENTIAL_PARAMS: &[&str] = &[
+    "key",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "auth",
+    "sig",
+    "credential",
+];
+
+/// Whether a schema `text` holds a credential its guard lets through: a URL with a password, or
+/// with a value under a [`CREDENTIAL_PARAMS`] query name, anywhere in it; or a commented-out
+/// `KEY=value` whose value looks secret (16 characters or more, no placeholder).
+fn schema_holds_credentials(text: &str) -> bool {
+    let url_secret = text
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`'))
+        .filter_map(|token| {
+            // The URL starts at its scheme: `RPC_URL=https://…` is `https://…`.
+            let at = token.find("://")?;
+            let scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+            let start = token[..at]
+                .char_indices()
+                .rev()
+                .find(|(_, c)| !scheme(*c))
+                .map_or(0, |(i, c)| i + c.len_utf8());
+            url::Url::parse(token.get(start..)?).ok()
+        })
+        .any(|url| {
+            url.password().is_some_and(|p| !p.is_empty())
+                || url.query_pairs().any(|(name, value)| {
+                    let name = name.to_ascii_lowercase();
+                    !value.is_empty() && CREDENTIAL_PARAMS.iter().any(|w| name.contains(w))
+                })
+        });
+    let commented_secret = text
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix('#'))
+        .filter_map(|rest| rest.split_once('='))
+        .filter(|(key, _)| {
+            let key = key.trim();
+            !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+        .any(|(_, value)| {
+            let value = value.trim().trim_matches(['"', '\'']);
+            matches!(Shown::of(value.as_bytes()), Shown::Set { len, .. } if len >= 16)
+        });
+    url_secret || commented_secret
 }
 
 /// [`grep_exclusion`] without the project env globs (`**/.env`, `**/.env.*`), for an env Grep
@@ -1617,6 +1735,23 @@ mod tests {
         assert!(left_out(&g), "{g}");
         std::fs::write(p.0.join("a/b/.env.schema"), "K=\n").unwrap();
         assert!(searched(&glob(&policy())));
+        // So does one the guard passes with a credential in a URL or a comment.
+        let alone = Project::new("schema-alone");
+        for body in [
+            "RPC_URL=https://mainnet.helius-rpc.com/?api-key=3f1c2a9b-4e5f-6789-abcd-ef0123456789\n",
+            "DATABASE_URL=postgres://admin:S3cr3tP4ssw0rdValue@db.internal:5432/app\n",
+            "# @sensitive\nHELIUS_KEY=\n# HELIUS_KEY=Zq8vN3xK7pL2mR9tW4yB6cD1fH5jS0aE\n",
+            "# RPC_URL=\"https://rpc.example/?token=Zq8vN3xK7pL2mR9t\"\nRPC_URL=\n",
+        ] {
+            std::fs::write(alone.0.join(".env.schema"), body).unwrap();
+            let guard = guard_env_schema(&alone.0.join(".env.schema"));
+            assert_eq!(guard, Decision::Defer, "{body}");
+            std::fs::write(p.0.join("a/b/.env.schema"), body).unwrap();
+            let g = glob(&policy());
+            assert!(left_out(&g), "{body}: {g}");
+        }
+        std::fs::write(p.0.join("a/b/.env.schema"), "K=\n").unwrap();
+        assert!(searched(&glob(&policy())));
         // So does a policy that no longer keeps `.env.schema` readable.
         let mut narrowed = policy();
         narrowed
@@ -1625,6 +1760,24 @@ mod tests {
             .retain(|g| g != "**/.env.schema");
         let g = glob(&narrowed);
         assert!(left_out(&g), "{g}");
+        // Both roots `link/../out` may name are looked through: `out` (Claude Code folds `..`
+        // first) and `a/out` (opencode's `realpath` follows `link` first), which has one with a
+        // value.
+        #[cfg(unix)]
+        {
+            let q = Project::new("schema-roots");
+            for dir in ["out", "a/b", "a/out"] {
+                std::fs::create_dir_all(q.0.join(dir)).unwrap();
+            }
+            std::os::unix::fs::symlink(q.0.join("a/b"), q.0.join("link")).unwrap();
+            std::fs::write(q.0.join("a/out/.env.schema"), value).unwrap();
+            let input = serde_json::json!({"pattern": "KEY", "path": "link/../out"});
+            let g = match decide_tool("Grep", Some(&input), &q.0, &policy()) {
+                ReadVerdict::Rewrite(v) => v["glob"].as_str().unwrap_or_default().to_string(),
+                other => panic!("{other:?}"),
+            };
+            assert!(left_out(&g), "{g}");
+        }
         // And a walk that cannot see all: a link to a folder.
         #[cfg(unix)]
         {

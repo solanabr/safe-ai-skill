@@ -1308,9 +1308,9 @@ fn cmd_gate_read() -> ExitCode {
     let decision = match verdict {
         read::ReadVerdict::Decide(decision) => decision,
         read::ReadVerdict::Rewrite(updated) => {
-            // Grok's answer to an `allow` is not known to apply the rewrite with it.
-            let unasked =
-                !input.grok && read::rewrite_runs_unasked(input.tool_input.as_ref(), &cwd);
+            // Grok is not known to apply the rewrite that comes with an `allow`.
+            let grok = input.grok || safe_ai_skill::grok::running_under();
+            let unasked = !grok && read::rewrite_runs_unasked(input.tool_input.as_ref(), &cwd);
             match emit_rewrite(updated, unasked, &effective, &dir, &input, &raw) {
                 Some(decision) => decision,
                 None => return ExitCode::SUCCESS,
