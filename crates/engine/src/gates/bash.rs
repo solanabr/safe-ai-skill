@@ -60,6 +60,7 @@ mod runs;
 mod writes;
 
 pub(crate) use memo::memo_verdict;
+pub(crate) use ranfiles::typed_only_checked;
 pub(crate) use ranfiles::verdict as ran_files_verdict;
 pub(crate) use runs::{anchor_commands, AnchorCommand};
 pub(crate) use writes::solana_written;

@@ -522,6 +522,14 @@ const CHECK_NAMES: &[&str] = &[
     "expanduser",
 ];
 
+/// Whether Python (`python`) or Node code `code` typed on a line names the Solana keypair `path`
+/// only to ask whether it is there or what its metadata is ([`only_checked`]): the line's path check
+/// ([`creddump`]) then gives up its deny for it, as for a script file a line runs.
+pub(crate) fn typed_only_checked(code: &str, path: &str, python: bool) -> bool {
+    let kind = if python { Kind::Python } else { Kind::Node };
+    is_keypair(path) && only_checked(&creddump::code_as_read(code), path, kind)
+}
+
 /// Whether code `read` as the path scan reads it ([`creddump::code_as_read`]) uses the key file
 /// `path` only to ask whether it is there or what its metadata is ([`CHECKS`], [`PATH_CHECKS`]):
 /// each mention of it outside comments is a whole string literal, maybe made a path
