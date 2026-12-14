@@ -12,9 +12,10 @@ mod common;
 use common::{Invocation, SandboxMode, TempDir, Tier};
 use serde_json::{json, Value};
 
-/// The parts of the plugin's block that these sentences read: the wallet closed to reads, mainnet's RPC host and a
-/// host that takes anybody's data closed.
+/// The parts of the plugin's block that these sentences read: git that writes a worktree or a clone let out, the
+/// wallet closed to reads, mainnet's RPC host and a host that takes anybody's data closed.
 const SETTINGS: &str = r#"{"sandbox":{"enabled":true,
+    "excludedCommands":["git worktree add *","git clone *"],
     "filesystem":{"denyRead":["~/.config/solana/id.json"]},
     "network":{"deniedDomains":["api.mainnet-beta.solana.com","webhook.site"]}}}"#;
 
@@ -152,6 +153,26 @@ fn cases(w: &World) -> Vec<Case> {
                  works outside the sandbox. It made branch `feat` before it failed, so run it without `-b`: `git \
                  worktree add <path> feat`.",
             ),
+        ),
+        // Alone, with a path outside the project, Claude Code keeps it in the sandbox though the settings let it out.
+        case(
+            "git worktree add -b wa ../wt-wa",
+            "Preparing worktree (new branch 'wa')\nfatal: could not create leading directories of \
+             '.git/worktrees/wt-wa': Operation not permitted",
+            true,
+            Some(
+                "Sandbox blocked `git worktree add` from the repository's settings; the repository is fine, it \
+                 works outside the sandbox. It made branch `wa` before it failed, so run it without `-b`: `git \
+                 worktree add <path> wa`.",
+            ),
+        ),
+        // In the project it runs outside the sandbox, which caused nothing then.
+        case(
+            "git worktree add -b wd .worktrees/wd",
+            "Preparing worktree (new branch 'wd')\nfatal: could not create directory of '.git/worktrees/wd': \
+             Operation not permitted",
+            true,
+            None,
         ),
         case("cd . && solana address", &no_signer, true, Some(&wallet_said)),
         case(

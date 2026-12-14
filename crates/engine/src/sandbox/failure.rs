@@ -1687,6 +1687,32 @@ mod tests {
         ] {
             assert_eq!(sentence(line, &output, &place), Some(said), "{line}");
         }
+        // Alone, where the settings let `git worktree add` out: Claude Code keeps it in the sandbox all the same when
+        // its path is absolute, starts with `~` or has `..` (the probe's own outputs).
+        let kit = super::tests::place(&["git worktree add *", "git clone *"]);
+        for (line, name) in [
+            ("git worktree add -b wa ../wt-wa", "wt-wa"),
+            ("git worktree add -b wb /w/elsewhere/wt-wb", "wt-wb"),
+            ("git worktree add -b wc ~/wt-wc", "wt-wc"),
+        ] {
+            let branch = &line["git worktree add -b ".len()..line.rfind(' ').unwrap_or(0)];
+            let output = format!(
+                "Preparing worktree (new branch '{branch}')\nfatal: could not create leading directories of \
+                 '.git/worktrees/{name}': Operation not permitted"
+            );
+            assert_eq!(
+                sentence(line, &failed(&output), &kit),
+                Some(made(branch)),
+                "{line}"
+            );
+        }
+        // Where its path stays in the project, Claude Code takes it out, and outside the sandbox caused nothing.
+        let relative = sentence(
+            "git worktree add -b wd .worktrees/wd",
+            &failed(&first("wd")),
+            &kit,
+        );
+        assert_eq!(relative, None);
         for (line, output) in [
             (
                 "git worktree add -b feat .worktrees/feat && npm install",
