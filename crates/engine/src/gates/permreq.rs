@@ -159,7 +159,7 @@ pub fn classify(
                 d => found.meta(d, &meta),
             }
             let code = tool_input.filter(|_| !mcpexec::only_reads_code(t));
-            let (d, meta) = mcpexec::decide(code, cwd, policy, dir);
+            let (d, meta) = mcpexec::decide(t, code, cwd, policy, dir);
             found.meta(d, &meta);
         }
         _ => {
