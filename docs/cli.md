@@ -52,7 +52,7 @@ safe-ai-skill tier --clear [--project]                   # drop your stored choi
 
 A tier and `--env-read` can be given in one call (`tier high --env-read deny`). Raising the tier, or tightening `--env-read` to `deny`, applies at once. Lowering it, or loosening `--env-read` back to `tier`, records a pending request that you confirm (see [Confirming a relaxation](#confirming-a-relaxation)). `--env-read ask` was removed in 1.2.0 and is refused. `mode` is a deprecated alias of `tier` that prints a warning.
 
-`tier off` turns the hooks off, as `SAFE_AI_SKILL_DISABLE=1` does, but for safe-ai-skill guarding its own files, for every project or for this repository with `--project`, wherever no kit file, repo policy or `SAFE_AI_SKILL_TIER` raises the tier ([docs/tiers.md](tiers.md#names-order-and-off)). The confirmation that puts the tier at Off also takes the plugin's sandbox block out of the session's project, as `firewall apply off` does, and says so. Raising the tier again turns the hooks back on from the next hook call, and the next session start puts the block back.
+`tier off` turns the hooks off, as `SAFE_AI_SKILL_DISABLE=1` does, but for safe-ai-skill guarding its own files, for every project or for this repository with `--project`, wherever no repo policy or `SAFE_AI_SKILL_TIER` raises the tier ([docs/tiers.md](tiers.md#names-order-and-off)). The confirmation that puts the tier at Off also takes the plugin's sandbox block out of the session's project, as `firewall apply off` does, and says so. Raising the tier again turns the hooks back on from the next hook call, and the next session start puts the block back.
 
 ### `allow`
 
