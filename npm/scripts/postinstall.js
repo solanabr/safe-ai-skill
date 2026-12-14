@@ -11,6 +11,8 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // • Zero runtime npm dependencies. Uses Node's built-in https and fs modules
 //   (Node 18+ has global fetch; we use https for reliability in older CI).
+// • Goes through the proxy npm would use for an https URL (see "proxy" below), on
+//   every supported Node, with a CONNECT tunnel of its own.
 // • The binary is placed at <package-root>/bin/safe-ai-skill-<plat> and the launcher
 //   at bin/cli.js discovers it via __dirname at exec time. It is written to a
 //   temporary file and renamed into place, so a launcher never runs half a binary.
@@ -31,6 +33,8 @@
 "use strict";
 
 const https = require("https");
+const net = require("net");
+const tls = require("tls");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
@@ -75,22 +79,206 @@ function binaryPath() {
   return name ? path.join(BIN_DIR, name) : null;
 }
 
+// ── proxy ─────────────────────────────────────────────────────────────────
+//
+// Node's https module ignores HTTPS_PROXY unless the process starts with NODE_USE_ENV_PROXY=1,
+// and only Node 22.21+ and 24.5+ have that, so where the internet is reachable only through a
+// proxy (Claude Code's sandbox, many company networks) the download failed with ENOTFOUND.
+// The proxy is chosen the way npm chooses one for an https URL: npm's https-proxy setting, then
+// its proxy setting (npm hands both to install scripts as npm_config_*), then https_proxy or
+// HTTPS_PROXY. HTTP_PROXY is for http:// URLs, and nothing here is fetched over http. Hosts that
+// npm's noproxy setting, or else no_proxy or NO_PROXY, lists go direct. Through a proxy, each
+// request opens a CONNECT tunnel to the release host and runs TLS with that host inside it: the
+// certificate is checked as on a direct connection, and the proxy's credentials go in the
+// CONNECT request only.
+
+/**
+ * The first of `names` that `env` sets to something other than blanks or "false" (npm's way to
+ * turn a proxy setting off), as { name, value }.
+ */
+function firstSet(env, names) {
+  for (const name of names) {
+    const value = (env[name] || "").trim();
+    if (value && value !== "false") return { name, value };
+  }
+  return null;
+}
+
+/** `host` without the brackets of an IPv6 address in a URL. */
+function bare(host) {
+  return host.replace(/^\[(.*)\]$/, "$1");
+}
+
+/**
+ * Whether the NO_PROXY-style `list` names the host of `target`: "*" names every host; any other
+ * entry names a host and its subdomains (a leading "." or "*." is dropped), and on a port given
+ * as "host:port" only that port. Entries are separated by commas or blanks.
+ */
+function bypassesProxy(target, list) {
+  const host = bare(target.hostname).toLowerCase();
+  const port = target.port || "443";
+  return list.toLowerCase().split(/[\s,]+/).some((entry) => {
+    if (entry === "*") return true;
+    const withPort = /^\[([^\]]*)\](?::(\d+))?$/.exec(entry) || /^([^:]*):(\d+)$/.exec(entry);
+    const name = (withPort ? withPort[1] : entry).replace(/^\*?\./, "");
+    if (withPort && withPort[2] && withPort[2] !== port) return false;
+    return name !== "" && (host === name || host.endsWith(`.${name}`));
+  });
+}
+
+/**
+ * The proxy for the https URL `target` as { url, name }, `name` being the variable it came from,
+ * or null to connect directly. Throws when that variable holds no http or https proxy URL; the
+ * message names the variable, never its value, which may carry credentials.
+ */
+function proxyFor(target, env = process.env) {
+  const chosen = firstSet(env, ["npm_config_https_proxy", "npm_config_proxy", "https_proxy", "HTTPS_PROXY"]);
+  if (!chosen) return null;
+  const noProxy = firstSet(env, ["npm_config_noproxy", "no_proxy", "NO_PROXY"]);
+  if (noProxy && bypassesProxy(target, noProxy.value)) return null;
+  const invalid = new Error(
+    `${chosen.name} is not a valid proxy URL ([user:password@]host:port, with any "/", "?" or "#" ` +
+    `in the credentials percent-encoded)`
+  );
+  let url;
+  try {
+    // A bare host:port means an http proxy, as for npm's own proxy settings and curl.
+    url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(chosen.value) ? chosen.value : `http://${chosen.value}`);
+  } catch (_) {
+    throw invalid;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error(`${chosen.name} names a ${url.protocol.slice(0, -1)} proxy; only http and https proxies are supported`);
+  }
+  // A path, query or fragment is most likely the tail of credentials with a raw "/", "?" or "#",
+  // which would otherwise be taken for the host and printed.
+  if (url.pathname !== "/" || url.search || url.hash) throw invalid;
+  return { url, name: chosen.name };
+}
+
+/**
+ * An https.Agent for one request over `tunnel`, a socket a proxy has connected to `host`: TLS with
+ * `host` runs inside it. The agent keeps the connection alive: on "Connection: close" the server
+ * closes first, and Claude Code's sandbox proxy then dropped the last few kilobytes of a large
+ * download (Node's own proxy support did the same without keep-alive). A short body still fails
+ * the download, never passes it. destroy() closes the tunnel.
+ */
+class TunnelAgent extends https.Agent {
+  constructor(tunnel, host) {
+    super({ keepAlive: true });
+    this.tunnel = tunnel;
+    this.tunnelHost = host;
+  }
+
+  createConnection() {
+    const host = this.tunnelHost;
+    return tls.connect({ socket: this.tunnel, host, servername: net.isIP(host) ? undefined : host });
+  }
+
+  destroy() {
+    super.destroy();
+    this.tunnel.destroy();
+  }
+}
+
+/**
+ * Open a CONNECT tunnel through `proxy` to the host of `target` and resolve to a TunnelAgent for
+ * it. The proxy's answer is read in paused mode, as Node's own proxy support does, so nothing but
+ * TLS reads the tunnel after it.
+ */
+function tunnelAgent(proxy, target) {
+  const host = bare(target.hostname);
+  const authority = `${target.hostname}:${target.port || 443}`;
+  const where = `proxy ${proxy.url.host} (${proxy.name})`; // host and port only, never credentials
+  let request = `CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n`;
+  if (proxy.url.username || proxy.url.password) {
+    const decode = (part) => {
+      try {
+        return decodeURIComponent(part);
+      } catch (_) {
+        return part; // a stray "%": the proxy judges the credentials
+      }
+    };
+    const credentials = `${decode(proxy.url.username)}:${decode(proxy.url.password)}`;
+    request += `Proxy-Authorization: Basic ${Buffer.from(credentials).toString("base64")}\r\n`;
+  }
+  request += "\r\n";
+  const proxyHost = bare(proxy.url.hostname);
+  const secure = proxy.url.protocol === "https:";
+  const port = Number(proxy.url.port) || (secure ? 443 : 80);
+  return new Promise((resolve, reject) => {
+    const socket = secure
+      ? tls.connect({ host: proxyHost, port, servername: net.isIP(proxyHost) ? undefined : proxyHost })
+      : net.connect({ host: proxyHost, port });
+    let answer = "";
+    const settle = (error) => {
+      socket.removeListener("readable", onReadable);
+      socket.removeListener("end", onEnd);
+      socket.removeListener("error", onError);
+      socket.removeListener("timeout", onTimeout);
+      socket.setTimeout(0);
+      if (!error) {
+        resolve(new TunnelAgent(socket, host));
+        return;
+      }
+      socket.destroy();
+      reject(new Error(`${where}: ${error}`));
+    };
+    const onReadable = () => {
+      let chunk;
+      while ((chunk = socket.read()) !== null) {
+        answer += chunk.toString("latin1");
+        const end = answer.indexOf("\r\n\r\n");
+        if (end === -1) {
+          if (answer.length > 65536) {
+            settle("answered CONNECT with an oversized header");
+            return;
+          }
+          continue;
+        }
+        const status = (/^HTTP\/1\.[01] (\d{3})[ \r]/.exec(answer) || [])[1];
+        if (status !== "200") settle(`refused a tunnel to ${authority} (HTTP ${status || "?"})`);
+        else if (end + 4 !== answer.length) settle(`sent data before TLS on the tunnel to ${authority}`);
+        else settle();
+        return;
+      }
+    };
+    const onEnd = () => settle(`closed the connection before answering CONNECT ${authority}`);
+    const onError = (err) => settle(err.message);
+    const onTimeout = () => settle("no answer in 60 s");
+    socket.setTimeout(60_000);
+    socket.on("timeout", onTimeout);
+    socket.on("error", onError);
+    socket.on("end", onEnd);
+    socket.on("readable", onReadable);
+    socket.write(request);
+  });
+}
+
 // ── https helpers ─────────────────────────────────────────────────────────
 
 /**
- * Download a URL, following up to `maxRedirects` redirects.
- * Returns a Buffer on success; throws on HTTP error or timeout.
+ * Download an https URL (relative to `base`, for a redirect), following up to `maxRedirects`
+ * redirects; each hop goes through the proxy `proxyFor` picks for its host.
+ * Returns a Buffer on success; throws on HTTP error or timeout, or for a URL that is not https.
  */
-function download(url, maxRedirects = 5) {
+async function download(url, maxRedirects = 5, base = undefined) {
+  const target = new URL(url, base);
+  url = target.href;
+  if (target.protocol !== "https:") {
+    throw new Error(`Refusing to download ${url}: not an https URL`);
+  }
+  const proxy = proxyFor(target);
+  const agent = proxy ? await tunnelAgent(proxy, target) : undefined;
   return new Promise((resolve, reject) => {
-    const req = https.get(url, { timeout: 60_000 }, (res) => {
+    const req = https.get(url, { timeout: 60_000, agent }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         if (maxRedirects <= 0) {
           reject(new Error(`Too many redirects downloading ${url}`));
           return;
         }
-        resolve(download(res.headers.location, maxRedirects - 1));
+        resolve(download(res.headers.location, maxRedirects - 1, url));
         return;
       }
       if (res.statusCode !== 200) {
@@ -108,7 +296,7 @@ function download(url, maxRedirects = 5) {
       reject(new Error(`Timeout downloading ${url}`));
     });
     req.on("error", reject);
-  });
+  }).finally(() => agent?.destroy());
 }
 
 // ── checksum verification ─────────────────────────────────────────────────
@@ -269,7 +457,7 @@ function describeError(err) {
     : `safe-ai-skill: unexpected install error: ${err.message}`;
 }
 
-module.exports = { PKG_NAME, PKG_VERSION, binaryPath, ensureBinary, describeError };
+module.exports = { PKG_NAME, PKG_VERSION, binaryPath, ensureBinary, describeError, proxyFor };
 
 if (require.main === module) {
   ensureBinary((msg) => console.log(msg)).catch((err) => {
