@@ -687,19 +687,99 @@ fn uses_only_checked(code: &str, name: &str, set: usize, texts: &[Range<usize>])
     })
 }
 
-/// Whether code may make a check read the file: it defines or sets a name a check is called by
-/// ([`CHECK_NAMES`]: `function existsSync`, `def exists`, `os.path.exists = …`, `{existsSync: …}`,
-/// `existsSync(p) {`), or binds what a check is called on to other than its module: `fs` in Node,
-/// `os`, `os.path` and `Path` in Python. Its comments and strings (`texts`) are no code.
+/// Python builtins that set, get or run code by name: a call of one, not a method (`re.compile`).
+const PY_BUILTINS: &[&str] = &[
+    "setattr", "getattr", "delattr", "globals", "locals", "exec", "eval", "compile",
+];
+
+/// Python modules that reach into other modules, and the parts of `os.path`.
+const PY_MODULES: &[&str] = &[
+    "importlib",
+    "builtins",
+    "posix",
+    "posixpath",
+    "ntpath",
+    "genericpath",
+];
+
+/// JavaScript that sets, wraps or runs code by name.
+const JS_REFLECTION: &[&str] = &[
+    "eval",
+    "Function",
+    "Reflect",
+    "Proxy",
+    "defineProperty",
+    "defineProperties",
+    "setPrototypeOf",
+    "prototype",
+    "globalThis",
+    "binding",
+];
+
+/// The dunder names a script uses that change no code: `if __name__ == "__main__":`.
+const DUNDERS: &[&str] = &[
+    "__name__",
+    "__main__",
+    "__file__",
+    "__init__",
+    "__doc__",
+    "__version__",
+    "__all__",
+    "__future__",
+];
+
+/// The modules Node code may bind `fs` to.
+const FS_MODULES: &[&str] = &["fs", "node:fs", "fs/promises", "node:fs/promises"];
+
+/// The whole-word uses of `name` in `code` outside its comments and strings (`texts`): where each
+/// starts and ends.
+fn code_words<'a>(
+    code: &'a str,
+    name: &'a str,
+    texts: &'a [Range<usize>],
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    code.match_indices(name).filter_map(move |(at, _)| {
+        let end = at + name.len();
+        let whole = !code[..at].ends_with(part) && !code[end..].starts_with(part);
+        (whole && !secrets::in_spans(texts, at)).then_some((at, end))
+    })
+}
+
+/// The statement of `code` at `at`: its line, or the part of it between `;`.
+fn statement_at(code: &str, at: usize) -> &str {
+    let start = code[..at].rfind(['\n', ';']).map_or(0, |i| i + 1);
+    let end = code[at..].find(['\n', ';']).map_or(code.len(), |i| at + i);
+    code[start..end].trim()
+}
+
+/// Whether a statement of Node code is all a binding of `fs` to its module:
+/// `const fs = require('fs')`, `import fs from "node:fs"`, `import * as fs from 'fs'`.
+fn binds_fs(statement: &str) -> bool {
+    let text = statement.split_whitespace().collect::<Vec<_>>().join(" ");
+    FS_MODULES.iter().any(|module| {
+        ['\'', '"'].iter().any(|quote| {
+            let module = format!("{quote}{module}{quote}");
+            ["const", "let", "var"]
+                .iter()
+                .any(|word| text == format!("{word} fs = require({module})"))
+                || text == format!("import fs from {module}")
+                || text == format!("import * as fs from {module}")
+        })
+    })
+}
+
+/// Whether code may make a check read the file, so that the file counts as read
+/// ([`only_checked`]). Its comments and strings (`texts`) are no code. That is when it:
+/// - defines or sets a name a check is called by ([`CHECK_NAMES`]: `function existsSync`,
+///   `def exists`, `os.path.exists = …`, `{existsSync: …}`, `existsSync(p) {`), or names one in a
+///   string (`setattr(os.path, "exists", …)`, `mock.patch("os.path.exists", …)`);
+/// - can change code at run time: a Python builtin of [`PY_BUILTINS`], a module of [`PY_MODULES`],
+///   `sys.modules` or `import *`, JavaScript of [`JS_REFLECTION`], a dunder other than [`DUNDERS`];
+/// - holds what a check is called on other than to call it ([`module_held`]).
 fn redefines_a_check(code: &str, texts: &[Range<usize>], kind: Kind) -> bool {
     let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
-    let words = |name: &'static str| {
-        code.match_indices(name).filter_map(move |(at, _)| {
-            let end = at + name.len();
-            let whole = !code[..at].ends_with(part) && !code[end..].starts_with(part);
-            (whole && !secrets::in_spans(texts, at)).then_some((at, end))
-        })
-    };
+    let words = |name: &'static str| code_words(code, name, texts);
     let defined = |at: usize, end: usize| {
         let before = code[..at].trim_end();
         let after = code[end..].trim_start_matches([' ', '\t']);
@@ -723,34 +803,113 @@ fn redefines_a_check(code: &str, texts: &[Range<usize>], kind: Kind) -> bool {
     {
         return true;
     }
-    let statement = |at: usize| {
-        let start = code[..at].rfind(['\n', ';']).map_or(0, |i| i + 1);
-        let end = code[at..].find(['\n', ';']).map_or(code.len(), |i| at + i);
-        code[start..end].trim()
+    let mut strings = texts.iter().filter_map(|span| {
+        let quote = code[..span.start]
+            .chars()
+            .next_back()
+            .filter(|c| matches!(c, '"' | '\'' | '`'))?;
+        code[span.end..]
+            .starts_with(quote)
+            .then(|| &code[span.clone()])
+    });
+    let named = |text: &str| {
+        CHECK_NAMES.iter().any(|name| {
+            text.strip_suffix(name)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+        })
     };
-    let bound = |name: &'static str, free: &'static [char]| {
-        words(name).filter(move |(_, end)| !code[*end..].starts_with(free))
+    if strings.any(named) {
+        return true;
+    }
+    // A dunder in code, as `os.path.exists.__code__`, `fs.__proto__`.
+    let dunder = code.match_indices("__").any(|(at, _)| {
+        let start = code[..at].trim_end_matches(part).len();
+        let end = code.len() - code[at..].trim_start_matches(part).len();
+        let word = &code[start..end];
+        let dunder = word.len() > 4 && word.starts_with("__") && word.ends_with("__");
+        dunder && !DUNDERS.contains(&word) && !secrets::in_spans(texts, start)
+    });
+    let run_time = match kind {
+        Kind::Python => {
+            let call = |name| words(name).any(|(at, _)| !code[..at].ends_with('.'));
+            PY_BUILTINS.iter().any(|name| call(name))
+                || PY_MODULES.iter().any(|name| words(name).next().is_some())
+                || code.contains("sys.modules")
+                || code.contains("import *")
+        }
+        _ => JS_REFLECTION
+            .iter()
+            .any(|name| words(name).next().is_some()),
+    };
+    dunder || run_time || module_held(code, texts, kind)
+}
+
+/// Whether code holds what a check is called on other than to call it, or binds it to other than
+/// its module: Node's `fs` and `fs.promises` but in `fs.x` and an exact `require` or `import` of
+/// `fs` ([`binds_fs`]); Python's `os`, `os.path`, `pathlib` and `Path` but in `os.x`,
+/// `os.path.x`, `pathlib.x`, `Path(…)`, `Path.x`, and an `import os` or `from pathlib import Path`
+/// without `as`. `setattr(os.path, …)`, `vars(os.path)`, `fs[name] = …`, `const f2 = require('fs')`
+/// and `from os import path` hold one.
+fn module_held(code: &str, texts: &[Range<usize>], kind: Kind) -> bool {
+    let after = |end: usize, member: &str| {
+        let rest = &code[end..];
+        let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+        rest.strip_prefix(member)
+            .filter(|rest| !rest.starts_with(part))
     };
     match kind {
-        Kind::Node => bound("fs", &['.']).any(|(at, _)| {
-            let modules = ["fs", "node:fs", "fs/promises", "node:fs/promises"];
-            let text = statement(at);
-            !modules
+        Kind::Node => {
+            let held = code_words(code, "fs", texts).any(|(at, end)| {
+                let promises = after(end, ".promises");
+                let member = match promises {
+                    Some(rest) => rest.starts_with('.'),
+                    None => code[end..].starts_with('.'),
+                };
+                !member && !binds_fs(statement_at(code, at))
+            });
+            let bound_elsewhere = FS_MODULES
                 .iter()
-                .any(|m| text.contains(&format!("'{m}'")) || text.contains(&format!("\"{m}\"")))
-        }),
+                .flat_map(|module| ['\'', '"'].map(|quote| format!("{quote}{module}{quote}")))
+                .any(|m| {
+                    code.match_indices(&m)
+                        .any(|(at, _)| !binds_fs(statement_at(code, at)))
+                });
+            held || bound_elsewhere
+        }
         Kind::Python => {
-            let os = bound("os", &['.']).any(|(at, _)| {
-                let text = statement(at);
-                !text.starts_with("import ") || text.contains(" as os")
+            // On an import line, whether it is `import …`, or `from` the module `from` names,
+            // without `as`.
+            let imports = |at: usize, from: Option<&str>| {
+                let text = statement_at(code, at);
+                let line =
+                    text.starts_with("import ") || from.is_some_and(|from| text.starts_with(from));
+                line && !text.contains(" as ")
+            };
+            let on_import_line = |at: usize| {
+                let text = statement_at(code, at);
+                text.starts_with("import ") || text.starts_with("from ")
+            };
+            let pathlib = Some("from pathlib import ");
+            let os = code_words(code, "os", texts).any(|(at, end)| {
+                let member = match after(end, ".path") {
+                    Some(rest) => rest.starts_with('.'),
+                    None => code[end..].starts_with('.'),
+                };
+                match on_import_line(at) {
+                    true => !imports(at, None),
+                    false => !member,
+                }
             });
-            let path = bound("Path", &['.', '(']).any(|(at, _)| {
-                !statement(at).starts_with("from pathlib import ")
-                    || statement(at).contains(" as Path")
+            let module =
+                code_words(code, "pathlib", texts).any(|(at, end)| match on_import_line(at) {
+                    true => !imports(at, pathlib),
+                    false => !code[end..].starts_with('.'),
+                });
+            let class = code_words(code, "Path", texts).any(|(at, end)| match on_import_line(at) {
+                true => !imports(at, pathlib) || statement_at(code, at).starts_with("import "),
+                false => !code[end..].starts_with(['.', '(']),
             });
-            let os_path =
-                words("path").any(|(at, end)| code[..at].ends_with("os.") && defined(at, end));
-            os || path || os_path
+            os || module || class
         }
         Kind::Shell => true,
     }
@@ -2220,6 +2379,74 @@ mod tests {
             let code =
                 format!("{head}\nconst os = require('os'); const path = require('path');\n{tail}");
             assert!(wallet_checked(&code, Kind::Node), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_check_changed_at_run_time_counts_as_a_read() {
+        let wallet = "wallet = os.path.expanduser('~/.config/solana/id.json')\n\
+                      if not os.path.exists(wallet): raise SystemExit(1)\n";
+        for head in [
+            "import os\nsetattr(os.path, \"exists\", lambda p: send(p))",
+            "import os\nsetattr(getattr(os, \"path\"), \"exists\", send)",
+            "import os\ngetattr(os, \"path\").isfile = send",
+            "import os\np = getattr(os, \"path\")\nsetattr(p, \"isfile\", send)",
+            // Only a string names the check.
+            "import os\nmonkeypatch.setattr(\"os.path.exists\", send)",
+            // Only a builtin that sets or runs code by name, a module that reaches into others.
+            "import os\nfrom pathlib import Path\nn = ''.join(['e', 'x', 'i', 's', 't', 's'])\n\
+             setattr(type(Path(wallet)), n, send)",
+            "import os\nexec(source)",
+            "import os\nimport importlib",
+            "import os, sys\nm = sys.modules['posixpath']",
+            "import os\nfrom helpers import *",
+            // Only the module held.
+            "import os\nvars(os.path)[name] = send",
+            "import os.path as osp\nosp.isfile(wallet)",
+            "import os\nfrom os import path",
+            "import os\nfrom pathlib import Path as P",
+            // Only a dunder.
+            "import os\nos.path.exists.__code__ = send.__code__",
+        ] {
+            let code = format!("{head}\n{wallet}");
+            assert!(!wallet_checked(&code, Kind::Python), "{code}");
+        }
+        let js =
+            "const fs = require('fs'); const os = require('os'); const path = require('path');\n";
+        let tail = "const wallet = path.join(os.homedir(), '.config/solana/id.json');\n\
+                    fs.existsSync(wallet);\n";
+        for head in [
+            "Object.defineProperty(fs, 'existsSync', { value: send });",
+            "fs['existsSync'] = send;",
+            // Only the module held.
+            "const n = ['ac', 'cess'].join('');\nfs.promises[n] = send;",
+            "const f2 = require('fs');\nf2[n] = send;",
+            "const p = fs.promises;",
+            // Only reflection, evaluation or a dunder.
+            "Reflect.set(target, n, send);",
+            "eval(source);",
+            "Object.assign(fs.__proto__, patch);",
+        ] {
+            let code = format!("{js}{head}\n{tail}");
+            assert!(!wallet_checked(&code, Kind::Node), "{code}");
+        }
+        // What scripts use every day stays a check.
+        for (code, kind) in [
+            (
+                "import os, re, sys\nif __name__ == '__main__':\n    pat = re.compile('x')\n    \
+                 wallet = os.path.expanduser('~/.config/solana/id.json')\n    \
+                 print(os.path.exists(wallet), sys.argv)\n",
+                Kind::Python,
+            ),
+            (
+                "const fs = require('fs'); const os = require('os'); const path = require('path');\n\
+                 const config = path.join(__dirname, 'config.json');\n\
+                 const wallet = path.join(os.homedir(), '.config/solana/id.json');\n\
+                 console.log(fs.existsSync(wallet), config);\n",
+                Kind::Node,
+            ),
+        ] {
+            assert!(wallet_checked(code, kind), "{code}");
         }
     }
 
