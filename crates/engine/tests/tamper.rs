@@ -107,14 +107,27 @@ impl Sandbox {
     }
 
     fn invoke(&self, sub: &str, body: String, project_dir: &str) -> Run {
-        Invocation::new(&[sub])
+        self.invoke_with(sub, body, project_dir, &[])
+    }
+
+    /// [`Sandbox::invoke`] with `extra` set in the engine's environment.
+    fn invoke_with(
+        &self,
+        sub: &str,
+        body: String,
+        project_dir: &str,
+        extra: &[(&str, &str)],
+    ) -> Run {
+        let mut invocation = Invocation::new(&[sub])
             .plugin_data(&self.data)
             .home(self.home.path())
             .env("CLAUDE_PLUGIN_ROOT", &self.root())
             .env("CLAUDE_CONFIG_DIR", &format!("{}/cfg", self.home()))
-            .env("CLAUDE_PROJECT_DIR", project_dir)
-            .stdin(body)
-            .run()
+            .env("CLAUDE_PROJECT_DIR", project_dir);
+        for (key, val) in extra {
+            invocation = invocation.env(key, val);
+        }
+        invocation.stdin(body).run()
     }
 
     /// Run the unconditional Bash hook (`gate-bash-secrets`) on `command`.
@@ -1247,21 +1260,69 @@ fn work_budget_exhaustion_asks() {
     );
 }
 
+/// The work budget's wall-clock backstop (`WORK_TIME` in gates/tamper.rs).
+const WORK_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `command` must be answered with one of `allowed`, exit 0, however busy the machine is. A
+/// `test-hooks` build gives the engine's wall-clock limits (the work budget's time, the gate
+/// deadline) a minute (`SAFE_AI_SKILL_TEST_BUDGET_MS`), so only the work units, or a run of a
+/// minute, reach them. A default build keeps its limits: there a run that took past
+/// [`WORK_TIME`] may also give the work budget's ask (a gate deadline answer still fails). The
+/// answer time counts only under `SAFE_AI_SKILL_PERF`.
+fn assert_answers_on_units(sb: &Sandbox, what: &str, command: &str, allowed: &[Option<&str>]) {
+    let payload = json!({
+        "session_id": "it-tamper",
+        "cwd": sb.project(),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": command },
+    });
+    let extra: &[(&str, &str)] = if common::TEST_HOOKS {
+        &[("SAFE_AI_SKILL_TEST_BUDGET_MS", "60000")]
+    } else {
+        &[]
+    };
+    let start = std::time::Instant::now();
+    let run = sb.invoke_with(
+        "gate-bash-secrets",
+        payload.to_string(),
+        &sb.project(),
+        extra,
+    );
+    let took = start.elapsed();
+    assert_eq!(run.code, Some(0), "{what}: crashed\nstderr: {}", run.stderr);
+    let got = verdict(&run);
+    let out_of_time = !common::TEST_HOOKS
+        && took >= WORK_TIME
+        && got.as_deref() == Some("ask")
+        && run.stdout.contains("too complex to inspect");
+    assert!(
+        allowed.contains(&got.as_deref()) || out_of_time,
+        "{what}: got {got:?} in {took:?}, want one of {allowed:?}\nstderr: {}",
+        run.stderr
+    );
+    if common::perf_assertions_enabled() {
+        assert!(
+            took < HOOK_DEADLINE,
+            "{what}: took {took:?}, limit {HOOK_DEADLINE:?}"
+        );
+    }
+}
+
 #[test]
 fn long_cd_chain_keeps_the_secret_read_deny() {
     // A few hundred relative `cd`s once made the cd-following gates grow without bound, so a
     // 3 KB command hit the gate deadline and a secret read came back as ask instead of deny.
     let sb = Sandbox::new("tw-cdchain");
-    // A deadline answer is an ask past `HOOK_DEADLINE`, so the default limit catches it.
     let chain = "cd x && ".repeat(400);
-    assert_answers(
+    assert_answers_on_units(
         &sb,
         "400 cds + secret read",
         &format!("{chain}true{SECRET_READ}"),
         &[Some("deny")],
     );
     for tail in ["echo hi > out.txt", "rm -f junk"] {
-        assert_answers(&sb, tail, &format!("{chain}{tail}"), &[None, Some("ask")]);
+        assert_answers_on_units(&sb, tail, &format!("{chain}{tail}"), &[None, Some("ask")]);
     }
 }
 

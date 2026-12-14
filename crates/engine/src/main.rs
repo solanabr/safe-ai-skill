@@ -236,9 +236,10 @@ fn main() -> ExitCode {
     }
 }
 
-/// [`GATE_DEADLINE`], shortened by [`DEADLINE_ENV`] when it is set lower.
+/// [`GATE_DEADLINE`], shortened by [`DEADLINE_ENV`] when it is set lower (a `test-hooks` build
+/// may replace it: [`safe_ai_skill::gate::allowance`]).
 fn gate_deadline() -> Duration {
-    deadline_from(std::env::var(DEADLINE_ENV).ok().as_deref())
+    safe_ai_skill::gate::allowance(deadline_from(std::env::var(DEADLINE_ENV).ok().as_deref()))
 }
 
 /// The deadline for a [`DEADLINE_ENV`] value: milliseconds, capped at [`GATE_DEADLINE`] and

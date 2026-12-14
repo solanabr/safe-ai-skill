@@ -20,6 +20,9 @@
 #     one (killed, a stack overflow, an answer cut short) the shim asks, or denies when a
 #     headless marker is set, so a crash never lets a tool call through. Every other hook
 #     exits 0 with a stderr line; SessionStart adds a notice.
+#   - Out of file descriptors (the shell can't make a pipe or set one aside to redirect):
+#     every hook answers as for a crash, without running the engine, since every check below
+#     would misread it and a redirection can lose the payload on stdin.
 #   - Codex hooks (`adapt codex <gate>`): Codex runs the call when a hook fails, so every
 #     failure above, and an engine exit other than 0 or an answer other than nothing or one
 #     deny line, prints Codex's deny JSON with exit 0. `adapt codex redact` (on in the
@@ -469,32 +472,42 @@ signals() {
   return 2
 }
 
-# crashed <status>: the engine started and died, so block where a missed verdict is
-# dangerous, a slash command's expansion included (a prompt has no ask; the user can retry
-# it). The other PreToolUse gates keep an ask or deny the engine wrote before it died
-# (answered), and otherwise ask, or deny when headless: under `claude -p` whatever answers
-# prompts there (a PermissionRequest hook, a permission prompt tool, an SDK callback) can
-# approve an ask, and the engine turns its own asks into denies there too.
+# note <line>: a stderr line, unless the shell is out of file descriptors ($fds_short): a shell
+# that can't set stdout aside to send a builtin's output to stderr may move stdout there for
+# good, and the hook's answer with it.
+note() {
+  [ -n "${fds_short:-}" ] || printf '%s\n' "$1" >&2
+}
+
+# crashed <status> [<how>]: the engine started and died (with <how>: could not be run), so
+# block where a missed verdict is dangerous, a slash command's expansion included (a prompt
+# has no ask; the user can retry it). The other PreToolUse gates keep an ask or deny the
+# engine wrote before it died (answered), and otherwise ask, or deny when headless: under
+# `claude -p` whatever answers prompts there (a PermissionRequest hook, a permission prompt
+# tool, an SDK callback) can approve an ask, and the engine turns its own asks into denies
+# there too.
 crashed() {
-  if [ "$1" -gt 128 ]; then how="signal $(($1 - 128))"; else how="exit $1"; fi
+  if [ -n "${2:-}" ]; then
+    how=$2
+  elif [ "$1" -gt 128 ]; then how="signal $(($1 - 128))"; else how="exit $1"; fi
   codex_fail "the engine failed ($how)"
   case $kind in
     solana | mcp | skill)
-      printf 'safe-ai-skill: engine crashed (%s); %s blocked this call\n' "$how" "$sub" >&2
+      note "safe-ai-skill: engine crashed ($how); $sub blocked this call"
       exit 2
       ;;
     permission)
-      printf 'safe-ai-skill: engine crashed (%s); %s denied this request\n' "$how" "$sub" >&2
+      note "safe-ai-skill: engine crashed ($how); $sub denied this request"
       permission_deny "safe-ai-skill engine crashed ($how); the request is denied, run this call yourself"
       ;;
     config)
-      printf 'safe-ai-skill: engine crashed (%s); %s blocked this settings change\n' "$how" "$sub" >&2
+      note "safe-ai-skill: engine crashed ($how); $sub blocked this settings change"
       config_block "safe-ai-skill engine crashed ($how); the settings change was not applied"
       ;;
   esac
   if [ "$kind" = broad ] && [ -z "$strict" ]; then
     if answered; then
-      printf 'safe-ai-skill: engine crashed (%s) after answering; %s kept its answer\n' "$how" "$sub" >&2
+      note "safe-ai-skill: engine crashed ($how) after answering; $sub kept its answer"
       printf '%s\n' "$line"
       exit 0
     fi
@@ -504,19 +517,19 @@ crashed() {
     esac
     reason="safe-ai-skill engine crashed ($how) before $gate answered, so this call was not checked"
     if headless; then
-      printf 'safe-ai-skill: engine crashed (%s); %s denied this call (headless)\n' "$how" "$sub" >&2
+      note "safe-ai-skill: engine crashed ($how); $sub denied this call (headless)"
       deny_json "$reason. No interactive user can approve it (headless session): run it yourself"
     else
-      printf 'safe-ai-skill: engine crashed (%s); %s asks for review\n' "$how" "$sub" >&2
+      note "safe-ai-skill: engine crashed ($how); $sub asks for review"
       ask_json "$reason; review it manually"
     fi
     exit 0
   fi
   if [ "$kind" = expansion ] && [ -z "$strict" ]; then
-    printf 'safe-ai-skill: engine crashed (%s); %s blocked this command\n' "$how" "$sub" >&2
+    note "safe-ai-skill: engine crashed ($how); $sub blocked this command"
     prompt_block "safe-ai-skill engine crashed ($how) before this command was checked, so it is blocked. Retry it"
   fi
-  printf 'safe-ai-skill: engine crashed (%s); %s skipped\n' "$how" "$sub" >&2
+  note "safe-ai-skill: engine crashed ($how); $sub skipped"
   if [ -n "$strict" ]; then exit 2; fi
   if [ "$kind" = session ]; then
     session_notice "safe-ai-skill firewall INACTIVE on $label: the engine crashed ($how) in the session check. $crashed_effect${repo_disable:+ $repo_note}"
@@ -633,6 +646,21 @@ cache_store() {
   ) 2>/dev/null || return 0
   mv -f "$tmp" "$cache" 2>/dev/null || rm -f "$tmp" 2>/dev/null
 }
+
+# Out of file descriptors the shell can't make a pipe for a command substitution, or set a
+# descriptor aside while it redirects one (some shells then redirect anyway and lose it), and
+# the checks below would misread that: an unsupported platform, a sha256 check that failed to
+# run, the payload on stdin lost to the cache read. Hooks first try, in a subshell, the most
+# the shim needs at once: a pipe, and stdin and stderr each set aside; the shell's own
+# complaint, sent into the pipe, spoils the "ok". Falling short is a crash.
+if [ "$kind" != cli ]; then
+  fds=$(exec 2>&1; { printf ok; } </dev/null 2>/dev/null)
+  if [ "$fds" != ok ]; then
+    fds_short=1 out= nl='
+'
+    crashed 0 'out of file descriptors'
+  fi
+fi
 
 if [ -z "$uname_tool" ]; then env_failure 'no uname in /usr/bin, /bin or /run/current-system/sw/bin to identify the platform'; fi
 if [ -z "$plat" ]; then env_failure 'unsupported platform'; fi

@@ -228,6 +228,11 @@ impl World {
         if let Some(s) = setup.sandbox {
             inv = inv.sandbox(s);
         }
+        // No row here is about a wall-clock limit: give the engine's a minute, so a busy
+        // machine can't turn a verdict into a limit's ask (test-hooks only).
+        if common::TEST_HOOKS {
+            inv = inv.env("SAFE_AI_SKILL_TEST_BUDGET_MS", "60000");
+        }
         inv
     }
 
