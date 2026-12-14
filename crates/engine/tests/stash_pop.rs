@@ -1,7 +1,8 @@
 //! A `git stash pop`, `apply` or `branch` can bring back a project's `.safe-ai-skill/policy.yaml`
 //! only from a stash that holds one (`gates::tamper`, through `keyfiles::discard`): with no stash,
 //! or one that leaves the file alone, the Bash hooks have no opinion at any tier, headless too,
-//! while a stash that carries a looser policy still asks, and headless denies.
+//! while a stash that carries a looser policy still asks, and headless denies. A `git stash -u`
+//! leaves a policy that git ignores (as solana-ai-kit has it) alone, as git does; `-a` takes it.
 
 mod common;
 
@@ -163,4 +164,45 @@ fn a_stash_that_carries_a_looser_policy_still_asks() {
     ignored.git(&["stash", "-q", "-a"]);
     ignored.write_policy(TIGHT);
     ignored.expect("AAA/D", UNSTASH);
+}
+
+#[test]
+fn a_stash_of_untracked_files_leaves_an_ignored_policy() {
+    let project = Project::new(true);
+    std::fs::write(project.proj.join("notes.md"), "n\n").expect("write notes.md");
+    // `-u` leaves what git ignores, a pathspec naming it included.
+    project.expect(
+        "---/-",
+        &[
+            "git stash -u",
+            "git stash push -u -m wip",
+            "git stash --include-untracked",
+            "git stash push -u -- .safe-ai-skill",
+        ],
+    );
+    // `-a` takes ignored files too.
+    project.expect(
+        "AAA/D",
+        &[
+            "git stash -a",
+            "git stash --all",
+            "git stash push -a -m wip",
+        ],
+    );
+}
+
+#[test]
+fn a_stash_of_untracked_files_takes_a_policy_git_does_not_ignore() {
+    let project = Project::new(false);
+    project.git(&["rm", "-q", "--cached", ".safe-ai-skill/policy.yaml"]);
+    project.git(&["commit", "-q", "-m", "untrack"]);
+    project.expect(
+        "AAA/D",
+        &[
+            "git stash -u",
+            "git stash --include-untracked",
+            "git stash push -u -- .safe-ai-skill",
+        ],
+    );
+    project.expect("---/-", &["git stash push -u -- README.md", "git stash"]);
 }

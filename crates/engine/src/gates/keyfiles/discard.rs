@@ -722,9 +722,21 @@ pub(crate) enum Stashed {
     Unknown,
 }
 
+/// The untracked files a `git stash` takes along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Along {
+    /// None.
+    Tracked,
+    /// The ones git does not ignore (`-u`, `--include-untracked`).
+    Untracked,
+    /// Every one, ignored ones too (`-a`, `--all`).
+    All,
+}
+
 /// What a `git stash` (`push`, `save`) run in `dir` leaves in the work-tree file `file`, read from
-/// the object store and the index without running git. `untracked`: `-u` or `-a`.
-pub(crate) fn stashed(dir: &Path, file: &Path, untracked: bool) -> Stashed {
+/// the object store, the index and the ignore rules without running git. `along`: the untracked
+/// files it takes too; with `-u` an ignored file stays only where [`surely_ignored`] says so.
+pub(crate) fn stashed(dir: &Path, file: &Path, along: Along) -> Stashed {
     let Ok(base) = dir.canonicalize() else {
         return Stashed::Unknown;
     };
@@ -765,8 +777,11 @@ pub(crate) fn stashed(dir: &Path, file: &Path, untracked: bool) -> Stashed {
             let path = parts.join("/");
             match index.entries.iter().any(|e| e.path == path.as_bytes()) {
                 true => Stashed::Goes,
-                false if untracked => Stashed::Goes,
-                false => Stashed::Stays,
+                false => match along {
+                    Along::Tracked => Stashed::Stays,
+                    Along::Untracked if surely_ignored(&root, &path) => Stashed::Stays,
+                    Along::Untracked | Along::All => Stashed::Goes,
+                },
             }
         }
         Err(()) => Stashed::Unknown,
@@ -1499,6 +1514,37 @@ fn cleans_nothing(clean: &Clean, dir: &Path, deadline: Instant) -> bool {
     }
     let rules = Repo::open(&root).base_rules;
     scopes.iter().all(|scope| walk.scope(&rules, &scope.rel))
+}
+
+/// Whether git surely ignores the untracked file `rel` (repository-relative) of the work tree
+/// that `dir` is in, as [`cleans_nothing`] reads the ignore rules: an ignored folder on its way,
+/// or the last rule that matches it along the `.gitignore` files. False where it doesn't, or
+/// where those rules can't be read whole.
+fn surely_ignored(dir: &Path, rel: &str) -> bool {
+    let Some((root, _, index)) = open(dir) else {
+        return false;
+    };
+    if ignore_in_doubt(&root.join(".gitignore")) {
+        return false;
+    }
+    let gitlink = |e: &&IndexStat| e.mode & 0o170000 == 0o160000;
+    let mut walk = Untracked {
+        root: &root,
+        tracked: index.entries.iter().map(|e| e.path.as_slice()).collect(),
+        gitlinks: index
+            .entries
+            .iter()
+            .filter(gitlink)
+            .map(|e| e.path.as_slice())
+            .collect(),
+        all: false,
+        nested: false,
+        deadline: Instant::now() + SESSION_CAPS.time,
+        entries: 0,
+    };
+    let rules = Repo::open(&root).base_rules;
+    // The clean keeps what is tracked or ignored, and `rel` is not tracked.
+    !walk.tracked.contains(rel.as_bytes()) && walk.scope(&rules, rel)
 }
 
 /// A bounded walk for a file `git clean` removes.
