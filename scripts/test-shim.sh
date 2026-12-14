@@ -212,6 +212,7 @@ fresh() {
   e_tmpdir=
   e_nofake=
   e_cache=
+  e_fds=
   e_data=$data_dir
   stale=1
 }
@@ -235,6 +236,8 @@ launch() {
   if [ -n "$e_tmpdir" ]; then TMPDIR=$e_tmpdir && export TMPDIR; fi
   if [ -n "$e_cache" ]; then SAFE_AI_SKILL_SHIM_CACHE=$e_cache && export SAFE_AI_SKILL_SHIM_CACHE; fi
   if [ -z "$e_data" ]; then unset CLAUDE_PLUGIN_DATA; fi
+  # shellcheck disable=SC3045 # every shell the matrix runs has ulimit -n
+  if [ -n "$e_fds" ]; then ulimit -n "$e_fds" || exit 99; fi
   if [ "$sh_cmd" = direct ]; then exec "$bin_dir/safe-ai-skill" "$@"; fi
   # shellcheck disable=SC2086 # sh_cmd is one shell or two words, e.g. "bash --posix"
   if [ -n "$bare" ]; then cd "$bin_dir" && exec $sh_cmd safe-ai-skill "$@"; fi
@@ -1011,6 +1014,56 @@ matrix() {
     expect_no_out
     e_strict=
   done
+  # Out of file descriptors (a low `ulimit -n`): at each limit the shim answers as for a crash
+  # without running the engine, or the shell can't run the shim at all (dash exits 2), or
+  # there are enough and the engine gets the whole payload. Never an empty call or a lost
+  # answer. A first run without a limit fills the verified-hash cache, whose read once lost
+  # the payload on stdin.
+  fresh
+  engine "$bin_dir/safe-ai-skill-linux-x64" ok
+  run gate-read
+  crash_seen=
+  for e_fds in 5 6 7 8 9 10 11 12 13 14 16; do
+    t "out of file descriptors ($e_fds): gate-read asks, or the engine gets the payload"
+    run gate-read
+    if grep -q 'out of file descriptors' "$case_dir/out"; then
+      crash_seen=1
+      expect_rc 0
+      expect_crash_answer ask
+      t "out of file descriptors ($e_fds): gate-read denies when CI is set"
+      e_ci=true
+      run gate-read
+      expect_rc 0
+      expect_crash_answer deny
+      e_ci=
+      t "out of file descriptors ($e_fds): gate-bash blocks"
+      run gate-bash
+      expect_rc 2
+      expect_no_out
+      t "out of file descriptors ($e_fds): gate-permission denies"
+      run gate-permission
+      expect_rc 0
+      expect_permission_deny 'out of file descriptors'
+      t "out of file descriptors ($e_fds): SessionStart reports the firewall INACTIVE"
+      run verify session
+      expect_rc 0
+      expect_notice INACTIVE
+    elif [ "$rc" != 2 ] || [ -s "$case_dir/out" ]; then
+      expect_rc 0
+      expect_out "ran=safe-ai-skill-linux-x64 args=gate-read stdin=$payload_text"
+    fi
+    t "out of file descriptors ($e_fds): SAFE_AI_SKILL_DISABLE=1 stays off"
+    e_disable=1
+    run gate-read
+    expect_no_out
+    case $rc in 0 | 2) ;; *) expect_rc 0 ;; esac
+    e_disable=
+  done
+  e_fds=
+  t "out of file descriptors: some limit takes the crash path"
+  check
+  [ -n "$crash_seen" ] || fail "no limit reached it"
+
   # A crash that leaves no whole ask or deny line (killed silently, an answer cut short or
   # garbled) never lets the call through: those gates ask, and deny when headless.
   for b in killquiet abortcut aborttwo; do
