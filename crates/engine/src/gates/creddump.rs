@@ -231,6 +231,11 @@ fn inspect(
     let code = paths_in_code(parsed, cwd, &|program, text, inline| {
         read_code(command, parsed, program, text, inline, typed)
     })?;
+    // Typed Python or Node code that only checks a Solana keypair is there, as a script file may.
+    let code = match typed {
+        true => without_checked_keypairs(parsed, cwd, code),
+        false => code,
+    };
     let signed = signer_uses(command, parsed, cwd, tier);
     let assigned = signed.others(&parsed.assigned_values);
     let sure = sure_cds(command, parsed);
@@ -4419,9 +4424,7 @@ fn paths_in_code(
         let mut after_flag = false;
         for word in cmd.words.iter().skip(start) {
             let text = word.text.as_str();
-            let code_like = text.contains(|c: char| {
-                c.is_whitespace() || matches!(c, '(' | '\'' | '"' | ';' | '{' | '`')
-            });
+            let code_like = looks_like_code(text);
             let known = if after_flag {
                 reads(&program, text, Some(word))
             } else {
@@ -4435,8 +4438,7 @@ fn paths_in_code(
                 let typed = types_commands(&program, text) || matches!(known, Code::Used);
                 scan_code(text, patterns, typed, cwd, &mut seen)?;
             }
-            after_flag = INLINE_FLAGS.contains(&text)
-                || (text.starts_with('-') && !text.starts_with("--") && text.ends_with(['e', 'E']));
+            after_flag = gives_code(text);
         }
         programs.push(program);
     }
@@ -4460,6 +4462,112 @@ fn paths_in_code(
         scan_code(text, false, typed, &listed, &mut seen)?;
     }
     Ok(seen.into_iter().collect())
+}
+
+/// Whether a word an interpreter is given looks like code: it holds a space, a bracket, a quote or a
+/// `;`.
+fn looks_like_code(text: &str) -> bool {
+    text.contains(|c: char| c.is_whitespace() || matches!(c, '(' | '\'' | '"' | ';' | '{' | '`'))
+}
+
+/// Whether a word an interpreter is given says the next one is code: `-c`, `-e`, `--eval`, `-pe`.
+fn gives_code(text: &str) -> bool {
+    INLINE_FLAGS.contains(&text)
+        || (text.starts_with('-') && !text.starts_with("--") && text.ends_with(['e', 'E']))
+}
+
+/// The pieces of code a line types, each with whether it is Python (else Node), when all of the code
+/// on it is Python or Node code: the code words of their interpreters, as [`paths_in_code`] picks them,
+/// and the code they read on standard input. `None` when it has other code (awk, Perl, Ruby).
+fn python_or_node_code(parsed: &shell::Parsed) -> Option<Vec<(bool, &str)>> {
+    // The parser reads the code a shell runs from a word as commands of the line: none of it is
+    // typed for its interpreter.
+    if parsed.commands.iter().any(runs_shell_code) {
+        return None;
+    }
+    let mut pieces = Vec::new();
+    let mut languages = Vec::new();
+    for cmd in &parsed.commands {
+        if AWKS.contains(&cmd.program().as_str()) {
+            return None;
+        }
+        let Some(at) = shell::interpreter_at(&cmd.words) else {
+            continue;
+        };
+        let program = shell::base_name(&cmd.words.get(at)?.text);
+        let python = program.starts_with("python") || program.starts_with("pypy");
+        let node = matches!(
+            program.as_str(),
+            "node" | "nodejs" | "bun" | "deno" | "tsx" | "ts-node"
+        );
+        if !python && !node {
+            return None;
+        }
+        languages.push(python);
+        let mut after_flag = false;
+        for word in cmd.words.iter().skip(at.saturating_add(1)) {
+            let text = word.text.as_str();
+            if looks_like_code(text) || after_flag {
+                pieces.push((python, text));
+            }
+            after_flag = gives_code(text);
+        }
+    }
+    for text in &parsed.stdin_code {
+        let python = *languages.first()?;
+        if languages.iter().any(|other| *other != python) {
+            return None;
+        }
+        pieces.push((python, text.as_str()));
+    }
+    Some(pieces)
+}
+
+/// Whether a command has a shell run code from a word: `bash -c …`, `xargs sh -c …`, `su -c …`, or
+/// `eval`.
+fn runs_shell_code(cmd: &SimpleCommand) -> bool {
+    const SHELLS: &[&str] = &[
+        "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "su", "runuser",
+    ];
+    let flag = |word: &Word| {
+        let text = word.text.as_str();
+        text.starts_with('-') && !text.starts_with("--") && text.contains('c')
+    };
+    cmd.program() == "eval"
+        || cmd.words.iter().enumerate().any(|(at, word)| {
+            SHELLS.contains(&shell::base_name(&word.text).as_str())
+                && cmd.words.iter().skip(at.saturating_add(1)).any(flag)
+        })
+}
+
+/// The code `paths` of a typed line but the Solana keypairs its Python or Node code only asks about
+/// ([`crate::gates::bash::typed_only_checked`]): each piece of code that names one only checks that
+/// it is there (`fs.existsSync(wallet)` before an RPC call), as a script file a line runs may. A
+/// keypair other code on the line names, or that the line has code of another language with, keeps
+/// its deny.
+fn without_checked_keypairs(parsed: &shell::Parsed, cwd: &Path, paths: Vec<String>) -> Vec<String> {
+    let Some(pieces) = python_or_node_code(parsed) else {
+        return paths;
+    };
+    let listed = [CwdNames::read(cwd)];
+    let mut checked = std::collections::BTreeSet::new();
+    let mut held = std::collections::BTreeSet::new();
+    for (python, text) in pieces {
+        let mut named = std::collections::BTreeSet::new();
+        if scan_code(text, false, false, &listed, &mut named).is_err() {
+            return paths;
+        }
+        for path in named {
+            match crate::gates::bash::typed_only_checked(text, &path, python) {
+                true => checked.insert(path),
+                false => held.insert(path),
+            };
+        }
+    }
+    paths
+        .into_iter()
+        .filter(|path| !checked.contains(path) || held.contains(path))
+        .collect()
 }
 
 /// Whether the words of `code` are those of commands, without a call around them: in PowerShell, and
