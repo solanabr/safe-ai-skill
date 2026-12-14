@@ -48,7 +48,7 @@ const MAX_ENTRIES: usize = 200_000;
 /// Deepest folder level walked below a `git clean` scope.
 const MAX_DEPTH: usize = 32;
 /// Environment variables that move git to another repository, work tree or index.
-const GIT_VARS: &[&str] = &[
+pub(crate) const GIT_VARS: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -1206,9 +1206,9 @@ impl Objects {
     }
 
     /// Whether git finds no stash for `which` (the newest for `None`, `N`, `stash@{N}`), and so
-    /// applies none: no ref it looks the stash up in exists, as git tries them for
-    /// `refs/stash@{N}` and `stash@{N}`. A ref store this module does not read (reftable) is
-    /// never taken for an empty one, nor is any other revision.
+    /// applies none: no ref it looks the stash up in is there at all ([`Objects::ref_absent`]),
+    /// as git tries them for `refs/stash@{N}` and `stash@{N}`. A ref store this module does not
+    /// read (reftable) is never taken for an empty one, nor is any other revision.
     fn no_stash(&mut self, which: Option<&str>) -> Result<bool, ()> {
         let reftable = |line: &str| line.starts_with("refstorage=") && line != "refstorage=files";
         if std::fs::symlink_metadata(self.common.join("reftable")).is_ok()
@@ -1219,7 +1219,7 @@ impl Objects {
         let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
         let entry = |rev: &str| rev.strip_prefix("stash@{")?.strip_suffix('}').map(digits);
         let looked_up = match which {
-            None => return Ok(self.read_ref("refs/stash")?.is_none()),
+            None => return self.ref_absent("refs/stash"),
             Some(n) if digits(n) => "refs/stash",
             Some(rev) if entry(rev) == Some(true) => "stash",
             Some(_) => return Ok(false),
@@ -1230,11 +1230,24 @@ impl Objects {
             .map(|prefix| format!("{prefix}{looked_up}"))
             .chain(std::iter::once(format!("refs/remotes/{looked_up}/HEAD")));
         for name in names {
-            if self.read_ref(&name)?.is_some() {
+            if !self.ref_absent(&name)? {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// Whether nothing at all stands for the ref `name`: no file, folder or link of that name in
+    /// the git dir or the common one (a link or a dangling symbolic ref included), and no line
+    /// for it in `packed-refs`.
+    fn ref_absent(&mut self, name: &str) -> Result<bool, ()> {
+        for base in [&self.git, &self.common] {
+            match std::fs::symlink_metadata(base.join(name)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(self.packed_ref(name)?.is_none())
     }
 
     /// Stash `n`: the ref for 0, else the entry `n` back in its reflog.

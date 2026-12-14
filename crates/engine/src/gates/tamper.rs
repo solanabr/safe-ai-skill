@@ -6127,6 +6127,10 @@ fn decide_line_writes(
     let claude = || guarded.iter().filter(|path| folders::counts(path));
     let holds = |to: &Path| claude().chain(&surfaces).any(|path| path.starts_with(to));
     let mut budget = MAX_LINE_EXPANSIONS;
+    let git_moved = command.contains("GIT_")
+        || discard::GIT_VARS
+            .iter()
+            .any(|v| std::env::var_os(v).is_some());
     for (at, cmd) in parsed.commands.iter().enumerate() {
         let program = cmd.program();
         if matches!(program.as_str(), "cd" | "pushd") {
@@ -6147,7 +6151,7 @@ fn decide_line_writes(
             touches.extend(stash_touches(&stash, &places, cwd, homes));
         }
         if let Some(restore) = Restore::of(&cmd) {
-            touches.extend(restore_touches(&restore, &places, cwd, homes));
+            touches.extend(restore_touches(&restore, &places, cwd, homes, git_moved));
         }
         let resolve = |word: &str| places.resolve(word, homes);
         copies.extend(folders::copied(&cmd, dots, &resolve, &holds));
@@ -7309,6 +7313,8 @@ struct Restore<'a> {
     specs: Option<Vec<Word>>,
     /// A tracked file the source lacks goes ([`discard::restored`]).
     removes: bool,
+    /// `--git-dir` or `--work-tree` points git at another repository or work tree.
+    elsewhere: bool,
 }
 
 /// What a restore form reads of its arguments: the source, the pathspecs, whether a file the
@@ -7325,11 +7331,16 @@ impl<'a> Restore<'a> {
             "reset" => Self::reset(args)?,
             _ => return None,
         };
+        let options = cmd.words.iter().skip(1).take_while(|w| w.text != sub);
+        let elsewhere = options
+            .map(|w| w.text.split_once('=').map_or(w.text.as_str(), |(o, _)| o))
+            .any(|o| matches!(o, "--git-dir" | "--work-tree"));
         Some(Restore {
             dir,
             from,
             specs,
             removes,
+            elsewhere,
         })
     }
 
@@ -7463,13 +7474,17 @@ impl<'a> Restore<'a> {
 }
 
 /// The touches a git restore makes on the project's `policy.yaml` files ([`discard::restored`]):
-/// the text it brings back, a delete, or a write the check cannot read.
+/// the text it brings back, a delete, or a write the check cannot read. A stash is read from
+/// the repository at the line's directory, so one taken from another (`--git-dir`,
+/// `--work-tree`, a `GIT_*` variable: `moved`) is not read.
 fn restore_touches(
     restore: &Restore<'_>,
     places: &Places,
     cwd: &Path,
     homes: &ConfigHomes,
+    moved: bool,
 ) -> Vec<Touch> {
+    let unread = (restore.elsewhere || moved) && matches!(restore.from, RestoreFrom::Stash(_));
     let here = places.here.as_ref().map(|h| match &restore.dir {
         Some(dir) => lexical_path(&h.join(dir)),
         None => h.clone(),
@@ -7488,7 +7503,11 @@ fn restore_touches(
             .clone()
             .or_else(|| file.parent().map(Path::to_path_buf));
         let Some(dir) = dir else { continue };
-        let op = match discard::restored(&dir, &file, restore.from, restore.removes) {
+        let restored = match unread {
+            true => Restored::Unknown,
+            false => discard::restored(&dir, &file, restore.from, restore.removes),
+        };
+        let op = match restored {
             Restored::Stays => continue,
             Restored::Text(text) => Op::Write(Content::Known(Rc::from(text))),
             Restored::Goes => Op::Delete,
@@ -10601,6 +10620,25 @@ mod tests {
     }
 
     #[test]
+    fn a_stash_from_another_repository_keeps_the_ask() {
+        let (dir, _, _) = stash_project("elsewherestash", true);
+        let homes = ConfigHomes::default();
+        let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+        assert_eq!(bash("git stash pop"), None);
+        for cmd in [
+            "git --git-dir=../other/.git stash pop",
+            "git --git-dir ../other/.git stash apply 0",
+            "git --work-tree=. stash pop stash@{0}",
+            "GIT_DIR=../other/.git git stash pop",
+            "env GIT_DIR=../other/.git git stash apply",
+            "export GIT_DIR=../other/.git; git stash branch wip",
+        ] {
+            assert_eq!(bash(cmd), Some("ask"), "{cmd}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_stash_the_check_cannot_read_keeps_the_ask() {
         let (dir, _, git) = stash_project("oddstash", true);
         let homes = ConfigHomes::default();
@@ -10624,6 +10662,9 @@ mod tests {
         assert_eq!(bash("git stash pop"), Some("ask"));
         std::fs::write(git_dir.join("config"), &config).unwrap();
         assert_eq!(bash("git stash pop"), None);
+        // A stash ref that names another ref, which is not there.
+        std::fs::write(git_dir.join("refs/stash"), "ref: refs/heads/nope\n").unwrap();
+        assert_eq!(bash("git stash pop"), Some("ask"));
         // A stash whose commit is not in the object store.
         let missing = "0123456789abcdef0123456789abcdef01234567\n";
         std::fs::write(git_dir.join("refs/stash"), missing).unwrap();
