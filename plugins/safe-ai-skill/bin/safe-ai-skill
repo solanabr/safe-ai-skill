@@ -656,7 +656,7 @@ cache_store() {
 if [ "$kind" != cli ]; then
   fds=$(exec 2>&1; { printf ok; } </dev/null 2>/dev/null)
   if [ "$fds" != ok ]; then
-    fds_short=1 out= nl='
+    fds_short=1 out='' nl='
 '
     crashed 0 'out of file descriptors'
   fi
