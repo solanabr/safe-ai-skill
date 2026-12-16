@@ -1,7 +1,7 @@
 # Safe AI Skill comprehensive feature report
 
 **Version:** 1.3.12  
-**As of:** 14 December 2026  
+**As of:** 16 December 2026  
 **Source:** upstream commit [`b4cf363a1d0cedce90b1a5550095da28dab3c986`][snapshot]
 
 Safe AI Skill is a local security engine for AI development tools. Its main product is a Claude Code plugin backed by a Rust CLI. It inspects tool calls, protects credentials, controls risky operations, scans installed skill packs, records trust decisions, and turns on and keeps up Claude Code's sandbox. It works with general skills, MCP servers and agents; Solana transaction protection is one specialized part of the product, off unless a Solana project or setting turns it on.

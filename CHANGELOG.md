@@ -4,7 +4,7 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 ---
 
-## [1.3.12] — 2026-12-14
+## [1.3.12] — 2026-12-16
 
 ### Changed
 
