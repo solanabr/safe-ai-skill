@@ -120,10 +120,13 @@ printf '#!/bin/sh\n: >"$FAKE_MARKS/sha"\nexec $FAKE_REAL_SHA\n' >"$rec_sha_dir/s
 chmod +x "$shasum_dir/shasum" "$broken_sha_dir/sha256sum" "$rec_sha_dir/sha256sum"
 
 # mk <path> <body>: write an executable fake engine that records it ran, then runs <body>.
-# The fakes' $-expressions are meant to expand when they run, not here.
+# The fakes' $-expressions are meant to expand when they run, not here. They record the run
+# with an external command: a shell short of file descriptors can't set stdout aside for a
+# builtin's redirection (`: >file`), and some then send stdout to the file for good.
+touch_bin=$(command -v touch) || exit 1
 # shellcheck disable=SC2016
 mk() {
-  printf '#!/bin/sh\n: >"$FAKE_MARKS/${0##*/}"\n%s\n' "$2" >"$1"
+  printf '#!/bin/sh\n"%s" "$FAKE_MARKS/${0##*/}"\n%s\n' "$touch_bin" "$2" >"$1"
   chmod +x "$1"
 }
 
@@ -252,6 +255,17 @@ run() {
   if [ -n "$stale" ] && [ -z "$no_stamp" ]; then stamp; fi
   (
     (launch "$@") <"$payload_f" >"$case_dir/out" 2>"$case_dir/err"
+    exit $?
+  ) 2>/dev/null
+  rc=$?
+}
+
+# run_ro <args...>: run as run does, with stdout open for reading only, so no answer can be
+# written.
+run_ro() {
+  if [ -n "$stale" ] && [ -z "$no_stamp" ]; then stamp; fi
+  (
+    (launch "$@") <"$payload_f" 1</dev/null 2>"$case_dir/err"
     exit $?
   ) 2>/dev/null
   rc=$?
@@ -1063,6 +1077,27 @@ matrix() {
   t "out of file descriptors: some limit takes the crash path"
   check
   [ -n "$crash_seen" ] || fail "no limit reached it"
+
+  # An answer the shell can't write (a shell out of file descriptors can lose stdout) exits 2,
+  # which blocks, never 0 with no answer.
+  fresh
+  engine "$bin_dir/safe-ai-skill-linux-x64" killquiet
+  t "unwritable answer: a crashed gate-read exits 2"
+  run_ro gate-read
+  expect_rc 2
+  t "unwritable answer: a crashed gate-read exits 2 when headless"
+  e_headless=1
+  run_ro gate-read
+  expect_rc 2
+  e_headless=
+  t "unwritable answer: a crashed gate-permission exits 2"
+  run_ro gate-permission
+  expect_rc 2
+  fresh
+  engine "$bin_dir/safe-ai-skill-linux-x64" abortdeny
+  t "unwritable answer: a deny the engine wrote before it died exits 2"
+  run_ro gate-read
+  expect_rc 2
 
   # A crash that leaves no whole ask or deny line (killed silently, an answer cut short or
   # garbled) never lets the call through: those gates ask, and deny when headless.

@@ -149,12 +149,14 @@ case $sub in
 esac
 
 # Static PreToolUse answers while the engine can't judge the call: an `ask` (the Solana
-# surface, a crashed gate) or a `deny`. Arguments must be JSON-safe.
+# surface, a crashed gate) or a `deny`. Arguments must be JSON-safe. An answer the shell can't
+# write exits 2, which blocks, rather than 0 with no answer: a shell out of file descriptors
+# can lose stdout (bash 5 after it fails to make a pipe).
 ask_json() {
-  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"%s"}}\n' "$1"
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"%s"}}\n' "$1" || exit 2
 }
 deny_json() {
-  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$1"
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$1" || exit 2
 }
 
 # Codex answers (exit 0): a PreToolUse deny, a PostToolUse block. Arguments must be JSON-safe.
@@ -163,7 +165,7 @@ codex_deny() {
   exit 0
 }
 codex_block() {
-  printf '{"decision":"block","reason":"%s"}\n' "$1"
+  printf '{"decision":"block","reason":"%s"}\n' "$1" || exit 2
   exit 0
 }
 # codex_fail <why>: the engine gave Codex no usable answer, so block (codex kinds only).
@@ -178,20 +180,20 @@ codex_fail() {
 # PermissionRequest deny (exit 0; exit 2 is not honoured on that event). The argument must
 # be JSON-safe.
 permission_deny() {
-  printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"%s"}}}\n' "$1"
+  printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"%s"}}}\n' "$1" || exit 2
   exit 0
 }
 
 # ConfigChange block (exit 0): the change is not applied. The argument must be JSON-safe.
 config_block() {
-  printf '{"decision":"block","reason":"%s"}\n' "$1"
+  printf '{"decision":"block","reason":"%s"}\n' "$1" || exit 2
   exit 0
 }
 
 # UserPromptExpansion block (exit 0): the command does not expand, and the user sees the
 # reason. The argument must be JSON-safe.
 prompt_block() {
-  printf '{"decision":"block","reason":"%s"}\n' "$1"
+  printf '{"decision":"block","reason":"%s"}\n' "$1" || exit 2
   exit 0
 }
 
@@ -508,7 +510,7 @@ crashed() {
   if [ "$kind" = broad ] && [ -z "$strict" ]; then
     if answered; then
       note "safe-ai-skill: engine crashed ($how) after answering; $sub kept its answer"
-      printf '%s\n' "$line"
+      printf '%s\n' "$line" || exit 2
       exit 0
     fi
     gate=$sub
