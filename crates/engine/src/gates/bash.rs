@@ -3109,10 +3109,10 @@ fn is_test_cluster(network: Network) -> bool {
 }
 
 /// Whether the command is a `solana config set` to a signer file: a switch between wallets, after
-/// which each command is judged on the cluster it resolves to (decision 23). The file need not
-/// exist yet (a later command then fails); it is spelled out (no other expansion, no glob), no
-/// directory, and no other signer source (`usb://…`, `prompt://`, `stdin`, `ASK`). A relative path
-/// is the session directory's, so a `cd` before it on the line leaves it unread.
+/// which each command is judged on the cluster it resolves to. The file need not exist yet (a later
+/// command then fails); it is spelled out (no other expansion, no glob), no directory, and no other
+/// signer source (`usb://…`, `prompt://`, `stdin`, `ASK`). A relative path is the session
+/// directory's, so a `cd` before it on the line leaves it unread.
 fn switches_signer(program: &str, argv: &Argv, ctx: &Context, parsed: &Parsed) -> bool {
     let at = |idx: usize, is: fn(&str) -> bool| matches!(word(argv, idx), Word::At(w) if is(&w));
     let base = (!parsed.cwd_changed).then_some(ctx.project_dir.as_path());

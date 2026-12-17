@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security problem privately
+    url: https://github.com/solanabr/safe-ai-skill/blob/main/SECURITY.md#reporting-a-vulnerability
+    about: A way around a gate or a leak of key material goes by email to tech@superteam.com.br, not to a public issue.

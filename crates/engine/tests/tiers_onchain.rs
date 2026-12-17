@@ -619,8 +619,7 @@ fn a_write_on_a_test_cluster_asks_at_high_only() {
 }
 
 /// The tiers that refuse a SOL transfer on mainnet or an unidentified cluster are one constant:
-/// Relaxed, Medium and High, by the user's decision for 1.3.7 (decision 61). Off asks, with grants
-/// and the caps.
+/// Relaxed, Medium and High, since 1.3.7. Off asks, with grants and the caps.
 #[test]
 fn a_mainnet_sol_transfer_is_refused_from_relaxed_up() {
     assert_eq!(
@@ -1170,8 +1169,8 @@ fn e2e_an_unrecognised_subcommand_with_unknown_flags_uses_the_default_cluster() 
     }
 }
 
-/// Switching the default signer to a wallet file on a test cluster (decision 23): no opinion at Off
-/// and Relaxed, whether or not the file exists yet; an ask from Medium.
+/// Switching the default signer to a wallet file on a test cluster: no opinion at Off and Relaxed,
+/// whether or not the file exists yet; an ask from Medium.
 #[cfg(unix)]
 #[test]
 fn e2e_config_set_to_a_signer_file() {

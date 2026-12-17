@@ -1,0 +1,103 @@
+name: Bug report
+description: A call was denied, asked about or let through when it shouldn't have been, or something else is broken.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for a call safe-ai-skill denied, asked about or let through when it shouldn't have, and for any other bug.
+
+        **A way around a gate or a leak of key material doesn't go here.** Email it to tech@superteam.com.br, as [SECURITY.md](https://github.com/solanabr/safe-ai-skill/blob/main/SECURITY.md#reporting-a-vulnerability) says.
+
+        Never paste real keys, seed phrases or `.env` values. Put a placeholder in their place.
+  - type: input
+    id: version
+    attributes:
+      label: safe-ai-skill version
+      description: "`claude plugin list` shows the plugin's version, which runs the hooks; `safe-ai-skill --version` prints the CLI's. Give both when they differ."
+      placeholder: "1.3.13"
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Agent and its version
+      description: "Claude Code (`claude --version`), Codex (`codex --version`) or Grok Build (`grok --version`)."
+      placeholder: "Claude Code 2.1.330"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: "macOS 26.1 (arm64), Ubuntu 24.04 (x64), Windows 11 with Git Bash"
+    validations:
+      required: true
+  - type: dropdown
+    id: tier
+    attributes:
+      label: Tier
+      description: "`safe-ai-skill tier` prints it."
+      options:
+        - "Relaxed (the default)"
+        - "Medium"
+        - "High"
+        - "Off"
+        - "Not sure"
+    validations:
+      required: true
+  - type: dropdown
+    id: solana
+    attributes:
+      label: Solana switch
+      description: "`safe-ai-skill tier` prints it as `solana`."
+      options:
+        - "On"
+        - "Off"
+        - "Not sure"
+    validations:
+      required: true
+  - type: textarea
+    id: what-ran
+    attributes:
+      label: What ran
+      description: The exact tool call or command, as the agent ran it, with any secret replaced by a placeholder.
+      render: shell
+    validations:
+      required: true
+  - type: dropdown
+    id: verdict
+    attributes:
+      label: What safe-ai-skill did
+      options:
+        - "Denied it"
+        - "Asked"
+        - "Let it through"
+        - "Something else (an error, a crash, an install problem)"
+    validations:
+      required: true
+  - type: textarea
+    id: reason
+    attributes:
+      label: The reason it showed
+      description: Copy it as it appeared, for example the line that starts with "safe-ai-skill refused".
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else
+      description: "The `line` that `safe-ai-skill tier` prints, which names the sandbox state; whether it happens every time; what kind of project it was."
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: "This is not a way around a gate or a leak of key material (those go privately to tech@superteam.com.br, see [SECURITY.md](https://github.com/solanabr/safe-ai-skill/blob/main/SECURITY.md#reporting-a-vulnerability))."
+          required: true
+        - label: "This report holds no real keys, seed phrases, tokens or `.env` values."
+          required: true
