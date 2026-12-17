@@ -77,6 +77,11 @@ fn plugin_fails_closed_under_node() {
     for var in HEADLESS_VARS {
         cmd.env_remove(var);
     }
+    // The real engine's wall-clock limits get a minute, so a busy machine can't turn its
+    // answers into the limits' asks (test-hooks only; a default build keeps them).
+    if common::TEST_HOOKS {
+        cmd.env("SAFE_AI_SKILL_TEST_BUDGET_MS", "60000");
+    }
     let out = cmd.output().expect("run node --test");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(

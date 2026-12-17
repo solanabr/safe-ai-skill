@@ -82,7 +82,18 @@ impl Fixture {
         if run.stdout.trim().is_empty() {
             return String::new();
         }
-        permission_decision(&run.json()).unwrap_or_default()
+        let v = run.json();
+        // A Grep's exclusion rewrite (with `allow` in the session's project) is no opinion on
+        // the pack.
+        if v["hookSpecificOutput"].get("updatedInput").is_some() {
+            assert!(
+                matches!(permission_decision(&v).as_deref(), None | Some("allow")),
+                "{}",
+                run.stdout
+            );
+            return String::new();
+        }
+        permission_decision(&v).unwrap_or_default()
     }
 
     /// The Read, Grep and Bash gates' decisions on the pack.

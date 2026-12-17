@@ -302,12 +302,14 @@ fn a_project_wide_grep_reaching_a_blocked_pack_is_denied() {
         "Grep",
         serde_json::json!({"pattern": "echo"}),
     ));
+    // A search that does not reach the pack gets the exclusion rewrite alone, which carries
+    // `allow` in the session's project.
     let (d, _) = decision(&f.pretool(
         "gate-read",
         "Grep",
         serde_json::json!({"pattern": "echo", "path": "src"}),
     ));
-    assert_eq!(d, "");
+    assert_eq!(d, "allow");
 }
 
 #[test]

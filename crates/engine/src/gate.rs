@@ -200,6 +200,23 @@ impl From<Verdict> for crate::io::Decision {
     }
 }
 
+/// Test-only: in a `test-hooks` build, the milliseconds the hooks' wall-clock budgets (the
+/// gate deadline and the work budget's time) take in place of their own, so an end-to-end
+/// test's verdict does not depend on how busy the machine is. Never read in a release build.
+pub const TEST_BUDGET_ENV: &str = "SAFE_AI_SKILL_TEST_BUDGET_MS";
+
+/// `budget`, or in a `test-hooks` build the milliseconds [`TEST_BUDGET_ENV`] gives.
+pub fn allowance(budget: std::time::Duration) -> std::time::Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var(TEST_BUDGET_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    budget
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

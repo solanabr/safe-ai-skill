@@ -1,5 +1,6 @@
 # Upgrading
 
+- [From 1.3.11 to 1.3.12](#from-1311-to-1312)
 - [From 1.3.10 to 1.3.11](#from-1310-to-1311)
 - [From 1.3.9 to 1.3.10](#from-139-to-1310)
 - [From 1.3.8 to 1.3.9](#from-138-to-139)
@@ -17,6 +18,18 @@
 - [Moving from `safe-ai-skill@stbr`](#moving-from-safe-ai-skillstbr)
 
 The complete list of changes is in the [CHANGELOG](../CHANGELOG.md).
+
+## From 1.3.11 to 1.3.12
+
+There is nothing to approve again: the hooks are unchanged. Everyday calls that 1.3.11 stopped go through again, the note after a command that failed in the sandbox covers more cases, and npm installs work behind a proxy.
+
+1. **A wallet check stays silent.** A Python or Node script, or code typed with `node -e`, `python3 -c` and the like, that only checks that the Solana wallet is there (`fs.existsSync`, `os.path.isfile`, `Path(…).exists()` and the other metadata checks) before it calls an RPC was denied at every tier in 1.3.11. It is silent now. Code that also reads the wallet, passes its path to anything else, or can change what a check does while it runs keeps its verdict. A script that loads the Solana wallet to sign stays silent, as before.
+2. **Directory Grep.** In the session's project, the exclusion rewrite now carries `allow`, so Claude Code's auto mode no longer turns the search down; your own deny and ask rules still apply. `.env.schema` is searched again when every one under the search's root passes its content guard.
+3. **`git stash`.** `pop`, `apply` and `branch` have no opinion where there is no stash, or where the stash leaves `.safe-ai-skill/policy.yaml` alone. `git stash -u` has none in a project whose `.gitignore` ignores `.safe-ai-skill/`, as solana-ai-kit's does. A stash that brings back a looser policy, `git stash -a`, and a stash from another repository still ask.
+4. **`pkill -f` of a dev server** whose path runs through a folder named after a coding agent (`.claude/worktrees/…/next dev`, a project folder named `orca`) gets the verdict of the program it names. Killing an agent itself, by name or by its own install folders, stays denied at every tier.
+5. **After a command fails in the sandbox,** Claude is told more often why: a path Claude Code protects (`.claude/agents`, `settings.json`, `.mcp.json` …), `git worktree add` and `git clone` into a folder outside the project, `No default signer found` where the wallet is there, a Solana RPC host the settings close, and Go's certificate check on a Mac.
+6. **Redaction.** Bash output keeps a public key that code makes under a token's name (`USDC_TOKEN = new PublicKey("…")`) and a test script's arithmetic (`'PASS=$((PASS'`). Secrets under other names stay masked.
+7. **npm behind a proxy.** The binary download, by the install script or the first run, now goes through the proxy npm uses (`https-proxy`, `proxy`, `HTTPS_PROXY`, with `noproxy` / `NO_PROXY`). There is nothing to do. A `socks` proxy in those settings now stops the download with a message instead of being ignored. A proxy that inspects TLS needs its CA certificate in `NODE_EXTRA_CA_CERTS`.
 
 ## From 1.3.10 to 1.3.11
 

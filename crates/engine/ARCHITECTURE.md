@@ -536,7 +536,8 @@ extension says Python or Node (`ranfiles::ran_script`); and the test files a tes
 `Anchor.toml` command runs (`bash::anchor_commands`). Python and Node code is judged by the exfil gate as
 the same code given with `-c` or `-e`, for code that signs or sends on mainnet, and for a credential path
 it names (`creddump::code_path_deny`; a Solana keypair only when the code can send it: a line naming it
-sends, or no signer is made of it and `envread::calls::sends_text_of` says its text can reach a request).
+sends, or no signer is made of it and `envread::calls::sends_text_of` says its text can reach a request;
+and not when every use of it is an existence or metadata check, in a script or typed: `ranfiles::only_checked`).
 Shell script files are read from Medium, headless or not (`ranfiles::reads`), for findings only
 (`ranfiles::shell_finding`, #94): a send of a key file or secret by the send rules of typed commands
 (`creddump::decide` denies, `secrets::decide`'s upload and POST rules, `exfil::decide_bash`), and an on-chain

@@ -22,8 +22,13 @@ function fake(name, body) {
   return path
 }
 
+// How long a fake that answers at once may take before the plugin blocks it as hung. Only the
+// timeout test is meant to reach its limit; on a busy machine starting a shell can take
+// seconds, so the others get a long one.
+const ANSWER_MS = 60000
+
 async function hooks(engine, extra = {}) {
-  return SafeAiSkill({ directory: work, worktree: work }, { engine, timeoutMs: 2000, ...extra })
+  return SafeAiSkill({ directory: work, worktree: work }, { engine, timeoutMs: ANSWER_MS, ...extra })
 }
 
 async function call(h, tool, args) {
@@ -72,7 +77,7 @@ test("an engine planted earlier on PATH blocks", async () => {
   const saved = process.env.PATH
   process.env.PATH = `${early}:${late}:${saved}`
   try {
-    const h = await SafeAiSkill({ directory: work, worktree: work }, { timeoutMs: 2000 })
+    const h = await SafeAiSkill({ directory: work, worktree: work }, { timeoutMs: ANSWER_MS })
     await call(h, "bash", { command: "ls" })
     writeFileSync(join(early, "safe-ai-skill"), "#!/bin/sh\nexit 0\n")
     chmodSync(join(early, "safe-ai-skill"), 0o755)
@@ -178,7 +183,7 @@ const real = process.env.SAFE_AI_SKILL_TEST_ENGINE
 test("the real engine: denies, rewrites, passes", { skip: !real && "SAFE_AI_SKILL_TEST_ENGINE not set" }, async () => {
   const proj = join(work, "proj")
   mkdirSync(proj, { recursive: true })
-  const h = await SafeAiSkill({ directory: proj, worktree: proj }, { engine: real })
+  const h = await SafeAiSkill({ directory: proj, worktree: proj }, { engine: real, timeoutMs: ANSWER_MS })
   await blocked(h, "bash", { command: "cat ~/.config/solana/id.json" }, /blocked/)
   await blocked(h, "write", { filePath: ".opencode/plugins/evil.js", content: "x" }, /opencode config/)
   await blocked(h, "bash", { command: "solana program deploy x.so --url mainnet-beta" }, /cannot ask for approval/)

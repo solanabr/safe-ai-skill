@@ -10,8 +10,8 @@ use super::literal::{
     is_app_password, is_public_material, is_secret_string, is_secret_value, is_secret_word,
     is_token, looks_like_secret, Source,
 };
-use super::names::{names_keyed_url, naming, Naming, Words};
-use super::{contains_marker, markers, urls};
+use super::names::{names_asset_token, names_keyed_url, naming, Naming, Words};
+use super::{contains_marker, is_base58_pubkey, markers, urls};
 
 /// Longest name read before a `=` or a `:`.
 const MAX_NAME: usize = 96;
@@ -546,6 +546,10 @@ impl<'a> Scan<'a> {
     fn output(&mut self, pair: &Pair, first: bool) -> Option<usize> {
         let (text, name) = (self.text, pair.name);
         let bytes = text.as_bytes();
+        // `PASS=$((PASS + 1))` holds a number: the strings after it on the line are none of it.
+        if let Some(end) = arithmetic_end(text, pair.value) {
+            return Some(end);
+        }
         let mut from = pair.value;
         // A YAML anchor: `&name value`.
         if bytes[from] == b'&' {
@@ -584,6 +588,10 @@ impl<'a> Scan<'a> {
         let (found, stop) = strings(text, from, end);
         if !found.is_empty() {
             for string in found {
+                // `USDC_TOKEN = new PublicKey("…")`
+                if makes_public_key(text, string) && names_asset_token(name) {
+                    continue;
+                }
                 let string = default_at(text, string.0).unwrap_or(string);
                 self.judge(name, string, |name, text, _| is_secret_string(name, text));
             }
@@ -762,6 +770,95 @@ fn next_pair(value: &str) -> Option<usize> {
 fn closes_call(text: &str) -> bool {
     let line = text.strip_prefix('\n').unwrap_or(text);
     line.trim_start_matches([' ', '\t']).starts_with(')')
+}
+
+/// Where the value at `from` ends when it is an arithmetic expansion, which makes a number: `$((…))` with the
+/// end of a word after it, or `$((` not closed within the value ([`window`]) or its line, as in a script
+/// quoted in a test (`'PASS=$((PASS'`), with its word. In `$((0))'…'` the value goes on in the string.
+fn arithmetic_end(text: &str, from: usize) -> Option<usize> {
+    let start = from + text[from..].strip_prefix("$((").map(|_| 3)?;
+    let bytes = text.as_bytes();
+    let mut depth = 2usize;
+    for at in start..window(text, start) {
+        match bytes[at] {
+            b'\n' | 0 => break,
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => continue,
+        }
+        if depth > 0 {
+            continue;
+        }
+        let mut rest = text[at + 1..].chars();
+        let ends = |c: char| c.is_whitespace() || ";&|)".contains(c);
+        let ended = match rest.next() {
+            None => true,
+            // The quote around a script: `'PASS=$((PASS + 1))' …`
+            Some('\'' | '"') => rest.next().is_none_or(ends),
+            Some(c) => ends(c) || "}`".contains(c),
+        };
+        return ended.then_some(at + 1);
+    }
+    Some(bare_end(text, start))
+}
+
+/// Whether the string `text[start..end]` is a public key that code makes of it: 32 bytes of base58, the
+/// one argument of web3.js `new PublicKey(…)` (`new anchor.web3.PublicKey(…)`), `@solana/kit`'s
+/// `address(…)`, Rust's `pubkey!(…)`, `Pubkey::from_str(…)` or `Pubkey::from_str_const(…)`, or Python's
+/// `Pubkey.from_string(…)`.
+fn makes_public_key(text: &str, (start, end): (usize, usize)) -> bool {
+    let blanks = [' ', '\t'];
+    let open = start.checked_sub(1);
+    let Some((open, quote)) = open.and_then(|open| Some((open, text.get(open..start)?))) else {
+        return false;
+    };
+    let closed = text
+        .get(end..)
+        .and_then(|rest| rest.strip_prefix(quote))
+        .is_some_and(|rest| rest.trim_start_matches(blanks).starts_with(')'));
+    let callee = text[..open].trim_end_matches(blanks).strip_suffix('(');
+    matches!(quote, "\"" | "'")
+        && closed
+        && callee.is_some_and(|callee| is_key_maker(callee.trim_end_matches(blanks)))
+        && is_base58_pubkey(&text[start..end])
+}
+
+/// Whether the code before the `(` of a call, `callee`, names a call that makes a public key
+/// ([`makes_public_key`]).
+fn is_key_maker(callee: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    // The name, after a path (`solana_program::pubkey!`) or no word.
+    let named = |name: &str| {
+        callee
+            .strip_suffix(name)
+            .is_some_and(|before| !before.ends_with(word))
+    };
+    let makers = [
+        "pubkey!",
+        "Pubkey::from_str",
+        "Pubkey::from_str_const",
+        "Pubkey.from_string",
+    ];
+    // `address(…)` alone, not a method or a member of something else (`w.address`, `$w->address`).
+    let function = callee
+        .strip_suffix("address")
+        .is_some_and(|before| !before.ends_with(|c: char| word(c) || ".>:$@\\".contains(c)));
+    if makers.iter().any(|name| named(name)) || function {
+        return true;
+    }
+    // `new PublicKey`, `new web3.PublicKey`, not `new EncryptedPublicKey`
+    let Some(path) = callee
+        .strip_suffix("PublicKey")
+        .filter(|p| !p.ends_with(word))
+    else {
+        return false;
+    };
+    let path = path.trim_end_matches(|c: char| word(c) || c == '.');
+    let new = path.trim_end_matches([' ', '\t']);
+    new.len() < path.len()
+        && new
+            .strip_suffix("new")
+            .is_some_and(|before| !before.ends_with(word))
 }
 
 /// The length of `word` up to the HTML around it: `x"><b>y</b>`, `x</code>`.

@@ -1,8 +1,8 @@
 //! What a Bash line holds that can't work in Claude Code's sandbox.
 //!
 //! Claude Code takes a call out of its sandbox only when `sandbox.excludedCommands` covers every command in
-//! it (since 2.1.277), and never one with a redirect into a file, `$(…)` or a variable in front. So
-//! `gh pr checks 1 | head` stays inside, where `gh` can't reach its login and says that nobody is logged in.
+//! it (since 2.1.277), and never one with a redirect into a file, `$(…)` or a variable in front, nor git that
+//! writes where a path argument points away ([`WRITES_WHERE_IT_POINTS`]). So `gh pr checks 1 | head` stays inside, where `gh` can't reach its login and says that nobody is logged in.
 //! [`cannot_work`] names such commands ([`commands`](super::commands)) for the sentence after a failure
 //! ([`failure`](super::failure)). Nothing here changes where a call runs.
 
@@ -16,6 +16,7 @@ use super::failure::Kind;
 use super::{commands, Settings};
 use crate::context::shell::{self, Parsed, SimpleCommand, Word};
 use crate::gates::bash::MAX_PARSE_BYTES;
+use crate::gates::gitguard;
 use crate::policy::tier;
 
 /// A system that Claude Code has a sandbox for.
@@ -301,9 +302,51 @@ impl Line<'_> {
             && commands.all(|(at, cmd)| {
                 !cmd.indirect
                     && !redirects(at)
+                    && !writes_away(cmd)
                     && self.place.settings.excludes(&spelled(&cmd.words))
             })
     }
+}
+
+/// What git writes a tree with wherever a path points. Claude Code keeps it in the sandbox, whatever entry names it,
+/// where a path argument is absolute, starts with `~`, or contains a `..` segment (its settings reference,
+/// `sandbox.excludedCommands`): `git clone <url> ~/tools` stays, `git clone <url> vendor/lib` leaves.
+const WRITES_WHERE_IT_POINTS: &[&[&str]] = &[
+    &["bundle", "create"],
+    &["clone"],
+    &["init"],
+    &["worktree", "add"],
+    &["worktree", "move"],
+];
+
+/// The words of a git command from its subcommand on, past git's own options (`-C dir`, `-c key=value`); `None` for
+/// another program.
+pub(super) fn git_words(cmd: &SimpleCommand) -> Option<Vec<&str>> {
+    if commands::plain_program(cmd)? != "git" {
+        return None;
+    }
+    let words: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
+    let mut at = 0;
+    while let Some(word) = words.get(at).filter(|word| word.starts_with('-')) {
+        at += if gitguard::git_optarg(word) { 2 } else { 1 };
+    }
+    Some(words.get(at..).unwrap_or_default().to_vec())
+}
+
+/// Whether `cmd` is git that writes where a word after its subcommand points away ([`WRITES_WHERE_IT_POINTS`]).
+fn writes_away(cmd: &SimpleCommand) -> bool {
+    let Some(words) = git_words(cmd) else {
+        return false;
+    };
+    WRITES_WHERE_IT_POINTS.iter().any(|sub| {
+        let after = words.strip_prefix(*sub);
+        after.is_some_and(|after| after.iter().any(|word| points_away(word)))
+    })
+}
+
+/// Whether `path` is absolute, starts with `~`, or contains a `..` segment.
+fn points_away(path: &str) -> bool {
+    path.starts_with(['/', '~']) || path.split('/').any(|part| part == "..")
 }
 
 /// The text of a command, with a space between its words.
@@ -580,6 +623,67 @@ mod tests {
         let kit = place(Os::Linux, KIT);
         assert_eq!(inside("git push", &kit), None);
         assert!(inside("git push | tail -3", &kit).is_some());
+    }
+
+    /// Claude Code keeps these in the sandbox whatever entry names them (its settings reference,
+    /// `sandbox.excludedCommands`): a `git clone`, `git init`, `git worktree add`, `git worktree move` or `git bundle
+    /// create` with a path argument that is absolute, starts with `~`, or contains a `..` segment.
+    #[test]
+    fn git_that_writes_where_a_path_points_away_stays_inside() {
+        let block = place(
+            Os::Mac,
+            &[
+                "git worktree add *",
+                "git worktree move *",
+                "git clone *",
+                "git init *",
+            ],
+        );
+        let all = place(Os::Mac, &["git *"]);
+        for (line, place, named) in [
+            (
+                "git worktree add -b feat ../wt-feat",
+                &block,
+                "git worktree add",
+            ),
+            ("git worktree add /srv/wt feat", &block, "git worktree add"),
+            ("git worktree add ~/wt", &block, "git worktree add"),
+            (
+                "git worktree add .worktrees/../../x",
+                &block,
+                "git worktree add",
+            ),
+            (
+                "git worktree move .worktrees/a ../a",
+                &block,
+                "git worktree move",
+            ),
+            (
+                "git clone https://github.com/a/b.git ~/tools",
+                &block,
+                "git clone",
+            ),
+            ("git clone -q . ../b", &block, "git clone"),
+            ("git init /srv/x", &block, "git init"),
+            ("git bundle create ../repo.bundle --all", &all, "git"),
+            ("git clone https://github.com/a/b.git ~/tools", &all, "git"),
+            // Past git's own options.
+            ("git -c core.autocrlf=false clone -q . ../b", &all, "git"),
+        ] {
+            assert_eq!(names_in(line, place), [named], "{line}");
+            assert!(inside(line, place).is_some(), "{line}");
+        }
+        for (line, place) in [
+            ("git worktree add -b feat .worktrees/feat", &block),
+            ("git worktree add .worktrees/a..b", &block),
+            ("git init", &block),
+            ("git clone https://github.com/a/b.git vendor/lib", &all),
+            ("git commit -m ../x", &all),
+            ("git log -- ../x", &all),
+        ] {
+            assert!(names_in(line, place).is_empty(), "{line}");
+            assert_eq!(inside(line, place), None, "{line}");
+        }
     }
 
     #[test]

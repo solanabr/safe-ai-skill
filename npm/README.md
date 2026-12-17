@@ -124,6 +124,23 @@ npm rebuild @stbr/safe-ai-skill
 doesn't work for `npm install -g`. It approves the installed version only, so
 approve again after an upgrade.
 
+### Behind a proxy
+
+Both downloads, by `postinstall` and by the first run, go through the proxy npm
+uses for an https URL: npm's `https-proxy` setting, then its `proxy` setting,
+then `https_proxy` or `HTTPS_PROXY`. Hosts in npm's `noproxy` setting, or else
+in `no_proxy` or `NO_PROXY`, are reached directly. npm's settings count only
+when npm runs the command (`postinstall`, `npx`); a plain `safe-ai-skill` run
+reads the environment variables. `HTTP_PROXY` is not used, since every download
+is https. This works on every supported Node version, without
+`NODE_USE_ENV_PROXY`.
+
+The proxy URL may be `http://` or `https://` and may carry credentials
+(`http://user:password@proxy.example:3128`), which go to the proxy only. TLS
+with GitHub runs inside the proxy's tunnel and checks GitHub's certificate as a
+direct connection does, so a proxy that inspects TLS needs its CA certificate
+in `NODE_EXTRA_CA_CERTS`.
+
 Supported platforms: macOS arm64, macOS x64, Linux x64, Linux arm64, Windows x64
 (also used on ARM). The Linux binaries are static (musl), so they run on any
 distribution, Alpine included.
@@ -137,7 +154,7 @@ cargo install safe-ai-skill --version <version> --locked
 
 Or build from the matching release tag:
 ```bash
-git clone --branch v1.3.11 https://github.com/solanabr/safe-ai-skill && cd safe-ai-skill
+git clone --branch v1.3.12 https://github.com/solanabr/safe-ai-skill && cd safe-ai-skill
 cargo install --locked --path crates/engine
 ```
 

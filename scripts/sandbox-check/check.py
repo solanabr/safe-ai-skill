@@ -52,11 +52,16 @@ MADE_UP = "made-up-for-the-sandbox-check"
 CLAUDE_CODES_OWN = [".mcp.json", *(f".claude/{name}" for name in (
     "agents", "commands", "hooks", "launch.json", "loop.md", "output-styles", "routines", "scheduled_tasks.json",
     "settings.json", "settings.local.json", "skills", "workflows"))]
+# What it protects in the repository a session starts in, but for the session's own worktrees: the record of the others.
+CLAUDE_CODES_REPOSITORY = [".git/worktrees"]
 
 # What can't work inside, and why.
 KNOWN = {("an empty home", "uvx"): "only the lock in its folder is open, since installed programs are there too",
          # npm, pnpm, bun and Yarn 4 go on without it.
-         ("works inside", "Yarn 1"): "it ends when it can't read ~/.npmrc, a login that Relaxed closes"}
+         ("works inside", "Yarn 1"): "it ends when it can't read ~/.npmrc, a login that Relaxed closes",
+         # Alone in the project, Claude Code lets it out where the settings name it.
+         ("works inside", "git worktree add, chained"): "Claude Code protects the repository's .git/worktrees, and the "
+                                                        "branch of -b stays behind; Claude is told so"}
 if LINUX:
     # The sandbox shows a protected name that doesn't exist as a device. The block makes folders of them all but this.
     KNOWN["works inside", "git add -A, without shared settings"] = (
@@ -153,6 +158,9 @@ OTHERS = [
     ("git add -A, without shared settings", OWN, REPOSITORY, ADD_ALL, False),
     ("git clean -d removes what is new", SHARED, COMMITTED, CLEAN, False),
     ("git stash -u", SHARED, COMMITTED, STASH_ALL, False),
+    # In the session's own repository, the project's. A branch of its own each time, as the first stays behind.
+    ("git worktree add, chained", {}, "git rev-parse -q --verify HEAD >/dev/null || git commit -qm zero --allow-empty",
+     'git worktree add -q -b "wt-${PWD##*/}" wt && [ -f wt/.git ]', False),
     ("a local server and a request to it", {}, None, SERVER, False),
 ]
 if not LINUX:
@@ -298,6 +306,7 @@ class Check:
         box = written["sandbox"]
         fs, net = box["filesystem"], box["network"]
         own = [f"./{name}" for name in CLAUDE_CODES_OWN] + [str(self.project / name) for name in CLAUDE_CODES_OWN]
+        own += [str(self.project / name) for name in CLAUDE_CODES_REPOSITORY]
         # The lists and the switches as the block has them, which is how Claude Code hands them to the runtime.
         self.settings = self.work / "runtime.json"
         self.settings.write_text(json.dumps({

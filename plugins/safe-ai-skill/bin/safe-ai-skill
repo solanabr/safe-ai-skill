@@ -20,6 +20,9 @@
 #     one (killed, a stack overflow, an answer cut short) the shim asks, or denies when a
 #     headless marker is set, so a crash never lets a tool call through. Every other hook
 #     exits 0 with a stderr line; SessionStart adds a notice.
+#   - Out of file descriptors (the shell can't make a pipe or set one aside to redirect):
+#     every hook answers as for a crash, without running the engine, since every check below
+#     would misread it and a redirection can lose the payload on stdin.
 #   - Codex hooks (`adapt codex <gate>`): Codex runs the call when a hook fails, so every
 #     failure above, and an engine exit other than 0 or an answer other than nothing or one
 #     deny line, prints Codex's deny JSON with exit 0. `adapt codex redact` (on in the
@@ -70,11 +73,11 @@ set -fu
 
 # sha256 of each prebuilt, stamped by scripts/stamp-shim.sh when release.yml vendors the
 # binaries. Empty: this release ships no prebuilt for that platform.
-sha256_darwin_arm64=c374fead481bf09da811a3ed4c909cc6b77989beb5a5e1fffc49eefea0c06214
-sha256_darwin_x64=45ba4d2b9441f7bffcb00aa0cb9a593cfc4b4edff2d12a3e20232c01b2c16284
-sha256_linux_x64=ae9907314d47fc50684951cb41d5b6fed8f1ee86560951550048b88a307a5e3c
-sha256_linux_arm64=eb553854c1914d6fe7d14939d64399b4114726b0886ccefa380eadf5eb61ee60
-sha256_windows_x64=5a6f25954515f7899b351ef0c6bb22a89ce6ace3a227166cce604cd2f187d766
+sha256_darwin_arm64=cc1d86ebb30c0bf27f131054d1f664ad380af3e5a1349949fe276ce474321c1b
+sha256_darwin_x64=4f1461842b630f48574949abd8cfa51942aa8023750e79416906f7605e4c3db1
+sha256_linux_x64=aac4fb37e407492b2d92317ef24e4e608dd78ee52680eeef4fdd7a70aa7a1c22
+sha256_linux_arm64=2298753b624f93172fbcb7c04d5df01ff11428aba5f208e7ddc479b2c8796fde
+sha256_windows_x64=c258eeee9098493a678e50b24ec7573efa332af4f3b68dc9a4d6940fae0dbe44
 
 case $0 in
   */*) self_dir=${0%/*} ;;
@@ -146,12 +149,14 @@ case $sub in
 esac
 
 # Static PreToolUse answers while the engine can't judge the call: an `ask` (the Solana
-# surface, a crashed gate) or a `deny`. Arguments must be JSON-safe.
+# surface, a crashed gate) or a `deny`. Arguments must be JSON-safe. An answer the shell can't
+# write exits 2, which blocks, rather than 0 with no answer: a shell out of file descriptors
+# can lose stdout (bash 5 after it fails to make a pipe).
 ask_json() {
-  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"%s"}}\n' "$1"
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"%s"}}\n' "$1" || exit 2
 }
 deny_json() {
-  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$1"
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$1" || exit 2
 }
 
 # Codex answers (exit 0): a PreToolUse deny, a PostToolUse block. Arguments must be JSON-safe.
@@ -160,7 +165,7 @@ codex_deny() {
   exit 0
 }
 codex_block() {
-  printf '{"decision":"block","reason":"%s"}\n' "$1"
+  printf '{"decision":"block","reason":"%s"}\n' "$1" || exit 2
   exit 0
 }
 # codex_fail <why>: the engine gave Codex no usable answer, so block (codex kinds only).
@@ -175,20 +180,20 @@ codex_fail() {
 # PermissionRequest deny (exit 0; exit 2 is not honoured on that event). The argument must
 # be JSON-safe.
 permission_deny() {
-  printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"%s"}}}\n' "$1"
+  printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"%s"}}}\n' "$1" || exit 2
   exit 0
 }
 
 # ConfigChange block (exit 0): the change is not applied. The argument must be JSON-safe.
 config_block() {
-  printf '{"decision":"block","reason":"%s"}\n' "$1"
+  printf '{"decision":"block","reason":"%s"}\n' "$1" || exit 2
   exit 0
 }
 
 # UserPromptExpansion block (exit 0): the command does not expand, and the user sees the
 # reason. The argument must be JSON-safe.
 prompt_block() {
-  printf '{"decision":"block","reason":"%s"}\n' "$1"
+  printf '{"decision":"block","reason":"%s"}\n' "$1" || exit 2
   exit 0
 }
 
@@ -469,33 +474,43 @@ signals() {
   return 2
 }
 
-# crashed <status>: the engine started and died, so block where a missed verdict is
-# dangerous, a slash command's expansion included (a prompt has no ask; the user can retry
-# it). The other PreToolUse gates keep an ask or deny the engine wrote before it died
-# (answered), and otherwise ask, or deny when headless: under `claude -p` whatever answers
-# prompts there (a PermissionRequest hook, a permission prompt tool, an SDK callback) can
-# approve an ask, and the engine turns its own asks into denies there too.
+# note <line>: a stderr line, unless the shell is out of file descriptors ($fds_short): a shell
+# that can't set stdout aside to send a builtin's output to stderr may move stdout there for
+# good, and the hook's answer with it.
+note() {
+  [ -n "${fds_short:-}" ] || printf '%s\n' "$1" >&2
+}
+
+# crashed <status> [<how>]: the engine started and died (with <how>: could not be run), so
+# block where a missed verdict is dangerous, a slash command's expansion included (a prompt
+# has no ask; the user can retry it). The other PreToolUse gates keep an ask or deny the
+# engine wrote before it died (answered), and otherwise ask, or deny when headless: under
+# `claude -p` whatever answers prompts there (a PermissionRequest hook, a permission prompt
+# tool, an SDK callback) can approve an ask, and the engine turns its own asks into denies
+# there too.
 crashed() {
-  if [ "$1" -gt 128 ]; then how="signal $(($1 - 128))"; else how="exit $1"; fi
+  if [ -n "${2:-}" ]; then
+    how=$2
+  elif [ "$1" -gt 128 ]; then how="signal $(($1 - 128))"; else how="exit $1"; fi
   codex_fail "the engine failed ($how)"
   case $kind in
     solana | mcp | skill)
-      printf 'safe-ai-skill: engine crashed (%s); %s blocked this call\n' "$how" "$sub" >&2
+      note "safe-ai-skill: engine crashed ($how); $sub blocked this call"
       exit 2
       ;;
     permission)
-      printf 'safe-ai-skill: engine crashed (%s); %s denied this request\n' "$how" "$sub" >&2
+      note "safe-ai-skill: engine crashed ($how); $sub denied this request"
       permission_deny "safe-ai-skill engine crashed ($how); the request is denied, run this call yourself"
       ;;
     config)
-      printf 'safe-ai-skill: engine crashed (%s); %s blocked this settings change\n' "$how" "$sub" >&2
+      note "safe-ai-skill: engine crashed ($how); $sub blocked this settings change"
       config_block "safe-ai-skill engine crashed ($how); the settings change was not applied"
       ;;
   esac
   if [ "$kind" = broad ] && [ -z "$strict" ]; then
     if answered; then
-      printf 'safe-ai-skill: engine crashed (%s) after answering; %s kept its answer\n' "$how" "$sub" >&2
-      printf '%s\n' "$line"
+      note "safe-ai-skill: engine crashed ($how) after answering; $sub kept its answer"
+      printf '%s\n' "$line" || exit 2
       exit 0
     fi
     gate=$sub
@@ -504,19 +519,19 @@ crashed() {
     esac
     reason="safe-ai-skill engine crashed ($how) before $gate answered, so this call was not checked"
     if headless; then
-      printf 'safe-ai-skill: engine crashed (%s); %s denied this call (headless)\n' "$how" "$sub" >&2
+      note "safe-ai-skill: engine crashed ($how); $sub denied this call (headless)"
       deny_json "$reason. No interactive user can approve it (headless session): run it yourself"
     else
-      printf 'safe-ai-skill: engine crashed (%s); %s asks for review\n' "$how" "$sub" >&2
+      note "safe-ai-skill: engine crashed ($how); $sub asks for review"
       ask_json "$reason; review it manually"
     fi
     exit 0
   fi
   if [ "$kind" = expansion ] && [ -z "$strict" ]; then
-    printf 'safe-ai-skill: engine crashed (%s); %s blocked this command\n' "$how" "$sub" >&2
+    note "safe-ai-skill: engine crashed ($how); $sub blocked this command"
     prompt_block "safe-ai-skill engine crashed ($how) before this command was checked, so it is blocked. Retry it"
   fi
-  printf 'safe-ai-skill: engine crashed (%s); %s skipped\n' "$how" "$sub" >&2
+  note "safe-ai-skill: engine crashed ($how); $sub skipped"
   if [ -n "$strict" ]; then exit 2; fi
   if [ "$kind" = session ]; then
     session_notice "safe-ai-skill firewall INACTIVE on $label: the engine crashed ($how) in the session check. $crashed_effect${repo_disable:+ $repo_note}"
@@ -633,6 +648,21 @@ cache_store() {
   ) 2>/dev/null || return 0
   mv -f "$tmp" "$cache" 2>/dev/null || rm -f "$tmp" 2>/dev/null
 }
+
+# Out of file descriptors the shell can't make a pipe for a command substitution, or set a
+# descriptor aside while it redirects one (some shells then redirect anyway and lose it), and
+# the checks below would misread that: an unsupported platform, a sha256 check that failed to
+# run, the payload on stdin lost to the cache read. Hooks first try, in a subshell, the most
+# the shim needs at once: a pipe, and stdin and stderr each set aside; the shell's own
+# complaint, sent into the pipe, spoils the "ok". Falling short is a crash.
+if [ "$kind" != cli ]; then
+  fds=$(exec 2>&1; { printf ok; } </dev/null 2>/dev/null)
+  if [ "$fds" != ok ]; then
+    fds_short=1 out='' nl='
+'
+    crashed 0 'out of file descriptors'
+  fi
+fi
 
 if [ -z "$uname_tool" ]; then env_failure 'no uname in /usr/bin, /bin or /run/current-system/sw/bin to identify the platform'; fi
 if [ -z "$plat" ]; then env_failure 'unsupported platform'; fi

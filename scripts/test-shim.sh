@@ -119,13 +119,28 @@ mkdir "$rec_sha_dir"
 printf '#!/bin/sh\n: >"$FAKE_MARKS/sha"\nexec $FAKE_REAL_SHA\n' >"$rec_sha_dir/sha256sum"
 chmod +x "$shasum_dir/shasum" "$broken_sha_dir/sha256sum" "$rec_sha_dir/sha256sum"
 
-# mk <path> <body>: write an executable fake engine that records it ran, then runs <body>.
-# The fakes' $-expressions are meant to expand when they run, not here.
+# mk <path> <body>: write an executable fake engine that records it ran, then runs <body>,
+# under $fake_sh. The fakes' $-expressions are meant to expand when they run, not here. They
+# record the run with an external command: a shell short of file descriptors can't set stdout
+# aside for a builtin's redirection (`: >file`), and some then send stdout to the file for
+# good.
+touch_bin=$(command -v touch) || exit 1
+fake_sh=/bin/sh
 # shellcheck disable=SC2016
 mk() {
-  printf '#!/bin/sh\n: >"$FAKE_MARKS/${0##*/}"\n%s\n' "$2" >"$1"
+  printf '#!%s\n"%s" "$FAKE_MARKS/${0##*/}"\n%s\n' "$fake_sh" "$touch_bin" "$2" >"$1"
   chmod +x "$1"
 }
+
+# fd_sh: a shell that starts a script with as few file descriptors as the real engine needs,
+# for the fake engine in the out-of-descriptors cases: /bin/sh, or bash where /bin/sh is dash
+# (Debian, Ubuntu), which needs 11.
+printf ':\n' >"$work/noop"
+fd_sh=/bin/sh
+# shellcheck disable=SC3045 # every shell the matrix runs has ulimit -n
+if ! (ulimit -n 5 && exec /bin/sh "$work/noop") >/dev/null 2>&1; then
+  fd_sh=$(command -v bash) || fd_sh=/bin/sh
+fi
 
 # engine <path> <behaviour>: write one fake engine variant.
 # shellcheck disable=SC2016
@@ -212,6 +227,7 @@ fresh() {
   e_tmpdir=
   e_nofake=
   e_cache=
+  e_fds=
   e_data=$data_dir
   stale=1
 }
@@ -235,6 +251,8 @@ launch() {
   if [ -n "$e_tmpdir" ]; then TMPDIR=$e_tmpdir && export TMPDIR; fi
   if [ -n "$e_cache" ]; then SAFE_AI_SKILL_SHIM_CACHE=$e_cache && export SAFE_AI_SKILL_SHIM_CACHE; fi
   if [ -z "$e_data" ]; then unset CLAUDE_PLUGIN_DATA; fi
+  # shellcheck disable=SC3045 # every shell the matrix runs has ulimit -n
+  if [ -n "$e_fds" ]; then ulimit -n "$e_fds" || exit 99; fi
   if [ "$sh_cmd" = direct ]; then exec "$bin_dir/safe-ai-skill" "$@"; fi
   # shellcheck disable=SC2086 # sh_cmd is one shell or two words, e.g. "bash --posix"
   if [ -n "$bare" ]; then cd "$bin_dir" && exec $sh_cmd safe-ai-skill "$@"; fi
@@ -249,6 +267,17 @@ run() {
   if [ -n "$stale" ] && [ -z "$no_stamp" ]; then stamp; fi
   (
     (launch "$@") <"$payload_f" >"$case_dir/out" 2>"$case_dir/err"
+    exit $?
+  ) 2>/dev/null
+  rc=$?
+}
+
+# run_ro <args...>: run as run does, with stdout open for reading only, so no answer can be
+# written.
+run_ro() {
+  if [ -n "$stale" ] && [ -z "$no_stamp" ]; then stamp; fi
+  (
+    (launch "$@") <"$payload_f" 1</dev/null 2>"$case_dir/err"
     exit $?
   ) 2>/dev/null
   rc=$?
@@ -294,7 +323,8 @@ expect_rc() {
 }
 expect_out() {
   check
-  [ "$(cat "$case_dir/out")" = "$1" ] || fail "stdout <$(snippet "$case_dir/out")>, want <$1>"
+  [ "$(cat "$case_dir/out")" = "$1" ] ||
+    fail "stdout <$(snippet "$case_dir/out")>, want <$1>; stderr <$(snippet "$case_dir/err")>"
 }
 expect_out_file() {
   check
@@ -1011,6 +1041,83 @@ matrix() {
     expect_no_out
     e_strict=
   done
+  # Out of file descriptors (a low `ulimit -n`): at each limit the shim answers as for a crash
+  # without running the engine, or exits 2 (dash can't run the shim at all; bash 5 has lost
+  # the stdout the answer goes to), or there are enough and the engine gets the whole payload.
+  # Never an empty call or a lost answer. A first run without a limit fills the verified-hash
+  # cache, whose read once lost the payload on stdin. The shim takes its tools from the system
+  # dirs, as installed, and the fake engine runs under $fd_sh: the test seam's fake uname and
+  # PATH lookups fail short of descriptors where the real tools don't.
+  if [ -n "$host_plat" ] && { [ -x /usr/bin/uname ] || [ -x /bin/uname ]; } &&
+    { [ -x /usr/bin/sha256sum ] || [ -x /bin/sha256sum ] || [ -x /sbin/sha256sum ] ||
+      [ -x /usr/bin/shasum ]; }; then
+    fresh
+    rm -f "$bin_dir/.sha-tools-from-path"
+    fake_sh=$fd_sh
+    engine "$bin_dir/safe-ai-skill-$host_plat" ok
+    fake_sh=/bin/sh
+    fd_cases=1
+    run gate-read
+    for e_fds in 5 6 7 8 9 10 11 12 13 14 16; do
+      t "out of file descriptors ($e_fds): gate-read asks, or the engine gets the payload"
+      run gate-read
+      if grep -q 'out of file descriptors' "$case_dir/out"; then
+        crash_seen=1
+        expect_rc 0
+        expect_crash_answer ask
+        t "out of file descriptors ($e_fds): gate-read denies when CI is set"
+        e_ci=true
+        run gate-read
+        expect_rc 0
+        expect_crash_answer deny
+        e_ci=
+        t "out of file descriptors ($e_fds): gate-bash blocks"
+        run gate-bash
+        expect_rc 2
+        expect_no_out
+        t "out of file descriptors ($e_fds): gate-permission denies"
+        run gate-permission
+        expect_rc 0
+        expect_permission_deny 'out of file descriptors'
+        t "out of file descriptors ($e_fds): SessionStart reports the firewall INACTIVE"
+        run verify session
+        expect_rc 0
+        expect_notice INACTIVE
+      elif [ "$rc" != 2 ] || [ -s "$case_dir/out" ]; then
+        expect_rc 0
+        expect_out "ran=safe-ai-skill-$host_plat args=gate-read stdin=$payload_text"
+      fi
+      t "out of file descriptors ($e_fds): SAFE_AI_SKILL_DISABLE=1 stays off"
+      e_disable=1
+      run gate-read
+      expect_no_out
+      case $rc in 0 | 2) ;; *) expect_rc 0 ;; esac
+      e_disable=
+    done
+    e_fds=
+  fi
+
+  # An answer the shell can't write (a shell out of file descriptors can lose stdout) exits 2,
+  # which blocks, never 0 with no answer.
+  fresh
+  engine "$bin_dir/safe-ai-skill-linux-x64" killquiet
+  t "unwritable answer: a crashed gate-read exits 2"
+  run_ro gate-read
+  expect_rc 2
+  t "unwritable answer: a crashed gate-read exits 2 when headless"
+  e_headless=1
+  run_ro gate-read
+  expect_rc 2
+  e_headless=
+  t "unwritable answer: a crashed gate-permission exits 2"
+  run_ro gate-permission
+  expect_rc 2
+  fresh
+  engine "$bin_dir/safe-ai-skill-linux-x64" abortdeny
+  t "unwritable answer: a deny the engine wrote before it died exits 2"
+  run_ro gate-read
+  expect_rc 2
+
   # A crash that leaves no whole ask or deny line (killed silently, an answer cut short or
   # garbled) never lets the call through: those gates ask, and deny when headless.
   for b in killquiet abortcut aborttwo; do
@@ -1655,6 +1762,8 @@ for p in problems:
 sys.exit(1 if problems else 0)
 EOF
 
+crash_seen=
+fd_cases=
 for sh_name in sh dash bash busybox; do
   if ! command -v "$sh_name" >/dev/null 2>&1; then
     echo "skip: $sh_name not installed"
@@ -1677,6 +1786,15 @@ for sh_name in sh dash bash busybox; do
   matrix
   echo "$sh_cmd: $((fails - before)) failed"
 done
+
+# The out-of-descriptors cases checked a crash answer at some limit under some shell. Not under
+# each: bash 5 reaches the crash path only once it has lost stdout, and then exits 2.
+if [ -n "$fd_cases" ]; then
+  sh_name=fds
+  t "out of file descriptors: some shell takes the crash path at some limit"
+  check
+  [ -n "$crash_seen" ] || fail "no shell reached it"
+fi
 
 sh_name=stamp
 t "the committed shim's sha256 constants match the committed prebuilts"

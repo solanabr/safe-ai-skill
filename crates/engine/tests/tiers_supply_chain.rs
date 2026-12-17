@@ -190,16 +190,16 @@ impl World {
         }
         let v = run.json();
         // A Grep with no pack opinion still gets the secret-file exclusion glob (an
-        // `updatedInput` with no decision): that is the only output besides a decision.
-        let decision = permission_decision(&v).unwrap_or_else(|| {
-            assert!(
-                v["hookSpecificOutput"].get("updatedInput").is_some()
-                    && v["hookSpecificOutput"].get("permissionDecision").is_none(),
-                "output without a decision: {}",
-                run.stdout
-            );
-            String::new()
-        });
+        // `updatedInput`, with `allow` in the session's project): that is the only output
+        // besides a decision, and no opinion on the pack.
+        let hso = &v["hookSpecificOutput"];
+        if hso.get("updatedInput").is_some() {
+            let decision = hso.get("permissionDecision").and_then(|d| d.as_str());
+            assert!(matches!(decision, None | Some("allow")), "{}", run.stdout);
+            return (String::new(), String::new());
+        }
+        let decision = permission_decision(&v)
+            .unwrap_or_else(|| panic!("output without a decision: {}", run.stdout));
         (
             decision,
             v["hookSpecificOutput"]["permissionDecisionReason"]

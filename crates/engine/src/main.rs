@@ -236,9 +236,10 @@ fn main() -> ExitCode {
     }
 }
 
-/// [`GATE_DEADLINE`], shortened by [`DEADLINE_ENV`] when it is set lower.
+/// [`GATE_DEADLINE`], shortened by [`DEADLINE_ENV`] when it is set lower (a `test-hooks` build
+/// may replace it: [`safe_ai_skill::gate::allowance`]).
 fn gate_deadline() -> Duration {
-    deadline_from(std::env::var(DEADLINE_ENV).ok().as_deref())
+    safe_ai_skill::gate::allowance(deadline_from(std::env::var(DEADLINE_ENV).ok().as_deref()))
 }
 
 /// The deadline for a [`DEADLINE_ENV`] value: milliseconds, capped at [`GATE_DEADLINE`] and
@@ -506,7 +507,7 @@ fn own_files(off: &Off) -> ExitCode {
         "Read" | "Grep" | "Glob" => match ownfiles::read(tool, tool_input, cwd) {
             read::ReadVerdict::Decide(decision) => decision,
             read::ReadVerdict::Rewrite(updated) => {
-                match emit_rewrite(updated, policy, dir, input, raw) {
+                match emit_rewrite(updated, false, policy, dir, input, raw) {
                     Some(decision) => decision,
                     None => return ExitCode::SUCCESS,
                 }
@@ -1308,7 +1309,10 @@ fn cmd_gate_read() -> ExitCode {
     let decision = match verdict {
         read::ReadVerdict::Decide(decision) => decision,
         read::ReadVerdict::Rewrite(updated) => {
-            match emit_rewrite(updated, &effective, &dir, &input, &raw) {
+            // Grok is not known to apply the rewrite that comes with an `allow`.
+            let grok = input.grok || safe_ai_skill::grok::running_under();
+            let unasked = !grok && read::rewrite_runs_unasked(input.tool_input.as_ref(), &cwd);
+            match emit_rewrite(updated, unasked, &effective, &dir, &input, &raw) {
                 Some(decision) => decision,
                 None => return ExitCode::SUCCESS,
             }
@@ -1318,10 +1322,12 @@ fn cmd_gate_read() -> ExitCode {
     finish_pretooluse(decision, &meta, &effective, &dir, &input, &raw)
 }
 
-/// Emit a Grep that `gate-read` rewrote (as opencode takes it): `None` once it is emitted, else the
-/// decision it becomes there ([`adapt_opencode::grep_rewrite`]).
+/// Emit a Grep that `gate-read` rewrote (as opencode takes it), with `allow` when Claude Code
+/// runs it `unasked` ([`io::render_updated_input`]): `None` once it is emitted, else the decision
+/// it becomes there ([`adapt_opencode::grep_rewrite`]).
 fn emit_rewrite(
     updated: serde_json::Value,
+    unasked: bool,
     effective: &Policy,
     dir: &DataDir,
     input: &HookInput,
@@ -1338,7 +1344,7 @@ fn emit_rewrite(
                 classification,
                 &Decision::Defer,
             );
-            let _ = io::emit_updated_input(updated);
+            let _ = io::emit_updated_input(updated, unasked);
             None
         }
         adapt_opencode::Rewrite::Keep => Some(Decision::Defer),
@@ -1396,7 +1402,7 @@ fn cmd_gate_mcp() -> ExitCode {
     // Code the server runs gets the Bash checks, under a hard guard (no grant lifts it): it
     // wins when it is stricter, and on an ask/ask tie when the other ask is grantable.
     let code = payload.filter(|_| !mcpexec::only_reads_code(&tool));
-    let (exec, exec_meta) = mcpexec::decide(code, &cwd, &effective, &dir);
+    let (exec, exec_meta) = mcpexec::decide(&tool, code, &cwd, &effective, &dir);
     let exec_wins = decision_rank(&exec) > decision_rank(&decision)
         || (matches!(
             (&exec, &decision),

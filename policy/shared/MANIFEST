@@ -1,4 +1,4 @@
-contract 1.2.2
+contract 1.2.3
 credentials.list 66 sha256:8a1c1a318411358f062542dd1afff7a320b4f7ab70f533b5c4b5e4ba3d1511d7
 exfil-hosts.list 84 sha256:4b332cd4089b9adb3011d782c5d7cd9fbb7f653fb24bc3b2e160729ca2c26d33
-onchain-verbs.list 43 sha256:b2f5c7d42e2f5714f87816061a24b2bed019a5bc7f1bd50d6e077861b4849d90
+onchain-verbs.list 43 sha256:e0a1e67047a5ae4b1535bd35e50c47001c811e976a7a3bdf0a6401daa2cd7bc2

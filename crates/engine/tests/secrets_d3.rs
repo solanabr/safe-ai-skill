@@ -429,8 +429,10 @@ fn grep_on_a_secret_file_or_secret_glob_denies() {
     }
 }
 
+/// In the session's project the rewrite carries `allow`, which Claude Code's auto mode needs to
+/// run a changed call; outside it, no decision (`grep_rewrite.rs`).
 #[test]
-fn grep_on_a_directory_gets_an_exclusion_rewrite_without_a_decision() {
+fn grep_on_a_directory_gets_an_exclusion_rewrite_allowed_in_the_project() {
     let sb = Sandbox::new();
     std::fs::create_dir_all(sb.project.join("src")).unwrap();
     for (input, glob) in [
@@ -446,7 +448,7 @@ fn grep_on_a_directory_gets_an_exclusion_rewrite_without_a_decision() {
         let v = run.json();
         let out = &v["hookSpecificOutput"];
         assert_eq!(out["hookEventName"], "PreToolUse", "{input}");
-        assert!(out.get("permissionDecision").is_none(), "{v}");
+        assert_eq!(out["permissionDecision"], "allow", "{v}");
         let updated = &out["updatedInput"];
         let new_glob = updated["glob"].as_str().unwrap();
         match glob {

@@ -28,7 +28,13 @@ fn rank(d: &Decision) -> u8 {
 }
 
 fn mcp(payload: &Value, cwd: &Path, tier: Tier, dir: &DataDir) -> Decision {
-    let (d, meta) = mcpexec::decide(Some(payload), cwd, &policy(tier), dir);
+    let (d, meta) = mcpexec::decide(
+        "mcp__context-mode__ctx_execute",
+        Some(payload),
+        cwd,
+        &policy(tier),
+        dir,
+    );
     assert!(meta.hard_guard, "{payload}");
     d
 }
