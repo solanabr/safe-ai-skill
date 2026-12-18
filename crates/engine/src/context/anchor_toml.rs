@@ -19,6 +19,12 @@ pub fn network_from_anchor_toml(cwd: &Path) -> Option<Network> {
     anchor_toml_file_network(&nearest(cwd)?)
 }
 
+/// The folder of the nearest `Anchor.toml` (cwd, then ancestors): the Anchor workspace, whose
+/// `target/deploy` holds the programs `anchor deploy` writes.
+pub fn anchor_workspace(cwd: &Path) -> Option<PathBuf> {
+    nearest(cwd).and_then(|file| file.parent().map(Path::to_path_buf))
+}
+
 /// The provider cluster the file at `path` names as an `Anchor.toml`.
 pub fn anchor_toml_file_network(path: &Path) -> Option<Network> {
     read_small_file(path).map_or(Some(Network::Unknown), |text| provider_cluster(&text))

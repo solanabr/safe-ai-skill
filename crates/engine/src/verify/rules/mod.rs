@@ -1246,6 +1246,12 @@ fn is_lockfile(name: &str) -> bool {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Commands [`scan_stmt`] scanned on this thread: tests see where a time cut landed.
+    static COMMANDS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Run the command-level rules over every command of one statement.
 pub(crate) fn scan_stmt(
     stmt: &context::Stmt<'_>,
@@ -1258,6 +1264,8 @@ pub(crate) fn scan_stmt(
         if out.out_of_time() {
             return;
         }
+        #[cfg(test)]
+        COMMANDS_SCANNED.with(|n| n.set(n.get() + 1));
         exec_sinks::scan_cmd(&cmd, out);
         network_ctx::scan_cmd(&cmd, doc, vars, out);
         secrets_ctx::scan_cmd(&cmd, out);
@@ -1528,9 +1536,11 @@ mod tests {
         let pack = TempPack::new("budget-line");
         pack.file("a.js", &"eval(x);".repeat(400_000));
         let short = ScanBudget::new(Duration::from_millis(1), Duration::from_secs(60));
-        let started = Instant::now();
+        let scanned = COMMANDS_SCANNED.with(std::cell::Cell::get);
         let r = scan_pack_within(&pack.root, &short);
-        assert!(started.elapsed() < Duration::from_secs(10));
+        // The cut came inside the statement: no machine scans its 400k commands in 1 ms.
+        let scanned = COMMANDS_SCANNED.with(std::cell::Cell::get) - scanned;
+        assert!(scanned < 400_000, "{scanned} commands scanned");
         assert!(has(&r, "scan_budget_exceeded"), "{r:?}");
         assert_eq!(grade(&r), Grade::High);
     }

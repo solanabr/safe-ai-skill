@@ -6,7 +6,7 @@
 //! | What | Off | Relaxed | Medium | High |
 //! |---|---|---|---|---|
 //! | `kill` of PID -1 (`kill -9 -1`, `kill -KILL -1`, `kill -- -1`), `killall5` | deny | deny | deny | deny |
-//! | `pkill` or `killall` of a coding agent (`claude`, `codex`, `opencode`, `orca` or an install name, any case, as the program a word or path names: [`named_agent`]), or `kill` of the PIDs `pgrep`/`pidof` find for one | deny | deny | deny | deny |
+//! | `pkill` or `killall` of a coding agent (`claude`, `codex`, `opencode`, `orca`, an install name or one of Orca's helper programs, any case, as the program a word or path names: [`named_agent`]), or `kill` of the PIDs `pgrep`/`pidof` find for one | deny | deny | deny | deny |
 //! | `pkill` or `killall` that selects every process: a pattern that matches any name (`.`, `.*`, `''`), `pkill -v` (all but the match), or a user, group, session or terminal with no pattern (`pkill -u "$USER"`, `killall -u me`) | deny | deny | deny | deny |
 //!
 //! Signal 0, which only checks that a process exists, and the list options (`kill -l`) are not a
@@ -16,10 +16,8 @@
 //! ([`shell::Parsed::runs_in_machine`]); OrbStack's `mac kill …` runs here and is judged.
 //!
 //! Known misses: a PID or pattern held in a variable or read from a file, a PID piped in
-//! (`pgrep claude | xargs kill`), a kill from a script file, a `pkill -f` regular expression
-//! that reaches an agent without spelling its name as a word (`[c]laude`), and a path that
-//! names an agent only as a folder it goes on from to a helper of its own
-//! (`Application Support/orca/…`).
+//! (`pgrep claude | xargs kill`), a kill from a script file, and a `pkill -f` regular expression
+//! that reaches an agent without spelling its name as a word (`[c]laude`).
 
 use std::path::Path;
 
@@ -35,6 +33,12 @@ use crate::policy::Policy;
 /// `node_modules/opencode-ai/bin/opencode`). Matched as whole words ([`named_agent`]); a
 /// name without `-` is matched in a folder only where the folder is the agent's own
 /// ([`program_agent`]).
+///
+/// Orca's helper programs count too, by the names Orca 1.4 ships them under in `Orca.app`
+/// (`Contents/MacOS`, `Contents/Resources/bin`, the menu bar app) and in the terminal host it
+/// copies to its data folder, and `orca-agent-view`, the plugin folder named in the arguments of
+/// every Claude Code session it starts. Orca the exchange's tools (`orca-whirlpools-keeper`,
+/// `@orca-so/…`) share only the `orca-` start, which is not enough ([`agent_word`]).
 const AGENTS: &[&str] = &[
     "claude",
     "claude-code",
@@ -44,6 +48,15 @@ const AGENTS: &[&str] = &[
     "opencode",
     "opencode-ai",
     "orca",
+    "orca-agent-view",
+    "orca-keyboard-layout",
+    "orca-menu-bar",
+    "orca-notification-status",
+    "orca-process-footprint",
+    "orca-provider-exec",
+    "orca-sidecar",
+    "orca-socket-owner",
+    "orca-terminal-host",
 ];
 
 /// The platform words of an agent's per-platform binary or package name
@@ -478,13 +491,14 @@ fn named_agent(pattern: &str) -> Option<&'static str> {
 /// (`claude --resume`, `node .*claude`, `~/.local/bin/claude`). A folder before it does not
 /// count where it is named exactly after an agent (`.claude/worktrees/…`, `orca/app/…`), unless
 /// it is the agent's own: a package in an npm scope (`@openai/codex/…`), a Homebrew cask or
-/// formula (`Caskroom/codex/…`), the native installer's `claude/versions`, or the legacy local
-/// installer's `~/.claude/local`. Any other folder
-/// that names one counts: an install name (`@anthropic-ai/claude-code/cli.js`), a name with a
-/// version or platform suffix, an app bundle (`Orca.app/Contents/MacOS`), and a part with
+/// formula (`Caskroom/codex/…`), or a folder of its own after it ([`own_folder`]). Any other
+/// folder that names one counts: an install name (`@anthropic-ai/claude-code/cli.js`), a name with
+/// a version or platform suffix, an app bundle (`Orca.app/Contents/MacOS`), and a part with
 /// regular expression pieces (`Orca[.]app`).
 fn program_agent(text: &[char]) -> Option<&'static str> {
     let text: String = text.iter().collect();
+    // macOS's data folder is one part of a path, space and all (`Application Support/orca/…`).
+    let text = text.replace(APP_DATA, "application-support");
     let apart = |c: char| c.is_whitespace() || matches!(c, '|' | '(' | ')' | '"' | '\'' | '`');
     text.split(apart).find_map(|word| {
         let parts: Vec<&str> = word.split('/').filter(|p| !p.is_empty()).collect();
@@ -501,14 +515,41 @@ fn program_agent(text: &[char]) -> Option<&'static str> {
                 && !agent.contains('-')
                 && words.len() == 1
                 && words[0] == agent;
-            let before = at.checked_sub(1).and_then(|i| parts.get(i));
-            let own = parts.get(at + 1).is_some_and(|next| {
-                "versions".starts_with(next) || (agent == "claude" && "local".starts_with(next))
-            }) || before
-                .is_some_and(|b| b.starts_with('@') || matches!(*b, "caskroom" | "cellar"));
+            let before = at.checked_sub(1).and_then(|i| parts.get(i)).copied();
+            let own = parts
+                .get(at + 1)
+                .is_some_and(|next| own_folder(agent, before, next))
+                || before.is_some_and(|b| b.starts_with('@') || matches!(b, "caskroom" | "cellar"));
             (!folder || own).then_some(agent)
         })
     })
+}
+
+/// macOS's folder for an app's data, lowercased: Orca keeps its own there (`~/Library/Application
+/// Support/orca`).
+const APP_DATA: &str = "application support";
+
+/// Whether `next`, the part after a folder named exactly after `agent` (with `before` the part
+/// before it), is a folder of the agent's own, or a part that begins one's name as a regular
+/// expression cut short does (`claude/version`): the native installer's `versions`; the legacy
+/// local installer's `~/.claude/local`; and in Orca's data folder (`~/Library/Application
+/// Support/orca`, as a path or with its space or dot read as a regular expression would) its
+/// terminal host, `daemon-host`, which `Orca Agents` and `orca-terminal-host` run from, and
+/// `daemon`, whose socket and PID files its processes are given. Elsewhere such folders are a
+/// user's (`~/orca/daemon/…`), as are Orca's workspaces (`~/orca/workspaces/…`).
+fn own_folder(agent: &str, before: Option<&str>, next: &str) -> bool {
+    let in_app_data = before.is_some_and(|b| {
+        matches!(
+            b,
+            "application-support" | "application.support" | "application.*support"
+        )
+    });
+    let own: &[&str] = match agent {
+        "claude" => &["versions", "local"],
+        "orca" if in_app_data => &["versions", "daemon-host", "daemon"],
+        _ => &["versions"],
+    };
+    own.iter().any(|folder| folder.starts_with(next))
 }
 
 /// Whether a part of a path pattern is a plain name: a letter or digit, and nothing a regular
@@ -716,7 +757,11 @@ mod tests {
             "pkill -f orca-whirlpools-keeper",
             "killall orca-whirlpools-keeper",
             "pkill -f orca-so/whirlpools",
+            "pkill -f @orca-so/whirlpools-sdk",
             "pkill -f orca_keeper",
+            "killall orca-keeper",
+            "pkill -f orca-terminal-hostess",
+            "pkill -f orca-sidecars-demo",
             "pkill -f 'orca\\-keeper'",
             "killall OrcaSlicer",
             "pkill -f claude-code-router",
@@ -772,6 +817,12 @@ mod tests {
             "pkill -f \"/Users/me/Developer/MyClaudeProjects/app/node_modules/.bin/next dev\"",
             "pkill -f \"/Users/me/orca/app/node_modules/.bin/next dev\"",
             "pkill -f \"/Users/me/Library/Application Support/orca/workspaces/a/node_modules/.bin/vite\"",
+            // Orca's workspaces and projects, and folders that only begin like its own.
+            "pkill -f \"/Users/me/orca/workspaces/app/lane-a/node_modules/.bin/next dev\"",
+            "pkill -f \"/Users/me/orca/projects/app/node_modules/.bin/vite\"",
+            "pkill -f /Users/me/orca/dev/server.js",
+            "pkill -f /Users/me/orca/daemon-tools/node_modules/.bin/tsx",
+            "pkill -f /Users/me/orca/data/indexer.js",
             "pkill -f '.claude/worktrees/.*/next dev'",
             "pkill -f '^/Users/me/app/.claude/worktrees/lane-a/node_modules/.bin/next$'",
             "pkill -9 -f 'solana-test-validator --ledger /Users/me/app/.claude/worktrees/lane-a/.anchor/test-ledger'",
@@ -840,6 +891,76 @@ mod tests {
             "pkill -f anthropic.claude.code-2.1.278-darwin-arm64/resources",
         ] {
             assert_eq!(v(cmd), "D", "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_kill_busybox_or_toybox_runs_counts_as_typed() {
+        for cmd in [
+            "busybox kill -9 -1",
+            "busybox pkill claude",
+            "busybox killall claude",
+            "toybox pkill claude",
+            "busybox env pkill claude",
+            "busybox timeout 5 pkill claude",
+            "/bin/busybox pkill -f codex",
+            "busybox ash -c 'pkill claude'",
+        ] {
+            assert_eq!(v(cmd), "D", "{cmd}");
+        }
+        for cmd in [
+            "busybox kill 1234",
+            "busybox pkill -f vitest",
+            "busybox killall node",
+            "busybox --list",
+            "busybox ps",
+            "toybox --help",
+        ] {
+            assert_eq!(v(cmd), "-", "{cmd}");
+        }
+    }
+
+    #[test]
+    fn orcas_helper_programs_and_its_data_folders_are_denied() {
+        for cmd in [
+            // The helpers Orca 1.4 ships, by name.
+            "pkill -f orca-terminal-host",
+            "killall orca-terminal-host",
+            "pkill orca-sidecar",
+            "killall orca-menu-bar",
+            "pkill -f orca-provider-exec",
+            "killall orca-socket-owner",
+            "pkill -9 -f orca-keyboard-layout",
+            "killall orca-notification-status",
+            "pkill -f orca-process-footprint",
+            "pkill -f Orca-Terminal-Host",
+            "kill $(pgrep -f orca-terminal-host)",
+            // The plugin folder in the arguments of the Claude Code sessions it starts.
+            "pkill -f orca-agent-view",
+            "pkill -f \"/Users/me/Library/Application Support/orca/claude-agent-view/7f77/orca-agent-view\"",
+            // Its terminal host and daemon, through its data folder.
+            "pkill -f \"/Users/me/Library/Application Support/orca/daemon-host\"",
+            "pkill -f \"Application Support/orca/daemon-host/macos/terminal-host\"",
+            "pkill -f '/Users/me/Library/Application\\ Support/orca/daemon-host'",
+            "pkill -f \"/Users/me/Library/Application Support/orca/daemon\"",
+            "pkill -f \"Application Support/orca/daemon/\"",
+            "pkill -f \"/Users/me/Library/Application Support/orca/daemon/daemon-v74.sock\"",
+            "pkill -f 'Application.Support/orca/daemon.*'",
+            "killall -r 'Application.*Support/orca/daemon-host/.*/bin'",
+        ] {
+            assert_eq!(v(cmd), "D", "{cmd}");
+        }
+        // Folders named so outside Orca's data folder are a user's.
+        for cmd in [
+            "pkill -f /Users/me/orca/daemon/server.js",
+            "pkill -f ~/orca/daemon",
+            "pkill -f \"/Users/me/orca/daemon/node_modules/.bin/tsx watch\"",
+            "pkill -f 'orca/daemon/'",
+            "pkill -f 'orca/daemon-host'",
+            "killall -r 'orca/daemon-host/.*/bin'",
+            "pkill -f /Users/me/support/orca/daemon/run.js",
+        ] {
+            assert_eq!(v(cmd), "-", "{cmd}");
         }
     }
 

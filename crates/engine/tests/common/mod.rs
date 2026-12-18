@@ -705,6 +705,11 @@ impl BashWorld {
 
     /// The stricter decision of the two Bash hooks on `command`: `deny`, `ask`, `allow` or empty.
     pub fn verdict(&self, tier: Tier, command: &str) -> String {
+        self.verdict_with(tier, command, &[])
+    }
+
+    /// [`BashWorld::verdict`] with `env` set for both hooks.
+    pub fn verdict_with(&self, tier: Tier, command: &str, env: &[(&str, &str)]) -> String {
         let input = serde_json::json!({
             "hook_event_name": "PreToolUse",
             "cwd": self.proj.path(),
@@ -712,14 +717,14 @@ impl BashWorld {
             "tool_input": { "command": command },
         });
         let hook = |sub: &str| {
-            decision_label(
-                &Invocation::new(&[sub])
-                    .plugin_data(self.data.path())
-                    .home(self.home.path())
-                    .tier(tier)
-                    .stdin(input.to_string())
-                    .run(),
-            )
+            let mut inv = Invocation::new(&[sub])
+                .plugin_data(self.data.path())
+                .home(self.home.path())
+                .tier(tier);
+            for (key, value) in env {
+                inv = inv.env(key, value);
+            }
+            decision_label(&inv.stdin(input.to_string()).run())
         };
         let decisions = [hook("gate-bash"), hook("gate-bash-secrets")];
         ["deny", "ask", "allow"]

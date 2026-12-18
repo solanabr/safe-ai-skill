@@ -75,6 +75,9 @@ pub struct GateMeta {
     /// An escape let this ask through a headless run ([`crate::headless`]): SOL it moves is
     /// debited as an allowed transfer is ([`crate::spend::debit_escaped`]).
     pub escaped: bool,
+    /// SOL the call sends to or from session keys, counted against their caps once it is let
+    /// through ([`crate::session::count`]).
+    pub session: Box<[crate::session::Move]>,
 }
 
 impl GateMeta {
@@ -88,6 +91,7 @@ impl GateMeta {
             destination: None,
             hard_guard,
             escaped: false,
+            session: Box::default(),
         }
     }
 
@@ -215,6 +219,30 @@ pub fn allowance(budget: std::time::Duration) -> std::time::Duration {
         return std::time::Duration::from_millis(ms);
     }
     budget
+}
+
+/// Test-only: the CPU time this thread has used. Waiting for a core does not add to it, as it
+/// adds to the time that passes, so a unit test bounds work with it on a busy machine. Outside
+/// unix, the time that has passed since a fixed instant.
+#[cfg(test)]
+pub(crate) fn thread_time() -> std::time::Duration {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid, writable timespec; the call only fills it.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+        let nanos = u32::try_from(ts.tv_nsec).unwrap_or(0);
+        std::time::Duration::new(secs, nanos)
+    }
+    #[cfg(not(unix))]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
 }
 
 #[cfg(test)]

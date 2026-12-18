@@ -2145,7 +2145,9 @@ mod hooks {
         w.session(&[]);
         let before = w.settings();
         w.policy_tier(Tier::High);
-        assert_eq!(w.file_changed(".envrc"), Value::Null);
+        // Env files and `Anchor.toml` may name the project's endpoints, so they are watched too.
+        assert_eq!(w.file_changed("notes.txt"), Value::Null);
+        assert_eq!(w.file_changed("src/lib.rs"), Value::Null);
         let run = w.run(
             &["firewall-sync"],
             j!({"hook_event_name": "SessionEnd", "reason": "other"}),

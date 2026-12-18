@@ -33,7 +33,6 @@ const POPULAR_PACKAGES: &[&str] = &[
     "@solana-developers/helpers",
     "solana-agent-kit",
     "@modelcontextprotocol/sdk",
-    "rugcheck",
     "jupiter-ag",
 ];
 

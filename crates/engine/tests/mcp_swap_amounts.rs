@@ -427,6 +427,52 @@ fn the_ask_says_why_no_grant_covers_the_swap() {
     assert!(!meta.hard_guard);
 }
 
+/// A swap grant limited with `--programs` or `--to` names the mints it may buy: the gate records a
+/// swap's output mint as its program, and as its destination when the call names none.
+#[test]
+fn a_swap_grant_limited_to_a_mint_covers_only_swaps_into_it() {
+    let mut policy = Policy::default();
+    policy.runtime.tier = Tier::Relaxed;
+    for limit in ["programs", "to"] {
+        let data = TempDir::new("swap-amounts-mint");
+        let only_usdc = vec![USDC.to_string()];
+        let (programs, to) = match limit {
+            "programs" => (only_usdc, Vec::new()),
+            _ => (Vec::new(), only_usdc),
+        };
+        let grants = vec![Grant {
+            id: "swap-usdc".to_string(),
+            scope: Scope::Swap,
+            programs,
+            to,
+            max_tx_sol: 1.0,
+            budget_sol: 5.0,
+            spent_sol: 0.0,
+            expires_at: u64::MAX,
+            danger: false,
+        }];
+        grants::save(&trusted(data.path()), &Grants { grants }).unwrap();
+        let ctx = Context {
+            network: Network::Mainnet,
+            anchor_network: Network::Mainnet,
+            plugin_data: data.path().to_path_buf(),
+            project_dir: data.path().to_path_buf(),
+        };
+        let swap_into = |mint: &str| {
+            let input = json!({"inputMint": WSOL, "outputMint": mint, "amount": 0.5});
+            let (natural, meta) = mcp::decide("mcp__jup__swap", Some(&input), &ctx, &policy);
+            label(&relax::apply(
+                natural,
+                &meta,
+                &policy,
+                &trusted(data.path()),
+            ))
+        };
+        assert_eq!(swap_into(USDC), "allow", "--{limit}");
+        assert_eq!(swap_into(BONK), "ask", "--{limit}");
+    }
+}
+
 #[cfg(feature = "test-hooks")]
 mod binary {
     use super::*;

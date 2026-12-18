@@ -1124,8 +1124,8 @@ fn timed_bash(sb: &Sandbox, command: &str) -> (Run, std::time::Duration) {
     (run, start.elapsed())
 }
 
-/// Well under the 10 s hook timeout, loose enough for a debug build on a busy CI runner: the
-/// work budget's 2 s deadline is what keeps the hook inside it.
+/// Well under the 10 s hook timeout: the work budget's 2 s deadline is what keeps the hook inside
+/// it. Answer times count only under `SAFE_AI_SKILL_PERF`, as the other wall-clock budgets do.
 const HOOK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Claude Code's timeout for the Bash hooks (`timeout` in hooks.json): a hook still running
@@ -1155,7 +1155,9 @@ fn assert_answers(sb: &Sandbox, what: &str, command: &str, allowed: &[Option<&st
     assert_answers_within(sb, what, command, allowed, HOOK_DEADLINE);
 }
 
-/// [`assert_answers`] with `limit` in place of [`HOOK_DEADLINE`].
+/// [`assert_answers`] with `limit` in place of [`HOOK_DEADLINE`]. Every `allowed` here holds the
+/// `ask` the engine's own time limits answer with, so how busy the machine is changes no verdict;
+/// `limit` counts under `SAFE_AI_SKILL_PERF` only.
 fn assert_answers_within(
     sb: &Sandbox,
     what: &str,
@@ -1171,7 +1173,9 @@ fn assert_answers_within(
         "{what}: got {got:?}, want one of {allowed:?}\nstderr: {}",
         run.stderr
     );
-    assert!(took < limit, "{what}: took {took:?}, limit {limit:?}");
+    if common::perf_assertions_enabled() {
+        assert!(took < limit, "{what}: took {took:?}, limit {limit:?}");
+    }
 }
 
 const SECRET_READ: &str = "; cat ~/.config/solana/id.json";
@@ -1205,7 +1209,9 @@ fn huge_brace_sequences_never_fail_open() {
 
 #[test]
 fn unclosed_braces_are_linear() {
-    // Each unclosed `{` used to rescan the rest of the word: 120 KB took 13.5 s.
+    // Each unclosed `{` used to rescan the rest of the word: 120 KB took 13.5 s. The unit tests
+    // of `gates::tamper` bound that work in CPU time; here the answer time counts under
+    // `SAFE_AI_SKILL_PERF` only.
     let sb = Sandbox::new("tw-unclosed");
     let word = "{a,".repeat(40_000);
     assert_answers(
@@ -1228,9 +1234,10 @@ fn work_budget_exhaustion_asks() {
     // A chain of relative `cd`s just under the 1 MiB stdin cap (so the payload is read, not
     // refused as oversized) is more than the tripwire will inspect: it must ask (a hard
     // guard), never answer with no opinion. The work budget's own reason shows the budget
-    // stopped the scan, not the gate deadline. The time limits only check that the answer is
-    // bounded (see `exhaustion_limit`): a gate's deadline answer lands just past 8 s by
-    // construction, so the 8 s `HOOK_DEADLINE` would fail it on timing alone.
+    // stopped the scan, not the gate deadline. The time limits, under `SAFE_AI_SKILL_PERF`
+    // only, check that the answer is bounded (see `exhaustion_limit`): a gate's deadline answer
+    // lands just past 8 s by construction, so the 8 s `HOOK_DEADLINE` would fail it on timing
+    // alone.
     let sb = Sandbox::new("tw-budget");
     // A debug build reads text several times slower, and the gate's deadline is the same.
     let size = if cfg!(debug_assertions) {
@@ -1241,14 +1248,34 @@ fn work_budget_exhaustion_asks() {
     let chain = "cd x && ".repeat((size - 4096) / 8);
     let limit = exhaustion_limit();
     assert!(cfg!(debug_assertions) || limit < HOOK_TIMEOUT, "{limit:?}");
-    let (run, took) = timed_bash(&sb, &chain);
+    // A test-hooks build gives the engine's time limits ten minutes, so only the work units stop
+    // the scan (at the lowest priority on a loaded machine this payload took past a minute). A
+    // default build keeps its limits, and a gate deadline answer still fails.
+    let extra: &[(&str, &str)] = if common::TEST_HOOKS {
+        &[("SAFE_AI_SKILL_TEST_BUDGET_MS", "600000")]
+    } else {
+        &[]
+    };
+    let payload = json!({
+        "session_id": "it-tamper",
+        "cwd": sb.project(),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": &chain },
+    });
+    let body = payload.to_string();
+    let start = std::time::Instant::now();
+    let run = sb.invoke_with("gate-bash-secrets", body, &sb.project(), extra);
+    let took = start.elapsed();
     assert_eq!(verdict(&run).as_deref(), Some("ask"), "{}", run.stderr);
     assert!(
         reason(&run).contains("too complex to inspect"),
-        "{}",
+        "{} (in {took:?})",
         reason(&run)
     );
-    assert!(took < limit, "took {took:?}, limit {limit:?}");
+    if common::perf_assertions_enabled() {
+        assert!(took < limit, "took {took:?}, limit {limit:?}");
+    }
     // With a secret read after the chain the answer may come from the gate deadline instead
     // of the budget; either way it must be deny or ask, in bounded time.
     assert_answers_within(

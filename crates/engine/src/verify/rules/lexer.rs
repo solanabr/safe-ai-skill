@@ -173,6 +173,13 @@ fn open_frame(frames: &mut Vec<Frame>, depth: &mut i32, resume: Kind, close: u8)
     *depth += 1;
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes [`lex`] went back over on this thread to read an unterminated regex as a division,
+    /// the one place it moves backwards: tests bound its work by this instead of timing it.
+    static REREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Lex `s` (one line, or lines joined with `\n`) starting from `carry`, which is updated to the
 /// state after the last byte. Appends the byte ranges of literals and comments, offset by `base`,
 /// to `regions` in order, and returns the net bracket depth change in code.
@@ -442,6 +449,8 @@ pub(crate) fn lex(
         }
         // An unterminated regex was a division: resume as code after its `/`.
         if let Kind::Regex { .. } = kind {
+            #[cfg(test)]
+            REREAD.with(|r| r.set(r.get() + i.saturating_sub(start + 1)));
             kind = Kind::Code;
             regex_ok = false;
             i = start + 1;
@@ -609,9 +618,11 @@ mod tests {
         assert!(!quoted("/[x; eval(y)", Lang::Js, "eval"));
         let line = "(/[".repeat(100_000);
         let mut regions = Vec::new();
-        let started = std::time::Instant::now();
+        let reread = REREAD.with(std::cell::Cell::get);
         lex(&line, Lang::Js, &mut Carry::default(), 0, &mut regions);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // Linear: the line is read again once at most, not once per `/`.
+        let reread = REREAD.with(std::cell::Cell::get) - reread;
+        assert!(reread <= line.len(), "{reread} bytes read again");
     }
 
     #[test]

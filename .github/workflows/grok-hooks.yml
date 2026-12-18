@@ -1,0 +1,98 @@
+# Grok hooks — real Grok Build turns through safe-ai-skill's hooks, with no account.
+#
+# The engine is built from the branch. Grok is the pinned npm build for linux-x64 (version and
+# sha512 integrity below), fetched from the npm registry and checked before it runs. Each turn
+# (scripts/ci-grok-hooks.py) runs `grok -p` against a custom model on a fake OpenAI Responses
+# endpoint on 127.0.0.1, in a throwaway HOME, GROK_HOME, CLAUDE_PLUGIN_DATA and XDG_DATA_HOME,
+# with a dummy key, every other HTTP(S) request sent to a dead proxy. No secrets are used.
+#
+# To move to another Grok, change GROK_VERSION and GROK_INTEGRITY together:
+#   npm view @xai-official/grok-linux-x64@<version> dist.integrity
+
+name: Grok hooks
+
+on:
+  pull_request:
+    paths:
+      - "crates/engine/**"
+      - "plugins/safe-ai-skill/hooks/**"
+      - "scripts/ci-grok-hooks.py"
+      - ".github/workflows/grok-hooks.yml"
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "grok-hooks-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_TOOLCHAIN: "1.98.1"   # same pin as ci.yml and release.yml
+  MANIFEST: crates/engine/Cargo.toml
+  GROK_PACKAGE: "@xai-official/grok-linux-x64"
+  GROK_VERSION: "1.0.112"
+  GROK_INTEGRITY: "sha512-9FQNq6CW/OLjnAho9XJ9ttJpCgkuGuI+1s4vL8topM1tZ9Q3HVnqrEqtGuB4GTeYJfqDoTwD8ZrLsYbUNQl9OQ=="
+
+jobs:
+  grok-hooks:
+    name: Grok hooks / pinned Grok, fake model
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (${{ env.RUST_TOOLCHAIN }})
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/engine -> target
+          shared-key: linux-default
+          save-if: false   # ci.yml's Linux job saves this cache
+
+      - name: Build the engine
+        run: cargo build --manifest-path "$MANIFEST" --locked
+
+      # The registry fetch of the pinned package is the only network this job's Grok part uses.
+      # The runner's own Node decompresses the binary (brotli), so nothing else is installed.
+      - name: Fetch Grok ${{ env.GROK_VERSION }} and check its integrity
+        env:
+          npm_config_cache: ${{ runner.temp }}/npm-cache
+          npm_config_update_notifier: "false"
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/grok"
+          mkdir -p "$dir"
+          cd "$dir"
+          npm pack "$GROK_PACKAGE@$GROK_VERSION" --json > pack.json
+          got=$(python3 -I -c 'import json; print(json.load(open("pack.json"))[0]["integrity"])')
+          if [ "$got" != "$GROK_INTEGRITY" ]; then
+            echo "::error::$GROK_PACKAGE@$GROK_VERSION has integrity $got, not the pinned $GROK_INTEGRITY"
+            exit 1
+          fi
+          tarball=$(python3 -I -c 'import json; print(json.load(open("pack.json"))[0]["filename"])')
+          tar xzf "$tarball" package/bin/grok.br
+          node -e "const fs=require('fs'),z=require('zlib'); fs.writeFileSync('grok', z.brotliDecompressSync(fs.readFileSync('package/bin/grok.br')));"
+          chmod +x grok
+          mkdir -p "$RUNNER_TEMP/grok-home"
+          HOME="$RUNNER_TEMP/grok-home" GROK_HOME="$RUNNER_TEMP/grok-home/.grok" \
+            HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 \
+            ./grok --version
+
+      - name: Run Grok turns through the hooks
+        run: >-
+          python3 -I scripts/ci-grok-hooks.py "$RUNNER_TEMP/grok/grok"
+          crates/engine/target/debug/safe-ai-skill "$RUNNER_TEMP/grok-turns"
+
+      - name: Keep the turns' logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: grok-turns
+          path: ${{ runner.temp }}/grok-turns
+          retention-days: 7

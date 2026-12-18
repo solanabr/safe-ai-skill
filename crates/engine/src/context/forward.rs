@@ -3,20 +3,26 @@
 //! through `autossh`, `socat TCP-LISTEN:8899,fork OPENSSL:<host>:443`, `caddy reverse-proxy --to
 //! https://<host>` and the upstreams of the config `caddy run`, `start` or `reload` loads, `gost -L
 //! tcp://:8899/<host>:443` (also a `-F` node or a `-C` config), `chisel client <server>
-//! 8899:<host>:443`, `cloudflared access tcp --hostname <host>`, and a rule of rinetd's config file. A
-//! Solana command on the same line that names a local cluster then reaches that host.
+//! 8899:<host>:443`, `cloudflared access tcp --hostname <host>`, and a rule of rinetd's config file. The
+//! relays too: a listening netcat that hands each connection to a command reaching the host (`ncat -lk
+//! 8899 --sh-exec "ncat --ssl <host> 443"`) or pipes it to one (`nc -l 8899 | nc <host> 80`), websocat
+//! between a listener and the host, mitmproxy in reverse mode (`--mode reverse:https://<host>`), an
+//! upstream of nginx's, HAProxy's or Envoy's config, `local-ssl-proxy --hostname <host>` and the routes
+//! of http-proxy-cli. A Solana command on the same line that names a local cluster then reaches that
+//! host.
 //!
 //! Only what the line shows is read, with the config files it names and those the tool reads unnamed
-//! (`./Caddyfile`, `/etc/rinetd.conf`), as they are when the hook runs. A forward that an earlier call
-//! set up, one that ssh takes from a config file the line does not name (`~/.ssh/config`), one in a file
-//! that a config file includes or imports, one read from standard input, and one in a file that the
-//! same line writes first, are not seen.
+//! (`./Caddyfile`, `/etc/rinetd.conf`, nginx's own config), as they are when the hook runs. A forward
+//! that an earlier call set up, one that ssh takes from a config file the line does not name
+//! (`~/.ssh/config`), one in a file that a config file includes or imports, one read from standard
+//! input, one in mitmproxy's own options file, and one in a file that the same line writes first, are
+//! not seen.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::shell::{self, Parsed, Word};
+use super::shell::{self, Parsed, SimpleCommand, Word};
 use super::{classify_url, named_file, read_small_file, Network};
 
 /// The programs whose forwards are read.
@@ -29,6 +35,52 @@ const FORWARDERS: &[&str] = &[
     "chisel",
     "cloudflared",
     "rinetd",
+    "ncat",
+    "nc",
+    "netcat",
+    "websocat",
+    "mitmproxy",
+    "mitmdump",
+    "mitmweb",
+    "nginx",
+    "haproxy",
+    "envoy",
+    "local-ssl-proxy",
+    "http-proxy",
+];
+
+/// The netcats: OpenBSD's and the traditional `nc` and `netcat`, and Nmap's `ncat`.
+const NETCATS: &[&str] = &["nc", "netcat", "ncat"];
+
+/// websocat's addresses that listen on a local port (its `doc.md`: each type and its aliases), in
+/// lowercase.
+const WEBSOCAT_LISTEN: &[&str] = &[
+    "ws-listen",
+    "ws-l",
+    "l-ws",
+    "listen-ws",
+    "wss-listen",
+    "wss-l",
+    "l-wss",
+    "tcp-listen",
+    "listen-tcp",
+    "tcp-l",
+    "l-tcp",
+    "ssl-listen",
+    "ssl-l",
+    "tls-l",
+    "tls-listen",
+    "l-ssl",
+    "listen-ssl",
+    "listen-tls",
+];
+
+/// The config files nginx reads when `-c` names none, by how it was installed: Linux packages, and
+/// Homebrew on Apple silicon and on Intel.
+const NGINX_CONFS: &[&str] = &[
+    "/etc/nginx/nginx.conf",
+    "/opt/homebrew/etc/nginx/nginx.conf",
+    "/usr/local/etc/nginx/nginx.conf",
 ];
 
 /// ssh's short options that take a value (OpenSSH's getopt string).
@@ -73,17 +125,17 @@ const SOCAT_LISTEN: &[&str] = &[
 /// reader names mainnet by itself ([`is_mainnet_host`]). A relative config file is in `cwd`.
 pub(crate) fn mainnet_forward(parsed: &Parsed, cwd: Option<&Path>) -> Option<String> {
     let given = shell::lists(parsed);
-    parsed.commands.iter().find_map(|cmd| {
+    let args = |cmd: &SimpleCommand| -> Vec<String> {
+        let words = cmd.words.iter().skip(1);
+        words.flat_map(|w| values(w, &given)).collect()
+    };
+    let nginx_confs: Vec<&Path> = NGINX_CONFS.iter().map(Path::new).collect();
+    let forward = parsed.commands.iter().find_map(|cmd| {
         let program = cmd.program();
         if !FORWARDERS.contains(&program.as_str()) {
             return None;
         }
-        let args: Vec<String> = cmd
-            .words
-            .iter()
-            .skip(1)
-            .flat_map(|w| values(w, &given))
-            .collect();
+        let args = args(cmd);
         match program.as_str() {
             "ssh" => ssh_forward(&args, SSH_VALUES, cwd),
             "autossh" => ssh_forward(&args, AUTOSSH_VALUES, cwd),
@@ -92,9 +144,52 @@ pub(crate) fn mainnet_forward(parsed: &Parsed, cwd: Option<&Path>) -> Option<Str
             "gost" => gost_forward(&args, cwd),
             "chisel" => chisel_forward(&args),
             "cloudflared" => cloudflared_forward(&args),
-            _ => rinetd_forward(&args, cwd, Path::new(RINETD_CONF)),
+            "rinetd" => rinetd_forward(&args, cwd, Path::new(RINETD_CONF)),
+            "ncat" | "nc" | "netcat" => netcat_forward(&args),
+            "websocat" => websocat_forward(&args),
+            "mitmproxy" | "mitmdump" | "mitmweb" => mitmproxy_forward(&args),
+            "nginx" => nginx_forward(&args, cwd, &nginx_confs),
+            "haproxy" => haproxy_forward(&args, cwd),
+            "envoy" => envoy_forward(&args, cwd),
+            "local-ssl-proxy" => local_ssl_proxy_forward(&args, cwd),
+            _ => http_proxy_forward(&args),
         }
-    })
+    });
+    forward.or_else(|| piped_relay(parsed, &args))
+}
+
+/// The mainnet host a pipeline relays a local port to: one stage is a netcat that listens (`nc -l
+/// 8899`), and another reaches a mainnet host (`nc <host> 80`, `ncat --ssl <host> 443`, `openssl
+/// s_client -connect <host>:443`, `socat - OPENSSL:<host>:443`). What a client sends the listener
+/// then goes on to the host, whatever comes back.
+fn piped_relay(parsed: &Parsed, args: &dyn Fn(&SimpleCommand) -> Vec<String>) -> Option<String> {
+    let piped = |i: usize| parsed.streams_of(i).is_some_and(|s| s.pipes_out);
+    let mut start = 0;
+    for end in 0..parsed.commands.len() {
+        if piped(end) && end + 1 < parsed.commands.len() {
+            continue;
+        }
+        let stages = &parsed.commands[start..=end];
+        start = end + 1;
+        let listens = |cmd: &SimpleCommand| {
+            NETCATS.contains(&cmd.program().as_str()) && netcat_listens(&args(cmd))
+        };
+        if stages.len() < 2 || !stages.iter().any(listens) {
+            continue;
+        }
+        let reaches = stages.iter().filter(|cmd| !listens(cmd)).find_map(|cmd| {
+            let program = cmd.program();
+            let connects = NETCATS.contains(&program.as_str())
+                || matches!(program.as_str(), "openssl" | "socat" | "websocat");
+            let args = args(cmd);
+            let mut words = args.iter().filter(|a| !a.starts_with('-') || a.len() == 1);
+            connects.then(|| words.find_map(|w| mainnet_part(w)))?
+        });
+        if reaches.is_some() {
+            return reaches;
+        }
+    }
+    None
 }
 
 /// What `word` may hold: its text, or for one with an expansion each value the line or the environment
@@ -454,6 +549,211 @@ fn rinetd_forward(args: &[String], cwd: Option<&Path>, default: &Path) -> Option
     })
 }
 
+/// Whether a netcat with the arguments `args` listens: `--listen`, or `-l` alone or in a cluster of
+/// short options (`-lk`, `-lvnp`).
+fn netcat_listens(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg == "--listen"
+            || arg.strip_prefix('-').is_some_and(|cluster| {
+                let mut letters = cluster.chars().take_while(char::is_ascii_alphanumeric);
+                !cluster.starts_with('-') && letters.any(|c| c == 'l')
+            })
+    })
+}
+
+/// The mainnet host a listening netcat hands each connection to: the command its `--sh-exec` (`-c`)
+/// or `--exec` (`-e`) runs, read word by word (`ncat -lk 8899 --sh-exec "ncat --ssl <host> 443"`).
+fn netcat_forward(args: &[String]) -> Option<String> {
+    if !netcat_listens(args) {
+        return None;
+    }
+    let commands = options(args, "ce", &["sh-exec", "exec"]);
+    commands.into_iter().find_map(|(_, command)| {
+        let mut words = command.split_whitespace();
+        words.find_map(|w| mainnet_part(w.trim_matches(['"', '\''])))
+    })
+}
+
+/// The mainnet host a websocat relays a local listener to: one address listens (`tcp-l:…:8899`,
+/// `ws-l:…`, with any overlay before it), and another reaches the host (`tcp:<host>:443`,
+/// `wss://<host>/`).
+fn websocat_forward(args: &[String]) -> Option<String> {
+    let listens = |address: &str| {
+        let mut parts = address.split(':');
+        parts.any(|p| WEBSOCAT_LISTEN.contains(&p.to_ascii_lowercase().as_str()))
+    };
+    let addresses: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    if !addresses.iter().any(|a| listens(a)) {
+        return None;
+    }
+    let mut others = addresses.into_iter().filter(|a| !listens(a));
+    others.find_map(|a| mainnet_part(a))
+}
+
+/// The mainnet host a mitmproxy (also `mitmdump`, `mitmweb`) in reverse mode passes a local port's
+/// requests on to: `--mode reverse:https://<host>[@port]` (`-m`), or `--set mode=reverse:…`.
+fn mitmproxy_forward(args: &[String]) -> Option<String> {
+    let modes = options(args, "m", &["mode", "set"]);
+    modes.into_iter().find_map(|(name, value)| {
+        let mode = match name.as_str() {
+            "set" => value.strip_prefix("mode=")?,
+            _ => value.as_str(),
+        };
+        mainnet_part(mode.strip_prefix("reverse:")?)
+    })
+}
+
+/// The mainnet host an nginx proxies to: a `proxy_pass` or `grpc_pass` target, or a `server` of an
+/// `upstream`, in the config that `-c` names (a relative one under the `-p` prefix, else in `cwd`) or,
+/// without one, in `defaults`. `-t`, `-T`, `-v`, `-V` and `-h` only check or print, and `-s stop` or
+/// `-s quit` stops it.
+fn nginx_forward(args: &[String], cwd: Option<&Path>, defaults: &[&Path]) -> Option<String> {
+    let prints = ["-t", "-T", "-v", "-V", "-h", "-?"];
+    if args.iter().any(|a| prints.contains(&a.as_str())) {
+        return None;
+    }
+    let options = options(args, "cpsge", &[]);
+    let value = |letter: &str| {
+        let mut given = options.iter().filter(|(n, _)| n == letter);
+        given.next_back().map(|(_, v)| v.clone())
+    };
+    if value("s").is_some_and(|signal| signal == "stop" || signal == "quit") {
+        return None;
+    }
+    let prefix = value("p").and_then(|p| named_file(&p, cwd));
+    let files: Vec<PathBuf> = match value("c") {
+        Some(file) => vec![named_file(&file, prefix.as_deref().or(cwd))?],
+        None => defaults.iter().map(|p| p.to_path_buf()).collect(),
+    };
+    files
+        .iter()
+        .find_map(|file| nginx_upstreams(&read_small_file(file)?))
+}
+
+/// The mainnet host among the upstreams of an nginx config: the target of a `proxy_pass` or
+/// `grpc_pass`, and the address of a `server` statement (an `upstream`'s; a `server {` block has
+/// none). Comments are skipped; an `include` is not followed.
+fn nginx_upstreams(text: &str) -> Option<String> {
+    let lines = text
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or_default());
+    let text: Vec<&str> = lines.collect();
+    let text = text.join("\n");
+    text.split([';', '{', '}']).find_map(|statement| {
+        let mut words = statement
+            .split_whitespace()
+            .map(|w| w.trim_matches(['"', '\'']));
+        match (words.next(), words.next()) {
+            (Some("proxy_pass" | "grpc_pass" | "server"), Some(target)) => mainnet_part(target),
+            _ => None,
+        }
+    })
+}
+
+/// The mainnet host an HAProxy sends a frontend's connections to: the address of a `server` line
+/// (`server <name> <address>[:port] …`) in a config that `-f` names. `-c` only checks the config, and
+/// `-v`, `-vv` and `-h` print.
+fn haproxy_forward(args: &[String], cwd: Option<&Path>) -> Option<String> {
+    let prints = ["-c", "-v", "-vv", "-h"];
+    if args.iter().any(|a| prints.contains(&a.as_str())) {
+        return None;
+    }
+    let files = options(args, "f", &[]);
+    files.into_iter().find_map(|(_, file)| {
+        let text = read_small_file(&named_file(&file, cwd)?)?;
+        text.lines().find_map(|line| {
+            let line = line.split('#').next().unwrap_or_default();
+            let words: Vec<&str> = line.split_whitespace().collect();
+            match words.as_slice() {
+                ["server", _name, address, ..] => mainnet_part(address),
+                _ => None,
+            }
+        })
+    })
+}
+
+/// The mainnet host an Envoy routes to: an `address` of its config, the file `-c` (`--config-path`)
+/// names or the YAML or JSON `--config-yaml` gives on the line.
+fn envoy_forward(args: &[String], cwd: Option<&Path>) -> Option<String> {
+    let configs = options(args, "c", &["config-path", "config-yaml"]);
+    configs.into_iter().find_map(|(name, value)| {
+        let text = match name.as_str() {
+            "config-yaml" => value,
+            _ => read_small_file(&named_file(&value, cwd)?)?,
+        };
+        envoy_addresses(&text)
+    })
+}
+
+/// The mainnet host among the `address` values of an Envoy config, in YAML (`address: <host>`, also in
+/// a flow map) or JSON (`"address": "<host>"`). Comments are skipped.
+fn envoy_addresses(text: &str) -> Option<String> {
+    const KEY: &str = "address";
+    text.lines().find_map(|line| {
+        let mut rest = line.split('#').next().unwrap_or_default();
+        while let Some(at) = rest.find(KEY) {
+            rest = &rest[at + KEY.len()..];
+            let after = rest.trim_start_matches(['"', '\'']).trim_start();
+            let Some(value) = after.strip_prefix(':') else {
+                continue;
+            };
+            let value = value.trim_start().trim_start_matches(['"', '\'']);
+            let end = value
+                .find(|c: char| c.is_whitespace() || "\"',}]".contains(c))
+                .unwrap_or(value.len());
+            if let Some(host) = mainnet_part(&value[..end]) {
+                return Some(host);
+            }
+        }
+        None
+    })
+}
+
+/// The mainnet host a `local-ssl-proxy` passes its port on to: its `--hostname` (`-n`), or a
+/// `hostname` of the proxies its `--config` (`-o`) file lists.
+fn local_ssl_proxy_forward(args: &[String], cwd: Option<&Path>) -> Option<String> {
+    let long = ["hostname", "source", "target", "cert", "key", "config"];
+    let options = options(args, "nstcko", &long);
+    options
+        .into_iter()
+        .find_map(|(name, value)| match name.as_str() {
+            "n" | "hostname" => mainnet_part(&value),
+            "o" | "config" => {
+                let text = read_small_file(&named_file(&value, cwd)?)?;
+                let config: Value = serde_json::from_str(&text).ok()?;
+                let mut proxies = config.as_object()?.values();
+                proxies.find_map(|p| p.get("hostname")?.as_str().and_then(mainnet_part))
+            }
+            _ => None,
+        })
+}
+
+/// The mainnet host an `http-proxy` (http-proxy-cli) forwards its port to: a route's target
+/// (`[/path=]<target>`). `--port`, `--hostname` (where it listens) and `--header` take a value.
+fn http_proxy_forward(args: &[String]) -> Option<String> {
+    let mut routes = Vec::new();
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        i += 1;
+        match arg.as_str() {
+            "--" => {
+                routes.extend(args.get(i..).unwrap_or_default());
+                break;
+            }
+            "-p" | "--port" | "-h" | "--hostname" | "-H" | "--header" => i += 1,
+            a if a.starts_with('-') => {}
+            _ => routes.push(arg),
+        }
+    }
+    routes.into_iter().find_map(|route| {
+        let path = route
+            .starts_with('/')
+            .then(|| route.split_once('='))
+            .flatten();
+        mainnet_part(path.map_or(route.as_str(), |(_, target)| target))
+    })
+}
+
 /// The part of a forward's spec that names a mainnet host (`[bind:]port:host:hostport`,
 /// `port/host/hostport`, `[::1]:8899:host:443`, `OPENSSL:host:443`, `https://host`, `user@host:1080`,
 /// `10.0.0.7:443,host:443`), if one does. Every part is tried, so the order of the fields does not
@@ -698,6 +998,201 @@ mod tests {
         );
         assert_eq!(read("ssh -F plain.conf -fN bastion"), None);
         assert_eq!(read("ssh -F missing.conf -fN bastion"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn relays_of_a_local_port_to_a_mainnet_host_are_found() {
+        let m = "api.mainnet-beta.solana.com";
+        for line in [
+            format!("ncat -lk 8899 --sh-exec \"ncat --ssl {m} 443\""),
+            format!("ncat -l 8899 -k -c 'openssl s_client -quiet -connect {m}:443'"),
+            format!("ncat --listen 8899 --keep-open --exec \"/usr/bin/ncat --ssl {m} 443\""),
+            format!("ncat -lk 8899 --sh-exec='ncat --ssl {m} 443'"),
+            format!("nc -l -p 8899 -c 'nc {m} 80'"),
+            format!("netcat -lp 8899 -e 'nc {m} 80'"),
+            format!("mkfifo /tmp/f; nc -lk 8899 < /tmp/f | nc {m} 80 > /tmp/f"),
+            format!("cat /tmp/f | nc -l 8899 | nc {m} 80 > /tmp/f"),
+            format!("nc -l 8899 | openssl s_client -quiet -connect {m}:443"),
+            format!("ncat -l 8899 | ncat --ssl {m} 443"),
+            format!("nc -l 8899 | socat - OPENSSL:{m}:443"),
+            format!("websocat --binary tcp-l:127.0.0.1:8899 tcp:{m}:443"),
+            format!("websocat -E ws-l:127.0.0.1:8899 wss://{m}/"),
+            format!("websocat l-tcp:0.0.0.0:8899 ssl:tcp:{m}:443"),
+            format!("mitmdump --mode reverse:https://{m} --listen-port 8899"),
+            format!("mitmproxy -m reverse:https://{m}@8899"),
+            format!("mitmproxy --mode=reverse:http://{m}:80"),
+            format!("mitmweb --set mode=reverse:https://{m}"),
+            format!("local-ssl-proxy --source 8899 --target 80 --hostname {m}"),
+            format!("local-ssl-proxy -s 8899 -t 80 -n{m}"),
+            format!("local-ssl-proxy --hostname={m}"),
+            format!("http-proxy -p 8899 -P https://{m}"),
+            format!("http-proxy --port 8899 /=https://{m}"),
+            format!("http-proxy -p 8899 /rpc=https://{m}/?api-key=k 3000"),
+            "envoy --config-yaml '{static_resources: {clusters: [{name: r, load_assignment: \
+             {endpoints: [{lb_endpoints: [{endpoint: {address: {socket_address: {address: \
+             rpc.shyft.to, port_value: 443}}}}]}]}}]}}'"
+                .to_string(),
+            "H=api.mainnet-beta.solana.com; ncat -lk 8899 --sh-exec \"ncat --ssl $H 443\""
+                .to_string(),
+        ] {
+            assert!(forward(&line).is_some(), "{line}");
+        }
+    }
+
+    #[test]
+    fn other_uses_of_the_relays_are_not() {
+        let m = "api.mainnet-beta.solana.com";
+        for line in [
+            "ncat -lk 8899 --sh-exec \"ncat --ssl api.devnet.solana.com 443\"".to_string(),
+            "ncat -l 8899".to_string(),
+            format!("ncat --ssl {m} 443 --sh-exec 'cat request.txt'"),
+            format!("nc -zv {m} 443"),
+            format!("nc {m} 80 < request.txt"),
+            "nc -l 8899 > dump.bin".to_string(),
+            format!("nc -l 8899 > dump.bin; nc {m} 80 < request.txt"),
+            "nc -l 8899 | nc api.devnet.solana.com 80".to_string(),
+            format!("nc -l 8899 | grep {m}"),
+            format!("echo nc -l 8899 | nc {m}"),
+            "websocat tcp-l:127.0.0.1:8899 tcp:api.devnet.solana.com:443".to_string(),
+            format!("websocat wss://{m}/"),
+            format!("websocat -s 8899 --protocol {m}"),
+            "mitmdump --mode reverse:https://api.devnet.solana.com".to_string(),
+            "mitmproxy --mode upstream:http://proxy.internal:8080".to_string(),
+            format!("mitmproxy --mode regular -s addon.py --set block_list={m}"),
+            "local-ssl-proxy --source 9001 --target 9000".to_string(),
+            "http-proxy 8080".to_string(),
+            "http-proxy -p 8899 https://api.devnet.solana.com".to_string(),
+            format!("http-proxy -h {m} 8080"),
+            "envoy --version".to_string(),
+            format!("echo 'proxy_pass https://{m};'"),
+        ] {
+            assert_eq!(forward(&line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn configs_of_nginx_haproxy_envoy_and_local_ssl_proxy_are_read_for_their_upstreams() {
+        let dir = std::env::temp_dir().join(format!("sas-forward-relays-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("conf")).unwrap();
+        let m = "api.mainnet-beta.solana.com";
+        let d = "api.devnet.solana.com";
+        let files = [
+            (
+                "nginx.conf",
+                format!("http {{ server {{ listen 8899; location / {{ proxy_pass https://{m}; }} }} }}"),
+            ),
+            (
+                "conf/prefixed.conf",
+                format!("http {{ server {{ listen 8899; location / {{ grpc_pass grpcs://{m}:443; }} }} }}"),
+            ),
+            (
+                "stream.conf",
+                format!("stream {{\n  upstream rpc {{ server {m}:443 weight=5; }}\n  server {{ listen 8899; proxy_pass rpc; }}\n}}\n"),
+            ),
+            (
+                "dev-nginx.conf",
+                format!("http {{\n  server {{\n    listen 8899;\n    # proxy_pass https://{m};\n    server_name {m};\n    location / {{ proxy_pass https://{d}; }}\n  }}\n}}\n"),
+            ),
+            (
+                "haproxy.cfg",
+                format!("backend b\n  server s1 {m}:443 ssl verify none\n"),
+            ),
+            (
+                "ipv4-haproxy.cfg",
+                format!("backend b\n  server s1 ipv4@{m}:443\n"),
+            ),
+            (
+                "dev-haproxy.cfg",
+                format!("# server s0 {m}:443\nbackend b\n  server s1 {d}:443\n"),
+            ),
+            (
+                "envoy.json",
+                format!("{{\"static_resources\": {{\"clusters\": [{{\"load_assignment\": {{\"endpoints\": [{{\"lb_endpoints\": [{{\"endpoint\": {{\"address\": {{\"socket_address\": {{\"address\": \"{m}\", \"port_value\": 443}}}}}}}}]}}]}}}}]}}}}"),
+            ),
+            (
+                "envoy.yaml",
+                format!("clusters:\n- endpoint:\n    address:\n      socket_address:\n        address: '{m}'\n        port_value: 443\n"),
+            ),
+            (
+                "dev-envoy.yaml",
+                format!("# address: {m}\nclusters:\n- endpoint:\n    address:\n      socket_address:\n        address: {d}\n"),
+            ),
+            (
+                "lsp.json",
+                format!("{{\"a\": {{\"source\": 3001, \"target\": 3000}}, \"rpc\": {{\"source\": 8899, \"target\": 80, \"hostname\": \"{m}\"}}}}"),
+            ),
+            (
+                "dev-lsp.json",
+                format!("{{\"rpc\": {{\"source\": 8899, \"target\": 80, \"hostname\": \"{d}\"}}}}"),
+            ),
+        ];
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let read = |line: &str| mainnet_forward(&shell::parse(line), Some(&dir));
+        for line in [
+            "nginx -c nginx.conf",
+            "nginx -c nginx.conf -g 'daemon off;'",
+            "nginx -p conf -c prefixed.conf",
+            "nginx -c stream.conf",
+            "nginx -s reload -c nginx.conf",
+            "haproxy -f haproxy.cfg",
+            "haproxy -W -db -f ipv4-haproxy.cfg",
+            "envoy -c envoy.json",
+            "envoy --config-path envoy.yaml",
+            "local-ssl-proxy --config lsp.json",
+            "local-ssl-proxy -o lsp.json",
+        ] {
+            assert_eq!(read(line).as_deref(), Some(m), "{line}");
+        }
+        for line in [
+            "nginx -c dev-nginx.conf",
+            "nginx -t -c nginx.conf",
+            "nginx -s stop -c nginx.conf",
+            "nginx -c missing.conf",
+            "haproxy -f dev-haproxy.cfg",
+            "haproxy -c -f haproxy.cfg",
+            "haproxy -f missing.cfg",
+            "envoy -c dev-envoy.yaml",
+            "local-ssl-proxy --config dev-lsp.json",
+        ] {
+            assert_eq!(read(line), None, "{line}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nginx_reads_its_default_configs_when_c_names_none() {
+        let dir = std::env::temp_dir().join(format!("sas-forward-nginx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let relay = dir.join("relay.conf");
+        let site = dir.join("site.conf");
+        std::fs::write(
+            &relay,
+            "stream { server { listen 8899; proxy_pass rpc.shyft.to:443; } }\n",
+        )
+        .unwrap();
+        std::fs::write(&site, "http { server { listen 80; root /srv; } }\n").unwrap();
+        let args = |line: &str| {
+            line.split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        let absent = dir.join("absent.conf");
+        let read =
+            |line: &str, defaults: &[&Path]| nginx_forward(&args(line), Some(&dir), defaults);
+        assert_eq!(
+            read("", &[&absent, &relay]).as_deref(),
+            Some("rpc.shyft.to")
+        );
+        assert_eq!(
+            read("-g daemon_off", &[&site, &relay]).as_deref(),
+            Some("rpc.shyft.to")
+        );
+        assert_eq!(read("", &[&site]), None);
+        assert_eq!(read("-t", &[&relay]), None);
+        assert_eq!(read("-c site.conf", &[&relay]), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

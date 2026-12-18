@@ -97,24 +97,47 @@ pub const CODEX_ASK_SUFFIX: &str = "Codex hooks cannot ask for approval, so safe
 /// The most files one patch may touch under Codex; a bigger patch is denied unread.
 pub const MAX_PATCH_PATHS: usize = 1000;
 
+/// Appended to an `ask` reason when Grok's Agents Window gets it as a `deny`.
+pub const AGENTS_WINDOW_ASK_SUFFIX: &str = "Grok's Agents Window does not enforce a hook's \
+     ask, so safe-ai-skill blocked it: run it yourself, or where it can be asked about (Grok's \
+     terminal UI, a Claude Code session).";
+
 /// Translate a decision for `client`: under Codex an `ask` becomes a `deny` (same reason, minus
 /// any "approve to proceed" tail, plus [`CODEX_ASK_SUFFIX`]) and an `allow` becomes no opinion,
-/// since Codex runs the call on both.
+/// since Codex runs the call on both. The same holds for a payload of Grok's Agents Window
+/// ([`crate::grok::agents_window`], [`agents_window_render`]).
 pub fn render(decision: &Decision, client: Client) -> Decision {
     match (client, decision) {
-        (Client::Codex, Decision::Ask { reason }) => {
-            let base = reason
-                .trim_end()
-                .trim_end_matches("— approve to proceed")
-                .trim_end_matches(|c: char| c.is_whitespace() || c == '.' || c == '—');
-            Decision::Deny {
-                reason: format!("{base}. {CODEX_ASK_SUFFIX}"),
-            }
-        }
+        (Client::Codex, Decision::Ask { reason }) => Decision::Deny {
+            reason: format!("{}. {CODEX_ASK_SUFFIX}", ask_base(reason)),
+        },
         (Client::Codex, Decision::Allow) => Decision::Defer,
         (Client::OpenCode, d) => crate::adapt_opencode::render(d),
+        (Client::ClaudeCode, d) if crate::grok::agents_window() => agents_window_render(d),
         _ => decision.clone(),
     }
+}
+
+/// A decision for Grok's Agents Window, whose `preToolUse` runs a call on an `ask` (its hooks
+/// docs: "accepted by the schema but not enforced"): an `ask` becomes a `deny` with
+/// [`AGENTS_WINDOW_ASK_SUFFIX`], and an `allow` no opinion, as under Codex, so the surface's own
+/// permission flow decides.
+pub fn agents_window_render(decision: &Decision) -> Decision {
+    match decision {
+        Decision::Ask { reason } => Decision::Deny {
+            reason: format!("{}. {AGENTS_WINDOW_ASK_SUFFIX}", ask_base(reason)),
+        },
+        Decision::Allow => Decision::Defer,
+        d => d.clone(),
+    }
+}
+
+/// An `ask` reason without its "approve to proceed" tail and closing punctuation.
+fn ask_base(reason: &str) -> &str {
+    reason
+        .trim_end()
+        .trim_end_matches("— approve to proceed")
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.' || c == '—')
 }
 
 /// The file paths an `apply_patch` patch adds, updates, deletes or moves to, in order, without
@@ -768,6 +791,24 @@ fn bash_reason_depth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn under_the_agents_window_an_ask_is_a_deny_and_an_allow_no_opinion() {
+        let ask = Decision::Ask {
+            reason: "safe-ai-skill: mainnet deploy — approve to proceed".into(),
+        };
+        let Decision::Deny { reason } = agents_window_render(&ask) else {
+            panic!("an ask must become a deny");
+        };
+        assert_eq!(
+            reason,
+            format!("safe-ai-skill: mainnet deploy. {AGENTS_WINDOW_ASK_SUFFIX}")
+        );
+        assert_eq!(agents_window_render(&Decision::Allow), Decision::Defer);
+        let deny = Decision::Deny { reason: "x".into() };
+        assert_eq!(agents_window_render(&deny), deny);
+        assert_eq!(agents_window_render(&Decision::Defer), Decision::Defer);
+    }
 
     fn targets() -> CodexTargets {
         let mut t = CodexTargets {

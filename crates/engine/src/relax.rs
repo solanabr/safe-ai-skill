@@ -405,6 +405,7 @@ mod tests {
             destination: None,
             hard_guard,
             escaped: false,
+            session: Box::default(),
         }
     }
 

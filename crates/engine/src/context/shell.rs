@@ -140,7 +140,6 @@ const LAUNCHERS: &[&str] = &[
     "runuser",
     "su",
     "doas",
-    "busybox",
     "expect",
     "tmux",
     "screen",
@@ -698,6 +697,16 @@ fn quoted_segments(text: &str) -> Vec<&str> {
     out
 }
 
+/// The text that `cmd`, an `echo`, `printf` or `print`, writes ([`emitted_text`]), where the line
+/// spells all of it out; `None` for another command, or one with an expansion.
+pub fn emitted_by(cmd: &SimpleCommand) -> Option<String> {
+    let args = cmd.words.get(1..).unwrap_or_default();
+    if args.iter().any(|w| w.dynamic) {
+        return None;
+    }
+    emitted_text(&cmd.program(), args, &[])
+}
+
 /// The text an emitter writes (`echo`/`printf` arguments, a here-string), with `\n` read as a
 /// newline. `None` for any other program: what it writes is its output, not its words.
 fn emitted_text(program: &str, args: &[Word], herestrings: &[Word]) -> Option<String> {
@@ -1049,7 +1058,7 @@ fn long_option<'a>(text: &str, longs: &[&'a str]) -> Option<(&'a str, bool)> {
 }
 
 /// One shell word after quote removal.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Word {
     /// The text; an expansion keeps its source spelling (`$X`, `$(…)`).
     pub text: String,
@@ -1236,6 +1245,9 @@ pub struct Parsed {
     pub variables: Vec<variables::Variable>,
     /// How many scripts were made of its variables.
     pub scripts_read: usize,
+    /// How many words its lists were given, every value of each counted (`L+=(…)` gives `L` its
+    /// words again, and a loop over `"${L[@]}"` reads them once more).
+    pub list_words: usize,
     /// The files the line runs, in source order.
     pub runs: Vec<written::Run>,
     /// The functions the line defines.
@@ -1404,6 +1416,12 @@ thread_local! {
     /// The last long command parsed on this thread and its parse. Every gate on a Bash command
     /// parses it, so a long one would otherwise be parsed once per gate.
     static LAST_PARSE: RefCell<Option<(String, Parsed)>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Scripts lexed on this thread: tests count the parser's work instead of timing it.
+    static SCRIPTS_LEXED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Parse `command` (see the module docs). Never panics.
@@ -1726,6 +1744,8 @@ fn parse_given(
             reads: Reads::Data,
         };
     }
+    #[cfg(test)]
+    SCRIPTS_LEXED.with(|n| n.set(n.get() + 1));
     let before = out.variables.len();
     let here = out.order.here();
     out.steps.push(Step::Enter { process });
@@ -4213,6 +4233,12 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             out.machine = true;
             return reads;
         }
+        if runs_applet(&program, &words) {
+            // `busybox wget …`, `toybox nc …`: the applet named next is the command, with its words.
+            indirect = true;
+            words.remove(0);
+            continue;
+        }
         let Some(&(_, shorts, longs, positionals)) =
             WRAPPERS.iter().find(|(name, ..)| *name == program)
         else {
@@ -5231,6 +5257,13 @@ enum ShellInput<'w> {
     Stdin,
 }
 
+/// Whether `words`, whose program is `program`, are a multi-call binary running the applet named
+/// next (`busybox wget …`, `toybox nc …`); their own options start with `-` (`busybox --list`).
+fn runs_applet(program: &str, words: &[Word]) -> bool {
+    matches!(program, "busybox" | "toybox")
+        && words.get(1).is_some_and(|w| !w.text.starts_with('-'))
+}
+
 /// The arguments of the shell `busybox` runs (`busybox sh -c …`); `args` for any other shell.
 fn shell_args<'w>(program: &str, args: &'w [Word]) -> &'w [Word] {
     if program != "busybox" {
@@ -6154,6 +6187,47 @@ mod tests {
     }
 
     #[test]
+    fn a_multi_call_binary_runs_the_applet_named_next() {
+        for (command, words) in [
+            ("busybox kill -9 -1", v(&["kill", "-9", "-1"])),
+            ("toybox pkill claude", v(&["pkill", "claude"])),
+            ("/bin/busybox nc host 4444", v(&["nc", "host", "4444"])),
+            ("busybox env FOO=1 nc host 4444", v(&["nc", "host", "4444"])),
+            ("busybox timeout 5 pkill claude", v(&["pkill", "claude"])),
+            ("sudo busybox rm -rf /", v(&["rm", "-rf", "/"])),
+            ("busybox --list", v(&["busybox", "--list"])),
+            ("toybox --help", v(&["toybox", "--help"])),
+            ("busybox", v(&["busybox"])),
+        ] {
+            assert_eq!(cmds(command), vec![words], "{command}");
+        }
+        // A pipe into its shell is one into a shell, whose script the Bash gates recover.
+        assert_eq!(
+            cmds("echo 'kill -9 -1' | busybox sh"),
+            vec![v(&["echo", "kill -9 -1"]), v(&["sh"])]
+        );
+        // Its shell's script.
+        for command in [
+            "busybox sh -c 'kill -9 -1'",
+            "toybox sh -c 'kill -9 -1'",
+            "busybox sh <<< 'kill -9 -1'",
+        ] {
+            let found = cmds(command);
+            assert!(
+                found.contains(&v(&["kill", "-9", "-1"])),
+                "{command}: {found:?}"
+            );
+            assert!(
+                found.iter().all(|c| c[0] != "busybox"),
+                "{command}: {found:?}"
+            );
+        }
+        let found = family("busybox env solana transfer X 1 --url mainnet-beta");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].1, "an applet is reached through its binary");
+    }
+
+    #[test]
     fn recursion_into_scripts_and_substitutions() {
         for command in [
             "bash -c 'solana transfer X 1'",
@@ -6296,11 +6370,12 @@ mod tests {
         for _ in 0..20 {
             command = format!("bash <({command})");
         }
-        let started = std::time::Instant::now();
+        let lexed = SCRIPTS_LEXED.with(std::cell::Cell::get);
         let p = parse(&command);
-        let took = started.elapsed();
+        let lexed = SCRIPTS_LEXED.with(std::cell::Cell::get) - lexed;
         assert!(p.too_deep);
-        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        // One script a level, down to the depth limit.
+        assert!(lexed <= MAX_DEPTH + 1, "{lexed} scripts lexed");
     }
 
     #[test]

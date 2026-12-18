@@ -55,6 +55,13 @@ fn trusted(path: &Path) -> DataDir {
     }
 }
 
+/// The program and IDL the deploy rows write, small enough for the grant's 1 SOL: a deploy grant
+/// counts the rent a deploy leaves locked and its fees (issue #89).
+fn built(dir: &Path) {
+    std::fs::write(dir.join("x.so"), vec![0u8; 10 * 1024]).unwrap();
+    std::fs::write(dir.join("idl.json"), vec![b' '; 1024]).unwrap();
+}
+
 fn label(d: &Decision) -> &'static str {
     match d {
         Decision::Defer => "",
@@ -69,6 +76,7 @@ type Verdict = (Decision, GateMeta);
 fn lib(tier: Tier, decide: impl Fn(&Context, &Policy) -> Verdict) -> [&'static str; 2] {
     [false, true].map(|grant| {
         let data = TempDir::new("grant-fees-lib");
+        built(data.path());
         if grant {
             grant_all(data.path());
         }
@@ -291,6 +299,7 @@ mod binary {
                 path: TempDir::new(&format!("{tag}-path")),
             };
             std::fs::create_dir_all(w.proj.join(".git")).unwrap();
+            built(w.proj.path());
             if grant {
                 grant_all(w.data.path());
             }

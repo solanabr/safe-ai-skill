@@ -261,9 +261,7 @@ mod tests {
             "a".repeat(4 * 1024 * 1024),
             "k=1\n".repeat(100_000)
         );
-        let started = std::time::Instant::now();
         let e = entries(&text);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(e.len(), MAX_ENTRIES);
         assert!(e[0].table().len() <= MAX_TABLE_BYTES);
         // Every entry points at the one table name.

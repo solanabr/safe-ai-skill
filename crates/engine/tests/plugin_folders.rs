@@ -192,9 +192,10 @@ fn a_config_without_the_plugin_or_a_list_without_it_is_left_alone() {
     ));
 }
 
-// Not yet on Windows: a moved config dir written with mixed separators (`D:\\…\\cfg/plugins`)
-// is not matched there (tracked for a follow-up).
-#[cfg(unix)]
+/// A config dir moved elsewhere (`CLAUDE_CONFIG_DIR`) counts as the default one. The path is
+/// quoted, as it must be in Git Bash: there an unquoted `C:\…` loses its backslashes to the
+/// shell and names a relative path, which the gate, reading the line as the shell does, rightly
+/// does not take for the config dir. Quoted on Windows it mixes separators (`C:\…\cfg/plugins`).
 #[test]
 fn a_config_dir_moved_elsewhere_counts_the_same() {
     let w = World::new("moved");
@@ -204,10 +205,18 @@ fn a_config_dir_moved_elsewhere_counts_the_same() {
         config_dir: Some(moved.clone()),
         ..w.homes()
     };
-    for command in [
-        format!("rm -rf {}/plugins", moved.display()),
-        format!("rm {}/plugins/installed_plugins.json", moved.display()),
-    ] {
+    let mut commands = vec![
+        format!("rm -rf '{}/plugins'", moved.display()),
+        format!("rm '{}/plugins/installed_plugins.json'", moved.display()),
+    ];
+    if cfg!(unix) {
+        commands.push(format!("rm -rf {}/plugins", moved.display()));
+        commands.push(format!(
+            "rm {}/plugins/installed_plugins.json",
+            moved.display()
+        ));
+    }
+    for command in commands {
         let v = tamper::decide_bash_writes_at(&command, &w.proj, &homes, Tier::Relaxed);
         assert!(denied(&v), "{command}: {v:?}");
     }

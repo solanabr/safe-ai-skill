@@ -21,6 +21,15 @@ const DEST: &str = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
 /// solanabr/ai-kit's real `.safe-ai-skill/policy.yaml` (main @ 91da2f9, byte-exact).
 const AIKIT_POLICY: &str = include_str!("fixtures/aikit-policy.yaml");
 
+/// The plugin's `policy/default.policy.yaml` as 1.3.12 shipped it (byte-exact), with the `swap`
+/// settings since removed.
+const OLD_DEFAULT_POLICY: &str = include_str!("fixtures/default-policy-1.3.12.yaml");
+
+/// A project policy that sets the removed `swap` settings, beside settings that still apply.
+const OLD_PROJECT_POLICY: &str = "swap:\n  rugcheck: false\n  rugcheck_max_score: 100\n  \
+     rugcheck_timeout_ms: 1\n  trusted_mints: [\"EvilMint\"]\nspend:\n  per_tx_sol_max: 0.1\n\
+     network:\n  mainnet: deny\n";
+
 /// The base policy alone.
 fn base() -> Policy {
     Policy::from_sources(DEFAULT_POLICY_YAML, None)
@@ -288,21 +297,13 @@ fn toggles_limits_and_lists_refuse_loosening() {
     let p = with_repo(concat!(
         "redact: { enabled: false }\n",
         "audit: { enabled: false }\n",
-        "swap:\n  rugcheck: false\n  rugcheck_max_score: 100\n  rugcheck_timeout_ms: 600000\n",
-        "  trusted_mints: [\"So11111111111111111111111111111111111111112\", \"EvilMint\"]\n",
         "supply_chain:\n  flag_unpinned_mcp: false\n  flag_telemetry_curl: false\n",
         "mcp:\n  sensitive_name_pattern: \"zzz\"\n",
         "hard_guards: []\n",
         "gates: []\n",
     ));
     let b = base();
-    assert!(p.redact.enabled && p.audit.enabled && p.swap.rugcheck);
-    assert_eq!(p.swap.rugcheck_max_score, b.swap.rugcheck_max_score);
-    assert_eq!(p.swap.rugcheck_timeout_ms, b.swap.rugcheck_timeout_ms);
-    assert_eq!(
-        p.swap.trusted_mints,
-        vec!["So11111111111111111111111111111111111111112".to_string()]
-    );
+    assert!(p.redact.enabled && p.audit.enabled);
     assert!(p.supply_chain.flag_unpinned_mcp && p.supply_chain.flag_telemetry_curl);
     assert_eq!(
         p.mcp.sensitive_name_pattern,
@@ -311,10 +312,6 @@ fn toggles_limits_and_lists_refuse_loosening() {
     for path in [
         "redact.enabled",
         "audit.enabled",
-        "swap.rugcheck",
-        "swap.rugcheck_max_score",
-        "swap.rugcheck_timeout_ms",
-        "swap.trusted_mints",
         "supply_chain.flag_unpinned_mcp",
         "supply_chain.flag_telemetry_curl",
         "mcp.sensitive_name_pattern",
@@ -327,9 +324,9 @@ fn toggles_limits_and_lists_refuse_loosening() {
 
 #[test]
 fn toggles_limits_and_lists_accept_tightening() {
-    let p = with_repo("swap:\n  rugcheck_max_score: 10\n  trusted_mints: []\n");
-    assert_eq!(p.swap.rugcheck_max_score, 10);
-    assert!(p.swap.trusted_mints.is_empty());
+    let p = with_repo("spend:\n  daily_sol_max: 2\nsecrets:\n  allow_read_globs: []\n");
+    assert_eq!(p.spend.daily_sol_max, 2.0);
+    assert!(p.secrets.allow_read_globs.is_empty());
     assert!(p.ignored_overrides.is_empty(), "{:?}", p.ignored_overrides);
 }
 
@@ -350,12 +347,30 @@ fn removed_gates_and_hard_guards_keys_are_listed_as_ignored() {
     }
 }
 
+/// The `swap` settings (`rugcheck`, `rugcheck_max_score`, `rugcheck_timeout_ms`, `trusted_mints`)
+/// went with the helper that read them. A base or project policy that still has them loads and
+/// keeps the rest of its file; they are ignored without a note, as they never changed a verdict.
+#[test]
+fn an_old_policy_with_the_removed_swap_settings_still_loads() {
+    let p = Policy::from_sources(OLD_DEFAULT_POLICY, Some(OLD_PROJECT_POLICY));
+    assert!(!p.is_fail_closed());
+    assert_eq!(p.spend.per_tx_sol_max, 0.1);
+    assert_eq!(p.network.mainnet, "deny");
+    assert!(p.ignored_overrides.is_empty(), "{:?}", p.ignored_overrides);
+    let old = Policy::from_sources(OLD_DEFAULT_POLICY, None);
+    assert!(!old.is_fail_closed());
+    assert!(
+        old.ignored_overrides.is_empty(),
+        "{:?}",
+        old.ignored_overrides
+    );
+}
+
 #[test]
 fn fields_without_a_tighter_direction_stay_fixed() {
     let p = with_repo(concat!(
         "supply_chain:\n  ext_dir: \".claude/skills/evil\"\n  verify_ext_submodules: false\n",
         "catalog:\n  registry_path: \"evil.json\"\n  high_risk_classes: []\n",
-        "swap:\n  rugcheck_timeout_ms: 600000\n",
     ));
     let b = base();
     assert_eq!(p.supply_chain.ext_dir, b.supply_chain.ext_dir);
@@ -364,23 +379,13 @@ fn fields_without_a_tighter_direction_stay_fixed() {
         b.supply_chain.verify_ext_submodules
     );
     assert_eq!(p.catalog, b.catalog);
-    assert_eq!(p.swap.rugcheck_timeout_ms, b.swap.rugcheck_timeout_ms);
     for path in [
         "supply_chain.ext_dir",
         "supply_chain.verify_ext_submodules",
         "catalog",
-        "swap.rugcheck_timeout_ms",
     ] {
         assert!(noted(&p, path), "{path}: {:?}", p.ignored_overrides);
     }
-}
-
-#[test]
-fn rugcheck_timeout_cannot_be_shortened() {
-    // A timed-out rugcheck asks where a bad score denies: 1 ms would turn every deny into an ask.
-    let p = with_repo("swap:\n  rugcheck_timeout_ms: 1\n");
-    assert_eq!(p.swap.rugcheck_timeout_ms, base().swap.rugcheck_timeout_ms);
-    assert!(noted(&p, "swap.rugcheck_timeout_ms"));
 }
 
 #[test]
@@ -635,6 +640,64 @@ fn repo_caps_all_1e9_do_not_allow_50_sol() {
 fn repo_lower_cap_still_applies() {
     let proj = project("spend:\n  per_tx_sol_max: 0.1\n");
     assert_eq!(bash(proj.path(), &devnet_transfer("0.5"), &[]), "ask");
+}
+
+/// The hooks load an old project policy file with the removed `swap` settings over the plugin's old
+/// default policy: its cap still applies, and SessionStart names no ignored setting.
+#[test]
+fn the_hooks_load_an_old_policy_file_with_the_removed_swap_settings() {
+    let plugin = TempDir::new("ratchet-plugin");
+    std::fs::create_dir_all(plugin.join("policy")).unwrap();
+    std::fs::write(
+        plugin.join("policy/default.policy.yaml"),
+        OLD_DEFAULT_POLICY,
+    )
+    .unwrap();
+    let root = plugin.path().to_str().unwrap();
+    let proj = project(OLD_PROJECT_POLICY);
+    let data = TempDir::new("ratchet-data");
+    let home = TempDir::new("ratchet-home");
+    let no_tools = TempDir::new("ratchet-path");
+    let hook = |args: &[&str], payload: serde_json::Value| {
+        Invocation::new(args)
+            .plugin_data(data.path())
+            .home(home.path())
+            .cwd(proj.path())
+            .env("PATH", no_tools.path().to_str().unwrap())
+            .env("CLAUDE_PLUGIN_ROOT", root)
+            .stdin(payload.to_string())
+            .run()
+    };
+    let started = hook(
+        &["verify", "session"],
+        json!({ "hook_event_name": "SessionStart", "source": "startup", "cwd": proj.path() }),
+    );
+    assert!(!started.stdout.contains("swap."), "{}", started.stdout);
+    assert!(
+        !started.stdout.contains("failing closed"),
+        "{}",
+        started.stdout
+    );
+    let transfer = |amount: &str| {
+        hook(
+            &["gate-bash"],
+            json!({
+                "session_id": "it-ratchet",
+                "cwd": proj.path(),
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": { "command": devnet_transfer(amount) },
+            }),
+        )
+    };
+    let over = transfer("0.5");
+    assert_eq!(decision(&over), "ask");
+    assert!(
+        over.stdout.contains("per-tx cap of 0.1 SOL"),
+        "{}",
+        over.stdout
+    );
+    assert_eq!(decision(&transfer("0.05")), "allow");
 }
 
 // ---------------------------------------------------------------------------------------

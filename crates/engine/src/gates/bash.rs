@@ -54,9 +54,11 @@ use crate::policy::tier::Tier;
 use crate::policy::Policy;
 use crate::spend::{self, SolMove, SpendLedger};
 
+mod cost;
 mod memo;
 mod ranfiles;
 mod runs;
+mod session_key;
 mod writes;
 
 pub(crate) use memo::memo_verdict;
@@ -415,7 +417,9 @@ pub fn with_indirection_prefilter(
     policy: &Policy,
 ) -> (Decision, GateMeta) {
     match indirection_prefilter(command, cwd, dir, policy) {
-        Some((routed, routed_meta)) => {
+        Some((routed, mut routed_meta)) => {
+            // What the line sends to and from session keys is counted by the bash gate's own hook.
+            routed_meta.session = Box::default();
             if severity(&routed) > severity(&decision) {
                 (routed, routed_meta)
             } else {
@@ -490,6 +494,8 @@ fn decide_parsed_at(
     let mut asks: Vec<(u8, String)> = Vec::new();
     // The SOL an escape let through, per command.
     let mut escaped: Vec<GateMeta> = Vec::new();
+    // What the line's commands send to and from session keys.
+    let mut moves: Vec<crate::session::Move> = Vec::new();
 
     // A program in a variable the line sets is the program it names.
     let commands = parsed.commands.iter().enumerate().flat_map(|(at, cmd)| {
@@ -532,6 +538,7 @@ fn decide_parsed_at(
             changes.extend(written.map(|c| (at, c)));
             continue;
         };
+        moves.extend(candidate.1.session.iter().cloned());
         if let Decision::Ask { reason } = &candidate.0 {
             let net = segment_network(cmd, parsed, ctx, config.as_ref());
             asks.push(ask_component(reason, &candidate.1, net, cmd));
@@ -562,6 +569,21 @@ fn decide_parsed_at(
         };
         if replace {
             best = Some(candidate);
+        }
+    }
+
+    // What the line sends to and from each session key, added up, against its cap.
+    if !moves.is_empty() {
+        if let Err(reason) = crate::session::Keys::load(&ctx.plugin_data).check(&moves) {
+            if !best
+                .as_ref()
+                .is_some_and(|(d, _)| matches!(d, Decision::Deny { .. }))
+            {
+                best = Some((
+                    Decision::Deny { reason },
+                    GateMeta::new(Scope::Transfer, true),
+                ));
+            }
         }
     }
 
@@ -617,9 +639,11 @@ fn decide_parsed_at(
     let Some((decision, mut meta)) = best else {
         return (Decision::Defer, GateMeta::unknown());
     };
+    meta.session = moves.into_boxed_slice();
     // Whatever else is on the line, the call is debited for the SOL an escape let through.
-    if let Some(moved) = escaped.pop() {
+    if let Some(mut moved) = escaped.pop() {
         if matches!(decision, Decision::Allow | Decision::Defer) {
+            moved.session = std::mem::take(&mut meta.session);
             return (Decision::Defer, moved);
         }
     }
@@ -687,6 +711,7 @@ fn family_decision(
         argv.uncertain_from = Some(0);
     }
     let (decision, meta) = classify(&program, &argv, &segment_ctx, policy);
+    let (decision, meta) = counted(decision, meta, &program, &argv, cmd, parsed, ctx);
     // At Off and Relaxed, on a positively identified localnet, devnet or testnet, these have no
     // opinion, the cluster rule of on-chain writes: an authority change, an account cleanup,
     // another default signer, and a subcommand the gate does not recognise.
@@ -1070,9 +1095,11 @@ fn unattended(
         *unvetted = true;
         if matches!(class, Unattended::Confirm(_)) {
             meta.escaped = true;
-            if let SolMove::Sol(sol) = moved {
-                meta.amount_sol = Some(sol);
-            }
+            // The escape debits SOL sent alone: what a deploy grant counts of a deploy is no such move.
+            meta.amount_sol = match moved {
+                SolMove::Sol(sol) => Some(sol),
+                SolMove::None | SolMove::Unknown => None,
+            };
         }
     }
     (decision, meta)
@@ -2770,6 +2797,17 @@ fn transfer_decision(
         },
     };
 
+    // SOL sent to or from a session key counts against its cap ([`crate::session`]).
+    if policy.solana() && policy.tier() >= Tier::Relaxed {
+        match session_key::moves(argv, &amount, ctx) {
+            Ok(moves) => meta.session = moves.into_boxed_slice(),
+            Err(reason) if !matches!(decision, Decision::Deny { .. }) => {
+                return (Decision::Deny { reason }, meta);
+            }
+            Err(_) => {}
+        }
+    }
+
     (decision, meta)
 }
 
@@ -2848,6 +2886,50 @@ fn deploy_decision(program: &str, ctx: &Context, argv: &Argv) -> (Decision, Gate
 /// Flags that set the compute-unit price of a deploy's transactions, in micro-lamports per unit:
 /// the `solana` CLI's (`anchor deploy|upgrade -- …` hands it on) and Anchor's IDL commands'.
 const CU_PRICE_FLAGS: &[&str] = &["--with-compute-unit-price", "--priority-fee"];
+
+/// A deploy, buffer, extension or IDL write that asks, with the most it can take from the wallet in
+/// SOL ([`cost::deploy_cost`]) as its amount, which a deploy grant's per-call cap and budget count.
+/// One the gate cannot bound is a hard guard, as a transfer of an unreadable amount is.
+fn counted(
+    decision: Decision,
+    mut meta: GateMeta,
+    program: &str,
+    argv: &Argv,
+    cmd: &SimpleCommand,
+    parsed: &Parsed,
+    ctx: &Context,
+) -> (Decision, GateMeta) {
+    let Decision::Ask { reason } = decision else {
+        return (decision, meta);
+    };
+    if meta.scope != Scope::Deploy || meta.hard_guard {
+        return (Decision::Ask { reason }, meta);
+    }
+    let price = CU_PRICE_FLAGS
+        .iter()
+        .flat_map(|flag| argv.flag_values(flag))
+        .filter_map(|value| value.and_then(|v| v.parse::<u64>().ok()))
+        .max()
+        .unwrap_or(0);
+    let note = match cost::deploy_cost(program, argv, cmd, parsed, &ctx.project_dir, price) {
+        Some(sol) => {
+            meta.amount_sol = Some(sol);
+            format!(
+                "; a deploy grant counts it as {sol:.4} SOL at most: the rent it leaves locked, at \
+                 the highest rate, and its fees"
+            )
+        }
+        None => {
+            meta.hard_guard = true;
+            "; what it deploys cannot be read before it runs, so no grant covers it".to_string()
+        }
+    };
+    let reason = match reason.strip_suffix(" — approve to proceed") {
+        Some(what) => format!("{what}{note} — approve to proceed"),
+        None => format!("{}{note}", headless::sentence(&reason)),
+    };
+    (Decision::Ask { reason }, meta)
+}
 
 /// Why no grant covers the compute-unit price `argv` sets: one above [`MAX_GRANTED_CU_PRICE`]
 /// (the highest counts when several are given), one the gate cannot read, or a word that may

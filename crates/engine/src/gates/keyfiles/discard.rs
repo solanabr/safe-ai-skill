@@ -5,7 +5,9 @@
 //!
 //! - the work tree matches the index: every file the index tracks has the size, modification
 //!   second and executable bit the index records, and none is racily clean (modified in the
-//!   second the index was written or later, where git would compare content);
+//!   second the index was written or later, where git would compare content); off unix, where
+//!   those fields cannot tell, every file has the recorded size and holds its blob, as it is or
+//!   after git's line-ending conversion ([`eol`]); and no folder above a tracked file is a link;
 //! - for the forms that also reset the index (`reset --hard/--merge/--keep`, `checkout -f`,
 //!   `switch -f`/`--discard-changes`, `restore --staged --worktree`, a source of `HEAD`), the
 //!   index matches `HEAD`: its cache tree is valid over every entry and names `HEAD`'s tree;
@@ -42,6 +44,8 @@ use crate::context::shell::{self, SimpleCommand, Step, Word};
 use crate::gates::gitguard;
 use crate::verify::gitobj;
 use crate::verify::gittracked::{self, IndexSnapshot, IndexStat};
+
+mod eol;
 
 /// Most index entries read; a larger index keeps the ask.
 const MAX_ENTRIES: usize = 200_000;
@@ -1336,15 +1340,153 @@ fn restores_nothing(dir: &Path, source: Source<'_>, deadline: Instant) -> bool {
     }
 }
 
-/// Whether every file the index tracks in the work tree at `root` is as the index records it,
-/// as far as git's own stat check tells without reading content.
+/// Whether every file the index tracks in the work tree at `root` is as the index records it:
+/// by git's own stat check, or, where the stat fields cannot tell (off unix:
+/// [`same_change`]), by content ([`same_content`]).
 fn tree_matches(root: &Path, index: &IndexSnapshot, deadline: Instant) -> bool {
+    match cfg!(unix) {
+        true => tree_matches_by(root, index, deadline, By::Stat),
+        false => {
+            let outside = eol::Outside::of_process();
+            tree_matches_by(root, index, deadline, By::Content(&outside))
+        }
+    }
+}
+
+/// How a work-tree file is matched to its index entry.
+#[derive(Debug, Clone, Copy)]
+enum By<'a> {
+    /// The stat fields git records ([`matches_entry`]).
+    Stat,
+    /// The file's content against the blob the entry records ([`same_content`]), with the
+    /// configs and attribute files outside the repository found there.
+    Content(&'a eol::Outside),
+}
+
+/// Largest file compared by content; a larger one keeps the ask.
+const MAX_COMPARED: u64 = 4 * 1024 * 1024;
+
+/// [`tree_matches`] with the way files are matched given.
+fn tree_matches_by(root: &Path, index: &IndexSnapshot, deadline: Instant, by: By<'_>) -> bool {
     let Some(written) = index.written else {
         return index.entries.is_empty();
     };
+    if let By::Content(outside) = by {
+        return contents_match(root, index, deadline, outside);
+    }
     let in_time = |n: usize| !n.is_multiple_of(256) || Instant::now() < deadline;
+    let mut folders = HashSet::new();
     let mut entries = index.entries.iter().enumerate();
-    entries.all(|(n, e)| in_time(n) && matches_entry(root, e, written))
+    entries.all(|(n, e)| {
+        in_time(n) && real_folders(root, &e.path, &mut folders) && matches_entry(root, e, written)
+    })
+}
+
+/// Whether every folder above the index path `path` is a folder in the work tree at `root`, not a
+/// link to one: git reads a tracked file below a link as deleted, and a discard puts a folder in
+/// the link's place. `seen` keeps the folders found so far.
+fn real_folders(root: &Path, path: &[u8], seen: &mut HashSet<Vec<u8>>) -> bool {
+    let slashes = path.iter().enumerate().filter(|(_, b)| **b == b'/');
+    for folder in slashes.map(|(i, _)| &path[..i]) {
+        if seen.contains(folder) {
+            continue;
+        }
+        let Some(rel) = rel_path(folder) else {
+            return false;
+        };
+        match std::fs::symlink_metadata(root.join(rel)) {
+            Ok(meta) if meta.is_dir() => {
+                seen.insert(folder.to_vec());
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether every tracked file holds the blob its index entry records, read from the object
+/// store, as it is or after git's line-ending conversion. The ask stays for anything it cannot
+/// read in full: a repository with replaced objects (git would read other content), a file or
+/// blob over [`MAX_COMPARED`] bytes or the store's limits, a link, an unreadable file, the
+/// deadline.
+fn contents_match(
+    root: &Path,
+    index: &IndexSnapshot,
+    deadline: Instant,
+    outside: &eol::Outside,
+) -> bool {
+    if index.entries.is_empty() {
+        return true;
+    }
+    let (Some(git), Some(common)) = (git_dir(root), common_dir(root)) else {
+        return false;
+    };
+    let mut endings = eol::LineEndings::read(root, &git, &common, outside);
+    let packed = common.join("packed-refs");
+    let replaced = match std::fs::symlink_metadata(&packed) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        _ => read_capped(&packed, 16 * 1024 * 1024)
+            .is_none_or(|bytes| bytes.windows(13).any(|w| w == b"refs/replace/")),
+    };
+    if replaced || common.join("refs/replace").exists() {
+        return false;
+    }
+    let repo = gitobj::Repo {
+        git_dir: git,
+        common_dir: common,
+        notes: Vec::new(),
+    };
+    let mut budget = gitobj::Budget::new(gitobj::Limits {
+        max_bytes: 64 * 1024 * 1024,
+        max_objects: 300_000,
+        max_object: MAX_COMPARED as usize,
+        deadline: Some(deadline),
+    });
+    let mut store = gitobj::Store::open(&repo, &mut budget);
+    let mut folders = HashSet::new();
+    index.entries.iter().all(|entry| {
+        Instant::now() < deadline
+            && real_folders(root, &entry.path, &mut folders)
+            && same_content(root, entry, &mut store, &mut budget, &mut endings)
+    })
+}
+
+/// Whether the work-tree file of `entry` holds the blob the entry records: a regular file of
+/// the recorded size and executable bit, at most [`MAX_COMPARED`] bytes, whose bytes are the
+/// blob's, or become them by the line-ending conversion git applies before it compares
+/// ([`eol`]). Then git sees the file unchanged, and a discard writes the same text there.
+/// Unmerged, skip-worktree and intent-to-add entries, submodules and links keep the ask.
+fn same_content(
+    root: &Path,
+    entry: &IndexStat,
+    store: &mut gitobj::Store,
+    budget: &mut gitobj::Budget,
+    endings: &mut eol::LineEndings,
+) -> bool {
+    if entry.flags & 0x3000 != 0 || entry.extended != 0 || entry.mode & 0o170000 != 0o100000 {
+        return false;
+    }
+    let Some(rel) = rel_path(&entry.path) else {
+        return false;
+    };
+    let path = root.join(rel);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !meta.is_file()
+        || !same_exec(entry.mode, &meta)
+        || meta.len() != u64::from(entry.size)
+        || meta.len() > MAX_COMPARED
+    {
+        return false;
+    }
+    let Some(text) = gitobj::read_regular(&path, MAX_COMPARED) else {
+        return false;
+    };
+    store.read(&entry.oid, budget).is_ok_and(|blob| {
+        blob.kind == gitobj::Kind::Blob
+            && (blob.data[..] == text[..] || endings.reads_as(&entry.path, &text, &blob.data))
+    })
 }
 
 /// Whether the work-tree file of `entry` matches it: same type, executable bit, size and
@@ -1745,13 +1887,9 @@ mod tests {
     use crate::policy::tier::Tier;
     use crate::policy::Policy;
 
-    // Off and Relaxed have no opinion on a lossless discard where the check can read file
-    // identity (unix); elsewhere every file may have changed, so it keeps the ask.
-    const SILENT: [&str; 4] = if cfg!(unix) {
-        ["-", "-", "D", "D"]
-    } else {
-        ["A", "A", "D", "D"]
-    };
+    // Off and Relaxed have no opinion on a lossless discard: unix reads file identity, other
+    // systems compare each file with the blob its index entry records.
+    const SILENT: [&str; 4] = ["-", "-", "D", "D"];
     const ASKS: [&str; 4] = ["A", "A", "D", "D"];
 
     /// A repository on `main` with two committed files whose times lie in the past, so that no
@@ -1848,6 +1986,373 @@ mod tests {
     fn set_mtime(path: &Path, when: SystemTime) {
         let file = fs::File::options().write(true).open(path).unwrap();
         file.set_modified(when).unwrap();
+    }
+
+    /// The content check, which stands in for the stat fields off unix (no inode there, and a
+    /// write keeps the creation time), run through the same function on every system, with the
+    /// configs and attribute files outside the repository that the fixture's git reads.
+    fn by_content(repo: &Fixture) -> bool {
+        by_content_with(repo, &outside(repo))
+    }
+
+    fn by_content_with(repo: &Fixture, outside: &super::eol::Outside) -> bool {
+        let index = crate::verify::gittracked::index_snapshot(&repo.root, super::MAX_ENTRIES)
+            .expect("an index");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        super::tree_matches_by(&repo.root, &index, deadline, super::By::Content(outside))
+    }
+
+    /// Its home and `$XDG_CONFIG_HOME`, no system file.
+    fn outside(repo: &Fixture) -> super::eol::Outside {
+        super::eol::Outside {
+            home: Some(repo.base.join("home")),
+            xdg: Some(repo.base.join("home/.config/git")),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_content_check_tells_a_file_that_holds_its_blob() {
+        let repo = Fixture::new("content");
+        assert!(by_content(&repo));
+        let path = repo.root.join("README.md");
+        // The same bytes written again: the stat fields changed, the content did not.
+        fs::write(&path, "# r\n").unwrap();
+        assert!(by_content(&repo));
+        // Other bytes of the same size, the old modification time put back.
+        let when = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, "# s\n").unwrap();
+        set_mtime(&path, when);
+        assert!(!by_content(&repo));
+        fs::write(&path, "# r\n").unwrap();
+        assert!(by_content(&repo));
+        // A tracked file gone, and one in its place that is a folder.
+        fs::remove_file(repo.root.join("src/lib.rs")).unwrap();
+        assert!(!by_content(&repo));
+        fs::create_dir(repo.root.join("src/lib.rs")).unwrap();
+        assert!(!by_content(&repo));
+    }
+
+    #[test]
+    fn the_content_check_reads_packed_objects_and_not_replaced_ones() {
+        let repo = Fixture::new("content-packed");
+        repo.git(&["gc", "-q"]);
+        assert!(by_content(&repo));
+        // With a replaced object git would read other content: the ask stays.
+        let blob = repo.git_out(&["rev-parse", "HEAD:README.md"]);
+        repo.write("other.txt", "# other\n", 100);
+        let other = repo.git_out(&["hash-object", "-w", "other.txt"]);
+        fs::remove_file(repo.root.join("other.txt")).unwrap();
+        repo.git(&["replace", &blob, &other]);
+        assert!(!by_content(&repo));
+    }
+
+    #[test]
+    fn the_content_check_keeps_the_ask_for_a_file_over_its_bound() {
+        let repo = Fixture::new("content-big");
+        let big = "x".repeat(super::MAX_COMPARED as usize + 1);
+        repo.write("big.txt", &big, 100);
+        repo.git(&["add", "big.txt"]);
+        repo.git(&["commit", "-q", "-m", "big"]);
+        assert!(!by_content(&repo));
+        fs::remove_file(repo.root.join("big.txt")).unwrap();
+        let small = "x".repeat(super::MAX_COMPARED as usize);
+        repo.write("big.txt", &small, 100);
+        repo.git(&["add", "big.txt"]);
+        repo.git(&["commit", "-q", "-m", "small"]);
+        assert!(by_content(&repo));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_folder_put_behind_a_link_asks() {
+        let repo = Fixture::new("folder-link");
+        let by_stat = || {
+            let index = crate::verify::gittracked::index_snapshot(&repo.root, super::MAX_ENTRIES)
+                .expect("an index");
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            super::tree_matches_by(&repo.root, &index, deadline, super::By::Stat)
+        };
+        assert!(by_stat());
+        assert!(by_content(&repo));
+        // The same file, inode and times, reached through a link: git reads it as deleted, and a
+        // discard puts a folder where the link was.
+        fs::rename(repo.root.join("src"), repo.root.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", repo.root.join("src")).unwrap();
+        assert!(!by_stat());
+        assert!(!by_content(&repo));
+        // The guard's own table, where Off acts as Relaxed; at Off the hooks never call it
+        // (tests/discard_link.rs runs the hook at both tiers).
+        repo.expect(ASKS, &["git checkout -- .", "git reset --hard"]);
+        let status = repo.git_out(&["status", "--porcelain", "--untracked-files=no"]);
+        assert_eq!(status, "D src/lib.rs");
+    }
+
+    const CRLF: &str = "one\r\ntwo\r\n";
+
+    impl Fixture {
+        /// Commit `rel` holding `text`, written in the past.
+        fn commit_file(&self, rel: &str, text: &str) {
+            self.write(rel, text, 100);
+            self.git(&["add", "--", rel]);
+            self.git(&["commit", "-q", "-m", rel]);
+        }
+
+        /// `git status` on `rel` once its modification time moved to a second no earlier call
+        /// gave (the index may record a time of this same second), so that git compares its
+        /// content: whether git reads it as unchanged.
+        fn git_unchanged(&self, rel: &str) -> bool {
+            static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000 + n * 10);
+            set_mtime(&self.root.join(rel), when);
+            let args = ["status", "--porcelain", "--untracked-files=no", "--", rel];
+            self.git_out(&args).is_empty()
+        }
+
+        /// The content check and git's own answer for `eol.txt`.
+        fn eol_verdicts(&self) -> (bool, bool) {
+            (by_content(self), self.git_unchanged("eol.txt"))
+        }
+    }
+
+    /// On Windows, the guard as the hooks run it, with the configs and attribute files of the
+    /// Git for Windows on this machine, finds nothing lost in a file git checked out with CRLF
+    /// endings.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_crlf_checkout_loses_nothing_to_a_discard() {
+        let repo = Fixture::new("crlf-windows");
+        repo.git(&["config", "core.autocrlf", "true"]);
+        repo.commit_file("eol.txt", "one\ntwo\n");
+        fs::remove_file(repo.root.join("eol.txt")).unwrap();
+        repo.git(&["checkout", "--", "eol.txt"]);
+        let written = fs::read(repo.root.join("eol.txt")).unwrap();
+        assert_eq!(written, b"one\r\ntwo\r\n");
+        repo.expect(SILENT, &["git checkout -- .", "git reset --hard"]);
+        repo.write("eol.txt", "one\r\ntwx\r\n", 100);
+        repo.expect(ASKS, &["git checkout -- .", "git reset --hard"]);
+    }
+
+    #[test]
+    fn a_file_git_checked_out_with_crlf_endings_holds_its_blob() {
+        for value in ["true", "input"] {
+            let repo = Fixture::new(&format!("autocrlf-{value}"));
+            repo.git(&["config", "core.autocrlf", value]);
+            repo.commit_file("eol.txt", CRLF);
+            assert_eq!(
+                repo.git_out(&["cat-file", "-p", "HEAD:eol.txt"]),
+                "one\ntwo"
+            );
+            assert_eq!(repo.eol_verdicts(), (true, true), "{value}");
+            // Another text of the same size.
+            repo.write("eol.txt", "one\r\ntwx\r\n", 100);
+            assert_eq!(repo.eol_verdicts(), (false, false), "{value}");
+            // The endings alone changed, and with them the size the index records, so git lists
+            // the file too (`git diff` shows nothing).
+            repo.write("eol.txt", "one\ntwo\n", 100);
+            assert_eq!(repo.eol_verdicts(), (false, false), "{value}");
+        }
+    }
+
+    #[test]
+    fn crlf_endings_where_git_converts_nothing_keep_the_ask() {
+        let repo = Fixture::new("autocrlf-off");
+        repo.git(&["config", "core.autocrlf", "true"]);
+        repo.commit_file("eol.txt", CRLF);
+        assert_eq!(repo.eol_verdicts(), (true, true));
+        repo.git(&["config", "core.autocrlf", "false"]);
+        assert_eq!(repo.eol_verdicts(), (false, false));
+        // `-text` and `binary` turn the conversion off for the path.
+        repo.git(&["config", "core.autocrlf", "true"]);
+        for line in ["*.txt -text\n", "*.txt binary\n"] {
+            repo.commit_file(".gitattributes", line);
+            assert_eq!(repo.eol_verdicts(), (false, false), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_text_and_eol_attributes_convert_as_git_does() {
+        for line in [
+            "*.txt text",
+            "*.txt text=auto",
+            "*.txt text=input",
+            "*.txt eol=crlf",
+            "*.txt eol=lf",
+            "*.txt crlf",
+        ] {
+            let repo = Fixture::new("attr");
+            repo.git(&["config", "core.autocrlf", "false"]);
+            repo.commit_file(".gitattributes", &format!("{line}\n"));
+            repo.commit_file("eol.txt", CRLF);
+            assert_eq!(
+                repo.git_out(&["cat-file", "-p", "HEAD:eol.txt"]),
+                "one\ntwo"
+            );
+            assert_eq!(repo.eol_verdicts(), (true, true), "{line}");
+        }
+    }
+
+    #[test]
+    fn text_auto_compares_a_file_git_judges_binary_as_it_is() {
+        for (tag, text) in [("nul", "one\0\r\ntwo\r\n"), ("cr", "one\rx\r\ntwo\r\n")] {
+            let repo = Fixture::new(&format!("binary-{tag}"));
+            repo.git(&["config", "core.autocrlf", "false"]);
+            // `text` converts whatever the file holds, so the blob has LF endings.
+            repo.commit_file(".gitattributes", "*.txt text\n");
+            repo.commit_file("eol.txt", text);
+            assert_eq!(repo.eol_verdicts(), (true, true), "{tag}");
+            // `text=auto` leaves a file it judges binary as it is: the CRLF bytes are no longer
+            // the blob's, for git too.
+            repo.commit_file(".gitattributes", "*.txt text=auto\n");
+            assert_eq!(repo.eol_verdicts(), (false, false), "{tag}");
+            // The same with `core.autocrlf` and no attribute.
+            repo.git(&["config", "core.autocrlf", "true"]);
+            repo.commit_file(".gitattributes", "");
+            assert_eq!(repo.eol_verdicts(), (false, false), "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_path_another_conversion_applies_to_keeps_the_ask() {
+        // Git reads each file below as unchanged too (no filter driver is configured, no `$Id$`
+        // is in it, its Latin-1 bytes are ASCII); the check follows line endings alone.
+        for line in [
+            "*.txt filter=lfs",
+            "*.txt ident",
+            "*.txt working-tree-encoding=ISO-8859-1",
+        ] {
+            let repo = Fixture::new("other");
+            repo.git(&["config", "core.autocrlf", "true"]);
+            repo.commit_file("eol.txt", CRLF);
+            assert!(by_content(&repo), "{line}");
+            repo.commit_file(".gitattributes", &format!("{line}\n"));
+            assert!(!by_content(&repo), "{line}");
+        }
+        // A Git LFS pointer stands for other content.
+        let repo = Fixture::new("lfs");
+        repo.git(&["config", "core.autocrlf", "true"]);
+        let pointer = "version https://git-lfs.github.com/spec/v1\r\noid sha256:00\r\nsize 3\r\n";
+        repo.commit_file("eol.txt", pointer);
+        assert!(!by_content(&repo));
+    }
+
+    #[test]
+    fn attributes_are_read_from_the_files_git_reads_in_its_order() {
+        let repo = Fixture::new("attr-order");
+        repo.git(&["config", "core.autocrlf", "false"]);
+        repo.commit_file(".gitattributes", "*.txt -text\n");
+        repo.commit_file("sub/.gitattributes", "*.txt text\n");
+        repo.commit_file("sub/eol.txt", CRLF);
+        let verdicts = || (by_content(&repo), repo.git_unchanged("sub/eol.txt"));
+        // The deeper file wins.
+        assert_eq!(verdicts(), (true, true));
+        // `info/attributes` is above every other file.
+        let info = repo.root.join(".git/info/attributes");
+        fs::write(&info, "*.txt -text\n").unwrap();
+        assert_eq!(verdicts(), (false, false));
+        fs::remove_file(&info).unwrap();
+        assert_eq!(verdicts(), (true, true));
+
+        // The global file (`$XDG_CONFIG_HOME/git/attributes`) is below the work tree's.
+        let repo = Fixture::new("attr-global");
+        repo.git(&["config", "core.autocrlf", "false"]);
+        let config = repo.base.join("home/.config/git");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("attributes"), "*.txt text\n").unwrap();
+        repo.commit_file("eol.txt", CRLF);
+        assert_eq!(repo.eol_verdicts(), (true, true));
+        repo.commit_file(".gitattributes", "*.txt -text\n");
+        assert_eq!(repo.eol_verdicts(), (false, false));
+    }
+
+    #[test]
+    fn core_autocrlf_is_read_from_every_config_level_in_its_order() {
+        let repo = Fixture::new("autocrlf-levels");
+        fs::write(
+            repo.base.join("home/.gitconfig"),
+            "[core]\n\tautocrlf = true\n",
+        )
+        .unwrap();
+        repo.commit_file("eol.txt", CRLF);
+        assert_eq!(repo.eol_verdicts(), (true, true));
+        // The repository's config is above the global one.
+        repo.git(&["config", "core.autocrlf", "false"]);
+        assert_eq!(repo.eol_verdicts(), (false, false));
+        repo.git(&["config", "--unset", "core.autocrlf"]);
+        fs::remove_file(repo.base.join("home/.gitconfig")).unwrap();
+        assert!(!by_content(&repo));
+        // A system level, where which file git reads depends on the install that runs: those of
+        // its files that are there must agree.
+        let (yes, no) = (repo.base.join("yes"), repo.base.join("no"));
+        fs::write(&yes, "[core]\n\tautocrlf = true\n").unwrap();
+        fs::write(&no, "[core]\n\tautocrlf = false\n").unwrap();
+        let system = |levels: Vec<Vec<&PathBuf>>| super::eol::Outside {
+            system: levels
+                .into_iter()
+                .map(|files| files.into_iter().cloned().collect())
+                .collect(),
+            ..outside(&repo)
+        };
+        let missing = repo.base.join("missing");
+        assert!(by_content_with(&repo, &system(vec![vec![&yes]])));
+        assert!(by_content_with(&repo, &system(vec![vec![&yes, &missing]])));
+        assert!(!by_content_with(&repo, &system(vec![vec![&yes, &no]])));
+        assert!(!by_content_with(&repo, &system(vec![vec![&no]])));
+        // A higher level over a lower one (the system config over `%PROGRAMDATA%\Git\config`).
+        assert!(by_content_with(&repo, &system(vec![vec![&no], vec![&yes]])));
+        assert!(!by_content_with(
+            &repo,
+            &system(vec![vec![&yes], vec![&no]])
+        ));
+    }
+
+    #[test]
+    fn configs_and_attributes_not_read_here_keep_the_ask() {
+        // Git reads each of these as converting the file, so it sees it unchanged; the check
+        // does not read them, so it compares bytes.
+        for attributes in [
+            "[attr]crlfy text\n*.txt crlfy\n",
+            "\"eol.txt\" text\n",
+            "eol\\.txt text\n",
+        ] {
+            let repo = Fixture::new("unread-attr");
+            repo.git(&["config", "core.autocrlf", "false"]);
+            repo.commit_file(".gitattributes", attributes);
+            repo.commit_file("eol.txt", CRLF);
+            assert_eq!(repo.eol_verdicts(), (false, true), "{attributes}");
+        }
+        let repo = Fixture::new("unread-include");
+        let extra = repo.base.join("extra");
+        fs::write(&extra, "[core]\n\tautocrlf = true\n").unwrap();
+        repo.git(&["config", "include.path", &extra.to_string_lossy()]);
+        repo.commit_file("eol.txt", CRLF);
+        assert_eq!(repo.eol_verdicts(), (false, true));
+
+        let repo = Fixture::new("unread-attributesfile");
+        repo.git(&["config", "core.autocrlf", "false"]);
+        let extra = repo.base.join("attributes");
+        fs::write(&extra, "*.txt text\n").unwrap();
+        repo.git(&["config", "core.attributesFile", &extra.to_string_lossy()]);
+        repo.commit_file("eol.txt", CRLF);
+        assert_eq!(repo.eol_verdicts(), (false, true));
+
+        // A variable that moves the configs, and a case rule the glob here does not apply.
+        let repo = Fixture::new("unread-env");
+        repo.git(&["config", "core.autocrlf", "true"]);
+        repo.commit_file("eol.txt", CRLF);
+        assert!(by_content(&repo));
+        let moved = super::eol::Outside {
+            moved: true,
+            ..outside(&repo)
+        };
+        assert!(!by_content_with(&repo, &moved));
+        let fold = match super::super::FOLDS_CASE {
+            true => "false",
+            false => "true",
+        };
+        repo.git(&["config", "core.ignorecase", fold]);
+        assert!(!by_content(&repo));
     }
 
     fn verdicts_in(dir: &Path, command: &str) -> [&'static str; 4] {

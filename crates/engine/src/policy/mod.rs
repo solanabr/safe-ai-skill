@@ -13,7 +13,9 @@
 //! themselves ([`crate::gate::GateMeta::hard_guard`]); no tier, grant or policy relaxes them.
 //! The removed knobs (`profiles` with `ask_all` and the autopilot cap, `gates`,
 //! `hard_guards`) are ignored where an old policy still has them, and listed in
-//! [`Policy::ignored_overrides`].
+//! [`Policy::ignored_overrides`]. The `swap` settings (`rugcheck`, `rugcheck_max_score`,
+//! `rugcheck_timeout_ms`, `trusted_mints`), removed in 1.3.13 with the helper that read them, are
+//! ignored too, without a note: they never changed a verdict.
 
 use std::path::Path;
 
@@ -43,13 +45,6 @@ spend:
   daily_sol_max: 5.0
 mcp:
   sensitive_name_pattern: "transfer|sign|swap|send|withdraw|burn|pay|upgrade|stake|delegate|mint|bridge|lend|borrow|trade|buy|sell|drain|deposit|execute|submit|authority|launch|deploy|close|unstake|deactivate|order|position|liquidity|repay|supply|claim|vote|proposal|payment|payments"
-swap:
-  rugcheck: true
-  rugcheck_max_score: 40
-  rugcheck_timeout_ms: 3000
-  trusted_mints:
-    - "So11111111111111111111111111111111111111112"
-    - "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 secrets:
   env_read: tier
   deny_read_globs:
@@ -124,8 +119,6 @@ pub struct Policy {
     pub spend: SpendPolicy,
     /// MCP gating policy.
     pub mcp: McpPolicy,
-    /// Swap / rugcheck policy.
-    pub swap: SwapPolicy,
     /// Secret-read globs.
     pub secrets: SecretsPolicy,
     /// Output redaction toggle.
@@ -191,20 +184,6 @@ pub struct SpendPolicy {
 pub struct McpPolicy {
     /// Regex-like alternation of sensitive tool-name substrings.
     pub sensitive_name_pattern: String,
-}
-
-/// Swap / rugcheck policy.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(default)]
-pub struct SwapPolicy {
-    /// Whether to query rugcheck before allowing swaps.
-    pub rugcheck: bool,
-    /// Deny swaps for mints scoring above this value.
-    pub rugcheck_max_score: u32,
-    /// Rugcheck request timeout (ms); on timeout → ask.
-    pub rugcheck_timeout_ms: u64,
-    /// Mints exempt from rugcheck.
-    pub trusted_mints: Vec<String>,
 }
 
 /// Secret-read glob policy.
@@ -351,17 +330,6 @@ impl Default for McpPolicy {
     }
 }
 
-impl Default for SwapPolicy {
-    fn default() -> Self {
-        SwapPolicy {
-            rugcheck: true,
-            rugcheck_max_score: 40,
-            rugcheck_timeout_ms: 3000,
-            trusted_mints: Vec::new(),
-        }
-    }
-}
-
 impl Default for SecretsPolicy {
     fn default() -> Self {
         SecretsPolicy {
@@ -469,7 +437,6 @@ impl Default for Policy {
             network: NetworkPolicy::default(),
             spend: SpendPolicy::default(),
             mcp: McpPolicy::default(),
-            swap: SwapPolicy::default(),
             secrets: SecretsPolicy::default(),
             redact: TogglePolicy::default(),
             audit: TogglePolicy::default(),
@@ -777,7 +744,6 @@ impl Policy {
                 daily_sol_max: 0.0,
             },
             mcp: McpPolicy::default(),
-            swap: SwapPolicy::default(),
             secrets: SecretsPolicy {
                 env_read: "deny".into(),
                 ..SecretsPolicy::default()
@@ -947,7 +913,6 @@ mod tests {
             disk.mcp.sensitive_name_pattern,
             embedded.mcp.sensitive_name_pattern
         );
-        assert_eq!(disk.swap.trusted_mints, embedded.swap.trusted_mints);
         assert_eq!(
             disk.secrets.deny_read_globs,
             embedded.secrets.deny_read_globs
@@ -1229,11 +1194,6 @@ mod tests {
                 "mcp:\n  sensitive_name_pattern: \"transfer|rug\"\n",
                 "mcp.sensitive_name_pattern",
             ),
-            (
-                "swap:\n  rugcheck_max_score: 10\n",
-                "swap.rugcheck_max_score",
-            ),
-            ("swap:\n  trusted_mints: []\n", "swap.trusted_mints"),
             ("secrets:\n  env_read: deny\n", "secrets.env_read"),
             (
                 "secrets:\n  key_material_extra_globs: [\"**/*.pem\"]\n",

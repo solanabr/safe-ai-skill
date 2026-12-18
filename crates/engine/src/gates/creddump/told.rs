@@ -30,7 +30,8 @@ impl Pipe for Texts {
     }
 }
 
-/// The env file that an upload told to sftp, ftp or lftp ([`UPLOADS`]) sends, if one does. A
+/// The env file, key or credential store that an upload told to sftp, ftp or lftp ([`UPLOADS`])
+/// sends, if one does: what `scp` of it is denied for (`~/.ssh/id_ed25519`, the Solana wallet). A
 /// command may take sftp's batch prefix (`-put`, `@put`) and follow lftp's `&&` or `||`.
 pub(super) fn told_upload(
     command: &str,
@@ -161,7 +162,7 @@ impl Told<'_> {
         texts
     }
 
-    /// The env file that a command in `text` uploads ([`UPLOADS`]).
+    /// The env file, key or credential store that a command in `text` uploads ([`UPLOADS`]).
     fn uploads(&self, text: &str) -> Option<String> {
         let text = text.replace("&&", ";").replace("||", ";");
         let mut lines = text.split(['\n', ';']);
@@ -174,9 +175,31 @@ impl Told<'_> {
             let mut files = words.filter(|w| !w.starts_with('-'));
             files.find_map(|file| {
                 env_word_hit(file, Spelled::Path, &self.cwds, &self.homes, self.policy)
+                    .or_else(|| self.key(file))
             })
         })
     }
+
+    /// `file`, when it is a key or a credential store ([`names_key`]).
+    fn key(&self, file: &str) -> Option<String> {
+        names_key(file).then(|| file.to_string())
+    }
+}
+
+/// Whether `file`, an upload [`told_upload`] found, is a key or a credential store that no grant or
+/// setting opens ([`secretpath::Class::HardDeny`]), and so no env file.
+pub(super) fn names_key(file: &str) -> bool {
+    let class = secretpath::classify_in_command(file, &secretpath::homes_resolved());
+    matches!(class, secretpath::Class::HardDeny(_))
+}
+
+/// The deny for an upload of `file`, a key or a credential store, told to sftp, ftp or lftp.
+pub(super) fn key_reason(file: &str) -> String {
+    format!(
+        "safe-ai-skill: this tells sftp, ftp or lftp to upload `{file}`, a key or credential store; \
+         sending it off the machine is denied at every tier, as `scp` of it is. Upload a public key \
+         or another file, or ask the user to run it."
+    )
 }
 
 /// The text of a here-string or a here-document in `stage`.

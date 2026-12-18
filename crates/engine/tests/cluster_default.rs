@@ -31,10 +31,17 @@ impl World {
             bin: TempDir::new(&format!("{tag}-bin")),
         };
         let stub = w.bin.join("solana");
-        std::fs::write(&stub, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let ran = w.ran();
+        let body = format!("#!/bin/sh\ntouch '{}'\nexec sleep 30\n", ran.display());
+        std::fs::write(&stub, body).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         w
+    }
+
+    /// Where the `solana` on `PATH` records that it ran.
+    fn ran(&self) -> std::path::PathBuf {
+        self.bin.join("solana-ran")
     }
 
     /// The CLI config in the home, as `solana config set` writes it.
@@ -59,7 +66,7 @@ impl World {
             "tool_input": { "command": command },
         });
         let started = Instant::now();
-        let run = Invocation::new(&["gate-bash"])
+        let mut inv = Invocation::new(&["gate-bash"])
             .plugin_data(self.data.path())
             .home(self.home.path())
             .cwd(self.proj.path())
@@ -67,9 +74,13 @@ impl World {
             .env(
                 "PATH",
                 &format!("{}:/usr/bin:/bin", self.bin.path().display()),
-            )
-            .stdin(input.to_string())
-            .run();
+            );
+        // No test here is about a wall-clock limit: a test-hooks build gives the engine's a
+        // minute, so a busy machine can't turn a verdict into the deadline's ask.
+        if common::TEST_HOOKS {
+            inv = inv.env("SAFE_AI_SKILL_TEST_BUDGET_MS", "60000");
+        }
+        let run = inv.stdin(input.to_string()).run();
         (decision_label(&run), run.stdout, started.elapsed())
     }
 }
@@ -83,7 +94,11 @@ fn a_slow_solana_on_the_path_leaves_the_config_on_disk_in_force() {
     let (label, out, took) = w.run(&format!("solana transfer {DEST} 0.5"));
     assert!(!out.contains("unidentified"), "{out}");
     assert_ne!(label, "deny", "{out}");
-    assert!(took < Duration::from_secs(10), "took {took:?}");
+    // The time counts under `SAFE_AI_SKILL_PERF` only; that the gate never waited on `solana`,
+    // the stub's own record shows.
+    if common::perf_assertions_enabled() {
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+    }
     let (label, out, _) = w.run("solana program deploy x.so");
     assert_eq!(label, "", "{out}");
 
@@ -91,7 +106,10 @@ fn a_slow_solana_on_the_path_leaves_the_config_on_disk_in_force() {
     let (label, out, took) = w.run(&format!("solana transfer {DEST} 0.5"));
     assert_eq!(label, "deny", "{out}");
     assert!(out.contains("SOL transfer on mainnet"), "{out}");
-    assert!(took < Duration::from_secs(10), "took {took:?}");
+    if common::perf_assertions_enabled() {
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+    }
+    assert!(!w.ran().exists(), "the gate ran the `solana` on PATH");
 }
 
 /// Where the config names no cluster, the CLI takes its default, mainnet: no file at all, or an empty URL.

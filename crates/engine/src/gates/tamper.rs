@@ -6127,10 +6127,18 @@ fn decide_line_writes(
     let claude = || guarded.iter().filter(|path| folders::counts(path));
     let holds = |to: &Path| claude().chain(&surfaces).any(|path| path.starts_with(to));
     let mut budget = MAX_LINE_EXPANSIONS;
-    let git_moved = command.contains("GIT_")
-        || discard::GIT_VARS
-            .iter()
-            .any(|v| std::env::var_os(v).is_some());
+    // Git takes another repository, work tree or index only through these names, on the line or in
+    // the hook's own environment; `GIT_AUTHOR_NAME=x git stash` moves nothing.
+    let on_line = |name: &str| {
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        command.match_indices(name).any(|(at, _)| {
+            !word(command[..at].chars().next_back())
+                && !word(command[at + name.len()..].chars().next())
+        })
+    };
+    let git_moved = discard::GIT_VARS
+        .iter()
+        .any(|v| on_line(v) || std::env::var_os(v).is_some());
     for (at, cmd) in parsed.commands.iter().enumerate() {
         let program = cmd.program();
         if matches!(program.as_str(), "cd" | "pushd") {
@@ -7273,9 +7281,11 @@ impl Stash {
 }
 
 /// The touches a `git stash` makes on the project's `policy.yaml` files: the text `HEAD` holds
-/// for one that is tracked, a delete for one it takes away or cannot read. Whether git ignores
-/// an untracked one is read from the repository at the line's directory, so with another
-/// (`--git-dir`, `--work-tree`, a `GIT_*` variable: `moved`) `-u` is taken as `-a`.
+/// for one that is tracked, a delete for one it takes away or cannot read. What it does is read
+/// from the repository at the line's directory, so one made with another repository or work tree
+/// (`--git-dir`, `--work-tree`, `GIT_DIR` and the other names of `discard::GIT_VARS`: `moved`) is
+/// not read: git puts back that repository's `HEAD` text in the work tree it is given, and with
+/// `-u` takes away what that one does not track (`git -C ../other --work-tree=. stash -u`).
 fn stash_touches(
     stash: &Stash,
     places: &Places,
@@ -7283,10 +7293,7 @@ fn stash_touches(
     homes: &ConfigHomes,
     moved: bool,
 ) -> Vec<Touch> {
-    let along = match stash.along {
-        Along::Untracked if stash.elsewhere || moved => Along::All,
-        along => along,
-    };
+    let unread = stash.elsewhere || moved;
     let here = places.here.as_ref().map(|h| match &stash.dir {
         Some(dir) => lexical_path(&h.join(dir)),
         None => h.clone(),
@@ -7298,14 +7305,19 @@ fn stash_touches(
     files.dedup();
     let mut out = Vec::new();
     for file in files {
-        if !crate::localfs::exists(&file) || !stash.reaches(&file, here.as_deref()) {
+        // Pathspecs name files of the work tree git is given, not of the line's directory.
+        if !crate::localfs::exists(&file) || (!unread && !stash.reaches(&file, here.as_deref())) {
             continue;
         }
         let dir = here
             .clone()
             .or_else(|| file.parent().map(Path::to_path_buf));
         let Some(dir) = dir else { continue };
-        let op = match discard::stashed(&dir, &file, along) {
+        let stashed = match unread {
+            true => Stashed::Unknown,
+            false => discard::stashed(&dir, &file, stash.along),
+        };
+        let op = match stashed {
             Stashed::Stays => continue,
             Stashed::Head(text) => Op::Write(Content::Known(Rc::from(text))),
             Stashed::Goes | Stashed::Unknown => Op::Delete,
@@ -7503,7 +7515,7 @@ impl<'a> Restore<'a> {
 /// The touches a git restore makes on the project's `policy.yaml` files ([`discard::restored`]):
 /// the text it brings back, a delete, or a write the check cannot read. A stash is read from
 /// the repository at the line's directory, so one taken from another (`--git-dir`,
-/// `--work-tree`, a `GIT_*` variable: `moved`) is not read.
+/// `--work-tree`, `GIT_DIR` and the other names of `discard::GIT_VARS`: `moved`) is not read.
 fn restore_touches(
     restore: &Restore<'_>,
     places: &Places,
@@ -10079,7 +10091,6 @@ mod tests {
                 "supply_chain:\n  drift: block\n",
                 "supply_chain:\n  drift: repin\n",
             ),
-            ("swap:\n  trusted_mints: []\n", "swap:\n  rugcheck: true\n"),
             ("solana: on\n", "solana: off\n"),
         ] {
             std::fs::write(&file, before).unwrap();
@@ -10125,9 +10136,11 @@ mod tests {
             write("spend:\n  per_tx_sol_max: 0.5\n  daily_sol_max: 2\n"),
             None
         );
-        // A file that tightens nothing, or that the loader ignores, is the project's to rewrite.
+        // A file that tightens nothing, or that the loader ignores, is the project's to rewrite:
+        // the `swap` settings removed in 1.3.13 among them.
         for before in [
             "spend:\n  per_tx_sol_max: 5\n",
+            "swap:\n  trusted_mints: []\n  rugcheck_max_score: 10\n",
             "supply_chain: [\n",
             "- tier: high\n",
             "# empty\n",
@@ -10594,6 +10607,15 @@ mod tests {
             for cmd in UNSTASH.iter().chain(&["git stash apply stash@{1}"]) {
                 assert_eq!(bash(cmd), None, "{ignored} {cmd}");
             }
+            // A `GIT_` variable that moves git nowhere leaves the stash read.
+            for cmd in [
+                "GIT_AUTHOR_NAME=x git stash pop",
+                "GIT_TRACE=1 git stash apply",
+                "GIT_EDITOR=true git stash",
+                "MY_GIT_DIRS=a git stash",
+            ] {
+                assert_eq!(bash(cmd), None, "{ignored} {cmd}");
+            }
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
@@ -10662,6 +10684,44 @@ mod tests {
         ] {
             assert_eq!(bash(cmd), Some("ask"), "{cmd}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stash_made_with_another_repository_or_work_tree_asks() {
+        let (dir, _, git) = stash_project("elsewherepush", false);
+        let name = dir.file_name().unwrap().to_str().unwrap().to_string();
+        let other = format!("../{name}-other");
+        git(&["init", "-q", &other]);
+        git(&["-C", &other, "commit", "-q", "--allow-empty", "-m", "init"]);
+        let homes = ConfigHomes::default();
+        let bash = |cmd: &str| shape(&decide_bash_writes_at(cmd, &dir, &homes, Tier::Relaxed));
+        // git puts the other repository's `HEAD` text in this work tree, or takes the file away.
+        for cmd in [
+            format!("git -C {other} --work-tree=../{name} stash"),
+            format!("git -C {other} --work-tree=../{name} stash -u"),
+            format!("git -C {other} --work-tree ../{name} stash push -u -m wip"),
+            format!("git -C {other} --work-tree=../{name} stash save wip"),
+            format!("git -C {other} --work-tree=../{name} stash push -- .safe-ai-skill"),
+            format!("git --work-tree=. -C {other} stash -u"),
+            format!("git --git-dir={other}/.git stash"),
+            format!("git --git-dir={other}/.git --work-tree=. stash -u"),
+            format!("GIT_DIR={other}/.git git stash"),
+        ] {
+            assert_eq!(bash(&cmd), Some("ask"), "{cmd}");
+        }
+        // This repository, or the other one in its own work tree.
+        for cmd in [
+            "git stash".to_string(),
+            "git stash list".to_string(),
+            "git stash show -p".to_string(),
+            format!("git -C {other} stash"),
+            format!("git -C {other} stash -u"),
+            format!("git -C {other} stash list"),
+        ] {
+            assert_eq!(bash(&cmd), None, "{cmd}");
+        }
+        std::fs::remove_dir_all(dir.with_file_name(format!("{name}-other"))).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -11234,6 +11294,8 @@ mod tests {
 
     #[test]
     fn brace_expansion_is_bounded() {
+        // In CPU time, which waiting for a core does not add to, all of it takes milliseconds.
+        let cpu = crate::gate::thread_time();
         // One `*` per group, without recursing per group.
         assert_eq!(expand_braces(&"{a,b}".repeat(40_000)), ["*".repeat(40_000)]);
         assert_eq!(
@@ -11254,13 +11316,21 @@ mod tests {
         assert_eq!(expand_braces(&nested), ["*"]);
         assert_eq!(expand_braces("{{a,b}"), ["{a", "{b"]);
         assert_eq!(expand_braces(&"{a,".repeat(1000)), ["{a,".repeat(1000)]);
+        let cpu = crate::gate::thread_time().saturating_sub(cpu);
+        assert!(cpu.as_secs() < 2, "{cpu:?} of CPU time");
     }
 
     #[test]
     fn brace_ends_pairs_in_one_pass() {
         assert_eq!(brace_ends("{a,{b,c}} {d"), [(0, 8), (3, 7)]);
         assert_eq!(brace_ends("{a, b}"), []);
+        // In CPU time, which waiting for a core does not add to: each unclosed `{` once
+        // rescanned the rest of the word, and 120 KB took 13.5 s.
+        let cpu = crate::gate::thread_time();
         assert!(brace_ends(&"{a,".repeat(100_000)).is_empty());
+        let _ = tokenize(&"{a,".repeat(40_000));
+        let cpu = crate::gate::thread_time().saturating_sub(cpu);
+        assert!(cpu.as_secs() < 2, "{cpu:?} of CPU time");
         let words = tokenize(&"{a,".repeat(1000)).len();
         assert_eq!(words, 1000);
     }
@@ -11283,18 +11353,27 @@ mod tests {
         assert!(budget.spend(10).is_ok());
         assert_eq!(budget.spend(1), Err(TooComplex));
         // A word over MAX_WORD is not inspected: too complex, unless a deny turns up elsewhere.
+        // The default units with ten minutes, so a busy machine can't turn the deny into the
+        // budget's ask.
+        let unhurried = || Budget::new(WORK_UNITS, Duration::from_secs(600));
         let long = "{a,b}".repeat(40_000);
-        assert!(ask(&decide_bash(&format!("echo {long}"), &p)));
+        assert!(ask(&decide_bash_within(
+            &format!("echo {long}"),
+            &p,
+            &mut unhurried()
+        )));
         assert!(matches!(
-            decide_bash(
+            decide_bash_within(
                 &format!("echo {long} > ~/.claude/plugins/data/safe-ai-skill-stbr/mode.json"),
-                &p
+                &p,
+                &mut unhurried()
             ),
             Decision::Deny { .. }
         ));
-        assert!(ask(&decide_bash(
+        assert!(ask(&decide_bash_within(
             &format!("echo {}*", "$HOME".repeat(20_000)),
-            &p
+            &p,
+            &mut unhurried()
         )));
         // A chain of relative `cd`s costs more than its length: each directory is checked.
         let chain = "cd x && ".repeat(4096);

@@ -170,6 +170,10 @@ pub struct SandboxData {
     /// `sandbox.network.deniedDomains`: hosts no command inside reaches. A record without a tier is
     /// at every tier.
     pub deny_domains: Vec<(Tier, String)>,
+    /// More of them, at Relaxed alone: the mainnet hosts the project names under a domain these lists
+    /// open at Relaxed ([`project_hosts`]), which that domain's entry closes from Medium on. Never
+    /// from a pack.
+    pub deny_domains_at_relaxed: Vec<String>,
 }
 
 fn at(list: &[(Tier, String)], tier: Tier) -> Vec<&str> {
@@ -211,7 +215,11 @@ impl SandboxData {
 
     /// The hosts closed inside at `tier`.
     pub fn deny_domains_at(&self, tier: Tier) -> Vec<&str> {
-        at(&self.deny_domains, tier)
+        let mut out = at(&self.deny_domains, tier);
+        if tier == Tier::Relaxed {
+            out.extend(self.deny_domains_at_relaxed.iter().map(String::as_str));
+        }
+        out
     }
 
     /// High's read-fence entries: each root plain and as `/**`.
@@ -234,6 +242,7 @@ impl SandboxData {
             + self.deny_read_at_relaxed.len()
             + self.deny_write.len()
             + self.deny_domains.len()
+            + self.deny_domains_at_relaxed.len()
     }
 
     /// The union of `self` and `other`, each list in first-seen order.
@@ -268,6 +277,9 @@ impl SandboxData {
         }
         for e in &other.deny_domains {
             push_unique(&mut out.deny_domains, e);
+        }
+        for e in &other.deny_domains_at_relaxed {
+            push_unique(&mut out.deny_domains_at_relaxed, e);
         }
         out
     }
@@ -583,16 +595,184 @@ fn holds_closed_host(entry: &str, list: &[(Tier, String)]) -> bool {
 }
 
 /// Read the project packs under `root` and accept their sandbox data against the baseline: the embedded
-/// pack while the Solana rules are on, else its protections alone ([`protections`]).
+/// pack while the Solana rules are on, else its protections alone ([`protections`]). With them on, the
+/// mainnet hosts the project names under a domain that is open at Relaxed are closed there by name
+/// ([`project_hosts`]), and the files that name them are watched.
 pub fn load(root: &Path, solana: bool) -> Loaded {
     let mut notes = Vec::new();
     let mut watch = Vec::new();
     let packs = read_packs(root, &mut notes, &mut watch);
     let baseline = if solana { builtin() } else { protections() };
-    let (data, _) = accept(baseline, &packs);
+    let (mut data, _) = accept(baseline, &packs);
     // What waits for a confirmation is told; what waits for the switch is not held for that reason.
     notes.extend(accept(builtin(), &packs).1);
+    if solana {
+        let (hosts, sources) = project_hosts(root, &data);
+        data.deny_domains_at_relaxed = hosts;
+        watch.extend(sources);
+    }
     Loaded { data, notes, watch }
+}
+
+/// How deep under the project root, in how many directories and in how many files at most, the
+/// files that name a project's endpoints are looked for ([`host_sources`]), and the largest read.
+const SOURCE_DEPTH: usize = 3;
+const MAX_SOURCE_DIRS: usize = 512;
+const MAX_SOURCES: usize = 64;
+const MAX_SOURCE_BYTES: u64 = 256 * 1024;
+
+/// Most hosts a project adds to the block.
+const MAX_PROJECT_HOSTS: usize = 64;
+
+/// Directories never looked into for them: dependencies, build output and caches.
+const SKIP_SOURCE_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    "vendor",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".cache",
+];
+
+/// Whether a file by this name may name a project's RPC endpoints: an env file (`.env`, `.env.local`,
+/// `.env.production`, …, as the env rules read them) or `Anchor.toml`.
+fn is_host_source_name(name: &str) -> bool {
+    use crate::gates::secretpath::{classify, Class};
+    name == "Anchor.toml" || classify(name) == Class::Env
+}
+
+/// Whether `file` is one under the project at `root` that may name its endpoints
+/// ([`is_host_source_name`]): a change to it may change what the block closes.
+pub fn is_host_source(root: &Path, file: &Path) -> bool {
+    let name = file.file_name().and_then(|n| n.to_str());
+    file.starts_with(root) && name.is_some_and(is_host_source_name)
+}
+
+/// The files under `root` that may name the project's endpoints ([`is_host_source_name`]),
+/// breadth-first, at most [`SOURCE_DEPTH`] deep, past no [`SKIP_SOURCE_DIRS`] and no directory link.
+fn host_sources(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
+    let mut listed = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        if listed >= MAX_SOURCE_DIRS || out.len() >= MAX_SOURCES {
+            break;
+        }
+        listed += 1;
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if depth < SOURCE_DEPTH && !SKIP_SOURCE_DIRS.contains(&name) {
+                    queue.push_back((entry.path(), depth + 1));
+                }
+            } else if is_host_source_name(name) && out.len() < MAX_SOURCES {
+                out.push(entry.path());
+            }
+        }
+    }
+    out
+}
+
+/// The hosts of the `http(s)://` and `ws(s)://` URLs written in `text`, in lower case, without
+/// credentials or port, each a name [`check_host`] takes.
+fn url_hosts(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let scheme: String = rest[..at]
+            .chars()
+            .rev()
+            .take_while(char::is_ascii_alphabetic)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        rest = &rest[at + 3..];
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "ws" | "wss"
+        ) {
+            continue;
+        }
+        let end = rest
+            .find(|c: char| c.is_whitespace() || "/?#\"'`<>\\,;)]}".contains(c))
+            .unwrap_or(rest.len());
+        let authority = &rest[..end];
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        let host = host.split(':').next().unwrap_or_default();
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if check_host(&host).is_ok() && !out.contains(&host) {
+            out.push(host);
+        }
+    }
+    out
+}
+
+/// Whether `host` is the host `entry` names, or below the domain of a `*.` entry.
+fn under(host: &str, entry: &str) -> bool {
+    match entry.strip_prefix("*.") {
+        Some(domain) => host
+            .strip_suffix(domain)
+            .is_some_and(|sub| sub.ends_with('.')),
+        None => host == entry,
+    }
+}
+
+/// The mainnet hosts the project at `root` names in its env files and `Anchor.toml` ([`host_sources`])
+/// that lie under a domain `data` opens at Relaxed though it closes hosts under it at every tier
+/// (`*.helius-rpc.com`, which holds `mainnet.helius-rpc.com`) and that no entry closes at Relaxed: a
+/// Helius project's secure URL (`<name>-fast-mainnet.helius-rpc.com`), a mainnet name the list does
+/// not hold. Only a host the cluster reader names mainnet by itself counts, so a test cluster's
+/// never does, nor a Triton name that says no cluster. With the files read, to watch.
+pub fn project_hosts(root: &Path, data: &SandboxData) -> (Vec<String>, Vec<PathBuf>) {
+    let opened: Vec<&str> = data
+        .deny_domains
+        .iter()
+        .filter(|(tier, entry)| {
+            *tier > Tier::Relaxed && holds_closed_host(entry, &data.deny_domains)
+        })
+        .map(|(_, entry)| entry.as_str())
+        .collect();
+    let sources = host_sources(root);
+    if opened.is_empty() {
+        return (Vec::new(), sources);
+    }
+    let closed = at(&data.deny_domains, Tier::Relaxed);
+    let mut hosts: Vec<String> = Vec::new();
+    for source in &sources {
+        let Some(text) = read_regular(source, MAX_SOURCE_BYTES)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        else {
+            continue;
+        };
+        for host in url_hosts(&text) {
+            let mainnet = crate::context::classify_url(&format!("https://{host}/"))
+                == crate::context::Network::Mainnet;
+            let open = opened.iter().any(|entry| under(&host, entry))
+                && !closed.iter().any(|entry| under(&host, entry));
+            if mainnet && open && !hosts.contains(&host) && hosts.len() < MAX_PROJECT_HOSTS {
+                hosts.push(host);
+            }
+        }
+    }
+    (hosts, sources)
 }
 
 /// The data a set of project packs puts in force over `baseline`, and a note per pack with
@@ -1374,5 +1554,52 @@ mod tests {
         assert!(!valid_id("builtin-solana"));
         assert!(!valid_id("Solana"));
         assert!(valid_id("solana"));
+    }
+
+    #[test]
+    fn the_hosts_of_the_urls_a_file_writes_are_read_as_names() {
+        let text = "A=https://Acme-Fast-Mainnet.Helius-RPC.com/?api-key=k\n\
+                    B='wss://user:pw@b.helius-rpc.com:443/x'\n\
+                    C=\"http://c.example.org.\" # https://d.example.org\n\
+                    cluster = \"https://e.example.org\"\n\
+                    F=ftp://f.example.org G=https://<your-name>-fast-mainnet.helius-rpc.com\n\
+                    H=https://10.0.0.1:8899 I=https://localhost:8899 J=https://\n";
+        assert_eq!(
+            url_hosts(text),
+            [
+                "acme-fast-mainnet.helius-rpc.com",
+                "b.helius-rpc.com",
+                "c.example.org",
+                "d.example.org",
+                "e.example.org",
+            ]
+        );
+        assert!(under("a.helius-rpc.com", "*.helius-rpc.com"));
+        assert!(under("a.b.helius-rpc.com", "*.helius-rpc.com"));
+        assert!(!under("helius-rpc.com", "*.helius-rpc.com"));
+        assert!(!under("evilhelius-rpc.com", "*.helius-rpc.com"));
+        assert!(under("helius-rpc.com", "helius-rpc.com"));
+        assert!(!under("a.helius-rpc.com", "helius-rpc.com"));
+    }
+
+    #[test]
+    fn only_env_files_and_anchor_toml_under_the_project_name_its_hosts() {
+        let root = Path::new("/p");
+        for file in [
+            "/p/.env",
+            "/p/.env.local",
+            "/p/app/.env.production",
+            "/p/Anchor.toml",
+        ] {
+            assert!(is_host_source(root, Path::new(file)), "{file}");
+        }
+        for file in [
+            "/p/src/lib.rs",
+            "/p/README.md",
+            "/q/.env",
+            "/p/anchor.toml.bak",
+        ] {
+            assert!(!is_host_source(root, Path::new(file)), "{file}");
+        }
     }
 }

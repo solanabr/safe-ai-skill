@@ -292,6 +292,9 @@ fn inspect(
     // Env data flowing into a network sink: denied at every tier, before the tier rows. A key
     // loaded from an env file into the headers of an API call follows the tier instead.
     match env_to_network(command, cwd, policy, tier)? {
+        Some(Flow::Values(file)) if told::names_key(&file) => {
+            return Ok(Some(Verdict::Deny(told::key_reason(&file))))
+        }
         Some(Flow::Values(file)) => return Ok(Some(envread::to_network(&file))),
         Some(Flow::Headers { file, hosts }) => {
             return Ok(Some(header_use(&file, &hosts, tier)));

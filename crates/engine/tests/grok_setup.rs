@@ -116,6 +116,63 @@ fn grok_config_decides_over_claude_settings() {
     assert_eq!(w.status_grok()["loads_safe_ai_skill"], false);
 }
 
+/// `doctor` names the Grok version that last ran (Grok writes it to `.metadata_version`; else
+/// the file `bin/grok` links to names it) and says what a Grok before 1.0.106 does with a hook
+/// that fails: it runs the call (no `failClosed`). Grok 1.0.25, the one on this machine when
+/// this was written, is such a Grok.
+#[test]
+fn doctor_names_the_grok_version_and_says_when_hooks_fail_open() {
+    let old = "is older than 1.0.106";
+    for (written, linked, want, open) in [
+        (
+            Some("1.0.25\n"),
+            None,
+            "Grok 1.0.25 is older than 1.0.106",
+            true,
+        ),
+        (Some("1.0.106"), None, "Grok 1.0.106.", false),
+        (Some("2.0.15"), None, "Grok 2.0.15.", false),
+        (
+            None,
+            Some("grok-1.0.62-macos-aarch64"),
+            "Grok 1.0.62 is older",
+            true,
+        ),
+        (
+            None,
+            Some("agent-host-2.0.18-macos-aarch64"),
+            "Grok 2.0.18.",
+            false,
+        ),
+        (Some("garbage"), None, "version could not be read", false),
+        (None, None, "version could not be read", false),
+    ] {
+        let w = World::new("grok-version").with_grok("", enabled());
+        if let Some(text) = written {
+            std::fs::write(w.home.join(".grok/.metadata_version"), text).unwrap();
+        }
+        #[cfg(unix)]
+        if let Some(name) = linked {
+            std::fs::create_dir_all(w.home.join(".grok/bin")).unwrap();
+            std::os::unix::fs::symlink(
+                format!("../downloads/{name}"),
+                w.home.join(".grok/bin/grok"),
+            )
+            .unwrap();
+        }
+        if linked.is_some() && !cfg!(unix) {
+            continue;
+        }
+        let doctor = w.doctor();
+        assert!(doctor.contains(want), "{written:?} {linked:?}: {doctor}");
+        assert_eq!(doctor.contains(old), open, "{doctor}");
+        if open {
+            assert!(doctor.contains("may let its call run"), "{doctor}");
+            assert!(doctor.contains("grok update"), "{doctor}");
+        }
+    }
+}
+
 #[test]
 fn a_grok_session_start_says_what_grok_does_not_cover() {
     let w = World::new("grok-scope");

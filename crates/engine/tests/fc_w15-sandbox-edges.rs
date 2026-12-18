@@ -667,7 +667,8 @@ fn kit_projects_in_a_package_or_a_bare_repositorys_worktree_are_recognised() {
 #[test]
 fn a_pipe_in_the_way_never_hangs_a_hook() {
     let w = World::new("pipes");
-    let limit = Duration::from_secs(20);
+    // A hook waiting on a pipe waits until a writer comes, so only a hang reaches a minute.
+    let limit = Duration::from_secs(60);
     let quick = |pipe: &Path, run: &(dyn Fn() + Sync)| {
         let t = Instant::now();
         std::thread::scope(|s| {
@@ -2731,7 +2732,11 @@ fn a_change_that_cannot_be_checked_in_time_is_kept_out() {
     let began = std::time::Instant::now();
     put(&shared(&p), r#"{"sandbox":{"excludedCommands":["*"]}}"#);
     assert!(s.blocks("project_settings", &shared(&p)));
-    assert!(began.elapsed().as_secs() < 8, "{:?}", began.elapsed());
+    // How long the hook took while the locks were held counts under `SAFE_AI_SKILL_PERF` only,
+    // as the other wall-clock budgets do.
+    if common::perf_assertions_enabled() {
+        assert!(began.elapsed().as_secs() < 8, "{:?}", began.elapsed());
+    }
     hold(libc::LOCK_UN);
     // Nor does it come in with the next one, though no hook could note it.
     let user = w.home.join(".claude/settings.json");

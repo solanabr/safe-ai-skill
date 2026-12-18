@@ -1051,10 +1051,18 @@ fn e2e_deadline_env_has_a_floor() {
         ],
     );
     let elapsed = started.elapsed();
-    // The watchdog's ask: no allow, and the floor held.
+    // The watchdog's ask: no allow, and the floor held. The binary names the deadline that
+    // answered; how long that took counts under `SAFE_AI_SKILL_PERF` only.
     assert_eq!(label(&run).as_deref(), Some("ask"), "{}", run.stdout);
+    assert!(
+        run.stderr.contains("the 2000 ms deadline answered"),
+        "{}",
+        run.stderr
+    );
     assert!(elapsed >= Duration::from_millis(1500), "took {elapsed:?}");
-    assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
+    if common::perf_assertions_enabled() {
+        assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
+    }
 }
 
 #[cfg(unix)] // the `solana` stub is a #!/bin/sh script, which Windows cannot exec
@@ -1111,7 +1119,14 @@ fn e2e_permission_request_answers_by_the_deadline() {
             .run();
         let elapsed = started.elapsed();
         assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
-        assert!(elapsed < Duration::from_secs(6), "{mode}: took {elapsed:?}");
+        assert!(
+            run.stderr.contains("the 2000 ms deadline answered"),
+            "{mode}: {}",
+            run.stderr
+        );
+        if common::perf_assertions_enabled() {
+            assert!(elapsed < Duration::from_secs(6), "{mode}: took {elapsed:?}");
+        }
         let out = run.json();
         let decision = &out["hookSpecificOutput"]["decision"]["behavior"];
         assert_eq!(decision.as_str(), want, "{mode} headless={headless}: {out}");
@@ -1134,17 +1149,27 @@ fn e2e_nested_process_substitutions_keep_a_deny() {
     for _ in 0..20 {
         nested = format!("bash <({nested})");
     }
+    // A test-hooks build gives the engine's time limits a minute, so a busy machine can't turn
+    // the deny into their ask; the time counts under `SAFE_AI_SKILL_PERF` only. Each body's
+    // single parse is counted in `context::shell`'s unit tests.
+    let unhurried: &[(&str, &str)] = if common::TEST_HOOKS {
+        &[("SAFE_AI_SKILL_TEST_BUDGET_MS", "60000")]
+    } else {
+        &[]
+    };
     let started = Instant::now();
     let run = run_hook(
         "gate-bash-secrets",
         &format!("cat ~/.ssh/id_ed25519; {nested}"),
         bin.path(),
         project.path(),
-        &[],
+        unhurried,
     );
     let elapsed = started.elapsed();
     assert_eq!(label(&run).as_deref(), Some("deny"), "{}", run.stdout);
-    assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
+    if common::perf_assertions_enabled() {
+        assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
+    }
 }
 
 #[cfg(unix)] // the `solana` stub is a #!/bin/sh script, which Windows cannot exec

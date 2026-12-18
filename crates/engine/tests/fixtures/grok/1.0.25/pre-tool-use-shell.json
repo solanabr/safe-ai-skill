@@ -1,0 +1,26 @@
+{
+  "hookEventName": "pre_tool_use",
+  "sessionId": "01a28470-f339-7943-b327-7b9d8cd02d92",
+  "cwd": "<cwd>",
+  "workspaceRoot": "<cwd>/",
+  "timestamp": "2026-12-17T14:38:45.168852+00:00",
+  "transcriptPath": "<home>/.grok/sessions/<cwd-encoded>/01a28470-f339-7943-b327-7b9d8cd02d92/updates.jsonl",
+  "permissionMode": "bypassPermissions",
+  "toolName": "run_terminal_command",
+  "toolUseId": "call_2",
+  "toolInput": {
+    "command": "echo AKIAIOSFODNN7EXAMPLE",
+    "description": ""
+  },
+  "toolInputTruncated": false,
+  "hook_event_name": "PreToolUse",
+  "session_id": "01a28470-f339-7943-b327-7b9d8cd02d92",
+  "transcript_path": "<home>/.grok/sessions/<cwd-encoded>/01a28470-f339-7943-b327-7b9d8cd02d92/updates.jsonl",
+  "permission_mode": "bypassPermissions",
+  "tool_name": "run_terminal_command",
+  "tool_input": {
+    "command": "echo AKIAIOSFODNN7EXAMPLE",
+    "description": ""
+  },
+  "tool_use_id": "call_2"
+}

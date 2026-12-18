@@ -11,13 +11,13 @@
 //! - Output / prompt guards: [`redact`], [`promptguard`]; [`refusals`] (what the person is
 //!   told of a refusal they may not have seen).
 //! - Secrets CLI: [`env`] (`safe-ai-skill env keys|set|unset`).
-//! - Spend & swap: [`spend`], [`rugcheck`].
+//! - Spend: [`spend`].
 //! - Relaxation layer: [`grants`], [`relax`], plus [`migrate`] (1.0 and 1.1.0 development
 //!   state) and [`notice`] (the SessionStart tier line and loosenings notice).
 //! - Tiers: [`policy::tier`] (tier, sources, resolution), [`tierstate`] (`tier.json`),
 //!   [`mode`] (legacy profile alias shim), [`sandbox`] (declared sandbox state),
 //!   [`headless`] (the shared headless rule), [`lists`] (the embedded `policy/shared` lists).
-//! - Supply chain & session: [`verify`], [`registry`], [`squads`], [`session`].
+//! - Supply chain & session: [`verify`], [`registry`], [`session`].
 //! - Shared contracts (1.1.0): [`datadir`] (where state lives, and whether it is trusted),
 //!   [`statefile`] (MAC'd state), [`confirm`] (prompt-nonce confirmation), and
 //!   [`gate::Verdict`].
@@ -54,12 +54,10 @@ pub mod refusals;
 pub mod registry;
 pub mod relax;
 pub mod report;
-pub mod rugcheck;
 pub mod sandbox;
 pub mod seedphrase;
 pub mod session;
 pub mod spend;
-pub mod squads;
 pub mod statefile;
 pub mod tierstate;
 pub mod told;

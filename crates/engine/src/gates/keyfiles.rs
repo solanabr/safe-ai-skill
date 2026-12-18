@@ -1461,9 +1461,15 @@ mod tests {
     fn hostile_globs_are_bounded() {
         let pat = "*a".repeat(40) + "b";
         let text = "a".repeat(200);
-        let start = Instant::now();
         assert!(!glob(pat.as_bytes(), text.as_bytes(), true));
-        assert!(start.elapsed() < Duration::from_millis(200));
+        // Past the step cap every call returns at once, so each of the at most `pat.len()`
+        // pending `*` loops ends in at most `text.len() + 1` more steps.
+        let mut steps = 0;
+        assert!(!glob_at(pat.as_bytes(), text.as_bytes(), true, &mut steps));
+        assert!(
+            steps <= GLOB_STEPS + pat.len() * (text.len() + 1),
+            "{steps} steps"
+        );
     }
 
     #[test]

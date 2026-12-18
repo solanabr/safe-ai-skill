@@ -490,17 +490,27 @@ fn hostile_manifests_are_bounded_and_panic_free() {
             ("i/poetry.lock", &"[[package]]\n".repeat(50_000)),
         ],
     );
+    // The scan's own budgets bound the sweep; the wall-clock bound counts under
+    // `SAFE_AI_SKILL_PERF` only, as the others do.
     let started = Instant::now();
     let (_, ctx) = w.report(Tier::High);
-    assert!(
-        started.elapsed() < Duration::from_secs(60),
-        "{:?}",
-        started.elapsed()
-    );
-    assert!(!ctx.contains("BLOCK skill"), "{ctx}");
+    if common::perf_assertions_enabled() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{:?}",
+            started.elapsed()
+        );
+    }
     // Bounded and safe: the pack is either fully scanned (WARN, open at every tier) or the scan
-    // deadline cut it on a slow host (unscanned: denied, fail closed). Never anything else.
+    // deadline cut it on a slow host (unscanned: denied, fail closed, the BLOCK of a pack not
+    // fully scanned). Never anything else.
     let cut = ctx.contains("scan_budget_exceeded");
+    for block in ctx.lines().filter(|l| l.contains("BLOCK skill")) {
+        assert!(
+            cut && block.contains("not fully scanned within the time budget"),
+            "{ctx}"
+        );
+    }
     assert!(cut || ctx.contains("WARN skill `hostile`"), "{ctx}");
     let expect = if cut { denied() } else { open() };
     assert_eq!(w.reach("hostile", Tier::High), expect, "{ctx}");

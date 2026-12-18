@@ -216,29 +216,6 @@ fn ratchet(policy: &mut Policy, asked: &Policy) -> Ratcheted {
         n,
     );
 
-    let swap = &mut policy.swap;
-    keep_on("swap.rugcheck", &mut swap.rugcheck, asked.swap.rugcheck, n);
-    keep_min(
-        "swap.rugcheck_max_score",
-        &mut swap.rugcheck_max_score,
-        asked.swap.rugcheck_max_score,
-        n,
-    );
-    // A timed-out rugcheck asks where a bad score denies, so a shorter timeout turns denies
-    // into asks, and a longer one risks the hook timing out (no opinion): no safe direction.
-    keep_fixed(
-        "swap.rugcheck_timeout_ms",
-        &swap.rugcheck_timeout_ms,
-        &asked.swap.rugcheck_timeout_ms,
-        n,
-    );
-    keep_subset(
-        "swap.trusted_mints",
-        &mut swap.trusted_mints,
-        &asked.swap.trusted_mints,
-        n,
-    );
-
     keep_stricter(
         "secrets.env_read",
         &mut policy.secrets.env_read,
@@ -283,7 +260,7 @@ fn ratchet(policy: &mut Policy, asked: &Policy) -> Ratcheted {
         n,
     );
     // Catalog classes match first-wins and short-circuit the MCP gate, so even an added
-    // keyword can turn a rugcheck `deny` into an `ask`: the catalog is not overridable.
+    // keyword can turn the gate's `deny` into the class's `ask`: the catalog is not overridable.
     keep_fixed("catalog", &policy.catalog, &asked.catalog, n);
 
     let chain = &mut policy.supply_chain;

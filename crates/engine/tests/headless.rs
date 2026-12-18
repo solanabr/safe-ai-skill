@@ -655,14 +655,16 @@ fn a_crashed_gate_is_denied_when_headless_at_every_tier() {
     }
 }
 
+/// A deploy grant large enough for any deploy: one whose program the gate cannot read counts as the
+/// largest the runtime allows, about 73 SOL (issue #89).
 fn deploy_grant(dir: &DataDir) {
     let grant = Grant {
         id: "g-deploy".into(),
         scope: Scope::Deploy,
         programs: Vec::new(),
         to: Vec::new(),
-        max_tx_sol: 0.0,
-        budget_sol: 0.0,
+        max_tx_sol: 100.0,
+        budget_sol: 1_000.0,
         spent_sol: 0.0,
         expires_at: u64::MAX,
         danger: false,
@@ -685,7 +687,9 @@ fn a_confirmed_grant_still_passes_headless_below_high_only() {
         trusted: true,
     };
     deploy_grant(&dir);
-    let meta = GateMeta::new(Scope::Deploy, false);
+    let mut meta = GateMeta::new(Scope::Deploy, false);
+    // What the deploy can take from the wallet, as the Bash gate counts it.
+    meta.amount_sol = Some(0.5);
     let ask = || Decision::Ask {
         reason: "Deploy to an unidentified network — approve to proceed".into(),
     };

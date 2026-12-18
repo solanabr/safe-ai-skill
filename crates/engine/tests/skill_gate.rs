@@ -502,15 +502,22 @@ fn a_stuck_or_crashed_expansion_check_blocks_the_command() {
             .stdin(body.to_string())
             .run();
         assert_eq!(run.code, Some(0), "{}", run.stderr);
-        assert!(
-            started.elapsed() < Duration::from_secs(8),
-            "{:?}",
-            started.elapsed()
-        );
+        // How long the answer took counts under `SAFE_AI_SKILL_PERF` only: the binary names
+        // the deadline that answered.
+        if common::perf_assertions_enabled() {
+            assert!(
+                started.elapsed() < Duration::from_secs(8),
+                "{:?}",
+                started.elapsed()
+            );
+        }
         run
     };
     let slow = ("SAFE_AI_SKILL_TEST_GATE_SLEEP_MS", "30000");
-    let out = run(&["gate-prompt-expansion", "expansion"], &expansion, slow).json();
+    let deadline = "the 2000 ms deadline answered";
+    let blocked = run(&["gate-prompt-expansion", "expansion"], &expansion, slow);
+    assert!(blocked.stderr.contains(deadline), "{}", blocked.stderr);
+    let out = blocked.json();
     assert_eq!(out["decision"], "block", "{out}");
     let reason = out["reason"].as_str().unwrap_or("");
     assert!(
@@ -518,6 +525,7 @@ fn a_stuck_or_crashed_expansion_check_blocks_the_command() {
         "{reason}"
     );
     let out = run(&["gate-prompt-expansion"], &submit, slow);
+    assert!(out.stderr.contains(deadline), "{}", out.stderr);
     assert!(out.stdout.trim().is_empty(), "{}", out.stdout);
     // A debug build unwinds from a panic to the same answer; a release build aborts, and the
     // shim blocks (scripts/test-shim.sh).

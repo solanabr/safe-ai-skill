@@ -12,7 +12,9 @@ pub enum Error {
     Io(std::io::Error),
     /// A parse failure (YAML, JSON, command tokenization, etc.). Carries a human message.
     Parse(String),
-    /// A network failure (osv.dev, rugcheck, provenance lookups). Carries a human message.
+    /// A network failure. Carries a human message. Nothing builds it today: the network lookups
+    /// (osv.dev in `verify::osv`, the npm registry and GitHub in `verify::provenance`) report a
+    /// failure in their own results.
     Network(String),
     /// Any other failure that does not fit the categories above.
     Other(String),

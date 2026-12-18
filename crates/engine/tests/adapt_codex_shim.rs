@@ -704,3 +704,162 @@ fn doctor_codex_reads_project_layers_up_to_the_repository_root() {
     assert_eq!(out.code, Some(1), "{}", out.stdout);
     assert!(out.stdout.contains("FAIL"), "{}", out.stdout);
 }
+
+/// Codex loads a project's `.codex/` disabled until the user trusts the project, by its root
+/// (live check on 0.177.4: an entry for the folder the session is in, below the root, or for one
+/// above it does not count), so hooks there never run. `doctor --codex` fails them, and passes
+/// once the user's `config.toml` trusts the root.
+#[test]
+fn doctor_codex_fails_project_hooks_in_an_untrusted_project() {
+    let Some(l) = install("shim-doctor-trust") else {
+        return;
+    };
+    let env = [("SHELL", "/bin/sh")];
+    std::fs::create_dir_all(l.proj.join(".git")).unwrap();
+    std::fs::write(l.proj.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let sub = l.proj.join("src");
+    std::fs::create_dir_all(&sub).unwrap();
+    let hooks = wired(&l);
+    std::fs::create_dir_all(l.proj.join(".codex")).unwrap();
+    std::fs::write(l.proj.join(".codex/hooks.json"), &hooks).unwrap();
+    // Approved in /hooks, keyed by the path Codex reads (the dir as the session resolves it).
+    let file = std::fs::canonicalize(l.proj.join(".codex/hooks.json")).unwrap();
+    let user = l.home.join(".codex");
+    std::fs::create_dir_all(&user).unwrap();
+    let approved = approvals(&file, &hooks);
+    let trust = |path: &Path, level: &str| {
+        format!(
+            "[projects.\"{}\"]\ntrust_level = \"{level}\"\n\n",
+            path.display()
+        )
+    };
+    let cmd = format!(
+        "cd {} && safe-ai-skill doctor --codex",
+        common::sh_path(&sub)
+    );
+    for config in [
+        approved.clone(),
+        format!("{}{approved}", trust(&sub, "trusted")),
+        format!("{}{approved}", trust(l.proj.path(), "untrusted")),
+    ] {
+        std::fs::write(user.join("config.toml"), &config).unwrap();
+        let out = l.sh(&cmd, "", &env);
+        assert_eq!(out.code, Some(1), "{config}\n{}", out.stdout);
+        for gate in ["gate-bash", "gate-bash-secrets", "gate-tamper", "gate-mcp"] {
+            assert!(
+                out.stdout
+                    .contains(&format!("FAIL PreToolUse {gate}: the project ")),
+                "{gate}: {}",
+                out.stdout
+            );
+        }
+        assert!(
+            out.stdout.contains("is not trusted in Codex"),
+            "{}",
+            out.stdout
+        );
+    }
+    std::fs::write(
+        user.join("config.toml"),
+        format!("{}{approved}", trust(l.proj.path(), "trusted")),
+    )
+    .unwrap();
+    let out = l.sh(&cmd, "", &env);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert!(!out.stdout.contains("FAIL"), "{}", out.stdout);
+    assert!(!out.stdout.contains("not trusted"), "{}", out.stdout);
+}
+
+/// The template without its `event` groups, as an older copy of it is.
+fn without_event(hooks: &str, event: &str) -> String {
+    let mut v: Value = serde_json::from_str(hooks).unwrap();
+    v["hooks"].as_object_mut().unwrap().remove(event);
+    serde_json::to_string_pretty(&v).unwrap()
+}
+
+/// Through the shim, the prompt guard answers Codex's UserPromptSubmit in the one form Codex
+/// honours there: a prompt that pastes a seed phrase gets `{"decision":"block","reason":…}`
+/// (a PreToolUse-shaped answer would be ignored, and the prompt sent), a plain one nothing. The
+/// session end prints nothing.
+#[test]
+fn the_prompt_guard_and_session_end_answer_codex_through_the_shim() {
+    let Some(l) = install("shim-prompt") else {
+        return;
+    };
+    let words = "session twin stem shop glass chat dune switch upset such noble wave";
+    let prompt = |text: &str| l.payload("UserPromptSubmit", json!({ "prompt": text }));
+    let out = l.sh(
+        "safe-ai-skill adapt codex prompt-guard",
+        &prompt(&format!("my words are {words}")),
+        &[],
+    );
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout.lines().count(), 1, "{}", out.stdout);
+    let v = out.json();
+    let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["decision", "reason"], "{}", out.stdout);
+    assert_eq!(v["decision"], "block");
+    assert!(!out.stdout.contains("twin stem"), "{}", out.stdout);
+
+    let out = l.sh(
+        "safe-ai-skill adapt codex prompt-guard",
+        &prompt("list the files"),
+        &[],
+    );
+    assert_eq!(
+        (out.code, out.stdout.as_str()),
+        (Some(0), ""),
+        "{}",
+        out.stderr
+    );
+
+    let end = l.payload("SessionEnd", json!({ "reason": "other" }));
+    let out = l.sh("safe-ai-skill adapt codex session-end", &end, &[]);
+    assert_eq!(
+        (out.code, out.stdout.as_str()),
+        (Some(0), ""),
+        "{}",
+        out.stderr
+    );
+}
+
+/// `doctor --codex` runs the prompt guard as Codex would and passes it; a hooks file without
+/// the group gets a warning and the group to add, as for the redaction and the session report.
+#[test]
+fn doctor_codex_checks_the_prompt_guard_and_warns_without_it() {
+    let Some(l) = install("shim-doctor-prompt") else {
+        return;
+    };
+    let env = [("SHELL", "/bin/sh")];
+    put_user_hooks(&l, &wired(&l));
+    let out = l.sh("safe-ai-skill doctor --codex", "", &env);
+    assert_eq!(out.code, Some(0), "{}", out.stdout);
+    assert!(
+        out.stdout.contains(
+            "ok   UserPromptSubmit prompt-guard: a prompt that pastes a seed phrase is blocked"
+        ),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        !out.stdout.contains("prompt guard is off"),
+        "{}",
+        out.stdout
+    );
+
+    put_user_hooks(&l, &without_event(&wired(&l), "UserPromptSubmit"));
+    let out = l.sh("safe-ai-skill doctor --codex", "", &env);
+    assert_eq!(out.code, Some(0), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("WARN the prompt guard is off"),
+        "{}",
+        out.stdout
+    );
+    let shim = common::sh_path(&l.bin.join("safe-ai-skill"));
+    assert!(
+        out.stdout
+            .contains(&format!("\"command\": \"{shim} adapt codex prompt-guard\"")),
+        "the group to add, with this setup's shim: {}",
+        out.stdout
+    );
+}

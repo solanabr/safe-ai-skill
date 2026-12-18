@@ -1,0 +1,13 @@
+Hook payloads Grok Build 1.0.25 (`grok 1.0.25 (f7e67d6988e2) [stable]`) sent to a hook that logged
+its stdin, in `grok -p … --always-approve` turns against a custom model on a fake OpenAI Responses
+endpoint on 127.0.0.1 (`[model.fake] api_backend = "responses"`, dummy key, throwaway HOME and
+GROK_HOME, no xAI account). The hooks were in $GROK_HOME/hooks/probe.json. Only the paths are
+replaced: `<cwd>` is the session's project dir, `<home>` its HOME, `<cwd-encoded>` the project
+dir as Grok's session folder name spells it.
+
+- pre-tool-use-shell.json, post-tool-use-shell.json: the shell call `echo AKIAIOSFODNN7EXAMPLE`.
+  With safe-ai-skill's `redact` hook on PostToolUse, the model read
+  `exit: 0\n***REDACTED:api_key***\n`.
+- user-prompt-submit.json: the prompt of the turn. With `prompt-guard` on UserPromptSubmit, a
+  prompt holding a seed phrase never reached the model.
+- session-start.json: source `new` (the 1.0.25 guide names `startup`, `resume`).

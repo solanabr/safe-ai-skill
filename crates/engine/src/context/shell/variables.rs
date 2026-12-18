@@ -3,6 +3,7 @@
 //! balance epoch; do solana $c; done`) and scripts (`C='npm test'; eval "$C"`).
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use crate::context::{Argv, GROUPS};
 
@@ -17,6 +18,11 @@ const MAX_VALUES: usize = 64;
 
 /// Longest text a script's variables are put into.
 const MAX_SCRIPT: usize = 64 * 1024;
+
+/// Most words the line's lists are given, each value of each counted (`L+=(…)` gives `L` its words
+/// again): past it they are not read, and the parse counts as nested too deep, which the Bash gate
+/// asks about ([`Parsed::too_deep`]).
+const MAX_LIST_WORDS: usize = 64 * 1024;
 
 /// A variable of the line and what it is given.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,12 +85,16 @@ pub(super) fn assigned(out: &mut Parsed, word: &Word, subs: &[(String, Output)],
     };
     let list = value.strip_prefix('(').and_then(|v| v.strip_suffix(')'));
     if let Some(list) = list.filter(|_| !word.quoted) {
-        let before = match added {
-            true => spelled_lists(out, name).map(|lists| lists.concat()),
-            false => Some(Vec::new()),
-        };
-        let added = literal_words(list).map(|words| with_lists(out, &words));
-        let all = before.zip(added).map(|(a, b)| [a, b].concat());
+        let mut all = None;
+        if out.list_words <= MAX_LIST_WORDS {
+            let before = match added {
+                true => spelled_lists(out, name).map(|lists| merged(&lists)),
+                false => Some(Vec::new()),
+            };
+            let added = literal_words(list).map(|words| with_lists(out, &words));
+            all = before.zip(added).map(|(a, b)| [a, b].concat());
+        }
+        let all = all.filter(|words| lists_read(out, words.len()));
         out.variables.push(Variable {
             // One that the line does not spell out is left as it is.
             elements: all.filter(|words| !words.iter().any(|w| list_name(&w.text).is_some())),
@@ -146,13 +156,55 @@ fn spelled_lists<'p>(parsed: &'p Parsed, name: &str) -> Option<Vec<&'p [Word]>> 
     (!found.is_empty()).then_some(found)
 }
 
-/// `words` with the elements of the line's lists in place (`for c in "${LIST[@]}"`).
-fn with_lists(parsed: &Parsed, words: &[Word]) -> Vec<Word> {
-    let with_elements = |word: &Word| {
-        let lists = list_name(&word.text).and_then(|name| spelled_lists(parsed, name));
-        lists.map_or_else(|| vec![word.clone()], |lists| lists.concat())
+/// The words that the lists a name may hold at a point of the line hold together ([`spelled_lists`],
+/// the latest first): the latest as it is, then each word of an earlier one that it does not hold.
+/// A list grown under conditions (`if …; then L+=(x); fi`, again and again) holds the words of the
+/// earlier ones already, so this stays as long as the words the line spells, where joining every list
+/// with all of its words doubled them with each such append.
+fn merged(lists: &[&[Word]]) -> Vec<Word> {
+    let Some((latest, earlier)) = lists.split_first() else {
+        return Vec::new();
     };
-    words.iter().flat_map(with_elements).collect()
+    let mut words = latest.to_vec();
+    if earlier.is_empty() {
+        return words;
+    }
+    let mut held: HashSet<&Word> = latest.iter().collect();
+    for word in earlier.iter().flat_map(|list| list.iter()) {
+        if held.insert(word) {
+            words.push(word.clone());
+        }
+    }
+    words
+}
+
+/// Count `more` words given to the line's lists; `false` once they come to more than
+/// [`MAX_LIST_WORDS`], which marks the parse too deep to read.
+fn lists_read(out: &mut Parsed, more: usize) -> bool {
+    out.list_words = out.list_words.saturating_add(more);
+    let read = out.list_words <= MAX_LIST_WORDS;
+    if !read {
+        out.unparseable = true;
+        out.too_deep = true;
+    }
+    read
+}
+
+/// `words` with the elements of the line's lists in place (`for c in "${LIST[@]}"`, [`merged`]); a
+/// list stays as written once the lists are not read ([`MAX_LIST_WORDS`]).
+fn with_lists(out: &mut Parsed, words: &[Word]) -> Vec<Word> {
+    let mut found = Vec::with_capacity(words.len());
+    for word in words {
+        let elements = list_name(&word.text)
+            .filter(|_| out.list_words <= MAX_LIST_WORDS)
+            .and_then(|name| spelled_lists(out, name))
+            .map(|lists| merged(&lists));
+        match elements {
+            Some(elements) if lists_read(out, elements.len()) => found.extend(elements),
+            _ => found.push(word.clone()),
+        }
+    }
+    found
 }
 
 /// At the end of a nested script: whether it ran, and whether its variables are the line's, is open.
@@ -741,5 +793,93 @@ impl LinePaths {
             (Some(values), one) if values.len() > 1 || one.is_none() => Some(values.clone()),
             (_, one) => one.map(|(_, value)| vec![value.clone()]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::parse;
+    use super::MAX_LIST_WORDS;
+
+    /// The box of the kit's `install.sh`: a list given lines under conditions, then printed in a
+    /// loop.
+    fn box_script(appends: usize) -> String {
+        let mut script = String::from("BOX_LINES=(\n  \"first line\"\n  \"second line\"\n)\n");
+        for i in 0..appends {
+            script.push_str(&format!(
+                "if [ \"$X{i}\" = 1 ]; then\n  BOX_LINES+=(\"line {i}\")\nfi\n"
+            ));
+        }
+        script.push_str(
+            "for line in \"${BOX_LINES[@]}\"; do\n  printf '| %s |\\n' \"$line\"\ndone\n",
+        );
+        script
+    }
+
+    #[test]
+    fn a_list_grown_under_conditions_holds_each_word_once() {
+        for appends in [12, 64] {
+            let parsed = parse(&box_script(appends));
+            let lines = parsed.variables.iter().filter(|v| v.name == "line");
+            assert_eq!(lines.count(), appends + 2, "{appends} appends");
+            let variables = parsed.variables.len();
+            assert!(
+                variables <= 2 * appends + 8,
+                "{appends} appends: {variables} variables"
+            );
+            let words = parsed.list_words;
+            assert!(
+                words <= appends * appends,
+                "{appends} appends: {words} list words"
+            );
+            assert!(!parsed.too_deep, "{appends} appends");
+        }
+    }
+
+    #[test]
+    fn the_words_lists_are_given_are_bounded() {
+        // Each append gives the list its words again: past the bound the parse is too deep to read.
+        let appends: String = (0..3000).map(|i| format!("A+=(w{i})\n")).collect();
+        let parsed = parse(&format!(
+            "A=()\n{appends}for x in \"${{A[@]}}\"; do echo \"$x\"; done"
+        ));
+        assert!(parsed.too_deep && parsed.unparseable);
+        assert!(
+            parsed.list_words <= 2 * MAX_LIST_WORDS,
+            "{}",
+            parsed.list_words
+        );
+        // Below it a long list is read in full.
+        let appends: String = (0..300).map(|i| format!("A+=(w{i})\n")).collect();
+        let parsed = parse(&format!(
+            "A=()\n{appends}for x in \"${{A[@]}}\"; do echo \"$x\"; done"
+        ));
+        assert!(!parsed.too_deep);
+        assert_eq!(
+            parsed.variables.iter().filter(|v| v.name == "x").count(),
+            300
+        );
+    }
+
+    #[test]
+    fn a_command_a_list_holds_is_read_from_each_value_it_may_have() {
+        // The program and its arguments come from appends under conditions.
+        let parsed =
+            parse("A=()\nif a; then A+=(pkill); fi\nif b; then A+=(-f claude); fi\n\"${A[@]}\"");
+        let commands: Vec<String> = parsed
+            .commands
+            .iter()
+            .map(|c| {
+                c.words
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        assert!(
+            commands.iter().any(|c| c == "pkill -f claude"),
+            "{commands:?}"
+        );
     }
 }

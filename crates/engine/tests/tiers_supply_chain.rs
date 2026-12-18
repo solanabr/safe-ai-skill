@@ -940,9 +940,24 @@ fn a_fifo_gitmodules_cannot_stall_the_sweep_or_lose_the_block() {
     let fifo = w.skills().join(".gitmodules");
     let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    // A sweep that opened the FIFO would wait for a writer. One comes after a minute, which only
+    // a hang reaches, so the test fails instead of hanging.
+    let hang = std::time::Duration::from_secs(60);
     let started = std::time::Instant::now();
-    let (sys, ctx) = w.report(Tier::Relaxed);
-    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    let (sys, ctx) = std::thread::scope(|s| {
+        let report = s.spawn(|| w.report(Tier::Relaxed));
+        while !report.is_finished() {
+            if started.elapsed() > hang {
+                let _ = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&fifo);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        report.join().unwrap()
+    });
+    assert!(started.elapsed() < hang, "the sweep waited on the FIFO");
     assert!(pack.join("SKILL.md").exists(), "never moved");
     for text in [&sys, &ctx] {
         assert!(

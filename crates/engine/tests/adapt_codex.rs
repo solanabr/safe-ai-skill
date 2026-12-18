@@ -218,6 +218,9 @@ fn usage_errors_exit_3_with_no_output() {
         &["adapt", "codex", "gate-nope"],
         &["adapt", "codex", "gate-bash", "extra"],
         &["adapt", "codex", "session-start", "extra"],
+        &["adapt", "codex", "prompt-guard", "extra"],
+        &["adapt", "codex", "session-end", "extra"],
+        &["adapt", "codex", "gate-prompt-expansion"],
         &["adapt", "codex", "redact", "--block"],
         &["adapt", "codex", "redact", "--block-with-redaction", "x"],
     ] {
@@ -229,8 +232,8 @@ fn usage_errors_exit_3_with_no_output() {
 
 /// The shipped template runs every entry through the shim by its path, where install.sh puts
 /// it (`~/.local/bin/safe-ai-skill adapt codex …`), never by name: each offered gate on
-/// PreToolUse, `session-start` on SessionStart, and the redaction on PostToolUse (on by
-/// default) for Bash and MCP results.
+/// PreToolUse, `session-start` on SessionStart, `session-end` on SessionEnd, and the redaction
+/// on PostToolUse (on by default) for Bash and MCP results.
 #[test]
 fn codex_hooks_template_names_offered_entries() {
     let path = concat!(
@@ -270,11 +273,19 @@ fn codex_hooks_template_names_offered_entries() {
                     assert_eq!(group["matcher"], "^(Bash|mcp__.*)$");
                 } else {
                     // Only blocking events take it: on SessionStart a failure would stop the
-                    // session.
+                    // session, on UserPromptSubmit it would block every prompt (Claude Code's
+                    // prompt guard lets a prompt through when it fails, too), and SessionEnd
+                    // blocks nothing.
                     assert!(hook.get("onFailure").is_none(), "{event} {entry}");
+                    assert!(fallback.is_none(), "{event} {entry}");
                 }
                 let timeout = hook["timeout"].as_u64().expect("timeout");
-                assert!(timeout > 8, "{entry}: the engine bounds itself at 8 s");
+                if event == "SessionEnd" {
+                    // Codex 0.177 clamps a SessionEnd timeout to 3 s (and says so at start).
+                    assert_eq!(timeout, 3, "{entry}");
+                } else {
+                    assert!(timeout > 8, "{entry}: the engine bounds itself at 8 s");
+                }
                 seen.push((event.clone(), entry.to_string()));
             }
         }
@@ -284,17 +295,239 @@ fn codex_hooks_template_names_offered_entries() {
             "PreToolUse" => assert!(safe_ai_skill::adapt::CODEX_GATES.contains(&entry.as_str())),
             "SessionStart" => assert_eq!(entry, "session-start"),
             "PostToolUse" => assert_eq!(entry, "redact --block-with-redaction"),
+            "UserPromptSubmit" => assert_eq!(entry, "prompt-guard"),
+            "SessionEnd" => assert_eq!(entry, "session-end"),
             other => panic!("unexpected event {other}"),
         }
     }
     for gate in safe_ai_skill::adapt::CODEX_GATES {
         assert!(seen.iter().any(|(_, g)| g == gate), "{gate} not wired");
     }
-    assert!(seen.iter().any(|(e, _)| e == "SessionStart"));
+    for event in ["SessionStart", "UserPromptSubmit", "SessionEnd"] {
+        assert!(seen.iter().any(|(e, _)| e == event), "{event} not wired");
+    }
     assert!(
         seen.iter().any(|(e, _)| e == "PostToolUse"),
         "redaction is on"
     );
+}
+
+/// A payload Codex 0.177.4 sent (`tests/fixtures/codex/0.177.4`, captured from `codex exec`),
+/// with `<cwd>` set to `cwd` and `fields` set on top.
+fn captured(name: &str, cwd: &std::path::Path, fields: Value) -> Value {
+    let path = format!(
+        "{}/tests/fixtures/codex/0.177.4/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let mut v: Value = serde_json::from_str(&text).unwrap();
+    v["cwd"] = json!(cwd);
+    v["transcript_path"] = Value::Null;
+    for (k, f) in fields.as_object().unwrap() {
+        v[k] = f.clone();
+    }
+    v
+}
+
+const SEED_WORDS: &str = "session twin stem shop glass chat dune switch upset such noble wave";
+
+/// UserPromptSubmit under Codex: a prompt that pastes a seed phrase or a private key is blocked
+/// in the one form Codex honours there, `{"decision":"block","reason":…}` (a live run on 0.177.4
+/// showed the model is then never called, and that a PreToolUse-shaped answer is ignored). The
+/// reason never repeats the secret. Any other prompt gets no answer.
+#[test]
+fn codex_prompt_guard_blocks_a_prompt_that_pastes_a_secret() {
+    let w = World::new("adapt-prompt-guard");
+    let guard = ["adapt", "codex", "prompt-guard"];
+    let prompt = |text: &str| {
+        captured(
+            "user-prompt-submit.json",
+            w.proj.path(),
+            json!({"prompt": text}),
+        )
+        .to_string()
+    };
+    // An `id.json` byte array: a seed and the public key it derives.
+    let seed: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+    let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
+    let bytes: Vec<String> = seed
+        .iter()
+        .chain(public.as_bytes())
+        .map(u8::to_string)
+        .collect();
+    let keypair = format!("load this wallet: [{}]", bytes.join(","));
+    for secret in [format!("my words are {SEED_WORDS}, fix it"), keypair] {
+        let run = w.run(&guard, prompt(&secret));
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        let v = run.json();
+        let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["decision", "reason"], "{}", run.stdout);
+        assert_eq!(v["decision"], "block");
+        let reason = v["reason"].as_str().unwrap();
+        assert!(reason.starts_with("Prompt blocked"), "{reason}");
+        assert!(
+            !reason.contains("twin stem") && !reason.contains(&bytes[..4].join(",")),
+            "{reason}"
+        );
+    }
+    for text in [
+        "call the echo tool",
+        "write a parser that checks a BIP-39 seed phrase",
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+         abandon about is the published test phrase",
+        "safe-ai-skill confirm 12345678",
+    ] {
+        let run = w.run(&guard, prompt(text));
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert!(run.stdout.is_empty(), "{text}: {}", run.stdout);
+    }
+}
+
+/// SessionEnd under Codex writes the session's report, so the next session in the project
+/// starts with its one-line recap, as under Claude Code. It prints nothing.
+#[test]
+fn codex_session_end_writes_the_report_the_next_start_recaps() {
+    let w = World::new("adapt-session-end");
+    let first = "01a28458-0000-7000-8000-00000000000a";
+    let start = |sid: &str| {
+        let body = captured(
+            "session-start.json",
+            w.proj.path(),
+            json!({"session_id": sid}),
+        );
+        w.run(&["adapt", "codex", "session-start"], body.to_string())
+    };
+    let run = start(first);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let mut deploy: Value =
+        serde_json::from_str(&w.payload("Bash", json!({ "command": MAINNET_DEPLOY }))).unwrap();
+    deploy["session_id"] = json!(first);
+    let run = w.run(&["adapt", "codex", "gate-bash"], deploy.to_string());
+    assert_eq!(codex_label(&run), "deny", "{}", run.stdout);
+
+    let end = captured(
+        "session-end.json",
+        w.proj.path(),
+        json!({"session_id": first}),
+    );
+    let run = w.run(&["adapt", "codex", "session-end"], end.to_string());
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(run.stdout.is_empty(), "{}", run.stdout);
+    let report = w.data.path().join("reports").join(format!("{first}.json"));
+    let text = std::fs::read_to_string(&report).unwrap_or_else(|e| panic!("{report:?}: {e}"));
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["session_id"], first, "{text}");
+    assert_eq!(v["end_reason"], "other", "{text}");
+
+    let run = start("01a28458-0000-7000-8000-00000000000b");
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let said = run.json()["systemMessage"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(said.contains("last session in this project"), "{said}");
+}
+
+/// With Codex's `non_prefixed_mcp_tool_names` on, the model sees an MCP tool in a namespace
+/// named after its server alone, but Codex 0.177.4 still hands the hooks the prefixed name
+/// (fixtures captured with and without it), so the template's `^mcp__.*` matcher and `gate-mcp`
+/// see the call as before.
+#[test]
+fn codex_hooks_get_prefixed_mcp_names_under_non_prefixed_tool_names() {
+    let w = World::new("adapt-mcp-names");
+    let plain = captured("pre-tool-use-mcp.json", w.proj.path(), json!({}));
+    let flagged = captured(
+        "pre-tool-use-mcp-non-prefixed-names.json",
+        w.proj.path(),
+        json!({}),
+    );
+    assert_eq!(plain["tool_name"], "mcp__probe__echo");
+    assert_eq!(flagged["tool_name"], plain["tool_name"]);
+    assert_eq!(flagged["tool_input"], plain["tool_input"]);
+    let run = w.run(&["adapt", "codex", "gate-mcp"], flagged.to_string());
+    assert_eq!(codex_label(&run), "", "{}", run.stdout);
+    let transfer = captured(
+        "pre-tool-use-mcp-non-prefixed-names.json",
+        w.proj.path(),
+        json!({"tool_name": "mcp__helius__heliusWrite.sendSol",
+               "tool_input": {"destination": DEST, "lamports": 1_000_000_000u64}}),
+    );
+    let run = w.run(&["adapt", "codex", "gate-mcp"], transfer.to_string());
+    assert_eq!(codex_label(&run), "deny", "{}", run.stdout);
+}
+
+/// Under Codex the prompt guard neither shows nor takes a confirmation code: a code a terminal
+/// request waits for, typed as a Codex prompt, confirms nothing, and the request still waits
+/// for the user's Claude Code session.
+#[cfg(all(unix, feature = "test-hooks"))]
+#[test]
+fn codex_prompt_guard_shows_and_takes_no_code() {
+    let w = World::new("adapt-prompt-code");
+    let session = ("SAFE_AI_SKILL_TEST_PROCESS_TABLE_SELF", "1");
+    let made = Invocation::new(&[
+        "allow", "--scope", "transfer", "--for", "30m", "--max-tx", "1", "--budget", "5",
+    ])
+    .plugin_data(w.data.path())
+    .home(w.home.path())
+    .cwd(w.proj.path())
+    .run();
+    assert_eq!(made.json()["status"], "pending", "{}", made.stdout);
+    let hook = |sub: &[&str], payload: Value| {
+        Invocation::new(sub)
+            .plugin_data(w.data.path())
+            .home(w.home.path())
+            .cwd(w.proj.path())
+            .env(session.0, session.1)
+            .stdin(payload.to_string())
+            .run()
+    };
+    let prompt = |text: &str| {
+        captured(
+            "user-prompt-submit.json",
+            w.proj.path(),
+            json!({"prompt": text, "session_id": "codes"}),
+        )
+    };
+    let run = hook(&["adapt", "codex", "prompt-guard"], prompt("hello"));
+    assert!(run.stdout.is_empty(), "{}", run.stdout);
+    // Claude Code's own hook shows the code; typed under Codex it confirms nothing.
+    let notice = json!({"hook_event_name": "PostToolUse", "tool_name": "Bash", "session_id": "codes",
+                        "cwd": w.proj.path(), "tool_input": {"command": "true"},
+                        "tool_response": {"stdout": "", "stderr": ""}});
+    let shown = hook(&["pending-notice"], notice).stdout;
+    let code = shown
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|run| run.len() == 8)
+        .unwrap_or_else(|| panic!("{shown}"))
+        .to_string();
+    let confirm = format!("safe-ai-skill confirm {code}");
+    let run = hook(&["adapt", "codex", "prompt-guard"], prompt(&confirm));
+    assert!(run.stdout.is_empty(), "{}", run.stdout);
+    let mut claude = prompt(&confirm);
+    claude["hook_event_name"] = json!("UserPromptSubmit");
+    let run = hook(&["prompt-guard"], claude);
+    assert!(run.stdout.contains("you confirmed"), "{}", run.stdout);
+}
+
+/// At tier Off the Codex prompt guard has no opinion, a secret included.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn codex_prompt_guard_is_quiet_at_off() {
+    let w = World::new("adapt-prompt-off");
+    let body = captured(
+        "user-prompt-submit.json",
+        w.proj.path(),
+        json!({"prompt": format!("words: {SEED_WORDS}")}),
+    );
+    let run = Invocation::new(&["adapt", "codex", "prompt-guard"])
+        .plugin_data(w.data.path())
+        .home(w.home.path())
+        .cwd(w.proj.path())
+        .tier(common::Tier::Off)
+        .stdin(body.to_string())
+        .run();
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(run.stdout.is_empty(), "{}", run.stdout);
 }
 
 /// Under Codex a result holding a secret reaches the model as its output with the secrets

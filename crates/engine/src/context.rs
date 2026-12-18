@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use crate::datadir::{self, DataDir};
 
 pub use anchor_toml::{
-    anchor_commands, anchor_localnet, anchor_toml_file_network, network_from_anchor_toml,
-    toolchain_solana_version,
+    anchor_commands, anchor_localnet, anchor_toml_file_network, anchor_workspace,
+    network_from_anchor_toml, toolchain_solana_version,
 };
 pub(crate) use forward::mainnet_forward;
 pub(crate) use unfollowed::{expanded_names, sets_out_of_sight, sets_unfollowed};
@@ -400,6 +400,29 @@ pub fn cli_network() -> Network {
     }
 }
 
+/// The keypair the Solana CLI signs with by default for one command (`argv`): the `keypair_path` of
+/// the config file `-C/--config` names (a relative path resolves against `base`), else of the
+/// default one ([`CLI_CONFIG`] in `$HOME`, or in the account's home where that is unset or empty).
+/// `None` when that file cannot be read, does not parse as one mapping, or names no keypair path
+/// spelled out.
+pub fn cli_keypair(argv: &Argv, base: Option<&Path>) -> Option<PathBuf> {
+    let file = match argv.config_file() {
+        Some(file) => named_file(file, base)?,
+        None if argv.config_flag_without_value() => return None,
+        None => {
+            let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+            home.map(PathBuf::from)
+                .or_else(datadir::passwd_home)?
+                .join(CLI_CONFIG)
+        }
+    };
+    let text = read_small_file(&file)?;
+    let serde_yaml::Value::Mapping(map) = serde_yaml::from_str(&text).ok()? else {
+        return None;
+    };
+    named_file(map.get("keypair_path")?.as_str()?, None)
+}
+
 /// The cluster the CLI takes from its config file at `path`, as [`config_text_network`] reads it.
 /// Where the CLI cannot open or load the file (there is none, it is a folder, it is not readable,
 /// not UTF-8), or its URL is empty, the CLI takes its default, mainnet. A file that is no regular
@@ -665,6 +688,13 @@ const VALUE_FLAGS: &[&str] = &[
     // `anchor deploy` / `anchor program deploy`.
     "--program-name",
     "--program-keypair",
+    // What a deploy writes and how often it tries: `solana program deploy|write-buffer`, `anchor
+    // upgrade`, `anchor idl init -f`.
+    "--max-len",
+    "--buffer",
+    "--max-sign-attempts",
+    "--max-retries",
+    "--filepath",
     // `anchor idl …`: the compute-unit price, in micro-lamports.
     "--priority-fee",
 ];

@@ -455,7 +455,16 @@ fn fence_open(t: &str) -> Option<(u8, usize, &str)> {
     Some((ch, count, info.trim()))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Lines [`fence_close`] looked at on this thread: tests count the closer search's work
+    /// instead of timing it.
+    static CLOSE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn fence_close(t: &str, ch: u8, count: usize) -> bool {
+    #[cfg(test)]
+    CLOSE_CHECKS.with(|n| n.set(n.get() + 1));
     t.len() >= count && t.bytes().all(|b| b == ch)
 }
 
@@ -1650,6 +1659,18 @@ mod tests {
         assert_eq!(open.role(1), Role::Prose);
         assert_eq!(open.role(2), Role::Prose);
         assert!(open.units().is_empty());
+    }
+
+    #[test]
+    fn many_unclosed_fence_openers_cost_linear_work() {
+        // Once a run of four finds no closer, no later run of four looks again: each line is
+        // checked once, not once per opener above it.
+        let text = "````x\n".repeat(200_000);
+        let checks = CLOSE_CHECKS.with(std::cell::Cell::get);
+        let doc = Document::new(&text, FileClass::Markdown);
+        let checks = CLOSE_CHECKS.with(std::cell::Cell::get) - checks;
+        assert!(doc.units().is_empty());
+        assert!(checks <= 200_000, "{checks} lines checked for a closer");
     }
 
     #[test]

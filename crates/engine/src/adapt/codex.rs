@@ -10,6 +10,11 @@
 //! 0.173.0 and 0.175.0);
 //! `SessionStart` takes `systemMessage` and `hookSpecificOutput.additionalContext`
 //! (`events/session_start.rs`). Every output object rejects unknown fields (`schema.rs`).
+//! Checked live on 0.177.4 (`codex exec` against a fake model endpoint): `UserPromptSubmit` and
+//! `SessionEnd` fire with Claude Code's payload shape (`prompt`; `reason`), a
+//! `UserPromptSubmit` `{"decision":"block","reason":…}` keeps the prompt from the model, a
+//! PreToolUse-shaped answer there is ignored, a crash lets the prompt through unless the hook
+//! sets `"onFailure": "block"`, and a `SessionEnd` timeout is clamped to 3 s.
 
 use std::path::Path;
 
@@ -29,6 +34,12 @@ pub enum Route {
     SessionStart,
     /// `redact --block-with-redaction`: PostToolUse redaction as a block.
     RedactBlock,
+    /// `prompt-guard`: UserPromptSubmit, a prompt carrying a private key or a seed phrase is
+    /// blocked (`{"decision":"block","reason":…}`, which Codex honours: the model is never
+    /// called). Nothing else: confirmation codes need a Claude Code session.
+    PromptGuard,
+    /// `session-end`: SessionEnd, the session report (Codex clamps its timeout to 3 s).
+    SessionEnd,
 }
 
 /// The entry `adapt codex <name> [flags…]` names, if it is one.
@@ -37,6 +48,8 @@ pub fn route(name: &str, flags: &[String]) -> Option<Route> {
     match (name, flags.as_slice()) {
         ("session-start", []) => Some(Route::SessionStart),
         ("redact", [BLOCK_WITH_REDACTION]) => Some(Route::RedactBlock),
+        ("prompt-guard", []) => Some(Route::PromptGuard),
+        ("session-end", []) => Some(Route::SessionEnd),
         (gate, []) => super::CODEX_GATES
             .iter()
             .find(|g| **g == gate)
@@ -48,7 +61,8 @@ pub fn route(name: &str, flags: &[String]) -> Option<Route> {
 /// The usage line for `adapt codex`.
 pub fn usage() -> String {
     format!(
-        "safe-ai-skill: usage: safe-ai-skill adapt codex <{}|session-start|redact {BLOCK_WITH_REDACTION}>",
+        "safe-ai-skill: usage: safe-ai-skill adapt codex <{}|session-start|prompt-guard|\
+         session-end|redact {BLOCK_WITH_REDACTION}>",
         super::CODEX_GATES.join("|")
     )
 }
@@ -1100,6 +1114,10 @@ mod tests {
         assert_eq!(route("gate-read", &[]), None);
         assert_eq!(route("gate-bash", &["x".to_string()]), None);
         assert_eq!(route("session-start", &["x".to_string()]), None);
+        assert_eq!(route("prompt-guard", &[]), Some(Route::PromptGuard));
+        assert_eq!(route("session-end", &[]), Some(Route::SessionEnd));
+        assert_eq!(route("prompt-guard", &["x".to_string()]), None);
+        assert_eq!(route("gate-prompt-expansion", &[]), None);
     }
 
     #[test]

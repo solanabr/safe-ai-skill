@@ -1,30 +1,54 @@
-//! Session keypairs: ephemeral, spend-capped signing keys.
+//! Session keypairs: spend-capped signing keys.
 //!
 //! A session key is a freshly generated Ed25519 keypair written in the Solana CLI keypair
 //! format (a JSON array of 64 bytes: 32-byte secret seed followed by the 32-byte public key)
 //! with `0600` permissions under `${plugin_data}/session/<id>.json` (the CLI reads it there,
-//! so it stays plain). Its metadata, which records a hard SOL cap, and the active-session
-//! pointer live in the authenticated `${plugin_data}/sessions.json` ([`crate::statefile`]).
+//! so it stays plain). Its metadata, which records a SOL cap, and the active-session pointer
+//! live in the authenticated `${plugin_data}/sessions.json` ([`crate::statefile`]).
 //!
-//! ## "autopilot" by construction
+//! ## The cap
 //!
-//! The session key is funded once with at most `cap_sol`. Because the key can never hold
-//! more than its cap, a compromised or runaway agent can lose at most that amount — so
-//! per-transaction approval prompts become unnecessary *by construction* rather than by a
-//! trust setting. Funding the key is itself a `solana transfer`, which passes through the
-//! Phase-1 transfer gate; the cap is enforced at funding time, not on every downstream tx.
+//! The gates hold the SOL sent to every recorded session key, and the SOL sent from it, each
+//! within its cap. A `solana transfer` or `solana pay` funds the key when its recipient is the key
+//! (its public key, or a link to its keypair file), and spends from it when the key signs as its
+//! source (`--from`, else `--keypair`, else the CLI config's `keypair_path`); an MCP SOL transfer
+//! funds it when its destination is the key's public key, and spends from it when another of its
+//! values is. A transfer that would take what was funded, or what was spent, past the cap is
+//! refused, and so is one of ALL or of an amount the gate cannot read, whose cap cannot be checked
+//! ([`Keys::check`]). What a transfer moves is counted in the record, never read from chain, once
+//! its call is let through: an allow, no opinion or an ask, whose answer the hook cannot see
+//! ([`count`]). The count is what was let through, not what landed.
+//!
+//! Other moves from the key (a token transfer, a swap, a deploy, a stake) keep their usual
+//! verdicts and count nothing. The cap relaxes nothing: no ask is lifted for a session key. Off
+//! and the Solana switch off check and count nothing.
 
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 
 use crate::datadir::DataDir;
 use crate::error::{Error, Result};
+use crate::io::Decision;
 use crate::statefile::{self, Loaded};
 
 /// State file holding session metadata and the active-session pointer.
 pub const SESSIONS_FILE: &str = "sessions.json";
+
+/// The folder of the session keypairs, in the data dir.
+pub const SESSION_DIR: &str = "session";
+
+/// Lock file for the record's read-check-write ([`count`], [`init`]).
+const SESSIONS_LOCK: &str = "sessions.lock";
+
+/// Lamports in one SOL.
+const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
+
+/// What every refusal for the cap says of what it counts.
+const RULE: &str =
+    "The cap counts SOL sent to and from the key; other moves keep their usual verdicts.";
 
 /// The body of [`SESSIONS_FILE`].
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -35,29 +59,312 @@ pub struct Sessions {
     pub sessions: Vec<SessionMeta>,
 }
 
-/// Persisted session metadata (written alongside the keypair, and embedded as `meta`).
+/// Persisted session metadata (one entry of [`Sessions`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
     /// Session id (also the keypair filename stem).
     pub id: String,
     /// Base58 public key.
     pub pubkey: String,
-    /// Hard SOL cap this session may ever hold.
+    /// The SOL cap: the most the gates let through to this key, and the most from it.
     pub cap_sol: f64,
     /// Creation time (epoch seconds).
     pub created_at: u64,
-    /// Whether this session is an autopilot key (cap makes per-tx prompts unnecessary).
+    /// Written `true` by [`init`]; only [`status`] shows it, and it relaxes nothing.
     pub autopilot: bool,
+    /// Lamports the gates let through to this key ([`count`]).
+    #[serde(default)]
+    pub funded_lamports: u64,
+    /// Lamports the gates let through from this key ([`count`]).
+    #[serde(default)]
+    pub spent_lamports: u64,
+}
+
+/// Which way SOL moves for a session key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+    /// To the key: funding.
+    In,
+    /// From the key: a spend.
+    Out,
+}
+
+/// SOL one call sends to or from a session key ([`crate::gate::GateMeta::session`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Move {
+    /// The session's id.
+    pub id: String,
+    /// Which way.
+    pub flow: Flow,
+    /// What it moves, in lamports.
+    pub lamports: u64,
+}
+
+/// What a keypair file is to the sessions ([`Keys::file`]).
+#[derive(Debug, Clone, Copy)]
+pub enum KeyFile<'a> {
+    /// A recorded session's key.
+    Session(&'a SessionMeta),
+    /// A file in the session folder that no readable record holds: its cap cannot be checked.
+    Unrecorded,
+    /// Any other file.
+    Other,
+}
+
+/// The sessions as the gates read them ([`Keys::load`]).
+#[derive(Debug, Clone, Default)]
+pub struct Keys {
+    /// The recorded sessions; `None` when the record fails authentication, or is gone though it
+    /// was stored.
+    sessions: Option<Vec<SessionMeta>>,
+    /// The data dir, as given and as found on disk.
+    data: Vec<PathBuf>,
+    /// The session folder, as found on disk.
+    folder: Option<PathBuf>,
+}
+
+impl Keys {
+    /// Read the record in `plugin_data`; nothing is created.
+    pub fn load(plugin_data: &Path) -> Keys {
+        let dir = DataDir {
+            path: plugin_data.to_path_buf(),
+            trusted: false,
+        };
+        let sessions = match statefile::load::<Sessions>(&dir, SESSIONS_FILE) {
+            Loaded::Valid(record) => Some(record.sessions),
+            Loaded::Missing if !statefile::was_stored(&dir, SESSIONS_FILE) => Some(Vec::new()),
+            Loaded::Missing | Loaded::Tampered => None,
+        };
+        let mut data = vec![plugin_data.to_path_buf()];
+        data.extend(std::fs::canonicalize(plugin_data).ok());
+        Keys {
+            sessions,
+            data,
+            folder: std::fs::canonicalize(plugin_data.join(SESSION_DIR)).ok(),
+        }
+    }
+
+    /// Whether there is nothing to check: no session recorded, no keypair folder.
+    pub fn is_empty(&self) -> bool {
+        self.sessions.as_ref().is_some_and(Vec::is_empty) && self.folder.is_none()
+    }
+
+    /// The recorded session whose public key is `pubkey`.
+    pub fn by_pubkey(&self, pubkey: &str) -> Option<&SessionMeta> {
+        self.sessions.as_ref()?.iter().find(|s| s.pubkey == pubkey)
+    }
+
+    /// What the keypair file at `path` is, its links followed.
+    pub fn file(&self, path: &Path) -> KeyFile<'_> {
+        let (Some(folder), Ok(real)) = (&self.folder, std::fs::canonicalize(path)) else {
+            return KeyFile::Other;
+        };
+        if real.parent() != Some(folder.as_path()) {
+            return KeyFile::Other;
+        }
+        let name = real.file_name();
+        let recorded = self.sessions.as_ref().and_then(|sessions| {
+            sessions
+                .iter()
+                .find(|s| name == Some(OsStr::new(&format!("{}.json", s.id))))
+        });
+        recorded.map_or(KeyFile::Unrecorded, KeyFile::Session)
+    }
+
+    /// Whether `path`, as spelled (`.` and `..` folded, links not followed), lies in the data dir. A
+    /// command that names such a path is the tamper tripwire's to refuse (`gate-bash-secrets`).
+    pub fn in_data_dir(&self, path: &Path) -> bool {
+        let folded = fold(path);
+        self.data.iter().any(|dir| folded.starts_with(dir))
+    }
+
+    /// Whether `moves`, added up per session and way, fit the caps with what is counted so far.
+    /// `Err` is the reason for a deny: one would take its key past the cap, or names a session no
+    /// readable record holds.
+    pub fn check(&self, moves: &[Move]) -> std::result::Result<(), String> {
+        let sessions = self.sessions.as_deref().ok_or_else(unreadable)?;
+        let mut totals: Vec<(&str, Flow, u64)> = Vec::new();
+        for m in moves {
+            match totals
+                .iter_mut()
+                .find(|(id, flow, _)| *id == m.id && *flow == m.flow)
+            {
+                Some((_, _, sum)) => *sum = sum.saturating_add(m.lamports),
+                None => totals.push((m.id.as_str(), m.flow, m.lamports)),
+            }
+        }
+        for (id, flow, sum) in totals {
+            let s = sessions
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or_else(unreadable)?;
+            let counted = match flow {
+                Flow::In => s.funded_lamports,
+                Flow::Out => s.spent_lamports,
+            };
+            let fits = counted
+                .checked_add(sum)
+                .is_some_and(|total| total <= to_lamports(s.cap_sol));
+            if !fits {
+                return Err(past_cap(s, flow, sum, counted));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `sol` in lamports, rounded to the nearest; one that is not finite or not above zero is 0, and
+/// one past `u64::MAX` lamports is `u64::MAX`.
+pub fn to_lamports(sol: f64) -> u64 {
+    if !sol.is_finite() || sol <= 0.0 {
+        return 0;
+    }
+    // A float-to-integer `as` saturates.
+    (sol * 1e9).round() as u64
+}
+
+/// `lamports` in SOL, as short as exact (`0.25`, `1`, `0.000000001`).
+fn sol(lamports: u64) -> String {
+    let units = lamports / LAMPORTS_PER_SOL;
+    let rest = lamports % LAMPORTS_PER_SOL;
+    if rest == 0 {
+        return units.to_string();
+    }
+    let digits = format!("{rest:09}");
+    format!("{units}.{}", digits.trim_end_matches('0'))
+}
+
+/// `path` with `.` and `..` folded, links not followed.
+fn fold(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Which way, for a reason.
+fn way(flow: Flow) -> &'static str {
+    match flow {
+        Flow::In => "to",
+        Flow::Out => "from",
+    }
+}
+
+/// The reason for a deny: `lamports` sent `flow` session `s` would take it past its cap, with
+/// `counted` counted that way so far.
+fn past_cap(s: &SessionMeta, flow: Flow, lamports: u64, counted: u64) -> String {
+    let (would, so_far) = match flow {
+        Flow::In => ("fund it", "funded"),
+        Flow::Out => ("spend", "spent"),
+    };
+    format!(
+        "Sending {} SOL {} session key {} ({}) would {would} past its cap of {} SOL: {} SOL {so_far} \
+         so far, as the gates counted it. {RULE}",
+        sol(lamports),
+        way(flow),
+        s.id,
+        s.pubkey,
+        sol(to_lamports(s.cap_sol)),
+        sol(counted),
+    )
+}
+
+/// The reason for a deny: a transfer of `what` (ALL, or an amount the gate cannot read) sent `flow`
+/// session `s`, whose cap cannot be checked against it.
+pub fn unchecked(s: &SessionMeta, flow: Flow, what: &str) -> String {
+    format!(
+        "A transfer of {what} {} session key {} ({}): its cap of {} SOL cannot be checked \
+         without an amount in SOL, so name one. {RULE}",
+        way(flow),
+        s.id,
+        s.pubkey,
+        sol(to_lamports(s.cap_sol)),
+    )
+}
+
+/// The reason for a deny: `file`, a key in the session folder, has no readable record.
+pub fn unrecorded(file: &Path) -> String {
+    let name = file.file_name().map_or_else(
+        || file.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    format!(
+        "A transfer with session key file {name}, which no readable session record holds \
+         (sessions.json is missing or failed authentication): its cap cannot be checked."
+    )
+}
+
+/// The reason for a deny when the record cannot vouch for any cap.
+fn unreadable() -> String {
+    "The session record (sessions.json) is missing or failed authentication, so no session cap \
+     can be checked."
+        .to_string()
+}
+
+/// Count `moves` against their sessions' caps, once the call's final `decision` lets it through:
+/// an allow, no opinion or an ask, whose answer the hook cannot see, so the record holds what was
+/// let through, not what landed. A deny counts nothing. The record is read, checked and saved under
+/// one lock: a move that no longer fits (a parallel call counted first), or a record that cannot be
+/// read, locked or saved, turns the call into a deny.
+pub fn count(dir: &DataDir, decision: Decision, moves: &[Move]) -> Decision {
+    if moves.is_empty() || matches!(decision, Decision::Deny { .. }) {
+        return decision;
+    }
+    match commit(dir, moves) {
+        Ok(()) => decision,
+        Err(reason) => Decision::Deny { reason },
+    }
+}
+
+/// [`count`]'s read-check-write.
+fn commit(dir: &DataDir, moves: &[Move]) -> std::result::Result<(), String> {
+    let _lock = statefile::FileLock::acquire(&dir.path, SESSIONS_LOCK).map_err(|e| {
+        format!(
+            "The session record could not be locked ({e}), so the session cap cannot be counted."
+        )
+    })?;
+    let mut record = match statefile::load::<Sessions>(dir, SESSIONS_FILE) {
+        Loaded::Valid(record) => record,
+        Loaded::Missing | Loaded::Tampered => return Err(unreadable()),
+    };
+    let keys = Keys {
+        sessions: Some(record.sessions.clone()),
+        ..Keys::default()
+    };
+    keys.check(moves)?;
+    for m in moves {
+        let s = record
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == m.id)
+            .ok_or_else(unreadable)?;
+        let counter = match m.flow {
+            Flow::In => &mut s.funded_lamports,
+            Flow::Out => &mut s.spent_lamports,
+        };
+        *counter = counter.saturating_add(m.lamports);
+    }
+    statefile::store(dir, SESSIONS_FILE, &record).map_err(|e| {
+        format!(
+            "The session record could not be saved ({e}), so the session cap cannot be counted."
+        )
+    })
 }
 
 /// Initialize an ephemeral session keypair capped at `cap_sol`.
 ///
 /// Generates an Ed25519 keypair, writes it `0600` in Solana CLI keypair format to
 /// `${plugin_data}/session/<id>.json`, records [`SessionMeta`] in [`SESSIONS_FILE`] as the
-/// active session, and returns a
-/// human-readable summary including the funding instruction. The funding transfer
-/// (`solana transfer <pubkey> <cap_sol>`) is run by the caller and itself passes through the
-/// transfer gate.
+/// active session, and returns a human-readable summary including the funding instruction. The
+/// funding transfer (`solana transfer <pubkey> <cap_sol>`) is run by the caller and is held to the
+/// cap by the gates (see the module docs).
 ///
 /// A non-finite or negative `cap_sol` is rejected.
 pub fn init(cap_sol: f64, dir: &DataDir) -> Result<String> {
@@ -70,9 +377,14 @@ pub fn init(cap_sol: f64, dir: &DataDir) -> Result<String> {
     let signing = generate_keypair()?;
     let pubkey = bs58::encode(signing.verifying_key().to_bytes()).into_string();
     let created_at = now_secs();
-    let id = format!("sess-{created_at:x}");
+    // Two sessions made in one second get different ids, so neither key file replaces the other.
+    let tag = os_random_32()?;
+    let id = format!(
+        "sess-{created_at:x}-{:02x}{:02x}{:02x}{:02x}",
+        tag[0], tag[1], tag[2], tag[3]
+    );
 
-    let session_dir = dir.path.join("session");
+    let session_dir = dir.path.join(SESSION_DIR);
     std::fs::create_dir_all(&session_dir)?;
 
     // Solana CLI keypair: a 64-int JSON array of [secret_32 || public_32].
@@ -86,7 +398,11 @@ pub fn init(cap_sol: f64, dir: &DataDir) -> Result<String> {
         cap_sol,
         created_at,
         autopilot: true,
+        funded_lamports: 0,
+        spent_lamports: 0,
     };
+    // The counts of the other sessions are kept: no count is read and stored around another's.
+    let _lock = statefile::FileLock::acquire(&dir.path, SESSIONS_LOCK)?;
     // A tampered file is replaced: its metadata could not be believed anyway.
     let mut sessions = match statefile::load::<Sessions>(dir, SESSIONS_FILE) {
         Loaded::Valid(s) => s,
@@ -102,11 +418,11 @@ pub fn init(cap_sol: f64, dir: &DataDir) -> Result<String> {
     ))
 }
 
-/// Human-readable status of the active session (id, pubkey, cap).
+/// Human-readable status of the active session: its id, public key and cap, and what the gates
+/// counted to and from it.
 ///
 /// Reads the authenticated [`SESSIONS_FILE`]. Returns a fixed string when no session is
-/// active, and says so when the file fails authentication. Balance lookups are intentionally
-/// not performed here (no network in this build).
+/// active, and says so when the file fails authentication. Nothing is read from chain.
 pub fn status(dir: &DataDir) -> Result<String> {
     let sessions = match statefile::load::<Sessions>(dir, SESSIONS_FILE) {
         Loaded::Valid(s) => s,
@@ -121,8 +437,14 @@ pub fn status(dir: &DataDir) -> Result<String> {
         .and_then(|id| sessions.sessions.iter().find(|m| m.id == id));
     match meta {
         Some(meta) => Ok(format!(
-            "session {} active: pubkey {} cap {} SOL (autopilot={})",
-            meta.id, meta.pubkey, meta.cap_sol, meta.autopilot
+            "session {} active: pubkey {} cap {} SOL (autopilot={}); the gates counted {} SOL \
+             funded and {} SOL spent",
+            meta.id,
+            meta.pubkey,
+            meta.cap_sol,
+            meta.autopilot,
+            sol(meta.funded_lamports),
+            sol(meta.spent_lamports),
         )),
         None => Ok("no active session".to_string()),
     }
@@ -157,9 +479,19 @@ fn keypair_json(bytes: &[u8; 64]) -> String {
     format!("[{}]", nums.join(","))
 }
 
-/// Write `contents` to `path` with `0600` permissions (owner read/write only).
+/// Write `contents` to a new file at `path`, owner read/write only (`0600`) from its creation. An
+/// existing file is never overwritten.
 fn write_secure(path: &Path, contents: &str) -> Result<()> {
-    std::fs::write(path, contents)?;
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents.as_bytes())?;
     set_owner_only(path)?;
     Ok(())
 }
@@ -318,6 +650,147 @@ mod tests {
         let dir = tmp_dir("negcap");
         assert!(init(-1.0, &dir).is_err());
         assert!(init(f64::NAN, &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir.path);
+    }
+
+    /// The only session recorded in `dir`.
+    fn only(dir: &DataDir) -> SessionMeta {
+        match statefile::load::<Sessions>(dir, SESSIONS_FILE) {
+            Loaded::Valid(mut record) => record.sessions.remove(0),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn moved(id: &str, flow: Flow, lamports: u64) -> Move {
+        Move {
+            id: id.to_string(),
+            flow,
+            lamports,
+        }
+    }
+
+    #[test]
+    fn amounts_are_lamports_and_print_as_short_as_exact() {
+        assert_eq!(to_lamports(0.3), 300_000_000);
+        assert_eq!(to_lamports(0.7) + to_lamports(0.3), LAMPORTS_PER_SOL);
+        assert_eq!(to_lamports(1e-9), 1);
+        assert_eq!(to_lamports(-1.0), 0);
+        assert_eq!(to_lamports(f64::NAN), 0);
+        assert_eq!(to_lamports(1e30), u64::MAX);
+        assert_eq!(sol(250_000_000), "0.25");
+        assert_eq!(sol(LAMPORTS_PER_SOL), "1");
+        assert_eq!(sol(1), "0.000000001");
+        assert_eq!(sol(0), "0");
+    }
+
+    #[test]
+    fn moves_add_up_per_session_and_way_against_the_cap() {
+        let dir = tmp_dir("check");
+        init(1.0, &dir).unwrap();
+        let s = only(&dir);
+        let keys = Keys::load(&dir.path);
+        let half = LAMPORTS_PER_SOL / 2;
+        assert_eq!(
+            keys.by_pubkey(&s.pubkey).map(|k| k.id.as_str()),
+            Some(s.id.as_str())
+        );
+        // Each way has the cap to itself.
+        let both = [moved(&s.id, Flow::In, half), moved(&s.id, Flow::Out, half)];
+        assert!(keys.check(&both).is_ok());
+        let twice = [
+            moved(&s.id, Flow::In, half),
+            moved(&s.id, Flow::In, half + 1),
+        ];
+        let why = keys.check(&twice).unwrap_err();
+        assert!(
+            why.contains("1.000000001 SOL to session key") && why.contains(RULE),
+            "{why}"
+        );
+        assert!(keys.check(&[moved("sess-other", Flow::In, 1)]).is_err());
+        let _ = std::fs::remove_dir_all(&dir.path);
+    }
+
+    #[test]
+    fn count_records_what_was_let_through_and_a_deny_records_nothing() {
+        let dir = tmp_dir("count");
+        init(1.0, &dir).unwrap();
+        let s = only(&dir);
+        let ask = Decision::Ask {
+            reason: "r".to_string(),
+        };
+        let deny = Decision::Deny {
+            reason: "r".to_string(),
+        };
+        let fund = [moved(&s.id, Flow::In, 600_000_000)];
+        assert_eq!(count(&dir, ask.clone(), &fund), ask);
+        assert_eq!(count(&dir, deny.clone(), &fund), deny);
+        assert_eq!(only(&dir).funded_lamports, 600_000_000);
+        // A move that no longer fits when it is counted (a parallel call counted first) is denied.
+        assert!(matches!(
+            count(&dir, Decision::Allow, &fund),
+            Decision::Deny { .. }
+        ));
+        assert_eq!(only(&dir).funded_lamports, 600_000_000);
+        assert_eq!(count(&dir, Decision::Defer, &[]), Decision::Defer);
+        let _ = std::fs::remove_dir_all(&dir.path);
+    }
+
+    #[test]
+    fn a_new_session_keeps_the_counts_of_the_others() {
+        let dir = tmp_dir("keep");
+        init(1.0, &dir).unwrap();
+        let first = only(&dir);
+        count(
+            &dir,
+            Decision::Allow,
+            &[moved(&first.id, Flow::Out, 400_000_000)],
+        );
+        init(5.0, &dir).unwrap();
+        let record = match statefile::load::<Sessions>(&dir, SESSIONS_FILE) {
+            Loaded::Valid(record) => record,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(record.sessions.len(), 2);
+        assert_eq!(record.sessions[0].spent_lamports, 400_000_000);
+        assert!(status(&dir)
+            .unwrap()
+            .contains("0 SOL funded and 0 SOL spent"));
+        // Made in one second, the two have their own ids and key files.
+        let [a, b] = [&record.sessions[0], &record.sessions[1]];
+        assert_ne!(a.id, b.id);
+        for s in [a, b] {
+            let file = dir.path.join(SESSION_DIR).join(format!("{}.json", s.id));
+            let bytes: Vec<u8> =
+                serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+            assert_eq!(bs58::encode(&bytes[32..64]).into_string(), s.pubkey);
+        }
+        let _ = std::fs::remove_dir_all(&dir.path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_files_are_told_apart_by_their_folder_and_record() {
+        let dir = tmp_dir("files");
+        init(1.0, &dir).unwrap();
+        let s = only(&dir);
+        let folder = dir.path.join(SESSION_DIR);
+        let link = dir.path.join("elsewhere.json");
+        std::os::unix::fs::symlink(folder.join(format!("{}.json", s.id)), &link).unwrap();
+        std::fs::write(folder.join("sess-stray.json"), "[]").unwrap();
+        let keys = Keys::load(&dir.path);
+        assert!(matches!(keys.file(&link), KeyFile::Session(k) if k.id == s.id));
+        assert!(matches!(
+            keys.file(&folder.join("sess-stray.json")),
+            KeyFile::Unrecorded
+        ));
+        assert!(matches!(keys.file(Path::new("/etc/hosts")), KeyFile::Other));
+        assert!(keys.in_data_dir(&folder.join("..").join(SESSION_DIR).join("x.json")));
+        assert!(!keys.in_data_dir(&link.join("..").join("..").join("x.json")));
+        // A record that fails authentication holds no session.
+        std::fs::write(dir.path.join(SESSIONS_FILE), "{}").unwrap();
+        let keys = Keys::load(&dir.path);
+        assert!(matches!(keys.file(&link), KeyFile::Unrecorded));
+        assert!(keys.check(&[moved(&s.id, Flow::In, 1)]).is_err());
         let _ = std::fs::remove_dir_all(&dir.path);
     }
 }

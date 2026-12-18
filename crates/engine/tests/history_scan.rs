@@ -746,14 +746,26 @@ fn a_shared_subtree_dag_costs_linear_work() {
         if let Some(c) = setup {
             git(&dir, &["update-ref", "refs/heads/main", c]);
         }
-        let t0 = Instant::now();
-        let h = history::scan(&dir);
-        let took = t0.elapsed();
-        assert!(
-            took < history::HISTORY_TIME + Duration::from_secs(5),
-            "{what}: took {took:?}"
-        );
+        // A walk that visited the tree once per path would run into the object cap: with the
+        // time cap lifted, finishing with nothing left unscanned shows the work stayed linear.
+        let unhurried = safe_ai_skill::verify::gitobj::Limits {
+            deadline: None,
+            ..history::check_limits()
+        };
+        let h = history::scan_with(&dir, unhurried);
+        assert!(h.unscanned.is_empty(), "{what}: {:?}", h.unscanned);
         assert!(h.stats.commits >= 2, "{what}: {:?}", h.stats);
+        // Under the real caps, the time counts under `SAFE_AI_SKILL_PERF` only.
+        if common::perf_assertions_enabled() {
+            let t0 = Instant::now();
+            let h = history::scan(&dir);
+            let took = t0.elapsed();
+            assert!(
+                took < history::HISTORY_TIME + Duration::from_secs(5),
+                "{what}: took {took:?}"
+            );
+            assert!(h.stats.commits >= 2, "{what}: {:?}", h.stats);
+        }
     }
 }
 

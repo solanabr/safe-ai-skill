@@ -27,10 +27,135 @@ pub const HOOK_EVENT_ENV: &str = "GROK_HOOK_EVENT";
 /// Set once this process has read a Grok payload.
 static SEEN: AtomicBool = AtomicBool::new(false);
 
+/// Set once this process has read a payload of Grok's Agents Window ([`is_agents_window`]).
+static AGENTS_WINDOW: AtomicBool = AtomicBool::new(false);
+
 /// Whether this hook process answers Grok: it read a Grok payload, or Grok started it
 /// ([`HOOK_EVENT_ENV`]).
 pub fn running_under() -> bool {
     SEEN.load(Ordering::Relaxed) || std::env::var_os(HOOK_EVENT_ENV).is_some_and(|v| !v.is_empty())
+}
+
+/// Whether this hook process answers Grok's Agents Window. Its hooks docs say a `preToolUse`
+/// hook's `ask` "is accepted by the schema but not enforced", so there an ask is turned into a
+/// deny, as under Codex ([`crate::adapt::render`]).
+pub fn agents_window() -> bool {
+    AGENTS_WINDOW.load(Ordering::Relaxed)
+}
+
+/// Whether `value` is a payload of Grok's Agents Window, whose hooks get Cursor's shape:
+/// snake_case keys with the surface's own markers (`cursor_version`, or `conversation_id` with
+/// `generation_id`), which Claude Code, Codex and Grok's terminal UI never send.
+pub fn is_agents_window(value: &Value) -> bool {
+    value.as_object().is_some_and(is_agents_window_map)
+}
+
+fn is_agents_window_map(m: &Map<String, Value>) -> bool {
+    !m.contains_key("hookEventName")
+        && !m.contains_key("toolName")
+        && (m.contains_key("cursor_version")
+            || (m.contains_key("conversation_id") && m.contains_key("generation_id")))
+}
+
+/// The Agents Window's event names, with Claude Code's (its hooks docs; the third-party table
+/// gives `beforeSubmitPrompt` for `UserPromptSubmit`).
+const AGENTS_WINDOW_EVENTS: &[(&str, &str)] = &[
+    ("preToolUse", "PreToolUse"),
+    ("beforeShellExecution", "PreToolUse"),
+    ("beforeMCPExecution", "PreToolUse"),
+    ("beforeReadFile", "PreToolUse"),
+    ("postToolUse", "PostToolUse"),
+    ("afterShellExecution", "PostToolUse"),
+    ("afterMCPExecution", "PostToolUse"),
+    ("afterFileEdit", "PostToolUse"),
+    ("postToolUseFailure", "PostToolUseFailure"),
+    ("beforeSubmitPrompt", "UserPromptSubmit"),
+    ("sessionStart", "SessionStart"),
+    ("sessionEnd", "SessionEnd"),
+    ("subagentStart", "SubagentStart"),
+    ("subagentStop", "SubagentStop"),
+    ("preCompact", "PreCompact"),
+    ("stop", "Stop"),
+];
+
+/// An Agents Window payload ([`is_agents_window`]) in Claude Code's shape: the camelCase event
+/// name as Claude Code's (`preToolUse` → `PreToolUse`), `Shell` as `Bash` with its `command` and
+/// `working_directory` (the folder relative paths resolve in), `MCP:<tool>` as
+/// `mcp__<server>__<tool>`, `tool_output` as `tool_response`, `error_message` as `error`, the
+/// conversation as the session and the first workspace root as `cwd` where the payload gives no
+/// other.
+fn translate_agents_window(mut map: Map<String, Value>) -> Translated {
+    if let Some(name) = map.get("hook_event_name").and_then(Value::as_str) {
+        let claude = match AGENTS_WINDOW_EVENTS.iter().find(|(own, _)| *own == name) {
+            Some((_, claude)) => (*claude).to_string(),
+            None => {
+                let mut chars = name.chars();
+                chars.next().map_or_else(String::new, |c| {
+                    c.to_uppercase().chain(chars).collect::<String>()
+                })
+            }
+        };
+        map.insert("hook_event_name".into(), Value::String(claude));
+    }
+    if !map.get("session_id").is_some_and(Value::is_string) {
+        if let Some(id) = map.get("conversation_id").cloned() {
+            map.insert("session_id".into(), id);
+        }
+    }
+    if !map.get("cwd").is_some_and(Value::is_string) {
+        let root = map
+            .get("workspace_roots")
+            .and_then(Value::as_array)
+            .and_then(|roots| roots.first())
+            .cloned();
+        if let Some(root) = root {
+            map.insert("cwd".into(), root);
+        }
+    }
+    for (own, claude) in [("tool_output", "tool_response"), ("error_message", "error")] {
+        if let Some(v) = map.remove(own) {
+            map.entry(claude).or_insert(v);
+        }
+    }
+    let tool = map
+        .remove("tool_name")
+        .and_then(|t| t.as_str().map(|name| agents_window_tool(name, &map)));
+    let mut ambiguous = None;
+    if let Some(tool) = &tool {
+        map.insert("tool_name".into(), Value::String(tool.clone()));
+    }
+    let input = match (map.remove("tool_input"), tool.as_deref()) {
+        (Some(Value::Object(args)), Some(tool)) => {
+            let (args, unclear) = claude_input(tool, args);
+            ambiguous = unclear;
+            Some(Value::Object(args))
+        }
+        (other, _) => other,
+    };
+    if let Some(input) = input {
+        map.insert("tool_input".into(), input);
+    }
+    Translated {
+        value: Value::Object(map),
+        grok: true,
+        ambiguous,
+    }
+}
+
+/// Claude Code's name for an Agents Window tool: `Shell` is `Bash`; `MCP:<tool>` is
+/// `mcp__<server>__<tool>`, the server from `mcp_server_name` when the payload names it, else
+/// `mcp`; the others keep their names (`Read`, `Write`, which also carries Claude Code's edits,
+/// `Grep`, `Delete`, `Task`).
+fn agents_window_tool(name: &str, map: &Map<String, Value>) -> String {
+    if let Some(tool) = name.strip_prefix("MCP:") {
+        let server = map
+            .get("mcp_server_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("mcp");
+        return format!("mcp__{server}__{tool}");
+    }
+    claude_tool(name)
 }
 
 /// A hook payload after [`translate`].
@@ -64,8 +189,17 @@ const TOP_LEVEL: &[(&str, &str)] = &[
     ("toolInputTruncated", "tool_input_truncated"),
 ];
 
-/// `value` in Claude Code's shape when it is a Grok payload ([`is_payload`]), else unchanged.
+/// `value` in Claude Code's shape when it is a Grok payload ([`is_payload`]) or one of Grok's
+/// Agents Window ([`is_agents_window`]), else unchanged.
 pub fn translate(value: Value) -> Translated {
+    let value = match value {
+        Value::Object(map) if is_agents_window_map(&map) => {
+            SEEN.store(true, Ordering::Relaxed);
+            AGENTS_WINDOW.store(true, Ordering::Relaxed);
+            return translate_agents_window(map);
+        }
+        value => value,
+    };
     if !is_payload(&value) {
         return Translated {
             value,
@@ -97,6 +231,19 @@ pub fn translate(value: Value) -> Translated {
         if let Some(root) = map.get("workspaceRoot").cloned() {
             map.insert("cwd".into(), root);
         }
+    }
+    // The events of a subagent's own session carry `subagentType` (Grok's hooks guide), where
+    // Claude Code's carry `agent_type` and `agent_id`; the child's session id stands for the
+    // agent's.
+    if let Some(kind) = map.remove("subagentType").filter(|k| !k.is_null()) {
+        if !map.contains_key("agent_id") {
+            let id = map
+                .get("session_id")
+                .cloned()
+                .unwrap_or_else(|| kind.clone());
+            map.insert("agent_id".into(), id);
+        }
+        map.insert("agent_type".into(), kind);
     }
     if event == "SessionStart" {
         let source = map
@@ -255,6 +402,35 @@ pub struct Setup {
     pub grok_enabled: bool,
     /// A line of `config.toml`'s `[plugins]` table names safe-ai-skill under `disabled`.
     pub grok_disabled: bool,
+    /// The Grok version that last ran here ([`installed_version`]), when it can be read.
+    pub version: Option<String>,
+}
+
+/// The first Grok on the public line whose hooks can fail closed (`failClosed`, and Claude Code's
+/// `"onFailure": "block"`); the unified 2.0 line builds on it (2.0.15 is public 1.0.106).
+const FAIL_CLOSED_SINCE: (u32, u32, u32) = (1, 0, 106);
+
+/// The Grok version in the Grok folder `dir`, without running Grok: `.metadata_version` (Grok
+/// writes its version there), else the version in the name of the file `bin/grok` links to
+/// (`grok-1.0.25-macos-aarch64`, `agent-host-2.0.15-…`).
+pub fn installed_version(dir: &Path) -> Option<String> {
+    let written = read_small(&dir.join(".metadata_version"))
+        .map(|text| text.trim().to_string())
+        .filter(|v| parse_version(v).is_some());
+    written.or_else(|| {
+        let target = std::fs::read_link(dir.join("bin/grok")).ok()?;
+        let name = target.file_name()?.to_string_lossy().into_owned();
+        name.split('-')
+            .find(|part| parse_version(part).is_some())
+            .map(str::to_string)
+    })
+}
+
+/// `1.0.25` as `(1, 0, 25)`: three dot-separated numbers.
+fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = text.split('.').map(|p| p.parse::<u32>().ok());
+    let version = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(version)
 }
 
 impl Setup {
@@ -297,12 +473,21 @@ impl Setup {
                 _ => {}
             }
         }
+        let version = installed_version(&dir);
         Some(Setup {
             home: dir,
             claude_enabled,
             grok_enabled,
             grok_disabled,
+            version,
         })
+    }
+
+    /// Whether this Grok runs a failing hook's call (it has no `failClosed`): a version before
+    /// 1.0.106. `None` when the version is not known.
+    pub fn fails_open(&self) -> Option<bool> {
+        let version = parse_version(self.version.as_deref()?)?;
+        Some(version < FAIL_CLOSED_SINCE)
     }
 
     /// Whether Grok loads safe-ai-skill's hooks, as far as these files tell.
@@ -331,6 +516,20 @@ impl Setup {
                 .to_string(),
         };
         out.push_str(&how);
+        match (self.version.as_deref(), self.fails_open()) {
+            (Some(v), Some(true)) => out.push_str(&format!(
+                "  Grok {v} is older than 1.0.106: a hook that cannot start, times out or crashes \
+                 may let its call run (`failClosed`, which safe-ai-skill's \
+                 `\"onFailure\": \"block\"` maps to, is in 1.0.106 and later, not in 1.0.62 or \
+                 1.0.25), and the session report may not show at session start (1.0.25's guide \
+                 says a SessionStart hook's output is ignored). Update Grok (`grok update`).\n"
+            )),
+            (Some(v), _) => out.push_str(&format!("  Grok {v}.\n")),
+            (None, _) => out.push_str(
+                "  Grok's version could not be read (`.metadata_version` or what `bin/grok` \
+                 links to); 1.0.106 or later is needed for a failing hook to block its call.\n",
+            ),
+        }
         out.push_str("  Not covered under Grok:\n");
         for item in NOT_COVERED {
             out.push_str(&format!("  - {item}\n"));
@@ -394,6 +593,15 @@ pub fn tool_output(updated: Value, tool: &str) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn versions_are_three_numbers() {
+        assert_eq!(parse_version("1.0.25"), Some((1, 0, 25)));
+        assert_eq!(parse_version("2.0.15"), Some((2, 0, 15)));
+        for bad in ["", "1.0", "1.0.25.1", "1.0.x", "v1.0.25", "macos"] {
+            assert_eq!(parse_version(bad), None, "{bad}");
+        }
+    }
 
     fn grok(value: Value) -> Translated {
         translate(value)
@@ -539,6 +747,140 @@ mod tests {
         }
         let rooted = grok(json!({"hookEventName": "session_start", "workspaceRoot": "/w"}));
         assert_eq!(rooted.value["cwd"], "/w");
+    }
+
+    /// A subagent's own session (Grok's `subagentType`) reads as Claude Code's subagent
+    /// (`agent_type`, `agent_id`); the main session's events carry neither.
+    #[test]
+    fn a_subagent_session_reads_as_claude_codes_subagent() {
+        let child = grok(json!({"hookEventName": "session_end", "sessionId": "c1",
+                                "subagentType": "explore", "reason": "shutdown"}));
+        assert_eq!(child.value["agent_type"], "explore");
+        assert_eq!(child.value["agent_id"], "c1");
+        assert!(child.value.get("subagentType").is_none());
+        let own = grok(json!({"hookEventName": "pre_tool_use", "sessionId": "c1",
+                              "subagentType": "explore", "agent_id": "a9"}));
+        assert_eq!(own.value["agent_id"], "a9");
+        for main in [
+            json!({"hookEventName": "session_end", "sessionId": "m1"}),
+            json!({"hookEventName": "session_end", "sessionId": "m1", "subagentType": null}),
+        ] {
+            let t = grok(main);
+            assert!(t.value.get("agent_id").is_none(), "{}", t.value);
+            assert!(t.value.get("agent_type").is_none(), "{}", t.value);
+        }
+    }
+
+    /// Payloads in the shapes Grok's Agents Window hooks docs give (Cursor's: snake_case keys,
+    /// `conversation_id`, `generation_id`, `cursor_version`, `workspace_roots`), read without the
+    /// process-wide mark [`translate`] sets.
+    fn agents_window(value: Value) -> Translated {
+        let Value::Object(map) = value else {
+            panic!("an object");
+        };
+        assert!(is_agents_window_map(&map));
+        translate_agents_window(map)
+    }
+
+    fn common(event: &str) -> Value {
+        json!({
+            "conversation_id": "conv-1", "generation_id": "gen-1", "model": "grok-4.5",
+            "model_id": "grok-4.5", "model_params": {}, "hook_event_name": event,
+            "cursor_version": "2.0.21", "workspace_roots": ["/w/proj"],
+            "user_email": "user@example.com", "transcript_path": null,
+        })
+    }
+
+    fn with(mut base: Value, fields: Value) -> Value {
+        for (k, v) in fields.as_object().unwrap() {
+            base[k] = v.clone();
+        }
+        base
+    }
+
+    #[test]
+    fn agents_window_payloads_read_as_claude_codes() {
+        let shell = agents_window(with(
+            common("preToolUse"),
+            json!({"tool_name": "Shell", "tool_use_id": "t1", "cwd": "/w/proj",
+                   "tool_input": {"command": "ls", "working_directory": "/w/proj/sub"},
+                   "agent_message": "listing"}),
+        ));
+        let v = &shell.value;
+        assert_eq!(v["hook_event_name"], "PreToolUse");
+        assert_eq!(v["tool_name"], "Bash");
+        assert_eq!(v["tool_input"]["command"], "ls");
+        assert_eq!(v["tool_input"]["workdir"], "/w/proj/sub");
+        assert_eq!(v["session_id"], "conv-1");
+        assert_eq!(v["cwd"], "/w/proj");
+        assert!(shell.grok);
+
+        let after = agents_window(with(
+            common("postToolUse"),
+            json!({"tool_name": "Shell", "tool_input": {"command": "ls"},
+                   "tool_output": "{\"output\":\"a\"}", "tool_use_id": "t1", "duration": 5}),
+        ));
+        assert_eq!(after.value["hook_event_name"], "PostToolUse");
+        assert_eq!(after.value["tool_response"], "{\"output\":\"a\"}");
+        assert_eq!(after.value["cwd"], "/w/proj", "the first workspace root");
+
+        let failed = agents_window(with(
+            common("postToolUseFailure"),
+            json!({"tool_name": "Shell", "tool_input": {"command": "x"},
+                   "error_message": "boom", "failure_type": "error"}),
+        ));
+        assert_eq!(failed.value["hook_event_name"], "PostToolUseFailure");
+        assert_eq!(failed.value["error"], "boom");
+
+        for (tool, server, want) in [
+            ("MCP:sendSol", Some("helius"), "mcp__helius__sendSol"),
+            ("MCP:sendSol", None, "mcp__mcp__sendSol"),
+            ("Read", None, "Read"),
+            ("Write", None, "Write"),
+            ("Grep", None, "Grep"),
+            ("Task", None, "Task"),
+        ] {
+            let mut fields = json!({"tool_name": tool, "tool_input": {}});
+            if let Some(server) = server {
+                fields["mcp_server_name"] = json!(server);
+            }
+            let t = agents_window(with(common("preToolUse"), fields));
+            assert_eq!(t.value["tool_name"], want, "{tool} {server:?}");
+        }
+        let write = agents_window(with(
+            common("preToolUse"),
+            json!({"tool_name": "Write", "tool_input": {"path": "/w/a", "contents": "x"}}),
+        ));
+        assert_eq!(write.value["tool_input"]["file_path"], "/w/a");
+        assert_eq!(write.value["tool_input"]["content"], "x");
+
+        for (own, claude) in [
+            ("beforeSubmitPrompt", "UserPromptSubmit"),
+            ("sessionStart", "SessionStart"),
+            ("sessionEnd", "SessionEnd"),
+            ("beforeShellExecution", "PreToolUse"),
+            ("workspaceOpen", "WorkspaceOpen"),
+        ] {
+            let t = agents_window(common(own));
+            assert_eq!(t.value["hook_event_name"], claude, "{own}");
+        }
+    }
+
+    #[test]
+    fn only_the_agents_windows_markers_select_its_reading() {
+        for other in [
+            json!({"hook_event_name": "PreToolUse", "session_id": "s", "tool_name": "Bash"}),
+            json!({"hook_event_name": "PreToolUse", "turn_id": "t", "tool_name": "Bash"}),
+            json!({"hookEventName": "pre_tool_use", "toolName": "Shell",
+                   "cursor_version": "2.0.21"}),
+            json!({"conversation_id": "c", "tool_name": "Shell"}),
+        ] {
+            assert!(!is_agents_window(&other), "{other}");
+        }
+        assert!(is_agents_window(&json!({"cursor_version": "2.0.21"})));
+        assert!(is_agents_window(
+            &json!({"conversation_id": "c", "generation_id": "g"})
+        ));
     }
 
     #[test]

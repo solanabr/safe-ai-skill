@@ -1,0 +1,14 @@
+{
+  "session_id": "01a28458-d472-7413-8094-1ff16ba5a565",
+  "turn_id": "01a28458-d555-7343-bde8-8eb4b00ec4a2",
+  "transcript_path": "<home>/.codex/sessions/2026/12/17/rollout-2026-12-17T11-12-23-01a28458-d472-7413-8094-1ff16ba5a565.jsonl",
+  "cwd": "<cwd>",
+  "hook_event_name": "PreToolUse",
+  "model": "gpt-5-codex",
+  "permission_mode": "bypassPermissions",
+  "tool_name": "mcp__probe__echo",
+  "tool_input": {
+    "text": "hello"
+  },
+  "tool_use_id": "call_1"
+}

@@ -94,9 +94,11 @@ const SESSION: &str = "usage:
   safe-ai-skill session
   safe-ai-skill session init --cap <SOL>
 
-Shows session state (JSON). `init` generates a session keypair, writes it in plain
-Solana-keypair format (mode 0600) under session/<id>.json in the data dir, and prints how to
-fund it. No gate reads this state, so it relaxes nothing.
+Shows the active session (JSON): its public key, its cap, and the SOL the gates counted to and
+from it. `init` generates a session keypair, writes it in plain Solana-keypair format (mode
+0600) under session/<id>.json in the data dir, records the cap, and prints how to fund it. The
+gates hold the SOL sent to the key, and from it, within the cap. The cap counts SOL sent to and
+from the key; other moves keep their usual verdicts. It relaxes nothing.
 ";
 
 const FIREWALL: &str = "usage:

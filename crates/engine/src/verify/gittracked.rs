@@ -341,6 +341,8 @@ pub(crate) struct IndexEntry<'a> {
     /// The extended flags of version 3 and up (skip-worktree `0x4000`, intent-to-add
     /// `0x2000`), `0` without.
     pub extended: u16,
+    /// The id of the blob the entry records (SHA-1; a SHA-256 repository is not read).
+    pub oid: [u8; 20],
 }
 
 /// Visit every entry of an index (versions 2 to 4). `visit` returns the work it did (charged
@@ -388,6 +390,10 @@ fn walk_index_ext(
         let ino = be32(bytes, at(start, 20)?).ok_or(())?;
         let mode = be32(bytes, at(start, 24)?).ok_or(())?;
         let size = be32(bytes, at(start, 36)?).ok_or(())?;
+        let oid: [u8; 20] = bytes
+            .get(at(start, 40)?..at(start, 60)?)
+            .and_then(|id| id.try_into().ok())
+            .ok_or(())?;
         let flag_bytes = bytes.get(at(start, 60)?..at(start, 62)?).ok_or(())?;
         let flags = u16::from_be_bytes([flag_bytes[0], flag_bytes[1]]);
         let mut name_at = at(start, ENTRY_FIXED)?;
@@ -440,6 +446,7 @@ fn walk_index_ext(
             size,
             flags,
             extended,
+            oid,
         });
         // The entry's bytes read, the name copied (at most what was read) and the visitor's
         // own work.
@@ -526,6 +533,8 @@ pub(crate) struct IndexStat {
     pub ctime_ns: u32,
     pub ino: u32,
     pub size: u32,
+    /// The id of the blob the entry records.
+    pub oid: [u8; 20],
 }
 
 /// The index of a work tree, every entry with its stat fields, and what its extensions say.
@@ -575,6 +584,7 @@ pub(crate) fn index_snapshot(root: &Path, max_entries: usize) -> Option<IndexSna
                 ctime_ns: entry.ctime_ns,
                 ino: entry.ino,
                 size: entry.size,
+                oid: entry.oid,
             });
             (0, false)
         },
@@ -891,22 +901,30 @@ mod tests {
 
     #[test]
     fn a_hostile_index_costs_linear_time() {
-        use std::time::Instant;
         // Each entry keeps the whole previous path and adds one byte: refused at 4096 bytes,
         // long before the entry count could make a quadratic rebuild matter.
         let growing: Vec<(usize, Vec<u8>, u32)> = std::iter::once((0, b"a".to_vec(), 0o100644))
             .chain((0..100_000).map(|_| (0, b"a".to_vec(), 0o100644)))
             .collect();
-        let started = Instant::now();
-        assert_eq!(index_covers(&v4_index(&growing), "x/y"), Err(()));
-        assert!(started.elapsed().as_secs() < 2, "{:?}", started.elapsed());
-        // Names that stay at 4000 bytes for 150k entries (strip one byte, add one): linear.
+        let growing = v4_index(&growing);
+        assert_eq!(index_covers(&growing, "x/y"), Err(()));
+        let mut read = 0;
+        let walked = walk_index(&growing, |_| {
+            read += 1;
+            (0, false)
+        });
+        assert_eq!(walked, Err(()));
+        assert!(read <= MAX_NAME, "{read} entries read");
+        // Names that stay at 4000 bytes for 150k entries (strip one byte, add one): linear. In
+        // CPU time, which waiting for a core does not add to, a debug build takes well under a
+        // second.
         let mut steady = vec![(0, vec![b'a'; 4000], 0o100644)];
         steady.extend((0..150_000).map(|_| (1, b"b".to_vec(), 0o100644)));
         let idx = v4_index(&steady);
-        let started = Instant::now();
+        let cpu = crate::gate::thread_time();
         assert_eq!(index_covers(&idx, "x/y"), Ok(false));
-        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        let cpu = crate::gate::thread_time().saturating_sub(cpu);
+        assert!(cpu.as_secs() < 5, "{cpu:?} of CPU time");
     }
 
     #[cfg(unix)]

@@ -1820,10 +1820,24 @@ fn oversized_or_deeply_nested_commands_ask_without_parsing() {
         );
     }
     let w = World::new("onchain-cap");
+    // The gate's own ask, not its deadline's: a test-hooks build gives the engine's time limits
+    // a minute. The time counts under `SAFE_AI_SKILL_PERF` only.
+    let unhurried: &[(&str, &str)] = if TEST_HOOKS {
+        &[("SAFE_AI_SKILL_TEST_BUDGET_MS", "60000")]
+    } else {
+        &[]
+    };
     let started = std::time::Instant::now();
-    let run = w.run("gate-bash", &nested, Tier::Relaxed, &[]);
+    let run = w.run("gate-bash", &nested, Tier::Relaxed, unhurried);
     assert_eq!(decision_label(&run), "ask");
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(
+        !run.stdout.contains("did not finish within its time limit"),
+        "{}",
+        run.stdout
+    );
+    if common::perf_assertions_enabled() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
     assert!(!bash::over_work_cap("echo $(date) ${HOME} `id`"));
 }
 

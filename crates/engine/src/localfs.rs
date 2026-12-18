@@ -150,6 +150,13 @@ fn kernel_made(path: &Path) -> Option<SystemTime> {
     SystemTime::UNIX_EPOCH.checked_add(since)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Directories [`read_dir`] listed on this thread: tests count a walk's work instead of
+    /// timing it.
+    pub static DIRS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`std::fs::read_dir`], refusing a foreign share.
 pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
     let path = path.as_ref();
@@ -159,6 +166,8 @@ pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
     if is_absent(path) {
         return Err(io::ErrorKind::NotFound.into());
     }
+    #[cfg(test)]
+    DIRS_READ.with(|n| n.set(n.get() + 1));
     std::fs::read_dir(path)
 }
 
@@ -194,14 +203,143 @@ pub fn glob(pattern: &str) -> Result<glob::Paths, glob::PatternError> {
 }
 
 /// [`glob::glob_with`], with a pattern on a foreign share an error (callers judge its text).
-pub fn glob_with(
-    pattern: &str,
-    options: glob::MatchOptions,
-) -> Result<glob::Paths, glob::PatternError> {
+///
+/// `require_literal_leading_dot` is applied to what the walk finds ([`Paths`]), not handed to
+/// the walk: with it, glob 0.3 reads every name in a folder it lists as UTF-8 and panics on one
+/// that is not (a Linux file name can be any bytes but `/` and NUL), and it drops every name
+/// that starts with a dot, even where the pattern spells the dot. Here a name that starts with a
+/// dot is matched only by a part of the pattern that starts with one, and `**` goes into no such
+/// folder, as the shell expands without `dotglob`. A name that is not UTF-8 matches nothing, as
+/// in the walk without the option.
+pub fn glob_with(pattern: &str, options: glob::MatchOptions) -> Result<Paths, glob::PatternError> {
     if is_foreign(Path::new(pattern)) {
         return Err(refused_pattern());
     }
-    glob::glob_with(pattern, options)
+    let walk = glob::glob_with(
+        pattern,
+        glob::MatchOptions {
+            require_literal_leading_dot: false,
+            ..options
+        },
+    )?;
+    let dots = match options.require_literal_leading_dot {
+        true => Some(
+            names(pattern)
+                .into_iter()
+                .map(Part::new)
+                .collect::<Result<_, _>>()?,
+        ),
+        false => None,
+    };
+    Ok(Paths {
+        walk,
+        dots,
+        options,
+    })
+}
+
+/// What [`glob_with`] finds.
+pub struct Paths {
+    walk: glob::Paths,
+    /// The pattern's parts, when a leading dot must be spelled.
+    dots: Option<Vec<Part>>,
+    options: glob::MatchOptions,
+}
+
+impl Iterator for Paths {
+    type Item = glob::GlobResult;
+
+    fn next(&mut self) -> Option<glob::GlobResult> {
+        loop {
+            let found = self.walk.next()?;
+            let kept = match (&found, &self.dots) {
+                (Ok(path), Some(parts)) => {
+                    dots_spelled(parts, &path.to_string_lossy(), self.options)
+                }
+                _ => true,
+            };
+            if kept {
+                return Some(found);
+            }
+        }
+    }
+}
+
+/// One part of a pattern, between separators.
+enum Part {
+    /// `**`: any number of folders.
+    Below,
+    /// One name; `dot` when the part starts with a dot, the only way to match a name that does
+    /// (the crate's matcher also lets `*.env` match `.env`, its `*` matching nothing).
+    Name { pattern: glob::Pattern, dot: bool },
+}
+
+impl Part {
+    fn new(part: &str) -> Result<Part, glob::PatternError> {
+        match part {
+            "**" => Ok(Part::Below),
+            _ => Ok(Part::Name {
+                pattern: glob::Pattern::new(part)?,
+                dot: part.starts_with('.'),
+            }),
+        }
+    }
+
+    fn matches(&self, name: &str, options: glob::MatchOptions) -> bool {
+        match self {
+            Part::Below => !name.starts_with('.'),
+            Part::Name { pattern, dot } => {
+                (*dot || !name.starts_with('.')) && pattern.matches_with(name, options)
+            }
+        }
+    }
+}
+
+/// The names in `text`, as the walk builds its paths: no empty ones (`a//b`, a root) and no
+/// leading `.` (`./a` is found as `a`).
+fn names(text: &str) -> Vec<&str> {
+    let mut names: Vec<&str> = text
+        .split(std::path::is_separator)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.first() == Some(&".") {
+        names.remove(0);
+    }
+    names
+}
+
+/// Whether `path`, which the walk found for `parts` with any leading dot matched, is matched by
+/// them with every name that starts with a dot matched by a part that starts with one. A path
+/// with no such name is matched either way.
+fn dots_spelled(parts: &[Part], path: &str, options: glob::MatchOptions) -> bool {
+    let names = names(path);
+    if !names.iter().any(|name| name.starts_with('.')) {
+        return true;
+    }
+    // `reach[j]`: the parts so far can match the first `j` names.
+    let mut reach = vec![false; names.len() + 1];
+    reach[0] = true;
+    for part in parts {
+        let mut next = vec![false; names.len() + 1];
+        for start in (0..=names.len()).filter(|&j| reach[j]) {
+            if matches!(part, Part::Below) {
+                next[start] = true;
+                for (j, name) in names.iter().enumerate().skip(start) {
+                    if !part.matches(name, options) {
+                        break;
+                    }
+                    next[j + 1] = true;
+                }
+            } else if names
+                .get(start)
+                .is_some_and(|name| part.matches(name, options))
+            {
+                next[start + 1] = true;
+            }
+        }
+        reach = next;
+    }
+    reach[names.len()]
 }
 
 /// `text` without the verbatim prefix `canonicalize` puts on Windows paths (`\\?\C:\…` →
@@ -491,6 +629,110 @@ mod tests {
         ] {
             assert_eq!(classify(text, Some("buildbox")), want, "{text}");
         }
+    }
+
+    /// What [`glob_with`] finds for `pattern` below `dir`, as `/`-separated paths below `dir`,
+    /// with a leading dot matched as the shell does.
+    fn found(dir: &Path, pattern: &str) -> Vec<String> {
+        let options = glob::MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: true,
+        };
+        let pattern = format!(
+            "{}/{pattern}",
+            glob::Pattern::escape(&dir.to_string_lossy())
+        );
+        let mut out: Vec<String> = glob_with(&pattern, options)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|p| {
+                let below = p.strip_prefix(dir).unwrap().to_string_lossy();
+                below.replace('\\', "/")
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_leading_dot_matches_only_a_dot_the_pattern_spells() {
+        let dir = std::env::temp_dir().join(format!("sas-glob-dots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for folder in ["sub", ".hidden"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        for file in [
+            ".env",
+            ".env.local",
+            "a.env",
+            "b.txt",
+            "sub/c.env",
+            "sub/.env.prod",
+            ".hidden/x.env",
+        ] {
+            std::fs::write(dir.join(file), "x").unwrap();
+        }
+        let cases: [(&str, &[&str]); 8] = [
+            (".env*", &[".env", ".env.local"]),
+            ("*.env", &["a.env"]),
+            ("*", &["a.env", "b.txt", "sub"]),
+            ("*/*.env", &["sub/c.env"]),
+            ("*/.env*", &["sub/.env.prod"]),
+            (".hidden/*.env", &[".hidden/x.env"]),
+            ("**/*.env", &["a.env", "sub/c.env"]),
+            ("**/.env*", &[".env", ".env.local", "sub/.env.prod"]),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter_map(|(pattern, want)| {
+                let got = found(&dir, pattern);
+                (got != *want).then(|| format!("{pattern}: want {want:?}, got {got:?}"))
+            })
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// A name that is not UTF-8 (any bytes but `/` and NUL on Linux) is passed over, as a name
+    /// no pattern matches. macOS file systems refuse such names, so there the test has nothing
+    /// to make and ends early.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_utf8_is_passed_over() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = std::env::temp_dir().join(format!("sas-glob-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let odd = std::ffi::OsStr::from_bytes(b"caf\xe9.env");
+        let made = std::fs::write(dir.join(odd), "x")
+            .and_then(|()| std::fs::create_dir(dir.join("sub").join(odd)));
+        if let Err(e) = made {
+            std::fs::remove_dir_all(&dir).unwrap();
+            if cfg!(target_os = "linux") {
+                panic!("{e}");
+            }
+            return;
+        }
+        for file in ["ok.env", ".env", "sub/x.env"] {
+            std::fs::write(dir.join(file), "x").unwrap();
+        }
+        let got: Vec<Vec<String>> = ["*", "*.env", ".env*", "*/*", "**/*.env"]
+            .iter()
+            .map(|pattern| found(&dir, pattern))
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            got,
+            [
+                vec!["ok.env", "sub"],
+                vec!["ok.env"],
+                vec![".env"],
+                vec!["sub/x.env"],
+                vec!["ok.env", "sub/x.env"],
+            ]
+        );
     }
 
     #[cfg(windows)]

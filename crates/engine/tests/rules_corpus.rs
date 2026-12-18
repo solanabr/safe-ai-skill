@@ -356,7 +356,8 @@ fn aikit_corpus_acceptance() {
     );
     assert!(highs.len() <= 14, "too many HIGH packs ({})", highs.len());
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-    if !cfg!(debug_assertions) {
+    // A release build's wall-clock bound, under `SAFE_AI_SKILL_PERF` only, as the others are.
+    if !cfg!(debug_assertions) && common::perf_assertions_enabled() {
         assert!(
             best < Duration::from_secs(5),
             "corpus scan took {elapsed:?} (warm rescan {warm:?})"

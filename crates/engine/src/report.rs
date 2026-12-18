@@ -208,14 +208,17 @@ fn recap(dir: &DataDir, project: &str, sid: &str, now: u64) -> Option<String> {
     ))
 }
 
-/// SessionEnd from the raw hook payload (`session_id`, `cwd`, `reason`). Writes the report and
-/// the project pointer; returns the report (for tests and a CLI), `None` when the data dir is
-/// unresolved. Never fails the hook: every error is swallowed.
+/// SessionEnd from the raw hook payload (`session_id`, `cwd`, `reason`; Grok's camelCase keys
+/// read as these). Writes the report and the project pointer; returns the report (for tests and
+/// a CLI), `None` when the data dir is unresolved. Never fails the hook: every error is
+/// swallowed.
 pub fn session_end(dir: &DataDir, raw: &[u8], now: u64) -> Option<SessionReport> {
     if dir.is_unresolved() {
         return None;
     }
-    let payload: Value = serde_json::from_slice(raw).unwrap_or(Value::Null);
+    let payload: Value = serde_json::from_slice(raw)
+        .map(|v| crate::grok::translate(v).value)
+        .unwrap_or(Value::Null);
     let field = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or("");
     let cwd = match field("cwd") {
         "" => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),

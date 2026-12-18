@@ -130,17 +130,20 @@ pub struct Outcome {
 }
 
 /// Whether a change of `file` calls for a sync of the session started in `dir`: the project's
-/// policy file, or anything in the project's packs. `file` may go through a linked pack directory, so its
-/// own spelling counts as well as what it resolves to.
+/// policy file, anything in the project's packs, or a file that may name its RPC endpoints (an env
+/// file, `Anchor.toml`: [`super::domain::is_host_source`]). `file` may go through a linked pack
+/// directory, so its own spelling counts as well as what it resolves to.
 pub fn is_watched(dir: &Path, home: Option<&Path>, file: &Path) -> bool {
     let Some(name) = file.file_name() else {
         return false;
     };
     let resolved = file.parent().map_or_else(PathBuf::new, real).join(name);
     roots(&target::locate(dir, home), dir).iter().any(|root| {
-        [file, &resolved]
-            .iter()
-            .any(|f| *f == overlay(root) || f.starts_with(root.join(super::domain::PACKS_DIR)))
+        [file, &resolved].iter().any(|f| {
+            *f == overlay(root)
+                || f.starts_with(root.join(super::domain::PACKS_DIR))
+                || super::domain::is_host_source(root, f)
+        })
     })
 }
 

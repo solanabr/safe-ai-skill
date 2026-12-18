@@ -561,6 +561,8 @@ thread_local! {
     /// When set, hashes this thread may still finish before every further one overruns
     /// (tests fake a hash budget that runs out between packs).
     pub static HASHES_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Chunks of file content read for hashes on this thread.
+    pub static CHUNKS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`tree_hash`], giving up (`None`) once `deadline` passes.
@@ -792,6 +794,8 @@ fn entry_record(path: &Path, deadline: Option<std::time::Instant>) -> Option<Vec
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             return None;
         }
+        #[cfg(test)]
+        tally(&CHUNKS_READ);
         match file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => hasher.update(&buf[..n]),
@@ -884,6 +888,16 @@ pub fn skill_names_until(root: &Path, deadline: Option<std::time::Instant>) -> S
 thread_local! {
     /// The sweep's name-walk cap on this thread (tests shrink it to fake a huge pack).
     pub static NAME_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_NAME_WALK_ENTRIES) };
+    /// Name walks started on this thread, and the directories they listed: tests count a
+    /// walk's work instead of timing it.
+    pub static NAME_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static DIRS_LISTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Add one to a test counter.
+#[cfg(test)]
+fn tally(counter: &'static std::thread::LocalKey<std::cell::Cell<usize>>) {
+    counter.with(|n| n.set(n.get() + 1));
 }
 
 /// [`skill_names_until`] with an explicit entry cap.
@@ -892,6 +906,8 @@ pub(crate) fn skill_names_bounded(
     deadline: Option<std::time::Instant>,
     max_entries: usize,
 ) -> SkillNames {
+    #[cfg(test)]
+    tally(&NAME_WALKS);
     let mut out = SkillNames::default();
     let root_name = root
         .file_name()
@@ -927,6 +943,8 @@ pub(crate) fn skill_names_bounded(
         if charge(&mut out, &mut units) {
             return finish(out);
         }
+        #[cfg(test)]
+        tally(&DIRS_LISTED);
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -1022,6 +1040,8 @@ fn finish(mut out: SkillNames) -> SkillNames {
 
 /// True when `dir` holds an entry named `SKILL.md` (any case).
 fn has_skill_md(dir: &Path) -> bool {
+    #[cfg(test)]
+    tally(&DIRS_LISTED);
     std::fs::read_dir(dir).is_ok_and(|entries| {
         entries.flatten().take(MAX_NAME_WALK_ENTRIES).any(|e| {
             e.file_name()
@@ -1312,19 +1332,27 @@ mod tests {
     fn a_symlink_fan_out_is_walked_once_per_real_dir() {
         let d = tmp("fanout").join("pack");
         fan_out(&d, 12, 8);
-        let started = std::time::Instant::now();
+        let listed = DIRS_LISTED.with(std::cell::Cell::get);
         let names = skill_names_until(&d, None);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
-        );
+        // The 13 real dirs once each, and the 12 link targets once more for their SKILL.md.
+        // Followed blindly, 8 links a level would make 8^12 paths.
+        let listed = DIRS_LISTED.with(std::cell::Cell::get) - listed;
+        assert!(listed <= 13 + 12, "{listed} dirs listed");
         assert!(!names.over_budget && !names.unparseable, "{names:?}");
         assert!(names.names.contains(&"deep".to_string()), "{names:?}");
-        // Hashing never follows links either.
-        let started = std::time::Instant::now();
-        tree_hash(&d);
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // Hashing never follows links either: the hash covers the pack's own entries, each link
+        // by its target.
+        let skill_md = file_record(false, b"---\nname: deep\n---\n");
+        let mut entries = vec![(b"d12/SKILL.md".to_vec(), skill_md)];
+        for i in 1..=8 {
+            entries.push((format!("l{i}").into_bytes(), link_record(b"d1")));
+            for l in 1..12 {
+                let target = format!("../d{}", l + 1);
+                let link = link_record(target.as_bytes());
+                entries.push((format!("d{l}/l{i}").into_bytes(), link));
+            }
+        }
+        assert_eq!(tree_hash(&d), hash_entries(entries));
     }
 
     #[test]
@@ -1364,13 +1392,14 @@ mod tests {
         let file = fs::File::create(d.join("blob.bin")).unwrap();
         file.set_len(64 << 30).unwrap();
         drop(file);
-        let start = std::time::Instant::now();
-        let deadline = start + std::time::Duration::from_millis(200);
+        let read = CHUNKS_READ.with(std::cell::Cell::get);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
         let hash = tree_hash_until(&d, Some(deadline));
-        let took = start.elapsed();
+        let read = CHUNKS_READ.with(std::cell::Cell::get) - read;
         let _ = fs::remove_dir_all(&d);
         assert!(hash.is_none());
-        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+        // It stopped inside the file: no machine reads 64 GiB in 200 ms.
+        assert!(read < (64 << 30) / (64 << 10), "{read} chunks read");
     }
 
     #[cfg(unix)]

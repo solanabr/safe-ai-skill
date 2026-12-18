@@ -8,6 +8,7 @@ use crate::grants::{MAX_GRANTED_CU_PRICE, MAX_GRANTED_FEE_LAMPORTS};
 use crate::io::Decision;
 use crate::policy::tier::Tier;
 use crate::policy::Policy;
+use crate::session::{self, Flow, Keys, Move, SessionMeta};
 
 /// One of ai-kit's MCP tool-name denies (`firewall.sh` `DENY_MCP_*`): the tool on `server`
 /// is refused by name from tier `from` up, whatever its arguments.
@@ -113,6 +114,50 @@ pub(crate) fn server_is(seg: &str, name: &str) -> bool {
             && seg.as_bytes()[seg.len() - name.len() - 1] == b'_')
 }
 
+/// MCP tools whose schema gives `amount` in the smallest units of the token they move, as
+/// `(server, tool)`. On a call that spends native SOL or wSOL on Solana, that amount is lamports
+/// ([`takes_base_units`]). PayBox's tool descriptions (December 2026): `request_swap` keeps
+/// "`amount` as the user's requested size in smallest units of the source token", and
+/// `request_transfer` takes "`amount` in the token's smallest units (wei/lamports/base units)".
+/// Any other tool keeps a bare `amount` in SOL, the larger unit: reading lamports where a tool
+/// takes SOL would under-read by 10^9.
+const BASE_UNIT_TOOLS: &[(&str, &str)] =
+    &[("paybox", "request_swap"), ("paybox", "request_transfer")];
+
+/// Keys of [`BASE_UNIT_TOOLS`] that state what a call is worth in another currency, not an amount
+/// it spends (PayBox's `value_cents`).
+const BASE_UNIT_NOT_SPENT: &[&str] = &["value_cents"];
+
+/// Whether `tool_name` is one of [`BASE_UNIT_TOOLS`]: its server added under that name, a plugin's
+/// (`plugin_<plugin>_<name>`) or a claude.ai connector's (`claude_ai_<Name>`), case folded, and the
+/// tool exactly.
+fn takes_base_units(tool_name: &str) -> bool {
+    let Some((server, tool)) = tool_name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+    else {
+        return false;
+    };
+    let server = server.to_ascii_lowercase();
+    BASE_UNIT_TOOLS.iter().any(|(name, t)| {
+        *t == tool && (server_is(&server, name) || server.strip_prefix("claude_ai_") == Some(name))
+    })
+}
+
+/// An integral number of base units (`500000000`, `"500000000"`), in those units: a tool of
+/// [`BASE_UNIT_TOOLS`] takes no other amount.
+fn whole_units(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_u64().map(|n| n as f64),
+        Value::String(s) => {
+            let s = s.trim();
+            let digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            digits.then(|| s.parse::<f64>().ok()).flatten()
+        }
+        _ => None,
+    }
+}
+
 /// Gate a sensitive MCP tool call.
 ///
 /// Returns the natural decision (before relaxation) and a [`GateMeta`]. The caller
@@ -127,13 +172,14 @@ pub(crate) fn server_is(seg: &str, name: &str) -> bool {
 /// amount is parsed where derivable (lamports are divided by 1e9), and the program /
 /// destination / mint are recorded in [`GateMeta`]. Authority and destructive calls, token
 /// transfers and staking are hard guards. The decision is [`Decision::Ask`]; value-moving MCP
-/// calls are never hard-allowed here. Swap routing (rugcheck) is owned by the relaxation
-/// path — this gate only classifies `Scope::Swap` and records the mint so `main.rs` can
-/// route it.
+/// calls are never hard-allowed here. A swap is `Scope::Swap`, with the mint its payload names (the
+/// output mint when it names both sides) recorded as its program, and as its destination when the
+/// payload names none, so a `swap` grant limited with `--programs` or `--to` matches it
+/// ([`crate::grants`]).
 pub fn decide(
     tool_name: &str,
     payload: Option<&Value>,
-    _ctx: &Context,
+    ctx: &Context,
     policy: &Policy,
 ) -> (Decision, GateMeta) {
     // ai-kit's tool-name denies come first: from their tier up, the tool is refused whatever
@@ -196,7 +242,8 @@ pub fn decide(
             .iter()
             .all(|a| without_read_prefix(name_tokens(a)).is_empty())
     };
-    let signal = payload.and_then(|p| payload_signal(p, reads, false));
+    let base_units = takes_base_units(tool_name);
+    let signal = payload.and_then(|p| payload_signal(p, reads, false, base_units));
     // Staking verbs gate even when a user-trimmed pattern lacks them; `undelegate` (also a DNS
     // word) counts only on a call the pattern already gates.
     let staking = is_staking(&class_tokens)
@@ -241,7 +288,7 @@ pub fn decide(
     let spend =
         (scope == Scope::Swap).then(|| swap_spend(payload, &kinds, &call_tokens, &server_tokens));
     let signal = match signal {
-        None if spend.is_some() => payload.and_then(|p| payload_signal(p, reads, true)),
+        None if spend.is_some() => payload.and_then(|p| payload_signal(p, reads, true, base_units)),
         signal => signal,
     };
     // A token transfer moves value in TOKEN units, never SOL: no SOL grant or cap covers it
@@ -279,6 +326,13 @@ pub fn decide(
             Some(Spend::Token | Spend::ExactOut | Spend::Hidden) => None,
         }
     };
+    // A tool that takes base units gives lamports only where it spends SOL on Solana: a swap whose
+    // input is SOL, or a send of the native token on a chain the call names as Solana.
+    let amount = amount.filter(|_| {
+        !base_units
+            || spend == Some(Spend::Sol)
+            || (spend.is_none() && kinds.solana_chain && !kinds.other_chain)
+    });
 
     meta.amount_sol = amount;
     meta.destination = dest.clone();
@@ -299,6 +353,15 @@ pub fn decide(
         || !solana
     {
         meta.hard_guard = true;
+    }
+    // SOL a transfer sends to or from a session key counts against its cap ([`crate::session`]).
+    let sends_sol = scope == Scope::Transfer && !token_units && !staking;
+    let capped = sends_sol && solana && policy.tier() >= Tier::Relaxed;
+    if let Some(payload) = payload.filter(|_| capped) {
+        match session_moves(payload, amount, &Keys::load(&ctx.plugin_data)) {
+            Ok(moves) => meta.session = moves.into_boxed_slice(),
+            Err(reason) => return (Decision::Deny { reason }, meta),
+        }
     }
     let fee_note = if fee_unbudgeted {
         "; it sets a fee or tip no grant covers"
@@ -340,7 +403,7 @@ pub fn decide(
              so no grant relaxes it) — approve to proceed"
         ),
         Scope::Swap => {
-            // Record the mint so main can route to the rugcheck/relaxation swap path.
+            // A swap grant limited by `--programs` or `--to` matches this mint.
             if let Some(m) = mint.clone() {
                 meta.program = Some(m.clone());
                 meta.destination = meta.destination.or(Some(m));
@@ -519,8 +582,14 @@ fn named_amount_unit(key: &str) -> Option<AmountUnit> {
 /// (`reads` false), every other key that names an amount ([`named_amount_unit`]) counts too:
 /// a server may read it instead. The amount is ambiguous ([`PayloadSignal::ambiguous`]) when
 /// two SOL or lamport amounts differ, one is not a number, or one of unknown units sits beside
-/// a SOL amount.
-fn payload_signal(payload: &Value, reads: bool, swap: bool) -> Option<PayloadSignal> {
+/// a SOL amount. On a tool of [`BASE_UNIT_TOOLS`] (`base_units`), a bare `amount` is an integral
+/// number of lamports, and [`BASE_UNIT_NOT_SPENT`] keys are no amount.
+fn payload_signal(
+    payload: &Value,
+    reads: bool,
+    swap: bool,
+    base_units: bool,
+) -> Option<PayloadSignal> {
     let mut has_amount = false;
     // A key of [`READ_AMOUNT_KEYS`] in SOL or lamports: the amount is one a grant may budget.
     let mut read_amount = false;
@@ -531,7 +600,15 @@ fn payload_signal(payload: &Value, reads: bool, swap: bool) -> Option<PayloadSig
     // A SOL or lamport key that does not name its unit (`amount`, `uiAmount`).
     let mut bare_unit = false;
     walk_keys(payload, 0, &mut |key, value| {
+        if base_units && BASE_UNIT_NOT_SPENT.contains(&key) {
+            return;
+        }
+        let in_base_units = base_units && key == "amount";
         let unit = match READ_AMOUNT_KEYS.iter().find(|(k, _)| *k == key) {
+            Some(_) if in_base_units => {
+                read_amount = true;
+                AmountUnit::Lamports
+            }
             Some(&(_, unit)) => {
                 read_amount |= unit != AmountUnit::Unknown;
                 unit
@@ -555,7 +632,11 @@ fn payload_signal(payload: &Value, reads: bool, swap: bool) -> Option<PayloadSig
             .iter()
             .any(|w| matches!(w.as_str(), "sol" | "lamports" | "lamport"));
         sol_keys += 1;
-        if let Some(n) = number(value) {
+        let n = match in_base_units {
+            true => whole_units(value),
+            false => number(value),
+        };
+        if let Some(n) = n {
             values.push(n * scale);
         }
     });
@@ -575,19 +656,9 @@ fn payload_signal(payload: &Value, reads: bool, swap: bool) -> Option<PayloadSig
         || unreadable
         || (amount_sol.is_some() && unknown_units);
 
-    let destination = find_all(
-        payload,
-        &[
-            "destination",
-            "to",
-            "toAddress",
-            "recipient",
-            "recipientAddress",
-            "receiver",
-        ],
-    )
-    .iter()
-    .find_map(|v| v.as_str().map(str::to_string));
+    let destination = find_all(payload, DESTINATION_KEYS)
+        .iter()
+        .find_map(|v| v.as_str().map(str::to_string));
     let mut mint = find_all(payload, &["mint", "mintAddress", "outputMint"])
         .iter()
         .find_map(|v| v.as_str().map(str::to_string));
@@ -619,6 +690,61 @@ fn payload_signal(payload: &Value, reads: bool, swap: bool) -> Option<PayloadSig
     } else {
         None
     }
+}
+
+/// Keys that name where a value-moving call sends what it moves.
+const DESTINATION_KEYS: &[&str] = &[
+    "destination",
+    "to",
+    "toAddress",
+    "recipient",
+    "recipientAddress",
+    "receiver",
+];
+
+/// The session moves of an MCP SOL transfer (`payload`) of `amount` SOL, with the sessions `keys`:
+/// to a session key whose public key is a destination value ([`DESTINATION_KEYS`]), from one whose
+/// public key is any other value of the call (`from`, `sender`, `owner`, `payer`, …). `Err` is the
+/// reason for a deny: an amount the gate cannot read to or from a session key, or one that would
+/// take it past its cap.
+fn session_moves(payload: &Value, amount: Option<f64>, keys: &Keys) -> Result<Vec<Move>, String> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut found: Vec<(&SessionMeta, Flow)> = Vec::new();
+    walk_keys(payload, 0, &mut |key, value| {
+        let Some(s) = value.as_str().and_then(|v| keys.by_pubkey(v.trim())) else {
+            return;
+        };
+        let flow = match DESTINATION_KEYS.contains(&key) {
+            true => Flow::In,
+            false => Flow::Out,
+        };
+        if !found.iter().any(|(f, w)| f.id == s.id && *w == flow) {
+            found.push((s, flow));
+        }
+    });
+    let Some(&(first, flow)) = found.first() else {
+        return Ok(Vec::new());
+    };
+    let Some(sol) = amount else {
+        return Err(session::unchecked(
+            first,
+            flow,
+            "an amount the gate cannot read",
+        ));
+    };
+    let lamports = session::to_lamports(sol);
+    let moves: Vec<Move> = found
+        .into_iter()
+        .map(|(s, flow)| Move {
+            id: s.id.clone(),
+            flow,
+            lamports,
+        })
+        .collect();
+    keys.check(&moves)?;
+    Ok(moves)
 }
 
 /// The wrapped SOL mint, which a swap spends as SOL.
@@ -1409,7 +1535,7 @@ fn tokens_match_sensitive(tokens: &[String], pattern: &str, wallet_ctx: bool) ->
 /// Classify the action scope from the tool-name / action tokens.
 fn classify_scope(tokens: &[String]) -> Scope {
     let has = |v: &str| tokens.iter().any(|t| t == v);
-    // A swap/trade is a value move with its own (rugcheck) relaxation path.
+    // A swap/trade is a value move with its own grant scope.
     if has("swap") || has("trade") || has("buy") || has("sell") {
         Scope::Swap
     } else if has("transfer") || has("send") || has("withdraw") || has("pay") || has("drain") {
@@ -2297,7 +2423,7 @@ mod tests {
         );
         assert!(matches!(d, Decision::Ask { .. }));
         assert_eq!(m.scope, Scope::Swap);
-        // Mint recorded so main can route to the rugcheck path.
+        // The output mint is recorded, for a swap grant limited by `--programs`.
         assert_eq!(
             m.program.as_deref(),
             Some("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v")

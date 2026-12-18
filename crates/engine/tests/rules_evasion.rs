@@ -612,14 +612,18 @@ fn an_unclosed_fence_does_not_hide_a_bang() {
 
 #[test]
 fn many_unclosed_fence_openers_scan_in_linear_time() {
+    // The closer search's work is counted in `rules::context`'s unit tests; the wall-clock bound
+    // counts under `SAFE_AI_SKILL_PERF` only, as the others do.
     let body = "````x\n".repeat(200_000);
     let started = std::time::Instant::now();
     let r = scan(&[text("README.md", body)], &[]);
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
-        "{:?}",
-        started.elapsed()
-    );
+    if common::perf_assertions_enabled() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
     assert_ne!(rules::grade(&r), Grade::Block);
 }
 

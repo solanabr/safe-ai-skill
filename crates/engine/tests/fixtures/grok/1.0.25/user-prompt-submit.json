@@ -1,0 +1,13 @@
+{
+  "hookEventName": "user_prompt_submit",
+  "sessionId": "01a28470-ebcb-75a0-87d3-baef3baa44c9",
+  "cwd": "<cwd>",
+  "workspaceRoot": "<cwd>/",
+  "timestamp": "2026-12-17T14:38:42.878745+00:00",
+  "promptId": "a668a533-8c4b-45f5-8dfd-ace388822809",
+  "permissionMode": "bypassPermissions",
+  "prompt": "run the shell command `echo SHELL_RAN`",
+  "hook_event_name": "UserPromptSubmit",
+  "session_id": "01a28470-ebcb-75a0-87d3-baef3baa44c9",
+  "permission_mode": "bypassPermissions"
+}

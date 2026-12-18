@@ -599,9 +599,18 @@ mod tests {
         fs::write(d.join("SKILL.md"), "# x").unwrap();
         crate::statefile::tests::mkfifo(&d.join("Cargo.lock"));
         crate::statefile::tests::mkfifo(&d.join("package.json"));
-        let started = Instant::now();
-        let s = snapshot(&d);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        // A FIFO opened for reading waits for a writer that never comes: fail after a minute
+        // instead of hanging the run. The walk gets ten minutes, so a busy machine can't cut it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = d.clone();
+        std::thread::spawn(move || {
+            let unhurried = Instant::now() + Duration::from_secs(600);
+            let _ = tx.send(snapshot_until(&dir, unhurried));
+        });
+        let s = rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the snapshot opened a FIFO")
+            .expect("the walk was cut");
         assert_eq!(s.files.get("Cargo.lock").map(String::as_str), Some("other"));
         assert_eq!(
             s.files.get("package.json").map(String::as_str),

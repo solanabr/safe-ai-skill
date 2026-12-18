@@ -5474,8 +5474,9 @@ mod enforce_tests {
         )
     }
 
+    /// The Skill gate on `name` in 5 s, or in [`allowance`]'s ten minutes after [`unhurried`].
     fn skill(d: &DataDir, cwd: &Path, name: &str) -> GateVerdict {
-        skill_budget(d, cwd, name, Duration::from_secs(5))
+        skill_budget(d, cwd, name, allowance(Duration::from_secs(5)))
     }
 
     #[test]
@@ -5629,6 +5630,7 @@ mod enforce_tests {
     #[cfg(unix)]
     #[test]
     fn the_skill_gate_stays_bounded_on_a_symlink_fan_out() {
+        unhurried();
         let (d, project) = blocked_project("fanout-gate");
         let pack = project.join(".claude/skills/wide");
         fs::create_dir_all(&pack).unwrap();
@@ -5646,15 +5648,13 @@ mod enforce_tests {
             }
         }
         fs::write(pack.join("d10/SKILL.md"), "---\nname: deep\n---\n").unwrap();
-        let started = std::time::Instant::now();
-        let _ = skill(&d, &project, "deep");
-        let _ = skill(&d, &project, "absent");
-        sweep_it(&d, &project);
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "{:?}",
-            started.elapsed()
-        );
+        // `wide` and its 10 dirs once each, the 10 link targets once more: 8 links a level
+        // followed blindly would make 8^10 paths. The other packs are one dir each.
+        listed_at_most(21, "fan-out", || {
+            let _ = skill(&d, &project, "deep");
+            let _ = skill(&d, &project, "absent");
+            sweep_it(&d, &project);
+        });
     }
 
     #[test]
@@ -6074,21 +6074,39 @@ mod enforce_tests {
         std::os::unix::fs::symlink(target, at).unwrap();
     }
 
-    /// Run `f` and assert it took less than `secs`.
-    fn within<T>(secs: u64, what: &str, f: impl FnOnce() -> T) -> T {
-        let started = std::time::Instant::now();
+    /// CPU time a test's gate calls may take here: they take well under a second, and a walk
+    /// that followed links would take minutes.
+    const WALK_CPU: Duration = Duration::from_secs(10);
+
+    /// Run `f`, whose name walks must each list at most `per_walk` directories: a real dir
+    /// once, however many links lead to it, and a link target once more for its SKILL.md. The
+    /// gate's other walks never follow a link either: `f` must use less than [`WALK_CPU`] of
+    /// CPU time ([`crate::gate::thread_time`]), which waiting for a core does not add to.
+    fn listed_at_most<T>(per_walk: usize, what: &str, f: impl FnOnce() -> T) -> T {
+        let count = || {
+            (
+                state::NAME_WALKS.with(std::cell::Cell::get),
+                state::DIRS_LISTED.with(std::cell::Cell::get),
+            )
+        };
+        let (walks, listed) = count();
+        let cpu = crate::gate::thread_time();
         let out = f();
+        let cpu = crate::gate::thread_time().saturating_sub(cpu);
+        let (walks, listed) = (count().0 - walks, count().1 - listed);
+        assert!(walks > 0, "{what}: no name walk ran");
         assert!(
-            started.elapsed() < Duration::from_secs(secs),
-            "{what} took {:?}",
-            started.elapsed()
+            listed <= per_walk * walks,
+            "{what}: {listed} dirs listed in {walks} name walks, at most {per_walk} each"
         );
+        assert!(cpu < WALK_CPU, "{what}: {cpu:?} of CPU time");
         out
     }
 
     #[cfg(unix)]
     #[test]
     fn rr5_p1_p2_symlink_fan_outs_stay_bounded_and_named() {
+        unhurried();
         for (tag, levels, fan) in [("p1", 7, 8), ("p2", 14, 10)] {
             let (d, project) = fresh(tag);
             let pack = skills_of(&project).join("pack");
@@ -6102,7 +6120,9 @@ mod enforce_tests {
                 }
             }
             md(&pack.join(format!("d{levels}")), "deep");
-            within(5, tag, || {
+            // The pack and its dirs once each, the link targets once more: `fan` links a level
+            // followed blindly would make `fan^levels` paths.
+            listed_at_most(2 * levels + 1, tag, || {
                 for name in ["deep", &format!("d{levels}"), "l1", "pack"] {
                     assert_eq!(
                         skill(&d, &project, name),
@@ -6199,6 +6219,7 @@ mod enforce_tests {
 
     #[test]
     fn rr5_p5_a_deep_chain_has_no_depth_blind_spot() {
+        unhurried();
         let (d, project) = fresh("p5");
         let root = skills_of(&project).join("deepchain");
         let mut dir = root.clone();
@@ -6206,7 +6227,8 @@ mod enforce_tests {
             dir = dir.join("a");
             md(&dir, &format!("c{i}"));
         }
-        within(5, "p5", || {
+        // The root and its 200 nested dirs, once each.
+        listed_at_most(201, "p5", || {
             assert!(state::skill_names(&root).contains(&"c150".to_string()));
             assert_eq!(skill(&d, &project, "c150"), GateVerdict::NoOpinion);
         });
@@ -6222,6 +6244,7 @@ mod enforce_tests {
 
     #[test]
     fn rr5_p6_a_large_flat_pack_costs_no_budget_and_approval_clears_an_overrun() {
+        unhurried();
         let (d, project) = fresh("p6");
         let large = skills_of(&project).join("large");
         md(&large, "large");
@@ -6233,8 +6256,9 @@ mod enforce_tests {
             }
         }
         md(&skills_of(&project).join("benign"), "benign");
-        // Plain files cost no units: the default cap walks it completely.
-        within(5, "p6", || {
+        // Plain files cost no units: the default cap walks it completely, listing `large` and its
+        // 10 dirs once each.
+        listed_at_most(11, "p6", || {
             assert_eq!(skill(&d, &project, "benign"), GateVerdict::NoOpinion);
             assert_eq!(skill(&d, &project, "large"), GateVerdict::NoOpinion);
         });
@@ -6246,7 +6270,7 @@ mod enforce_tests {
         let _ = fs::remove_dir_all(&d.path);
         let tiny = enforce::Limits {
             name_cap: 3,
-            ..enforce::Limits::default()
+            budget: allowance(Duration::from_secs(5)),
         };
         assert_eq!(
             skill_limits(&d, &project, "benign", tiny),
@@ -6276,6 +6300,7 @@ mod enforce_tests {
     #[cfg(unix)]
     #[test]
     fn rr5_p7_many_links_to_one_big_dir_are_listed_once() {
+        unhurried();
         let (d, project) = fresh("p7");
         let amp = skills_of(&project).join("amp");
         md(&amp, "amp");
@@ -6286,8 +6311,9 @@ mod enforce_tests {
         for l in 0..1500 {
             link("T", amp.join(format!("L{l}")));
         }
-        // Listing T once per link (no cache) takes seconds here; once in total is quick.
-        within(2, "p7", || {
+        // `amp` once, and T once walked and once checked for a SKILL.md, however many of the
+        // 1500 links lead to it (once per link takes seconds here).
+        listed_at_most(3, "p7", || {
             assert_eq!(skill(&d, &project, "amp"), GateVerdict::NoOpinion);
             assert_eq!(skill(&d, &project, "absent"), GateVerdict::NoOpinion);
         });
@@ -6688,7 +6714,8 @@ mod enforce_tests {
         let worker = std::thread::spawn(move || {
             sweep_scanned(&d2, &project2, hanging_scan, Duration::from_secs(20))
         });
-        let until = std::time::Instant::now() + Duration::from_secs(10);
+        // Only a sweep that never gets there waits a minute.
+        let until = std::time::Instant::now() + Duration::from_secs(60);
         while !HANG_ENTERED.load(std::sync::atomic::Ordering::SeqCst) {
             assert!(
                 std::time::Instant::now() < until,

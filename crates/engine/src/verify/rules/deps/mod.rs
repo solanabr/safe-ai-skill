@@ -500,11 +500,20 @@ pub(crate) mod tests {
         crate::statefile::tests::mkfifo(&p.root.join("Cargo.lock"));
         crate::statefile::tests::mkfifo(&p.root.join("package.json"));
         p.symlink("Cargo.toml", "SKILL.md");
-        assert!(read_capped(&p.root.join("Cargo.lock"), MAX_DEP_BYTES).is_none());
-        assert!(read_capped(&p.root.join("Cargo.toml"), MAX_DEP_BYTES).is_none());
-        let started = Instant::now();
-        let r = p.scan();
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        // A FIFO opened for reading waits for a writer that never comes: fail after a minute
+        // instead of hanging the run.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = p.root.clone();
+        std::thread::spawn(move || {
+            let lock = read_capped(&root.join("Cargo.lock"), MAX_DEP_BYTES);
+            let toml = read_capped(&root.join("Cargo.toml"), MAX_DEP_BYTES);
+            let report = super::super::scan_pack(&root);
+            let _ = tx.send((lock.is_none(), toml.is_none(), report));
+        });
+        let (lock, toml, r) = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("a FIFO was opened");
+        assert!(lock && toml);
         assert!(grade(&r) <= Grade::Warn, "{r:?}");
     }
 

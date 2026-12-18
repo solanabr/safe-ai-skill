@@ -1,0 +1,8 @@
+Hook payloads Codex CLI 0.177.4 sent to a hook that logged its stdin, during `codex exec` against
+a fake Responses endpoint on 127.0.0.1 and a stdio MCP server named `probe` with one tool,
+`echo` (throwaway HOME and CODEX_HOME, no account). Only the paths are replaced: `<cwd>` is the
+session's project dir, `<home>` its HOME.
+
+- pre-tool-use-mcp-non-prefixed-names.json: the same call with `--enable
+  non_prefixed_mcp_tool_names`. The model was offered the tool in a namespace named `probe`
+  (`mcp__probe` without the feature); the hook still got `mcp__probe__echo`.

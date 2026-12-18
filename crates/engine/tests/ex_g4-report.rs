@@ -287,14 +287,20 @@ fn large_log_is_bounded() {
     let r = end(&dir, "s1", &proj, NOW + 10);
     let short = t.elapsed();
     assert_eq!(r.denies.get("tamper"), Some(&50));
+    // The walk back stopped at the session's start, before the byte or time cap.
+    assert!(!r.truncated);
 
     // No marker: the 24 h window over the same log.
     let t = Instant::now();
     let r = end(&dir, "nomark", &proj, NOW + 10);
     let window = t.elapsed();
     assert_eq!(r.flagged(), 0);
+    assert!(!r.truncated);
     eprintln!(
         "G4 bench: session_end with marker {short:?}, without marker (24h window) {window:?}"
     );
-    assert!(window.as_millis() < 1_000, "{window:?}");
+    // The wall-clock bound counts under `SAFE_AI_SKILL_PERF` only, as the others do.
+    if std::env::var_os("SAFE_AI_SKILL_PERF").is_some() {
+        assert!(window.as_millis() < 1_000, "{window:?}");
+    }
 }

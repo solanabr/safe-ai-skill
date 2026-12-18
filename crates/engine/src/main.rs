@@ -389,7 +389,18 @@ fn run_with_deadline(
         handler(&rest)
     }) {
         Ok(code) => return code,
-        Err(mpsc::RecvTimeoutError::Timeout) => DEADLINE_REASON,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // A test build names the deadline that answered, so a test needs no clock to tell.
+            #[cfg(feature = "test-hooks")]
+            {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "safe-ai-skill test-hooks: the {} ms deadline answered",
+                    budget.as_millis()
+                );
+            }
+            DEADLINE_REASON
+        }
         Err(mpsc::RecvTimeoutError::Disconnected) => CRASH_REASON,
     };
     unfinished.emit(reason);
@@ -984,7 +995,12 @@ fn join_tier(
         Some(v @ (Verdict::Ask(_) | Verdict::Deny(_)))
             if verdict_rank(&v) >= decision_rank(&decision) =>
         {
-            (v.into(), GateMeta::new(Scope::SecretRead, true))
+            // What the call sends to and from session keys still counts once it is let through.
+            let meta = GateMeta {
+                session: meta.session,
+                ..GateMeta::new(Scope::SecretRead, true)
+            };
+            (v.into(), meta)
         }
         _ => (decision, meta),
     }
@@ -1099,6 +1115,9 @@ fn finish_noted(
         }
         (decision, _) => decision,
     };
+    // SOL the call sends to or from session keys counts against their caps once it is let through,
+    // a call that no longer fits being denied (`session::count`).
+    let decision = session::count(dir, decision, &meta.session);
     record_decision(&decision);
 
     // Commit-on-allow: once the FINAL (post-relaxation) decision for a transfer with a
@@ -1759,6 +1778,15 @@ fn cmd_session_end() -> ExitCode {
     let input = parsed.unwrap_or_default();
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
+    // A subagent's own session ending (Grok sends one; Claude Code never does): what it refused
+    // waits for the next session the user is in, and the report stays the session's, so the
+    // project's last report is not replaced by the subagent's.
+    if input.agent_id.is_some() {
+        if let Some(session) = hook_session(&input) {
+            refusals::session_over(&dir, &session, now_secs());
+        }
+        return ExitCode::SUCCESS;
+    }
     let (session, start) = (input.session_id.as_deref(), tier::session_dir(&cwd));
     let ended = configchange::session_key(session);
     // Before the report: Claude Code gives a plugin's hooks little more than a second here.
@@ -2020,6 +2048,8 @@ fn cmd_adapt(rest: &[String]) -> ExitCode {
         }
         Route::SessionStart => hook(cmd_verify_session, off_session),
         Route::RedactBlock => hook(cmd_redact, quiet),
+        Route::PromptGuard => hook(cmd_prompt_guard, quiet),
+        Route::SessionEnd => cmd_session_end(),
     }
 }
 
@@ -2251,6 +2281,10 @@ fn prompt_guard(guard: bool) -> ExitCode {
     let prompt = input.prompt.clone().unwrap_or_default();
     if let Some(block) = promptguard::check(&prompt).filter(|_| guard) {
         let _ = io::emit_userpromptsubmit(Some(&block));
+        return ExitCode::SUCCESS;
+    }
+    // Under Codex no code is announced and none can be confirmed (a Claude Code session does both).
+    if adapt::is_codex() {
         return ExitCode::SUCCESS;
     }
     let Some(user_prompt) = confirm::user_prompt(&input) else {
@@ -4169,7 +4203,6 @@ fn print_json(value: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn within_returns_a_fast_result() {
@@ -4178,13 +4211,21 @@ mod tests {
 
     #[test]
     fn within_times_out_on_a_slow_path() {
-        let started = Instant::now();
-        let r = within(Duration::from_millis(50), || {
-            std::thread::sleep(Duration::from_secs(5));
+        // The worker answers only once released, after `within` returned (or after a minute,
+        // when `within` waited for it): a `Timeout` is the limit's answer however busy the
+        // machine is. That it came at the limit counts under `SAFE_AI_SKILL_PERF` only.
+        let (release, wait) = mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        let r = within(Duration::from_millis(50), move || {
+            let _ = wait.recv_timeout(Duration::from_secs(60));
             7
         });
+        let took = started.elapsed();
         assert_eq!(r, Err(mpsc::RecvTimeoutError::Timeout));
-        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(release);
+        if std::env::var_os("SAFE_AI_SKILL_PERF").is_some() {
+            assert!(took < Duration::from_secs(2), "{took:?}");
+        }
     }
 
     #[test]

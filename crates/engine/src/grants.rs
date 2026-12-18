@@ -131,13 +131,14 @@ impl Grant {
 
     /// Whether `amount_sol` is permitted by this grant's per-tx cap and remaining budget.
     ///
-    /// A value scope (`transfer`, `swap`) needs a readable amount: without one the caps the
-    /// user confirmed cannot be checked, so the grant does not cover the action. Other scopes
-    /// carry no amount (`None` counts as `0.0`). A non-finite or negative amount is rejected.
+    /// Every grantable scope needs a readable amount: a transfer's or swap's SOL, or the most a
+    /// deploy can take from the wallet, its rent and fees counted high (the Bash gate's
+    /// `deploy_cost`). Without one the caps the user confirmed cannot be checked, so the grant does
+    /// not cover the action. A non-finite or negative amount is rejected.
     fn permits_amount(&self, amount_sol: Option<f64>) -> bool {
         let amount = match amount_sol {
             Some(amount) => amount,
-            None if matches!(self.scope, Scope::Transfer | Scope::Swap) => return false,
+            None if GRANTABLE_SCOPES.contains(&self.scope) => return false,
             None => 0.0,
         };
         if !amount.is_finite() || amount < 0.0 {
@@ -185,12 +186,14 @@ impl Grant {
             );
         }
         format!(
-            "grant {}: {}, {} of {} SOL left, at most {} SOL per tx, {}; {}, expires in {}{}",
+            "grant {}: {}, {} of {} SOL left, at most {} SOL per {}{}, {}; {}, expires in {}{}",
             self.id,
             self.scope.label(),
             self.remaining_sol(),
             self.budget_sol,
             self.max_tx_sol,
+            per(self.scope),
+            counted_as(self.scope),
             list_or_any("programs", &self.programs),
             list_or_any("destinations", &self.to),
             human_secs(self.expires_at.saturating_sub(now)),
@@ -267,11 +270,13 @@ impl GrantRequest {
     /// The human summary shown when the request is created and echoed when it is confirmed.
     pub fn summary(&self) -> String {
         format!(
-            "grant {} for {}: at most {} SOL per tx, {} SOL budget, {}; {}{}",
+            "grant {} for {}: at most {} SOL per {}, {} SOL budget{}, {}; {}{}",
             self.scope.label(),
             human_secs(self.for_secs),
             self.max_tx_sol,
+            per(self.scope),
             self.budget_sol,
+            counted_as(self.scope),
             list_or_any("programs", &self.programs),
             list_or_any("destinations", &self.to),
             if self.danger { " (danger)" } else { "" },
@@ -499,6 +504,24 @@ pub(crate) fn is_address(s: &str) -> bool {
         )
 }
 
+/// What a grant's per-call cap is per: a deploy, or a transaction.
+fn per(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Deploy => "deploy",
+        _ => "tx",
+    }
+}
+
+/// How a grant of `scope` counts what it covers, where that is not plain SOL sent.
+fn counted_as(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Deploy => {
+            " (a deploy counts the rent it leaves locked, at the highest rate, and its fees)"
+        }
+        _ => "",
+    }
+}
+
 /// `"<what> any"` or `"<what> a, b"`.
 fn list_or_any(what: &str, list: &[String]) -> String {
     if list.is_empty() {
@@ -606,6 +629,7 @@ pub(crate) mod tests {
             destination: None,
             hard_guard: false,
             escaped: false,
+            session: Box::default(),
         }
     }
 
@@ -636,6 +660,7 @@ pub(crate) mod tests {
             destination: None,
             hard_guard: false,
             escaped: false,
+            session: Box::default(),
         };
         assert!(find_match_at(&grants, &swap, 100).is_none());
     }
@@ -654,7 +679,7 @@ pub(crate) mod tests {
             ..transfer_meta(None)
         };
         assert!(find_match_at(&grants, &meta, 100).is_none());
-        // A scope that carries no amount matches without one.
+        // A deploy is counted too (the most it can take from the wallet): without that, no grant.
         let mut deploy = transfer_grant("g3", 10_000);
         deploy.scope = Scope::Deploy;
         let grants = Grants {
@@ -664,7 +689,12 @@ pub(crate) mod tests {
             scope: Scope::Deploy,
             ..transfer_meta(None)
         };
-        assert!(find_match_at(&grants, &meta, 100).is_some());
+        assert!(find_match_at(&grants, &meta, 100).is_none());
+        let counted = GateMeta {
+            scope: Scope::Deploy,
+            ..transfer_meta(Some(0.5))
+        };
+        assert!(find_match_at(&grants, &counted, 100).is_some());
     }
 
     #[test]

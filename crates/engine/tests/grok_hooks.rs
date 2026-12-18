@@ -723,3 +723,258 @@ fn a_grok_session_start_runs_the_session_check_as_claude_codes() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Payloads a real Grok 1.0.25 turn sent
+// ---------------------------------------------------------------------------------------
+
+/// A payload Grok 1.0.25 sent in a `grok -p` turn against a fake model endpoint
+/// (`tests/fixtures/grok/1.0.25`, see its SOURCE), with `<cwd>` set to `cwd` and `fields` set on
+/// top. Grok sent the camelCase keys and snake_case copies of some (`session_id`, `tool_name`,
+/// `tool_input`, …), so a field set here is set in both spellings.
+fn captured(name: &str, cwd: &Path, fields: Value) -> Value {
+    let path = format!(
+        "{}/tests/fixtures/grok/1.0.25/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let cwd = cwd.to_str().unwrap();
+    let mut v: Value = serde_json::from_str(&text.replace("<cwd>", cwd)).unwrap();
+    for (key, value) in fields.as_object().unwrap() {
+        v[key] = value.clone();
+        let snake = match key.as_str() {
+            "toolInput" => Some("tool_input"),
+            "toolResult" => Some("tool_response"),
+            "sessionId" => Some("session_id"),
+            _ => None,
+        };
+        if let Some(snake) = snake.filter(|s| v.get(*s).is_some()) {
+            v[snake] = value.clone();
+        }
+    }
+    v
+}
+
+/// The shell call Grok 1.0.25 sent (`run_terminal_command`, `{command, description}`) gets the
+/// Bash gates' verdicts: the captured `echo` none, a read of an SSH key the deny it gets under
+/// Claude Code.
+#[test]
+fn a_grok_1_0_25_shell_call_gets_the_bash_gates_verdicts() {
+    let w = World::new("grok-1025-shell");
+    let plain = captured("pre-tool-use-shell.json", w.proj.path(), json!({}));
+    assert_eq!(plain["toolName"], "run_terminal_command");
+    for gate in ["gate-bash", "gate-bash-secrets"] {
+        let run = w.run(&[gate], plain.to_string());
+        assert_eq!(decision_label(&run), "", "{gate}: {}", run.stdout);
+    }
+    let key = format!("cat {}", w.ssh_key());
+    let read = captured(
+        "pre-tool-use-shell.json",
+        w.proj.path(),
+        json!({"toolInput": {"command": key, "description": ""}}),
+    );
+    let run = w.run(&["gate-bash-secrets"], read.to_string());
+    assert_eq!(decision_label(&run), "deny", "{}", run.stdout);
+}
+
+/// The result Grok 1.0.25 sent for `echo AKIAIOSFODNN7EXAMPLE` (a tagged `Bash` object whose
+/// `output_for_prompt` the model reads) comes back in that shape with the key hidden. In the
+/// live turn the model then read `exit: 0\n***REDACTED:api_key***\n`.
+#[test]
+fn a_grok_1_0_25_shell_result_comes_back_tagged_with_the_key_hidden() {
+    let w = World::new("grok-1025-redact");
+    let body = captured("post-tool-use-shell.json", w.proj.path(), json!({}));
+    assert_eq!(body["toolResult"]["type"], "Bash");
+    let run = w.run(&["redact"], body.to_string());
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let out = run.json();
+    let updated = &out["hookSpecificOutput"]["updatedToolOutput"];
+    assert_eq!(updated["type"], "Bash", "{out}");
+    assert_eq!(
+        updated["output_for_prompt"], "exit: 0\n***REDACTED:api_key***\n",
+        "{out}"
+    );
+}
+
+/// The prompt Grok 1.0.25 sent (`prompt`, as Claude Code names it) is blocked when it pastes a
+/// seed phrase, with the `{"decision":"block"}` its guide says it honours (the live turn never
+/// reached the model), and passes otherwise.
+#[test]
+fn a_grok_1_0_25_prompt_with_a_seed_phrase_is_blocked() {
+    let w = World::new("grok-1025-prompt");
+    let seed = "session twin stem shop glass chat dune switch upset such noble wave";
+    let body = captured(
+        "user-prompt-submit.json",
+        w.proj.path(),
+        json!({"prompt": format!("my words: {seed}")}),
+    );
+    let run = w.run(&["prompt-guard"], body.to_string());
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.json()["decision"], "block", "{}", run.stdout);
+    let plain = captured("user-prompt-submit.json", w.proj.path(), json!({}));
+    let run = w.run(&["prompt-guard"], plain.to_string());
+    assert!(run.stdout.is_empty(), "{}", run.stdout);
+}
+
+/// The session start Grok 1.0.25 sent (source `new`, not its guide's `startup`) runs the
+/// session check, which says what Grok does not cover; its session end writes the session's
+/// report under its own id.
+#[test]
+fn a_grok_1_0_25_session_start_and_end_run_the_session_hooks() {
+    let w = World::new("grok-1025-session");
+    let start = captured("session-start.json", w.proj.path(), json!({}));
+    assert_eq!(start["source"], "new");
+    let run = w.run(&["verify", "session"], start.to_string());
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let said = run.json()["systemMessage"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(said.contains("safe-ai-skill (Grok Build):"), "{said}");
+
+    let end = captured("session-end.json", w.proj.path(), json!({}));
+    let run = w.run(&["session-end"], end.to_string());
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let id = end["sessionId"].as_str().unwrap();
+    let report = w.data.join("reports").join(format!("{id}.json"));
+    let text = std::fs::read_to_string(&report).unwrap_or_else(|e| panic!("{report:?}: {e}"));
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["session_id"], id);
+    assert_eq!(v["end_reason"], "shutdown");
+}
+
+/// A session end in the shape Grok's guide shows (camelCase `sessionId`, no snake_case copy) is
+/// reported under that session's id, not as `unknown`.
+#[test]
+fn a_grok_session_end_with_only_camel_case_keys_is_reported_under_its_id() {
+    let w = World::new("grok-end-camel");
+    let mut end = captured("session-end.json", w.proj.path(), json!({}));
+    let map = end.as_object_mut().unwrap();
+    for snake in ["session_id", "transcript_path", "permission_mode"] {
+        map.remove(snake);
+    }
+    let id = map["sessionId"].as_str().unwrap().to_string();
+    let run = w.run(&["session-end"], end.to_string());
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let reports = w.data.join("reports");
+    assert!(reports.join(format!("{id}.json")).is_file(), "{reports:?}");
+    assert!(!reports.join("unknown.json").exists(), "{reports:?}");
+}
+
+/// A subagent's own session ending (Grok fires SessionEnd for one, with `subagentType`; Claude
+/// Code never does) writes no report: the project's last report stays the session's.
+#[test]
+fn a_grok_subagent_session_end_leaves_the_sessions_report() {
+    let w = World::new("grok-end-child");
+    let main = captured("session-end.json", w.proj.path(), json!({}));
+    let run = w.run(&["session-end"], main.to_string());
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let reports = w.data.join("reports");
+    let last = |dir: &Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("last-"))
+            .collect();
+        names.sort();
+        let name = names.pop().expect("a last- pointer");
+        std::fs::read_to_string(dir.join(name)).unwrap()
+    };
+    let before = last(&reports);
+    let child = captured(
+        "session-end.json",
+        w.proj.path(),
+        json!({"sessionId": "child-1", "subagentType": "explore"}),
+    );
+    let run = w.run(&["session-end"], child.to_string());
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(!reports.join("child-1.json").exists());
+    assert_eq!(last(&reports), before);
+}
+
+/// A refusal in a Grok subagent's own session (its events carry `subagentType` and the child's
+/// own `sessionId`) is not shown in the subagent, which nobody watches, and reaches the person
+/// once the child's session ends: in the parent's next notice. Waiting needs a trusted data dir,
+/// so this runs in `test-hooks` builds.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_grok_subagents_refusal_reaches_the_person_after_it_ends() {
+    let home = TempDir::outside_home("grok-sub-home");
+    let data = TempDir::outside_home("grok-sub-data");
+    let proj = TempDir::outside_home("grok-sub-proj");
+    let numbers: Vec<u8> = (1..=64).collect();
+    std::fs::write(proj.join("id.json"), format!("{numbers:?}")).unwrap();
+    let run = |args: &[&str], body: Value| {
+        let run = Invocation::new(args)
+            .plugin_data(data.path())
+            .home(home.path())
+            .cwd(proj.path())
+            .env(safe_ai_skill::datadir::TEST_TRUST_ENV, "1")
+            .headless(false)
+            .stdin(body.to_string())
+            .run();
+        assert_eq!(run.code, Some(0), "{args:?}: {}", run.stderr);
+        match run.stdout.trim() {
+            "" => Value::Null,
+            _ => run.json(),
+        }
+    };
+    let grok = |event: &str, session: &str, child: bool, extra: Value| {
+        let mut v = json!({"hookEventName": snake(event), "hook_event_name": event,
+                           "sessionId": session, "session_id": session,
+                           "cwd": proj.path(), "workspaceRoot": proj.path(),
+                           "permissionMode": "default", "timestamp": "2026-12-17T12:00:00Z"});
+        if child {
+            v["subagentType"] = json!("explore");
+        }
+        for (k, f) in extra.as_object().unwrap() {
+            v[k] = f.clone();
+        }
+        v
+    };
+    let notice = |session: &str| {
+        let after = grok(
+            "PostToolUse",
+            session,
+            false,
+            json!({"toolName": "run_terminal_command", "toolUseId": "t9",
+                   "toolInput": {"command": "true"},
+                   "toolResult": {"type": "Bash", "output_for_prompt": "exit: 0\n"}}),
+        );
+        run(&["pending-notice"], after)["systemMessage"]
+            .as_str()
+            .map(str::to_string)
+    };
+
+    let call = grok(
+        "PreToolUse",
+        "child-1",
+        true,
+        json!({"toolName": "run_terminal_command", "toolUseId": "t1",
+               "toolInput": {"command": "cat id.json"}, "toolInputTruncated": false}),
+    );
+    let out = run(&["gate-bash-secrets"], call);
+    assert_eq!(
+        out["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{out}"
+    );
+    assert!(
+        out.get("systemMessage").is_none(),
+        "nobody sees it in the subagent: {out}"
+    );
+    assert_eq!(
+        notice("main-1"),
+        None,
+        "not before the subagent's session ends"
+    );
+
+    let end = grok("SessionEnd", "child-1", true, json!({"reason": "shutdown"}));
+    assert_eq!(run(&["session-end"], end), Value::Null);
+    let told = notice("main-1").expect("told after the subagent's session ends");
+    assert!(
+        told.contains("refused the command `cat id.json` in a subagent"),
+        "{told}"
+    );
+    assert_eq!(notice("main-1"), None, "told once");
+}

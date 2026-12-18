@@ -1264,16 +1264,17 @@ pub(crate) fn test_keypair_b58(seed: [u8; 32]) -> String {
 
 /// Asserts that `run` works in time linear in the text `prefix` and `unit` repeated `copies` times:
 /// eight times as many copies take less than 24 times as long, where a scan quadratic in them takes
-/// about 64 times. Each size is timed as the best of three runs, so load on the machine slows both
-/// sizes alike instead of failing the test on a fixed number of seconds.
+/// about 64 times. Each size is timed as the best of three runs in the CPU time of this thread
+/// ([`crate::gate::thread_time`]), which a busy machine does not add to, instead of on a fixed
+/// number of seconds.
 #[cfg(test)]
 pub(crate) fn assert_linear(prefix: &str, unit: &str, copies: usize, run: impl Fn(&str)) {
     let time = |copies: usize| {
         let text = format!("{prefix}{}", unit.repeat(copies));
         let runs = (0..3).map(|_| {
-            let started = std::time::Instant::now();
+            let started = crate::gate::thread_time();
             run(&text);
-            started.elapsed()
+            crate::gate::thread_time().saturating_sub(started)
         });
         runs.min().unwrap_or_default()
     };

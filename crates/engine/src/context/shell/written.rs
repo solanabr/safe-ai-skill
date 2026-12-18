@@ -39,6 +39,17 @@ impl Script {
     pub fn is_gated(&self) -> bool {
         self.shell || self.code || !self.decoded.is_empty() || self.source.is_some()
     }
+
+    /// The file's base name, lowercased, where the line shows it.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// The text the line writes to it, where it shows the file's name and the file is not code in
+    /// another language.
+    pub fn text(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
 }
 
 /// A text that names a solana-family program.

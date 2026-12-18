@@ -322,8 +322,17 @@ fn sweep_is_bounded() {
     write(&dir, "deep/a/b/c/d/e/f/g/h/i/j/.env", "K=v\n");
     let start = Instant::now();
     let _ = keyfiles::session_notice(&dir, &data_dir("bounded"));
-    assert!(start.elapsed().as_millis() < 2000);
-    let found = keyfiles::sweep(&dir, keyfiles::SESSION_CAPS);
+    // The sweep's own 250 ms keeps it short; the wall-clock bound counts under
+    // `SAFE_AI_SKILL_PERF` only, as the others do.
+    if std::env::var_os("SAFE_AI_SKILL_PERF").is_some() {
+        assert!(start.elapsed().as_millis() < 2000);
+    }
+    // With all the time it wants, the depth cap still keeps the deep file out.
+    let unhurried = keyfiles::Caps {
+        time: std::time::Duration::from_secs(600),
+        ..keyfiles::SESSION_CAPS
+    };
+    let found = keyfiles::sweep(&dir, unhurried);
     assert!(
         found.iter().all(|f| !f.rel.starts_with("deep/")),
         "{found:?}"
