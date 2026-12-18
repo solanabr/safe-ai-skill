@@ -123,7 +123,7 @@ pub fn fetch_at(
     let body = page_request_body(pkg, version, page_token);
     let resp = ureq::agent()
         .post(url)
-        .timeout(std::time::Duration::from_secs(4))
+        .timeout(super::allowance(std::time::Duration::from_secs(4)))
         .set("Content-Type", "application/json")
         .set("User-Agent", "safe-ai-skill")
         .send_string(&body)
@@ -337,6 +337,7 @@ mod tests {
 
     #[test]
     fn an_unreachable_osv_holds() {
+        crate::verify::unhurried();
         let base = crate::verify::testnet::serve(|method, _, body| match method {
             "POST" if body.contains("\"bad\"") => (503, "{}".into()),
             "POST" if body.contains("\"html\"") => (200, "<html>".into()),
@@ -367,6 +368,7 @@ mod tests {
 
     #[test]
     fn pages_are_followed_and_an_unfinished_answer_holds() {
+        crate::verify::unhurried();
         // Page 1 holds one advisory and a token; page 2 (asked with that token) the other.
         let base = crate::verify::testnet::serve(|_, _, body| {
             if body.contains("\"page_token\":\"p2\"") {

@@ -765,7 +765,17 @@ pub fn rewrite_runs_unasked(input: Option<&Value>, cwd: &Path) -> bool {
     };
     real.starts_with(&work)
         && resolved.starts_with(&work)
-        && (target.starts_with(&spelled) || target.starts_with(&work))
+        && spelled_within(&target, &spelled, &work, cfg!(windows))
+}
+
+/// Whether the search root `target`, as the Grep spells it, lies in the working directory as the
+/// session spells it (`spelled`) or as it resolves (`work`, canonical). On Windows (`windows`)
+/// `work` carries the verbatim prefix `canonicalize` adds, which no spelled path has, so it is
+/// also compared without it.
+fn spelled_within(target: &Path, spelled: &Path, work: &Path, windows: bool) -> bool {
+    let text = work.to_string_lossy();
+    let plain = crate::localfs::without_verbatim_on(&text, windows);
+    target.starts_with(spelled) || target.starts_with(work) || target.starts_with(&*plain)
 }
 
 /// The ` !{…}` negated brace group appended to a Grep's glob over `dir`
@@ -1447,6 +1457,42 @@ mod tests {
 
     fn here() -> PathBuf {
         PathBuf::from("/nonexistent-cwd")
+    }
+
+    /// A Grep root spelled as the resolved working directory is in it on Windows too, where the
+    /// resolved one carries the verbatim prefix (written with `/` here, which both systems split).
+    #[test]
+    fn a_root_spelled_as_the_resolved_working_directory_is_in_it() {
+        let target = Path::new("C:/work/app/src");
+        let spelled = Path::new("C:/link/app");
+        let work = Path::new("//?/C:/work/app");
+        assert!(spelled_within(target, spelled, work, true));
+        assert!(!spelled_within(target, spelled, work, false));
+        assert!(spelled_within(
+            Path::new("C:/link/app/src"),
+            spelled,
+            work,
+            true
+        ));
+        assert!(!spelled_within(
+            Path::new("C:/work/other"),
+            spelled,
+            work,
+            true
+        ));
+        let work = Path::new("/work/app");
+        assert!(spelled_within(
+            Path::new("/work/app/src"),
+            spelled,
+            work,
+            false
+        ));
+        assert!(!spelled_within(
+            Path::new("/work/apps"),
+            spelled,
+            work,
+            false
+        ));
     }
 
     /// A real project directory, canonical and unique to the test, removed on drop. A fake

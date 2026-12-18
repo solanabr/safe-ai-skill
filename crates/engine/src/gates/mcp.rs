@@ -1,5 +1,7 @@
 //! MCP tool gate.
 
+use std::path::Path;
+
 use serde_json::Value;
 
 use crate::context::Context;
@@ -705,15 +707,21 @@ const DESTINATION_KEYS: &[&str] = &[
 /// The session moves of an MCP SOL transfer (`payload`) of `amount` SOL, with the sessions `keys`:
 /// to a session key whose public key is a destination value ([`DESTINATION_KEYS`]), from one whose
 /// public key is any other value of the call (`from`, `sender`, `owner`, `payer`, …). `Err` is the
-/// reason for a deny: an amount the gate cannot read to or from a session key, or one that would
-/// take it past its cap.
+/// reason for a deny: an amount the gate cannot read to or from a session key, one that would
+/// take it past its cap, or a value that is the public key of a key in the session folder that no
+/// readable record holds.
 fn session_moves(payload: &Value, amount: Option<f64>, keys: &Keys) -> Result<Vec<Move>, String> {
     if keys.is_empty() {
         return Ok(Vec::new());
     }
     let mut found: Vec<(&SessionMeta, Flow)> = Vec::new();
+    let mut unrecorded: Option<&Path> = None;
     walk_keys(payload, 0, &mut |key, value| {
-        let Some(s) = value.as_str().and_then(|v| keys.by_pubkey(v.trim())) else {
+        let Some(value) = value.as_str().map(str::trim) else {
+            return;
+        };
+        let Some(s) = keys.by_pubkey(value) else {
+            unrecorded = unrecorded.or_else(|| keys.unrecorded_pubkey(value));
             return;
         };
         let flow = match DESTINATION_KEYS.contains(&key) {
@@ -724,6 +732,9 @@ fn session_moves(payload: &Value, amount: Option<f64>, keys: &Keys) -> Result<Ve
             found.push((s, flow));
         }
     });
+    if let Some(file) = unrecorded {
+        return Err(keys.unrecorded(file));
+    }
     let Some(&(first, flow)) = found.first() else {
         return Ok(Vec::new());
     };

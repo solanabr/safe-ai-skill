@@ -947,8 +947,9 @@ thread_local! {
     static UNHURRIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// For the rest of this test thread, the sweep's, a pack's and a walk's time allowances are
-/// [`allowance`]'s ten minutes, so what a test finds does not depend on how busy the machine is.
+/// For the rest of this test thread, the sweep's, a pack's and a walk's time allowances, and a
+/// network lookup's timeout, are [`allowance`]'s ten minutes, so what a test finds does not depend
+/// on how busy the machine is.
 #[cfg(test)]
 fn unhurried() {
     UNHURRIED.with(|u| u.set(true));

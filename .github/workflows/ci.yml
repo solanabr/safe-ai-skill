@@ -685,30 +685,79 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo build --manifest-path "$MANIFEST" --release --locked --target x86_64-unknown-linux-musl
 
-      # The wall-clock budgets are gated out of the normal `cargo test` run (they flaked on
-      # variable runners). Here, in a release build on this stable latency runner, we turn the
-      # gate on so the real budgets are still enforced where timing is meaningful. Same target
-      # and profile as the build above, so the release artifacts are reused, not rebuilt.
-      - name: Perf budgets (release, SAFE_AI_SKILL_PERF=1)
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          SAFE_AI_SKILL_PERF: "1"
-        run: |
-          cargo test --manifest-path "$MANIFEST" --release --locked \
-            --target x86_64-unknown-linux-musl \
-            --test verify_perf full_sweep_of_an_aikit_sized_tree_fits_the_budget
-          cargo test --manifest-path "$MANIFEST" --release --locked \
-            --target x86_64-unknown-linux-musl \
-            --test rules_perf
-          cargo test --manifest-path "$MANIFEST" --release --locked \
-            --target x86_64-unknown-linux-musl \
-            --lib long_non_ascii_names_cost_bounded_work_and_no_allocation_per_entry
-
       - name: scripts/latency-budget.py
         run: |
           python3 -I scripts/latency-budget.py \
             --engine crates/engine/target/x86_64-unknown-linux-musl/release/safe-ai-skill \
             --baseline plugins/safe-ai-skill/bin/safe-ai-skill-linux-x64
+
+      # The wall-clock budgets are gated out of the normal `cargo test` run (they flaked on
+      # variable runners). Here, in a release build on this stable latency runner, we turn the
+      # gate on so the real budgets are still enforced where timing is meaningful. Same target
+      # and profile as the build above, so the release artifacts are reused, not rebuilt; the
+      # test-hooks build comes last, after latency-budget.py, as it replaces the binary that
+      # script measures. Every test that holds such a budget runs here: scripts/perf-tests.py
+      # (package-checks) fails when one is not named below, and `perf` when a name is not
+      # exactly one test.
+      - name: Perf budgets (release, SAFE_AI_SKILL_PERF=1)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          SAFE_AI_SKILL_PERF: "1"
+        run: |
+          # perf <cargo test options> -- <test names>: each name must be one test, then all run.
+          perf() {
+            local opts=() found
+            while [ "$1" != "--" ]; do opts+=("$1"); shift; done
+            shift
+            found=$(cargo test --manifest-path "$MANIFEST" --release --locked \
+              --target x86_64-unknown-linux-musl "${opts[@]}" -- --exact --list "$@" \
+              | grep -c ': test$' || true)
+            if [ "$found" != "$#" ]; then
+              echo "::error::perf: $found tests for $# names (${opts[*]})"
+              return 1
+            fi
+            cargo test --manifest-path "$MANIFEST" --release --locked --no-fail-fast \
+              --target x86_64-unknown-linux-musl "${opts[@]}" -- --exact "$@"
+          }
+          cargo test --manifest-path "$MANIFEST" --release --locked --target x86_64-unknown-linux-musl --test rules_perf
+          perf --lib --bin safe-ai-skill \
+            --test cluster_default --test ex_g4-report --test ex_g5-keyfiles \
+            --test gate_bash_parsing --test history_scan --test home_folder --test redact_code \
+            --test rules_corpus --test rules_evasion --test shell_nesting --test tamper \
+            --test tiers_deps --test tiers_onchain --test verify_perf -- \
+            tests::within_times_out_on_a_slow_path \
+            sandbox::failure::tests::many_files_git_names_are_read_in_linear_time \
+            verify::gittracked::tests::long_non_ascii_names_cost_bounded_work_and_no_allocation_per_entry \
+            a_slow_solana_on_the_path_leaves_the_config_on_disk_in_force \
+            large_log_is_bounded \
+            sweep_is_bounded \
+            e2e_nested_process_substitutions_keep_a_deny \
+            a_shared_subtree_dag_costs_linear_work \
+            a_copy_of_many_patterns_is_answered_at_once \
+            a_long_line_of_arithmetic_expansions_is_scanned_in_linear_time \
+            a_long_line_of_pairs_is_scanned_in_linear_time \
+            a_line_of_unquoted_pairs_is_scanned_in_linear_time \
+            one_line_files_are_scanned_in_linear_time \
+            aikit_corpus_acceptance \
+            many_unclosed_fence_openers_scan_in_linear_time \
+            budget_cut_packs_keep_what_they_found_and_never_grade_clean \
+            a_combo_split_across_a_budget_cut_keeps_what_was_found \
+            huge_or_deeply_nested_input_is_read_in_bounded_time \
+            huge_brace_sequences_never_fail_open \
+            unclosed_braces_are_linear \
+            work_budget_exhaustion_asks \
+            long_cd_chain_keeps_the_secret_read_deny \
+            megabyte_of_ordinary_words_answers_in_time \
+            hostile_manifests_are_bounded_and_panic_free \
+            oversized_or_deeply_nested_commands_ask_without_parsing \
+            full_sweep_of_an_aikit_sized_tree_fits_the_budget
+          # These four exist in the test-hooks build only.
+          perf --features test-hooks \
+            --test fc_w15-sandbox-edges --test gate_bash_parsing --test skill_gate -- \
+            a_change_that_cannot_be_checked_in_time_is_kept_out \
+            e2e_deadline_env_has_a_floor \
+            e2e_permission_request_answers_by_the_deadline \
+            a_stuck_or_crashed_expansion_check_blocks_the_command
 
   # ── package + script checks (npm wrapper, install.sh, version consistency) ─
   package-checks:
@@ -758,7 +807,10 @@ jobs:
           sh -n scripts/ci-npm-smoke.sh
           sh -n scripts/ci-install-nextest.sh
           sh -n scripts/apt-install.sh
-          python3 -I -m py_compile scripts/latency-budget.py scripts/windows-test-gate.py scripts/sandbox-check/check.py
+          python3 -I -m py_compile scripts/latency-budget.py scripts/windows-test-gate.py scripts/sandbox-check/check.py scripts/ci-grok-hooks.py scripts/perf-tests.py
+
+      - name: Every perf budget runs in the latency job
+        run: python3 -I scripts/perf-tests.py
 
       - name: smoke-static-linux.sh logic (stubbed readelf + docker)
         run: sh scripts/test-smoke-static-linux.sh

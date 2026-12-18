@@ -1867,7 +1867,9 @@ for event, groups in cfg["hooks"].items():
                 problems.append(f"{event}: {expansion} belongs on UserPromptExpansion, and only it there")
             want = "block" if solana_entry or skill or permission else "continue"
             blocking += solana_entry
-            if solana_entry and (group.get("matcher") != "Bash" or "if" in hook):
+            # An exact-name matcher (Claude Code compares each name) naming Bash; Delete is the
+            # file removal of Grok's Agents Window, which the Bash gates judge.
+            if solana_entry and (group.get("matcher") != "Bash|Delete" or "if" in hook):
                 problems.append(f"{event}: gate-bash must be an unconditional Bash entry")
             if hook.get("onFailure") != want:
                 problems.append(

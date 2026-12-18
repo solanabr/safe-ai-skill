@@ -1561,16 +1561,44 @@ fn mcp_packages(cwd: &Path, user: Option<&serde_json::Value>) -> Vec<(Ecosystem,
             add(&config);
         }
         let real = crate::localfs::canonicalize(dir).ok();
-        for key in [Some(dir), real.as_deref()].into_iter().flatten() {
-            if let Some(config) = projects.and_then(|p| p.get(key.to_string_lossy().as_ref())) {
-                add(config);
-            }
+        for config in project_entries(projects, dir, real.as_deref(), cfg!(windows)) {
+            add(config);
         }
         if crate::localfs::exists(dir.join(".git")) {
             break;
         }
     }
     packages
+}
+
+/// The entries of the user config's `projects` for the directory `dir`, resolved `real`: under
+/// `dir` as spelled and as resolved. Claude Code writes those keys without the verbatim prefix
+/// `canonicalize` puts on Windows paths (`windows`), so the resolved one is also looked up
+/// without it. Each entry once.
+fn project_entries<'a>(
+    projects: Option<&'a serde_json::Value>,
+    dir: &Path,
+    real: Option<&Path>,
+    windows: bool,
+) -> Vec<&'a serde_json::Value> {
+    let Some(projects) = projects else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = vec![dir.to_string_lossy().into_owned()];
+    if let Some(real) = real.map(|r| r.to_string_lossy().into_owned()) {
+        keys.push(crate::localfs::without_verbatim_on(&real, windows).into_owned());
+        keys.push(real);
+    }
+    keys.dedup();
+    let mut out: Vec<&serde_json::Value> = Vec::new();
+    for key in &keys {
+        if let Some(config) = projects.get(key.as_str()) {
+            if !out.iter().any(|c| std::ptr::eq(*c, config)) {
+                out.push(config);
+            }
+        }
+    }
+    out
 }
 
 /// The packages an MCP server's launch command names to a one-shot runner, also behind another
@@ -2866,6 +2894,35 @@ mod tests {
 
     fn ask(command: &str) -> bool {
         ask_at(command, Tier::Relaxed)
+    }
+
+    /// The user config's entry for a project is found by the plain spelling Claude Code writes,
+    /// when the directory resolves to a verbatim path on Windows, and each entry once.
+    #[test]
+    fn a_projects_entry_is_found_by_the_spelling_claude_code_writes() {
+        let projects = serde_json::json!({
+            r"C:\work\app": { "mcpServers": { "a": { "command": "npx" } } },
+            "/work/app": { "mcpServers": { "b": { "command": "npx" } } },
+        });
+        let names = |found: Vec<&serde_json::Value>| -> Vec<String> {
+            found
+                .iter()
+                .flat_map(|c| c["mcpServers"].as_object().unwrap().keys().cloned())
+                .collect()
+        };
+        let spelled = Path::new(r"D:\link\app");
+        let real = Some(Path::new(r"\\?\C:\work\app"));
+        let found = project_entries(Some(&projects), spelled, real, true);
+        assert_eq!(names(found), ["a"]);
+        assert!(project_entries(Some(&projects), spelled, real, false).is_empty());
+        let here = Path::new("/work/app");
+        let found = project_entries(Some(&projects), here, Some(here), false);
+        assert_eq!(names(found), ["b"]);
+        assert_eq!(
+            names(project_entries(Some(&projects), here, None, true)),
+            ["b"]
+        );
+        assert!(project_entries(None, here, Some(here), true).is_empty());
     }
 
     fn ask_at(command: &str, tier: Tier) -> bool {

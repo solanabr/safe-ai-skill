@@ -347,10 +347,15 @@ fn dots_spelled(parts: &[Part], path: &str, options: glob::MatchOptions) -> bool
 /// separator, any case), so a resolved spelling compares equal to the one a user or a command
 /// writes. Unchanged off Windows, where `//?/` is an ordinary (if odd) directory name.
 pub fn without_verbatim(text: &str) -> Cow<'_, str> {
-    if cfg!(windows) {
-        strip_verbatim(text)
-    } else {
-        Cow::Borrowed(text)
+    without_verbatim_on(text, cfg!(windows))
+}
+
+/// [`without_verbatim`] as it reads on Windows (`windows`) or elsewhere, so a test on any system
+/// reaches both.
+pub fn without_verbatim_on(text: &str, windows: bool) -> Cow<'_, str> {
+    match windows {
+        true => strip_verbatim(text),
+        false => Cow::Borrowed(text),
     }
 }
 

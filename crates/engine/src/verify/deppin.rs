@@ -220,12 +220,7 @@ impl Pins {
     /// any change to `result`, forget pins of packs that no longer exist, and store the pins.
     pub fn finish(mut self, dir: &DataDir, project_dir: &Path, result: &mut SessionResult) {
         let path = project_dir.join(".mcp.json");
-        let key = path
-            .canonicalize()
-            .unwrap_or_else(|_| path.clone())
-            .to_string_lossy()
-            .into_owned();
-        let key = &key;
+        let key = &mcp_key(project_dir);
         let current = project_launches(&path);
         let lines = match (self.data.mcp.get(key), &current) {
             (Some(prev), Some(now)) => launch_changes(prev, now),
@@ -526,6 +521,17 @@ fn project_launches(path: &Path) -> Option<BTreeMap<String, String>> {
     Some(out)
 }
 
+/// The key of the `.mcp.json` of the project at `project_dir` in [`DepPins::mcp`]: its path in the
+/// project's resolved folder, the same whether the file is there or gone and however the project is
+/// spelled (through a link, or on Windows without the verbatim prefix `canonicalize` adds).
+fn mcp_key(project_dir: &Path) -> String {
+    std::fs::canonicalize(project_dir)
+        .unwrap_or_else(|_| project_dir.to_path_buf())
+        .join(".mcp.json")
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// One report fragment per server whose launch changed, was added or removed.
 fn launch_changes(prev: &BTreeMap<String, String>, now: &BTreeMap<String, String>) -> Vec<String> {
     let mut out = Vec::new();
@@ -672,6 +678,40 @@ mod tests {
         assert!(entry.unscanned() && entry.cut_by_time);
         assert!(entry.last_scanned_hash.is_empty());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A server removed with the project's `.mcp.json` is reported when the project is spelled
+    /// through a link, as on Windows when the resolved spelling carries the verbatim prefix: the
+    /// key is the same with the file there and gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_removed_mcp_json_is_reported_however_the_project_is_spelled() {
+        let d = tmp("mcpkey");
+        let project = d.join("project");
+        fs::create_dir_all(&project).unwrap();
+        std::os::unix::fs::symlink(&project, d.join("link")).unwrap();
+        let spelled = d.join("link");
+        fs::write(
+            project.join(".mcp.json"),
+            r#"{"mcpServers":{"ctx":{"command":"npx","args":["-y","ctx-mcp@1.0.0"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(mcp_key(&spelled), mcp_key(&project));
+        let data = crate::grants::tests::tmp_data("deppin-mcpkey");
+        let mut first = SessionResult::default();
+        Pins::load(&data).finish(&data, &spelled, &mut first);
+        assert!(first.system_message.is_empty(), "{}", first.system_message);
+        fs::remove_file(project.join(".mcp.json")).unwrap();
+        assert_eq!(mcp_key(&spelled), mcp_key(&project));
+        let mut second = SessionResult::default();
+        Pins::load(&data).finish(&data, &spelled, &mut second);
+        assert!(
+            second.system_message.contains("`ctx` removed"),
+            "{}",
+            second.system_message
+        );
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&data.path);
     }
 
     #[test]

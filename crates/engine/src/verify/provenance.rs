@@ -752,7 +752,7 @@ pub fn github_resolve_sha_at(
     );
     let resp = ureq::agent()
         .get(&url)
-        .timeout(std::time::Duration::from_secs(4))
+        .timeout(super::allowance(std::time::Duration::from_secs(4)))
         .set("User-Agent", "safe-ai-skill")
         .set("Accept", "application/vnd.github.sha")
         .call()
@@ -785,7 +785,7 @@ pub fn npm_fetch_at(base: &str, name: &str, tag: &str) -> Option<String> {
     );
     let resp = ureq::agent()
         .get(&url)
-        .timeout(std::time::Duration::from_secs(4))
+        .timeout(super::allowance(std::time::Duration::from_secs(4)))
         .set("User-Agent", "safe-ai-skill")
         .call()
         .ok()?;
@@ -1137,6 +1137,7 @@ mod tests {
 
     #[test]
     fn npm_fetch_against_a_loopback_registry() {
+        crate::verify::unhurried();
         let base = crate::verify::testnet::serve(|method, path, _| match (method, path) {
             ("GET", "/left-pad/latest") => (200, r#"{"name":"left-pad","version":"1.3.0"}"#.into()),
             ("GET", "/@scope%2Fpkg/next") => (
@@ -1161,6 +1162,7 @@ mod tests {
 
     #[test]
     fn github_resolve_against_a_loopback_api() {
+        crate::verify::unhurried();
         let sha = "c".repeat(40);
         let reply = sha.clone();
         let base = crate::verify::testnet::serve(move |_, path, _| match path {

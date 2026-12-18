@@ -741,19 +741,11 @@ fn under(host: &str, entry: &str) -> bool {
 /// not hold. Only a host the cluster reader names mainnet by itself counts, so a test cluster's
 /// never does, nor a Triton name that says no cluster. With the files read, to watch.
 pub fn project_hosts(root: &Path, data: &SandboxData) -> (Vec<String>, Vec<PathBuf>) {
-    let opened: Vec<&str> = data
-        .deny_domains
-        .iter()
-        .filter(|(tier, entry)| {
-            *tier > Tier::Relaxed && holds_closed_host(entry, &data.deny_domains)
-        })
-        .map(|(_, entry)| entry.as_str())
-        .collect();
+    let opened = shared_domains(data);
     let sources = host_sources(root);
     if opened.is_empty() {
         return (Vec::new(), sources);
     }
-    let closed = at(&data.deny_domains, Tier::Relaxed);
     let mut hosts: Vec<String> = Vec::new();
     for source in &sources {
         let Some(text) = read_regular(source, MAX_SOURCE_BYTES)
@@ -762,17 +754,68 @@ pub fn project_hosts(root: &Path, data: &SandboxData) -> (Vec<String>, Vec<PathB
         else {
             continue;
         };
-        for host in url_hosts(&text) {
-            let mainnet = crate::context::classify_url(&format!("https://{host}/"))
-                == crate::context::Network::Mainnet;
-            let open = opened.iter().any(|entry| under(&host, entry))
-                && !closed.iter().any(|entry| under(&host, entry));
-            if mainnet && open && !hosts.contains(&host) && hosts.len() < MAX_PROJECT_HOSTS {
-                hosts.push(host);
-            }
-        }
+        named_mainnet_hosts(&text, data, &opened, &mut hosts);
     }
     (hosts, sources)
+}
+
+/// The domains `data` opens at Relaxed though it closes hosts under them at every tier.
+fn shared_domains(data: &SandboxData) -> Vec<&str> {
+    data.deny_domains
+        .iter()
+        .filter(|(tier, entry)| {
+            *tier > Tier::Relaxed && holds_closed_host(entry, &data.deny_domains)
+        })
+        .map(|(_, entry)| entry.as_str())
+        .collect()
+}
+
+/// Add to `hosts` those of the URLs in `text` that the block closes by name at Relaxed
+/// ([`project_hosts`]): named mainnet by the cluster reader by itself, under a domain of `opened`
+/// ([`shared_domains`]), and under no entry `data` closes at Relaxed. At most [`MAX_PROJECT_HOSTS`].
+fn named_mainnet_hosts(text: &str, data: &SandboxData, opened: &[&str], hosts: &mut Vec<String>) {
+    let closed = at(&data.deny_domains, Tier::Relaxed);
+    for host in url_hosts(text) {
+        let mainnet = crate::context::classify_url(&format!("https://{host}/"))
+            == crate::context::Network::Mainnet;
+        let open = opened.iter().any(|entry| under(&host, entry))
+            && !closed.iter().any(|entry| under(&host, entry));
+        if mainnet && open && !hosts.contains(&host) && hosts.len() < MAX_PROJECT_HOSTS {
+            hosts.push(host);
+        }
+    }
+}
+
+/// The Solana CLI config whose endpoints the block closes at Relaxed ([`add_cli_config`]): set once
+/// by the binary from `$HOME`, as the CLI finds it ([`crate::context::cli_config_path`]). A library
+/// caller that sets none, a test, reads no CLI config.
+static CLI_CONFIG: OnceLock<PathBuf> = OnceLock::new();
+
+/// Have every block this process computes read the Solana CLI config at `path` ([`CLI_CONFIG`]).
+/// Only the first call counts.
+pub fn read_cli_config(path: PathBuf) {
+    let _ = CLI_CONFIG.set(path);
+}
+
+/// The Solana CLI config this process reads ([`read_cli_config`]).
+pub fn cli_config() -> Option<&'static Path> {
+    CLI_CONFIG.get().map(PathBuf::as_path)
+}
+
+/// Close at Relaxed, by the rule of [`project_hosts`], the mainnet hosts the Solana CLI config at
+/// `path` connects to: the hosts of its `json_rpc_url` and `websocket_url`
+/// ([`crate::context::cli_config_urls`]), nothing else of them. The file is watched, there or not.
+pub fn add_cli_config(loaded: &mut Loaded, path: &Path) {
+    let data = &loaded.data;
+    let opened = shared_domains(data);
+    let mut hosts = data.deny_domains_at_relaxed.clone();
+    if !opened.is_empty() {
+        for url in crate::context::cli_config_urls(path) {
+            named_mainnet_hosts(&url, data, &opened, &mut hosts);
+        }
+    }
+    loaded.data.deny_domains_at_relaxed = hosts;
+    loaded.watch.push(path.to_path_buf());
 }
 
 /// The data a set of project packs puts in force over `baseline`, and a note per pack with

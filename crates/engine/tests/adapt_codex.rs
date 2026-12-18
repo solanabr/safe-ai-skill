@@ -48,14 +48,20 @@ impl World {
     }
 
     fn run(&self, args: &[&str], body: String) -> Run {
+        self.run_with(args, body, &[])
+    }
+
+    fn run_with(&self, args: &[&str], body: String, env: &[(&str, &str)]) -> Run {
         let no_tools = TempDir::new("adapt-path");
-        Invocation::new(args)
+        let mut invocation = Invocation::new(args)
             .plugin_data(self.data.path())
             .home(self.home.path())
             .cwd(self.proj.path())
-            .env("PATH", no_tools.path().to_str().unwrap())
-            .stdin(body)
-            .run()
+            .env("PATH", no_tools.path().to_str().unwrap());
+        for (key, value) in env {
+            invocation = invocation.env(key, value);
+        }
+        invocation.stdin(body).run()
     }
 
     fn codex(&self, gate: &str, tool: &str, tool_input: Value) -> Run {
@@ -701,9 +707,17 @@ fn oversized_patches_deny_with_a_clear_reason() {
         .map(|i| format!("*** Add File: src/f{i}.rs"))
         .collect();
     let refs: Vec<&str> = headers.iter().map(String::as_str).collect();
-    let run = w.codex("gate-tamper", "apply_patch", patch(&refs));
+    // The gate's own deny, not its deadline's: the patch is refused before any of its files is
+    // looked at, and a test-hooks build gives the engine's time limits a minute.
+    let unhurried: &[(&str, &str)] = match common::TEST_HOOKS {
+        true => &[("SAFE_AI_SKILL_TEST_BUDGET_MS", "60000")],
+        false => &[],
+    };
+    let body = w.payload("apply_patch", patch(&refs));
+    let run = w.run_with(&["adapt", "codex", "gate-tamper"], body, unhurried);
     assert_eq!(codex_label(&run), "deny");
     assert!(reason(&run).contains("split it"), "{}", reason(&run));
+    assert!(!run.stderr.contains("deadline answered"), "{}", run.stderr);
 }
 
 #[test]

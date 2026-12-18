@@ -8,8 +8,9 @@ use crate::session::{self, Flow, KeyFile, Keys, Move, SessionMeta};
 /// recipient (a public key, or a keypair file), and SOL from one, its source (the signer `--from`
 /// names, else `--keypair`, else the CLI config's `keypair_path`). `Err` is the reason for a deny:
 /// ALL or an amount the gate cannot read, to or from a session key, or a key in the session folder
-/// that no readable record holds. A command that spells a path in the data dir is the tamper
-/// tripwire's to refuse (`gate-bash-secrets`), so nothing is counted for it.
+/// that no readable record holds, named by its file or its public key. A command that spells a
+/// path in the data dir is the tamper tripwire's to refuse (`gate-bash-secrets`), so nothing is
+/// counted for it.
 pub(super) fn moves(argv: &Argv, amount: &Amount, ctx: &Context) -> Result<Vec<Move>, String> {
     let keys = Keys::load(&ctx.plugin_data);
     if keys.is_empty() {
@@ -31,7 +32,14 @@ pub(super) fn moves(argv: &Argv, amount: &Amount, ctx: &Context) -> Result<Vec<M
             continue;
         };
         if looks_like_pubkey(word) {
-            found.extend(keys.by_pubkey(word).map(|s| (s, flow)));
+            match keys.by_pubkey(word) {
+                Some(s) => found.push((s, flow)),
+                None => {
+                    if let Some(file) = keys.unrecorded_pubkey(word) {
+                        return Err(keys.unrecorded(file));
+                    }
+                }
+            }
             continue;
         }
         let Some(path) = context::named_file(word, base) else {
@@ -42,14 +50,14 @@ pub(super) fn moves(argv: &Argv, amount: &Amount, ctx: &Context) -> Result<Vec<M
         }
         match keys.file(&path) {
             KeyFile::Session(s) => found.push((s, flow)),
-            KeyFile::Unrecorded => return Err(session::unrecorded(&path)),
+            KeyFile::Unrecorded => return Err(keys.unrecorded(&path)),
             KeyFile::Other => {}
         }
     }
     if source.is_none() {
         match context::cli_keypair(argv, base).map(|path| (keys.file(&path), path)) {
             Some((KeyFile::Session(s), _)) => found.push((s, Flow::Out)),
-            Some((KeyFile::Unrecorded, path)) => return Err(session::unrecorded(&path)),
+            Some((KeyFile::Unrecorded, path)) => return Err(keys.unrecorded(&path)),
             Some((KeyFile::Other, _)) | None => {}
         }
     }

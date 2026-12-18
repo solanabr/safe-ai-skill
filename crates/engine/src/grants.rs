@@ -186,7 +186,7 @@ impl Grant {
             );
         }
         format!(
-            "grant {}: {}, {} of {} SOL left, at most {} SOL per {}{}, {}; {}, expires in {}{}",
+            "grant {}: {}, {} of {} SOL left, at most {} SOL per {}{}, {}; {}, expires in {}{}{}",
             self.id,
             self.scope.label(),
             self.remaining_sol(),
@@ -198,6 +198,9 @@ impl Grant {
             list_or_any("destinations", &self.to),
             human_secs(self.expires_at.saturating_sub(now)),
             if self.danger { " (danger)" } else { "" },
+            covers_nothing(self.scope, self.max_tx_sol, self.budget_sol)
+                .map(|why| format!("; it {why}"))
+                .unwrap_or_default(),
         )
     }
 }
@@ -270,7 +273,7 @@ impl GrantRequest {
     /// The human summary shown when the request is created and echoed when it is confirmed.
     pub fn summary(&self) -> String {
         format!(
-            "grant {} for {}: at most {} SOL per {}, {} SOL budget{}, {}; {}{}",
+            "grant {} for {}: at most {} SOL per {}, {} SOL budget{}, {}; {}{}{}",
             self.scope.label(),
             human_secs(self.for_secs),
             self.max_tx_sol,
@@ -280,7 +283,44 @@ impl GrantRequest {
             list_or_any("programs", &self.programs),
             list_or_any("destinations", &self.to),
             if self.danger { " (danger)" } else { "" },
+            covers_nothing(self.scope, self.max_tx_sol, self.budget_sol)
+                .map(|why| format!("; it {why}"))
+                .unwrap_or_default(),
         )
+    }
+
+    /// What `allow` adds when this request covers nothing ([`covers_nothing`]): what a grant of
+    /// its scope covers, and the request again with example limits, its other flags kept.
+    pub fn limits_note(&self) -> Option<String> {
+        let why = covers_nothing(self.scope, self.max_tx_sol, self.budget_sol)?;
+        let what = self.scope.label();
+        let (when, limits) = match self.scope {
+            Scope::Deploy => (
+                "what the deploy counts fits --max-tx and what is left of --budget: the rent it \
+                 leaves locked, at the highest rate, and its fees. The ask for a deploy says that \
+                 count; a 500 KB program counts about 3.5 SOL",
+                "--max-tx 5 --budget 10",
+            ),
+            _ => (
+                "its SOL fits --max-tx and what is left of --budget",
+                "--max-tx 1 --budget 5",
+            ),
+        };
+        let mut example = format!(
+            "safe-ai-skill allow --scope {what} --for {} {limits}",
+            duration_arg(self.for_secs)
+        );
+        for (flag, list) in [("--programs", &self.programs), ("--to", &self.to)] {
+            if !list.is_empty() {
+                example.push_str(&format!(" {flag} {}", list.join(",")));
+            }
+        }
+        if self.danger {
+            example.push_str(" --danger");
+        }
+        Some(format!(
+            "This grant {why}. It covers a {what} when {when}. For example: {example}"
+        ))
     }
 
     /// The grant this request becomes when confirmed at `now`. Re-validates, because the
@@ -520,6 +560,28 @@ fn counted_as(scope: Scope) -> &'static str {
         }
         _ => "",
     }
+}
+
+/// Why a grant of `scope` with these limits covers nothing: a grantable action is covered only
+/// when its SOL fits both, so a 0 in either leaves no room, and a deploy always counts its rent.
+fn covers_nothing(scope: Scope, max_tx_sol: f64, budget_sol: f64) -> Option<String> {
+    if !GRANTABLE_SCOPES.contains(&scope) || (max_tx_sol > 0.0 && budget_sol > 0.0) {
+        return None;
+    }
+    let what = scope.label();
+    Some(format!(
+        "covers no {what}: a {what} grant needs --max-tx and --budget sized for the {what}"
+    ))
+}
+
+/// `secs` as a `--for` value [`parse_duration_secs`] reads back: a count of its largest whole unit.
+fn duration_arg(secs: u64) -> String {
+    for (size, unit) in [(86_400, "d"), (3_600, "h"), (60, "m")] {
+        if secs.is_multiple_of(size) {
+            return format!("{}{unit}", secs / size);
+        }
+    }
+    format!("{secs}s")
 }
 
 /// `"<what> any"` or `"<what> a, b"`.
@@ -1047,5 +1109,100 @@ pub(crate) mod tests {
         assert_eq!(human_secs(1_800), "30m");
         assert_eq!(human_secs(86_400), "1d");
         assert_eq!(human_secs(0), "0s");
+    }
+
+    /// The request `allow` makes of `args`, the words after `allow`.
+    fn request_of(args: &str) -> GrantRequest {
+        let words: Vec<&str> = args.split_whitespace().collect();
+        let value = |flag: &str| {
+            let at = words.iter().position(|w| *w == flag);
+            at.map_or("", |i| words[i + 1])
+        };
+        let amount = |flag: &str| value(flag).parse::<f64>().unwrap_or(0.0);
+        GrantRequest::from_args(
+            value("--scope"),
+            value("--for"),
+            amount("--max-tx"),
+            amount("--budget"),
+            value("--programs"),
+            value("--to"),
+            words.contains(&"--danger"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_grant_without_limits_says_it_covers_nothing_and_how_to_size_one() {
+        for scope in GRANTABLE_SCOPES {
+            let what = scope.label();
+            let why = format!(
+                "it covers no {what}: a {what} grant needs --max-tx and --budget sized for the {what}"
+            );
+            for (max_tx, budget) in [(0.0, 0.0), (5.0, 0.0), (0.0, 10.0)] {
+                for (dur, danger) in [("90m", true), ("2h", false)] {
+                    let r = GrantRequest::from_args(what, dur, max_tx, budget, ADDR, ADDR, danger)
+                        .unwrap();
+                    let summary = r.summary();
+                    assert!(summary.ends_with(&format!("; {why}")), "{summary}");
+                    let g = r.activate(1_000, "grant-x".into()).unwrap();
+                    assert!(g.describe(1_000).ends_with(&format!("; {why}")), "{g:?}");
+                    let note = r.limits_note().expect("a note");
+                    assert!(
+                        note.starts_with(&format!("This grant {}. ", &why[3..])),
+                        "{note}"
+                    );
+                    // The example is this request with limits: the rest is kept, and it covers.
+                    let example = note.split("For example: safe-ai-skill allow ").nth(1);
+                    let sized = request_of(example.expect(&note));
+                    assert_eq!(
+                        (sized.scope, sized.for_secs, &sized.programs, &sized.to),
+                        (scope, r.for_secs, &r.programs, &r.to),
+                        "{note}"
+                    );
+                    assert_eq!(sized.danger, danger, "{note}");
+                    assert!(sized.max_tx_sol > 0.0 && sized.budget_sol > 0.0, "{note}");
+                    assert_eq!(sized.limits_note(), None);
+                    assert!(
+                        !sized.summary().contains("covers no"),
+                        "{}",
+                        sized.summary()
+                    );
+                    let live = sized.activate(1_000, "grant-y".into()).unwrap();
+                    assert!(!live.describe(1_000).contains("covers no"));
+                }
+            }
+        }
+        let deploy = GrantRequest::from_args("deploy", "30m", 0.0, 0.0, "", "", false).unwrap();
+        assert_eq!(
+            deploy.limits_note().unwrap(),
+            "This grant covers no deploy: a deploy grant needs --max-tx and --budget sized for the \
+             deploy. It covers a deploy when what the deploy counts fits --max-tx and what is left \
+             of --budget: the rent it leaves locked, at the highest rate, and its fees. The ask for \
+             a deploy says that count; a 500 KB program counts about 3.5 SOL. For example: \
+             safe-ai-skill allow --scope deploy --for 30m --max-tx 5 --budget 10"
+        );
+        // A grant whose budget is spent shows that in its numbers, not with this note.
+        let sized = GrantRequest::from_args("deploy", "30m", 5.0, 10.0, "", "", false).unwrap();
+        let mut spent = sized.activate(1_000, "grant-z".into()).unwrap();
+        spent.spent_sol = spent.budget_sol;
+        assert!(!spent.describe(1_000).contains("covers no"));
+        // An inert grant says why it relaxes nothing, as before.
+        let mut inert = spent.clone();
+        inert.scope = Scope::Authority;
+        inert.budget_sol = 0.0;
+        assert!(!inert.describe(1_000).contains("covers no"));
+    }
+
+    #[test]
+    fn the_example_keeps_the_duration_asked_for() {
+        for secs in [1, 90, 1_800, 5_400, 7_200, 86_400, 90_000, MAX_GRANT_SECS] {
+            assert_eq!(
+                parse_duration_secs(&duration_arg(secs)),
+                Some(secs),
+                "{secs}"
+            );
+        }
+        assert_eq!(duration_arg(5_400), "90m");
+        assert_eq!(duration_arg(MAX_GRANT_SECS), "30d");
     }
 }

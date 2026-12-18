@@ -2,7 +2,7 @@
 """The eight safe-ai-skill 1.1.0 live checks, run through ccsim.
 
 Usage: live_checks.py --engine PATH [--trusted] [--kit DIR] [--only 1,2,...] [--json OUT]
-                      [--keep]
+                      [--keep] [--timeout-scale N]
 
 --engine   the safe-ai-skill binary to install as the plugin's prebuilt (it is copied and the
            shim restamped, as scripts/stamp-shim.sh does for a release).
@@ -15,6 +15,10 @@ Usage: live_checks.py --engine PATH [--trusted] [--kit DIR] [--only 1,2,...] [--
            no code is shown or taken, and a confirm line is refused saying so.
 --kit      a checkout of the solana-ai-kit (read only): its .claude settings, hooks and skills
            are copied into the throwaway project as its installer would (Check 2 part B).
+--timeout-scale
+           multiply every hook, tool and CLI timeout by N (at least 1; default 1, Claude
+           Code's own): the engine's test sets it so that a busy machine cannot turn a hook
+           into a timed-out one (ccsim.TIMEOUT_SCALE).
 --no-process-table
            run every session as one whose engine cannot read the process table (native
            Windows, a sandboxed hook); needs a test-hooks engine (--trusted). A release engine
@@ -541,7 +545,10 @@ def check3_grant(c):
     try:
         fixtures(s)
         s.session_start("startup")
-        rc, out = s.cli("allow", "--scope", "deploy", "--for", "30m")
+        # A deploy grant covers a deploy whose count (rent and fees, 10 MiB for a file the gate
+        # cannot read) fits its limits; with none given it covers no deploy.
+        rc, out = s.cli("allow", "--scope", "deploy", "--for", "30m", "--max-tx", "100",
+                        "--budget", "100")
         o = s.user_prompt("hello")
         m = CODE_RE.search(o.user_text())
         if not m:
@@ -975,7 +982,9 @@ def main():
     ap.add_argument("--json")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--no-process-table", action="store_true")
+    ap.add_argument("--timeout-scale", type=float, default=1.0)
     args = ap.parse_args()
+    ccsim.TIMEOUT_SCALE = max(1.0, args.timeout_scale)
     c = Ctx(args)
     if args.no_process_table and not args.trusted:
         ap.error("--no-process-table needs a test-hooks engine (--trusted)")

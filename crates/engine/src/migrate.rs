@@ -246,8 +246,8 @@ fn carry_profile(dir: &DataDir, profile: &str, tier: Tier, now: u64, lines: &mut
         }
         "autopilot" => lines.push(
             "profile autopilot is now tier relaxed (no raised cap); to approve devnet transfers \
-             without prompts, run `safe-ai-skill allow --scope transfer --for <duration>` and \
-             confirm it"
+             without prompts, run `safe-ai-skill allow --scope transfer --for <duration> \
+             --max-tx <SOL> --budget <SOL>` and confirm it"
                 .to_string(),
         ),
         _ => lines.push(STRICT_LINE.to_string()),
@@ -585,7 +585,9 @@ mod tests {
         statefile::store(&auto, MODE_FILE, &record).unwrap();
         let lines = mode_to_tier(&auto, NOW);
         assert!(
-            lines.iter().any(|l| l.contains("allow --scope transfer")),
+            lines.iter().any(|l| l.contains(
+                "allow --scope transfer --for <duration> --max-tx <SOL> --budget <SOL>`"
+            )),
             "{lines:?}"
         );
         assert_eq!(tierstate::user_choice(&auto, Path::new("/p")).tier, None);

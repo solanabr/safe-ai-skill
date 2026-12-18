@@ -46,8 +46,9 @@
 # Syndica and extrnode share between mainnet and the test clusters are open at Relaxed, so a script or a test on their
 # devnet runs inside, and closed from Medium on; their mainnet names are closed at every tier. A `*.` entry closes
 # every name below it, so the mainnet names that cannot be listed (a Helius project's `<name>-fast-mainnet` URL) are
-# closed at Relaxed only by name: the block adds each one the project's env files or `Anchor.toml` name and the
-# cluster reader names mainnet (`firewall/domain.rs`, `project_hosts`). A Triton endpoint named without a cluster
+# closed at Relaxed only by name: the block adds each one the project's env files or `Anchor.toml` name, or the Solana
+# CLI config's `json_rpc_url` or `websocket_url`, and the cluster reader names mainnet (`firewall/domain.rs`,
+# `project_hosts`, `add_cli_config`). A Triton endpoint named without a cluster
 # says no network, and stays open inside at Relaxed. With the Solana rules off, nothing judges a
 # Solana command outside, and these domains stay closed at every tier (`firewall/domain.rs`, `protections`). `solana`,
 # `spl-token` and the deploys of `anchor` leave at Relaxed. The providers' hosts that serve other chains too are named

@@ -462,11 +462,12 @@ fn hooks_json_redact_matcher_covers_the_tested_tools() {
         })
         .expect("a PostToolUse redact hook");
     let matcher = entry["matcher"].as_str().unwrap();
-    // Alternatives of literal names and `prefix.*`: evaluate them as the unanchored regex does.
+    // Alternatives of literal names and `prefix.*` (`:` is a literal there): evaluate them as
+    // the unanchored regex does.
     assert!(
         matcher
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_|.*".contains(&b)),
+            .all(|b| b.is_ascii_alphanumeric() || b"_|.*:".contains(&b)),
         "matcher {matcher} needs a real regex evaluator"
     );
     let matches = |tool: &str| {
@@ -481,6 +482,8 @@ fn hooks_json_redact_matcher_covers_the_tested_tools() {
         "Grep",
         "mcp__helius__getAccountInfo",
         "mcp__plugin_kit_ctx__run",
+        // Grok's Agents Window names an MCP tool `MCP:<tool>`.
+        "MCP:getAccountInfo",
     ] {
         assert!(matches(tool), "{matcher} misses {tool}");
     }

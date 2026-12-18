@@ -862,6 +862,13 @@ pub fn sweep(cwd: &Path, caps: Caps) -> Vec<Found> {
     sweep_project(cwd, caps).map_or_else(Vec::new, |(_, found)| found)
 }
 
+/// Whether the folder `root`, canonical, is the home folder `home` as the environment spells it:
+/// compared resolved, as `root` is. `HOME` may go through a link, and on Windows `canonicalize`
+/// puts a verbatim prefix on `root` that `HOME` never has.
+fn is_home(root: &Path, home: &Path) -> bool {
+    home == root || std::fs::canonicalize(home).is_ok_and(|home| home == root)
+}
+
 /// [`sweep`], with the project's root (the repository's, or `cwd` outside one).
 fn sweep_project(cwd: &Path, caps: Caps) -> Option<(PathBuf, Vec<Found>)> {
     let start = Instant::now();
@@ -871,7 +878,7 @@ fn sweep_project(cwd: &Path, caps: Caps) -> Option<(PathBuf, Vec<Found>)> {
     let root = root.unwrap_or(base);
     // Outside a repository, the home directory or `/` is not a project.
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    if !in_repo && (root.parent().is_none() || home.as_deref() == Some(root.as_path())) {
+    if !in_repo && (root.parent().is_none() || home.is_some_and(|home| is_home(&root, &home))) {
         return None;
     }
     let repo = Repo::open(&root);
@@ -1443,6 +1450,28 @@ fn staged_keys(stage: &Stage, dir: &Path) -> Vec<(String, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `HOME` spelled through a link is the home folder the sweep resolved, as it is on Windows,
+    /// where the resolved one carries the verbatim prefix.
+    #[cfg(unix)]
+    #[test]
+    fn the_home_folder_is_known_however_home_spells_it() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("sas-keyfiles-home-{}-{nanos}", std::process::id()));
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&home, dir.join("link")).unwrap();
+        let root = std::fs::canonicalize(&home).unwrap();
+        assert!(is_home(&root, &root));
+        assert!(is_home(&root, &dir.join("link")));
+        assert!(is_home(&root, &dir.join("link/")));
+        assert!(!is_home(&root, &dir));
+        assert!(!is_home(&root, &dir.join("missing")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn gitignore_globs() {

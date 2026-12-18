@@ -393,11 +393,37 @@ pub fn cli_network() -> Network {
     {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
-    let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
-    match home.map(PathBuf::from).or_else(datadir::passwd_home) {
-        Some(home) => cli_config_network(&home.join(CLI_CONFIG)),
+    match cli_config_path() {
+        Some(path) => cli_config_network(&path),
         None => Network::Mainnet,
     }
+}
+
+/// The config file `solana` reads when no `-C` names one: [`CLI_CONFIG`] in `$HOME` or, where that
+/// is unset or empty, in the account's home. `None` without a home.
+pub fn cli_config_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+    Some(
+        home.map(PathBuf::from)
+            .or_else(datadir::passwd_home)?
+            .join(CLI_CONFIG),
+    )
+}
+
+/// The `json_rpc_url` and `websocket_url` the CLI config file at `path` gives, each a string as
+/// written: the endpoints `solana` connects to when no flag names a cluster. Nothing when the file
+/// is no regular one, is over [`MAX_CONFIG_BYTES`], or does not parse as one YAML mapping.
+pub fn cli_config_urls(path: &Path) -> Vec<String> {
+    let Some(text) = read_small_file(path) else {
+        return Vec::new();
+    };
+    let Ok(serde_yaml::Value::Mapping(map)) = serde_yaml::from_str(&text) else {
+        return Vec::new();
+    };
+    ["json_rpc_url", "websocket_url"]
+        .iter()
+        .filter_map(|key| map.get(*key)?.as_str().map(str::to_string))
+        .collect()
 }
 
 /// The keypair the Solana CLI signs with by default for one command (`argv`): the `keypair_path` of
@@ -409,12 +435,7 @@ pub fn cli_keypair(argv: &Argv, base: Option<&Path>) -> Option<PathBuf> {
     let file = match argv.config_file() {
         Some(file) => named_file(file, base)?,
         None if argv.config_flag_without_value() => return None,
-        None => {
-            let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
-            home.map(PathBuf::from)
-                .or_else(datadir::passwd_home)?
-                .join(CLI_CONFIG)
-        }
+        None => cli_config_path()?,
     };
     let text = read_small_file(&file)?;
     let serde_yaml::Value::Mapping(map) = serde_yaml::from_str(&text).ok()? else {

@@ -854,12 +854,35 @@ fn lock(dir: &DataDir) -> Option<FileLock> {
     lock_within(dir, statefile::LOCK_WAIT)
 }
 
-/// [`lock`], waited for as long as `wait`.
+/// [`lock`], waited for as long as `wait` ([`allowance`]).
 fn lock_within(dir: &DataDir, wait: Duration) -> Option<FileLock> {
     let usable = dir.trusted && statefile::create_dir_private(&dir.path).is_ok();
     usable
-        .then(|| FileLock::acquire_within(&dir.path, LOCK_FILE, wait).ok())
+        .then(|| FileLock::acquire_within(&dir.path, LOCK_FILE, allowance(wait)).ok())
         .flatten()
+}
+
+/// `wait`, or ten minutes on a unit-test thread that called [`unhurried`]. Outside unit tests it is
+/// always `wait`.
+fn allowance(wait: Duration) -> Duration {
+    #[cfg(test)]
+    if UNHURRIED.with(std::cell::Cell::get) {
+        return Duration::from_secs(600);
+    }
+    wait
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Set by [`unhurried`].
+    static UNHURRIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For the rest of this test thread, a wait for the lock is [`allowance`]'s ten minutes, so that
+/// sessions that change settings at once are all noted under the lock however busy the machine is.
+#[cfg(test)]
+fn unhurried() {
+    UNHURRIED.with(|u| u.set(true));
 }
 
 /// How long a session start waits for the lock. Sessions that start together note theirs one after
@@ -1083,6 +1106,8 @@ mod tests {
         };
         std::fs::write(&user, body("")).unwrap();
         let ids: Vec<String> = (0..16).map(|n| format!("s{n}")).collect();
+        // Each session waits for the lock as long as it takes: what is checked is that all of
+        // them are noted under it, not how fast the machine hands it round.
         let at_once = |what: &(dyn Fn(&str, &Path) + Sync)| {
             let start = std::sync::Barrier::new(ids.len());
             std::thread::scope(|scope| {
@@ -1091,6 +1116,7 @@ mod tests {
                     std::fs::create_dir_all(project.join(".claude")).unwrap();
                     let start = &start;
                     scope.spawn(move || {
+                        unhurried();
                         start.wait();
                         what(id, &project);
                     });

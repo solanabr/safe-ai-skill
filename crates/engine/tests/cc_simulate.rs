@@ -63,7 +63,15 @@ fn live_checks_pass_in_the_simulated_session() {
         eprintln!("skip: python3 or git missing");
         return;
     }
-    let mut args = vec!["--engine".to_string(), common::bin().to_string()];
+    // Claude Code's hook timeouts, ten times over: what is checked is what the hooks answer,
+    // and a busy machine slows every hook alike (ccsim.TIMEOUT_SCALE; a test-hooks engine also
+    // gets its own time limits lifted). The simulator's own test keeps them as they are.
+    let mut args = vec![
+        "--engine".to_string(),
+        common::bin().to_string(),
+        "--timeout-scale".to_string(),
+        "10".to_string(),
+    ];
     if common::TEST_HOOKS {
         args.push("--trusted".to_string());
     }

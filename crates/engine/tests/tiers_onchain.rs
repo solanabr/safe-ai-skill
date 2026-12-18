@@ -1534,7 +1534,7 @@ fn bash_entries() -> Vec<(String, Option<String>, String)> {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|g| g["matcher"] == "Bash")
+        .filter(|g| g["matcher"] == "Bash|Delete")
         .flat_map(|g| g["hooks"].as_array().unwrap().clone())
         .map(|h| {
             let cmd = h["command"].as_str().unwrap();

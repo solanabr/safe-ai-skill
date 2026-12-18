@@ -203,9 +203,14 @@ pub fn in_force(dir: &DataDir, cwd: &Path, home: Option<&Path>) -> Option<Tier> 
 
 /// The domain carve-outs for `t`, from the packs of the checkout that holds the settings file:
 /// worktrees sharing the file then get the same block. Without the Solana rules, the embedded pack's
-/// protections alone ([`domain::load`]).
+/// protections alone ([`domain::load`]). With them, the mainnet names the Solana CLI config connects
+/// to are closed at Relaxed as the project's are, and the file is watched ([`domain::add_cli_config`]).
 fn domain_of(t: &Target, solana: bool) -> domain::Loaded {
-    domain::load(&t.dir, solana)
+    let mut loaded = domain::load(&t.dir, solana);
+    if let Some(cli) = domain::cli_config().filter(|_| solana) {
+        domain::add_cli_config(&mut loaded, cli);
+    }
+    loaded
 }
 
 /// The keys on a path this writer manages (or a parent of one) that `doc` repeats. Claude Code

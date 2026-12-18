@@ -504,6 +504,86 @@ fn a_record_that_fails_authentication_refuses_spends_from_the_session_folder() {
     assert!(reason.contains("cannot be checked"), "{reason}");
 }
 
+/// What spoils a world's record.
+type Spoil = fn(&World);
+
+/// The two ways a stored record stops vouching for its caps: it fails authentication, or it is
+/// deleted.
+fn spoiled_records() -> [(&'static str, Spoil); 2] {
+    fn forge(w: &World) {
+        std::fs::write(w.data.join(session::SESSIONS_FILE), "{}").unwrap();
+    }
+    fn delete(w: &World) {
+        std::fs::remove_file(w.data.join(session::SESSIONS_FILE)).unwrap();
+    }
+    [("forged", forge), ("deleted", delete)]
+}
+
+/// A record that cannot vouch for a cap drops none: SOL sent to or from a key in the session
+/// folder is refused when the key is named by its public key too, on the command line or in an
+/// MCP call, and the reason says why. Transfers that touch no session key keep their verdicts.
+#[test]
+fn an_unreadable_record_refuses_moves_by_the_keys_public_key() {
+    for (how, spoil) in spoiled_records() {
+        let w = World::new(&format!("cap-unread-{how}"), 1.0);
+        let other = format!("solana transfer {DEST} 0.1 {DEVNET}");
+        let before = w.bash(&other);
+        let mcp_other = json!({"from": DEST, "destination": VOTE, "amount": 0.1});
+        let mcp_before = w.mcp("mcp__wallet__transfer_sol", mcp_other.clone());
+        spoil(&w);
+        let rows = [
+            w.bash(&format!("solana transfer {} 0.1 {DEVNET}", w.pubkey)),
+            w.bash(&format!("solana transfer {} 5 {DEVNET}", w.pubkey)),
+            w.mcp(
+                "mcp__wallet__transfer_sol",
+                json!({"destination": w.pubkey, "amount": 0.1}),
+            ),
+            w.mcp(
+                "mcp__wallet__transfer_sol",
+                json!({"from": w.pubkey, "destination": DEST, "amount": 0.1}),
+            ),
+        ];
+        for (verdict, reason) in rows {
+            assert_eq!(verdict, "deny", "{how}: {reason}");
+            for part in ["missing or failed authentication", "cannot be checked"] {
+                assert!(reason.contains(part), "{how}: {part}: {reason}");
+            }
+        }
+        assert_eq!(w.bash(&other), before, "{how}");
+        assert_eq!(
+            w.mcp("mcp__wallet__transfer_sol", mcp_other),
+            mcp_before,
+            "{how}"
+        );
+    }
+}
+
+/// A key file the readable record does not list (planted in the folder, or left by a session whose
+/// record was replaced) is refused by its public key too, and the reason says the record does not
+/// list it rather than that the record is unreadable.
+#[test]
+fn a_key_the_readable_record_does_not_list_is_refused_by_its_public_key() {
+    let w = World::new("cap-unlisted", 1.0);
+    let old = (w.id.clone(), w.pubkey.clone());
+    // A second session replaces a forged record: the first key is left with no record.
+    std::fs::write(w.data.join(session::SESSIONS_FILE), "{}").unwrap();
+    session::init(1.0, &data_dir(&w.data)).unwrap();
+    let (verdict, reason) = w.bash(&format!("solana transfer {} 0.1 {DEVNET}", old.1));
+    assert_eq!(verdict, "deny", "{reason}");
+    assert!(reason.contains(&format!("{}.json", old.0)), "{reason}");
+    assert!(reason.contains("does not list"), "{reason}");
+    assert!(!reason.contains("failed authentication"), "{reason}");
+    // The new session's key is recorded and capped as usual.
+    let new = record(&w.data)["sessions"][0]["pubkey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        w.bash(&format!("solana transfer {new} 0.6 {DEVNET}")).0,
+        "allow"
+    );
+}
+
 #[test]
 fn session_status_says_what_was_counted() {
     let w = World::new("cap-status", 1.0);
@@ -532,6 +612,13 @@ fn with_the_solana_switch_off_nothing_is_checked_or_counted() {
         assert_ne!(verdict, "deny", "{reason}");
     }
     assert_eq!(w.counted(), (0, 0));
+    for (how, spoil) in spoiled_records() {
+        let w = World::new(&format!("cap-switch-off-{how}"), 1.0);
+        spoil(&w);
+        let command = format!("solana transfer {} 0.6 {DEVNET}", w.pubkey);
+        let (verdict, reason) = w.bash_with(&command, &|i| i.solana(false));
+        assert_ne!(verdict, "deny", "{how}: {reason}");
+    }
 }
 
 #[cfg(feature = "test-hooks")]
@@ -554,4 +641,13 @@ fn at_off_nothing_is_checked_or_counted() {
         );
     }
     assert_eq!(w.counted(), (0, 0));
+    for (how, spoil) in spoiled_records() {
+        let w = World::new(&format!("cap-off-{how}"), 1.0);
+        spoil(&w);
+        let command = format!("solana transfer {} 0.6 {DEVNET}", w.pubkey);
+        assert_eq!(w.bash_with(&command, &off).0, "", "{how}");
+        let mcp = json!({"destination": w.pubkey, "amount": 0.6});
+        let verdict = w.hook("gate-mcp", "mcp__wallet__transfer_sol", &mcp, &off);
+        assert_eq!(verdict.0, "", "{how}");
+    }
 }

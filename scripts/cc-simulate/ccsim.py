@@ -44,6 +44,20 @@ STUBS = ("solana", "anchor", "spl-token", "solana-keygen")
 DEFAULT_TIMEOUT = {"UserPromptSubmit": 30}
 DEFAULT_TIMEOUT_OTHER = 600
 
+# Every timeout here is Claude Code's (a hook's `timeout`, the defaults above) or a bound on a
+# tool or CLI run, so a check sees what Claude Code would. TIMEOUT_SCALE multiplies them all.
+# It is 1 unless a caller raises it (live_checks.py --timeout-scale), as only the engine's own
+# test does (crates/engine/tests/cc_simulate.rs): a busy machine slows every hook alike, and
+# that test checks what the hooks answer, not how fast. Then a test-hooks engine (--trusted)
+# also gets its own time limits lifted (SAFE_AI_SKILL_TEST_BUDGET_MS). A check about timeouts
+# themselves runs at 1.
+TIMEOUT_SCALE = 1.0
+
+
+def scaled(seconds):
+    """`seconds` times TIMEOUT_SCALE."""
+    return seconds * TIMEOUT_SCALE
+
 # hooks: "When multiple PreToolUse hooks return different decisions, precedence is
 # deny > defer > ask > allow."
 RANK = {"allow": 1, "ask": 2, "defer": 3, "deny": 4}
@@ -66,7 +80,8 @@ def ps_available():
     for ps in ("/bin/ps", "/usr/bin/ps"):
         if os.path.isfile(ps):
             try:
-                r = subprocess.run([ps, "-A", "-o", "pid="], capture_output=True, timeout=5)
+                r = subprocess.run([ps, "-A", "-o", "pid="], capture_output=True,
+                                   timeout=scaled(5))
                 return r.returncode == 0 and bool(r.stdout.strip())
             except (OSError, subprocess.SubprocessError):
                 return False
@@ -305,6 +320,8 @@ class Sim:
         }
         if self.trust_override:
             env["SAFE_AI_SKILL_TEST_TRUST_DATA_DIR"] = "1"
+            if TIMEOUT_SCALE > 1:
+                env["SAFE_AI_SKILL_TEST_BUDGET_MS"] = "60000"
         if self.no_process_table:
             env["SAFE_AI_SKILL_TEST_NO_PROCESS_TABLE"] = "1"
         env.update(self.extra_env)
@@ -432,7 +449,7 @@ class Sim:
             r.failed, r.kind, r.nonblocking_error = True, "cannot_start", str(e)
             return self.apply_on_failure(event, r, "failed")
         try:
-            out, err = p.communicate(json.dumps(payload).encode(), timeout=timeout)
+            out, err = p.communicate(json.dumps(payload).encode(), timeout=scaled(timeout))
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(p.pid, 9)
@@ -627,7 +644,8 @@ class Sim:
 
         def run(m):
             p = subprocess.run(["/bin/bash", "-c", m.group(1)], cwd=self.proj,
-                               env=self.tool_env(), capture_output=True, text=True, timeout=30)
+                               env=self.tool_env(), capture_output=True, text=True,
+                               timeout=scaled(30))
             return p.stdout
         return re.sub(r"!`([^`]*)`", run, body)
 
@@ -798,7 +816,8 @@ class Sim:
     def run_tool(self, tool, ti):
         if tool == "Bash":
             p = subprocess.run(["/bin/bash", "-c", ti.get("command", "")], cwd=self.proj,
-                               env=self.tool_env(), capture_output=True, text=True, timeout=60)
+                               env=self.tool_env(), capture_output=True, text=True,
+                               timeout=scaled(60))
             return {"stdout": p.stdout, "stderr": p.stderr, "interrupted": False,
                     "isImage": False, "exit": p.returncode}
         if tool == "Read":
@@ -841,7 +860,7 @@ class Sim:
         if path:
             args.append(expand_home(path, self.home))
         p = subprocess.run(args, executable=exe, cwd=self.proj, env=self.tool_env(),
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, timeout=scaled(60))
         return {"mode": "content", "content": p.stdout, "stderr": p.stderr[:500],
                 "exit": p.returncode}
 
@@ -853,7 +872,8 @@ class Sim:
         e = self.base_env()
         e.update(env or {})
         p = subprocess.run([os.path.join(self.root, "bin", "safe-ai-skill")] + list(args),
-                           cwd=self.proj, env=e, capture_output=True, text=True, timeout=60)
+                           cwd=self.proj, env=e, capture_output=True, text=True,
+                           timeout=scaled(60))
         return p.returncode, p.stdout + p.stderr
 
     def files_containing(self, needle, roots=None):
@@ -929,7 +949,7 @@ def find_rg():
         if claude:
             try:
                 p = subprocess.run(["rg", "--version"], executable=claude, capture_output=True,
-                                   text=True, timeout=20)
+                                   text=True, timeout=scaled(20))
                 if p.returncode == 0 and "ripgrep" in p.stdout:
                     found = (claude, "rg")
             except (OSError, subprocess.SubprocessError):

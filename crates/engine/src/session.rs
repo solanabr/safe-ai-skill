@@ -15,7 +15,10 @@
 //! funds it when its destination is the key's public key, and spends from it when another of its
 //! values is. A transfer that would take what was funded, or what was spent, past the cap is
 //! refused, and so is one of ALL or of an amount the gate cannot read, whose cap cannot be checked
-//! ([`Keys::check`]). What a transfer moves is counted in the record, never read from chain, once
+//! ([`Keys::check`]). A key in the session folder that no readable record holds (the record fails
+//! authentication, was deleted, or does not list it) has no cap the gates can check: a transfer to
+//! or from it is refused, whether it names the key by its file or by its public key, which is read
+//! from the file. What a transfer moves is counted in the record, never read from chain, once
 //! its call is let through: an allow, no opinion or an ask, whose answer the hook cannot see
 //! ([`count`]). The count is what was let through, not what landed.
 //!
@@ -23,7 +26,9 @@
 //! verdicts and count nothing. The cap relaxes nothing: no ask is lifted for a session key. Off
 //! and the Solana switch off check and count nothing.
 
+use std::cell::OnceCell;
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use ed25519_dalek::SigningKey;
@@ -42,6 +47,12 @@ pub const SESSION_DIR: &str = "session";
 
 /// Lock file for the record's read-check-write ([`count`], [`init`]).
 const SESSIONS_LOCK: &str = "sessions.lock";
+
+/// The most entries of the session folder read for the public keys of unrecorded key files.
+const MAX_KEY_FILES: usize = 1024;
+
+/// The most bytes read of one key file (a Solana CLI keypair is under 300).
+const MAX_KEY_FILE_BYTES: u64 = 4096;
 
 /// Lamports in one SOL.
 const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
@@ -121,6 +132,9 @@ pub struct Keys {
     data: Vec<PathBuf>,
     /// The session folder, as found on disk.
     folder: Option<PathBuf>,
+    /// The public key of each key file in the session folder that no readable record holds, with
+    /// the file, read when first needed ([`Keys::unrecorded_pubkey`]).
+    unrecorded: OnceCell<Vec<(String, PathBuf)>>,
 }
 
 impl Keys {
@@ -141,6 +155,7 @@ impl Keys {
             sessions,
             data,
             folder: std::fs::canonicalize(plugin_data.join(SESSION_DIR)).ok(),
+            unrecorded: OnceCell::new(),
         }
     }
 
@@ -154,6 +169,56 @@ impl Keys {
         self.sessions.as_ref()?.iter().find(|s| s.pubkey == pubkey)
     }
 
+    /// The key file in the session folder whose public key is `pubkey`, when no readable record
+    /// holds it: a transfer to or from it is refused ([`Keys::unrecorded`]).
+    pub fn unrecorded_pubkey(&self, pubkey: &str) -> Option<&Path> {
+        self.unrecorded
+            .get_or_init(|| self.unrecorded_keys())
+            .iter()
+            .find(|(key, _)| key == pubkey)
+            .map(|(_, file)| file.as_path())
+    }
+
+    /// The public key of each key file in the session folder (links not followed) that no
+    /// readable record holds.
+    fn unrecorded_keys(&self) -> Vec<(String, PathBuf)> {
+        let Some(entries) = self.folder.as_ref().and_then(|f| std::fs::read_dir(f).ok()) else {
+            return Vec::new();
+        };
+        entries
+            .take(MAX_KEY_FILES)
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
+            .filter(|entry| self.recorded(&entry.file_name()).is_none())
+            .filter_map(|entry| Some((public_key(&entry.path())?, entry.path())))
+            .collect()
+    }
+
+    /// The readable record's session whose key file is named `name`.
+    fn recorded(&self, name: &OsStr) -> Option<&SessionMeta> {
+        self.sessions
+            .as_ref()?
+            .iter()
+            .find(|s| name == OsStr::new(&format!("{}.json", s.id)))
+    }
+
+    /// The reason for a deny: `file`, a key in the session folder, has no record a readable
+    /// session record holds, so its cap cannot be checked.
+    pub fn unrecorded(&self, file: &Path) -> String {
+        let name = file.file_name().map_or_else(
+            || file.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let why = match self.sessions {
+            Some(_) => "which the session record (sessions.json) does not list",
+            None => {
+                "which no readable session record holds (sessions.json is missing or failed \
+                 authentication)"
+            }
+        };
+        format!("A transfer with session key file {name}, {why}: its cap cannot be checked.")
+    }
+
     /// What the keypair file at `path` is, its links followed.
     pub fn file(&self, path: &Path) -> KeyFile<'_> {
         let (Some(folder), Ok(real)) = (&self.folder, std::fs::canonicalize(path)) else {
@@ -162,12 +227,7 @@ impl Keys {
         if real.parent() != Some(folder.as_path()) {
             return KeyFile::Other;
         }
-        let name = real.file_name();
-        let recorded = self.sessions.as_ref().and_then(|sessions| {
-            sessions
-                .iter()
-                .find(|s| name == Some(OsStr::new(&format!("{}.json", s.id))))
-        });
+        let recorded = real.file_name().and_then(|name| self.recorded(name));
         recorded.map_or(KeyFile::Unrecorded, KeyFile::Session)
     }
 
@@ -289,16 +349,21 @@ pub fn unchecked(s: &SessionMeta, flow: Flow, what: &str) -> String {
     )
 }
 
-/// The reason for a deny: `file`, a key in the session folder, has no readable record.
-pub fn unrecorded(file: &Path) -> String {
-    let name = file.file_name().map_or_else(
-        || file.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    format!(
-        "A transfer with session key file {name}, which no readable session record holds \
-         (sessions.json is missing or failed authentication): its cap cannot be checked."
-    )
+/// The public key a Solana CLI keypair file at `path` holds (its second 32 bytes); `None` when the
+/// file is larger than a keypair can be, or is not one.
+fn public_key(path: &Path) -> Option<String> {
+    let mut text = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut text)
+        .ok()?;
+    if text.len() as u64 > MAX_KEY_FILE_BYTES {
+        return None;
+    }
+    let bytes: Vec<u8> = serde_json::from_slice(&text).ok()?;
+    let public = bytes.get(32..64).filter(|_| bytes.len() == 64)?;
+    Some(bs58::encode(public).into_string())
 }
 
 /// The reason for a deny when the record cannot vouch for any cap.
@@ -792,5 +857,61 @@ mod tests {
         assert!(matches!(keys.file(&link), KeyFile::Unrecorded));
         assert!(keys.check(&[moved(&s.id, Flow::In, 1)]).is_err());
         let _ = std::fs::remove_dir_all(&dir.path);
+    }
+
+    /// A key no readable record holds is found by its public key, read from its file; a recorded
+    /// key, a link in the folder and a file that is no keypair are not.
+    #[cfg(unix)]
+    #[test]
+    fn keys_no_readable_record_holds_are_found_by_their_public_key() {
+        let dir = tmp_dir("unrecorded");
+        init(1.0, &dir).unwrap();
+        let s = only(&dir);
+        let folder = dir.path.join(SESSION_DIR);
+        let file = folder.join(format!("{}.json", s.id));
+        let outside = tmp_dir("unrecorded-outside");
+        init(1.0, &outside).unwrap();
+        let other = only(&outside);
+        let other_file = outside
+            .path
+            .join(SESSION_DIR)
+            .join(format!("{}.json", other.id));
+        std::os::unix::fs::symlink(&other_file, folder.join("sess-link.json")).unwrap();
+        std::fs::write(folder.join("sess-junk.json"), "not a keypair").unwrap();
+        std::fs::write(folder.join("sess-big.json"), vec![b' '; 5000]).unwrap();
+
+        let keys = Keys::load(&dir.path);
+        assert!(keys.by_pubkey(&s.pubkey).is_some());
+        assert_eq!(keys.unrecorded_pubkey(&s.pubkey), None);
+        assert_eq!(keys.unrecorded_pubkey(&other.pubkey), None);
+
+        std::fs::write(dir.path.join(SESSIONS_FILE), "{}").unwrap();
+        let keys = Keys::load(&dir.path);
+        assert!(keys.by_pubkey(&s.pubkey).is_none());
+        let found = keys.unrecorded_pubkey(&s.pubkey).map(Path::to_path_buf);
+        let real = std::fs::canonicalize(&file).unwrap();
+        assert_eq!(
+            found
+                .as_deref()
+                .map(std::fs::canonicalize)
+                .transpose()
+                .unwrap(),
+            Some(real)
+        );
+        assert_eq!(keys.unrecorded_pubkey(&other.pubkey), None);
+        let reason = keys.unrecorded(&file);
+        assert!(reason.contains("failed authentication"), "{reason}");
+        assert!(reason.contains(&format!("{}.json", s.id)), "{reason}");
+
+        // A readable record that does not list the key says so.
+        std::fs::remove_file(dir.path.join(SESSIONS_FILE)).unwrap();
+        statefile::store(&dir, SESSIONS_FILE, &Sessions::default()).unwrap();
+        let keys = Keys::load(&dir.path);
+        assert!(keys.unrecorded_pubkey(&s.pubkey).is_some());
+        let reason = keys.unrecorded(&file);
+        assert!(reason.contains("does not list"), "{reason}");
+        assert!(!reason.contains("failed authentication"), "{reason}");
+        let _ = std::fs::remove_dir_all(&dir.path);
+        let _ = std::fs::remove_dir_all(&outside.path);
     }
 }

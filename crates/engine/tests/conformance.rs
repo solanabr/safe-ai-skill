@@ -284,11 +284,13 @@ fn hooks_json_final_shape() {
         }
     }
     blocking.sort();
-    let want: Vec<(String, String, String)> =
-        [("Bash", "gate-bash", ""), ("Skill", "gate-skill", "")]
-            .iter()
-            .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
-            .collect();
+    let want: Vec<(String, String, String)> = [
+        ("Bash|Delete", "gate-bash", ""),
+        ("Skill", "gate-skill", ""),
+    ]
+    .iter()
+    .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
+    .collect();
     assert_eq!(blocking, want);
     let has = |event: &str, matcher: &str, sub: &str| {
         entries(event).into_iter().any(|(m, h)| {
@@ -307,7 +309,7 @@ fn hooks_json_final_shape() {
     assert!(has("PostToolUse", "Bash|Agent|Task", "pending-notice"));
     assert!(has(
         "PostToolUseFailure",
-        "Bash|Read|Grep|mcp__.*",
+        "Bash|Read|Grep|mcp__.*|MCP:.*",
         "failure-notice"
     ));
     assert!(has("PreToolUse", "Skill", "gate-skill"));

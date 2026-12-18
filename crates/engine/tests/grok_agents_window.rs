@@ -170,6 +170,167 @@ fn an_agents_window_mcp_call_gets_the_mcp_gates_verdict() {
     assert_eq!(decision_label(&run), "deny", "{}", run.stdout);
 }
 
+/// A `Delete` gets the Bash gates' verdict on the removal it makes: a default wallet, an SSH key
+/// or safe-ai-skill's own state is denied, and so is the project folder, as `rm -rf` of them is;
+/// an ordinary file or folder of the project gets nothing.
+#[test]
+fn an_agents_window_delete_gets_the_bash_gates_verdict_on_its_removal() {
+    let w = World::new("aw-delete");
+    let wallet = w.home.join(".config/solana/id.json");
+    let key = w.home.join(".ssh/id_ed25519");
+    let state = w.data.join("tier.json");
+    for (file, text) in [
+        (&wallet, format!("{:?}\n", (1..=64).collect::<Vec<u8>>())),
+        (&key, "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n".to_string()),
+        (&state, "{}\n".to_string()),
+        (&w.proj.join("build/out.txt"), "x\n".to_string()),
+    ] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    let delete = |path: &Path| pre_tool_use(w.proj.path(), "Delete", json!({ "path": path }));
+    let judged = |call: &Value| {
+        let bash = w.run(&["gate-bash"], call);
+        let secrets = w.run(&["gate-bash-secrets"], call);
+        [decision_label(&bash), decision_label(&secrets)]
+    };
+    for path in [&wallet, &key, &state, &w.proj.path().to_path_buf()] {
+        let verdicts = judged(&delete(path));
+        assert!(
+            verdicts.contains(&"deny".to_string()),
+            "{path:?}: {verdicts:?}"
+        );
+    }
+    for path in [w.proj.join("build/out.txt"), w.proj.join("build")] {
+        assert_eq!(judged(&delete(&path)), ["", ""], "{path:?}");
+    }
+    let relative = pre_tool_use(
+        w.proj.path(),
+        "Delete",
+        json!({"target_file": "build/out.txt"}),
+    );
+    assert_eq!(judged(&relative), ["", ""]);
+    // A path under a key the translation does not read: every string the call holds is judged as
+    // a path it may remove, so a protected file named anywhere in it is refused, and an ordinary
+    // one, or a sentence, gets nothing.
+    for named in [&wallet, &key, &state] {
+        let call = json!({"files": [named], "reason": "clean up"});
+        let verdicts = judged(&pre_tool_use(w.proj.path(), "Delete", call));
+        assert!(
+            verdicts.contains(&"deny".to_string()),
+            "{named:?}: {verdicts:?}"
+        );
+    }
+    let ordinary = json!({"files": ["build/out.txt"], "reason": "clean up"});
+    let verdicts = judged(&pre_tool_use(w.proj.path(), "Delete", ordinary));
+    assert_eq!(verdicts, ["", ""]);
+}
+
+/// Whether Claude Code's `matcher` picks `tool`: letters, digits, `_`, `-`, spaces, `,` and `|`
+/// only are exact names; anything else is an unanchored regular expression, of which only the
+/// alternatives `hooks.json` uses are modelled (a word, or a word then `.*`: found anywhere).
+fn picks(matcher: &str, tool: &str) -> bool {
+    let exact = matcher
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_- ,|".contains(c));
+    if exact {
+        return matcher.split(['|', ',']).any(|n| n.trim() == tool);
+    }
+    matcher.split('|').any(|alt| {
+        let word = alt.strip_suffix(".*").unwrap_or(alt);
+        let special = ['.', '*', '+', '?', '[', '(', '{', '^', '$', '\\'];
+        assert!(
+            !word.contains(special),
+            "{matcher}: {alt} is not modelled here"
+        );
+        tool.contains(word)
+    })
+}
+
+/// The subcommands `hooks` runs on `event` for `tool`, sorted.
+fn hooks_for(hooks: &Value, event: &str, tool: &str) -> Vec<String> {
+    let groups = hooks["hooks"][event]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut out: Vec<String> = groups
+        .iter()
+        .filter(|g| picks(g["matcher"].as_str().unwrap_or(""), tool))
+        .flat_map(|g| g["hooks"].as_array().cloned().unwrap_or_default())
+        .filter_map(|h| Some(h["command"].as_str()?.rsplit(' ').next()?.to_string()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// The plugin's `hooks.json` sends the Agents Window's `Delete` to the Bash gates and its
+/// `MCP:<tool>` calls wherever Claude Code's MCP calls go; for Claude Code's own tools and MCP
+/// tools, it runs the same hooks as without the `Delete` and `MCP:.*` matchers.
+#[test]
+fn the_plugin_matchers_reach_delete_and_mcp_calls_and_nothing_new_of_claude_codes() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../plugins/safe-ai-skill/hooks/hooks.json"
+    );
+    let hooks: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(
+        hooks_for(&hooks, "PreToolUse", "Delete"),
+        ["gate-bash", "gate-bash-secrets"]
+    );
+    assert_eq!(hooks_for(&hooks, "PreToolUse", "MCP:sendSol"), ["gate-mcp"]);
+    for event in ["PostToolUse", "PostToolUseFailure"] {
+        let window = hooks_for(&hooks, event, "MCP:x");
+        assert_eq!(window, hooks_for(&hooks, event, "mcp__s__x"), "{event}");
+    }
+    let mut before = hooks.clone();
+    for groups in before["hooks"].as_object_mut().unwrap().values_mut() {
+        for g in groups.as_array_mut().unwrap() {
+            if let Some(m) = g["matcher"].as_str() {
+                g["matcher"] = json!(m.replace("|Delete", "").replace("|MCP:.*", ""));
+            }
+        }
+    }
+    // Claude Code's tools (its tools reference) and MCP names.
+    let tools = [
+        "Agent",
+        "AskUserQuestion",
+        "Bash",
+        "BashOutput",
+        "Edit",
+        "ExitPlanMode",
+        "Glob",
+        "Grep",
+        "KillShell",
+        "LSP",
+        "Monitor",
+        "MultiEdit",
+        "NotebookEdit",
+        "NotebookRead",
+        "Read",
+        "Skill",
+        "SlashCommand",
+        "Task",
+        "TodoWrite",
+        "WebFetch",
+        "WebSearch",
+        "Write",
+        "mcp__helius__sendSol",
+        "mcp__plugin_kit_db__query",
+        "mcp__x__MCP_y",
+    ];
+    for event in [
+        "PreToolUse",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "PermissionRequest",
+    ] {
+        for tool in tools {
+            let now = hooks_for(&hooks, event, tool);
+            assert_eq!(now, hooks_for(&before, event, tool), "{event} {tool}");
+        }
+    }
+}
+
 /// A read of an SSH key through the shell keeps its deny.
 #[test]
 fn an_agents_window_shell_read_of_an_ssh_key_is_denied() {
@@ -191,16 +352,26 @@ fn at_off_the_agents_window_gets_no_opinion() {
     let key = w.home.join(".ssh/id_ed25519");
     std::fs::create_dir_all(key.parent().unwrap()).unwrap();
     std::fs::write(&key, "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n").unwrap();
-    for (gate, command) in [
-        ("gate-bash", MAINNET_DEPLOY.to_string()),
-        ("gate-bash-secrets", format!("cat {}", key.display())),
+    let wallet = w.home.join(".config/solana/id.json");
+    std::fs::create_dir_all(wallet.parent().unwrap()).unwrap();
+    std::fs::write(&wallet, format!("{:?}\n", (1..=64).collect::<Vec<u8>>())).unwrap();
+    let delete = |input: Value| pre_tool_use(w.proj.path(), "Delete", input);
+    for (gate, call) in [
+        ("gate-bash", shell(w.proj.path(), MAINNET_DEPLOY)),
+        (
+            "gate-bash-secrets",
+            shell(w.proj.path(), &format!("cat {}", key.display())),
+        ),
+        ("gate-bash", delete(json!({ "path": wallet }))),
+        ("gate-bash", delete(json!({ "files": [wallet] }))),
+        ("gate-bash-secrets", delete(json!({ "files": [key] }))),
     ] {
         let run = Invocation::new(&[gate])
             .plugin_data(w.data.path())
             .home(w.home.path())
             .cwd(w.proj.path())
             .tier(common::Tier::Off)
-            .stdin(shell(w.proj.path(), &command).to_string())
+            .stdin(call.to_string())
             .run();
         assert_eq!(decision_label(&run), "", "{gate}: {}", run.stdout);
     }

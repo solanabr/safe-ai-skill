@@ -117,14 +117,19 @@ fn translate_agents_window(mut map: Map<String, Value>) -> Translated {
             map.entry(claude).or_insert(v);
         }
     }
-    let tool = map
-        .remove("tool_name")
-        .and_then(|t| t.as_str().map(|name| agents_window_tool(name, &map)));
+    let name = map.remove("tool_name");
+    let removing = name.as_ref().and_then(Value::as_str) == Some(DELETE);
+    let tool = name.and_then(|t| t.as_str().map(|name| agents_window_tool(name, &map)));
     let mut ambiguous = None;
     if let Some(tool) = &tool {
         map.insert("tool_name".into(), Value::String(tool.clone()));
     }
     let input = match (map.remove("tool_input"), tool.as_deref()) {
+        (Some(Value::Object(args)), _) if removing => {
+            let (args, unclear) = removal(args);
+            ambiguous = unclear;
+            Some(Value::Object(args))
+        }
         (Some(Value::Object(args)), Some(tool)) => {
             let (args, unclear) = claude_input(tool, args);
             ambiguous = unclear;
@@ -142,10 +147,57 @@ fn translate_agents_window(mut map: Map<String, Value>) -> Translated {
     }
 }
 
-/// Claude Code's name for an Agents Window tool: `Shell` is `Bash`; `MCP:<tool>` is
-/// `mcp__<server>__<tool>`, the server from `mcp_server_name` when the payload names it, else
-/// `mcp`; the others keep their names (`Read`, `Write`, which also carries Claude Code's edits,
-/// `Grep`, `Delete`, `Task`).
+/// The Agents Window's tool that removes a file ([`removal`]).
+const DELETE: &str = "Delete";
+
+/// A `Delete` call's input as the Bash call that removes what it names, `rm -rf -- '<path>'`, so
+/// the Bash gates judge it as they judge that removal (`-r`: a folder is removed with what it
+/// holds). The path is the one the call gives under `file_path`, `path` or `target_file` (Grok's
+/// docs do not show this input), and two of them naming different paths are ambiguous. A call
+/// that names its path under none of them has every string it holds read as a path it may
+/// remove, so the Bash gates refuse it when one is a file they protect from removal (a wallet or
+/// keypair, an SSH key, a credential store, safe-ai-skill's own files) and say nothing of the
+/// rest; one holding no string gets an empty command, which names nothing.
+fn removal(mut args: Map<String, Value>) -> (Map<String, Value>, Option<&'static str>) {
+    let mut held = Vec::new();
+    strings(&Value::Object(args.clone()), &mut held);
+    let paths: Vec<String> = ["file_path", "path", "target_file"]
+        .iter()
+        .filter_map(|key| args.remove(*key))
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let ambiguous = paths.iter().any(|p| Some(p) != paths.first());
+    let named = match paths.first() {
+        Some(path) => vec![path.clone()],
+        None => held,
+    };
+    let quoted: Vec<String> = named
+        .iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("'{}'", p.replace('\'', r"'\''")))
+        .collect();
+    let command = match quoted.is_empty() {
+        true => String::new(),
+        false => format!("rm -rf -- {}", quoted.join(" ")),
+    };
+    args.insert("command".into(), Value::String(command));
+    (args, ambiguous.then_some("path"))
+}
+
+/// Every string `value` holds, in its objects and lists too.
+fn strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
+        Value::Object(map) => map.values().for_each(|v| strings(v, out)),
+        _ => {}
+    }
+}
+
+/// Claude Code's name for an Agents Window tool: `Shell` is `Bash`, and so is `Delete`, read as
+/// the removal it makes ([`removal`]); `MCP:<tool>` is `mcp__<server>__<tool>`, the server from
+/// `mcp_server_name` when the payload names it, else `mcp`; the others keep their names (`Read`,
+/// `Write`, which also carries Claude Code's edits, `Grep`, `Task`).
 fn agents_window_tool(name: &str, map: &Map<String, Value>) -> String {
     if let Some(tool) = name.strip_prefix("MCP:") {
         let server = map
@@ -254,10 +306,9 @@ pub fn translate(value: Value) -> Translated {
             map.insert("source".into(), Value::String(source.to_string()));
         }
     }
-    let tool = map
-        .remove("toolName")
-        .or_else(|| map.remove("tool_name"))
-        .and_then(|t| t.as_str().map(claude_tool));
+    let name = map.remove("toolName").or_else(|| map.remove("tool_name"));
+    let removing = name.as_ref().and_then(Value::as_str) == Some(DELETE);
+    let tool = name.and_then(|t| t.as_str().map(claude_tool));
     let tool_input = map.remove("toolInput").or_else(|| map.remove("tool_input"));
     let mut ambiguous = None;
     if let Some(tool) = &tool {
@@ -265,6 +316,11 @@ pub fn translate(value: Value) -> Translated {
     }
     if let Some(input) = tool_input {
         let input = match (input, tool.as_deref()) {
+            (Value::Object(args), _) if removing => {
+                let (args, unclear) = removal(args);
+                ambiguous = unclear;
+                Value::Object(args)
+            }
             (Value::Object(args), Some(tool)) => {
                 let (args, unclear) = claude_input(tool, args);
                 ambiguous = unclear;
@@ -307,12 +363,12 @@ fn session_source(grok: &str) -> &str {
     }
 }
 
-/// The Claude Code name of a Grok tool: Grok's own names and the Cursor preset's, MCP tools
-/// (`server__tool`) as `mcp__server__tool`. A Claude Code name, and a name safe-ai-skill does
-/// not know, stay as they are.
+/// The Claude Code name of a Grok tool: Grok's own names and the Cursor preset's (`Delete` is the
+/// Bash removal it makes, [`removal`]), MCP tools (`server__tool`) as `mcp__server__tool`. A
+/// Claude Code name, and a name safe-ai-skill does not know, stay as they are.
 pub fn claude_tool(grok: &str) -> String {
     let name = match grok {
-        "run_terminal_command" | "Shell" => "Bash",
+        "run_terminal_command" | "Shell" | DELETE => "Bash",
         "read_file" | "hashline_read" => "Read",
         "search_replace" | "StrReplace" | "hashline_edit" => "Edit",
         "write" => "Write",
@@ -864,6 +920,49 @@ mod tests {
             let t = agents_window(common(own));
             assert_eq!(t.value["hook_event_name"], claude, "{own}");
         }
+    }
+
+    /// A `Delete` is read as the Bash removal it makes, so the Bash gates judge it: its path from
+    /// `file_path`, `path` or `target_file`, quoted for the shell.
+    #[test]
+    fn a_delete_reads_as_the_removal_it_makes() {
+        let delete = |input: Value| {
+            let fields = json!({"tool_name": "Delete", "tool_input": input});
+            agents_window(with(common("preToolUse"), fields))
+        };
+        for key in ["file_path", "path", "target_file"] {
+            let t = delete(json!({ key: "/w/proj/it's.txt" }));
+            assert_eq!(t.value["tool_name"], "Bash", "{key}");
+            let command = &t.value["tool_input"]["command"];
+            assert_eq!(command, r"rm -rf -- '/w/proj/it'\''s.txt'", "{key}");
+            assert_eq!(t.ambiguous, None, "{key}");
+        }
+        let same = delete(json!({"path": "/w/a", "file_path": "/w/a"}));
+        assert_eq!(same.ambiguous, None);
+        let two = delete(json!({"path": "/w/a", "target_file": "/w/b"}));
+        assert_eq!(two.ambiguous, Some("path"));
+        // A path under another key: every string the call holds is read as one it may remove.
+        let unread = delete(json!({"files": ["/w/it's"], "note": "", "force": true}));
+        assert_eq!(
+            unread.value["tool_input"]["command"],
+            r"rm -rf -- '/w/it'\''s'"
+        );
+        assert_eq!(unread.ambiguous, None);
+        let two = delete(json!({"targets": ["/w/a", {"also": "/w/b"}]}));
+        assert_eq!(
+            two.value["tool_input"]["command"],
+            "rm -rf -- '/w/a' '/w/b'"
+        );
+        // No string at all: nothing is named.
+        let none = delete(json!({"force": true}));
+        assert_eq!(none.value["tool_input"]["command"], "");
+        // The terminal UI's shape, should it send one.
+        let t = grok(
+            json!({"hookEventName": "pre_tool_use", "toolName": "Delete",
+                            "toolInput": {"path": "x.txt"}}),
+        );
+        assert_eq!(t.value["tool_name"], "Bash");
+        assert_eq!(t.value["tool_input"]["command"], "rm -rf -- 'x.txt'");
     }
 
     #[test]

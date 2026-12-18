@@ -102,9 +102,15 @@ pub struct UserChoice {
     pub status: UserStatus,
 }
 
-/// The key of a project root in [`TierFile::projects`].
+/// The key of a project root in [`TierFile::projects`]: the root resolved, as
+/// [`crate::policy::tier::project_root`] has it, however it is spelled. A linked worktree reads its
+/// main checkout's entry by the path git wrote in it, which may go through a link, and on Windows
+/// lacks the verbatim prefix `canonicalize` adds; a root that cannot be resolved stays as given.
 pub fn root_key(root: &Path) -> String {
-    root.to_string_lossy().into_owned()
+    crate::localfs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Load and authenticate `tier.json`.
@@ -545,6 +551,34 @@ mod tests {
         assert_eq!(s.tier, Some((Tier::Medium, TierSource::UserGlobal)));
         assert_eq!(s.env_read, None);
         let _ = std::fs::remove_dir_all(&dir.path);
+    }
+
+    /// A project's entry is found however its root is spelled: through a link here, as a linked
+    /// worktree names its main checkout by the path git wrote, which on Windows lacks the verbatim
+    /// prefix of the key a session there stored.
+    #[cfg(unix)]
+    #[test]
+    fn a_projects_entry_is_found_however_its_root_is_spelled() {
+        let dir = tmp_data("tierstate_spelled");
+        let base = dir.path.with_extension("roots");
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
+        let project = Change {
+            project: Some(root_key(&real)),
+            tier: Some(Tier::High),
+            env_read: None,
+            clear: false,
+        };
+        apply(&dir, &project, 1).unwrap();
+        assert_eq!(root_key(&base.join("link")), root_key(&real));
+        let c = user_choice(&dir, &base.join("link"));
+        assert_eq!(c.tier, Some((Tier::High, TierSource::UserProject)));
+        let c = user_choice(&dir, &base.join("link/../real"));
+        assert_eq!(c.tier, Some((Tier::High, TierSource::UserProject)));
+        assert_eq!(root_key(Path::new("/work/missing")), "/work/missing");
+        let _ = std::fs::remove_dir_all(&dir.path);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

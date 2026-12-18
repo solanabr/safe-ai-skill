@@ -21,7 +21,7 @@
           "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "ask",
-            "permissionDecisionReason": "MAINNET DEPLOY — approve to proceed"
+            "permissionDecisionReason": "MAINNET DEPLOY; a deploy grant counts it as 73.0998 SOL at most: the rent it leaves locked, at the highest rate, and its fees — approve to proceed"
           }
         }
       }

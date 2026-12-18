@@ -239,6 +239,10 @@ fn main() -> ExitCode {
     if PANIC_ASK_GATES.contains(&sub) {
         install_panic_ask(Unfinished::of(sub, rest));
     }
+    // The sandbox block closes the mainnet names the Solana CLI config connects to, as the CLI finds it.
+    if let Some(path) = safe_ai_skill::context::cli_config_path() {
+        firewall::domain::read_cli_config(path);
+    }
     // `<command> --help` prints the usage instead of running the command.
     if let Some(code) = help::flag(sub, rest) {
         return code;
@@ -2140,12 +2144,14 @@ fn cmd_gate_tamper() -> ExitCode {
         else {
             return ask_unreadable(Unreadable::Malformed, &input, &raw);
         };
-        let shell_rc = adapt::is_codex()
+        let paths = adapt::patch_paths(patch);
+        // A patch past the limit is denied unread, before any of its files is looked at.
+        let shell_rc = (adapt::is_codex() && paths.len() <= adapt::MAX_PATCH_PATHS)
             .then(|| adapt::patch_content_reason(patch, &cwd, &adapt::CodexTargets::from_env()))
             .flatten();
         match shell_rc {
             Some(reason) => Decision::Deny { reason },
-            None => apply_patch_decision(&adapt::patch_paths(patch), &cwd, &effective, &protected),
+            None => apply_patch_decision(&paths, &cwd, &effective, &protected),
         }
     } else {
         file_write_decision(tool_input, &cwd, &effective, &protected)
@@ -3737,6 +3743,7 @@ fn park_pending(
     kind: PendingKind,
     summary: &str,
     payload: serde_json::Value,
+    note: Option<&str>,
 ) -> ExitCode {
     let id = match confirm::create_pending(dir, kind, summary, payload) {
         Ok(id) => id,
@@ -3756,14 +3763,19 @@ fn park_pending(
     }
     let _ = writeln!(std::io::stderr(), "{message}");
     audit_event(&dir.path, kind_label(kind), "pending", summary);
-    print_json(&serde_json::json!({
+    let mut out = serde_json::json!({
         "command": command,
         "status": "pending",
         "request": id.as_str(),
         "summary": summary,
         "data_dir_trusted": dir.trusted,
         "message": message,
-    }));
+    });
+    if let Some(note) = note {
+        let _ = writeln!(std::io::stderr(), "Note: {note}");
+        out["note"] = serde_json::Value::from(note);
+    }
+    print_json(&out);
     ExitCode::SUCCESS
 }
 
@@ -3818,6 +3830,7 @@ fn cmd_allow(rest: &[String]) -> ExitCode {
         PendingKind::Grant,
         &request.summary(),
         payload,
+        request.limits_note().as_deref(),
     )
 }
 
@@ -3899,6 +3912,7 @@ fn cmd_tier(rest: &[String]) -> ExitCode {
             PendingKind::Tier,
             &summary,
             tierstate::to_payload(&change),
+            None,
         ),
         Plan::NoChange => {
             print_json(&serde_json::json!({
@@ -3965,9 +3979,14 @@ fn cmd_firewall(rest: &[String]) -> ExitCode {
             print_json(&v);
             ExitCode::FAILURE
         }
-        firewall::Outcome::Park { summary, payload } => {
-            park_pending("firewall", &dir, PendingKind::Firewall, &summary, payload)
-        }
+        firewall::Outcome::Park { summary, payload } => park_pending(
+            "firewall",
+            &dir,
+            PendingKind::Firewall,
+            &summary,
+            payload,
+            None,
+        ),
         firewall::Outcome::Error(e) => cli_error("firewall", &e),
     }
 }

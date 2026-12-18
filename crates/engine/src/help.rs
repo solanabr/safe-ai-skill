@@ -71,10 +71,16 @@ Requests a time-boxed grant. Nothing takes effect until you confirm it.
               reads are hard guards: no grant can relax them)
   --for       a duration such as 30m, 2h or 1d; at most 30 days
   --max-tx    per-transaction SOL limit (default 0)
-  --budget    total SOL limit (default 0); give both for a transfer or swap grant
+  --budget    total SOL limit (default 0). A grant with either at 0 covers nothing: give
+              both, sized for what the grant should cover. A deploy counts the rent it
+              leaves locked, at the highest rate, and its fees (its ask says how much):
+              a 500 KB program counts about 3.5 SOL
   --programs  comma-separated base58 addresses the grant is limited to
   --to        comma-separated base58 addresses the grant is limited to
   --danger    adds \"(danger)\" to the summary you confirm; it changes no decision
+
+example:
+  safe-ai-skill allow --scope deploy --for 30m --max-tx 5 --budget 10
 ";
 
 const REVOKE: &str = "usage: safe-ai-skill revoke

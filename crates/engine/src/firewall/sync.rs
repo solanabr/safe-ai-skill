@@ -130,14 +130,20 @@ pub struct Outcome {
 }
 
 /// Whether a change of `file` calls for a sync of the session started in `dir`: the project's
-/// policy file, anything in the project's packs, or a file that may name its RPC endpoints (an env
-/// file, `Anchor.toml`: [`super::domain::is_host_source`]). `file` may go through a linked pack
-/// directory, so its own spelling counts as well as what it resolves to.
+/// policy file, anything in the project's packs, a file that may name its RPC endpoints (an env
+/// file, `Anchor.toml`: [`super::domain::is_host_source`]), or the Solana CLI config
+/// the binary reads ([`super::domain::cli_config`]). `file` may go through a linked directory, so its own
+/// spelling counts as well as what it resolves to.
 pub fn is_watched(dir: &Path, home: Option<&Path>, file: &Path) -> bool {
     let Some(name) = file.file_name() else {
         return false;
     };
     let resolved = file.parent().map_or_else(PathBuf::new, real).join(name);
+    let resolve = |cli: &Path| Some(real(cli.parent()?).join(cli.file_name()?));
+    let cli = super::domain::cli_config();
+    if cli.is_some_and(|cli| file == cli || resolve(cli).as_ref() == Some(&resolved)) {
+        return true;
+    }
     roots(&target::locate(dir, home), dir).iter().any(|root| {
         [file, &resolved].iter().any(|f| {
             *f == overlay(root)

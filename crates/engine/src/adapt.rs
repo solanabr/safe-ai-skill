@@ -403,13 +403,14 @@ pub(crate) fn lexical(path: &Path) -> PathBuf {
 }
 
 /// `path` with its longest existing ancestor canonicalised (symlinks resolved), the rest
-/// appended; `path` itself when nothing resolves.
+/// appended; `path` itself when nothing resolves. Spelled as commands and patches spell paths
+/// ([`plainly`]), since it is compared with their words.
 pub(crate) fn canonical_prefix(path: &Path) -> PathBuf {
     let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
     let mut cur = path;
     loop {
         if let Ok(canon) = crate::localfs::canonicalize(cur) {
-            let mut out = canon;
+            let mut out = plainly(canon, cfg!(windows));
             for part in rest.iter().rev() {
                 out.push(part);
             }
@@ -423,6 +424,17 @@ pub(crate) fn canonical_prefix(path: &Path) -> PathBuf {
             _ => return path.to_path_buf(),
         }
     }
+}
+
+/// `canon`, a canonical path, without the verbatim prefix `canonicalize` puts on Windows paths
+/// (`windows`) where the plain form names the same file
+/// ([`crate::firewall::target::simplify_verbatim`]): no command word or patch path has it.
+fn plainly(canon: PathBuf, windows: bool) -> PathBuf {
+    let plain = canon
+        .to_str()
+        .filter(|_| windows)
+        .and_then(crate::firewall::target::simplify_verbatim);
+    plain.map_or(canon, PathBuf::from)
 }
 
 fn lower_components(path: &Path) -> Vec<String> {
@@ -791,6 +803,26 @@ fn bash_reason_depth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A resolved path is spelled as Codex's commands and patches spell it: on Windows without
+    /// the verbatim prefix, unless the plain form would name another file.
+    #[test]
+    fn a_resolved_path_is_spelled_as_commands_spell_it() {
+        let canon = PathBuf::from(r"\\?\C:\Users\me\.codex\hooks.json");
+        let plain = PathBuf::from(r"C:\Users\me\.codex\hooks.json");
+        assert_eq!(plainly(canon.clone(), true), plain);
+        assert_eq!(plainly(canon.clone(), false), canon);
+        let unc = PathBuf::from(r"\\?\UNC\host\share\.codex\config.toml");
+        let unc_plain = PathBuf::from(r"\\host\share\.codex\config.toml");
+        assert_eq!(plainly(unc, true), unc_plain);
+        let dotted = PathBuf::from(r"\\?\C:\Users\me\hooks.");
+        assert_eq!(plainly(dotted.clone(), true), dotted);
+        let here = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert_eq!(
+            plainly(here.clone(), cfg!(windows)),
+            canonical_prefix(&here)
+        );
+    }
 
     #[test]
     fn under_the_agents_window_an_ask_is_a_deny_and_an_allow_no_opinion() {
