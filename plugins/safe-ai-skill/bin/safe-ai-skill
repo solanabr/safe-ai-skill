@@ -22,12 +22,17 @@
 #     exits 0 with a stderr line; SessionStart adds a notice.
 #   - Out of file descriptors (the shell can't make a pipe or set one aside to redirect):
 #     every hook answers as for a crash, without running the engine, since every check below
-#     would misread it and a redirection can lose the payload on stdin.
+#     would misread it and a redirection can lose the payload on stdin. The usual hook call
+#     pays nothing for this (see "Out of file descriptors" below); the main shell never
+#     redirects stdin, and an engine run whose capture breaks is a crash too.
 #   - Codex hooks (`adapt codex <gate>`): Codex runs the call when a hook fails, so every
 #     failure above, and an engine exit other than 0 or an answer other than nothing or one
 #     deny line, prints Codex's deny JSON with exit 0. `adapt codex redact` (on in the
 #     shipped hooks) blocks the result the same way; `adapt codex session-start` reports like
-#     SessionStart. Any other `adapt` entry denies too, and SAFE_AI_SKILL_DISABLE does not
+#     SessionStart. `adapt codex prompt-guard` (UserPromptSubmit) passes on nothing or one block
+#     line and lets the prompt through on any failure, as Claude Code's prompt-guard does (with
+#     SAFE_AI_SKILL_STRICT=1 it blocks the prompt); `adapt codex session-end` continues like
+#     session-end. Any other `adapt` entry denies too, and SAFE_AI_SKILL_DISABLE does not
 #     apply to `adapt`.
 #   - opencode hooks (`adapt opencode <gate>`, run by the opencode plugin): the same deny JSON
 #     on every failure, and the engine's answer passes only when it is nothing, one deny line
@@ -124,6 +129,13 @@ case $sub in
     case ${2:-}/${3:-} in
       codex/session-start) kind=session sub='adapt codex session-start' ;;
       codex/redact) kind=codex_post ;;
+      # Codex's UserPromptSubmit: a block line stops the prompt. A failure lets the prompt
+      # through, as Claude Code's prompt-guard does, never with a PreToolUse-shaped deny, which
+      # Codex ignores on that event.
+      codex/prompt-guard) kind=codex_prompt ;;
+      # SessionEnd blocks nothing and Codex ignores its output; Claude Code's session-end is
+      # kind=other too.
+      codex/session-end) kind=other ;;
       opencode/*) kind=opencode ;;
       # Only another client's hook runs `adapt`: an entry nobody recognises (a typo in the
       # hook config) blocks rather than letting Codex run the call.
@@ -174,6 +186,15 @@ codex_fail() {
     codex) codex_deny "safe-ai-skill: $1. Codex would run this call unchecked, so it is blocked; review it and run it yourself." ;;
     opencode) codex_deny "safe-ai-skill: $1. The call is blocked; review it and run it yourself." ;;
     codex_post) codex_block "safe-ai-skill: $1. This result was not scanned for secrets, so it is withheld." ;;
+    # The prompt goes through unchecked, as with Claude Code's prompt-guard; with
+    # SAFE_AI_SKILL_STRICT=1 it is blocked, the form of Claude Code's exit 2 there that Codex reads.
+    codex_prompt)
+      if [ -n "$strict" ]; then
+        codex_block "safe-ai-skill: $1. This prompt was not checked (SAFE_AI_SKILL_STRICT=1), so it is blocked."
+      fi
+      note "safe-ai-skill: $1; the prompt was not checked"
+      exit 0
+      ;;
   esac
 }
 
@@ -234,47 +255,54 @@ if [ "${SAFE_AI_SKILL_DISABLE:-}" = 1 ] && [ "$kind" != cli ] && [ -z "$adapt_ho
   fi
 fi
 
-# uname from a system dir only: a PATH whose uname is missing or lies must not pick the
-# platform. None there is an environment failure (reported once env_failure exists).
-fixed_tool uname
-uname_tool=$tool
-os='' arch=''
-if [ -n "$uname_tool" ]; then
-  os=$("$uname_tool" -s 2>/dev/null) || os=
-  arch=$("$uname_tool" -m 2>/dev/null) || arch=
-fi
-ext=
-case $os in
-  Darwin) family=darwin ;;
-  Linux) family=linux ;;
-  MINGW* | MSYS* | CYGWIN*) family=windows ext=.exe ;;
-  *) family=unsupported ;;
-esac
-case $family/$arch in
-  darwin/arm64 | darwin/aarch64) plat=darwin-arm64 want_sha=$sha256_darwin_arm64 ;;
-  darwin/x86_64 | darwin/amd64) plat=darwin-x64 want_sha=$sha256_darwin_x64 ;;
-  linux/x86_64 | linux/amd64) plat=linux-x64 want_sha=$sha256_linux_x64 ;;
-  linux/aarch64 | linux/arm64) plat=linux-arm64 want_sha=$sha256_linux_arm64 ;;
-  # Windows on ARM runs the x64 build under emulation.
-  windows/x86_64 | windows/amd64 | windows/aarch64 | windows/arm64)
-    plat=windows-x64 want_sha=$sha256_windows_x64
-    ;;
-  *) plat= ;;
-esac
-
 # uname output ends up in JSON, so anything outside this set makes the label "unknown".
 safe=0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-
-label=${plat:-${os:-unknown}/${arch:-unknown}}
-case $label in
-  *[!/$safe]*) label=unknown ;;
-esac
+label=unknown
+
+# platform: sets family, plat, want_sha, ext and label, from uname in a system dir only: a PATH
+# whose uname is missing or lies must not pick the platform. None there is an environment
+# failure (reported once env_failure exists). It runs after the descriptor check below; until
+# then the label is "unknown".
+platform() {
+  fixed_tool uname
+  uname_tool=$tool
+  os='' arch=''
+  if [ -n "$uname_tool" ]; then
+    os=$("$uname_tool" -s 2>/dev/null) || os=
+    arch=$("$uname_tool" -m 2>/dev/null) || arch=
+  fi
+  ext=
+  case $os in
+    Darwin) family=darwin ;;
+    Linux) family=linux ;;
+    MINGW* | MSYS* | CYGWIN*) family=windows ext=.exe ;;
+    *) family=unsupported ;;
+  esac
+  case $family/$arch in
+    darwin/arm64 | darwin/aarch64) plat=darwin-arm64 want_sha=$sha256_darwin_arm64 ;;
+    darwin/x86_64 | darwin/amd64) plat=darwin-x64 want_sha=$sha256_darwin_x64 ;;
+    linux/x86_64 | linux/amd64) plat=linux-x64 want_sha=$sha256_linux_x64 ;;
+    linux/aarch64 | linux/arm64) plat=linux-arm64 want_sha=$sha256_linux_arm64 ;;
+    # Windows on ARM runs the x64 build under emulation.
+    windows/x86_64 | windows/amd64 | windows/aarch64 | windows/arm64)
+      plat=windows-x64 want_sha=$sha256_windows_x64
+      ;;
+    *) plat= ;;
+  esac
+  label=${plat:-${os:-unknown}/${arch:-unknown}}
+  case $label in
+    *[!/$safe]*) label=unknown ;;
+  esac
+}
 
 # env_failure <reason> [<detail>]: the engine can't run here, so fail open with a notice.
 # <reason> is a fixed phrase (it goes into JSON). <detail> goes to stderr, which Claude Code
 # keeps in its debug log for an exit-0 hook, and, reduced to a JSON-safe character set, into
-# the SessionStart systemMessage: the one place the user sees why.
+# the SessionStart systemMessage: the one place the user sees why. A shell out of file
+# descriptors fails these checks too, so that comes first: then it is a crash.
 env_failure() {
-  printf 'safe-ai-skill: firewall inactive on %s: %s%s\n' "$label" "$1" "${2:+: $2}" >&2
+  fds_ok || out_of_fds
+  note "safe-ai-skill: firewall inactive on $label: $1${2:+: $2}"
   why=
   if [ -n "${2:-}" ]; then
     fixed_tool tr
@@ -315,7 +343,8 @@ env_failure() {
 
 # tampered: the prebuilt fails its sha256 check, so it never runs.
 tampered() {
-  printf 'safe-ai-skill: %s fails its sha256 check (tampered, or not the binary this release shipped); not running it\n' "${bin##*/}" >&2
+  fds_ok || out_of_fds
+  note "safe-ai-skill: ${bin##*/} fails its sha256 check (tampered, or not the binary this release shipped); not running it"
   codex_fail "the engine binary on $label fails its sha256 check (tampered?) and was not run"
   case $kind in
     solana | mcp | skill | cli) exit 2 ;;
@@ -369,12 +398,11 @@ sha256_ok() {
   [ "$got" = "$want_sha" ]
 }
 
-# answered: whether the engine's stdout ($out, ending in run_engine's ".") is one whole
-# PreToolUse ask or deny line, which a panicking engine writes before it aborts; sets line.
-# A line cut short inside its reason ends in an escaped quote and does not count.
+# answered: whether the engine's stdout ($out) is one complete PreToolUse ask or deny line, which
+# a panicking engine writes before it aborts; sets line. A line cut short inside its reason
+# ends in an escaped quote and does not count.
 answered() {
-  line=${out%.}
-  line=${line%"$nl"}
+  line=${out%"$nl"}
   case $line in
     *"$nl"* | *'\"}}') return 1 ;;
     '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"'*'"}}' | \
@@ -474,11 +502,35 @@ signals() {
   return 2
 }
 
-# note <line>: a stderr line, unless the shell is out of file descriptors ($fds_short): a shell
-# that can't set stdout aside to send a builtin's output to stderr may move stdout there for
-# good, and the hook's answer with it.
+# fds_ok: whether the shell has the file descriptors the shim needs: a pipe for a command
+# substitution, and stdin and stderr each set aside while a builtin's are redirected. The
+# shell's own complaint, sent into the pipe, spoils the "ok". It runs in a subshell of its own:
+# when pipe() fails, bash closes two descriptors it never opened (command_substitute's
+# uninitialized fildes), which can be this shell's stdin or stdout. Asked once per run.
+fds_state=
+fds_ok() {
+  if [ -z "$fds_state" ]; then
+    if (
+      fds=$(exec 2>&1; { printf ok; } </dev/null 2>/dev/null)
+      [ "$fds" = ok ]
+    ) 2>/dev/null; then fds_state=ok; else fds_state=short; fi
+  fi
+  [ "$fds_state" = ok ]
+}
+
+# out_of_fds: the shell is out of file descriptors (fds_ok failed), so answer as for a crash,
+# without running the engine.
+out_of_fds() {
+  fds_state=short out='' nl='
+'
+  crashed 0 'out of file descriptors'
+}
+
+# note <line>: a stderr line, only once fds_ok has passed: a shell that can't set stdout aside
+# to send a builtin's output to stderr may move stdout there for good, and the hook's answer
+# with it. The usual hook call writes none, so it never pays for the check.
 note() {
-  [ -n "${fds_short:-}" ] || printf '%s\n' "$1" >&2
+  if fds_ok; then printf '%s\n' "$1" >&2; fi
 }
 
 # crashed <status> [<how>]: the engine started and died (with <how>: could not be run), so
@@ -491,6 +543,9 @@ note() {
 crashed() {
   if [ -n "${2:-}" ]; then
     how=$2
+  elif [ "$1" = 71 ]; then
+    # The engine's own exit for a hook that could not get the file descriptors it needs.
+    how='out of file descriptors'
   elif [ "$1" -gt 128 ]; then how="signal $(($1 - 128))"; else how="exit $1"; fi
   codex_fail "the engine failed ($how)"
   case $kind in
@@ -598,19 +653,23 @@ stat_split() {
 }
 
 # cache_hit: whether the cache vouches for $bin (see the header). Any doubt is a miss.
+# The cache line is read in the same substitution as the stats, after them: no redirection of
+# the shim's own stdin, which holds the payload, and no added subshell.
 cache_hit() {
   [ -n "$cache" ] && [ ! -L "$bin" ] && [ -f "$cache" ] && [ ! -L "$cache" ] || return 1
-  stats=$(file_stats "$bin" "$cache") || return 1
+  stats=$(file_stats "$bin" "$cache" && IFS= read -r have <"$cache" &&
+    printf '%s\n' "$have") || return 1
   case $stats in
-    *"$cache_nl"*"$cache_nl"*) return 1 ;;
-    *"$cache_nl"*) ;;
+    *"$cache_nl"*"$cache_nl"*"$cache_nl"*) return 1 ;;
+    *"$cache_nl"*"$cache_nl"*) ;;
     *) return 1 ;;
   esac
+  have=${stats##*"$cache_nl"}
+  stats=${stats%"$cache_nl"*}
   stat_split "${stats#*"$cache_nl"}" || return 1
   c_uid=$s_uid c_perm=$s_perm
   stat_split "${stats%%"$cache_nl"*}" || return 1
   [ "$c_perm" = 600 ] && [ "$c_uid" = "$s_uid" ] || return 1
-  IFS= read -r have <"$cache" 2>/dev/null || return 1
   [ "$have" = "v1 $plat $want_sha $s_fp" ]
 }
 
@@ -649,21 +708,21 @@ cache_store() {
   mv -f "$tmp" "$cache" 2>/dev/null || rm -f "$tmp" 2>/dev/null
 }
 
-# Out of file descriptors the shell can't make a pipe for a command substitution, or set a
-# descriptor aside while it redirects one (some shells then redirect anyway and lose it), and
-# the checks below would misread that: an unsupported platform, a sha256 check that failed to
-# run, the payload on stdin lost to the cache read. Hooks first try, in a subshell, the most
-# the shim needs at once: a pipe, and stdin and stderr each set aside; the shell's own
-# complaint, sent into the pipe, spoils the "ok". Falling short is a crash.
-if [ "$kind" != cli ]; then
-  fds=$(exec 2>&1; { printf ok; } </dev/null 2>/dev/null)
-  if [ "$fds" != ok ]; then
-    fds_short=1 out='' nl='
-'
-    crashed 0 'out of file descriptors'
-  fi
+# Out of file descriptors. A shell short of them can't make the pipe of a command substitution,
+# and bash then also closes two descriptors it never opened, which can be stdin or stdout; or it
+# can't set a descriptor aside while it redirects one, and some shells then redirect anyway and
+# lose it. The checks below would misread that, as an unsupported platform or a sha256 check
+# that failed to run. So before the first substitution a hook makes sure there are enough
+# (fds_ok), unless the shell's own script descriptor already shows it: bash keeps the script on
+# fd 255 when the limit is 256 or more, and dash, ash and ksh on fd 10, so 3 to 9 are free for
+# pipes. Those two checks are a stat each, so the usual hook call costs nothing extra. Past
+# this point the main shell redirects nothing on the usual way to the engine; a check that
+# fails, and an engine run whose capture breaks, ask fds_ok first. Falling short is a crash.
+if [ "$kind" != cli ] && [ ! -e /dev/fd/255 ] && [ ! -e /dev/fd/10 ] && ! fds_ok; then
+  out_of_fds
 fi
 
+platform
 if [ -z "$uname_tool" ]; then env_failure 'no uname in /usr/bin, /bin or /run/current-system/sw/bin to identify the platform'; fi
 if [ -z "$plat" ]; then env_failure 'unsupported platform'; fi
 bin=$self_dir/safe-ai-skill-$plat$ext
@@ -717,31 +776,60 @@ with_repo_note() {
 note_repo=
 if [ -n "$repo_disable" ] && [ "$kind" = session ]; then note_repo=1; fi
 
-# run_engine <args...>: run the engine. Its stdout goes to ours, followed by "." (so
-# trailing newlines survive capture), or on 126/127 by a newline and the first line of
-# the start error. Its stderr is held back until it exits, so a failed start adds no
-# lines of its own.
+# run_engine <args...>: run the engine, in a command substitution. Its stdout goes to ours,
+# followed by "." and its exit status (so trailing newlines survive capture, and a capture cut
+# short shows), or on 126/127 by a newline, the first line of the start error, then "." and
+# the status; ".x" when the engine could not be run at all (the "x" written ahead of its
+# stderr shows that the pipe for it was made). Its stderr is held back until it exits, so a
+# failed start adds no lines of its own. Neither form below sets a descriptor aside to move
+# the three, nor adds a process: bash moves them in the engine's own process, after its fork;
+# dash and the other shells set one aside for each redirection of a command, but none for
+# those of a subshell in parentheses, which ends the substitution in the same process.
 run_engine() {
-  { err=$("$bin" "$@" 2>&1 1>&3 3>&-); s=$?; } 3>&1
-  case $s in
-    126 | 127) printf '\n%s' "${err%%"$nl"*}" ;;
+  exec 3>&1
+  if [ -n "${BASH_VERSION-}" ]; then
+    err=$(printf x; "$bin" "$@" 2>&1 1>&3 3>&-)
+  else
+    err=$(printf x; (exec "$bin" "$@") 2>&1 1>&3 3>&-)
+  fi
+  s=$?
+  case $err in
+    x*) err=${err#x} ;;
     *)
-      if [ -n "$err" ]; then printf '%s\n' "$err" >&2; fi
-      printf .
+      printf .x
+      return 0
       ;;
   esac
-  return "$s"
+  case $s in
+    126 | 127) printf '\n%s.%s' "${err%%"$nl"*}" "$s" ;;
+    *)
+      printf .%s "$s"
+      if [ -n "$err" ]; then
+        exec 1>&2
+        printf '%s\n' "$err"
+      fi
+      ;;
+  esac
 }
 
-status=0
-out=$(run_engine "$@") || status=$?
+# The status comes from the capture, never from $?: a substitution that could not run leaves $?
+# as it was. No status there, or "x", is an engine that did not run: a crash.
+out=$(run_engine "$@")
+status=${out##*.}
+case $status in
+  '' | *[!0-9]*)
+    fds_ok || out_of_fds
+    crashed 0 'could not be run'
+    ;;
+esac
+out=${out%.*}
 
 # Codex: only nothing, or one line of the expected answer, reaches Codex; anything else (a
-# second line, which Codex could not parse, included) blocks.
+# second line, which Codex could not parse, included) blocks. An answer the shell can't write
+# exits 2, which Codex takes as a block.
 # shellcheck disable=SC2016 # backticks are literal text in two of these messages
 case $kind/$status in
   codex/0 | codex_post/0 | opencode/0)
-    out=${out%.}
     out=${out%"$nl"}
     case $kind/$out in
       */) exit 0 ;;
@@ -750,30 +838,44 @@ case $kind/$status in
         'opencode/{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",'*'}}' | \
         'opencode/{"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":'*'}}' | \
         'codex_post/{"decision":"block","reason":"'*'"}')
-        printf '%s\n' "$out"
+        printf '%s\n' "$out" || exit 2
         exit 0
         ;;
     esac
     codex_fail 'the engine gave an answer the client cannot use'
     ;;
-  codex/126 | codex/127 | codex_post/126 | codex_post/127 | opencode/126 | opencode/127) ;;
-  codex/3 | codex_post/3) codex_fail 'this hook entry is misconfigured (see `safe-ai-skill adapt codex` usage); fix the hooks.json command' ;;
+  # The prompt guard passes on nothing or one block line; anything else lets the prompt through.
+  codex_prompt/0)
+    out=${out%"$nl"}
+    case $out in
+      '') exit 0 ;;
+      *"$nl"*) ;;
+      '{"decision":"block","reason":"'*'"}')
+        printf '%s\n' "$out" || exit 2
+        exit 0
+        ;;
+    esac
+    codex_fail 'the prompt guard gave an answer Codex cannot use'
+    ;;
+  codex/126 | codex/127 | codex_post/126 | codex_post/127 | opencode/126 | opencode/127 | \
+    codex_prompt/126 | codex_prompt/127) ;;
+  codex/3 | codex_post/3 | codex_prompt/3) codex_fail 'this hook entry is misconfigured (see `safe-ai-skill adapt codex` usage); fix the hooks.json command' ;;
   opencode/3) codex_fail 'this adapt entry is misconfigured (see `safe-ai-skill adapt opencode` usage); reinstall the opencode plugin' ;;
-  codex/* | codex_post/* | opencode/*) crashed "$status" ;;
+  codex/* | codex_post/* | opencode/* | codex_prompt/*) crashed "$status" ;;
 esac
 
 case $status in
   0 | 2 | 3)
-    out=${out%.}
     # SessionStart reports an ignored repo-set DISABLE (with_repo_note). On exit 2/3 the
-    # engine's verdict stands and stderr names it.
+    # engine's verdict stands and stderr names it. An answer the shell can't write exits 2,
+    # which blocks, rather than 0 with no answer.
     if [ -n "$note_repo" ] && [ "$status" != 0 ]; then
-      printf 'safe-ai-skill: %s\n' "$repo_note" >&2
-      printf '%s' "$out"
+      note "safe-ai-skill: $repo_note"
+      printf '%s' "$out" || exit 2
     elif [ -n "$note_repo" ]; then
-      with_repo_note "$out"
+      with_repo_note "$out" || exit 2
     else
-      printf '%s' "$out"
+      printf '%s' "$out" || exit 2
     fi
     exit "$status"
     ;;

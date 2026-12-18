@@ -8,8 +8,10 @@
 #
 # Then, when `claude` is on PATH, it installs the Claude Code plugin, which is what
 # runs the hooks: the same `claude plugin marketplace add` + `claude plugin install`
-# a manual install runs. It leaves an already installed copy (for example
-# safe-ai-skill@stbr from solana-ai-kit) alone, since two copies don't both run.
+# a manual install runs. A copy already installed for the user (this marketplace's, or
+# another's such as safe-ai-skill@stbr from solana-ai-kit) is left alone, since two copies
+# don't both run; so are copies installed only in some projects, where a copy for the user
+# would be a second one or be listed twice: it says which, and how to install anyway.
 # SAFE_AI_SKILL_PLUGIN=0 installs the CLI only.
 #
 # From 1.3.0 a release also ships the plugin's POSIX shim (safe-ai-skill-shim). On
@@ -296,10 +298,133 @@ if ! command -v claude >/dev/null 2>&1; then
   exit 0
 fi
 
-installed="$(claude plugin list --json 2>/dev/null \
-  | grep -o '"id": *"safe-ai-skill@[^"]*"' | head -n1 | sed 's/.*"\(safe-ai-skill@[^"]*\)"$/\1/')" || installed=""
-if [ -n "${installed}" ]; then
-  err "the Claude Code plugin is already installed as ${installed}; left as it is."
+# json_records <keys>: reads a JSON array of objects on stdin and prints, per object, the values
+# of <keys> (space-separated names) joined by tabs, "" for a missing one. A small scanner that
+# follows strings and nesting, so neither the output's layout nor a nested field misleads it.
+json_records() {
+  awk -v keys="$1" '
+    function got(v) {
+      if (depth != 2) return
+      if (key == "") key = v
+      else if (colon) { rec[key] = v; key = ""; colon = 0 }
+    }
+    function emit(   j, line) {
+      line = ""
+      for (j = 1; j <= n; j++) line = line (j > 1 ? "\t" : "") ((want[j] in rec) ? rec[want[j]] : "")
+      print line
+      split("", rec)
+    }
+    BEGIN { n = split(keys, want, " "); depth = 0 }
+    { text = text $0 "\n" }
+    END {
+      len = length(text)
+      for (i = 1; i <= len; i++) {
+        c = substr(text, i, 1)
+        if (instr) {
+          if (esc) { tok = tok c; esc = 0 }
+          else if (c == "\\") { tok = tok c; esc = 1 }
+          else if (c == "\"") { instr = 0; got(tok) }
+          else tok = tok c
+        } else if (c == "\"") { instr = 1; tok = "" }
+        else if (c == "{" || c == "[") { depth++; key = ""; colon = 0; if (depth == 2) split("", rec) }
+        else if (c == "}" || c == "]") { if (c == "}" && depth == 2) emit(); depth--; key = ""; colon = 0 }
+        else if (c == ":") colon = 1
+        else if (c == ",") { key = ""; colon = 0 }
+        else if (c ~ /[A-Za-z0-9.+-]/) {
+          lit = c
+          while (i < len && substr(text, i + 1, 1) ~ /[A-Za-z0-9.+-]/) { i++; lit = lit substr(text, i, 1) }
+          got(lit)
+        }
+      }
+    }'
+}
+
+# Which copies of the plugin are installed, and where. Claude Code can install the same plugin
+# from two marketplaces, and from two only one copy's hooks register, with no telling which
+# (README "solana-ai-kit users"). So: this marketplace's copy for the user is left as it is; so
+# is another marketplace's copy for the user (the kit's `stbr`). Copies installed only in some
+# projects get nothing for the user either: another marketplace's would then be a second copy
+# there, and this marketplace's is then listed twice there, once per scope (Claude Code 2.1.330,
+# `claude plugin list`). Each case says how to install anyway.
+list="$(claude plugin list --json 2>/dev/null)" || list=""
+records="$(printf '%s\n' "${list}" | json_records 'id scope version projectPath')" || records=""
+nl='
+'
+tab="$(printf '\t')"
+own_user="" own_version="" other_user="" projects="" other_project=""
+while [ -n "${records}" ]; do
+  rec="${records%%"${nl}"*}"
+  case "${records}" in
+    *"${nl}"*) records="${records#*"${nl}"}" ;;
+    *) records="" ;;
+  esac
+  id="${rec%%"${tab}"*}" rest="${rec#*"${tab}"}"
+  scope="${rest%%"${tab}"*}" rest="${rest#*"${tab}"}"
+  ver="${rest%%"${tab}"*}" project="${rest#*"${tab}"}"
+  case "${id}" in
+    safe-ai-skill@*) ;;
+    *) continue ;;
+  esac
+  if [ "${scope}" = user ]; then
+    if [ "${id}" = "${PLUGIN_ID}" ]; then own_user=1 own_version="${ver}"; else other_user="${id}"; fi
+  else
+    projects="${projects}${nl}  ${id} (${scope} scope) in ${project:-a project}"
+    if [ "${id}" != "${PLUGIN_ID}" ]; then other_project=1; fi
+  fi
+done
+# Another layout of the list (no records read from it) that still names a copy: as before 1.3.13.
+if [ -z "${own_user}${other_user}${projects}" ]; then
+  case "${list}" in
+    *'"safe-ai-skill@'*)
+      err "the Claude Code plugin is already installed; left as it is (see claude plugin list)."
+      exit 0
+      ;;
+  esac
+fi
+
+# marketplace_source <name>: where `claude plugin marketplace list` says <name> comes from.
+marketplace_source() {
+  markets="$(claude plugin marketplace list --json 2>/dev/null | json_records 'name source repo url path')" || markets=""
+  while [ -n "${markets}" ]; do
+    rec="${markets%%"${nl}"*}"
+    case "${markets}" in
+      *"${nl}"*) markets="${markets#*"${nl}"}" ;;
+      *) markets="" ;;
+    esac
+    [ "${rec%%"${tab}"*}" = "$1" ] || continue
+    rest="${rec#*"${tab}"}"
+    kind="${rest%%"${tab}"*}" rest="${rest#*"${tab}"}"
+    repo="${rest%%"${tab}"*}" rest="${rest#*"${tab}"}"
+    url="${rest%%"${tab}"*}" path="${rest#*"${tab}"}"
+    printf '%s' "${repo:-${url:-${path:-${kind}}}}"
+    return 0
+  done
+}
+
+if [ -n "${own_user}" ]; then
+  err "the Claude Code plugin is already installed for your user as ${PLUGIN_ID}${own_version:+ ${own_version}}; left as it is."
+  if [ -n "${own_version}" ] && [ "${own_version}" != "${VERSION}" ]; then
+    err "To update it to ${VERSION}, run:"
+    err "  claude plugin marketplace update safe-ai-skill"
+    err "  claude plugin update ${PLUGIN_ID}"
+  fi
+  exit 0
+fi
+if [ -n "${other_user}" ]; then
+  from="$(marketplace_source "${other_user#safe-ai-skill@}")"
+  err "the Claude Code plugin is already installed for your user as ${other_user}${from:+, from ${from}}; left as it is, since with two copies installed only one copy's hooks register."
+  err "To move to ${PLUGIN_ID}, read https://github.com/${REPO}/blob/main/docs/upgrading.md#moving-from-safe-ai-skillstbr first."
+  exit 0
+fi
+if [ -n "${projects}" ]; then
+  if [ -n "${other_project}" ]; then
+    err "the Claude Code plugin was NOT installed for your user: these projects have another marketplace's copy:${projects}"
+    err "Outside them no hooks run. A copy for your user would be a second copy in those projects, and with two copies only one copy's hooks register there. To install it anyway, run:"
+  else
+    err "the Claude Code plugin was NOT installed for your user: it is installed in these projects only:${projects}"
+    err "Outside them no hooks run. Installed for your user too, Claude Code lists it twice in those projects, once per scope. To install it for your user anyway, run:"
+  fi
+  plugin_commands
   exit 0
 fi
 

@@ -46,6 +46,25 @@ mod help;
 /// Exit status for an invocation error (unknown or missing subcommand), distinct from a verdict.
 const EXIT_USAGE: u8 = 3;
 
+/// Exit status of a hook that could not get the file descriptors it needs ([`descriptors_spare`]).
+/// The shim, and each client that runs the engine, takes it for a crash.
+const EXIT_NO_DESCRIPTORS: u8 = 71;
+
+/// How many more files a hook must be able to hold open at once: a file and the directory it is
+/// read from, and one more for a pipe or a file a check opens beside them.
+const SPARE_DESCRIPTORS: usize = 3;
+
+/// The subcommands that only run as a client's hook, besides [`DEADLINE_GATES`], `verify session`
+/// and `adapt` ([`is_hook`]).
+const OTHER_HOOKS: &[&str] = &[
+    "redact",
+    "failure-notice",
+    "prompt-guard",
+    "pending-notice",
+    "session-end",
+    "firewall-sync",
+];
+
 /// Reason for the `ask` on a PreToolUse payload over [`io::MAX_STDIN_BYTES`].
 const OVERSIZED_REASON: &str =
     "safe-ai-skill: hook input exceeds 1 MiB and was not inspected; review this call manually.";
@@ -224,6 +243,13 @@ fn main() -> ExitCode {
     if let Some(code) = help::flag(sub, rest) {
         return code;
     }
+    if is_hook(sub, rest) && !descriptors_spare() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "safe-ai-skill: out of file descriptors; {sub} did not run"
+        );
+        return ExitCode::from(EXIT_NO_DESCRIPTORS);
+    }
     match SUBCOMMANDS.iter().find(|(name, _)| *name == sub) {
         Some((name, handler)) if DEADLINE_GATES.contains(name) => run_with_deadline(
             gate_deadline(),
@@ -255,6 +281,37 @@ fn deadline_from(value: Option<&str>) -> Duration {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(Duration::from_millis)
         .map_or(GATE_DEADLINE, |d| d.clamp(floor, GATE_DEADLINE))
+}
+
+/// Whether `sub` with `rest` runs as a client's hook, not as a command a person types.
+fn is_hook(sub: &str, rest: &[String]) -> bool {
+    DEADLINE_GATES.contains(&sub)
+        || OTHER_HOOKS.contains(&sub)
+        || sub == "adapt"
+        || (sub == "verify" && rest.first().is_some_and(|a| a == "session"))
+}
+
+/// Whether this process can open [`SPARE_DESCRIPTORS`] more files at once. Short of them, a file
+/// a check could not open would read as one that is not there (a project's policy and the tier it
+/// raises, say), so a hook stops as a crashed one does instead ([`EXIT_NO_DESCRIPTORS`]). Only
+/// running out (EMFILE, ENFILE) counts: any other error opening `/dev/null` says nothing about
+/// descriptors.
+#[cfg(unix)]
+fn descriptors_spare() -> bool {
+    let mut held = Vec::with_capacity(SPARE_DESCRIPTORS);
+    while held.len() < SPARE_DESCRIPTORS {
+        match std::fs::File::open("/dev/null") {
+            Ok(file) => held.push(file),
+            Err(e) => return !matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)),
+        }
+    }
+    true
+}
+
+/// [`descriptors_spare`] off Unix, where no hook runs short of them.
+#[cfg(not(unix))]
+fn descriptors_spare() -> bool {
+    true
 }
 
 /// The decision the running gate reached, recorded before it audits and emits, so a

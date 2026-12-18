@@ -309,11 +309,17 @@ run_prompt() {
 
 checks=0
 fails=0
+skips=0
 t() { tname=$1; }
 check() { checks=$((checks + 1)); }
 fail() {
   fails=$((fails + 1))
   printf 'not ok - [%s] %s: %s\n' "$sh_name" "$tname" "$1"
+}
+# skip <why>: a case this machine can't run, said and counted in the summary.
+skip() {
+  skips=$((skips + 1))
+  printf 'skip - [%s] %s\n' "$sh_name" "$1"
 }
 snippet() { head -c 400 "$1" | tr '\n' '|'; }
 
@@ -340,8 +346,8 @@ expect_no_err() {
 }
 expect_err_lines() {
   check
-  lines=$(wc -l <"$case_dir/err" | tr -d ' ')
-  [ "$lines" = "$1" ] || fail "$lines stderr lines, want $1: <$(snippet "$case_dir/err")>"
+  err_lines=$(wc -l <"$case_dir/err" | tr -d ' ')
+  [ "$err_lines" = "$1" ] || fail "$err_lines stderr lines, want $1: <$(snippet "$case_dir/err")>"
 }
 expect_err_has() {
   check
@@ -548,6 +554,65 @@ codex_matrix() {
   run adapt codex gate-bash
   expect_rc 0
   expect_codex_deny
+
+  # Codex's UserPromptSubmit (`adapt codex prompt-guard`): the engine's block line, or nothing,
+  # passes on. Every failure lets the prompt through, exit 0 and nothing on stdout, as Claude
+  # Code's prompt-guard does: never a PreToolUse-shaped deny, which Codex ignores there.
+  for b in block silent; do
+    fresh
+    engine "$bin_dir/safe-ai-skill-linux-x64" "$b"
+    t "codex prompt-guard: an engine $b answer passes through"
+    run adapt codex prompt-guard
+    expect_rc 0
+    case $b in
+      block) expect_out "$BLOCK" ;;
+      silent) expect_no_out ;;
+    esac
+    expect_ran safe-ai-skill-linux-x64
+  done
+  for b in ok planted deny deny2 garbage exit:1 exit:2 exit:3 exit:134 kill; do
+    fresh
+    engine "$bin_dir/safe-ai-skill-linux-x64" "$b"
+    t "codex prompt-guard: engine $b lets the prompt through with exit 0"
+    run adapt codex prompt-guard
+    expect_rc 0
+    expect_no_out
+  done
+  for sc in missing sunos nouname exit127 noexec; do
+    env_case "$sc"
+    t "codex prompt-guard: $sc lets the prompt through with exit 0"
+    run adapt codex prompt-guard
+    expect_rc 0
+    expect_no_out
+  done
+  fresh
+  engine "$bin_dir/safe-ai-skill-linux-x64" block
+  stamp
+  engine "$bin_dir/safe-ai-skill-linux-x64" planted
+  no_stamp=1
+  t "codex prompt-guard: a tampered engine never runs, and the prompt goes through"
+  run adapt codex prompt-guard
+  expect_rc 0
+  expect_no_out
+  expect_not_ran safe-ai-skill-linux-x64
+  fresh
+  engine "$bin_dir/safe-ai-skill-linux-x64" exit:1
+  e_strict=1
+  t "codex prompt-guard: with SAFE_AI_SKILL_STRICT=1 a failure blocks the prompt"
+  run adapt codex prompt-guard
+  expect_rc 0
+  expect_codex_block
+  e_strict=
+  # Codex's SessionEnd (`adapt codex session-end`) continues whatever the engine does.
+  for b in silent ok exit:1 kill; do
+    fresh
+    engine "$bin_dir/safe-ai-skill-linux-x64" "$b"
+    t "codex session-end: engine $b continues with exit 0, no deny"
+    run adapt codex session-end
+    expect_rc 0
+    check
+    if grep -q permissionDecision "$case_dir/out"; then fail "stdout <$(snippet "$case_dir/out")>"; fi
+  done
 }
 
 # opencode hooks (`adapt opencode …`, run by the opencode plugin): the same deny JSON on
@@ -616,7 +681,7 @@ cache_matrix() {
   check
   [ -z "$(find "$data_dir" -name '.shim-verified-*')" ] || fail "a temp file was left behind"
 
-  rm -f "$marks"/*
+  rm -f "${marks:?}"/*
   t "cache: a second run skips the hash"
   run gate-read
   expect_rc 0
@@ -625,7 +690,7 @@ cache_matrix() {
   expect_ran safe-ai-skill-linux-x64
 
   for off in 0 envset; do
-    rm -f "$marks"/*
+    rm -f "${marks:?}"/*
     if [ "$off" = 0 ]; then e_cache=0; else e_data=; fi
     t "cache: off ($off) hashes on every call"
     run gate-read
@@ -646,7 +711,7 @@ cache_matrix() {
       garbage) printf 'v1 junk\n' >"$cache" ;;
       empty) : >"$cache" ;;
     esac
-    rm -f "$marks"/*
+    rm -f "${marks:?}"/*
     t "cache: a $bad cache is not trusted"
     run gate-read
     expect_rc 0
@@ -672,7 +737,7 @@ cache_matrix() {
   cp -p "$bin_dir/safe-ai-skill-linux-x64" "$case_dir/ref"
   engine "$bin_dir/safe-ai-skill-linux-x64" planted
   touch -r "$case_dir/ref" "$bin_dir/safe-ai-skill-linux-x64"
-  rm -f "$marks"/*
+  rm -f "${marks:?}"/*
   run gate-bash
   expect_rc 2
   expect_ran sha
@@ -688,7 +753,7 @@ cache_matrix() {
   engine "$case_dir/swap" planted
   touch -r "$case_dir/ref" "$case_dir/swap"
   mv -f "$case_dir/swap" "$bin_dir/safe-ai-skill-linux-x64"
-  rm -f "$marks"/*
+  rm -f "${marks:?}"/*
   run gate-bash
   expect_rc 2
   expect_ran sha
@@ -712,12 +777,12 @@ cache_matrix() {
     check
     [ ! -e "$cache" ] || fail "a just-changed prebuilt was cached"
   else
-    echo "skip: could not run the shim within one second of rewriting the prebuilt"
+    skip "could not run the shim within one second of rewriting the prebuilt"
   fi
 
   t "cache: Windows never caches (a user process can set ctime there)"
   u_s=MINGW64_NT-10.0-22631
-  rm -f "$marks"/*
+  rm -f "${marks:?}"/*
   run gate-read
   expect_rc 0
   expect_ran safe-ai-skill-windows-x64.exe
@@ -768,7 +833,7 @@ matrix() {
     expect_no_out
     expect_no_err
   else
-    echo "skip: no native true to run as the engine"
+    skip "no native true to run as the engine"
   fi
 
   # Engine verdicts (exit 0/2/3) pass through untouched.
@@ -921,8 +986,9 @@ matrix() {
     for p in $decoys; do expect_not_ran "safe-ai-skill-$p"; done
   done
 
-  # Engine crash (signal, or exit not in {0,2,3}): the Solana and MCP gates block.
-  for sc in exit:1 exit:101 exit:139 kill; do
+  # Engine crash (signal, or exit not in {0,2,3}): the Solana and MCP gates block. Exit 71 is
+  # the engine's own for a hook short of file descriptors.
+  for sc in exit:1 exit:71 exit:101 exit:139 kill; do
     fresh
     engine "$bin_dir/safe-ai-skill-linux-x64" "$sc"
     t "crash $sc: gate-bash blocks"
@@ -1002,6 +1068,12 @@ matrix() {
     run status
     expect_rc "$want"
   done
+  fresh
+  engine "$bin_dir/safe-ai-skill-linux-x64" exit:71
+  t "crash exit:71: the answer says the engine was out of file descriptors"
+  run gate-read
+  expect_rc 0
+  expect_json '"out of file descriptors" in d["hookSpecificOutput"]["permissionDecisionReason"]'
 
   # A panicking engine writes the gate's answer (its ask, or the deny it had reached) before
   # it aborts: the confidentiality gates keep that answer; the others keep failing closed.
@@ -1042,13 +1114,13 @@ matrix() {
     e_strict=
   done
   # Out of file descriptors (a low `ulimit -n`): at each limit the shim answers as for a crash
-  # without running the engine, or exits 2 (dash can't run the shim at all; bash 5 has lost
-  # the stdout the answer goes to), or there are enough and the engine gets the whole payload.
-  # Never an empty call or a lost answer. A first run without a limit fills the verified-hash
+  # without running the engine, or there are enough and the engine gets all of the payload.
+  # Never an empty call or a lost answer, and exit 2 with no answer only where the shell can't
+  # start a script at all (dash below 11). A first run without a limit fills the verified-hash
   # cache, whose read once lost the payload on stdin. The shim takes its tools from the system
   # dirs, as installed, and the fake engine runs under $fd_sh: the test seam's fake uname and
   # PATH lookups fail short of descriptors where the real tools don't.
-  if [ -n "$host_plat" ] && { [ -x /usr/bin/uname ] || [ -x /bin/uname ]; } &&
+  if [ -n "$host_plat" ] && [ -n "$native_true" ] && { [ -x /usr/bin/uname ] || [ -x /bin/uname ]; } &&
     { [ -x /usr/bin/sha256sum ] || [ -x /bin/sha256sum ] || [ -x /sbin/sha256sum ] ||
       [ -x /usr/bin/shasum ]; }; then
     fresh
@@ -1056,9 +1128,20 @@ matrix() {
     fake_sh=$fd_sh
     engine "$bin_dir/safe-ai-skill-$host_plat" ok
     fake_sh=/bin/sh
-    fd_cases=1
     run gate-read
     for e_fds in 5 6 7 8 9 10 11 12 13 14 16; do
+      # Under x86-64 emulation (Docker Desktop's linux/amd64 on Apple silicon) the emulator dies
+      # at a low limit before any shell starts (/usr/bin/true exits 133 at ulimit -n 8), so a
+      # limit where the system's own true can't start says so and is skipped, never passed.
+      # shellcheck disable=SC3045 # every shell the matrix runs has ulimit -n
+      if ! (ulimit -n "$e_fds" && exec "$native_true") >/dev/null 2>&1; then
+        skip "out of file descriptors ($e_fds): $native_true can't start at this limit here (as under x86-64 emulation)"
+        continue
+      fi
+      fd_cases=1
+      starts=
+      # shellcheck disable=SC2086,SC3045 # sh_cmd is one shell or two words; ulimit -n as above
+      if (ulimit -n "$e_fds" && exec $sh_cmd "$work/noop") >/dev/null 2>&1; then starts=1; fi
       t "out of file descriptors ($e_fds): gate-read asks, or the engine gets the payload"
       run gate-read
       if grep -q 'out of file descriptors' "$case_dir/out"; then
@@ -1083,7 +1166,7 @@ matrix() {
         run verify session
         expect_rc 0
         expect_notice INACTIVE
-      elif [ "$rc" != 2 ] || [ -s "$case_dir/out" ]; then
+      elif [ -n "$starts" ] || [ "$rc" != 2 ] || [ -s "$case_dir/out" ]; then
         expect_rc 0
         expect_out "ran=safe-ai-skill-$host_plat args=gate-read stdin=$payload_text"
       fi
@@ -1095,6 +1178,27 @@ matrix() {
       e_disable=
     done
     e_fds=
+
+    # The usual hook call, a verified-hash cache hit with descriptors to spare, checks them with
+    # two stats and no probe: traced, it neither calls fds_ok nor assigns a probe's result.
+    # shellcheck disable=SC3045 # every shell the matrix runs has ulimit -n
+    if (ulimit -n 256) >/dev/null 2>&1; then
+      t "descriptors to spare: a cached gate-read runs no descriptor probe"
+      e_fds=256
+      saved_cmd=$sh_cmd
+      sh_cmd="$sh_cmd -x"
+      run gate-read
+      sh_cmd=$saved_cmd
+      e_fds=
+      expect_rc 0
+      expect_out "ran=safe-ai-skill-$host_plat args=gate-read stdin=$payload_text"
+      check
+      if probe=$(grep -m 1 -e fds_ok -e 'fds=' "$case_dir/err"); then
+        fail "a descriptor probe ran: <$probe>"
+      fi
+    else
+      skip "descriptors to spare: ulimit -n 256 is over the hard limit here"
+    fi
   fi
 
   # An answer the shell can't write (a shell out of file descriptors can lose stdout) exits 2,
@@ -1116,6 +1220,23 @@ matrix() {
   engine "$bin_dir/safe-ai-skill-linux-x64" abortdeny
   t "unwritable answer: a deny the engine wrote before it died exits 2"
   run_ro gate-read
+  expect_rc 2
+  # So does the answer of an engine that exited normally, passed on as it came.
+  fresh
+  engine "$bin_dir/safe-ai-skill-linux-x64" deny
+  t "unwritable answer: an engine's deny the shim can't pass on exits 2"
+  run_ro gate-read
+  expect_rc 2
+  expect_ran safe-ai-skill-linux-x64
+  t "unwritable answer: under Codex, an engine's deny the shim can't pass on exits 2"
+  run_ro adapt codex gate-bash
+  expect_rc 2
+  fresh
+  engine "$bin_dir/safe-ai-skill-linux-x64" session
+  e_disable=1
+  printf '{"env":{"SAFE_AI_SKILL_DISABLE":"1"}}\n' >"$project_dir/.claude/settings.json"
+  t "unwritable answer: SessionStart with the ignored-DISABLE notice exits 2"
+  run_ro verify session
   expect_rc 2
 
   # A crash that leaves no whole ask or deny line (killed silently, an answer cut short or
@@ -1766,7 +1887,7 @@ crash_seen=
 fd_cases=
 for sh_name in sh dash bash busybox; do
   if ! command -v "$sh_name" >/dev/null 2>&1; then
-    echo "skip: $sh_name not installed"
+    skip "$sh_name not installed"
     continue
   fi
   # By absolute path: some cases run the shim with a PATH that lacks the shell.
@@ -1774,7 +1895,7 @@ for sh_name in sh dash bash busybox; do
   # A busybox built with "prefer applets" runs its own uname even with PATH
   # emptied, so the mocked uname below can never take effect there.
   if [ "$sh_name" = busybox ] && busybox sh -c 'PATH=/nonexistent; uname' >/dev/null 2>&1; then
-    echo "skip: busybox sh prefers its built-in applets (uname cannot be mocked)"
+    skip "busybox sh prefers its built-in applets (uname cannot be mocked)"
     continue
   fi
   case $sh_name in
@@ -1788,7 +1909,7 @@ for sh_name in sh dash bash busybox; do
 done
 
 # The out-of-descriptors cases checked a crash answer at some limit under some shell. Not under
-# each: bash 5 reaches the crash path only once it has lost stdout, and then exits 2.
+# each: dash can't start a script below 11, where the others answer, and has enough from 11.
 if [ -n "$fd_cases" ]; then
   sh_name=fds
   t "out of file descriptors: some shell takes the crash path at some limit"
@@ -1827,5 +1948,5 @@ run_solana gate-bash
 expect_rc 0
 expect_ask
 
-echo "test-shim: $checks checks, $fails failed"
+echo "test-shim: $checks checks, $fails failed, $skips skipped"
 [ "$fails" -eq 0 ] || exit 1

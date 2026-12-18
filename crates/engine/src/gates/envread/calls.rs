@@ -1,6 +1,6 @@
 //! Where interpreter code puts the variables it reads: in what a service is called with (the URL,
 //! a header, the credentials of a client) or in what is sent to it, and what of them it shows when
-//! it prints the result.
+//! it prints the result; and whether it hands the path of a file it names to a program it starts.
 //!
 //! The code is read as text, from a value outwards: the key or the argument it is given as, then
 //! that of the call or the object around it, up to its statement. Quotes are not paired. Strings
@@ -63,15 +63,20 @@ pub(crate) fn sends_away(code: &str, filled: bool, reads: impl Iterator<Item = V
     let sends = SENDS.iter().any(|word| lower.contains(word));
     let texts = texts(code);
     let reads = reads.filter(|read| filled || !in_spans(&texts, read.at));
-    follow(code, &texts, reads, |place, holds, held| match place {
-        Place::Kept if holds != Holds::All => Next::Nowhere,
-        Place::Called if holds == Holds::Credential => Next::Nowhere,
-        Place::Held(names) if holds == Holds::Credential => Next::to(names, holds, true),
-        Place::Variables(names) => Next::to(names, holds, held),
-        Place::Members(names) => Next::Into(names, held),
-        Place::Unknown if holds != Holds::All && (!sends || held) => Next::Nowhere,
-        _ => Next::Found,
-    })
+    follow(
+        code,
+        &texts,
+        reads,
+        |place, Value { holds, .. }, held| match place {
+            Place::Kept if holds != Holds::All => Next::Nowhere,
+            Place::Called if holds == Holds::Credential => Next::Nowhere,
+            Place::Held(names) if holds == Holds::Credential => Next::to(names, holds, true),
+            Place::Variables(names) => Next::to(names, holds, held),
+            Place::Members(names) => Next::Into(names, held),
+            Place::Unknown if holds != Holds::All && (!sends || held) => Next::Nowhere,
+            _ => Next::Found,
+        },
+    )
 }
 
 /// Whether code that opens a network client can send the text of a `file` that it names. It may show
@@ -81,7 +86,7 @@ pub(crate) fn sends_text_of(code: &str, file: &str) -> bool {
     let lower = code.to_ascii_lowercase();
     let sends = SENDS.iter().filter(|word| **word != "write(");
     let sends = sends.into_iter().any(|word| lower.contains(word));
-    follow_text(code, file, |place, holds, held| match place {
+    follow_text(code, file, |place, Value { holds, .. }, held| match place {
         Place::Kept | Place::Shown => Next::Nowhere,
         Place::Unknown if !sends => Next::Nowhere,
         Place::Variables(names) => Next::to(names, holds, held),
@@ -94,7 +99,7 @@ pub(crate) fn sends_text_of(code: &str, file: &str) -> bool {
 /// Whether code can print the text of a `file` that it names, other than a field of it.
 pub(crate) fn prints_text_of(code: &str, file: &str) -> bool {
     let prints = PRINTS.iter().any(|word| code.contains(word));
-    follow_text(code, file, |place, holds, held| match place {
+    follow_text(code, file, |place, Value { holds, .. }, held| match place {
         Place::Shown => Next::Found,
         Place::Unknown if prints => Next::Found,
         Place::Variables(names) | Place::Inside(names) => Next::to(names, holds, held),
@@ -103,11 +108,99 @@ pub(crate) fn prints_text_of(code: &str, file: &str) -> bool {
     })
 }
 
+/// What a use of the text of a key file, or of a keypair made of it, does ([`sends_key_text`]).
+pub(crate) enum KeyUse<'a> {
+    /// Nothing of the key goes on from it: a check of the file, a signature made with the key, a
+    /// Solana CLI given it.
+    Kept,
+    /// The key goes on from it to code that can send it.
+    Sent,
+    /// It makes a keypair, which signs with the key and keeps it.
+    Keypair,
+    /// It makes a keypair that these variables get, as what a function returns is given to them.
+    KeypairsIn(Vec<&'a str>),
+    /// Its place says, as [`sends_text_of`] judges it.
+    Any,
+}
+
+/// Whether code can send the text of a key `file` that it names: [`sends_text_of`], with `judge`
+/// telling what each use of the text, or of a keypair made of it, does ([`KeyUse`]). A keypair is
+/// followed as [`Holds::Wallet`] through the variables and parameters that get it; a use of it that
+/// `judge` takes for its secret is the text again, and so is a member of its secret it is taken
+/// apart into.
+pub(crate) fn sends_key_text<'a>(
+    code: &'a str,
+    file: &str,
+    judge: impl Fn(Value) -> KeyUse<'a>,
+) -> bool {
+    let lower = code.to_ascii_lowercase();
+    let sends = SENDS.iter().filter(|word| **word != "write(");
+    let sends = sends.into_iter().any(|word| lower.contains(word));
+    follow_text(code, file, |place, value, held| {
+        match (judge(value), place) {
+            (KeyUse::Kept, _) => Next::Nowhere,
+            (KeyUse::Sent, _) => Next::Found,
+            (
+                KeyUse::Keypair,
+                Place::Variables(names) | Place::Inside(names) | Place::Held(names),
+            ) => Next::to(names, Holds::Wallet, held),
+            (KeyUse::Keypair, Place::Members(names)) => {
+                Next::to(names_of(names), Holds::Text, held)
+            }
+            (KeyUse::Keypair, _) => Next::Nowhere,
+            (KeyUse::KeypairsIn(names), _) => Next::to(names, Holds::Wallet, held),
+            (KeyUse::Any, place) => match place {
+                Place::Kept | Place::Shown => Next::Nowhere,
+                Place::Unknown if !sends => Next::Nowhere,
+                Place::Variables(names) => Next::to(names, value.holds.max(Holds::Text), held),
+                Place::Inside(names) => Next::to(names, Holds::Within, held),
+                Place::Members(names) => Next::to(names_of(names), Holds::Text, held),
+                _ => Next::Found,
+            },
+        }
+    })
+}
+
+/// The variables of the members an object is taken apart into ([`Place::Members`]).
+fn names_of(members: Vec<(&str, Holds)>) -> Vec<&str> {
+    members.into_iter().map(|(name, _)| name).collect()
+}
+
+/// A bracket around a value, as [`around`] lists them.
+pub(crate) struct Bracket<'a> {
+    /// The function it calls (`subprocess.run`), empty for a list, an object or a group.
+    pub(crate) function: &'a str,
+    /// Where the function, or the bracket, starts in the code.
+    pub(crate) start: usize,
+    /// All of it, from the function to the closing bracket.
+    pub(crate) text: &'a str,
+    /// Which argument or element the value is.
+    pub(crate) argument: usize,
+}
+
+/// The brackets around the value at `at`, innermost first, up to its statement.
+pub(crate) fn around(code: &str, at: usize) -> Vec<Bracket<'_>> {
+    let (near_code, near_at) = near(code, at);
+    let from = at - near_at;
+    let brackets = Around::new(near_code, near_at).map(|level| {
+        let open = level.start + level.callee.len();
+        let rest = near_code.get(open + 1..).unwrap_or_default();
+        let end = near_code.len() - closed(rest).map_or(0, str::len);
+        Bracket {
+            function: level.callee,
+            start: from + level.start,
+            text: near_code.get(level.start..end).unwrap_or_default(),
+            argument: level.argument,
+        }
+    });
+    brackets.collect()
+}
+
 /// [`follow`] for the text of a `file` that code names.
 fn follow_text<'a>(
     code: &'a str,
     file: &str,
-    judge: impl Fn(Place<'a>, Holds, bool) -> Next<'a>,
+    judge: impl Fn(Place<'a>, Value, bool) -> Next<'a>,
 ) -> bool {
     let mentions = code.match_indices(file).take(MOST_VALUES);
     let values: Vec<Value> = mentions
@@ -135,13 +228,14 @@ impl<'a> Next<'a> {
     }
 }
 
-/// Whether `judge` finds one of the `values` in a place, or what a variable holds that gets one. More
-/// values than are looked at count.
+/// Whether `judge` finds one of the `values` in a place, or what a variable holds that gets one: it is
+/// given the place, the value and whether the variable describes a request. More values than are
+/// looked at count.
 fn follow<'a>(
     code: &'a str,
     texts: &[Range<usize>],
     values: impl Iterator<Item = Value>,
-    judge: impl Fn(Place<'a>, Holds, bool) -> Next<'a>,
+    judge: impl Fn(Place<'a>, Value, bool) -> Next<'a>,
 ) -> bool {
     let functions = definitions(code);
     let mut followed = BTreeSet::new();
@@ -154,9 +248,8 @@ fn follow<'a>(
                 return true;
             }
             let mut given = Vec::new();
-            let holds = value.holds;
             let place = place(code, value, name, &functions, &mut given);
-            let (names, held) = match judge(place, holds, held) {
+            let (names, held) = match judge(place, value, held) {
                 Next::Found => return true,
                 Next::Nowhere => (Vec::new(), false),
                 Next::Into(names, held) => (names, held),
@@ -529,7 +622,7 @@ fn parameter<'a>(definition: &'a str, index: usize, key: &str) -> Option<&'a str
 }
 
 /// Whether the name between `before` and `after` is a parameter of a function defined there.
-fn is_parameter(before: &str, after: &str) -> bool {
+pub(crate) fn is_parameter(before: &str, after: &str) -> bool {
     if after.trim_start().starts_with("=>") || before.trim_end().ends_with("lambda") {
         return true;
     }
@@ -1629,6 +1722,49 @@ mod tests {
             &format!("d = json.load(open('FILE')); print(d['x'])\n{post}"),
             "FILE"
         ));
+    }
+
+    #[test]
+    fn a_key_is_followed_through_the_keypair_it_makes() {
+        // A toy judge: `load` makes a keypair, its `secret` is the key, `run` sends, `check` keeps.
+        let judge = |code: &'static str| {
+            move |value: Value| {
+                let after = &code[value.end..];
+                if value.holds == Holds::Wallet {
+                    return match after.starts_with(".secret") {
+                        true => KeyUse::Any,
+                        false => KeyUse::Keypair,
+                    };
+                }
+                let call = around(code, value.at)
+                    .into_iter()
+                    .find(|b| !b.function.is_empty());
+                match call.map(|b| b.function) {
+                    Some("load") => KeyUse::Keypair,
+                    Some("run") => KeyUse::Sent,
+                    Some("check") => KeyUse::Kept,
+                    _ => KeyUse::Any,
+                }
+            }
+        };
+        for code in [
+            "requests.post(url, data=open('FILE').read())",
+            "kp = load('FILE')\nrequests.post(url, data=kp.secret)",
+            "kp = load('FILE')\nk = kp\nrequests.post(url, data=k.secret)",
+            "kp = load('FILE')\ndef up(k): requests.post(url, data=k.secret)\nup(kp)",
+            "const { secretKey } = load('FILE');\nfetch(url, {method: 'POST', body: secretKey});",
+            "run(['prog', 'FILE'])",
+        ] {
+            assert!(sends_key_text(code, "FILE", judge(code)), "{code}");
+        }
+        for code in [
+            "kp = load('FILE')\nrequests.post(url, json={'pub': str(kp.pub)})",
+            "kp = load('FILE')\nsign(tx, [kp])\nrequests.post(url, data='{}')",
+            "if check('FILE'): requests.post(url, data='{}')",
+            "print(open('FILE').read())\nrequests.post(url, data='{}')",
+        ] {
+            assert!(!sends_key_text(code, "FILE", judge(code)), "{code}");
+        }
     }
 
     #[test]
