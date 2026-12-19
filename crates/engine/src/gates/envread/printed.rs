@@ -1797,7 +1797,12 @@ pub(super) fn asks_about(before: &str, after: &str) -> bool {
     // The expression in a string it is put into: `${…}`, `#{…}`, `f"{…}"`.
     let open = before.rfind('{').filter(|at| !before[*at..].contains('}'));
     let expression = &before[open.map_or(0, |at| at + 1)..];
-    let in_text = expression.matches('"').count() % 2 == 1;
+    // A quote in a regular expression (`/"/.test(…)`) opens no string.
+    let regexes = calls::regexes(expression);
+    let quotes = expression
+        .match_indices('"')
+        .filter(|(at, _)| !regexes.iter().any(|regex| regex.contains(at)));
+    let in_text = quotes.count() % 2 == 1;
     let mut owner = expression;
     for part in ["os.", "deno.", "std::", "$_", "$", "_"] {
         owner = owner.strip_suffix(part).unwrap_or(owner);

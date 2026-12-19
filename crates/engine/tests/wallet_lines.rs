@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{BashWorld, Tier};
+use common::{decision_label, BashWorld, Invocation, TempDir, Tier};
 
 fn world(tag: &str) -> BashWorld {
     let w = BashWorld::new(tag);
@@ -87,4 +87,57 @@ fn the_wallet_is_found_through_directories_and_variables() {
             "solana-keygen new --force -o \"$X\"",
         ],
     );
+}
+
+/// A package manager that runs the keygen of the project or of a package over the wallet
+/// (`yarn solana-keygen …`, `yarn run`, `pnpm`, `pnpm --dir app`, `yarn workspace app`) is read by
+/// gate-bash's own guard as the keygen itself, in the folder the manager is given; a keygen that
+/// writes elsewhere, a public key read and a package added are not.
+#[test]
+fn package_managers_running_the_keygen_are_read() {
+    let w = world("wallet-launchers");
+    let data = TempDir::new("wallet-launchers-data");
+    let gate_bash = |command: &str| {
+        let input = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": w.proj.path(),
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+        });
+        let run = Invocation::new(&["gate-bash"])
+            .plugin_data(data.path())
+            .home(w.home.path())
+            .tier(Tier::Relaxed)
+            .stdin(input.to_string())
+            .run();
+        (decision_label(&run), run.stdout)
+    };
+    let mut wrong = Vec::new();
+    for command in [
+        "yarn solana-keygen new --force -o ~/.config/solana/id.json",
+        "yarn run solana-keygen new --force --no-bip39-passphrase -o ~/.config/solana/id.json",
+        "pnpm solana-keygen recover --force -o ~/.config/solana/id.json",
+        "pnpm --dir app solana-keygen new --force -o ~/.config/solana/id.json",
+        "yarn workspace app solana-keygen new -f -o ~/.config/solana/id.json",
+        "pnpm --dir ~/.config/solana solana-keygen new --force -o id.json",
+        "yarn --cwd=$HOME/.config/solana solana-keygen recover --force -o ./id.json",
+    ] {
+        let (got, out) = gate_bash(command);
+        if got != "deny" || !out.contains("Default-wallet destruction") {
+            wrong.push(format!("want a deny of gate-bash, got {got:?}: {command}"));
+        }
+    }
+    for command in [
+        "yarn solana-keygen new --force --no-bip39-passphrase -o target/test.json",
+        "yarn solana-keygen pubkey ~/.config/solana/id.json",
+        "pnpm add @solana/web3.js",
+    ] {
+        let (got, _) = gate_bash(command);
+        if !got.is_empty() {
+            wrong.push(format!(
+                "want no opinion of gate-bash, got {got:?}: {command}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }

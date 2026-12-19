@@ -122,12 +122,17 @@ fn unparseable_or_opaque_command_naming_solana_asks() {
         format!("echo 'solana transfer -um {DEST} 1' | bash"),
         "eval \"$CMD solana\"".to_string(),
         "S=$(which solana); $S transfer x 1".to_string(),
-        format!("python3 -c \"import os; os.system('solana transfer -um {DEST} 1')\""),
     ] {
         let (d, meta) = decide(&cmd, Network::Devnet);
         assert!(is_ask(&d), "{cmd}: {d:?}");
         assert!(meta.hard_guard, "{cmd}");
     }
+    // Python code whose program starts are all known gets their lines' verdict in place of the ask:
+    // a SOL transfer on mainnet, refused as its line typed is.
+    let cmd = format!("python3 -c \"import os; os.system('solana transfer -um {DEST} 1')\"");
+    let (d, meta) = decide(&cmd, Network::Devnet);
+    assert!(stops(&d), "{cmd}: {d:?}");
+    assert!(meta.hard_guard, "{cmd}");
 }
 
 #[test]

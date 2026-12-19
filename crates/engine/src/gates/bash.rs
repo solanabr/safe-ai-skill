@@ -62,7 +62,9 @@ mod session_key;
 mod writes;
 
 pub(crate) use memo::memo_verdict;
-pub(crate) use ranfiles::typed_only_checked;
+pub(crate) use ranfiles::typed_default_sent;
+pub(crate) use ranfiles::typed_keypair_kept;
+pub(crate) use ranfiles::typed_started_lines;
 pub(crate) use ranfiles::verdict as ran_files_verdict;
 pub(crate) use runs::{anchor_commands, AnchorCommand};
 pub(crate) use writes::solana_written;
@@ -470,7 +472,21 @@ fn decide_parsed_at(
     // It could be any command at all: a hard-guard ask, whatever its words.
     let named = solana && shell::mentions_family(command);
     if (parsed.unparseable && named) || (solana && parsed.opaque_mention) {
-        return unreadable_at(ask_unparseable(), tier);
+        // Python or Node code whose program starts are all known: their lines' verdict, typed.
+        let code = (!parsed.unparseable)
+            .then(|| typed_code_verdict(command, parsed, &ctx.project_dir, policy))
+            .flatten();
+        let Some(code) = code else {
+            return unreadable_at(ask_unparseable(), tier);
+        };
+        let mut read = parsed.clone();
+        read.opaque_mention = false;
+        let (decision, meta) = decide_parsed_at(command, &read, ctx, policy, depth);
+        let code = code.map(Decision::from);
+        return match code.filter(|code| severity(code) > severity(&decision)) {
+            Some(code) => (code, GateMeta::unreadable()),
+            None => (decision, meta),
+        };
     }
     if parsed.too_deep {
         return unreadable_at(ask_too_deep(), tier);
@@ -3271,6 +3287,74 @@ fn ask_lists_unavailable(program: &str) -> (Decision, GateMeta) {
         },
         meta,
     )
+}
+
+/// The verdict of the Python or Node code typed on the line when it is what names a solana-family
+/// program where the parser cannot follow, and every program it starts is known: each line
+/// rebuilt and judged by both hooks typed ([`ranfiles::typed_starts_verdict`]), None inside for no
+/// opinion. None when the interpreter is not alone at the head of the line, when the rest of the
+/// line names one too, or when the code's starts are not all known: the ask about code the gate
+/// cannot read stays.
+fn typed_code_verdict(
+    command: &str,
+    parsed: &Parsed,
+    cwd: &Path,
+    policy: &Policy,
+) -> Option<Option<crate::gate::Verdict>> {
+    // One command, the interpreter with its code: what other commands do with its output (`| sh`)
+    // is not read here.
+    if parsed.commands.len() != 1 || parsed.substitution {
+        return None;
+    }
+    // The interpreter itself first on the line, given no variables (`URL=… node`, `env`, a runner
+    // such as `dotenvx run --`), no env file and no module run before the code (`--env-file`,
+    // `-r dotenv/config`); not Bun, which reads the folder's `.env` files itself.
+    const LOADS: &[&str] = &[
+        "--env",
+        "-r",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "--experimental-config-file",
+        "--experimental-default-config-file",
+    ];
+    let cmd = parsed.commands.first()?;
+    let first = cmd.words.first()?;
+    let loads = cmd.words.iter().skip(1).any(|word| {
+        LOADS
+            .iter()
+            .any(|flag| word.text == *flag || word.text.starts_with(&format!("{flag}=")))
+            || word.text.starts_with("--env-file")
+    });
+    if shell::interpreter_at(&cmd.words) != Some(0)
+        || !command.trim_start().starts_with(first.text.as_str())
+        || cmd.program() == "bun"
+        || loads
+    {
+        return None;
+    }
+    let pieces = crate::gates::creddump::typed_pieces(parsed);
+    if pieces.is_empty() {
+        return None;
+    }
+    // The line with that code taken out names none where the parser cannot follow.
+    let mut rest = command.to_string();
+    for (_, code) in &pieces {
+        let single = format!("'{}'", code.replace('\'', r"'\''"));
+        let spelled = [single.as_str(), code];
+        let found = spelled.iter().find(|spelled| rest.contains(**spelled))?;
+        rest = rest.replacen(found, "''", 1);
+    }
+    let rest = shell::parse(&rest);
+    if rest.opaque_mention || rest.unparseable {
+        return None;
+    }
+    let verdicts = pieces
+        .into_iter()
+        .map(|(python, code)| ranfiles::typed_starts_verdict(code, python, cwd, policy));
+    let verdicts: Option<Vec<_>> = verdicts.collect();
+    Some(crate::gates::shellcmd::strictest(verdicts?))
 }
 
 /// A command naming a solana-family program that cannot be parsed, runs code the command line

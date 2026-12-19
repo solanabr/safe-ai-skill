@@ -611,7 +611,8 @@ fn code_that_anchor_and_zx_run_is_read_as_node_reads_it() {
         "",
         &["anchor run test -- --grep 'transfers SOL'"],
     );
-    // `anchor shell` is Node's REPL, and zx reads JavaScript too: their code is judged as Node's.
+    // `anchor shell` is Node's REPL, and zx reads JavaScript too: their code is judged as Node's,
+    // which asks where it runs a solana-family program.
     let w = world("node-code");
     let transfer = format!("solana transfer {TO} 5 -um");
     for (code, want) in [
@@ -629,10 +630,16 @@ fn code_that_anchor_and_zx_run_is_read_as_node_reads_it() {
             format!("anchor shell <<< '{code}'"),
             format!("anchor shell <<'EOF'\n{code}\nEOF"),
             format!("npx zx <<< '{code}'"),
-            format!("node -e '{code}'"),
         ] {
             assert_eq!(w.verdict(Tier::Relaxed, &line), want, "{line}");
         }
+        // Typed alone, code whose program starts are all known gets their lines' verdict, typed.
+        let typed = format!("node -e '{code}'");
+        let want = match code.contains("execSync") {
+            true => w.verdict(Tier::Relaxed, &transfer),
+            false => want.to_string(),
+        };
+        assert_eq!(w.verdict(Tier::Relaxed, &typed), want, "{typed}");
     }
 }
 

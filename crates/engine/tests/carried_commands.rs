@@ -272,8 +272,8 @@ fn a_carried_shell_reads_its_script_from_standard_input() {
 #[test]
 fn a_carried_interpreter_is_judged_by_its_code() {
     let w = world("carried-code");
-    let code =
-        "import os; os.system('spl-token burn 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin 1 -um')";
+    let burn = "spl-token burn 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin 1 -um";
+    let code = format!("import os; os.system('{burn}')");
     let key = "import os; print(open(os.path.expanduser('~/.ssh/id_rsa')).read())";
     let runners = [
         "python3 -",
@@ -289,9 +289,17 @@ fn a_carried_interpreter_is_judged_by_its_code() {
         "uv run --script -",
         "dotenvx run -- uv run -",
     ];
+    // Fed to the interpreter itself, code whose program starts are all known gets the verdict of
+    // their lines typed; behind a runner, which may give it variables, it asks.
+    let typed = w.verdict(Tier::Relaxed, burn);
+    assert_eq!(typed, "deny", "{burn}");
     for runner in runners {
+        let started = match runner {
+            "python3 -" => "deny",
+            _ => "ask",
+        };
         let fed = [
-            (format!("{runner} <<'EOF'\n{code}\nEOF"), "ask"),
+            (format!("{runner} <<'EOF'\n{code}\nEOF"), started),
             (format!("{runner} <<'EOF'\n{key}\nEOF"), "deny"),
             (format!("{runner} <<'EOF'\nprint('solana')\nEOF"), ""),
         ];

@@ -117,12 +117,21 @@ fn code_that_runs_a_value_moving_command_asks() {
             "python3 -c \"import os; os.system('anchor deploy')\"",
             "python3 -c \"import os; os.system('solana config set -um')\"",
             "python3 -c \"import os; os.system('solana pay TO 5')\"",
-            "python3 -c \"import os; os.system('solana program close TO')\"",
             "python3 -c \"import os; os.system('Solana transfer TO 5 -um')\"",
             "python3 -c 'import os,sys; os.system(f\"solana pay {sys.argv[1]} 5\")' TO",
             "python3 - <<'EOF'\nimport os\nos.system(\"solana transfer TO 5 -um; echo it's done\")\nEOF",
             "python3 - <<'EOF'\nimport os\nos.system('solana feature activate feature.json -um')\nEOF",
         ],
+    );
+    // Code whose program starts are all known gets their lines' verdict, typed: a program close is
+    // refused as its line is.
+    let w = BashWorld::new("code-runs-known");
+    let line = "solana program close TO".replace("TO", TO);
+    let code = format!("python3 -c \"import os; os.system('{line}')\"");
+    assert_eq!(
+        w.verdict(Tier::Relaxed, &code),
+        w.verdict(Tier::Relaxed, &line),
+        "{code}"
     );
 }
 

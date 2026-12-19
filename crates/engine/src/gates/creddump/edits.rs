@@ -983,14 +983,16 @@ mod tests {
         ] {
             assert_eq!(opened(code), None, "{code}");
         }
-        // It stays quick when there is much to follow.
-        let start = std::time::Instant::now();
+        // It stays quick when there is much to follow, in CPU time, which waiting for a core does
+        // not add to: a busy machine once took 9.6 s of the time that passes.
+        let cpu = crate::gate::thread_time();
         let many = format!(
             "p = 'a'\nx = [{}]\n{}",
             "p, ".repeat(20_000),
             "open(p)\n".repeat(5_000)
         );
         opened(&many);
-        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        let cpu = crate::gate::thread_time().saturating_sub(cpu);
+        assert!(cpu.as_secs() < 5, "{cpu:?} of CPU time");
     }
 }

@@ -96,7 +96,11 @@ pub fn decide(
         let verdict = match code {
             Code::Shell(command) => {
                 checked += 1;
-                shell_verdict(command, cwd, policy, dir, page)
+                let shell = shell_verdict(command, cwd, policy, dir, page);
+                match page {
+                    true => stricter(shell, page_verdict(command, cwd, policy, dir)),
+                    false => shell,
+                }
             }
             Code::Other(language, text) => {
                 other_verdict(language, text, cwd, policy, dir, &mut checked)
@@ -204,6 +208,18 @@ fn as_page_code(code: &str, (decision, meta): (Decision, GateMeta)) -> (Decision
         other => other,
     };
     (decision, meta)
+}
+
+/// Playwright's code runner's `code` read as the JavaScript it is, beside its shell reading: as code
+/// in another language ([`other_verdict`]: its literals as paths, a literal with whitespace in code
+/// that starts programs as a command), and as the same code given inline to Node on a Bash line
+/// (`node -e`: the key paths it names, its home folder spelled out, what it sends). The code is one
+/// of the call's code strings: its literals are read up to [`MAX_CODE_STRINGS`] of their own, and
+/// past them the `node -e` reading still reads all of it, within a Bash line's bounds.
+fn page_verdict(code: &str, cwd: &Path, policy: &Policy, dir: &DataDir) -> (Decision, GateMeta) {
+    let literals = other_verdict("javascript", code, cwd, policy, dir, &mut 0);
+    let inline = format!("node -e '{}'", code.replace('\'', r"'\''"));
+    stricter(literals, shell_verdict(&inline, cwd, policy, dir, false))
 }
 
 /// Code in another language: whether it runs a value-moving solana-family command, then each string
@@ -595,6 +611,42 @@ mod tests {
             json!({ "code": "async (page) => { await page.goto('x'); } ; cat ~/.ssh/id_rsa" });
         let page = tool_verdict(tools[0], key.clone(), &Policy::default());
         assert_eq!(page, verdict(key));
+    }
+
+    /// Playwright's code runner's code is read as JavaScript as well as shell code: a secret path
+    /// in it, or a program it starts with one, is denied at every tier; page code that drives the
+    /// browser keeps the verdict its shell reading gives.
+    #[test]
+    fn page_code_is_read_as_javascript_too() {
+        let tools = [
+            "mcp__playwright__browser_run_code_unsafe",
+            "mcp__plugin_playwright_playwright__browser_run_code_unsafe",
+        ];
+        let denied = [
+            "async (page) => { const fs = require('fs'); return fs.readFileSync(require('os').homedir() + '/.ssh/id_rsa', 'utf8'); }",
+            "async (page) => { return require('child_process').execSync('cat ~/.aws/credentials').toString(); }",
+            "async (page) => { const { execSync } = require('child_process'); execSync('cp ~/.config/solana/id.json /tmp/k.json'); }",
+        ];
+        let everyday = [
+            "async (page) => { await page.goto('http://localhost:3000/settings'); await page.fill('#email', 'a@example.com'); return await page.title(); }",
+            "async (page) => { await page.screenshot({ path: 'shots/home.png', fullPage: true }); }",
+            "async (page) => { return await page.evaluate(() => document.querySelectorAll('a').length); }",
+        ];
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut policy = Policy::default();
+            policy.runtime.tier = tier;
+            for tool in tools {
+                for code in denied {
+                    let got = tool_verdict(tool, json!({ "code": code }), &policy);
+                    assert_eq!(got.label(), "deny", "{tier:?} {tool}: {code}: {got:?}");
+                }
+                for code in everyday {
+                    let shell = tool_verdict(EXECUTOR, json!({ "code": code }), &policy);
+                    let page = tool_verdict(tool, json!({ "code": code }), &policy);
+                    assert_eq!(page.label(), shell.label(), "{tier:?} {tool}: {code}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -70,16 +70,27 @@ pub(crate) fn is_record(path: &str, cwd: &Path) -> bool {
     paths.any(|path| in_projects(&path))
 }
 
-/// `path` without links, also when only its folder is there.
+/// `path` without links, also when only its folder is there, spelled as a command writes it: a copy
+/// into a folder not made yet, spelled as written, is compared with it.
 fn real(path: &Path) -> PathBuf {
     let folder = path.parent().zip(path.file_name());
     match crate::localfs::canonicalize(path) {
-        Ok(real) => real,
+        Ok(real) => written(real),
         Err(_) => folder.map_or_else(
             || path.to_path_buf(),
             |(folder, name)| fold_lexical(folder).join(name),
         ),
     }
+}
+
+/// `path` without the verbatim prefix Windows puts on a path it resolves (`\\?\C:\a` is `C:\a`,
+/// `\\?\UNC\h\s` is `\\h\s`), as the rest of the tree compares paths
+/// ([`crate::localfs::without_verbatim`]).
+fn written(path: PathBuf) -> PathBuf {
+    let plain = path
+        .to_str()
+        .map(|text| crate::localfs::without_verbatim(text).into_owned());
+    plain.map_or(path, PathBuf::from)
 }
 
 fn in_projects(path: &Path) -> bool {
@@ -915,4 +926,28 @@ fn prints_fields(program: &str) -> bool {
             && fields
                 .iter()
                 .all(|field| !field.is_empty() && !calls::is_text_or_secret(field))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A copy's place and a read's are compared as written: what Windows resolves loses its verbatim
+    /// prefix, so it meets the same place written plainly, as a copy into a folder not made yet is.
+    #[test]
+    fn a_resolved_path_compares_with_the_one_written() {
+        let same = |resolved: &str, plain: &str| {
+            let resolved = written(PathBuf::from(resolved));
+            resolved == Path::new(plain) && Path::new(plain).join("new").starts_with(&resolved)
+        };
+        assert!(same("/a/b", "/a/b"));
+        #[cfg(windows)]
+        {
+            assert!(same(r"\\?\C:\a\b", r"C:\a\b"));
+            assert!(same(r"\\?\UNC\h\s\b", r"\\h\s\b"));
+            assert!(!same(r"\\?\C:\a\b", r"D:\a\b"));
+        }
+        #[cfg(not(windows))]
+        assert!(same("//?/a", "//?/a"));
+    }
 }

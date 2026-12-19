@@ -1,7 +1,8 @@
 //! Default-wallet destruction: `solana-keygen new|recover` with
 //! `--force/-f` and no `-o` (and no `--no-outfile`) or an outfile naming `~/.config/solana/id.json`
 //! or the CLI config's `keypair_path`; Bash `rm|mv|cp|tee|dd of=|>` onto that file, and
-//! `rm`/`mv` of a directory holding it; Write/Edit/NotebookEdit to it. Denied on every cluster
+//! `rm`/`mv` of a directory holding it, also as a program that Python or Node code typed on the
+//! line starts; Write/Edit/NotebookEdit to it. Denied on every cluster
 //! at every tier, headless or not; no grant, repo or env relaxes it. Where no wallet exists there
 //! is none to lose, so one may be made (a CI runner).
 //!
@@ -107,7 +108,18 @@ fn scan(text: &str, cwd: &Path, depth: usize, target: &Target) -> Option<String>
         .iter()
         .filter_map(crate::gates::bash::dynamic_script)
         .collect();
-    if !redirects && scripts.is_empty() && !parsed.commands.iter().any(relevant) {
+    let reached = |c: &SimpleCommand| relevant(c) || launched(c).is_some_and(|(c, _)| relevant(&c));
+    // The programs that Python or Node code typed on the line starts, whatever it gives them
+    // (`node -e "execSync('solana-keygen new --force')"`), with the folders they run in.
+    let typed: Vec<(String, Vec<PathBuf>)> = match target.keygen && depth == 0 {
+        true => crate::gates::creddump::typed_pieces(&parsed)
+            .into_iter()
+            .flat_map(|(python, code)| crate::gates::bash::typed_started_lines(code, python, cwd))
+            .collect(),
+        false => Vec::new(),
+    };
+    let none_reached = !parsed.commands.iter().any(reached);
+    if !redirects && scripts.is_empty() && typed.is_empty() && none_reached {
         return None;
     }
     let homes = Homes::from_env();
@@ -118,7 +130,19 @@ fn scan(text: &str, cwd: &Path, depth: usize, target: &Target) -> Option<String>
         Vec::new()
     };
     let mut dirs = Dirs::new(cwd, text, &parsed, &homes);
-    for cmd in &parsed.commands {
+    let commands = parsed.commands.iter().flat_map(|cmd| {
+        let inner = launched(cmd);
+        std::iter::once(cmd.clone()).chain(inner.into_iter().flat_map(|(inner, folder)| {
+            // The folder it runs in (`pnpm --dir app …`), as a `cd` there.
+            let cd = folder.map(|folder| SimpleCommand {
+                words: vec![Word::spelled("cd"), folder],
+                ..inner.clone()
+            });
+            cd.into_iter().chain([inner])
+        }))
+    });
+    for cmd in commands {
+        let cmd = &cmd;
         dirs.step(cmd, &homes);
         if !relevant(cmd) {
             continue;
@@ -145,12 +169,62 @@ fn scan(text: &str, cwd: &Path, depth: usize, target: &Target) -> Option<String>
             return Some(format!("a redirection overwrites {found}"));
         }
     }
+    for (line, folders) in &typed {
+        for folder in folders {
+            if let Some(found) = scan(line, folder, depth + 1, target) {
+                return Some(format!(
+                    "{found}, in `{line}`, which code on the line starts"
+                ));
+            }
+        }
+    }
     if depth >= MAX_SCRIPT_DEPTH {
         return None;
     }
     scripts
         .iter()
         .find_map(|script| scan(script, cwd, depth + 1, target))
+}
+
+/// The command a package manager runs as a binary of the project's or of a package
+/// (`yarn solana-keygen …`, `yarn run solana-keygen …`, `pnpm --dir app solana-keygen …`), which the
+/// parser keeps as the manager's own command (`npx`, `bunx`, `npm exec`, `pnpm exec`, `pnpm dlx` and
+/// `yarn dlx` it reads itself), and the folder the manager runs it in, when it names one.
+fn launched(cmd: &SimpleCommand) -> Option<(SimpleCommand, Option<Word>)> {
+    const FOLDERS: &[&str] = &["--cwd", "-C", "--dir"];
+    const VALUED: &[&str] = &["--filter", "-F", "workspace"];
+    if !matches!(cmd.program().as_str(), "yarn" | "pnpm") {
+        return None;
+    }
+    let mut folder = None;
+    let mut words = cmd.words.iter().skip(1).peekable();
+    while let Some(word) = words.next_if(|word| {
+        word.text.starts_with('-')
+            || matches!(word.text.as_str(), "run" | "exec" | "dlx" | "workspace")
+    }) {
+        let text = word.text.as_str();
+        if let Some((_, value)) = text
+            .split_once('=')
+            .filter(|(flag, _)| FOLDERS.contains(flag))
+        {
+            folder = Some(Word {
+                text: value.to_string(),
+                ..word.clone()
+            });
+        } else if FOLDERS.contains(&text) {
+            folder = words.next().cloned();
+        } else if VALUED.contains(&text) {
+            words.next();
+        }
+    }
+    let words: Vec<Word> = words.cloned().collect();
+    (!words.is_empty()).then(|| {
+        let inner = SimpleCommand {
+            words,
+            ..cmd.clone()
+        };
+        (inner, folder)
+    })
 }
 
 /// Programs [`extended_clobber`] reads.

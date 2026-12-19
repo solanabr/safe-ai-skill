@@ -19,6 +19,21 @@ const MAX_NESTED: usize = 8;
 /// Longest word, list or use of a variable that is looked at.
 const MAX_WORD: usize = 4096;
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes of text the line reader looks at on this thread: tests bound its work by them instead
+    /// of timing it.
+    static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count `bytes` more of text looked at (in test builds; nothing otherwise).
+fn looked_at(bytes: usize) {
+    #[cfg(test)]
+    LOOKED_AT.with(|n| n.set(n.get().saturating_add(bytes)));
+    #[cfg(not(test))]
+    let _ = bytes;
+}
+
 /// Whether the agent may read `path`, as a part of a projects tree.
 fn readable(path: &str) -> bool {
     secretpath::projects_place(path, &secretpath::homes_resolved()).is_readable_part()
@@ -80,11 +95,14 @@ fn variants(pieces: &Pieces) -> Vec<String> {
             .map(move |p| p[i % p.len()].as_str())
             .collect()
     };
-    (0..most).map(pick).collect()
+    let made: Vec<String> = (0..most).map(pick).collect();
+    looked_at(made.iter().map(String::len).sum());
+    made
 }
 
 /// The readable paths among the words of `text`.
 fn parts(text: &str, readable: &dyn Fn(&str) -> bool) -> Vec<String> {
+    looked_at(text.len());
     let ends = |c: char| c.is_whitespace() || "\"'`();|&<>=".contains(c);
     let found = text.split(ends).filter(|part| readable(part));
     found.take(MAX_PATHS).map(str::to_string).collect()
@@ -106,6 +124,7 @@ impl Line<'_> {
         let mut plain = 0;
         let mut at = 0;
         while let Some(c) = text[at..].chars().next() {
+            looked_at(c.len_utf8());
             let rest = &text[at..];
             let used = match c {
                 '$' | '`' => self.used(rest, holders, depth),
@@ -252,6 +271,7 @@ fn for_list<'t>(word: &str, after: &'t str) -> Option<(&'t str, usize, &'t str)>
         .filter(|l| l.starts_with([' ', '\t']))?;
     let list_at = after.len() - list.len();
     let list = near(list);
+    looked_at(list.len());
     Some((
         name,
         list_at,
@@ -332,6 +352,10 @@ fn expand(path: &str, operator: &str) -> Option<String> {
 /// The shell word at the start of `text`, with its quotes and substitutions.
 fn word(text: &str) -> &str {
     let text = near(text);
+    let scanned = |end: usize| {
+        looked_at(end);
+        end
+    };
     let mut quote = None;
     let mut depth = 0usize;
     for (i, c) in text.char_indices() {
@@ -342,12 +366,12 @@ fn word(text: &str) -> &str {
             (_, '(') => depth += 1,
             (_, ')') if depth > 0 => depth -= 1,
             (None, c) if depth == 0 && (c.is_whitespace() || ";|&()<>".contains(c)) => {
-                return &text[..i];
+                return &text[..scanned(i)];
             }
             _ => {}
         }
     }
-    text
+    &text[..scanned(text.len())]
 }
 
 /// A link that the line makes in such a part: it could lead anywhere, and no check sees it yet.
@@ -681,7 +705,10 @@ mod tests {
 
     #[test]
     fn long_lines_take_no_time() {
-        let started = std::time::Instant::now();
+        // The text looked at, not the time: a busy machine once took 68 s of the time that passes,
+        // and at background priority 62 s of CPU time, where a slow core does the work. CPU time
+        // stays as a far bound, for work the count does not see.
+        let cpu = crate::gate::thread_time();
         for part in [
             "a=",
             "a=$(",
@@ -696,8 +723,19 @@ mod tests {
             "a=/m/a $(dirname ",
             "a=/m/a ${a%/*} ",
         ] {
-            lines(&part.repeat((1 << 18) / part.len()));
+            let line = part.repeat((1 << 18) / part.len());
+            let before = LOOKED_AT.with(std::cell::Cell::get);
+            lines(&line);
+            let looked = LOOKED_AT.with(std::cell::Cell::get) - before;
+            // A few times the line, whatever it repeats (28 times at most today), where a reader
+            // that went back over the line would look at it thousands of times.
+            let most = 64 * line.len();
+            assert!(
+                looked <= most,
+                "{part:?}: {looked} bytes looked at, {most} at most"
+            );
         }
-        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+        let cpu = crate::gate::thread_time().saturating_sub(cpu);
+        assert!(cpu.as_secs() < 600, "{cpu:?} of CPU time");
     }
 }

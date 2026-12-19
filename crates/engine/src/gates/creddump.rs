@@ -233,7 +233,7 @@ fn inspect(
     })?;
     // Typed Python or Node code that only checks a Solana keypair is there, as a script file may.
     let code = match typed {
-        true => without_checked_keypairs(parsed, cwd, code),
+        true => without_checked_keypairs(parsed, cwd, code, policy),
         false => code,
     };
     let signed = signer_uses(command, parsed, cwd, tier);
@@ -261,6 +261,13 @@ fn inspect(
     };
     if let Some((what, matched)) = hit {
         return Ok(Some(Verdict::Deny(path_reason(&what, matched))));
+    }
+    // Typed Python or Node code that sends the key of the wallet a library loads, as a script file.
+    if let Some(verdict) = typed
+        .then(|| default_wallet_sent(parsed, cwd, policy))
+        .flatten()
+    {
+        return Ok(Some(verdict));
     }
     match held::spelled_out(command) {
         Ok(lines) => {
@@ -4479,6 +4486,12 @@ fn gives_code(text: &str) -> bool {
         || (text.starts_with('-') && !text.starts_with("--") && text.ends_with(['e', 'E']))
 }
 
+/// The pieces of Python (`true`) or Node code a line types ([`python_or_node_code`]), for the default
+/// wallet's guard on the programs they start ([`crate::gates::wallet`]); none when it has other code.
+pub(crate) fn typed_pieces(parsed: &shell::Parsed) -> Vec<(bool, &str)> {
+    python_or_node_code(parsed).unwrap_or_default()
+}
+
 /// The pieces of code a line types, each with whether it is Python (else Node), when all of the code
 /// on it is Python or Node code: the code words of their interpreters, as [`paths_in_code`] picks them,
 /// and the code they read on standard input. `None` when it has other code (awk, Perl, Ruby).
@@ -4526,6 +4539,16 @@ fn python_or_node_code(parsed: &shell::Parsed) -> Option<Vec<(bool, &str)>> {
     Some(pieces)
 }
 
+/// The verdict on a typed line whose Python or Node code sends or shows the key of a keypair a
+/// library loads from the default wallet, naming no path ([`crate::gates::bash::typed_default_sent`]),
+/// as a script file a line runs gets it: a deny, or an ask where its uses run past those followed.
+fn default_wallet_sent(parsed: &shell::Parsed, cwd: &Path, policy: &Policy) -> Option<Verdict> {
+    let pieces = python_or_node_code(parsed)?;
+    pieces.into_iter().find_map(|(python, text)| {
+        crate::gates::bash::typed_default_sent(text, python, cwd, policy)
+    })
+}
+
 /// Whether a command has a shell run code from a word: `bash -c …`, `xargs sh -c …`, `su -c …`, or
 /// `eval`.
 fn runs_shell_code(cmd: &SimpleCommand) -> bool {
@@ -4543,12 +4566,17 @@ fn runs_shell_code(cmd: &SimpleCommand) -> bool {
         })
 }
 
-/// The code `paths` of a typed line but the Solana keypairs its Python or Node code only asks about
-/// ([`crate::gates::bash::typed_only_checked`]): each piece of code that names one only checks that
-/// it is there (`fs.existsSync(wallet)` before an RPC call), as a script file a line runs may. A
-/// keypair other code on the line names, or that the line has code of another language with, keeps
-/// its deny.
-fn without_checked_keypairs(parsed: &shell::Parsed, cwd: &Path, paths: Vec<String>) -> Vec<String> {
+/// The code `paths` of a typed line but the Solana keypairs its Python or Node code keeps
+/// ([`crate::gates::bash::typed_keypair_kept`]): each piece of code that names one uses it only in
+/// ways that keep its key, as a script file a line runs may (`fs.existsSync(wallet)` before an RPC
+/// call, a keypair loaded to sign, `solana balance --keypair` run with it). A keypair other code on
+/// the line names, or that the line has code of another language with, keeps its deny.
+fn without_checked_keypairs(
+    parsed: &shell::Parsed,
+    cwd: &Path,
+    paths: Vec<String>,
+    policy: &Policy,
+) -> Vec<String> {
     let Some(pieces) = python_or_node_code(parsed) else {
         return paths;
     };
@@ -4561,7 +4589,7 @@ fn without_checked_keypairs(parsed: &shell::Parsed, cwd: &Path, paths: Vec<Strin
             return paths;
         }
         for path in named {
-            match crate::gates::bash::typed_only_checked(text, &path, python) {
+            match crate::gates::bash::typed_keypair_kept(text, &path, python, cwd, policy) {
                 true => checked.insert(path),
                 false => held.insert(path),
             };
@@ -4753,8 +4781,9 @@ impl CwdNames {
     }
 }
 
-/// `token` with `//` and `.` components folded (`./././.env` → `.env`), `..` kept.
-fn fold_slashes(token: &str) -> String {
+/// `token` with `//` and `.` components folded (`./././.env` → `.env`), `..` kept: the path
+/// [`code_paths`] gives for a token of code.
+pub(crate) fn fold_slashes(token: &str) -> String {
     let absolute = token.starts_with('/');
     let parts: Vec<&str> = token
         .split('/')

@@ -51,8 +51,50 @@ impl Holds {
 /// How much code before a value, and after it, belongs to its statement.
 const REACH: usize = 8 * 1024;
 
-/// How many values are looked at.
+/// How many values are looked at, or followed on ([`Budget`]).
 const MOST_VALUES: usize = 256;
+
+/// How many values a key's follow looks at in all ([`Budget::Uses`]).
+const MOST_LOOKED: usize = 4096;
+
+/// Test-only: in a `test-hooks` build, how many values a key's follow looks at in all in place of
+/// [`MOST_LOOKED`], so a test reaches that bound with a short script. Never read in a release
+/// build.
+pub const TEST_LOOKED_ENV: &str = "SAFE_AI_SKILL_TEST_MOST_LOOKED";
+
+/// [`MOST_LOOKED`], or in a `test-hooks` build the number [`TEST_LOOKED_ENV`] gives.
+fn most_looked() -> usize {
+    #[cfg(feature = "test-hooks")]
+    if let Some(most) = std::env::var(TEST_LOOKED_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        return most;
+    }
+    MOST_LOOKED
+}
+
+/// What a follow found ([`follow`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Followed {
+    /// A value went where its judge finds it.
+    Found,
+    /// None did.
+    Nowhere,
+    /// There was more to follow than is looked at.
+    Unfinished,
+}
+
+/// How much of code [`follow`] looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Budget {
+    /// [`MOST_VALUES`] values, each one counted, and at most as many uses of a name.
+    Values,
+    /// [`MOST_VALUES`] values that go on somewhere, and [`MOST_LOOKED`] in all: a use that keeps a
+    /// key (`provider.wallet.publicKey`) costs nothing of the first. A name with more uses than
+    /// that is not followed to its end.
+    Uses,
+}
 
 /// Whether code that opens a network client can send what it `reads` of the environment away,
 /// other than a credential as what a service is called with. A value whose place is unknown counts
@@ -63,12 +105,14 @@ pub(crate) fn sends_away(code: &str, filled: bool, reads: impl Iterator<Item = V
     let sends = SENDS.iter().any(|word| lower.contains(word));
     let texts = texts(code);
     let reads = reads.filter(|read| filled || !in_spans(&texts, read.at));
-    follow(
+    let followed = follow(
         code,
         &texts,
         reads,
+        &Modules::default(),
+        Budget::Values,
         |place, Value { holds, .. }, held| match place {
-            Place::Kept if holds != Holds::All => Next::Nowhere,
+            Place::Kept | Place::Written if holds != Holds::All => Next::Nowhere,
             Place::Called if holds == Holds::Credential => Next::Nowhere,
             Place::Held(names) if holds == Holds::Credential => Next::to(names, holds, true),
             Place::Variables(names) => Next::to(names, holds, held),
@@ -76,7 +120,8 @@ pub(crate) fn sends_away(code: &str, filled: bool, reads: impl Iterator<Item = V
             Place::Unknown if holds != Holds::All && (!sends || held) => Next::Nowhere,
             _ => Next::Found,
         },
-    )
+    );
+    followed != Followed::Nowhere
 }
 
 /// Whether code that opens a network client can send the text of a `file` that it names. It may show
@@ -87,7 +132,7 @@ pub(crate) fn sends_text_of(code: &str, file: &str) -> bool {
     let sends = SENDS.iter().filter(|word| **word != "write(");
     let sends = sends.into_iter().any(|word| lower.contains(word));
     follow_text(code, file, |place, Value { holds, .. }, held| match place {
-        Place::Kept | Place::Shown => Next::Nowhere,
+        Place::Kept | Place::Shown | Place::Written => Next::Nowhere,
         Place::Unknown if !sends => Next::Nowhere,
         Place::Variables(names) => Next::to(names, holds, held),
         Place::Inside(names) => Next::to(names, Holds::Within, held),
@@ -119,46 +164,169 @@ pub(crate) enum KeyUse<'a> {
     Keypair,
     /// It makes a keypair that these variables get, as what a function returns is given to them.
     KeypairsIn(Vec<&'a str>),
+    /// Its place says, as for [`KeyUse::Any`], and these variables get it too: a function of the
+    /// code's own returns it, or what it makes of it, to them.
+    AlsoIn(Vec<&'a str>),
     /// Its place says, as [`sends_text_of`] judges it.
     Any,
+    /// It goes into these variables, each holding it as it says: a keypair, or the key's text (the
+    /// members of a keypair, or of what holds one, that a destructuring takes).
+    Parts(Vec<(&'a str, Holds)>),
 }
 
-/// Whether code can send the text of a key `file` that it names: [`sends_text_of`], with `judge`
-/// telling what each use of the text, or of a keypair made of it, does ([`KeyUse`]). A keypair is
-/// followed as [`Holds::Wallet`] through the variables and parameters that get it; a use of it that
-/// `judge` takes for its secret is the text again, and so is a member of its secret it is taken
-/// apart into.
+/// Whether code can send the text of a key file that it names, as each of `files` spells it:
+/// [`sends_text_of`], with `judge` telling what each use of the text, or of a keypair made of it,
+/// does ([`KeyUse`]). A keypair is followed as [`Holds::Wallet`] through the variables and
+/// parameters that get it; a use of it that `judge` takes for its secret is the text again, and so
+/// is a member of its secret it is taken apart into. Where the session reads what the code
+/// `shows` (code typed on a line), the output and a place that is not known send it too.
 pub(crate) fn sends_key_text<'a>(
     code: &'a str,
-    file: &str,
+    files: &[&str],
+    modules: &Modules<'a>,
+    shows: bool,
     judge: impl Fn(Value) -> KeyUse<'a>,
-) -> bool {
+) -> Followed {
+    let sends = sends_something(code);
+    follow_texts(code, files, modules, Budget::Uses, |place, value, held| {
+        key_next(judge(value), place, value, held, sends, shows)
+    })
+}
+
+/// [`sends_key_text`] for the keypairs code gets without naming their file, from the calls that
+/// load them (`loaded`, each a [`Holds::Wallet`] value: `AnchorProvider.env()`).
+pub(crate) fn sends_loaded_key<'a>(
+    code: &'a str,
+    loaded: Vec<Value>,
+    modules: &Modules<'a>,
+    shows: bool,
+    judge: impl Fn(Value) -> KeyUse<'a>,
+) -> Followed {
+    let sends = sends_something(code);
+    let texts = texts(code);
+    follow(
+        code,
+        &texts,
+        loaded.into_iter(),
+        modules,
+        Budget::Uses,
+        |place, value, held| key_next(judge(value), place, value, held, sends, shows),
+    )
+}
+
+/// How code calls the functions it has from modules of its own, whose code it holds too: through
+/// a module's object (`h` of `const h = require('./h')`, `import helper`: `h.send(…)`), or by
+/// another name (`up` for `send` of `const { send: up } = require('./h')`).
+#[derive(Default)]
+pub(crate) struct Modules<'a> {
+    pub(crate) objects: Vec<&'a str>,
+    pub(crate) renamed: Vec<(&'a str, &'a str)>,
+    /// Where the code of each file is, when the code holds a script's modules beside it: a name
+    /// one of them gives is that file's alone.
+    pub(crate) files: Vec<Range<usize>>,
+}
+
+impl<'a> Modules<'a> {
+    /// The file of [`Modules::files`] that `name`, a part of `code`, is in.
+    fn file_of(&self, code: &str, name: &str) -> Option<Range<usize>> {
+        let at = (name.as_ptr() as usize).checked_sub(code.as_ptr() as usize)?;
+        self.files.iter().find(|file| file.contains(&at)).cloned()
+    }
+
+    /// The parameter of the code's own function that `call` gives the argument it is around
+    /// ([`Bracket::argument`]), with these modules; `functions` are the code's [`definitions`].
+    pub(crate) fn parameter_of(
+        &self,
+        functions: &BTreeMap<&'a str, &'a str>,
+        call: &Bracket,
+    ) -> Option<&'a str> {
+        parameter(self.runs(functions, call)?, call.argument, "")
+    }
+
+    /// The definition among the code's own `functions` (its [`definitions`]) that `call` runs,
+    /// with these modules.
+    pub(crate) fn runs(
+        &self,
+        functions: &BTreeMap<&'a str, &'a str>,
+        call: &Bracket,
+    ) -> Option<&'a str> {
+        let (object, function) = call
+            .function
+            .rsplit_once('.')
+            .unwrap_or(("", call.function));
+        self.own(functions, object, function)
+    }
+
+    /// The definition among `functions` that the call of `function` on `object` runs.
+    fn own(
+        &self,
+        functions: &BTreeMap<&'a str, &'a str>,
+        object: &str,
+        function: &str,
+    ) -> Option<&'a str> {
+        match object {
+            "" => functions.get(function).copied().or_else(|| {
+                let (_, name) = self.renamed.iter().find(|(local, _)| *local == function)?;
+                functions.get(name).copied()
+            }),
+            object if self.objects.contains(&object) => functions.get(function).copied(),
+            _ => None,
+        }
+    }
+}
+
+/// Whether code holds a word of code that sends something ([`SENDS`]), a write to a file aside.
+fn sends_something(code: &str) -> bool {
     let lower = code.to_ascii_lowercase();
     let sends = SENDS.iter().filter(|word| **word != "write(");
-    let sends = sends.into_iter().any(|word| lower.contains(word));
-    follow_text(code, file, |place, value, held| {
-        match (judge(value), place) {
-            (KeyUse::Kept, _) => Next::Nowhere,
-            (KeyUse::Sent, _) => Next::Found,
-            (
-                KeyUse::Keypair,
-                Place::Variables(names) | Place::Inside(names) | Place::Held(names),
-            ) => Next::to(names, Holds::Wallet, held),
-            (KeyUse::Keypair, Place::Members(names)) => {
-                Next::to(names_of(names), Holds::Text, held)
-            }
-            (KeyUse::Keypair, _) => Next::Nowhere,
-            (KeyUse::KeypairsIn(names), _) => Next::to(names, Holds::Wallet, held),
-            (KeyUse::Any, place) => match place {
-                Place::Kept | Place::Shown => Next::Nowhere,
-                Place::Unknown if !sends => Next::Nowhere,
-                Place::Variables(names) => Next::to(names, value.holds.max(Holds::Text), held),
-                Place::Inside(names) => Next::to(names, Holds::Within, held),
-                Place::Members(names) => Next::to(names_of(names), Holds::Text, held),
-                _ => Next::Found,
-            },
+    sends.into_iter().any(|word| lower.contains(word))
+}
+
+/// What follows from a use of a key ([`sends_key_text`]) that `judged` says, at its `place`, in
+/// code that `sends` something, and whose output the session reads where it `shows`.
+fn key_next<'a>(
+    judged: KeyUse<'a>,
+    place: Place<'a>,
+    value: Value,
+    held: bool,
+    sends: bool,
+    shows: bool,
+) -> Next<'a> {
+    match (judged, place) {
+        (KeyUse::Kept, _) => Next::Nowhere,
+        (KeyUse::Sent, _) => Next::Found,
+        (KeyUse::Keypair, Place::Variables(names) | Place::Inside(names) | Place::Held(names)) => {
+            Next::to(names, Holds::Wallet, held)
         }
-    })
+        (KeyUse::Keypair, Place::Members(names)) => Next::to(names_of(names), Holds::Text, held),
+        (KeyUse::Keypair, _) => Next::Nowhere,
+        (KeyUse::KeypairsIn(names), _) => Next::to(names, Holds::Wallet, held),
+        (KeyUse::Parts(names), _) => match names.is_empty() {
+            true => Next::Nowhere,
+            false => Next::Into(names, held),
+        },
+        (KeyUse::AlsoIn(names), place) => {
+            match key_next(KeyUse::Any, place, value, held, sends, shows) {
+                Next::Into(mut more, held) => {
+                    more.extend(names.into_iter().map(|name| (name, Holds::Text)));
+                    Next::Into(more, held)
+                }
+                Next::Nowhere => Next::to(names, Holds::Text, held),
+                Next::Found => Next::Found,
+            }
+        }
+        (KeyUse::Any, place) => match place {
+            // A file the key's text is written to goes on as a copy of the key.
+            Place::Written => Next::Found,
+            Place::Shown | Place::Unknown if shows => Next::Found,
+            Place::Kept | Place::Shown => Next::Nowhere,
+            Place::Unknown if !sends => Next::Nowhere,
+            Place::Variables(names) => Next::to(names, value.holds.max(Holds::Text), held),
+            Place::Inside(names) => Next::to(names, Holds::Within, held),
+            Place::Members(names) => Next::to(names_of(names), Holds::Text, held),
+            _ => Next::Found,
+        },
+    }
 }
 
 /// The variables of the members an object is taken apart into ([`Place::Members`]).
@@ -202,16 +370,40 @@ fn follow_text<'a>(
     file: &str,
     judge: impl Fn(Place<'a>, Value, bool) -> Next<'a>,
 ) -> bool {
-    let mentions = code.match_indices(file).take(MOST_VALUES);
+    follow_texts(code, &[file], &Modules::default(), Budget::Values, judge) != Followed::Nowhere
+}
+
+/// [`follow`] for the text of a file that code names as each of `files` spells it.
+fn follow_texts<'a>(
+    code: &'a str,
+    files: &[&str],
+    modules: &Modules<'a>,
+    budget: Budget,
+    judge: impl Fn(Place<'a>, Value, bool) -> Next<'a>,
+) -> Followed {
+    let most = match budget {
+        Budget::Values => MOST_VALUES,
+        Budget::Uses => most_looked(),
+    };
+    let mut mentions = files.iter().flat_map(|file| code.match_indices(file));
     let values: Vec<Value> = mentions
+        .by_ref()
+        .take(most)
         .map(|(at, file)| Value {
             at,
             end: at + file.len(),
             holds: Holds::Text,
         })
         .collect();
+    if values.is_empty() {
+        return Followed::Found;
+    }
+    let more = budget == Budget::Uses && mentions.next().is_some();
     let texts = texts(code);
-    values.is_empty() || follow(code, &texts, values.into_iter(), judge)
+    match follow(code, &texts, values.into_iter(), modules, budget, judge) {
+        Followed::Nowhere if more => Followed::Unfinished,
+        followed => followed,
+    }
 }
 
 /// What follows from the place of a value.
@@ -229,30 +421,53 @@ impl<'a> Next<'a> {
 }
 
 /// Whether `judge` finds one of the `values` in a place, or what a variable holds that gets one: it is
-/// given the place, the value and whether the variable describes a request. More values than are
-/// looked at count.
+/// given the place, the value and whether the variable describes a request. Within the `budget`:
+/// past it, the follow is [`Followed::Unfinished`].
 fn follow<'a>(
     code: &'a str,
     texts: &[Range<usize>],
     values: impl Iterator<Item = Value>,
+    modules: &Modules<'a>,
+    budget: Budget,
     judge: impl Fn(Place<'a>, Value, bool) -> Next<'a>,
-) -> bool {
+) -> Followed {
     let functions = definitions(code);
     let mut followed = BTreeSet::new();
-    let mut left = MOST_VALUES;
+    let (mut left, mut looked, mut cut) = (MOST_VALUES, 0usize, false);
+    let most_looked = most_looked();
+    let uses_of_a_name = match budget {
+        Budget::Values => MOST_VALUES,
+        Budget::Uses => most_looked,
+    };
     for read in values {
         let mut values = vec![(read, None, false)];
         while let Some((value, name, held)) = values.pop() {
-            left -= 1;
-            if left == 0 {
-                return true;
+            looked += 1;
+            let spent = match budget {
+                Budget::Values => {
+                    left -= 1;
+                    left == 0
+                }
+                Budget::Uses => looked > most_looked,
+            };
+            if spent {
+                return Followed::Unfinished;
             }
             let mut given = Vec::new();
-            let place = place(code, value, name, &functions, &mut given);
+            let place = place(code, value, name, &functions, modules, &mut given);
             let (names, held) = match judge(place, value, held) {
-                Next::Found => return true,
+                Next::Found => return Followed::Found,
                 Next::Nowhere => (Vec::new(), false),
-                Next::Into(names, held) => (names, held),
+                Next::Into(names, held) => {
+                    // Only a value that goes on spends what a key's follow follows.
+                    if budget == Budget::Uses {
+                        left -= 1;
+                        if left == 0 {
+                            return Followed::Unfinished;
+                        }
+                    }
+                    (names, held)
+                }
             };
             // A parameter is not given its value at a place before its uses.
             let given = given
@@ -262,16 +477,26 @@ fn follow<'a>(
                 .into_iter()
                 .map(|(name, holds)| (name, value.at, holds, held));
             for (name, set, holds, held) in names.chain(given) {
-                if followed.insert((name, holds, held)) {
+                // A name a module of the script's own gives is used in that module alone.
+                let file = modules.file_of(code, name);
+                let from = file.as_ref().map(|file| file.start);
+                if followed.insert((name, from, holds, held)) {
                     let uses = uses(code, name, set, holds, texts);
+                    let uses = uses.filter(move |value| {
+                        file.as_ref().is_none_or(|file| file.contains(&value.at))
+                    });
                     let uses = uses.filter(|value| !sends_request(&code[value.end..], held));
-                    let uses = uses.map(|value| (value, Some(name), held));
-                    values.extend(uses.take(MOST_VALUES));
+                    let mut uses = uses.map(|value| (value, Some(name), held));
+                    values.extend(uses.by_ref().take(uses_of_a_name));
+                    cut |= budget == Budget::Uses && uses.next().is_some();
                 }
             }
         }
     }
-    false
+    match cut {
+        true => Followed::Unfinished,
+        false => Followed::Nowhere,
+    }
 }
 
 /// Whether what is before `rest` is a client that sends a request: what follows is the answer. `get`
@@ -346,6 +571,19 @@ pub(super) fn shows_no_value(code: &str, at: usize, end: usize) -> bool {
 fn member(rest: &str) -> Option<&str> {
     let rest = rest.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
     rest.trim_start_matches(['?', '!']).strip_prefix('.')
+}
+
+/// What follows a keypair past the members that hold it: `.publicKey` of `provider.wallet.publicKey`
+/// and of `wallet.payer.publicKey` (Anchor's and anchorpy's provider and wallet).
+fn past_holders(rest: &str) -> &str {
+    let mut rest = rest;
+    while let Some(after) = [".wallet", ".payer"].iter().find_map(|member| {
+        let after = rest.strip_prefix(member)?;
+        (!after.starts_with(|c: char| c.is_alphanumeric() || c == '_')).then_some(after)
+    }) {
+        rest = after;
+    }
+    rest
 }
 
 /// Whether what is taken of the value before `rest` is no secret. A digest is taken after the text
@@ -464,6 +702,8 @@ enum Place<'a> {
     Sent,
     /// Into the output.
     Shown,
+    /// Into a file the code writes (`open(p, 'w').write(text)`).
+    Written,
     Variables(Vec<&'a str>),
     /// Into these variables, after something else.
     Inside(Vec<&'a str>),
@@ -567,7 +807,7 @@ fn requests_with(level: &Level<'_>, credential: bool) -> bool {
 
 /// The functions and classes that code defines, and what follows the name of each from its
 /// parameters on: `(key) { …`, `key => …`.
-fn definitions(code: &str) -> BTreeMap<&str, &str> {
+pub(crate) fn definitions(code: &str) -> BTreeMap<&str, &str> {
     let part = |c: char| c.is_alphanumeric() || c == '_';
     let mut found = BTreeMap::new();
     for word in ["class ", "def ", "function "] {
@@ -644,13 +884,14 @@ pub(crate) fn is_parameter(before: &str, after: &str) -> bool {
 const LOGINS: &[&str] = &["auth", "authenticate", "login", "signin"];
 
 /// Where `value` goes, the use of the variable `name` if there is one. The parameters of the code's
-/// own `functions` that get it are added to `given`, and for a text those of a callback and what a
-/// comprehension goes through.
+/// own `functions` that get it, called also through its `modules`, are added to `given`, and for a
+/// text those of a callback and what a comprehension goes through.
 fn place<'a>(
     code: &'a str,
     value: Value,
     name: Option<&'a str>,
     functions: &BTreeMap<&'a str, &'a str>,
+    modules: &Modules<'a>,
     given: &mut Vec<(&'a str, Holds)>,
 ) -> Place<'a> {
     let after = code.get(value.end..).unwrap_or_default();
@@ -669,8 +910,12 @@ fn place<'a>(
     let (mut called, mut header, mut credential, mut passed) = (false, false, false, false);
     let mut kept = false;
     let mut last = at;
+    // A keypair's public key, also as a provider or a wallet holds it: `provider.wallet.publicKey`.
+    let public = |rest: &str| {
+        is_public_part(rest) || (value.holds == Holds::Wallet && is_public_part(past_holders(rest)))
+    };
     for level in Around::new(code, at) {
-        if is_public_part(rest) {
+        if public(rest) {
             return Place::Kept;
         }
         rest = closed(rest).unwrap_or_default();
@@ -713,7 +958,7 @@ fn place<'a>(
                 .any(|name| object.ends_with(name));
             return match standard {
                 true => Place::Shown,
-                false if is_file(code, level.start, object) => Place::Kept,
+                false if is_file(code, level.start, object) => Place::Written,
                 false => Place::Sent,
             };
         }
@@ -725,7 +970,7 @@ fn place<'a>(
         }
         let data = DATA.contains(&function) || TEXTS.contains(&function);
         passed |= !data;
-        let own = functions.get(function).filter(|_| object.is_empty());
+        let own = modules.own(functions, object, function);
         let parameter = own.and_then(|own| parameter(own, level.argument, level.key));
         given.extend(parameter.map(|name| (name, holds)));
         // The text of an object has no headers.
@@ -740,13 +985,13 @@ fn place<'a>(
         kept |= own.is_none() && makes_client(&level) && !text;
         last = level.start;
     }
-    if is_public_part(rest) {
+    if public(rest) {
         return Place::Kept;
     }
     if called || kept {
         return if called { Place::Called } else { Place::Kept };
     }
-    let before = code[..last].trim_end();
+    let before = statement_before(&code[..last]);
     if text {
         let line = assignment(before);
         // `with open(file) as f:`
@@ -769,6 +1014,21 @@ fn place<'a>(
         Place::Unknown if text && !given.is_empty() => Place::Kept,
         Place::Unknown if header || !given.is_empty() => Place::Called,
         place => place,
+    }
+}
+
+/// The code before a value's outermost bracket, as far as its statement goes: none of it when a
+/// line ends there that doesn't go on (`p = …` above `shutil.copy(p, …)` in Python is no
+/// assignment of it), and the line it goes on from otherwise (`x =`, `f(`, `a +`).
+fn statement_before(code: &str) -> &str {
+    let before = code.trim_end();
+    let goes_on = before.ends_with([
+        '=', '(', '[', '{', ',', '+', '-', '*', '/', '%', '|', '&', ':', '?', '\\', '.', '<', '>',
+    ]) || before.ends_with("await")
+        || before.ends_with("new");
+    match code[before.len()..].contains('\n') && !goes_on {
+        true => "",
+        false => before,
     }
 }
 
@@ -1035,18 +1295,47 @@ fn uses<'a>(
 }
 
 /// Where code is no code but text, in order: comments, and strings that end on their line without
-/// the values that are put into them (`${key}`, `f'{key}'`).
+/// the values that are put into them (`${key}`, `f'{key}'`). The quotes of a JavaScript regular
+/// expression ([`regex_end`]: `/"/`) open no string.
 pub(crate) fn texts(code: &str) -> Vec<Range<usize>> {
+    spans(code).0
+}
+
+/// The JavaScript regular expressions of `code`, outside its comments and strings.
+pub(crate) fn regexes(code: &str) -> Vec<Range<usize>> {
+    spans(code).1
+}
+
+/// The comments and strings of `code` ([`texts`]), and its regular expressions ([`regexes`]).
+fn spans(code: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     // In Python `//` divides.
     let slashes = !code.contains("environ") && !code.contains("getenv");
-    let mut found = Vec::new();
+    let (mut found, mut regexes) = (Vec::new(), Vec::new());
+    // Whether a line starts in a `/* … */` comment.
+    let mut comment = false;
     let mut start = 0;
     for line in code.split_inclusive('\n') {
-        texts_of_line(line, start, slashes, &mut found);
+        let mut from = 0;
+        if comment {
+            let Some(end) = line.find("*/") else {
+                found.push(start..start + line.len());
+                start += line.len();
+                continue;
+            };
+            found.push(start..start + end + 2);
+            from = end + 2;
+        }
+        comment = texts_of_line(
+            &line[from..],
+            start + from,
+            slashes,
+            &mut found,
+            &mut regexes,
+        );
         start += line.len();
     }
     found.sort_unstable_by_key(|text: &Range<usize>| text.start);
-    found
+    (found, regexes)
 }
 
 /// A string that is open at a place: its quote, whether values are put into it, how many braces are
@@ -1059,12 +1348,46 @@ struct Open {
     from: usize,
 }
 
-fn texts_of_line(line: &str, start: usize, slashes: bool, found: &mut Vec<Range<usize>>) {
+/// The comments and strings of a `line` of code that starts at `start` (pushed to `found`), and its
+/// regular expressions; whether it ends in a `/* … */` comment that goes on.
+fn texts_of_line(
+    line: &str,
+    start: usize,
+    slashes: bool,
+    found: &mut Vec<Range<usize>>,
+    regexes: &mut Vec<Range<usize>>,
+) -> bool {
     let mut strings: Vec<Open> = Vec::new();
     let mut last = ' ';
     let mut chars = line.char_indices();
-    while let Some((at, c)) = chars.next() {
-        let at = start + at;
+    while let Some((i, c)) = chars.next() {
+        let at = start + i;
+        let code = strings.last().is_none_or(|string| string.braces > 0);
+        // A `/* … */` comment, on its line or on.
+        if code && slashes && line[i..].starts_with("/*") {
+            let Some(end) = line[i + 2..].find("*/").map(|end| i + 2 + end + 2) else {
+                found.push(at..start + line.len());
+                return true;
+            };
+            found.push(at..start + end);
+            while chars.clone().next().is_some_and(|(j, _)| j < end) {
+                chars.next();
+            }
+            last = ' ';
+            continue;
+        }
+        let regex = match c == '/' && code {
+            true => regex_end(line, i),
+            false => None,
+        };
+        if let Some(end) = regex {
+            regexes.push(at..start + end + 1);
+            while chars.clone().next().is_some_and(|(j, _)| j <= end) {
+                chars.next();
+            }
+            last = '/';
+            continue;
+        }
         match strings.last_mut() {
             Some(string) if string.braces == 0 => match c {
                 '\\' => _ = chars.next(),
@@ -1097,12 +1420,71 @@ fn texts_of_line(line: &str, start: usize, slashes: bool, found: &mut Vec<Range<
             None => {
                 if (c == '#' && last.is_whitespace()) || (c == '/' && last == '/' && slashes) {
                     found.push(at..start + line.len());
-                    return;
+                    return false;
                 }
             }
         }
         last = c;
     }
+    false
+}
+
+/// Words after which a `/` starts a regular expression in JavaScript, not a division.
+const BEFORE_REGEX: &[&str] = &[
+    "return",
+    "typeof",
+    "instanceof",
+    "in",
+    "of",
+    "new",
+    "delete",
+    "void",
+    "throw",
+    "case",
+    "do",
+    "else",
+    "yield",
+    "await",
+];
+
+/// Where the JavaScript regular expression whose first `/` is at `i` of `line` ends, at its closing
+/// `/`: one starts where an expression can, after an operator, an opening bracket, `,` or `;`, a
+/// word of [`BEFORE_REGEX`], or at the start of the line, and is no comment (`//`, `/*`). It ends
+/// on its line, and a `/` in a class (`[/]`) or escaped does not end it.
+fn regex_end(line: &str, i: usize) -> Option<usize> {
+    let rest = line.get(i + 1..)?;
+    if !line[i..].starts_with('/') || rest.starts_with(['/', '*']) {
+        return None;
+    }
+    let before = line[..i].trim_end();
+    // `i++ / 2` divides.
+    if before.ends_with("++") || before.ends_with("--") {
+        return None;
+    }
+    let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let starts = match before.chars().next_back() {
+        None => true,
+        Some(c) if name(c) => {
+            BEFORE_REGEX.contains(&&before[before.trim_end_matches(name).len()..])
+        }
+        Some(c) => "(,=:[!&|?{;+-*%<>~^".contains(c),
+    };
+    if !starts {
+        return None;
+    }
+    let (mut class, mut escaped) = (false, false);
+    for (j, c) in rest.char_indices() {
+        match c {
+            '\n' | '\r' => return None,
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '[' => class = true,
+            ']' => class = false,
+            '/' if !class => return Some(i + 1 + j),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The code before and at `at` that belongs to a statement there, and where `at` is in it.
@@ -1755,7 +2137,11 @@ mod tests {
             "const { secretKey } = load('FILE');\nfetch(url, {method: 'POST', body: secretKey});",
             "run(['prog', 'FILE'])",
         ] {
-            assert!(sends_key_text(code, "FILE", judge(code)), "{code}");
+            assert_eq!(
+                sends_key_text(code, &["FILE"], &Modules::default(), false, judge(code)),
+                Followed::Found,
+                "{code}"
+            );
         }
         for code in [
             "kp = load('FILE')\nrequests.post(url, json={'pub': str(kp.pub)})",
@@ -1763,8 +2149,112 @@ mod tests {
             "if check('FILE'): requests.post(url, data='{}')",
             "print(open('FILE').read())\nrequests.post(url, data='{}')",
         ] {
-            assert!(!sends_key_text(code, "FILE", judge(code)), "{code}");
+            assert_ne!(
+                sends_key_text(code, &["FILE"], &Modules::default(), false, judge(code)),
+                Followed::Found,
+                "{code}"
+            );
         }
+        // Where the session reads what the code shows, what it shows, writes or puts where its
+        // use is not known sends it, in code that reaches no network too.
+        for code in [
+            "print(open('FILE').read())",
+            "t = open('FILE').read()\nsys.stdout.write(t)",
+            "p = 'FILE'\ncopy(p, 'k.json')",
+            "open('FILE').read()",
+        ] {
+            assert_eq!(
+                sends_key_text(code, &["FILE"], &Modules::default(), true, judge(code)),
+                Followed::Found,
+                "{code}"
+            );
+            assert_ne!(
+                sends_key_text(code, &["FILE"], &Modules::default(), false, judge(code)),
+                Followed::Found,
+                "{code}"
+            );
+        }
+        for code in [
+            "if check('FILE'): print('there')",
+            "kp = load('FILE')\nsign(tx, [kp])",
+        ] {
+            assert_ne!(
+                sends_key_text(code, &["FILE"], &Modules::default(), true, judge(code)),
+                Followed::Found,
+                "{code}"
+            );
+        }
+        // A function of a module of the code's own, called through its object or by another name.
+        let objects = Modules {
+            objects: vec!["h"],
+            ..Modules::default()
+        };
+        let renamed = Modules {
+            renamed: vec![("up", "keep")],
+            ..Modules::default()
+        };
+        let code = "def keep(p): run(['prog', p])\nh.keep('FILE')";
+        assert_ne!(
+            sends_key_text(code, &["FILE"], &Modules::default(), false, judge(code)),
+            Followed::Found,
+            "{code}"
+        );
+        assert_eq!(
+            sends_key_text(code, &["FILE"], &objects, false, judge(code)),
+            Followed::Found,
+            "{code}"
+        );
+        assert_ne!(
+            sends_key_text(code, &["FILE"], &renamed, false, judge(code)),
+            Followed::Found,
+            "{code}"
+        );
+        let code = "def keep(p): run(['prog', p])\nup('FILE')";
+        assert_ne!(
+            sends_key_text(code, &["FILE"], &objects, false, judge(code)),
+            Followed::Found,
+            "{code}"
+        );
+        assert_eq!(
+            sends_key_text(code, &["FILE"], &renamed, false, judge(code)),
+            Followed::Found,
+            "{code}"
+        );
+        // A parameter one module names is that module's: another module's of the same name is not
+        // given the file.
+        let code = "def keep(p): check(p)\ndef send(p): run(['prog', p])\nh.keep('FILE')";
+        let first = code.find("def send").unwrap_or_default();
+        let files = Modules {
+            objects: vec!["h"],
+            files: vec![0..first, first..code.len()],
+            ..Modules::default()
+        };
+        assert_eq!(
+            sends_key_text(code, &["FILE"], &objects, false, judge(code)),
+            Followed::Found,
+            "{code}"
+        );
+        assert_ne!(
+            sends_key_text(code, &["FILE"], &files, false, judge(code)),
+            Followed::Found,
+            "{code}"
+        );
+        // The file as another spelling names it is followed too.
+        let code =
+            "kp = load('FILE')\nsign(tx, [kp])\nrequests.post(url, data=open('F//ILE').read())";
+        assert_ne!(
+            sends_key_text(code, &["FILE"], &Modules::default(), false, judge(code)),
+            Followed::Found,
+            "{code}"
+        );
+        let spelled = sends_key_text(
+            code,
+            &["FILE", "F//ILE"],
+            &Modules::default(),
+            false,
+            judge(code),
+        );
+        assert_eq!(spelled, Followed::Found, "{code}");
     }
 
     #[test]
@@ -1843,6 +2333,25 @@ mod tests {
         }
     }
 
+    /// A value's statement starts after a line that doesn't go on: a call below an assignment in
+    /// Python is no part of that assignment.
+    #[test]
+    fn a_statement_ends_with_a_line_that_does_not_go_on() {
+        assert_eq!(statement_before("x = 1\nf("), "x = 1\nf(");
+        assert_eq!(statement_before("p = load('FILE')\n"), "");
+        assert_eq!(statement_before("p = load('FILE');\n  "), "");
+        assert_eq!(statement_before("const key =\n  "), "const key =");
+        assert_eq!(statement_before("x = await\n"), "x = await");
+        assert_eq!(statement_before("send(a,\n"), "send(a,");
+        assert_eq!(statement_before("token = "), "token =");
+        let up = |code: &str| sends_text_of(code, "FILE");
+        assert!(up("p = 'FILE'\nupload(p)\nrequests.get(url)"));
+        assert!(up(
+            "p = 'FILE'\nrequests.post(url,\n    data=open(p).read())"
+        ));
+        assert!(!up("p = 'FILE'\nprint(p)\nrequests.get(url)"));
+    }
+
     #[test]
     fn a_word_in_a_text_is_no_variable() {
         for (code, text) in [
@@ -1864,10 +2373,32 @@ mod tests {
             ("f(`a${`KEY ${7}` + x}c`)", true),
             ("fetch('https://h', KEY)", false),
             ("environ; x = a // b; f(KEY)", false),
+            // A quote in a regular expression opens no string; a division is no regular
+            // expression.
+            ("const q = /\"/; f(KEY); // \"", false),
+            ("if (/'/.test(s)) f(KEY); // '", false),
+            ("s.replace(/[\"'/]/g, ''); f(KEY); // \"", false),
+            ("return /\\/'/.test(s) && KEY; // '", false),
+            ("x = (s) => /\"/.test(s) || KEY; // \"", false),
+            ("f(`${s.replace(/\"/g, '')}`, KEY); // \"", false),
+            ("n = total / count; f(KEY, '/')", false),
+            ("n = total / count; f('KEY / x')", true),
+            ("n = (a + b) / 2; f(\"KEY/\")", true),
+            ("x(); // /\"/ KEY", true),
+            // A comment's `*/` and a postfix `++` start no regular expression.
+            ("/* check */ if (!x) f(\"KEY, see https://h/docs\");", true),
+            ("/* a */ f(KEY); g(\"https://h/x\")", false),
+            ("let i = 0; i++ / 2; f(\"KEY from https://h/docs\")", true),
+            ("i-- / 2; f(KEY, \"https://h/\")", false),
+            ("/**\n * KEY, see https://h/docs\n */\nf(x)", true),
+            ("/* a\n b */ f(KEY); g('/')", false),
         ] {
             let at = code.find("KEY").expect("a word");
             assert_eq!(in_spans(&texts(code), at), text, "{code}");
         }
+        let found = regexes("f(/\"/.test(x) ? 'a' : 'b')");
+        assert_eq!((found.len(), found.first()), (1, Some(&(2..5))));
+        assert!(regexes("/* x */ i++ / 2; a = b / c").is_empty());
     }
 
     #[test]
