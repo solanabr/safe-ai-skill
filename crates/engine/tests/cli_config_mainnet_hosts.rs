@@ -242,6 +242,11 @@ mod hooks {
         }
 
         fn run(&self, args: &[&str], payload: Value) -> Run {
+            self.run_at(args, payload, None)
+        }
+
+        /// [`World::run`] with the user's own tier set to `tier` first (`tier.json`).
+        fn run_at(&self, args: &[&str], payload: Value, tier: Option<Tier>) -> Run {
             // What the sandbox needs on Linux, and a test machine may not have.
             let bin = self.home.join("bin");
             for program in ["bwrap", "socat"] {
@@ -251,7 +256,12 @@ mod hooks {
             let mut payload = payload;
             payload["session_id"] = json!("cli-hosts");
             payload["cwd"] = json!(self.proj.path());
-            let run = Invocation::new(args)
+            let inv = Invocation::new(args);
+            let inv = match tier {
+                Some(tier) => inv.tier(tier),
+                None => inv,
+            };
+            let run = inv
                 .plugin_data(self.data.path())
                 .home(self.home.path())
                 .cwd(self.proj.path())
@@ -269,8 +279,12 @@ mod hooks {
         }
 
         fn session(&self) -> Value {
+            self.session_at(None)
+        }
+
+        fn session_at(&self, tier: Option<Tier>) -> Value {
             let start = json!({"hook_event_name": "SessionStart", "source": "startup"});
-            parsed(&self.run(&["verify", "session"], start))
+            parsed(&self.run_at(&["verify", "session"], start, tier))
         }
 
         fn changed(&self, file: &Path) -> Value {
@@ -360,7 +374,7 @@ mod hooks {
     }
 
     #[test]
-    fn with_the_solana_rules_off_or_at_off_the_cli_config_is_not_read() {
+    fn with_the_solana_rules_off_the_cli_config_is_not_read() {
         if !safe_ai_skill::sandbox::os_has_sandbox() {
             return;
         }
@@ -368,15 +382,38 @@ mod hooks {
         write(&off.cli(), &config(MAINNET_RPC, MAINNET_WS));
         let out = off.session();
         let denied = off.denied();
+        assert!(
+            !denied.is_empty(),
+            "a block is written with the switch off too"
+        );
         for host in NAMED {
             assert!(!denied.iter().any(|h| h == host), "{host}: {denied:?}");
         }
         assert!(!watched(&out).contains(&off.cli()), "{out}");
+    }
 
-        let at_off = World::new("tier-off", true);
-        at_off.policy("tier: off\n");
-        write(&at_off.cli(), &config(MAINNET_RPC, MAINNET_WS));
-        at_off.session();
-        assert!(at_off.denied().is_empty(), "{:?}", at_off.denied());
+    /// At Off the hooks are off: the session start takes the plugin's block back, with the names
+    /// the CLI config gave it at Relaxed, and neither reads nor watches the config.
+    #[test]
+    fn at_off_the_block_that_closed_the_cli_configs_names_is_taken_back() {
+        if !safe_ai_skill::sandbox::os_has_sandbox() {
+            return;
+        }
+        let w = World::new("tier-off", true);
+        write(&w.cli(), &config(MAINNET_RPC, MAINNET_WS));
+        w.session();
+        let denied = w.denied();
+        for host in NAMED {
+            assert!(denied.iter().any(|h| h == host), "{host}: {denied:?}");
+        }
+        // The user's own tier is Off, and no project policy raises it.
+        std::fs::remove_file(w.proj.join(".safe-ai-skill/policy.yaml")).unwrap();
+        let out = w.session_at(Some(Tier::Off));
+        let denied = w.denied();
+        for host in NAMED {
+            assert!(!denied.iter().any(|h| h == host), "{host}: {denied:?}");
+        }
+        assert!(denied.is_empty(), "{denied:?}");
+        assert!(!watched(&out).contains(&w.cli()), "{out}");
     }
 }

@@ -410,34 +410,73 @@ pub fn cli_config_path() -> Option<PathBuf> {
     )
 }
 
-/// The `json_rpc_url` and `websocket_url` the CLI config file at `path` gives, each a string as
-/// written: the endpoints `solana` connects to when no flag names a cluster. Nothing when the file
-/// is no regular one, is over [`MAX_CONFIG_BYTES`], or does not parse as one YAML mapping.
+/// The `json_rpc_url` and `websocket_url` the CLI config file at `path` gives: the endpoints
+/// `solana` connects to when no flag names a cluster. Read from the unindented `key: value` lines
+/// `solana config set` writes, without a YAML parse, so no content of the file makes the read
+/// slow: a quoted value up to its closing quote, a plain one up to a ` #` comment, and only one
+/// that is an `http(s)://` or `ws(s)://` URL. Nothing when the file is no regular one or is over
+/// [`MAX_CONFIG_BYTES`].
 pub fn cli_config_urls(path: &Path) -> Vec<String> {
     let Some(text) = read_small_file(path) else {
         return Vec::new();
     };
-    let Ok(serde_yaml::Value::Mapping(map)) = serde_yaml::from_str(&text) else {
-        return Vec::new();
+    let value = |rest: &str| {
+        let rest = rest.trim();
+        let quoted = ['"', '\''].into_iter().find_map(|quote| {
+            let inner = rest.strip_prefix(quote)?;
+            Some(inner.split(quote).next().unwrap_or_default())
+        });
+        let plain = || rest.split(" #").next().unwrap_or_default().trim_end();
+        quoted.unwrap_or_else(plain).to_string()
     };
-    ["json_rpc_url", "websocket_url"]
-        .iter()
-        .filter_map(|key| map.get(*key)?.as_str().map(str::to_string))
+    text.lines()
+        .filter_map(|line| {
+            let rest = line
+                .strip_prefix("json_rpc_url:")
+                .or_else(|| line.strip_prefix("websocket_url:"))?;
+            Some(value(rest)).filter(|url| {
+                let scheme = url.split("://").next().unwrap_or_default();
+                let web = ["http", "https", "ws", "wss"];
+                url.contains("://") && web.iter().any(|w| scheme.eq_ignore_ascii_case(w))
+            })
+        })
         .collect()
+}
+
+/// How deep a CLI config's flow collections (`[…]`, `{…}`) may nest for it to be read as YAML.
+/// The CLI writes none; the YAML parser takes seconds on a file nesting them thousands deep, so a
+/// deeper one is not parsed, and reads as a file the CLI cannot load.
+const MAX_FLOW_DEPTH: usize = 32;
+
+/// Whether `text` holds more than [`MAX_FLOW_DEPTH`] open brackets or braces at once, quoted or
+/// not.
+fn nests_too_deep(text: &str) -> bool {
+    let mut depth = 0usize;
+    for byte in text.bytes() {
+        match byte {
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => continue,
+        }
+        if depth > MAX_FLOW_DEPTH {
+            return true;
+        }
+    }
+    false
 }
 
 /// The keypair the Solana CLI signs with by default for one command (`argv`): the `keypair_path` of
 /// the config file `-C/--config` names (a relative path resolves against `base`), else of the
 /// default one ([`CLI_CONFIG`] in `$HOME`, or in the account's home where that is unset or empty).
-/// `None` when that file cannot be read, does not parse as one mapping, or names no keypair path
-/// spelled out.
+/// `None` when that file cannot be read, nests too deep to parse ([`nests_too_deep`]), does not
+/// parse as one mapping, or names no keypair path spelled out.
 pub fn cli_keypair(argv: &Argv, base: Option<&Path>) -> Option<PathBuf> {
     let file = match argv.config_file() {
         Some(file) => named_file(file, base)?,
         None if argv.config_flag_without_value() => return None,
         None => cli_config_path()?,
     };
-    let text = read_small_file(&file)?;
+    let text = read_small_file(&file).filter(|text| !nests_too_deep(text))?;
     let serde_yaml::Value::Mapping(map) = serde_yaml::from_str(&text).ok()? else {
         return None;
     };
@@ -892,8 +931,12 @@ fn config_text_network(text: &str) -> Network {
 /// inside a block scalar or a nested map). The file must parse as one YAML mapping whose
 /// `json_rpc_url` is a string, and exactly one unindented line may spell that key, with the
 /// same plain or quoted value. Anything else (duplicate, flow, anchor or alias syntax, a
-/// second document, a parse error) is [`Network::Unknown`].
+/// second document, a parse error, flow collections nested too deep to parse:
+/// [`nests_too_deep`]) is [`Network::Unknown`].
 fn config_text_cluster(text: &str, empty: Network) -> Network {
+    if nests_too_deep(text) {
+        return Network::Unknown;
+    }
     let Ok(parsed) = serde_yaml::from_str::<serde_yaml::Value>(text) else {
         return Network::Unknown;
     };
@@ -1832,9 +1875,21 @@ mod tests {
             fs::write(&file, config(url)).unwrap();
             assert_eq!(cli_config_network(&file), want, "{url:?}");
         }
-        // One the CLI cannot load: its default.
+        // One the CLI cannot load: its default. agave (a6fda88f) requires `json_rpc_url`,
+        // `websocket_url` and `keypair_path` (cli-config/src/config.rs:26-62: only `address_labels`
+        // and `commitment` are `#[serde(default)]`), and `solana` falls back to `Config::default()`
+        // when the file does not load (cli/src/main.rs:149-150, `Config::load(config_file)
+        // .unwrap_or_default()`), whose `json_rpc_url` is https://api.mainnet.solana.com
+        // (config.rs:73). So a devnet URL without `keypair_path` is mainnet.
         fs::write(&file, "json_rpc_url: https://api.devnet.solana.com\n").unwrap();
         assert_eq!(cli_config_network(&file), Network::Mainnet);
+        let partial = "json_rpc_url: \"https://api.devnet.solana.com\"\nwebsocket_url: \"\"\n";
+        fs::write(&file, partial).unwrap();
+        assert_eq!(
+            cli_config_network(&file),
+            Network::Mainnet,
+            "no keypair_path"
+        );
         fs::write(&file, [0xff, 0xfe, 0x00]).unwrap();
         assert_eq!(cli_config_network(&file), Network::Mainnet);
         fs::remove_file(&file).unwrap();
@@ -1847,6 +1902,86 @@ mod tests {
             config_file_network(file.to_str().unwrap(), None),
             Network::Unknown
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The endpoints of the CLI config, read from its unindented lines: quoted or plain, never a
+    /// comment, an indented line or a value that is no URL.
+    #[test]
+    fn the_cli_configs_endpoints_are_read_from_its_lines() {
+        let dir = temp_dir("cliconfig-urls");
+        let file = dir.join("config.yml");
+        let read = |text: &str| {
+            fs::write(&file, text).unwrap();
+            cli_config_urls(&file)
+        };
+        assert_eq!(
+            read("---\njson_rpc_url: https://a.example/x?k=1 # was https://b.example\nwebsocket_url: ''\n"),
+            ["https://a.example/x?k=1"]
+        );
+        assert_eq!(
+            read("json_rpc_url: \"https://a.example\"\nwebsocket_url: 'wss://b.example/#x'\n"),
+            ["https://a.example", "wss://b.example/#x"]
+        );
+        for text in [
+            "  json_rpc_url: https://a.example\n",
+            "labels: |\n  json_rpc_url: https://a.example\n",
+            "json_rpc_url: [https://a.example\n",
+            "json_rpc_url: ftp://a.example\n",
+            "json_rpc_url: a.example\n",
+            "# json_rpc_url: https://a.example\n",
+            "Json_rpc_url: https://a.example\n",
+        ] {
+            assert!(read(text).is_empty(), "{text:?}");
+        }
+        // However deep the rest of the file nests, the lines are read, at once.
+        let deep = format!(
+            "json_rpc_url: https://a.example\nwebsocket_url: ''\naddress_labels: {}{}\n",
+            "[".repeat(100_000),
+            "]".repeat(100_000)
+        );
+        assert_eq!(read(&deep), ["https://a.example"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A config whose flow collections nest deeper than a real one's is not parsed: its cluster is
+    /// unknown and its keypair unread, as for a file that does not parse.
+    #[test]
+    fn a_cli_config_nested_too_deep_is_not_parsed() {
+        let nested = |depth: usize| {
+            format!(
+                "json_rpc_url: https://api.devnet.solana.com\nwebsocket_url: ''\n\
+                 keypair_path: /k.json\nextra: {{x: {}1{}}}\n",
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            )
+        };
+        assert!(!nests_too_deep(&nested(MAX_FLOW_DEPTH)));
+        assert!(nests_too_deep(&nested(MAX_FLOW_DEPTH + 1)));
+        assert!(
+            nests_too_deep(&format!("k: '{}'", "{".repeat(40))),
+            "quoted too"
+        );
+        assert_eq!(
+            config_text_cluster(&nested(4), Network::Mainnet),
+            Network::Devnet
+        );
+        assert_eq!(
+            config_text_cluster(&nested(MAX_FLOW_DEPTH + 1), Network::Mainnet),
+            Network::Unknown
+        );
+        let dir = temp_dir("cliconfig-deep");
+        let file = dir.join("config.yml");
+        let words = [
+            "solana".to_string(),
+            "-C".to_string(),
+            file.display().to_string(),
+        ];
+        let argv = Argv::parse(&words);
+        fs::write(&file, nested(4)).unwrap();
+        assert_eq!(cli_keypair(&argv, None), Some(PathBuf::from("/k.json")));
+        fs::write(&file, nested(MAX_FLOW_DEPTH + 1)).unwrap();
+        assert_eq!(cli_keypair(&argv, None), None);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -35,12 +35,14 @@ fn platform() -> Option<&'static str> {
     }
 }
 
-/// A hooks file as the template before 1.3.9 wrote it (the shim by name, no redaction), plus a
-/// hook of the user's own.
+/// A hooks file as the template before 1.3.9 wrote it (the shim by name, no redaction, no prompt
+/// guard or session end), plus a hook of the user's own.
 fn old_hooks() -> String {
     let template = std::fs::read_to_string(TEMPLATE).unwrap();
     let mut v: Value = serde_json::from_str(&template).unwrap();
-    v["hooks"].as_object_mut().unwrap().remove("PostToolUse");
+    for added in ["PostToolUse", "UserPromptSubmit", "SessionEnd"] {
+        v["hooks"].as_object_mut().unwrap().remove(added);
+    }
     let text = v.to_string();
     let by_name = text.replace(
         "~/.local/bin/safe-ai-skill adapt codex",
@@ -198,6 +200,12 @@ fn hooks_that_call_the_shim_by_name_get_its_path() {
     let template: Value =
         serde_json::from_str(&std::fs::read_to_string(TEMPLATE).unwrap()).unwrap();
     assert_eq!(printed, template["hooks"]["PostToolUse"]);
+    // And once that the prompt guard and the session end are off, with their groups.
+    assert_eq!(out.stderr.matches(GROUPS_OFF).count(), 1, "{}", out.stderr);
+    assert_eq!(
+        printed_groups(&out.stderr),
+        ["UserPromptSubmit", "SessionEnd"]
+    );
 
     // Run again: already by path, so the file is left alone; the redaction note stays.
     let out = s.install(&s.home.join(".local/bin"), None);
@@ -214,6 +222,61 @@ fn hooks_that_call_the_shim_by_name_get_its_path() {
 
 /// What install.sh says about a Codex hooks file without the redaction group.
 const REDACTION_OFF: &str = "don't redact secrets in tool results";
+
+/// What install.sh says about a Codex hooks file without the prompt guard or the session end.
+const GROUPS_OFF: &str = "have no ";
+
+/// The groups install.sh prints to add for the prompt guard and the session end, checked against
+/// the template's: their names, in order.
+fn printed_groups(stderr: &str) -> Vec<String> {
+    let template: Value =
+        serde_json::from_str(&std::fs::read_to_string(TEMPLATE).unwrap()).unwrap();
+    let mut names = Vec::new();
+    for event in ["UserPromptSubmit", "SessionEnd"] {
+        let prefix = format!("safe-ai-skill:   \"{event}\": ");
+        if let Some(line) = stderr.lines().find_map(|l| l.strip_prefix(prefix.as_str())) {
+            let printed: Value = serde_json::from_str(line).expect("the group is JSON");
+            assert_eq!(printed, template["hooks"][event], "{event}");
+            names.push(event.to_string());
+        }
+    }
+    names
+}
+
+/// A hooks file of 1.3.9 to 1.3.12 (the shim by path, redaction on): install.sh says once which of
+/// the prompt guard and the session end it lacks, with the groups to add, and changes nothing.
+#[test]
+fn a_hooks_file_without_the_prompt_guard_or_the_session_end_gets_the_groups_to_add() {
+    let Some(s) = setup("install-codex-groups") else {
+        return;
+    };
+    let hooks = s.home.join(".codex/hooks.json");
+    std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+    let template: Value =
+        serde_json::from_str(&std::fs::read_to_string(TEMPLATE).unwrap()).unwrap();
+    for (missing, want) in [
+        (
+            &["UserPromptSubmit", "SessionEnd"][..],
+            &["UserPromptSubmit", "SessionEnd"][..],
+        ),
+        (&["SessionEnd"], &["SessionEnd"]),
+        (&["UserPromptSubmit"], &["UserPromptSubmit"]),
+    ] {
+        let mut v = template.clone();
+        for event in missing {
+            v["hooks"].as_object_mut().unwrap().remove(*event);
+        }
+        let before = serde_json::to_string_pretty(&v).unwrap();
+        std::fs::write(&hooks, &before).unwrap();
+        let out = s.install(&s.home.join(".local/bin"), None);
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        assert_eq!(std::fs::read_to_string(&hooks).unwrap(), before);
+        assert_eq!(out.stderr.matches(GROUPS_OFF).count(), 1, "{}", out.stderr);
+        assert_eq!(printed_groups(&out.stderr), want, "{}", out.stderr);
+        assert!(!out.stderr.contains(REDACTION_OFF), "{}", out.stderr);
+        assert!(!out.stderr.contains("now run the shim"), "{}", out.stderr);
+    }
+}
 
 /// A hooks file copied from the current template (shim by path, redaction on): nothing to say.
 #[test]
@@ -279,6 +342,14 @@ fn a_path_a_hook_command_cannot_hold_is_left_to_the_user() {
         "{}",
         out.stderr
     );
+    // The groups are named, with no command a hook could not hold.
+    assert!(
+        out.stderr
+            .contains("put these groups of adapters/codex/hooks.json in it"),
+        "{}",
+        out.stderr
+    );
+    assert!(printed_groups(&out.stderr).is_empty(), "{}", out.stderr);
 }
 
 #[test]

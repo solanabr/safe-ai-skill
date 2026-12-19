@@ -608,6 +608,36 @@ pub(crate) fn read_bounded(path: &Path, max: u64) -> Option<String> {
     (u64::try_from(text.len()).ok()? <= max).then_some(text)
 }
 
+/// Set once a file [`open_regular`] was asked for could not be opened for want of a file
+/// descriptor: what it holds (a tier it raises, say) was not read ([`wanted_a_descriptor`]).
+static WANTED_A_DESCRIPTOR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a file [`open_regular`] was asked for could not be opened for want of a file descriptor
+/// (EMFILE, ENFILE), so far in this process.
+pub fn wanted_a_descriptor() -> bool {
+    WANTED_A_DESCRIPTOR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `opts.open(path)`, noting a failure for want of a descriptor ([`wanted_a_descriptor`]). A
+/// `test-hooks` build fails a path ending in `SAFE_AI_SKILL_TEST_EMFILE` that way.
+fn open_noting_want(opts: &std::fs::OpenOptions, path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(all(unix, feature = "test-hooks"))]
+    let opened = match std::env::var_os("SAFE_AI_SKILL_TEST_EMFILE") {
+        Some(end) if path.ends_with(&end) => Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
+        _ => opts.open(path),
+    };
+    #[cfg(not(all(unix, feature = "test-hooks")))]
+    let opened = opts.open(path);
+    #[cfg(unix)]
+    if let Err(e) = &opened {
+        if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+            WANTED_A_DESCRIPTOR.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    opened
+}
+
 /// Open the regular file `path`, links followed, for reading. Anything else there is an error, a
 /// named pipe included: a plain open would wait for a writer, and the hook with it.
 pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
@@ -618,7 +648,7 @@ pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NONBLOCK);
     }
-    let file = opts.open(path)?;
+    let file = open_noting_want(&opts, path)?;
     if file.metadata()?.is_file() {
         Ok(file)
     } else {

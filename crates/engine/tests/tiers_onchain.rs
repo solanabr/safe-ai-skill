@@ -1137,7 +1137,8 @@ fn e2e_closing_every_buffer_on_devnet() {
 }
 
 /// A subcommand the gate does not recognise, with flags it does not know and no cluster of its
-/// own, runs on the default one: the CLI config's, or `Anchor.toml`'s.
+/// own, runs on the default one: the CLI config's, or `Anchor.toml`'s. Token setup is read so too,
+/// and has no opinion on a test cluster at every tier.
 #[cfg(unix)]
 #[test]
 fn e2e_an_unrecognised_subcommand_with_unknown_flags_uses_the_default_cluster() {
@@ -1161,7 +1162,9 @@ fn e2e_an_unrecognised_subcommand_with_unknown_flags_uses_the_default_cluster() 
             "anchor debugger --skip-run --gdb",
         ] {
             assert_eq!(w.bash(cmd, Tier::Relaxed), want, "{cmd} on {url}");
-            assert_eq!(w.bash(cmd, Tier::Medium), "ask", "{cmd} on {url}");
+            let setup = cmd.starts_with("spl-token");
+            let medium = if setup { want } else { "ask" };
+            assert_eq!(w.bash(cmd, Tier::Medium), medium, "{cmd} on {url}");
         }
         // A recognised command in the same doubt stays on an unknown cluster.
         let burn = format!("spl-token burn {D} 1 --mystery --other");
@@ -1534,7 +1537,7 @@ fn bash_entries() -> Vec<(String, Option<String>, String)> {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|g| g["matcher"] == "Bash|Delete")
+        .filter(|g| g["matcher"] == "Bash")
         .flat_map(|g| g["hooks"].as_array().unwrap().clone())
         .map(|h| {
             let cmd = h["command"].as_str().unwrap();

@@ -844,16 +844,25 @@ pub(crate) fn absolute(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// The existing paths the unquoted pattern `text` matches for a command running in `cwd`. As in
-/// the shell, a name's leading dot matches only a dot; `**` is one directory or none.
+/// the shell, a name's leading dot matches only a dot; `**` is one directory or none. At most
+/// [`MAX_ENTRIES`] directory entries are listed ([`matches_within`]).
 pub(crate) fn matches(text: &str, cwd: Option<&Path>) -> Vec<PathBuf> {
+    matches_within(text, cwd, MAX_ENTRIES).0
+}
+
+/// [`matches`] listing at most `limit` directory entries, with whether it listed all there were:
+/// `false` when it stopped with entries left unseen. A listing gives names; only the paths that
+/// match are looked up.
+pub(crate) fn matches_within(text: &str, cwd: Option<&Path>, limit: usize) -> (Vec<PathBuf>, bool) {
     let text = native(text);
     let path = Path::new(text.as_ref());
     let mut found = match (path.has_root(), cwd) {
         (true, _) => vec![PathBuf::new()],
         (false, Some(cwd)) => vec![cwd.to_path_buf()],
-        (false, None) => return Vec::new(),
+        (false, None) => return (Vec::new(), true),
     };
-    let mut entries_left = MAX_ENTRIES;
+    let mut entries_left = limit;
+    let mut complete = true;
     for part in path.components() {
         let name = match part {
             Component::Normal(name) => name.to_string_lossy(),
@@ -874,7 +883,7 @@ pub(crate) fn matches(text: &str, cwd: Option<&Path>) -> Vec<PathBuf> {
             continue;
         }
         let Ok(pattern) = glob::Pattern::new(&name.replace("**", "*").replace("[^", "[!")) else {
-            return Vec::new();
+            return (Vec::new(), true);
         };
         let mut next = match name.as_ref() {
             "**" => found.clone(),
@@ -886,6 +895,7 @@ pub(crate) fn matches(text: &str, cwd: Option<&Path>) -> Vec<PathBuf> {
             };
             for entry in entries.filter_map(Result::ok) {
                 let Some(left) = entries_left.checked_sub(1) else {
+                    complete = false;
                     break;
                 };
                 entries_left = left;
@@ -901,7 +911,7 @@ pub(crate) fn matches(text: &str, cwd: Option<&Path>) -> Vec<PathBuf> {
         found = next;
     }
     found.retain(|p| crate::localfs::symlink_metadata(p).is_ok());
-    found
+    (found, complete)
 }
 
 /// `text` as the filesystem spells it: what Git Bash calls `/c/x` and `/tmp/x` is elsewhere on
@@ -1394,6 +1404,11 @@ mod tests {
             names
         };
         assert_eq!(names("*.txt"), ["a.txt", "b.txt"]);
+        // Within a bound on the entries listed, and whether it saw them all.
+        let listed = |limit: usize| matches_within("*.txt", Some(&cwd), limit);
+        assert!(listed(5).1 && listed(5).0.len() == 2);
+        assert!(!listed(4).1, "five entries, four listed");
+        assert!(listed(0).0.is_empty() && !listed(0).1);
         assert_eq!(names("./*.txt"), ["a.txt", "b.txt"]);
         assert_eq!(names("../*/[^a].txt"), ["b.txt"]);
         assert_eq!(names("*/c.txt"), ["sub/c.txt"]);

@@ -250,6 +250,47 @@ codex_redaction_note() {
   err '  "PostToolUse": [{"matcher": "^(Bash|mcp__.*)$", "hooks": [{"type": "command", "command": "'"${hook_program}"' adapt codex redact --block-with-redaction || printf '"'"'%s\\n'"'"' '"'"'{\"decision\":\"block\",\"reason\":\"safe-ai-skill: the redaction hook could not run; result withheld.\"}'"'"'", "timeout": 10, "onFailure": "block"}]}]'
 }
 
+# codex_groups_note: from 1.3.13 the template runs the prompt guard on UserPromptSubmit and writes
+# the session report on SessionEnd. A user's hooks file that runs safe-ai-skill without either group
+# gets one note with the groups to add; nothing is added to the file.
+codex_groups_note() {
+  hooks_file="${CODEX_HOME:-${HOME}/.codex}/hooks.json"
+  [ -f "${hooks_file}" ] || return 0
+  grep -q 'adapt codex ' "${hooks_file}" || return 0
+  guard=1
+  report=1
+  grep -q 'adapt codex prompt-guard' "${hooks_file}" && guard=0
+  grep -q 'adapt codex session-end' "${hooks_file}" && report=0
+  guard_group="no UserPromptSubmit group (the prompt guard, which blocks a prompt that pastes a seed phrase or a private key)"
+  report_group="no SessionEnd group (the session report the next session start recaps)"
+  case "${guard}${report}" in
+    11) what="${guard_group} and ${report_group}"; these="these groups"; them="them" ;;
+    10) what="${guard_group}"; these="this group"; them="it" ;;
+    01) what="${report_group}"; these="this group"; them="it" ;;
+    *) return 0 ;;
+  esac
+  hook_program="${install_path}"
+  # A literal ~ for the hook's shell to expand, as in the template.
+  # shellcheck disable=SC2088
+  case "${install_path}" in
+    "${HOME}"/*) hook_program="~/${install_path#"${HOME}"/}" ;;
+  esac
+  case "${hook_program}" in
+    *[!A-Za-z0-9/._~-]* | [!/~]*)
+      err "the Codex hooks in ${hooks_file} have ${what}. To add ${them}, put ${these} of adapters/codex/hooks.json in it with the shim's path, then approve ${them} with /hooks in Codex."
+      return 0
+      ;;
+  esac
+  err "the Codex hooks in ${hooks_file} have ${what}. To add ${them}, put ${these} in its \"hooks\" object, then approve ${them} with /hooks in Codex:"
+  if [ "${guard}" = 1 ]; then
+    err '  "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "'"${hook_program}"' adapt codex prompt-guard", "timeout": 10}]}]'
+  fi
+  if [ "${report}" = 1 ]; then
+    err '  "SessionEnd": [{"hooks": [{"type": "command", "command": "'"${hook_program}"' adapt codex session-end", "timeout": 3}]}]'
+  fi
+  return 0
+}
+
 shim_expected=""
 case "${plat}" in
   windows-*) ;;
@@ -267,6 +308,7 @@ if [ -n "${shim_expected}" ]; then
   err "installed safe-ai-skill ${VERSION} → ${install_path} (shim) + ${BIN_DIR}/${binary_name} (checksums verified)."
   codex_hooks_by_path
   codex_redaction_note
+  codex_groups_note
 else
   place "${tmp_dir}/${binary_name}" "${install_path}"
   err "installed safe-ai-skill ${VERSION} → ${install_path} (checksum verified)."

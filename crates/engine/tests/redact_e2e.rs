@@ -441,18 +441,18 @@ fn a_permitted_env_read_is_not_rewritten_through_the_shim() {
     w.assert_redact(&payload, scrubbed);
 }
 
-/// The PostToolUse `redact` matcher in hooks.json (a JavaScript regex: it holds `.`/`*`, per
-/// the hooks reference "Matcher patterns") matches every tool these payloads name.
+/// The PostToolUse `redact` matchers in hooks.json (JavaScript regexes: they hold `.`/`*`, per
+/// the hooks reference "Matcher patterns") match every tool these payloads name between them.
 #[test]
 fn hooks_json_redact_matcher_covers_the_tested_tools() {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/safe-ai-skill/hooks/hooks.json");
     let hooks: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let entry = hooks["hooks"]["PostToolUse"]
+    let entries: Vec<&Value> = hooks["hooks"]["PostToolUse"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| {
+        .filter(|e| {
             e["hooks"].as_array().unwrap().iter().any(|h| {
                 h["command"]
                     .as_str()
@@ -460,20 +460,28 @@ fn hooks_json_redact_matcher_covers_the_tested_tools() {
                     .ends_with(" redact")
             })
         })
-        .expect("a PostToolUse redact hook");
-    let matcher = entry["matcher"].as_str().unwrap();
+        .collect();
+    assert!(!entries.is_empty(), "a PostToolUse redact hook");
+    let matchers: Vec<&str> = entries
+        .iter()
+        .map(|e| e["matcher"].as_str().unwrap())
+        .collect();
     // Alternatives of literal names and `prefix.*` (`:` is a literal there): evaluate them as
     // the unanchored regex does.
-    assert!(
-        matcher
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_|.*:".contains(&b)),
-        "matcher {matcher} needs a real regex evaluator"
-    );
+    for matcher in &matchers {
+        assert!(
+            matcher
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_|.*:".contains(&b)),
+            "matcher {matcher} needs a real regex evaluator"
+        );
+    }
     let matches = |tool: &str| {
-        matcher.split('|').any(|alt| match alt.strip_suffix(".*") {
-            Some(prefix) => tool.contains(prefix),
-            None => !alt.contains(['.', '*']) && tool.contains(alt),
+        matchers.iter().any(|matcher| {
+            matcher.split('|').any(|alt| match alt.strip_suffix(".*") {
+                Some(prefix) => tool.contains(prefix),
+                None => !alt.contains(['.', '*']) && tool.contains(alt),
+            })
         })
     };
     for tool in [
@@ -485,9 +493,9 @@ fn hooks_json_redact_matcher_covers_the_tested_tools() {
         // Grok's Agents Window names an MCP tool `MCP:<tool>`.
         "MCP:getAccountInfo",
     ] {
-        assert!(matches(tool), "{matcher} misses {tool}");
+        assert!(matches(tool), "{matchers:?} miss {tool}");
     }
-    for h in entry["hooks"].as_array().unwrap() {
+    for h in entries.iter().flat_map(|e| e["hooks"].as_array().unwrap()) {
         assert_eq!(h["onFailure"], "continue");
         assert!(h["timeout"].as_u64().is_some_and(|t| t >= 10));
     }

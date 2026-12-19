@@ -257,8 +257,9 @@ fn hooks_json_wires_the_shared_contract_hooks() {
     ));
 }
 
-/// The final shape: `onFailure: block` on the unconditional Bash `gate-bash` entry and the Skill
-/// matcher only, `continue` everywhere else, and every expected hook is present.
+/// The final shape: `onFailure: block` on the unconditional `gate-bash` entries (Bash, and the
+/// Delete of Grok's Agents Window) and the Skill matcher only, `continue` everywhere else, and every
+/// expected hook is present.
 #[test]
 fn hooks_json_final_shape() {
     let events = [
@@ -285,7 +286,8 @@ fn hooks_json_final_shape() {
     }
     blocking.sort();
     let want: Vec<(String, String, String)> = [
-        ("Bash|Delete", "gate-bash", ""),
+        ("Bash", "gate-bash", ""),
+        ("Delete", "gate-bash", ""),
         ("Skill", "gate-skill", ""),
     ]
     .iter()
@@ -309,9 +311,10 @@ fn hooks_json_final_shape() {
     assert!(has("PostToolUse", "Bash|Agent|Task", "pending-notice"));
     assert!(has(
         "PostToolUseFailure",
-        "Bash|Read|Grep|mcp__.*|MCP:.*",
+        "Bash|Read|Grep|mcp__.*",
         "failure-notice"
     ));
+    assert!(has("PostToolUseFailure", "MCP:.*", "failure-notice"));
     assert!(has("PreToolUse", "Skill", "gate-skill"));
     assert!(has(
         "UserPromptExpansion",

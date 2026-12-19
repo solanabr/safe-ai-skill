@@ -1,7 +1,11 @@
 {
   "hooks": {
     "PreToolUse": [
-      { "matcher": "Bash|Delete", "hooks": [
+      { "matcher": "Bash", "hooks": [
+        { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-bash", "timeout": 20, "onFailure": "block" },
+        { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-bash-secrets", "timeout": 10, "onFailure": "continue" }
+      ]},
+      { "matcher": "Delete", "hooks": [
         { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-bash", "timeout": 20, "onFailure": "block" },
         { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-bash-secrets", "timeout": 10, "onFailure": "continue" }
       ]},
@@ -14,7 +18,10 @@
       { "matcher": "WebFetch|web_fetch", "hooks": [
         { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-webfetch", "timeout": 10, "onFailure": "continue" }
       ]},
-      { "matcher": "mcp__.*|MCP:.*", "hooks": [
+      { "matcher": "mcp__.*", "hooks": [
+        { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-mcp", "timeout": 15, "onFailure": "continue" }
+      ]},
+      { "matcher": "MCP:.*", "hooks": [
         { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill gate-mcp", "timeout": 15, "onFailure": "continue" }
       ]},
       { "matcher": "Skill", "hooks": [
@@ -22,7 +29,10 @@
       ]}
     ],
     "PostToolUse": [
-      { "matcher": "Bash|Read|Grep|mcp__.*|MCP:.*", "hooks": [
+      { "matcher": "Bash|Read|Grep|mcp__.*", "hooks": [
+        { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill redact", "timeout": 10, "onFailure": "continue" }
+      ]},
+      { "matcher": "MCP:.*", "hooks": [
         { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill redact", "timeout": 10, "onFailure": "continue" }
       ]},
       { "matcher": "Bash|Agent|Task", "hooks": [
@@ -30,7 +40,10 @@
       ]}
     ],
     "PostToolUseFailure": [
-      { "matcher": "Bash|Read|Grep|mcp__.*|MCP:.*", "hooks": [
+      { "matcher": "Bash|Read|Grep|mcp__.*", "hooks": [
+        { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill failure-notice", "timeout": 10, "onFailure": "continue" }
+      ]},
+      { "matcher": "MCP:.*", "hooks": [
         { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/safe-ai-skill failure-notice", "timeout": 10, "onFailure": "continue" }
       ]}
     ],

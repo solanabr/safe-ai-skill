@@ -170,6 +170,7 @@ engine() {
     empty) : >"$1" && chmod +x "$1" ;;
     noexec) mk "$1" 'echo ran' && chmod -x "$1" ;;
     deny) mk "$1" "printf '%s\\n' '$DENY'" ;;
+    asks) mk "$1" "printf '%s\\n' '$ASK'" ;;
     deny2) mk "$1" "printf '%s\\n%s\\n' '$DENY' '$ALLOW'" ;;
     block) mk "$1" "printf '%s\\n' '$BLOCK'" ;;
     rewrite) mk "$1" "printf '%s\\n' '$REWRITE'" ;;
@@ -1117,9 +1118,10 @@ matrix() {
   # without running the engine, or there are enough and the engine gets all of the payload.
   # Never an empty call or a lost answer, and exit 2 with no answer only where the shell can't
   # start a script at all (dash below 11). A first run without a limit fills the verified-hash
-  # cache, whose read once lost the payload on stdin. The shim takes its tools from the system
-  # dirs, as installed, and the fake engine runs under $fd_sh: the test seam's fake uname and
-  # PATH lookups fail short of descriptors where the real tools don't.
+  # cache, whose read once lost the payload on stdin; the engine is aged first, since a binary
+  # changed within the second is never cached. The shim takes its tools from the system dirs, as
+  # installed, and the fake engine runs under $fd_sh: the test seam's fake uname and PATH lookups
+  # fail short of descriptors where the real tools don't.
   if [ -n "$host_plat" ] && [ -n "$native_true" ] && { [ -x /usr/bin/uname ] || [ -x /bin/uname ]; } &&
     { [ -x /usr/bin/sha256sum ] || [ -x /bin/sha256sum ] || [ -x /sbin/sha256sum ] ||
       [ -x /usr/bin/shasum ]; }; then
@@ -1128,6 +1130,8 @@ matrix() {
     fake_sh=$fd_sh
     engine "$bin_dir/safe-ai-skill-$host_plat" ok
     fake_sh=/bin/sh
+    stamp
+    sleep 2
     run gate-read
     for e_fds in 5 6 7 8 9 10 11 12 13 14 16; do
       # Under x86-64 emulation (Docker Desktop's linux/amd64 on Apple silicon) the emulator dies
@@ -1199,6 +1203,62 @@ matrix() {
     else
       skip "descriptors to spare: ulimit -n 256 is over the hard limit here"
     fi
+
+    # Tier by tier at each limit: where the shell makes the pipes the way to the engine takes
+    # (a command substitution's pipe beside fd 3, as $work/engine-pipes makes them), the shim
+    # runs the verified engine and its answer stands, even where the shell can't set a
+    # descriptor aside: nothing at Off, the engine's ask at Relaxed and its deny at High (as
+    # these fakes answer). Where it can't make them, every tier gets the crash answer. No check
+    # where the shell can't start a script at all. Each engine is aged, then verified by a run
+    # without a limit that fills the verified-hash cache, as the hooks before a shortage would:
+    # dash at 11 can run the engine but not the sha256 tool.
+    # shellcheck disable=SC2016 # expands when the probe runs
+    printf '%s\n' '( exec 3>&1; fds=$(printf ok); [ "$fds" = ok ] ) 2>/dev/null' >"$work/engine-pipes"
+    for tier in off relaxed high; do
+      case $tier in
+        off) behaviour=silent answer= ;;
+        relaxed) behaviour=asks answer=$ASK ;;
+        high) behaviour=deny answer=$DENY ;;
+      esac
+      fresh
+      rm -f "$bin_dir/.sha-tools-from-path"
+      fake_sh=$fd_sh
+      engine "$bin_dir/safe-ai-skill-$host_plat" "$behaviour"
+      fake_sh=/bin/sh
+      stamp
+      sleep 2
+      run gate-read
+      for e_fds in 5 6 7 8 9 10 11 12 13 14 16; do
+        # shellcheck disable=SC3045 # every shell the matrix runs has ulimit -n
+        (ulimit -n "$e_fds" && exec "$native_true") >/dev/null 2>&1 || continue
+        starts=
+        pipes=
+        # shellcheck disable=SC2086,SC3045 # sh_cmd is one shell or two words; ulimit -n as above
+        if (ulimit -n "$e_fds" && exec $sh_cmd "$work/noop") >/dev/null 2>&1; then starts=1; fi
+        # shellcheck disable=SC2086,SC3045 # as above
+        if (ulimit -n "$e_fds" && exec $sh_cmd "$work/engine-pipes") >/dev/null 2>&1; then pipes=1; fi
+        for gate in gate-read gate-bash; do
+          t "out of file descriptors ($e_fds), $tier: $gate has the engine's answer where the shell makes its pipes, else the crash answer"
+          rm -f "$marks/safe-ai-skill-$host_plat"
+          run "$gate"
+          if [ -n "$pipes" ]; then
+            expect_ran "safe-ai-skill-$host_plat"
+            expect_rc 0
+            expect_out "$answer"
+          elif [ -n "$starts" ]; then
+            expect_not_ran "safe-ai-skill-$host_plat"
+            if [ "$gate" = gate-read ]; then
+              expect_rc 0
+              expect_crash_answer ask
+            else
+              expect_rc 2
+              expect_no_out
+            fi
+          fi
+        done
+      done
+    done
+    e_fds=
   fi
 
   # An answer the shell can't write (a shell out of file descriptors can lose stdout) exits 2,
@@ -1824,14 +1884,14 @@ matrix() {
 }
 
 sh_name=hooks.json
-t "hooks.json wires onFailure: block on the Bash gate-bash entry, the Skill gate and gate-permission, continue elsewhere"
+t "hooks.json wires onFailure: block on the Bash and Delete gate-bash entries, the Skill gate and gate-permission, continue elsewhere"
 check
 "$py" -I - "$hooks_json" "$work/hook-commands" <<'EOF' || fail "see above"
 import json, re, sys
 
 cfg = json.load(open(sys.argv[1]))
 prefix = '"${CLAUDE_PLUGIN_ROOT}"/bin/safe-ai-skill '
-problems, commands, blocking = [], set(), 0
+problems, commands, blocking = [], set(), []
 for event, groups in cfg["hooks"].items():
     for group in groups:
         for hook in group["hooks"]:
@@ -1866,18 +1926,19 @@ for event, groups in cfg["hooks"].items():
             if (sub == expansion) != (event == "UserPromptExpansion"):
                 problems.append(f"{event}: {expansion} belongs on UserPromptExpansion, and only it there")
             want = "block" if solana_entry or skill or permission else "continue"
-            blocking += solana_entry
-            # An exact-name matcher (Claude Code compares each name) naming Bash; Delete is the
-            # file removal of Grok's Agents Window, which the Bash gates judge.
-            if solana_entry and (group.get("matcher") != "Bash|Delete" or "if" in hook):
-                problems.append(f"{event}: gate-bash must be an unconditional Bash entry")
+            if solana_entry:
+                blocking.append(group.get("matcher"))
+            # An exact-name matcher naming Bash alone (Grok maps a lone `Bash` to its Shell), and
+            # one naming Delete, the file removal of Grok's Agents Window the Bash gates judge.
+            if solana_entry and (group.get("matcher") not in ("Bash", "Delete") or "if" in hook):
+                problems.append(f"{event}: gate-bash must be an unconditional Bash or Delete entry")
             if hook.get("onFailure") != want:
                 problems.append(
                     f"{event} {cmd[len(prefix):]!r} if={hook.get('if')!r}: "
                     f"onFailure={hook.get('onFailure')!r}, want {want!r}"
                 )
-if blocking != 1:
-    problems.append(f"{blocking} gate-bash entries, want 1")
+if sorted(blocking) != ["Bash", "Delete"]:
+    problems.append(f"gate-bash entries for {blocking}, want one Bash and one Delete")
 with open(sys.argv[2], "w") as out:
     out.write("".join(c + "\n" for c in sorted(commands)))
 for p in problems:

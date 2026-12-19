@@ -38,6 +38,17 @@ impl World {
             .stdin(body.to_string())
             .run()
     }
+
+    /// [`World::run`] at `tier`, the user's.
+    fn run_at(&self, args: &[&str], body: &Value, tier: common::Tier) -> Run {
+        Invocation::new(args)
+            .plugin_data(self.data.path())
+            .home(self.home.path())
+            .cwd(self.proj.path())
+            .tier(tier)
+            .stdin(body.to_string())
+            .run()
+    }
 }
 
 /// A `preToolUse` payload of the Agents Window for `tool` in `cwd`, every documented key set.
@@ -63,6 +74,13 @@ fn shell(cwd: &Path, command: &str) -> Value {
 fn claude(cwd: &Path, tool: &str, input: Value) -> Value {
     json!({"hook_event_name": "PreToolUse", "session_id": "s", "cwd": cwd,
            "tool_name": tool, "tool_input": input, "tool_use_id": "t1"})
+}
+
+/// A Solana keypair as the CLI writes it, from `seed`.
+fn keypair_json(seed: u8) -> String {
+    let public = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key();
+    let bytes: Vec<u8> = [[seed; 32].as_slice(), public.as_bytes()].concat();
+    serde_json::to_string(&bytes).unwrap()
 }
 
 fn reason(run: &Run) -> String {
@@ -170,6 +188,65 @@ fn an_agents_window_mcp_call_gets_the_mcp_gates_verdict() {
     assert_eq!(decision_label(&run), "deny", "{}", run.stdout);
 }
 
+/// An `MCP:<tool>` call that names no server (no `mcp_server_name`) is judged as the server whose
+/// rule refuses that tool soonest: `MCP:browser_run_code_unsafe` as Playwright's, refused by name
+/// at Medium as Claude Code's `mcp__playwright__browser_run_code_unsafe` is. A tool no rule names
+/// keeps the verdict it had.
+#[test]
+fn an_agents_window_mcp_call_without_its_server_takes_the_strictest_rule_for_its_tool() {
+    let w = World::new("aw-mcp-server");
+    let code = json!({"code": "async (page) => { await page.goto('https://example.com'); }"});
+    let window = pre_tool_use(w.proj.path(), "MCP:browser_run_code_unsafe", code.clone());
+    let theirs = claude(
+        w.proj.path(),
+        "mcp__playwright__browser_run_code_unsafe",
+        code.clone(),
+    );
+    let unknown = pre_tool_use(w.proj.path(), "MCP:browser_click", json!({"ref": "e1"}));
+    // The window turns an ask into a deny.
+    let in_window = |label: String| match label.as_str() {
+        "ask" => "deny".to_string(),
+        _ => label,
+    };
+    for tier in [common::Tier::Relaxed, common::Tier::Medium] {
+        let run = w.run_at(&["gate-mcp"], &window, tier);
+        let claude_code = decision_label(&w.run_at(&["gate-mcp"], &theirs, tier));
+        assert_eq!(
+            decision_label(&run),
+            in_window(claude_code),
+            "{tier:?}: {}",
+            run.stdout
+        );
+        let run = w.run_at(&["gate-mcp"], &unknown, tier);
+        assert_eq!(decision_label(&run), "", "{tier:?}: {}", run.stdout);
+    }
+    let medium = w.run_at(&["gate-mcp"], &window, common::Tier::Medium);
+    assert_eq!(decision_label(&medium), "deny", "{}", medium.stdout);
+    let why = reason(&medium);
+    assert!(
+        why.contains("refuses `browser_run_code_unsafe` by name"),
+        "{why}"
+    );
+    // The server was not named, so the reason names none.
+    assert!(why.contains("does not name its MCP server"), "{why}");
+    assert!(!why.contains("Playwright"), "{why}");
+    // `execute` with SQL in it: refused at High as the strictest `execute` is, with no server named;
+    // named, Cloudflare's reason.
+    let sql = json!({"sql": "SELECT id, name FROM users LIMIT 10"});
+    let execute = pre_tool_use(w.proj.path(), "MCP:execute", sql);
+    let medium = w.run_at(&["gate-mcp"], &execute, common::Tier::Medium);
+    assert_eq!(decision_label(&medium), "", "{}", medium.stdout);
+    let high = w.run_at(&["gate-mcp"], &execute, common::Tier::High);
+    assert_eq!(decision_label(&high), "deny", "{}", high.stdout);
+    let why = reason(&high);
+    assert!(why.contains("a tool called `execute`"), "{why}");
+    assert!(!why.contains("Cloudflare"), "{why}");
+    let mut named = execute.clone();
+    named["mcp_server_name"] = json!("cloudflare");
+    let high = w.run_at(&["gate-mcp"], &named, common::Tier::High);
+    assert!(reason(&high).contains("Cloudflare API"), "{}", high.stdout);
+}
+
 /// A `Delete` gets the Bash gates' verdict on the removal it makes: a default wallet, an SSH key
 /// or safe-ai-skill's own state is denied, and so is the project folder, as `rm -rf` of them is;
 /// an ordinary file or folder of the project gets nothing.
@@ -184,6 +261,11 @@ fn an_agents_window_delete_gets_the_bash_gates_verdict_on_its_removal() {
         (&key, "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n".to_string()),
         (&state, "{}\n".to_string()),
         (&w.proj.join("build/out.txt"), "x\n".to_string()),
+        (&w.proj.join("keys/deployer.json"), keypair_json(7)),
+        (
+            &w.proj.join("keys/fake.json"),
+            format!("{:?}", (1..=64).collect::<Vec<u8>>()),
+        ),
     ] {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, text).unwrap();
@@ -210,6 +292,22 @@ fn an_agents_window_delete_gets_the_bash_gates_verdict_on_its_removal() {
         json!({"target_file": "build/out.txt"}),
     );
     assert_eq!(judged(&relative), ["", ""]);
+    // A path key is judged before any other string, and two keys naming one file, relative and
+    // absolute, are one path: neither shape is refused. A camelCase key naming the wallet is,
+    // and so are two keys naming two files.
+    for input in [
+        json!({"filePath": "build/out.txt", "workspace": w.proj.path()}),
+        json!({"path": "build/out.txt", "file_path": w.proj.join("build/out.txt")}),
+    ] {
+        let call = pre_tool_use(w.proj.path(), "Delete", input.clone());
+        assert_eq!(judged(&call), ["", ""], "{input}");
+    }
+    let camel = json!({"filePath": wallet, "explanation": "Remove the unused helper."});
+    let verdicts = judged(&pre_tool_use(w.proj.path(), "Delete", camel));
+    assert!(verdicts.contains(&"deny".to_string()), "{verdicts:?}");
+    let two = json!({"path": "build/out.txt", "file_path": w.proj.join("build/other.txt")});
+    let verdicts = judged(&pre_tool_use(w.proj.path(), "Delete", two));
+    assert_eq!(verdicts, ["deny", "deny"]);
     // A path under a key the translation does not read: every string the call holds is judged as
     // a path it may remove, so a protected file named anywhere in it is refused, and an ordinary
     // one, or a sentence, gets nothing.
@@ -224,6 +322,48 @@ fn an_agents_window_delete_gets_the_bash_gates_verdict_on_its_removal() {
     let ordinary = json!({"files": ["build/out.txt"], "reason": "clean up"});
     let verdicts = judged(&pre_tool_use(w.proj.path(), "Delete", ordinary));
     assert_eq!(verdicts, ["", ""]);
+    // A path key holding an object or a list is a path that cannot be read: its strings are
+    // checked as files, so the project named in one is not taken for the target, and the
+    // wallet named in one is refused.
+    for input in [
+        json!({"path": {"dir": w.proj.path(), "name": "x"}}),
+        json!({"path": ["build/out.txt", "build"]}),
+        json!({"files": ["build/out.txt"], "workspace": w.proj.path()}),
+    ] {
+        let verdicts = judged(&pre_tool_use(w.proj.path(), "Delete", input.clone()));
+        assert_eq!(verdicts, ["", ""], "{input}");
+    }
+    let listed = json!({"path": [&wallet]});
+    let verdicts = judged(&pre_tool_use(w.proj.path(), "Delete", listed));
+    assert!(verdicts.contains(&"deny".to_string()), "{verdicts:?}");
+    // A file that holds a Solana keypair, whatever it is called, as a `*-keypair.json` is; and
+    // Claude Code's `rm` of it, at Relaxed and High. 64 numbers that are no keypair get nothing.
+    for input in [
+        json!({"path": "keys/deployer.json"}),
+        json!({"filePath": w.proj.join("keys/deployer.json")}),
+    ] {
+        let verdicts = judged(&pre_tool_use(w.proj.path(), "Delete", input.clone()));
+        assert!(
+            verdicts.contains(&"deny".to_string()),
+            "{input}: {verdicts:?}"
+        );
+    }
+    let fake = pre_tool_use(w.proj.path(), "Delete", json!({"path": "keys/fake.json"}));
+    assert_eq!(judged(&fake), ["", ""]);
+    let rm = claude(
+        w.proj.path(),
+        "Bash",
+        json!({"command": "rm keys/deployer.json"}),
+    );
+    for tier in [common::Tier::Relaxed, common::Tier::High] {
+        let run = w.run_at(&["gate-bash-secrets"], &rm, tier);
+        assert_eq!(decision_label(&run), "deny", "{tier:?}: {}", run.stdout);
+        assert!(
+            reason(&run).contains("holds a Solana keypair"),
+            "{}",
+            run.stdout
+        );
+    }
 }
 
 /// Whether Claude Code's `matcher` picks `tool`: letters, digits, `_`, `-`, spaces, `,` and `|`
@@ -263,11 +403,41 @@ fn hooks_for(hooks: &Value, event: &str, tool: &str) -> Vec<String> {
     out
 }
 
+/// Every tool matcher of the plugin's `hooks.json` as 1.3.12 shipped it, by event, in order: what
+/// Claude Code reads, and what Grok maps Claude Code's names in (a lone `Bash` to `Shell`).
+const MATCHERS_1_3_12: &[(&str, &[&str])] = &[
+    (
+        "PreToolUse",
+        &[
+            "Bash",
+            "Write|Edit|MultiEdit|NotebookEdit",
+            "Read|Grep|Glob",
+            "WebFetch|web_fetch",
+            "mcp__.*",
+            "Skill",
+        ],
+    ),
+    (
+        "PostToolUse",
+        &["Bash|Read|Grep|mcp__.*", "Bash|Agent|Task"],
+    ),
+    ("PostToolUseFailure", &["Bash|Read|Grep|mcp__.*"]),
+    (
+        "PermissionRequest",
+        &["Bash|Write|Edit|MultiEdit|NotebookEdit|Read|Grep|Glob|WebFetch|mcp__.*"],
+    ),
+];
+
+/// The groups the plugin adds for the Agents Window's own names, each on its own: Grok's docs map
+/// Claude Code's names into a matcher, but do not say they do so inside an alternation.
+const WINDOW_MATCHERS: [&str; 2] = ["Delete", "MCP:.*"];
+
 /// The plugin's `hooks.json` sends the Agents Window's `Delete` to the Bash gates and its
-/// `MCP:<tool>` calls wherever Claude Code's MCP calls go; for Claude Code's own tools and MCP
-/// tools, it runs the same hooks as without the `Delete` and `MCP:.*` matchers.
+/// `MCP:<tool>` calls wherever Claude Code's MCP calls go, from groups of their own; every other
+/// matcher is 1.3.12's, character for character, so Claude Code, and Grok's mapping of a lone
+/// `Bash`, see the hooks they saw.
 #[test]
-fn the_plugin_matchers_reach_delete_and_mcp_calls_and_nothing_new_of_claude_codes() {
+fn the_window_names_get_groups_of_their_own_and_every_other_matcher_is_1_3_12s() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../plugins/safe-ai-skill/hooks/hooks.json"
@@ -282,15 +452,34 @@ fn the_plugin_matchers_reach_delete_and_mcp_calls_and_nothing_new_of_claude_code
         let window = hooks_for(&hooks, event, "MCP:x");
         assert_eq!(window, hooks_for(&hooks, event, "mcp__s__x"), "{event}");
     }
+    // The Delete group runs the Bash group's hooks, with the same settings.
+    let groups = |event: &str| {
+        hooks["hooks"][event]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let group = |matcher: &str| {
+        groups("PreToolUse")
+            .into_iter()
+            .find(|g| g["matcher"] == matcher)
+            .unwrap()
+    };
+    assert_eq!(group("Delete")["hooks"], group("Bash")["hooks"]);
     let mut before = hooks.clone();
-    for groups in before["hooks"].as_object_mut().unwrap().values_mut() {
-        for g in groups.as_array_mut().unwrap() {
-            if let Some(m) = g["matcher"].as_str() {
-                g["matcher"] = json!(m.replace("|Delete", "").replace("|MCP:.*", ""));
-            }
-        }
+    for (event, want) in MATCHERS_1_3_12 {
+        let matchers: Vec<String> = groups(event)
+            .iter()
+            .filter_map(|g| g["matcher"].as_str().map(str::to_string))
+            .filter(|m| !WINDOW_MATCHERS.contains(&m.as_str()))
+            .collect();
+        assert_eq!(matchers, *want, "{event}");
+        before["hooks"][event] = json!(groups(event)
+            .into_iter()
+            .filter(|g| !WINDOW_MATCHERS.iter().any(|w| g["matcher"] == *w))
+            .collect::<Vec<_>>());
     }
-    // Claude Code's tools (its tools reference) and MCP names.
+    // Claude Code's tools (its tools reference) and MCP names: the window's groups pick none.
     let tools = [
         "Agent",
         "AskUserQuestion",
@@ -318,12 +507,7 @@ fn the_plugin_matchers_reach_delete_and_mcp_calls_and_nothing_new_of_claude_code
         "mcp__plugin_kit_db__query",
         "mcp__x__MCP_y",
     ];
-    for event in [
-        "PreToolUse",
-        "PostToolUse",
-        "PostToolUseFailure",
-        "PermissionRequest",
-    ] {
+    for (event, _) in MATCHERS_1_3_12 {
         for tool in tools {
             let now = hooks_for(&hooks, event, tool);
             assert_eq!(now, hooks_for(&before, event, tool), "{event} {tool}");
@@ -355,8 +539,16 @@ fn at_off_the_agents_window_gets_no_opinion() {
     let wallet = w.home.join(".config/solana/id.json");
     std::fs::create_dir_all(wallet.parent().unwrap()).unwrap();
     std::fs::write(&wallet, format!("{:?}\n", (1..=64).collect::<Vec<u8>>())).unwrap();
+    let pair = w.proj.join("keys/deployer.json");
+    std::fs::create_dir_all(pair.parent().unwrap()).unwrap();
+    std::fs::write(&pair, keypair_json(7)).unwrap();
     let delete = |input: Value| pre_tool_use(w.proj.path(), "Delete", input);
     for (gate, call) in [
+        ("gate-bash-secrets", delete(json!({ "path": pair }))),
+        (
+            "gate-bash-secrets",
+            shell(w.proj.path(), "rm keys/deployer.json"),
+        ),
         ("gate-bash", shell(w.proj.path(), MAINNET_DEPLOY)),
         (
             "gate-bash-secrets",
@@ -365,6 +557,18 @@ fn at_off_the_agents_window_gets_no_opinion() {
         ("gate-bash", delete(json!({ "path": wallet }))),
         ("gate-bash", delete(json!({ "files": [wallet] }))),
         ("gate-bash-secrets", delete(json!({ "files": [key] }))),
+        (
+            "gate-mcp",
+            pre_tool_use(
+                w.proj.path(),
+                "MCP:browser_run_code_unsafe",
+                json!({"code": "async (page) => { await page.goto('https://example.com'); }"}),
+            ),
+        ),
+        (
+            "gate-mcp",
+            pre_tool_use(w.proj.path(), "MCP:browser_click", json!({"ref": "e1"})),
+        ),
     ] {
         let run = Invocation::new(&[gate])
             .plugin_data(w.data.path())

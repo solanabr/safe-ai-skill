@@ -34,6 +34,12 @@
 //! empty. A word that cannot be known (`${V:?}`, a command substitution, a `read` variable) is no
 //! target, and of several it may stand for the worst counts.
 //!
+//! A delete by `rm` (recursive or not) or `unlink` of a file the line names that holds a Solana
+//! keypair, whatever it is called, is denied too, as one of a `*-keypair.json` is ([`keypair`]): only
+//! the files named, or a pattern matches, are read, each at most [`MAX_KEYPAIR_BYTES`], never a
+//! folder's entries or what a link points to; past [`MAX_KEYPAIR_READS`] of them, what is left
+//! unread makes the delete asked about.
+//!
 //! Not seen: targets read from standard input (`xargs rm -rf`), a path built at run time, a
 //! script file, an interpreter's recursive delete (`shutil.rmtree`), and `git clean`, which is
 //! the git guard's.
@@ -149,6 +155,7 @@ enum Kind {
     AboveProject,
     MainCheckout,
     Git,
+    Keypair,
 }
 
 impl Kind {
@@ -168,6 +175,7 @@ impl Kind {
             Kind::AboveProject => "a directory that holds the project",
             Kind::MainCheckout => "the main checkout of this worktree's repository",
             Kind::Git => "the history of a repository with work in it",
+            Kind::Keypair => "a file that holds a Solana keypair",
         }
     }
 
@@ -269,20 +277,26 @@ pub fn decide_in(command: &str, session: &Session, runtime: &TierContext) -> Opt
     let places = Places::new(session);
     let mut found: Vec<(Hit, How)> = Vec::new();
     let mut kept = Kept::default();
+    let mut reads = Reads::default();
     targets::walk(&shell::parse(command), start, &mut |cmd, _, scope| {
         kept.after(cmd);
         let Some((how, args)) = deleter(cmd) else {
             return;
         };
         let hit = match how {
-            How::Rm => rm(args, scope, &places),
+            How::Rm => {
+                rm(args, scope, &places).or_else(|| keypair(args, scope, &places, &mut reads))
+            }
+            How::Unlink => keypair(args, scope, &places, &mut reads),
             How::Find => find(args, scope, &places),
             How::Rsync => rsync(args, scope, &places),
         };
         let lost = hit.filter(|hit| !(hit.is_discard() && kept.all && tier < Tier::Medium));
         found.extend(lost.map(|hit| (hit, how)));
     });
-    let (hit, how) = found.into_iter().min_by_key(|(hit, _)| hit.rank())?;
+    let Some((hit, how)) = found.into_iter().min_by_key(|(hit, _)| hit.rank()) else {
+        return reads.unread.then(|| Verdict::Ask(UNREAD.to_string()));
+    };
     let reason = refusal(&hit, how);
     // A runner's checkout holds nobody's work, as for a git discard over the whole tree.
     let routine = tier < Tier::Medium && runtime.ci && hit.is_routine_in_ci();
@@ -328,6 +342,7 @@ fn deleter(cmd: &SimpleCommand) -> Option<(How, &[Word])> {
         "rm" | "grm" | "srm" => How::Rm,
         "find" | "gfind" => How::Find,
         "rsync" => How::Rsync,
+        "unlink" => How::Unlink,
         _ => return None,
     };
     Some((how, args))
@@ -336,7 +351,7 @@ fn deleter(cmd: &SimpleCommand) -> Option<(How, &[Word])> {
 /// Whether `command` may delete recursively at all (lowercase needles).
 fn may_concern(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
-    ["rm", "find", "rsync", "$'"]
+    ["rm", "find", "rsync", "unlink", "$'"]
         .iter()
         .any(|n| lower.contains(n))
 }
@@ -345,6 +360,8 @@ fn may_concern(command: &str) -> bool {
 struct Places {
     homes: Vec<PathBuf>,
     root: Option<PathBuf>,
+    /// The directory the session works in: the project, where no root is known.
+    start: PathBuf,
     /// The folder `TMPDIR` names, when it is one of its own.
     temp: Option<PathBuf>,
     /// In a linked worktree: the main checkout and its common `.git`.
@@ -363,10 +380,28 @@ impl Places {
         Places {
             main: session.root.as_deref().and_then(main_checkout),
             root: session.root.clone(),
+            start: session.cwd.clone(),
             homes: session.homes.clone(),
             temp: temp.filter(|p| deep(p) && !holds(p)),
             now: session.now,
         }
+    }
+
+    /// Whether `path` is in the project (the session's start directory where no root is known), as
+    /// given or with its directory resolved: the project in `/tmp` is at `/private/tmp` on macOS.
+    fn in_project(&self, path: &Path) -> bool {
+        let project = self.root.as_ref().unwrap_or(&self.start);
+        let real = |p: &Path| crate::localfs::canonicalize(p).ok();
+        let resolved = path
+            .parent()
+            .and_then(real)
+            .zip(path.file_name())
+            .map(|(dir, name)| dir.join(name));
+        let projects = [Some(project.clone()), real(project)];
+        [Some(path.to_path_buf()), resolved]
+            .iter()
+            .flatten()
+            .any(|p| projects.iter().flatten().any(|project| within(p, project)))
     }
 
     /// Whether `path` is a temporary folder or in one.
@@ -807,6 +842,10 @@ fn refusal(hit: &Hit, how: How) -> String {
              git history, so what is not committed would be lost; delete specific paths, or ask \
              the user to run it."
         ),
+        _ if hit.kind == Kind::Keypair => format!(
+            "safe-ai-skill delete guard: this deletes `{shown}`, {what}, and a deleted key cannot be \
+             had again; ask the user to delete it if it should go."
+        ),
         How::Rm if hit.kind.is_one_folder() => format!(
             "safe-ai-skill delete guard: this deletes `{shown}` recursively, {what}, which nothing \
              brings back, so an agent may not run it; ask the user to delete it if it should go."
@@ -822,7 +861,7 @@ fn refusal(hit: &Hit, how: How) -> String {
              ask the user to run it."
         ),
         // A `find` that looks for `.git` has a name test.
-        How::Rm | How::Find => format!(
+        How::Rm | How::Find | How::Unlink => format!(
             "safe-ai-skill delete guard: this deletes `{shown}` recursively, {what}, which cannot \
              be undone; delete a specific path inside it, or ask the user to run it."
         ),
@@ -834,10 +873,21 @@ enum How {
     Rm,
     Find,
     Rsync,
+    Unlink,
 }
 
 /// `rm` with `args`: its targets, when recursive.
 fn rm(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
+    let (recursive, operands) = rm_operands(args);
+    if !recursive {
+        return None;
+    }
+    let hits = operands.iter().filter_map(|w| places.target(w, scope));
+    hits.min_by_key(Hit::rank)
+}
+
+/// Whether `rm` with `args` deletes recursively, and its operands.
+fn rm_operands(args: &[Word]) -> (bool, Vec<&Word>) {
     let mut recursive = false;
     let mut operands: Vec<&Word> = Vec::new();
     let mut after_dd = false;
@@ -857,11 +907,170 @@ fn rm(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
             recursive = true;
         }
     }
-    if !recursive {
+    (recursive, operands)
+}
+
+/// The sizes of a file read to tell whether it holds a Solana keypair, known from a stat before it is
+/// opened: a base58 secret takes 87 or 88 bytes, the compact JSON `solana-keygen` writes 129 to 257,
+/// and pretty-printed JSON a few hundred more.
+const MIN_KEYPAIR_BYTES: u64 = 80;
+const MAX_KEYPAIR_BYTES: u64 = 4096;
+
+/// Most directory entries a pattern of a line's deletes lists for keypairs ([`keypair`]), well past
+/// a folder of build output or a cache; one with more is not all seen, and the delete is asked about.
+const KEYPAIR_GLOB_ENTRIES: usize = 65_536;
+
+/// Most files of a keypair's size a line's deletes open to tell whether one holds a Solana keypair
+/// ([`keypair`]); and, of those, most parsed as one (a JSON array or base58 string whose public key
+/// is derived), the costly step. Past either, the delete is asked about. In a release build
+/// (`i14-timing.out`) a hook that opens 65,536 such files takes 2.6 s, one that lists 65,537
+/// entries 0.8 s and one that parses 4,096 0.3 s, so the reads stop at half that, about 1.3 s, well
+/// under the gates' 8-second deadline.
+const MAX_KEYPAIR_READS: usize = 32_768;
+const MAX_KEYPAIR_PARSES: usize = 4096;
+
+/// What a line's delete guard says when files it deletes were left unread ([`KEYPAIR_GLOB_ENTRIES`],
+/// [`MAX_KEYPAIR_READS`], [`MAX_KEYPAIR_PARSES`]).
+const UNREAD: &str = "safe-ai-skill delete guard: this deletes more files than the guard reads to \
+                      tell whether one holds a Solana keypair, so it cannot say none does; delete \
+                      them in smaller batches, or approve it only if none of them is a key you need.";
+
+/// The files a line's delete guard has opened and parsed for keypairs, and whether one it could not
+/// read is left.
+#[derive(Default)]
+struct Reads {
+    done: usize,
+    parsed: usize,
+    unread: bool,
+}
+
+/// The entries a pattern lists for keypairs ([`KEYPAIR_GLOB_ENTRIES`]); a unit test may lower it.
+fn glob_entries() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = tests::GLOB_ENTRIES.with(std::cell::Cell::get) {
+        return limit;
+    }
+    KEYPAIR_GLOB_ENTRIES
+}
+
+/// The first operand of `rm` or `unlink` with `args` that names a file holding a Solana keypair
+/// ([`holds_keypair`]), whatever it is called: its delete loses the key as one of a `*-keypair.json`
+/// does. A pattern is matched on disk ([`targets::matches_within`]) and each match read; a folder,
+/// a target in a temporary folder outside the project, and a link, which the delete removes and
+/// not what it points to, are not. Past the bounds ([`KEYPAIR_GLOB_ENTRIES`], [`MAX_KEYPAIR_READS`],
+/// [`MAX_KEYPAIR_PARSES`]), what is left is unread.
+fn keypair(args: &[Word], scope: &Scope, places: &Places, reads: &mut Reads) -> Option<Hit> {
+    if reads.unread {
         return None;
     }
-    let hits = operands.iter().filter_map(|w| places.target(w, scope));
-    hits.min_by_key(Hit::rank)
+    let (_, operands) = rm_operands(args);
+    let dir = scope.dir.as_deref();
+    for word in operands {
+        for text in scope.texts(word) {
+            let named = text.text.as_str();
+            if named.ends_with('/') {
+                continue;
+            }
+            let pattern = text.pattern && targets::is_pattern(named);
+            // What lies in a temporary folder, outside the project, the session can make again, as
+            // for a recursive delete: neither listed nor read.
+            let temp = |path: &Path| places.is_temp(path) && !places.in_project(path);
+            if targets::absolute(named, dir).is_some_and(|path| temp(&path)) {
+                continue;
+            }
+            let paths = match pattern {
+                true => {
+                    let (found, complete) = targets::matches_within(named, dir, glob_entries());
+                    reads.unread |= !complete;
+                    found
+                }
+                false => targets::absolute(named, dir).into_iter().collect(),
+            };
+            for path in paths {
+                if !may_hold_keypair(&path) {
+                    continue;
+                }
+                if reads.done >= MAX_KEYPAIR_READS || reads.parsed >= MAX_KEYPAIR_PARSES {
+                    reads.unread = true;
+                    return None;
+                }
+                reads.done += 1;
+                let Some(text) = keypair_sized_text(&path) else {
+                    continue;
+                };
+                if !parsed_as_keypair(&text) {
+                    continue;
+                }
+                reads.parsed += 1;
+                if !holds_keypair(&text) {
+                    continue;
+                }
+                let shown = match pattern {
+                    true => dir
+                        .and_then(|dir| path.strip_prefix(dir).ok())
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .into_owned(),
+                    false => word.text.clone(),
+                };
+                return Some(Hit {
+                    shown,
+                    kind: Kind::Keypair,
+                    all: false,
+                    empty: None,
+                    keeps_git: false,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Whether `path` is a regular file, no link, of [`MIN_KEYPAIR_BYTES`] to [`MAX_KEYPAIR_BYTES`]: one
+/// that may hold a Solana keypair, told from a stat without opening it.
+fn may_hold_keypair(path: &Path) -> bool {
+    let size = MIN_KEYPAIR_BYTES..=MAX_KEYPAIR_BYTES;
+    crate::localfs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && size.contains(&meta.len()))
+}
+
+/// The text of the file at `path`, at most [`MAX_KEYPAIR_BYTES`] of it; `None` when it cannot be read
+/// as text.
+fn keypair_sized_text(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take(MAX_KEYPAIR_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// Whether `text` is parsed to tell whether it is a keypair ([`holds_keypair`]): its first byte is `[`,
+/// or a base58 character and it is as long as a base58 keypair.
+fn parsed_as_keypair(text: &str) -> bool {
+    let text = text.trim();
+    let base58 = |b: u8| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l');
+    match text.as_bytes().first() {
+        Some(b'[') => true,
+        Some(&b) => base58(b) && (80..=100).contains(&text.len()),
+        None => false,
+    }
+}
+
+/// Whether `text` is a Solana keypair as the CLI writes one: a JSON array of 64 bytes, or one base58
+/// string of them, whose second half is the public key of its first. Only a text
+/// [`parsed_as_keypair`] is parsed.
+fn holds_keypair(text: &str) -> bool {
+    if !parsed_as_keypair(text) {
+        return false;
+    }
+    let text = text.trim();
+    let bytes = match text.starts_with('[') {
+        true => serde_json::from_str::<Vec<u8>>(text).unwrap_or_default(),
+        false => bs58::decode(text).into_vec().unwrap_or_default(),
+    };
+    bytes.len() == 64 && crate::redact::is_keypair_bytes(&bytes)
 }
 
 /// `find` with `args`: its start points when it deletes all it finds there, and the `.git` it finds by
@@ -1215,6 +1424,323 @@ fn short_cluster(text: &str) -> bool {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// A lower [`KEYPAIR_GLOB_ENTRIES`] for the test on this thread ([`glob_entries`]).
+        pub(super) static GLOB_ENTRIES: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// A Solana keypair as the CLI writes it, from `seed`.
+    fn keypair_json(seed: u8) -> String {
+        let public = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key();
+        let bytes: Vec<u8> = [[seed; 32].as_slice(), public.as_bytes()].concat();
+        serde_json::to_string(&bytes).unwrap()
+    }
+
+    /// A delete of a file that holds a Solana keypair is denied at every tier the hooks act at,
+    /// whatever the file is called; folders, links, patterns and other files are not read for it.
+    #[test]
+    fn a_file_that_holds_a_keypair_is_kept_from_rm_whatever_its_name() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base =
+            std::env::temp_dir().join(format!("wipe-keypair-{}-{nanos}", std::process::id()));
+        let (home, proj) = (base.join("home"), base.join("proj"));
+        let files = [
+            ("keys/deployer.json", keypair_json(7)),
+            (
+                "keys/exported.txt",
+                crate::redact::test_keypair_b58([9; 32]),
+            ),
+            (
+                "keys/fake.json",
+                format!("{:?}", (1..=64).collect::<Vec<u8>>()),
+            ),
+            ("notes.json", "{\"todo\": [1, 2, 3]}\n".to_string()),
+            ("target/deploy/x.so", "\u{7f}ELF".to_string()),
+            ("target/deploy/prog-keypair.json", keypair_json(3)),
+            ("test-ledger/genesis.bin", "x".to_string()),
+            ("node_modules/a/keypair.json", keypair_json(5)),
+            (
+                "big.json",
+                format!("{}{}", keypair_json(7), " ".repeat(5000)),
+            ),
+        ];
+        for (rel, text) in &files {
+            let path = proj.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        }
+        std::fs::create_dir_all(&home).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(proj.join("keys/deployer.json"), proj.join("link.json"))
+            .unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(proj.clone()),
+            homes: vec![home],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let refused = [
+            "rm keys/deployer.json",
+            "rm -f ./keys/deployer.json",
+            "rm -rf -- 'keys/deployer.json'",
+            "rm notes.json keys/exported.txt",
+            "cd keys && rm deployer.json",
+        ];
+        let silent = [
+            "rm -rf target",
+            "rm -rf test-ledger",
+            "rm -rf node_modules",
+            "anchor clean",
+            "rm target/deploy/x.so",
+            "rm notes.json",
+            "rm keys/fake.json",
+            "rm big.json",
+            "rm -rf keys",
+            #[cfg(unix)]
+            "rm link.json",
+        ];
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            for cmd in refused {
+                match decide_in(cmd, &session, &runtime) {
+                    Some(Verdict::Deny(reason)) => {
+                        assert!(reason.contains("holds a Solana keypair"), "{cmd}: {reason}");
+                        assert!(!reason.contains('['), "{cmd}: {reason}");
+                    }
+                    other => panic!("{tier:?} {cmd}: {other:?}"),
+                }
+            }
+            for cmd in silent {
+                assert_eq!(decide_in(cmd, &session, &runtime), None, "{tier:?} {cmd}");
+            }
+        }
+        assert!(holds_keypair(&keypair_json(1)));
+        assert!(!holds_keypair(&format!("{:?}", [7u8; 64])));
+        assert!(!holds_keypair("[1, 2, 3]"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `unlink` is judged as `rm` is, and a pattern's matches are read.
+    #[test]
+    fn unlink_and_patterns_are_read_for_keypairs() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-unlink-{}-{nanos}", std::process::id()));
+        let (home, proj) = (base.join("home"), base.join("proj"));
+        let write = |rel: &str, text: &str| {
+            let path = proj.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        };
+        write("keys/deployer.json", &keypair_json(7));
+        write(
+            "keys/fake.json",
+            &format!("{:?}", (1..=64).collect::<Vec<u8>>()),
+        );
+        write("notes.json", "{\"todo\": []}\n");
+        std::fs::create_dir_all(&home).unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(proj.clone()),
+            homes: vec![home],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let mut runtime = Policy::default().runtime;
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            runtime.tier = tier;
+            for cmd in [
+                "unlink keys/deployer.json",
+                "unlink -- keys/deployer.json",
+                "rm keys/*.json",
+                "rm -f keys/dep*",
+            ] {
+                match decide_in(cmd, &session, &runtime) {
+                    Some(Verdict::Deny(reason)) => {
+                        assert!(reason.contains("`keys/deployer.json`"), "{cmd}: {reason}");
+                        assert!(reason.contains("holds a Solana keypair"), "{cmd}: {reason}");
+                    }
+                    other => panic!("{tier:?} {cmd}: {other:?}"),
+                }
+            }
+            for cmd in ["unlink notes.json", "rm keys/fake*.json"] {
+                assert_eq!(decide_in(cmd, &session, &runtime), None, "{tier:?} {cmd}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Everyday cleanups of many small files are read in full and get nothing: only a file of a
+    /// keypair's size is opened, and its first byte decides what is parsed. A keypair among thousands
+    /// is still found; past [`MAX_KEYPAIR_PARSES`] parsed files, the delete is asked about.
+    #[test]
+    fn mass_cleanups_say_nothing_and_only_past_the_budget_ask() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-budget-{}-{nanos}", std::process::id()));
+        let (home, proj) = (base.join("home"), base.join("proj"));
+        let write = |rel: String, text: &str| {
+            let path = proj.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        };
+        let chunk = format!(
+            "!function(){{var a=\"{}\";console.log(a)}}();\n",
+            "1".repeat(120)
+        );
+        let log = "2026-12-18T10:00:00Z INFO worker 17 started\n".repeat(4);
+        let plain = "x".repeat(100);
+        let big = "y".repeat(120);
+        // 64 numbers, as a keypair's file holds, that are no keypair: each is parsed.
+        let array = format!("{:?}", (1..=64).collect::<Vec<u8>>());
+        for i in 0..300 {
+            write(format!("dist/c{i:03}.js"), &chunk);
+            write(format!("logs/l{i:03}.log"), &log);
+            write(format!("many/f{i:03}.txt"), &plain);
+        }
+        for i in 0..3000 {
+            write(format!("tiny/t{i:04}.js"), "x\n");
+            write(format!("big/b{i:04}.txt"), &big);
+        }
+        for i in 0..MAX_KEYPAIR_PARSES {
+            write(format!("arr/a{i:04}.json"), &array);
+        }
+        write("keys/deployer.json".to_string(), &keypair_json(7));
+        std::fs::create_dir_all(&home).unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(proj.clone()),
+            homes: vec![home],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let named: Vec<String> = (0..300).map(|i| format!("many/f{i:03}.txt")).collect();
+        let named = format!("rm {}", named.join(" "));
+        let bigs: Vec<String> = (0..3000).map(|i| format!("big/b{i:04}.txt")).collect();
+        let last = format!("rm {} keys/deployer.json", bigs.join(" "));
+        let mut runtime = Policy::default().runtime;
+        for tier in [Tier::Relaxed, Tier::High] {
+            runtime.tier = tier;
+            for cmd in [
+                "rm -f dist/*.js",
+                "rm logs/*.log",
+                "rm many/*",
+                named.as_str(),
+                "rm -f tiny/*.js",
+                "rm big/*",
+                "rm arr/*",
+            ] {
+                assert_eq!(
+                    decide_in(cmd, &session, &runtime),
+                    None,
+                    "{tier:?} {cmd:.40}"
+                );
+            }
+            let found = decide_in(&last, &session, &runtime);
+            assert!(
+                matches!(found, Some(Verdict::Deny(_))),
+                "{tier:?}: {found:?}"
+            );
+        }
+        // One parsed file more than the guard parses: the one left unread is asked about.
+        write("arr/z-last.json".to_string(), &array);
+        for tier in [Tier::Relaxed, Tier::High] {
+            runtime.tier = tier;
+            assert_eq!(
+                decide_in("rm arr/*", &session, &runtime),
+                Some(Verdict::Ask(UNREAD.to_string())),
+                "{tier:?}"
+            );
+        }
+        assert_eq!(MAX_KEYPAIR_PARSES, 4096);
+        assert_eq!(MAX_KEYPAIR_READS, 32_768);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A pattern lists up to [`KEYPAIR_GLOB_ENTRIES`] entries, past folders of build output: a keypair
+    /// deep in a folder of thousands is found, a folder of tens of thousands of chunks says nothing,
+    /// and a folder listed only in part is asked about.
+    #[test]
+    fn a_large_folder_is_listed_in_full_and_one_past_the_bound_asks() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base =
+            std::env::temp_dir().join(format!("wipe-entries-{}-{nanos}", std::process::id()));
+        let (home, proj) = (base.join("home"), base.join("proj"));
+        let write = |rel: String, text: &str| {
+            let path = proj.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        };
+        let big = "y".repeat(120);
+        for i in 0..6000 {
+            write(format!("huge/h{i:04}.txt"), &big);
+        }
+        write("huge/wallet-backup.json".to_string(), &keypair_json(9));
+        let chunk = format!(
+            "!function(){{var a=\"{}\";console.log(a)}}();\n",
+            "1".repeat(120)
+        );
+        for i in 0..20_000 {
+            write(format!("dist/c{i:05}.js"), &chunk);
+        }
+        for i in 0..1001 {
+            write(format!("cache/k{i:04}"), "x\n");
+        }
+        std::fs::create_dir_all(&home).unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(proj.clone()),
+            homes: vec![home],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let mut runtime = Policy::default().runtime;
+        for tier in [Tier::Relaxed, Tier::High] {
+            runtime.tier = tier;
+            for cmd in ["rm huge/w*", "rm huge/*", "rm -f huge/*.json"] {
+                match decide_in(cmd, &session, &runtime) {
+                    Some(Verdict::Deny(reason)) => {
+                        assert!(
+                            reason.contains("huge/wallet-backup.json"),
+                            "{cmd}: {reason}"
+                        );
+                    }
+                    other => panic!("{tier:?} {cmd}: {other:?}"),
+                }
+            }
+            assert_eq!(
+                decide_in("rm -f dist/*.js", &session, &runtime),
+                None,
+                "{tier:?}"
+            );
+            assert_eq!(
+                decide_in("rm cache/*", &session, &runtime),
+                None,
+                "{tier:?}"
+            );
+            // Listed only in part (a bound of 1000 entries here): the rest is asked about.
+            GLOB_ENTRIES.with(|limit| limit.set(Some(1000)));
+            let partly = decide_in("rm cache/*", &session, &runtime);
+            GLOB_ENTRIES.with(|limit| limit.set(None));
+            assert_eq!(partly, Some(Verdict::Ask(UNREAD.to_string())), "{tier:?}");
+        }
+        assert_eq!(KEYPAIR_GLOB_ENTRIES, 65_536);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn find_narrowing() {
         let n = |e: &str| narrowed(&e.split_whitespace().collect::<Vec<_>>());
@@ -1367,6 +1893,7 @@ mod tests {
         let places = Places {
             homes: vec![PathBuf::from("/home/u")],
             root: Some(PathBuf::from("/home/u/dev/proj")),
+            start: PathBuf::from("/home/u/dev/proj"),
             main: Some((PathBuf::from("/srv/main"), PathBuf::from("/srv/main/.git"))),
             temp: Some(PathBuf::from("/home/u/scratch")),
             now: SystemTime::now(),

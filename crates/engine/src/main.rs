@@ -46,8 +46,9 @@ mod help;
 /// Exit status for an invocation error (unknown or missing subcommand), distinct from a verdict.
 const EXIT_USAGE: u8 = 3;
 
-/// Exit status of a hook that could not get the file descriptors it needs ([`descriptors_spare`]).
-/// The shim, and each client that runs the engine, takes it for a crash.
+/// Exit status of a hook that could not get the file descriptors it needs ([`descriptors_spare`]),
+/// except at tier Off ([`short_of_descriptors`]). The shim, and each client that runs the engine,
+/// takes it for a crash.
 const EXIT_NO_DESCRIPTORS: u8 = 71;
 
 /// How many more files a hook must be able to hold open at once: a file and the directory it is
@@ -248,11 +249,7 @@ fn main() -> ExitCode {
         return code;
     }
     if is_hook(sub, rest) && !descriptors_spare() {
-        let _ = writeln!(
-            std::io::stderr(),
-            "safe-ai-skill: out of file descriptors; {sub} did not run"
-        );
-        return ExitCode::from(EXIT_NO_DESCRIPTORS);
+        let _ = SHORT_OF_DESCRIPTORS.set(sub.to_string());
     }
     match SUBCOMMANDS.iter().find(|(name, _)| *name == sub) {
         Some((name, handler)) if DEADLINE_GATES.contains(name) => run_with_deadline(
@@ -297,8 +294,8 @@ fn is_hook(sub: &str, rest: &[String]) -> bool {
 
 /// Whether this process can open [`SPARE_DESCRIPTORS`] more files at once. Short of them, a file
 /// a check could not open would read as one that is not there (a project's policy and the tier it
-/// raises, say), so a hook stops as a crashed one does instead ([`EXIT_NO_DESCRIPTORS`]). Only
-/// running out (EMFILE, ENFILE) counts: any other error opening `/dev/null` says nothing about
+/// raises, say), so a hook only settles whether it runs at tier Off ([`short_of_descriptors`]).
+/// Only running out (EMFILE, ENFILE) counts: any other error opening `/dev/null` says nothing about
 /// descriptors.
 #[cfg(unix)]
 fn descriptors_spare() -> bool {
@@ -316,6 +313,27 @@ fn descriptors_spare() -> bool {
 #[cfg(not(unix))]
 fn descriptors_spare() -> bool {
     true
+}
+
+/// The hook that started short of descriptors ([`descriptors_spare`]), by its subcommand.
+static SHORT_OF_DESCRIPTORS: OnceLock<String> = OnceLock::new();
+
+/// What a hook that started short of descriptors does in place of its work (`None` for any other):
+/// where the effective tier is Off it gives no opinion and changes nothing, and anywhere else it
+/// stops as a crashed one does ([`EXIT_NO_DESCRIPTORS`]). The tier is settled as [`off_here`]
+/// settles it, one file at a time, which the descriptors left allow. A state file it could not
+/// read never reads as Off, and a project policy or git file it could not open for want of a
+/// descriptor leaves the tier unsettled ([`tier::wanted_a_descriptor`]).
+fn short_of_descriptors() -> Option<ExitCode> {
+    let sub = SHORT_OF_DESCRIPTORS.get()?;
+    if off_here().is_some() && !tier::wanted_a_descriptor() {
+        return Some(ExitCode::SUCCESS);
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "safe-ai-skill: out of file descriptors; {sub} did not run"
+    );
+    Some(ExitCode::from(EXIT_NO_DESCRIPTORS))
 }
 
 /// The decision the running gate reached, recorded before it audits and emits, so a
@@ -546,8 +564,12 @@ struct Off {
 /// redacted, blocked or written into the settings, with one exception: safe-ai-skill still guards
 /// its own files ([`own_files`]). What else stays is the user's own channel: the confirmation
 /// codes and `safe-ai-skill confirm` ([`prompt_guard`], [`pending_notice`]), and SessionStart's
-/// line that says so ([`off_session`]).
+/// line that says so ([`off_session`]). A hook short of descriptors runs neither
+/// ([`short_of_descriptors`]).
 fn hook(handler: impl FnOnce() -> ExitCode, at_off: impl FnOnce(&Off) -> ExitCode) -> ExitCode {
+    if let Some(code) = short_of_descriptors() {
+        return code;
+    }
     match off_here() {
         Some(off) => at_off(&off),
         None => handler(),
@@ -1454,7 +1476,11 @@ fn cmd_gate_mcp() -> ExitCode {
         return finish_pretooluse(deny, &meta, &effective, &dir, &input, &raw);
     }
     // A tool refused by name at this tier is refused before its arguments are read.
-    if let Some(v) = safe_ai_skill::gates::mcp::decide_name(&tool, effective.tier()) {
+    let by_name = match safe_ai_skill::grok::server_unnamed() {
+        true => safe_ai_skill::gates::mcp::decide_name_unnamed,
+        false => safe_ai_skill::gates::mcp::decide_name,
+    };
+    if let Some(v) = by_name(&tool, effective.tier()) {
         let meta = GateMeta::new(Scope::Other, true);
         return finish_pretooluse(v.into(), &meta, &effective, &dir, &input, &raw);
     }
@@ -1776,8 +1802,12 @@ fn cmd_gate_permission() -> ExitCode {
 
 /// `session-end`: the SessionEnd hook writes this session's report (informational), and what
 /// the session did not get to say of its refusals waits for the next one. Claude Code discards
-/// SessionEnd output, so nothing is printed and it always exits 0.
+/// SessionEnd output, so nothing is printed and it exits 0. Short of descriptors it does only what
+/// [`short_of_descriptors`] says.
 fn cmd_session_end() -> ExitCode {
+    if let Some(code) = short_of_descriptors() {
+        return code;
+    }
     let (raw, parsed) = read_input();
     let input = parsed.unwrap_or_default();
     let cwd = cwd_of(&input);

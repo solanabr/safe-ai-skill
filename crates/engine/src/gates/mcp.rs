@@ -89,6 +89,32 @@ const NAME_RULES: &[NameRule] = &[
 /// registers it (`mcp__plugin_<plugin>_context-mode__…`); the tool segment matches exactly.
 /// No allocation; below Medium it returns at the first comparison.
 pub fn decide_name(tool_name: &str, tier: Tier) -> Option<Verdict> {
+    let (tool, rule) = name_rule(tool_name, tier)?;
+    Some(Verdict::Deny(format!(
+        "safe-ai-skill refuses `{tool}` by name at tier {}, because it {}; run the work through \
+         Bash, where the sandbox and the Bash gates apply, or lower the tier with \
+         `safe-ai-skill tier`.",
+        tier.label(),
+        rule.what
+    )))
+}
+
+/// [`decide_name`] for a call that does not name its server, judged as the server of the strictest
+/// rule for its tool ([`strictest_server`]): the verdict is that rule's, and the reason says the
+/// server is not named instead of naming the one assumed.
+pub fn decide_name_unnamed(tool_name: &str, tier: Tier) -> Option<Verdict> {
+    let (tool, _) = name_rule(tool_name, tier)?;
+    Some(Verdict::Deny(format!(
+        "safe-ai-skill refuses `{tool}` by name at tier {}: the call does not name its MCP server, \
+         so the strictest rule known for a tool called `{tool}` applies, and it refuses the tool \
+         from this tier on; run the work through Bash, where the sandbox and the Bash gates apply, \
+         or lower the tier with `safe-ai-skill tier`.",
+        tier.label()
+    )))
+}
+
+/// The tool segment of `tool_name` and the [`NAME_RULES`] entry that refuses it at `tier`.
+fn name_rule(tool_name: &str, tier: Tier) -> Option<(&str, &'static NameRule)> {
     if tier < Tier::Medium {
         return None;
     }
@@ -97,13 +123,15 @@ pub fn decide_name(tool_name: &str, tier: Tier) -> Option<Verdict> {
     let rule = NAME_RULES
         .iter()
         .find(|r| r.tool == tool && tier >= r.from && server_is(server, r.server))?;
-    Some(Verdict::Deny(format!(
-        "safe-ai-skill refuses `{tool}` by name at tier {}, because it {}; run the work through \
-         Bash, where the sandbox and the Bash gates apply, or lower the tier with \
-         `safe-ai-skill tier`.",
-        tier.label(),
-        rule.what
-    )))
+    Some((tool, rule))
+}
+
+/// The server of the strictest of [`NAME_RULES`] for `tool`, the one that refuses it from the lowest
+/// tier: what a call that names the tool but not its server (Grok's Agents Window without
+/// `mcp_server_name`) is judged as, so no server's rule is missed. `None` for a tool no rule names.
+pub fn strictest_server(tool: &str) -> Option<&'static str> {
+    let rules = NAME_RULES.iter().filter(|r| r.tool == tool);
+    rules.min_by_key(|r| r.from).map(|r| r.server)
 }
 
 /// Whether the server segment `seg` is `name`, as added or under a plugin prefix
@@ -2242,6 +2270,39 @@ fn truncate(addr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_without_its_server_takes_the_strictest_rule_that_names_it() {
+        assert_eq!(
+            strictest_server("browser_run_code_unsafe"),
+            Some("playwright")
+        );
+        assert_eq!(strictest_server("ctx_execute"), Some("context-mode"));
+        assert_eq!(strictest_server("execute"), Some("cloudflare"));
+        assert_eq!(strictest_server("browser_click"), None);
+        assert_eq!(strictest_server("request_swap"), None);
+        // The verdict is the rule's; the reason names no server, as none was named.
+        let Some(Verdict::Deny(reason)) =
+            decide_name_unnamed("mcp__cloudflare__execute", Tier::High)
+        else {
+            panic!("a deny at High");
+        };
+        assert!(reason.contains("does not name its MCP server"), "{reason}");
+        assert!(reason.contains("a tool called `execute`"), "{reason}");
+        assert!(!reason.contains("Cloudflare"), "{reason}");
+        assert_eq!(
+            decide_name_unnamed("mcp__cloudflare__execute", Tier::Medium),
+            None
+        );
+        let named = decide_name("mcp__cloudflare__execute", Tier::High);
+        assert!(matches!(named, Some(Verdict::Deny(r)) if r.contains("Cloudflare")));
+        // Every rule's tool resolves to a server with a rule for it from that tier or sooner.
+        for rule in NAME_RULES {
+            let server = strictest_server(rule.tool).unwrap();
+            let name = format!("mcp__{server}__{}", rule.tool);
+            assert!(decide_name(&name, rule.from).is_some(), "{name}");
+        }
+    }
 
     #[test]
     fn name_rule_server_segment() {

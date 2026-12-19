@@ -13,7 +13,7 @@
 //! Codex never send. [`running_under`] also reads `GROK_HOOK_EVENT`, which Grok sets on every
 //! hook process, for the code that runs before a payload is read.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value};
@@ -29,6 +29,16 @@ static SEEN: AtomicBool = AtomicBool::new(false);
 
 /// Set once this process has read a payload of Grok's Agents Window ([`is_agents_window`]).
 static AGENTS_WINDOW: AtomicBool = AtomicBool::new(false);
+
+/// Set once this process has read an Agents Window `MCP:<tool>` call that names no server, judged as
+/// the server of the strictest rule for its tool ([`agents_window_tool`]).
+static SERVER_UNNAMED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the MCP call this hook process judges named no server: a reason then says so, and names
+/// none ([`crate::gates::mcp::decide_name_unnamed`]).
+pub fn server_unnamed() -> bool {
+    SERVER_UNNAMED.load(Ordering::Relaxed)
+}
 
 /// Whether this hook process answers Grok: it read a Grok payload, or Grok started it
 /// ([`HOOK_EVENT_ENV`]).
@@ -124,9 +134,10 @@ fn translate_agents_window(mut map: Map<String, Value>) -> Translated {
     if let Some(tool) = &tool {
         map.insert("tool_name".into(), Value::String(tool.clone()));
     }
+    let cwd = map.get("cwd").and_then(Value::as_str).map(str::to_string);
     let input = match (map.remove("tool_input"), tool.as_deref()) {
         (Some(Value::Object(args)), _) if removing => {
-            let (args, unclear) = removal(args);
+            let (args, unclear) = removal(args, cwd.as_deref());
             ambiguous = unclear;
             Some(Value::Object(args))
         }
@@ -150,38 +161,75 @@ fn translate_agents_window(mut map: Map<String, Value>) -> Translated {
 /// The Agents Window's tool that removes a file ([`removal`]).
 const DELETE: &str = "Delete";
 
+/// The keys a `Delete` call may name its path under (Grok's docs do not show this input): Claude
+/// Code's, the Cursor preset's, and Grok's camelCase spellings of them.
+const REMOVAL_KEYS: [&str; 5] = ["file_path", "filePath", "path", "target_file", "targetFile"];
+
 /// A `Delete` call's input as the Bash call that removes what it names, `rm -rf -- '<path>'`, so
 /// the Bash gates judge it as they judge that removal (`-r`: a folder is removed with what it
-/// holds). The path is the one the call gives under `file_path`, `path` or `target_file` (Grok's
-/// docs do not show this input), and two of them naming different paths are ambiguous. A call
-/// that names its path under none of them has every string it holds read as a path it may
-/// remove, so the Bash gates refuse it when one is a file they protect from removal (a wallet or
-/// keypair, an SSH key, a credential store, safe-ai-skill's own files) and say nothing of the
-/// rest; one holding no string gets an empty command, which names nothing.
-fn removal(mut args: Map<String, Value>) -> (Map<String, Value>, Option<&'static str>) {
-    let mut held = Vec::new();
-    strings(&Value::Object(args.clone()), &mut held);
-    let paths: Vec<String> = ["file_path", "path", "target_file"]
+/// holds). The path is the string the call gives under [`REMOVAL_KEYS`]; two keys that name
+/// different paths once resolved against `cwd` are ambiguous (`src/a` and `<cwd>/src/a` are one).
+///
+/// A call whose path cannot be read, because no such key holds a string or one holds something
+/// else (an object, a list, a number), has every string it holds checked as a file it may remove,
+/// `rm -f -- 'a' 'b' …`: the Bash gates refuse it when one is a file they protect from removal (a
+/// wallet or keypair, an SSH key, a credential store, safe-ai-skill's own files) and say nothing of
+/// the rest, a folder such as the project included, since nothing says that one is the target. One
+/// holding no string gets an empty command, which names nothing.
+fn removal(
+    mut args: Map<String, Value>,
+    cwd: Option<&str>,
+) -> (Map<String, Value>, Option<&'static str>) {
+    let given: Vec<Value> = REMOVAL_KEYS
         .iter()
         .filter_map(|key| args.remove(*key))
-        .filter_map(|v| v.as_str().map(str::to_string))
+        .filter(|value| !value.is_null() && value.as_str() != Some(""))
         .collect();
-    let ambiguous = paths.iter().any(|p| Some(p) != paths.first());
-    let named = match paths.first() {
-        Some(path) => vec![path.clone()],
-        None => held,
-    };
-    let quoted: Vec<String> = named
-        .iter()
-        .filter(|p| !p.is_empty())
-        .map(|p| format!("'{}'", p.replace('\'', r"'\''")))
-        .collect();
-    let command = match quoted.is_empty() {
-        true => String::new(),
-        false => format!("rm -rf -- {}", quoted.join(" ")),
+    let paths: Vec<&str> = given.iter().filter_map(Value::as_str).collect();
+    let unreadable = paths.len() < given.len();
+    let quote = |p: &str| format!("'{}'", p.replace('\'', r"'\''"));
+    let (command, ambiguous) = match paths.first() {
+        Some(first) if !unreadable => {
+            let first_resolved = resolved(first, cwd);
+            let ambiguous = paths.iter().any(|p| resolved(p, cwd) != first_resolved);
+            (format!("rm -rf -- {}", quote(first)), ambiguous)
+        }
+        _ => {
+            let mut held = Vec::new();
+            given.iter().for_each(|value| strings(value, &mut held));
+            strings(&Value::Object(args.clone()), &mut held);
+            held.retain(|p| !p.is_empty());
+            let quoted: Vec<String> = held.iter().map(|p| quote(p)).collect();
+            let command = match quoted.is_empty() {
+                true => String::new(),
+                false => format!("rm -f -- {}", quoted.join(" ")),
+            };
+            (command, false)
+        }
     };
     args.insert("command".into(), Value::String(command));
     (args, ambiguous.then_some("path"))
+}
+
+/// `path` joined to `cwd` when relative, with its `.` and `..` parts and repeated or trailing
+/// separators taken out, the way two spellings of one path compare equal. Without a `cwd`, a
+/// relative path stays relative.
+fn resolved(path: &str, cwd: Option<&str>) -> PathBuf {
+    let joined = match cwd {
+        Some(cwd) => Path::new(cwd).join(path),
+        None => PathBuf::from(path),
+    };
+    let mut out = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Every string `value` holds, in its objects and lists too.
@@ -196,15 +244,24 @@ fn strings(value: &Value, out: &mut Vec<String>) {
 
 /// Claude Code's name for an Agents Window tool: `Shell` is `Bash`, and so is `Delete`, read as
 /// the removal it makes ([`removal`]); `MCP:<tool>` is `mcp__<server>__<tool>`, the server from
-/// `mcp_server_name` when the payload names it, else `mcp`; the others keep their names (`Read`,
-/// `Write`, which also carries Claude Code's edits, `Grep`, `Task`).
+/// `mcp_server_name` when the payload names it, else the one whose rule refuses that tool soonest
+/// ([`crate::gates::mcp::strictest_server`]: `MCP:browser_run_code_unsafe` is Playwright's), else
+/// `mcp`; the others keep their names (`Read`, `Write`, which also carries Claude Code's edits,
+/// `Grep`, `Task`).
 fn agents_window_tool(name: &str, map: &Map<String, Value>) -> String {
     if let Some(tool) = name.strip_prefix("MCP:") {
-        let server = map
+        let named = map
             .get("mcp_server_name")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("mcp");
+            .filter(|s| !s.is_empty());
+        let guessed = named
+            .is_none()
+            .then(|| crate::gates::mcp::strictest_server(tool))
+            .flatten();
+        if guessed.is_some() {
+            SERVER_UNNAMED.store(true, Ordering::Relaxed);
+        }
+        let server = named.or(guessed).unwrap_or("mcp");
         return format!("mcp__{server}__{tool}");
     }
     claude_tool(name)
@@ -314,10 +371,11 @@ pub fn translate(value: Value) -> Translated {
     if let Some(tool) = &tool {
         map.insert("tool_name".into(), Value::String(tool.clone()));
     }
+    let cwd = map.get("cwd").and_then(Value::as_str).map(str::to_string);
     if let Some(input) = tool_input {
         let input = match (input, tool.as_deref()) {
             (Value::Object(args), _) if removing => {
-                let (args, unclear) = removal(args);
+                let (args, unclear) = removal(args, cwd.as_deref());
                 ambiguous = unclear;
                 Value::Object(args)
             }
@@ -891,6 +949,20 @@ mod tests {
         for (tool, server, want) in [
             ("MCP:sendSol", Some("helius"), "mcp__helius__sendSol"),
             ("MCP:sendSol", None, "mcp__mcp__sendSol"),
+            // No server named: the one whose rule refuses the tool soonest, else `mcp`.
+            (
+                "MCP:browser_run_code_unsafe",
+                None,
+                "mcp__playwright__browser_run_code_unsafe",
+            ),
+            ("MCP:ctx_execute", None, "mcp__context-mode__ctx_execute"),
+            ("MCP:execute", None, "mcp__cloudflare__execute"),
+            ("MCP:browser_click", None, "mcp__mcp__browser_click"),
+            (
+                "MCP:browser_run_code_unsafe",
+                Some("mybrowser"),
+                "mcp__mybrowser__browser_run_code_unsafe",
+            ),
             ("Read", None, "Read"),
             ("Write", None, "Write"),
             ("Grep", None, "Grep"),
@@ -930,39 +1002,107 @@ mod tests {
             let fields = json!({"tool_name": "Delete", "tool_input": input});
             agents_window(with(common("preToolUse"), fields))
         };
-        for key in ["file_path", "path", "target_file"] {
-            let t = delete(json!({ key: "/w/proj/it's.txt" }));
+        for key in REMOVAL_KEYS {
+            let t = delete(json!({ key: "/w/proj/it's.txt", "workspace": "/w/proj" }));
             assert_eq!(t.value["tool_name"], "Bash", "{key}");
             let command = &t.value["tool_input"]["command"];
             assert_eq!(command, r"rm -rf -- '/w/proj/it'\''s.txt'", "{key}");
             assert_eq!(t.ambiguous, None, "{key}");
         }
-        let same = delete(json!({"path": "/w/a", "file_path": "/w/a"}));
-        assert_eq!(same.ambiguous, None);
-        let two = delete(json!({"path": "/w/a", "target_file": "/w/b"}));
+        // A path key is read before any other string: the workspace beside it is not a path.
+        let beside = delete(json!({"filePath": "src/old.ts", "workspace": "/w/proj"}));
+        assert_eq!(
+            beside.value["tool_input"]["command"],
+            "rm -rf -- 'src/old.ts'"
+        );
+        assert_eq!(beside.ambiguous, None);
+        // Two keys naming one path, as written or once resolved against the cwd (`/w/proj`).
+        for (relative, absolute) in [
+            ("/w/a", "/w/a"),
+            ("src/old.ts", "/w/proj/src/old.ts"),
+            ("./src//old.ts", "/w/proj/lib/../src/old.ts/"),
+        ] {
+            let same = delete(json!({"path": relative, "file_path": absolute}));
+            assert_eq!(same.ambiguous, None, "{relative} {absolute}");
+            let command = &same.value["tool_input"]["command"];
+            assert_eq!(*command, format!("rm -rf -- '{absolute}'"));
+        }
+        let two = delete(json!({"path": "src/a.ts", "targetFile": "/w/proj/src/b.ts"}));
         assert_eq!(two.ambiguous, Some("path"));
-        // A path under another key: every string the call holds is read as one it may remove.
+        // Without a cwd, a relative path and an absolute one stay two.
+        let mut rootless = with(
+            common("preToolUse"),
+            json!({"tool_name": "Delete", "tool_input": {"path": "a", "file_path": "/w/proj/a"}}),
+        );
+        rootless.as_object_mut().unwrap().remove("workspace_roots");
+        assert_eq!(agents_window(rootless).ambiguous, Some("path"));
+        // A path under another key: every string the call holds is checked as a file it may remove.
         let unread = delete(json!({"files": ["/w/it's"], "note": "", "force": true}));
         assert_eq!(
             unread.value["tool_input"]["command"],
-            r"rm -rf -- '/w/it'\''s'"
+            r"rm -f -- '/w/it'\''s'"
         );
         assert_eq!(unread.ambiguous, None);
         let two = delete(json!({"targets": ["/w/a", {"also": "/w/b"}]}));
-        assert_eq!(
-            two.value["tool_input"]["command"],
-            "rm -rf -- '/w/a' '/w/b'"
-        );
+        assert_eq!(two.value["tool_input"]["command"], "rm -f -- '/w/a' '/w/b'");
+        // A path key that holds no string names nothing, so the other strings are read.
+        let empty = delete(json!({"path": null, "filePath": "", "files": ["/w/x"]}));
+        assert_eq!(empty.value["tool_input"]["command"], "rm -f -- '/w/x'");
+        // A path key that holds anything but a string is a path that cannot be read: its strings
+        // and the others are checked, none of them as a folder it removes.
+        for (input, want) in [
+            (
+                json!({"path": {"dir": "/w/proj", "name": "x"}}),
+                "rm -f -- '/w/proj' 'x'",
+            ),
+            (
+                json!({"path": ["src/old.ts", "src/b.ts"]}),
+                "rm -f -- 'src/old.ts' 'src/b.ts'",
+            ),
+            (
+                json!({"path": "src/a", "target_file": 5, "note": "n"}),
+                "rm -f -- 'src/a' 'n'",
+            ),
+        ] {
+            let t = delete(input.clone());
+            assert_eq!(t.value["tool_input"]["command"], want, "{input}");
+            assert_eq!(t.ambiguous, None, "{input}");
+        }
         // No string at all: nothing is named.
         let none = delete(json!({"force": true}));
         assert_eq!(none.value["tool_input"]["command"], "");
         // The terminal UI's shape, should it send one.
         let t = grok(
-            json!({"hookEventName": "pre_tool_use", "toolName": "Delete",
-                            "toolInput": {"path": "x.txt"}}),
+            json!({"hookEventName": "pre_tool_use", "toolName": "Delete", "cwd": "/w/proj",
+                   "toolInput": {"path": "x.txt", "filePath": "/w/proj/x.txt"}}),
         );
         assert_eq!(t.value["tool_name"], "Bash");
-        assert_eq!(t.value["tool_input"]["command"], "rm -rf -- 'x.txt'");
+        assert_eq!(
+            t.value["tool_input"]["command"],
+            "rm -rf -- '/w/proj/x.txt'"
+        );
+        assert_eq!(t.ambiguous, None);
+    }
+
+    #[test]
+    fn two_spellings_of_a_path_resolve_alike() {
+        let cwd = Some("/w/proj");
+        for spelled in [
+            "src/a",
+            "./src/a",
+            "src//a/",
+            "lib/../src/a",
+            "/w/proj/src/a",
+        ] {
+            assert_eq!(
+                resolved(spelled, cwd),
+                Path::new("/w/proj/src/a"),
+                "{spelled}"
+            );
+        }
+        assert_ne!(resolved("src/a", cwd), resolved("src/b", cwd));
+        assert_eq!(resolved("src/a", None), Path::new("src/a"));
+        assert_eq!(resolved("/../a", cwd), Path::new("/a"));
     }
 
     #[test]

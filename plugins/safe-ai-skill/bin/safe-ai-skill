@@ -20,10 +20,12 @@
 #     one (killed, a stack overflow, an answer cut short) the shim asks, or denies when a
 #     headless marker is set, so a crash never lets a tool call through. Every other hook
 #     exits 0 with a stderr line; SessionStart adds a notice.
-#   - Out of file descriptors (the shell can't make a pipe or set one aside to redirect):
-#     every hook answers as for a crash, without running the engine, since every check below
-#     would misread it and a redirection can lose the payload on stdin. The usual hook call
-#     pays nothing for this (see "Out of file descriptors" below); the main shell never
+#   - Out of file descriptors: a hook whose shell can't make the pipes the way to the engine
+#     takes answers as for a crash, without running the engine, since every check below would
+#     misread it. A shell that makes them but can't set a descriptor aside to redirect a
+#     builtin (bash 3.2 at a low limit, say) still verifies and runs the engine, without the
+#     verified-hash cache, and the engine's answer stands (at tier Off, none). The usual hook
+#     call pays nothing for this (see "Out of file descriptors" below); the main shell never
 #     redirects stdin, and an engine run whose capture breaks is a crash too.
 #   - Codex hooks (`adapt codex <gate>`): Codex runs the call when a hook fails, so every
 #     failure above, and an engine exit other than 0 or an answer other than nothing or one
@@ -70,7 +72,8 @@
 # binary changed within its ctime's second is never cached (its ctime must predate the
 # check); and an attacker able to rewrite both the binary and the cache can already
 # rewrite this shim. Off on Windows, where a user process can set ctime, and when
-# CLAUDE_PLUGIN_DATA is unset, relative or not a writable dir.
+# CLAUDE_PLUGIN_DATA is unset, relative or not a writable dir; skipped by a shell that can't set
+# a descriptor aside (fds_tight), since its read and write redirect builtins.
 # SAFE_AI_SKILL_SHIM_CACHE=0 turns the cache off (every hook call hashes the binary,
 # which is slower); it is honoured from any source, since it only makes the shim stricter.
 
@@ -381,6 +384,8 @@ sha256_ok() {
     done
   fi
   if [ -z "$sha_tool" ]; then
+    # `command -v` is a builtin: its redirections need descriptors set aside.
+    if [ -n "$fds_tight" ]; then fds_ok || out_of_fds; fi
     if command -v sha256sum >/dev/null 2>&1; then
       sha_tool=sha256sum
     elif command -v shasum >/dev/null 2>&1; then
@@ -507,7 +512,9 @@ signals() {
 # shell's own complaint, sent into the pipe, spoils the "ok". It runs in a subshell of its own:
 # when pipe() fails, bash closes two descriptors it never opened (command_substitute's
 # uninitialized fildes), which can be this shell's stdin or stdout. Asked once per run.
+# fds_tight: the hook took the descriptor probe below (no fd 255 or 10 showed there are enough).
 fds_state=
+fds_tight=
 fds_ok() {
   if [ -z "$fds_state" ]; then
     if (
@@ -518,8 +525,20 @@ fds_ok() {
   [ "$fds_state" = ok ]
 }
 
-# out_of_fds: the shell is out of file descriptors (fds_ok failed), so answer as for a crash,
-# without running the engine.
+# engine_fds_ok: whether the shell can make the pipes the way to the engine takes (run_engine):
+# the pipe of a command substitution beside fd 3, which holds the hook's stdout there. Nothing
+# is set aside, so a shell that can't set descriptors aside (fds_ok) may still pass. In a
+# subshell of its own, as fds_ok.
+engine_fds_ok() {
+  (
+    exec 3>&1
+    fds=$(printf ok)
+    [ "$fds" = ok ]
+  ) 2>/dev/null
+}
+
+# out_of_fds: the shell is out of file descriptors (fds_ok or engine_fds_ok failed), so answer as
+# for a crash, without running the engine.
 out_of_fds() {
   fds_state=short out='' nl='
 '
@@ -657,6 +676,7 @@ stat_split() {
 # the shim's own stdin, which holds the payload, and no added subshell.
 cache_hit() {
   [ -n "$cache" ] && [ ! -L "$bin" ] && [ -f "$cache" ] && [ ! -L "$cache" ] || return 1
+  if [ -n "$fds_tight" ] && ! fds_ok; then return 1; fi
   stats=$(file_stats "$bin" "$cache" && IFS= read -r have <"$cache" &&
     printf '%s\n' "$have") || return 1
   case $stats in
@@ -693,6 +713,7 @@ cache_begin() {
 }
 cache_store() {
   [ -n "$pre_fp" ] || return 0
+  if [ -n "$fds_tight" ] && ! fds_ok; then return 0; fi
   stats=$(file_stats "$bin") || return 0
   stat_split "$stats" || return 0
   [ "$s_fp" = "$pre_fp" ] || return 0
@@ -712,14 +733,18 @@ cache_store() {
 # and bash then also closes two descriptors it never opened, which can be stdin or stdout; or it
 # can't set a descriptor aside while it redirects one, and some shells then redirect anyway and
 # lose it. The checks below would misread that, as an unsupported platform or a sha256 check
-# that failed to run. So before the first substitution a hook makes sure there are enough
-# (fds_ok), unless the shell's own script descriptor already shows it: bash keeps the script on
-# fd 255 when the limit is 256 or more, and dash, ash and ksh on fd 10, so 3 to 9 are free for
-# pipes. Those two checks are a stat each, so the usual hook call costs nothing extra. Past
-# this point the main shell redirects nothing on the usual way to the engine; a check that
-# fails, and an engine run whose capture breaks, ask fds_ok first. Falling short is a crash.
-if [ "$kind" != cli ] && [ ! -e /dev/fd/255 ] && [ ! -e /dev/fd/10 ] && ! fds_ok; then
-  out_of_fds
+# that failed to run. So before the first substitution a hook makes sure it can make the pipes
+# the way to the engine takes (engine_fds_ok), unless the shell's own script descriptor already
+# shows there are enough: bash keeps the script on fd 255 when the limit is 256 or more, and
+# dash, ash and ksh on fd 10, so 3 to 9 are free for pipes. Those two checks are a stat each, so
+# the usual hook call costs nothing extra. Falling short is a crash. Past this point the main
+# shell redirects nothing on the usual way to the engine, and in a shell that took the probe
+# (fds_tight) the verified-hash cache, which redirects builtins, runs only once fds_ok has passed;
+# a check that fails, and an engine run whose capture breaks, ask fds_ok first. So a shell that
+# makes the pipes but can't set a descriptor aside still runs the verified engine.
+if [ "$kind" != cli ] && [ ! -e /dev/fd/255 ] && [ ! -e /dev/fd/10 ]; then
+  fds_tight=1
+  engine_fds_ok || out_of_fds
 fi
 
 platform

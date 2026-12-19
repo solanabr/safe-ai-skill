@@ -714,9 +714,11 @@ fn family_decision(
     let (decision, meta) = counted(decision, meta, &program, &argv, cmd, parsed, ctx);
     // At Off and Relaxed, on a positively identified localnet, devnet or testnet, these have no
     // opinion, the cluster rule of on-chain writes: an authority change, an account cleanup,
-    // another default signer, and a subcommand the gate does not recognise.
-    let free = tier <= Tier::Relaxed
-        && if is_unrecognized(&decision) {
+    // another default signer, and a subcommand the gate does not recognise. Token setup has none
+    // there at every tier.
+    let setup = is_token_setup(&decision);
+    let free = (tier <= Tier::Relaxed || setup)
+        && if is_unrecognized(&decision) || setup {
             let lenient = (cluster.network == Network::Unknown)
                 .then(|| lenient_cluster(cmd, &argv, &program, ctx, parsed, config));
             let cluster = lenient.as_ref().unwrap_or(&cluster);
@@ -2673,9 +2675,32 @@ fn classify_spl_token(argv: &Argv, ctx: &Context, _policy: &Policy) -> (Decision
         }
         // `gc` closes empty token accounts.
         "gc" => account_close_decision("spl-token", ctx),
+        "create-token" | "create-account" | "mint" => token_setup_decision(&sub, ctx),
         s if is_spl_readonly(s) => readonly("spl-token"),
         _ => ask_unknown("spl-token"),
     }
+}
+
+/// How [`token_setup_decision`]'s reason ends: it marks token setup ([`is_token_setup`]).
+const SETUP: &str = "spends rent and fees — approve to proceed";
+
+/// `spl-token` token setup ([`SETUP_VERBS`]: `create-token`, `create-account`, `mint`): it spends
+/// rent and fees and moves no SOL to anyone. An ask, which a headless run's `CONFIRM_MAINNET` covers
+/// ([`headless_class`]); on a test cluster [`family_decision`] gives it no opinion at every tier, as
+/// it gives an unrecognised command at Off and Relaxed, the cluster read as for one.
+fn token_setup_decision(sub: &str, ctx: &Context) -> (Decision, GateMeta) {
+    let mut meta = GateMeta::new(Scope::Other, false);
+    meta.program = Some("spl-token".to_string());
+    let reason = format!(
+        "`spl-token {sub}` on {} {SETUP}",
+        cluster_label(ctx.network)
+    );
+    (Decision::Ask { reason }, meta)
+}
+
+/// Whether `decision` is [`token_setup_decision`]'s.
+fn is_token_setup(decision: &Decision) -> bool {
+    matches!(decision, Decision::Ask { reason } if reason.ends_with(SETUP))
 }
 
 /// Classify an `anchor ...` command.
@@ -3443,11 +3468,12 @@ pub(crate) fn is_solana_readonly(sub: &str) -> bool {
     )
 }
 
-/// Read-only `spl-token` subcommands (no opinion).
+/// Read-only `spl-token` subcommands (no opinion), as spl-token-cli 5.5.0 lists them, `account-info`
+/// of earlier releases kept.
 pub(crate) fn is_spl_readonly(sub: &str) -> bool {
     matches!(
         sub,
-        "balance" | "accounts" | "address" | "display" | "supply" | "account-info"
+        "balance" | "accounts" | "address" | "display" | "supply" | "account-info" | "help"
     )
 }
 
@@ -3704,6 +3730,55 @@ mod tests {
         );
         assert!(meta.hard_guard);
         assert_eq!(meta.amount_sol, None);
+    }
+
+    #[test]
+    fn spl_token_setup_says_nothing_on_a_test_cluster_and_asks_on_mainnet() {
+        let mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+        let setup = [
+            "spl-token create-token".to_string(),
+            format!("spl-token create-account {mint}"),
+            format!("spl-token mint {mint} 100"),
+        ];
+        let clusters = [
+            ("--url devnet", Network::Devnet),
+            ("-ut", Network::Testnet),
+            ("--url localhost", Network::Localnet),
+        ];
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut p = policy();
+            p.runtime.tier = tier;
+            for cmd in &setup {
+                for (flag, network) in clusters {
+                    let line = format!("{cmd} {flag}");
+                    let (d, _) = decide(&line, &ctx_with(network, "spl_setup"), &p);
+                    assert_eq!(d, Decision::Defer, "{tier:?} {line}");
+                }
+                let line = format!("{cmd} --url mainnet-beta");
+                let (d, meta) = decide(&line, &ctx_with(Network::Mainnet, "spl_setup_m"), &p);
+                assert!(
+                    d.reason().contains("on mainnet spends rent and fees"),
+                    "{tier:?} {line}: {d:?}"
+                );
+                assert_eq!(meta.scope, Scope::Other, "{line}");
+            }
+            for line in [
+                "spl-token accounts --url mainnet-beta",
+                "spl-token balance --url mainnet-beta",
+                "spl-token supply EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v --url mainnet-beta",
+                "spl-token display EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v --url mainnet-beta",
+                "spl-token address --url mainnet-beta",
+            ] {
+                let (d, _) = decide(line, &ctx_with(Network::Mainnet, "spl_read"), &p);
+                assert_eq!(d, Decision::Defer, "{tier:?} {line}");
+            }
+            // A subcommand the gate does not know keeps the ask from Medium on.
+            let invented = "spl-token frobnicate --url devnet";
+            let (d, _) = decide(invented, &ctx_with(Network::Devnet, "spl_unknown"), &p);
+            if tier > Tier::Relaxed {
+                assert!(d.reason().starts_with(UNRECOGNIZED), "{tier:?}: {d:?}");
+            }
+        }
     }
 
     #[test]
