@@ -174,7 +174,18 @@ pub(crate) fn verdict(
     // Values of variables are read from the project's env files, as for a line.
     let _project = crate::gates::envread::Project::enter(cwd);
     let mut reader = Reader::new(cwd);
-    let mut found = Vec::new();
+    // The programs that Python or Node code typed on the line, or in shell code it hands a shell,
+    // starts: each that runs a Solana-family program or a script file, by its line typed.
+    let mut found: Vec<Option<Verdict>> = std::iter::once(line)
+        .chain(scripts.iter().map(String::as_str))
+        .flat_map(|text| {
+            let parsed = shell::parse(text);
+            creddump::typed_pieces(&parsed)
+                .into_iter()
+                .map(|(python, code)| typed_starts_judged(code, python, cwd, policy))
+                .collect::<Vec<_>>()
+        })
+        .collect();
     let mut shells = Vec::new();
     // A file is judged once for each way it runs, whatever line runs it first.
     let mut judged: HashSet<(PathBuf, Option<Kind>)> = HashSet::new();
@@ -705,12 +716,16 @@ fn inline_rules(
     let text = file.text.as_str();
     let inline = kind.inline(text);
     let exfil = exfil::decide_bash(&inline, dir, policy, tier);
-    let parts = modules.iter().map(|m| m.file.as_ref()).chain([file]);
-    let guarded = parts.into_iter().find_map(|part| {
-        let read = creddump::code_as_read(&part.text);
-        let cli = CliLines::new(dir, policy).reading(vec![(0..usize::MAX, part.real.clone())]);
-        starts_guarded(&read, kind, &cli)
-    });
+    let parts = || modules.iter().map(|m| m.file.as_ref()).chain([file]);
+    let cli =
+        |part: &File| CliLines::new(dir, policy).reading(vec![(0..usize::MAX, part.real.clone())]);
+    let guarded = parts()
+        .find_map(|part| starts_guarded(&creddump::code_as_read(&part.text), kind, &cli(part)));
+    let judged = crate::gates::shellcmd::strictest(
+        parts()
+            .map(|part| starts_judged(&creddump::code_as_read(&part.text), kind, &cli(part)))
+            .collect::<Vec<_>>(),
+    );
     let keys =
         keys_sent(text, &file.real, modules, &inline, dir, kind, policy).map(
             |verdict| match modules {
@@ -727,7 +742,7 @@ fn inline_rules(
                 }
             },
         );
-    crate::gates::shellcmd::strictest([exfil, keys, guarded])
+    crate::gates::shellcmd::strictest([exfil, keys, guarded, judged])
         .filter(|v| matches!(v, Verdict::Ask(_) | Verdict::Deny(_)))
 }
 
@@ -3241,23 +3256,121 @@ fn starts_a_solana_cli(code: &str, call: &calls::Bracket, path: &str) -> bool {
 }
 
 thread_local! {
-    /// Whether a rebuilt command line is being judged ([`typed_line_verdict`]): a line rebuilt in
-    /// that judgment (a script the line runs, starting another CLI) is not judged again.
-    static JUDGING_A_LINE: Cell<bool> = const { Cell::new(false) };
+    /// How many rebuilt command lines are being judged inside one another ([`typed_line_verdict`]):
+    /// a script the line runs starts a program, whose script starts another, and so on.
+    static JUDGING_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// How many rebuilt command lines have been judged since the outermost one began
+    /// ([`typed_line_verdict`]).
+    static LINES_JUDGED: Cell<usize> = const { Cell::new(0) };
 }
 
+/// Most rebuilt command lines judged inside one another ([`JUDGING_DEPTH`]).
+const MOST_NESTED_LINES: usize = 3;
+
+/// Most rebuilt command lines judged for one line and the lines judged inside it ([`LINES_JUDGED`]).
+const MOST_LINES_JUDGED: usize = 128;
+
 /// The verdict a command `line` gets typed in Bash in the folder `dir`, at the tier of `policy`
-/// ([`both_hooks`]). None for no opinion. A line rebuilt while another is judged asks.
+/// ([`both_hooks`]). None for no opinion. A line rebuilt deeper than [`MOST_NESTED_LINES`] lines
+/// judged inside one another, or past [`MOST_LINES_JUDGED`], asks.
 fn typed_line_verdict(line: &str, dir: &Path, policy: &Policy) -> Option<Verdict> {
-    if JUDGING_A_LINE.get() {
+    let depth = JUDGING_DEPTH.get();
+    // The bound holds for each line judged first and the lines judged inside it.
+    if depth == 0 {
+        LINES_JUDGED.set(0);
+    }
+    let judged = LINES_JUDGED.get();
+    if depth >= MOST_NESTED_LINES {
         return Some(Verdict::Ask(format!(
-            "`{line}` is started by code that a program started by code runs, which is not followed"
+            "`{line}` is started by code that programs started by code run, deeper than is followed"
         )));
     }
-    JUDGING_A_LINE.set(true);
+    if judged >= MOST_LINES_JUDGED {
+        return Some(Verdict::Ask(format!(
+            "`{line}` is started by code that starts more programs than are followed"
+        )));
+    }
+    JUDGING_DEPTH.set(depth + 1);
+    LINES_JUDGED.set(judged + 1);
     let verdict = both_hooks(line, dir, policy);
-    JUDGING_A_LINE.set(false);
+    JUDGING_DEPTH.set(depth);
     verdict
+}
+
+/// Whether the command `line` runs a Solana-family program: one of [`ON_CHAIN`], or a tool that
+/// signs with a keypair ([`crate::gates::creddump::solana_tool`]), also past a starter
+/// (`npx anchor deploy`) and in a shell line (`cd app && anchor deploy`).
+fn runs_family(line: &str) -> bool {
+    let family = |word: &str| {
+        let name = base_name(word);
+        ON_CHAIN.contains(&name.as_str()) || crate::gates::creddump::solana_tool(&name)
+    };
+    shell::parse(line).commands.iter().any(|cmd| {
+        let mut words = cmd.words.iter().map(|word| word.text.as_str());
+        let Some(first) = words.next() else {
+            return false;
+        };
+        let starter = |word: &str| STARTERS.contains(&base_name(word).as_str());
+        family(first)
+            || (starter(first)
+                && words
+                    .find(|word| !word.starts_with('-') && !starter(word))
+                    .is_some_and(family))
+    })
+}
+
+/// Whether the command `line` runs a script file with an interpreter or zx (`node up.js`,
+/// `python3 x.py`, `deno run x.ts`, `npx tsx x.ts`, `zx z.mjs`), which the line typed reads.
+fn runs_a_script(line: &str) -> bool {
+    shell::parse(line)
+        .commands
+        .iter()
+        .any(|cmd| fetchexec::script_file(cmd).is_some() || zx_script(cmd).is_some())
+}
+
+/// The verdict on code for the programs it starts that run a Solana-family program
+/// ([`runs_family`]) or a script file ([`runs_a_script`]), with or without a key: each line known
+/// ([`started_lines`]) gets the verdict it gets typed in Bash in the folders it runs in
+/// ([`typed_line_verdict`]), the strictest. Where one asks typed, the code is refused: what code
+/// starts is not asked about. A line not known adds nothing.
+fn starts_judged(code: &str, kind: Kind, cli: &CliLines) -> Option<Verdict> {
+    let verdicts: Vec<Option<Verdict>> = started_lines(code, kind)
+        .iter()
+        .filter_map(|rebuilt| {
+            let (line, folders) = cli.placed(rebuilt)?;
+            if !runs_family(&line) && !runs_a_script(&line) {
+                return None;
+            }
+            let verdicts: Vec<Option<Verdict>> = folders
+                .iter()
+                .map(|folder| typed_line_verdict(&line, folder, cli.policy))
+                .collect();
+            Some(
+                crate::gates::shellcmd::strictest(verdicts).map(|verdict| match verdict {
+                    Verdict::Ask(reason) => Verdict::Deny(format!(
+                    "it starts `{line}`, which is asked about typed in Bash ({reason}); a program \
+                     that code starts is not asked about, so the code is refused. Run that \
+                     command on its own line to be asked."
+                )),
+                    Verdict::Deny(reason) => Verdict::Deny(format!("it starts `{line}`: {reason}")),
+                    other => other,
+                }),
+            )
+        })
+        .collect();
+    crate::gates::shellcmd::strictest(verdicts)
+}
+
+/// [`starts_judged`] for Python (`python`) or Node code `code` typed on a line in the folder `dir`.
+fn typed_starts_judged(code: &str, python: bool, dir: &Path, policy: &Policy) -> Option<Verdict> {
+    let kind = if python { Kind::Python } else { Kind::Node };
+    let read = creddump::code_as_read(code);
+    let cli = CliLines::new(dir, policy).reading(typed_file(python, dir));
+    starts_judged(&read, kind, &cli).map(|verdict| {
+        reworded(verdict, |reason| {
+            format!("The code typed on the line: {reason}")
+        })
+    })
 }
 
 /// What `gate-bash` and `gate-bash-secrets` give `line` typed in the folder `dir`, the stricter:
@@ -3281,11 +3394,11 @@ fn both_hooks(line: &str, dir: &Path, policy: &Policy) -> Option<Verdict> {
     let read = crate::gate::GateMeta::new(Scope::SecretRead, true);
     let secret = secrets::decide(line, dir, policy);
     let (secret, _) = bash::with_indirection_prefilter(secret, read, line, dir, &data, policy);
+    // The tier gates' verdict holds gate-bash's on decoded payloads and on the shell code and the
+    // files the line runs ([`shellcmd::encoded_verdict`], [`shellcmd::recovered_verdict`]).
     shellcmd::strictest([
         decided(bash::decide(line, &ctx, policy).0),
         shellcmd::nested_claude_verdict(tamper::decide_nested_claude(line), tier),
-        shellcmd::encoded_verdict(line, dir, policy, &data),
-        shellcmd::recovered_verdict(line, dir, policy, &data),
         shellcmd::blocked_pack_verdict(&data, line, dir, tier),
         shellcmd::tier_verdict(line, dir, policy, &data),
         grokfiles::decide_bash(line, dir, tier),
@@ -4038,8 +4151,17 @@ fn is_split(text: &str) -> bool {
     text.starts_with("shlex.split(") || SPLITS.iter().any(|split| text.ends_with(split))
 }
 
-/// The calls on a string that make a list of its words.
-const SPLITS: &[&str] = &[".split()", ".split(' ')", ".split(\" \")"];
+/// The calls on a string that make a list of its words: on whitespace, on a space, and on runs of
+/// either (`.split(/ +/)`, `.split(/\s+/)`, which code read with its escapes decoded spells
+/// `.split(/s+/)`).
+const SPLITS: &[&str] = &[
+    ".split()",
+    ".split(' ')",
+    ".split(\" \")",
+    ".split(/ +/)",
+    ".split(/\\s+/)",
+    ".split(/s+/)",
+];
 
 /// The words of a list that a literal makes, as far as it is known ([`rebuilt_text`]):
 /// `'a b'.split()`, `'a b'.split(' ')` and `shlex.split('a b')`, at `from` of `code`. None for any
@@ -4147,6 +4269,8 @@ enum Form {
     ProgramThenList,
     /// The program, then each argument (`asyncio.create_subprocess_exec('solana', 'balance')`).
     ProgramThenEach,
+    /// A module Node runs, then a list of its arguments (`fork('up.js', [...])`): `node up.js …`.
+    NodeModule,
     /// Not rebuilt: `os.execv`, `os.spawnl` and the like, whose words start with the program's
     /// own name or a mode.
     Other,
@@ -4160,6 +4284,7 @@ fn form_of(function: &str) -> Form {
             Form::ProgramThenList
         }
         "create_subprocess_exec" => Form::ProgramThenEach,
+        "fork" => Form::NodeModule,
         "exec" | "execSync" | "execaCommand" | "execaCommandSync" => Form::First,
         _ if ["exec", "spawn", "posix_spawn"]
             .iter()
@@ -4225,10 +4350,13 @@ fn rebuilt_line(
                     words.push(rebuilt_text(code, from + at, arg, value, path, 0)?);
                 }
             }
-            (Form::ProgramThenList, Some(&(at, second))) => {
+            (Form::ProgramThenList | Form::NodeModule, Some(&(at, second))) => {
                 words.extend(arguments_of(code, from + at, second, value, path)?);
             }
             _ => {}
+        }
+        if form == Form::NodeModule {
+            words.insert(0, "node".to_string());
         }
         (words, rest)
     };
@@ -4964,6 +5092,7 @@ const STARTS: &[(&str, &[&str])] = &[
             "execFileSync",
             "spawn",
             "spawnSync",
+            "fork",
         ],
     ),
     (

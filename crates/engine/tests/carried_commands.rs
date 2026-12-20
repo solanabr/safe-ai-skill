@@ -289,28 +289,27 @@ fn a_carried_interpreter_is_judged_by_its_code() {
         "uv run --script -",
         "dotenvx run -- uv run -",
     ];
-    // Fed to the interpreter itself, code whose program starts are all known gets the verdict of
-    // their lines typed; behind a runner, which may give it variables, it asks.
+    // A program the code starts gets the verdict of its line typed, behind any runner: the burn is
+    // refused.
     let typed = w.verdict(Tier::Relaxed, burn);
     assert_eq!(typed, "deny", "{burn}");
     for runner in runners {
-        let started = match runner {
-            "python3 -" => "deny",
-            _ => "ask",
-        };
         let fed = [
-            (format!("{runner} <<'EOF'\n{code}\nEOF"), started),
+            (format!("{runner} <<'EOF'\n{code}\nEOF"), "deny"),
             (format!("{runner} <<'EOF'\n{key}\nEOF"), "deny"),
             (format!("{runner} <<'EOF'\nprint('solana')\nEOF"), ""),
         ];
         check(&w, fed);
     }
     let node = "require('child_process').execSync('solana transfer X 5 -um')";
-    let asks = [
+    let started = [
         format!("pnpm tsx -e \"{node}\""),
         format!("pnpm --silent tsx - <<'EOF'\n{node}\nEOF"),
         format!("yarn node -e \"{node}\""),
         format!("bun run - <<'EOF'\n{node}\nEOF"),
+    ];
+    check(&w, started.map(|line| (line, "deny")));
+    let asks = [
         "pnpm tsx scripts/deploy.ts --cluster mainnet-beta".to_string(),
         "pnpm --filter web exec tsx scripts/deploy.ts --cluster mainnet-beta".to_string(),
         "yarn tsx scripts/deploy.ts --cluster mainnet-beta".to_string(),

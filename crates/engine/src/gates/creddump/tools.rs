@@ -155,6 +155,11 @@ const TOOLS: &[Tool] = &[
 ];
 
 impl Tool {
+    /// Whether `name` is one of these tools'.
+    pub(super) fn is_named(name: &str) -> bool {
+        TOOLS.iter().any(|tool| tool.name == name)
+    }
+
     /// The tool that `cmd` runs, by its bare name.
     pub(super) fn of(cmd: &SimpleCommand) -> Option<&'static Tool> {
         let name = cmd.words.first()?.text.as_str();

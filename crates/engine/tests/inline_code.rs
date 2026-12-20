@@ -91,11 +91,9 @@ fn code_that_runs_a_value_moving_command_asks() {
             "echo 'solana transfer TO 5 -um' | pwsh -Command -",
             "python3 -c \"import os; os.system('solana ' + os.environ['A'])\"",
             "python3 -c 'import os,sys; os.system(f\"solana {sys.argv[1]} TO 5\")' transfer",
-            "python3 -c 'import os; os.system(\"solana %s TO 5\" % \"transfer\")'",
             "python3 - <<'EOF'\nimport subprocess\nsubprocess.run([\"solana\",\"transfer\",\"TO\",\"5\",\"-um\"])\nEOF",
             "python3 - <<'EOF'\nimport subprocess\nsubprocess.run([\"solana\", \"-u\", \"m\", \"transfer\", \"TO\", \"5\"])\nEOF",
             "python3 - <<'EOF'\nimport subprocess\nargs = ['-um', 'x']\nsubprocess.run([\"solana\"] + args)\nEOF",
-            "python3 - <<'EOF'\nimport subprocess\nverb = 'x'\nsubprocess.run([\"solana\", verb, \"TO\", \"5\"])\nEOF",
             // An apostrophe in a comment, an escaped one, and strings over several lines.
             "python3 - <<'EOF'\n# don't stop\nimport os\nos.system('solana transfer TO 5 -um')\nEOF",
             "python3 - <<'EOF'\nimport os\nmsg = 'it\\'s'\nos.system('solana transfer TO 5 -um')\nEOF",
@@ -103,7 +101,6 @@ fn code_that_runs_a_value_moving_command_asks() {
             "echo \"import os; os.system('solana transfer TO 5 -um')\" | python3",
             "python3 <<< \"import os; os.system('solana transfer TO 5 -um')\"",
             "node -e \"require('child_process').execSync('solana transfer TO 5 -um')\"",
-            "node -e \"require('child_process').spawnSync('spl-token', ['transfer', 'TO', '5', 'TO'])\"",
             "node -e 'const c=require(\"child_process\"); c.execSync(`solana transfer ${process.argv[1]} 5`)' TO",
             "deno eval \"await new Deno.Command('solana', {args: ['transfer', 'TO', '5']}).output()\"",
             "bun -e 'await Bun.$`solana transfer TO 5 -um`'",
@@ -114,11 +111,21 @@ fn code_that_runs_a_value_moving_command_asks() {
             "php -r 'shell_exec(\"solana transfer TO 5 -um\");'",
             "perl -e 'exec \"solana transfer TO 5 -um\"'",
             "echo 'exec solana transfer TO 5 -um' | tclsh",
-            "python3 -c \"import os; os.system('anchor deploy')\"",
-            "python3 -c \"import os; os.system('solana config set -um')\"",
             "python3 -c \"import os; os.system('solana pay TO 5')\"",
             "python3 -c \"import os; os.system('Solana transfer TO 5 -um')\"",
             "python3 -c 'import os,sys; os.system(f\"solana pay {sys.argv[1]} 5\")' TO",
+        ],
+    );
+    // A start whose line is known gets that line's verdict typed, and where that asks, the code is
+    // refused: what code starts is not asked about.
+    expect(
+        "code-runs-started",
+        "deny",
+        &[            "python3 -c 'import os; os.system(\"solana %s TO 5\" % \"transfer\")'",
+            "python3 - <<'EOF'\nimport subprocess\nverb = 'x'\nsubprocess.run([\"solana\", verb, \"TO\", \"5\"])\nEOF",
+            "node -e \"require('child_process').spawnSync('spl-token', ['transfer', 'TO', '5', 'TO'])\"",
+            "python3 -c \"import os; os.system('anchor deploy')\"",
+            "python3 -c \"import os; os.system('solana config set -um')\"",
             "python3 - <<'EOF'\nimport os\nos.system(\"solana transfer TO 5 -um; echo it's done\")\nEOF",
             "python3 - <<'EOF'\nimport os\nos.system('solana feature activate feature.json -um')\nEOF",
         ],
@@ -491,16 +498,22 @@ fn a_list_of_arguments_is_judged_with_its_cluster() {
         "cat > deploy.ts <<'TS'\nimport { execFileSync } from 'child_process';\nconst CLUSTER = 'devnet';\nexecFileSync('solana', ['program', 'deploy', 'a.so', '--url', CLUSTER]);\nTS\nnpx tsx deploy.ts",
     ]);
     expect("code-list-dev", "", &quiet);
-    let asks = [
+    // Known lines that ask typed: the code is refused (what code starts is not asked about).
+    let refused = [
         "'solana','program','deploy','target/deploy/app.so','--url','mainnet-beta'",
         "'solana','program','deploy','target/deploy/app.so'",
+        "'anchor','deploy','--provider.cluster','mainnet'",
+        "'spl-token','transfer','TO','5','TO','--url','https://api.mainnet-beta.solana.com'",
+    ];
+    let refused: Vec<String> = refused.iter().map(|l| run(l)).collect();
+    let refused: Vec<&str> = refused.iter().map(String::as_str).collect();
+    expect("code-list-known", "deny", &refused);
+    let asks = [
         "'solana','transfer',to,amount,'--url',url",
         "'solana','transfer','TO','5','-um'",
         "'solana',cmd,'TO','5'",
         "'solana',*args",
         "'solana','program','deploy','a.so','--url',__import__('os').environ.get('CLUSTER','devnet')",
-        "'anchor','deploy','--provider.cluster','mainnet'",
-        "'spl-token','transfer','TO','5','TO','--url','https://api.mainnet-beta.solana.com'",
     ];
     let asks: Vec<String> = asks.iter().map(|l| run(l)).collect();
     let asks: Vec<&str> = asks.iter().map(String::as_str).collect();
@@ -528,12 +541,16 @@ fn a_test_cluster_elsewhere_in_the_code_is_not_the_commands() {
         py("CLUSTER = \"devnet\"\nif os.path.exists(\"prod\"):\n    CLUSTER = \"mainnet-beta\"\nrun([\"solana\", \"program\", \"deploy\", \"a.so\", \"--url\", CLUSTER])"),
         py("def deploy(url=\"devnet\"):\n    run([\"solana\", \"program\", \"deploy\", \"a.so\", \"--url\", url])\ndeploy(open(\"rpc\").read())"),
         py("BASE = [\"solana\"]\nrun(BASE + [\"airdrop\", \"1\", \"-ud\"])\nrun(BASE + [\"transfer\", \"TO\", \"5\"])"),
-        js("// devnet was fine, now for real\nexecFileSync('solana', ['program', 'deploy', 'a.so']);"),
         js("const cluster = require('./cluster.json').name;\nif (cluster !== 'devnet') execFileSync('solana', ['program', 'deploy', 'a.so', '--url', cluster]);"),
         js("const cli = 'solana';\nexecFileSync(cli, ['airdrop', '1', '-ud']);\nexecFileSync(cli, ['transfer', 'TO', '5']);"),
     ];
     let asks: Vec<&str> = asks.iter().map(String::as_str).collect();
     expect("code-cluster-elsewhere", "ask", &asks);
+    // A start that is known: its line typed asks, so the code is refused.
+    let known = js(
+        "// devnet was fine, now for real\nexecFileSync('solana', ['program', 'deploy', 'a.so']);",
+    );
+    expect("code-cluster-known", "deny", &[known.as_str()]);
     // What the code sets once stands for its value.
     let quiet = [
         py("CLUSTER = \"devnet\"\nrun([\"solana\", \"program\", \"deploy\", \"a.so\", \"--url\", CLUSTER])"),

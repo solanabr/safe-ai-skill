@@ -615,16 +615,22 @@ fn code_that_anchor_and_zx_run_is_read_as_node_reads_it() {
     // which asks where it runs a solana-family program.
     let w = world("node-code");
     let transfer = format!("solana transfer {TO} 5 -um");
-    for (code, want) in [
+    // Node itself (`node -e`, its standard input) also judges a program the code starts by its
+    // line typed: the transfer on mainnet is refused there.
+    let typed = w.verdict(Tier::Relaxed, &transfer);
+    assert_eq!(typed, "deny", "{transfer}");
+    for (code, want, by_node) in [
         (
             format!("require(\"child_process\").execSync(\"{transfer}\")"),
             "ask",
+            "deny",
         ),
-        (format!("await $`{transfer}`"), "ask"),
-        ("console.log(1)".to_string(), ""),
+        (format!("await $`{transfer}`"), "ask", "ask"),
+        ("console.log(1)".to_string(), "", ""),
     ] {
-        let node = w.verdict(Tier::Relaxed, &format!("echo '{code}' | node"));
-        assert_eq!(node, want, "node: {code}");
+        for line in [format!("echo '{code}' | node"), format!("node -e '{code}'")] {
+            assert_eq!(w.verdict(Tier::Relaxed, &line), by_node, "{line}");
+        }
         for line in [
             format!("echo '{code}' | anchor shell"),
             format!("anchor shell <<< '{code}'"),
@@ -633,13 +639,6 @@ fn code_that_anchor_and_zx_run_is_read_as_node_reads_it() {
         ] {
             assert_eq!(w.verdict(Tier::Relaxed, &line), want, "{line}");
         }
-        // Typed alone, code whose program starts are all known gets their lines' verdict, typed.
-        let typed = format!("node -e '{code}'");
-        let want = match code.contains("execSync") {
-            true => w.verdict(Tier::Relaxed, &transfer),
-            false => want.to_string(),
-        };
-        assert_eq!(w.verdict(Tier::Relaxed, &typed), want, "{typed}");
     }
 }
 

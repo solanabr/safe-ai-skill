@@ -194,9 +194,15 @@ fn an_encoded_script_in_a_file_is_judged_where_it_runs() {
 #[test]
 fn encoded_code_for_an_interpreter_is_judged() {
     let w = world("code");
-    for (command, want) in [
-        ("import os; os.system('solana transfer TO 5 -um')", "ask"),
-        ("print(open('/etc/hosts').read())", ""),
+    // Decoded, a program the code starts gets the verdict of its line typed: the transfer on
+    // mainnet is refused. Written to a file first, the code asks.
+    for (command, want, written) in [
+        (
+            "import os; os.system('solana transfer TO 5 -um')",
+            "deny",
+            "ask",
+        ),
+        ("print(open('/etc/hosts').read())", "", ""),
     ] {
         let code = base64(&command.replace("TO", TO));
         let forms = [
@@ -205,10 +211,11 @@ fn encoded_code_for_an_interpreter_is_judged() {
             "cat <<'EOF' | base64 -d | python3\nB64\nEOF",
             "base64 -d <<'EOF' | python3 -\nB64\nEOF",
             "echo B64 | base64 -d | (cd /tmp && python3)",
-            "echo B64 | base64 -d > x.py; python3 x.py",
         ];
         let lines: Vec<String> = forms.iter().map(|f| f.replace("B64", &code)).collect();
         w.expect(Tier::Relaxed, want, &lines);
+        let file = "echo B64 | base64 -d > x.py; python3 x.py".replace("B64", &code);
+        w.expect(Tier::Relaxed, written, &[file]);
     }
 }
 

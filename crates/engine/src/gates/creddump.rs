@@ -4498,6 +4498,12 @@ fn gives_code(text: &str) -> bool {
         || (text.starts_with('-') && !text.starts_with("--") && text.ends_with(['e', 'E']))
 }
 
+/// Whether `name` is a Solana tool that signs with a keypair one of its options names, or the
+/// CLI's default one ([`tools`]): `metaboss`, `sugar`, `mplx` and the like.
+pub(crate) fn solana_tool(name: &str) -> bool {
+    Tool::is_named(name)
+}
+
 /// The pieces of Python (`true`) or Node code a line types ([`python_or_node_code`]), for the default
 /// wallet's guard on the programs they start ([`crate::gates::wallet`]); none when it has other code.
 pub(crate) fn typed_pieces(parsed: &shell::Parsed) -> Vec<(bool, &str)> {
