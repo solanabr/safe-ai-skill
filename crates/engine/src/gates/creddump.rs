@@ -15,7 +15,9 @@
 //!    `-v ~/.aws:/root/.aws`), brace expansion, and joining to every effective cwd (the hook's
 //!    and each `cd`/`pushd` target seen so far, without those the line has surely left:
 //!    [`sure_cds`]). It is judged lexically, as a shell pattern
-//!    ([`credpaths::is_credential_glob`]), and after symlink resolution where the file exists;
+//!    ([`credpaths::is_credential_glob`]), and after symlink resolution where the file exists; a
+//!    file it names, or a pattern's match, that holds a Solana keypair counts whatever it is
+//!    called ([`content_hit`]), and one left unread asks;
 //!    a wildcard word is also expanded against the filesystem. A bare relative word (`k`,
 //!    `credentials`) counts only when that file exists, so `aws s3 ls` run inside `~/.aws` is
 //!    quiet. A recursive reader or archiver rooted at or above a credential store (`grep -r`,
@@ -154,19 +156,29 @@ fn judge(command: &str, cwd: &Path, policy: &Policy, tier: Tier, typed: bool) ->
     if matches!(known, crate::io::Decision::Deny { .. }) {
         return None;
     }
+    // Files the line names are read for a Solana keypair, whatever they are called.
+    let _keypairs = crate::gates::wipe::NamedKeypairs::enter(cwd, None);
     let verdict = inspect(command, &parsed, cwd, policy, tier, typed).and_then(|verdict| {
         Ok(match verdict {
             Some(Verdict::Deny(_) | Verdict::Ask(_)) => verdict,
             _ => signs_on_mainnet(command, &parsed, cwd, policy, tier)?.or(verdict),
         })
     });
-    match verdict {
+    let verdict = match verdict {
         Ok(verdict) => verdict,
         Err(TooComplex) => Some(Verdict::Ask(
             "Command too complex to inspect for credential paths (too many words or paths in \
              it); review it manually."
                 .to_string(),
         )),
+    };
+    // Files it reads or sends were left unread: one may hold a keypair.
+    match verdict {
+        Some(Verdict::Deny(_) | Verdict::Ask(_)) => verdict,
+        _ if crate::gates::wipe::named_keypairs_unread() => {
+            Some(Verdict::Ask(crate::gates::wipe::UNREAD_SENT.to_string()))
+        }
+        _ => verdict,
     }
 }
 
@@ -5430,6 +5442,8 @@ enum Matched {
     StateKey,
     /// A folder at or above one of these that a copy empties of what its source doesn't have.
     Emptied,
+    /// A file that holds a Solana keypair by its content, whatever it is called ([`content_hit`]).
+    Keypair,
 }
 
 impl Matched {
@@ -5440,6 +5454,7 @@ impl Matched {
             Matched::Transcripts => "Claude Code transcripts",
             Matched::StateKey => "the safe-ai-skill state key",
             Matched::Emptied => "a folder with keys in it",
+            Matched::Keypair => "a Solana keypair",
         }
     }
 }
@@ -5466,6 +5481,7 @@ fn path_reason(what: &str, matched: Matched) -> String {
             "Claude Code's transcripts or the other files it keeps under `~/.claude/projects`",
         ),
         Matched::StateKey => ("safe-ai-skill state key", "safe-ai-skill's state key"),
+        Matched::Keypair => ("Solana keypair", "a file that holds a Solana keypair"),
         Matched::Emptied => {
             return format!(
                 "Delete blocked (`{what}`): this copy also deletes what is in the target and not in the source, \
@@ -6799,18 +6815,32 @@ fn candidate_hit(word: &str, cwds: &[PathBuf], exempt: Exempt) -> Option<Matched
                     return Some(matched);
                 }
             }
+            if exempt != Exempt::Solana && crate::gates::wipe::named_keypair_pattern(&path) {
+                return Some(Matched::Keypair);
+            }
         } else if bare {
             // A bare word is a file only when it exists in that directory.
             if crate::localfs::symlink_metadata(&path).is_ok() {
-                if let Some(matched) = judged(&path) {
+                if let Some(matched) = judged(&path).or_else(|| content_hit(&path, exempt)) {
                     return Some(matched);
                 }
             }
-        } else if let Some(matched) = judged(&path) {
+        } else if let Some(matched) = judged(&path).or_else(|| content_hit(&path, exempt)) {
             return Some(matched);
         }
     }
     None
+}
+
+/// A file a word names that holds a Solana keypair by its content, whatever it is called
+/// ([`crate::gates::wipe::named_keypair`]), as a `*-keypair.json` is a credential store by its
+/// name. A Solana signer may name its own keypair ([`Exempt::Solana`]). A pattern's matches are
+/// read the same way in [`candidate_hit`].
+fn content_hit(path: &Path, exempt: Exempt) -> Option<Matched> {
+    if exempt == Exempt::Solana || exempt.allows(path) {
+        return None;
+    }
+    crate::gates::wipe::named_keypair(path).then_some(Matched::Keypair)
 }
 
 // ---------------------------------------------------------------------------------------

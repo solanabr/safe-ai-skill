@@ -1240,10 +1240,7 @@ fn decide_with_meta(command: &str, network: Network, tier: Tier) -> (Decision, G
 
 fn unrecognized_commands() -> Vec<String> {
     vec![
-        "spl-token --program-2022 create-token --decimals 6 --enable-metadata".to_string(),
-        "spl-token create-token --enable-metadata --enable-close".into(),
         format!("spl-token initialize-metadata {MINT} Example EXM https://example.com/m.json"),
-        format!("spl-token mint {MINT} 10"),
         format!("spl-token freeze {ACCOUNT}"),
         format!("solana delegate-stake {ACCOUNT} {DEST}"),
         format!("solana program-v4 retract {DEST}"),
@@ -1254,6 +1251,38 @@ fn unrecognized_commands() -> Vec<String> {
         "anchor config set -k target/tmp.json".into(),
         "anchor keygen new -o target/tmp.json".into(),
     ]
+}
+
+/// Token setup: `spl-token create-token`, `create-account` and `mint`, with extension flags too.
+fn token_setup_commands() -> Vec<String> {
+    vec![
+        "spl-token --program-2022 create-token --decimals 6 --enable-metadata".to_string(),
+        "spl-token create-token --enable-metadata --enable-close".into(),
+        format!("spl-token create-account {MINT}"),
+        format!("spl-token mint {MINT} 10"),
+    ]
+}
+
+/// Token setup on a test cluster has no opinion from Off to Medium, and High asks before it as
+/// before every on-chain write; on mainnet or an unknown cluster it asks at every tier.
+#[test]
+fn token_setup_follows_the_cluster_up_to_medium() {
+    for cmd in token_setup_commands() {
+        for tier in TIERS {
+            for network in TEST_CLUSTERS {
+                let d = decide_at(&cmd, network, tier);
+                if tier <= Tier::Medium {
+                    assert_eq!(d, Decision::Defer, "{cmd} on {network:?} at {tier:?}");
+                } else {
+                    assert!(is_ask(&d), "{cmd} on {network:?} at {tier:?}: {d:?}");
+                }
+            }
+            for network in [Network::Mainnet, Network::Unknown] {
+                let d = decide_at(&cmd, network, tier);
+                assert!(is_ask(&d), "{cmd} on {network:?} at {tier:?}: {d:?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -1290,10 +1319,16 @@ fn token_extension_setup_lines_are_judged_on_their_own_cluster() {
         let mainnet = cmd
             .replace("-u devnet", "-u mainnet-beta")
             .replace("-u localhost", "-u mainnet-beta");
+        // Token setup has no opinion through Medium; a command the gate does not know, only
+        // through Relaxed.
+        let quiet_to = match cmd.contains("initialize-metadata") {
+            true => Tier::Relaxed,
+            false => Tier::Medium,
+        };
         for tier in TIERS {
             for default in [Network::Unknown, Network::Mainnet] {
                 let d = decide_at(&cmd, default, tier);
-                if tier <= Tier::Relaxed {
+                if tier <= quiet_to {
                     assert_eq!(d, Decision::Defer, "{cmd} at {tier:?}, default {default:?}");
                 } else {
                     assert!(is_ask(&d), "{cmd} at {tier:?}: {d:?}");
@@ -1567,7 +1602,7 @@ fn e2e_a_token_extension_create_token_line_has_no_opinion_on_devnet_at_relaxed()
     for (tier, headless, on_devnet, on_mainnet) in [
         (Tier::Relaxed, false, "", "ask"),
         (Tier::Relaxed, true, "", "deny"),
-        (Tier::Medium, false, "ask", "ask"),
+        (Tier::Medium, false, "", "ask"),
         (Tier::High, false, "ask", "ask"),
     ] {
         assert_eq!(

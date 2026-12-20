@@ -722,9 +722,9 @@ jobs:
           cargo test --manifest-path "$MANIFEST" --release --locked --target x86_64-unknown-linux-musl --test rules_perf
           perf --lib --bin safe-ai-skill \
             --test cluster_default --test ex_g4-report --test ex_g5-keyfiles \
-            --test gate_bash_parsing --test history_scan --test home_folder --test redact_code \
-            --test rules_corpus --test rules_evasion --test shell_nesting --test tamper \
-            --test tiers_deps --test tiers_onchain --test verify_perf -- \
+            --test gate_bash_parsing --test history_scan --test home_folder --test ran_files \
+            --test redact_code --test rules_corpus --test rules_evasion --test shell_nesting \
+            --test tamper --test tiers_deps --test tiers_onchain --test verify_perf -- \
             tests::within_times_out_on_a_slow_path \
             sandbox::failure::tests::many_files_git_names_are_read_in_linear_time \
             verify::gittracked::tests::long_non_ascii_names_cost_bounded_work_and_no_allocation_per_entry \
@@ -734,6 +734,7 @@ jobs:
             e2e_nested_process_substitutions_keep_a_deny \
             a_shared_subtree_dag_costs_linear_work \
             a_copy_of_many_patterns_is_answered_at_once \
+            a_wallet_used_in_4200_places_is_asked_about_in_time \
             a_long_line_of_arithmetic_expansions_is_scanned_in_linear_time \
             a_long_line_of_pairs_is_scanned_in_linear_time \
             a_line_of_unquoted_pairs_is_scanned_in_linear_time \

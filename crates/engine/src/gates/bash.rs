@@ -731,9 +731,9 @@ fn family_decision(
     // At Off and Relaxed, on a positively identified localnet, devnet or testnet, these have no
     // opinion, the cluster rule of on-chain writes: an authority change, an account cleanup,
     // another default signer, and a subcommand the gate does not recognise. Token setup has none
-    // there at every tier.
+    // there at Medium too; High asks before every on-chain write, as for a devnet transfer.
     let setup = is_token_setup(&decision);
-    let free = (tier <= Tier::Relaxed || setup)
+    let free = (tier <= Tier::Relaxed || (setup && tier <= Tier::Medium))
         && if is_unrecognized(&decision) || setup {
             let lenient = (cluster.network == Network::Unknown)
                 .then(|| lenient_cluster(cmd, &argv, &program, ctx, parsed, config));
@@ -2702,8 +2702,8 @@ const SETUP: &str = "spends rent and fees — approve to proceed";
 
 /// `spl-token` token setup ([`SETUP_VERBS`]: `create-token`, `create-account`, `mint`): it spends
 /// rent and fees and moves no SOL to anyone. An ask, which a headless run's `CONFIRM_MAINNET` covers
-/// ([`headless_class`]); on a test cluster [`family_decision`] gives it no opinion at every tier, as
-/// it gives an unrecognised command at Off and Relaxed, the cluster read as for one.
+/// ([`headless_class`]); on a test cluster [`family_decision`] gives it no opinion from Off to Medium,
+/// the cluster read as for an unrecognised command, and High keeps the ask.
 fn token_setup_decision(sub: &str, ctx: &Context) -> (Decision, GateMeta) {
     let mut meta = GateMeta::new(Scope::Other, false);
     meta.program = Some("spl-token".to_string());
@@ -3817,7 +3817,7 @@ mod tests {
     }
 
     #[test]
-    fn spl_token_setup_says_nothing_on_a_test_cluster_and_asks_on_mainnet() {
+    fn spl_token_setup_says_nothing_on_a_test_cluster_below_high_and_asks_on_mainnet() {
         let mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
         let setup = [
             "spl-token create-token".to_string(),
@@ -3836,7 +3836,13 @@ mod tests {
                 for (flag, network) in clusters {
                     let line = format!("{cmd} {flag}");
                     let (d, _) = decide(&line, &ctx_with(network, "spl_setup"), &p);
-                    assert_eq!(d, Decision::Defer, "{tier:?} {line}");
+                    match tier {
+                        Tier::High => assert!(
+                            d.reason().contains("spends rent and fees"),
+                            "{tier:?} {line}: {d:?}"
+                        ),
+                        _ => assert_eq!(d, Decision::Defer, "{tier:?} {line}"),
+                    }
                 }
                 let line = format!("{cmd} --url mainnet-beta");
                 let (d, meta) = decide(&line, &ctx_with(Network::Mainnet, "spl_setup_m"), &p);

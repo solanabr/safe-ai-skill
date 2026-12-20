@@ -38,7 +38,9 @@
 //! keypair, whatever it is called, is denied too, as one of a `*-keypair.json` is ([`keypair`]): only
 //! the files named, or a pattern matches, are read, each at most [`MAX_KEYPAIR_BYTES`], never a
 //! folder's entries or what a link points to; past [`MAX_KEYPAIR_READS`] of them, what is left
-//! unread makes the delete asked about.
+//! unread makes the delete asked about. The secret and credential-dump gates read the files a line
+//! names, and a pattern's matches, for a keypair the same way, within the same bounds, and ask
+//! about a read or a send that leaves one unread ([`named_keypair`]).
 //!
 //! Not seen: targets read from standard input (`xargs rm -rf`), a path built at run time, a
 //! script file, an interpreter's recursive delete (`shutil.rmtree`), and `git clean`, which is
@@ -1026,12 +1028,210 @@ fn keypair(args: &[Word], scope: &Scope, places: &Places, reads: &mut Reads) -> 
     None
 }
 
+/// The files a line names, read for a Solana keypair by their content as [`keypair`] reads a delete's
+/// targets, within the same budgets: the secret and credential-dump gates' check of a file that
+/// holds one whatever it is called ([`named_keypair`]). One in a temporary folder outside the
+/// project is not read, and each file is read once.
+struct KeypairFiles {
+    /// The directory of the hook, whose project a temporary folder may be in ([`Places`], made
+    /// when a file is first read).
+    cwd: PathBuf,
+    places: Option<Places>,
+    /// The directory the line's relative names are in, where it is known ([`named_keypair_word`]).
+    line: Option<PathBuf>,
+    reads: Reads,
+    read: std::collections::HashMap<PathBuf, Option<bool>>,
+}
+
+impl KeypairFiles {
+    fn new(cwd: &Path, line: Option<&Path>) -> KeypairFiles {
+        KeypairFiles {
+            cwd: cwd.to_path_buf(),
+            places: None,
+            line: line.map(Path::to_path_buf),
+            reads: Reads::default(),
+            read: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Whether the file at `path`, or where a link there leads, holds a Solana keypair; `None` once
+    /// the budgets are spent. A stat tells most files apart without opening them.
+    fn holds(&mut self, path: &Path) -> Option<bool> {
+        match crate::localfs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => crate::localfs::canonicalize(path)
+                .ok()
+                .filter(|real| may_hold_keypair(real))
+                .map_or(Some(false), |real| self.read_once(&real)),
+            Ok(meta) if meta.is_file() && KEYPAIR_SIZES.contains(&meta.len()) => {
+                self.read_once(path)
+            }
+            _ => Some(false),
+        }
+    }
+
+    fn read_once(&mut self, path: &Path) -> Option<bool> {
+        if let Some(known) = self.read.get(path) {
+            return *known;
+        }
+        let found = self.read_text(path);
+        self.read.insert(path.to_path_buf(), found);
+        found
+    }
+
+    /// The session's places, made when first needed.
+    fn places(&mut self) -> &Places {
+        let cwd = &self.cwd;
+        self.places.get_or_insert_with(|| {
+            Places::new(&Session {
+                cwd: cwd.clone(),
+                root: crate::gates::envread::session_root(cwd),
+                homes: targets::session_homes(),
+                now: SystemTime::now(),
+                part: false,
+            })
+        })
+    }
+
+    /// Whether `path` lies in a temporary folder outside the project, which is neither listed nor
+    /// read: the session can make what is there again.
+    fn is_spare(&mut self, path: &Path) -> bool {
+        let places = self.places();
+        places.is_temp(path) && !places.in_project(path)
+    }
+
+    /// Whether a file the pattern `named` (relative to `dir`) matches holds a Solana keypair: its
+    /// matches listed as a delete's are ([`targets::matches_within`], [`glob_entries`]), each read.
+    /// A listing cut short leaves the rest unread.
+    fn holds_any(&mut self, named: &str, dir: Option<&Path>) -> bool {
+        if targets::absolute(named, dir).is_some_and(|path| self.is_spare(&path)) {
+            return false;
+        }
+        let (found, complete) = targets::matches_within(named, dir, glob_entries());
+        self.reads.unread |= !complete;
+        found.iter().any(|path| self.holds(path) == Some(true))
+    }
+
+    fn read_text(&mut self, path: &Path) -> Option<bool> {
+        if self.is_spare(path) {
+            return Some(false);
+        }
+        let reads = &mut self.reads;
+        if reads.unread || reads.done >= MAX_KEYPAIR_READS || reads.parsed >= MAX_KEYPAIR_PARSES {
+            reads.unread = true;
+            return None;
+        }
+        reads.done += 1;
+        let Some(text) = keypair_sized_text(path) else {
+            return Some(false);
+        };
+        if !parsed_as_keypair(&text) {
+            return Some(false);
+        }
+        reads.parsed += 1;
+        Some(holds_keypair(&text))
+    }
+}
+
+thread_local! {
+    /// The files read for keypairs on the line being judged ([`NamedKeypairs`]).
+    static NAMED: std::cell::RefCell<Option<KeypairFiles>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, [`named_keypair`] reads the files a line in `cwd` names for a Solana keypair by
+/// their content, and [`named_keypair_word`] the relative names of a line in `line`, unless it
+/// changes directory (`None`). Entered while another lives, it keeps that one and what it has read.
+pub(crate) struct NamedKeypairs(bool);
+
+impl NamedKeypairs {
+    pub(crate) fn enter(cwd: &Path, line: Option<&Path>) -> NamedKeypairs {
+        NAMED.with(|named| {
+            let mut named = named.borrow_mut();
+            match named.is_some() {
+                true => NamedKeypairs(false),
+                false => {
+                    *named = Some(KeypairFiles::new(cwd, line));
+                    NamedKeypairs(true)
+                }
+            }
+        })
+    }
+}
+
+impl Drop for NamedKeypairs {
+    fn drop(&mut self) {
+        if self.0 {
+            NAMED.with(|named| *named.borrow_mut() = None);
+        }
+    }
+}
+
+/// Whether the file a line names at `path` (absolute) holds a Solana keypair, whatever it is
+/// called: a regular file of [`MIN_KEYPAIR_BYTES`] to [`MAX_KEYPAIR_BYTES`] whose text is one
+/// ([`holds_keypair`]), at `path` or where a link there leads, since a reader opens that. Past
+/// [`MAX_KEYPAIR_READS`] or [`MAX_KEYPAIR_PARSES`] on the line a file is left unread
+/// ([`named_keypairs_unread`]). `false` while no [`NamedKeypairs`] lives.
+pub(crate) fn named_keypair(path: &Path) -> bool {
+    NAMED.with(|named| {
+        named
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|files| files.holds(path) == Some(true))
+    })
+}
+
+/// Whether a file the pattern `path` (absolute) matches holds a Solana keypair ([`named_keypair`]):
+/// its matches are listed as a delete's are, up to [`KEYPAIR_GLOB_ENTRIES`] entries, and a listing
+/// cut short leaves the rest unread. One in a temporary folder outside the project is not listed.
+pub(crate) fn named_keypair_pattern(path: &Path) -> bool {
+    NAMED.with(|named| {
+        named
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|files| files.holds_any(&path.to_string_lossy(), None))
+    })
+}
+
+/// [`named_keypair`], or [`named_keypair_pattern`] for a pattern, of what `word` names: an absolute
+/// path, or one relative to the line's directory; where that is unknown a relative name is not
+/// read.
+pub(crate) fn named_keypair_word(word: &str) -> bool {
+    let path = Path::new(word);
+    let line = NAMED.with(|named| named.borrow().as_ref().and_then(|f| f.line.clone()));
+    let full = match path.is_absolute() {
+        true => path.to_path_buf(),
+        false => match line {
+            Some(dir) => dir.join(path),
+            None => return false,
+        },
+    };
+    match targets::is_pattern(word) {
+        true => named_keypair_pattern(&full),
+        false => named_keypair(&full),
+    }
+}
+
+/// Whether a file the line names, or a pattern's match, was left unread: past [`MAX_KEYPAIR_READS`]
+/// or [`MAX_KEYPAIR_PARSES`], or past [`KEYPAIR_GLOB_ENTRIES`] in a listing. A read or a send of
+/// them is asked about ([`UNREAD_SENT`]), as a delete is.
+pub(crate) fn named_keypairs_unread() -> bool {
+    NAMED.with(|named| named.borrow().as_ref().is_some_and(|f| f.reads.unread))
+}
+
+/// What a read or a send says when files it names were left unread ([`named_keypairs_unread`]).
+pub(crate) const UNREAD_SENT: &str =
+    "safe-ai-skill: this reads or sends more files than the guard \
+                                      opens to tell whether one holds a Solana keypair, so it \
+                                      cannot say none does; name fewer files at a time, or approve \
+                                      it only if none of them is a key.";
+
+/// The sizes of a file that may hold a Solana keypair ([`MIN_KEYPAIR_BYTES`], [`MAX_KEYPAIR_BYTES`]).
+const KEYPAIR_SIZES: std::ops::RangeInclusive<u64> = MIN_KEYPAIR_BYTES..=MAX_KEYPAIR_BYTES;
+
 /// Whether `path` is a regular file, no link, of [`MIN_KEYPAIR_BYTES`] to [`MAX_KEYPAIR_BYTES`]: one
 /// that may hold a Solana keypair, told from a stat without opening it.
 fn may_hold_keypair(path: &Path) -> bool {
-    let size = MIN_KEYPAIR_BYTES..=MAX_KEYPAIR_BYTES;
     crate::localfs::symlink_metadata(path)
-        .is_ok_and(|meta| meta.is_file() && size.contains(&meta.len()))
+        .is_ok_and(|meta| meta.is_file() && KEYPAIR_SIZES.contains(&meta.len()))
 }
 
 /// The text of the file at `path`, at most [`MAX_KEYPAIR_BYTES`] of it; `None` when it cannot be read

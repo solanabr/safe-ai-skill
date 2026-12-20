@@ -2,9 +2,12 @@
 //!
 //! This gate runs on EVERY Bash invocation (no `if` filter in the hook wiring), so it
 //! must be microsecond-fast: pure string tokenization and glob matching, never any
-//! filesystem, process, or network I/O. (One exception: below Medium a line with a remote POST
+//! filesystem, process, or network I/O. (Two exceptions: below Medium a line with a remote POST
 //! also reads the project's env files, expands the wildcards it may send and lists the
-//! directories it packs into an archive, [`carried_secret`].) It looks for two danger shapes:
+//! directories it packs into an archive, [`carried_secret`]; and a file a reader or an upload
+//! names, or a pattern's match, that its name does not mark is read for a Solana keypair, as the
+//! delete guard reads one, and one left unread asks ([`keypair_by_content`]).) It looks for two
+//! danger shapes:
 //!
 //! 1. A reader/copier command (`cat`, `base64`, `cp`, `scp`, ...) whose arguments target
 //!    a secret path matched by [`SecretsPolicy::deny_read_globs`] (and not exempted by
@@ -171,7 +174,18 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy) -> Decision {
         // which tracks the `cd` targets, decides env reads then (`secret_arg_decision` with no
         // cwd).
         let scan_cwd = (!parsed.cwd_changed).then_some(cwd);
-        scan_parsed(command, parsed, policy, scan_cwd, &http, &mut budget, 0)
+        let _keypairs = crate::gates::wipe::NamedKeypairs::enter(cwd, scan_cwd);
+        let scanned = scan_parsed(command, parsed, policy, scan_cwd, &http, &mut budget, 0);
+        // Files it reads or sends were left unread: one may hold a keypair.
+        match crate::gates::wipe::named_keypairs_unread() {
+            true => stricter(
+                scanned,
+                Decision::Ask {
+                    reason: crate::gates::wipe::UNREAD_SENT.to_string(),
+                },
+            ),
+            false => scanned,
+        }
     };
     match (tripwire, nested) {
         // Too complex for the tripwire: a secret read found anyway still denies.
@@ -1871,7 +1885,13 @@ fn secret_arg_decision(
     policy: &Policy,
     cwd: Option<&Path>,
 ) -> Option<Decision> {
-    match classify_arg(arg, policy)? {
+    let Some(class) = classify_arg(arg, policy) else {
+        let what = keypair_by_content(arg)?;
+        return Some(Decision::Deny {
+            reason: format!("Reading secret file `{arg}` via `{program}` is blocked ({what})"),
+        });
+    };
+    match class {
         ArgClass::Env => {
             // No cwd: the command changes directory, and `creddump` decides env reads.
             let dir = cwd?;
@@ -1897,6 +1917,14 @@ fn secret_arg_decision(
             reason: format!("Reading secret file `{arg}` via `{program}` is blocked ({what})"),
         }),
     }
+}
+
+/// Why the file `arg` names, or a file its pattern matches, is a secret by its content where its
+/// name says nothing: it holds a Solana keypair, as a `*-keypair.json` does
+/// ([`crate::gates::wipe::named_keypair_word`]). Files left unread make the line ask ([`decide`]).
+fn keypair_by_content(arg: &str) -> Option<&'static str> {
+    crate::gates::wipe::named_keypair_word(&expand_tilde(&normalize_path(arg)))
+        .then_some("Solana keypair, by its content")
 }
 
 /// A Bash argument naming a secret.
@@ -2647,15 +2675,17 @@ fn curl_sends(tokens: &[String], sent: &dyn Fn(&str) -> Option<String>) -> Resul
 }
 
 /// The secret a file operand names: the operand itself, or the path a leading variable holds
-/// in the hook's own environment (`-T "$SOLANA_KEYPAIR_PATH"`), shown as `$NAME` (`path`).
+/// in the hook's own environment (`-T "$SOLANA_KEYPAIR_PATH"`), shown as `$NAME` (`path`). A
+/// secret by its name, or a Solana keypair by its content ([`keypair_by_content`]).
 fn sent_secret(file: &str, policy: &Policy) -> Option<String> {
-    if matches_secret(file, policy) {
+    let secret = |file: &str| matches_secret(file, policy) || keypair_by_content(file).is_some();
+    if secret(file) {
         return Some(file.to_string());
     }
     let (name, rest) = leading_variable(file)?;
     let value = std::env::var(name).ok().filter(|v| !v.is_empty())?;
     let resolved = format!("{value}{rest}");
-    matches_secret(&resolved, policy).then(|| format!("{file}` (`{resolved}"))
+    secret(&resolved).then(|| format!("{file}` (`{resolved}"))
 }
 
 /// The variable a word starts with (`$NAME…` or `${NAME}…`) and the text after it.
