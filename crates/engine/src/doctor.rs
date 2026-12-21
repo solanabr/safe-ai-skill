@@ -228,9 +228,12 @@ pub fn report(home: Option<&Path>, cwd: &Path) -> String {
         out.push_str(&serde_json::to_string_pretty(&snippet).unwrap_or_default());
         out.push('\n');
     }
-    out.push_str(
-        "\nenv files: project `.env`/`.env.*` follow the tier (raw reads open at off, relaxed and medium and denied at high; writes denied at medium); `safe-ai-skill tier --env-read deny` denies the raw reads at every tier. Other env files (`.envrc`, `*.env`, `.dev.vars`, env files outside the project) stay read-denied. `safe-ai-skill env keys|set|unset` work at every tier.\n",
-    );
+    out.push_str(&format!(
+        "\n{}\nUse `safe-ai-skill tier --env-read deny` to deny raw reads at every active tier. \
+         Production env files and other env files (`.envrc`, `*.env`, `.dev.vars` and files outside \
+         the project) have stricter read rules. `safe-ai-skill env keys|set|unset` work at every tier.\n",
+        crate::policy::ENV_READ_RULES
+    ));
     if by_hand && !MEDIUM_DENY_READ.is_empty() {
         out.push_str(&format!(
             "\nadd for a Medium or High sandbox (host tokens: denying them also stops subprocess `gh`, `npm install` from a private registry, `git push` over a credential file, `docker pull`, and cargo/pypi/gem publish from reading their own login): {}\n",

@@ -36,52 +36,103 @@ use crate::policy::tier::Tier;
 use crate::policy::Policy;
 use crate::tierstate;
 
-/// Apply the relaxation layer to a gate's natural decision; see [`apply_verdict`].
-pub fn apply(natural: Decision, meta: &GateMeta, policy: &Policy, dir: &DataDir) -> Decision {
-    match natural {
-        Decision::Ask { reason } => apply_verdict(Verdict::Ask(reason), meta, policy, dir).into(),
-        Decision::Allow if policy.tier() == Tier::High => Decision::Defer,
-        other => other,
+/// A possible relaxation, held while the caller checks its other limits.
+/// Dropping it leaves the budget untouched.
+#[derive(Debug)]
+pub struct GrantMatch<'a> {
+    dir: &'a DataDir,
+    meta: &'a GateMeta,
+    id: String,
+    ask: String,
+}
+
+/// A successful debit, suitable for the same call's audit line.
+#[derive(Debug)]
+pub struct GrantDraw {
+    id: GrantId,
+    amount_sol: f64,
+}
+
+impl GrantDraw {
+    /// Keep this prefix stable so SessionEnd can recover a revoked grant's draws.
+    pub fn audit_reason(&self) -> String {
+        format!("grant {} drew {} SOL", self.id.as_str(), self.amount_sol)
     }
 }
 
-/// [`apply`] over a [`Verdict`]: a relaxed `Ask` becomes
-/// `Allow(`[`AllowReason::Grant`]`)` naming the grant that permitted it. This is the only
-/// place that mints a [`GrantId`].
-///
-/// Contract:
-/// - `policy` carries the effective tier ([`Policy::runtime`]). At High every `Allow`
-///   becomes no opinion and no grant is consulted.
-/// - Only an `Ask` is a relaxation candidate; `Deny`/`NoOpinion` pass through.
-/// - A hard guard is never relaxed.
-/// - Otherwise the first live grant ([`grants::live`]: authenticated, trusted dir) that
-///   matches within budget / `max_tx_sol` is debited for `meta.amount_sol` and named.
-pub fn apply_verdict(natural: Verdict, meta: &GateMeta, policy: &Policy, dir: &DataDir) -> Verdict {
-    if policy.tier() == Tier::High {
-        return match natural {
-            Verdict::Allow(_) => Verdict::NoOpinion,
-            other => other,
-        };
+impl GrantMatch<'_> {
+    /// Charge once. A revoked, exhausted or unpersistable grant restores the
+    /// original ask, which must go through headless handling again.
+    pub fn debit(self) -> Result<GrantDraw, Decision> {
+        grants::debit_match(self.dir, &self.id, self.meta)
+            .map_err(|_| Decision::Ask { reason: self.ask })?;
+        Ok(GrantDraw {
+            id: GrantId::new(self.id),
+            amount_sol: self.meta.amount_sol.unwrap_or_default(),
+        })
     }
+}
 
-    if !matches!(natural, Verdict::Ask(_)) || meta.hard_guard {
-        return natural;
+fn matched<'a>(
+    reason: &str,
+    meta: &'a GateMeta,
+    policy: &Policy,
+    dir: &'a DataDir,
+) -> Option<GrantMatch<'a>> {
+    if policy.tier() == Tier::High || meta.hard_guard {
+        return None;
     }
-
     let live = grants::live(dir);
-    let grant_id = match grants::find_match(&live, meta) {
-        Some(g) => g.id.clone(),
-        None => return natural,
-    };
+    let grant = grants::find_match(&live, meta)?;
+    Some(GrantMatch {
+        dir,
+        meta,
+        id: grant.id.clone(),
+        ask: reason.to_owned(),
+    })
+}
 
-    // `find_match` verified the budget covers this amount. A debit that cannot be persisted
-    // means the grant cannot be charged: keep the ask rather than over-grant.
-    let amount = meta.amount_sol.unwrap_or(0.0);
-    if grants::debit(dir, &grant_id, amount).is_err() {
-        return natural;
+/// Plan a relaxation without charging it. A provisional allow accompanied by
+/// a match becomes final only after [`GrantMatch::debit`] succeeds.
+pub fn plan<'a>(
+    natural: Decision,
+    meta: &'a GateMeta,
+    policy: &Policy,
+    dir: &'a DataDir,
+) -> (Decision, Option<GrantMatch<'a>>) {
+    if policy.tier() == Tier::High && natural == Decision::Allow {
+        return (Decision::Defer, None);
     }
+    if let Decision::Ask { reason } = &natural {
+        if let Some(grant) = matched(reason, meta, policy, dir) {
+            return (Decision::Allow, Some(grant));
+        }
+    }
+    (natural, None)
+}
 
-    Verdict::Allow(AllowReason::Grant(GrantId::new(grant_id)))
+/// Match and immediately charge a call without any later checks.
+pub fn apply(natural: Decision, meta: &GateMeta, policy: &Policy, dir: &DataDir) -> Decision {
+    let (decision, grant) = plan(natural, meta, policy, dir);
+    match grant {
+        Some(grant) => grant.debit().map_or_else(|ask| ask, |_| decision),
+        None => decision,
+    }
+}
+
+/// Match and debit a grant for a verdict. High never relaxes a call and
+/// turns every allow into no opinion. No hard guard can be relaxed.
+pub fn apply_verdict(natural: Verdict, meta: &GateMeta, policy: &Policy, dir: &DataDir) -> Verdict {
+    match &natural {
+        Verdict::Allow(_) if policy.tier() == Tier::High => Verdict::NoOpinion,
+        Verdict::Ask(reason) => {
+            match matched(reason, meta, policy, dir).and_then(|grant| grant.debit().ok()) {
+                Some(draw) => Verdict::Allow(AllowReason::Grant(draw.id)),
+                None => natural,
+            }
+        }
+        _ => natural,
+    }
 }
 
 /// What the `UserPromptSubmit` hook prints for a confirmation prompt.
@@ -307,12 +358,16 @@ fn activate_grant(dir: &DataDir, payload: &Value, now: u64) -> Result<String, St
         .map_err(|_| "the pending grant is invalid".to_string())?;
     let grant = request.activate(now, grants::new_id(dir, now))?;
     let described = grant.describe(now);
-    let replaced = grants::add(dir, grant, now).map_err(|e| format!("could not store it: {e}"))?;
-    Ok(if replaced {
-        format!("{described} (grants.json had failed authentication and was replaced)")
-    } else {
-        described
-    })
+    let (replaced, status) =
+        grants::add_with_status(dir, grant, now).map_err(|e| format!("could not store it: {e}"))?;
+    let mut message = described;
+    if replaced {
+        message.push_str(" (grants.json had failed authentication and was replaced)");
+    }
+    if let Some(warning) = status.warning() {
+        message.push_str(&format!(". {warning}"));
+    }
+    Ok(message)
 }
 
 /// A legacy pending `mode` request: applied as the matching global tier.
@@ -337,8 +392,13 @@ fn activate_tier(dir: &DataDir, payload: &Value, now: u64) -> Result<String, Str
 }
 
 fn store_tier(dir: &DataDir, change: &tierstate::Change, now: u64) -> Result<String, String> {
-    tierstate::apply(dir, change, now).map_err(|e| format!("could not store it: {e}"))?;
-    Ok(tierstate::summary(change))
+    let status = tierstate::apply_with_status(dir, change, now)
+        .map_err(|e| format!("could not store it: {e}"))?;
+    let mut message = tierstate::summary(change);
+    if let Some(warning) = status.warning() {
+        message.push_str(&format!(". {warning}"));
+    }
+    Ok(message)
 }
 
 fn kind_label(kind: PendingKind) -> &'static str {

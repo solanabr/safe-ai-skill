@@ -275,6 +275,15 @@ fn clears_a_raise(dir: &DataDir, change: &Change) -> bool {
 /// Write `change` into `tier.json`. The caller decided it may apply ([`plan`], or a confirmed
 /// pending entry). A file that fails authentication is replaced.
 pub fn apply(dir: &DataDir, change: &Change, now: u64) -> Result<(), EngineError> {
+    apply_with_status(dir, change, now)?.strict()
+}
+
+/// As [`apply`], preserving a saved change's integrity warning for the caller.
+pub fn apply_with_status(
+    dir: &DataDir,
+    change: &Change,
+    now: u64,
+) -> Result<statefile::StoreStatus, EngineError> {
     statefile::create_dir_private(&dir.path)?;
     let _lock = FileLock::acquire(&dir.path, LOCK_FILE)?;
     let (_, after) = before_after(dir, change);
@@ -304,7 +313,7 @@ pub fn apply(dir: &DataDir, change: &Change, now: u64) -> Result<(), EngineError
         (None, Some(e)) => file.global = Some(e),
         (_, None) => {}
     }
-    statefile::store(dir, TIER_FILE, &file)
+    statefile::store_with_status(dir, TIER_FILE, &file)
 }
 
 /// Whether the stored `tier.json` names the retired 1.1.0 `env_read: ask` anywhere.

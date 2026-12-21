@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use crate::audit::{self, AuditEntry};
 use crate::context::Network;
 use crate::datadir::DataDir;
+use crate::error::{EngineError, Error};
 use crate::gate::{AllowReason, Verdict};
 use crate::io::Decision;
 use crate::policy::Policy;
@@ -106,6 +107,10 @@ impl SpendLedger {
                     day: today,
                     total_sol: EXHAUSTED_SOL,
                 };
+                // Migration owns the original bytes until the conversion succeeds.
+                if migration_pending(&dir) {
+                    return exhausted;
+                }
                 let what = if state == LedgerState::Deleted {
                     "missing"
                 } else {
@@ -154,8 +159,14 @@ impl SpendLedger {
 
     /// Persist the ledger to `${plugin_data}/spend.json` as an authenticated envelope.
     fn save(&self, plugin_data: &Path) -> std::io::Result<()> {
-        statefile::store(&state_dir(plugin_data), SPEND_FILE, self)
-            .map_err(|e| std::io::Error::other(e.to_string()))
+        let dir = state_dir(plugin_data);
+        if self.is_exhausted()
+            && !matches!(read_ledger(&dir).0, LedgerState::Valid)
+            && migration_pending(&dir)
+        {
+            return Err(std::io::Error::other("legacy spend migration is pending"));
+        }
+        statefile::store(&dir, SPEND_FILE, self).map_err(|e| std::io::Error::other(e.to_string()))
     }
 }
 
@@ -316,11 +327,17 @@ pub fn debit_escaped(plugin_data: &Path, sol: f64, policy: &Policy) -> Result<()
 /// decision nor double-counts. A persist failure is swallowed (best-effort) so a disk error
 /// can never escalate an allowed action into a block.
 pub fn commit(plugin_data: &Path, sol_amount: f64) {
-    // Best effort too: without the lock, a concurrent debit could be lost.
-    let _lock = statefile::FileLock::acquire(plugin_data, SPEND_LOCK).ok();
+    let _ = try_commit(plugin_data, sol_amount);
+}
+
+/// Commit a final allow exactly once. A failed lock or write is reportable
+/// without reversing that decision or attempting an unlocked update.
+pub fn try_commit(plugin_data: &Path, sol_amount: f64) -> Result<(), EngineError> {
+    statefile::create_dir_private(plugin_data)?;
+    let _lock = statefile::FileLock::acquire(plugin_data, SPEND_LOCK)?;
     let mut ledger = SpendLedger::load(plugin_data);
     ledger.add(sol_amount);
-    let _ = ledger.save(plugin_data);
+    ledger.save(plugin_data).map_err(Error::from)
 }
 
 /// Coerce an amount to a finite, non-negative `f64` (non-finite / negative → `0.0`).
@@ -371,7 +388,41 @@ fn read_ledger(dir: &DataDir) -> (LedgerState, Option<SpendLedger>) {
     }
 }
 
-/// Called by [`statefile::store`] when storing `name` just created the state key: start the
+/// An authenticated intent reserves the 1.0 ledger until conversion. The
+/// first key can also become visible just before the intent. Never wait for
+/// migration.lock while holding spend.lock (migration takes them in reverse).
+fn migration_pending(dir: &DataDir) -> bool {
+    let pending = || match statefile::load::<serde_json::Value>(dir, crate::migrate::MIGRATED_FILE)
+    {
+        Loaded::Valid(intent) => Some(intent["retry"]["spend"].is_string()),
+        _ => None,
+    };
+    if let Some(reserved) = pending() {
+        return reserved;
+    }
+    if dir.is_unresolved() {
+        return true;
+    }
+    let Ok(_guard) = statefile::FileLock::acquire_within(
+        &dir.path,
+        statefile::MIGRATION_LOCK,
+        std::time::Duration::ZERO,
+    ) else {
+        return true;
+    };
+    // A concurrent reservation may have finished since the first read.
+    pending().unwrap_or(false)
+}
+
+/// Initial ledger shared by ordinary startup and the already-locked key bootstrap.
+pub(crate) fn initial_ledger() -> SpendLedger {
+    SpendLedger {
+        day: current_epoch_day(),
+        total_sol: 0.0,
+    }
+}
+
+/// Compatibility entry point for callers that created the state key. Start the
 /// ledger now at zero (no key means no authenticated ledger ever existed), so a ledger missing
 /// later always means deleted.
 pub fn on_key_created(dir: &DataDir, name: &str) {
@@ -383,26 +434,46 @@ pub fn on_key_created(dir: &DataDir, name: &str) {
     {
         return;
     }
-    let ledger = SpendLedger {
-        day: current_epoch_day(),
-        total_sol: 0.0,
-    };
-    let _ = statefile::store_new(dir, SPEND_FILE, &ledger);
+    let _ = statefile::store_new(dir, SPEND_FILE, &initial_ledger());
 }
 
-/// Store an exhausted ledger dated today (used for a 1.0 ledger at migration).
+/// Store an exhausted ledger dated today. Only the migration conversion can
+/// replace a pending legacy ledger. Its caller holds the spend lock.
 pub fn store_exhausted(plugin_data: &Path) -> std::io::Result<()> {
-    SpendLedger {
+    let ledger = SpendLedger {
         day: current_epoch_day(),
         total_sol: EXHAUSTED_SOL,
-    }
-    .save(plugin_data)
+    };
+    statefile::store(&state_dir(plugin_data), SPEND_FILE, &ledger)
+        .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::policy::Policy;
+
+    #[test]
+    fn a_key_visible_before_migration_intent_cannot_trigger_spend_repair() {
+        use std::io::Write;
+        let path = temp_dir("reservation-window");
+        std::fs::create_dir_all(&path).unwrap();
+        let original = br#"{"amount":1}"#;
+        std::fs::write(path.join(SPEND_FILE), original).unwrap();
+        let guard = statefile::FileLock::acquire(&path, "migration.lock").unwrap();
+        statefile::open_new_private(&path.join(statefile::KEY_FILE))
+            .unwrap()
+            .write_all(&[7u8; 32])
+            .unwrap();
+        assert!(SpendLedger::load(&path).is_exhausted());
+        assert_eq!(std::fs::read(path.join(SPEND_FILE)).unwrap(), original);
+        commit(&path, 0.25);
+        assert_eq!(std::fs::read(path.join(SPEND_FILE)).unwrap(), original);
+        store_exhausted(&path).unwrap();
+        assert_eq!(ledger_state(&path), LedgerState::Valid);
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&path);
+    }
 
     fn policy_with_caps(per_tx: f64, hard_tx: f64, daily: f64) -> Policy {
         let mut p = Policy::default();

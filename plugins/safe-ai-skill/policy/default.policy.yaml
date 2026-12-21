@@ -32,7 +32,7 @@ secrets:
   #     ~/.ssh/id_*, ~/.superstack/config.json, the varlock key store, any file whose content is a
   #     keypair or holds a private-key block, id.json / *.pem / *.key when unreadable;
   #   project env (.env, .env.* inside the project): raw reads follow the tier (open at
-  #     off/relaxed/medium, denied at high), writes are denied at medium;
+  #     off and relaxed, denied at medium and high), writes are denied at medium;
   #   other env class (raw read denied, use `safe-ai-skill env keys|set|unset`): *.env, .envrc,
   #     .dev.vars, .varlock-frozen-env, ~/.config/solana/cli/config.yml, env files outside the
   #     project.

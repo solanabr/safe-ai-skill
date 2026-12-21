@@ -79,6 +79,9 @@ pub struct SessionMeta {
     pub pubkey: String,
     /// The SOL cap: the most the gates let through to this key, and the most from it.
     pub cap_sol: f64,
+    /// Exact cap on new records. Older records only carry the floating point value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_lamports: Option<u64>,
     /// Creation time (epoch seconds).
     pub created_at: u64,
     /// Written `true` by [`init`]; only [`status`] shows it, and it relaxes nothing.
@@ -89,6 +92,13 @@ pub struct SessionMeta {
     /// Lamports the gates let through from this key ([`count`]).
     #[serde(default)]
     pub spent_lamports: u64,
+}
+
+impl SessionMeta {
+    fn cap(&self) -> u64 {
+        self.cap_lamports
+            .unwrap_or_else(|| to_lamports(self.cap_sol))
+    }
 }
 
 /// Which way SOL moves for a session key.
@@ -249,7 +259,11 @@ impl Keys {
                 .iter_mut()
                 .find(|(id, flow, _)| *id == m.id && *flow == m.flow)
             {
-                Some((_, _, sum)) => *sum = sum.saturating_add(m.lamports),
+                Some((_, _, sum)) => {
+                    *sum = sum.checked_add(m.lamports).ok_or_else(|| {
+                        format!("The combined transfer exceeds any session cap. {RULE}")
+                    })?;
+                }
                 None => totals.push((m.id.as_str(), m.flow, m.lamports)),
             }
         }
@@ -264,7 +278,7 @@ impl Keys {
             };
             let fits = counted
                 .checked_add(sum)
-                .is_some_and(|total| total <= to_lamports(s.cap_sol));
+                .is_some_and(|total| total <= s.cap());
             if !fits {
                 return Err(past_cap(s, flow, sum, counted));
             }
@@ -281,6 +295,37 @@ pub fn to_lamports(sol: f64) -> u64 {
     }
     // A float-to-integer `as` saturates.
     (sol * 1e9).round() as u64
+}
+
+/// Parse a plain, unsigned SOL amount without rounding it through a float.
+pub fn parse_cap_lamports(text: &str) -> Result<u64> {
+    let invalid = || {
+        Error::Other(
+        "session cap must be a non-negative decimal SOL amount with at most 9 decimal places, up to 18446744073.709551615 SOL".into()
+    )
+    };
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) if (1..=9).contains(&fraction.len()) => (whole, fraction),
+        Some(_) => return Err(invalid()),
+        None => (text, ""),
+    };
+    if whole.is_empty()
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let units = whole.parse::<u64>().map_err(|_| invalid())?;
+    let part = fraction
+        .bytes()
+        .fold(0u64, |n, b| n * 10 + u64::from(b - b'0'));
+    let lamports = part * 10u64.pow(9 - fraction.len() as u32);
+    units
+        .checked_mul(LAMPORTS_PER_SOL)
+        .and_then(|n| n.checked_add(lamports))
+        .ok_or_else(invalid)
 }
 
 /// `lamports` in SOL, as short as exact (`0.25`, `1`, `0.000000001`).
@@ -331,7 +376,7 @@ fn past_cap(s: &SessionMeta, flow: Flow, lamports: u64, counted: u64) -> String 
         way(flow),
         s.id,
         s.pubkey,
-        sol(to_lamports(s.cap_sol)),
+        sol(s.cap()),
         sol(counted),
     )
 }
@@ -345,7 +390,7 @@ pub fn unchecked(s: &SessionMeta, flow: Flow, what: &str) -> String {
         way(flow),
         s.id,
         s.pubkey,
-        sol(to_lamports(s.cap_sol)),
+        sol(s.cap()),
     )
 }
 
@@ -439,6 +484,17 @@ pub fn init(cap_sol: f64, dir: &DataDir) -> Result<String> {
         ));
     }
 
+    init_lamports(to_lamports(cap_sol), dir)
+}
+
+/// Initialize a session using the exact cap agreed to by the user.
+pub fn init_lamports(cap_lamports: u64, dir: &DataDir) -> Result<String> {
+    statefile::create_dir_private(&dir.path)?;
+    let _lock = statefile::FileLock::acquire(&dir.path, SESSIONS_LOCK)?;
+    let mut sessions = match statefile::load::<Sessions>(dir, SESSIONS_FILE) {
+        Loaded::Valid(s) => s,
+        Loaded::Missing | Loaded::Tampered => Sessions::default(),
+    };
     let signing = generate_keypair()?;
     let pubkey = bs58::encode(signing.verifying_key().to_bytes()).into_string();
     let created_at = now_secs();
@@ -450,37 +506,65 @@ pub fn init(cap_sol: f64, dir: &DataDir) -> Result<String> {
     );
 
     let session_dir = dir.path.join(SESSION_DIR);
-    std::fs::create_dir_all(&session_dir)?;
+    statefile::create_dir_private(&session_dir)?;
+    if !std::fs::symlink_metadata(&session_dir)?.is_dir() {
+        return Err(Error::Other(
+            "session key folder must be a directory".into(),
+        ));
+    }
 
     // Solana CLI keypair: a 64-int JSON array of [secret_32 || public_32].
     let keypair_bytes = signing.to_keypair_bytes();
     let key_path = session_dir.join(format!("{id}.json"));
-    write_secure(&key_path, &keypair_json(&keypair_bytes))?;
+    let contents = keypair_json(&keypair_bytes);
+    let key = write_secure(&key_path, &contents)?;
 
     let meta = SessionMeta {
         id: id.clone(),
         pubkey: pubkey.clone(),
-        cap_sol,
+        cap_sol: cap_lamports as f64 / LAMPORTS_PER_SOL as f64,
+        cap_lamports: Some(cap_lamports),
         created_at,
         autopilot: true,
         funded_lamports: 0,
         spent_lamports: 0,
     };
-    // The counts of the other sessions are kept: no count is read and stored around another's.
-    let _lock = statefile::FileLock::acquire(&dir.path, SESSIONS_LOCK)?;
-    // A tampered file is replaced: its metadata could not be believed anyway.
-    let mut sessions = match statefile::load::<Sessions>(dir, SESSIONS_FILE) {
-        Loaded::Valid(s) => s,
-        Loaded::Missing | Loaded::Tampered => Sessions::default(),
-    };
     sessions.sessions.push(meta);
     sessions.active = Some(id.clone());
-    statefile::store(dir, SESSIONS_FILE, &sessions)?;
-
-    Ok(format!(
-        "session {id} ready (pubkey {pubkey}, cap {cap_sol} SOL). \
-         Fund it: solana transfer {pubkey} {cap_sol}"
-    ))
+    let status = match statefile::store_with_status(dir, SESSIONS_FILE, &sessions) {
+        Ok(status) => status,
+        Err(error) => {
+            let unlisted = match statefile::load::<Sessions>(dir, SESSIONS_FILE) {
+                Loaded::Missing => true,
+                Loaded::Valid(record) => !record
+                    .sessions
+                    .iter()
+                    .any(|s| s.id == id || s.pubkey == pubkey),
+                Loaded::Tampered => false,
+            };
+            let action = if unlisted {
+                match statefile::remove_created(&key_path, &key, contents.as_bytes()) {
+                    Ok(()) => "removed unused key".to_string(),
+                    Err(e) => format!("kept key ({e})"),
+                }
+            } else {
+                "kept key because its session could not be ruled out".to_string()
+            };
+            return Err(Error::Other(format!(
+                "{error}. {action} {}",
+                key_path.display()
+            )));
+        }
+    };
+    let cap = sol(cap_lamports);
+    let mut summary = format!(
+        "session {id} ready (pubkey {pubkey}, cap {cap} SOL). \
+         Fund it: solana transfer {pubkey} {cap}"
+    );
+    if let Some(warning) = status.warning() {
+        summary.push_str(&format!("\n{warning}"));
+    }
+    Ok(summary)
 }
 
 /// Human-readable status of the active session: its id, public key and cap, and what the gates
@@ -506,7 +590,7 @@ pub fn status(dir: &DataDir) -> Result<String> {
              funded and {} SOL spent",
             meta.id,
             meta.pubkey,
-            meta.cap_sol,
+            sol(meta.cap()),
             meta.autopilot,
             sol(meta.funded_lamports),
             sol(meta.spent_lamports),
@@ -546,7 +630,7 @@ fn keypair_json(bytes: &[u8; 64]) -> String {
 
 /// Write `contents` to a new file at `path`, owner read/write only (`0600`) from its creation. An
 /// existing file is never overwritten.
-fn write_secure(path: &Path, contents: &str) -> Result<()> {
+fn write_secure(path: &Path, contents: &str) -> Result<std::fs::File> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -556,24 +640,24 @@ fn write_secure(path: &Path, contents: &str) -> Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
-    file.write_all(contents.as_bytes())?;
-    set_owner_only(path)?;
-    Ok(())
-}
-
-/// Restrict `path` to owner read/write (`0600`). Unix-only; a no-op elsewhere.
-#[cfg(unix)]
-fn set_owner_only(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let perms = std::fs::Permissions::from_mode(0o600);
-    std::fs::set_permissions(path, perms)?;
-    Ok(())
-}
-
-/// Non-Unix fallback: permissions are not adjustable the same way.
-#[cfg(not(unix))]
-fn set_owner_only(_path: &Path) -> Result<()> {
-    Ok(())
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(contents.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.sync_all()
+    })();
+    if let Err(e) = result {
+        let len = file.metadata()?.len().min(contents.len() as u64) as usize;
+        let action = match statefile::remove_created(path, &file, &contents.as_bytes()[..len]) {
+            Ok(()) => "removed incomplete key".to_string(),
+            Err(cleanup) => format!("kept key ({cleanup})"),
+        };
+        return Err(Error::Other(format!("{e}. {action} {}", path.display())));
+    }
+    Ok(file)
 }
 
 /// Current time in epoch seconds (0 on clock error; never panics).
@@ -591,6 +675,81 @@ mod tests {
 
     fn tmp_dir(tag: &str) -> DataDir {
         crate::grants::tests::tmp_data(&format!("session_{tag}"))
+    }
+
+    #[test]
+    fn decimal_session_caps_are_exact_and_reject_lossy_spellings() {
+        for bad in [
+            "0.0000000001",
+            "0.0000000015",
+            "-0",
+            "+1",
+            "1,5",
+            "abc",
+            "1e300",
+            "inf",
+            "NaN",
+            "1e2",
+            " 1",
+            "1 ",
+            ".1",
+            "1.",
+            "",
+            "18446744073.709551616",
+        ] {
+            assert!(parse_cap_lamports(bad).is_err(), "{bad:?}");
+        }
+        for (text, expected) in [
+            ("1.000000001", 1_000_000_001),
+            ("00.50", 500_000_000),
+            ("0", 0),
+            ("18446744073.709551615", u64::MAX),
+        ] {
+            assert_eq!(parse_cap_lamports(text).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn stored_integer_caps_keep_the_last_lamport_and_load_legacy_floats() {
+        let dir = tmp_dir("exact-cap");
+        let cap = u64::MAX - 1;
+        let summary = init_lamports(cap, &dir).unwrap();
+        let exact = "18446744073.709551614";
+        assert!(
+            summary.contains(&format!("cap {exact} SOL")) && summary.ends_with(exact),
+            "{summary}"
+        );
+        assert!(status(&dir).unwrap().contains(exact));
+        let Loaded::Valid(mut raw) = statefile::load::<serde_json::Value>(&dir, SESSIONS_FILE)
+        else {
+            panic!()
+        };
+        let entry = &mut raw["sessions"][0];
+        assert_eq!(entry["cap_lamports"], cap);
+        let id = entry["id"].as_str().unwrap().to_owned();
+        let moved = Move {
+            id,
+            flow: Flow::In,
+            lamports: u64::MAX,
+        };
+        let denied = count(&dir, Decision::Allow, std::slice::from_ref(&moved));
+        assert!(denied.reason().contains(exact));
+        entry.as_object_mut().unwrap().remove("cap_lamports");
+        entry["cap_sol"] = serde_json::json!(0.0000000015);
+        statefile::store(&dir, SESSIONS_FILE, &raw).unwrap();
+        assert!(status(&dir).unwrap().contains("cap 0.000000002 SOL"));
+        assert_eq!(
+            count(
+                &dir,
+                Decision::Allow,
+                &[Move {
+                    lamports: 2,
+                    ..moved
+                }]
+            ),
+            Decision::Allow
+        );
+        std::fs::remove_dir_all(dir.path).unwrap();
     }
 
     #[test]

@@ -186,12 +186,18 @@ pub struct McpPolicy {
     pub sensitive_name_pattern: String,
 }
 
+/// The default for ordinary project env files. Explicit deny and production files
+/// have their own rules.
+pub const ENV_READ_RULES: &str = "By default, the agent can read ordinary project .env and .env.* \
+    files at Off and Relaxed. Medium and High deny raw reads. The sandbox lets builds load these \
+    files below High. Medium denies writes.";
+
 /// Secret-read glob policy.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct SecretsPolicy {
     /// Raw reads of project env files (`.env`, `.env.*` inside the project): `tier` (default:
-    /// open at Off/Relaxed/Medium, denied at High) or `deny` (denied at every tier). The user
+    /// open at Off and Relaxed, denied from Medium) or `deny` (denied at every tier). The user
     /// sets it with `safe-ai-skill tier --env-read` ([`tier::EnvRead`]); a project may only
     /// tighten it. Other env files and hard-deny classes (keypairs, private keys, the Solana
     /// config tree) are never affected.

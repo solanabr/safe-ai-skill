@@ -53,6 +53,235 @@ fn end(dir: &DataDir, sid: &str, cwd: &Path, now: u64) -> SessionReport {
     report::session_end(dir, raw.to_string().as_bytes(), now).expect("a report")
 }
 
+#[cfg(unix)]
+#[test]
+fn an_unreadable_log_marks_the_saved_report_incomplete() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, proj) = tmp("unreadable");
+    log(&dir, NOW, "s", "tamper", "deny", "blocked");
+    let path = dir.path.join(audit::AUDIT_FILE);
+    let permissions = path.metadata().unwrap().permissions();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&path).is_ok() {
+        // Privileged runners can read mode 000. Exercise the same path with a directory.
+        std::fs::set_permissions(&path, permissions.clone()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+    }
+    let r = end(&dir, "s", &proj, NOW + 2);
+    if path.is_file() {
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path.join("reports/s.json")).unwrap()).unwrap();
+    assert_eq!(saved["incomplete"], true, "{}", r.summary);
+    assert!(r.summary.contains("counts incomplete"));
+    assert!(!r.summary.contains("no denies or asks"));
+}
+
+#[test]
+fn a_recap_links_to_the_surviving_pointer_after_pruning() {
+    let (dir, proj) = tmp("prune");
+    log(&dir, NOW, "a", "tamper", "deny", "refused");
+    end(&dir, "a", &proj, NOW + 1);
+    let reports = dir.path.join(report::REPORTS_DIR);
+    let first = reports.join("a.json");
+    let bytes = std::fs::read(&first).unwrap();
+    // A different project fills the retention window. Make the first mtime unambiguous.
+    std::fs::File::options()
+        .write(true)
+        .open(&first)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+        .unwrap();
+    for n in 0..200 {
+        std::fs::write(reports.join(format!("new-{n}.json")), &bytes).unwrap();
+    }
+    let other = proj.parent().unwrap().join("other");
+    std::fs::create_dir_all(other.join(".git")).unwrap();
+    end(&dir, "other", &other, NOW + 2);
+    assert!(!first.exists());
+    let line = report::session_start(&dir, "next", &proj, NOW + 3).unwrap();
+    let path = Path::new(
+        line.rsplit_once("report: ")
+            .unwrap()
+            .1
+            .strip_suffix('.')
+            .unwrap(),
+    );
+    assert!(path.is_file(), "{line}");
+    let saved: SessionReport = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved.session_id, "a");
+    assert!(saved.recapped);
+}
+
+fn install_grant(dir: &DataDir, spent_sol: f64) {
+    let grant = Grant {
+        id: "g1".into(),
+        scope: Scope::Transfer,
+        programs: vec![],
+        to: vec![],
+        max_tx_sol: 1.0,
+        budget_sol: 5.0,
+        spent_sol,
+        expires_at: NOW + 60,
+        danger: false,
+    };
+    grants::save(
+        dir,
+        &Grants {
+            grants: vec![grant],
+        },
+    )
+    .unwrap();
+}
+
+fn remove_grant(dir: &DataDir, prune: bool) {
+    if prune {
+        let statefile::Loaded::Valid(mut current) = grants::load(dir) else {
+            panic!("missing grant")
+        };
+        let mut next = current.grants.pop().unwrap();
+        next.id = "g2".into();
+        next.spent_sol = 0.0;
+        next.expires_at = NOW + 600;
+        grants::add(dir, next, NOW + 61).unwrap();
+    } else {
+        grants::save(dir, &Grants::default()).unwrap();
+    }
+}
+
+#[test]
+fn a_missing_grant_is_reported_only_when_the_end_snapshot_is_valid() {
+    for prune in [false, true] {
+        let (dir, proj) = tmp(if prune { "pruned" } else { "revoked" });
+        install_grant(&dir, 0.0);
+        report::session_start(&dir, "s", &proj, NOW);
+        install_grant(&dir, 0.5);
+        remove_grant(&dir, prune);
+        let r = end(&dir, "s", &proj, NOW + 70);
+        assert_eq!(
+            serde_json::to_value(&r).unwrap()["grants_gone"],
+            serde_json::json!(["g1"])
+        );
+        assert!(
+            r.summary
+                .contains("1 grant(s) revoked or replaced during the session"),
+            "{}",
+            r.summary
+        );
+        assert!(r.summary.contains("their draws are not counted"));
+        assert!(r.grants_used.is_empty());
+        std::fs::write(dir.path.join("grants.json"), b"broken").unwrap();
+        let r = end(&dir, "s", &proj, NOW + 71);
+        assert!(!r.summary.contains("revoked"));
+        assert_eq!(
+            serde_json::to_value(r).unwrap()["grants_gone"],
+            serde_json::json!([])
+        );
+    }
+}
+
+#[test]
+fn a_draw_survives_revocation_or_expiry_and_a_ledger_warning() {
+    for prune in [false, true] {
+        let (dir, proj) = tmp(if prune { "draw-pruned" } else { "draw-revoked" });
+        install_grant(&dir, 0.0);
+        report::session_start(&dir, "s", &proj, NOW);
+        install_grant(&dir, 0.5);
+        log(
+            &dir,
+            NOW + 1,
+            "s",
+            "transfer",
+            "allow",
+            "grant g1 drew 0.5 SOL | spend ledger could not be saved (busy)",
+        );
+        remove_grant(&dir, prune);
+        let r = end(&dir, "s", &proj, NOW + 70);
+        assert_eq!(r.grants_used.len(), 1, "{}", r.summary);
+        assert_eq!(r.grants_used[0].id, "g1");
+        assert_eq!(r.grants_used[0].scope, "transfer");
+        assert_eq!(r.grants_used[0].sol, 0.5);
+        assert_eq!(r.decisions.get("allow"), Some(&1));
+        assert!(!r.summary.contains("not counted"));
+    }
+}
+
+#[test]
+fn overlapping_sessions_include_only_their_own_grant_draws() {
+    let (dir, proj) = tmp("overlap");
+    install_grant(&dir, 0.0);
+    for sid in ["a", "b", "idle"] {
+        report::session_start(&dir, sid, &proj, NOW);
+    }
+    install_grant(&dir, 1.25);
+    log(
+        &dir,
+        NOW - 1,
+        "a",
+        "transfer",
+        "allow",
+        "grant g1 drew 3 SOL",
+    );
+    log(
+        &dir,
+        NOW + 1,
+        "a",
+        "transfer",
+        "allow",
+        "grant g1 drew 0.25 SOL",
+    );
+    log(
+        &dir,
+        NOW + 2,
+        "b",
+        "transfer",
+        "allow",
+        "grant g1 drew 0.75 SOL",
+    );
+    log(
+        &dir,
+        NOW + 3,
+        "a",
+        "transfer",
+        "allow",
+        "grant g1 drew 0.25 SOL",
+    );
+    log(
+        &dir,
+        NOW + 4,
+        "a",
+        "transfer",
+        "deny",
+        "grant g1 drew 1 SOL",
+    );
+    for bad in ["NaN", "inf", "0", "-1", "not-a-number"] {
+        log(
+            &dir,
+            NOW + 5,
+            "a",
+            "transfer",
+            "allow",
+            &format!("grant bad drew {bad} SOL"),
+        );
+    }
+    log(
+        &dir,
+        NOW + 8,
+        "a",
+        "transfer",
+        "allow",
+        "grant g1 drew 1 SOL",
+    );
+    for (sid, expected) in [("a", 0.5), ("b", 0.75)] {
+        let r = end(&dir, sid, &proj, NOW + 7);
+        assert_eq!(r.grants_used.len(), 1);
+        assert_eq!(r.grants_used[0].sol, expected, "{sid}");
+    }
+    assert!(end(&dir, "idle", &proj, NOW + 7).grants_used.is_empty());
+}
+
 #[test]
 fn quiet_session_reports_nothing_and_recaps_nothing() {
     let (dir, proj) = tmp("quiet");

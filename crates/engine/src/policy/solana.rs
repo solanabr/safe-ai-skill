@@ -104,13 +104,15 @@ pub fn user_on(home: &Path) -> bool {
 }
 
 /// Where the switch is turned on, or `None` when it is off: `project` (an overlay that says
-/// `solana: on`), then the user's config under `HOME`, then [`ENV`]. `env` looks up an
+/// `solana: on`), then the user's config under `HOME` (or `USERPROFILE` when absent or empty), then [`ENV`]. `env` looks up an
 /// environment variable.
 pub fn resolve(project: bool, env: &dyn Fn(&str) -> Option<String>) -> Option<Source> {
     if project {
         return Some(Source::Project);
     }
-    let home = env("HOME").filter(|h| !h.is_empty());
+    let home = env("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| env("USERPROFILE").filter(|p| !p.is_empty()));
     if home.is_some_and(|h| user_on(Path::new(&h))) {
         return Some(Source::User);
     }
@@ -241,6 +243,36 @@ mod tests {
         assert_eq!(resolve(false, &env_of(&[])), None);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn userprofile_supplies_only_a_missing_or_empty_home() {
+        let home = temp("home");
+        let profile = temp("profile");
+        std::fs::create_dir_all(profile.join(".safe-ai-skill")).unwrap();
+        std::fs::write(profile.join(USER_CONFIG), "solana: on\n").unwrap();
+        let user = profile.to_str().unwrap();
+        let answer = |pairs: &[(&str, &str)]| resolve(false, &env_of(pairs));
+        let fallback = ("USERPROFILE", user);
+        let outcomes = [
+            answer(&[fallback]),
+            answer(&[("HOME", ""), fallback]),
+            answer(&[("HOME", home.to_str().unwrap()), fallback]),
+            answer(&[("USERPROFILE", "")]),
+            answer(&[("HOME", ""), fallback, (ENV, "on")]),
+        ];
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(profile).unwrap();
+        assert_eq!(
+            outcomes,
+            [
+                Some(Source::User),
+                Some(Source::User),
+                None,
+                None,
+                Some(Source::User)
+            ]
+        );
     }
 
     #[test]

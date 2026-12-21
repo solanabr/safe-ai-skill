@@ -10,18 +10,16 @@
 //!   (with a one-line `summary`) plus the per-project pointer `reports/last-<project hash>.json`
 //!   the next recap reads.
 //!
-//! Nothing here runs on the gate hot path, and nothing new is tracked there: the sources are
-//! the audit log, the spend ledger and `grants.json`, read without repairing anything. Claude
+//! The report reads the audit log, spend ledger and `grants.json` without repairing them. Claude
 //! Code discards a SessionEnd hook's output and gives SessionEnd hooks a 1.5 s budget that a
 //! plugin hook's `timeout` cannot raise (hooks reference, "SessionEnd"), so the end path is
 //! bounded in bytes and wall time and prints nothing.
 //!
-//! Limits: the audit log does not tell a grant-relaxed allow from a natural one, so "grants
-//! used" is the grants whose spent budget rose during the session (value scopes only). The
-//! spend ledger and grant budgets are global, so a concurrent session's spend lands in the
-//! delta too. A session that never reaches SessionEnd (killed) gets no report.
+//! Grant draws come from this session's audited debits. For grants without such records in
+//! any session in the window, fall back to the change in the global grant budget. Like the
+//! daily ledger, this fallback can include concurrent sessions. A killed session gets no report.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -46,6 +44,8 @@ const MAX_SCAN_BYTES: u64 = audit::MAX_AUDIT_BYTES;
 const CHUNK: u64 = 64 << 10;
 /// Wall-time budget for the scan (SessionEnd hooks get 1.5 s in all).
 const SCAN_BUDGET: Duration = Duration::from_millis(600);
+/// Only the project pointer is serialized, never the log scan or pruning.
+const POINTER_WAIT: Duration = Duration::from_millis(25);
 /// Without a start marker, how far back the scan looks.
 const NO_MARKER_WINDOW_SECS: u64 = 86_400;
 /// Audit lines from parallel hooks are not strictly ordered: scan a little past the start.
@@ -132,12 +132,18 @@ pub struct SessionReport {
     pub top_reasons: Vec<ReasonCount>,
     /// Grants drawn on.
     pub grants_used: Vec<GrantUse>,
+    /// Grant ids present at the start and absent from an authenticated end snapshot.
+    #[serde(default)]
+    pub grants_gone: Vec<String>,
     /// Grants confirmed during the session window (any session).
     pub grants_confirmed: u64,
     /// Spend on the daily ledger, when any.
     pub spend: Option<SpendSummary>,
     /// The scan hit its byte or time cap before reaching the session start.
     pub truncated: bool,
+    /// An audit log generation could not be opened or read.
+    #[serde(default)]
+    pub incomplete: bool,
     /// One line for a human.
     pub summary: String,
     /// The next SessionStart already showed the recap of this report.
@@ -155,18 +161,23 @@ impl SessionReport {
 /// SessionStart: record the start marker (first start only) and return the recap line of the
 /// previous session in this project, if it had any deny or ask and was not recapped yet.
 pub fn session_start(dir: &DataDir, session_id: &str, cwd: &Path, now: u64) -> Option<String> {
+    record_start(dir, session_id, cwd, now);
+    recap(dir, session_id, cwd, now)
+}
+
+/// Preserve the first marker even on starts whose messages the user cannot see.
+pub fn record_start(dir: &DataDir, session_id: &str, cwd: &Path, now: u64) {
     if dir.is_unresolved() {
-        return None;
+        return;
     }
     let reports = dir.path.join(REPORTS_DIR);
-    let project = project_key(cwd);
     let sid = safe_id(session_id);
     if statefile::create_dir_private(&reports).is_ok() {
         let marker_path = reports.join(format!("{sid}.start.json"));
         if std::fs::symlink_metadata(&marker_path).is_err() {
             let marker = StartMarker {
                 started_at: now,
-                project: project.clone(),
+                project: project_key(cwd),
                 spend: ledger_snapshot(dir, now),
                 grants_spent: grants_snapshot(dir),
             };
@@ -177,30 +188,38 @@ pub fn session_start(dir: &DataDir, session_id: &str, cwd: &Path, now: u64) -> O
             }
         }
     }
-    recap(dir, &project, &sid, now)
 }
 
-/// The recap line for `project`, marking the pointer recapped. `None` when there is no previous
-/// report, it is this session's, it was shown already, or it had no deny or ask.
-fn recap(dir: &DataDir, project: &str, sid: &str, now: u64) -> Option<String> {
-    let pointer = dir
-        .path
-        .join(REPORTS_DIR)
-        .join(format!("last-{}.json", project_hash(project)));
+/// Claim the previous flagged session's recap only when its message will be shown.
+pub fn recap(dir: &DataDir, session_id: &str, cwd: &Path, now: u64) -> Option<String> {
+    if dir.is_unresolved() {
+        return None;
+    }
+    let reports = dir.path.join(REPORTS_DIR);
+    let project = project_key(cwd);
+    let pointer = reports.join(format!("last-{}.json", project_hash(&project)));
     let bytes = read_small(&pointer)?;
     let mut last: SessionReport = serde_json::from_slice(&bytes).ok()?;
-    if last.recapped || last.session_id == sid || last.project != project || last.flagged() == 0 {
+    if last.recapped
+        || last.session_id == session_id
+        || last.project != project
+        || last.flagged() == 0
+    {
         return None;
     }
     last.recapped = true;
-    if let Ok(bytes) = serde_json::to_vec_pretty(&last) {
-        let _ = write_atomic(&dir.path.join(REPORTS_DIR), &file_name(&pointer), &bytes);
+    let claimed = serde_json::to_vec_pretty(&last).ok()?;
+    if !write_pointer(&reports, &project, Some(&bytes), &claimed) {
+        return None;
     }
     let ago = ago(now.saturating_sub(last.ended_at));
-    let report = dir
-        .path
-        .join(REPORTS_DIR)
-        .join(format!("{}.json", safe_id(&last.session_id)));
+    let report = reports.join(format!("{}.json", safe_id(&last.session_id)));
+    // Pruning only removes individual reports. The pointer holds the same report.
+    let report = if std::fs::symlink_metadata(&report).is_ok_and(|m| m.is_file()) {
+        report
+    } else {
+        pointer
+    };
     Some(format!(
         "safe-ai-skill: last session in this project ({ago} ago): {}; report: {}.",
         counts_phrase(&last),
@@ -230,8 +249,7 @@ pub fn session_end(dir: &DataDir, raw: &[u8], now: u64) -> Option<SessionReport>
         if let Ok(bytes) = serde_json::to_vec_pretty(&report) {
             let sid = safe_id(&report.session_id);
             let _ = write_atomic(&reports, &format!("{sid}.json"), &bytes);
-            let pointer = format!("last-{}.json", project_hash(&report.project));
-            let _ = write_atomic(&reports, &pointer, &bytes);
+            write_pointer(&reports, &report.project, None, &bytes);
         }
         prune(&reports, now);
     }
@@ -271,27 +289,44 @@ pub fn build(
         ..SessionReport::default()
     };
     let mut reasons: BTreeMap<(String, String, String), u64> = BTreeMap::new();
+    let mut observed = BTreeSet::new();
+    let mut draws: BTreeMap<(String, String), f64> = BTreeMap::new();
     let mine = format!("\"session_id\":{}", json_str(session_id));
     let window = started_at.map(|s| (s, now));
-    report.truncated = scan_log(&dir.path, |line| {
+    let scan = scan_log(&dir.path, |line| {
         let Some(ts) = leading_ts(line) else {
             return true;
         };
         if ts < cutoff {
             return false;
         }
-        let own = !session_id.is_empty() && contains(line, mine.as_bytes());
-        let global = contains(line, b"\"session_id\":\"\"");
-        if !own && !global {
+        // A different session's draw rules out attributing the global delta to this one.
+        if !contains(line, mine.as_bytes())
+            && !contains(line, b"\"session_id\":\"\"")
+            && !contains(line, b"\"reason\":\"grant ")
+        {
             return true;
         }
         let Ok(entry) = serde_json::from_slice::<AuditLine>(line) else {
             return true;
         };
+        let own = !session_id.is_empty() && entry.session_id == session_id;
+        if (started_at.unwrap_or(cutoff)..=now).contains(&ts) {
+            if let Some((id, amount)) = entry.grant_draw() {
+                observed.insert(id.to_string());
+                if own {
+                    let total = draws
+                        .entry((id.to_string(), entry.classification.clone()))
+                        .or_default();
+                    *total = (*total + amount).min(f64::MAX);
+                }
+            }
+        }
         if own {
             tally(&mut report, &mut reasons, entry);
         } else if let Some((start, end)) = window {
-            if (start..=end).contains(&ts)
+            if entry.session_id.is_empty()
+                && (start..=end).contains(&ts)
                 && entry.classification == "grant_create"
                 && entry.decision == "confirmed"
             {
@@ -301,6 +336,8 @@ pub fn build(
         true
     });
 
+    report.truncated = scan.truncated;
+    report.incomplete = scan.error.is_some();
     let mut top: Vec<ReasonCount> = reasons
         .into_iter()
         .map(|((decision, class, reason), count)| ReasonCount {
@@ -314,11 +351,24 @@ pub fn build(
     top.truncate(TOP_REASONS);
     report.top_reasons = top;
 
-    if let Some(m) = &marker {
-        report.grants_used = grants_used(dir, &m.grants_spent);
-    }
     report.spend = spend_summary(dir, marker.as_ref().and_then(|m| m.spend), now);
-    report.summary = summary_line(&report);
+    if let Some(m) = marker {
+        (report.grants_used, report.grants_gone) = grant_changes(dir, m.grants_spent);
+        report.grants_used.retain(|g| !observed.contains(&g.id));
+    }
+    report
+        .grants_used
+        .extend(
+            draws
+                .into_iter()
+                .map(|((id, scope), sol)| GrantUse { id, scope, sol }),
+        );
+    let uncounted = report
+        .grants_gone
+        .iter()
+        .filter(|id| !observed.contains(*id))
+        .count();
+    report.summary = summary_line(&report, scan.error, uncounted);
     report
 }
 
@@ -326,11 +376,38 @@ pub fn build(
 #[derive(Deserialize)]
 struct AuditLine {
     #[serde(default)]
+    session_id: String,
+    #[serde(default)]
     classification: String,
     #[serde(default)]
     decision: String,
     #[serde(default)]
     reason: String,
+}
+
+impl AuditLine {
+    /// A committed debit leads the call's audit reason. Daily ledger failures are independent.
+    fn grant_draw(&self) -> Option<(&str, f64)> {
+        if self.decision != "allow"
+            || !grants::GRANTABLE_SCOPES
+                .iter()
+                .any(|s| s.label() == self.classification)
+        {
+            return None;
+        }
+        let (id, rest) = self.reason.strip_prefix("grant ")?.split_once(" drew ")?;
+        let (amount, tail) = rest.split_once(" SOL")?;
+        if id.is_empty()
+            || id.contains(char::is_whitespace)
+            || !(tail.is_empty()
+                || (tail.starts_with(" | spend ledger could not be saved (")
+                    && tail.ends_with(')')))
+        {
+            return None;
+        }
+        let amount = amount.parse::<f64>().ok()?;
+        (amount.is_finite() && amount > 0.0).then_some((id, amount))
+    }
 }
 
 fn tally(
@@ -351,17 +428,16 @@ fn tally(
         .or_default() += 1;
 }
 
-/// Grants whose spent budget rose since the start snapshot.
-fn grants_used(dir: &DataDir, before: &BTreeMap<String, f64>) -> Vec<GrantUse> {
+/// Only an authenticated end snapshot establishes which grants are gone.
+fn grant_changes(dir: &DataDir, mut before: BTreeMap<String, f64>) -> (Vec<GrantUse>, Vec<String>) {
     let Loaded::Valid(current) = grants::load(dir) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    let current: Grants = current;
-    current
+    let used = current
         .grants
         .iter()
         .filter_map(|g| {
-            let was = before.get(&g.id).copied().unwrap_or(0.0);
+            let was = before.remove(&g.id).unwrap_or(0.0);
             let drawn = g.spent_sol - was;
             (drawn.is_finite() && drawn > 0.0).then(|| GrantUse {
                 id: g.id.clone(),
@@ -369,7 +445,8 @@ fn grants_used(dir: &DataDir, before: &BTreeMap<String, f64>) -> Vec<GrantUse> {
                 sol: drawn,
             })
         })
-        .collect()
+        .collect();
+    (used, before.into_keys().collect())
 }
 
 fn spend_summary(dir: &DataDir, start: Option<(u64, f64)>, now: u64) -> Option<SpendSummary> {
@@ -438,13 +515,16 @@ fn counts_phrase(r: &SessionReport) -> String {
     format!("{denied} denied, {asked} asked ({})", named.join(", "))
 }
 
-fn summary_line(r: &SessionReport) -> String {
+fn summary_line(r: &SessionReport, error: Option<std::io::ErrorKind>, uncounted: usize) -> String {
     let head = format!("safe-ai-skill session {}", short_id(&r.session_id));
     let mut parts = Vec::new();
-    if r.flagged() == 0 {
-        parts.push("no denies or asks".to_string());
-    } else {
+    if r.flagged() > 0 {
         parts.push(counts_phrase(r));
+    } else if error.is_none() {
+        parts.push("no denies or asks".to_string());
+    }
+    if let Some(kind) = error {
+        parts.push(format!("audit log unreadable ({kind}): counts incomplete"));
     }
     if !r.grants_used.is_empty() {
         let sol: f64 = r.grants_used.iter().map(|g| g.sol).sum();
@@ -452,6 +532,11 @@ fn summary_line(r: &SessionReport) -> String {
             "{} grant(s) drawn on for {} SOL",
             r.grants_used.len(),
             round(sol)
+        ));
+    }
+    if uncounted > 0 {
+        parts.push(format!(
+            "{uncounted} grant(s) revoked or replaced during the session; their draws are not counted"
         ));
     }
     if r.grants_confirmed > 0 {
@@ -473,32 +558,55 @@ fn summary_line(r: &SessionReport) -> String {
     format!("{head}: {}.", parts.join("; "))
 }
 
+#[derive(Default)]
+struct AuditScan {
+    truncated: bool,
+    error: Option<std::io::ErrorKind>,
+}
+
 /// Walk the audit log from the end, one complete line at a time (newest first): `audit.jsonl`,
 /// then the generation its last rotation kept, until `visit` returns false. The two share one
-/// byte and time cap. Returns whether the walk ended before `visit` stopped it: at a cap, or at
-/// the start of the previous generation, before which lines were rotated away.
-fn scan_log(dir: &Path, mut visit: impl FnMut(&[u8]) -> bool) -> bool {
+/// byte and time cap. Keep any readable counts even if one generation fails.
+fn scan_log(dir: &Path, mut visit: impl FnMut(&[u8]) -> bool) -> AuditScan {
     let deadline = Instant::now() + SCAN_BUDGET;
     let mut budget = MAX_SCAN_BYTES;
+    let mut result = AuditScan::default();
     // Both are opened before either is read, so a rotation during the walk cannot hand the
     // generation already read to the second open.
-    let live = std::fs::File::open(dir.join(audit::AUDIT_FILE));
-    let previous = std::fs::File::open(dir.join(audit::PREVIOUS_AUDIT_FILE));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let live = options.open(dir.join(audit::AUDIT_FILE));
+    let previous = options.open(dir.join(audit::PREVIOUS_AUDIT_FILE));
     let rotated = previous.is_ok();
     for file in [live, previous] {
         match scan_tail(file, &mut budget, deadline, &mut visit) {
-            Scan::Stopped => return false,
-            Scan::Capped => return true,
+            Scan::Stopped => return result,
+            Scan::Capped => {
+                result.truncated = true;
+                return result;
+            }
+            Scan::Failed(kind) => {
+                result.error.get_or_insert(kind);
+            }
             Scan::Exhausted => {}
         }
     }
-    rotated
+    // Reaching the start of the previous generation means earlier records rotated away.
+    result.truncated = rotated && result.error.is_none();
+    result
 }
 
 /// How [`scan_tail`] ended.
 enum Scan {
-    /// `visit` returned false, or the file could not be read.
+    /// `visit` returned false.
     Stopped,
+    /// Opening, inspecting or reading a generation failed.
+    Failed(std::io::ErrorKind),
     /// The byte or time cap ended it before the file's first line.
     Capped,
     /// Every line was visited, or the file does not exist.
@@ -517,10 +625,13 @@ fn scan_tail(
     let mut file = match file {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Scan::Exhausted,
-        Err(_) => return Scan::Stopped,
+        Err(e) => return Scan::Failed(e.kind()),
     };
-    let Ok(len) = file.metadata().map(|m| m.len()) else {
-        return Scan::Stopped;
+    let len = match file.metadata() {
+        Ok(meta) if meta.is_file() => meta.len(),
+        Ok(meta) if meta.is_dir() => return Scan::Failed(std::io::ErrorKind::IsADirectory),
+        Ok(_) => return Scan::Failed(std::io::ErrorKind::InvalidInput),
+        Err(e) => return Scan::Failed(e.kind()),
     };
     let floor = len.saturating_sub(*budget);
     *budget -= len - floor;
@@ -535,8 +646,11 @@ fn scan_tail(
         let n = (pos - start) as usize;
         buf.clear();
         buf.resize(n, 0);
-        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
-            return Scan::Stopped;
+        if let Err(e) = file
+            .seek(SeekFrom::Start(start))
+            .and_then(|_| file.read_exact(&mut buf))
+        {
+            return Scan::Failed(e.kind());
         }
         buf.extend_from_slice(&carry);
         let at_start = start == 0;
@@ -633,10 +747,19 @@ fn read_small(path: &Path) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
+/// Serialize both publishers and claimants. A claim must still name exactly the
+/// bytes it read, including the session, end time and unclaimed flag.
+fn write_pointer(reports: &Path, project: &str, expected: Option<&[u8]>, bytes: &[u8]) -> bool {
+    let stem = format!("last-{}", project_hash(project));
+    let lock = format!("{stem}.lock");
+    let Ok(_held) = statefile::FileLock::acquire_within(reports, &lock, POINTER_WAIT) else {
+        return false;
+    };
+    let name = format!("{stem}.json");
+    if expected.is_some_and(|old| read_small(&reports.join(&name)).as_deref() != Some(old)) {
+        return false;
+    }
+    write_atomic(reports, &name, bytes).is_ok()
 }
 
 /// The project a session belongs to, as a hash of its git toplevel (else the canonical cwd):
@@ -692,6 +815,97 @@ fn ago(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_audit_file_is_not_a_quiet_session() {
+        let dir = crate::grants::tests::tmp_data("audit-dir");
+        std::fs::create_dir_all(dir.path.join(audit::AUDIT_FILE)).unwrap();
+        let r = build(&dir, "s", &dir.path, "", 100);
+        assert_eq!(r.schema, 1);
+        assert!(!r.truncated);
+        assert!(
+            r.summary.contains("audit log unreadable ("),
+            "{}",
+            r.summary
+        );
+        assert!(r.summary.contains("counts incomplete"), "{}", r.summary);
+        assert!(!r.summary.contains("no denies or asks"));
+        let mut saved = serde_json::to_value(&r).unwrap();
+        assert_eq!(saved["incomplete"], true);
+        saved.as_object_mut().unwrap().remove("incomplete");
+        let old: SessionReport = serde_json::from_value(saved).unwrap();
+        assert_ne!(serde_json::to_value(old).unwrap()["incomplete"], true);
+        std::fs::remove_dir_all(dir.path).unwrap();
+    }
+
+    #[test]
+    fn a_busy_pointer_cannot_be_claimed_over_a_new_session() {
+        let dir = crate::grants::tests::tmp_data("recap-lock");
+        std::fs::create_dir_all(dir.path.join(".git")).unwrap();
+        let reports = dir.path.join(REPORTS_DIR);
+        let project = project_key(&dir.path);
+        let publish = |sid: &str, decision: &str, now| {
+            let mut entry = audit::AuditEntry::new(sid, "Bash", "tamper", decision, "reason", "");
+            entry.ts = now;
+            audit::append(&entry, &dir.path).unwrap();
+            let raw = serde_json::json!({"session_id": sid, "cwd": dir.path});
+            session_end(&dir, raw.to_string().as_bytes(), now).unwrap();
+        };
+        publish("first", "deny", 10);
+        let first =
+            read_small(&reports.join(format!("last-{}.json", project_hash(&project)))).unwrap();
+        let lock = format!("last-{}.lock", project_hash(&project));
+        let held = statefile::FileLock::acquire(&reports, &lock).unwrap();
+        assert_eq!(session_start(&dir, "viewer", &dir.path, 11), None);
+        assert!(reports.join("viewer.start.json").is_file());
+        drop(held);
+        publish("second", "ask", 12);
+        // A claimant that read the first report before the second was published loses.
+        assert!(!write_pointer(&reports, &project, Some(&first), &first));
+        let line = session_start(&dir, "viewer", &dir.path, 13).unwrap();
+        assert!(line.contains("0 denied, 1 asked"), "{line}");
+        assert_eq!(session_start(&dir, "other", &dir.path, 14), None);
+        std::fs::remove_dir_all(dir.path).unwrap();
+    }
+
+    #[test]
+    fn rotation_shares_the_byte_limit_and_a_failed_generation_keeps_known_counts() {
+        let dir = crate::grants::tests::tmp_data("audit-rotation");
+        std::fs::create_dir_all(&dir.path).unwrap();
+        let live = dir.path.join(audit::AUDIT_FILE);
+        let previous = dir.path.join(audit::PREVIOUS_AUDIT_FILE);
+        // Rotation between the two opens can leave both handles on this 16 MiB file.
+        let mut bytes = Vec::with_capacity(MAX_SCAN_BYTES as usize);
+        for n in 0..MAX_SCAN_BYTES / 4096 {
+            writeln!(bytes, "{n:04095}").unwrap();
+        }
+        assert_eq!(bytes.len() as u64, MAX_SCAN_BYTES);
+        std::fs::write(&live, bytes).unwrap();
+        std::fs::hard_link(&live, &previous).unwrap();
+        let mut next = MAX_SCAN_BYTES / 4096;
+        let capped = scan_log(&dir.path, |line| {
+            next -= 1;
+            assert_eq!(&line[line.len() - 8..], format!("{next:08}").as_bytes());
+            true
+        });
+        assert_eq!(next, 0);
+        assert!(capped.truncated);
+        assert_eq!(capped.error, None);
+
+        // A real I/O failure in the previous generation is a different outcome.
+        std::fs::remove_file(&previous).unwrap();
+        std::fs::create_dir(&previous).unwrap();
+        std::fs::write(
+            &live,
+            br#"{"ts":99,"session_id":"s","decision":"deny","classification":"tamper"}"#,
+        )
+        .unwrap();
+        let r = build(&dir, "s", &dir.path, "", 100);
+        assert_eq!(r.flagged(), 1);
+        assert!(r.summary.contains("counts incomplete"), "{}", r.summary);
+        assert!(r.summary.contains("1 denied"));
+        std::fs::remove_dir_all(dir.path).unwrap();
+    }
 
     #[test]
     fn leading_ts_reads_the_first_field() {

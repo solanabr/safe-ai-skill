@@ -1253,7 +1253,7 @@ fn any_command_naming_a_project_env_file_is_a_read() {
 }
 
 /// A loader that only loads the file is no opinion at every tier; one that prints values or
-/// runs other code reads the file (open below High).
+/// runs other code reads the file (open below Medium).
 #[test]
 fn only_allow_listed_loaders_may_name_an_env_file() {
     let w = env_world("env-load");
@@ -1887,7 +1887,7 @@ fn i21_localnet_and_read_only_spellings_have_no_opinion() {
 
 // ---------------------------------------------------------------------------------------
 // #22: a shell read of a project env file is a read whatever the program (1.0.x saw only `cat`
-// and `head`): it follows the env-read tier row (open below High) like the Read tool.
+// and `head`): it follows the env-read tier row (open below Medium) like the Read tool.
 // ---------------------------------------------------------------------------------------
 
 fn i22_world(tag: &str) -> World {

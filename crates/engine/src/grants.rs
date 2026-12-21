@@ -410,6 +410,18 @@ fn lock(dir: &DataDir) -> Result<FileLock, EngineError> {
 /// Add a confirmed grant: expired grants are dropped first. A tampered file is replaced
 /// (none of its grants could apply); returns whether that happened.
 pub fn add(dir: &DataDir, grant: Grant, now: u64) -> Result<bool, EngineError> {
+    let (replaced, status) = add_with_status(dir, grant, now)?;
+    status.strict()?;
+    Ok(replaced)
+}
+
+/// Keep the actual publication status so a confirmed grant cannot be added
+/// twice merely because its restore floor did not advance.
+pub(crate) fn add_with_status(
+    dir: &DataDir,
+    grant: Grant,
+    now: u64,
+) -> Result<(bool, statefile::StoreStatus), EngineError> {
     let _lock = lock(dir)?;
     let (mut grants, replaced) = match load(dir) {
         Loaded::Valid(g) => (g, false),
@@ -418,8 +430,8 @@ pub fn add(dir: &DataDir, grant: Grant, now: u64) -> Result<bool, EngineError> {
     };
     grants.grants.retain(|g| !g.is_expired(now));
     grants.grants.push(grant);
-    statefile::store(dir, GRANTS_FILE, &grants)?;
-    Ok(replaced)
+    let status = statefile::store_with_status(dir, GRANTS_FILE, &grants)?;
+    Ok((replaced, status))
 }
 
 /// A fresh grant id, distinct from every id in `grants.json`.
@@ -464,6 +476,30 @@ pub fn find_match_at<'a>(grants: &'a Grants, meta: &GateMeta, now: u64) -> Optio
 /// charged, so two parallel hooks cannot both spend the last of a budget. A non-finite or
 /// negative `sol_amount` is rejected. Only an authenticated file is debited.
 pub fn debit(dir: &DataDir, grant_id: &str, sol_amount: f64) -> Result<(), EngineError> {
+    debit_checked(dir, grant_id, sol_amount, None)
+}
+
+/// A grant revoked and recreated in the same second can reuse the ID. Match
+/// the full call against the live grant again while holding the lock.
+pub(crate) fn debit_match(
+    dir: &DataDir,
+    grant_id: &str,
+    meta: &GateMeta,
+) -> Result<(), EngineError> {
+    debit_checked(
+        dir,
+        grant_id,
+        meta.amount_sol.unwrap_or_default(),
+        Some(meta),
+    )
+}
+
+fn debit_checked(
+    dir: &DataDir,
+    grant_id: &str,
+    sol_amount: f64,
+    meta: Option<&GateMeta>,
+) -> Result<(), EngineError> {
     if !sol_amount.is_finite() || sol_amount < 0.0 {
         return Err(Error::Other(
             "debit amount must be a finite, non-negative SOL value".to_string(),
@@ -476,11 +512,14 @@ pub fn debit(dir: &DataDir, grant_id: &str, sol_amount: f64) -> Result<(), Engin
         ));
     };
     let now = now_secs();
-    let Some(g) = grants
-        .grants
-        .iter_mut()
-        .find(|g| g.id == grant_id && !g.is_expired(now) && g.permits_amount(Some(sol_amount)))
-    else {
+    let Some(g) = grants.grants.iter_mut().find(|g| {
+        g.id == grant_id
+            && !g.is_expired(now)
+            && match meta {
+                Some(meta) => g.matches(meta),
+                None => g.permits_amount(Some(sol_amount)),
+            }
+    }) else {
         return Err(Error::Other(format!(
             "grant {grant_id} no longer covers {sol_amount} SOL"
         )));

@@ -71,6 +71,30 @@ pub enum Origin {
     Settings,
 }
 
+/// A short fingerprint of the complete request, independent of the wording shown to the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestKey(String);
+
+impl RequestKey {
+    /// This build's serde_json maps have sorted keys at every depth. Preserve array
+    /// order and distinguish an absent input from explicit JSON null.
+    pub fn for_call(origin: Origin, tool: &str, input: Option<&Value>) -> Self {
+        Self::digest(&(origin, tool, input.is_some(), input))
+    }
+
+    /// For an event described by text alone, use the full text before shortening it.
+    pub fn for_text(origin: Origin, text: &str) -> Self {
+        Self::digest(&(origin, text))
+    }
+
+    fn digest(parts: &impl Serialize) -> Self {
+        let key = serde_json::to_vec(parts)
+            .map(|bytes| crate::audit::sha256_hex(&bytes)[..32].to_string())
+            .unwrap_or_default();
+        Self(key)
+    }
+}
+
 /// One refusal, as a hook saw it.
 #[derive(Debug, Clone)]
 pub struct Refusal<'a> {
@@ -120,6 +144,8 @@ struct Entry {
     headless: bool,
     #[serde(default)]
     project: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    key: String,
     what: String,
     why: String,
     #[serde(default = "one")]
@@ -197,6 +223,11 @@ struct Waiting {
 /// Record `refusal`. `false` when it could not be stored (an untrusted or unresolved data dir,
 /// no session, a lock or write that failed): the caller then says it right away or not at all.
 pub fn record(dir: &DataDir, refusal: &Refusal<'_>, now: u64) -> bool {
+    record_keyed(dir, refusal, RequestKey(String::new()), now)
+}
+
+/// Record a denial keyed by its full input. Older entries have just a description.
+pub fn record_keyed(dir: &DataDir, refusal: &Refusal<'_>, key: RequestKey, now: u64) -> bool {
     if refusal.session.is_empty() || !dir.trusted || dir.is_unresolved() {
         return false;
     }
@@ -206,20 +237,29 @@ pub fn record(dir: &DataDir, refusal: &Refusal<'_>, now: u64) -> bool {
         let same = entries.iter_mut().find(|e| {
             e.session == refusal.session
                 && e.origin == refusal.origin
-                && e.what == refusal.what
                 && now.saturating_sub(e.at) <= REPEAT_SECS
+                && if e.key.is_empty() || key.0.is_empty() {
+                    e.what == refusal.what
+                } else {
+                    e.key == key.0
+                }
         });
-        match same {
-            // A second gate on the same call.
-            Some(e) if !call.is_empty() && e.call == call => {}
-            // Said already: again within the window is not said again.
-            Some(e) if e.told => e.at = now,
-            Some(e) => {
-                e.at = now;
-                e.call = call.to_string();
-                e.count = e.count.saturating_add(1);
+        if let Some(e) = same {
+            // Bind a legacy description to its first known input. It must not
+            // also suppress a different request with the same description.
+            if e.key.is_empty() {
+                e.key = key.0;
             }
-            None => entries.push(Entry {
+            // A second gate on one call is still a single refusal.
+            if call.is_empty() || e.call != call {
+                e.at = now;
+                if !e.told {
+                    e.call = call.to_string();
+                    e.count = e.count.saturating_add(1);
+                }
+            }
+        } else {
+            entries.push(Entry {
                 at: now,
                 session: refusal.session.to_string(),
                 call: call.to_string(),
@@ -227,12 +267,13 @@ pub fn record(dir: &DataDir, refusal: &Refusal<'_>, now: u64) -> bool {
                 origin: refusal.origin,
                 headless: refusal.headless,
                 project: refusal.project.to_string_lossy().into_owned(),
+                key: key.0,
                 what: refusal.what.clone(),
                 why: refusal.why.clone(),
                 count: 1,
                 told: false,
                 later: refusal.headless,
-            }),
+            });
         }
         stored = true;
     });
@@ -495,6 +536,68 @@ mod tests {
             here: Path::new(PROJ),
             log: Some(Path::new("/data/audit.jsonl")),
         }
+    }
+
+    fn record_mcp(dir: &DataDir, call: &str, input: Value, now: u64) {
+        let tool = "mcp__wallet__transfer";
+        let refusal = Refusal {
+            what: phrase_call(tool, Some(&input)),
+            subagent: true,
+            ..refusal("s", call, "")
+        };
+        let key = RequestKey::for_call(refusal.origin, tool, Some(&input));
+        assert!(record_keyed(dir, &refusal, key, now));
+    }
+
+    #[test]
+    fn equal_descriptions_keep_distinct_pending_requests() {
+        let dir = world("distinct");
+        let a = serde_json::json!({"args": {"amount":1, "to":"private-a"}});
+        let b = serde_json::json!({"args": {"amount":2, "to":"private-b"}});
+        record_mcp(&dir, "c1", a.clone(), 10);
+        record_mcp(&dir, "c1", a, 10);
+        record_mcp(
+            &dir,
+            "c2",
+            serde_json::json!({"args":{"to":"private-a", "amount":1}}),
+            11,
+        );
+        record_mcp(&dir, "c3", b, 12);
+        let line = take(&dir, &viewer("s"), 13).unwrap();
+        assert_eq!(line.matches("mcp__wallet__transfer").count(), 2, "{line}");
+        assert_eq!(line.matches("2 times").count(), 1, "{line}");
+        assert!(!line.contains("private-"));
+        let stored = std::fs::read_to_string(dir.path.join(FILE)).unwrap();
+        assert!(!stored.contains("private-"));
+        std::fs::remove_dir_all(dir.path).unwrap();
+    }
+
+    #[test]
+    fn a_different_request_is_told_during_the_repeat_window() {
+        let dir = world("delivered");
+        let a = serde_json::json!({"values":[1,2]});
+        let b = serde_json::json!({"values":[2,1]});
+        record_mcp(&dir, "c1", a.clone(), 10);
+        assert!(take(&dir, &viewer("s"), 10).is_some());
+        record_mcp(&dir, "c2", a, 20);
+        assert_eq!(take(&dir, &viewer("s"), 20), None);
+        record_mcp(&dir, "c3", b, 30);
+        assert!(take(&dir, &viewer("s"), 30).is_some());
+
+        // An older, description-only entry can match the first input, but
+        // cannot then hide a second one differing after the visible prefix.
+        let prefix = "x".repeat(WHAT_CHARS);
+        let prior = refusal("s", "old", &prefix);
+        assert!(record(&dir, &prior, 40));
+        assert!(take(&dir, &viewer("s"), 40).is_some());
+        for (suffix, expected) in [("a", false), ("b", true)] {
+            let full = format!("{prefix}{suffix}");
+            let key = RequestKey::for_text(Origin::Call, &full);
+            assert_ne!(key, RequestKey::for_text(Origin::Settings, &full));
+            assert!(record_keyed(&dir, &refusal("s", suffix, &prefix), key, 41));
+            assert_eq!(take(&dir, &viewer("s"), 41).is_some(), expected);
+        }
+        std::fs::remove_dir_all(dir.path).unwrap();
     }
 
     #[test]

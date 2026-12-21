@@ -18,7 +18,7 @@
 //! new index.
 //!
 //! The first store that creates the key also starts the spend ledger at zero
-//! ([`crate::spend::on_key_created`]): a ledger missing once the key exists means deleted.
+//! under the same lock. A ledger missing once the key exists means deleted.
 //!
 //! This is tamper-evident, not tamper-proof: anything that can read the key can forge a
 //! MAC. It stops the model hand-editing state through a tool that cannot read the key.
@@ -32,6 +32,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -183,18 +184,78 @@ fn read_envelope(dir: &Path, name: &str) -> Envelope {
     Envelope::Good { gen, body }
 }
 
-/// Write `v` to `${dir}/{name}` as a MAC'd envelope with the next generation, then record
-/// that generation in [`GEN_INDEX`]: a 0600 temp file in the same dir, fsync, rename. Creates
-/// the data dir and the key when missing (and then starts the spend ledger).
-pub fn store<T: Serialize>(dir: &DataDir, name: &str, v: &T) -> Result<(), EngineError> {
-    store_inner(dir, name, v, false).map(|_| ())
+/// The result of publishing an authenticated record. An error from
+/// [`store_with_status`] means the change could not be stored.
+#[derive(Debug)]
+pub enum StoreStatus {
+    /// The generation index covers the new record.
+    Stored,
+    /// The new record loads, but the index still accepts an older copy.
+    StoredIndexLagging(EngineError),
 }
 
-/// [`store`] only when `${dir}/{name}` does not exist yet, checked under [`STATE_LOCK`], so
-/// two processes creating the same file never overwrite each other's later write. Returns
-/// whether this call wrote it.
-pub fn store_new<T: Serialize>(dir: &DataDir, name: &str, v: &T) -> Result<bool, EngineError> {
-    store_inner(dir, name, v, true)
+impl StoreStatus {
+    /// For user-facing changes that already took effect. Retrying one may
+    /// create a second session or grant.
+    pub fn warning(&self) -> Option<String> {
+        match self {
+            Self::Stored => None,
+            Self::StoredIndexLagging(error) => Some(format!(
+                "integrity warning: the change was saved, but the generation index could not \
+                 be updated ({error}). An older copy could still be restored"
+            )),
+        }
+    }
+
+    /// Budget debits and all callers without an explicit warning path require
+    /// the restore floor to advance.
+    pub(crate) fn strict(self) -> Result<(), EngineError> {
+        match self {
+            Self::Stored => Ok(()),
+            Self::StoredIndexLagging(error) => Err(error),
+        }
+    }
+}
+
+/// Write `v` to `${dir}/{name}` as an authenticated envelope and advance the generation index.
+pub fn store<T: Serialize>(dir: &DataDir, name: &str, v: &T) -> Result<(), EngineError> {
+    store_within(dir, name, v, LOCK_WAIT)
+}
+
+/// Like [`store`], with a shared lock-wait budget. Zero makes a single
+/// nonblocking attempt at each lock, including on the first write.
+pub(crate) fn store_within<T: Serialize>(
+    dir: &DataDir,
+    name: &str,
+    value: &T,
+    wait: Duration,
+) -> Result<(), EngineError> {
+    store_inner(dir, name, value, false, wait)?
+        .expect("unconditional store")
+        .strict()
+}
+
+/// Publish a change that can be active even if the second index write failed.
+pub fn store_with_status<T: Serialize>(
+    dir: &DataDir,
+    name: &str,
+    value: &T,
+) -> Result<StoreStatus, EngineError> {
+    Ok(store_inner(dir, name, value, false, LOCK_WAIT)?.expect("unconditional store"))
+}
+
+/// [`store`] only when the path is absent under [`STATE_LOCK`].
+pub fn store_new<T: Serialize>(dir: &DataDir, name: &str, value: &T) -> Result<bool, EngineError> {
+    match store_inner(dir, name, value, true, LOCK_WAIT)? {
+        None => Ok(false),
+        Some(status) => status.strict().map(|()| true),
+    }
+}
+
+pub(crate) const MIGRATION_LOCK: &str = "migration.lock";
+
+fn absent(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn store_inner<T: Serialize>(
@@ -202,7 +263,8 @@ fn store_inner<T: Serialize>(
     name: &str,
     v: &T,
     only_if_missing: bool,
-) -> Result<bool, EngineError> {
+    wait: Duration,
+) -> Result<Option<StoreStatus>, EngineError> {
     if dir.is_unresolved() {
         return Err(Error::Other(
             "the plugin data dir is unresolved; nothing is stored".to_string(),
@@ -218,51 +280,147 @@ fn store_inner<T: Serialize>(
     }
     let body = serde_json::to_value(v).map_err(|e| Error::Parse(e.to_string()))?;
     create_dir_private(&dir.path)?;
+    let started = Instant::now();
+    let key_path = dir.path.join(KEY_FILE);
+    // SessionStart already holds migration.lock while reserving the original
+    // 1.0 inputs. Other first writers must not create a key under that guard.
+    let reserving = only_if_missing && name == crate::migrate::MIGRATED_FILE;
+    let guard = if !reserving && absent(&key_path) {
+        match FileLock::acquire_within(
+            &dir.path,
+            MIGRATION_LOCK,
+            wait.min(Duration::from_millis(25)),
+        ) {
+            Ok(lock) => Some(lock),
+            Err(_) if !absent(&key_path) => None,
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
+    let _lock = FileLock::acquire_within(
+        &dir.path,
+        STATE_LOCK,
+        wait.saturating_sub(started.elapsed()),
+    )?;
+    if only_if_missing && !absent(&dir.path.join(name)) {
+        return Ok(None);
+    }
+    if reserving && !absent(&key_path) {
+        return Err(Error::Other(
+            "cannot start a legacy migration in an initialized directory".into(),
+        ));
+    }
+    if !reserving && guard.is_none() && absent(&key_path) {
+        return Err(Error::Other(
+            "state key changed during initialization".into(),
+        ));
+    }
     sweep_debris(&dir.path, KEY_FILE);
     let (key, created) = load_or_create_key(&dir.path)?;
-    if created {
-        crate::spend::on_key_created(dir, name);
+    // Initialize under this lock without recursing into store_new. An initial
+    // migration intent must be durable before any other envelope exists.
+    let start_ledger = || {
+        if name != crate::spend::SPEND_FILE && absent(&dir.path.join(crate::spend::SPEND_FILE)) {
+            let ledger = crate::spend::initial_ledger();
+            if let Ok(value) = serde_json::to_value(ledger) {
+                let _ = publish(&dir.path, &key, crate::spend::SPEND_FILE, &value);
+            }
+        }
+    };
+    if created.is_some() && !reserving {
+        start_ledger();
     }
+    let result = publish(&dir.path, &key, name, &body);
+    if let Some(file) = created {
+        if reserving {
+            if let Err(e) = result {
+                if !absent(&dir.path.join(name)) {
+                    return Err(Error::Other(format!(
+                        "{e}. The migration record remains, keeping its key"
+                    )));
+                }
+                remove_created(&key_path, &file, &key).map_err(|cleanup| {
+                    Error::Other(format!(
+                        "{e}. Could not remove the unused state key ({cleanup})"
+                    ))
+                })?;
+                return Err(e);
+            }
+            start_ledger();
+        }
+        if let Ok(mut marker) = open_new_private(&dir.path.join(KEY_ERA_MARKER)) {
+            let _ = marker.write_all(b"1\n");
+        }
+    }
+    result.map(Some)
+}
 
-    let _lock = FileLock::acquire(&dir.path, STATE_LOCK)?;
-    if only_if_missing && std::fs::symlink_metadata(dir.path.join(name)).is_ok() {
-        return Ok(false);
-    }
-    let mut index = match read_envelope(&dir.path, GEN_INDEX) {
+/// Publish both parts under the caller's state lock. Check the final byte
+/// length of *both* envelopes before replacing either one.
+fn publish(dir: &Path, key: &[u8], name: &str, body: &Value) -> Result<StoreStatus, EngineError> {
+    let mut index = match read_envelope(dir, GEN_INDEX) {
         Envelope::Good {
             body: Value::Object(map),
             ..
         } => map,
-        // A missing or bad index is rebuilt; files it no longer lists stay tampered.
         _ => serde_json::Map::new(),
     };
-    // The next generation exceeds both the index's and the file's own (unauthenticated, so
-    // it can only push the number up).
-    let on_disk = read_regular(&dir.path.join(name), MAX_STATE_BYTES)
+    let path = dir.join(name);
+    let on_disk = read_regular(&path, MAX_STATE_BYTES)
         .ok()
         .and_then(|t| serde_json::from_slice::<Value>(&t).ok())
         .and_then(|v| v.get("gen").and_then(Value::as_u64))
         .unwrap_or(0);
-    let floor = index.get(name).and_then(Value::as_u64).unwrap_or(0);
-    let gen = floor.max(on_disk).saturating_add(1);
-    write_envelope(&dir.path, &key, name, gen, &body)?;
+    let floor = index.get(name).and_then(Value::as_u64);
+    let gen = floor.unwrap_or(0).max(on_disk).saturating_add(1);
+    let record = envelope(key, name, gen, body)?;
     index.insert(name.to_string(), Value::from(gen));
-    write_envelope(&dir.path, &key, GEN_INDEX, 0, &Value::Object(index))?;
-    Ok(true)
+    let index = envelope(key, GEN_INDEX, 0, &Value::Object(index))?;
+    let file = write_atomic(dir, name, &record)?;
+    let save_index = |_retry| {
+        #[cfg(feature = "test-hooks")]
+        if fail_index_write(name, _retry) {
+            return Err(Error::Other("simulated index write failure".into()));
+        }
+        write_atomic(dir, GEN_INDEX, &index)
+    };
+    match save_index(false).or_else(|_| save_index(true)) {
+        Ok(_) => Ok(StoreStatus::Stored),
+        Err(e) if floor.is_some() => Ok(StoreStatus::StoredIndexLagging(e)),
+        Err(e) => {
+            // The old index did not list this name. Leaving the new record
+            // here would make the next load report tampering.
+            remove_created(&path, &file, &record).map_err(|cleanup| {
+                Error::Other(format!(
+                    "{e}. Could not remove unindexed {name} ({cleanup})"
+                ))
+            })?;
+            Err(e)
+        }
+    }
 }
 
-/// Serialize and atomically write one envelope.
-fn write_envelope(
-    dir: &Path,
-    key: &[u8],
-    name: &str,
-    gen: u64,
-    body: &Value,
-) -> Result<(), EngineError> {
+/// A targeted fault affects only the chosen record's index publication. The
+/// once suffix leaves the retry intact.
+#[cfg(feature = "test-hooks")]
+fn fail_index_write(name: &str, retry: bool) -> bool {
+    std::env::var("SAFE_AI_SKILL_TEST_FAIL_INDEX_WRITE").is_ok_and(|which| {
+        which == "1" || which == name || (!retry && which.strip_suffix(":once") == Some(name))
+    })
+}
+
+fn envelope(key: &[u8], name: &str, gen: u64, body: &Value) -> Result<Vec<u8>, EngineError> {
     let mac = hex_encode(&state_mac(key, name, gen, body));
     let envelope = serde_json::json!({ "v": VERSION, "gen": gen, "mac": mac, "body": body });
     let bytes = serde_json::to_vec(&envelope).map_err(|e| Error::Parse(e.to_string()))?;
-    write_atomic(dir, name, &bytes)
+    if bytes.len() > MAX_STATE_BYTES {
+        return Err(Error::Other(format!(
+            "cannot store {name}: {} bytes exceeds the 4 MiB state file limit",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
 }
 
 /// A 32-byte value derived from the state key for `label` (HMAC(key, label)); errors when
@@ -465,20 +623,25 @@ fn read_regular(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
 /// [`STALE_EMPTY_KEY_SECS`] it is replaced (no state can have been MAC'd under it). Any other
 /// bad key (wrong length, mode, owner, a symlink) is never replaced automatically: delete
 /// `${DATA}/key` together with the state files (they would no longer verify) to reset.
-/// Returns the key and whether this call created it.
-fn load_or_create_key(dir: &Path) -> Result<(Vec<u8>, bool), EngineError> {
+/// Retain the file handle for a new key until the initial write has settled.
+fn load_or_create_key(dir: &Path) -> Result<(Vec<u8>, Option<std::fs::File>), EngineError> {
     let path = dir.join(KEY_FILE);
     let mut replaced_stale = false;
     loop {
         match open_new_private(&path) {
             Ok(mut f) => {
                 let mut key = [0u8; KEY_LEN];
-                rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut key)
-                    .map_err(|e| Error::Other(format!("OS random source: {e}")))?;
-                f.write_all(&key)?;
-                f.sync_all()?;
-                let _ = std::fs::write(dir.join(KEY_ERA_MARKER), b"1\n");
-                return Ok((key.to_vec(), true));
+                if let Err(e) = rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut key)
+                {
+                    remove_created(&path, &f, &[])?;
+                    return Err(Error::Other(format!("OS random source: {e}")));
+                }
+                if let Err(e) = f.write_all(&key).and_then(|()| f.sync_all()) {
+                    let len = f.metadata()?.len().min(KEY_LEN as u64) as usize;
+                    remove_created(&path, &f, &key[..len])?;
+                    return Err(e.into());
+                }
+                return Ok((key.to_vec(), Some(f)));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if !replaced_stale && is_stale_empty_key(&path) {
@@ -489,7 +652,7 @@ fn load_or_create_key(dir: &Path) -> Result<(Vec<u8>, bool), EngineError> {
                 let mut last = Error::Other("state key refused: wrong length".to_string());
                 for _ in 0..50 {
                     match read_key(dir) {
-                        Ok(key) => return Ok((key, false)),
+                        Ok(key) => return Ok((key, None)),
                         Err(e) => last = e,
                     }
                     // Only an empty or short key may still be being written.
@@ -738,14 +901,44 @@ pub(crate) fn create_dir_private(dir: &Path) -> std::io::Result<()> {
     b.create(dir)
 }
 
+/// Undo a write while still holding its lock. Never unlink an entry that
+/// another writer replaced or changed, even if its name is unchanged.
+pub(crate) fn remove_created(
+    path: &Path,
+    created: &std::fs::File,
+    expected: &[u8],
+) -> std::io::Result<()> {
+    let replaced = || std::io::Error::other("file changed while being saved");
+    let current = std::fs::symlink_metadata(path)?;
+    let ours = created.metadata()?;
+    if !current.is_file() || current.len() != ours.len() {
+        return Err(replaced());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (current.dev(), current.ino()) != (ours.dev(), ours.ino()) {
+            return Err(replaced());
+        }
+    }
+    #[cfg(not(unix))]
+    if current.created()? != ours.created()? || current.modified()? != ours.modified()? {
+        return Err(replaced());
+    }
+    if read_regular(path, expected.len())? != expected {
+        return Err(replaced());
+    }
+    std::fs::remove_file(path)
+}
+
 /// Write `bytes` to `dir/name` via a unique 0600 temp file in `dir`, fsync, rename.
-fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), EngineError> {
+fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<std::fs::File, EngineError> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp: PathBuf = dir.join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
-    let result = (|| -> std::io::Result<()> {
+    let result = (|| -> std::io::Result<std::fs::File> {
         let mut f = open_new_private(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -755,7 +948,7 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), EngineError>
         if let Ok(d) = std::fs::File::open(dir) {
             let _ = d.sync_all();
         }
-        Ok(())
+        Ok(f)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -802,6 +995,45 @@ pub(crate) mod tests {
         let mut v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         edit(&mut v);
         std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn bounded_store_does_not_wait_for_the_default_timeout() {
+        let dir = tmp_data("busy-state");
+        create_dir_private(&dir.path).unwrap();
+        let held = FileLock::acquire(&dir.path, STATE_LOCK).unwrap();
+        let start = std::time::Instant::now();
+        let result = store_within(&dir, "demo.json", &demo(), std::time::Duration::ZERO);
+        let elapsed = start.elapsed();
+        drop(held);
+        assert!(result.is_err());
+        assert!(!dir.path.join(KEY_FILE).exists());
+        assert!(elapsed < LOCK_WAIT);
+        store_within(&dir, "demo.json", &demo(), std::time::Duration::ZERO).unwrap();
+        assert_eq!(load(&dir, "demo.json"), Loaded::Valid(demo()));
+        std::fs::remove_dir_all(&dir.path).unwrap();
+    }
+
+    #[test]
+    fn an_oversized_index_is_refused_before_replacing_a_record() {
+        let dir = tmp_data("index-size");
+        store(&dir, "old.json", &demo()).unwrap();
+        let key = read_key(&dir.path).unwrap();
+        let build = |length| {
+            let body = serde_json::json!({"old.json": 1, ("p".repeat(length)): 1});
+            let mac = hex_encode(&state_mac(&key, GEN_INDEX, 0, &body));
+            serde_json::to_vec(&serde_json::json!({"v":VERSION,"gen":0,"mac":mac,"body":body}))
+                .unwrap()
+        };
+        let bytes = build(MAX_STATE_BYTES - build(0).len());
+        assert_eq!(bytes.len(), MAX_STATE_BYTES);
+        write_atomic(&dir.path, GEN_INDEX, &bytes).unwrap();
+        assert_eq!(load(&dir, "old.json"), Loaded::Valid(demo()));
+        assert!(store(&dir, "new.json", &demo()).is_err());
+        assert!(!dir.path.join("new.json").exists());
+        assert!(std::fs::read(dir.path.join(GEN_INDEX)).unwrap() == bytes);
+        assert_eq!(load(&dir, "old.json"), Loaded::Valid(demo()));
+        std::fs::remove_dir_all(dir.path).unwrap();
     }
 
     #[test]
@@ -931,6 +1163,7 @@ pub(crate) mod tests {
                 GEN_INDEX,
                 "grants.json",
                 KEY_FILE,
+                MIGRATION_LOCK,
                 "spend.json",
                 STATE_LOCK
             ],
