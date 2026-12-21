@@ -20,6 +20,12 @@ pub use safe_ai_skill::policy::tier::{EnvRead, Tier};
 /// The env var that turns the Solana rules on ([`Invocation::solana`]).
 pub const SOLANA_ENV: &str = safe_ai_skill::policy::solana::ENV;
 
+/// Only the selected product-default CI tests omit the historical opt-in.
+/// This marker belongs to the test process and is never passed to the engine.
+pub fn product_default() -> bool {
+    std::env::var("SAFE_AI_SKILL_TEST_PRODUCT_DEFAULT").as_deref() == Ok("1")
+}
+
 /// The label a `solana transfer` on mainnet or an unidentified cluster gets at `tier` where it
 /// would otherwise ask: `deny` at the tiers that refuse it
 /// (`gates::bash::MAINNET_SOL_TRANSFER_REFUSED_AT`), else `ask`.
@@ -306,8 +312,8 @@ impl Run {
 ///   Linux without a system `bwrap`, `On` reads as unknown).
 /// - [`Invocation::project_policy`] writes `<cwd>/.safe-ai-skill/policy.yaml` (requires `cwd`).
 /// - [`Invocation::headless`] sets `SAFE_AI_SKILL_HEADLESS=1`.
-/// - The Solana rules are on (`SAFE_AI_SKILL_SOLANA=on`), as every test written before the switch
-///   expects; [`Invocation::solana`]`(false)` runs with the switch off, the product default.
+/// - The Solana rules are on unless [`product_default`] selects the unconfigured product.
+///   [`Invocation::solana`] explicitly selects either setting in both runs.
 pub struct Invocation<'a> {
     program: Option<&'a Path>,
     args: Vec<String>,
@@ -340,12 +346,11 @@ impl<'a> Invocation<'a> {
             sandbox: None,
             project_policy: None,
             headless: false,
-            solana: true,
+            solana: !product_default(),
         }
     }
 
-    /// Run with the Solana rules on (the default here) or off (the product default): sets or
-    /// clears `SAFE_AI_SKILL_SOLANA`.
+    /// Set or clear `SAFE_AI_SKILL_SOLANA`, overriding the suite default.
     pub fn solana(mut self, on: bool) -> Self {
         self.solana = on;
         self
@@ -525,6 +530,7 @@ impl<'a> Invocation<'a> {
             cmd.env_remove(var);
         }
         cmd.env_remove(SOLANA_ENV);
+        cmd.env_remove("SAFE_AI_SKILL_TEST_PRODUCT_DEFAULT");
         // The CLI resolves the hooks' data dir from these and HOME: never the real one.
         cmd.env_remove("CLAUDE_PLUGIN_DATA");
         cmd.env_remove("CLAUDE_PROJECT_DIR");
@@ -547,7 +553,9 @@ impl<'a> Invocation<'a> {
         cmd.env("CLAUDE_CONFIG_DIR", home.join(".claude"));
         // The standalone data dir (no plugin dir found) would prefer an existing one under the
         // real passwd home: pin it inside the fake home.
-        cmd.env_remove("XDG_DATA_HOME");
+        if product_default() {
+            cmd.env("XDG_DATA_HOME", home.join(".local/share"));
+        }
         cmd.env_remove("LOCALAPPDATA");
         cmd.env("SAFE_AI_SKILL_DATA", standalone_data(&home));
         for (k, v) in self.tier_setup().iter().chain(&self.extra_env) {

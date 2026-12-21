@@ -55,5 +55,6 @@ jobs:
       - name: Corpus acceptance (fetches ai-kit at the pinned commit)
         env:
           SAFE_AI_SKILL_CORPUS: "1"
+          SAFE_AI_SKILL_PERF: "1"
           SAFE_AI_SKILL_CORPUS_VERBOSE: "1"
         run: cargo test --release --manifest-path ${{ env.MANIFEST }} --test rules_corpus --test rules_perf -- --nocapture --test-threads=1

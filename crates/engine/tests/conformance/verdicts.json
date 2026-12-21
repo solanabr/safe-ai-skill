@@ -15,6 +15,7 @@
           "command": "solana program deploy x.so --url mainnet-beta"
         }
       },
+      "expect_off": {"exit": 0, "stdout": ""},
       "expect": {
         "exit": 0,
         "stdout_json": {
@@ -40,6 +41,7 @@
           "command": "solana transfer Abc 0.1 --url devnet"
         }
       },
+      "expect_off": {"exit": 0, "stdout": ""},
       "expect": {
         "exit": 0,
         "stdout_json": {

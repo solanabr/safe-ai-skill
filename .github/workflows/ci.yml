@@ -205,6 +205,23 @@ jobs:
           SAFE_AI_SKILL_REQUIRE_NODE_TESTS: "1"
         run: cargo nextest run --manifest-path ${{ env.MANIFEST }} --no-fail-fast
 
+      # Require each selection so a renamed test cannot disappear.
+      - name: Everyday commands with the Solana switch unset
+        env:
+          SAFE_AI_SKILL_TEST_PRODUCT_DEFAULT: "1"
+        run: |
+          set -eu
+          selected() {
+            cargo nextest run --manifest-path "$MANIFEST" --locked --no-tests fail \
+              --test "$1" -E "test(=$2)"
+          }
+          selected conformance invocation_uses_the_selected_solana_default
+          selected conformance golden_cases_hold
+          selected headless_corpus everyday_ci_commands_are_not_denied
+          selected post_relaxed an_everyday_post_has_no_opinion_below_medium_and_asks_from_medium
+          selected file_names a_name_that_is_not_utf8_changes_no_verdict
+          selected equivalence equivalent_actions_keep_their_verdict
+
       # A test that writes outside its isolated data dir leaves a key in the runner's default one,
       # and every later SessionStart test then reports "another data dir holds state". Say when.
       - name: No stray engine state after the suite
@@ -228,6 +245,54 @@ jobs:
       # No network: we use the freshly built binary, not a release download.
       - name: npm launcher smoke (no network)
         run: sh scripts/ci-npm-smoke.sh crates/engine/target/debug/safe-ai-skill linux-x64
+
+  hook-fuzz:
+    name: Seeded hook inputs / offline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/engine -> target
+          shared-key: linux-default
+          save-if: false
+      - name: Build the locked engine and check the supervisor
+        run: |
+          cargo build --locked --manifest-path "$MANIFEST"
+          /usr/bin/python3.12 -I -B scripts/test-fuzz-hooks.py -v
+      - name: Exercise 128 seeded inputs without a network
+        shell: bash
+        run: |
+          set -euo pipefail
+          engine="$PWD/crates/engine/target/debug/safe-ai-skill"
+          name="hook-fuzz-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          image=''
+          trap '
+            docker rm -f "$name" >/dev/null 2>&1 || true
+            if [ -n "$image" ]; then docker image rm "$image" >/dev/null || true; fi
+          ' EXIT
+          trap 'exit 1' HUP INT TERM
+
+          # Package the runner's Python 3.12 and matching system libraries.
+          # No registry pull, daemon socket, workspace or host home in the container.
+          libs="$RUNNER_TEMP/hook-fuzz-libs"
+          ldd /usr/bin/python3.12 /usr/lib/python3.12/lib-dynload/*.so "$engine" |
+            awk '$2 == "=>" && $3 ~ /^\// { print $3 } $1 ~ /^\// && $2 ~ /^\(/ { print $1 }' |
+            sort -u > "$libs"
+          test -s "$libs"
+          image=$(tar -chf - /usr/bin/python3.12 /usr/lib/python3.12 -T "$libs" | docker image import -)
+          timeout --kill-after=5s 105s docker run --rm --name "$name" --pull=never \
+            --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+            --pids-limit=64 --memory=768m --cpus=2 --user 65534:65534 --init \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777 \
+            -v "$engine:/engine:ro" -v "$PWD/scripts/fuzz-hooks.py:/fuzz.py:ro" \
+            "$image" /usr/bin/python3.12 -I -S -B /fuzz.py --engine /engine
 
   # The required check for Linux: green when the shards and the default build are. The jobs that
   # run in both tiers take main's required names only in the full one, so a quick run can never
@@ -577,6 +642,37 @@ jobs:
         if: needs.plan.outputs.full != 'true'
         run: cargo test --manifest-path "$MANIFEST" --lib --no-fail-fast
 
+  # Optional npm check. No required aggregate should depend on this job.
+  windows-npm:
+    name: Windows npm / launcher + offline install
+    timeout-minutes: 30
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static -C link-arg=/Brepro
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/engine -> target
+      - name: npm proxy selection
+        run: node --test npm/test/proxy.test.js
+      - name: Build Windows engine and smoke-test the packed launcher offline
+        run: |
+          cargo build --manifest-path "$MANIFEST" --locked
+          bash scripts/ci-npm-smoke-windows.sh crates/engine/target/debug/safe-ai-skill.exe
+
   windows-tests:
     name: Windows tests / default build ${{ matrix.shard }} of 3
     needs: plan
@@ -663,7 +759,7 @@ jobs:
 
   # ── latency budget (cold gate < 50 ms, sweep <= 2x baseline) ──────────────
   # The cold gate-read goes through the real shim with the static musl build;
-  # the SessionStart sweep is compared with the shipped linux-x64 binary on the
+  # the SessionStart sweep is compared with the previous release binary on the
   # same runner, so the bound tracks the hardware.
   latency:
     name: Latency budget
@@ -686,19 +782,21 @@ jobs:
         run: cargo build --manifest-path "$MANIFEST" --release --locked --target x86_64-unknown-linux-musl
 
       - name: scripts/latency-budget.py
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           python3 -I scripts/latency-budget.py \
             --engine crates/engine/target/x86_64-unknown-linux-musl/release/safe-ai-skill \
-            --baseline plugins/safe-ai-skill/bin/safe-ai-skill-linux-x64
+            --baseline-from-tags --source-sha "$SOURCE_SHA"
 
       # The wall-clock budgets are gated out of the normal `cargo test` run (they flaked on
       # variable runners). Here, in a release build on this stable latency runner, we turn the
       # gate on so the real budgets are still enforced where timing is meaningful. Same target
       # and profile as the build above, so the release artifacts are reused, not rebuilt; the
       # test-hooks build comes last, after latency-budget.py, as it replaces the binary that
-      # script measures. Every test that holds such a budget runs here: scripts/perf-tests.py
-      # (package-checks) fails when one is not named below, and `perf` when a name is not
-      # exactly one test.
+      # script measures. The ai-kit acceptance budget runs in corpus.yml.
+      # scripts/perf-tests.py checks both jobs. The perf function also checks
+      # that each name selects exactly one test.
       - name: Perf budgets (release, SAFE_AI_SKILL_PERF=1)
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
@@ -723,7 +821,7 @@ jobs:
           perf --lib --bin safe-ai-skill \
             --test cluster_default --test env_walk --test ex_g4-report --test ex_g5-keyfiles \
             --test folder_listings --test gate_bash_parsing --test history_scan --test home_folder \
-            --test keypair_by_content --test ran_files --test redact_code --test rules_corpus \
+            --test keypair_by_content --test ran_files --test redact_code \
             --test rules_evasion --test shell_nesting --test tamper --test tiers_deps \
             --test tiers_onchain --test verify_perf -- \
             tests::within_times_out_on_a_slow_path \
@@ -747,7 +845,6 @@ jobs:
             a_long_line_of_pairs_is_scanned_in_linear_time \
             a_line_of_unquoted_pairs_is_scanned_in_linear_time \
             one_line_files_are_scanned_in_linear_time \
-            aikit_corpus_acceptance \
             many_unclosed_fence_openers_scan_in_linear_time \
             budget_cut_packs_keep_what_they_found_and_never_grade_clean \
             a_combo_split_across_a_budget_cut_keeps_what_was_found \
@@ -780,6 +877,8 @@ jobs:
         run: |
           node --check npm/bin/cli.js
           node --check npm/scripts/postinstall.js
+          node --check npm/test/install.js
+          node --check npm/test/fake-release.js
 
       - uses: actions/setup-node@v4
         with:
@@ -795,18 +894,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p bin && touch bin/safe-ai-skill-linux-x64 bin/SHA256SUMS
+          mkdir -p bin && touch bin/safe-ai-skill-linux-x64 bin/safe-ai-skill-windows-x64.exe bin/SHA256SUMS
           got=$(npm pack --dry-run --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{console.log(JSON.parse(s)[0].files.map(f=>f.path).sort().join(" "))})')
-          rm -f bin/safe-ai-skill-linux-x64 bin/SHA256SUMS
+          rm -f bin/safe-ai-skill-linux-x64 bin/safe-ai-skill-windows-x64.exe bin/SHA256SUMS
           want="README.md bin/cli.js package.json scripts/postinstall.js"
           [ "$got" = "$want" ] || { echo "::error::npm pack would publish: $got (want: $want)"; exit 1; }
 
       - name: shellcheck (install.sh + scripts)
-        run: shellcheck install.sh scripts/check-versions.sh scripts/check-binary-versions.sh scripts/smoke-static-linux.sh scripts/test-smoke-static-linux.sh scripts/stamp-shim.sh scripts/gate-smoke.sh scripts/ci-npm-smoke.sh scripts/ci-install-nextest.sh scripts/apt-install.sh
+        run: shellcheck install.sh scripts/check-ci-green.sh scripts/check-versions.sh scripts/check-binary-versions.sh scripts/smoke-static-linux.sh scripts/test-smoke-static-linux.sh scripts/stamp-shim.sh scripts/gate-smoke.sh scripts/ci-npm-smoke.sh scripts/ci-npm-smoke-windows.sh scripts/ci-install-nextest.sh scripts/apt-install.sh
 
       - name: sh -n (install.sh + scripts)
         run: |
           sh -n install.sh
+          sh -n scripts/check-ci-green.sh
           sh -n scripts/check-versions.sh
           sh -n scripts/check-binary-versions.sh
           sh -n scripts/smoke-static-linux.sh
@@ -814,11 +914,15 @@ jobs:
           sh -n scripts/stamp-shim.sh
           sh -n scripts/gate-smoke.sh
           sh -n scripts/ci-npm-smoke.sh
+          bash -n scripts/ci-npm-smoke-windows.sh
           sh -n scripts/ci-install-nextest.sh
           sh -n scripts/apt-install.sh
-          python3 -I -m py_compile scripts/latency-budget.py scripts/windows-test-gate.py scripts/sandbox-check/check.py scripts/ci-grok-hooks.py scripts/perf-tests.py
+          python3 -I -m py_compile scripts/latency-budget.py scripts/windows-test-gate.py scripts/sandbox-check/check.py scripts/ci-grok-hooks.py scripts/perf-tests.py scripts/test-check-ci-green.py
 
-      - name: Every perf budget runs in the latency job
+      - name: Check the release CI guard against recorded responses
+        run: python3 -I scripts/test-check-ci-green.py
+
+      - name: Check perf budget coverage in the latency and corpus jobs
         run: python3 -I scripts/perf-tests.py
 
       - name: smoke-static-linux.sh logic (stubbed readelf + docker)
