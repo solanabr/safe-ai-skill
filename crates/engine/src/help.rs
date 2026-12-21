@@ -98,13 +98,15 @@ data dir it used.
 
 const SESSION: &str = "usage:
   safe-ai-skill session
-  safe-ai-skill session init --cap <SOL>
+  safe-ai-skill session init [--cap <SOL>]
 
 Shows the active session (JSON): its public key, its cap, and the SOL the gates counted to and
 from it. `init` generates a session keypair, writes it in plain Solana-keypair format (mode
 0600) under session/<id>.json in the data dir, records the cap, and prints how to fund it. The
 gates hold the SOL sent to the key, and from it, within the cap. The cap counts SOL sent to and
-from the key; other moves keep their usual verdicts. It relaxes nothing.
+from the key. Other moves keep their usual verdicts. Give an unsigned SOL amount with at most
+9 decimal places, up to 18446744073.709551615. Omitting --cap sets a cap of 0 SOL. An invalid
+amount stops setup before it creates a key.
 ";
 
 const FIREWALL: &str = "usage:
@@ -157,7 +159,9 @@ tier, then copies the ones it takes into ~/.claude/skills (or <dir>/.claude/skil
 --home) with telemetry preambles removed, and pins them. It never downloads anything. With no
 --from it grades and pins the project's .claude/skills in place. --yes takes packs with
 warnings. --force also takes packs the tier denies. Give each path in a separate argument.
-The source and destination must not overlap. The JSON result lists packs held for review.
+The source and destination must not overlap. --from leaves the source directory or tarball
+unchanged. In place, only accepted packs can have their SKILL.md updated. Telemetry stays
+if the project pins the pack in packs.lock. The JSON result lists packs held for review.
 An error or partial result exits 1. Check failed for pack errors and unpinned for unsaved pins.
 ";
 
@@ -166,7 +170,9 @@ const REGISTRY: &str = "usage: safe-ai-skill registry [list|verify]
 `list` (the default) shows the project's skill-registry.json catalog (path from
 catalog.registry_path) with risk classes flagged; `verify` also gives the decision that each
 high-risk entry gets, and writes one audit entry for it. Neither looks at what is installed. A
-missing registry file is an empty catalog. Output is JSON.
+missing registry file is an empty catalog. A relative path starts at the session's project
+root, even in a subfolder. An unreadable or malformed catalog stops registry and add with
+a JSON error naming the path and exit code 1.
 ";
 
 const DOCTOR: &str = "usage:

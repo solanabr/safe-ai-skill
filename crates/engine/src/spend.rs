@@ -330,14 +330,30 @@ pub fn commit(plugin_data: &Path, sol_amount: f64) {
     let _ = try_commit(plugin_data, sol_amount);
 }
 
-/// Commit a final allow exactly once. A failed lock or write is reportable
-/// without reversing that decision or attempting an unlocked update.
-pub fn try_commit(plugin_data: &Path, sol_amount: f64) -> Result<(), EngineError> {
+/// How [`try_commit`] recorded a final allow's debit.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Committed {
+    /// Saved under the spend lock.
+    Locked,
+    /// Saved without the spend lock, which stayed busy past its wait or is not a lock file. A
+    /// debit another call made at the same moment may be missing.
+    Unlocked(String),
+}
+
+/// Commit a final allow exactly once, without reversing that decision. A spend lock that
+/// cannot be taken does not stop the debit: dropping it would leave the daily cap counting
+/// nothing for as long as the lock stays unavailable, so the ledger is written without it, as
+/// 1.3.12 did, and [`Committed::Unlocked`] says so. `Err` means the debit was not saved.
+pub fn try_commit(plugin_data: &Path, sol_amount: f64) -> Result<Committed, EngineError> {
     statefile::create_dir_private(plugin_data)?;
-    let _lock = statefile::FileLock::acquire(plugin_data, SPEND_LOCK)?;
+    let lock = statefile::FileLock::acquire(plugin_data, SPEND_LOCK);
     let mut ledger = SpendLedger::load(plugin_data);
     ledger.add(sol_amount);
-    ledger.save(plugin_data).map_err(Error::from)
+    ledger.save(plugin_data).map_err(Error::from)?;
+    Ok(match lock {
+        Ok(_held) => Committed::Locked,
+        Err(e) => Committed::Unlocked(e.to_string()),
+    })
 }
 
 /// Coerce an amount to a finite, non-negative `f64` (non-finite / negative → `0.0`).

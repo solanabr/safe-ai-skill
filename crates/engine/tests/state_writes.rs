@@ -140,17 +140,57 @@ fn limit_includes_the_whole_serialized_envelope_and_preserves_previous_bytes() {
 }
 
 #[test]
-fn failed_daily_lock_does_not_write_an_unlocked_debit() {
+fn failed_daily_lock_still_counts_the_debit() {
     let root = TempDir::new("spend-lock");
     let path = root.path();
     SpendLedger::load(path);
+    // A lock that is not a lock file: the debit is saved without it, and said so.
     fs::create_dir(root.join("spend.lock")).unwrap();
-    let result = spend::try_commit(path, 0.5);
-    assert_eq!(SpendLedger::load(path).total_sol, 0.0);
-    assert!(result.is_err());
-    fs::remove_dir(root.join("spend.lock")).unwrap();
-    spend::try_commit(path, 0.5).unwrap();
+    let result = spend::try_commit(path, 0.5).unwrap();
+    assert!(
+        matches!(result, spend::Committed::Unlocked(_)),
+        "{result:?}"
+    );
     assert_eq!(SpendLedger::load(path).total_sol, 0.5);
+    fs::remove_dir(root.join("spend.lock")).unwrap();
+    assert_eq!(
+        spend::try_commit(path, 0.5).unwrap(),
+        spend::Committed::Locked
+    );
+    assert_eq!(SpendLedger::load(path).total_sol, 1.0);
+}
+
+/// The daily cap keeps binding while the spend lock is unavailable: every allowed transfer is
+/// counted, so the cap stops the next one.
+#[test]
+fn the_daily_cap_binds_while_the_spend_lock_is_unavailable() {
+    let root = TempDir::new("spend-cap-lock");
+    let path = root.path();
+    SpendLedger::load(path);
+    fs::create_dir(root.join("spend.lock")).unwrap();
+    let policy = Policy::default();
+    let cap = policy.spend.daily_sol_max;
+    let per = policy.spend.per_tx_sol_max.min(cap);
+    let mut allowed = 0.0;
+    for _ in 0..10 {
+        let ledger = SpendLedger::load(path);
+        let verdict = spend::verdict(
+            per,
+            &ledger,
+            &policy,
+            safe_ai_skill::context::Network::Devnet,
+        );
+        if matches!(verdict, safe_ai_skill::gate::Verdict::Allow(_)) {
+            // The outcome is checked above; here only the count matters.
+            let _ = spend::try_commit(path, per);
+            allowed += per;
+        }
+    }
+    assert!(
+        allowed <= cap,
+        "allowed {allowed} SOL past the daily cap of {cap}"
+    );
+    assert_eq!(SpendLedger::load(path).total_sol, allowed);
 }
 
 fn request() -> GrantRequest {

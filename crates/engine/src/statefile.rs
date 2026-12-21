@@ -231,8 +231,13 @@ pub(crate) fn store_within<T: Serialize>(
     wait: Duration,
 ) -> Result<(), EngineError> {
     store_inner(dir, name, value, false, wait)?
-        .expect("unconditional store")
+        .ok_or_else(no_status)?
         .strict()
+}
+
+/// [`store_inner`] gives no status only to a conditional store that found the file.
+fn no_status() -> EngineError {
+    Error::Other("an unconditional store reported no status".to_string())
 }
 
 /// Publish a change that can be active even if the second index write failed.
@@ -241,7 +246,7 @@ pub fn store_with_status<T: Serialize>(
     name: &str,
     value: &T,
 ) -> Result<StoreStatus, EngineError> {
-    Ok(store_inner(dir, name, value, false, LOCK_WAIT)?.expect("unconditional store"))
+    store_inner(dir, name, value, false, LOCK_WAIT)?.ok_or_else(no_status)
 }
 
 /// [`store`] only when the path is absent under [`STATE_LOCK`].

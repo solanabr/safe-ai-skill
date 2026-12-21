@@ -184,19 +184,19 @@ fn a_missing_grant_is_reported_only_when_the_end_snapshot_is_valid() {
 
 #[test]
 fn a_draw_survives_revocation_or_expiry_and_a_ledger_warning() {
-    for prune in [false, true] {
+    let warnings = [
+        "grant g1 drew 0.5 SOL | spend ledger could not be saved (busy)",
+        "grant g1 drew 0.5 SOL | spend ledger saved without its lock (busy)",
+    ];
+    for (prune, reason) in [false, true]
+        .into_iter()
+        .flat_map(|p| warnings.map(|w| (p, w)))
+    {
         let (dir, proj) = tmp(if prune { "draw-pruned" } else { "draw-revoked" });
         install_grant(&dir, 0.0);
         report::session_start(&dir, "s", &proj, NOW);
         install_grant(&dir, 0.5);
-        log(
-            &dir,
-            NOW + 1,
-            "s",
-            "transfer",
-            "allow",
-            "grant g1 drew 0.5 SOL | spend ledger could not be saved (busy)",
-        );
+        log(&dir, NOW + 1, "s", "transfer", "allow", reason);
         remove_grant(&dir, prune);
         let r = end(&dir, "s", &proj, NOW + 70);
         assert_eq!(r.grants_used.len(), 1, "{}", r.summary);

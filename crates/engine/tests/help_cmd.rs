@@ -261,3 +261,11 @@ fn version_ignores_a_help_flag() {
         format!("safe-ai-skill {}", env!("CARGO_PKG_VERSION"))
     );
 }
+
+#[test]
+fn help_explains_session_cap_precision_and_the_omitted_default() {
+    let help = run_writing_nothing(&["session", "--help"]).stdout;
+    assert!(help.contains("[--cap <SOL>]"), "{help}");
+    assert!(help.contains("9 decimal places"), "{help}");
+    assert!(help.contains("0 SOL"), "{help}");
+}

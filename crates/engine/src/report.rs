@@ -400,7 +400,8 @@ impl AuditLine {
         if id.is_empty()
             || id.contains(char::is_whitespace)
             || !(tail.is_empty()
-                || (tail.starts_with(" | spend ledger could not be saved (")
+                || ((tail.starts_with(" | spend ledger could not be saved (")
+                    || tail.starts_with(" | spend ledger saved without its lock ("))
                     && tail.ends_with(')')))
         {
             return None;

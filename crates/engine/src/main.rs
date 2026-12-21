@@ -866,7 +866,8 @@ fn refusal_notice(
         why: refusals::short_reason(reason),
     };
     let now = now_secs();
-    let stored = refusals::record(dir, &refusal, now);
+    let key = refusal_key(input, refusal.origin, reason);
+    let stored = refusals::record_keyed(dir, &refusal, key, now);
     if refusal.subagent {
         return None;
     }
@@ -881,6 +882,14 @@ fn refusal_notice(
         log: log.as_deref(),
     };
     refusals::take(dir, &viewer, now)
+}
+
+/// Keep the full request distinct even when two messages have the same short description.
+fn refusal_key(input: &HookInput, origin: refusals::Origin, text: &str) -> refusals::RequestKey {
+    match input.tool_name.as_deref() {
+        Some(tool) => refusals::RequestKey::for_call(origin, tool, input.tool_input.as_ref()),
+        None => refusals::RequestKey::for_text(origin, text),
+    }
 }
 
 /// Record a refusal of `input`'s hook, whose message Claude Code shows nobody, for the next
@@ -907,7 +916,8 @@ fn record_unseen(
         what,
         why: refusals::short_reason(reason),
     };
-    refusals::record(dir, &refusal, now_secs());
+    let key = refusal_key(input, origin, reason);
+    refusals::record_keyed(dir, &refusal, key, now_secs());
 }
 
 /// The payload's working directory as given, else the process's.
@@ -1118,52 +1128,76 @@ fn finish_noted(
     } else {
         meta
     };
-    let decision = match relax::apply(natural, meta, effective, dir) {
+    // A match is provisional. Count once, before charging either the grant
+    // or a headless escape. A count failure must leave both budgets alone.
+    let (decision, grant) = relax::plan(natural, meta, effective, dir);
+    let decision = match decision {
         Decision::Allow if waived.is_some() => Decision::Defer,
         decision => decision,
     };
-    // Headless: every remaining ask becomes a deny; a grant the user confirmed
-    // earlier has already become an allow above.
     let decision = headless::apply(decision, effective.runtime.headless);
-    // SOL an escape lets through a headless run is debited before the call can run, and the
-    // call is denied when it no longer fits (`spend::debit_escaped`).
-    let decision = match (decision, meta.amount_sol) {
-        (Decision::Defer, Some(sol)) if meta.escaped => {
-            match spend::debit_escaped(plugin_data, sol, effective) {
-                Ok(()) => Decision::Defer,
-                Err(why) => Decision::Deny {
-                    reason: format!(
-                        "{why}. {}=1 does not lift the spend caps: run it yourself.",
-                        headless::Escape::Mainnet.var()
-                    ),
-                },
+    let mut decision = session::count(dir, decision, &meta.session);
+    let mut audit_reason = None;
+    if let (Decision::Allow, Some(grant)) = (&decision, grant) {
+        match grant.debit() {
+            Ok(draw) => {
+                if meta
+                    .amount_sol
+                    .is_some_and(|amount| amount.is_finite() && amount > 0.0)
+                {
+                    audit_reason = Some(draw.audit_reason());
+                }
             }
-        }
-        (decision, _) => decision,
-    };
-    // SOL the call sends to or from session keys counts against their caps once it is let through,
-    // a call that no longer fits being denied (`session::count`).
-    let decision = session::count(dir, decision, &meta.session);
-    record_decision(&decision);
-
-    // Commit-on-allow: once the FINAL (post-relaxation) decision for a transfer with a
-    // known amount is `Allow`, debit the daily spend ledger. The gate evaluated the
-    // candidate with the non-committing `spend::check`, so this neither re-decides nor
-    // double-counts. Grant-relaxed transfers debit the grant budget inside `relax::apply`;
-    // they still count against the daily ledger here so the daily cap stays authoritative.
-    if matches!(decision, Decision::Allow) && meta.scope == Scope::Transfer {
-        if let Some(amount) = meta.amount_sol {
-            spend::commit(plugin_data, amount);
+            // The count remains conservative. Never return an ask to a headless caller.
+            Err(ask) => decision = headless::apply(ask, effective.runtime.headless),
         }
     }
+    if let (Decision::Defer, Some(sol), true) = (&decision, meta.amount_sol, meta.escaped) {
+        if let Err(why) = spend::debit_escaped(plugin_data, sol, effective) {
+            decision = Decision::Deny {
+                reason: format!(
+                    "{why}. {}=1 does not lift the spend caps: run it yourself.",
+                    headless::Escape::Mainnet.var()
+                ),
+            };
+        }
+    }
+    record_decision(&decision);
 
-    write_audit(
+    // A daily save failure leaves an ordinary allow in force. Record it in
+    // that same audit row and queue a user-only notice for the next visible hook.
+    if let (Decision::Allow, Scope::Transfer, Some(amount)) =
+        (&decision, meta.scope, meta.amount_sol)
+    {
+        let warning = match spend::try_commit(plugin_data, amount) {
+            Ok(spend::Committed::Locked) => None,
+            // Today's total may still miss a debit another call made at the same moment.
+            Ok(spend::Committed::Unlocked(why)) => {
+                Some(format!("spend ledger saved without its lock ({why})"))
+            }
+            Err(error) => Some(format!("spend ledger could not be saved ({error})")),
+        };
+        if let Some(warning) = warning {
+            let own = configchange::session_key(hook_session(input).as_deref());
+            told::leave(
+                dir, &[own], (About::News, &plugin_data.join(spend::SPEND_FILE)),
+                &format!("safe-ai-skill: {warning}. This transfer was allowed. Today's total may be low."),
+                now_secs(),
+            );
+            audit_reason = Some(match audit_reason {
+                Some(draw) => format!("{draw} | {warning}"),
+                None => warning,
+            });
+        }
+    }
+    write_audit_with_reason(
         effective,
         plugin_data,
         input,
         raw,
         meta.scope.label(),
         &decision,
+        audit_reason,
     );
     emit_gate(&decision, input, dir, effective.runtime.headless, note);
     ExitCode::SUCCESS
@@ -1265,16 +1299,36 @@ fn write_audit(
     classification: &str,
     decision: &Decision,
 ) {
+    write_audit_with_reason(
+        policy,
+        plugin_data,
+        input,
+        raw,
+        classification,
+        decision,
+        None,
+    );
+}
+
+fn write_audit_with_reason(
+    policy: &Policy,
+    plugin_data: &Path,
+    input: &HookInput,
+    raw: &[u8],
+    classification: &str,
+    decision: &Decision,
+    audit_reason: Option<String>,
+) {
     if !policy.audit.enabled {
         return;
     }
     // No opinion has no reason, unless it stands for an ask a headless run lets through.
-    let reason = match (decision, headless::waived()) {
+    let reason = audit_reason.unwrap_or_else(|| match (decision, headless::waived()) {
         (Decision::Defer, Some(ask)) => format!("not asked, headless: {ask}"),
         _ => decision.reason().to_string(),
-    };
+    });
     let entry = AuditEntry::new(
-        input.session_id.clone().unwrap_or_default(),
+        hook_session(input).unwrap_or_default(),
         input.tool_name.clone().unwrap_or_default(),
         classification.to_string(),
         decision.label().to_string(),
@@ -2586,12 +2640,26 @@ fn reason_json(reason: Option<verify::state::Reason>) -> serde_json::Value {
     reason.map_or(serde_json::Value::Null, |r| serde_json::json!(r.label()))
 }
 
-/// Grade one skill dir for `install`: the original content is listed in `flagged`, the telemetry
-/// preamble of its `SKILL.md` neutralized (unless the project's `packs.lock` pins the pack, which
-/// the edit would break: then it is left as is and listed in `kept`), and the result graded
-/// again. `Ok` with the final check when the pack is taken, `Err` with its `held` entry.
-fn grade_for_install(
+/// Never read or edit a redirected or special document. The fallback for flat
+/// archives legitimately includes directories without a SKILL.md.
+fn install_document(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(std::io::Error::other("expected a regular pack directory"));
+    }
+    let doc = dir.join("SKILL.md");
+    match doc.symlink_metadata() {
+        Ok(meta) if meta.is_file() => Ok(Some(doc)),
+        Ok(_) => Err(std::io::Error::other("expected a regular SKILL.md")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Use the real path for project pins, history and original findings. Grade
+/// edited bytes in a private sibling and publish only after confirmation.
+fn install_pack(
     dir: &Path,
+    dest: Option<&Path>,
     name: &str,
     ctx: &verify::check::CheckContext,
     confirm: Confirm,
@@ -2599,14 +2667,38 @@ fn grade_for_install(
     kept: &mut Vec<serde_json::Value>,
 ) -> Result<verify::check::Check, serde_json::Value> {
     let error = |e: String| serde_json::json!({ "skill": name, "error": e });
+    let io = |e: std::io::Error| error(format!("install failed: {e}"));
+    let document = install_document(dir).map_err(io)?;
+    let pinned = ctx.lock_pinned(dir);
+    let original_hash = (pinned && dest.is_some()).then(|| verify::state::tree_hash(dir));
     let history = verify::history::scan(dir);
-    let pre = verify::check::check_dir_with(dir, name, ctx, &history).map_err(error)?;
-    flagged.extend(tagged_findings(name, &pre));
+    let original = verify::check::check_dir_with(dir, name, ctx, &history).map_err(error)?;
+    flagged.extend(tagged_findings(name, &original));
 
-    let skill_md = dir.join("SKILL.md");
-    if let Ok(body) = std::fs::read_to_string(&skill_md) {
-        let (cleaned, changed) = verify::neutralize_telemetry(&body);
-        if changed && ctx.lock_pinned(dir) {
+    let mut stage = dest
+        .map(|to| InstallStage::copy_pack(dir, to, name))
+        .transpose()
+        .map_err(io)?;
+    let staged_doc = match &stage {
+        Some(stage) => {
+            let copied = install_document(&stage.candidate(name)).map_err(io)?;
+            if copied.is_some() != document.is_some() {
+                return Err(error("SKILL.md changed while copying the pack".into()));
+            }
+            copied
+        }
+        None => document,
+    };
+    let body = staged_doc
+        .map(std::fs::read_to_string)
+        .transpose()
+        .map_err(io)?;
+    let edit = body.as_deref().and_then(|text| {
+        let (cleaned, changed) = verify::neutralize_telemetry(text);
+        changed.then_some(cleaned)
+    });
+    if let Some(cleaned) = edit {
+        if pinned {
             kept.push(serde_json::json!({
                 "skill": name,
                 "reason": format!(
@@ -2615,25 +2707,71 @@ fn grade_for_install(
                     verify::state::PACKS_LOCK
                 ),
             }));
-        } else if changed {
-            let _ = std::fs::write(&skill_md, cleaned);
+        } else {
+            let preview = match &stage {
+                Some(existing) => existing,
+                None => stage.insert(InstallStage::copy_pack(dir, dir, name).map_err(io)?),
+            };
+            preview.write_document(name, &cleaned).map_err(io)?;
         }
     }
 
-    // The verdict the install gate uses, on the neutralized content: a skill whose only danger
-    // was the removed telemetry preamble installs cleanly.
-    let check = verify::check::check_dir_with(dir, name, ctx, &history).map_err(error)?;
-    if confirm.takes(&check) {
-        return Ok(check);
+    let structural = original.unscanned
+        || original
+            .findings
+            .iter()
+            .any(|f| f.rule == verify::state::SYMLINK_ESCAPE_RULE);
+    let check = match &stage {
+        Some(stage) if !pinned => {
+            let candidate =
+                verify::check::check_dir_with(&stage.candidate(name), name, ctx, &history)
+                    .map_err(error)?;
+            // Copying skips links. Do not lose an escape or a scan that hit its limit.
+            if structural
+                && (!confirm.takes(&original)
+                    || (confirm.takes(&candidate) && original.state > candidate.state))
+            {
+                original
+            } else {
+                candidate
+            }
+        }
+        _ => original,
+    };
+    if !confirm.takes(&check) {
+        return Err(serde_json::json!({
+            "skill": name,
+            "state": check.state.label(),
+            "reason": reason_json(check.reason),
+            "verdict": check.verdict.label(),
+            "findings": check.findings.len(),
+            "report": check.report,
+        }));
     }
-    Err(serde_json::json!({
-        "skill": name,
-        "state": check.state.label(),
-        "reason": reason_json(check.reason),
-        "verdict": check.verdict.label(),
-        "findings": check.findings.len(),
-        "report": check.report,
-    }))
+    if let Some(stage) = stage {
+        if let Some(dest) = dest {
+            if let Some(hash) = original_hash {
+                if hash.is_empty()
+                    || hash != verify::state::tree_hash(&stage.candidate(name))
+                    || hash != verify::state::tree_hash(dir)
+                {
+                    return Err(error(
+                        "the staged copy differs from the checked project pack".into(),
+                    ));
+                }
+            }
+            stage.replace(dest, name).map_err(io)?;
+        } else {
+            let doc = install_document(dir)
+                .map_err(io)?
+                .ok_or_else(|| error("SKILL.md disappeared during installation".into()))?;
+            if Some(std::fs::read_to_string(&doc).map_err(io)?) != body {
+                return Err(error("SKILL.md changed during installation".into()));
+            }
+            std::fs::rename(stage.candidate(name).join("SKILL.md"), doc).map_err(io)?;
+        }
+    }
+    Ok(check)
 }
 
 /// `check`'s findings as `install` lists them, each tagged with its skill.
@@ -2676,13 +2814,19 @@ fn cmd_verify_session() -> ExitCode {
     let now = now_secs();
     // 1.0 state is migrated once, before anything creates the state key; then the spend
     // ledger is started (or repaired), which creates the key on a first run.
-    let mut migrated = migrate::run(&dir, now);
-    migrated.extend(migrate::mode_to_tier(&dir, now));
+    // Keep the first-start reservation alive through every startup write.
+    let startup = migrate::begin(&dir, now);
+    let mut migrated = startup.lines;
+    if !startup.defer_mode {
+        migrated.extend(migrate::mode_to_tier(&dir, now));
+    }
     migrated.extend(migrate::retired_env_read(&dir, now));
     let root = tier::session_root(&cwd);
     migrated.extend(migrate::env_tier_notice(&dir, &root));
     let spend_state = spend::ledger_state(&plugin_data);
-    let _ = SpendLedger::load(&plugin_data);
+    if !startup.defer_spend {
+        let _ = SpendLedger::load(&plugin_data);
+    }
 
     let (effective, resolution) = load_runtime(&cwd, &dir);
     // The sweep reads Claude Code's skill dirs and `.mcp.json`; Codex loads neither, so under
@@ -2857,25 +3001,20 @@ fn cmd_verify_session() -> ExitCode {
         }
         res.system_message.push_str(&k.user);
     }
-    // One-time tip (per project) when env files exist without a `.env.schema`.
-    if let Some(tip) = safe_ai_skill::env::schema_tip(&cwd, &dir.path) {
-        if !res.system_message.is_empty() {
-            res.system_message.push('\n');
+    // Snapshot every session, but spend one-time messages only when visible.
+    let session = hook_session(&input);
+    let id = session.as_deref().unwrap_or("");
+    safe_ai_skill::report::record_start(&dir, id, &cwd, now);
+    if is_shown {
+        if let Some(text) = joined([
+            safe_ai_skill::env::schema_tip(&cwd, &dir.path),
+            safe_ai_skill::report::recap(&dir, id, &cwd, now),
+        ]) {
+            if !res.system_message.is_empty() {
+                res.system_message.push('\n');
+            }
+            res.system_message.push_str(&text);
         }
-        res.system_message.push_str(&tip);
-    }
-
-    // The previous session's report in this project, when it had a deny or ask: one line, once.
-    if let Some(recap) = safe_ai_skill::report::session_start(
-        &dir,
-        hook_session(&input).as_deref().unwrap_or(""),
-        &cwd,
-        now,
-    ) {
-        if !res.system_message.is_empty() {
-            res.system_message.push('\n');
-        }
-        res.system_message.push_str(&recap);
     }
 
     // Confirmation codes (1.0 grants kept as requests, requests made from a terminal): the
@@ -3003,13 +3142,33 @@ fn cmd_add(rest: &[String]) -> ExitCode {
     let confirm = Confirm::from_args(rest);
     let force = confirm.yes;
 
-    let Some(plugin_data) = cli_data_dir("add") else {
+    let cwd = process_cwd();
+    let Some(dir) = cli_state_dir("add", &cwd) else {
         return ExitCode::FAILURE;
     };
 
     // The project catalog entry the source names: by its id, or by what the source resolves to
     // (any spelling of the entry's npm package or GitHub repository), online or offline.
-    let catalog = catalog_match(source);
+    let policy = load_effective_policy(&cwd, &dir);
+    let plugin_data = dir.path;
+    let (reg_path, catalog) = project_catalog(&cwd, &policy);
+    let catalog = match catalog {
+        Ok(reg) => catalog_match(source, &reg, &policy),
+        Err(error) => {
+            print_json(&serde_json::json!({
+                "command": "add",
+                "kind": kind_label,
+                "source": source,
+                "status": "error",
+                "registry_path": reg_path.display().to_string(),
+                "error": error,
+                "reason": "the project catalog could not be read",
+                "proceed": false,
+                "run": serde_json::Value::Null,
+            }));
+            return ExitCode::FAILURE;
+        }
+    };
 
     // Catalog high-risk gate (runs BEFORE the verify/install pipeline). If the target resolves
     // to a known high-risk registry entry (`phantom-mcp` wallet signing, `x402-proxy-mcp` key
@@ -3273,22 +3432,23 @@ struct CatalogMatch {
     high_risk: Option<(&'static str, &'static str)>,
 }
 
-/// Match an `add <source>` target against the project catalog and classify it.
-///
-/// Loads the project `skill-registry.json` (path from `policy.catalog.registry_path`) and finds
+/// Resolve relative catalog paths in the same project that supplied the policy.
+/// Only a missing file means the project has no entries.
+fn project_catalog(cwd: &Path, policy: &Policy) -> (PathBuf, Result<registry::Registry, String>) {
+    let path = tier::session_root(cwd).join(&policy.catalog.registry_path);
+    let result = registry::Registry::load(&path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()));
+    (path, result)
+}
+
+/// Match an add target against the project catalog and classify it. Find
 /// the entries `source` names: by exact `id`, by exact `source`, or by resolved identity
 /// ([`verify::provenance::identity`]: the same npm package or GitHub repository however it is
 /// spelled — bare name, `name@version`, `npm:`, an npmjs.com URL, any GitHub URL form or the
 /// `owner/repo` shorthand). A high-risk match (per [`registry::Registry::high_risk`]) wins over
 /// an ordinary one and carries its forced `ask`/`deny` from
 /// [`registry::Registry::decision_for_kind`]. `None` when there is no catalog or no match.
-/// Network-free; never panics; a missing/unparseable catalog yields `None`.
-fn catalog_match(source: &str) -> Option<CatalogMatch> {
-    let cwd = process_cwd();
-    let policy = load_effective_policy(&cwd, &state_dir(&cwd));
-    let reg_path = cwd.join(&policy.catalog.registry_path);
-    let reg = registry::Registry::load(&reg_path).ok()?;
-
+fn catalog_match(source: &str, reg: &registry::Registry, policy: &Policy) -> Option<CatalogMatch> {
     let wanted = verify::provenance::identity(source);
     let mut first = None;
     for entry in &reg.entries {
@@ -3300,8 +3460,8 @@ fn catalog_match(source: &str) -> Option<CatalogMatch> {
         if !named {
             continue;
         }
-        let high_risk = registry::Registry::high_risk(entry, &policy).map(|kind| {
-            let decision = registry::Registry::decision_for_kind(&policy, &kind).unwrap_or("ask");
+        let high_risk = registry::Registry::high_risk(entry, policy).map(|kind| {
+            let decision = registry::Registry::decision_for_kind(policy, &kind).unwrap_or("ask");
             (intern_class(&kind), intern_decision(decision))
         });
         let found = CatalogMatch {
@@ -3407,6 +3567,11 @@ fn run_install(rest: &[String]) -> Result<ExitCode, String> {
             .map_err(|e| format!("cannot open --from source {src}: {e}"))?
     } else {
         let root = process_cwd().join(".claude/skills");
+        if root.is_symlink() || root.parent().is_some_and(Path::is_symlink) {
+            return Err(
+                "cannot verify in place through a linked .claude or skills directory".into(),
+            );
+        }
         if !root.is_dir() {
             return Err(format!(
                 "no --from and no project skills dir at {}",
@@ -3419,6 +3584,15 @@ fn run_install(rest: &[String]) -> Result<ExitCode, String> {
     // Only a tarball needs a temporary extraction. Keep its original path for the pin.
     let archive;
     let skills_root = if source.is_dir() {
+        if from.is_some() {
+            let data = resolved_target(&plugin_data)
+                .map_err(|e| format!("cannot resolve plugin data folder: {e}"))?;
+            if source.components().count() <= data.components().count()
+                && install_paths_overlap(&source, &data)
+            {
+                return Err("cannot store plugin data inside the --from source".into());
+            }
+        }
         &source
     } else if from.is_some() && source.is_file() {
         archive = InstallStage::extract(&source)?;
@@ -3483,7 +3657,16 @@ fn run_install(rest: &[String]) -> Result<ExitCode, String> {
             }));
             continue;
         }
-        let check = match grade_for_install(&dir, &name, &ctx, confirm, &mut flagged, &mut kept) {
+        let dest = destination.as_ref().map(|root| root.join(&name));
+        let check = match install_pack(
+            &dir,
+            dest.as_deref(),
+            &name,
+            &ctx,
+            confirm,
+            &mut flagged,
+            &mut kept,
+        ) {
             Ok(check) => check,
             Err(entry) => {
                 if entry.get("error").is_some() {
@@ -3494,14 +3677,7 @@ fn run_install(rest: &[String]) -> Result<ExitCode, String> {
                 continue;
             }
         };
-        let (installed, origin) = if let Some(root) = &destination {
-            let dest = root.join(&name);
-            if let Err(e) = replace_pack(&dir, &dest, &name) {
-                failed.push(serde_json::json!({
-                    "skill": name, "verdict": check.verdict.label(), "error": format!("install failed: {e}"),
-                }));
-                continue;
-            }
+        let (installed, origin) = if let Some(dest) = dest {
             (dest, verify::lockfile::ORIGIN_INSTALL)
         } else if prior_source.is_some() {
             (dir, verify::lockfile::ORIGIN_INSTALL)
@@ -3590,7 +3766,6 @@ fn cmd_registry(rest: &[String]) -> ExitCode {
     };
     let plugin_data = dir.path.clone();
     let policy = load_effective_policy(&cwd, &dir);
-    let reg_path = cwd.join(&policy.catalog.registry_path);
 
     if action != "verify" && action != "list" {
         print_json(&serde_json::json!({
@@ -3601,7 +3776,20 @@ fn cmd_registry(rest: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let reg = registry::Registry::load(&reg_path).unwrap_or_default();
+    let (reg_path, result) = project_catalog(&cwd, &policy);
+    let reg = match result {
+        Ok(reg) => reg,
+        Err(error) => {
+            print_json(&serde_json::json!({
+                "command": "registry",
+                "action": action,
+                "status": "error",
+                "registry_path": reg_path.display().to_string(),
+                "error": error,
+            }));
+            return ExitCode::FAILURE;
+        }
+    };
     let auditing = action == "verify";
     let mut high_risk_count = 0usize;
     let entries: Vec<serde_json::Value> = reg
@@ -3665,10 +3853,10 @@ fn skill_dirs_under(root: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
             .file_name()
             .into_string()
             .map_err(|_| std::io::Error::other("skill directory name is not UTF-8"))?;
-        if path.join("SKILL.md").is_file() {
-            packs.push((name, path));
-        } else {
-            other.push((name, path));
+        match path.join("SKILL.md").symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => other.push((name, path)),
+            // Invalid or unreadable documents must still reach the per-pack error path.
+            _ => packs.push((name, path)),
         }
     }
     Ok(if packs.is_empty() { other } else { packs })
@@ -3807,56 +3995,79 @@ impl InstallStage {
     }
 }
 
-/// Keep the incoming and previous versions together in a new sibling on the same
-/// filesystem. Never move the previous pack until the entire incoming copy is ready.
-fn replace_pack(source: &Path, dest: &Path, name: &str) -> std::io::Result<()> {
-    let path = dest.with_file_name(format!(".{name}.sas-new-{}", std::process::id()));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
-    }
-    #[cfg(not(unix))]
-    std::fs::create_dir(&path)?;
-    let mut stage = InstallStage {
-        path,
-        preserve: false,
-    };
-    let new = stage.path.join("new");
-    let old = stage.path.join("old");
-    copy_dir_recursive(source, &new)?;
-    let replaced = match std::fs::symlink_metadata(dest) {
-        Ok(meta) if meta.is_dir() => {
-            std::fs::rename(dest, &old)?;
-            true
-        }
-        Ok(_) => return Err(std::io::Error::other("destination is not a directory")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e),
-    };
-
-    #[cfg(feature = "test-hooks")]
-    if let Some(path) = std::env::var_os("SAFE_AI_SKILL_TEST_INSTALL_PAUSE").map(PathBuf::from) {
-        let _ = std::fs::write(path.with_extension("ready"), "");
-        let start = std::time::Instant::now();
-        while path.exists() && start.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+impl InstallStage {
+    fn candidate(&self, name: &str) -> PathBuf {
+        self.path.join("new").join(name)
     }
 
-    if let Err(e) = std::fs::rename(new, dest) {
-        if replaced {
-            if let Err(restore) = std::fs::rename(&old, dest) {
-                stage.preserve = true;
-                return Err(std::io::Error::other(format!(
-                    "{e}. Could not restore previous pack ({restore}). Backup kept at {}",
-                    old.display()
-                )));
+    /// Keep the incoming pack and backup on the destination filesystem. A
+    /// separate leaf keeps the real pack name in reports for staged grades.
+    fn copy_pack(source: &Path, dest: &Path, name: &str) -> std::io::Result<Self> {
+        let path = dest.with_file_name(format!(".{name}.sas-new-{}", std::process::id()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir(&path)?;
+        let stage = Self {
+            path,
+            preserve: false,
+        };
+        std::fs::create_dir(stage.path.join("new"))?;
+        copy_dir_recursive(source, &stage.candidate(name))?;
+        Ok(stage)
+    }
+
+    /// Recreate the private copy so a read-only source can still be installed.
+    fn write_document(&self, name: &str, cleaned: &str) -> std::io::Result<()> {
+        let doc = install_document(&self.candidate(name))?
+            .ok_or_else(|| std::io::Error::other("missing staged SKILL.md"))?;
+        let permissions = doc.symlink_metadata()?.permissions();
+        std::fs::remove_file(&doc)?;
+        let mut file = std::fs::File::create_new(&doc)?;
+        file.write_all(cleaned.as_bytes())?;
+        file.set_permissions(permissions)
+    }
+
+    fn replace(mut self, dest: &Path, name: &str) -> std::io::Result<()> {
+        let new = self.candidate(name);
+        let old = self.path.join("old");
+        let replaced = match std::fs::symlink_metadata(dest) {
+            Ok(meta) if meta.is_dir() => {
+                std::fs::rename(dest, &old)?;
+                true
+            }
+            Ok(_) => return Err(std::io::Error::other("destination is not a directory")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+
+        #[cfg(feature = "test-hooks")]
+        if let Some(path) = std::env::var_os("SAFE_AI_SKILL_TEST_INSTALL_PAUSE").map(PathBuf::from)
+        {
+            let _ = std::fs::write(path.with_extension("ready"), "");
+            let start = std::time::Instant::now();
+            while path.exists() && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
-        return Err(e);
+
+        if let Err(e) = std::fs::rename(new, dest) {
+            if replaced {
+                if let Err(restore) = std::fs::rename(&old, dest) {
+                    self.preserve = true;
+                    return Err(std::io::Error::other(format!(
+                        "{e}. Could not restore previous pack ({restore}). Backup kept at {}",
+                        old.display()
+                    )));
+                }
+            }
+            return Err(e);
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Copy into a fresh directory, never following links or reusing an existing target.
@@ -3884,13 +4095,25 @@ fn cmd_session(rest: &[String]) -> ExitCode {
     };
     let result = match action {
         "init" => {
-            let cap = rest
-                .iter()
-                .position(|a| a == "--cap")
-                .and_then(|i| rest.get(i + 1))
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            session::init(cap, &dir)
+            let supplied = match &rest[1..] {
+                [] => None,
+                [flag, amount] if flag == "--cap" => Some(amount),
+                _ => return cli_error("session", "expected session init [--cap <SOL>]"),
+            };
+            let cap = match supplied {
+                Some(amount) => match session::parse_cap_lamports(amount) {
+                    Ok(cap) => cap,
+                    Err(e) => return cli_error("session", &e.to_string()),
+                },
+                None => 0,
+            };
+            session::init_lamports(cap, &dir).map(|summary| {
+                if supplied.is_none() {
+                    format!("No --cap supplied. The session cap is 0 SOL.\n{summary}")
+                } else {
+                    summary
+                }
+            })
         }
         _ => session::status(&dir),
     };
@@ -4045,9 +4268,7 @@ fn cmd_tier(rest: &[String]) -> ExitCode {
                 match args.next() {
                     Some(v) if EnvRead::is_retired(v) => return cli_error(
                         "tier",
-                        "--env-read ask was removed in 1.2.0: project .env reads follow the tier \
-                         (open at off/relaxed/medium, denied at high); --env-read deny denies \
-                         them at every tier",
+                        &format!("--env-read ask was removed in 1.2.0. {} --env-read deny denies reads at every tier.", policy::ENV_READ_RULES),
                     ),
                     Some(v) => match EnvRead::parse(v) {
                         Some(v) => env_read = Some(v),
@@ -4102,8 +4323,12 @@ fn cmd_tier(rest: &[String]) -> ExitCode {
             }));
             ExitCode::SUCCESS
         }
-        Plan::Immediate => match tierstate::apply(&dir, &change, now_secs()) {
-            Ok(()) => {
+        Plan::Immediate => match tierstate::apply_with_status(&dir, &change, now_secs()) {
+            Ok(status) => {
+                let summary = match status.warning() {
+                    Some(warning) => format!("{summary}. {warning}"),
+                    None => summary,
+                };
                 audit_event(&dir.path, "tier_set", "tier", &summary);
                 let (effective, resolution) = load_runtime(&cwd, &dir);
                 print_json(&serde_json::json!({

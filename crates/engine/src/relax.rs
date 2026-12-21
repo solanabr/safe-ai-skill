@@ -37,8 +37,10 @@ use crate::policy::Policy;
 use crate::tierstate;
 
 /// A possible relaxation, held while the caller checks its other limits.
-/// Dropping it leaves the budget untouched.
+/// Dropping it leaves the budget untouched, so the allow [`plan`] returns with it stands only
+/// once [`GrantMatch::debit`] succeeds.
 #[derive(Debug)]
+#[must_use = "an allow planned from a grant stands only once `debit()` succeeds"]
 pub struct GrantMatch<'a> {
     dir: &'a DataDir,
     meta: &'a GateMeta,

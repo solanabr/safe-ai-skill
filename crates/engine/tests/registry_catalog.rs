@@ -3,7 +3,7 @@
 //! Lays out a fixture project whose `.claude/skills/skill-registry.json` is a real subset of
 //! solana-ai-kit's opt-in catalog (`phantom-mcp`, `x402-proxy-mcp`, plus two ordinary clean
 //! entries), then drives `registry list` / `registry verify` / `add` with the project as the
-//! process cwd (the catalog path resolves against `current_dir()`). Asserts:
+//! process cwd (including a cwd below the project root). Asserts:
 //!   - `list` enumerates every entry with its opt-in status,
 //!   - high-risk entries surface their forced class decision (`ask`) while ordinary entries do
 //!     not, and `verify` records a `high_risk` count,
@@ -467,4 +467,110 @@ fn add_an_ordinary_catalog_id_grades_its_source() {
         ],
     );
     assert_eq!(v["catalog_entry"], "ux-writing-skill", "{v}");
+}
+
+#[test]
+fn project_catalog_follows_the_root_from_a_subfolder() {
+    let project = TempDir::new("catalog-nested");
+    let data = TempDir::new("catalog-data");
+    let home = TempDir::new("catalog-home");
+    let nested = project.path().join("src/deep");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir(project.path().join(".git")).unwrap();
+    let run = |cwd: &Path, args: &[&str]| run_in_project(cwd, data.path(), home.path(), args);
+    assert_eq!(run(&nested, &["registry"])["count"], 0);
+    build_project(project.path());
+    for action in ["list", "verify"] {
+        let args = ["registry", action];
+        let root = run(project.path(), &args);
+        assert_eq!(root["count"], 4);
+        assert_eq!(run(&nested, &args), root);
+    }
+}
+
+#[test]
+fn project_catalog_holds_high_risk_add_from_a_subfolder() {
+    let project = TempDir::new("catalog-add");
+    let data = TempDir::new("catalog-data");
+    let home = TempDir::new("catalog-home");
+    let nested = project.path().join("src/deep");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir(project.path().join(".git")).unwrap();
+    build_project(project.path());
+    let v = run_in_project(
+        &nested,
+        data.path(),
+        home.path(),
+        &["add", "mcp", "@phantom/mcp-server@1.2.3", "--offline"],
+    );
+    assert_eq!(v["status"], "high_risk_ask", "{v}");
+    assert_eq!(v["proceed"], false);
+    assert!(v["run"].is_null());
+}
+
+fn broken_project_catalog(unreadable: bool, add: bool) {
+    let project = TempDir::new("catalog-error");
+    let data = TempDir::new("catalog-data");
+    let home = TempDir::new("catalog-home");
+    let nested = project.path().join("src/deep");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir(project.path().join(".git")).unwrap();
+    let catalog = project.path().join(".claude/skills/skill-registry.json");
+    std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+    if unreadable {
+        // A directory at the file path also fails for users who can bypass read permissions.
+        std::fs::create_dir(&catalog).unwrap();
+    } else {
+        std::fs::write(&catalog, "{").unwrap();
+    }
+    for cwd in [nested.as_path(), project.path()] {
+        let commands: &[&[&str]] = if add {
+            &[
+                &["add", "mcp", "phantom-mcp", "--offline"],
+                &["add", "mcp", "phantom-mcp", "--offline", "--yes", "--force"],
+            ]
+        } else {
+            &[&["registry", "list"], &["registry", "verify"]]
+        };
+        for args in commands {
+            let run = Invocation::new(args)
+                .plugin_data(data.path())
+                .home(home.path())
+                .cwd(cwd)
+                .stdin("{}")
+                .run();
+            let v = run.json();
+            assert_eq!(run.code, Some(1), "{v}");
+            assert_eq!(v["status"], "error", "{v}");
+            let actual = Path::new(v["registry_path"].as_str().unwrap());
+            assert_eq!(
+                actual.canonicalize().unwrap(),
+                catalog.canonicalize().unwrap()
+            );
+            assert!(v["error"].as_str().unwrap().contains("skill-registry.json"));
+            if add {
+                assert_eq!(v["proceed"], false);
+                assert_eq!(v.get("run"), Some(&serde_json::Value::Null));
+                assert_eq!(v["reason"], "the project catalog could not be read");
+            } else {
+                assert!(v.get("count").is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn project_catalog_parse_error_is_visible() {
+    broken_project_catalog(false, false);
+}
+
+#[test]
+fn project_catalog_read_error_is_visible() {
+    broken_project_catalog(true, false);
+}
+
+#[test]
+fn project_catalog_error_holds_add_even_with_confirmation() {
+    broken_project_catalog(false, true);
+    broken_project_catalog(true, true);
 }

@@ -747,3 +747,54 @@ fn a_blocked_settings_change_nobody_saw_is_told_in_the_next_session() {
         assert_eq!(world.prompt("s2"), None, "{source}: told once");
     }
 }
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn two_subagent_mcp_inputs_are_told_separately() {
+    let w = World::new("rf-distinct");
+    std::fs::copy(w.proj.join("id.json"), w.proj.join("other.json")).unwrap();
+    let tool = "mcp__filesystem__read_file";
+    for (n, path) in ["id.json", "other.json", "id.json"].into_iter().enumerate() {
+        let out = output(&w.run(
+            &["gate-mcp"],
+            json!({
+                "session_id":"distinct","agent_id":"worker","tool_use_id":format!("call-{n}"),
+                "cwd":w.proj.path(),"hook_event_name":"PreToolUse","tool_name":tool,
+                "tool_input":{"path":path}
+            }),
+            false,
+        ));
+        assert_eq!(decision(&out), "deny", "{out}");
+        assert!(told(&out).is_none());
+    }
+    let notice = w.after("distinct", "Agent").unwrap();
+    assert_eq!(notice.matches(tool).count(), 2, "{notice}");
+    assert!(notice.contains("2 times"), "{notice}");
+    assert_eq!(w.after("distinct", "Agent"), None);
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn permission_requests_differ_beyond_the_short_command() {
+    let w = World::new("rf-long");
+    for ending in ["first", "second"] {
+        let command = format!("cat id.json # {}{ending}", "a".repeat(120));
+        let out = output(&w.run(
+            &["gate-permission"],
+            json!({
+                "session_id":"long", "hook_event_name":"PermissionRequest",
+                "tool_name":"Bash","cwd":w.proj.path(),"permission_mode":"bypassPermissions",
+                "tool_input":{"command":command}
+            }),
+            false,
+        ));
+        assert_eq!(
+            out["hookSpecificOutput"]["decision"]["behavior"], "deny",
+            "{out}"
+        );
+        let notice = w
+            .after("long", "Bash")
+            .expect("each distinct permission refusal must be told");
+        assert!(notice.contains("cat id.json"), "{notice}");
+    }
+}
