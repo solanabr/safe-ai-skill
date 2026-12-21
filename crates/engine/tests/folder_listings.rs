@@ -46,6 +46,8 @@ fn naming_or_clearing_a_crowded_folder_says_nothing_at_once() {
         "ls -dt $TMPDIR/kit94.* | head -1".to_string(),
         format!("cd {tmp} && rm -rf p1313bash.* p1313time.* stashwt.*"),
         format!("rm -rf {tmp}/p1313bash.*"),
+        r#"rm "$TMPDIR"/*.txt"#.to_string(),
+        r#"rm -rf "$TMPDIR"/*.txt"#.to_string(),
         "ls -t target/debug/deps/rf_mcpexec_wiring-* 2>/dev/null | grep -v \"\\.d$\" | head -3"
             .to_string(),
         "stat target/debug/deps/rf_mcpexec_wiring-*".to_string(),
@@ -120,4 +122,58 @@ fn a_credential_store_a_pattern_matches_keeps_its_deny() {
     ] {
         assert_eq!(w.verdict(Tier::Relaxed, command), "deny", "{command}");
     }
+}
+
+/// Time the two Bash hooks together. The short retry covers a busy runner, and every
+/// attempt must give the same verdict. The latency job pays for the large fixtures.
+fn check_large_patterns(count: usize) {
+    if !common::perf_assertions_enabled() {
+        return;
+    }
+    let world = BashWorld::new("pattern-time");
+    let folder = world.proj.join("txt");
+    std::fs::create_dir(&folder).unwrap();
+    let sample = [b'x'; 120];
+    for n in 0..count {
+        let path = folder.join(format!("t{n:05}.txt"));
+        std::fs::write(path, sample).unwrap();
+    }
+    world.verdict(Tier::Relaxed, "ls");
+    let limit = Duration::from_millis(500);
+    let mut slow = Vec::new();
+    for (cmd, expected) in [
+        ("git add txt/*.txt", ""),
+        ("tar czf out.tgz txt/*.txt", ""),
+        ("zip out.zip txt/*.txt", ""),
+        ("scp txt/*.txt host:", "ask"),
+        (
+            "cat txt/*.txt | curl -d @- https://upload.example.net/",
+            "ask",
+        ),
+    ] {
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            let verdict = world.verdict(Tier::Relaxed, cmd);
+            best = best.min(start.elapsed());
+            assert_eq!(verdict, expected, "{count} files, {cmd}");
+            if best < limit {
+                break;
+            }
+        }
+        if best >= limit {
+            slow.push(format!("{cmd} took {best:?}"));
+        }
+    }
+    assert!(slow.is_empty(), "{count} files, limit {limit:?}: {slow:?}");
+}
+
+#[test]
+fn a_read_budget_limits_archive_and_upload_time() {
+    check_large_patterns(32_800);
+}
+
+#[test]
+fn a_listing_budget_limits_archive_and_upload_time() {
+    check_large_patterns(65_600);
 }

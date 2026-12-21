@@ -179,12 +179,15 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy) -> Decision {
         let scanned = scan_parsed(command, parsed, policy, scan_cwd, &http, &mut budget, 0);
         // Files it reads or sends were left unread: one may hold a keypair.
         match crate::gates::wipe::named_keypairs_unread() {
-            true => stricter(
-                scanned,
-                Decision::Ask {
-                    reason: crate::gates::wipe::UNREAD_SENT.to_string(),
-                },
-            ),
+            true => {
+                crate::gates::wipe::remember_unread_patterns();
+                stricter(
+                    scanned,
+                    Decision::Ask {
+                        reason: crate::gates::wipe::UNREAD_SENT.to_string(),
+                    },
+                )
+            }
             false => scanned,
         }
     };
@@ -2276,6 +2279,14 @@ fn post_ask(target: &str, tokens: &[String], policy: &Policy, http: &Http<'_>) -
         };
         return Decision::Ask {
             reason: format!("Outbound POST to {target}{what} — approve to proceed"),
+        };
+    }
+    // A pattern the line could not read already asks. The definite upload
+    // checks ran first, and later segments can still deny. Inspecting the
+    // body here could only ask again, after walking the project's env files.
+    if crate::gates::wipe::named_keypairs_unread() {
+        return Decision::Ask {
+            reason: crate::gates::wipe::UNREAD_SENT.to_string(),
         };
     }
     let why = unreadable_upload(tokens).or_else(|| http.carried(policy).map(str::to_string));
@@ -5929,8 +5940,15 @@ fn secret_below_within(
     let text = path.to_string_lossy();
     let mut open: Vec<(PathBuf, usize)> = match text.contains(['*', '?', '[']) {
         true => {
-            let found = matching_files(&text).take(MAX_ENTRIES);
-            found.map(|path| (path, 0)).collect()
+            // A direct read already asks for this exact pattern. Do not apply
+            // that decision to other patterns, copies or streamed archives.
+            if crate::localfs::unread(path) {
+                return Below::TooMany;
+            }
+            matching_files(&text, MAX_ENTRIES)
+                .into_iter()
+                .map(|path| (path, 0))
+                .collect()
         }
         false => vec![(path.to_path_buf(), 0)],
     };
@@ -6228,14 +6246,18 @@ fn text_carries<'v>(
             }
         }
         let text = dollars(text);
-        let key = redact::scrub_values(&text, env_values()).and_then(|scrubbed| {
-            let (_, rest) = scrubbed.split_once("«redacted:")?;
-            Some(rest.split('»').next()?.to_string())
-        });
-        if let Some(key) = key {
-            return Some(format!(
-                "sends the value of `{key}` from the project's env files"
-            ));
+        // A short body such as `@-` cannot contain a known value. Loading
+        // those values can itself walk the whole project.
+        if text.len() >= crate::env::values::MIN_VALUE_LEN {
+            let key = redact::scrub_values(&text, env_values()).and_then(|scrubbed| {
+                let (_, rest) = scrubbed.split_once("«redacted:")?;
+                Some(rest.split('»').next()?.to_string())
+            });
+            if let Some(key) = key {
+                return Some(format!(
+                    "sends the value of `{key}` from the project's env files"
+                ));
+            }
         }
         if !around.developer && exfil::is_secret(&text) {
             return Some("sends a key, a token or a seed phrase typed on the line".to_string());
@@ -6445,27 +6467,40 @@ const USUAL_SECRET_NAMES: &[&str] = &[
     "credentials.json",
 ];
 
-/// The files an absolute wildcard `pattern` matches, as the shell expands it: a name that starts
-/// with a dot only by a pattern that does. (The `glob` crate's own option for this matches no
-/// such name at all.)
-fn matching_files(pattern: &str) -> impl Iterator<Item = PathBuf> {
+/// The first `limit` files an absolute wildcard matches in shell order.
+/// A leading dot must be spelled in the pattern.
+fn matching_files(pattern: &str, limit: usize) -> Vec<PathBuf> {
+    let simple = crate::localfs::last_part(pattern).is_some();
     let options = glob::MatchOptions {
         case_sensitive: true,
         require_literal_separator: true,
-        require_literal_leading_dot: false,
+        require_literal_leading_dot: simple,
     };
-    let parts: Vec<String> = pattern.rsplit('/').map(str::to_string).collect();
-    let as_shell = move |path: &PathBuf| {
+    if simple {
+        return crate::localfs::expand_first(pattern, options, limit)
+            .map(|(found, _)| found)
+            .unwrap_or_default();
+    }
+    // Keep the component-wise dot check on multi-part patterns. Count the
+    // visible matches only, including on platforms using the glob walker.
+    let parts: Vec<_> = pattern.rsplit('/').collect();
+    let as_shell = |path: &PathBuf| {
         let names = path.components().rev();
-        let names = names.map(|c| c.as_os_str().to_string_lossy().into_owned());
-        let hidden = |(part, name): (&String, String)| {
-            part.contains(['*', '?', '[']) && !part.starts_with('.') && name.starts_with('.')
+        let hidden = |(part, name): (&&str, std::path::Component<'_>)| {
+            part.contains(['*', '?', '['])
+                && !part.starts_with('.')
+                && name.as_os_str().to_string_lossy().starts_with('.')
         };
         path.file_name().is_some() && !parts.iter().zip(names).any(hidden)
     };
-    let found =
-        crate::localfs::expand(pattern, options).map_or_else(|_| Vec::new(), |(found, _)| found);
-    found.into_iter().filter(as_shell)
+    let Ok(found) = crate::localfs::glob_with(pattern, options) else {
+        return Vec::new();
+    };
+    found
+        .filter_map(Result::ok)
+        .filter(as_shell)
+        .take(limit)
+        .collect()
 }
 
 /// The env or secret file `word` names, or, with a wildcard, one it can expand to: a file it
@@ -6514,7 +6549,7 @@ fn names_or_matches_secret(word: &str, around: &Around<'_>) -> Option<String> {
         true => path,
         false => format!("{}/{path}", glob::Pattern::escape(&cwd.to_string_lossy())),
     };
-    let mut files = matching_files(&pattern);
+    let mut files = matching_files(&pattern, MAX_MATCHES + 1).into_iter();
     let secret = files
         .by_ref()
         .take(MAX_MATCHES)
@@ -7409,6 +7444,36 @@ mod tests {
         ] {
             assert_eq!(packs(unknown), None, "{unknown}");
         }
+    }
+
+    #[test]
+    fn a_short_body_does_not_load_project_values() {
+        let line = Line::default();
+        let policy = policy();
+        let around = Around {
+            line: &line,
+            policy: &policy,
+            cwd: None,
+            developer: false,
+            rpc: false,
+        };
+        let secret = "x".repeat(crate::env::values::MIN_VALUE_LEN);
+        let values = vec![KnownValue {
+            key: "API_KEY".to_owned(),
+            value: secret.clone(),
+        }];
+        let loads = std::cell::Cell::new(0);
+        let read = || {
+            loads.set(loads.get() + 1);
+            &values
+        };
+        for body in ["@-", &secret[1..]] {
+            assert_eq!(text_carries(body, false, &around, &read, 0), None);
+            assert_eq!(loads.get(), 0, "{body}");
+        }
+        let why = text_carries(&secret, false, &around, &read, 0).unwrap();
+        assert!(why.contains("API_KEY"));
+        assert_eq!(loads.get(), 1);
     }
 
     #[test]

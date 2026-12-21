@@ -737,6 +737,8 @@ jobs:
             a_copy_of_many_patterns_is_answered_at_once \
             naming_a_pattern_of_many_files_costs_no_reads \
             past_the_reads_the_verdict_comes_from_the_listing \
+            a_read_budget_limits_archive_and_upload_time \
+            a_listing_budget_limits_archive_and_upload_time \
             naming_or_clearing_a_crowded_folder_says_nothing_at_once \
             naming_files_in_a_folder_of_507k_entries_is_answered_at_once \
             a_wallet_used_in_4200_places_is_asked_about_in_time \

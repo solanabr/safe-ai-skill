@@ -16,9 +16,11 @@
 //! lets a gate pick its unknown-path verdict. Off Windows these are the `std::fs` calls they wrap.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::fs::{Metadata, ReadDir};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::SystemTime;
 
 /// Trust the share `path` lies on (the hook payload's `cwd`, a configured wallet). No effect
@@ -242,18 +244,91 @@ pub fn glob_with(pattern: &str, options: glob::MatchOptions) -> Result<Paths, gl
 /// pattern has it: past them a folder's other entries are not looked at.
 pub const MAX_LISTED: usize = 65_536;
 
+/// The longest prefix the Git checks can visit. Each walker still stops
+/// at its own limit, which is smaller for staging than for a clean.
+const GIT_TYPE_ENTRIES: usize = crate::gates::keyfiles::SESSION_CAPS.entries;
+
 /// A folder's entries as [`listed`] reads them: at most [`MAX_LISTED`] names, in the order the file
 /// system gives them, and whether those are all of them.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Listed {
     pub names: Vec<std::ffi::OsString>,
     pub complete: bool,
+    /// Non-following file types for the prefix that a Git walk can visit.
+    /// A failed type lookup keeps its slot so it still counts against the walk's cap.
+    kinds: Vec<Option<std::fs::FileType>>,
+    /// The interpreter falls back to individual lookups after a read error.
+    pub(crate) entry_error: bool,
+}
+
+/// A bounded reader can stop early. A later reader starts with the same prefix
+/// and continues the open directory only when it actually needs more names.
+struct Reading {
+    seen: Rc<Listed>,
+    rest: Option<ReadDir>,
+}
+
+impl Reading {
+    fn through(&mut self, count: usize) {
+        let Some(entries) = &mut self.rest else {
+            return;
+        };
+        if self.seen.names.len() >= count {
+            return;
+        }
+        let seen = Rc::make_mut(&mut self.seen);
+        while seen.names.len() < count {
+            let Some(next) = entries.next() else {
+                seen.complete = true;
+                self.rest = None;
+                return;
+            };
+            let Ok(entry) = next else {
+                seen.entry_error = true;
+                continue;
+            };
+            if seen.names.len() < GIT_TYPE_ENTRIES {
+                seen.kinds.push(entry.file_type().ok());
+            }
+            seen.names.push(entry.file_name());
+        }
+        if count == MAX_LISTED {
+            seen.complete = entries.next().is_none();
+            self.rest = None;
+        }
+    }
+}
+
+type Folder = Rc<RefCell<Reading>>;
+
+#[derive(Default)]
+struct LineListings {
+    folders: std::collections::HashMap<PathBuf, Folder>,
+    unread: std::collections::HashSet<PathBuf>,
 }
 
 thread_local! {
     /// The folders listed while a [`Listings`] lives.
-    static LISTINGS: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, std::rc::Rc<Listed>>>> =
-        const { std::cell::RefCell::new(None) };
+    static LISTINGS: RefCell<Option<LineListings>> = const { RefCell::new(None) };
+}
+
+/// A read of this exact pattern already reached a budget from the count alone.
+pub(crate) fn mark_unread(pattern: PathBuf) {
+    LISTINGS.with(|cache| {
+        if let Some(line) = cache.borrow_mut().as_mut() {
+            line.unread.insert(pattern);
+        }
+    });
+}
+
+/// Whether the line has already asked about an unread pattern.
+pub(crate) fn unread(pattern: &Path) -> bool {
+    LISTINGS.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|line| line.unread.contains(pattern))
+    })
 }
 
 /// While it lives, [`listed`] keeps what it lists: the checks of one command line list a folder
@@ -266,7 +341,7 @@ impl Listings {
             let mut listings = listings.borrow_mut();
             let first = listings.is_none();
             if first {
-                *listings = Some(std::collections::HashMap::new());
+                *listings = Some(LineListings::default());
             }
             first
         }))
@@ -281,38 +356,81 @@ impl Drop for Listings {
     }
 }
 
-/// The entries of the folder `dir` ([`Listed`]), read once while a [`Listings`] lives; `None` when
-/// it cannot be listed.
-pub fn listed(dir: &Path) -> Option<std::rc::Rc<Listed>> {
-    let kept = LISTINGS.with(|listings| {
-        let listings = listings.borrow();
-        listings
-            .as_ref()
-            .and_then(|listings| listings.get(dir).cloned())
-    });
-    if kept.is_some() {
-        return kept;
+/// Open a directory once for the line. A glob or interpreter may spell it
+/// through a link, while a Git walk starts at the resolved project root.
+fn folder_for(dir: &Path, resolve: bool) -> io::Result<Folder> {
+    let cached =
+        |dir: &Path| LISTINGS.with(|cache| cache.borrow().as_ref()?.folders.get(dir).cloned());
+    if let Some(found) = cached(dir) {
+        return Ok(found);
     }
-    let mut listed = Listed {
-        names: Vec::new(),
-        complete: true,
+    let real = if resolve && LISTINGS.with(|cache| cache.borrow().is_some()) {
+        canonicalize(dir).ok().filter(|real| real != dir)
+    } else {
+        None
     };
-    for entry in read_dir(dir).ok()? {
-        if listed.names.len() == MAX_LISTED {
-            listed.complete = false;
-            break;
-        }
-        if let Ok(entry) = entry {
-            listed.names.push(entry.file_name());
-        }
-    }
-    let listed = std::rc::Rc::new(listed);
-    LISTINGS.with(|listings| {
-        if let Some(listings) = listings.borrow_mut().as_mut() {
-            listings.insert(dir.to_path_buf(), listed.clone());
+    let folder = match real.as_deref().and_then(cached) {
+        Some(found) => found,
+        None => Rc::new(RefCell::new(Reading {
+            seen: Rc::default(),
+            rest: Some(read_dir(dir)?),
+        })),
+    };
+    LISTINGS.with(|cache| {
+        if let Some(line) = cache.borrow_mut().as_mut() {
+            if let Some(path) = real {
+                line.folders.insert(path, folder.clone());
+            }
+            line.folders.insert(dir.to_path_buf(), folder.clone());
         }
     });
-    Some(listed)
+    Ok(folder)
+}
+
+/// The entries of the folder `dir` ([`Listed`]), read once while a [`Listings`] lives.
+pub fn listed(dir: &Path) -> Option<Rc<Listed>> {
+    listed_through(dir, MAX_LISTED)
+}
+
+/// At least `count` entries if there are that many, or the whole listing when shorter.
+pub(crate) fn listed_through(dir: &Path, count: usize) -> Option<Rc<Listed>> {
+    let folder = folder_for(dir, true).ok()?;
+    let mut reading = folder.borrow_mut();
+    reading.through(count.min(MAX_LISTED));
+    Some(reading.seen.clone())
+}
+
+/// Entries for the Git gates, in filesystem order. Fetch a missing
+/// entry only as the walker reaches it, so its time and entry caps still apply.
+pub(crate) fn git_entries(
+    dir: &Path,
+    left: usize,
+) -> Option<impl Iterator<Item = (std::ffi::OsString, Option<std::fs::FileType>)>> {
+    if left > GIT_TYPE_ENTRIES || !LISTINGS.with(|cache| cache.borrow().is_some()) {
+        return None;
+    }
+    let folder = folder_for(dir, false).ok()?;
+    Some((0..left).map_while(move |i| {
+        let mut read = folder.borrow_mut();
+        read.through(i + 1);
+        Some((read.seen.names.get(i)?.clone(), read.seen.kinds[i]))
+    }))
+}
+
+#[cfg(all(test, unix))]
+fn cached(dir: &Path) -> Option<Rc<Listed>> {
+    LISTINGS.with(|cache| {
+        Some(
+            cache
+                .borrow()
+                .as_ref()?
+                .folders
+                .get(dir)?
+                .borrow()
+                .seen
+                .clone(),
+        )
+    })
 }
 
 /// What the pattern `pattern` matches, as [`glob_with`] finds it and in its order (or [`glob`],
@@ -323,9 +441,20 @@ pub fn expand(
     pattern: &str,
     options: glob::MatchOptions,
 ) -> Result<(Vec<PathBuf>, bool), glob::PatternError> {
+    expand_first(pattern, options, usize::MAX)
+}
+
+/// The first `limit` matches in [`expand`] order. The result is complete only if
+/// the whole folder was listed and no matches were omitted.
+pub fn expand_first(
+    pattern: &str,
+    options: glob::MatchOptions,
+    limit: usize,
+) -> Result<(Vec<PathBuf>, bool), glob::PatternError> {
     let Some((dir, last)) = last_part(pattern) else {
-        let found = glob_with(pattern, options)?;
-        return Ok((found.filter_map(Result::ok).collect(), true));
+        let mut found = glob_with(pattern, options)?.filter_map(Result::ok);
+        let first = found.by_ref().take(limit).collect();
+        return Ok((first, found.next().is_none()));
     };
     if is_foreign(Path::new(pattern)) {
         return Err(refused_pattern());
@@ -349,15 +478,22 @@ pub fn expand(
             })
         })
         .collect();
-    found.sort();
+    // Directory order is arbitrary. Keep the smallest names before sorting the
+    // prefix, and build paths only for matches that the caller will inspect.
+    let complete = listed.complete && found.len() <= limit;
+    if found.len() > limit {
+        found.select_nth_unstable(limit);
+        found.truncate(limit);
+    }
+    found.sort_unstable();
     let found = found.into_iter().map(|name| dir.join(name)).collect();
-    Ok((found, listed.complete))
+    Ok((found, complete))
 }
 
 /// The folder and the last part of `pattern`, when it is absolute, only its last part has a
 /// wildcard (not `**`, and no leading dot, which the walk matches with `.` and `..`), and its folder
 /// is spelled plainly (no `.`, `..` or empty part); `None` for any other, and on Windows.
-fn last_part(pattern: &str) -> Option<(&str, &str)> {
+pub(crate) fn last_part(pattern: &str) -> Option<(&str, &str)> {
     if cfg!(windows) || !pattern.starts_with('/') {
         return None;
     }
@@ -719,6 +855,69 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn a_bounded_expansion_keeps_the_first_matches_in_walk_order() {
+        let dir = folder("bounded");
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        for name in ["z.txt", "a.txt", ".hidden.txt", "é.txt", "b.txt"] {
+            std::fs::write(dir.join(name), "").unwrap();
+            std::fs::write(sub.join(name), "").unwrap();
+        }
+        let _listings = Listings::enter();
+        for tail in ["*.txt", "sub*/*.txt", "*.missing"] {
+            let pattern = format!("{}/{tail}", dir.display());
+            for literal_dot in [false, true] {
+                let options = glob::MatchOptions {
+                    require_literal_leading_dot: literal_dot,
+                    ..glob::MatchOptions::new()
+                };
+                let expected: Vec<_> = glob_with(&pattern, options)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .collect();
+                let count = expected.len();
+                for limit in [0, 1, count.saturating_sub(1), count, count + 1, usize::MAX] {
+                    let (paths, complete) = expand_first(&pattern, options, limit).unwrap();
+                    assert_eq!(paths, expected[..limit.min(count)], "{tail}, limit {limit}");
+                    assert_eq!(complete, count <= limit, "{tail}, limit {limit}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn an_incomplete_listing_never_claims_a_complete_expansion() {
+        let dir = folder("incomplete");
+        let _listings = Listings::enter();
+        let partial = Listed {
+            names: vec!["z.txt".into(), "a.txt".into()],
+            ..Listed::default()
+        };
+        LISTINGS.with(|cache| {
+            cache.borrow_mut().as_mut().unwrap().folders.insert(
+                dir.clone(),
+                Rc::new(RefCell::new(Reading {
+                    seen: Rc::new(partial),
+                    rest: None,
+                })),
+            );
+        });
+        let pattern = format!("{}/*.txt", dir.display());
+        for limit in [1, 2, 3, usize::MAX] {
+            let (paths, complete) =
+                expand_first(&pattern, glob::MatchOptions::new(), limit).unwrap();
+            assert!(!complete);
+            assert_eq!(
+                paths,
+                [dir.join("a.txt"), dir.join("z.txt")][..limit.min(2)]
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// While a [`Listings`] lives a folder is listed once, whatever looks into it; without one,
     /// each time.
     #[test]
@@ -745,12 +944,75 @@ mod tests {
     }
 
     #[test]
+    fn git_walks_and_a_later_glob_share_a_partial_listing() {
+        use crate::gates::keyfiles::{sweep, Caps, GATE_CAPS, SESSION_CAPS};
+
+        let dir = folder("git-prefix");
+        for name in ["a.txt", "b.txt", ".hidden.txt", "d.txt"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let caps = Caps {
+            entries: 2,
+            time: std::time::Duration::from_secs(5),
+            ..GATE_CAPS
+        };
+        let reads = || DIRS_READ.with(std::cell::Cell::get);
+        let before = reads();
+        {
+            let _listings = Listings::enter();
+            let _ = sweep(&dir, caps);
+            assert_eq!(reads() - before, 1);
+            let _ = sweep(&dir, caps);
+            let list = listed(&dir).unwrap();
+            assert!(list.complete);
+            assert_eq!(list.names.len(), 4);
+            assert!(list.names.iter().any(|s| s == ".hidden.txt"));
+            assert_eq!(reads() - before, 1);
+        }
+        // A Git clean uses the larger session cap, even on a Bash line.
+        {
+            let before = reads();
+            let _listings = Listings::enter();
+            let _ = sweep(&dir, SESSION_CAPS);
+            assert_eq!(reads() - before, 1);
+            let _ = sweep(&dir, GATE_CAPS);
+            assert_eq!(listed(&dir).unwrap().names.len(), 4);
+            assert_eq!(reads() - before, 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn local_paths_are_looked_up() {
         let here = std::env::temp_dir();
         assert!(!is_foreign(&here));
         assert!(is_dir(&here));
         assert!(canonicalize(&here).is_ok());
         assert!(!is_foreign(Path::new("relative/x")));
+    }
+
+    /// A shell glob can spell a linked cwd while the Git walk resolves its root.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_cwd_and_its_resolved_folder_share_one_listing() {
+        let dir = folder("linked-cwd");
+        let real = dir.canonicalize().unwrap().join("tree");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("a.txt"), "").unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let reads = || DIRS_READ.with(std::cell::Cell::get);
+        for (first, second) in [(&link, &real), (&real, &link)] {
+            let before = reads();
+            let _listings = Listings::enter();
+            assert!(cached(first).is_none());
+            let from_shell = listed(first).unwrap();
+            let from_git = listed(second).unwrap();
+            assert_eq!(reads() - before, 1);
+            assert!(std::rc::Rc::ptr_eq(&from_shell, &from_git));
+            assert!(std::rc::Rc::ptr_eq(&cached(&real).unwrap(), &from_shell));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

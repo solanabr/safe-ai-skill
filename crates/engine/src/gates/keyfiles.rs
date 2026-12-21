@@ -740,20 +740,29 @@ impl Walk<'_> {
         if !rel.is_empty() {
             load_rules(&full.join(".gitignore"), rel, rules);
         }
-        let Ok(read) = std::fs::read_dir(&full) else {
-            rules.truncate(mark);
-            return;
+        // A walk under the Bash gate shares the line's listing, including its
+        // order and file types. Session sweeps keep their own streaming walk.
+        let left = self.caps.entries.saturating_sub(self.entries);
+        let shared = crate::localfs::git_entries(&full, left);
+        let raw = if shared.is_none() {
+            std::fs::read_dir(&full).ok()
+        } else {
+            None
         };
+        let entries = raw
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| (entry.file_name(), entry.file_type().ok()));
         let mut subdirs = Vec::new();
-        for entry in read.flatten() {
+        for (name, kind) in shared.into_iter().flatten().chain(entries) {
             self.entries += 1;
             if self.over() {
                 break;
             }
-            let Ok(kind) = entry.file_type() else {
+            let Some(kind) = kind else {
                 continue;
             };
-            let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 continue;
             };
@@ -776,7 +785,7 @@ impl Walk<'_> {
                     continue;
                 }
                 self.sniffs += 1;
-                let path = entry.path();
+                let path = full.join(name);
                 if let Some((what, private_key)) = key_kind(&path, name, true) {
                     let ignored = is_ignored(rules, &child, false);
                     let tracked = self.repo.tracked_entry(&child).is_some();

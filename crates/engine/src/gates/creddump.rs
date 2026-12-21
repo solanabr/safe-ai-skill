@@ -634,10 +634,10 @@ fn printer_hit(parsed: &shell::Parsed, cwds: &[PathBuf]) -> Option<(String, Matc
     None
 }
 
-/// What the pattern `pattern` matches, as `glob` finds it, in the folder listing the line's checks
-/// share ([`crate::localfs::expand`]): at most [`crate::localfs::MAX_LISTED`] entries of a folder.
-fn expanded(pattern: &str) -> Result<(Vec<PathBuf>, bool), glob::PatternError> {
-    crate::localfs::expand(pattern, glob::MatchOptions::new())
+/// The first `limit` matches in glob order. All checks of the line share the
+/// listing, and only the prefix being inspected needs sorting and full paths.
+fn expanded(pattern: &str, limit: usize) -> Result<Vec<PathBuf>, glob::PatternError> {
+    crate::localfs::expand_first(pattern, glob::MatchOptions::new(), limit).map(|(found, _)| found)
 }
 
 /// Programs whose operands are deleted.
@@ -658,8 +658,7 @@ fn spared_delete(program: &str, word: &str, cwds: &[PathBuf]) -> bool {
 
 /// The paths the pattern `path` matches; `None` for none, or more than are looked at.
 fn matches_of(path: &Path) -> Option<Vec<PathBuf>> {
-    let (found, _) = expanded(&path.to_string_lossy()).ok()?;
-    let found: Vec<PathBuf> = found.into_iter().take(MAX_GLOB_MATCHES + 1).collect();
+    let found = expanded(&path.to_string_lossy(), MAX_GLOB_MATCHES + 1).ok()?;
     (1..=MAX_GLOB_MATCHES)
         .contains(&found.len())
         .then_some(found)
@@ -4795,16 +4794,9 @@ struct CwdNames {
 
 impl CwdNames {
     fn read(dir: &Path) -> CwdNames {
-        let names = crate::localfs::read_dir(dir).ok().and_then(|entries| {
-            let mut names = std::collections::HashSet::new();
-            for entry in entries {
-                if names.len() >= MAX_CWD_NAMES {
-                    return None;
-                }
-                names.insert(entry.ok()?.file_name());
-            }
-            Some(names)
-        });
+        let names = crate::localfs::listed_through(dir, MAX_CWD_NAMES + 1)
+            .filter(|list| list.complete && !list.entry_error && list.names.len() <= MAX_CWD_NAMES)
+            .map(|list| list.names.iter().cloned().collect());
         CwdNames {
             dir: dir.to_path_buf(),
             names,
@@ -5411,8 +5403,8 @@ fn env_candidate(word: &str, cwds: &[PathBuf], homes: &[String], policy: &Policy
             require_literal_separator: true,
             require_literal_leading_dot: true,
         };
-        let expanded = crate::localfs::expand(&pattern, options)
-            .map(|(found, _)| found.into_iter().take(MAX_GLOB_MATCHES).any(|m| is_env(&m)))
+        let expanded = crate::localfs::expand_first(&pattern, options, MAX_GLOB_MATCHES)
+            .map(|(found, _)| found.iter().any(|m| is_env(m)))
             .unwrap_or(false);
         if expanded {
             return true;
@@ -6694,9 +6686,7 @@ fn with_matches(what: String, word: &str, cwds: &[PathBuf], exempt: Exempt) -> S
     let mut named: Vec<String> = Vec::new();
     for path in resolve_all(word, cwds) {
         let pattern = path.to_string_lossy().into_owned();
-        let matches = expanded(&pattern)
-            .map(|(found, _)| found.into_iter().take(MAX_GLOB_MATCHES).collect::<Vec<_>>())
-            .unwrap_or_default();
+        let matches = expanded(&pattern, MAX_GLOB_MATCHES).unwrap_or_default();
         for found in matches.iter().filter(|m| literal_hit(m, exempt).is_some()) {
             let shown = cwds
                 .iter()
@@ -6837,9 +6827,7 @@ fn candidate_hit(word: &str, cwds: &[PathBuf], exempt: Exempt) -> Option<Matched
             }
             // The filesystem decides what a pattern names; a bare one needs a match.
             let pattern = path.to_string_lossy().into_owned();
-            let matches: Vec<PathBuf> = expanded(&pattern)
-                .map(|(found, _)| found.into_iter().take(MAX_GLOB_MATCHES).collect())
-                .unwrap_or_default();
+            let matches = expanded(&pattern, MAX_GLOB_MATCHES).unwrap_or_default();
             if let Some(matched) = matches.iter().find_map(|m| literal_hit(m, exempt)) {
                 return Some(matched);
             }
@@ -7383,6 +7371,39 @@ fn pass_reader(args: &Args) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_name_check_reuses_the_patterns_listing() {
+        let dir = std::env::temp_dir().join(format!("cd_names_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("here.txt"), "").unwrap();
+        let _listings = crate::localfs::Listings::enter();
+        let reads = || crate::localfs::DIRS_READ.with(std::cell::Cell::get);
+        let before = reads();
+        crate::localfs::listed(&dir).unwrap();
+        let names = CwdNames::read(&dir);
+        assert!(names.has("here.txt"));
+        assert!(!names.has("absent.txt"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(reads() - before, 1);
+    }
+
+    #[test]
+    fn a_bare_name_check_shares_its_listing_with_a_later_glob() {
+        let dir = std::env::temp_dir().join(format!("cd_first_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("here.txt"), "").unwrap();
+        let _listings = crate::localfs::Listings::enter();
+        let reads = || crate::localfs::DIRS_READ.with(std::cell::Cell::get);
+        let before = reads();
+        assert!(CwdNames::read(&dir).has("here.txt"));
+        assert!(!CwdNames::read(&dir).has("absent.txt"));
+        let listed = crate::localfs::listed(&dir).unwrap();
+        assert!(listed.complete);
+        assert_eq!(listed.names.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(reads() - before, 1);
+    }
 
     fn decide_text(command: &str) -> bool {
         let policy = Policy::default();

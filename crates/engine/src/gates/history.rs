@@ -235,8 +235,10 @@ pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, _tier: Tier) -> 
     let homes = targets::session_homes();
     let names = homes.iter().map(|h| h.to_string_lossy().into_owned());
     let judge = Judge {
+        cwd,
         names: names.collect(),
         homes,
+        places: std::cell::OnceCell::new(),
     };
     let home = judge.homes.first().map(PathBuf::as_path);
     let start = Scope::new(&env, home, None, cwd, true);
@@ -307,13 +309,17 @@ fn loads_history(cmd: &SimpleCommand) -> bool {
 }
 
 /// The checks of one command line, against the homes of the session.
-struct Judge {
+struct Judge<'a> {
+    /// Session start, even after a command changes directories.
+    cwd: &'a Path,
     homes: Vec<PathBuf>,
     /// The same, as text.
     names: Vec<String>,
+    /// The homes and their tool folders, with their folded names, for recursive readers.
+    places: std::cell::OnceCell<Vec<(PathBuf, String)>>,
 }
 
-impl Judge {
+impl Judge<'_> {
     /// The first part of the line `parsed`, whose start sees `start`, that names a history file.
     fn line(&self, parsed: &Parsed, start: Scope) -> Option<String> {
         let mut found: Option<String> = None;
@@ -383,7 +389,14 @@ impl Judge {
         // What the command gets in its environment; `HISTFILE` is where a shell would write.
         let given = streams.iter().flat_map(|s| &s.assignments);
         let given = given.filter(|w| !w.text.starts_with("HISTFILE="));
-        for word in args.iter().chain(given) {
+        let delete = matches!(program.as_str(), "rm" | "grm" | "srm" | "unlink");
+        let mut after_options = false;
+        let arguments = args.iter().map(|word| {
+            let operand = after_options || !word.text.starts_with('-');
+            after_options |= word.text == "--";
+            (word, delete && operand)
+        });
+        for (word, removes) in arguments.chain(given.map(|word| (word, false))) {
             // What a search looks for is text, and what runs in a container reads its files.
             let mounts = word.text.contains(':')
                 || word.text.contains("src=")
@@ -391,10 +404,9 @@ impl Judge {
             if sought.iter().any(|w| std::ptr::eq(*w, word)) || (inside && !mounts) {
                 continue;
             }
-            if let Some(piece) = pieces(&word.text)
-                .into_iter()
-                .find(|piece| self.names(word, piece, scope))
-            {
+            if let Some(piece) = pieces(&word.text).into_iter().find(|piece| {
+                self.names_in(word, piece, scope, removes && *piece == word.text.as_str())
+            }) {
                 return Some(piece.to_string());
             }
             let is_code = |c: char| c.is_whitespace() || "()'\";".contains(c);
@@ -409,6 +421,10 @@ impl Judge {
 
     /// Whether `piece`, a part of `word`, names a history file in a command that sees `scope`.
     fn names(&self, word: &Word, piece: &str, scope: &Scope) -> bool {
+        self.names_in(word, piece, scope, false)
+    }
+
+    fn names_in(&self, word: &Word, piece: &str, scope: &Scope, delete: bool) -> bool {
         // A longer one, or one of several lines, is text.
         if piece.len() > 4096 || piece.contains('\n') {
             return false;
@@ -418,7 +434,77 @@ impl Judge {
             return true;
         }
         let texts = scope.texts_of(word, piece);
-        texts.iter().any(|text| self.is_history(text, scope))
+        texts.iter().any(|text| {
+            !(delete && text.pattern && self.spares_temp_pattern(text, scope))
+                && self.is_history(text, scope)
+        })
+    }
+
+    /// A delete of a pattern in a temporary folder outside the project need not list it
+    /// for ordinary cleanup patterns. Leave dot names, character classes and directory
+    /// patterns to the ordinary matcher, including aliases normalized by secretpath.
+    fn spares_temp_pattern(&self, text: &Text, scope: &Scope) -> bool {
+        let raw = Path::new(&text.text);
+        if raw
+            .parent()
+            .is_some_and(|dir| targets::is_pattern(&dir.to_string_lossy()))
+        {
+            return false;
+        }
+        let Some(path) = targets::absolute(&text.text, scope.dir.as_deref()) else {
+            return false;
+        };
+        let Some(dir) = path.parent() else {
+            return false;
+        };
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        // A broad wildcard can name the literal history variable. Only skip a simple
+        // extension pattern or one with an ordinary prefix. A Unix filename such as
+        // `$HISTFILE:a.txt` matched by `*.txt` is not a reference to the variable.
+        let prefixed = name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            && name.bytes().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'*' | b'?')
+            });
+        let extension = name
+            .strip_prefix("*.")
+            .is_some_and(|ext| !ext.is_empty() && ext.bytes().all(|c| c.is_ascii_alphanumeric()));
+        if !prefixed && !extension {
+            return false;
+        }
+        // A temporary spelling can go through a link into a home or the project.
+        let Ok(real) = crate::localfs::canonicalize(dir) else {
+            return false;
+        };
+        let clear = |path: &Path| {
+            !kept_at_home(path, &self.homes)
+                && crate::gates::wipe::temp_outside_project(path, self.cwd)
+        };
+        if !clear(&path) || (!targets::same(dir, &real) && !clear(&real.join(name))) {
+            return false;
+        }
+        // Protect a custom history filename, including a non-dot name under TMPDIR.
+        // A component starting with a Windows variable can introduce separators
+        // even in a single Unix filename (see secretpath::separators).
+        if let Ok(file) = std::env::var("HISTFILE") {
+            let full = secretpath::normalize(&file, self.names.first().map(String::as_str));
+            let here = |dir: &Path| {
+                Path::new(&full)
+                    .strip_prefix(targets::folded(dir))
+                    .is_ok_and(|relative| {
+                        relative.components().count() <= 1
+                            || relative.to_string_lossy().starts_with('%')
+                    })
+            };
+            if here(dir) || here(&real) {
+                return false;
+            }
+        }
+        true
     }
 
     fn is_history(&self, text: &Text, scope: &Scope) -> bool {
@@ -464,18 +550,34 @@ impl Judge {
     fn holds_history(&self, path: &Path) -> bool {
         let text = targets::folded(path);
         let text = text.trim_end_matches('/');
-        let below = |inner: &PathBuf| {
-            let inner = targets::folded(inner);
+        // A regular file cannot contain a history folder. Its own name is still checked by
+        // the caller, and a distinct home or tool folder may have the same folded spelling.
+        let file = crate::localfs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+        if !file
+            && kept_at_home(Path::new(&format!("{text}/x")), &self.homes)
+            && self.in_folder(path, 1)
+        {
+            return true;
+        }
+        let places = self.places.get_or_init(|| {
+            let homes = self.homes.iter();
+            let tools = homes
+                .clone()
+                .flat_map(|h| HOME_DIRS.iter().map(|d| h.join(d)));
+            homes
+                .cloned()
+                .chain(tools)
+                .map(|place| {
+                    let folded = targets::folded(&place);
+                    (place, folded)
+                })
+                .collect()
+        });
+        places.iter().any(|(place, inner)| {
             let rest = inner.trim_end_matches('/').strip_prefix(text);
             rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        };
-        let homes = self.homes.iter();
-        let tools = homes
-            .clone()
-            .flat_map(|h| HOME_DIRS.iter().map(|d| h.join(d)));
-        let mut places = homes.cloned().chain(tools).filter(below);
-        let tools_own = kept_at_home(Path::new(&format!("{text}/x")), &self.homes);
-        (tools_own && self.in_folder(path, 1)) || places.any(|place| self.in_folder(&place, 1))
+                && self.in_folder(place, 1)
+        })
     }
 
     /// Whether `dir` has a history file of a home, or one of its folders does, `depth` levels down.
@@ -716,6 +818,116 @@ mod tests {
 
     fn homes() -> Vec<String> {
         vec!["/home/u".to_string()]
+    }
+
+    /// Use a child for a private HOME, TMPDIR and HISTFILE without mutating the environment
+    /// of other tests. The history file kept in the run directory counts even in the temp tree.
+    #[test]
+    fn a_temp_delete_lists_only_patterns_that_can_name_history() {
+        const CWD: &str = "SAFE_AI_SKILL_HISTORY_TEST_PROJECT";
+        let Some(cwd) = std::env::var_os(CWD) else {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!("history-{}-{stamp}", std::process::id()));
+            let temp = root.join("temp");
+            let project = root.join("project");
+            let home = root.join("home");
+            for dir in [temp.join("custom"), project.join(".git"), home.clone()] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            for name in [
+                "trash.txt",
+                ".Rhistory",
+                ".gdb_history",
+                "custom/retain.txt",
+            ] {
+                std::fs::write(temp.join(name), "test").unwrap();
+            }
+            // These are ordinary filenames on Unix, not the file the shell writes.
+            #[cfg(unix)]
+            for name in [
+                "$HISTFILE:a.txt",
+                "${HISTFILE}:a.txt",
+                r"%F%\.gdb_history",
+                r"%F%\.rhistory",
+            ] {
+                std::fs::write(temp.join(name), "test").unwrap();
+            }
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "gates::history::tests::a_temp_delete_lists_only_patterns_that_can_name_history",
+                ])
+                .env(CWD, project)
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .env("TMPDIR", &temp)
+                .env("TMP", &temp)
+                .env("TEMP", &temp)
+                .env_remove("CLAUDE_PROJECT_DIR")
+                .env_remove("HISTFILE");
+            let unset = child.output().unwrap();
+            let custom = child
+                .env("HISTFILE", temp.join("custom/retain.txt"))
+                .output()
+                .unwrap();
+            let folded = child
+                .env("HISTFILE", temp.join("custom/RETAIN.TXT"))
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            for result in [unset, custom, folded] {
+                let stdout = String::from_utf8_lossy(&result.stdout);
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                assert!(
+                    result.status.success() && stdout.contains("1 passed"),
+                    "{stdout}\n{stderr}"
+                );
+            }
+            return;
+        };
+        let check = |line| decide_bash(line, Path::new(&cwd), &Policy::default(), Tier::Relaxed);
+        let reads = || crate::localfs::DIRS_READ.with(std::cell::Cell::get);
+        let before = reads();
+        for command in [
+            r#"rm "$TMPDIR"/*.txt"#,
+            r#"rm -rf "$TMPDIR"/trash*"#,
+            r#"cd "$TMPDIR" && rm -rf trash*"#,
+        ] {
+            assert_eq!(check(command), None, "{command}");
+        }
+        let listed = reads() - before;
+        #[cfg(unix)]
+        assert!(matches!(
+            check(r#"rm "$TMPDIR"/%F*"#),
+            Some(Verdict::Deny(_))
+        ));
+        for command in [
+            r#"rm "$TMPDIR"/.Rhist*"#,
+            r#"rm -rf "$TMPDIR"/.gdb_*"#,
+            r#"rm "$HISTFILE""#,
+            r#"zip o.zip "$TMPDIR"/.Rhist*"#,
+        ] {
+            assert!(
+                matches!(check(command), Some(Verdict::Deny(_))),
+                "{command}"
+            );
+        }
+        for command in [
+            r#"cd "$TMPDIR" && rm custom/*.txt"#,
+            r#"tar czf o.tgz "$TMPDIR"/custom/*.txt"#,
+        ] {
+            let verdict = check(command);
+            if std::env::var_os("HISTFILE").is_some() {
+                assert!(matches!(verdict, Some(Verdict::Deny(_))), "{command}");
+            } else {
+                assert_eq!(verdict, None, "{command}");
+            }
+        }
+        assert_eq!(listed, 0);
     }
 
     #[test]
