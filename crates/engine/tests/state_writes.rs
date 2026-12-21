@@ -160,6 +160,33 @@ fn failed_daily_lock_still_counts_the_debit() {
     assert_eq!(SpendLedger::load(path).total_sol, 1.0);
 }
 
+/// Debits saved while the spend lock is unavailable still take turns, so parallel ones all count.
+#[test]
+fn debits_saved_without_the_spend_lock_take_turns() {
+    let root = TempDir::new("spend-lock-parallel");
+    let path = root.path().to_path_buf();
+    SpendLedger::load(&path);
+    fs::create_dir(root.join("spend.lock")).unwrap();
+    let writers: Vec<_> = (0..8)
+        .map(|_| {
+            let path = path.clone();
+            std::thread::spawn(move || spend::try_commit(&path, 0.1))
+        })
+        .collect();
+    for writer in writers {
+        let result = writer.join().unwrap().unwrap();
+        assert!(
+            matches!(result, spend::Committed::Unlocked(_)),
+            "{result:?}"
+        );
+    }
+    let total = SpendLedger::load(&path).total_sol;
+    assert!(
+        (total - 0.8).abs() < 1e-9,
+        "eight debits of 0.1 SOL left {total}"
+    );
+}
+
 /// The daily cap keeps binding while the spend lock is unavailable: every allowed transfer is
 /// counted, so the cap stops the next one.
 #[test]
@@ -312,6 +339,8 @@ mod faults {
         seed(&dir);
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("faults::{test}"), "--nocapture"])
+            // Let the test session claim its own pending request, even inside Claude Code.
+            .env_remove("CLAUDE_CODE_SESSION_ID")
             .env("SAS_FAULT_TEST_DIR", root.path())
             .env("SAFE_AI_SKILL_TEST_FAIL_INDEX_WRITE", name)
             .env("CLAUDE_PLUGIN_DATA", root.path())
@@ -339,6 +368,11 @@ mod faults {
         confirm::create_pending(dir, kind, "test", payload).unwrap();
         let t = now();
         let pending = confirm::announce_pending_for(dir, t, "l3");
+        assert_eq!(
+            pending.len(),
+            1,
+            "expected one request for the test session"
+        );
         let text = format!("safe-ai-skill confirm {}", pending[0].code.as_str());
         relax::confirm_prompt_in(dir, &text, t, Some("l3"), || SessionCheck::Interactive)
             .unwrap()

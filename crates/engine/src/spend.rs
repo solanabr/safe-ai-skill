@@ -330,23 +330,33 @@ pub fn commit(plugin_data: &Path, sol_amount: f64) {
     let _ = try_commit(plugin_data, sol_amount);
 }
 
+/// Taken only when [`SPEND_LOCK`] cannot be, so daily debits saved without it still take turns
+/// with each other.
+const SPEND_FALLBACK_LOCK: &str = "spend.fallback.lock";
+
 /// How [`try_commit`] recorded a final allow's debit.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Committed {
     /// Saved under the spend lock.
     Locked,
-    /// Saved without the spend lock, which stayed busy past its wait or is not a lock file. A
-    /// debit another call made at the same moment may be missing.
+    /// Saved without the spend lock, which stayed busy past its wait or is not a lock file.
+    /// Debits in that state take turns on a second lock, so only one made at the same moment
+    /// by a holder of the spend lock may be missing.
     Unlocked(String),
 }
 
 /// Commit a final allow exactly once, without reversing that decision. A spend lock that
 /// cannot be taken does not stop the debit: dropping it would leave the daily cap counting
-/// nothing for as long as the lock stays unavailable, so the ledger is written without it, as
-/// 1.3.12 did, and [`Committed::Unlocked`] says so. `Err` means the debit was not saved.
+/// nothing for as long as the lock stays unavailable, so the ledger is written under
+/// [`SPEND_FALLBACK_LOCK`] instead (or with no lock if that cannot be taken either, as 1.3.12
+/// did), and [`Committed::Unlocked`] says so. `Err` means the debit was not saved.
 pub fn try_commit(plugin_data: &Path, sol_amount: f64) -> Result<Committed, EngineError> {
     statefile::create_dir_private(plugin_data)?;
     let lock = statefile::FileLock::acquire(plugin_data, SPEND_LOCK);
+    let _fallback = lock
+        .is_err()
+        .then(|| statefile::FileLock::acquire(plugin_data, SPEND_FALLBACK_LOCK).ok())
+        .flatten();
     let mut ledger = SpendLedger::load(plugin_data);
     ledger.add(sol_amount);
     ledger.save(plugin_data).map_err(Error::from)?;
