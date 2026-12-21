@@ -863,6 +863,8 @@ pub(crate) fn matches_within(text: &str, cwd: Option<&Path>, limit: usize) -> (V
     };
     let mut entries_left = limit;
     let mut complete = true;
+    // Whether the paths are entries just listed, which are there without a look.
+    let mut listed = false;
     for part in path.components() {
         let name = match part {
             Component::Normal(name) => name.to_string_lossy(),
@@ -871,6 +873,7 @@ pub(crate) fn matches_within(text: &str, cwd: Option<&Path>, limit: usize) -> (V
                 found.iter_mut().for_each(|p| {
                     p.pop();
                 });
+                listed = false;
                 continue;
             }
             root => {
@@ -880,8 +883,10 @@ pub(crate) fn matches_within(text: &str, cwd: Option<&Path>, limit: usize) -> (V
         };
         if !is_pattern(&name) {
             found.iter_mut().for_each(|p| p.push(name.as_ref()));
+            listed = false;
             continue;
         }
+        listed = true;
         let Ok(pattern) = glob::Pattern::new(&name.replace("**", "*").replace("[^", "[!")) else {
             return (Vec::new(), true);
         };
@@ -890,27 +895,30 @@ pub(crate) fn matches_within(text: &str, cwd: Option<&Path>, limit: usize) -> (V
             _ => Vec::new(),
         };
         for dir in &found {
-            let Ok(entries) = crate::localfs::read_dir(dir) else {
+            // One listing of a folder for all the checks of a line ([`crate::localfs::listed`]).
+            let Some(listed) = crate::localfs::listed(dir) else {
                 continue;
             };
-            for entry in entries.filter_map(Result::ok) {
+            complete &= listed.complete;
+            for entry in &listed.names {
                 let Some(left) = entries_left.checked_sub(1) else {
                     complete = false;
                     break;
                 };
                 entries_left = left;
-                let entry_name = entry.file_name();
-                let entry_name = entry_name.to_string_lossy();
+                let entry_name = entry.to_string_lossy();
                 if name.starts_with('.') == entry_name.starts_with('.')
                     && pattern.matches(&entry_name)
                 {
-                    next.push(entry.path());
+                    next.push(dir.join(entry));
                 }
             }
         }
         found = next;
     }
-    found.retain(|p| crate::localfs::symlink_metadata(p).is_ok());
+    if !listed {
+        found.retain(|p| crate::localfs::symlink_metadata(p).is_ok());
+    }
     (found, complete)
 }
 

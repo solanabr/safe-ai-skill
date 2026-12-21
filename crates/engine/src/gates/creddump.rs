@@ -17,7 +17,8 @@
 //!    [`sure_cds`]). It is judged lexically, as a shell pattern
 //!    ([`credpaths::is_credential_glob`]), and after symlink resolution where the file exists; a
 //!    file it names, or a pattern's match, that holds a Solana keypair counts whatever it is
-//!    called ([`content_hit`]), and one left unread asks;
+//!    called ([`content_hit`]), within the reads of [`crate::gates::wipe::named_keypair`]; past
+//!    them it says nothing, as for a local step (a read or a send asks in the secret gate);
 //!    a wildcard word is also expanded against the filesystem. A bare relative word (`k`,
 //!    `credentials`) counts only when that file exists, so `aws s3 ls` run inside `~/.aws` is
 //!    quiet. A recursive reader or archiver rooted at or above a credential store (`grep -r`,
@@ -140,6 +141,7 @@ pub fn decide_typed(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> O
 }
 
 fn judge(command: &str, cwd: &Path, policy: &Policy, tier: Tier, typed: bool) -> Option<Verdict> {
+    let _listings = crate::localfs::Listings::enter();
     let parsed = shell::parse(command);
     if let Some(what) = parsed.commands.iter().find_map(reader) {
         return Some(Verdict::Deny(reason(what)));
@@ -157,28 +159,20 @@ fn judge(command: &str, cwd: &Path, policy: &Policy, tier: Tier, typed: bool) ->
         return None;
     }
     // Files the line names are read for a Solana keypair, whatever they are called.
-    let _keypairs = crate::gates::wipe::NamedKeypairs::enter(cwd, None);
+    let _keypairs = crate::gates::wipe::NamedKeypairs::enter(None);
     let verdict = inspect(command, &parsed, cwd, policy, tier, typed).and_then(|verdict| {
         Ok(match verdict {
             Some(Verdict::Deny(_) | Verdict::Ask(_)) => verdict,
             _ => signs_on_mainnet(command, &parsed, cwd, policy, tier)?.or(verdict),
         })
     });
-    let verdict = match verdict {
+    match verdict {
         Ok(verdict) => verdict,
         Err(TooComplex) => Some(Verdict::Ask(
             "Command too complex to inspect for credential paths (too many words or paths in \
              it); review it manually."
                 .to_string(),
         )),
-    };
-    // Files it reads or sends were left unread: one may hold a keypair.
-    match verdict {
-        Some(Verdict::Deny(_) | Verdict::Ask(_)) => verdict,
-        _ if crate::gates::wipe::named_keypairs_unread() => {
-            Some(Verdict::Ask(crate::gates::wipe::UNREAD_SENT.to_string()))
-        }
-        _ => verdict,
     }
 }
 
@@ -561,7 +555,12 @@ impl Check for PrintedPaths {
                 return Err(Stop::Found(hit));
             }
         }
-        Ok(given.clone().or_else(|| printer_hit(parsed, &self.cwds)))
+        // What no command takes need not be looked at: a printer alone reads nothing.
+        Ok(given.clone().or_else(|| {
+            self.consumed
+                .then(|| printer_hit(parsed, &self.cwds))
+                .flatten()
+        }))
     }
 }
 
@@ -635,13 +634,32 @@ fn printer_hit(parsed: &shell::Parsed, cwds: &[PathBuf]) -> Option<(String, Matc
     None
 }
 
+/// What the pattern `pattern` matches, as `glob` finds it, in the folder listing the line's checks
+/// share ([`crate::localfs::expand`]): at most [`crate::localfs::MAX_LISTED`] entries of a folder.
+fn expanded(pattern: &str) -> Result<(Vec<PathBuf>, bool), glob::PatternError> {
+    crate::localfs::expand(pattern, glob::MatchOptions::new())
+}
+
+/// Programs whose operands are deleted.
+const DELETERS: &[&str] = &["rm", "srm", "unlink"];
+
+/// Whether `word` is a pattern that the delete `program` clears in a temporary folder outside the
+/// project: it is not listed, as the delete guard leaves such a folder alone.
+fn spared_delete(program: &str, word: &str, cwds: &[PathBuf]) -> bool {
+    let Some(cwd) = cwds.first() else {
+        return false;
+    };
+    DELETERS.contains(&program)
+        && word.contains(['*', '?', '['])
+        && resolve_all(word, cwds)
+            .iter()
+            .all(|path| crate::gates::wipe::temp_outside_project(path, cwd))
+}
+
 /// The paths the pattern `path` matches; `None` for none, or more than are looked at.
 fn matches_of(path: &Path) -> Option<Vec<PathBuf>> {
-    let found = crate::localfs::glob(&path.to_string_lossy()).ok()?;
-    let found: Vec<PathBuf> = found
-        .filter_map(Result::ok)
-        .take(MAX_GLOB_MATCHES + 1)
-        .collect();
+    let (found, _) = expanded(&path.to_string_lossy()).ok()?;
+    let found: Vec<PathBuf> = found.into_iter().take(MAX_GLOB_MATCHES + 1).collect();
     (1..=MAX_GLOB_MATCHES)
         .contains(&found.len())
         .then_some(found)
@@ -2080,7 +2098,7 @@ fn loader_to_network(
 ) -> Option<Flow> {
     let homes = crate::gates::secretpath::homes_resolved();
     let cwds = [cwd.to_path_buf()];
-    for cmd in &parsed.commands {
+    for cmd in parsed.commands.iter().filter(|cmd| !is_metadata(cmd)) {
         let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
         let opens = opens_operands(&cmd.program());
         let hit = |file: &Operand| {
@@ -4056,6 +4074,9 @@ fn env_check(
                 continue;
             }
             for operand in operands.get(i).into_iter().flatten() {
+                if spared_delete(&program, &operand.text, &cwds) {
+                    continue;
+                }
                 let spelled = Spelled::Word {
                     opens: opens_operands(&program),
                     splits: operand.splits,
@@ -5390,12 +5411,8 @@ fn env_candidate(word: &str, cwds: &[PathBuf], homes: &[String], policy: &Policy
             require_literal_separator: true,
             require_literal_leading_dot: true,
         };
-        let expanded = crate::localfs::glob_with(&pattern, options)
-            .map(|g| {
-                g.filter_map(Result::ok)
-                    .take(MAX_GLOB_MATCHES)
-                    .any(|m| is_env(&m))
-            })
+        let expanded = crate::localfs::expand(&pattern, options)
+            .map(|(found, _)| found.into_iter().take(MAX_GLOB_MATCHES).any(|m| is_env(&m)))
             .unwrap_or(false);
         if expanded {
             return true;
@@ -5659,6 +5676,8 @@ fn path_check(
                 Exempt::Solana
             } else if !written && shown && secretpath::shows_only(&program) {
                 Exempt::Release
+            } else if DELETERS.contains(&program.as_str()) {
+                Exempt::Delete
             } else {
                 Exempt::None
             };
@@ -6675,12 +6694,8 @@ fn with_matches(what: String, word: &str, cwds: &[PathBuf], exempt: Exempt) -> S
     let mut named: Vec<String> = Vec::new();
     for path in resolve_all(word, cwds) {
         let pattern = path.to_string_lossy().into_owned();
-        let matches = crate::localfs::glob(&pattern)
-            .map(|g| {
-                g.filter_map(Result::ok)
-                    .take(MAX_GLOB_MATCHES)
-                    .collect::<Vec<_>>()
-            })
+        let matches = expanded(&pattern)
+            .map(|(found, _)| found.into_iter().take(MAX_GLOB_MATCHES).collect::<Vec<_>>())
             .unwrap_or_default();
         for found in matches.iter().filter(|m| literal_hit(m, exempt).is_some()) {
             let shown = cwds
@@ -6717,6 +6732,10 @@ enum Exempt {
     /// What a program that only shows its files reads: the Solana installer's config
     /// ([`secretpath::is_release_config`]).
     Release,
+    /// A delete's operand (`rm`, `srm`, `unlink`): judged by name as with [`Exempt::None`]; whether
+    /// it holds a keypair is the delete guard's to read ([`crate::gates::wipe`]), which leaves a
+    /// temporary folder outside the project alone.
+    Delete,
 }
 
 impl Exempt {
@@ -6727,7 +6746,7 @@ impl Exempt {
         let text = crate::gates::secretpath::normalize(&path.to_string_lossy(), None);
         let segs: Vec<&str> = text.split('/').filter(|s| !s.is_empty()).collect();
         match self {
-            Exempt::None => false,
+            Exempt::None | Exempt::Delete => false,
             Exempt::Solana => {
                 segs.windows(2).any(|w| w == [".config", "solana"])
                     || segs.last().is_some_and(|n| n.ends_with("-keypair.json"))
@@ -6808,10 +6827,18 @@ fn candidate_hit(word: &str, cwds: &[PathBuf], exempt: Exempt) -> Option<Matched
     };
     for path in resolve_all(word, cwds) {
         if wild {
+            // What a delete clears in a temporary folder outside the project is not listed.
+            if exempt == Exempt::Delete
+                && cwds
+                    .first()
+                    .is_some_and(|cwd| crate::gates::wipe::temp_outside_project(&path, cwd))
+            {
+                continue;
+            }
             // The filesystem decides what a pattern names; a bare one needs a match.
             let pattern = path.to_string_lossy().into_owned();
-            let matches: Vec<PathBuf> = crate::localfs::glob(&pattern)
-                .map(|g| g.filter_map(Result::ok).take(MAX_GLOB_MATCHES).collect())
+            let matches: Vec<PathBuf> = expanded(&pattern)
+                .map(|(found, _)| found.into_iter().take(MAX_GLOB_MATCHES).collect())
                 .unwrap_or_default();
             if let Some(matched) = matches.iter().find_map(|m| literal_hit(m, exempt)) {
                 return Some(matched);
@@ -6821,7 +6848,9 @@ fn candidate_hit(word: &str, cwds: &[PathBuf], exempt: Exempt) -> Option<Matched
                     return Some(matched);
                 }
             }
-            if exempt != Exempt::Solana && crate::gates::wipe::named_keypair_pattern(&path) {
+            if !matches!(exempt, Exempt::Solana | Exempt::Delete)
+                && crate::gates::wipe::named_keypair_pattern(&path)
+            {
                 return Some(Matched::Keypair);
             }
         } else if bare {
@@ -6843,7 +6872,7 @@ fn candidate_hit(word: &str, cwds: &[PathBuf], exempt: Exempt) -> Option<Matched
 /// name. A Solana signer may name its own keypair ([`Exempt::Solana`]). A pattern's matches are
 /// read the same way in [`candidate_hit`].
 fn content_hit(path: &Path, exempt: Exempt) -> Option<Matched> {
-    if exempt == Exempt::Solana || exempt.allows(path) {
+    if matches!(exempt, Exempt::Solana | Exempt::Delete) || exempt.allows(path) {
         return None;
     }
     crate::gates::wipe::named_keypair(path).then_some(Matched::Keypair)

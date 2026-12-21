@@ -279,6 +279,8 @@ fn verdicts(
     let tier = policy.tier();
     // Values of variables are read from the project's env files ([`envread::is_secret_variable`]).
     let _project = envread::Project::enter(cwd);
+    // Each folder the gates look into is listed once ([`crate::localfs::listed`]).
+    let _listings = crate::localfs::Listings::enter();
     let mut all = Vec::with_capacity(16);
     if level == Level::Inner {
         let ctx = Context::build_gated(command, cwd, Some(dir), policy.solana());

@@ -1358,6 +1358,8 @@ fn cmd_gate_bash_secrets() -> ExitCode {
     let effective = load_read_policy(&input, &cwd, &dir);
     let command = input.bash_command().unwrap_or("");
     let tier = effective.tier();
+    // The gates below share their folder listings ([`safe_ai_skill::localfs::listed`]).
+    let _listings = safe_ai_skill::localfs::Listings::enter();
     if adapt::is_codex() {
         if let Some(deny) = codex_bash_writes(command, &cwd, &effective) {
             let meta = GateMeta::new(Scope::Other, true);

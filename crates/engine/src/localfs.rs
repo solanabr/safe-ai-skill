@@ -238,6 +238,137 @@ pub fn glob_with(pattern: &str, options: glob::MatchOptions) -> Result<Paths, gl
     })
 }
 
+/// Most entries of one folder a listing reads ([`listed`]), as the keypair reader's walk of a
+/// pattern has it: past them a folder's other entries are not looked at.
+pub const MAX_LISTED: usize = 65_536;
+
+/// A folder's entries as [`listed`] reads them: at most [`MAX_LISTED`] names, in the order the file
+/// system gives them, and whether those are all of them.
+#[derive(Debug, Default)]
+pub struct Listed {
+    pub names: Vec<std::ffi::OsString>,
+    pub complete: bool,
+}
+
+thread_local! {
+    /// The folders listed while a [`Listings`] lives.
+    static LISTINGS: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, std::rc::Rc<Listed>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, [`listed`] keeps what it lists: the checks of one command line list a folder
+/// once. Entered while another lives, it keeps that one.
+pub struct Listings(bool);
+
+impl Listings {
+    pub fn enter() -> Listings {
+        Listings(LISTINGS.with(|listings| {
+            let mut listings = listings.borrow_mut();
+            let first = listings.is_none();
+            if first {
+                *listings = Some(std::collections::HashMap::new());
+            }
+            first
+        }))
+    }
+}
+
+impl Drop for Listings {
+    fn drop(&mut self) {
+        if self.0 {
+            LISTINGS.with(|listings| *listings.borrow_mut() = None);
+        }
+    }
+}
+
+/// The entries of the folder `dir` ([`Listed`]), read once while a [`Listings`] lives; `None` when
+/// it cannot be listed.
+pub fn listed(dir: &Path) -> Option<std::rc::Rc<Listed>> {
+    let kept = LISTINGS.with(|listings| {
+        let listings = listings.borrow();
+        listings
+            .as_ref()
+            .and_then(|listings| listings.get(dir).cloned())
+    });
+    if kept.is_some() {
+        return kept;
+    }
+    let mut listed = Listed {
+        names: Vec::new(),
+        complete: true,
+    };
+    for entry in read_dir(dir).ok()? {
+        if listed.names.len() == MAX_LISTED {
+            listed.complete = false;
+            break;
+        }
+        if let Ok(entry) = entry {
+            listed.names.push(entry.file_name());
+        }
+    }
+    let listed = std::rc::Rc::new(listed);
+    LISTINGS.with(|listings| {
+        if let Some(listings) = listings.borrow_mut().as_mut() {
+            listings.insert(dir.to_path_buf(), listed.clone());
+        }
+    });
+    Some(listed)
+}
+
+/// What the pattern `pattern` matches, as [`glob_with`] finds it and in its order (or [`glob`],
+/// with the default options), and whether that is all of it. An absolute pattern with a wildcard
+/// in its last part only is matched in the folder [`listed`] reads, which a folder with more than
+/// [`MAX_LISTED`] entries leaves incomplete; any other is walked by [`glob_with`], all of it.
+pub fn expand(
+    pattern: &str,
+    options: glob::MatchOptions,
+) -> Result<(Vec<PathBuf>, bool), glob::PatternError> {
+    let Some((dir, last)) = last_part(pattern) else {
+        let found = glob_with(pattern, options)?;
+        return Ok((found.filter_map(Result::ok).collect(), true));
+    };
+    if is_foreign(Path::new(pattern)) {
+        return Err(refused_pattern());
+    }
+    let part = glob::Pattern::new(last)?;
+    let dir = Path::new(dir);
+    let Some(listed) = listed(dir) else {
+        return Ok((Vec::new(), true));
+    };
+    let walk = glob::MatchOptions {
+        require_literal_leading_dot: false,
+        ..options
+    };
+    let mut found: Vec<&std::ffi::OsString> = listed
+        .names
+        .iter()
+        .filter(|name| {
+            name.to_str().is_some_and(|name| {
+                !(options.require_literal_leading_dot && name.starts_with('.'))
+                    && part.matches_with(name, walk)
+            })
+        })
+        .collect();
+    found.sort();
+    let found = found.into_iter().map(|name| dir.join(name)).collect();
+    Ok((found, listed.complete))
+}
+
+/// The folder and the last part of `pattern`, when it is absolute, only its last part has a
+/// wildcard (not `**`, and no leading dot, which the walk matches with `.` and `..`), and its folder
+/// is spelled plainly (no `.`, `..` or empty part); `None` for any other, and on Windows.
+fn last_part(pattern: &str) -> Option<(&str, &str)> {
+    if cfg!(windows) || !pattern.starts_with('/') {
+        return None;
+    }
+    let (dir, last) = pattern.rsplit_once('/')?;
+    let wild = |text: &str| text.contains(['*', '?', '[']);
+    let plain = |part: &str| !part.is_empty() && part != "." && part != "..";
+    let dir_plain = dir.is_empty() || dir.split('/').skip(1).all(plain);
+    let last_ok = wild(last) && !last.contains("**") && !last.starts_with('.');
+    (dir_plain && !wild(dir) && last_ok).then_some((if dir.is_empty() { "/" } else { dir }, last))
+}
+
 /// What [`glob_with`] finds.
 pub struct Paths {
     walk: glob::Paths,
@@ -516,6 +647,102 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder of its own for one test.
+    fn folder(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("localfs-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A pattern with a wildcard in its last part only is matched in the shared listing as the
+    /// walk matches it: the same paths in the same order, names that start with a dot as the
+    /// options say, and all of them.
+    #[test]
+    fn an_expanded_pattern_matches_what_the_walk_finds() {
+        let dir = folder("expand");
+        for name in [
+            "b.json",
+            "a.json",
+            ".hidden.json",
+            "c.txt",
+            "Z.json",
+            "é.json",
+            "x[1].json",
+        ] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+        }
+        std::fs::create_dir_all(dir.join("sub.json")).unwrap();
+        let options = [
+            glob::MatchOptions::new(),
+            glob::MatchOptions {
+                require_literal_leading_dot: true,
+                ..glob::MatchOptions::new()
+            },
+            glob::MatchOptions {
+                case_sensitive: false,
+                require_literal_separator: true,
+                require_literal_leading_dot: true,
+            },
+        ];
+        for pattern in [
+            "*.json",
+            "*",
+            "?.json",
+            "[ab].json",
+            "*.JSON",
+            "c*",
+            "x[[]1].json",
+        ] {
+            let full = format!("{}/{pattern}", dir.display());
+            assert!(last_part(&full).is_some(), "{full}");
+            for options in options {
+                let walked: Vec<PathBuf> = glob_with(&full, options)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .collect();
+                assert_eq!(
+                    expand(&full, options).unwrap(),
+                    (walked, true),
+                    "{pattern} {options:?}"
+                );
+            }
+        }
+        for walked in ["**/*.json", "*/x", ".h*", "relative/*", "/a/./b/*"] {
+            assert!(last_part(walked).is_none(), "{walked}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// While a [`Listings`] lives a folder is listed once, whatever looks into it; without one,
+    /// each time.
+    #[test]
+    fn a_folder_is_listed_once_while_listings_live() {
+        let dir = folder("listed");
+        std::fs::write(dir.join("a.json"), "{}").unwrap();
+        let pattern = format!("{}/*.json", dir.display());
+        let reads = || DIRS_READ.with(std::cell::Cell::get);
+        let before = reads();
+        {
+            let _listings = Listings::enter();
+            let _inner = Listings::enter();
+            assert_eq!(listed(&dir).map(|l| l.names.len()), Some(1));
+            assert_eq!(
+                expand(&pattern, glob::MatchOptions::new()).unwrap().0.len(),
+                1
+            );
+        }
+        assert_eq!(reads() - before, 1);
+        listed(&dir);
+        listed(&dir);
+        assert_eq!(reads() - before, 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn local_paths_are_looked_up() {

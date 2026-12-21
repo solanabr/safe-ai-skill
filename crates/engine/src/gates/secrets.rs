@@ -150,6 +150,7 @@ const WGET_REDIRECTING: &[&str] = &[
 /// only on that deny path, so the common case stays free of filesystem access).
 pub fn decide(command: &str, cwd: &Path, policy: &Policy) -> Decision {
     let _project = crate::gates::envread::Project::enter(cwd);
+    let _listings = crate::localfs::Listings::enter();
     // Self-grant / state-tamper tripwire first: its deny is final, whatever else matches. Both
     // scans share one work budget; running out asks (this gate is a hard guard), so a command
     // built to be slow to inspect never gets no opinion.
@@ -174,7 +175,7 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy) -> Decision {
         // which tracks the `cd` targets, decides env reads then (`secret_arg_decision` with no
         // cwd).
         let scan_cwd = (!parsed.cwd_changed).then_some(cwd);
-        let _keypairs = crate::gates::wipe::NamedKeypairs::enter(cwd, scan_cwd);
+        let _keypairs = crate::gates::wipe::NamedKeypairs::enter(scan_cwd);
         let scanned = scan_parsed(command, parsed, policy, scan_cwd, &http, &mut budget, 0);
         // Files it reads or sends were left unread: one may hold a keypair.
         match crate::gates::wipe::named_keypairs_unread() {
@@ -954,8 +955,28 @@ fn hold(held: &mut Decision, next: Decision) -> bool {
     matches!(held, Decision::Deny { .. })
 }
 
-/// The command part of a segment (after its redirects), spending from `budget`.
+/// The command part of a segment (after its redirects), spending from `budget`: what its words
+/// read or send, and an archive it builds of a folder that holds a keypair ([`archived_keypair`]).
 fn decide_command(
+    all: &[String],
+    policy: &Policy,
+    cwd: Option<&Path>,
+    http: &Http<'_>,
+    budget: &mut tamper::Budget,
+    depth: usize,
+) -> Result<Decision, tamper::TooComplex> {
+    let decision = decide_words(all, policy, cwd, http, budget, depth)?;
+    if matches!(decision, Decision::Deny { .. }) {
+        return Ok(decision);
+    }
+    Ok(match archived_keypair(strip_wrappers(all).1, cwd) {
+        Some(archived) => stricter(decision, archived),
+        None => decision,
+    })
+}
+
+/// [`decide_command`] for what the command's words read or send.
+fn decide_words(
     all: &[String],
     policy: &Policy,
     cwd: Option<&Path>,
@@ -1886,7 +1907,14 @@ fn secret_arg_decision(
     cwd: Option<&Path>,
 ) -> Option<Decision> {
     let Some(class) = classify_arg(arg, policy) else {
-        let what = keypair_by_content(arg)?;
+        // A copy is a local step: what it leaves unread is not asked about.
+        let what = match matches!(program, "cp" | "mv") {
+            true => {
+                crate::gates::wipe::named_keypair_word_local(&expand_tilde(&normalize_path(arg)))
+                    .then_some(CONTENT_KEYPAIR)
+            }
+            false => keypair_by_content(arg),
+        }?;
         return Some(Decision::Deny {
             reason: format!("Reading secret file `{arg}` via `{program}` is blocked ({what})"),
         });
@@ -1924,8 +1952,11 @@ fn secret_arg_decision(
 /// ([`crate::gates::wipe::named_keypair_word`]). Files left unread make the line ask ([`decide`]).
 fn keypair_by_content(arg: &str) -> Option<&'static str> {
     crate::gates::wipe::named_keypair_word(&expand_tilde(&normalize_path(arg)))
-        .then_some("Solana keypair, by its content")
+        .then_some(CONTENT_KEYPAIR)
 }
+
+/// What a deny of a file that holds a Solana keypair by its content says it is.
+const CONTENT_KEYPAIR: &str = "Solana keypair, by its content";
 
 /// A Bash argument naming a secret.
 enum ArgClass {
@@ -5623,12 +5654,17 @@ pub(crate) fn request_files(words: &[&str]) -> Option<creddump::Files> {
 /// does not count.
 fn builds_archive(cmd: &SimpleCommand) -> bool {
     let words: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
+    builds_archive_with(&cmd.program(), &words)
+}
+
+/// [`builds_archive`] for `program` with the words after it.
+fn builds_archive_with(program: &str, words: &[&str]) -> bool {
     let short = |letter: char| {
         words
             .iter()
             .any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains(letter))
     };
-    match cmd.program().as_str() {
+    match program {
         "tar" | "bsdtar" | "gtar" => {
             short('c')
                 || words.contains(&"--create")
@@ -5820,17 +5856,70 @@ pub(crate) enum Below {
 }
 
 /// Look for a secret or env file that `path`, which can hold a wildcard, names or has below it,
-/// but for what the patterns `left_out` leave out. A path that does not exist yet has none.
+/// but for what the patterns `left_out` leave out. A path that does not exist yet has none. A file
+/// that holds a Solana keypair is one whatever it is called, read as a file a line names is
+/// ([`crate::gates::wipe::named_keypair`]), in the line's reads where they are kept; files left
+/// unread count as more than is looked at.
 pub(crate) fn secret_below(path: &Path, left_out: &[String], policy: &Policy) -> Below {
-    secret_below_within(path, left_out, policy, MAX_LOOK)
+    let _keypairs = crate::gates::wipe::NamedKeypairs::enter(None);
+    let secret =
+        |path: &Path| is_secret_file(path, policy) || crate::gates::wipe::named_keypair(path);
+    secret_below_within(path, left_out, &secret, MAX_LOOK)
 }
 
-/// [`secret_below`] that gives up after `most` ([`MAX_LOOK`]). A file system's root holds more
-/// than is looked at, so it is not looked through.
+/// [`secret_below`] for a Solana keypair alone: a `*-keypair.json`, or a file that holds one by its
+/// content.
+fn keypair_below(path: &Path, left_out: &[String]) -> Below {
+    let _keypairs = crate::gates::wipe::NamedKeypairs::enter(None);
+    let keypair = |path: &Path| {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase());
+        name.is_some_and(|name| name.ends_with("-keypair.json"))
+            || crate::gates::wipe::named_keypair(path)
+    };
+    secret_below_within(path, left_out, &keypair, MAX_LOOK)
+}
+
+/// An archive a command builds of a folder is judged as a send of the folder is: a Solana keypair
+/// in it ([`keypair_below`]), named or not, asks (denied headless), where `scp -r` of the folder
+/// does. Past what is looked at it says nothing, a local step as a copy is. A file packed by its
+/// own name is the credential gates'.
+fn archived_keypair(tokens: &[String], cwd: Option<&Path>) -> Option<Decision> {
+    let words: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    if !builds_archive_with(&base_program(words.first()?), words.get(1..)?) {
+        return None;
+    }
+    let (packed, dir) = (packed(&words)?, cwd?);
+    let spelled = |path: &String| crate::gates::wipe::temp_spelled(path).unwrap_or(path.clone());
+    packed.files.iter().find_map(|(from, file)| {
+        let (from, at) = (spelled(from), spelled(file));
+        if [&from, &at].iter().any(|path| path.contains(['$', '`'])) {
+            return None;
+        }
+        let path = dir.join(expand_tilde(&from)).join(expand_tilde(&at));
+        if !crate::localfs::is_dir(&path) {
+            return None;
+        }
+        match keypair_below(&path, &packed.left_out) {
+            Below::Secret(name) => Some(Decision::Ask {
+                reason: format!(
+                    "safe-ai-skill: this packs `{file}` into an archive, and `{name}` in it holds \
+                     a Solana keypair; approve only if that key should go into the archive, or \
+                     leave it out."
+                ),
+            }),
+            Below::Nothing | Below::TooMany => None,
+        }
+    })
+}
+
+/// [`secret_below`] for the files `found` says are secret, giving up after `most` ([`MAX_LOOK`]). A
+/// file system's root holds more than is looked at, so it is not looked through.
 fn secret_below_within(
     path: &Path,
     left_out: &[String],
-    policy: &Policy,
+    found: &dyn Fn(&Path) -> bool,
     most: std::time::Duration,
 ) -> Below {
     let started = std::time::Instant::now();
@@ -5895,8 +5984,10 @@ fn secret_below_within(
                     .filter_map(Result::ok)
                     .map(|e| (e.path(), level + 1)),
             );
-        } else if is_secret_file(&path, policy) {
+        } else if found(&path) {
             return Below::Secret(name);
+        } else if crate::gates::wipe::named_keypairs_unread() {
+            return Below::TooMany;
         }
     }
     Below::Nothing
@@ -6372,8 +6463,9 @@ fn matching_files(pattern: &str) -> impl Iterator<Item = PathBuf> {
         };
         path.file_name().is_some() && !parts.iter().zip(names).any(hidden)
     };
-    let found = crate::localfs::glob_with(pattern, options).into_iter();
-    found.flatten().filter_map(Result::ok).filter(as_shell)
+    let found =
+        crate::localfs::expand(pattern, options).map_or_else(|_| Vec::new(), |(found, _)| found);
+    found.into_iter().filter(as_shell)
 }
 
 /// The env or secret file `word` names, or, with a wildcard, one it can expand to: a file it
@@ -7370,7 +7462,7 @@ mod tests {
         let no_time = std::time::Duration::ZERO;
         assert_eq!(below("a", &[]), env());
         assert_eq!(
-            secret_below_within(&project.0.join("a"), &[], &policy(), no_time),
+            secret_below_within(&project.0.join("a"), &[], &|_: &Path| true, no_time),
             Below::TooMany
         );
         let cwd = std::env::current_dir().unwrap();

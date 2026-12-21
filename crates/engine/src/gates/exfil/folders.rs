@@ -35,6 +35,7 @@ pub(super) fn decide(command: &str, cwd: &Path, policy: &Policy) -> Option<Verdi
         sent.paths.iter().find_map(|path| {
             let shown = path.as_str();
             let path = path.replace("${PWD}", ".").replace("$PWD", ".");
+            let path = crate::gates::wipe::temp_spelled(&path).unwrap_or(path);
             if path.contains(['$', '`']) {
                 return None;
             }
