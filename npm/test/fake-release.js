@@ -2,7 +2,8 @@
 // package's `files` leave it out). It answers the launcher's downloads from the GitHub Release
 // without the network: every `safe-ai-skill-<platform>` asset is the binary SAS_FAKE_RELEASE_BIN
 // names, and SHA256SUMS lists its hash (a wrong one when SAS_FAKE_RELEASE_BAD_SUM is set). Each
-// requested URL is appended to SAS_FAKE_RELEASE_LOG when set.
+// requested URL is appended to SAS_FAKE_RELEASE_LOG when set. SAS_FAKE_RELEASE_FAIL_SUM
+// simulates an unavailable checksum file so a retry can use the same installation.
 
 "use strict";
 
@@ -32,10 +33,11 @@ https.get = (url, _options, onResponse) => {
   request.destroy = () => {};
   process.nextTick(() => {
     const response = new PassThrough();
-    response.statusCode = body === null ? 404 : 200;
+    const unavailable = name === "SHA256SUMS" && process.env.SAS_FAKE_RELEASE_FAIL_SUM;
+    response.statusCode = unavailable ? 503 : body === null ? 404 : 200;
     response.headers = {};
     onResponse(response);
-    response.end(body ?? "");
+    response.end(unavailable ? "" : body ?? "");
   });
   return request;
 };

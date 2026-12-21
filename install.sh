@@ -202,7 +202,16 @@ ext=""
 case "${plat}" in windows-*) ext=".exe" ;; esac
 binary_name="safe-ai-skill-${plat}${ext}"
 tmp_dir="$(mktemp -d)"
-trap 'rm -rf "${tmp_dir}"' EXIT INT TERM
+engine_stage=""
+shim_stage=""
+trap '
+  if [ -n "${engine_stage}" ]; then rm -f "${engine_stage}" || :; fi
+  if [ -n "${shim_stage}" ]; then rm -f "${shim_stage}" || :; fi
+  rm -rf "${tmp_dir}" || :
+' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 err "downloading ${binary_name} from release ${TAG}…"
 download "${RELEASE_BASE}/${binary_name}" "${tmp_dir}/${binary_name}" \
@@ -224,14 +233,10 @@ fi
 mkdir -p "${BIN_DIR}"
 install_path="${BIN_DIR}/safe-ai-skill${ext}"
 
-# place <src> <dest>: copy to a temp file beside <dest>, make it executable, then rename it
-# over <dest>. A running hook never sees a half-written file, and a signed macOS binary is
-# never rewritten in place.
-place() {
-  tmp_file="$(dirname "$2")/.$(basename "$2").install.$$"
-  cp "$1" "${tmp_file}" || fatal "could not write ${tmp_file}."
-  chmod 0755 "${tmp_file}" || fatal "could not chmod ${tmp_file}."
-  mv -f "${tmp_file}" "$2" || fatal "could not install $2."
+# Stage beside the destination so the final rename never rewrites a running binary in place.
+stage() {
+  cp "$1" "$2" || fatal "could not write $2."
+  chmod 0755 "$2" || fatal "could not chmod $2."
 }
 
 # codex_hooks_by_path: Codex hooks copied from the template before 1.3.9 run
@@ -338,6 +343,7 @@ codex_groups_note() {
 }
 
 shim_expected=""
+engine_path="${install_path}"
 case "${plat}" in
   windows-*) ;;
   *) shim_expected="$(grep " safe-ai-skill-shim\$" "${tmp_dir}/SHA256SUMS" | awk '{print $1}' | head -n1)" ;;
@@ -348,15 +354,31 @@ if [ -n "${shim_expected}" ]; then
   shim_actual="$(sha256_of "${tmp_dir}/safe-ai-skill-shim")"
   [ "${shim_actual}" = "${shim_expected}" ] \
     || fatal "checksum mismatch for safe-ai-skill-shim. Do NOT use it; the artifact may be tampered."
-  # The binary first, so the shim never points at a missing or older one.
-  place "${tmp_dir}/${binary_name}" "${BIN_DIR}/${binary_name}"
-  place "${tmp_dir}/safe-ai-skill-shim" "${install_path}"
+  engine_path="${BIN_DIR}/${binary_name}"
+fi
+
+# Finish both copies and permission changes before replacing either installed file.
+if [ -d "${engine_path}" ] || [ -d "${install_path}" ]; then
+  fatal "a directory occupies an installation path in ${BIN_DIR}."
+fi
+engine_stage="$(mktemp "${BIN_DIR}/.${engine_path##*/}.install.XXXXXX")" || fatal "could not stage ${engine_path}."
+stage "${tmp_dir}/${binary_name}" "${engine_stage}"
+if [ -n "${shim_expected}" ]; then
+  shim_stage="$(mktemp "${BIN_DIR}/.safe-ai-skill.install.XXXXXX")" || fatal "could not stage ${install_path}."
+  stage "${tmp_dir}/safe-ai-skill-shim" "${shim_stage}"
+fi
+
+mv -f "${engine_stage}" "${engine_path}" || fatal "could not install ${engine_path}."
+engine_stage=""
+if [ -n "${shim_stage}" ]; then
+  mv -f "${shim_stage}" "${install_path}" \
+    || fatal "the engine was updated but the shim was not; both stop with a sha256 error until you run the installer again."
+  shim_stage=""
   err "installed safe-ai-skill ${VERSION} → ${install_path} (shim) + ${BIN_DIR}/${binary_name} (checksums verified)."
   codex_hooks_by_path
   codex_redaction_note
   codex_groups_note
 else
-  place "${tmp_dir}/${binary_name}" "${install_path}"
   err "installed safe-ai-skill ${VERSION} → ${install_path} (checksum verified)."
 fi
 
@@ -387,45 +409,88 @@ if ! command -v claude >/dev/null 2>&1; then
   exit "${install_status}"
 fi
 
-# json_records <keys>: reads a JSON array of objects on stdin and prints, per object, the values
-# of <keys> (space-separated names) joined by tabs, "" for a missing one. A small scanner that
-# follows strings and nesting, so neither the output's layout nor a nested field misleads it.
+# Validate a complete array before trusting its selected fields. Each row
+# returned to the shell contains only top-level values, separated by tabs.
+# This installer cannot rely on jq, Python or Node being on PATH.
 json_records() {
-  awk -v keys="$1" '
-    function got(v) {
-      if (depth != 2) return
-      if (key == "") key = v
-      else if (colon) { rec[key] = v; key = ""; colon = 0 }
-    }
-    function emit(   j, line) {
-      line = ""
-      for (j = 1; j <= n; j++) line = line (j > 1 ? "\t" : "") ((want[j] in rec) ? rec[want[j]] : "")
-      print line
-      split("", rec)
-    }
-    BEGIN { n = split(keys, want, " "); depth = 0 }
-    { text = text $0 "\n" }
-    END {
-      len = length(text)
-      for (i = 1; i <= len; i++) {
-        c = substr(text, i, 1)
-        if (instr) {
-          if (esc) { tok = tok c; esc = 0 }
-          else if (c == "\\") { tok = tok c; esc = 1 }
-          else if (c == "\"") { instr = 0; got(tok) }
-          else tok = tok c
-        } else if (c == "\"") { instr = 1; tok = "" }
-        else if (c == "{" || c == "[") { depth++; key = ""; colon = 0; if (depth == 2) split("", rec) }
-        else if (c == "}" || c == "]") { if (c == "}" && depth == 2) emit(); depth--; key = ""; colon = 0 }
-        else if (c == ":") colon = 1
-        else if (c == ",") { key = ""; colon = 0 }
-        else if (c ~ /[A-Za-z0-9.+-]/) {
-          lit = c
-          while (i < len && substr(text, i + 1, 1) ~ /[A-Za-z0-9.+-]/) { i++; lit = lit substr(text, i, 1) }
-          got(lit)
-        }
+  LC_ALL=C awk -v keys="$1" '
+    function token(    status, t) {
+      while (1) {
+        sub(/^[ \t\r]+/, "", buf)
+        if (length(buf)) break
+        status = getline buf
+        if (status < 0) exit 1
+        if (!status) return ""
       }
+      if (!match(buf, /^([][{},:]|null|true|false|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?|"([^"\\[:cntrl:]]|\\(["\\\/bfnrt]|u[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]))*")/)) exit 1
+      t = substr(buf, 1, RLENGTH)
+      buf = substr(buf, RLENGTH + 1)
+      return t
+    }
+    function save(key, t) {
+      if (key in rec) exit 1
+      if (key == "enabled") {
+        if (t != "true" && t != "false") exit 1
+        rec[key] = t
+      } else if (t == "null") rec[key] = ""
+      else if (substr(t, 1, 1) == "\"") rec[key] = substr(t, 2, length(t) - 2)
+      else exit 1
+    }
+    function group(open, depth,    end, t, key) {
+      if (depth > 32) exit 1
+      end = (open == "{" ? "}" : "]")
+      t = token()
+      if (t == end) return
+      while (1) {
+        if (open == "{") {
+          if (substr(t, 1, 1) != "\"" || token() != ":") exit 1
+          key = substr(t, 2, length(t) - 2)
+          t = token()
+          if (depth == 1) {
+            # Never confuse an escaped spelling of id with an unknown field.
+            if (index(key, "\\")) exit 1
+            if (key in wanted) save(key, t)
+          }
+        }
+        if (t == "[" || t == "{") group(t, depth + 1)
+        else if (t == "" || index("]},:", t)) exit 1
+        t = token()
+        if (t == end) return
+        if (t != ",") exit 1
+        t = token()
+      }
+    }
+    BEGIN {
+      n = split(keys, field, " ")
+      for (j = 1; j <= n; j++) wanted[field[j]] = 1
+      if (token() != "[") exit 1
+      t = token()
+      if (t != "]") while (1) {
+        if (t != "{") exit 1
+        split("", rec)
+        group(t, 1)
+        if (field[1] == "id") {
+          id = rec["id"]
+          if (!length(id) || index(id, "\\") || rec["scope"] !~ /^[a-zA-Z_-]+$/) exit 1
+          if (id == "safe-ai-skill" || (id ~ /^safe-ai-skill@/ && id !~ /^safe-ai-skill@[a-zA-Z0-9_.-]+$/)) exit 1
+        }
+        line = rec[field[1]]
+        for (j = 2; j <= n; j++) line = line "\t" rec[field[j]]
+        print line
+        t = token()
+        if (t == "]") break
+        if (t != ",") exit 1
+        t = token()
+      }
+      if (token() != "") exit 1
     }'
+}
+
+listing_failed() {
+  err "INSTALL FAILED — could not read which copies of the plugin are installed, so none was added."
+  err "The CLI is installed. Check claude plugin list before installing the plugin manually."
+  plugin_commands
+  exit 1
 }
 
 # Which copies of the plugin are installed, and where. Claude Code can install the same plugin
@@ -435,8 +500,19 @@ json_records() {
 # projects get nothing for the user either: another marketplace's would then be a second copy
 # there, and this marketplace's is then listed twice there, once per scope (Claude Code 2.1.330,
 # `claude plugin list`). Each case says how to install anyway.
-list="$(claude plugin list --json 2>/dev/null)" || list=""
-records="$(printf '%s\n' "${list}" | json_records 'id scope version projectPath')" || records=""
+if claude plugin list --json >"${tmp_dir}/plugins.json" 2>"${tmp_dir}/plugins.err"; then
+  records="$(json_records 'id scope version projectPath enabled' <"${tmp_dir}/plugins.json")" || {
+    err "claude plugin list --json did not return a valid JSON array of installed plugins."
+    listing_failed
+  }
+else
+  err "claude plugin list --json failed (exit $?)."
+  cat "${tmp_dir}/plugins.err" >&2
+  if grep -Eiq '(unknown|unrecognized|unsupported|invalid).*--json|--json.*(unknown|unrecognized|unsupported|invalid)' "${tmp_dir}/plugins.err"; then
+    err "This Claude Code may be too old to list plugins. Check which claude is on PATH and update Claude Code."
+  fi
+  listing_failed
+fi
 nl='
 '
 tab="$(printf '\t')"
@@ -449,27 +525,22 @@ while [ -n "${records}" ]; do
   esac
   id="${rec%%"${tab}"*}" rest="${rec#*"${tab}"}"
   scope="${rest%%"${tab}"*}" rest="${rest#*"${tab}"}"
-  ver="${rest%%"${tab}"*}" project="${rest#*"${tab}"}"
+  ver="${rest%%"${tab}"*}" rest="${rest#*"${tab}"}"
+  project="${rest%%"${tab}"*}" enabled="${rest#*"${tab}"}"
   case "${id}" in
     safe-ai-skill@*) ;;
     *) continue ;;
   esac
   if [ "${scope}" = user ]; then
+    if [ "${enabled}" = false ]; then
+      err "${id} is disabled, so its hooks don't run. To turn it on, run claude plugin enable ${id} --scope user"
+    fi
     if [ "${id}" = "${PLUGIN_ID}" ]; then own_user=1 own_version="${ver}"; else other_user="${id}"; fi
   else
     projects="${projects}${nl}  ${id} (${scope} scope) in ${project:-a project}"
     if [ "${id}" != "${PLUGIN_ID}" ]; then other_project=1; fi
   fi
 done
-# Another layout of the list (no records read from it) that still names a copy: as before 1.3.13.
-if [ -z "${own_user}${other_user}${projects}" ]; then
-  case "${list}" in
-    *'"safe-ai-skill@'*)
-      err "the Claude Code plugin is already installed; left as it is (see claude plugin list)."
-      exit "${install_status}"
-      ;;
-  esac
-fi
 
 # marketplace_source <name>: where `claude plugin marketplace list` says <name> comes from.
 marketplace_source() {

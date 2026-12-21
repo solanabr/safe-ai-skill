@@ -23,7 +23,25 @@ on:
   schedule:
     - cron: "0 9 * * 1"   # Mondays 09:00 UTC
   workflow_dispatch:
+    inputs:
+      published_1312:
+        description: Test the pinned 1.3.12 npm wrapper and assets before publishing 1.3.13
+        type: boolean
+        default: false
   workflow_call:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+# Historical runs use the new test harness but pack the exact v1.3.12 wrapper.
+# There is no user-supplied checkout ref. Release, scheduled and called runs use their own ref.
+env:
+  PUBLISHED_SHA: ee3912676b8e417b21fc7116e9f2437b80ab4b17
+  NPM_SOURCE: ${{ github.event_name == 'workflow_dispatch' && inputs.published_1312 && 'published/npm' || 'npm' }}
 
 # Groups duplicate runs at the same ref; cancel-in-progress is false for every trigger here
 # (none is a pull_request), so release, scheduled and called runs are never cancelled.
@@ -45,6 +63,9 @@ jobs:
       run: ${{ steps.check.outputs.run }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.NPM_SOURCE == 'published/npm' && env.PUBLISHED_SHA || '' }}
+          persist-credentials: false
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -52,6 +73,7 @@ jobs:
         run: |
           set -euo pipefail
           version=$(sed -n 's/^  "version": "\([^"]*\)".*/\1/p' npm/package.json | head -n1)
+          if [ "$NPM_SOURCE" = published/npm ]; then test "$version" = 1.3.12; fi
           if [ "$EVENT" != schedule ] || gh release view "v${version}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
@@ -68,36 +90,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: [ubuntu-latest, macos-15, windows-2025]
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: env.NPM_SOURCE == 'published/npm'
+        with:
+          ref: ${{ env.PUBLISHED_SHA }}
+          path: published
+          sparse-checkout: npm
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      - name: Pack the npm wrapper
-        working-directory: npm
+      - name: Install globally, verify SHA256SUMS and run the installed shim
         run: |
-          tarball=$(npm pack | tail -n1)
-          echo "TARBALL=$PWD/$tarball" >> "$GITHUB_ENV"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            SAS_GIT_BASH=$(cygpath -m "$BASH")
+            export SAS_GIT_BASH
+          fi
+          node npm/test/install.js postinstall
 
-      - name: Install globally (runs postinstall download + checksum verify)
-        run: |
-          prefix="$RUNNER_TEMP/npm-global"
-          mkdir -p "$prefix"
-          npm install -g --prefix "$prefix" "$TARBALL"
-          echo "$prefix/bin" >> "$GITHUB_PATH"
-
-      - name: Smoke — exec the installed CLI
-        run: |
-          out=$(safe-ai-skill status)
-          echo "$out"
-          echo "$out" | grep -q '"command":"status"'
-
-  # npm 12 blocks the install scripts nobody approved, so the binary is fetched by the first run:
-  # it downloads it from the release and checks it against SHA256SUMS; the second run only execs
-  # it. npm 12 needs Node ^22.22.2, ^24.15.0 or >=26.
+  # npm 12 must leave the download to the first run. The second run uses the cached binary.
   npm12-install:
     name: npm 12 install + first-run download / ${{ matrix.os }}
     needs: release-present
@@ -107,63 +124,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: [ubuntu-latest, macos-15, windows-2025]
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: env.NPM_SOURCE == 'published/npm'
+        with:
+          ref: ${{ env.PUBLISHED_SHA }}
+          path: published
+          sparse-checkout: npm
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
 
-      - name: Use npm 12
+      - name: Install with npm 12, verify the first download and reuse it
         run: |
-          npm install -g npm@12
-          npm --version | grep -q '^12\.'
-
-      - name: Pack the npm wrapper
-        working-directory: npm
-        run: |
-          tarball=$(npm pack | tail -n1)
-          echo "TARBALL=$PWD/$tarball" >> "$GITHUB_ENV"
-
-      - name: Install globally (npm 12 skips the install script)
-        run: |
-          prefix="$RUNNER_TEMP/npm-global"
-          mkdir -p "$prefix"
-          npm install -g --prefix "$prefix" --no-audit --no-fund "$TARBALL"
-          pkg="$prefix/lib/node_modules/@stbr/safe-ai-skill"
-          if [ "$(ls "$pkg/bin")" != "cli.js" ]; then
-            ls -la "$pkg/bin"
-            echo "::error::npm 12 ran the install script, so this job no longer tests the first-run download"
-            exit 1
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            SAS_GIT_BASH=$(cygpath -m "$BASH")
+            export SAS_GIT_BASH
           fi
-          echo "PKG=$pkg" >> "$GITHUB_ENV"
-          echo "$prefix/bin" >> "$GITHUB_PATH"
+          node npm/test/install.js first-run
 
-      - name: First run downloads and verifies the binary
-        run: |
-          out=$(safe-ai-skill status 2>"$RUNNER_TEMP/first.err") || { cat "$RUNNER_TEMP/first.err"; exit 1; }
-          cat "$RUNNER_TEMP/first.err"
-          echo "$out"
-          echo "$out" | grep -q '"command":"status"'
-          grep -q 'fetching it now' "$RUNNER_TEMP/first.err"
-          grep -q '(checksum verified)' "$RUNNER_TEMP/first.err"
-          test -f "$PKG/bin/SHA256SUMS"
-
-      - name: Second run execs the installed binary without a download
-        run: |
-          out=$(safe-ai-skill status 2>"$RUNNER_TEMP/second.err") || { cat "$RUNNER_TEMP/second.err"; exit 1; }
-          cat "$RUNNER_TEMP/second.err"
-          echo "$out" | grep -q '"command":"status"'
-          if grep -q 'downloading' "$RUNNER_TEMP/second.err"; then
-            echo "::error::the second run downloaded the binary again"
-            exit 1
-          fi
-
-  # Behind a proxy (Claude Code's sandbox reaches the internet only through one) the install
-  # script downloads through it: every hop, github.com and the release's redirect host, is a
-  # CONNECT carrying the proxy's credentials. npm/test/fake-proxy.js is the proxy. Node 18 is the
-  # oldest Node the package supports and has no proxy support of its own.
+  # Node 18 has no native proxy support. Every release hop must carry CONNECT credentials.
   npm-install-proxy:
     name: npm install through a proxy / ${{ matrix.os }}
     needs: release-present
@@ -173,55 +158,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: [ubuntu-latest, macos-15, windows-2025]
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: env.NPM_SOURCE == 'published/npm'
+        with:
+          ref: ${{ env.PUBLISHED_SHA }}
+          path: published
+          sparse-checkout: npm
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "18"
 
-      - name: Pack the npm wrapper
-        working-directory: npm
+      - name: Install through an authenticated proxy, then run without it
         run: |
-          tarball=$(npm pack | tail -n1)
-          echo "TARBALL=$PWD/$tarball" >> "$GITHUB_ENV"
-
-      - name: Install through the proxy (runs postinstall download + checksum verify)
-        run: |
-          set -eu
-          node npm/test/fake-proxy.js "$RUNNER_TEMP/connects" tunnel e2e-user:e2e-pass >"$RUNNER_TEMP/proxy.port" &
-          proxy_pid=$!
-          tries=0
-          until [ -s "$RUNNER_TEMP/proxy.port" ]; do
-            tries=$((tries + 1))
-            if [ "$tries" -gt 100 ]; then echo "::error::the proxy did not start"; exit 1; fi
-            sleep 0.1
-          done
-          prefix="$RUNNER_TEMP/npm-global"
-          mkdir -p "$prefix"
-          HTTPS_PROXY="http://e2e-user:e2e-pass@127.0.0.1:$(cat "$RUNNER_TEMP/proxy.port")" \
-            npm install -g --prefix "$prefix" --no-audit --no-fund --no-update-notifier "$TARBALL" \
-            >"$RUNNER_TEMP/install.log" 2>&1 || { cat "$RUNNER_TEMP/install.log"; exit 1; }
-          kill "$proxy_pid" || :
-          wait "$proxy_pid" 2>/dev/null || :
-          cat "$RUNNER_TEMP/install.log"
-          cat "$RUNNER_TEMP/connects"
-          # Binary and SHA256SUMS: one CONNECT each to github.com, then each to the host the
-          # release redirects to.
-          test "$(grep -c '^github\.com:443 ' "$RUNNER_TEMP/connects")" -eq 2
-          test "$(grep -vc '^github\.com:443 ' "$RUNNER_TEMP/connects")" -ge 2
-          if grep -v ' auth-ok$' "$RUNNER_TEMP/connects"; then
-            echo "::error::a CONNECT came without the proxy's credentials"
-            exit 1
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            SAS_GIT_BASH=$(cygpath -m "$BASH")
+            export SAS_GIT_BASH
           fi
-          if grep -q 'e2e-pass' "$RUNNER_TEMP/install.log"; then
-            echo "::error::the proxy password was printed"
-            exit 1
-          fi
-          out=$("$prefix/bin/safe-ai-skill" status)
-          echo "$out"
-          echo "$out" | grep -q '"command":"status"'
+          node npm/test/install.js proxy
 
   # The Linux binaries are static musl builds. Install the packed wrapper in a
   # musl distro (alpine) and an older glibc one (Debian 11), on x64 and arm64.
@@ -240,6 +199,9 @@ jobs:
         image: ["node:22-alpine", "node:22-bullseye"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.NPM_SOURCE == 'published/npm' && env.PUBLISHED_SHA || '' }}
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:

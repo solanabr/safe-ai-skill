@@ -55,7 +55,17 @@ pub(super) fn setup(tag: &str) -> Option<Setup> {
         ),
         (
             "claude",
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$FAKE_CLAUDE_LOG\"\ncase \"$*\" in\n  'plugin list --json') cat \"$FAKE_CLAUDE_PLUGINS\" ;;\n  'plugin marketplace list --json') cat \"$FAKE_CLAUDE_MARKETPLACES\" ;;\nesac\nexit 0\n",
+            r#"#!/bin/sh
+printf '%s\n' "$*" >>"$FAKE_CLAUDE_LOG"
+case "$*" in
+  'plugin list --json')
+    cat "$FAKE_CLAUDE_PLUGINS"
+    printf '%s' "$FAKE_CLAUDE_LIST_ERROR" >&2
+    exit "$FAKE_CLAUDE_LIST_STATUS" ;;
+  'plugin marketplace list --json') cat "$FAKE_CLAUDE_MARKETPLACES" ;;
+esac
+exit 0
+"#,
         ),
     ];
     for (name, body) in scripts {
@@ -83,6 +93,16 @@ impl Setup {
     /// Run install.sh with `plugins` as `claude plugin list --json` and `marketplaces` as
     /// `claude plugin marketplace list --json`.
     pub(super) fn install(&self, plugins: &str, marketplaces: &str) -> Out {
+        self.install_with_listing(plugins, marketplaces, 0, "")
+    }
+
+    pub(super) fn install_with_listing(
+        &self,
+        plugins: &str,
+        marketplaces: &str,
+        status: u8,
+        diagnostic: &str,
+    ) -> Out {
         let (list, markets, log) = (
             self.dir.join("plugins.json"),
             self.dir.join("marketplaces.json"),
@@ -108,6 +128,8 @@ impl Setup {
             .env("TMPDIR", std::env::temp_dir())
             .env("FAKE_RELEASE", &self.release)
             .env("FAKE_CLAUDE_PLUGINS", &list)
+            .env("FAKE_CLAUDE_LIST_STATUS", status.to_string())
+            .env("FAKE_CLAUDE_LIST_ERROR", diagnostic)
             .env("FAKE_CLAUDE_MARKETPLACES", &markets)
             .env("FAKE_CLAUDE_LOG", &log)
             .env("SAFE_AI_SKILL_BIN_DIR", home.join(".local/bin"))
