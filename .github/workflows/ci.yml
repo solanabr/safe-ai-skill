@@ -721,7 +721,7 @@ jobs:
           }
           cargo test --manifest-path "$MANIFEST" --release --locked --target x86_64-unknown-linux-musl --test rules_perf
           perf --lib --bin safe-ai-skill \
-            --test cluster_default --test ex_g4-report --test ex_g5-keyfiles \
+            --test cluster_default --test env_walk --test ex_g4-report --test ex_g5-keyfiles \
             --test folder_listings --test gate_bash_parsing --test history_scan --test home_folder \
             --test keypair_by_content --test ran_files --test redact_code --test rules_corpus \
             --test rules_evasion --test shell_nesting --test tamper --test tiers_deps \
@@ -740,6 +740,7 @@ jobs:
             naming_or_clearing_a_crowded_folder_says_nothing_at_once \
             naming_files_in_a_folder_of_507k_entries_is_answered_at_once \
             a_wallet_used_in_4200_places_is_asked_about_in_time \
+            a_big_flat_folder_leaves_an_upload_judged_in_time \
             a_long_line_of_arithmetic_expansions_is_scanned_in_linear_time \
             a_long_line_of_pairs_is_scanned_in_linear_time \
             a_line_of_unquoted_pairs_is_scanned_in_linear_time \

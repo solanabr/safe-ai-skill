@@ -65,7 +65,8 @@ pub struct KnownValue {
 /// The scrubbable values of every env-class file under `cwd`, longest first.
 ///
 /// Breadth-first over directories: each directory's own env-class files are read (names are
-/// classified before any `stat`) before deeper directories are listed, so a big tree spends
+/// classified before any `stat`, and only those that may be env names in full,
+/// [`secretpath::may_be_env_name`]) before deeper directories are listed, so a big tree spends
 /// its budget on directories near the root and the root's `.env` is never skipped. Directory
 /// symlinks are not followed; a symlinked env file counts when it resolves to a regular file.
 pub fn load(cwd: &Path) -> Vec<KnownValue> {
@@ -125,7 +126,8 @@ fn walk(cwd: &Path, mut visit: impl FnMut(&[u8], Option<&Schema>) -> bool) {
                 if depth < MAX_DEPTH && !SKIP_DIRS.contains(&name) {
                     queue.push_back((entry.path(), depth + 1));
                 }
-            } else if secretpath::classify(name) == Class::Env {
+            } else if secretpath::may_be_env_name(name) && secretpath::classify(name) == Class::Env
+            {
                 env_files.push(entry.path());
             }
         }
@@ -489,6 +491,39 @@ mod tests {
         let got: Vec<String> = load(&dir).into_iter().map(|v| v.key).collect();
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(got.contains(&"ROOT_TOKEN".to_string()) && got.contains(&"WEB_TOKEN".to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every env file form is still read beside a folder of other files, whose names the walk
+    /// does not classify in full ([`secretpath::may_be_env_name`]).
+    #[test]
+    fn load_finds_every_env_form_beside_other_files() {
+        let dir = std::env::temp_dir().join(format!("values-forms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("flat")).unwrap();
+        for i in 0..200 {
+            std::fs::write(dir.join(format!("flat/f{i:05}.json")), "").unwrap();
+        }
+        let forms = [
+            (".env", ""),
+            (".envrc", "export "),
+            (".dev.vars", ""),
+            (".varlock-frozen-env", ""),
+            (".env.local", ""),
+            (".dev.vars.prod", ""),
+            ("prod.env", ""),
+            // Beside `prod.env` on a file system that ignores case, it would be the same file.
+            ("upper/PROD.ENV", ""),
+        ];
+        std::fs::create_dir_all(dir.join("upper")).unwrap();
+        for (i, (name, start)) in forms.iter().enumerate() {
+            let line = format!("{start}KEY{i}_TOKEN=form_value_{i}_abcdefgh\n");
+            std::fs::write(dir.join(name), line).unwrap();
+        }
+        let got: Vec<String> = load(&dir).into_iter().map(|v| v.key).collect();
+        for (i, (name, _)) in forms.iter().enumerate() {
+            assert!(got.contains(&format!("KEY{i}_TOKEN")), "{name}: {got:?}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

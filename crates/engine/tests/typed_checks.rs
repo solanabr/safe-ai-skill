@@ -297,14 +297,13 @@ fn typed_code_that_signs_with_the_wallet_or_gives_it_to_a_solana_cli_stays_silen
          fetch('https://api.devnet.solana.com', {method: 'POST', body: JSON.stringify({jsonrpc: '2.0', id: 1, method: 'getHealth'})});\n"
             .to_string(),
     ];
-    // n_cli_sub.py: a devnet transfer, which asks typed at High, where the typed code keeps the
-    // line's deny.
+    // Passing the wallet path to this devnet transfer keeps its ask at High, denied headless.
     let transfer = py(&format!(
         "import subprocess\n\
          subprocess.run(['solana', 'transfer', '{to}', '0.001', '--keypair', wallet, '--url', 'https://api.devnet.solana.com'])"
     ));
     let wrong = w.misses(
-        (["", "", "deny"], ["", "", "deny"]),
+        (["", "", "ask"], ["", "", "deny"]),
         &[format!("python3 -c {}", quoted(&transfer))],
     );
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
@@ -555,10 +554,8 @@ fn typed_code_that_starts_a_keygen_over_the_default_wallet_is_denied() {
 
 /// Typed code that names a solana-family program in a program it starts, where every start is
 /// known, is judged by those starts' lines typed in place of gate-bash's ask about code it cannot
-/// read: a devnet deploy with the wallet is silent at Relaxed and Medium and denied at High, as a
-/// script's is, and a mainnet deploy gets the verdicts of its line typed, with the environment
-/// the code gives it, refused where it asks (what code starts is not asked about); starts that run
-/// one after another get the verdict of their lines typed as one
+/// read. A devnet deploy with the wallet asks only at High. A mainnet deploy is refused where
+/// its line asks, with the environment the code gives it. Starts are judged as one combined line
 /// too. A start not known still asks, and so does one whose environment or files may be others than
 /// the line shows: variables or an env file given to the interpreter, a runner before it, code that
 /// changes its environment or a file, options spread from elsewhere, a value given later, or a
@@ -570,8 +567,8 @@ fn typed_code_whose_starts_are_all_known_is_judged_by_them() {
     std::fs::write(w.proj.join("Anchor.toml"), toml).expect("write Anchor.toml");
     let node = |code: &str| format!("node -e {}", quoted(code));
     let devnet = node("const cp = require('child_process');\ncp.execSync('anchor deploy --provider.wallet ' + require('os').homedir() + '/.config/solana/id.json');");
-    let mut wrong = w.misses((["", "", "deny"], ["", "", "deny"]), &[devnet]);
-    // What a start's line gets typed, where an ask is a deny: what code starts is not asked about.
+    let mut wrong = w.misses((["", "", "ask"], ["", "", "deny"]), &[devnet]);
+    // Mainnet and unknown clusters retain the refusal for a typed ask.
     let refused =
         |tiers: [String; 3]| tiers.map(|v| if v == "ask" { "deny".to_string() } else { v });
     let mainnet =
@@ -673,9 +670,8 @@ fn devnet_writes(to: &str) -> Vec<String> {
 
 /// A program that typed code starts and that runs a script file is judged as its line typed, which
 /// reads the file (`spawnSync('node', ['up.js'])`, `fork('up.js')`, `run(['python3', 'x.py'])`,
-/// Deno, tsx and zx too), and so is a Solana-family program it starts without the wallet: refused
-/// where its line typed asks. A script that does nothing of note, a balance, a build and a
-/// `git push` stay silent; a devnet transfer is silent at Relaxed and Medium.
+/// Deno, tsx and zx too). A CLI it starts without the wallet retains a typed ask on a test
+/// cluster. Elsewhere an ask still refuses the code. A balance, a build and `git push` stay silent.
 #[test]
 fn typed_code_that_starts_a_script_or_a_solana_cli_gets_its_lines_verdict() {
     const TO: &str = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
@@ -707,8 +703,8 @@ fn typed_code_that_starts_a_script_or_a_solana_cli_gets_its_lines_verdict() {
         python("import subprocess; subprocess.run(['python3', 'drain.py'])"),
     ];
     let mut wrong = w.misses((["deny"; 3], ["deny"; 3]), &denied);
-    // Writes on devnet: their lines typed ask at High only, so the code is refused there.
-    wrong.extend(w.misses((["", "", "deny"], ["", "", "deny"]), &devnet_writes(TO)));
+    // Writes on devnet: their lines typed ask at High only, and so does the code (denied headless).
+    wrong.extend(w.misses((["", "", "ask"], ["", "", "deny"]), &devnet_writes(TO)));
     let silent = [
         node(&format!("{cp}.spawnSync('node', ['hello.js']);")),
         node(&execs("solana balance")),

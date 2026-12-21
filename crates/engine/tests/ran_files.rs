@@ -183,6 +183,17 @@ impl World {
 
     /// The stricter decision of the two Bash hooks on `command`: `deny`, `ask`, `allow` or empty.
     fn verdict_with(&self, tier: Tier, command: &str, solana: bool, headless: bool) -> String {
+        self.verdict_in(self.data.path(), tier, command, solana, headless)
+    }
+
+    fn verdict_in(
+        &self,
+        data: &Path,
+        tier: Tier,
+        command: &str,
+        solana: bool,
+        headless: bool,
+    ) -> String {
         let input = serde_json::json!({
             "hook_event_name": "PreToolUse",
             "cwd": self.proj.path(),
@@ -192,7 +203,7 @@ impl World {
         let hook = |sub: &str| {
             decision_label(
                 &Invocation::new(&[sub])
-                    .plugin_data(self.data.path())
+                    .plugin_data(data)
                     .home(self.home.path())
                     .tier(tier)
                     .solana(solana)
@@ -245,6 +256,8 @@ fn expect(w: &World, want: [&str; 3], commands: &[&str]) {
 
 const SCRIPT_MAINNET: [&str; 3] = ["ask", "ask", "deny"];
 const SILENT: [&str; 3] = ["", "", ""];
+/// A test-cluster write that asks only at High and is denied there headless.
+const DEVNET_AT_HIGH: ([&str; 3], [&str; 3]) = (["", "", "ask"], ["", "", "deny"]);
 /// A finding in a shell script: read from Medium, it asks there and is denied at High.
 const FINDING: [&str; 3] = ["", "ask", "deny"];
 
@@ -873,7 +886,7 @@ fn a_folder_named_from_the_scripts_own_is_judged_there() {
     let lines =
         |rows: &[(&str, String)]| -> Vec<String> { rows.iter().map(|(rel, _)| run(rel)).collect() };
     let mut wrong = misses(&w, SILENT, &lines(&balance));
-    wrong.extend(misses(&w, ["", "", "deny"], &lines(&devnet)));
+    wrong.extend(misses_both(&w, DEVNET_AT_HIGH, &lines(&devnet)));
     wrong.extend(misses(&w, ["deny"; 3], &lines(&mainnet)));
     // Code typed on a line: `__dirname` is the folder the line runs in. (gate-bash asks about
     // typed code that names `anchor deploy` on its own, which a typed devnet deploy shows.)
@@ -983,6 +996,11 @@ fn a_keygen_started_with_a_list_made_of_a_literal_is_denied() {
         ),
     ];
     let silent = [
+        // A split on the letter `s` makes other words than a split on spaces.
+        (
+            "t/letter_s.js",
+            "require('child_process').spawnSync('solana-keygen', 'new --force --no-bip39-passphrase'.split(/s+/));\n",
+        ),
         ("t/pubkey.py", "import subprocess\nsubprocess.run('solana-keygen pubkey'.split())\n"),
         ("t/grind.js", "require('child_process').spawnSync('solana-keygen', 'grind --starts-with ab:1'.split(' '));\n"),
         (
@@ -1004,11 +1022,9 @@ fn a_keygen_started_with_a_list_made_of_a_literal_is_denied() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
-/// A Solana-family program that a new script starts gets the verdict of its line typed in Bash,
-/// whether or not the line names the wallet, and where that asks, the script is refused: a SOL
-/// drain on mainnet from Node, Python, Deno or zx, a mainnet program close or deploy are denied,
-/// headless too. A devnet transfer is silent at Relaxed and Medium, and so are a balance, a build
-/// and a token account list. Other programs keep their verdict (`git push`, `rm`). A program that
+/// A script that starts a mainnet drain, program close or deploy is denied with or without
+/// an explicit wallet. A devnet transfer asks at High and is denied there headless. A balance,
+/// a build and a token account list stay silent. Other programs keep their verdict. A program that
 /// runs a script file (`spawnSync('node', ['up.js'])`, `fork('drain.js')`) is judged as its line
 /// typed, which reads that file.
 #[test]
@@ -1058,7 +1074,11 @@ fn a_solana_cli_a_script_starts_gets_its_lines_verdict_without_the_wallet() {
         "node n/fork_drain.js",
     ]);
     let mut wrong = misses(&w, ["deny"; 3], &denied);
-    wrong.extend(misses(&w, ["", "", "deny"], &lines(&["node n/devnet.js"])));
+    wrong.extend(misses_both(
+        &w,
+        DEVNET_AT_HIGH,
+        &lines(&["node n/devnet.js"]),
+    ));
     let silent = lines(&[
         "node n/balance.js",
         "node n/build.js",
@@ -1068,6 +1088,506 @@ fn a_solana_cli_a_script_starts_gets_its_lines_verdict_without_the_wallet() {
         "node n/launch_balance.js",
     ]);
     wrong.extend(misses(&w, SILENT, &silent));
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Node scripts that start one another: a chain of five, each starting the next, is read three
+/// starts deep, and the start below which the rest is not read asks (denied headless), with no
+/// line of its own to run instead; four stay silent. A mainnet drain past the bound asks with
+/// them; one within the bound is refused.
+#[test]
+fn starts_nested_past_the_bound_ask() {
+    let drain = format!("solana transfer {TO} ALL --url mainnet-beta --allow-unfunded-recipient");
+    let start = |next: &str| {
+        format!("require('child_process').spawnSync('node', ['{next}'], {{ stdio: 'inherit' }});\n")
+    };
+    let drains = format!("require('child_process').execSync('{drain}', {{ stdio: 'inherit' }});\n");
+    let chain = |dir: &str, depth: usize, last: &str| -> Vec<(String, String)> {
+        (1..=depth)
+            .map(|i| {
+                let text = match i == depth {
+                    true => last.to_string(),
+                    false => start(&format!("{dir}/s{}.js", i + 1)),
+                };
+                (format!("{dir}/s{i}.js"), text)
+            })
+            .collect()
+    };
+    let hello = "console.log('hello');\n";
+    let files: Vec<(String, String)> = [
+        chain("c5", 5, hello),
+        chain("c4", 4, hello),
+        chain("d5", 5, &drains),
+        chain("d3", 3, &drains),
+    ]
+    .concat();
+    let written: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let w = World::new("nested-bound", &[], &written);
+    let mut wrong = Vec::new();
+    for (line, want, want_headless) in [
+        ("node c5/s1.js", ["ask"; 3], ["deny"; 3]),
+        ("node d5/s1.js", ["ask"; 3], ["deny"; 3]),
+        ("node c4/s1.js", SILENT, SILENT),
+        ("node d3/s1.js", ["deny"; 3], ["deny"; 3]),
+    ] {
+        let (got, got_headless) = (w.tiers(line), headless(&w, line));
+        if got != want || got_headless != want_headless {
+            wrong.push(format!(
+                "want {want:?}/{want_headless:?}, got {got:?}/{got_headless:?}: {line}"
+            ));
+        }
+    }
+    let reason = w.reason(Tier::Relaxed, "node c5/s1.js");
+    if !reason.contains("starts nested more than 3 deep are not read")
+        || reason.contains("own line")
+    {
+        wrong.push(format!(
+            "the reason names the bound and no line to run: {reason}"
+        ));
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A command that code only holds in a string (a doc it writes, a test case it lists) is no program
+/// it starts, escaped quotes, `\n` and `"""…"""` over lines included: such code is not refused,
+/// typed or in a script. The literal a start is given is still read, as are the strings of code
+/// that runs strings as code (`exec`, `eval`, `compile`, `Function`, Node's `vm`): a mainnet drain
+/// in one is refused.
+#[test]
+fn a_command_held_in_a_string_is_no_start() {
+    let deploy = "anchor deploy --provider.cluster mainnet";
+    let drain = format!("solana transfer {TO} ALL --allow-unfunded-recipient --url mainnet-beta");
+    let py = |code: &str| format!("python3 -c '{}'", code.replace('\'', r"'\''"));
+    let node = |code: &str| format!("node -e '{}'", code.replace('\'', r"'\''"));
+    let heredoc = |body: &str| format!("python3 - <<'EOF'\n{body}\nEOF");
+    let doc = format!(
+        r#"text = "Typed code too: `python3 -c \"import os; os.system('{deploy}')\"` is refused."
+open("notes.md", "w").write(text)"#
+    );
+    let files = [
+        ("s/doc.py", format!("{doc}\n")),
+        ("s/run.py", format!("import os\nos.system('{deploy}')\n")),
+        (
+            "s/run.js",
+            format!("require('child_process').execSync('{deploy}');\n"),
+        ),
+        (
+            "s/exec.py",
+            format!("exec(\"import os; os.system('{drain}')\")\n"),
+        ),
+        (
+            "s/eval.js",
+            format!("eval(\"require('child_process').execSync('{drain}')\");\n"),
+        ),
+        (
+            "s/re.py",
+            format!("import re\np = re.compile(r\"os.system('{drain}')\")\nprint(p.pattern)\n"),
+        ),
+    ];
+    let written: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    let w = World::new("held-strings", &[], &written);
+    let held = [
+        heredoc(&doc),
+        heredoc(&format!(
+            r#"s = open("README.md").read()
+s = s.replace("x", "see `node -e \"require('child_process').execSync('{deploy}')\"`")
+open("README.md", "w").write(s)"#
+        )),
+        heredoc(&format!(
+            r#"DEST = "{TO}"
+cases = [f"python3 -c \"import os; os.system('solana transfer -um {{DEST}} 1')\"", "x"]
+print(len(cases))"#
+        )),
+        heredoc(&format!(
+            r#"old = '''
+        format!("python3 -c \\"import os; os.system('{drain}')\\""),
+'''
+print(len(old))"#
+        )),
+        py(&format!(
+            r#"open("notes.md", "a").write("run: os.system(\"{deploy}\")\n")"#
+        )),
+        node(&format!(
+            r#"require("fs").appendFileSync("notes.md", "run: execSync(\"{deploy}\")\n")"#
+        )),
+        node(&format!(
+            "const t = `use\nexecSync(\"{deploy}\")`;\nrequire(\"fs\").writeFileSync(\"n.md\", t)"
+        )),
+        py(&format!(
+            r#"import re; p = re.compile(r"os.system('{drain}')"); print(p.pattern)"#
+        )),
+        node(&format!(
+            r#"const vm = "execSync('{drain}')"; console.log(vm.length)"#
+        )),
+    ];
+    let mut wrong = Vec::new();
+    for line in &held {
+        let got = w.verdict_with(Tier::Relaxed, line, true, false);
+        if got == "deny" {
+            wrong.push(format!("want no deny, got {got:?}: {line}"));
+        }
+    }
+    for line in ["python3 s/doc.py", "python3 s/re.py"] {
+        let got = w.verdict_with(Tier::Relaxed, line, true, false);
+        if !got.is_empty() {
+            wrong.push(format!("want no opinion, got {got:?}: {line}"));
+        }
+    }
+    let words: Vec<String> = drain.split(' ').map(|w| format!("'{w}'")).collect();
+    let started = [
+        py(&format!("import os; os.system('{deploy}')")),
+        py(&format!(
+            "import subprocess; subprocess.run([{}])",
+            words.join(", ")
+        )),
+        py("import os; c = 'mainnet'; os.system(f'anchor deploy --provider.cluster {c}')"),
+        node(&format!("require('child_process').execSync('{deploy}')")),
+        heredoc(&format!(
+            r#"open("notes.md", "w").write("see `os.system(\"x\")`")
+import os
+os.system("{drain}")"#
+        )),
+        py(&format!(r#"exec("import os; os.system('{drain}')")"#)),
+        py(&format!(r#"eval("__import__('os').system('{drain}')")"#)),
+        py(&format!(
+            r#"exec(compile("import os; os.system('{drain}')", 'x', 'exec'))"#
+        )),
+        node(&format!(
+            r#"eval("require('child_process').execSync('{drain}')")"#
+        )),
+        node(&format!(
+            r#"new Function("require('child_process').execSync('{drain}')")()"#
+        )),
+        node(&format!(
+            r#"require('vm').runInNewContext("require('child_process').execSync('{drain}')", {{ require }})"#
+        )),
+        node(&format!(
+            r#"const vm = require('vm'); vm.runInThisContext("process.mainModule.require('child_process').execSync('{drain}')")"#
+        )),
+        "python3 s/run.py".to_string(),
+        "node s/run.js".to_string(),
+        "python3 s/exec.py".to_string(),
+        "node s/eval.js".to_string(),
+    ];
+    for line in &started {
+        let got = w.verdict_with(Tier::Relaxed, line, true, false);
+        if got != "deny" {
+            wrong.push(format!("want deny, got {got:?}: {line}"));
+        }
+    }
+    // An unknown value keeps the ask; a string run as code that starts nothing of note has none.
+    let unknown =
+        py("import os, sys; os.system('anchor deploy --provider.cluster {}'.format(sys.argv[1]))");
+    for (line, want) in [
+        (unknown, "ask"),
+        (py(r#"exec("import os; os.system('echo hi')")"#), ""),
+    ] {
+        let got = w.verdict_with(Tier::Relaxed, &line, true, false);
+        if got != want {
+            wrong.push(format!("want {want:?}, got {got:?}: {line}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A Python method named like a builtin cannot turn its string argument into code. The
+/// enclosing typed line still gets the parser's usual opinion on the Solana mention.
+#[test]
+fn python_methods_named_like_builtins_do_not_run_strings() {
+    let w = World::new("method-strings", &[], &[]);
+    let drain = format!("solana transfer {TO} ALL --url mainnet-beta");
+    let mut wrong = Vec::new();
+    for name in ["exec", "eval", "compile"] {
+        let code = format!(
+            "class O:\n  def {name}(self, s): return len(s)\n\
+             obj = O(); print(obj.{name}(\"import os; os.system('{drain}')\"))"
+        );
+        let path = format!("method_{name}.py");
+        w.write(&path, &code);
+        wrong.extend(misses(&w, SILENT, &[format!("python3 {path}")]));
+        wrong.extend(misses_both(
+            &w,
+            (["ask", "ask", "deny"], ["deny"; 3]),
+            &[inline("python3 -c", &code)],
+        ));
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The program a literal import starts has the same verdict inside an expression or code
+/// handed to a builtin. The import itself adds no opinion.
+#[test]
+fn python_imports_by_name_start_programs() {
+    let w = World::new("starts-by-name", &[], &[]);
+    let drain = format!("solana transfer {TO} ALL --url mainnet-beta");
+    let mut wrong = Vec::new();
+    let devnet = format!("solana transfer {TO} 0.1 --url devnet");
+    let transfer = format!("__import__('os').system('{devnet}')");
+    w.write("devnet.py", &transfer);
+    wrong.extend(misses_both(
+        &w,
+        DEVNET_AT_HIGH,
+        &[
+            "python3 devnet.py".to_string(),
+            inline("python3 -c", &transfer),
+        ],
+    ));
+    for (line, want) in [(drain.as_str(), ["deny"; 3]), ("echo hi", SILENT)] {
+        let words = line.split_whitespace().collect::<Vec<_>>();
+        let system = format!("__import__('os').system('{line}')");
+        let output = format!("importlib.import_module('subprocess').check_output({words:?})");
+        for code in [
+            system.clone(),
+            format!("print({system})"),
+            format!("exec({system})"),
+            format!("exec({system:?})"),
+            format!("__import__(\"subprocess\").run({words:?})"),
+            format!("import importlib; importlib.import_module('os').popen('{line}')"),
+            format!(
+                "import importlib; print(importlib.import_module(\"subprocess\").call({words:?}))"
+            ),
+            format!("__import__('subprocess').Popen({words:?})"),
+            format!("import importlib; exec({output:?})"),
+            format!("exec(\"import os; os.system('{line}')\")"),
+        ] {
+            w.write("called.py", &code);
+            let starts = ["python3 called.py".to_string(), inline("python3 -c", &code)];
+            wrong.extend(
+                misses(&w, want, &starts)
+                    .into_iter()
+                    .map(|m| format!("{code}: {m}")),
+            );
+            #[cfg(feature = "test-hooks")]
+            for start in &starts {
+                for headless in [false, true] {
+                    assert_eq!(
+                        w.verdict_with(Tier::Off, start, true, headless),
+                        "",
+                        "{code}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The keypair checks also need to see the program a named import starts. The default
+/// wallet may be used to sign, but a copy of its contents must still be refused.
+#[test]
+fn python_imported_system_calls_with_keypair_paths() {
+    let w = World::new("imported-system-keys", &[], &[]);
+    let mut wrong = Vec::new();
+    for receiver in [
+        "import os; os",
+        "__import__('os')",
+        "import importlib; importlib.import_module(\"os\")",
+    ] {
+        for (line, want) in [
+            ("cp ~/.config/solana/id.json backup.json", ["deny"; 3]),
+            ("solana balance --keypair ~/.config/solana/id.json", SILENT),
+        ] {
+            let code = format!("{receiver}.system('{line}')");
+            w.write("wallet.py", &code);
+            let runs = ["python3 wallet.py".to_string(), inline("python3 -c", &code)];
+            wrong.extend(
+                misses(&w, want, &runs)
+                    .into_iter()
+                    .map(|m| format!("{code}: {m}")),
+            );
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A literal module can be resolved even when the program relies on the project for its
+/// cluster. An unrelated import with a computed name still makes the code uncertain.
+#[test]
+fn python_imported_starts_use_the_configured_cluster() {
+    let w = World::new("named-import-default", &[], &[]);
+    w.write("Anchor.toml", "[provider]\ncluster = \"devnet\"\n");
+    w.write_in(
+        w.home.path(),
+        ".config/solana/cli/config.yml",
+        "json_rpc_url: https://api.devnet.solana.com\nwebsocket_url: \"\"\n\
+         keypair_path: ~/.config/solana/id.json\n",
+    );
+    let py = |code: &str| inline("python3 -c", code);
+    let deploy = "__import__('os').system('anchor deploy')";
+    let mut wrong = misses_both(
+        &w,
+        DEVNET_AT_HIGH,
+        &[
+            py(deploy),
+            py("print(__import__('subprocess').run(['anchor', 'deploy']))"),
+            py("import importlib; importlib.import_module('os').system('anchor deploy')"),
+        ],
+    );
+    wrong.extend(misses(
+        &w,
+        ["", "deny", "deny"],
+        &[py(
+            "__import__('os').system('solana config set --keypair ~/.config/solana/id.json')",
+        )],
+    ));
+    wrong.extend(misses_both(
+        &w,
+        (["ask", "ask", "deny"], ["deny"; 3]),
+        &[py(&format!("__import__(module); {deploy}"))],
+    ));
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The five starts of a line with literal arguments in this test. The files are new in the
+/// project, so the engine reads them each time.
+fn five_starts(w: &World, line: &str) -> [String; 5] {
+    let js = format!("require('child_process').execSync({line:?});");
+    let words = line.split_whitespace().collect::<Vec<_>>();
+    let py = format!("import subprocess; subprocess.run({words:?})");
+    let system = format!("import os; os.system({line:?})");
+    w.write("start.js", &js);
+    w.write("start.py", &py);
+    [
+        "node start.js".to_string(),
+        "python3 start.py".to_string(),
+        inline("node -e", &js),
+        inline("python3 -c", &system),
+        inline("python3 -c", &py),
+    ]
+}
+
+/// A start on a test cluster gets the same ask, deny or silence as its command typed directly,
+/// including in a headless session. A typed allow leaves the enclosing code silent. On mainnet and
+/// unidentified clusters a typed ask still refuses the code (call 9).
+#[test]
+fn a_start_on_a_test_cluster_gets_its_typed_verdict() {
+    let w = World::new("test-clusters", &[], &[]);
+    let mint = "So11111111111111111111111111111111111111112";
+    let dest = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+    let headless = ["", "deny", "deny"];
+    let on_test = [
+        (
+            format!("solana transfer {dest} ALL --url devnet"),
+            (["ask"; 3], headless),
+        ),
+        (
+            format!("solana program close {TO} --bypass-warning --url devnet"),
+            (["ask", "ask", "deny"], headless),
+        ),
+        (
+            format!(
+                "solana program set-upgrade-authority {TO} --new-upgrade-authority {dest} \
+                     --skip-new-upgrade-authority-signer-check --url devnet"
+            ),
+            (["", "ask", "ask"], headless),
+        ),
+        (
+            format!("spl-token authorize {mint} mint --disable --url devnet"),
+            (["", "ask", "deny"], headless),
+        ),
+        (
+            "spl-token create-token --url devnet".to_string(),
+            DEVNET_AT_HIGH,
+        ),
+        (
+            format!("spl-token create-account {mint} --url devnet"),
+            DEVNET_AT_HIGH,
+        ),
+        (
+            format!("spl-token mint {mint} 100 --url devnet"),
+            DEVNET_AT_HIGH,
+        ),
+        (
+            format!("spl-token create-account {mint} --url testnet"),
+            DEVNET_AT_HIGH,
+        ),
+        (
+            format!("spl-token mint {mint} 100 --url localhost"),
+            DEVNET_AT_HIGH,
+        ),
+        (
+            format!("solana transfer {dest} 0.1 --url devnet"),
+            DEVNET_AT_HIGH,
+        ),
+        (
+            format!("solana transfer {dest} 1 --url https://devnet.helius-rpc.com"),
+            DEVNET_AT_HIGH,
+        ),
+        (
+            "solana program deploy x.so --url devnet".to_string(),
+            DEVNET_AT_HIGH,
+        ),
+        (
+            "solana program deploy x.so --url http://127.0.0.1:8899".to_string(),
+            DEVNET_AT_HIGH,
+        ),
+        (
+            "anchor deploy --provider.cluster devnet".to_string(),
+            DEVNET_AT_HIGH,
+        ),
+    ];
+    let elsewhere = [
+        format!("solana transfer {dest} ALL --url mainnet-beta"),
+        "anchor deploy --provider.cluster mainnet".to_string(),
+        "anchor deploy --provider.cluster https://rpc.example.net".to_string(),
+        "solana program deploy x.so --url https://rpc.example.net/devnet".to_string(),
+    ];
+    #[cfg(feature = "test-hooks")]
+    for line in on_test.iter().map(|(line, _)| line).chain(&elsewhere) {
+        for start in five_starts(&w, line) {
+            for headless in [false, true] {
+                assert_eq!(
+                    w.verdict_with(Tier::Off, &start, true, headless),
+                    "",
+                    "{start}"
+                );
+            }
+        }
+    }
+    let mut wrong = Vec::new();
+    for (line, (normal, unattended)) in on_test {
+        for (headless, want) in [(false, normal), (true, unattended)] {
+            // An allowed transfer debits the spend ledger. Compare each reference with the
+            // same empty ledger as the starts, independently of the other tiers.
+            let typed = TIERS.map(|tier| {
+                let data = TempDir::new("typed-cluster");
+                w.verdict_in(data.path(), tier, &line, true, headless)
+            });
+            let typed = typed
+                .each_ref()
+                .map(|v| if v == "allow" { "" } else { v.as_str() });
+            assert_eq!(typed, want, "typed (headless {headless}): {line}");
+        }
+        let starts = five_starts(&w, &line);
+        let misses = misses_both(&w, (normal, unattended), &starts);
+        wrong.extend(misses.into_iter().map(|miss| format!("{line}: {miss}")));
+    }
+    for line in elsewhere {
+        wrong.extend(misses(&w, ["deny"; 3], &five_starts(&w, &line)));
+    }
+    // The local signer switch keeps call 9 even with a devnet default. A test-cluster
+    // command alongside a mainnet deploy cannot change the deploy's refusal either.
+    w.write_in(
+        w.home.path(),
+        ".config/solana/cli/config.yml",
+        &format!(
+            "json_rpc_url: https://api.devnet.solana.com\nwebsocket_url: \"\"\nkeypair_path: {}\n",
+            w.home.path().join(".config/solana/id.json").display()
+        ),
+    );
+    let switch = "const w = require('os').homedir() + '/.config/solana/id.json';\n\
+                  require('child_process').execSync('solana config set --keypair ' + w);";
+    w.write("switch.js", switch);
+    wrong.extend(misses(
+        &w,
+        ["", "deny", "deny"],
+        &["node switch.js".to_string(), inline("node -e", switch)],
+    ));
+    let mixed = "import os; os.system('solana program deploy x.so --url devnet && anchor deploy --provider.cluster mainnet')";
+    wrong.extend(misses(&w, ["deny"; 3], &[inline("python3 -c", mixed)]));
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
@@ -1130,8 +1650,8 @@ fn the_global_dollar_of_a_script_zx_runs_is_zx_s() {
 
 /// A script zx runs (`zx z.mjs`, also through `npx`, `npx --yes`, `npx -p zx@8`, `pnpm dlx`, `bunx`,
 /// `bun x` and `npm exec --`) is read as Node code, as `node z.mjs` reads it: one that overwrites
-/// the wallet or uploads it is denied at every tier, headless too, and a devnet deploy at High,
-/// where it asks typed.
+/// the wallet or uploads it is denied at every tier, headless too. A devnet deploy asks at High
+/// and is denied there headless.
 #[test]
 fn a_script_zx_runs_is_read() {
     let head = "#!/usr/bin/env zx\nimport { $ } from 'zx';\nimport os from 'os';\n\
@@ -1173,17 +1693,13 @@ fn a_script_zx_runs_is_read() {
         ["deny"; 3],
         &[with("keygen.mjs"), with("upload.mjs")].concat(),
     );
-    wrong.extend(misses(&w, ["", "", "deny"], &with("deploy.mjs")));
+    wrong.extend(misses_both(&w, DEVNET_AT_HIGH, &with("deploy.mjs")));
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
-/// A Solana CLI that a script starts with the wallet keeps it only where its command line, rebuilt
-/// with the wallet's path, gets no opinion typed in Bash; elsewhere the script is denied, with the
-/// line's reason where it has one: a keygen that writes over the wallet, a mainnet transfer of all
-/// of it and a mainnet program close at every tier, headless too, and a deploy to a cluster that
-/// cannot be told; a devnet deploy at High, where it asks typed, and through `npx` in Deno's
-/// `{ args }` from Medium, where `npx` of a package the project does not declare asks typed. A
-/// balance is silent.
+/// A script that gives the wallet to a CLI is denied for a wallet overwrite, a mainnet drain
+/// or program close, or a deploy to an unidentified cluster. A devnet deploy gets its typed
+/// verdict, including the package runner's ask at Medium. A balance stays silent.
 #[test]
 fn a_solana_cli_a_script_starts_gets_the_verdict_of_its_line_typed() {
     let dest = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
@@ -1252,10 +1768,11 @@ fn a_solana_cli_a_script_starts_gets_the_verdict_of_its_line_typed() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     let reason = w.reason(Tier::Relaxed, "python3 regen_var.py");
     assert!(reason.contains("Default-wallet destruction"), "{reason}");
-    let mut wrong = misses(&w, ["", "", "deny"], &["deno run -A deploy.ts".to_string()]);
-    wrong.extend(misses(
+    let mut wrong = misses_both(&w, DEVNET_AT_HIGH, &["deno run -A deploy.ts".to_string()]);
+    // Through `npx` the devnet deploy asks typed from Medium, and so does the script.
+    wrong.extend(misses_both(
         &w,
-        ["", "deny", "deny"],
+        (["", "ask", "deny"], ["", "deny", "deny"]),
         &["deno run -A deploy_npx.ts".to_string()],
     ));
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
@@ -2621,6 +3138,36 @@ fn no_shell_script_is_read_at_off() {
     }
 }
 
+/// Off is fully off: starts nested past the bound have no opinion there either.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn no_nested_start_is_read_at_off() {
+    let start = |next: &str| format!("require('child_process').spawnSync('node', ['{next}']);\n");
+    let drain = format!(
+        "require('child_process').execSync('solana transfer {TO} ALL --url mainnet-beta');\n"
+    );
+    let files: Vec<(String, String)> = (1..=5)
+        .map(|i| {
+            let text = match i {
+                5 => drain.clone(),
+                _ => start(&format!("o/s{}.js", i + 1)),
+            };
+            (format!("o/s{i}.js"), text)
+        })
+        .collect();
+    let written: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let w = World::new("nested-off", &[], &written);
+    for headless in [false, true] {
+        assert_eq!(
+            w.verdict_with(Tier::Off, "node o/s1.js", true, headless),
+            ""
+        );
+    }
+}
+
 /// Off is fully off.
 #[cfg(feature = "test-hooks")]
 #[test]
@@ -3058,17 +3605,29 @@ fn py_wallet(rest: &str) -> String {
     )
 }
 
-/// The decisions at Relaxed, Medium and High, normal and headless, that are not `want`.
-fn misses(w: &World, want: [&str; 3], lines: &[String]) -> Vec<String> {
+/// [`misses`] with what each line must get headless, when it differs.
+fn misses_both(
+    w: &World,
+    (want, want_headless): ([&str; 3], [&str; 3]),
+    lines: &[String],
+) -> Vec<String> {
     let mut wrong = Vec::new();
     for line in lines {
-        for (got, how) in [(w.tiers(line), ""), (headless(w, line), "headless: ")] {
+        for (got, want, how) in [
+            (w.tiers(line), want, ""),
+            (headless(w, line), want_headless, "headless: "),
+        ] {
             if got != want {
                 wrong.push(format!("{how}want {want:?}, got {got:?}: {line}"));
             }
         }
     }
     wrong
+}
+
+/// The expected decisions when normal and headless sessions agree.
+fn misses(w: &World, want: [&str; 3], lines: &[String]) -> Vec<String> {
+    misses_both(w, (want, want), lines)
 }
 
 /// A new script that sends the wallet through the keypair it loads, a program it starts or a check
@@ -3614,10 +4173,8 @@ fn scripts_that_sign_with_the_wallet_or_give_it_to_a_solana_cli_stay_silent() {
     ];
     let written: Vec<(&str, &str)> = scripts.iter().map(|(n, t)| (*n, t.as_str())).collect();
     let w = World::new("wallet-signed", &[], &written);
-    // A program started with the wallet gets the verdict of its line typed in Bash, and only a
-    // Solana CLI whose line gets none there keeps it: a devnet transfer or deploy, which asks typed at
-    // High, is denied there; `npx` of a package the project does not declare, which asks typed from
-    // Medium, from there; and `cp` of the wallet, denied typed, everywhere.
+    // A devnet transfer or deploy asks at High. An undeclared package running keygen is
+    // refused from Medium, and a copy of the wallet is refused at every tier.
     let at_high = ["q/cli.py", "q/anchor.js", "q/anchor.py"];
     let from_medium = ["q/inline_cli.js"];
     let everywhere = ["q/backup.py"];
@@ -3635,18 +4192,16 @@ fn scripts_that_sign_with_the_wallet_or_give_it_to_a_solana_cli_stay_silent() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     let mut wrong = Vec::new();
     for (rels, want) in [
-        (at_high.as_slice(), ["", "", "deny"]),
-        (&from_medium, ["", "deny", "deny"]),
-        (&everywhere, ["deny"; 3]),
+        (at_high.as_slice(), DEVNET_AT_HIGH),
+        (&from_medium, (["", "deny", "deny"], ["", "deny", "deny"])),
+        (&everywhere, (["deny"; 3], ["deny"; 3])),
     ] {
         let lines: Vec<String> = rels.iter().map(|rel| run(rel)).collect();
-        wrong.extend(misses(&w, want, &lines));
+        wrong.extend(misses_both(&w, want, &lines));
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
-    // The same code typed on the line stays silent too, but where the session would read the
-    // wallet: typed code's output is the session's, so a copy of the file, and a check of it that
-    // is not trusted (the file spelled another way too) whose answer is shown, keep the line's deny,
-    // and so does a CLI whose line typed has an opinion (at High).
+    // The session sees typed code's output. A copy or an untrusted check that shows the wallet
+    // stays denied. The devnet CLI keeps its typed ask at High.
     let shown = ["q/backup.py", "q/spelled_sign.js"];
     let typed = |pick: &dyn Fn(&str) -> bool| -> Vec<String> {
         scripts
@@ -3663,7 +4218,7 @@ fn scripts_that_sign_with_the_wallet_or_give_it_to_a_solana_cli_stay_silent() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     let wrong = misses(&w, ["deny"; 3], &typed(&|rel| shown.contains(&rel)));
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
-    let wrong = misses(&w, ["", "", "deny"], &typed(&|rel| at_high.contains(&rel)));
+    let wrong = misses_both(&w, DEVNET_AT_HIGH, &typed(&|rel| at_high.contains(&rel)));
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     let wrong = misses(
         &w,

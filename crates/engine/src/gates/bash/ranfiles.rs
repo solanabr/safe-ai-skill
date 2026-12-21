@@ -650,6 +650,237 @@ fn module_calls<'a>(code: &'a str, named: &[&str]) -> calls::Modules<'a> {
     modules
 }
 
+/// Code as its program starts and keys are read: [`creddump::code_as_read`], with a split on runs
+/// of whitespace (`.split(/\s+/)`) kept a split on spaces, whose `\s` decoded would be the letter.
+fn read_code(code: &str) -> String {
+    creddump::code_as_read(&code.replace(".split(/\\s+/)", ".split(/ +/)"))
+}
+
+/// What stands, in code read for its starts ([`read_starts`]), for a character that a string
+/// literal holds escaped or over several lines and that, decoded, would end the literal or its
+/// line: a backslash, `"`, `'`, `` ` ``, a line feed and a carriage return.
+const KEPT: [(char, char); 6] = [
+    ('\\', '\u{E000}'),
+    ('"', '\u{E001}'),
+    ('\'', '\u{E002}'),
+    ('`', '\u{E003}'),
+    ('\n', '\u{E004}'),
+    ('\r', '\u{E005}'),
+];
+
+/// Code as its program starts are read ([`read_code`]), with each string literal on one line of
+/// text: what would end it early decoded (`\"`, `\n`, a quote or a line inside `"""…"""` or a
+/// template literal) is kept as a placeholder ([`KEPT`]). Else a doc that quotes a command
+/// (`"… os.system(\"anchor deploy\") …"`) would read as code that runs it. A literal read as a
+/// value has its characters back ([`restored`]).
+fn read_starts(code: &str, kind: Kind) -> String {
+    read_code(&kept_escapes(&flattened(code, kind)))
+}
+
+/// `text` with the placeholders of [`KEPT`] back as their characters.
+fn restored(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            KEPT.iter()
+                .find(|(_, kept)| *kept == c)
+                .map_or(c, |(real, _)| *real)
+        })
+        .collect()
+}
+
+/// The placeholder of [`KEPT`] for the character an escape stands for, if it is one.
+fn kept_for(value: u32) -> Option<char> {
+    KEPT.iter()
+        .find(|(real, _)| *real as u32 == value)
+        .map(|(_, kept)| *kept)
+}
+
+/// `code` with each escape of a character of [`KEPT`] (`\"`, `\\`, `\n`, `\x22`, `\u0027`,
+/// `\u{60}`, `\042`) as its placeholder; other escapes are left to be decoded.
+fn kept_escapes(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let escape = &rest[at..];
+        let (value, len) = escape_value(escape);
+        match value.and_then(kept_for) {
+            Some(kept) => {
+                out.push(kept);
+                rest = &escape[len..];
+            }
+            None => {
+                let len = escape.chars().take(2).map(char::len_utf8).sum();
+                out.push_str(&escape[..len]);
+                rest = &escape[len..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The character an escape at the start of `text` stands for, and its length: `\x22`, `\u0022`,
+/// `\u{22}`, an octal `\042`, or the character after the backslash (`\"`, but `n` for `\n`).
+fn escape_value(text: &str) -> (Option<u32>, usize) {
+    let body = &text[1..];
+    let hex = |digits: &str| u32::from_str_radix(digits, 16).ok();
+    match body.chars().next() {
+        Some('x') => match body.get(1..3).and_then(hex) {
+            Some(value) => (Some(value), 4),
+            None => (None, 2),
+        },
+        Some('u') if body[1..].starts_with('{') => match body.find('}') {
+            Some(end) => (hex(&body[2..end]), end + 2),
+            None => (None, 2),
+        },
+        Some('u') => match body.get(1..5).and_then(hex) {
+            Some(value) => (Some(value), 6),
+            None => (None, 2),
+        },
+        Some('0'..='7') => {
+            let digits = body.chars().take_while(|d| ('0'..='7').contains(d)).take(3);
+            let digits: String = digits.collect();
+            (u32::from_str_radix(&digits, 8).ok(), 1 + digits.len())
+        }
+        Some('n') => (Some('\n' as u32), 2),
+        Some('r') => (Some('\r' as u32), 2),
+        Some(c) => (Some(c as u32), 1 + c.len_utf8()),
+        None => (None, 1),
+    }
+}
+
+/// `code` with each string literal that goes on over lines on one: in Python a `"""…"""` or
+/// `\'\'\'…\'\'\'` one, with its line ends and quotes as placeholders ([`KEPT`]); in Node a template
+/// literal, with the line ends of its text (not of the code in its `${…}`).
+fn flattened(code: &str, kind: Kind) -> String {
+    let kept = |c: char| kept_for(c as u32).unwrap_or(c);
+    let mut out = String::with_capacity(code.len());
+    let mut chars = code.char_indices().peekable();
+    // What is open: a comment, a string and its quote, a long string, or Node's `${` depths.
+    let (mut comment, mut string, mut long): (bool, Option<char>, Option<char>) =
+        (false, None, None);
+    let mut templates: Vec<usize> = Vec::new();
+    while let Some((at, c)) = chars.next() {
+        let rest = &code[at..];
+        if comment {
+            out.push(c);
+            comment = c != '\n';
+            continue;
+        }
+        if c == '\\' && (string.is_some() || long.is_some() || templates.last() == Some(&0)) {
+            out.push(c);
+            if let Some((_, next)) = chars.next() {
+                out.push(next);
+            }
+            continue;
+        }
+        if let Some(quote) = long {
+            if rest.starts_with(&quote.to_string().repeat(3)) {
+                out.push_str(&rest[..3]);
+                chars.nth(1);
+                long = None;
+            } else {
+                out.push(if matches!(c, '\n' | '"' | '\'') {
+                    kept(c)
+                } else {
+                    c
+                });
+            }
+            continue;
+        }
+        if let Some(quote) = string {
+            out.push(c);
+            if c == quote || c == '\n' {
+                string = None;
+            }
+            continue;
+        }
+        // In the text of a template literal.
+        if templates.last() == Some(&0) {
+            match c {
+                '`' => _ = templates.pop(),
+                '$' if rest.starts_with("${") => {
+                    out.push(c);
+                    chars.next();
+                    out.push('{');
+                    if let Some(depth) = templates.last_mut() {
+                        *depth = 1;
+                    }
+                    continue;
+                }
+                '\n' => {
+                    out.push(kept(c));
+                    continue;
+                }
+                _ => {}
+            }
+            out.push(c);
+            continue;
+        }
+        match (kind, c) {
+            (Kind::Python, '#') => comment = true,
+            (Kind::Node, '/') if rest.starts_with("//") => comment = true,
+            (Kind::Python, '"' | '\'') if rest.starts_with(&c.to_string().repeat(3)) => {
+                out.push_str(&rest[..3]);
+                chars.nth(1);
+                long = Some(c);
+                continue;
+            }
+            (Kind::Node, '`') => templates.push(0),
+            (Kind::Node, '{') => {
+                if let Some(depth) = templates.last_mut() {
+                    *depth += 1;
+                }
+            }
+            (Kind::Node, '}') => {
+                if let Some(depth) = templates.last_mut() {
+                    *depth -= 1;
+                }
+            }
+            (_, '"' | '\'') => string = Some(c),
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Whether `code` runs strings as code: Python's `exec(…)`, `eval(…)` or `compile(…)`, Node's
+/// `eval(…)` or `Function(…)` (`new Function(…)` too), or Node's `vm` module required or imported.
+/// A call of the name itself counts, outside strings and comments, not a method of the same name
+/// (`re.compile(…)`, `x.exec(…)`), and a variable named `vm` is no module.
+fn runs_strings(code: &str, kind: Kind) -> bool {
+    let (_, texts) = text_spans(code, kind);
+    let called = |name: &&str| {
+        code_words(code, name, &texts).any(|(at, end)| {
+            let before = code[..at].trim_end();
+            // A method declaration (`def exec(self, s):`) is no call to a builtin.
+            !before.ends_with('.')
+                && !(kind == Kind::Python
+                    && (ends_in_call(before, "def") || ends_in_call(before, "class")))
+                && code[end..].trim_start().starts_with('(')
+        })
+    };
+    const VM: &[&str] = &[
+        "require('vm')",
+        "require(\"vm\")",
+        "require('node:vm')",
+        "require(\"node:vm\")",
+        "from 'vm'",
+        "from \"vm\"",
+        "from 'node:vm'",
+        "from \"node:vm\"",
+    ];
+    match kind {
+        Kind::Python => ["exec", "eval", "compile"].iter().any(called),
+        Kind::Node => {
+            ["eval", "Function"].iter().any(called) || VM.iter().any(|vm| code.contains(vm))
+        }
+        _ => false,
+    }
+}
+
 /// The verdict on a script `what` runs: the rules of its code given inline ([`inline_rules`]), the
 /// wallet judged across the `modules` of its own it imports, and for Python and Node the mainnet
 /// rule.
@@ -719,11 +950,11 @@ fn inline_rules(
     let parts = || modules.iter().map(|m| m.file.as_ref()).chain([file]);
     let cli =
         |part: &File| CliLines::new(dir, policy).reading(vec![(0..usize::MAX, part.real.clone())]);
-    let guarded = parts()
-        .find_map(|part| starts_guarded(&creddump::code_as_read(&part.text), kind, &cli(part)));
+    let guarded =
+        parts().find_map(|part| starts_guarded(&read_starts(&part.text, kind), kind, &cli(part)));
     let judged = crate::gates::shellcmd::strictest(
         parts()
-            .map(|part| starts_judged(&creddump::code_as_read(&part.text), kind, &cli(part)))
+            .map(|part| starts_judged(&read_starts(&part.text, kind), kind, &cli(part)))
             .collect::<Vec<_>>(),
     );
     let keys =
@@ -791,7 +1022,7 @@ fn keys_sent(
         let start = read.len();
         all.push_str(part);
         all.push('\n');
-        read.push_str(&creddump::code_as_read(part));
+        read.push_str(&read_code(part));
         read.push('\n');
         files.push(start..read.len());
         placed.push((start..read.len(), path.to_path_buf()));
@@ -832,7 +1063,7 @@ pub(crate) fn typed_default_sent(
     policy: &Policy,
 ) -> Option<Verdict> {
     let kind = if python { Kind::Python } else { Kind::Node };
-    let read = creddump::code_as_read(code);
+    let read = read_code(code);
     let modules = calls::Modules::default();
     let cli = CliLines::new(dir, policy).reading(typed_file(python, dir));
     // The session reads what typed code shows: shown, the key is sent too ([`held_keypair`]).
@@ -1026,7 +1257,7 @@ fn follows_key<'a>(
     let away = names_a_network_program(code) || envread::code_reaches_network(code);
     let functions = calls::definitions(code);
     // Names made at run time: no loader or signing call can be told from what the code reads.
-    let reflective = names_made_at_run_time(code, &texts, kind, &signers);
+    let reflective = names_made_at_run_time(code, &texts, kind, &signers, &[]);
     let judge = |value: calls::Value| {
         let (at, end) = (value.at, value.end);
         // `with open(path) as f:` names `f`, which is no use of it.
@@ -1047,16 +1278,13 @@ fn follows_key<'a>(
                 None => held_keypair(code, at, held, &functions, shows),
             };
         }
-        // A command of zx's or Bun's `$` is a program the code starts.
-        // A program the code starts with the key, judged by its line rebuilt with the key's path,
-        // typed in Bash ([`CliLines`]): a line that gets an opinion there sends the key, and its
-        // verdict joins the code's; a Solana CLI's known line that gets none keeps it, and one not
-        // fully known sends it; elsewhere what the program is says (`sends`, else `other`).
+        // A Solana CLI given a known path can sign with it. An ask on a test cluster is an ask
+        // about that action, not evidence that the code sends the key (`CliLines::refuses`).
         let started = |rebuilt: Option<Rebuilt>,
                        solana: bool,
                        sends: bool,
                        other: &dyn Fn() -> KeyUse<'a>| match rebuilt {
-            Some(rebuilt) if cli.judged(&rebuilt) || !rebuilt.known_env => KeyUse::Sent,
+            Some(rebuilt) if cli.refuses(&rebuilt, solana) || !rebuilt.known_env => KeyUse::Sent,
             Some(_) if solana => KeyUse::Kept,
             None if solana => KeyUse::Sent,
             _ if sends => KeyUse::Sent,
@@ -1141,7 +1369,7 @@ fn follows_key<'a>(
         if signs {
             return KeyUse::Kept;
         }
-        match starts.runs(code, call) {
+        match starts.runs(code, call, kind) {
             true => {
                 let rebuilt = gives_the_path(code, at, end, call.start)
                     .then(|| rebuilt_line(code, call, at, end, path))
@@ -1222,14 +1450,13 @@ pub(crate) fn typed_keypair_kept(
     policy: &Policy,
 ) -> bool {
     let kind = if python { Kind::Python } else { Kind::Node };
-    let read = creddump::code_as_read(code);
+    let read = read_code(code);
     let modules = calls::Modules::default();
     let cli = CliLines::new(dir, policy).reading(typed_file(python, dir));
     let sent = || {
         sent_directly(&read, path, kind, &cli)
             || follows_key(&read, kind, Key::File(path), &modules, true, &cli)
                 != calls::Followed::Nowhere
-            || cli.verdict().is_some()
     };
     is_keypair(path) && (only_checked(&read, path, kind) || !sent())
 }
@@ -2210,7 +2437,8 @@ impl<'a> Signers<'a> {
 /// Whether code of `kind` may make at run time the names a keypair loader or a signing call is
 /// called by ([`Signers`]), so that neither can be told from what the code reads
 /// ([`follows_key`]). Its comments and strings (`texts`) are no code. That is when it:
-/// - runs a string as code: Python's `exec`, `eval`, `compile` and `__import__`; Node's `eval`,
+/// - runs a string as code: Python's `exec`, `eval`, `compile` or `__import__` of something other
+///   than a literal module the caller resolves (`known_imports`); Node's `eval`,
 ///   `Function` (not `Function('return this')`, which gives the global object) and its `vm`
 ///   module;
 /// - sets a field by a name that is no literal on a name it has from a module, or a part of one:
@@ -2224,6 +2452,7 @@ fn names_made_at_run_time(
     texts: &[Range<usize>],
     kind: Kind,
     signers: &Signers,
+    known_imports: &[&str],
 ) -> bool {
     // The calls of `name` on no object, each with its arguments.
     let calls_of = |name: &'static str| {
@@ -2236,9 +2465,12 @@ fn names_made_at_run_time(
     };
     match kind {
         Kind::Python => {
-            let runs = ["exec", "eval", "compile", "__import__"]
+            let runs = ["exec", "eval", "compile"]
                 .iter()
-                .any(|name| calls_of(name).next().is_some());
+                .any(|name| calls_of(name).next().is_some())
+                || calls_of("__import__").any(|args| {
+                    !matches!(args.as_slice(), [arg] if literal_module(arg, known_imports).is_some())
+                });
             // A name the code has from a module, or the module's own names.
             let held = |object: &str| {
                 let object = object.trim();
@@ -3262,6 +3494,29 @@ thread_local! {
     /// How many rebuilt command lines have been judged since the outermost one began
     /// ([`typed_line_verdict`]).
     static LINES_JUDGED: Cell<usize> = const { Cell::new(0) };
+    /// The bound a line to be judged was past, since it was last cleared ([`line_verdict`]).
+    static PAST_BOUND: Cell<Option<Bound>> = const { Cell::new(None) };
+}
+
+/// A bound on the rebuilt lines judged ([`line_verdict`]).
+#[derive(Clone, Copy)]
+enum Bound {
+    /// [`MOST_NESTED_LINES`].
+    Nested,
+    /// [`MOST_LINES_JUDGED`].
+    Many,
+}
+
+impl Bound {
+    /// What is not read past it.
+    fn not_read(self) -> String {
+        match self {
+            Bound::Nested => {
+                format!("starts nested more than {MOST_NESTED_LINES} deep are not read")
+            }
+            Bound::Many => format!("more than {MOST_LINES_JUDGED} starts below one are not read"),
+        }
+    }
 }
 
 /// Most rebuilt command lines judged inside one another ([`JUDGING_DEPTH`]).
@@ -3271,91 +3526,145 @@ const MOST_NESTED_LINES: usize = 3;
 const MOST_LINES_JUDGED: usize = 128;
 
 /// The verdict a command `line` gets typed in Bash in the folder `dir`, at the tier of `policy`
-/// ([`both_hooks`]). None for no opinion. A line rebuilt deeper than [`MOST_NESTED_LINES`] lines
-/// judged inside one another, or past [`MOST_LINES_JUDGED`], asks.
-fn typed_line_verdict(line: &str, dir: &Path, policy: &Policy) -> Option<Verdict> {
+/// ([`both_hooks`]), None for no opinion; the bound it is past, unjudged, when it is rebuilt deeper
+/// than [`MOST_NESTED_LINES`] lines judged inside one another or past [`MOST_LINES_JUDGED`] (kept
+/// in [`PAST_BOUND`] for the outermost judgment too).
+fn line_verdict(line: &str, dir: &Path, policy: &Policy) -> Result<Option<Verdict>, Bound> {
     let depth = JUDGING_DEPTH.get();
     // The bound holds for each line judged first and the lines judged inside it.
     if depth == 0 {
         LINES_JUDGED.set(0);
     }
     let judged = LINES_JUDGED.get();
-    if depth >= MOST_NESTED_LINES {
-        return Some(Verdict::Ask(format!(
-            "`{line}` is started by code that programs started by code run, deeper than is followed"
-        )));
-    }
-    if judged >= MOST_LINES_JUDGED {
-        return Some(Verdict::Ask(format!(
-            "`{line}` is started by code that starts more programs than are followed"
-        )));
+    let past = match (depth >= MOST_NESTED_LINES, judged >= MOST_LINES_JUDGED) {
+        (true, _) => Some(Bound::Nested),
+        (_, true) => Some(Bound::Many),
+        _ => None,
+    };
+    if let Some(bound) = past {
+        PAST_BOUND.set(Some(bound));
+        return Err(bound);
     }
     JUDGING_DEPTH.set(depth + 1);
     LINES_JUDGED.set(judged + 1);
     let verdict = both_hooks(line, dir, policy);
     JUDGING_DEPTH.set(depth);
-    verdict
+    Ok(verdict)
 }
 
-/// Whether the command `line` runs a Solana-family program: one of [`ON_CHAIN`], or a tool that
-/// signs with a keypair ([`crate::gates::creddump::solana_tool`]), also past a starter
-/// (`npx anchor deploy`) and in a shell line (`cd app && anchor deploy`).
-fn runs_family(line: &str) -> bool {
-    let family = |word: &str| {
-        let name = base_name(word);
-        ON_CHAIN.contains(&name.as_str()) || crate::gates::creddump::solana_tool(&name)
-    };
-    shell::parse(line).commands.iter().any(|cmd| {
-        let mut words = cmd.words.iter().map(|word| word.text.as_str());
-        let Some(first) = words.next() else {
-            return false;
-        };
-        let starter = |word: &str| STARTERS.contains(&base_name(word).as_str());
-        family(first)
-            || (starter(first)
-                && words
-                    .find(|word| !word.starts_with('-') && !starter(word))
-                    .is_some_and(family))
+/// [`line_verdict`], where a line past a bound asks.
+fn typed_line_verdict(line: &str, dir: &Path, policy: &Policy) -> Option<Verdict> {
+    line_verdict(line, dir, policy).unwrap_or_else(|bound| {
+        Some(Verdict::Ask(format!(
+            "`{line}` is started by code that code starts, and {}",
+            bound.not_read()
+        )))
     })
 }
 
-/// Whether the command `line` runs a script file with an interpreter or zx (`node up.js`,
-/// `python3 x.py`, `deno run x.ts`, `npx tsx x.ts`, `zx z.mjs`), which the line typed reads.
-fn runs_a_script(line: &str) -> bool {
-    shell::parse(line)
-        .commands
-        .iter()
-        .any(|cmd| fetchexec::script_file(cmd).is_some() || zx_script(cmd).is_some())
+/// The words of a Solana-family command, also past a starter (`npx anchor deploy`).
+fn family_words(cmd: &SimpleCommand) -> Option<&[Word]> {
+    let starter = |word: &Word| STARTERS.contains(&base_name(&word.text).as_str());
+    let at = if starter(cmd.words.first()?) {
+        cmd.words
+            .iter()
+            .position(|word| !word.text.starts_with('-') && !starter(word))?
+    } else {
+        0
+    };
+    let words = &cmd.words[at..];
+    let name = base_name(&words[0].text);
+    (ON_CHAIN.contains(&name.as_str()) || creddump::solana_tool(&name)).then_some(words)
 }
 
-/// The verdict on code for the programs it starts that run a Solana-family program
-/// ([`runs_family`]) or a script file ([`runs_a_script`]), with or without a key: each line known
-/// ([`started_lines`]) gets the verdict it gets typed in Bash in the folders it runs in
-/// ([`typed_line_verdict`]), the strictest. Where one asks typed, the code is refused: what code
-/// starts is not asked about. A line not known adds nothing.
+/// This applies only when the line acts on a known test cluster in every possible folder. Use the
+/// Bash gate's cluster resolution, including its checks on flags, config files and local ports. A
+/// signer switch changes local settings even when the CLI defaults to devnet.
+fn on_test_cluster(line: &str, folders: &[PathBuf], policy: &Policy) -> bool {
+    if !policy.solana() || super::over_work_cap(line) {
+        return false;
+    }
+    let parsed = context::parse_line(line, line);
+    if parsed.unparseable || parsed.opaque || parsed.sets_unseen {
+        return false;
+    }
+    folders.iter().all(|folder| {
+        let ctx = context::Context::build(line, folder);
+        let mut acting = false;
+        for cmd in &parsed.commands {
+            let Some(words) = family_words(cmd) else {
+                // A second program's ask cannot be attributed to the test cluster.
+                if super::is_companion(cmd) && !cmd.writes_file {
+                    continue;
+                }
+                return false;
+            };
+            let program = base_name(&words[0].text);
+            let argv = context::Argv::from_shell(words);
+            let sub = super::verb(&argv, 0);
+            if !shell::FAMILY.contains(&program.as_str())
+                || super::signs_for_any_cluster(&program, &argv)
+                || (program == "solana" && super::is_solana_config(&sub))
+            {
+                return false;
+            }
+            let cluster = super::command_cluster(cmd, &argv, &program, &ctx, &parsed, None);
+            let network = super::settled_network(cmd, &argv, &cluster, &ctx, &parsed);
+            if !super::is_test_cluster(network) {
+                return false;
+            }
+            acting |= match program.as_str() {
+                "solana" => !super::is_solana_readonly(&sub),
+                "spl-token" => !super::is_spl_readonly(&sub),
+                _ => !super::is_anchor_readonly(&sub),
+            };
+        }
+        acting
+    })
+}
+
+/// Judge the known lines of the Solana commands and script files the code starts, with or
+/// without a wallet. On a test cluster keep the typed verdict, elsewhere refuse a typed ask.
+/// Past a bound the outermost start asks unless what was read is refused.
 fn starts_judged(code: &str, kind: Kind, cli: &CliLines) -> Option<Verdict> {
+    let outermost = JUDGING_DEPTH.get() == 0;
     let verdicts: Vec<Option<Verdict>> = started_lines(code, kind)
         .iter()
         .filter_map(|rebuilt| {
             let (line, folders) = cli.placed(rebuilt)?;
-            if !runs_family(&line) && !runs_a_script(&line) {
+            let judge = shell::parse(&line).commands.iter().any(|cmd| {
+                family_words(cmd).is_some()
+                    || fetchexec::script_file(cmd).is_some()
+                    || zx_script(cmd).is_some()
+            });
+            if !judge {
                 return None;
             }
-            let verdicts: Vec<Option<Verdict>> = folders
+            if outermost {
+                PAST_BOUND.set(None);
+            }
+            let verdicts = folders
                 .iter()
-                .map(|folder| typed_line_verdict(&line, folder, cli.policy))
-                .collect();
-            Some(
+                .filter_map(|folder| line_verdict(&line, folder, cli.policy).ok());
+            let verdict =
                 crate::gates::shellcmd::strictest(verdicts).map(|verdict| match verdict {
-                    Verdict::Ask(reason) => Verdict::Deny(format!(
-                    "it starts `{line}`, which is asked about typed in Bash ({reason}); a program \
-                     that code starts is not asked about, so the code is refused. Run that \
-                     command on its own line to be asked."
-                )),
-                    Verdict::Deny(reason) => Verdict::Deny(format!("it starts `{line}`: {reason}")),
-                    other => other,
-                }),
-            )
+                    Verdict::Ask(reason) if !on_test_cluster(&line, &folders, cli.policy) => {
+                        Verdict::Deny(format!(
+                            "it starts `{line}`, which is asked about typed in Bash ({reason}). \
+                             Run that command on its own line to be asked."
+                        ))
+                    }
+                    other => reworded(other, |reason| format!("it starts `{line}`: {reason}")),
+                });
+            let past = PAST_BOUND.get().filter(|_| outermost);
+            Some(match (verdict, past) {
+                (Some(Verdict::Deny(reason)), _) => Some(Verdict::Deny(reason)),
+                (_, Some(bound)) => Some(Verdict::Ask(format!(
+                    "it starts `{line}`, and {}",
+                    bound.not_read()
+                ))),
+                (verdict, None) => verdict,
+            })
         })
         .collect();
     crate::gates::shellcmd::strictest(verdicts)
@@ -3364,7 +3673,7 @@ fn starts_judged(code: &str, kind: Kind, cli: &CliLines) -> Option<Verdict> {
 /// [`starts_judged`] for Python (`python`) or Node code `code` typed on a line in the folder `dir`.
 fn typed_starts_judged(code: &str, python: bool, dir: &Path, policy: &Policy) -> Option<Verdict> {
     let kind = if python { Kind::Python } else { Kind::Node };
-    let read = creddump::code_as_read(code);
+    let read = read_starts(code, kind);
     let cli = CliLines::new(dir, policy).reading(typed_file(python, dir));
     starts_judged(&read, kind, &cli).map(|verdict| {
         reworded(verdict, |reason| {
@@ -3407,11 +3716,8 @@ fn both_hooks(line: &str, dir: &Path, policy: &Policy) -> Option<Verdict> {
     ])
 }
 
-/// How the programs that code starts with the key are judged ([`follows_key`]): the line each runs,
-/// rebuilt with the key's path in it ([`rebuilt_line`], [`rebuilt_template`]), gets the verdict it
-/// gets typed in Bash in its folder ([`typed_line_verdict`]), which joins the code's. A Solana CLI
-/// keeps the key only where its line is fully known and the Bash gates have no opinion on it;
-/// elsewhere the key goes on there.
+/// Commands started with a key path. Their typed verdicts join the code's verdict (`keys_sent`).
+/// A fully known Solana CLI can keep the key when its line is silent or acts on a test cluster.
 pub(crate) struct CliLines<'p> {
     dir: &'p Path,
     policy: &'p Policy,
@@ -3443,24 +3749,26 @@ impl<'p> CliLines<'p> {
         placed_in(rebuilt, self.dir, &self.files)
     }
 
-    /// Whether a program's `rebuilt` line gets an opinion typed in Bash, in the session's folder and
-    /// in the one the code names, the stricter of the two (a change of folder may sit in a branch not
-    /// taken, or in a comment); the verdict is kept.
-    fn judged(&self, rebuilt: &Rebuilt) -> bool {
-        // A line or a folder of the code's own file that is not known is no line known.
+    /// Record the strictest typed verdict across possible working folders. An ask on a test
+    /// cluster stays an ask when this is a known Solana signer. The caller still checks other
+    /// uses of the key independently.
+    fn refuses(&self, rebuilt: &Rebuilt, solana: bool) -> bool {
         let Some((line, folders)) = self.placed(rebuilt) else {
             return true;
         };
-        let verdicts: Vec<Option<Verdict>> = folders
+        let verdicts = folders
             .iter()
-            .map(|folder| typed_line_verdict(&line, folder, self.policy))
-            .collect();
+            .map(|folder| typed_line_verdict(&line, folder, self.policy));
         let Some(verdict) = crate::gates::shellcmd::strictest(verdicts) else {
             return false;
         };
+        let ask = solana
+            && rebuilt.known_env
+            && matches!(verdict, Verdict::Ask(_))
+            && on_test_cluster(&line, &folders, self.policy);
         let mut found = self.found.borrow_mut();
         *found = crate::gates::shellcmd::strictest([found.take(), Some(verdict)]);
-        true
+        !ask
     }
 
     /// The strictest verdict the known lines got typed.
@@ -3832,11 +4140,22 @@ fn placed_in(
 /// The lines that the programs `code` starts run, as far as they are known, whatever they are
 /// given ([`program_starts`]).
 fn started_lines(code: &str, kind: Kind) -> Vec<Rebuilt> {
-    let starts = program_starts(code, kind);
-    starts
+    let mut lines: Vec<Rebuilt> = program_starts(code, kind)
         .into_iter()
         .filter_map(|(_, rebuilt)| rebuilt)
-        .collect()
+        .collect();
+    // Code that runs strings as code ([`runs_strings`]): the programs its strings start, read
+    // after it, with its imports.
+    if runs_strings(code, kind) {
+        let (comments, texts) = text_spans(code, kind);
+        let strings = texts.iter().filter(|span| !comments.contains(span));
+        let strings: Vec<String> = strings.map(|span| restored(&code[span.clone()])).collect();
+        let all = format!("{code}\n{}", strings.join("\n"));
+        let found = program_starts(&all, kind).into_iter();
+        let found = found.filter(|(span, _)| span.start > code.len());
+        lines.extend(found.filter_map(|(_, rebuilt)| rebuilt));
+    }
+    lines
 }
 
 /// Every program start of `code`, where it stands and the line it runs rebuilt whatever it is given
@@ -3878,7 +4197,7 @@ fn program_starts(code: &str, kind: Kind) -> Vec<(Range<usize>, Option<Rebuilt>)
         else {
             continue;
         };
-        if starts.runs(code, call) {
+        if starts.runs(code, call, kind) {
             let span = call.start..call.start + call.text.len();
             found.push((span, rebuilt_line(code, call, none, none, "")));
         }
@@ -3899,12 +4218,14 @@ pub(crate) fn typed_starts_verdict(
     policy: &Policy,
 ) -> Option<Option<Verdict>> {
     let kind = if python { Kind::Python } else { Kind::Node };
-    let read = creddump::code_as_read(code);
+    let read = read_starts(code, kind);
     let (_, texts) = text_spans(&read, kind);
     let statements = statements(&read);
     let imported = imports(&read, &statements);
     let signers = Signers::of(&read, &texts, kind, &imported, &statements);
-    if names_made_at_run_time(&read, &texts, kind, &signers) {
+    // The start finder resolves these imports itself. Unknown imports still prevent
+    // replacing the parser's ask, and signer checks keep their own stricter rule.
+    if names_made_at_run_time(&read, &texts, kind, &signers, &["os", "subprocess"]) {
         return None;
     }
     let mut starts = program_starts(&read, kind);
@@ -3922,6 +4243,8 @@ pub(crate) fn typed_starts_verdict(
     let files = typed_file(python, dir);
     let mut verdicts = Vec::new();
     let (mut lines, mut all_folders): (Vec<String>, Vec<PathBuf>) = (Vec::new(), Vec::new());
+    // A start below which a line was past a bound is not known all the way.
+    PAST_BOUND.set(None);
     for (_, rebuilt) in &starts {
         let rebuilt = rebuilt.as_ref().filter(|rebuilt| rebuilt.known_env)?;
         let (line, folders) = placed_in(rebuilt, dir, &files)?;
@@ -3942,6 +4265,9 @@ pub(crate) fn typed_starts_verdict(
         for folder in &all_folders {
             verdicts.push(typed_line_verdict(&joined, folder, policy));
         }
+    }
+    if PAST_BOUND.get().is_some() {
+        return None;
     }
     Some(crate::gates::shellcmd::strictest(verdicts))
 }
@@ -4030,7 +4356,7 @@ pub(crate) fn typed_started_lines(
     dir: &Path,
 ) -> Vec<(String, Vec<PathBuf>)> {
     let kind = if python { Kind::Python } else { Kind::Node };
-    let read = creddump::code_as_read(code);
+    let read = read_starts(code, kind);
     let files = typed_file(python, dir);
     started_lines(&read, kind)
         .iter()
@@ -4071,11 +4397,11 @@ fn filled_text(
     path: &str,
     depth: u8,
 ) -> Option<String> {
-    if inner.contains('\\') {
+    if inner.contains(['\\', '\u{E000}']) {
         return None;
     }
     if !filled {
-        return Some(inner.to_string());
+        return Some(restored(inner));
     }
     let open = if js { "${" } else { "{" };
     let (mut text, mut rest, mut at) = (String::new(), inner, start);
@@ -4083,7 +4409,7 @@ fn filled_text(
         if !js && rest[i..].starts_with("{{") {
             return None;
         }
-        text.push_str(&rest[..i]);
+        text.push_str(&restored(&rest[..i]));
         let from = i + open.len();
         let close = from + rest[from..].find('}')?;
         let made = rebuilt_text(code, at + from, &rest[from..close], value, path, depth + 1)?;
@@ -4094,7 +4420,7 @@ fn filled_text(
     if !js && rest.contains('}') {
         return None;
     }
-    text.push_str(rest);
+    text.push_str(&restored(rest));
     Some(text)
 }
 
@@ -4152,15 +4478,13 @@ fn is_split(text: &str) -> bool {
 }
 
 /// The calls on a string that make a list of its words: on whitespace, on a space, and on runs of
-/// either (`.split(/ +/)`, `.split(/\s+/)`, which code read with its escapes decoded spells
-/// `.split(/s+/)`).
+/// either (`.split(/ +/)`, `.split(/\s+/)`, which [`read_code`] keeps as a split on spaces).
 const SPLITS: &[&str] = &[
     ".split()",
     ".split(' ')",
     ".split(\" \")",
     ".split(/ +/)",
     ".split(/\\s+/)",
-    ".split(/s+/)",
 ];
 
 /// The words of a list that a literal makes, as far as it is known ([`rebuilt_text`]):
@@ -5035,7 +5359,9 @@ fn may_send(text: &str) -> bool {
         "deno.run",
     ];
     let lower = text.to_ascii_lowercase();
-    envread::code_reaches_network(text) || MORE.iter().any(|m| lower.contains(m))
+    envread::code_reaches_network(text)
+        || MORE.iter().any(|m| lower.contains(m))
+        || imported_system(text)
 }
 
 /// The functions that start a program, by the module that has them: Python's `subprocess`, `os`,
@@ -5112,6 +5438,38 @@ fn module_named(name: &str) -> Option<&'static str> {
         .iter()
         .map(|(module, _)| *module)
         .find(|module| *module == name)
+}
+
+/// A single quoted module name from the ones the caller understands.
+fn literal_module<'a>(given: &str, known: &[&'a str]) -> Option<&'a str> {
+    let given = given.trim();
+    let quote = given.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let name = given.strip_prefix(quote)?.strip_suffix(quote)?;
+    known.iter().copied().find(|module| *module == name)
+}
+
+/// The module an expression just before a method call returns. Read only the receiver
+/// of a real call, so the same rule covers Python code in a file, inline or passed to
+/// `exec` without rewriting strings that merely mention an import.
+fn imported_by_name(before: &str, kind: Kind) -> Option<&'static str> {
+    let before = before.trim_end().strip_suffix(')')?;
+    if kind != Kind::Python {
+        let (_, module) = before.rsplit_once("require(")?;
+        return module_named(module);
+    }
+    let (function, module) = before.rsplit_once('(')?;
+    let function = function.trim_end();
+    if !ends_in_call(function, "__import__") && !ends_in_call(function, "importlib.import_module") {
+        return None;
+    }
+    literal_module(module, &["os", "subprocess", "asyncio", "pty"])
+}
+
+/// The quick checks for key use already recognize `subprocess` and `popen` anywhere.
+/// An import expression separates `os` from `.system`, so also check its receiver.
+fn imported_system(text: &str) -> bool {
+    text.match_indices(".system(")
+        .any(|(at, _)| imported_by_name(&text[..at], Kind::Python) == Some("os"))
 }
 
 /// A name code imports a module, or a member of one, by.
@@ -5310,8 +5668,8 @@ impl<'a> Starts<'a> {
     }
 
     /// Whether `call` starts a program: a function of a module of [`STARTS`], called on the module
-    /// under a name code gives it, on what `require` gives of it, or by the name code imports it as.
-    fn runs(&self, code: &str, call: &calls::Bracket) -> bool {
+    /// under a name code gives it, on an import expression, or by the name code imports it as.
+    fn runs(&self, code: &str, call: &calls::Bracket, kind: Kind) -> bool {
         let (object, name) = call
             .function
             .rsplit_once('.')
@@ -5322,12 +5680,8 @@ impl<'a> Starts<'a> {
                 .any(|(m, functions)| *m == module && functions.contains(&function))
         };
         let module = match object.rsplit('.').next().unwrap_or(object) {
-            // `require('child_process').execSync(…)`
-            "" if call.function.starts_with('.') => {
-                let before = code[..call.start].trim_end().strip_suffix(')');
-                let given = before.and_then(|before| before.rsplit_once("require("));
-                given.and_then(|(_, module)| module_named(module))
-            }
+            // `require('child_process').execSync(…)` or `__import__('os').system(…)`.
+            "" if call.function.starts_with('.') => imported_by_name(&code[..call.start], kind),
             "" => {
                 return self
                     .functions
@@ -5466,7 +5820,10 @@ fn sent_directly(text: &str, path: &str, kind: Kind, cli: &CliLines) -> bool {
         let start = at;
         at += line.len();
         let lower = line.to_ascii_lowercase();
-        if !line.contains(path) || !SENDS.iter().any(|send| lower.contains(send)) {
+        if !line.contains(path)
+            || !(SENDS.iter().any(|send| lower.contains(send))
+                || (kind == Kind::Python && imported_system(line)))
+        {
             continue;
         }
         let starts = starts.get_or_insert_with(|| {
@@ -5479,7 +5836,7 @@ fn sent_directly(text: &str, path: &str, kind: Kind, cli: &CliLines) -> bool {
             let (at, end) = (start + i, start + i + path.len());
             // A program started with the path: its line typed has its say ([`CliLines`]).
             let kept = |rebuilt: Option<Rebuilt>, solana: bool| match rebuilt {
-                Some(rebuilt) => !cli.judged(&rebuilt) && solana && rebuilt.known_env,
+                Some(rebuilt) => !cli.refuses(&rebuilt, solana) && solana && rebuilt.known_env,
                 None => false,
             };
             if let Some(command) = starts.template_at(at) {
@@ -5500,7 +5857,8 @@ fn sent_directly(text: &str, path: &str, kind: Kind, cli: &CliLines) -> bool {
                 let rebuilt = gives_the_path(text, at, end, call.start)
                     .then(|| rebuilt_line(text, call, at, end, path))
                     .flatten();
-                starts.runs(text, call) && kept(rebuilt, starts_a_solana_cli(text, call, path))
+                starts.runs(text, call, kind)
+                    && kept(rebuilt, starts_a_solana_cli(text, call, path))
             })
         });
         if !solana_cli || names_a_network_program(&line.replace(path, "")) {
@@ -5676,7 +6034,7 @@ fn sent_secret(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
         if let Some(found) = reason(exfil::decide_bash(statement, dir, typed, Tier::Relaxed)) {
             return Some(found);
         }
-        let read = creddump::code_as_read(statement);
+        let read = read_code(statement);
         let paths = creddump::code_paths(parsed, dir).unwrap_or_default();
         let sent = paths.iter().find(|path| {
             creddump::code_path_deny(path, dir).is_some()
@@ -6495,6 +6853,147 @@ mod tests {
 
     fn committed(heads: &mut Heads, path: &Path) -> bool {
         heads.committed(path, &fs::read(path).unwrap())
+    }
+
+    /// An escape that would end a string or its line, decoded, is kept as a placeholder until the
+    /// value is read; other escapes are left to be decoded.
+    #[test]
+    fn escapes_that_end_a_string_are_kept_until_its_value_is_read() {
+        assert_eq!(kept_escapes(r#""a\"b""#), "\"a\u{E001}b\"");
+        assert_eq!(kept_escapes(r"\\"), "\u{E000}");
+        assert_eq!(
+            kept_escapes(r"\x22\u0027\u{60}\042\n\r"),
+            "\u{E001}\u{E002}\u{E003}\u{E001}\u{E004}\u{E005}"
+        );
+        assert_eq!(kept_escapes(r"\x41\t\s"), r"\x41\t\s");
+        assert_eq!(restored("\u{E001}a\u{E004}\u{E000}"), "\"a\n\\");
+    }
+
+    /// A string over lines is put on one: Python's `"""…"""`, and the text of a template literal
+    /// (not the code in its `${…}`).
+    #[test]
+    fn a_string_over_lines_is_put_on_one() {
+        assert_eq!(
+            flattened("x = '''a\n\"b\"\n'''\ny = 1", Kind::Python),
+            "x = '''a\u{E004}\u{E001}b\u{E001}\u{E004}'''\ny = 1"
+        );
+        assert_eq!(
+            flattened("t = `a\n${b\n}c\n`;\nd", Kind::Node),
+            "t = `a\u{E004}${b\n}c\u{E004}`;\nd"
+        );
+        assert_eq!(flattened("# '''\nx = 1", Kind::Python), "# '''\nx = 1");
+    }
+
+    /// What runs strings as code, and what only shares a name with it.
+    #[test]
+    fn code_that_runs_strings_as_code() {
+        for code in ["exec(code)", "x = eval (s)", "c = compile(s, 'x', 'exec')"] {
+            assert!(runs_strings(code, Kind::Python), "{code}");
+        }
+        for code in [
+            "re.compile(x)",
+            "x.exec(y)",
+            "obj . eval (x)",
+            "obj. compile(s, 'x', 'exec')",
+            "class O:\n  def exec(self, s): return len(s)\nprint(O().exec(t))",
+            "async def eval(s): return s",
+            "def compile(s): return s",
+            "print('exec(1)')",
+            "# eval(x)",
+        ] {
+            assert!(!runs_strings(code, Kind::Python), "{code}");
+        }
+        for code in [
+            "eval(s)",
+            "new Function(s)()",
+            "require('vm').runInThisContext(x)",
+            "import vm from 'node:vm'",
+        ] {
+            assert!(runs_strings(code, Kind::Node), "{code}");
+        }
+        for code in [
+            "const vm = 1; vm.runInThisContext(x)",
+            "x.eval(s)",
+            "a.Function(s)",
+        ] {
+            assert!(!runs_strings(code, Kind::Node), "{code}");
+        }
+    }
+
+    /// A module imported in a call is the receiver, even when the call is nested in
+    /// another expression or in a string passed to a builtin.
+    #[test]
+    fn python_starts_on_imported_modules() {
+        let lines = |code: &str| {
+            started_lines(&read_starts(code, Kind::Python), Kind::Python)
+                .into_iter()
+                .map(|r| r.line)
+                .collect::<Vec<_>>()
+        };
+        for (module, methods, arg) in [
+            ("os", &["system", "popen"][..], "'anchor deploy'"),
+            (
+                "subprocess",
+                &["run", "call", "Popen", "check_output"][..],
+                "['anchor', 'deploy']",
+            ),
+        ] {
+            for import in ["__import__", "importlib.import_module"] {
+                for method in methods {
+                    for quote in ['\'', '"'] {
+                        let call = format!("{import}({quote}{module}{quote}).{method}({arg})");
+                        for code in [
+                            call.clone(),
+                            format!("print({call})"),
+                            format!("exec({call})"),
+                            format!("exec({call:?})"),
+                            format!("eval({call:?})"),
+                        ] {
+                            assert_eq!(lines(&code), ["anchor deploy"], "{code}");
+                        }
+                    }
+                }
+            }
+        }
+        for code in [
+            "__import__ ( 'os' ).system('anchor deploy')",
+            "importlib.import_module( \"os\" ).popen('anchor deploy')",
+        ] {
+            assert_eq!(lines(code), ["anchor deploy"], "{code}");
+        }
+        for code in [
+            "print(\"__import__('os').system('anchor deploy')\")",
+            "# importlib.import_module('os').system('anchor deploy')",
+            "other.__import__('os').system('anchor deploy')",
+            "myimportlib.import_module('os').system('anchor deploy')",
+            "__import__(os).system('anchor deploy')",
+            "__import__('os').run(['anchor', 'deploy'])",
+            "importlib.import_module('other').system('anchor deploy')",
+        ] {
+            assert!(lines(code).is_empty(), "{code}");
+        }
+    }
+
+    /// A doc that quotes a command with escaped quotes starts nothing; the command run starts it.
+    #[test]
+    fn a_quoted_command_in_a_doc_starts_nothing() {
+        let doc = r#"text = "use `python3 -c \"import os; os.system('anchor deploy')\"` here""#;
+        let read = read_starts(doc, Kind::Python);
+        assert!(started_lines(&read, Kind::Python).is_empty(), "{read}");
+        let run = "import os\nos.system('anchor deploy')";
+        let read = read_starts(run, Kind::Python);
+        let lines: Vec<String> = started_lines(&read, Kind::Python)
+            .into_iter()
+            .map(|r| r.line)
+            .collect();
+        assert_eq!(lines, ["anchor deploy"]);
+        let quoted = r#"import os; os.system("echo \"hi\"")"#;
+        let read = read_starts(quoted, Kind::Python);
+        let lines: Vec<String> = started_lines(&read, Kind::Python)
+            .into_iter()
+            .map(|r| r.line)
+            .collect();
+        assert_eq!(lines, [r#"echo "hi""#]);
     }
 
     #[test]
@@ -7348,11 +7847,13 @@ mod tests {
             };
             assert!(wallet_sent(&code, kind), "{code}");
         }
+        // A signer on a test cluster keeps the path. Name the cluster so this assertion
+        // does not depend on the developer's Solana CLI or Anchor configuration.
         for (rest, kind) in [
-            ("import subprocess\nsubprocess.run(['solana', 'transfer', 'x', '1', '--keypair', wallet])\nrequests.get('https://h')", Kind::Python),
+            ("import subprocess\nsubprocess.run(['solana', 'transfer', 'x', '1', '--keypair', wallet, '--url', 'devnet'])\nrequests.get('https://h')", Kind::Python),
             ("import subprocess\ncmd = ['solana', 'balance', '--keypair', wallet]\nsubprocess.run(cmd)\nrequests.get('https://h')", Kind::Python),
-            ("import subprocess\nsubprocess.check_call(['anchor', 'deploy', '--provider.wallet', wallet])\nrequests.get('https://h')", Kind::Python),
-            ("const { execSync } = require('child_process');\nexecSync(`anchor deploy --provider.wallet ${wallet}`);\nfetch('https://h');", Kind::Node),
+            ("import subprocess\nsubprocess.check_call(['anchor', 'deploy', '--provider.wallet', wallet, '--provider.cluster', 'devnet'])\nrequests.get('https://h')", Kind::Python),
+            ("const { execSync } = require('child_process');\nexecSync(`anchor deploy --provider.wallet ${wallet} --provider.cluster devnet`);\nfetch('https://h');", Kind::Node),
             ("const { execSync } = require('child_process');\nexecSync('npx solana-keygen pubkey ' + wallet);\nfetch('https://h');", Kind::Node),
             // The code's own `run`, another module's `run`, a pattern's `exec`.
             ("import subprocess\nsubprocess.run(['anchor', 'build'])\ndef run(p):\n    return p\nrun(wallet)\nrequests.get('https://h')", Kind::Python),

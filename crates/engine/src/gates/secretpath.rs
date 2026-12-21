@@ -151,6 +151,28 @@ fn classify_name(base: &str) -> Class {
     Class::Plain
 }
 
+/// Whether the file name `name` may classify as [`Class::Env`] ([`classify`]): false only for a
+/// name that cannot, so a walk that looks for env files may skip the rest
+/// ([`crate::env::values::load`]). See [`env_name_clauses`].
+pub(crate) fn may_be_env_name(name: &str) -> bool {
+    env_name_clauses(name).contains(&true)
+}
+
+/// The ways a file name may classify as [`Class::Env`], one test each ([`may_be_env_name`]):
+/// normalised as [`classify`] does it, it holds `env` or `.dev.vars` (every env name
+/// [`classify_name`] knows does); or normalising may make another path of it, through a `\`
+/// ([`separators`]), a `$` ([`expand_config_dir_var`]) or a leading `~` (the home folder).
+fn env_name_clauses(name: &str) -> [bool; 5] {
+    let base = normalize(name, None);
+    [
+        base.contains("env"),
+        base.contains(".dev.vars"),
+        name.contains('\\'),
+        name.contains('$'),
+        name.starts_with('~'),
+    ]
+}
+
 /// Hard-deny trees, matched as a component sequence anywhere in the path (another user's
 /// home is as secret as ours). Claude Code's projects tree is [`Projects`].
 const HARD_TREES: &[&str] = &[
@@ -1226,6 +1248,63 @@ mod tests {
             "~/.config/solana/cli/config.yml",
         ] {
             assert_eq!(class(p), Class::Env, "{p}");
+        }
+    }
+
+    /// The env walk's test never drops a name that classifies as env: every env form, in any case,
+    /// the long `s` that folds to one, and the names normalising rewrites. Each of its tests alone
+    /// keeps a name that classifies as env, so dropping any one of them drops that name.
+    #[test]
+    fn a_name_the_env_walk_skips_never_classifies_as_env() {
+        for name in [
+            ".env",
+            ".envrc",
+            ".dev.vars",
+            ".varlock-frozen-env",
+            ".env.local",
+            ".dev.vars.prod",
+            "prod.env",
+            "PROD.ENV",
+            ".Env.Local",
+            ".dev.var\u{17F}",
+            ".env.",
+            ".env:stream",
+            ".env.schema.bak",
+        ] {
+            assert_eq!(classify(name), Class::Env, "{name}");
+            assert!(may_be_env_name(name), "{name}");
+        }
+        for name in [
+            ".env.example",
+            ".env.template",
+            ".env.schema",
+            ".ENV.SCHEMA",
+        ] {
+            assert_ne!(classify(name), Class::Env, "{name}");
+            assert!(may_be_env_name(name), "{name}");
+        }
+        for (only, name) in [
+            (0, ".env"),
+            (1, ".dev.vars"),
+            (2, r"C:\.config\solana\cli\config.yml"),
+            (3, "$CLAUDE_CONFIG_DIR/../.config/solana/cli/config.yml"),
+            (4, "~/.config/solana/cli/config.yml"),
+        ] {
+            assert_eq!(classify(name), Class::Env, "{name}");
+            // Only this test holds: without it, the walk would skip an env name.
+            let clauses = env_name_clauses(name);
+            let held: Vec<usize> = (0..clauses.len()).filter(|i| clauses[*i]).collect();
+            assert_eq!(held, vec![only], "{name}: {clauses:?}");
+        }
+        for name in [
+            "f00001.json",
+            "README.md",
+            "Cargo.toml",
+            "id.json",
+            "app.key",
+        ] {
+            assert_ne!(classify(name), Class::Env, "{name}");
+            assert!(!may_be_env_name(name), "{name}");
         }
     }
 
