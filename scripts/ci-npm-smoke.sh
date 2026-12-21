@@ -13,7 +13,7 @@ cp "$bin" "npm/bin/safe-ai-skill-$plat"
 node --check npm/bin/cli.js
 node --check npm/scripts/postinstall.js
 node --check npm/test/fake-proxy.js
-node --test npm/test/proxy.test.js
+node --test npm/test/index.js
 CLAUDE_PLUGIN_DATA="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/plugin-data"
 export CLAUDE_PLUGIN_DATA
 mkdir -p "$CLAUDE_PLUGIN_DATA"

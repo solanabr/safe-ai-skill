@@ -15,7 +15,8 @@ on:
   pull_request:
     paths:
       - "crates/engine/**"
-      - "plugins/safe-ai-skill/hooks/**"
+      - "plugins/safe-ai-skill/**"
+      - "scripts/stamp-shim.sh"
       - "scripts/ci-grok-hooks.py"
       - ".github/workflows/grok-hooks.yml"
   push:
@@ -87,7 +88,12 @@ jobs:
       - name: Run Grok turns through the hooks
         run: >-
           python3 -I scripts/ci-grok-hooks.py "$RUNNER_TEMP/grok/grok"
-          crates/engine/target/debug/safe-ai-skill "$RUNNER_TEMP/grok-turns"
+          crates/engine/target/debug/safe-ai-skill "$RUNNER_TEMP/grok-turns/direct"
+
+      - name: Run Grok turns through the installed plugin and stamped shim
+        run: >-
+          python3 -I scripts/ci-grok-hooks.py "$RUNNER_TEMP/grok/grok"
+          crates/engine/target/debug/safe-ai-skill "$RUNNER_TEMP/grok-turns/packaged" --packaged
 
       - name: Keep the turns' logs
         if: failure()

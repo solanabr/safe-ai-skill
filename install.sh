@@ -68,26 +68,72 @@ for arg in "$@"; do
   esac
 done
 
-# solana_on: set `solana: on` in the user's config, keeping its other lines.
-solana_on() {
+# Accept only a plain top-level mapping. In particular, appending a key to a
+# flow mapping, a quoted key or a whole YAML document can invalidate the file.
+# Keep nested settings, comments and CRLFs. Do not replace a multiline value.
+solana_policy() {
+  LC_ALL=C awk '
+    {
+      cr = sub(/\r$/, "") ? "\r" : ""
+      if (/\r/ || /^[ \t]*(---|\.\.\.)([ \t]|$)/) exit 1
+      if (/^[ \t]*(#|$)/) { print $0 cr; next }
+      if (/^ /) {
+        if (key == "" || key == "solana") exit 1
+      } else {
+        if (!/^[A-Za-z_][A-Za-z0-9_-]*:([ \t]|$)/) exit 1
+        key = $0
+        sub(/:.*/, "", key)
+        if (seen[key]++) exit 1
+        if (key == "solana") {
+          value = $0
+          sub(/^solana:[ \t]*/, "", value)
+          sub(/#.*/, "", value)
+          if (value !~ /^([A-Za-z0-9_-]+|"[A-Za-z0-9_-]+"|\047[A-Za-z0-9_-]+\047)?[ \t]*$/) exit 1
+          if (index($0, "#")) print substr($0, index($0, "#")) cr
+          $0 = "solana: on"
+        }
+      }
+      print $0 cr
+    }
+    END { if (!seen["solana"]) print "solana: on" cr }
+  '
+}
+
+# Verify the staged file before replacing the original. The policy reader
+# ignores files over 256 KiB, including one made too large by the added line.
+solana_on() (
   config_dir="${HOME}/.safe-ai-skill"
   config="${config_dir}/policy.yaml"
-  mkdir -p "${config_dir}" || fatal "could not create ${config_dir}."
-  if [ -f "${config}" ] && grep -q '^solana:' "${config}"; then
-    tmp_config="${config}.install.$$"
-    if ! sed 's/^solana:.*/solana: on/' "${config}" >"${tmp_config}"; then
-      fatal "could not write ${config}."
+  manual="add \`solana: on\` to it yourself"
+  if ! mkdir -p "${config_dir}" || [ -L "${config}" ] || { [ -e "${config}" ] && [ ! -f "${config}" ]; }; then
+    err "the Solana rules are NOT on: cannot safely edit ${config}; ${manual}"
+    return 1
+  fi
+  tmp_config="$(mktemp "${config}.install.XXXXXX")" || {
+    err "the Solana rules are NOT on: could not create a temporary file beside ${config}."
+    return 1
+  }
+  trap 'rm -f "${tmp_config}"' EXIT
+  input=/dev/null
+  if [ -f "${config}" ]; then
+    input="${config}"
+    if ! [ "$(wc -c <"${config}")" -le 262144 ] || ! cp -p "${config}" "${tmp_config}"; then
+      err "the Solana rules are NOT on: cannot copy ${config} (limit 256 KiB); ${manual}"
+      return 1
     fi
-    mv -f "${tmp_config}" "${config}" || fatal "could not write ${config}."
-  else
-    # A last line without its newline would run into the new one.
-    if [ -s "${config}" ] && [ -n "$(tail -c 1 "${config}")" ]; then
-      printf '\n' >>"${config}" || fatal "could not write ${config}."
-    fi
-    printf 'solana: on\n' >>"${config}" || fatal "could not write ${config}."
+  fi
+  if ! solana_policy <"${input}" >"${tmp_config}"; then
+    err "the Solana rules are NOT on: ${config} is not in the plain key: value form this installer edits; ${manual}"
+    return 1
+  fi
+  if ! [ "$(wc -c <"${tmp_config}")" -le 262144 ] \
+    || ! awk '/^solana: on\r?$/ { n++ } END { exit (n != 1) }' <"${tmp_config}" \
+    || ! mv -f "${tmp_config}" "${config}"; then
+    err "the Solana rules are NOT on: could not verify and save ${config} (limit 256 KiB); ${manual}"
+    return 1
   fi
   err "the Solana rules are on for every project (solana: on in ${config})."
-}
+)
 
 # ── platform detection ──────────────────────────────────────────────────────
 
@@ -319,8 +365,9 @@ case ":${PATH}:" in
   *) err "note: ${BIN_DIR} is not on your PATH. Add it, e.g.: export PATH=\"${BIN_DIR}:\$PATH\"" ;;
 esac
 
+install_status=0
 if [ "${solana}" = "1" ]; then
-  solana_on
+  solana_on || install_status=1
 fi
 
 # ── Claude Code plugin (the hooks) ──────────────────────────────────────────
@@ -332,12 +379,12 @@ plugin_commands() {
 
 if [ "${SAFE_AI_SKILL_PLUGIN:-1}" = "0" ]; then
   err "SAFE_AI_SKILL_PLUGIN=0: the Claude Code plugin was not installed, so no hooks run."
-  exit 0
+  exit "${install_status}"
 fi
 if ! command -v claude >/dev/null 2>&1; then
   err "the hooks are NOT installed: claude (Claude Code) is not on PATH. Install Claude Code, then run:"
   plugin_commands
-  exit 0
+  exit "${install_status}"
 fi
 
 # json_records <keys>: reads a JSON array of objects on stdin and prints, per object, the values
@@ -419,7 +466,7 @@ if [ -z "${own_user}${other_user}${projects}" ]; then
   case "${list}" in
     *'"safe-ai-skill@'*)
       err "the Claude Code plugin is already installed; left as it is (see claude plugin list)."
-      exit 0
+      exit "${install_status}"
       ;;
   esac
 fi
@@ -450,13 +497,13 @@ if [ -n "${own_user}" ]; then
     err "  claude plugin marketplace update safe-ai-skill"
     err "  claude plugin update ${PLUGIN_ID}"
   fi
-  exit 0
+  exit "${install_status}"
 fi
 if [ -n "${other_user}" ]; then
   from="$(marketplace_source "${other_user#safe-ai-skill@}")"
   err "the Claude Code plugin is already installed for your user as ${other_user}${from:+, from ${from}}; left as it is, since with two copies installed only one copy's hooks register."
   err "To move to ${PLUGIN_ID}, read https://github.com/${REPO}/blob/main/docs/upgrading.md#moving-from-safe-ai-skillstbr first."
-  exit 0
+  exit "${install_status}"
 fi
 if [ -n "${projects}" ]; then
   if [ -n "${other_project}" ]; then
@@ -467,7 +514,7 @@ if [ -n "${projects}" ]; then
     err "Outside them no hooks run. Installed for your user too, Claude Code lists it twice in those projects, once per scope. To install it for your user anyway, run:"
   fi
   plugin_commands
-  exit 0
+  exit "${install_status}"
 fi
 
 log="${tmp_dir}/plugin.log"
@@ -480,3 +527,4 @@ else
   plugin_commands
   exit 1
 fi
+exit "${install_status}"

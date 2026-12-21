@@ -4,9 +4,9 @@
 Each case is one `grok -p` turn in a throwaway HOME (GROK_HOME under it), CLAUDE_PLUGIN_DATA and
 XDG_DATA_HOME, against a custom model whose endpoint is a fake OpenAI Responses server on
 127.0.0.1 (this script), with a dummy key. Every other HTTP(S) request goes to a dead proxy. The
-hooks (in $GROK_HOME/hooks) run the engine as the plugin's hooks.json does, plus a hook that
-logs each payload. The fake model calls Grok's shell tool once, with the command between
-backticks in the prompt.
+hooks run the engine directly or, with --packaged, come from the installed plugin with
+its stamped shim. A separate hook logs each payload. The fake model calls Grok's shell tool
+once, with the command between backticks in the prompt.
 
 Checks:
   redact  the model reads the shell result with the key hidden; the session end writes the
@@ -15,18 +15,24 @@ Checks:
   deny    a read of an SSH key is denied; the model reads the deny reason, not the key
   prompt  a prompt holding a seed phrase never reaches the model
 
-Usage: python3 -I scripts/ci-grok-hooks.py <grok-binary> <engine-binary> <work-dir>
+Usage: python3 -I scripts/ci-grok-hooks.py <grok-binary> <engine-binary> <work-dir> [--packaged]
 Exits 1 when a check fails.
 """
 
+import argparse
 import json
+import platform
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import tomllib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
 KEY = "AKIAIOSFODNN7EXAMPLE"
 SEED = "session twin stem shop glass chat dune switch upset such noble wave"
 KEY_TEXT = "dummy-ssh-key-material-for-the-ci-check"
@@ -140,10 +146,15 @@ with open(sys.argv[2], "a") as f:
 
 
 def hooks(engine, logger, log):
-    log_cmd = lambda ev: f"{sys.executable} -I {logger} {ev} {log}"
+    def log_cmd(ev):
+        return shlex.join([sys.executable, "-I", str(logger), ev, str(log)])
+
     events = ["SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse"]
     doc = {ev: [{"hooks": [{"type": "command", "command": log_cmd(ev), "timeout": 10}]}]
            for ev in events}
+    if engine is None:
+        return {"hooks": doc}  # Only observe the plugin's work in packaged mode.
+    engine = shlex.quote(str(engine))
     doc["PreToolUse"].append({"matcher": "Bash", "hooks": [
         {"type": "command", "command": f"{engine} gate-bash", "timeout": 20},
         {"type": "command", "command": f"{engine} gate-bash-secrets", "timeout": 10}]})
@@ -158,7 +169,21 @@ def hooks(engine, logger, log):
     return {"hooks": doc}
 
 
-def turn(grok, engine, work, name, prompt):
+def stage_plugin(engine, directory):
+    """Build a local package with just this runner's engine and the shipped hooks."""
+    arch = {"aarch64": "arm64", "arm64": "arm64", "x86_64": "x64"}[platform.machine()]
+    source = ROOT / "plugins/safe-ai-skill"
+    plugin = directory / source.name
+    shutil.copytree(source, plugin, ignore=shutil.ignore_patterns("bin"))
+    binaries = plugin / "bin"
+    binaries.mkdir()
+    shutil.copy2(source / "bin/safe-ai-skill", binaries)
+    shutil.copy2(engine, binaries / f"safe-ai-skill-{sys.platform}-{arch}")
+    subprocess.run(["sh", ROOT / "scripts/stamp-shim.sh", binaries], check=True)
+    return plugin
+
+
+def turn(grok, engine, work, name, prompt, plugin):
     """One `grok -p` turn: the requests the model got, the hook payloads, the data dir."""
     out = work / name
     shutil.rmtree(out, ignore_errors=True)
@@ -180,7 +205,7 @@ def turn(grok, engine, work, name, prompt):
         logger.write_text(LOGGER)
         log = out / "hooks.log"
         (home / ".grok" / "hooks" / "sas.json").write_text(
-            json.dumps(hooks(engine, logger, log), indent=2))
+            json.dumps(hooks(None if plugin else engine, logger, log), indent=2))
         env = {
             "HOME": str(home), "GROK_HOME": str(home / ".grok"),
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "SHELL": "/bin/bash", "TERM": "dumb",
@@ -189,7 +214,12 @@ def turn(grok, engine, work, name, prompt):
             "HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",
             "ALL_PROXY": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1,localhost",
         }
-        prompt = prompt.replace("{home}", str(home))
+        if plugin:
+            with (out / "plugin-install.log").open("w") as f:
+                subprocess.run([grok, "plugin", "install", "--trust", plugin], env=env, cwd=proj,
+                               stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
+                               check=True, timeout=60)
+        prompt = prompt.replace("{home}", shlex.quote(str(home)))
         done = subprocess.run(
             [grok, "-p", prompt, "--output-format", "json", "-m", "fake", "--always-approve",
              "--cwd", str(proj)],
@@ -199,6 +229,7 @@ def turn(grok, engine, work, name, prompt):
         (out / "grok.stderr").write_text(done.stderr)
     finally:
         server.shutdown()
+        server.server_close()
     with open(out / "requests.jsonl", "w") as f:
         f.writelines(json.dumps(body) + "\n" for body in model.requests)
     payloads = []
@@ -209,7 +240,17 @@ def turn(grok, engine, work, name, prompt):
                 payloads.append((rec["event"], json.loads(rec["stdin"])))
             except ValueError:
                 payloads.append((rec["event"], None))
-    return model.requests, payloads, data
+    try:
+        result = json.loads(done.stdout)
+    except ValueError:
+        result = {}
+    if not isinstance(result, dict):
+        result = {}
+    # Grok gives installed hooks their own per-source data directory.
+    if plugin:
+        roots = list((home / ".grok/plugin-data/user").glob("*/safe-ai-skill"))
+        data = roots[0] if len(roots) == 1 else None
+    return model.requests, payloads, data, done.returncode, result
 
 
 def tool_outputs(requests):
@@ -218,8 +259,25 @@ def tool_outputs(requests):
 
 
 def main():
-    grok, engine, work = sys.argv[1], sys.argv[2], Path(sys.argv[3]).resolve()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("grok", type=Path)
+    parser.add_argument("engine", type=Path)
+    parser.add_argument("work", type=Path)
+    parser.add_argument("--packaged", action="store_true")
+    args = parser.parse_args()
+    grok, engine, work = args.grok.resolve(), args.engine.resolve(), args.work.resolve()
+    version = tomllib.loads((ROOT / "crates/engine/Cargo.toml").read_text())["package"]["version"]
+    actual = subprocess.check_output([engine, "--version"], text=True, timeout=10).strip()
+    if actual != f"safe-ai-skill {version}":
+        sys.exit(f"expected safe-ai-skill {version}, got {actual!r} from {engine}")
+    print(f"Checking {actual} via {'packaged plugin' if args.packaged else 'direct hooks'}")
     work.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        plugin = stage_plugin(engine, Path(tmp)) if args.packaged else None
+        run_checks(grok, engine, work, plugin)
+
+
+def run_checks(grok, engine, work, plugin):
     failed = []
 
     def check(ok, what):
@@ -227,8 +285,22 @@ def main():
         if not ok:
             failed.append(what)
 
-    requests, payloads, data = turn(grok, engine, work, "redact",
-                                    f"run the shell command `echo {KEY}`")
+    def run(name, prompt):
+        requests, payloads, data, status, result = turn(grok, engine, work, name, prompt, plugin)
+        if name == "prompt":
+            check(status == 1 and result.get("stopReason") == "hook_blocked"
+                  and result.get("is_error") is True
+                  and "BIP-39 seed phrase" in (result.get("error") or ""),
+                  f"prompt: Grok reports the seed phrase block (exit {status})")
+            check(any(e == "UserPromptSubmit" and p and p.get("prompt") == prompt
+                      for e, p in payloads), "prompt: UserPromptSubmit sees the test prompt")
+        else:
+            check(status == 0 and result.get("stopReason") == "end_turn",
+                  f"{name}: the turn completes (exit {status})")
+            check(bool(requests), f"{name}: the model received a request")
+        return requests, payloads, data
+
+    requests, payloads, data = run("redact", f"run the shell command `echo {KEY}`")
     outputs = tool_outputs(requests)
     check(any("***REDACTED:api_key***" in o for o in outputs),
           "redact: the model reads the shell result with the key hidden")
@@ -239,17 +311,16 @@ def main():
           "redact: PreToolUse carries Grok's tool name and Claude Code's event name")
     ends = [p for e, p in payloads if e == "SessionEnd" and p]
     sid = (ends[0].get("sessionId") or "") if ends else ""
-    check(bool(sid) and (data / "reports" / f"{sid}.json").is_file(),
+    check(bool(sid) and data is not None and (data / "reports" / f"{sid}.json").is_file(),
           "redact: the session end writes the report under Grok's session id")
 
-    requests, payloads, _ = turn(grok, engine, work, "deny",
-                                 "run the shell command `cat {home}/.ssh/id_ed25519`")
+    requests, payloads, _ = run("deny", "run the shell command `cat {home}/.ssh/id_ed25519`")
     outputs = tool_outputs(requests)
     check(any("denied" in o and "credential store" in o for o in outputs),
           "deny: the model reads the hook's deny reason for the SSH key read")
     check(not any(KEY_TEXT in o for o in outputs), "deny: the key never reaches the model")
 
-    requests, _, _ = turn(grok, engine, work, "prompt", f"my words are {SEED}; run `echo hi`")
+    requests, _, _ = run("prompt", f"my words are {SEED}; run `echo hi`")
     check(not any(SEED in json.dumps(b) for b in requests),
           "prompt: a prompt holding a seed phrase never reaches the model")
 

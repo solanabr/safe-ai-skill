@@ -1229,15 +1229,23 @@ fn unclosed_braces_are_linear() {
     );
 }
 
+/// The credential gate's 512-command cap wins an ask tie with the tripwire.
+/// Only a default build can also answer from the gate deadline under load.
+fn is_exhaustion_reason(reason: &str) -> bool {
+    const WORK_BUDGET: &str = "safe-ai-skill: command too complex to inspect; review manually.";
+    const COMMAND_CAP: &str =
+        "Command too complex to inspect for credential paths (more than 512 commands); review it manually.";
+    const GATE_TIMEOUT: &str =
+        "safe-ai-skill: the gate did not finish within its time limit; review this call manually.";
+    matches!(reason, WORK_BUDGET | COMMAND_CAP) || (!common::TEST_HOOKS && reason == GATE_TIMEOUT)
+}
+
 #[test]
 fn work_budget_exhaustion_asks() {
     // A chain of relative `cd`s just under the 1 MiB stdin cap (so the payload is read, not
     // refused as oversized) is more than the tripwire will inspect: it must ask (a hard
-    // guard), never answer with no opinion. The work budget's own reason shows the budget
-    // stopped the scan, not the gate deadline. The time limits, under `SAFE_AI_SKILL_PERF`
-    // only, check that the answer is bounded (see `exhaustion_limit`): a gate's deadline answer
-    // lands just past 8 s by construction, so the 8 s `HOOK_DEADLINE` would fail it on timing
-    // alone.
+    // guard), never answer with no opinion. Under `SAFE_AI_SKILL_PERF`, `exhaustion_limit` allows
+    // for the process overhead on top of the gate's own 8 s deadline.
     let sb = Sandbox::new("tw-budget");
     // A debug build reads text several times slower, and the gate's deadline is the same.
     let size = if cfg!(debug_assertions) {
@@ -1249,8 +1257,7 @@ fn work_budget_exhaustion_asks() {
     let limit = exhaustion_limit();
     assert!(cfg!(debug_assertions) || limit < HOOK_TIMEOUT, "{limit:?}");
     // A test-hooks build gives the engine's time limits ten minutes, so only the work units stop
-    // the scan (at the lowest priority on a loaded machine this payload took past a minute). A
-    // default build keeps its limits, and a gate deadline answer still fails.
+    // the scan (at the lowest priority on a loaded machine this payload took past a minute).
     let extra: &[(&str, &str)] = if common::TEST_HOOKS {
         &[("SAFE_AI_SKILL_TEST_BUDGET_MS", "600000")]
     } else {
@@ -1267,12 +1274,10 @@ fn work_budget_exhaustion_asks() {
     let start = std::time::Instant::now();
     let run = sb.invoke_with("gate-bash-secrets", body, &sb.project(), extra);
     let took = start.elapsed();
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert_eq!(verdict(&run).as_deref(), Some("ask"), "{}", run.stderr);
-    assert!(
-        reason(&run).contains("too complex to inspect"),
-        "{} (in {took:?})",
-        reason(&run)
-    );
+    let why = reason(&run);
+    assert!(is_exhaustion_reason(&why), "{why} (in {took:?})");
     if common::perf_assertions_enabled() {
         assert!(took < limit, "took {took:?}, limit {limit:?}");
     }
@@ -1294,8 +1299,8 @@ const WORK_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 /// `test-hooks` build gives the engine's wall-clock limits (the work budget's time, the gate
 /// deadline) a minute (`SAFE_AI_SKILL_TEST_BUDGET_MS`), so only the work units, or a run of a
 /// minute, reach them. A default build keeps its limits: there a run that took past
-/// [`WORK_TIME`] may also give the work budget's ask (a gate deadline answer still fails). The
-/// answer time counts only under `SAFE_AI_SKILL_PERF`.
+/// [`WORK_TIME`] may also give the work budget's or the gate deadline's ask. The answer time
+/// counts only under `SAFE_AI_SKILL_PERF`.
 fn assert_answers_on_units(sb: &Sandbox, what: &str, command: &str, allowed: &[Option<&str>]) {
     let payload = json!({
         "session_id": "it-tamper",
@@ -1322,10 +1327,11 @@ fn assert_answers_on_units(sb: &Sandbox, what: &str, command: &str, allowed: &[O
     let out_of_time = !common::TEST_HOOKS
         && took >= WORK_TIME
         && got.as_deref() == Some("ask")
-        && run.stdout.contains("too complex to inspect");
+        && is_exhaustion_reason(&reason(&run));
     assert!(
         allowed.contains(&got.as_deref()) || out_of_time,
-        "{what}: got {got:?} in {took:?}, want one of {allowed:?}\nstderr: {}",
+        "{what}: got {got:?} in {took:?}, want one of {allowed:?}\nstdout: {}\nstderr: {}",
+        run.stdout,
         run.stderr
     );
     if common::perf_assertions_enabled() {

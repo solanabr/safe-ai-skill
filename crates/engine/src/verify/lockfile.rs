@@ -7,14 +7,19 @@
 //! their pins here, with the v1 [`hash_tree`].
 //!
 //! Pure, hermetic helpers ([`hash_tree`], [`detect_drift`], the (de)serialization round-trip)
-//! are unit-tested against tempdir fixtures; the only side effects are the atomic [`save`].
+//! are unit-tested against tempdir fixtures. An install uses [`load_strict`] and holds the
+//! writer lock until its pins have been saved atomically.
 
 use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
+
+use crate::statefile;
 
 /// [`SkillPin::origin`] of a pin `install --from` wrote for a pack it installed into the user
 /// skills dir.
@@ -159,15 +164,120 @@ pub fn load(plugin_data: &Path) -> Lockfile {
     }
 }
 
-/// Atomically persist `lockfile` under `plugin_data` (temp file + rename).
-pub fn save(plugin_data: &Path, lockfile: &Lockfile) -> std::io::Result<()> {
-    std::fs::create_dir_all(plugin_data)?;
+/// An install owns the writer lock from the initial read through the final rename. This
+/// serializes pack replacement as well as the read-modify-write of the name-keyed pins.
+pub struct InstallPins<'a> {
+    _lock: statefile::FileLock,
+    dir: &'a Path,
+    // Preserve unrecognized fields on untouched entries when updating an older or newer file.
+    document: Value,
+}
+
+impl InstallPins<'_> {
+    /// The sweep depends on the install marker (or a v1 source) to find user packs.
+    pub fn installed_source(&self, name: &str, user_skills: &Path) -> Option<String> {
+        let entry = self.document.get("skills")?.get(name)?;
+        let pin: SkillPin = serde_json::from_value(entry.clone()).ok()?;
+        super::install_managed(&pin, user_skills).then_some(pin.source)
+    }
+
+    /// Replace just the entry for the skill that was taken.
+    pub fn pin_skill(&mut self, name: &str, pin: SkillPin) {
+        self.document["skills"][name] = serde_json::json!(pin);
+    }
+
+    /// Persist the updated pins before releasing the writer lock.
+    pub fn save(self) -> io::Result<()> {
+        save_document(self.dir, &self.document)
+    }
+}
+
+/// Unlike the read-only sweep's [`load`], only a missing lockfile means no prior pins.
+/// A bad file stays intact for repair. Reject links and devices before reading any bytes.
+pub fn load_strict(plugin_data: &Path) -> io::Result<InstallPins<'_>> {
+    statefile::create_dir_private(plugin_data)?;
+    let guard =
+        statefile::FileLock::acquire(plugin_data, "install.lock").map_err(io::Error::other)?;
     let path = Lockfile::path(plugin_data);
-    let tmp = path.with_extension("json.tmp");
-    let body = serde_json::to_string_pretty(lockfile)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &path)
+    let document = match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => serde_json::json!(Lockfile::default()),
+        Err(e) => return Err(e),
+        Ok(meta) if meta.is_dir() => return Err(io::ErrorKind::IsADirectory.into()),
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::other("expected a regular file"));
+        }
+        Ok(_) => {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let mut file = options.open(path)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("expected a regular file"));
+            }
+            let mut raw = String::new();
+            file.read_to_string(&mut raw)?;
+            parse_install_pins(&raw)?
+        }
+    };
+    Ok(InstallPins {
+        _lock: guard,
+        dir: plugin_data,
+        document,
+    })
+}
+
+fn parse_install_pins(raw: &str) -> io::Result<Value> {
+    let invalid = |e| io::Error::new(io::ErrorKind::InvalidData, e);
+    // Validate all known fields. Serde also accepts positional arrays for structs, so
+    // require the on-disk JSON object shape for both the document and individual pins.
+    serde_json::from_str::<Lockfile>(raw).map_err(invalid)?;
+    let document: Value = serde_json::from_str(raw).map_err(invalid)?;
+    let valid = document.is_object()
+        && ["skills", "mcps", "ext"].iter().all(|section| {
+            document.get(section).is_none_or(|entries| {
+                entries
+                    .as_object()
+                    .is_some_and(|pins| pins.values().all(Value::is_object))
+            })
+        });
+    if !valid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a lockfile and pins encoded as JSON objects",
+        ));
+    }
+    Ok(document)
+}
+
+/// Atomically persist `lockfile` under `plugin_data` using a private, exclusively created file.
+pub fn save(plugin_data: &Path, lockfile: &Lockfile) -> io::Result<()> {
+    save_document(plugin_data, lockfile)
+}
+
+fn save_document(plugin_data: &Path, lockfile: &impl Serialize) -> io::Result<()> {
+    statefile::create_dir_private(plugin_data)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = plugin_data.join(format!(".lockfile.json.{}.{nanos}.tmp", std::process::id()));
+    let body = serde_json::to_vec_pretty(lockfile)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut file = statefile::open_new_private(&tmp)?;
+    let result = (|| {
+        file.write_all(&body)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, Lockfile::path(plugin_data))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 /// Compute a stable SHA-256 (hex) over the sorted file tree rooted at `path`.

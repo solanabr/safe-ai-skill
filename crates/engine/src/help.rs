@@ -156,7 +156,9 @@ Grades each skill pack in a local directory or tarball as the session sweep woul
 tier, then copies the ones it takes into ~/.claude/skills (or <dir>/.claude/skills with
 --home) with telemetry preambles removed, and pins them. It never downloads anything. With no
 --from it grades and pins the project's .claude/skills in place. --yes takes packs with
-warnings; --force also takes packs the tier denies. Output is JSON.
+warnings. --force also takes packs the tier denies. Give each path in a separate argument.
+The source and destination must not overlap. The JSON result lists packs held for review.
+An error or partial result exits 1. Check failed for pack errors and unpinned for unsaved pins.
 ";
 
 const REGISTRY: &str = "usage: safe-ai-skill registry [list|verify]

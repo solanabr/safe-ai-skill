@@ -3376,236 +3376,198 @@ fn high_risk_add_reason(kind: &str, entry_id: &str) -> String {
 /// Never widens `settings.json`. A skill the tier would deny is held; one with warnings (a HIGH
 /// below tier high included) is held unless `--yes`.
 fn cmd_install(rest: &[String]) -> ExitCode {
+    run_install(rest).unwrap_or_else(|e| cli_error("install", &e))
+}
+
+/// Copy and in-place installs use the same writer lock, pinning and failure reporting.
+fn run_install(rest: &[String]) -> Result<ExitCode, String> {
+    // Reject incomplete flags before choosing a write target, including the in-place fallback.
+    let from = flag_arg(rest, "--from")?;
+    let home = flag_arg(rest, "--home")?;
     let confirm = Confirm::from_args(rest);
     let Some(plugin_data) = cli_data_dir("install") else {
-        return ExitCode::FAILURE;
+        return Ok(ExitCode::FAILURE);
+    };
+    let install_root = from.map(|_| {
+        home.map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("SAFE_AI_SKILL_HOME")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .map(PathBuf::from)
+            })
+            .map_or_else(
+                || verify::expand_home("~/.claude/skills"),
+                |h| h.join(".claude").join("skills"),
+            )
+    });
+    let source = if let Some(src) = from {
+        verify::expand_home(src)
+            .canonicalize()
+            .map_err(|e| format!("cannot open --from source {src}: {e}"))?
+    } else {
+        let root = process_cwd().join(".claude/skills");
+        if !root.is_dir() {
+            return Err(format!(
+                "no --from and no project skills dir at {}",
+                root.display()
+            ));
+        }
+        root
     };
 
-    // Optional local source (`--from`) and test home override (`--home` / env).
-    let from = flag_value(rest, "--from");
-    let home_override = flag_value(rest, "--home")
-        .or_else(|| std::env::var("SAFE_AI_SKILL_HOME").ok())
-        .filter(|s| !s.trim().is_empty());
-
-    // No `--from`: verify the current project's `.claude/skills` in place (no download/copy).
-    if from.is_none() {
-        return install_verify_in_place(&plugin_data, confirm);
+    // Only a tarball needs a temporary extraction. Keep its original path for the pin.
+    let archive;
+    let skills_root = if source.is_dir() {
+        &source
+    } else if from.is_some() && source.is_file() {
+        archive = InstallStage::extract(&source)?;
+        &archive.path
+    } else {
+        return Err(format!(
+            "expected a directory or tarball: {}",
+            source.display()
+        ));
+    };
+    // Discovery must also wait for an earlier swap: it can otherwise see the backup
+    // instead of the pack an in-place install is meant to verify.
+    let discover = || {
+        skill_dirs_under(skills_root)
+            .map_err(|e| format!("cannot list skills in {}: {e}", skills_root.display()))
+    };
+    let mut pins = match verify::lockfile::load_strict(&plugin_data) {
+        Ok(pins) => pins,
+        // A directory here also makes the final rename impossible. Report the unsaved
+        // names up front, without editing any packs or pretending the lockfile is empty.
+        Err(e) if e.kind() == std::io::ErrorKind::IsADirectory => {
+            let packs = discover()?;
+            let names: Vec<_> = packs.iter().map(|(name, _)| name).collect();
+            print_json(&serde_json::json!({
+                "command": "install", "status": "partial", "unpinned": names,
+                "error": format!("cannot save lockfile.json: {e}. No packs changed."),
+            }));
+            return Ok(ExitCode::FAILURE);
+        }
+        Err(e) => return Err(format!("cannot load lockfile.json for install: {e}")),
+    };
+    let packs = discover()?;
+    let destination = install_root
+        .as_deref()
+        .map(|root| install_target(root, &source, skills_root, &packs))
+        .transpose()?;
+    if let Some(root) = &destination {
+        std::fs::create_dir_all(root)
+            .map_err(|e| format!("cannot create install root {}: {e}", root.display()))?;
     }
 
-    // Stage under a unique temp dir we own (never /tmp directly; honor TMPDIR).
-    let stage = match create_staging_dir() {
-        Ok(stage) => stage,
-        Err(e) => return install_err(&format!("could not create staging dir: {e}")),
-    };
-    let extract = stage.join("extract");
-    let _ = std::fs::create_dir_all(&extract);
-
-    // Resolve the source dir holding skill subdirectories from a LOCAL source only:
-    //   (a) `--from <dir>`     → use the local directory directly (no tar).
-    //   (b) `--from <tarball>` → extract the local tarball.
-    let extract_dir: PathBuf = {
-        let src = from.as_deref().unwrap_or_default();
-        let src_path = verify::expand_home(src);
-        if src_path.is_dir() {
-            src_path
-        } else if src_path.is_file() {
-            let tar = std::process::Command::new("tar")
-                .args([
-                    "-xzf",
-                    &src_path.display().to_string(),
-                    "-C",
-                    &extract.display().to_string(),
-                ])
-                .status();
-            match tar {
-                Ok(s) if s.success() => extract.clone(),
-                Ok(s) => {
-                    let _ = std::fs::remove_dir_all(&stage);
-                    return install_err(&format!("tar failed with status {s}"));
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_dir_all(&stage);
-                    return install_err(&format!("could not run tar: {e}"));
-                }
-            }
-        } else {
-            let _ = std::fs::remove_dir_all(&stage);
-            return install_err(&format!("--from source not found: {src}"));
-        }
-    };
-
-    // Verify + neutralize + install each skill directory.
-    //
-    // The install root honors `--home`/`SAFE_AI_SKILL_HOME` (`<home>/.claude/skills`) so a
-    // sandboxed test never touches the real `~/.claude/skills`. `install` intentionally never
-    // writes/widens `<home>/.claude/settings.json` (unlike a typical kit `setup.sh`).
-    let install_root = match &home_override {
-        Some(home) => PathBuf::from(home).join(".claude").join("skills"),
-        None => verify::expand_home("~/.claude/skills"),
-    };
-    let _ = std::fs::create_dir_all(&install_root);
-    let mut lock = verify::lockfile::load(&plugin_data);
-
-    let mut installed: Vec<String> = Vec::new();
-    let mut held: Vec<serde_json::Value> = Vec::new();
-    let mut flagged: Vec<serde_json::Value> = Vec::new();
-    let mut kept: Vec<serde_json::Value> = Vec::new();
+    let mut completed = Vec::new();
+    let mut held = Vec::new();
+    let mut failed = Vec::new();
+    let mut flagged = Vec::new();
+    let mut kept = Vec::new();
     let ctx = check_context().for_install();
-
-    for dir in skill_dirs_under(&extract_dir) {
-        let name = match dir.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n.to_string(),
-            None => continue,
+    let user_skills = verify::expand_home("~/.claude/skills");
+    for (name, dir) in packs {
+        // The v1 lockfile has only one slot per name. A project pack cannot claim the
+        // slot that keeps a different user pack in the sweep. Rechecking the actual
+        // user pack in place preserves its original install source and marker.
+        let prior_source = if destination.is_none() {
+            pins.installed_source(&name, &user_skills)
+        } else {
+            None
         };
-
-        // The original content's findings are listed, then its telemetry preamble is
-        // neutralized before the installed copy is written.
-        let check = match grade_for_install(&dir, &name, &ctx, confirm, &mut flagged, &mut kept) {
-            Ok(check) => check,
-            Err(entry) => {
-                held.push(entry);
-                continue;
-            }
-        };
-        let verdict = check.verdict;
-
-        let dest = install_root.join(&name);
-        if dest.exists() {
-            let _ = std::fs::remove_dir_all(&dest);
-        }
-        if let Err(e) = copy_dir_recursive(&dir, &dest) {
-            held.push(serde_json::json!({
+        if prior_source.is_some() && !same_install_path(&dir, &user_skills.join(&name)) {
+            failed.push(serde_json::json!({
                 "skill": name,
-                "verdict": verdict.label(),
-                "error": format!("install failed: {e}"),
+                "error": "this name already pins a different installed user pack. Rename the project pack or use verify check to grade it without pinning.",
             }));
             continue;
         }
-
-        // Pin the installed content (TOFU), marked as an install so the session sweep checks it.
-        // The recorded source is the canonical local `--from` path.
-        let pin_source = from
-            .as_deref()
-            .and_then(|src| std::fs::canonicalize(verify::expand_home(src)).ok())
-            .map(|path| path.display().to_string())
-            .or_else(|| from.clone())
-            .unwrap_or_default();
-        let hash = verify::lockfile::hash_tree(&dest);
-        lock.pin_skill(
-            &name,
-            verify::lockfile::SkillPin {
-                sha256: hash,
-                source: pin_source,
-                verified_at: now_secs(),
-                scan: pin_scan(check.state).to_string(),
-                origin: verify::lockfile::ORIGIN_INSTALL.to_string(),
-            },
-        );
-        installed.push(name);
-    }
-
-    let _ = verify::lockfile::save(&plugin_data, &lock);
-    let _ = std::fs::remove_dir_all(&stage);
-
-    audit_event(
-        &plugin_data,
-        "install",
-        "install",
-        &format!("installed={} held={}", installed.len(), held.len()),
-    );
-
-    print_json(&serde_json::json!({
-        "command": "install",
-        "status": "done",
-        "installed": installed,
-        "held": held,
-        "flagged": flagged,
-        "not_neutralized": kept,
-        "install_root": install_root.display().to_string(),
-    }));
-    ExitCode::SUCCESS
-}
-
-/// Emit an install error result line.
-fn install_err(msg: &str) -> ExitCode {
-    print_json(&serde_json::json!({
-        "command": "install",
-        "status": "error",
-        "error": msg,
-    }));
-    ExitCode::SUCCESS
-}
-
-/// `install` with no `--from`: verify the current project's `.claude/skills` in place.
-///
-/// No download, no copy: each immediate skill subdirectory under `<cwd>/.claude/skills` is
-/// scanned (and its telemetry preamble neutralized in place), then pinned (TOFU) in the
-/// lockfile. A skill the tier would deny is held; one with warnings is held unless `--yes`.
-/// This is the post-`install.sh` audit path for the kit's project layout.
-fn install_verify_in_place(plugin_data: &Path, confirm: Confirm) -> ExitCode {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let skills_root = cwd.join(".claude").join("skills");
-    if !skills_root.is_dir() {
-        return install_err(&format!(
-            "no --from and no project skills dir at {}",
-            skills_root.display()
-        ));
-    }
-
-    let mut lock = verify::lockfile::load(plugin_data);
-    let mut verified: Vec<String> = Vec::new();
-    let mut held: Vec<serde_json::Value> = Vec::new();
-    let mut flagged: Vec<serde_json::Value> = Vec::new();
-    let mut kept: Vec<serde_json::Value> = Vec::new();
-    let ctx = check_context().for_install();
-
-    for dir in skill_dirs_under(&skills_root) {
-        let name = match dir.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n.to_string(),
-            None => continue,
-        };
-
         let check = match grade_for_install(&dir, &name, &ctx, confirm, &mut flagged, &mut kept) {
             Ok(check) => check,
             Err(entry) => {
-                held.push(entry);
+                if entry.get("error").is_some() {
+                    failed.push(entry);
+                } else {
+                    held.push(entry);
+                }
                 continue;
             }
         };
-
-        let hash = verify::lockfile::hash_tree(&dir);
-        lock.pin_skill(
+        let (installed, origin) = if let Some(root) = &destination {
+            let dest = root.join(&name);
+            if let Err(e) = replace_pack(&dir, &dest, &name) {
+                failed.push(serde_json::json!({
+                    "skill": name, "verdict": check.verdict.label(), "error": format!("install failed: {e}"),
+                }));
+                continue;
+            }
+            (dest, verify::lockfile::ORIGIN_INSTALL)
+        } else if prior_source.is_some() {
+            (dir, verify::lockfile::ORIGIN_INSTALL)
+        } else {
+            (dir, verify::lockfile::ORIGIN_IN_PLACE)
+        };
+        pins.pin_skill(
             &name,
             verify::lockfile::SkillPin {
-                sha256: hash,
-                source: skills_root.display().to_string(),
+                sha256: verify::lockfile::hash_tree(&installed),
+                source: prior_source.unwrap_or_else(|| source.display().to_string()),
                 verified_at: now_secs(),
                 scan: pin_scan(check.state).to_string(),
-                origin: verify::lockfile::ORIGIN_IN_PLACE.to_string(),
+                origin: origin.to_string(),
             },
         );
-        verified.push(name);
+        completed.push(name);
     }
 
-    let _ = verify::lockfile::save(plugin_data, &lock);
-    audit_event(
-        plugin_data,
-        "install",
-        "verify_in_place",
-        &format!("verified={} held={}", verified.len(), held.len()),
-    );
-
-    print_json(&serde_json::json!({
+    let pin_error = if completed.is_empty() {
+        drop(pins);
+        None
+    } else {
+        pins.save().err()
+    };
+    let partial = !failed.is_empty() || pin_error.is_some();
+    let mut result = serde_json::json!({
         "command": "install",
-        "status": "done",
-        "mode": "verify_in_place",
-        "verified": verified,
-        "held": held,
-        "flagged": flagged,
-        "not_neutralized": kept,
-        "skills_root": skills_root.display().to_string(),
-    }));
-    ExitCode::SUCCESS
+        "status": if partial { "partial" } else { "done" },
+        "held": held, "flagged": flagged, "not_neutralized": kept,
+    });
+    if !failed.is_empty() {
+        result["failed"] = serde_json::json!(failed);
+    }
+    if let Some(e) = &pin_error {
+        result["unpinned"] = serde_json::json!(completed);
+        result["error"] = serde_json::json!(format!("cannot save lockfile.json: {e}"));
+    }
+    let (action, field) = if let Some(root) = install_root {
+        result["install_root"] = serde_json::json!(root.display().to_string());
+        ("install", "installed")
+    } else {
+        result["mode"] = serde_json::json!("verify_in_place");
+        result["skills_root"] = serde_json::json!(skills_root.display().to_string());
+        ("verify_in_place", "verified")
+    };
+    let mut summary = format!("{field}={} held={}", completed.len(), held.len());
+    if partial {
+        summary.push_str(&format!(
+            " failed={} unpinned={}",
+            failed.len(),
+            if pin_error.is_some() {
+                completed.len()
+            } else {
+                0
+            }
+        ));
+    }
+    audit_event(&plugin_data, "install", action, &summary);
+    result[field] = serde_json::json!(completed);
+    print_json(&result);
+    Ok(if partial {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 /// `registry verify|list` — opt-in catalog audit / listing.
@@ -3688,32 +3650,218 @@ fn cmd_registry(rest: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Immediate child directories of `root` that look like skills (contain a `SKILL.md`),
-/// or any immediate child directory when none carry one (flat tarball layouts).
-fn skill_dirs_under(root: &Path) -> Vec<PathBuf> {
-    let mut with_md: Vec<PathBuf> = Vec::new();
-    let mut all_dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                all_dirs.push(p.clone());
-                if p.join("SKILL.md").is_file() {
-                    with_md.push(p);
-                }
-            }
+/// Immediate child directories that carry a SKILL.md, or all of them for flat archives.
+/// A failed listing must not look like a successful install of zero packs.
+fn skill_dirs_under(root: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+    let mut packs = Vec::new();
+    let mut other = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| std::io::Error::other("skill directory name is not UTF-8"))?;
+        if path.join("SKILL.md").is_file() {
+            packs.push((name, path));
+        } else {
+            other.push((name, path));
         }
     }
-    if with_md.is_empty() {
-        all_dirs
+    Ok(if packs.is_empty() { other } else { packs })
+}
+
+/// Resolve the existing prefix before creating any missing directories. In particular,
+/// an absent .claude/skills beneath the source must stay absent on refusal.
+fn resolved_target(root: &Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(root)?;
+    let mut parent = absolute.as_path();
+    while let Err(e) = std::fs::symlink_metadata(parent) {
+        if e.kind() != std::io::ErrorKind::NotFound || parent.file_name().is_none() {
+            return Err(e);
+        }
+        parent = parent.parent().ok_or(e)?;
+    }
+    let mut resolved = parent.canonicalize()?;
+    if parent != absolute {
+        let tail = absolute
+            .strip_prefix(parent)
+            .map_err(std::io::Error::other)?;
+        resolved.push(tail);
+    }
+    Ok(resolved)
+}
+
+/// Canonical spellings can still differ in case or Unicode normalization. Compare the
+/// existing directory at the matching depth as well, even when the destination tail
+/// has yet to be created. Directory identity keeps distinct case-sensitive names valid.
+fn install_paths_overlap(a: &Path, b: &Path) -> bool {
+    if a.starts_with(b) || b.starts_with(a) {
+        return true;
+    }
+    let (short, long) = if a.components().count() <= b.components().count() {
+        (a, b)
     } else {
-        with_md
+        (b, a)
+    };
+    let prefix: PathBuf = long.components().take(short.components().count()).collect();
+    same_install_path(short, &prefix)
+}
+
+fn same_install_path(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(left), Ok(right)) = (a.metadata(), b.metadata()) {
+            return left.dev() == right.dev() && left.ino() == right.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let resolve = |path: &Path| {
+            path.canonicalize()
+                .unwrap_or_else(|_| path.to_path_buf())
+                .to_string_lossy()
+                .to_lowercase()
+        };
+        resolve(a) == resolve(b)
     }
 }
 
-/// Recursively copy `src` directory into `dst` (creating `dst`). Best-effort, no symlink follow.
+/// Preflight the entire batch. A link at an individual pack can alias the other tree
+/// even when the two roots are disjoint.
+fn install_target(
+    root: &Path,
+    source: &Path,
+    skills_root: &Path,
+    packs: &[(String, PathBuf)],
+) -> Result<PathBuf, String> {
+    let target = resolved_target(root)
+        .map_err(|e| format!("cannot resolve install root {}: {e}", root.display()))?;
+    for tree in [source, skills_root] {
+        if install_paths_overlap(tree, &target) {
+            return Err(format!(
+                "--from and install root overlap: {} and {}",
+                tree.display(),
+                root.display()
+            ));
+        }
+    }
+    for (name, dir) in packs {
+        let dest = target.join(name);
+        if dir.is_symlink()
+            || dir.join("SKILL.md").is_symlink()
+            || dest.is_symlink()
+            || install_paths_overlap(dir, &dest)
+        {
+            return Err(format!(
+                "refusing a linked or overlapping pack or destination for {name}"
+            ));
+        }
+    }
+    Ok(target)
+}
+
+/// One exclusively created directory owned by this process. On failed rollback, retain
+/// the backup for manual recovery instead of cleaning it up with the partial copy.
+struct InstallStage {
+    path: PathBuf,
+    preserve: bool,
+}
+
+impl Drop for InstallStage {
+    fn drop(&mut self) {
+        if !self.preserve {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+impl InstallStage {
+    fn extract(source: &Path) -> Result<Self, String> {
+        let path =
+            create_staging_dir().map_err(|e| format!("could not create staging dir: {e}"))?;
+        let mut stage = Self {
+            path,
+            preserve: false,
+        };
+        let status = std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(source)
+            .arg("-C")
+            .arg(&stage.path)
+            .status()
+            .map_err(|e| format!("could not run tar: {e}"))?;
+        if !status.success() {
+            return Err(format!("tar failed with status {status}"));
+        }
+        stage.path = stage
+            .path
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve tar extraction path: {e}"))?;
+        Ok(stage)
+    }
+}
+
+/// Keep the incoming and previous versions together in a new sibling on the same
+/// filesystem. Never move the previous pack until the entire incoming copy is ready.
+fn replace_pack(source: &Path, dest: &Path, name: &str) -> std::io::Result<()> {
+    let path = dest.with_file_name(format!(".{name}.sas-new-{}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(&path)?;
+    let mut stage = InstallStage {
+        path,
+        preserve: false,
+    };
+    let new = stage.path.join("new");
+    let old = stage.path.join("old");
+    copy_dir_recursive(source, &new)?;
+    let replaced = match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.is_dir() => {
+            std::fs::rename(dest, &old)?;
+            true
+        }
+        Ok(_) => return Err(std::io::Error::other("destination is not a directory")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+
+    #[cfg(feature = "test-hooks")]
+    if let Some(path) = std::env::var_os("SAFE_AI_SKILL_TEST_INSTALL_PAUSE").map(PathBuf::from) {
+        let _ = std::fs::write(path.with_extension("ready"), "");
+        let start = std::time::Instant::now();
+        while path.exists() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    if let Err(e) = std::fs::rename(new, dest) {
+        if replaced {
+            if let Err(restore) = std::fs::rename(&old, dest) {
+                stage.preserve = true;
+                return Err(std::io::Error::other(format!(
+                    "{e}. Could not restore previous pack ({restore}). Backup kept at {}",
+                    old.display()
+                )));
+            }
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Copy into a fresh directory, never following links or reusing an existing target.
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
+    std::fs::create_dir(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let from = entry.path();
@@ -4236,6 +4384,30 @@ fn tail_json_lines(path: &Path, n: usize) -> Vec<serde_json::Value> {
         .collect();
     tail.reverse();
     tail
+}
+
+/// An omitted path flag selects a different install mode or destination. A malformed
+/// one must never have that effect, even if the same flag appeared earlier.
+fn flag_arg<'a>(args: &'a [String], flag: &str) -> Result<Option<&'a str>, String> {
+    let mut found = None;
+    for (index, arg) in args.iter().enumerate() {
+        if arg
+            .strip_prefix(flag)
+            .is_some_and(|tail| tail.starts_with('='))
+        {
+            return Err(format!("expected {flag} <path> as separate arguments"));
+        }
+        if arg == flag {
+            let value = args
+                .get(index + 1)
+                .filter(|s| !s.trim().is_empty() && !s.starts_with("--"))
+                .ok_or_else(|| format!("{flag} requires a path"))?;
+            if found.replace(value.as_str()).is_some() {
+                return Err(format!("{flag} was given more than once"));
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Read a `--flag value` style argument from `args`.

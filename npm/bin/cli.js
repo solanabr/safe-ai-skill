@@ -13,6 +13,7 @@
 
 const fs = require("fs");
 const { spawnSync } = require("child_process");
+const { constants } = require("os");
 const install = require("../scripts/postinstall.js");
 
 /** The commands that let npm run the install script, printed when the first-run fetch fails. */
@@ -59,7 +60,13 @@ async function main() {
     process.exit(2);
   }
 
-  process.exit(result.status ?? 0);
+  if (result.signal) {
+    process.stderr.write(`safe-ai-skill: the engine was stopped by ${result.signal}\n`);
+    const number = constants.signals[result.signal];
+    process.exit(number ? 128 + number : 1);
+  }
+
+  process.exit(result.status ?? 1);
 }
 
 main();
