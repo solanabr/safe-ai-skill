@@ -302,10 +302,17 @@ fn run_by(text: &str, cwd: &Path) -> Vec<(PathBuf, String, String, String)> {
             continue;
         };
         let runner = format!("anchor {verb}");
+        // A folder as spelled and without its links may find the same file.
+        let mut read: Vec<PathBuf> = Vec::new();
         for dir in dirs.current {
             let Some((toml_dir, commands)) = context::anchor_commands(&dir) else {
                 continue;
             };
+            let real = crate::localfs::canonicalize(&toml_dir).unwrap_or_else(|_| toml_dir.clone());
+            if read.contains(&real) {
+                continue;
+            }
+            read.push(real);
             for (key, command) in commands.into_iter().filter(|(key, _)| runs(key)) {
                 out.push((
                     toml_dir.clone(),

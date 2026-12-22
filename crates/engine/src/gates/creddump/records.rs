@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use super::{
     alternatives, code_paths, code_text, cut_substitutions, expand_vars, fold_lexical, functions,
     is_sink, operands, pieces, publishes, reads_names, relocation_destinations, requote,
-    resolve_all, sets, split_statements, substitutions, track_cd, Check, Pipe, Seen, Stop,
-    TooComplex, Use, Walk, ENV_RELOCATORS, INLINE_FLAGS, METADATA, PATH_PRINTERS,
+    resolve_all, sets, split_statements, substitutions, Check, Cwds, Pipe, Seen, Stop, TooComplex,
+    Use, Walk, ENV_RELOCATORS, INLINE_FLAGS, METADATA, PATH_PRINTERS,
 };
 use crate::context::shell::{self, SimpleCommand};
 use crate::gates::envread::{self, calls};
@@ -275,7 +275,7 @@ struct Sender {
 struct Records<'a> {
     hook_cwd: &'a Path,
     /// Where the line has been so far.
-    cwds: Vec<PathBuf>,
+    cwds: Cwds,
     senders: Vec<Sender>,
     /// The line has opened a socket (`exec 3<>/dev/tcp/…`).
     socket: bool,
@@ -298,9 +298,7 @@ impl Check for Records<'_> {
         // The commands in its substitutions are read on their own.
         let own = shell::parse(&cut_substitutions(stage.text, true).0);
         for cmd in &own.commands {
-            if matches!(cmd.program().as_str(), "cd" | "pushd") {
-                track_cd(cmd, &mut self.cwds, &[]);
-            }
+            self.cwds.track(cmd, &[]);
         }
         self.socket |= own
             .output_files
@@ -363,7 +361,7 @@ impl Records<'_> {
         }
         Records {
             hook_cwd: cwd,
-            cwds: vec![cwd.to_path_buf()],
+            cwds: Cwds::new(cwd),
             senders,
             socket: false,
             held: Vec::new(),

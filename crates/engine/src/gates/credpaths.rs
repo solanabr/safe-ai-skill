@@ -165,6 +165,8 @@ const HOOK_STORES: &[&str] = &[
     "~/Library/Application Support/Bitwarden/",
     // git's XDG credential-store file, which `credential.helper store` uses when it exists.
     "~/.config/git/credentials",
+    // PostgreSQL's password file, which `psql` and libpq read.
+    "~/.pgpass",
 ];
 
 /// Environment variables that move a credential store, as the CLIs read them: each item is a
@@ -180,6 +182,7 @@ const ENV_STORES: &[(&str, &[&str])] = &[
     ("NPM_CONFIG_USERCONFIG", &[""]),
     ("npm_config_userconfig", &[""]),
     ("NETRC", &[""]),
+    ("PGPASSFILE", &[""]),
     ("GNUPGHOME", &["/"]),
     ("PASSWORD_STORE_DIR", &["/"]),
     ("CLOUDSDK_CONFIG", &["/"]),
@@ -1571,10 +1574,13 @@ mod tests {
         ));
         assert!(cred("/users/u/library/application support/bitwarden"));
         assert!(cred("/home/u/.config/git/credentials"));
+        assert!(cred("/home/u/.pgpass"));
+        assert!(cred("/users/u/.pgpass"));
         assert!(!cred(
             "/users/u/library/application support/code/user/settings.json"
         ));
         assert!(!cred("/home/u/.config/git/config"));
+        assert!(!cred("/home/u/proj/.pgpass.example"));
     }
 
     #[test]
