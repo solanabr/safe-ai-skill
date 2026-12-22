@@ -6,7 +6,7 @@
 //! content. `last_scanned_hash` is the content the stored findings belong to, so an unchanged
 //! pack is not re-scanned. [`decide`] is the pure state transition every caller goes through.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -328,16 +328,194 @@ pub fn load(dir: &DataDir) -> LoadedState {
 
 /// Store `state` (authenticated, atomic), and the marker recording that it exists.
 pub fn store(dir: &DataDir, state: &State) -> Result<(), EngineError> {
+    store_as(dir, state, statefile::store, statefile::store)
+}
+
+/// [`store`] for the Skill gate, whose hook must answer in time (see [`write_now`]).
+pub(crate) fn store_now(dir: &DataDir, state: &State) -> Result<(), EngineError> {
+    store_as(dir, state, write_now, write_now)
+}
+
+/// A store function of [`crate::statefile`]'s shape, for the value `T`.
+type Write<T> = fn(&DataDir, &str, &T) -> Result<(), EngineError>;
+
+/// [`store`] with `write` for the state and `mark` for its existence marker.
+fn store_as(
+    dir: &DataDir,
+    state: &State,
+    write: Write<State>,
+    mark: Write<StateMarker>,
+) -> Result<(), EngineError> {
     let mut state = state.clone();
     state.version = STATE_VERSION;
-    statefile::store(dir, STATE_FILE, &state)?;
+    write(dir, STATE_FILE, &state)?;
     if !matches!(
         statefile::load::<StateMarker>(dir, STATE_MARKER),
         Loaded::Valid(_)
     ) {
-        statefile::store(dir, STATE_MARKER, &StateMarker { exists: true })?;
+        mark(dir, STATE_MARKER, &StateMarker { exists: true })?;
     }
     Ok(())
+}
+
+/// Write one state file for a caller that must answer in time: the Skill gate waits for none of
+/// the locks a store takes inside [`crate::statefile`], so a busy one skips the write (the verdict
+/// is already worked out).
+fn write_now<T: Serialize>(dir: &DataDir, name: &str, value: &T) -> Result<(), EngineError> {
+    statefile::store_within(dir, name, value, std::time::Duration::ZERO)
+}
+
+/// The lock every change to the scanner's state is made under, from the read it starts from to
+/// its write: `state.json`, `deps.json` ([`super::deppin`]) and, with a trust, `trust.json`
+/// ([`super::trust`]). Taken before any lock a store takes inside [`crate::statefile`] (and
+/// before `trust.lock`), never while one of those is held, and never twice.
+pub const SCANNER_LOCK: &str = "scanner.lock";
+
+/// How long a sweep's last write, a trust or an approval waits for [`SCANNER_LOCK`].
+pub const SCANNER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// [`SCANNER_LOCK`] in `dir`, waited for as long as `wait`.
+pub(crate) fn lock_scanner(
+    dir: &DataDir,
+    wait: std::time::Duration,
+) -> Result<statefile::FileLock, EngineError> {
+    if dir.is_unresolved() {
+        return Err(crate::error::Error::Other(
+            "the plugin data dir is unresolved; nothing is stored".to_string(),
+        ));
+    }
+    statefile::create_dir_private(&dir.path)?;
+    statefile::FileLock::acquire_within(&dir.path, SCANNER_LOCK, wait)
+}
+
+/// Load the state under [`SCANNER_LOCK`] (waited for as long as `wait`), let `f` change it, and
+/// store it, when it changed, before the lock is let go. `f` gets the state as stored now, never
+/// an earlier copy, so no change made meanwhile is lost.
+pub fn update<R>(
+    dir: &DataDir,
+    wait: std::time::Duration,
+    f: impl FnOnce(&mut State) -> R,
+) -> Result<R, EngineError> {
+    let _lock = lock_scanner(dir, wait)?;
+    let stored = load(dir).state;
+    let mut st = stored.clone();
+    let out = f(&mut st);
+    if st != stored {
+        store(dir, &st)?;
+    }
+    Ok(out)
+}
+
+/// One pack entry a caller worked out from the entry it read.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Change {
+    /// The pack's state key.
+    pub key: String,
+    /// The entry it was worked out from (`None`: there was none).
+    pub base: Option<PackEntry>,
+    /// The entry to store.
+    pub entry: PackEntry,
+    /// The v1 claim ([`State::v1_claims`]) the entry rests on, if any.
+    pub claim: Option<String>,
+}
+
+/// What [`apply`] did with a [`Change`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Applied {
+    /// Stored as worked out.
+    Done,
+    /// The stored entry changed since it was read (an approval, a block, another sweep): that
+    /// one is kept, as it is.
+    Kept(Option<Box<PackEntry>>),
+    /// Its v1 claim went to another pack meanwhile: the entry needs working out again.
+    Claimed,
+}
+
+/// Put `change` into `st`, the state as stored now, only while its entry is still the one the
+/// change was worked out from (or was forgotten meanwhile, which only [`prune`] does: the pack
+/// was just read, so its entry goes back in) and its v1 claim is free or already its own.
+pub(crate) fn apply(st: &mut State, change: &Change) -> Applied {
+    let live = st.packs.get(&change.key);
+    if live.is_some() && live != change.base.as_ref() {
+        return Applied::Kept(live.cloned().map(Box::new));
+    }
+    if let Some(claim) = &change.claim {
+        if st.v1_claims.get(claim).is_some_and(|k| *k != change.key) {
+            return Applied::Claimed;
+        }
+        st.v1_claims.insert(claim.clone(), change.key.clone());
+    }
+    st.packs.insert(change.key.clone(), change.entry.clone());
+    Applied::Done
+}
+
+/// [`apply`] each of `changes` under [`SCANNER_LOCK`], waiting for it not at all, and store the
+/// result with [`store_now`]: the Skill gate's write. A busy lock or a failed write leaves the
+/// stored state as it was.
+pub(crate) fn publish_now(dir: &DataDir, changes: &[Change]) -> Result<(), EngineError> {
+    let _lock = lock_scanner(dir, std::time::Duration::ZERO)?;
+    let stored = load(dir).state;
+    let mut st = stored.clone();
+    for change in changes {
+        apply(&mut st, change);
+    }
+    if st != stored {
+        store_now(dir, &st)?;
+    }
+    Ok(())
+}
+
+/// Pack entries the state keeps: past it, a sweep forgets the oldest it may ([`prune`]).
+pub const MAX_PACK_ENTRIES: usize = 1024;
+
+/// `path` is gone for sure (not merely unreadable).
+pub(crate) fn is_gone(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The gates deny something because of `e`: a block, a pack not fully scanned, or a HIGH
+/// finding nobody reviewed (which tier High denies).
+fn denies(e: &PackEntry) -> bool {
+    matches!(e.state, PackStatus::Blocked | PackStatus::Unreviewed)
+        || (e.state == PackStatus::Warned && !e.flagged_rules.is_empty())
+}
+
+/// Forget the entries of packs that are gone, then, past [`MAX_PACK_ENTRIES`], the oldest by the
+/// sweep that last hashed them (then by when first seen, then by key).
+///
+/// Only entries in `known` (what the sweep read when it started, not added meanwhile) and not in
+/// `seen` (what it swept) are candidates, and never one recording where a pack was moved
+/// (`on_block: move` empties its origin). A pack whose path cannot be inspected is not gone. The
+/// cap never forgets an entry the gates deny for ([`denies`]), so it can be exceeded by those.
+/// A v1 claim goes with an entry forgotten as gone, and stays with one forgotten for the cap:
+/// its pack still exists, so the pin is still its own.
+pub(crate) fn prune(st: &mut State, known: &BTreeSet<String>, seen: &BTreeSet<String>) {
+    let candidate = |k: &String, e: &PackEntry| {
+        known.contains(k) && !seen.contains(k) && e.quarantined_to.is_none()
+    };
+    let gone: BTreeSet<String> = st
+        .packs
+        .iter()
+        .filter(|(k, e)| candidate(k, e) && is_gone(&path_of(k)))
+        .map(|(k, _)| k.clone())
+        .collect();
+    st.packs.retain(|k, _| !gone.contains(k));
+    st.v1_claims.retain(|_, owner| !gone.contains(owner));
+    let excess = st.packs.len().saturating_sub(MAX_PACK_ENTRIES);
+    if excess == 0 {
+        return;
+    }
+    let mut oldest: Vec<(u64, u64, String)> = st
+        .packs
+        .iter()
+        .filter(|(k, e)| candidate(k, e) && !denies(e))
+        .map(|(k, e)| (e.hashed_sweep, e.first_seen, k.clone()))
+        .collect();
+    oldest.sort();
+    for (_, _, k) in oldest.into_iter().take(excess) {
+        st.packs.remove(&k);
+    }
 }
 
 /// The MAC'd marker written beside the first `state.json`: a later missing state file with

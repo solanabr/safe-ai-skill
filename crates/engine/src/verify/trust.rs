@@ -20,6 +20,9 @@ use crate::statefile::{self, Loaded};
 
 /// The trust file name.
 pub const TRUST_FILE: &str = "trust.json";
+/// The lock `trust.json` is changed under, from its read to its write: taken after
+/// [`super::state::SCANNER_LOCK`] when both are held, never while a store's own locks are.
+pub const TRUST_LOCK: &str = "trust.lock";
 /// [`TrustEntry::confirmed_via`] of every entry this engine writes.
 pub const CONFIRMED_VIA: &str = "prompt-nonce";
 
@@ -60,8 +63,9 @@ pub fn covers(store: &TrustStore, hash: &str, flagged: &[String]) -> bool {
         .is_some_and(|e| flagged.iter().all(|r| e.acked_rules.contains(r)))
 }
 
-/// Record trust in content `hash`. Refused when the data dir is untrusted (it would never be
-/// honoured). A tampered `trust.json` is replaced.
+/// Record trust in content `hash`, under [`TRUST_LOCK`] from the read to the write, so trust
+/// added at the same time elsewhere is kept. Refused when the data dir is untrusted (it would
+/// never be honoured). A tampered `trust.json` is replaced.
 pub fn add(
     dir: &DataDir,
     hash: &str,
@@ -69,13 +73,15 @@ pub fn add(
     path_hint: &str,
     now: u64,
 ) -> Result<(), EngineError> {
-    if !dir.trusted {
+    if !dir.trusted || dir.is_unresolved() {
         return Err(crate::error::Error::Other(
             "the plugin data dir is not trusted (it is inside the project or outside the \
              Claude Code plugin data root), so trust would be ignored"
                 .to_string(),
         ));
     }
+    statefile::create_dir_private(&dir.path)?;
+    let _lock = statefile::FileLock::acquire(&dir.path, TRUST_LOCK)?;
     let mut store = match statefile::load::<TrustStore>(dir, TRUST_FILE) {
         Loaded::Valid(s) => s,
         Loaded::Missing | Loaded::Tampered => TrustStore::new(),

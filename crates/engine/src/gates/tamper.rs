@@ -318,6 +318,23 @@ const STATE_NAMES: &[&str] = &[
     "state.lock",
     "pending.lock",
     "grants.lock",
+    "state-exists.json",
+    "deps.json",
+    "firewall.json",
+    "told.json",
+    "refusals.json",
+    "configchange.json",
+    "audit.lock",
+    "sessions.lock",
+    "spend.lock",
+    "spend.fallback.lock",
+    "trust.lock",
+    "told.lock",
+    "refusals.lock",
+    "configchange.lock",
+    "migration.lock",
+    "install.lock",
+    "scanner.lock",
 ];
 
 /// Data dir names to test a glob against when `$CLAUDE_PLUGIN_DATA` is not one of them.
@@ -9060,6 +9077,15 @@ mod tests {
             "cd .safe-ai-skill && echo {} > netcache.json",
             "pushd ./.safe-ai-skill; echo {} > ./mode.json",
             "python3 -c \"import os; open(os.environ['HOME'] + '/.safe-ai-skill/grants.json','w')\"",
+            "mkdir .safe-ai-skill/scanner.lock",
+            "rm .safe-ai-skill/migration.lock",
+            "rm -rf .safe-ai-skill/install.lock",
+            "echo {} > .safe-ai-skill/deps.json",
+            "rm .safe-ai-skill/state-exists.json",
+            "rm .safe-ai-skill/told.json .safe-ai-skill/refusals.json",
+            "echo {} > .safe-ai-skill/configchange.json",
+            "rm .safe-ai-skill/firewall.json",
+            "mkdir .safe-ai-skill/spend.fallback.lock",
         ] {
             assert_deny(cmd);
         }

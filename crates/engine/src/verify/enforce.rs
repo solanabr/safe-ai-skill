@@ -277,7 +277,8 @@ pub(super) fn skill_verdict_in(
     let deadline = Instant::now() + limits.budget;
     let mut st = state::load(dir).state;
     let mut found = Found::default();
-    let mut evaluated = false;
+    // The entries this call worked out, stored at the end (see [`state::publish_now`]).
+    let mut changes: Vec<state::Change> = Vec::new();
     // The stored record of the pack at `key` standing for it, as a provider of the name or not
     // (`provides`): `Some` is the denial a link leaving it earns.
     let from_record = |found: &mut Found,
@@ -418,6 +419,7 @@ pub(super) fn skill_verdict_in(
             hash_on_trust: false,
             soft_deadline: None,
         };
+        let base = st.packs.get(&key).cloned();
         let Some(ev) = super::evaluate(&mut st, &pack, env, input) else {
             if lazy {
                 if let Some(v) = from_record(&mut found, &st, &key, &pack.display, env, provides) {
@@ -429,7 +431,7 @@ pub(super) fn skill_verdict_in(
             }
             continue;
         };
-        evaluated = true;
+        record(&mut changes, &st, &pack, &ev.key, base);
         found.seen.push(key.clone());
         if let Some(e) = st.packs.get(&ev.key) {
             found.provider(&pack.display, e, standing(e, &env.trust, false, lazy));
@@ -449,11 +451,15 @@ pub(super) fn skill_verdict_in(
                 hash_on_trust: false,
                 soft_deadline: None,
             };
+            let base = st.packs.get(&key).cloned();
             let evaluated_now = input
                 .hash
                 .is_some()
                 .then(|| super::evaluate(&mut st, &pack, env, input))
                 .flatten();
+            if let Some(ev) = &evaluated_now {
+                record(&mut changes, &st, &pack, &ev.key, base);
+            }
             let Some(e) = evaluated_now.and_then(|ev| st.packs.get(&ev.key)) else {
                 // At Off and Relaxed the stored record stands for a check the budget cut.
                 if lazy {
@@ -465,7 +471,6 @@ pub(super) fn skill_verdict_in(
                 }
                 continue;
             };
-            evaluated = true;
             found.unknown.stored(
                 skill,
                 &pack.display,
@@ -474,8 +479,11 @@ pub(super) fn skill_verdict_in(
             );
         }
     }
-    if evaluated {
-        let _ = state::store(dir, &st);
+    // The hook must answer in time: a busy scanner lock (or a failed write) skips the write,
+    // never the verdict worked out above, and an entry another session changed meanwhile is
+    // left as it is.
+    if !changes.is_empty() {
+        let _ = state::publish_now(dir, &changes);
     }
     // A pack `on_block: move` took out of scope is no longer on disk to be found above, but
     // its skill names stay denied.
@@ -529,6 +537,28 @@ pub(super) fn skill_verdict_in(
         return found.unknown.verdict();
     }
     Verdict::NoOpinion
+}
+
+/// Keep the entry `st` holds for `key` (the state key of `pack`), worked out from `base`, to store
+/// at the end of the Skill gate, when it changed.
+fn record(
+    changes: &mut Vec<state::Change>,
+    st: &State,
+    pack: &super::Pack,
+    key: &str,
+    base: Option<PackEntry>,
+) {
+    let Some(entry) = st.packs.get(key) else {
+        return;
+    };
+    if base.as_ref() != Some(entry) {
+        changes.push(state::Change {
+            key: key.to_string(),
+            base,
+            entry: entry.clone(),
+            claim: super::v1_claim(st, pack, key),
+        });
+    }
 }
 
 /// What the Skill gate found for a name so far.

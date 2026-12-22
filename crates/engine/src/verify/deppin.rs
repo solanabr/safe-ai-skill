@@ -109,7 +109,8 @@ pub struct DepPins {
 pub struct Pins {
     data: DepPins,
     observed: BTreeSet<String>,
-    dirty: bool,
+    /// The pins this sweep changed, as it read them (`None`: there was none).
+    before: BTreeMap<String, Option<PackDeps>>,
 }
 
 impl Pins {
@@ -122,7 +123,7 @@ impl Pins {
         Pins {
             data,
             observed: BTreeSet::new(),
-            dirty: false,
+            before: BTreeMap::new(),
         }
     }
 
@@ -210,30 +211,56 @@ impl Pins {
             }
         }
         if self.data.packs.get(&key) != Some(&next) {
-            self.data.packs.insert(key, next);
-            self.dirty = true;
+            let read = self.data.packs.insert(key.clone(), next);
+            self.before.entry(key).or_insert(read);
         }
         repinned
     }
 
+    /// Leave the pins of the pack at state key `key` as stored: another session's newer entry for
+    /// it stands, so what this sweep noted for it does not go in (a later sweep notes it again).
+    pub(crate) fn forget(&mut self, key: &str) {
+        self.before.remove(key);
+    }
+
     /// Compare the project's `.mcp.json` launches with last session's, append a report line for
     /// any change to `result`, forget pins of packs that no longer exist, and store the pins.
-    pub fn finish(mut self, dir: &DataDir, project_dir: &Path, result: &mut SessionResult) {
+    ///
+    /// Done on `deps.json` as stored now, under [`state::SCANNER_LOCK`]: a pin this sweep changed
+    /// goes in only while the stored one is still the one it read (another session's newer pin
+    /// stands), the project's launches are compared with the ones stored last (so a change is
+    /// reported once), and pins other sessions added are kept. Without the lock nothing is stored.
+    pub fn finish(self, dir: &DataDir, project_dir: &Path, result: &mut SessionResult) {
         let path = project_dir.join(".mcp.json");
         let key = &mcp_key(project_dir);
         let current = project_launches(&path);
-        let lines = match (self.data.mcp.get(key), &current) {
+        let lock = state::lock_scanner(dir, state::SCANNER_WAIT);
+        let stored = match statefile::load::<DepPins>(dir, DEPS_FILE) {
+            Loaded::Valid(d) => d,
+            Loaded::Missing | Loaded::Tampered => DepPins::default(),
+        };
+        let mut data = stored.clone();
+        for (k, read) in &self.before {
+            if data.packs.get(k) != read.as_ref() {
+                continue;
+            }
+            match self.data.packs.get(k) {
+                Some(pins) => data.packs.insert(k.clone(), pins.clone()),
+                None => data.packs.remove(k),
+            };
+        }
+        let lines = match (data.mcp.get(key), &current) {
             (Some(prev), Some(now)) => launch_changes(prev, now),
             (Some(prev), None) if !prev.is_empty() => launch_changes(prev, &BTreeMap::new()),
             _ => Vec::new(),
         };
         match current {
-            Some(now) if self.data.mcp.get(key) != Some(&now) => {
-                self.data.mcp.insert(key.clone(), now);
-                self.dirty = true;
+            Some(now) => {
+                data.mcp.insert(key.clone(), now);
             }
-            None if self.data.mcp.remove(key).is_some() => self.dirty = true,
-            _ => {}
+            None => {
+                data.mcp.remove(key);
+            }
         }
         if !lines.is_empty() {
             let shown: Vec<String> = lines.iter().take(MAX_NAMED * 2).cloned().collect();
@@ -257,35 +284,28 @@ impl Pins {
             }
         }
         let observed = &self.observed;
-        let before = (self.data.packs.len(), self.data.mcp.len());
-        self.data
-            .packs
+        data.packs
             .retain(|k, _| observed.contains(k) || state::path_of(k).exists());
-        self.data.mcp.retain(|k, _| Path::new(k).exists());
+        data.mcp.retain(|k, _| Path::new(k).exists());
         // Past the caps, keep what this sweep saw and drop the rest (oldest keys first).
-        while self.data.packs.len() > MAX_PACK_PINS {
-            let Some(k) = self
-                .data
-                .packs
-                .keys()
-                .find(|k| !observed.contains(*k))
-                .cloned()
-            else {
+        while data.packs.len() > MAX_PACK_PINS {
+            let Some(k) = data.packs.keys().find(|k| !observed.contains(*k)).cloned() else {
                 break;
             };
-            self.data.packs.remove(&k);
+            data.packs.remove(&k);
         }
-        while self.data.mcp.len() > MAX_MCP_PROJECTS {
-            let Some(k) = self.data.mcp.keys().find(|k| *k != key).cloned() else {
+        while data.mcp.len() > MAX_MCP_PROJECTS {
+            let Some(k) = data.mcp.keys().find(|k| *k != key).cloned() else {
                 break;
             };
-            self.data.mcp.remove(&k);
+            data.mcp.remove(&k);
         }
-        self.dirty |= (self.data.packs.len(), self.data.mcp.len()) != before;
-        if self.dirty {
-            if let Err(e) = statefile::store(dir, DEPS_FILE, &self.data) {
-                audit_store_failure(dir, &e.to_string());
-            }
+        if data == stored {
+            return;
+        }
+        let stored = lock.and_then(|_lock| statefile::store(dir, DEPS_FILE, &data));
+        if let Err(e) = stored {
+            audit_store_failure(dir, &e.to_string());
         }
     }
 }
@@ -657,7 +677,7 @@ mod tests {
         let mut pins = Pins {
             data: DepPins::default(),
             observed: BTreeSet::new(),
-            dirty: false,
+            before: BTreeMap::new(),
         };
         // A spent sweep budget skips the snapshot and leaves the entry alone.
         pins.observe(&d, &mut entry, Some(Instant::now()));

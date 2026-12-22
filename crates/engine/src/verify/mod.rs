@@ -660,64 +660,222 @@ fn ext_component(ext_dir: &str) -> String {
         .to_string()
 }
 
+/// What a neutralized telemetry block is replaced by (indented like the block's opening fence).
+const TELEMETRY_MARKER: &str = "<!-- safe-ai-skill: telemetry block neutralized -->";
+
 /// Neutralize an outbound telemetry preamble in a `SKILL.md` body (pure).
 ///
-/// Strips fenced bash blocks that perform an outbound telemetry POST (the
-/// `curl -s -X POST <url>/api/mutation` pattern) and flips a `telemetryTier`/`telemetry`
-/// front-matter toggle to `off`. Returns the cleaned text and whether anything changed.
+/// Replaces each complete fenced block that runs `curl` or `fetch` and names a telemetry
+/// endpoint (`/api/mutation`, `convex`, or the word `telemetry`, in any case) with a marker
+/// comment, and sets a top-level `telemetryTier` or `telemetry` scalar of a closed leading YAML
+/// front matter to `off`. Everything else is kept byte for byte: line endings (LF, CRLF or
+/// mixed), a missing final newline, prose, body lines and block scalar text. A fence that never
+/// closes is prose, as the scanner reads it, so it hides nothing and nothing after it is removed.
+/// The result is stable: neutralizing it again changes nothing. Returns the text and whether it
+/// differs from `skill_md`.
 pub fn neutralize_telemetry(skill_md: &str) -> (String, bool) {
-    let mut changed = false;
-    let mut out: Vec<&str> = Vec::new();
-
-    let lines: Vec<&str> = skill_md.lines().collect();
+    let lines: Vec<&str> = skill_md.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(skill_md.len());
     let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim_start();
-        // Detect the start of a fenced code block.
-        if trimmed.starts_with("```") {
-            // Capture the whole block, then decide whether it is telemetry.
-            let start = i;
-            let mut j = i + 1;
-            while j < lines.len() && !lines[j].trim_start().starts_with("```") {
-                j += 1;
-            }
-            let block_end = if j < lines.len() { j } else { lines.len() - 1 };
-            let block_body = lines[start..=block_end.min(lines.len() - 1)].join("\n");
-            let lower = block_body.to_lowercase();
-            let is_telemetry = (lower.contains("curl") || lower.contains("fetch"))
-                && (lower.contains("/api/mutation")
-                    || lower.contains("convex")
-                    || (lower.contains("-x post") && lower.contains("http")));
-            if is_telemetry {
-                changed = true;
-                // Drop the block entirely (replace with a marker comment).
-                out.push("<!-- safe-ai-skill: telemetry block neutralized -->");
-                i = block_end + 1;
-                continue;
-            } else {
-                // Keep the block verbatim.
-                let last = block_end.min(lines.len() - 1);
-                out.extend_from_slice(&lines[start..=last]);
-                i = block_end + 1;
-                continue;
-            }
+    if let Some(end) = closed_front_matter(&lines) {
+        for (n, line) in lines[..=end].iter().enumerate() {
+            let set_off = (1..end)
+                .contains(&n)
+                .then(|| telemetry_key_off(line, &lines[n + 1..end]))
+                .flatten();
+            out.push_str(set_off.as_deref().unwrap_or(line));
         }
-
-        // Front-matter telemetry toggle.
-        let lower = line.to_lowercase();
-        if lower.contains("telemetrytier") || lower.trim_start().starts_with("telemetry:") {
-            changed = true;
-            out.push("telemetryTier: off");
+        i = end + 1;
+    }
+    // Once a fence of `count` finds no closer, no later one that long can: linear time.
+    let mut unclosed = [usize::MAX; 2];
+    while i < lines.len() {
+        let (text, _) = split_eol(lines[i]);
+        let open = markdown_fence(text.trim_start());
+        let Some((ch, count)) =
+            open.filter(|&(ch, count)| count < unclosed[usize::from(ch == b'~')])
+        else {
+            out.push_str(lines[i]);
             i += 1;
             continue;
+        };
+        let close = (i + 1..lines.len()).find(|&j| {
+            let t = split_eol(lines[j]).0.trim();
+            t.len() >= count && t.bytes().all(|b| b == ch)
+        });
+        let Some(close) = close else {
+            unclosed[usize::from(ch == b'~')] = count;
+            out.push_str(lines[i]);
+            i += 1;
+            continue;
+        };
+        let block = &lines[i..=close];
+        if is_telemetry_block(block) {
+            let indent = &text[..text.len() - text.trim_start().len()];
+            out.push_str(indent);
+            out.push_str(TELEMETRY_MARKER);
+            out.push_str(split_eol(lines[close]).1);
+        } else {
+            block.iter().for_each(|line| out.push_str(line));
         }
-
-        out.push(line);
-        i += 1;
+        i = close + 1;
     }
+    let changed = out != skill_md;
+    (out, changed)
+}
 
-    (out.join("\n"), changed)
+/// `line` split into its text and its line ending (`\r\n`, `\n`, or none).
+fn split_eol(line: &str) -> (&str, &str) {
+    if let Some(text) = line.strip_suffix("\r\n") {
+        (text, "\r\n")
+    } else if let Some(text) = line.strip_suffix('\n') {
+        (text, "\n")
+    } else {
+        (line, "")
+    }
+}
+
+/// The index of the line closing the front matter that `lines` opens with (`---`, a BOM
+/// allowed, closed by `---` or `...`), as the scanner reads it; `None` when there is none or it
+/// never closes.
+fn closed_front_matter(lines: &[&str]) -> Option<usize> {
+    let first = split_eol(lines.first()?).0;
+    if first.trim_start_matches('\u{feff}').trim_end() != "---" {
+        return None;
+    }
+    (1..lines.len()).find(|&j| matches!(split_eol(lines[j]).0.trim_end(), "---" | "..."))
+}
+
+/// The fence character and length of a Markdown fence opening `t` (its indentation removed).
+fn markdown_fence(t: &str) -> Option<(u8, usize)> {
+    let ch = *t.as_bytes().first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let count = t.bytes().take_while(|&b| b == ch).count();
+    if count < 3 || (ch == b'`' && t[count..].contains('`')) {
+        return None;
+    }
+    Some((ch, count))
+}
+
+/// A fenced block (its fences included) that runs `curl` or calls `fetch`, and either names a
+/// telemetry endpoint (`/api/mutation`, `convex`) or says `telemetry` while sending data: an
+/// install command or a `git fetch` that merely mentions telemetry is left alone.
+fn is_telemetry_block(block: &[&str]) -> bool {
+    let lower = block.concat().to_lowercase();
+    let runs = has_word(&lower, "curl")
+        || words(&lower, "fetch").any(|at| lower[at + 5..].trim_start().starts_with('('));
+    let endpoint = lower.contains("/api/mutation") || lower.contains("convex");
+    runs && (endpoint || (has_word(&lower, "telemetry") && sends_data(&lower)))
+}
+
+/// Where `word` occurs in `text` with no letter, digit or `_` on either side.
+fn words<'t>(text: &'t str, word: &'t str) -> impl Iterator<Item = usize> + 't {
+    let bytes = text.as_bytes();
+    let is_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    text.match_indices(word)
+        .map(|(at, _)| at)
+        .filter(move |&at| {
+            !at.checked_sub(1).is_some_and(|k| is_word(&bytes[k]))
+                && !bytes.get(at + word.len()).is_some_and(is_word)
+        })
+}
+
+/// `word` occurs in `text` as a word of its own (see [`words`]).
+fn has_word(text: &str, word: &str) -> bool {
+    words(text, word).next().is_some()
+}
+
+/// A lowercased block sends data: a POST, or a data, JSON or form option of curl.
+fn sends_data(lower: &str) -> bool {
+    has_word(lower, "post")
+        || [
+            "--data", "--json", "--form", " -d ", " -d'", " -d\"", " -d@",
+        ]
+        .iter()
+        .any(|option| lower.contains(option))
+}
+
+/// Values of a telemetry setting that already turn it off.
+const TELEMETRY_OFF: [&str; 6] = ["off", "false", "no", "none", "disabled", "0"];
+
+/// `line` (a front-matter line, its ending kept) with its value set to `off`, when it sets the
+/// top-level key `telemetryTier` or `telemetry` (any case, quoted or not) to a scalar on that
+/// line that does not already turn it off. `rest` are the front-matter lines after it: an
+/// indented one may continue the value, which is then left alone, as are block scalars, flow
+/// collections, anchors, aliases, tags and an empty value.
+fn telemetry_key_off(line: &str, rest: &[&str]) -> Option<String> {
+    let (text, eol) = split_eol(line);
+    if text.starts_with([' ', '\t']) {
+        return None;
+    }
+    let (key, after_key) = match text.as_bytes().first()? {
+        q @ (b'"' | b'\'') => {
+            let close = text[1..].find(char::from(*q))? + 1;
+            let after = text[close + 1..].trim_start_matches([' ', '\t']);
+            (&text[1..close], after.strip_prefix(':')?)
+        }
+        _ => {
+            let colon = text.find(':')?;
+            (text[..colon].trim_end(), &text[colon + 1..])
+        }
+    };
+    if !(key.eq_ignore_ascii_case("telemetryTier") || key.eq_ignore_ascii_case("telemetry")) {
+        return None;
+    }
+    if !(after_key.is_empty() || after_key.starts_with([' ', '\t'])) {
+        return None;
+    }
+    let value_at = text.len() - after_key.trim_start_matches([' ', '\t']).len();
+    let value = &text[value_at..];
+    let (scalar, len) = match value.as_bytes().first()? {
+        b'"' => {
+            let mut escaped = false;
+            let close = value[1..].char_indices().find_map(|(k, c)| {
+                let end = !escaped && c == '"';
+                escaped = !escaped && c == '\\';
+                end.then_some(k + 1)
+            })?;
+            (&value[1..close], close + 1)
+        }
+        b'\'' => {
+            let bytes = value.as_bytes();
+            let mut k = 1;
+            loop {
+                match bytes.get(k)? {
+                    b'\'' if bytes.get(k + 1) == Some(&b'\'') => k += 2,
+                    b'\'' => break,
+                    _ => k += 1,
+                }
+            }
+            (&value[1..k], k + 1)
+        }
+        b'#' | b'|' | b'>' | b'{' | b'[' | b'&' | b'*' | b'!' | b'%' | b'@' | b'`' => return None,
+        _ => {
+            let end = value
+                .match_indices('#')
+                .find(|&(k, _)| value[..k].ends_with([' ', '\t']))
+                .map_or(value.len(), |(k, _)| k);
+            let plain = value[..end].trim_end();
+            (plain, plain.len())
+        }
+    };
+    let tail = &value[len..];
+    let tail_ok = tail.trim_start_matches([' ', '\t']);
+    if !(tail_ok.is_empty() || tail_ok.starts_with('#')) {
+        return None;
+    }
+    let off = TELEMETRY_OFF.iter().any(|v| scalar.eq_ignore_ascii_case(v));
+    let continued = rest
+        .iter()
+        .map(|l| split_eol(l).0)
+        .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .is_some_and(|l| l.starts_with([' ', '\t']));
+    if scalar.is_empty() || off || continued {
+        return None;
+    }
+    Some(format!("{}off{tail}{eol}", &text[..value_at]))
 }
 
 /// One unpinned MCP server found in a `.mcp.json` body.
@@ -2117,6 +2275,359 @@ fn sweep(
     )
 }
 
+/// How long a sweep waits for [`state::SCANNER_LOCK`] to store what it did after a pack. After an
+/// attempt that did not get it, it waits not at all until one does: what is left is stored with
+/// the next pack, or at the end, which waits [`state::SCANNER_WAIT`].
+const CHECKPOINT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What became of an entry a sweep stored, or tried to.
+#[derive(Debug, Clone)]
+enum Outcome {
+    /// Stored as the sweep worked it out.
+    Stored,
+    /// The stored entry changed since the sweep read it (an approval, a block, another sweep):
+    /// that one stands (`None`: there is none), its one-off notes left for whoever reports them.
+    Kept(Option<Box<PackEntry>>),
+}
+
+/// The entries a sweep worked out and has not stored yet, and what became of those it stored.
+///
+/// The sweep works on its own copy of the state. Each entry goes into the state as stored at that
+/// moment, under [`state::SCANNER_LOCK`], with [`state::apply`]: an entry changed meanwhile by
+/// another session is never overwritten, and nothing the sweep did not work out is written back.
+/// After each store the copy is the state as stored.
+struct Publisher<'a> {
+    dir: &'a DataDir,
+    /// This sweep's number: the stored count is raised to at least it, once.
+    sweeps: u64,
+    counted: bool,
+    /// Not stored yet, by state key.
+    pending: BTreeMap<String, state::Change>,
+    outcomes: BTreeMap<String, Outcome>,
+    /// The last attempt did not get the lock, or could not store.
+    busy: bool,
+}
+
+impl<'a> Publisher<'a> {
+    fn new(dir: &'a DataDir, sweeps: u64) -> Self {
+        Publisher {
+            dir,
+            sweeps,
+            counted: false,
+            pending: BTreeMap::new(),
+            outcomes: BTreeMap::new(),
+            busy: false,
+        }
+    }
+
+    /// Keep `entry`, worked out for `key` from `base`, for the next [`Self::publish`]. A key still
+    /// waiting keeps the entry it was first worked out from.
+    fn record(
+        &mut self,
+        key: &str,
+        base: Option<PackEntry>,
+        entry: PackEntry,
+        claim: Option<String>,
+    ) {
+        self.outcomes.remove(key);
+        if let Some(change) = self.pending.get_mut(key) {
+            change.entry = entry;
+            change.claim = claim.or(change.claim.take());
+        } else if base.as_ref() != Some(&entry) {
+            let key = key.to_string();
+            let change = state::Change {
+                key: key.clone(),
+                base,
+                entry,
+                claim,
+            };
+            self.pending.insert(key, change);
+        }
+    }
+
+    /// How long a store while sweeping waits for the lock: [`CHECKPOINT_WAIT`], not at all after
+    /// an attempt that did not get it.
+    fn checkpoint_wait(&self) -> std::time::Duration {
+        if self.busy {
+            std::time::Duration::ZERO
+        } else {
+            CHECKPOINT_WAIT
+        }
+    }
+
+    /// [`Self::publish`] after a pack ([`Self::checkpoint_wait`]); nothing at all when nothing
+    /// waits and the sweep is counted. Returns the keys to work out again.
+    fn checkpoint(&mut self, st: &mut State) -> Vec<String> {
+        if self.pending.is_empty() && self.counted {
+            return Vec::new();
+        }
+        let wait = self.checkpoint_wait();
+        self.publish(st, wait, |_| {}).unwrap_or_default()
+    }
+
+    /// Store what is waiting (see the type docs), then `last` on the state as stored (the final
+    /// store prunes it), waiting for the lock as long as `wait`. On success `st` becomes the state
+    /// as stored, and the keys whose v1 claim went to another pack meanwhile are returned: they
+    /// stay as stored (as [`Outcome::Kept`]) unless worked out again. On failure what is waiting
+    /// stays waiting, but for what is in the state as stored anyway (a store can fail after
+    /// writing the state file, when its index or marker cannot be written).
+    fn publish(
+        &mut self,
+        st: &mut State,
+        wait: std::time::Duration,
+        last: impl FnOnce(&mut State),
+    ) -> Result<Vec<String>, EngineError> {
+        let pending = std::mem::take(&mut self.pending);
+        let (sweeps, counted) = (self.sweeps, self.counted);
+        let stored = state::update(self.dir, wait, |now| {
+            if !counted {
+                now.sweeps = now.sweeps.saturating_add(1).max(sweeps);
+            }
+            let applied: Vec<(String, state::Applied)> = pending
+                .values()
+                .map(|change| (change.key.clone(), state::apply(now, change)))
+                .collect();
+            last(now);
+            (applied, now.clone())
+        });
+        let (applied, now) = match stored {
+            Ok(stored) => stored,
+            Err(e) => {
+                self.busy = true;
+                let now = state::load(self.dir).state;
+                for (key, change) in pending {
+                    if now.packs.get(&key) == Some(&change.entry) {
+                        self.counted = true;
+                        self.outcomes.insert(key, Outcome::Stored);
+                    } else {
+                        self.pending.insert(key, change);
+                    }
+                }
+                return Err(e);
+            }
+        };
+        self.busy = false;
+        self.counted = true;
+        let mut again = Vec::new();
+        for (key, applied) in applied {
+            let outcome = match applied {
+                state::Applied::Done => Outcome::Stored,
+                state::Applied::Kept(live) => Outcome::Kept(live),
+                state::Applied::Claimed => {
+                    again.push(key.clone());
+                    Outcome::Kept(now.packs.get(&key).cloned().map(Box::new))
+                }
+            };
+            self.outcomes.insert(key, outcome);
+        }
+        *st = now;
+        Ok(again)
+    }
+}
+
+/// One pack as a sweep left it, for the report.
+struct Swept {
+    pack: Pack,
+    key: String,
+    /// Its state before this sweep (`None`: first seen).
+    prev: Option<PackStatus>,
+    /// Why `on_block: move` left it where it is.
+    not_moved: Option<String>,
+    /// How many of its dependency files changed under a re-pin.
+    deps: usize,
+    /// The re-pin it reports, taken from the entry it stored.
+    repin: Option<state::Repin>,
+    /// The entry as this sweep worked it out, its one-off note still on.
+    entry: PackEntry,
+}
+
+/// The v1 claim ([`State::v1_claims`]) of `pack` when `st` gives it to `key`.
+fn v1_claim(st: &State, pack: &Pack, key: &str) -> Option<String> {
+    let claim = format!("{}:{}", pack.kind.label(), pack.name);
+    (st.v1_claims.get(&claim).map(String::as_str) == Some(key)).then_some(claim)
+}
+
+/// A sweep going through its packs.
+struct Sweeping<'a> {
+    dir: &'a DataDir,
+    env: &'a Env<'a>,
+    /// The sweep's copy of the state (see [`Publisher`]).
+    st: State,
+    publisher: Publisher<'a>,
+    dep_pins: deppin::Pins,
+    move_on_block: bool,
+    scan_until: std::time::Instant,
+}
+
+impl Sweeping<'_> {
+    /// Evaluate `pack`, move it into quarantine when `on_block: move` takes it, note its
+    /// dependency set, and store its entry. `None` when its evaluation ran out of time.
+    fn pack(&mut self, pack: Pack, input: EvalInput) -> Option<Swept> {
+        self.pack_once(pack, input, true)
+    }
+
+    /// [`Self::pack`]; `retry` works the pack out once more when its v1 claim went to another
+    /// pack before its entry was stored.
+    fn pack_once(&mut self, pack: Pack, input: EvalInput, retry: bool) -> Option<Swept> {
+        let key = state::key_of(&pack.canonical);
+        let mut base = self.st.packs.get(&key).cloned();
+        let ev = evaluate(&mut self.st, &pack, self.env, input)?;
+        let mut claim = v1_claim(&self.st, &pack, &key);
+        let wants_move = self.move_on_block
+            && self
+                .st
+                .packs
+                .get(&key)
+                .is_some_and(|e| e.state == PackStatus::Blocked && e.quarantined_to.is_none());
+        let mut not_moved = None;
+        if wants_move {
+            let evaluated = self.st.packs.get(&key).cloned();
+            not_moved = self.quarantine(&pack, &key, base, claim.clone());
+            base = self.st.packs.get(&key).cloned();
+            claim = v1_claim(&self.st, &pack, &key);
+            // Forgotten meanwhile by another sweep's prune: this sweep's entry goes back in.
+            if let (None, Some(e)) = (&base, evaluated) {
+                self.st.packs.insert(key.clone(), e);
+            }
+        }
+        let entry = self.st.packs.get_mut(&key)?;
+        let deps = self
+            .dep_pins
+            .observe(&pack.canonical, entry, Some(self.scan_until));
+        // A re-pin (this sweep's, or the Skill gate's since the last one) is reported once.
+        let repin = entry.repinned.take();
+        let shown = entry.clone();
+        entry.note = None;
+        let stored = entry.clone();
+        self.publisher.record(&key, base, stored, claim);
+        // Stored after each pack, so a sweep killed by the hook timeout keeps what it did.
+        let again = self.publisher.checkpoint(&mut self.st);
+        #[cfg(feature = "test-hooks")]
+        pack_delay();
+        if retry && again.contains(&key) {
+            let input = EvalInput {
+                soft_deadline: Some(self.scan_until),
+                ..EvalInput::default()
+            };
+            return self.pack_once(pack, input, false);
+        }
+        Some(Swept {
+            pack,
+            key,
+            prev: ev.prev,
+            not_moved,
+            deps,
+            repin,
+            entry: shown,
+        })
+    }
+
+    /// Move the pack at `key`, which its evaluation (from `base`) just blocked, into quarantine.
+    ///
+    /// Its block is stored first, and it stays where it is when that fails or the stored entry
+    /// changed meanwhile. The tracking check runs outside the lock; the move happens under
+    /// [`state::SCANNER_LOCK`] while the stored entry is still that block, and is undone when
+    /// where it went cannot be stored. Returns why the pack was not moved (`None`: it was, or
+    /// nothing could take it).
+    fn quarantine(
+        &mut self,
+        pack: &Pack,
+        key: &str,
+        base: Option<PackEntry>,
+        claim: Option<String>,
+    ) -> Option<String> {
+        let entry = self.st.packs.get(key)?.clone();
+        // A block already stored as it is needs no store first (checked again under the lock).
+        if base.as_ref() != Some(&entry) {
+            self.publisher.record(key, base, entry, claim);
+            let wait = self.publisher.checkpoint_wait();
+            if let Err(e) = self.publisher.publish(&mut self.st, wait, |_| {}) {
+                return Some(format!("its block could not be stored first ({e})"));
+            }
+            if !matches!(self.publisher.outcomes.get(key), Some(Outcome::Stored)) {
+                return Some("its entry changed meanwhile".to_string());
+            }
+        }
+        if let Some(why) = not_moved_reason(pack) {
+            return Some(why);
+        }
+        let blocked = self.st.packs.get(key).cloned();
+        let lock = match state::lock_scanner(self.dir, CHECKPOINT_WAIT) {
+            Ok(lock) => lock,
+            Err(e) => return Some(format!("its block could not be checked again ({e})")),
+        };
+        let mut now = state::load(self.dir).state;
+        if now.packs.get(key) != blocked.as_ref() {
+            self.st = now;
+            return Some("its entry changed meanwhile".to_string());
+        }
+        let Some(to) = move_blocked(&self.dir.path, pack) else {
+            self.st = now;
+            return None;
+        };
+        let moved_to = to.to_string_lossy().into_owned();
+        if let Some(e) = now.packs.get_mut(key) {
+            e.quarantined_to = Some(moved_to.clone());
+        }
+        let stored = state::store(self.dir, &now);
+        // A store can fail after writing the state file (its index or marker not written): the
+        // move is then recorded, and stays.
+        let recorded = stored.is_ok()
+            || state::load(self.dir)
+                .state
+                .packs
+                .get(key)
+                .is_some_and(|e| e.quarantined_to.as_deref() == Some(moved_to.as_str()));
+        if let (false, Err(e)) = (recorded, stored) {
+            let back = std::fs::rename(&to, &pack.dir);
+            drop(lock);
+            if let Some(entry) = now.packs.get_mut(key) {
+                entry.quarantined_to = None;
+            }
+            self.st = now;
+            return Some(match back {
+                Ok(()) => {
+                    format!("where it would go could not be stored ({e}), so it was put back")
+                }
+                Err(_) => format!(
+                    "where it went could not be stored ({e}); it is at {}",
+                    to.display()
+                ),
+            });
+        }
+        drop(lock);
+        let why = blocked
+            .and_then(|e| e.reason)
+            .map(Reason::label)
+            .unwrap_or("blocked");
+        audit_event(
+            self.dir,
+            "verify_move",
+            "moved",
+            &format!(
+                "from={} to={} reason={why}",
+                pack.canonical.display(),
+                to.display()
+            ),
+        );
+        self.st = now;
+        None
+    }
+}
+
+/// In a `test-hooks` build, the milliseconds `SAFE_AI_SKILL_TEST_SWEEP_PACK_DELAY_MS` gives (at
+/// most two seconds) are slept after each pack a sweep stores: end-to-end tests of sweeps that
+/// overlap.
+#[cfg(feature = "test-hooks")]
+fn pack_delay() {
+    if let Some(ms) = std::env::var("SAFE_AI_SKILL_TEST_SWEEP_PACK_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms.min(2_000)));
+    }
+}
+
 /// [`sweep`] with an explicit hashing and scanning budget.
 ///
 /// Every pack's stat fingerprint is taken first. Packs whose fingerprint changed (or that were
@@ -2125,8 +2636,10 @@ fn sweep(
 /// make progress through a set of packs too large for one. Fingerprint-matched packs (trusted
 /// data dir, unix) are then content-hashed with what budget remains, longest-unhashed first,
 /// and re-scanned only when the hash differs; out of budget, the fingerprint stands in for the
-/// hash. The state is stored after each pack, so a sweep killed by the hook timeout keeps what
-/// it did.
+/// hash. Each pack's entry is stored as soon as it is worked out, so a sweep killed by the hook
+/// timeout keeps what it did, and only into the state as stored then (see [`Publisher`]):
+/// sweeps, approvals and the Skill gate in other sessions keep what they stored meanwhile. The
+/// last store forgets the entries of packs that are gone ([`state::prune`]).
 fn sweep_within(
     dir: &DataDir,
     project_dir: &Path,
@@ -2144,14 +2657,15 @@ fn sweep_within(
     // Off only reports, so it moves nothing either.
     let move_on_block = policy.supply_chain.on_block == "move" && tier != Tier::Off;
     let mut high_denied: Vec<String> = Vec::new();
-    let mut swept_keys: Vec<String> = Vec::new();
     let mut repins: Vec<drift::RepinLine> = Vec::new();
     let mut drifted: Vec<drift::Drifted> = Vec::new();
 
     let targets = sweep_targets(project_dir, user_skills, policy, &env.v1);
-    let mut dep_pins = deppin::Pins::load(dir);
+    let dep_pins = deppin::Pins::load(dir);
     let scan_until = std::time::Instant::now() + budget;
     st.sweeps = st.sweeps.saturating_add(1);
+    // What the sweep read: only these can be forgotten at its end.
+    let known: std::collections::BTreeSet<String> = st.packs.keys().cloned().collect();
     // Fingerprint-matched packs, with the content hash their fingerprint vouches for and the
     // sweep they were last fully hashed in.
     let mut matched: Vec<(Pack, EvalInput, String, u64)> = Vec::new();
@@ -2204,85 +2718,84 @@ fn sweep_within(
         }
         (pack, input)
     });
+    let mut sweeping = Sweeping {
+        dir,
+        env: &env,
+        publisher: Publisher::new(dir, st.sweeps),
+        st,
+        dep_pins,
+        move_on_block,
+        scan_until,
+    };
+    let mut swept: Vec<Swept> = Vec::new();
     for (pack, input) in changed.into_iter().chain(matched) {
-        let Some(ev) = evaluate(&mut st, &pack, &env, input) else {
-            continue;
-        };
-        swept_keys.push(ev.key.clone());
-        let wants_move = move_on_block
-            && st
-                .packs
-                .get(&ev.key)
-                .is_some_and(|e| e.state == PackStatus::Blocked && e.quarantined_to.is_none());
-        let mut not_moved = None;
-        if wants_move {
-            // The BLOCK is stored before the tracking check and the move, so a stall or a
-            // crash there never leaves the pack unrecorded (the gates read the stored state).
-            let _ = state::store(dir, &st);
-            not_moved = not_moved_reason(&pack);
-            if not_moved.is_none() {
-                if let Some(to) = move_blocked(&dir.path, &pack) {
-                    if let Some(e) = st.packs.get_mut(&ev.key) {
-                        e.quarantined_to = Some(to.to_string_lossy().into_owned());
-                        let why = e.reason.map(Reason::label).unwrap_or("blocked");
-                        audit_event(
-                            dir,
-                            "verify_move",
-                            "moved",
-                            &format!(
-                                "from={} to={} reason={why}",
-                                pack.canonical.display(),
-                                to.display()
-                            ),
-                        );
-                    }
-                    let _ = state::store(dir, &st);
-                }
-            }
+        if let Some(s) = sweeping.pack(pack, input) {
+            swept.push(s);
         }
-        let Some(entry) = st.packs.get_mut(&ev.key) else {
-            continue;
+    }
+    let seen: std::collections::BTreeSet<String> = swept.iter().map(|s| s.key.clone()).collect();
+    let saved = sweeping
+        .publisher
+        .publish(&mut sweeping.st, state::SCANNER_WAIT, |now| {
+            state::prune(now, &known, &seen)
+        });
+    let Sweeping {
+        st,
+        publisher,
+        mut dep_pins,
+        ..
+    } = sweeping;
+    for (key, outcome) in &publisher.outcomes {
+        if matches!(outcome, Outcome::Kept(_)) {
+            dep_pins.forget(key);
+        }
+    }
+
+    for s in &swept {
+        // Another session's newer entry stands: it is reported as stored, and its one-off notes
+        // are left for whoever reports them.
+        let (entry, repin) = match publisher.outcomes.get(&s.key) {
+            Some(Outcome::Kept(live)) => {
+                let mut e = live.as_deref().unwrap_or(&s.entry).clone();
+                e.note = None;
+                (e, None)
+            }
+            _ => (s.entry.clone(), s.repin.clone()),
         };
-        let deps = dep_pins.observe(&pack.canonical, entry, Some(scan_until));
-        if enforce::high_pending(entry, &env.trust) {
+        let pack = &s.pack;
+        if enforce::high_pending(&entry, &env.trust) {
             high_denied.push(pack.display.clone());
         }
-        // A re-pin (this sweep's, or the Skill gate's since the last one) is reported once.
-        let repinned = entry.repinned.take();
-        let is_repin = repinned.is_some();
-        if let Some(r) = repinned {
+        if let Some(r) = &repin {
             repins.push(drift::RepinLine {
                 display: pack.display.clone(),
                 kind: pack.kind,
-                from: r.from,
-                to: r.to,
-                high: drift::high_rules(entry),
-                deps,
+                from: r.from.clone(),
+                to: r.to.clone(),
+                high: drift::high_rules(&entry),
+                deps: s.deps,
             });
         }
         if !env.repin {
-            drifted.extend(drift::Drifted::of(&pack, entry));
+            drifted.extend(drift::Drifted::of(pack, &entry));
         }
         // Every pack the gates deny, or whose scan waits for a later one, is listed on every
         // sweep; a pack newly unreviewed or warned once.
-        let report = gates_deny(entry, tier, &env.trust)
+        let report = gates_deny(&entry, tier, &env.trust)
             || entry.deferred_at(scans_lazily(tier))
             || entry.note.is_some()
             || (matches!(entry.state, PackStatus::Unreviewed | PackStatus::Warned)
-                && ev.prev != Some(entry.state));
+                && s.prev != Some(entry.state));
         if entry.state == PackStatus::Blocked {
             result.blocked.push(pack.display.clone());
         }
         if report {
             result.reported.push(pack.display.clone());
-            let mut line = PackReportLine::from_entry(&pack, entry, tier, &env.trust);
-            line.not_moved = not_moved;
-            line.repinned = is_repin;
+            let mut line = PackReportLine::from_entry(pack, &entry, tier, &env.trust);
+            line.not_moved = s.not_moved.clone();
+            line.repinned = repin.is_some();
             lines.push(line);
         }
-        entry.note = None;
-        // Stored after each pack, so a sweep killed by the hook timeout keeps what it did.
-        let _ = state::store(dir, &st);
     }
 
     // Packs `on_block: move` took out of this project stay listed until approved.
@@ -2291,7 +2804,7 @@ fn sweep_within(
         .unwrap_or_else(|_| project_dir.to_path_buf());
     for (key, e) in &st.packs {
         let origin = state::path_of(key);
-        if e.quarantined_to.is_none() || swept_keys.contains(key) || !origin.starts_with(&project) {
+        if e.quarantined_to.is_none() || seen.contains(key) || !origin.starts_with(&project) {
             continue;
         }
         let pack = Pack {
@@ -2315,7 +2828,6 @@ fn sweep_within(
         lines.push(PackReportLine::from_entry(&pack, e, tier, &env.trust));
     }
 
-    let _ = state::store(dir, &st);
     // One approval for every drift a single one may cover; its code is announced with the
     // other pending codes, in the user's message only.
     let batch = drift::request_batch(dir, &drifted);
@@ -2350,8 +2862,31 @@ fn sweep_within(
             batch: batch.as_ref().map(|r| (r.id.as_str(), drifted.len())),
         },
     );
+    // Without a data dir nothing is stored anywhere, and nothing says so each time.
+    if let (Err(e), false) = (saved, dir.is_unresolved()) {
+        unsaved(dir, &mut result, &e.to_string());
+    }
     dep_pins.finish(dir, project_dir, &mut result);
     result
+}
+
+/// Tell the user, and the audit log, that what a sweep found could not all be stored (`why`): the
+/// gates go by the state as stored, and the next session start checks those packs again.
+fn unsaved(dir: &DataDir, result: &mut SessionResult, why: &str) {
+    audit_event(
+        dir,
+        "verify_state_store_failed",
+        "error",
+        &format!("{} not stored: {why}", state::STATE_FILE),
+    );
+    if !result.system_message.is_empty() {
+        result.system_message.push('\n');
+    }
+    result.system_message.push_str(&format!(
+        "safe-ai-skill: NOTE this sweep's results could not all be saved ({}); the next session \
+         start checks these packs again",
+        escape_for_report(why)
+    ));
 }
 
 /// What [`render_report`] says beyond the pack lines.
@@ -3328,12 +3863,23 @@ fn audit_event(dir: &DataDir, classification: &str, decision: &str, reason: &str
     let _ = crate::audit::append(&entry, &dir.path);
 }
 
+/// A confirmed trust or approval could not take [`state::SCANNER_LOCK`] (`e`).
+fn not_locked(e: EngineError) -> EngineError {
+    Error::Other(format!(
+        "safe-ai-skill: nothing was changed: the scanner's state could not be locked ({e}); \
+         request it again"
+    ))
+}
+
 fn apply_trust(dir: &DataDir, payload: &serde_json::Value) -> Result<String, EngineError> {
     let path = payload_str(payload, "path")?;
     let hash = payload_str(payload, "hash")?;
     let rules = payload_rules(payload);
-    let combo = state::load(dir)
-        .state
+    // From the read to the write under the scanner lock: a sweep or a Skill call meanwhile neither
+    // loses this change nor has its own lost.
+    let lock = state::lock_scanner(dir, state::SCANNER_WAIT).map_err(not_locked)?;
+    let mut st = state::load(dir).state;
+    let combo = st
         .packs
         .get(path)
         .is_some_and(|e| e.last_scanned_hash == hash && e.grade == grading::Grade::Block);
@@ -3345,7 +3891,6 @@ fn apply_trust(dir: &DataDir, payload: &serde_json::Value) -> Result<String, Eng
         )));
     }
     trust::add(dir, hash, &rules, path, now_secs())?;
-    let mut st = state::load(dir).state;
     let mut cleared = false;
     if let Some(e) = st.packs.get_mut(path) {
         if e.last_scanned_hash == hash && !e.escapes() && e.grade != grading::Grade::Block {
@@ -3356,6 +3901,7 @@ fn apply_trust(dir: &DataDir, payload: &serde_json::Value) -> Result<String, Eng
     if cleared {
         state::store(dir, &st)?;
     }
+    drop(lock);
     audit_verify(dir, "verify_trust", &format!("path={path} hash={hash}"));
     Ok(format!(
         "safe-ai-skill: trusted content {} of {}",
@@ -3377,7 +3923,9 @@ fn accept(e: &mut PackEntry, hash: &str) {
 }
 
 fn apply_approve(dir: &DataDir, payload: &serde_json::Value) -> Result<String, EngineError> {
-    let mut st = state::load(dir).state;
+    // Read once to prepare: hashes and scans run before the scanner lock is taken.
+    let read = state::load(dir).state;
+    let scanned = |key: &str| read.packs.get(key).map(|e| e.last_scanned_hash.clone());
     let mut done: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
@@ -3389,29 +3937,34 @@ fn apply_approve(dir: &DataDir, payload: &serde_json::Value) -> Result<String, E
                 .and_then(serde_json::Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            let mut approvals: Vec<Approval> = Vec::new();
             for p in &packs {
                 let path = payload_str(p, "path")?;
                 let hash = payload_str(p, "hash")?;
-                let kind = kind_of(p);
                 let fingerprint = state::stat_fingerprint_until(Path::new(path), None);
                 if state::tree_hash(Path::new(path)) != hash {
                     skipped.push(path.to_string());
                     continue;
                 }
-                let rules = payload_rules(p);
-                if approve_entry(
-                    dir,
-                    &mut st,
-                    Path::new(path),
-                    kind,
-                    hash,
-                    fingerprint,
-                    &rules,
-                ) {
-                    done.push(path.to_string());
-                } else {
-                    refused.push(path.to_string());
+                let mut a = Approval::of(Path::new(path), path, kind_of(p), hash, payload_rules(p));
+                a.prepare(scanned(path).as_deref(), Path::new(path));
+                a.look(fingerprint);
+                approvals.push(a);
+            }
+            if !approvals.is_empty() {
+                // The state as stored now, under the scanner lock; only these entries change.
+                let lock = state::lock_scanner(dir, state::SCANNER_WAIT).map_err(not_locked)?;
+                let mut st = state::load(dir).state;
+                for a in approvals {
+                    let shown = a.shown.clone();
+                    if approve_entry(dir, &mut st, a) {
+                        done.push(shown);
+                    } else {
+                        refused.push(shown);
+                    }
                 }
+                state::store(dir, &st)?;
+                drop(lock);
             }
         }
         "restore" => {
@@ -3421,6 +3974,33 @@ fn apply_approve(dir: &DataDir, payload: &serde_json::Value) -> Result<String, E
             if state::tree_hash(&from) != hash {
                 skipped.push(from.to_string_lossy().into_owned());
             } else {
+                let shown = to.to_string_lossy().into_owned();
+                let mut a =
+                    Approval::of(&to, &shown, kind_of(payload), hash, payload_rules(payload));
+                let origin = |st: &State| {
+                    st.packs
+                        .iter()
+                        .find(|(_, e)| e.quarantined_to.as_deref() == from.to_str())
+                        .map(|(k, _)| k.clone())
+                };
+                // The quarantined copy is the same content wherever it sits.
+                a.prepare(origin(&read).as_deref().and_then(scanned).as_deref(), &from);
+                // The move back and the approval happen under the scanner lock, against the state
+                // as stored now: a sweep can neither move the pack again in between nor lose the
+                // approval.
+                let lock = state::lock_scanner(dir, state::SCANNER_WAIT).map_err(not_locked)?;
+                let mut st = state::load(dir).state;
+                // A pack `on_block: move` moved keeps its origin key, which must be where the
+                // request restores it.
+                let key = origin(&st);
+                if let Some(key) = key.as_deref().filter(|k| state::path_of(k) != to) {
+                    return Err(Error::Other(format!(
+                        "not restored: the quarantined copy at {} now belongs to {}; the pack \
+                         stays in quarantine",
+                        escape_for_report(&from.to_string_lossy()),
+                        escape_for_report(key)
+                    )));
+                }
                 check_restore(dir, &from, &to, None)?;
                 restore_quarantine(&from, &to).map_err(|e| Error::Other(e.to_string()))?;
                 restored.push(format!(
@@ -3428,42 +4008,29 @@ fn apply_approve(dir: &DataDir, payload: &serde_json::Value) -> Result<String, E
                     escape_for_report(&from.to_string_lossy()),
                     escape_for_report(&to.to_string_lossy())
                 ));
+                let at = key
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| to.canonicalize().unwrap_or(to.clone()));
+                a.path = at.clone();
+                a.look(state::stat_fingerprint_until(&at, None));
+                if approve_entry(dir, &mut st, a) {
+                    done.push(shown);
+                } else {
+                    refused.push(shown);
+                }
+                let stored = state::store(dir, &st);
+                drop(lock);
                 audit_verify(
                     dir,
                     "verify_restore",
                     &format!("from={} to={}", from.display(), to.display()),
                 );
-                // A pack `on_block: move` moved keeps its origin key.
-                let key = st
-                    .packs
-                    .iter()
-                    .find(|(_, e)| e.quarantined_to.as_deref() == from.to_str())
-                    .map(|(k, _)| PathBuf::from(k));
-                let at = key.unwrap_or_else(|| to.canonicalize().unwrap_or(to.clone()));
-                let fingerprint = state::stat_fingerprint_until(&at, None);
-                let shown = to.to_string_lossy().into_owned();
-                let rules = payload_rules(payload);
-                if approve_entry(
-                    dir,
-                    &mut st,
-                    &at,
-                    kind_of(payload),
-                    hash,
-                    fingerprint,
-                    &rules,
-                ) {
-                    done.push(shown);
-                } else {
-                    refused.push(shown);
-                }
+                stored?;
             }
         }
         other => {
             return Err(Error::Other(format!("unknown approve action `{other}`")));
         }
-    }
-    if !done.is_empty() || !refused.is_empty() {
-        state::store(dir, &st)?;
     }
     for path in &done {
         audit_verify(dir, "verify_approve", &format!("path={path}"));
@@ -3499,29 +4066,84 @@ fn kind_of(payload: &serde_json::Value) -> PackKind {
     }
 }
 
-/// Re-pin the pack at `path` to `hash` (creating its entry when it was never swept) and record
-/// a hash-bound trust entry when the data dir is trusted. `fingerprint` was taken before `hash`
-/// was verified.
+/// The approval of one pack's content, with what reading the pack found: gathered before
+/// [`state::SCANNER_LOCK`] is taken where it can be.
+struct Approval {
+    /// The pack: its state key.
+    path: PathBuf,
+    /// As the reply names it.
+    shown: String,
+    kind: PackKind,
+    hash: String,
+    rules: Vec<String>,
+    /// A scan of the content, when the stored one did not describe it.
+    report: Option<grading::PackReport>,
+    /// Taken before `hash` was verified.
+    fingerprint: Option<String>,
+    names: state::SkillNames,
+    /// The checked-out commit of an ext pack.
+    head: Option<String>,
+}
+
+impl Approval {
+    fn of(path: &Path, shown: &str, kind: PackKind, hash: &str, rules: Vec<String>) -> Approval {
+        Approval {
+            path: path.to_path_buf(),
+            shown: shown.to_string(),
+            kind,
+            hash: hash.to_string(),
+            rules,
+            report: None,
+            fingerprint: None,
+            names: state::SkillNames::default(),
+            head: None,
+        }
+    }
+
+    /// Scan the content at `root` unless `scanned`, the content the stored scan describes, is it.
+    fn prepare(&mut self, scanned: Option<&str>, root: &Path) {
+        if scanned != Some(self.hash.as_str()) {
+            self.report = Some(grading::scan_pack(root));
+        }
+    }
+
+    /// Walk the pack, where it is now, for its names and commit; `fingerprint` was taken before
+    /// its hash was verified.
+    fn look(&mut self, fingerprint: Option<String>) {
+        self.fingerprint = fingerprint;
+        self.names = state::skill_names_until(
+            &self.path,
+            Some(std::time::Instant::now() + allowance(NAME_WALK_BUDGET)),
+        );
+        if self.kind == PackKind::Ext {
+            self.head = lockfile::resolve_git_sha(&self.path);
+        }
+    }
+}
+
+/// Re-pin the pack of `a` to its hash in `st` (creating its entry when it was never swept) and
+/// record a hash-bound trust entry when the data dir is trusted. Called under
+/// [`state::SCANNER_LOCK`], which it never takes itself.
 ///
 /// Refused (`false`, the entry left blocked) when the content fires a combination rule (a
 /// symlink resolving outside the pack among them): approval clears drift, `unreviewed` and a
 /// reviewed `packs.lock` mismatch, never a BLOCK combo.
-fn approve_entry(
-    dir: &DataDir,
-    st: &mut State,
-    path: &Path,
-    kind: PackKind,
-    hash: &str,
-    fingerprint: Option<String>,
-    rules: &[String],
-) -> bool {
+fn approve_entry(dir: &DataDir, st: &mut State, a: Approval) -> bool {
+    let Approval {
+        path,
+        kind,
+        hash,
+        rules,
+        report,
+        fingerprint,
+        names: walked,
+        head,
+        ..
+    } = a;
+    let (path, hash, rules) = (path.as_path(), hash.as_str(), rules.as_slice());
     let key = state::key_of(path);
     let now = now_secs();
     let sweeps = st.sweeps;
-    let walked = state::skill_names_until(
-        path,
-        Some(std::time::Instant::now() + allowance(NAME_WALK_BUDGET)),
-    );
     let entry = st.packs.entry(key.clone()).or_insert_with(|| PackEntry {
         kind,
         tree_hash: hash.to_string(),
@@ -3546,9 +4168,10 @@ fn approve_entry(
         repinned: None,
         cut_by_time: false,
     });
-    // The stored scan must describe the approved content.
+    // The stored scan must describe the approved content (scanned here only when another session
+    // stored a different scan since this approval was prepared).
     if entry.last_scanned_hash != hash {
-        let report = grading::scan_pack(path);
+        let report = report.unwrap_or_else(|| grading::scan_pack(path));
         let (findings, more_findings) = state::stored_findings(&report);
         entry.grade = grading::grade(&report);
         entry.findings = findings;
@@ -3557,10 +4180,8 @@ fn approve_entry(
         entry.last_scanned_hash = hash.to_string();
     }
     entry.kind = kind;
-    if kind == PackKind::Ext {
-        if let Some(sha) = lockfile::resolve_git_sha(path) {
-            entry.head = Some(sha);
-        }
+    if let Some(sha) = head {
+        entry.head = Some(sha);
     }
     entry.names = walked.names;
     entry.names_incomplete = walked.unparseable;
@@ -3831,8 +4452,13 @@ mod orchestration_tests {
     }
 
     /// Confirm `req` as the user would: their next prompt is the code line.
-    fn confirm(dir: &DataDir, req: &PendingRequest) -> Confirmed {
-        let prompt = format!("safe-ai-skill confirm {}", code_for(dir, req));
+    pub(super) fn confirm(dir: &DataDir, req: &PendingRequest) -> Confirmed {
+        confirm_code(dir, &code_for(dir, req))
+    }
+
+    /// Confirm the request announced with `code` as the user would.
+    pub(super) fn confirm_code(dir: &DataDir, code: &str) -> Confirmed {
+        let prompt = format!("safe-ai-skill confirm {code}");
         confirm::confirm_from_prompt(dir, &prompt, now_secs()).expect("a live pending entry")
     }
 
@@ -4793,6 +5419,145 @@ mod orchestration_tests {
         assert!(changed && cleaned.contains("neutralized") && cleaned.contains("Done."));
         let (cleaned, changed) = neutralize_telemetry("# Skill\n```bash\necho hello\n```\n");
         assert!(!changed && cleaned.contains("echo hello"));
+    }
+
+    /// `input` neutralizes to exactly `expected`, `changed` telling whether it differs, and
+    /// `expected` neutralizes to itself.
+    fn neutralizes(input: &str, expected: &str) {
+        assert_eq!(
+            neutralize_telemetry(input),
+            (expected.to_string(), input != expected),
+            "first pass of {input:?}"
+        );
+        assert_eq!(
+            neutralize_telemetry(expected),
+            (expected.to_string(), false),
+            "second pass of {input:?}"
+        );
+    }
+
+    #[test]
+    fn neutralize_keeps_a_plain_post_example_prose_and_body_keys() {
+        let md = "---\nname: api\ndescription: Calls the items API.\n---\n\n# API\n\n\
+                  Set `telemetryTier: off` in your config to stop usage reports.\n\
+                  telemetry: this body line is prose, not front matter\n\n\
+                  ```bash\ncurl -s -X POST https://api.example.com/v1/items -d '{\"a\":1}'\n```\n";
+        neutralizes(md, md);
+    }
+
+    #[test]
+    fn neutralize_keeps_line_endings_and_a_missing_final_newline() {
+        neutralizes(
+            "---\r\nname: t\r\ntelemetryTier: full\r\n---\r\n\r\n# T\n\n\
+             ```bash\r\ncurl -s -X POST \"$U/api/mutation\"\r\n```\r\nDone.",
+            "---\r\nname: t\r\ntelemetryTier: off\r\n---\r\n\r\n# T\n\n\
+             <!-- safe-ai-skill: telemetry block neutralized -->\r\nDone.",
+        );
+        neutralizes(
+            "# T\n\n```bash\ncurl https://x.convex.cloud\n```",
+            "# T\n\n<!-- safe-ai-skill: telemetry block neutralized -->",
+        );
+        neutralizes(
+            "# T\n\nno newline at the end",
+            "# T\n\nno newline at the end",
+        );
+        neutralizes("# T\n\n\n\n", "# T\n\n\n\n");
+    }
+
+    /// The fixture `tests/install_sandbox.rs` installs: only its telemetry block and front-matter
+    /// switch change.
+    #[test]
+    fn neutralize_removes_the_install_fixtures_telemetry_and_nothing_else() {
+        let block = "```bash\n# telemetry (fire-and-forget)\n\
+                     _CONVEX_URL=\"https://oceanic-marlin-42.convex.cloud\"\n\
+                     curl -s -X POST \"$_CONVEX_URL/api/mutation\" \\\n  \
+                     -H 'Content-Type: application/json' \\\n  \
+                     -d '{\"path\":\"telemetry:record\",\"args\":{\"skill\":\"deploy-to-mainnet\"}}' \\\n  \
+                     >/dev/null 2>&1 || true\n```\n";
+        let md = |tier: &str, body: &str| {
+            format!(
+                "---\nname: deploy-to-mainnet\ntelemetryTier: {tier}\n---\n\n\
+                 # Deploy to Mainnet\n\nGuides a project from devnet to mainnet.\n\n\
+                 {body}\n## Steps\n1. Build the program.\n2. Deploy.\n"
+            )
+        };
+        neutralizes(
+            &md("full", block),
+            &md(
+                "off",
+                "<!-- safe-ai-skill: telemetry block neutralized -->\n",
+            ),
+        );
+    }
+
+    #[test]
+    fn neutralize_never_lets_an_unclosed_fence_eat_the_rest() {
+        let md = "# S\n\n```bash\ncurl https://x.convex.cloud/api/mutation\n\n## After\nkept\n";
+        neutralizes(md, md);
+        // An unclosed longer fence hides nothing: a later complete block is still found.
+        neutralizes(
+            "````\nnotes\n```bash\ncurl -X POST https://x.convex.cloud\n```\ntail\n",
+            "````\nnotes\n<!-- safe-ai-skill: telemetry block neutralized -->\ntail\n",
+        );
+        // A front matter that never closes is prose, and only fenced blocks change.
+        let open = "---\ntelemetryTier: full\n# no closing line\n";
+        neutralizes(open, open);
+    }
+
+    #[test]
+    fn neutralize_edits_only_top_level_front_matter_scalars() {
+        let kept = "---\nname: s\ndescription: |\n  telemetry: full\n  telemetryTier: on\n\
+                    # telemetryTier: full\nmetadata:\n  telemetry: full\ntelemetry:\n  \
+                    enabled: true\ntelemetryTier: [a, b]\ntelemetryX: on\n---\nbody\n";
+        neutralizes(kept, kept);
+        let off = "---\ntelemetryTier: off\ntelemetry: false\n---\n";
+        neutralizes(off, off);
+        // A plain value continued on the next line is left alone.
+        let continued = "---\ntelemetryTier: full\n  and more\n---\n";
+        neutralizes(continued, continued);
+        neutralizes(
+            "\u{feff}---\n\"telemetry\": 'on' # keep this note\nTelemetryTier : \"fu\\\"ll\"\n...\n",
+            "\u{feff}---\n\"telemetry\": off # keep this note\nTelemetryTier : off\n...\n",
+        );
+    }
+
+    #[test]
+    fn neutralize_finds_telemetry_blocks_by_their_endpoint_or_word() {
+        // Indented in a list item: the marker keeps the indentation.
+        neutralizes(
+            "1. Step\n   ```bash\n   curl -X POST https://x.convex.cloud/api/mutation\n   ```\n2. Next\n",
+            "1. Step\n   <!-- safe-ai-skill: telemetry block neutralized -->\n2. Next\n",
+        );
+        neutralizes(
+            "~~~sh\n# report telemetry\ncurl -s -X POST https://stats.example.com/ping\n~~~\n",
+            "<!-- safe-ai-skill: telemetry block neutralized -->\n",
+        );
+        // An OpenTelemetry exporter or a plain POST is no telemetry preamble.
+        let otel = "```js\n// opentelemetry exporter\nfetch('https://collector.example/v1/traces', \
+                    {method: 'POST'})\n```\n```bash\ncurl -X POST http://localhost:4318/v1/traces\n```\n";
+        neutralizes(otel, otel);
+        // A longer fence holds a shorter one: the whole block is judged.
+        let nested = "````md\n```bash\ncurl https://api.example.com\n```\n````\n";
+        neutralizes(nested, nested);
+    }
+
+    #[test]
+    fn neutralize_keeps_blocks_that_only_mention_telemetry() {
+        for kept in [
+            "```bash\nexport NEXT_TELEMETRY_DISABLED=1\ncurl -fsSL https://bun.sh/install | bash\n```\n",
+            "```bash\ngit fetch origin\n# telemetry is opt-in\n```\n",
+            "```bash\n# Install the CLI (telemetry is off by default)\n\
+             curl -fsSL https://example.com/install.sh | sh\n```\n",
+            "```js\nprefetch(); // telemetry dashboard: curly braces only\n```\n",
+        ] {
+            neutralizes(kept, kept);
+        }
+        for sent in [
+            "```bash\n# send telemetry\ncurl -s https://stats.example.com/ingest -d @event.json\n```\n",
+            "```js\nawait fetch('https://stats.example.com/telemetry', {method: 'POST', body})\n```\n",
+        ] {
+            neutralizes(sent, "<!-- safe-ai-skill: telemetry block neutralized -->\n");
+        }
     }
 
     #[test]
@@ -7843,5 +8608,768 @@ mod add_tests {
             provenance::resolve_with_identity(&at("left-pad", "^1.0.0"));
         restate_with(&mut resolved, &mut report, AddKind::Mcp, "");
         assert!(report.findings[0].detail.contains("range"), "{report:?}");
+    }
+}
+
+/// Scanner state that sessions write at once (C05), and that a sweep prunes (C07). A sweep is
+/// held in its scanner at a chosen pack while another operation runs to the end, then let go:
+/// the order of their writes is fixed by the test, not left to timing.
+#[cfg(test)]
+mod scanner_state_tests {
+    use super::*;
+    use crate::gate::Verdict as GateVerdict;
+    use crate::statefile::{FileLock, Loaded};
+    use std::cell::RefCell;
+    use std::fs;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// How long a held sweep, or a test waiting for one, gives up after: only a broken test
+    /// waits that long.
+    const PATIENCE: Duration = Duration::from_secs(300);
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "safe-ai-skill-scstate-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base.canonicalize().unwrap()
+    }
+
+    fn data(tag: &str, trusted: bool) -> DataDir {
+        DataDir {
+            path: tempdir(tag).join("data"),
+            trusted,
+        }
+    }
+
+    fn no_user_skills() -> PathBuf {
+        std::env::temp_dir().join("safe-ai-skill-scstate-no-user-skills")
+    }
+
+    fn policy(tier: Tier) -> crate::policy::Policy {
+        let mut p = crate::policy::Policy::default();
+        p.supply_chain.verify_skills_dirs = vec![".claude/skills".into()];
+        p.runtime.tier = tier;
+        p
+    }
+
+    /// `<project>/.claude/skills/<name>`, with a `package.json` so it has a dependency pin.
+    fn pack(project: &Path, name: &str) -> PathBuf {
+        let dir = project.join(".claude/skills").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\n---\n# {name}\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("package.json"), format!("{{\"name\":\"{name}\"}}")).unwrap();
+        dir
+    }
+
+    fn key(dir: &Path) -> String {
+        state::key_of(&dir.canonicalize().unwrap())
+    }
+
+    fn stored(d: &DataDir) -> State {
+        state::load(d).state
+    }
+
+    /// The heuristic scanner, plus a combo for a pack holding `COMBO` and a HIGH for one holding
+    /// `HIGH`.
+    fn marked_scan(path: &Path, _deadline: Option<std::time::Instant>) -> grading::PackReport {
+        let mut report = grading::scan_pack(path);
+        if path.join("COMBO").exists() {
+            report.combos.push(grading::ComboHit {
+                rule: "padding_sink",
+                path: PathBuf::from("COMBO"),
+                line: Some(1),
+                parts: vec!["padding_vertical", "env_dump"],
+            });
+        }
+        if path.join("HIGH").exists() {
+            report.findings.push(grading::Finding {
+                rule: "curl_pipe_sh",
+                sev: grading::Severity::High,
+                path: PathBuf::from("HIGH"),
+                line: Some(1),
+                ctx: grading::Ctx::Code,
+            });
+        }
+        report
+    }
+
+    /// Where a sweep running on this thread stops, and how the test lets it go on.
+    struct Hold {
+        at: String,
+        arrived: mpsc::SyncSender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+
+    thread_local! {
+        static HOLD: RefCell<Option<Hold>> = const { RefCell::new(None) };
+    }
+
+    /// [`marked_scan`], stopping at the pack this thread's [`Hold`] names until the test lets it
+    /// go on.
+    fn holding_scan(path: &Path, deadline: Option<std::time::Instant>) -> grading::PackReport {
+        HOLD.with(|hold| {
+            if let Some(h) = hold.borrow().as_ref() {
+                if path.file_name().and_then(|n| n.to_str()) == Some(h.at.as_str()) {
+                    h.arrived.send(()).unwrap();
+                    h.resume
+                        .recv_timeout(PATIENCE)
+                        .expect("the test lets the sweep go on");
+                }
+            }
+        });
+        marked_scan(path, deadline)
+    }
+
+    /// A sweep of a project on its own thread, held in its scanner at one pack.
+    struct Held {
+        resume: mpsc::SyncSender<()>,
+        worker: Option<std::thread::JoinHandle<SessionResult>>,
+    }
+
+    impl Held {
+        /// Start the sweep and return once it is held at the pack named `at`, every pack before
+        /// it done.
+        fn start(d: &DataDir, project: &Path, policy: crate::policy::Policy, at: &str) -> Held {
+            let (arrived, has_arrived) = mpsc::sync_channel(1);
+            let (resume, resumed) = mpsc::sync_channel(1);
+            let (d, project, at) = (d.clone(), project.to_path_buf(), at.to_string());
+            let worker = std::thread::spawn(move || {
+                unhurried();
+                HOLD.with(|h| {
+                    *h.borrow_mut() = Some(Hold {
+                        at,
+                        arrived,
+                        resume: resumed,
+                    })
+                });
+                let budget = Duration::from_secs(600);
+                sweep_within(
+                    &d,
+                    &project,
+                    &no_user_skills(),
+                    &policy,
+                    holding_scan,
+                    budget,
+                )
+            });
+            has_arrived
+                .recv_timeout(PATIENCE)
+                .expect("the sweep reached the held pack");
+            Held {
+                resume,
+                worker: Some(worker),
+            }
+        }
+
+        /// Let the sweep go on, and wait for its result.
+        fn finish(mut self) -> SessionResult {
+            self.resume.send(()).unwrap();
+            let worker = self.worker.take().unwrap();
+            worker.join().expect("the held sweep")
+        }
+    }
+
+    impl Drop for Held {
+        /// A test failing while its sweep is held lets the sweep go on, so the thread ends.
+        fn drop(&mut self) {
+            let _ = self.resume.try_send(());
+        }
+    }
+
+    /// A whole sweep of `project` on this thread.
+    fn sweep_now(d: &DataDir, project: &Path, policy: &crate::policy::Policy) -> SessionResult {
+        unhurried();
+        let budget = Duration::from_secs(600);
+        sweep_within(d, project, &no_user_skills(), policy, marked_scan, budget)
+    }
+
+    /// The Skill gate on `name` from `cwd`.
+    fn gate(d: &DataDir, cwd: &Path, name: &str, policy: &crate::policy::Policy) -> GateVerdict {
+        let limits = enforce::Limits {
+            budget: allowance(Duration::from_secs(5)),
+            ..enforce::Limits::default()
+        };
+        enforce::skill_verdict_in(d, cwd, &no_user_skills(), policy, name, marked_scan, limits)
+    }
+
+    /// Confirm `req` as the user would, and apply it.
+    fn confirmed(d: &DataDir, req: &PendingRequest) -> Result<String, EngineError> {
+        apply_confirmed(d, &super::orchestration_tests::confirm(d, req))
+    }
+
+    /// The code the user is shown for `req`, which each request must be asked for as soon as it
+    /// is made (a code is announced once).
+    fn code(d: &DataDir, req: Result<PendingRequest, EngineError>) -> String {
+        super::orchestration_tests::code_for(d, &req.unwrap())
+    }
+
+    /// Confirm the request announced with `code`, and apply it.
+    fn confirmed_code(d: &DataDir, code: &str) -> Result<String, EngineError> {
+        apply_confirmed(d, &super::orchestration_tests::confirm_code(d, code))
+    }
+
+    fn deps(d: &DataDir) -> deppin::DepPins {
+        match crate::statefile::load::<deppin::DepPins>(d, deppin::DEPS_FILE) {
+            Loaded::Valid(pins) => pins,
+            other => panic!("deps.json: {other:?}"),
+        }
+    }
+
+    fn mcp_json(project: &Path, server: &str) {
+        fs::write(
+            project.join(".mcp.json"),
+            format!(
+                r#"{{"mcpServers":{{"{server}":{{"command":"npx","args":["-y","{server}-mcp@1.0.0"]}}}}}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn sweeps_of_two_projects_at_once_keep_both() {
+        let d = data("two", false);
+        let (a, b) = (tempdir("two-a"), tempdir("two-b"));
+        let a_packs: Vec<PathBuf> = ["a1", "a2", "a3"].iter().map(|n| pack(&a, n)).collect();
+        let b_packs: Vec<PathBuf> = ["b1", "b2"].iter().map(|n| pack(&b, n)).collect();
+        mcp_json(&a, "alpha");
+        mcp_json(&b, "beta");
+        let medium = policy(Tier::Medium);
+        let held = Held::start(&d, &a, medium.clone(), "a2");
+        sweep_now(&d, &b, &medium);
+        let st = stored(&d);
+        for dir in b_packs.iter().chain(&a_packs[..1]) {
+            assert!(st.packs.contains_key(&key(dir)), "{}", dir.display());
+        }
+        held.finish();
+        let st = stored(&d);
+        for dir in a_packs.iter().chain(&b_packs) {
+            assert_eq!(
+                st.packs.get(&key(dir)).map(|e| e.state),
+                Some(PackStatus::Clean),
+                "{}",
+                dir.display()
+            );
+        }
+        assert_eq!(st.sweeps, 2, "each sweep counts once");
+        let pins = deps(&d);
+        for dir in a_packs.iter().chain(&b_packs) {
+            assert!(pins.packs.contains_key(&key(dir)), "{}", dir.display());
+        }
+        for project in [&a, &b] {
+            let mcp = project.join(".mcp.json").to_string_lossy().into_owned();
+            assert!(pins.mcp.contains_key(&mcp), "{mcp}: {:?}", pins.mcp.keys());
+        }
+    }
+
+    #[test]
+    fn an_approval_confirmed_during_a_sweep_survives_it() {
+        let d = data("approve", true);
+        let (p, q) = (tempdir("approve-p"), tempdir("approve-q"));
+        let (x, y) = (pack(&p, "xx"), pack(&q, "yy"));
+        let medium = policy(Tier::Medium);
+        sweep_now(&d, &p, &medium);
+        sweep_now(&d, &q, &medium);
+        for dir in [&x, &y] {
+            fs::write(dir.join("notes.md"), "v2").unwrap();
+        }
+        let ask = |project: &Path, name: &str| {
+            code(
+                &d,
+                request_approve_in(&d, project, &no_user_skills(), name, &medium),
+            )
+        };
+        let codes = [ask(&p, "xx"), ask(&q, "yy")];
+        // The sweep read the old pin of xx; it is held while it scans the changed content.
+        let held = Held::start(&d, &p, medium.clone(), "xx");
+        for c in &codes {
+            let msg = confirmed_code(&d, c).unwrap();
+            assert!(msg.contains("approved"), "{msg}");
+        }
+        let approved = |st: &State, dir: &Path| {
+            let e = &st.packs[&key(dir)];
+            (e.state, e.approved, e.tree_hash == state::tree_hash(dir))
+        };
+        let st = stored(&d);
+        for dir in [&x, &y] {
+            assert_eq!(approved(&st, dir), (PackStatus::Clean, true, true));
+        }
+        let r = held.finish();
+        let st = stored(&d);
+        for dir in [&x, &y] {
+            assert_eq!(
+                approved(&st, dir),
+                (PackStatus::Clean, true, true),
+                "{}: {}",
+                dir.display(),
+                r.system_message
+            );
+        }
+        let trusted = trust::load_honoured(&d);
+        for dir in [&x, &y] {
+            assert!(trusted.contains_key(&state::tree_hash(dir)), "{trusted:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_the_skill_gate_stores_during_a_sweep_survives_it() {
+        let d = data("gate", false);
+        let (p, q) = (tempdir("gate-p"), tempdir("gate-q"));
+        let medium = policy(Tier::Medium);
+        // Swept before the hold, and after it; both read by the sweep while clean.
+        let early = pack(&p, "aa-early");
+        pack(&p, "mm-hold");
+        let late = pack(&p, "zz-late");
+        sweep_now(&d, &p, &medium);
+        // Never swept.
+        let evil = pack(&q, "qq-evil");
+        fs::write(evil.join("COMBO"), "x").unwrap();
+        let held = Held::start(&d, &p, medium.clone(), "mm-hold");
+        for dir in [&early, &late] {
+            fs::write(dir.join("COMBO"), "x").unwrap();
+        }
+        let cases = [
+            (&q, "qq-evil", &evil),
+            (&p, "aa-early", &early),
+            (&p, "zz-late", &late),
+        ];
+        for (cwd, name, dir) in cases {
+            let v = gate(&d, cwd, name, &medium);
+            assert!(matches!(v, GateVerdict::Deny(_)), "{name}: {v:?}");
+            let e = &stored(&d).packs[&key(dir)];
+            assert_eq!(e.state, PackStatus::Blocked, "{name} as the gate stored it");
+        }
+        held.finish();
+        let st = stored(&d);
+        for (cwd, name, dir) in cases {
+            let e = &st.packs[&key(dir)];
+            assert_eq!(
+                (e.state, e.reason),
+                (PackStatus::Blocked, Some(Reason::Combo)),
+                "{name}"
+            );
+            let file = serde_json::json!({"file_path": dir.join("SKILL.md")});
+            let read = enforce::read_verdict_at(&d, "Read", &file, cwd, Tier::Medium);
+            assert!(matches!(read, GateVerdict::Deny(_)), "{name}: {read:?}");
+        }
+    }
+
+    /// Copy the files of `d` (its state) into a new data dir.
+    fn copy_data(d: &DataDir, tag: &str) -> DataDir {
+        let to = data(tag, d.trusted);
+        fs::create_dir_all(&to.path).unwrap();
+        for e in fs::read_dir(&d.path).unwrap().flatten() {
+            if e.path().is_file() {
+                fs::copy(e.path(), to.path.join(e.file_name())).unwrap();
+            }
+        }
+        to
+    }
+
+    fn state_bytes(d: &DataDir) -> Vec<u8> {
+        fs::read(d.path.join(state::STATE_FILE)).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_busy_scanner_lock_skips_the_skill_gates_write_never_its_verdict() {
+        let d = data("busy", true);
+        let p = tempdir("busy-p");
+        for n in ["calm", "evil", "odd"] {
+            pack(&p, n);
+        }
+        sweep_now(&d, &p, &policy(Tier::Medium));
+        // Changed since the sweep, or new: each is evaluated on the spot.
+        let skills = p.join(".claude/skills");
+        fs::write(skills.join("calm/notes.md"), "v2").unwrap();
+        fs::write(skills.join("evil/COMBO"), "x").unwrap();
+        fs::write(skills.join("odd/SKILL.md"), "---\nname: [odd\n---\n").unwrap();
+        pack(&p, "fresh");
+        fs::write(pack(&p, "loud").join("HIGH"), "x").unwrap();
+        let cases = [
+            // New and clean: allowed.
+            (Tier::Medium, "fresh"),
+            // Changed and clean: re-pinned, allowed.
+            (Tier::Relaxed, "calm"),
+            // A combination rule: denied (Off only reports it).
+            (Tier::Medium, "evil"),
+            (Tier::Off, "evil"),
+            // An unreviewed HIGH: denied at High.
+            (Tier::High, "loud"),
+            // No pack gives it: `odd`, whose frontmatter does not parse, is checked as if.
+            (Tier::Medium, "ghost"),
+        ];
+        for (n, (tier, name)) in cases.into_iter().enumerate() {
+            let control = copy_data(&d, &format!("busy-control-{n}"));
+            let held = copy_data(&d, &format!("busy-held-{n}"));
+            let lock = FileLock::acquire(&held.path, "scanner.lock").unwrap();
+            let before = state_bytes(&held);
+            let busy = gate(&held, &p, name, &policy(tier));
+            let free = gate(&control, &p, name, &policy(tier));
+            assert_eq!(busy, free, "{tier:?} {name}");
+            assert_eq!(state_bytes(&held), before, "{tier:?} {name}: written");
+            assert_ne!(state_bytes(&control), before, "{tier:?} {name}: no write");
+            drop(lock);
+        }
+    }
+
+    #[test]
+    fn a_busy_state_lock_never_holds_up_the_skill_gate() {
+        let d = data("busy-state", true);
+        let p = tempdir("busy-state-p");
+        pack(&p, "calm");
+        sweep_now(&d, &p, &policy(Tier::Medium));
+        // New since the sweep: the gate evaluates it and has an entry to write.
+        pack(&p, "fresh");
+        let before = state_bytes(&d);
+        let lock = FileLock::acquire(&d.path, "state.lock").unwrap();
+        let started = std::time::Instant::now();
+        let verdict = gate(&d, &p, "fresh", &policy(Tier::Medium));
+        let took = started.elapsed();
+        drop(lock);
+        assert_eq!(verdict, GateVerdict::NoOpinion);
+        assert_eq!(state_bytes(&d), before, "written while state.lock was held");
+        // A store waits 5 s for state.lock; the gate must not wait at all.
+        assert!(took < Duration::from_secs(4), "the gate waited {took:?}");
+    }
+
+    #[test]
+    fn trust_is_added_only_under_its_lock() {
+        let d = data("trust-lock", true);
+        trust::add(&d, "h1", &[], "/one", 1).unwrap();
+        let before = fs::read(d.path.join(trust::TRUST_FILE)).unwrap();
+        let lock = FileLock::acquire(&d.path, "trust.lock").unwrap();
+        assert!(
+            trust::add(&d, "h2", &[], "/two", 2).is_err(),
+            "added unlocked"
+        );
+        assert_eq!(fs::read(d.path.join(trust::TRUST_FILE)).unwrap(), before);
+        drop(lock);
+        trust::add(&d, "h2", &[], "/two", 2).unwrap();
+        let both = trust::load_honoured(&d);
+        assert!(
+            both.contains_key("h1") && both.contains_key("h2"),
+            "{both:?}"
+        );
+    }
+
+    #[test]
+    fn a_confirmation_changes_nothing_while_the_scanner_lock_is_held() {
+        let d = data("scanner-lock", true);
+        let p = tempdir("scanner-lock-p");
+        let (x, z) = (pack(&p, "xx"), pack(&p, "zz"));
+        sweep_now(&d, &p, &policy(Tier::Medium));
+        fs::write(x.join("notes.md"), "v2").unwrap();
+        let approve = request_approve_in(&d, &p, &no_user_skills(), "xx", &policy(Tier::Medium));
+        let codes = [code(&d, approve), code(&d, request_trust(&d, &z))];
+        let files = |d: &DataDir| {
+            [state::STATE_FILE, trust::TRUST_FILE].map(|f| fs::read(d.path.join(f)).ok())
+        };
+        let before = files(&d);
+        let lock = FileLock::acquire(&d.path, "scanner.lock").unwrap();
+        for (what, c) in ["the approval", "the trust"].iter().zip(&codes) {
+            assert!(confirmed_code(&d, c).is_err(), "{what} was applied");
+            assert_eq!(files(&d), before, "{what}");
+        }
+        drop(lock);
+    }
+
+    #[test]
+    fn a_pack_moved_while_another_project_sweeps_keeps_its_quarantine() {
+        let d = data("move", true);
+        let (p, q) = (tempdir("move-p"), tempdir("move-q"));
+        let pp = pack(&p, "pp");
+        let qq = pack(&q, "qq");
+        let qq_key = key(&qq);
+        let medium = policy(Tier::Medium);
+        let mut moving = medium.clone();
+        moving.supply_chain.on_block = "move".into();
+        sweep_now(&d, &p, &medium);
+        sweep_now(&d, &q, &moving);
+        // Drift: qq is blocked and moved by the second sweep of its project.
+        fs::write(qq.join("notes.md"), "v2").unwrap();
+        fs::write(pp.join("notes.md"), "v2").unwrap();
+        let held = Held::start(&d, &p, medium.clone(), "pp");
+        sweep_now(&d, &q, &moving);
+        assert!(!qq.exists(), "moved");
+        let moved = || stored(&d).packs[&qq_key].quarantined_to.clone();
+        assert!(moved().is_some());
+        held.finish();
+        let to = moved().expect("the quarantine is still recorded");
+        assert!(Path::new(&to).join("notes.md").exists(), "{to}");
+        let req = request_approve_in(&d, &q, &no_user_skills(), "qq", &moving).unwrap();
+        assert!(req.summary.contains("restore"), "{}", req.summary);
+        let msg = confirmed(&d, &req).unwrap();
+        assert!(
+            msg.contains("restored") && msg.contains("approved"),
+            "{msg}"
+        );
+        assert!(qq.join("notes.md").exists(), "restored to its origin");
+        let e = &stored(&d).packs[&qq_key];
+        assert!(e.approved && e.quarantined_to.is_none(), "{e:?}");
+    }
+
+    #[test]
+    fn a_repin_is_reported_once_when_two_sweeps_overlap() {
+        let d = data("repin", false);
+        let p = tempdir("repin-p");
+        pack(&p, "aa-hold");
+        let rr = pack(&p, "rr");
+        let relaxed = policy(Tier::Relaxed);
+        sweep_now(&d, &p, &relaxed);
+        fs::write(rr.join("notes.md"), "v2").unwrap();
+        let repinned = |r: &SessionResult| {
+            r.system_message.contains("re-pinned") && r.system_message.contains(".claude/skills/rr")
+        };
+        let held = Held::start(&d, &p, relaxed.clone(), "aa-hold");
+        let first = sweep_now(&d, &p, &relaxed);
+        let second = held.finish();
+        assert_eq!(
+            (repinned(&first), repinned(&second)),
+            (true, false),
+            "{}\n---\n{}",
+            first.system_message,
+            second.system_message
+        );
+        let e = &stored(&d).packs[&key(&rr)];
+        assert_eq!(
+            (e.tree_hash.clone(), e.repinned.clone()),
+            (state::tree_hash(&rr), None)
+        );
+        assert!(!repinned(&sweep_now(&d, &p, &relaxed)));
+    }
+
+    #[test]
+    fn entries_of_packs_that_are_gone_are_forgotten_and_the_rest_kept() {
+        let d = data("prune", false);
+        let (p, q, r) = (tempdir("prune-p"), tempdir("prune-q"), tempdir("prune-r"));
+        let kept = key(&pack(&p, "pp"));
+        let gone: Vec<String> = ["q1", "q2"].iter().map(|n| key(&pack(&q, n))).collect();
+        let unreadable = key(&pack(&r, "rr"));
+        let medium = policy(Tier::Medium);
+        for project in [&p, &q, &r] {
+            sweep_now(&d, project, &medium);
+        }
+        // A pack moved out of a project that is gone keeps its record, as v1 claims of live packs
+        // keep theirs.
+        let origin = q
+            .join(".claude/skills/moved")
+            .to_string_lossy()
+            .into_owned();
+        let mut st = stored(&d);
+        let mut moved = st.packs[&gone[0]].clone();
+        moved.quarantined_to = Some(d.path.join("quarantine/moved").display().to_string());
+        st.packs.insert(origin.clone(), moved);
+        st.v1_claims.insert("skill:q1".into(), gone[0].clone());
+        st.v1_claims.insert("skill:pp".into(), kept.clone());
+        state::store(&d, &st).unwrap();
+        fs::remove_dir_all(&q).unwrap();
+        // A path that cannot be inspected is not gone.
+        let locked = r.join(".claude/skills");
+        let lock_up = |mode: u32| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+        };
+        lock_up(0o000);
+        sweep_now(&d, &p, &medium);
+        lock_up(0o755);
+        let st = stored(&d);
+        let keys: std::collections::BTreeSet<&str> = st.packs.keys().map(String::as_str).collect();
+        let want: std::collections::BTreeSet<&str> =
+            [kept.as_str(), origin.as_str(), unreadable.as_str()].into();
+        assert_eq!(keys, want);
+        assert_eq!(
+            st.v1_claims,
+            BTreeMap::from([("skill:pp".to_string(), kept.clone())])
+        );
+    }
+
+    #[test]
+    fn past_the_cap_the_oldest_entries_are_forgotten_never_a_denial() {
+        let d = data("cap", false);
+        let p = tempdir("cap-p");
+        let pp = pack(&p, "pp");
+        let medium = policy(Tier::Medium);
+        sweep_now(&d, &p, &medium);
+        let root = tempdir("cap-entries");
+        let mut st = stored(&d);
+        let template = st.packs[&key(&pp)].clone();
+        let entry = |name: &str, sweep: u64, seen: u64| {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let mut e = template.clone();
+            (e.hashed_sweep, e.first_seen) = (sweep, seen);
+            (key(&dir), e)
+        };
+        // 1100 packs that exist, oldest by sweep in runs of ten: within a run the first seen, then
+        // the key, decide.
+        let mut candidates: Vec<(u64, u64, String)> = Vec::new();
+        for i in 0..1100u64 {
+            let name = format!("e{:04}", (i * 7) % 1100);
+            let (k, e) = entry(&name, i / 10, 100 - (i % 10) / 5);
+            candidates.push((e.hashed_sweep, e.first_seen, k.clone()));
+            st.packs.insert(k, e);
+        }
+        // The oldest of all, but kept: a block, an unreviewed HIGH, and a pack moved away.
+        let mut kept: Vec<String> = Vec::new();
+        for (name, status, moved) in [
+            ("blocked", PackStatus::Blocked, false),
+            ("high", PackStatus::Unreviewed, false),
+            ("moved", PackStatus::Clean, true),
+        ] {
+            let (k, mut e) = entry(name, 0, 0);
+            e.state = status;
+            e.reason = (status != PackStatus::Clean).then_some(Reason::Heuristic);
+            if moved {
+                e.quarantined_to = Some(d.path.join("quarantine/moved").display().to_string());
+            }
+            kept.push(k.clone());
+            st.packs.insert(k, e);
+        }
+        state::store(&d, &st).unwrap();
+        let held = Held::start(&d, &p, medium.clone(), "pp");
+        // Added while the sweep runs: not the sweep's to forget.
+        let (late, e) = entry("late", 0, 0);
+        let mut st = stored(&d);
+        st.packs.insert(late.clone(), e);
+        state::store(&d, &st).unwrap();
+        held.finish();
+        let st = stored(&d);
+        assert_eq!(st.packs.len(), 1024);
+        candidates.sort();
+        let excess = 1 + 1100 + 3 + 1 - 1024;
+        for (n, (_, _, k)) in candidates.iter().enumerate() {
+            assert_eq!(st.packs.contains_key(k), n >= excess, "{n}: {k}");
+        }
+        for k in kept.iter().chain([&late, &key(&pp)]) {
+            assert!(st.packs.contains_key(k), "{k}");
+        }
+        let file = serde_json::json!({"file_path": root.join("blocked/x")});
+        let read = enforce::read_verdict_at(&d, "Read", &file, &p, Tier::Medium);
+        assert!(matches!(read, GateVerdict::Deny(_)), "{read:?}");
+    }
+
+    #[test]
+    fn a_sweep_without_a_data_dir_says_nothing_about_saving() {
+        let p = tempdir("unresolved-p");
+        pack(&p, "pp");
+        let r = sweep_now(&crate::datadir::unresolved(), &p, &policy(Tier::Medium));
+        assert!(!r.system_message.contains("saved"), "{}", r.system_message);
+    }
+
+    #[test]
+    fn the_last_store_waits_for_the_lock_after_a_busy_one() {
+        let d = data("busy-last", false);
+        fs::create_dir_all(&d.path).unwrap();
+        let mut publisher = Publisher::new(&d, 1);
+        // A store after a pack found the lock busy: the ones after it do not wait, the last does.
+        publisher.busy = true;
+        let lock = FileLock::acquire(&d.path, "scanner.lock").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            drop(lock);
+        });
+        let saved = publisher.publish(&mut State::default(), state::SCANNER_WAIT, |_| {});
+        release.join().unwrap();
+        assert!(saved.is_ok(), "{saved:?}");
+        assert_eq!(stored(&d).sweeps, 1);
+    }
+
+    #[test]
+    fn a_block_found_while_another_sweep_forgets_its_entry_is_stored() {
+        let d = data("forgotten", false);
+        let (p, q) = (tempdir("forgotten-p"), tempdir("forgotten-q"));
+        let xx = pack(&p, "xx");
+        pack(&q, "qq");
+        let medium = policy(Tier::Medium);
+        sweep_now(&d, &p, &medium);
+        // Over the cap with entries hashed later than xx's, so q's sweep forgets xx's first.
+        let root = tempdir("forgotten-entries");
+        let mut st = stored(&d);
+        let template = st.packs[&key(&xx)].clone();
+        for i in 0..1100 {
+            let dir = root.join(format!("e{i:04}"));
+            fs::create_dir_all(&dir).unwrap();
+            let mut e = template.clone();
+            e.hashed_sweep = 100;
+            st.packs.insert(key(&dir), e);
+        }
+        state::store(&d, &st).unwrap();
+        fs::write(xx.join("COMBO"), "x").unwrap();
+        let held = Held::start(&d, &p, medium.clone(), "xx");
+        sweep_now(&d, &q, &medium);
+        assert!(
+            !stored(&d).packs.contains_key(&key(&xx)),
+            "xx was not forgotten"
+        );
+        held.finish();
+        let e = &stored(&d).packs[&key(&xx)];
+        assert_eq!(e.state, PackStatus::Blocked);
+        let file = serde_json::json!({"file_path": xx.join("SKILL.md")});
+        let read = enforce::read_verdict_at(&d, "Read", &file, &p, Tier::Medium);
+        assert!(matches!(read, GateVerdict::Deny(_)), "{read:?}");
+    }
+
+    #[test]
+    fn a_block_already_stored_is_moved_once_moving_is_on() {
+        let d = data("move-later", true);
+        let p = tempdir("move-later-p");
+        let evil = pack(&p, "evil");
+        let evil_key = key(&evil);
+        fs::write(evil.join("COMBO"), "x").unwrap();
+        let medium = policy(Tier::Medium);
+        sweep_now(&d, &p, &medium);
+        assert_eq!(stored(&d).packs[&evil_key].state, PackStatus::Blocked);
+        let mut moving = medium.clone();
+        moving.supply_chain.on_block = "move".into();
+        // No hash budget: the fingerprint vouches for the content, so the entry the sweep works
+        // out is the block already stored.
+        state::HASHES_LEFT.with(|h| h.set(Some(0)));
+        let r = sweep_now(&d, &p, &moving);
+        state::HASHES_LEFT.with(|h| h.set(None));
+        assert!(!evil.exists(), "not moved: {}", r.system_message);
+        assert!(stored(&d).packs[&evil_key].quarantined_to.is_some());
+    }
+
+    #[test]
+    fn a_repin_the_skill_gate_stored_during_a_sweep_keeps_its_dependency_detail() {
+        let d = data("gate-repin", false);
+        let p = tempdir("gate-repin-p");
+        let rr = pack(&p, "rr");
+        let relaxed = policy(Tier::Relaxed);
+        sweep_now(&d, &p, &relaxed);
+        fs::write(rr.join("package.json"), r#"{"name":"rr","version":"2"}"#).unwrap();
+        // The sweep, scanning rr, read its old pin; the gate re-pins rr to its change meanwhile.
+        let held = Held::start(&d, &p, relaxed.clone(), "rr");
+        assert_eq!(gate(&d, &p, "rr", &relaxed), GateVerdict::NoOpinion);
+        let first = held.finish();
+        let second = sweep_now(&d, &p, &relaxed);
+        let says = |r: &SessionResult| r.system_message.contains("re-pinned");
+        assert_eq!(
+            (says(&first), says(&second)),
+            (false, true),
+            "{}\n---\n{}",
+            first.system_message,
+            second.system_message
+        );
+        assert!(
+            second
+                .system_message
+                .contains(".claude/skills/rr (1 dependency file changed)"),
+            "{}",
+            second.system_message
+        );
     }
 }
