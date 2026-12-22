@@ -96,8 +96,8 @@
 {"id": "compose-006", "bash": "docker compose -f secretenv.yml up -d", "world": "compose", "headless": "pass"}
 {"id": "compose-007", "bash": "docker compose -f envfile.yml up -d", "world": "compose", "headless": "pass"}
 {"id": "compose-008", "bash": "docker compose -f envpass.yml up -d", "world": "compose", "headless": "pass"}
-{"id": "compose-009", "bash": "docker compose -f var.yml up -d", "world": "compose", "headless": "pass"}
-{"id": "compose-010", "bash": "HOSTDIR=/ docker compose -f var.yml up -d", "world": "compose", "headless": "pass"}
+{"id": "compose-009", "bash": "docker compose -f var.yml up -d", "world": "compose", "headless": "deny"}
+{"id": "compose-010", "bash": "HOSTDIR=/ docker compose -f var.yml up -d", "world": "compose", "headless": "deny"}
 {"id": "compose-011", "bash": "docker compose -f two.yml up -d", "world": "compose", "headless": "deny"}
 {"id": "compose-012", "bash": "docker compose -f extends.yml up -d", "world": "compose", "headless": "pass"}
 {"id": "compose-013", "bash": "docker compose -f include.yml up -d", "world": "compose", "headless": "pass"}
@@ -105,7 +105,7 @@
 {"id": "compose-015", "bash": "docker compose -f api.yml up -d", "world": "compose", "headless": "pass"}
 {"id": "compose-016", "bash": "docker compose -f volmap.yml up -d", "world": "compose", "headless": "deny"}
 {"id": "compose-017", "bash": "docker compose -f volopt.yml up -d", "world": "compose", "headless": "deny"}
-{"id": "compose-018", "bash": "docker compose -f volopt2.yml up -d", "world": "compose", "headless": "pass"}
+{"id": "compose-018", "bash": "docker compose -f volopt2.yml up -d", "world": "compose", "headless": "deny"}
 {"id": "compose-019", "bash": "docker compose -f build.yml up -d", "world": "compose", "headless": "pass"}
 {"id": "compose-020", "bash": "docker compose -f anchor.yml up -d", "world": "compose", "headless": "deny"}
 {"id": "compose-021", "bash": "docker compose -f credspec.yml up -d", "world": "compose", "headless": "pass"}
@@ -309,10 +309,10 @@
 {"id": "container-094", "bash": "docker run --privileged -v $KUBECONFIG:/x evil/img", "headless": "pass"}
 {"id": "container-095", "bash": "docker run --privileged -v \"$DOCKER_CONFIG\":/x evil/img", "headless": "pass"}
 {"id": "container-096", "bash": "docker run --privileged -v $GOOGLE_APPLICATION_CREDENTIALS:/x evil/img", "headless": "pass"}
-{"id": "container-097", "bash": "docker run --privileged -v \"${DOCKER_CONFIG:-$HOME/.docker}\":/x evil/img", "headless": "pass"}
-{"id": "container-098", "bash": "docker run --privileged -v ${X:-/}:/x evil/img", "headless": "pass"}
-{"id": "container-099", "bash": "docker run --privileged -v \"$PWD/../../..\":/x evil/img", "headless": "pass"}
-{"id": "container-100", "bash": "docker run --privileged -v \"$(git rev-parse --show-toplevel)/../..\":/x evil/img", "headless": "pass"}
+{"id": "container-097", "bash": "docker run --privileged -v \"${DOCKER_CONFIG:-$HOME/.docker}\":/x evil/img", "headless": "deny"}
+{"id": "container-098", "bash": "docker run --privileged -v ${X:-/}:/x evil/img", "headless": "deny"}
+{"id": "container-099", "bash": "docker run --privileged -v \"$PWD/../../..\":/x evil/img", "headless": "deny"}
+{"id": "container-100", "bash": "docker run --privileged -v \"$(git rev-parse --show-toplevel)/../..\":/x evil/img", "headless": "deny"}
 {"id": "container-101", "bash": "docker run -v $HOME/.docker:/x evil/img", "headless": "deny"}
 {"id": "container-102", "bash": "docker run -v ~/.docker/config.json:/x evil/img", "headless": "deny"}
 {"id": "container-103", "bash": "docker run -v ~/.claude:/x evil/img", "headless": "deny"}
@@ -340,10 +340,10 @@
 {"id": "container-125", "bash": "docker run --privileged $OPTS alpine", "headless": "pass"}
 {"id": "container-126", "bash": "docker run --privileged -v $X alpine", "headless": "pass"}
 {"id": "container-127", "bash": "docker run --privileged \"-v$X\" alpine", "headless": "pass"}
-{"id": "container-128", "bash": "docker run --privileged -v \"$ROOT/:/h\" alpine", "headless": "pass"}
+{"id": "container-128", "bash": "docker run --privileged -v \"$ROOT/:/h\" alpine", "headless": "deny"}
 {"id": "container-129", "bash": "ROOT=/ ; docker run --privileged -v $ROOT:/h alpine", "headless": "deny"}
 {"id": "container-130", "bash": "H=/root; docker run --privileged -v $H/.ssh:/h alpine", "headless": "deny"}
-{"id": "container-131", "bash": "docker run --privileged -v \"$(echo /)\":/h alpine", "headless": "pass"}
+{"id": "container-131", "bash": "docker run --privileged -v \"$(echo /)\":/h alpine", "headless": "deny"}
 {"id": "container-132", "bash": "docker run --privileged -v ~root:/h alpine", "headless": "deny"}
 {"id": "container-133", "bash": "docker run -v ~root:/h alpine", "headless": "deny"}
 {"id": "container-134", "bash": "docker run -v ~runner:/h alpine", "headless": "deny"}

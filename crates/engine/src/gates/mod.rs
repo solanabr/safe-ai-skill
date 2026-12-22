@@ -8,6 +8,7 @@ pub mod bash;
 pub(crate) mod codeuse;
 pub mod configchange;
 pub mod containers;
+pub(crate) mod copyargs;
 pub mod creddump;
 pub mod credpaths;
 pub mod encoded;

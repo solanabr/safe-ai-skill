@@ -111,6 +111,8 @@ pub struct Pins {
     observed: BTreeSet<String>,
     /// The pins this sweep changed, as it read them (`None`: there was none).
     before: BTreeMap<String, Option<PackDeps>>,
+    /// State keys whose entries the state keeps: their pins stay while their folder is gone.
+    kept: BTreeSet<String>,
 }
 
 impl Pins {
@@ -124,6 +126,7 @@ impl Pins {
             data,
             observed: BTreeSet::new(),
             before: BTreeMap::new(),
+            kept: BTreeSet::new(),
         }
     }
 
@@ -223,6 +226,12 @@ impl Pins {
         self.before.remove(key);
     }
 
+    /// Keep the pins of the packs at `keys`, whose entries the state still holds (one whose
+    /// folder is gone is kept for [`state::GONE_GRACE`]), whether or not their folders are there.
+    pub(crate) fn keep(&mut self, keys: impl IntoIterator<Item = String>) {
+        self.kept.extend(keys);
+    }
+
     /// Compare the project's `.mcp.json` launches with last session's, append a report line for
     /// any change to `result`, forget pins of packs that no longer exist, and store the pins.
     ///
@@ -283,9 +292,9 @@ impl Pins {
                 text.push_str(&line);
             }
         }
-        let observed = &self.observed;
+        let (observed, kept) = (&self.observed, &self.kept);
         data.packs
-            .retain(|k, _| observed.contains(k) || state::path_of(k).exists());
+            .retain(|k, _| observed.contains(k) || kept.contains(k) || state::path_of(k).exists());
         data.mcp.retain(|k, _| Path::new(k).exists());
         // Past the caps, keep what this sweep saw and drop the rest (oldest keys first).
         while data.packs.len() > MAX_PACK_PINS {
@@ -678,6 +687,7 @@ mod tests {
             data: DepPins::default(),
             observed: BTreeSet::new(),
             before: BTreeMap::new(),
+            kept: BTreeSet::new(),
         };
         // A spent sweep budget skips the snapshot and leaves the entry alone.
         pins.observe(&d, &mut entry, Some(Instant::now()));

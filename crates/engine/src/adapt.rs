@@ -701,7 +701,101 @@ pub fn bash_reason(command: &str, cwd: &Path, targets: &CodexTargets) -> Option<
     if let Some(reason) = targets.shell.bash_reason(command, cwd) {
         return Some(reason);
     }
-    bash_reason_depth(command, cwd, targets, 0)
+    let shell = Shell {
+        targets,
+        makes_links: makes_links(command, cwd, targets),
+    };
+    bash_reason_depth(command, cwd, &shell, 0)
+}
+
+/// Whether a command of the line `command` makes or re-points a link the line shows
+/// ([`crate::gates::targets::line_links`]): `ln`, a copy of a link, an unpacker, typed code that
+/// calls symlink. A script or program that makes one is not seen.
+fn makes_links(command: &str, cwd: &Path, codex: &CodexTargets) -> bool {
+    use crate::gates::targets;
+    let parsed = crate::context::shell::parse(command);
+    if !targets::may_make_links(&parsed) {
+        return false;
+    }
+    let env = |name: &str| std::env::var(name).ok();
+    let start = targets::Scope::new(&env, codex.home.as_deref(), None, cwd, true);
+    targets::line_links(&parsed, &start).makes
+}
+
+/// What [`bash_reason_depth`] judges a Codex command's words with: the protected places, and
+/// whether the line makes a link ([`makes_links`]).
+struct Shell<'a> {
+    targets: &'a CodexTargets,
+    makes_links: bool,
+}
+
+impl Shell<'_> {
+    /// [`patch_target_reason`] of a shell word, and on a line that makes a link, where a `..` in it
+    /// steps back from a name that is not there yet, its rest at its worst ([`unplaced`]); a file
+    /// tool makes no link, so its paths fold such a `..` as text.
+    fn reason(&self, word: &str, cwd: &Path) -> Option<String> {
+        patch_target_reason(word, cwd, self.targets).or_else(|| {
+            if !self.makes_links {
+                return None;
+            }
+            let joined = joined(word, cwd, self.targets.home.as_deref());
+            match crate::localfs::landing(&joined) {
+                crate::localfs::Landing::Unknown { tail } => unplaced(word, &tail, self.targets),
+                _ => None,
+            }
+        })
+    }
+}
+
+/// Why an [`unplaced`] path is judged at its worst, as a reason says it.
+const UNPLACED: &str = "a `..` in it steps back from a name that is not there yet, which a link \
+                        the line makes could lead anywhere";
+
+/// [`patch_target_reason`] for the shell word `target` at its worst: `tail`, the rest after a `..`
+/// that steps back from a name that is not there yet, may be in any folder, so it counts as Codex
+/// hook config, Claude Code settings, the safe-ai-skill binary or a login-shell file wherever one
+/// ends with it.
+fn unplaced(target: &str, tail: &Path, targets: &CodexTargets) -> Option<String> {
+    let file = lower_components(tail).pop()?;
+    if file == "hooks.json" || file == "config.toml" {
+        return Some(format!(
+            "safe-ai-skill: `{target}` may land on Codex hook config, which runs safe-ai-skill's \
+             gates: {UNPLACED}. Edit it yourself, outside the agent."
+        ));
+    }
+    let settings = file == "settings.json" || file == "settings.local.json";
+    if settings && !targets.own_only {
+        return Some(format!(
+            "safe-ai-skill: `{target}` may land on Claude Code settings, which a Codex session \
+             may not change: {UNPLACED}. Edit it yourself, outside the agent."
+        ));
+    }
+    let engines = targets.engines.iter().chain(&targets.path_names);
+    if ENGINE_NAMES.contains(&file.as_str())
+        || engines.into_iter().any(|e| ends_with_parts(e, tail))
+    {
+        return Some(format!(
+            "safe-ai-skill: `{target}` may land on the safe-ai-skill binary the Codex hooks run: \
+             {UNPLACED}; replacing or deleting it would turn the gates off."
+        ));
+    }
+    let login = shellrc::LOGIN_FILES.iter();
+    if login
+        .into_iter()
+        .any(|f| ends_with_parts(Path::new(f), tail))
+    {
+        return Some(format!(
+            "safe-ai-skill: `{target}` may land on a login-shell startup file, which Codex runs \
+             its hooks through: {UNPLACED}. Edit it yourself, outside the agent."
+        ));
+    }
+    None
+}
+
+/// Whether `full` ends with the parts of `tail` (compared as [`same_path`] does).
+fn ends_with_parts(full: &Path, tail: &Path) -> bool {
+    let (full, tail) = (lower_components(full), lower_components(tail));
+    !tail.is_empty() && full.len() >= tail.len() && full[full.len() - tail.len()..] == tail[..]
 }
 
 /// Why a Codex `apply_patch` may not apply: a file it touches is a shell startup file the
@@ -731,12 +825,8 @@ fn path_like(piece: &str) -> bool {
     piece.contains('/') || piece.starts_with('~') || (cfg!(windows) && piece.contains('\\'))
 }
 
-fn bash_reason_depth(
-    command: &str,
-    cwd: &Path,
-    targets: &CodexTargets,
-    depth: usize,
-) -> Option<String> {
+fn bash_reason_depth(command: &str, cwd: &Path, shell: &Shell, depth: usize) -> Option<String> {
+    let targets = shell.targets;
     let toks = tokenize(command);
     let mut leader: Option<String> = None;
     let mut after_out = false;
@@ -763,24 +853,22 @@ fn bash_reason_depth(
         // in interpreter code are checked whatever command they sit in.
         if code || word.contains(char::is_whitespace) {
             if depth < 2 {
-                if let Some(reason) = bash_reason_depth(word, cwd, targets, depth + 1) {
+                if let Some(reason) = bash_reason_depth(word, cwd, shell, depth + 1) {
                     return Some(reason);
                 }
             }
-            if let Some(reason) =
-                code_paths(word).find_map(|p| patch_target_reason(p, cwd, targets))
-            {
+            if let Some(reason) = code_paths(word).find_map(|p| shell.reason(p, cwd)) {
                 return Some(reason);
             }
         }
         if depth > 0 && path_like(word) {
-            if let Some(reason) = patch_target_reason(word, cwd, targets) {
+            if let Some(reason) = shell.reason(word, cwd) {
                 return Some(reason);
             }
         }
         if after_out {
             after_out = false;
-            if let Some(reason) = patch_target_reason(word, cwd, targets) {
+            if let Some(reason) = shell.reason(word, cwd) {
                 return Some(reason);
             }
             continue;
@@ -816,7 +904,7 @@ fn bash_reason_depth(
             ));
         }
         if path_like || mutator {
-            if let Some(reason) = patch_target_reason(word, cwd, targets) {
+            if let Some(reason) = shell.reason(word, cwd) {
                 return Some(reason);
             }
         }

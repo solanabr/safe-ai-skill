@@ -108,8 +108,9 @@ pub struct Entry {
     pub quote: Quote,
     /// Decoded value. A secret: never print it.
     pub value: Vec<u8>,
-    /// Body bytes an edit replaces: the quoted value with its quotes, or for a bare value
-    /// everything to the end of the line, so an inline comment goes with it.
+    /// Body bytes an edit replaces, from the byte after `=` (blanks there included): through
+    /// the closing quote of a quoted value, or for a bare value to the end of the line, so an
+    /// inline comment goes with it.
     pub value_span: Range<usize>,
 }
 
@@ -322,6 +323,8 @@ fn dotenv_entry(
     let key = String::from_utf8(line[start..key_end].to_vec()).ok()?;
     let value_start = skip_blanks(line, eq + 1);
 
+    // An edit replaces from the byte after `=`: a blank there ends a shell assignment, so
+    // `K= old` sets nothing in a shell that sources the file, and runs `old`.
     if let Some(&quote @ (b'\'' | b'"')) = line.get(value_start) {
         if let Some((close, end)) = scan_quoted(body, value_start, quote) {
             let raw = &body[value_start + 1..close];
@@ -335,7 +338,7 @@ fn dotenv_entry(
                 export,
                 quote,
                 value,
-                value_span: value_start..close + 1,
+                value_span: eq + 1..close + 1,
             };
             return Some((entry, end));
         }
@@ -347,7 +350,7 @@ fn dotenv_entry(
         export,
         quote: Quote::Bare,
         value: line[value_start..value_end].to_vec(),
-        value_span: value_start..content_end,
+        value_span: eq + 1..content_end,
     };
     Some((entry, next))
 }
@@ -703,13 +706,20 @@ mod tests {
 
     #[test]
     fn value_spans() {
-        let body = b"A=bare # c\nB = \"q\" # c\nC='s'\nD=\n";
+        let body = b"A=bare # c\nB = \"q\" # c\nC='s'\nD=\nE= old\nexport F=\t'x'\n";
         let f = EnvFile::parse(body);
         let spans: Vec<&[u8]> = f
             .entries()
             .map(|(_, e)| &body[e.value_span.clone()])
             .collect();
-        assert_eq!(spans, [&b"bare # c"[..], b"\"q\"", b"'s'", b""]);
+        // From the byte after `=`: an edit drops the blanks there, which a shell reads as the end
+        // of the assignment (`E= old` runs `old`).
+        assert_eq!(
+            spans,
+            [&b"bare # c"[..], b" \"q\"", b"'s'", b"", b" old", b"\t'x'"]
+        );
+        let values: Vec<&[u8]> = f.entries().map(|(_, e)| e.value.as_slice()).collect();
+        assert_eq!(values, [&b"bare"[..], b"q", b"s", b"", b"old", b"x"]);
     }
 
     #[test]

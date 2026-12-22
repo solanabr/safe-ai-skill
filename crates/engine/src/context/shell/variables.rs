@@ -679,6 +679,146 @@ pub const TEMP_VARS: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
 /// The value [`TEMP_VARS`] stand for, unless the line sets one, or may ([`names_bare`]).
 pub const TEMP_DIR: &str = "/tmp";
 
+/// The folders [`TEMP_VARS`] name in a command whose hook reads `own` from them: `own`, and each of
+/// Claude Code's temporary folders that is another one ([`claude_temps`]). A command in Claude
+/// Code's sandbox reads `$TMPDIR` as one of those while its hook reads its own, so a path through
+/// them counts in each.
+pub fn temp_folders(own: &str) -> Vec<String> {
+    let own_folder = own.trim_end_matches('/');
+    let others = claude_temps();
+    let others = others
+        .into_iter()
+        .filter(|folder| folder.trim_end_matches('/') != own_folder);
+    std::iter::once(own.to_string()).chain(others).collect()
+}
+
+/// Claude Code's temporary folders that are there, looked up once ([`claude_temp_candidates`]).
+#[cfg(not(test))]
+pub(crate) fn claude_temps() -> Vec<String> {
+    static FOLDERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let found = || {
+        let given = std::env::var("CLAUDE_CODE_TMPDIR").ok();
+        folders(claude_temp_candidates(
+            given.as_deref(),
+            uid(),
+            &fallback_root(),
+        ))
+    };
+    FOLDERS.get_or_init(found).clone()
+}
+
+/// In a unit test there are none, unless [`with_claude_temp`] gives one.
+#[cfg(test)]
+pub(crate) fn claude_temps() -> Vec<String> {
+    folders(
+        CLAUDE_TEMP
+            .with(|folder| folder.borrow().clone())
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// Where Claude Code may keep its temporary folder: `given` (`CLAUDE_CODE_TMPDIR`, when it is a
+/// full path) and the `claude-<uid>` folder it makes there; where none is given, the
+/// `claude-<uid>` folder in `fallback` (`/tmp`, [`fallback_root`]).
+fn claude_temp_candidates(given: Option<&str>, uid: Option<u32>, fallback: &str) -> Vec<String> {
+    let given = given.filter(|dir| dir.starts_with('/'));
+    let made = |base: &str| uid.map(|uid| format!("{}/claude-{uid}", base.trim_end_matches('/')));
+    match given {
+        Some(dir) => std::iter::once(dir.to_string()).chain(made(dir)).collect(),
+        None => made(fallback).into_iter().collect(),
+    }
+}
+
+/// Test-only: in a `test-hooks` build, the folder that stands for `/tmp` in Claude Code's fallback
+/// folder (`/tmp/claude-<uid>`), so an end-to-end test plants a link there and never looks in this
+/// machine's own. Never read in a release build.
+#[cfg(all(feature = "test-hooks", not(test)))]
+const TEST_CLAUDE_TMP_ROOT_ENV: &str = "SAFE_AI_SKILL_TEST_CLAUDE_TMP_ROOT";
+
+/// Where Claude Code makes its fallback `claude-<uid>` folder: [`TEMP_DIR`], or in a `test-hooks`
+/// build the full path [`TEST_CLAUDE_TMP_ROOT_ENV`] gives.
+#[cfg(not(test))]
+fn fallback_root() -> String {
+    #[cfg(feature = "test-hooks")]
+    if let Some(root) = std::env::var(TEST_CLAUDE_TMP_ROOT_ENV)
+        .ok()
+        .filter(|root| root.starts_with('/'))
+    {
+        return root;
+    }
+    TEMP_DIR.to_string()
+}
+
+/// What the temporary folder's variable `name` (one of [`TEMP_VARS`]) may hold in a command, as the
+/// hook's environment gives it, `None` for unset: `TMPDIR` its value, or where it has none both
+/// [`TEMP_DIR`] and unset (Claude Code gives it the commands it runs, not its hooks), and each of
+/// Claude Code's temporary folders ([`temp_folders`]); `TMP` and `TEMP` their value and unset,
+/// which a command may have them as, or unset where it has none.
+pub fn temp_readings(name: &str) -> Vec<Option<String>> {
+    let value = std::env::var(name).ok().filter(|value| !value.is_empty());
+    match (name, value) {
+        ("TMPDIR", Some(value)) => temp_folders(&value).into_iter().map(Some).collect(),
+        ("TMPDIR", None) => {
+            let mut readings: Vec<Option<String>> =
+                temp_folders(TEMP_DIR).into_iter().map(Some).collect();
+            readings.insert(1, None);
+            readings
+        }
+        (_, Some(value)) => vec![Some(value), None],
+        (_, None) => vec![None],
+    }
+}
+
+/// Those of `paths` that are folders, each once.
+fn folders(paths: Vec<String>) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for path in paths {
+        let folder = path.trim_end_matches('/');
+        let seen = found.iter().any(|f| f.trim_end_matches('/') == folder);
+        if !seen && crate::localfs::is_dir(std::path::Path::new(&path)) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The process's effective user id.
+#[cfg(unix)]
+fn uid() -> Option<u32> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    Some(unsafe { libc::geteuid() })
+}
+
+#[cfg(not(unix))]
+fn uid() -> Option<u32> {
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLAUDE_TEMP: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with `folder` as Claude Code's temporary folder, on this thread.
+#[cfg(test)]
+pub(crate) fn with_claude_temp<T>(folder: &str, f: impl FnOnce() -> T) -> T {
+    let before = CLAUDE_TEMP.with(|cell| cell.replace(Some(folder.to_string())));
+    let out = f();
+    CLAUDE_TEMP.with(|cell| cell.replace(before));
+    out
+}
+
+/// What the temporary folder's variable `name` stands for where a line's paths are read with
+/// [`TEMP_DIR`] for the temporary folder: `TMPDIR` that; `TMP` and `TEMP` the hook's value, and
+/// nothing where it has none, as for any variable that is unset.
+pub fn temp_stand_in(name: &str) -> Option<String> {
+    match name {
+        "TMPDIR" => Some(TEMP_DIR.to_string()),
+        _ => std::env::var(name).ok().filter(|value| !value.is_empty()),
+    }
+}
+
 /// Whether the line has the variable `name` as a word of its own, as what gives it a value does: `for
 /// TMPDIR in …`, `read -r TMPDIR`, `printf -v TMPDIR …`.
 pub fn names_bare(command: &str, name: &str) -> bool {
@@ -686,25 +826,93 @@ pub fn names_bare(command: &str, name: &str) -> bool {
     words.any(|word| word == name)
 }
 
-/// `text` with `${TMPDIR:-…}` and what `mktemp` prints replaced by a path in a temporary folder:
-/// neither is ever a file that exists elsewhere.
-pub fn with_temp_paths(text: &str) -> Cow<'_, str> {
-    let mut text = Cow::Borrowed(text);
-    for name in TEMP_VARS {
-        for default in [":-", "-"] {
-            let open = format!("${{{name}{default}");
-            while let Some(at) = text.find(&open) {
-                let Some(len) = text[at..].find('}') else {
-                    break;
-                };
-                text = Cow::Owned(format!(
-                    "{}{TEMP_DIR}{}",
-                    &text[..at],
-                    &text[at + len + 1..]
-                ));
+/// The operators that give a variable a default where it is unset.
+const DEFAULTS: [&str; 4] = [":-", "-", ":=", "="];
+
+/// `text` with each `${TMPDIR:-…}` and its kind (`${TMP-…}`, `${TEMP:=…}`) read as each value the
+/// variable may hold ([`temp_readings`]), its default where it may be unset, and what `mktemp`
+/// prints replaced by a path in a temporary folder, which is never a file that exists elsewhere:
+/// the hook's own reading first, at most [`MAX_VALUES`] texts.
+pub fn with_temp_readings(text: &str) -> Vec<String> {
+    let mut texts = vec![String::new()];
+    let mut rest = text;
+    while let Some((at, name, open)) = next_temp_default(rest) {
+        let Some(len) = rest[at..].find('}') else {
+            break;
+        };
+        let default = &rest[at + open..at + len];
+        let mut values: Vec<String> = Vec::new();
+        for reading in temp_readings(name) {
+            let value = reading.unwrap_or_else(|| default.to_string());
+            if !values.contains(&value) {
+                values.push(value);
             }
         }
+        if texts.len().saturating_mul(values.len()) > MAX_VALUES {
+            values.truncate(1);
+        }
+        let before = &rest[..at];
+        texts = texts
+            .iter()
+            .flat_map(|text| {
+                values
+                    .iter()
+                    .map(move |value| format!("{text}{before}{value}"))
+            })
+            .collect();
+        rest = &rest[at + len + 1..];
     }
+    let texts = texts.into_iter().map(|text| text + rest);
+    texts
+        .map(|text| with_mktemp_paths(&text).into_owned())
+        .collect()
+}
+
+/// The first `${NAME:-` or its kind in `text` of the temporary folder's variables: where it starts,
+/// the variable, and the length of that opening.
+fn next_temp_default(text: &str) -> Option<(usize, &'static str, usize)> {
+    let opens = TEMP_VARS.iter().flat_map(|name| {
+        let opens = DEFAULTS.iter().map(move |op| format!("${{{name}{op}"));
+        opens.map(move |open| (*name, open))
+    });
+    let found = opens.filter_map(|(name, open)| Some((text.find(&open)?, name, open.len())));
+    found.min_by_key(|(at, ..)| *at)
+}
+
+/// `text` as the hook's own reading of the temporary folder's variables ([`with_temp_readings`]).
+pub fn with_temp_paths(text: &str) -> Cow<'_, str> {
+    let mut texts = with_temp_readings(text);
+    Cow::Owned(texts.swap_remove(0))
+}
+
+/// [`with_temp_paths`], `${TMPDIR:-…}` being the temporary folder `folder`.
+pub fn with_temp_paths_in<'t>(text: &'t str, folder: &str) -> Cow<'t, str> {
+    let mut text = Cow::Borrowed(text);
+    let mut from = 0;
+    while let Some((at, name, open)) = next_temp_default(&text[from..]) {
+        let at = from + at;
+        let Some(len) = text[at..].find('}') else {
+            break;
+        };
+        let given = &text[at + open..at + len];
+        let value = match name {
+            "TMPDIR" => folder.to_string(),
+            _ => temp_readings(name)
+                .swap_remove(0)
+                .unwrap_or_else(|| given.to_string()),
+        };
+        text = Cow::Owned(format!("{}{value}{}", &text[..at], &text[at + len + 1..]));
+        from = at + value.len();
+    }
+    match with_mktemp_paths(&text) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(owned) => Cow::Owned(owned),
+    }
+}
+
+/// `text` with what `mktemp` prints replaced by a path in a temporary folder.
+fn with_mktemp_paths(text: &str) -> Cow<'_, str> {
+    let mut text = Cow::Borrowed(text);
     for (open, close) in [("$(mktemp", ')'), ("`mktemp", '`')] {
         let mut from = 0;
         while let Some(at) = text[from..].find(open).map(|i| from + i) {
@@ -749,7 +957,7 @@ impl LinePaths {
         let mut vars: Vec<(String, String)> = TEMP_VARS
             .iter()
             .filter(|name| !names_bare(command, name))
-            .map(|name| (name.to_string(), TEMP_DIR.to_string()))
+            .filter_map(|name| Some((name.to_string(), temp_stand_in(name)?)))
             .chain(known.iter().map(|(n, v)| (n.to_string(), v.clone())))
             .collect();
         // The line's own values may use these (`D=$HOME/x`).
@@ -758,17 +966,34 @@ impl LinePaths {
             line.push_str(&format!("{name}='{}'\n", value.replace('\'', "'\\''")));
         }
         line.push_str(command);
-        vars.extend(same_line_assignments(&with_temp_paths(&line)));
-        LinePaths {
-            vars,
-            lists: lists(parsed),
+        // Each reading of the temporary folder's variables gives the line's own values: a name it
+        // gives another value counts with each ([`with_temp_readings`]).
+        let mut lists = lists(parsed);
+        let assigned: Vec<Vec<(String, String)>> = with_temp_readings(&line)
+            .iter()
+            .map(|line| same_line_assignments(line))
+            .collect();
+        let first = assigned.first().cloned().unwrap_or_default();
+        for (name, _) in &first {
+            let mut values: Vec<String> = Vec::new();
+            for given in &assigned {
+                let value = given.iter().rev().find(|(n, _)| n == name);
+                if let Some((_, value)) = value.filter(|(_, v)| !values.contains(v)) {
+                    values.push(value.clone());
+                }
+            }
+            if values.len() > 1 && !lists.iter().any(|(n, _)| n == name) {
+                lists.push((name.clone(), values));
+            }
         }
+        vars.extend(first);
+        LinePaths { vars, lists }
     }
 
     /// Every text `raw` stands for; none when a part of it is not spelled out.
     pub fn expand(&self, raw: &str) -> Vec<String> {
         const MAX_ROUNDS: usize = 4;
-        let mut texts = vec![with_temp_paths(raw).into_owned()];
+        let mut texts = with_temp_readings(raw);
         // A value may name another variable.
         for _ in 0..MAX_ROUNDS {
             if !texts.iter().any(|t| t.contains(['$', '`'])) {
@@ -881,5 +1106,108 @@ mod tests {
             commands.iter().any(|c| c == "pkill -f claude"),
             "{commands:?}"
         );
+    }
+
+    #[test]
+    fn the_temporary_folders_are_the_hooks_and_claude_codes_where_it_is_another() {
+        use super::{temp_folders, with_claude_temp};
+        let base = std::env::temp_dir().join(format!("sas-claude-temp-{}", std::process::id()));
+        let claude = base.join("claude-501");
+        std::fs::create_dir_all(&claude).unwrap();
+        let claude = claude.to_string_lossy().into_owned();
+        assert_eq!(temp_folders("/var/t"), ["/var/t"]);
+        with_claude_temp(&claude, || {
+            assert_eq!(
+                temp_folders("/var/t/"),
+                ["/var/t/".to_string(), claude.clone()]
+            );
+            assert_eq!(temp_folders(&format!("{claude}/")), [format!("{claude}/")]);
+        });
+        // One that is not there is no folder of a command's.
+        let gone = base.join("gone").to_string_lossy().into_owned();
+        with_claude_temp(&gone, || assert_eq!(temp_folders("/var/t"), ["/var/t"]));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Claude Code keeps its temporary folder in `CLAUDE_CODE_TMPDIR`, in the `claude-<uid>`
+    /// folder it makes there, or in `/tmp/claude-<uid>`: each counts where it is there.
+    #[test]
+    fn claude_codes_temporary_folders_are_where_it_may_keep_one() {
+        use super::{claude_temp_candidates, folders, uid};
+        let candidates = |given, uid| claude_temp_candidates(given, uid, "/tmp");
+        // Given one, Claude Code keeps its folder there, not in `/tmp`.
+        assert_eq!(
+            candidates(Some("/srv/t/"), Some(501)),
+            ["/srv/t/", "/srv/t/claude-501"]
+        );
+        assert_eq!(candidates(Some("/srv/t"), None), ["/srv/t"]);
+        // Given none, an empty one or a relative one it takes no folder from, in `/tmp`.
+        assert_eq!(candidates(None, Some(501)), ["/tmp/claude-501"]);
+        assert_eq!(candidates(Some(""), Some(501)), ["/tmp/claude-501"]);
+        assert_eq!(candidates(Some("t"), Some(501)), ["/tmp/claude-501"]);
+        assert_eq!(candidates(None, None), Vec::<String>::new());
+        // A test build's stand-in for `/tmp` (`SAFE_AI_SKILL_TEST_CLAUDE_TMP_ROOT`).
+        assert_eq!(
+            claude_temp_candidates(None, Some(501), "/srv/r/"),
+            ["/srv/r/claude-501"]
+        );
+        let base = std::env::temp_dir().join(format!("sas-claude-temps-{}", std::process::id()));
+        let made = base.join("claude-501");
+        std::fs::create_dir_all(&made).unwrap();
+        let (base_text, made_text) = (
+            base.to_string_lossy().into_owned(),
+            made.to_string_lossy().into_owned(),
+        );
+        let gone = base.join("gone").to_string_lossy().into_owned();
+        let given = vec![
+            base_text.clone(),
+            format!("{base_text}/"),
+            made_text.clone(),
+            gone,
+        ];
+        assert_eq!(folders(given), [base_text, made_text]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let file = base.join("mine");
+            std::fs::write(&file, "x").unwrap();
+            assert_eq!(uid(), Some(std::fs::metadata(&file).unwrap().uid()));
+        }
+        #[cfg(not(unix))]
+        assert_eq!(uid(), None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// What each temporary folder's variable may hold, as the test's own environment has it:
+    /// `TMPDIR` its value, or `/tmp` and unset; `TMP` and `TEMP` their value and unset, or unset.
+    fn readings(name: &str) -> Vec<Option<String>> {
+        match (std::env::var(name).ok().filter(|v| !v.is_empty()), name) {
+            (Some(value), "TMPDIR") => vec![Some(value)],
+            (None, "TMPDIR") => vec![Some("/tmp".to_string()), None],
+            (Some(value), _) => vec![Some(value), None],
+            (None, _) => vec![None],
+        }
+    }
+
+    /// A temporary folder's variable reads as each value it may hold, and as its default where it
+    /// may be unset (`${TMPDIR:-$HOME}` is the home where `TMPDIR` is unset).
+    #[test]
+    fn a_temporary_folders_variable_reads_as_each_value_it_may_hold() {
+        use super::{temp_readings, with_temp_readings};
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            assert_eq!(temp_readings(name), readings(name), "{name}");
+            for default in [":-", "-", ":=", "="] {
+                let text = format!("${{{name}{default}/x}}/k");
+                let want: Vec<String> = readings(name)
+                    .into_iter()
+                    .map(|value| format!("{}/k", value.unwrap_or_else(|| "/x".to_string())))
+                    .collect();
+                assert_eq!(with_temp_readings(&text), want, "{text}");
+            }
+        }
+        // Two of them give every pair of their values.
+        let both = with_temp_readings("${TMP:-/a}:${TEMP:-/b}");
+        assert_eq!(both.len(), readings("TMP").len() * readings("TEMP").len());
+        assert_eq!(with_temp_readings("/x/$TMPDIR/k"), ["/x/$TMPDIR/k"]);
     }
 }

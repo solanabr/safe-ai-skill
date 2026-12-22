@@ -340,6 +340,8 @@ pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
     // Past `MAX_DEPTH` the working folder is not known: a relative write or removal there asks.
     let mut beyond = false;
     let mut unsure = false;
+    // A word past what the kernel takes in one lookup, named as one of Grok's files.
+    let mut unlooked: Option<String> = None;
     for (at, cmd) in parsed.commands.iter().enumerate() {
         let program = cmd.program();
         let resolve = |word: &str| resolve(word, here.as_deref(), home.as_deref());
@@ -366,6 +368,13 @@ pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
             let paths = land(word);
             if paths.is_empty() {
                 unsure |= beyond && is_relative(word);
+            }
+            let past = || {
+                rooted(word, here.as_deref(), home.as_deref())
+                    .is_some_and(|p| crate::localfs::landing_of(&p).over_cap)
+            };
+            if unlooked.is_none() && grok_named(word) && past() {
+                unlooked = Some(word.to_string());
             }
             let hit = paths
                 .iter()
@@ -463,15 +472,39 @@ pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
         .into_iter()
         .max_by_key(|(kind, _)| rank(*kind))
         .and_then(|(kind, what)| verdict(kind, &what, tier, false));
-    strictest.or_else(|| {
-        unsure.then(|| {
-            Verdict::Ask(format!(
-                "safe-ai-skill tamper tripwire: this command goes more than {MAX_DEPTH} folders \
-                 deep with `cd`, so where its relative write lands is not known (it may be one of \
-                 Grok Build's files); review it manually."
-            ))
+    strictest
+        .or_else(|| {
+            unsure.then(|| {
+                Verdict::Ask(format!(
+                    "safe-ai-skill tamper tripwire: this command goes more than {MAX_DEPTH} \
+                     folders deep with `cd`, so where its relative write lands is not known (it \
+                     may be one of Grok Build's files); review it manually."
+                ))
+            })
         })
-    })
+        .or_else(|| {
+            unlooked.map(|word| {
+                Verdict::Ask(format!(
+                    "safe-ai-skill tamper tripwire: `{word}` has more `..` steps or links than the \
+                     system follows in one lookup, so where it lands is not known (it may be one \
+                     of Grok Build's files); review it manually."
+                ))
+            })
+        })
+}
+
+/// Whether `word` could name one of Grok's files by its name alone: a `.grok` folder in it, or
+/// the name of a switch or a config a Grok folder holds.
+fn grok_named(word: &str) -> bool {
+    let word = word.trim_matches(['"', '\'']);
+    let parts: Vec<&str> = word.split('/').filter(|p| !p.is_empty()).collect();
+    let name = parts
+        .last()
+        .map(|n| n.to_ascii_lowercase())
+        .unwrap_or_default();
+    parts.contains(&".grok")
+        || SWITCHES.contains(&name.as_str())
+        || CONFIGS.contains(&name.as_str())
 }
 
 /// Whether `word` is a relative path as written: not absolute, not from the home folder, no
@@ -560,7 +593,8 @@ fn resolve_word(
         return Vec::new();
     };
     let folded = lexical(&path);
-    match crate::localfs::landing(&path).into_moved() {
+    // A link to what is not there yet counts from where it points too.
+    match crate::localfs::landing_of(&path).into_place() {
         Some(landed) => vec![folded, homes.named(landed)],
         None => vec![folded],
     }

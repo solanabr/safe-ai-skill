@@ -4381,6 +4381,20 @@ fn cmd_firewall(rest: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         firewall::Outcome::Drift(v) => {
+            // A half-applied raise changed the tier as a full one does, and may have the block in.
+            if v["status"] == "partial" {
+                if let Some(tier) = v["tier_recorded"].as_str() {
+                    audit_event(
+                        &dir.path,
+                        "tier_set",
+                        "firewall",
+                        &format!("firewall {tier}"),
+                    );
+                }
+                if v["block_written"] == true {
+                    make_home_dirs(&dir, &cwd);
+                }
+            }
             print_json(&v);
             ExitCode::FAILURE
         }

@@ -35,6 +35,7 @@ use serde_yaml::Value;
 use crate::context::shell::{self, base_name, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
+use crate::gates::targets::LineLinks;
 use crate::gates::{credpaths, secretpath, targets};
 use crate::headless::{self, Unattended};
 use crate::policy::tier::{Tier, TierContext};
@@ -204,7 +205,27 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         return None;
     }
     let parsed = shell::parse(command);
-    let mut dirs = vec![cwd.to_path_buf()];
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = targets::session_homes();
+    let start = targets::Scope::new(&env, homes.first().map(PathBuf::as_path), None, cwd, true);
+    let links_may = targets::may_make_links(&parsed);
+    let links = match links_may {
+        true => targets::line_links(&parsed, &start),
+        false => LineLinks::default(),
+    };
+    // Where a relative host path may be after a `cd` the hook cannot place.
+    let worst: Vec<PathBuf> = homes
+        .iter()
+        .cloned()
+        .chain([cwd.to_path_buf(), PathBuf::from("/")])
+        .collect();
+    let mut dirs = vec![Here {
+        dir: cwd.to_path_buf(),
+        links: &links,
+        links_may,
+        worst: &worst,
+        unplaced: false,
+    }];
     let mut found = Findings::default();
     let mut what = "container run";
     for cmd in &parsed.commands {
@@ -229,8 +250,8 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         };
         let before = found.list.len();
         let mut label = what;
-        for dir in &dirs {
-            label = judge(cmd, dir, &mut found);
+        for here in &dirs {
+            label = judge(cmd, here, &mut found);
         }
         if found.list.len() > before {
             what = label;
@@ -459,11 +480,11 @@ fn next_positional(words: &[Word], start: usize, optarg: fn(&str) -> bool) -> Op
 }
 
 /// Judge one container command, pushing findings; returns what it is for the reason.
-fn judge(cmd: &SimpleCommand, dir: &Path, found: &mut Findings) -> &'static str {
+fn judge(cmd: &SimpleCommand, here: &Here, found: &mut Findings) -> &'static str {
     let words = &cmd.words;
     let program = cmd.program();
     if COMPOSE_PROGRAMS.contains(&program.as_str()) {
-        compose(words, 1, dir, found);
+        compose(words, 1, here, found);
         return "compose run";
     }
     let Some(mut i) = next_positional(words, 1, global_optarg) else {
@@ -479,11 +500,11 @@ fn judge(cmd: &SimpleCommand, dir: &Path, found: &mut Findings) -> &'static str 
     }
     match sub {
         "run" | "create" | "exec" => {
-            run_options(&words[i + 1..], dir, found, sub == "exec");
+            run_options(&words[i + 1..], here, found, sub == "exec");
             "container run"
         }
         "compose" => {
-            compose(words, i + 1, dir, found);
+            compose(words, i + 1, here, found);
             "compose run"
         }
         _ => "container run",
@@ -545,14 +566,14 @@ const LONG_BOOL: &[&str] = &[
 ];
 
 /// Read `run`-style options from `words` (after the subcommand) up to the image (or service).
-fn run_options(words: &[Word], dir: &Path, found: &mut Findings, exec: bool) {
+fn run_options(words: &[Word], here: &Here, found: &mut Findings, exec: bool) {
     let mut rootfs = false;
     let mut i = 0;
     while let Some(w) = words.get(i) {
         let t = w.text.as_str();
         if t == "--" || !t.starts_with('-') || t == "-" {
             if rootfs && !exec {
-                if let Some(mount) = host_path_risk(t, dir) {
+                if let Some(mount) = host_path_risk(t, here) {
                     found.push_mount("the root filesystem", mount);
                 }
             }
@@ -587,13 +608,13 @@ fn run_options(words: &[Word], dir: &Path, found: &mut Findings, exec: bool) {
         if name == "--rootfs" {
             rootfs = true;
         }
-        check_option(&name, value, dir, found);
+        check_option(&name, value, here, found);
         i += if used_next { 2 } else { 1 };
     }
 }
 
 /// One `run` option and its value.
-fn check_option(name: &str, value: Option<&str>, dir: &Path, found: &mut Findings) {
+fn check_option(name: &str, value: Option<&str>, here: &Here, found: &mut Findings) {
     let v = value.unwrap_or("");
     match name {
         "--privileged" => {
@@ -620,12 +641,12 @@ fn check_option(name: &str, value: Option<&str>, dir: &Path, found: &mut Finding
         }
         "--device" | "--device-cgroup-rule" => device(v, found),
         "-v" | "--volume" => {
-            if let Some(mount) = volume_spec(v, dir) {
+            if let Some(mount) = volume_spec(v, here) {
                 found.push_mount("a bind mount of", mount);
             }
         }
         "--mount" => {
-            if let Some(mount) = mount_spec(v, dir) {
+            if let Some(mount) = mount_spec(v, here) {
                 found.push_mount("a bind mount of", mount);
             }
         }
@@ -689,8 +710,8 @@ fn short(v: &str) -> String {
 }
 
 /// A `-v host:container[:opts]` spec: the finding for its host side, if any.
-fn volume_spec(spec: &str, dir: &Path) -> Option<Mount> {
-    host_path_risk(host_side(spec)?, dir)
+fn volume_spec(spec: &str, here: &Here) -> Option<Mount> {
+    host_path_risk(host_side(spec)?, here)
 }
 
 /// The host side of `host:container[:opts]`; `None` for an anonymous volume (`-v /data`).
@@ -719,7 +740,7 @@ fn host_side(spec: &str) -> Option<&str> {
 }
 
 /// A `--mount type=bind,source=…,target=…` spec.
-fn mount_spec(spec: &str, dir: &Path) -> Option<Mount> {
+fn mount_spec(spec: &str, here: &Here) -> Option<Mount> {
     let mut kind = "volume";
     let mut source = None;
     for field in spec.split(',') {
@@ -733,7 +754,7 @@ fn mount_spec(spec: &str, dir: &Path) -> Option<Mount> {
     if !kind.eq_ignore_ascii_case("bind") {
         return None;
     }
-    host_path_risk(source?, dir)
+    host_path_risk(source?, here)
 }
 
 /// Whether a mount source names a path rather than a named volume.
@@ -753,12 +774,12 @@ fn expand_home(raw: &str) -> String {
 }
 
 /// The directories the `cd` or `pushd` `cmd` may leave a shell in from each of `dirs`; `None` where
-/// the line does not say (a word that expands, `cd -`, no directory or more than one). Each is
-/// judged as its text folds and as the system resolves it, whatever the options say: `-P` anywhere
-/// in an option cluster is physical in bash, zsh, dash and ksh, zsh takes it over a later `-L`, and
-/// bash and zsh fall back to the physical place where the text names none. An option word is never
-/// the directory.
-fn cd_dirs(cmd: &SimpleCommand, dirs: &[PathBuf]) -> Option<Vec<PathBuf>> {
+/// it names no one folder (`cd -`, no directory or more than one). Each is judged as its text folds
+/// and as the system resolves it, whatever the options say: `-P` anywhere in an option cluster is
+/// physical in bash, zsh, dash and ksh, zsh takes it over a later `-L`, and bash and zsh fall back
+/// to the physical place where the text names none. An option word is never the directory. A folder
+/// the hook cannot place is marked so.
+fn cd_dirs<'a>(cmd: &SimpleCommand, dirs: &[Here<'a>]) -> Option<Vec<Here<'a>>> {
     let mut options = true;
     let mut named = Vec::new();
     for word in cmd.words.iter().skip(1) {
@@ -780,27 +801,88 @@ fn cd_dirs(cmd: &SimpleCommand, dirs: &[PathBuf]) -> Option<Vec<PathBuf>> {
     let env = |name: &str| std::env::var(name).ok();
     let homes = targets::session_homes();
     let home = homes.first().map(PathBuf::as_path);
-    let mut out = Vec::new();
-    for dir in dirs {
+    let mut out: Vec<Here<'a>> = Vec::new();
+    for here in dirs {
+        let dir = &here.dir;
         // Its variables as the line has them there (`cd "$TMPDIR"/link/..`).
         let texts = targets::Scope::new(&env, home, None, dir, false).texts(to);
-        if texts.is_empty() {
-            return None;
+        // A substitution the hook cannot run, or a variable nothing it knows sets: the folder
+        // cannot be placed.
+        if texts.is_empty() || texts.iter().any(|t| !t.empty.is_empty()) {
+            match out.iter_mut().find(|h| h.dir == *dir) {
+                Some(known) => known.unplaced = true,
+                None => out.push(Here {
+                    dir: dir.clone(),
+                    links: here.links,
+                    links_may: here.links_may,
+                    worst: here.worst,
+                    unplaced: true,
+                }),
+            }
+            continue;
         }
         for text in texts {
-            let path = dir.join(expand_home(&text.text));
+            let spelled = expand_home(&text.text);
+            let path = dir.join(&spelled);
             // As the system resolves it: through a link (`cd "$TMPDIR"/link`), and a `..` after one.
+            let landed = crate::localfs::landing_of(&path);
+            let unknown = landed.landing.is_unknown();
+            let over_cap = landed.over_cap;
             let physical = crate::localfs::canonicalize(&path)
                 .ok()
-                .or_else(|| crate::localfs::landing(&path).into_moved());
+                .or_else(|| landed.into_place());
+            // Through a part a link the line makes or re-points may lead anywhere, or a `..` after
+            // a name that is not there yet on a line that may make a link, the folder cannot be
+            // placed; nor can one below such a folder.
+            let unplaced = text.made_part(Some(dir), here.links).is_some()
+                || (here.links_may && unknown)
+                || over_cap
+                || (here.unplaced && !Path::new(&spelled).has_root());
             for place in std::iter::once(lexical(&path)).chain(physical) {
-                if !out.contains(&place) {
-                    out.push(place);
+                match out.iter_mut().find(|h| h.dir == place) {
+                    Some(known) => known.unplaced |= unplaced,
+                    None => out.push(Here {
+                        dir: place,
+                        links: here.links,
+                        links_may: here.links_may,
+                        worst: here.worst,
+                        unplaced,
+                    }),
                 }
             }
         }
     }
     Some(out)
+}
+
+/// Where a command of the line runs, and what the line does to the links its host paths may go
+/// through.
+struct Here<'a> {
+    /// The folder it runs in.
+    dir: PathBuf,
+    /// The links the line makes or re-points ([`targets::line_links`]).
+    links: &'a LineLinks,
+    /// A command of the line may make a link ([`targets::may_make_links`]).
+    links_may: bool,
+    /// The folders a command may be in when a `cd` cannot be placed: the homes, the project and
+    /// `/`.
+    worst: &'a [PathBuf],
+    /// The folder cannot be placed ([`cd_dirs`]): a relative host path counts by name in each of
+    /// [`Here::worst`].
+    unplaced: bool,
+}
+
+impl<'a> Here<'a> {
+    /// The same line, in the placed folder `dir`.
+    fn at(&self, dir: &Path) -> Here<'a> {
+        Here {
+            dir: dir.to_path_buf(),
+            links: self.links,
+            links_may: self.links_may,
+            worst: self.worst,
+            unplaced: false,
+        }
+    }
 }
 
 /// Resolve `.` and `..` without touching the filesystem.
@@ -823,7 +905,8 @@ fn lexical(path: &Path) -> PathBuf {
 /// `..` after a link steps back from where the link leads: the path is judged there and where its
 /// text folds, the stricter counting, and where a `..` steps back from a name that is not there
 /// yet, which a link the line makes could lead anywhere, it is host-level.
-fn host_path_risk(raw: &str, dir: &Path) -> Option<Mount> {
+fn host_path_risk(raw: &str, here: &Here) -> Option<Mount> {
+    let dir = &here.dir;
     use crate::localfs::Landing;
     let raw = raw.trim().trim_matches(['"', '\'']);
     if raw.is_empty() || !is_path_like(raw) {
@@ -859,11 +942,18 @@ fn host_path_risk(raw: &str, dir: &Path) -> Option<Mount> {
         if let Ok(real) = crate::localfs::canonicalize(&path) {
             risk = stricter(risk, place_risk(raw, &real.to_string_lossy()));
         }
-        match crate::localfs::landing(&path) {
+        let landed = crate::localfs::landing_of(&path);
+        // Also from where a link to what is not there yet points.
+        if let Some(pointed) = &landed.pointed {
+            risk = stricter(risk, place_risk(raw, &pointed.to_string_lossy()));
+        }
+        match landed.landing {
             Landing::Moved(real) => {
                 risk = stricter(risk, place_risk(raw, &real.to_string_lossy()));
             }
-            Landing::Unknown { .. } => {
+            // Only where the line may make a link there, else the `..` folds as text, as read
+            // above; and past the walk's bounds or the run's, always.
+            Landing::Unknown { .. } if here.links_may || landed.over_cap => {
                 return Some(Mount {
                     what: format!(
                         "{}, where a `..` steps back from a name that is not there yet",
@@ -872,10 +962,56 @@ fn host_path_risk(raw: &str, dir: &Path) -> Option<Mount> {
                     routine: false,
                 })
             }
-            Landing::Plain => {}
+            Landing::Unknown { .. } | Landing::Plain => {}
+        }
+        // Through a part the line makes or re-points a link at, which may lead anywhere: the rest
+        // after it counts in each home, and the home itself when nothing follows.
+        if let Some(rest) = after_made(&text, dir, here.links) {
+            for home in &homes {
+                let place = lexical(&home.join(&rest));
+                risk = stricter(risk, place_risk(raw, &place.to_string_lossy()));
+            }
+        }
+    }
+    // In a folder a `cd` before cannot place, a relative host path, or one spelled from `$PWD`,
+    // counts by name in each home.
+    if here.unplaced {
+        let pwd = ["$PWD/", "${PWD}/", "$(pwd)/"];
+        let rest = match rooted {
+            false => Some(raw.trim_start_matches("./")),
+            true => pwd.iter().find_map(|p| raw.strip_prefix(p)),
+        };
+        let worst = here.worst.iter();
+        for place in rest
+            .iter()
+            .flat_map(|rest| worst.clone().map(move |w| w.join(rest)))
+        {
+            risk = stricter(risk, place_risk(raw, &lexical(&place).to_string_lossy()));
+        }
+    }
+    // A part the hook cannot fill in may be any name: `~/$d` may be `~/.ssh`, and `"$UNSET"/.ssh`
+    // any home's.
+    let word = Word::spelled(raw);
+    for place in crate::gates::sshdir::unknown_places(&word, true, &scope, &homes, here.worst) {
+        risk = stricter(risk, place_risk(raw, &place.to_string_lossy()));
+        if let Ok(real) = crate::localfs::canonicalize(&place) {
+            risk = stricter(risk, place_risk(raw, &real.to_string_lossy()));
         }
     }
     risk
+}
+
+/// What follows the first part of `text`, for a command running in `dir`, that the line makes or
+/// re-points a link at ([`targets::Text::made_part`]), the `..` that step back from it dropped;
+/// `None` where it goes through no such part.
+fn after_made(text: &targets::Text, dir: &Path, links: &LineLinks) -> Option<PathBuf> {
+    let part = text.made_part(Some(dir), links)?;
+    let path = targets::absolute(&text.text, Some(dir))?;
+    let rest = path.strip_prefix(&part).ok()?;
+    let rest = rest
+        .components()
+        .skip_while(|c| matches!(c, Component::ParentDir | Component::CurDir));
+    Some(rest.collect())
 }
 
 /// The stricter of two readings of a host path: one that is not routine first.
@@ -985,9 +1121,9 @@ fn compose_optarg(o: &str) -> bool {
 }
 
 /// `compose [opts] up|run|create …` with words from `start` (after `compose`).
-fn compose(words: &[Word], start: usize, dir: &Path, found: &mut Findings) {
+fn compose(words: &[Word], start: usize, here: &Here, found: &mut Findings) {
     let mut files: Vec<PathBuf> = Vec::new();
-    let mut project_dir = dir.to_path_buf();
+    let mut project_dir = here.dir.clone();
     let mut i = start;
     let mut sub = None;
     while let Some(w) = words.get(i) {
@@ -1010,12 +1146,12 @@ fn compose(words: &[Word], start: usize, dir: &Path, found: &mut Findings) {
         match o {
             "-f" | "--file" => {
                 if let Some(v) = value {
-                    files.push(lexical(&dir.join(expand_home(v))));
+                    files.push(lexical(&here.dir.join(expand_home(v))));
                 }
             }
             "--project-directory" => {
                 if let Some(v) = value {
-                    project_dir = lexical(&dir.join(expand_home(v)));
+                    project_dir = lexical(&here.dir.join(expand_home(v)));
                 }
             }
             _ => {}
@@ -1031,7 +1167,7 @@ fn compose(words: &[Word], start: usize, dir: &Path, found: &mut Findings) {
         return;
     }
     if verb == "run" {
-        run_options(&words[s + 1..], dir, found, false);
+        run_options(&words[s + 1..], here, found, false);
     }
     if files.is_empty() {
         if let Some(f) = COMPOSE_DEFAULTS
@@ -1049,12 +1185,12 @@ fn compose(words: &[Word], start: usize, dir: &Path, found: &mut Findings) {
         }
     }
     for file in &files {
-        compose_file(file, found);
+        compose_file(file, here, found);
     }
 }
 
 /// Judge every service (and top-level bind volume) of one compose file.
-fn compose_file(path: &Path, found: &mut Findings) {
+fn compose_file(path: &Path, here: &Here, found: &mut Findings) {
     let Ok(meta) = std::fs::metadata(path) else {
         return;
     };
@@ -1077,11 +1213,12 @@ fn compose_file(path: &Path, found: &mut Findings) {
     };
     let _ = doc.apply_merge();
     let base = path.parent().unwrap_or(Path::new("."));
+    let at = here.at(base);
     if let Some(services) = doc.get("services").and_then(Value::as_mapping) {
         for (svc_name, svc) in services {
             let svc_name = svc_name.as_str().unwrap_or("?");
             let before = found.list.len();
-            service(svc, base, found);
+            service(svc, &at, found);
             for f in &mut found.list[before..] {
                 *f = format!("service {} {f}", short(svc_name));
             }
@@ -1097,7 +1234,7 @@ fn compose_file(path: &Path, found: &mut Findings) {
             else {
                 continue;
             };
-            if let Some(mount) = host_path_risk(device, base) {
+            if let Some(mount) = host_path_risk(device, &at) {
                 let vol_name = vol_name.as_str().unwrap_or("?");
                 found.push_mount(&format!("volume {} bound to", short(vol_name)), mount);
             }
@@ -1124,7 +1261,7 @@ fn yaml_list(v: Option<&Value>) -> Vec<String> {
 }
 
 /// One compose service.
-fn service(svc: &Value, base: &Path, found: &mut Findings) {
+fn service(svc: &Value, here: &Here, found: &mut Findings) {
     let truthy = |v: &Value| match v {
         Value::Bool(b) => *b,
         Value::String(s) => matches!(s.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"),
@@ -1169,11 +1306,11 @@ fn service(svc: &Value, base: &Path, found: &mut Findings) {
     if let Some(Value::Sequence(volumes)) = svc.get("volumes") {
         for v in volumes {
             let mount = match v {
-                Value::String(spec) => volume_spec(spec, base),
+                Value::String(spec) => volume_spec(spec, here),
                 Value::Mapping(_) => {
                     let kind = v.get("type").and_then(Value::as_str).unwrap_or("volume");
                     match v.get("source").and_then(Value::as_str) {
-                        Some(src) if kind.eq_ignore_ascii_case("bind") => host_path_risk(src, base),
+                        Some(src) if kind.eq_ignore_ascii_case("bind") => host_path_risk(src, here),
                         _ => None,
                     }
                 }

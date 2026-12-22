@@ -1,21 +1,30 @@
 //! `safe-ai-skill env keys|set|unset`: read and edit env-class files without printing values
 //! (#7).
 //!
-//! Raw reads of env files follow the env-read tier rule (`gates::envread`: project `.env`/`.env.*`
-//! open below High, other env files denied); this subcommand is the sanctioned
-//! path. `keys` lists keys with masked values ([`render`]); `set` takes the value on stdin so it
-//! never appears in argv, the transcript or any output; `unset` removes a key. Edits are
-//! byte-minimal ([`parse`] is lossless), verified by re-parsing, and atomic ([`write`]). Only
-//! env-class files are accepted ([`is_env_class`]), so `env` is not a general file reader or
-//! writer. `env keys` is never gated; an agent's `env set|unset` is denied at tier Medium (and
-//! at High for env files other than the project's `.env`/`.env.*`) by the `gate-bash-secrets`
-//! hook (the primary control), and refused here as a best-effort backstop when a Claude Code
-//! marker env is present.
+//! Raw reads of env files follow the env-read tier rule ([`crate::gates::envread`]): by default
+//! the agent can read ordinary project `.env`/`.env.*` files at Off and Relaxed, and Medium and
+//! High deny raw reads (the sandbox still lets builds load them below High); `env_read: deny`
+//! and production env files are stricter, and other env files are denied. This subcommand is
+//! the sanctioned path. `keys` lists keys with masked values ([`render`]); `set` takes the value
+//! on stdin so it never appears in argv, the transcript or any output; `unset` removes a key.
+//! Edits are byte-minimal ([`parse`] is lossless), verified by re-parsing, and atomic ([`write`]).
+//! Only env-class files are accepted ([`is_env_class`]), so `env` is not a general file reader
+//! or writer. `env keys` is never gated; an agent's `env set|unset` is denied at tier Medium
+//! (and at High for env files other than the project's `.env`/`.env.*`) by the
+//! `gate-bash-secrets` hook (the primary control), and refused here as a best-effort backstop
+//! when a Claude Code marker env is present.
+//!
+//! An edit is planned on the file's bytes as read and written only if the file is still as read
+//! (same file, bytes and mode) when the new bytes are synced and the rename is next; otherwise it
+//! starts over, and refuses after [`EDIT_TRIES`] attempts, nothing written. So a file created,
+//! edited, tightened or relinked while the value is typed is kept, not overwritten. Between that
+//! last comparison and the rename a narrow window remains: this is no compare-and-swap against
+//! other tools.
 //!
 //! Exit codes: 0 ok; 1 refused or missing file, rejected stdin value, I/O error; 3 usage error
 //! (bad arguments or key name) or a `--require`d key that is missing, empty or a placeholder.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -37,6 +46,13 @@ const EXIT_USAGE: u8 = 3;
 /// Largest file `env` reads.
 const MAX_FILE_BYTES: usize = 8 << 20;
 
+/// How much of an env file the output redaction reads ([`values`]): an edit that leaves the file
+/// larger says so.
+const REDACTED_BYTES: usize = 1 << 20;
+
+/// How often an edit starts over when the file changes under it.
+const EDIT_TRIES: usize = 8;
+
 const USAGE: &str = "usage:
   safe-ai-skill env keys [FILE] [--json] [--require K1,K2]
   printf %s '<value>' | safe-ai-skill env set FILE KEY [--multiline] [--all]
@@ -46,7 +62,8 @@ const USAGE: &str = "usage:
 Lists, sets and unsets keys of an env-class file (.env, .env.*, *.env, .envrc, .dev.vars,
 ~/.config/solana/cli/config.yml) without printing values. FILE defaults to .env. `set` reads
 the value from stdin (one trailing newline is stripped); --multiline allows line breaks and
---all updates every duplicate. `keys --require` exits 3 when a key is missing, empty or a
+--all updates every duplicate; its KEY is a shell variable name (no `.`), and it writes
+KEY=value with no blank after `=`. `keys --require` exits 3 when a key is missing, empty or a
 placeholder. `keys` reads a varlock .env.schema beside FILE and annotates each key;
 `init-schema` writes that schema from FILE's keys (no values copied, never overwrites).
 From a Claude Code session, `set` and `unset` are refused at tier medium (and at high for env
@@ -131,6 +148,11 @@ fn expand_tilde(arg: &str) -> PathBuf {
         (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
         _ => PathBuf::from(arg),
     }
+}
+
+/// `KEY` is a shell variable name, as `env set` writes it: `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_shell_name(key: &str) -> bool {
+    is_valid_key(key) && !key.contains('.')
 }
 
 /// `KEY` must match `[A-Za-z_][A-Za-z0-9_.]*`.
@@ -530,16 +552,39 @@ fn mode_of(_meta: &fs::Metadata) -> u32 {
     0o600
 }
 
-fn read_env(target: &Target) -> Result<EnvFile, Failure> {
+/// The bytes of the env file `target` (at most [`MAX_FILE_BYTES`]).
+fn read_bytes(target: &Target) -> Result<Vec<u8>, Failure> {
     let label = &target.label;
-    let mut bytes = Vec::new();
-    File::open(&target.path)
-        .and_then(|f| f.take((MAX_FILE_BYTES + 1) as u64).read_to_end(&mut bytes))
+    let bytes = read_prefix(&target.path, MAX_FILE_BYTES)
         .map_err(|e| Failure::error(format!("{label}: {e}")))?;
     if bytes.len() > MAX_FILE_BYTES {
         return Err(Failure::error(format!("{label}: larger than 8 MiB")));
     }
-    Ok(EnvFile::parse_as(&bytes, target.format))
+    Ok(bytes)
+}
+
+/// Up to `max + 1` bytes of the regular file at `path`, so that a longer file shows as one. The
+/// open never waits (a FIFO swapped in after a check would block it), and the file it opened is
+/// checked.
+fn read_prefix(path: &Path, max: usize) -> io::Result<Vec<u8>> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_env(target: &Target) -> Result<EnvFile, Failure> {
+    Ok(EnvFile::parse_as(&read_bytes(target)?, target.format))
 }
 
 fn not_for_yaml(label: &str) -> Failure {
@@ -554,8 +599,19 @@ fn reparse_refusal(label: &str) -> Failure {
     ))
 }
 
+fn changed_refusal(label: &str) -> Failure {
+    Failure::error(format!(
+        "refusing to edit {label}: the file changed while being edited; nothing written"
+    ))
+}
+
 fn warn(err: &mut dyn Write, message: &str) {
     let _ = writeln!(err, "safe-ai-skill env: warning: {message}");
+}
+
+/// Why a schema is not read: `len` bytes are more than `env keys` and the read gate take.
+fn schema_too_large(len: u64) -> String {
+    format!("{len} bytes, over the 64 KiB that env keys and the read gate accept")
 }
 
 fn keys(file: &str, json: bool, require: &[String], out: &mut dyn Write) -> Result<u8, Failure> {
@@ -578,23 +634,54 @@ fn keys(file: &str, json: bool, require: &[String], out: &mut dyn Write) -> Resu
     }
     let parsed = read_env(&target)?;
     let unmet = render::unmet(&parsed, require);
-    let schema = match target.format {
+    let beside = match target.format {
         Format::Dotenv => schema_beside(&target.path),
-        Format::Yaml => None,
+        Format::Yaml => Beside::Absent,
     };
-    let view = schema.as_ref().map(|schema| render::SchemaView {
+    let (schema, ignored) = match &beside {
+        Beside::Absent => (None, None),
+        Beside::Used(schema) => (Some(schema), None),
+        Beside::Ignored(why) => (None, Some(why.as_str())),
+    };
+    let view = schema.map(|schema| render::SchemaView {
         label: ".env.schema",
         schema,
     });
+    let blanks: Vec<(usize, &str)> = match target.format {
+        Format::Dotenv => parsed
+            .entries()
+            .filter(|(_, entry)| blank_after_equals(&parsed.body, entry))
+            .map(|(line, entry)| (line, entry.key.as_str()))
+            .collect(),
+        Format::Yaml => Vec::new(),
+    };
     let written = if json {
         let report = (!require.is_empty()).then_some(unmet.as_slice());
-        writeln!(
-            out,
-            "{}",
-            render::keys_json_with(label, &parsed, report, view)
-        )
+        let mut v = render::keys_json_with(label, &parsed, report, view);
+        if let Some(why) = ignored {
+            v["schema_ignored"] = why.into();
+        }
+        if !blanks.is_empty() {
+            let list = blanks
+                .iter()
+                .map(|(line, key)| serde_json::json!({ "line": line, "key": key }));
+            v["blank_after_equals"] = list.collect();
+        }
+        writeln!(out, "{v}")
     } else {
-        out.write_all(render::keys_text_with(label, &parsed, view).as_bytes())
+        let mut text = render::keys_text_with(label, &parsed, view);
+        if let Some(why) = ignored {
+            text.push_str(&format!("# .env.schema ignored: {why}\n"));
+        }
+        if !blanks.is_empty() {
+            let list: Vec<String> = blanks.iter().map(|(l, k)| format!("L{l} {k}")).collect();
+            text.push_str(&format!(
+                "# blank after =: {}; a shell that sources the file reads the key as empty and, \
+                 without export, runs what follows as a command (env set rewrites the line)\n",
+                list.join(", ")
+            ));
+        }
+        out.write_all(text.as_bytes())
     };
     written.map_err(|e| Failure::error(format!("cannot write output: {e}")))?;
     if unmet.is_empty() {
@@ -606,26 +693,79 @@ fn keys(file: &str, json: bool, require: &[String], out: &mut dyn Write) -> Resu
     )))
 }
 
-/// The `.env.schema` in the directory of `path`, parsed, when it is a regular file of at most
-/// [`schema::MAX_SCHEMA_BYTES`].
-fn schema_beside(path: &Path) -> Option<schema::Schema> {
-    let schema_path = path.parent()?.join(".env.schema");
-    let meta = fs::metadata(&schema_path).ok()?;
-    if !meta.is_file() || meta.len() > schema::MAX_SCHEMA_BYTES as u64 {
-        return None;
+/// Whether a blank comes between the `=` of `entry` and its value, which a shell then does not
+/// read: `K= old` leaves `K` empty and runs `old`. An empty value or a comment after it is fine.
+fn blank_after_equals(body: &[u8], entry: &parse::Entry) -> bool {
+    let raw = &body[entry.value_span.clone()];
+    let rest = raw.trim_ascii_start();
+    raw.first().is_some_and(|b| matches!(b, b' ' | b'\t'))
+        && !rest.is_empty()
+        && !rest.starts_with(b"#")
+}
+
+/// The `.env.schema` beside a listed file.
+enum Beside {
+    Absent,
+    Used(schema::Schema),
+    /// There, but not read: why, for `env keys` to say.
+    Ignored(String),
+}
+
+/// The `.env.schema` in the directory of `path`: used when it is a regular file (a link is
+/// followed) of at most [`schema::MAX_SCHEMA_BYTES`], the limit the read gate applies too.
+fn schema_beside(path: &Path) -> Beside {
+    let Some(dir) = path.parent() else {
+        return Beside::Absent;
+    };
+    let schema_path = dir.join(".env.schema");
+    match fs::symlink_metadata(&schema_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Beside::Absent,
+        Err(e) => Beside::Ignored(format!("cannot be read ({e})")),
+        Ok(_) => match read_schema(&schema_path) {
+            Ok(bytes) => Beside::Used(schema::Schema::parse(&bytes)),
+            Err(why) => Beside::Ignored(why),
+        },
+    }
+}
+
+/// The bytes of the schema at `path`, or why they are not read. A FIFO is never opened, and a
+/// file swapped for one after the check is not waited on.
+fn read_schema(path: &Path) -> Result<Vec<u8>, String> {
+    let unreadable = |e: io::Error| format!("cannot be read ({e})");
+    let not_a_file = || "not a regular file".to_string();
+    let meta = fs::metadata(path).map_err(unreadable)?;
+    if !meta.is_file() {
+        return Err(not_a_file());
+    }
+    if meta.len() > schema::MAX_SCHEMA_BYTES as u64 {
+        return Err(schema_too_large(meta.len()));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(unreadable)?;
+    let meta = file.metadata().map_err(unreadable)?;
+    if !meta.is_file() {
+        return Err(not_a_file());
     }
     let mut bytes = Vec::new();
-    File::open(&schema_path)
-        .ok()?
-        .take(schema::MAX_SCHEMA_BYTES as u64)
+    file.take(schema::MAX_SCHEMA_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .ok()?;
-    Some(schema::Schema::parse(&bytes))
+        .map_err(unreadable)?;
+    if bytes.len() > schema::MAX_SCHEMA_BYTES {
+        return Err(schema_too_large(meta.len().max(bytes.len() as u64)));
+    }
+    Ok(bytes)
 }
 
 /// `env init-schema [FILE]`: write `.env.schema` beside FILE from its assigned keys. No value
 /// is copied; every key is sensitive by default (`@defaultSensitive=true`, stricter than
-/// `varlock init`); an existing schema is never overwritten.
+/// `varlock init`); an existing schema is never overwritten, and none is written larger than
+/// `env keys` and the read gate take ([`schema::MAX_SCHEMA_BYTES`]).
 fn init_schema(file: &str, out: &mut dyn Write) -> Result<u8, Failure> {
     let target = resolve(file)?;
     let label = target.label.as_str();
@@ -656,6 +796,12 @@ fn init_schema(file: &str, out: &mut dyn Write) -> Result<u8, Failure> {
         text.push_str(key);
         text.push_str("=\n");
     }
+    if text.len() > schema::MAX_SCHEMA_BYTES {
+        return Err(Failure::error(format!(
+            "not writing .env.schema: it would be {}",
+            schema_too_large(text.len() as u64)
+        )));
+    }
     let dir = target.path.parent().unwrap_or(Path::new("."));
     let dest = dir.join(".env.schema");
     match write::create_new_atomic(&dest, text.as_bytes(), 0o644) {
@@ -675,19 +821,172 @@ fn init_schema(file: &str, out: &mut dyn Write) -> Result<u8, Failure> {
     Ok(0)
 }
 
-fn set(
+/// Something another process may do to the file at the last moment, just before an edit renames
+/// its new bytes into place or creates the file: tests act there.
+type Race<'a> = &'a mut dyn FnMut(&Path);
+
+/// An edit that went through: the file as the last attempt found it, that attempt's plan, and
+/// the length of what it wrote (`None`: nothing needed writing).
+struct Edited<P> {
+    target: Target,
+    plan: P,
+    written: Option<usize>,
+}
+
+/// Plan an edit of FILE on its bytes as read and write it, starting over (at most
+/// [`EDIT_TRIES`] times) when the file changes before the new bytes are in place. Each attempt
+/// resolves FILE again, which must still be the file `first` resolved to (a link pointed
+/// elsewhere is refused), and reads it; `plan` returns the new bytes, or `None` when nothing
+/// needs writing. An existing file is replaced only if it is still as read
+/// ([`replace_if_unchanged`]); a missing one is created only if nothing is there by then.
+fn edit<P>(
     file: &str,
-    key: &str,
+    first: &Target,
+    mut plan: impl FnMut(&Target, &EnvFile) -> Result<(Option<Vec<u8>>, P), Failure>,
+    race: Race<'_>,
+) -> Result<Edited<P>, Failure> {
+    for _ in 0..EDIT_TRIES {
+        let target = resolve(file)?;
+        if target.path != first.path {
+            return Err(changed_refusal(&first.label));
+        }
+        let before = match target.mode {
+            Some(_) => Some(read_bytes(&target)?),
+            None => None,
+        };
+        let current = EnvFile::parse_as(before.as_deref().unwrap_or_default(), target.format);
+        let (bytes, planned) = plan(&target, &current)?;
+        let Some(bytes) = bytes else {
+            return Ok(Edited {
+                target,
+                plan: planned,
+                written: None,
+            });
+        };
+        let done = match (target.mode, &before) {
+            (Some(mode), Some(before)) => {
+                replace_if_unchanged(file, &target, before, mode, &bytes, race)
+            }
+            _ => create_if_absent(&target, &bytes, race),
+        };
+        match done {
+            Ok(true) => {
+                return Ok(Edited {
+                    target,
+                    plan: planned,
+                    written: Some(bytes.len()),
+                })
+            }
+            Ok(false) => continue,
+            Err(e) => {
+                return Err(Failure::error(format!(
+                    "cannot write {}: {e}",
+                    target.label
+                )));
+            }
+        }
+    }
+    Err(changed_refusal(&first.label))
+}
+
+/// Replace the file of `target` with `bytes` (`mode`) when, with them synced and only the
+/// rename left, FILE still resolves to it and it is a regular file of `mode` holding `before`.
+/// `Ok(false)`: it changed, and nothing was written.
+fn replace_if_unchanged(
+    file: &str,
+    target: &Target,
+    before: &[u8],
+    mode: u32,
+    bytes: &[u8],
+    race: Race<'_>,
+) -> io::Result<bool> {
+    let mut same = true;
+    let result = write::replace_with(&target.path, bytes, mode, &mut |stage| {
+        if stage == write::Stage::Synced {
+            race(&target.path);
+            same = unchanged(file, target, before, mode);
+        }
+        if same {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::Interrupted.into())
+        }
+    });
+    match result {
+        Ok(()) => Ok(true),
+        Err(_) if !same => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether FILE still resolves to `target`, a regular file of `mode` holding `before`.
+fn unchanged(file: &str, target: &Target, before: &[u8], mode: u32) -> bool {
+    let Ok(meta) = fs::symlink_metadata(&target.path) else {
+        return false;
+    };
+    meta.is_file()
+        && mode_of(&meta) == mode
+        && resolve(file).is_ok_and(|now| now.path == target.path)
+        && read_prefix(&target.path, MAX_FILE_BYTES).is_ok_and(|now| now == before)
+}
+
+/// Create the file of `target` holding `bytes`, mode 0600, unless something is there by then.
+/// `Ok(false)`: something is.
+fn create_if_absent(target: &Target, bytes: &[u8], race: Race<'_>) -> io::Result<bool> {
+    race(&target.path);
+    match write::create_new_atomic(&target.path, bytes, 0o600) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The warning for an edit that left a file of `len` bytes, when output redaction does not read
+/// all of it ([`REDACTED_BYTES`]).
+fn redaction_note(err: &mut dyn Write, label: &str, len: usize) {
+    if len > REDACTED_BYTES {
+        warn(
+            err,
+            &format!(
+                "{label} is {len} bytes, over 1 MiB: output redaction reads only the complete lines in its first 1 MiB, so values after that are not redacted from tool output"
+            ),
+        );
+    }
+}
+
+/// What `env set` was asked to do.
+struct SetArgs<'a> {
+    file: &'a str,
+    key: &'a str,
     multiline: bool,
     all: bool,
+}
+
+fn set(
+    args: SetArgs<'_>,
     stdin: Stdin<'_>,
     out: &mut dyn Write,
     err: &mut dyn Write,
+    race: Race<'_>,
 ) -> Result<u8, Failure> {
-    let target = resolve(file)?;
-    let label = target.label.as_str();
-    if target.format == Format::Yaml {
-        return Err(not_for_yaml(label));
+    let SetArgs {
+        file,
+        key,
+        multiline,
+        all,
+    } = args;
+    // A shell runs `app.token=…` as a command, the value in its arguments.
+    if !is_shell_name(key) {
+        return Err(Failure::error(
+            "refusing to set a key with `.`: it is no shell variable name, so a shell that \
+             sources the file would run the line as a command, with the value in it; use \
+             letters, digits and _ (env keys and env unset still take it)",
+        ));
+    }
+    // Before the value is read: a file refused here never takes a typed secret.
+    let first = resolve(file)?;
+    if first.format == Format::Yaml {
+        return Err(not_for_yaml(&first.label));
     }
     if stdin.is_tty {
         let _ = writeln!(
@@ -703,18 +1002,20 @@ fn set(
         .map_err(|e| Failure::error(format!("cannot read the value from stdin: {e}")))?;
     let value = write::normalize_value(&raw, multiline).map_err(|e| Failure::error(e.message()))?;
 
-    let current = match target.mode {
-        Some(_) => read_env(&target)?,
-        None => EnvFile::parse(b""),
-    };
-    let envrc = basename(&target.path) == ".envrc";
-    let export = write::export_for_new(&current, envrc);
-    let plan =
-        write::plan_set(&current, key, &value, all, export).map_err(|_| reparse_refusal(label))?;
-    if target.mode.is_none() || plan.bytes != current.to_bytes() {
-        write::atomic_replace(&target.path, &plan.bytes, target.mode.unwrap_or(0o600))
-            .map_err(|e| Failure::error(format!("cannot write {label}: {e}")))?;
-    }
+    let envrc = basename(&first.path) == ".envrc";
+    let edited = edit(
+        file,
+        &first,
+        |target, current| {
+            let export = write::export_for_new(current, envrc);
+            let plan = write::plan_set(current, key, &value, all, export)
+                .map_err(|_| reparse_refusal(&target.label))?;
+            let due = target.mode.is_none() || plan.bytes != current.to_bytes();
+            Ok((due.then(|| plan.bytes.clone()), plan))
+        },
+        race,
+    )?;
+    let (label, plan) = (edited.target.label.as_str(), &edited.plan);
 
     if !plan.duplicates.is_empty() && !all {
         let lines: Vec<String> = plan.duplicates.iter().map(|l| format!("L{l}")).collect();
@@ -727,13 +1028,28 @@ fn set(
             ),
         );
     }
+    if !plan.misread_by.is_empty() {
+        warn(
+            err,
+            &format!(
+                "{key}: written so that `source` and direnv read it exactly; {} can read it differently (no quoting reads the same in all of them)",
+                plan.misread_by.join(" and ")
+            ),
+        );
+    }
+    if let Some(len) = edited.written {
+        redaction_note(err, label, len);
+    }
     let new_shown = Shown::of(&value);
-    if target.mode.is_none() {
+    if edited.target.mode.is_none() {
         let _ = writeln!(out, "created {label} (mode 0600)");
     }
     for change in &plan.changes {
         let _ = match change {
             Change::Added { line } => writeln!(out, "added {key} L{line} {new_shown}"),
+            Change::Updated { line, old } if *old == value => {
+                writeln!(out, "requoted {key} L{line} (same value)")
+            }
             Change::Updated { line, old } => {
                 let old_shown = Shown::of(old);
                 if let (Some(a), Some(b)) = (old_shown.host(), new_shown.host()) {
@@ -749,24 +1065,47 @@ fn set(
     Ok(0)
 }
 
-fn unset(file: &str, key: &str, out: &mut dyn Write) -> Result<u8, Failure> {
-    let target = resolve(file)?;
-    let label = target.label.as_str();
-    if target.format == Format::Yaml {
-        return Err(not_for_yaml(label));
+fn unset(
+    file: &str,
+    key: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    race: Race<'_>,
+) -> Result<u8, Failure> {
+    let first = resolve(file)?;
+    if first.format == Format::Yaml {
+        return Err(not_for_yaml(&first.label));
     }
-    let Some(mode) = target.mode else {
-        return Err(Failure::error(format!("{label}: no such file")));
-    };
-    let current = read_env(&target)?;
-    let plan = write::plan_unset(&current, key).map_err(|_| reparse_refusal(label))?;
-    if plan.removed.is_empty() {
+    if first.mode.is_none() {
+        return Err(Failure::error(format!("{}: no such file", first.label)));
+    }
+    let edited = edit(
+        file,
+        &first,
+        |target, current| {
+            if target.mode.is_none() {
+                return Err(Failure::error(format!("{}: no such file", target.label)));
+            }
+            let plan =
+                write::plan_unset(current, key).map_err(|_| reparse_refusal(&target.label))?;
+            Ok(((!plan.removed.is_empty()).then(|| plan.bytes.clone()), plan))
+        },
+        race,
+    )?;
+    let label = edited.target.label.as_str();
+    if edited.plan.removed.is_empty() {
         let _ = writeln!(out, "{key} not set in {label} (no change)");
         return Ok(0);
     }
-    write::atomic_replace(&target.path, &plan.bytes, mode)
-        .map_err(|e| Failure::error(format!("cannot write {label}: {e}")))?;
-    let lines: Vec<String> = plan.removed.iter().map(|l| format!("L{l}")).collect();
+    if let Some(len) = edited.written {
+        redaction_note(err, label, len);
+    }
+    let lines: Vec<String> = edited
+        .plan
+        .removed
+        .iter()
+        .map(|l| format!("L{l}"))
+        .collect();
     let _ = writeln!(out, "removed {key} {}", lines.join(", "));
     Ok(0)
 }
@@ -780,6 +1119,18 @@ pub struct Stdin<'a> {
 
 /// Run `env` with the arguments after `env`; returns the exit code.
 pub fn run(args: &[String], stdin: Stdin<'_>, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    run_with(args, stdin, out, err, &mut |_| {})
+}
+
+/// [`run`], with `race` called on the file an edit is about to replace or create, just before it
+/// does (tests make a concurrent change there).
+fn run_with(
+    args: &[String],
+    stdin: Stdin<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    race: Race<'_>,
+) -> u8 {
     let result = parse_args(args).and_then(|command| match command {
         Command::Help => {
             let _ = out.write_all(USAGE.as_bytes());
@@ -795,8 +1146,19 @@ pub fn run(args: &[String], stdin: Stdin<'_>, out: &mut dyn Write, err: &mut dyn
             key,
             multiline,
             all,
-        } => set(&file, &key, multiline, all, stdin, out, err),
-        Command::Unset { file, key } => unset(&file, &key, out),
+        } => set(
+            SetArgs {
+                file: &file,
+                key: &key,
+                multiline,
+                all,
+            },
+            stdin,
+            out,
+            err,
+            race,
+        ),
+        Command::Unset { file, key } => unset(&file, &key, out, err, race),
         Command::InitSchema { file } => init_schema(&file, out),
     });
     match result {
@@ -952,6 +1314,208 @@ mod tests {
                 key: "K".into()
             }
         );
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "safe-ai-skill-env-race-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// `env <args>` in process with `stdin`, `race` acting on the file just before an edit replaces
+    /// or creates it: (exit code, stdout, stderr).
+    fn edit_racing(
+        args: &[&str],
+        stdin: &[u8],
+        race: &mut dyn FnMut(&Path),
+    ) -> (u8, String, String) {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let mut reader = stdin;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let stdin = Stdin {
+            reader: &mut reader,
+            is_tty: false,
+        };
+        let code = run_with(&args, stdin, &mut out, &mut err, race);
+        (
+            code,
+            String::from_utf8_lossy(&out).into_owned(),
+            String::from_utf8_lossy(&err).into_owned(),
+        )
+    }
+
+    fn temp_files(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    fn text(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    /// A `race` that runs `act` the first time only.
+    fn once(mut act: impl FnMut(&Path)) -> impl FnMut(&Path) {
+        let mut first = true;
+        move |path| {
+            if std::mem::take(&mut first) {
+                act(path);
+            }
+        }
+    }
+
+    #[test]
+    fn an_edit_made_at_the_last_moment_is_kept_by_set_and_unset() {
+        let dir = scratch("last-edit");
+        let file = dir.join(".env");
+        let arg = file.to_string_lossy().into_owned();
+        fs::write(&file, "A=1\n").unwrap();
+        let mut race = once(|path| fs::write(path, "A=1\nB=2\n").unwrap());
+        let (code, _, err) = edit_racing(&["set", &arg, "C"], b"v", &mut race);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(text(&file), "A=1\nB=2\nC=v\n");
+
+        let mut race = once(|path| fs::write(path, "A=1\nB=2\nC=v\nD=4\n").unwrap());
+        let (code, out, err) = edit_racing(&["unset", &arg, "A"], b"", &mut race);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, "removed A L1\n");
+        assert_eq!(text(&file), "B=2\nC=v\nD=4\n");
+        assert!(temp_files(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_made_at_the_last_moment_is_kept() {
+        let dir = scratch("last-create");
+        let file = dir.join(".env");
+        let arg = file.to_string_lossy().into_owned();
+        let mut race = once(|path| fs::write(path, "B=1\n").unwrap());
+        let (code, out, err) = edit_racing(&["set", &arg, "A"], b"v", &mut race);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(text(&file), "B=1\nA=v\n");
+        assert!(!out.contains("created"), "{out}");
+        assert!(temp_files(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_tightened_at_the_last_moment_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let chmod = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let dir = scratch("last-mode");
+        let file = dir.join(".env");
+        let arg = file.to_string_lossy().into_owned();
+        fs::write(&file, "A=1\n").unwrap();
+        chmod(&file, 0o644);
+        let mut race = once(|path| chmod(path, 0o600));
+        let (code, _, err) = edit_racing(&["set", &arg, "B"], b"v", &mut race);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            (text(&file), mode(&file)),
+            ("A=1\nB=v\n".to_string(), 0o600)
+        );
+
+        chmod(&file, 0o644);
+        let mut race = once(|path| chmod(path, 0o640));
+        let (code, _, err) = edit_racing(&["unset", &arg, "A"], b"", &mut race);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!((text(&file), mode(&file)), ("B=v\n".to_string(), 0o640));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_turned_into_a_link_at_the_last_moment_is_refused() {
+        let dir = scratch("last-link");
+        let (file, other) = (dir.join(".env"), dir.join("other.env"));
+        let arg = file.to_string_lossy().into_owned();
+        for args in [["set", arg.as_str(), "K"], ["unset", arg.as_str(), "A"]] {
+            fs::write(&file, "A=1\n").unwrap();
+            fs::write(&other, "O=1\n").unwrap();
+            let mut race = once(|path| {
+                fs::remove_file(path).unwrap();
+                std::os::unix::fs::symlink("other.env", path).unwrap();
+            });
+            let (code, out, err) = edit_racing(&args, b"v", &mut race);
+            assert_eq!(code, 1, "{args:?}: {out}{err}");
+            assert!(err.contains("changed while being edited"), "{err}");
+            assert_eq!(text(&other), "O=1\n", "{args:?}");
+            assert!(temp_files(&dir).is_empty(), "{args:?}");
+            fs::remove_file(&file).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_keeps_changing_is_refused_with_nothing_written() {
+        let dir = scratch("last-busy");
+        let file = dir.join(".env");
+        let arg = file.to_string_lossy().into_owned();
+        for args in [["set", arg.as_str(), "K"], ["unset", arg.as_str(), "A"]] {
+            fs::write(&file, "A=1\n").unwrap();
+            let mut calls = 0;
+            let mut race = |path: &Path| {
+                calls += 1;
+                let mut bytes = fs::read(path).unwrap();
+                bytes.extend_from_slice(format!("X{calls}=1\n").as_bytes());
+                fs::write(path, bytes).unwrap();
+            };
+            let (code, out, err) = edit_racing(&args, b"v", &mut race);
+            assert_eq!(code, 1, "{args:?}: {out}{err}");
+            assert!(
+                err.contains("the file changed while being edited; nothing written"),
+                "{err}"
+            );
+            assert_eq!(calls, 8, "{args:?}: one try per attempt");
+            let after = text(&file);
+            assert!(
+                after.starts_with("A=1\nX1=1\n") && after.ends_with("X8=1\n"),
+                "{after}"
+            );
+            assert!(!after.contains("K="), "{after}");
+            assert!(temp_files(&dir).is_empty(), "{args:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A FIFO swapped in after the regular-file check is not waited on: the open does not
+    /// block, and the handle it gives is checked.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_read_without_waiting_for_a_writer() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = scratch("fifo");
+        let fifo = dir.join(".env");
+        let spelled = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: `spelled` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(spelled.as_ptr(), 0o600) }, 0);
+        let (send, receive) = std::sync::mpsc::channel();
+        let reader = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(read_prefix(&reader, 16).map(|bytes| bytes.len()));
+        });
+        let got = receive.recv_timeout(std::time::Duration::from_secs(5));
+        if got.is_err() {
+            // Let the blocked reader go before failing.
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo);
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(matches!(got, Ok(Err(_))), "{got:?}");
     }
 
     #[test]

@@ -373,9 +373,9 @@ fn set_crlf_file_keeps_crlf() {
     let f = dir.join(".env.local");
     fs::write(&f, "A=1\r\nB=old\r\n").unwrap();
     ok(&set(dir.path(), ".env.local", "B", "x y", &[]));
-    assert_eq!(read(&f), "A=1\r\nB=\"x y\"\r\n");
+    assert_eq!(read(&f), "A=1\r\nB='x y'\r\n");
     ok(&set(dir.path(), ".env.local", "C", "new", &[]));
-    assert_eq!(read(&f), "A=1\r\nB=\"x y\"\r\nC=new\r\n");
+    assert_eq!(read(&f), "A=1\r\nB='x y'\r\nC=new\r\n");
 }
 
 #[test]
@@ -466,9 +466,9 @@ fn set_quote_styles() {
     }
     assert_eq!(
         read(&f),
-        "S='it is $5'\nD=\"it is \\$5\"\nB1=plain-value_1.x/y:z@h%2B,=?&~\nB2=\"has space\"\n\
-         S2=\"it's\"\nB3=\"a#b c\"\nB4=\"x'y\\$z\"\nB5='back`tick'\nD2=\"q\\\"uo\\\\te\"\nB6=\n\
-         B7=\"~/keys/id.json\"\nB8=\"/opt/bin:~/bin\"\n"
+        "S='it is $5'\nD='it is $5'\nB1='plain-value_1.x/y:z@h%2B,=?&~'\nB2='has space'\n\
+         S2=\"it's\"\nB3='a#b c'\nB4=\"x'y\\$z\"\nB5='back`tick'\nD2='q\"uo\\te'\nB6=\n\
+         B7='~/keys/id.json'\nB8='/opt/bin:~/bin'\n"
     );
 }
 
@@ -511,7 +511,7 @@ fn set_multiline_pem() {
         &["--multiline"],
     );
     ok(&r);
-    assert_eq!(read(&f), format!("BEFORE=1\nAFTER=2\nPEM=\"{pem}\"\n"));
+    assert_eq!(read(&f), format!("BEFORE=1\nAFTER=2\nPEM='{pem}'\n"));
     let k = run_env(dir.path(), &["keys", ".env.local"]);
     assert_eq!(
         display_of(&k.stdout, "PEM"),
@@ -530,7 +530,7 @@ fn set_multiline_pem() {
     ok(&set(dir.path(), ".env.local", "Z", "devnet", &[]));
     assert_eq!(
         read(&f),
-        format!("BEFORE=1\nAFTER=2\nPEM=\"{pem2}\"\nZ=devnet\n")
+        format!("BEFORE=1\nAFTER=2\nPEM='{pem2}'\nZ=devnet\n")
     );
     let k = run_env(dir.path(), &["keys", ".env.local"]);
     assert!(k.stdout.contains("L6   Z"), "{}", k.stdout);
@@ -548,7 +548,7 @@ fn set_multiline_into_crlf_file_uses_crlf() {
         "l1\r\nl2\r\n",
         &["--multiline"],
     ));
-    assert_eq!(read(&f), "A=1\r\nPEM=\"l1\r\nl2\"\r\n");
+    assert_eq!(read(&f), "A=1\r\nPEM='l1\r\nl2'\r\n");
     let k = run_env(dir.path(), &["keys", ".env.local"]);
     assert_eq!(display_of(&k.stdout, "PEM"), "set len=5");
 }
@@ -594,6 +594,82 @@ fn set_leaves_commented_keys_untouched() {
     fs::write(&f, "#A=old\n# export B=x\n").unwrap();
     ok(&set(dir.path(), ".env.local", "A", "new", &[]));
     assert_eq!(read(&f), "#A=old\n# export B=x\nA=new\n");
+}
+
+#[test]
+fn set_drops_a_blank_after_equals_that_a_shell_reads_as_a_command() {
+    let dir = TempDir::new("env-set-blank");
+    let f = dir.join(".env.local");
+    fs::write(&f, "A=1\nK= old\nQ= 'a b' # c\nexport E= x\nB=2\n").unwrap();
+    ok(&set(dir.path(), ".env.local", "K", "pwn", &[]));
+    ok(&set(dir.path(), ".env.local", "Q", "x y", &[]));
+    ok(&set(dir.path(), ".env.local", "E", "v", &[]));
+    assert_eq!(read(&f), "A=1\nK=pwn\nQ='x y' # c\nexport E=v\nB=2\n");
+    #[cfg(unix)]
+    {
+        // Sourced, each key holds its value, and nothing runs.
+        let script = "set -a; . ./.env.local; printf '%s|%s|%s' \"$K\" \"$Q\" \"$E\"";
+        let out = std::process::Command::new("bash")
+            .args(["--norc", "--noprofile", "-c", script])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "pwn|x y|v");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    }
+}
+
+#[test]
+fn keys_notes_a_blank_after_equals() {
+    let dir = TempDir::new("env-keys-blank");
+    fs::write(
+        dir.join(".env.local"),
+        "K= old\nOK=1\nC= # a comment\nexport E= x\n",
+    )
+    .unwrap();
+    let r = run_env(dir.path(), &["keys", ".env.local"]);
+    ok(&r);
+    let note = r
+        .stdout
+        .lines()
+        .find(|l| l.starts_with("# blank after ="))
+        .unwrap_or_else(|| panic!("no note in:\n{}", r.stdout));
+    assert!(
+        note.contains("L1 K, L4 E") && note.contains("env set"),
+        "{note}"
+    );
+    let r = run_env(dir.path(), &["keys", ".env.local", "--json"]);
+    ok(&r);
+    assert_eq!(
+        r.json()["blank_after_equals"],
+        serde_json::json!([{ "line": 1, "key": "K" }, { "line": 4, "key": "E" }])
+    );
+    fs::write(dir.join(".env.local"), "K=old\nC= # a comment\n").unwrap();
+    let r = run_env(dir.path(), &["keys", ".env.local", "--json"]);
+    assert!(r.json().get("blank_after_equals").is_none(), "{}", r.stdout);
+}
+
+#[test]
+fn set_refuses_a_key_that_is_no_shell_name() {
+    let dir = TempDir::new("env-set-dotted");
+    let f = dir.join(".env.local");
+    fs::write(&f, "A=1\napp.token=old\n").unwrap();
+    for key in ["app.token", "spring.datasource.url"] {
+        let r = set(dir.path(), ".env.local", key, "s3cr3t-value-1234", &[]);
+        code(&r, 1);
+        assert!(r.stderr.contains("shell variable name"), "{}", r.stderr);
+        assert!(!r.stderr.contains("s3cr3t-value-1234"), "{}", r.stderr);
+        assert_eq!(read(&f), "A=1\napp.token=old\n");
+    }
+    // Listing and removing one stay open.
+    ok(&run_env(
+        dir.path(),
+        &["keys", ".env.local", "--require", "app.token"],
+    ));
+    ok(&unset(dir.path(), ".env.local", "app.token"));
+    assert_eq!(read(&f), "A=1\n");
 }
 
 #[test]

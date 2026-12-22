@@ -1050,10 +1050,20 @@ use state::{PackEntry, PackKind, PackStatus, Reason, State};
 
 /// Current unix time in seconds (0 on clock error).
 fn now_secs() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = CLOCK.with(std::cell::Cell::get) {
+        return now;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The time [`now_secs`] gives on this thread when set: tests move the clock.
+    static CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// The user-scope skills dir: `install --from` installs there, and 1.0.0 swept (and moved) it.
@@ -2541,11 +2551,13 @@ impl Sweeping<'_> {
         if base.as_ref() != Some(&entry) {
             self.publisher.record(key, base, entry, claim);
             let wait = self.publisher.checkpoint_wait();
-            if let Err(e) = self.publisher.publish(&mut self.st, wait, |_| {}) {
-                return Some(format!("its block could not be stored first ({e})"));
-            }
+            // A store that failed after writing the state file still stored the block.
+            let published = self.publisher.publish(&mut self.st, wait, |_| {});
             if !matches!(self.publisher.outcomes.get(key), Some(Outcome::Stored)) {
-                return Some("its entry changed meanwhile".to_string());
+                return Some(match published {
+                    Err(e) => format!("its block could not be stored first ({e})"),
+                    Ok(_) => "its entry changed meanwhile".to_string(),
+                });
             }
         }
         if let Some(why) = not_moved_reason(pack) {
@@ -2639,7 +2651,8 @@ fn pack_delay() {
 /// hash. Each pack's entry is stored as soon as it is worked out, so a sweep killed by the hook
 /// timeout keeps what it did, and only into the state as stored then (see [`Publisher`]):
 /// sweeps, approvals and the Skill gate in other sessions keep what they stored meanwhile. The
-/// last store forgets the entries of packs that are gone ([`state::prune`]).
+/// last store notes packs whose folders are gone and forgets the entries of those gone for
+/// [`state::GONE_GRACE`] ([`state::prune`]).
 fn sweep_within(
     dir: &DataDir,
     project_dir: &Path,
@@ -2736,8 +2749,8 @@ fn sweep_within(
     let seen: std::collections::BTreeSet<String> = swept.iter().map(|s| s.key.clone()).collect();
     let saved = sweeping
         .publisher
-        .publish(&mut sweeping.st, state::SCANNER_WAIT, |now| {
-            state::prune(now, &known, &seen)
+        .publish(&mut sweeping.st, state::SCANNER_WAIT, |stored| {
+            state::prune(stored, &known, &seen, env.now)
         });
     let Sweeping {
         st,
@@ -2866,6 +2879,7 @@ fn sweep_within(
     if let (Err(e), false) = (saved, dir.is_unresolved()) {
         unsaved(dir, &mut result, &e.to_string());
     }
+    dep_pins.keep(st.packs.keys().cloned());
     dep_pins.finish(dir, project_dir, &mut result);
     result
 }
@@ -4144,6 +4158,8 @@ fn approve_entry(dir: &DataDir, st: &mut State, a: Approval) -> bool {
     let key = state::key_of(path);
     let now = now_secs();
     let sweeps = st.sweeps;
+    // Approved where it is: its folder is there.
+    st.gone_since.remove(&key);
     let entry = st.packs.entry(key.clone()).or_insert_with(|| PackEntry {
         kind,
         tree_hash: hash.to_string(),
@@ -9146,14 +9162,24 @@ mod scanner_state_tests {
         assert!(!repinned(&sweep_now(&d, &p, &relaxed)));
     }
 
+    /// Set the clock [`now_secs`] reads on this thread (`None`: the real one).
+    fn clock(at: Option<u64>) {
+        CLOCK.with(|c| c.set(at));
+    }
+
+    /// Seconds in a day; the grace a gone pack's entry gets is 30 of them.
+    const DAY: u64 = 86_400;
+
     #[test]
-    fn entries_of_packs_that_are_gone_are_forgotten_and_the_rest_kept() {
+    fn entries_of_packs_gone_for_30_days_are_forgotten_and_the_rest_kept() {
         let d = data("prune", false);
         let (p, q, r) = (tempdir("prune-p"), tempdir("prune-q"), tempdir("prune-r"));
         let kept = key(&pack(&p, "pp"));
         let gone: Vec<String> = ["q1", "q2"].iter().map(|n| key(&pack(&q, n))).collect();
         let unreadable = key(&pack(&r, "rr"));
         let medium = policy(Tier::Medium);
+        let t0 = 1_900_000_000;
+        clock(Some(t0));
         for project in [&p, &q, &r] {
             sweep_now(&d, project, &medium);
         }
@@ -9183,8 +9209,16 @@ mod scanner_state_tests {
             let _ = mode;
         };
         lock_up(0o000);
+        // First found gone: kept, as are their v1 claims.
+        sweep_now(&d, &p, &medium);
+        let st = stored(&d);
+        assert_eq!(st.packs.len(), 5, "{:?}", st.packs.keys());
+        assert_eq!(st.v1_claims.len(), 2);
+        // Gone for 30 days: forgotten, with the claim of one of them.
+        clock(Some(t0 + 30 * DAY));
         sweep_now(&d, &p, &medium);
         lock_up(0o755);
+        clock(None);
         let st = stored(&d);
         let keys: std::collections::BTreeSet<&str> = st.packs.keys().map(String::as_str).collect();
         let want: std::collections::BTreeSet<&str> =
@@ -9194,6 +9228,326 @@ mod scanner_state_tests {
             st.v1_claims,
             BTreeMap::from([("skill:pp".to_string(), kept.clone())])
         );
+    }
+
+    #[test]
+    fn a_pack_gone_for_a_branch_round_trip_keeps_its_block_and_its_approval() {
+        let d = data("round-trip", true);
+        let p = tempdir("round-trip-p");
+        let (aa, bb) = (pack(&p, "aa"), pack(&p, "bb"));
+        let (ka, kb) = (key(&aa), key(&bb));
+        let medium = policy(Tier::Medium);
+        sweep_now(&d, &p, &medium);
+        let pin = state::tree_hash(&bb);
+        // Both drift: bb stays blocked, aa is approved.
+        for dir in [&aa, &bb] {
+            fs::write(dir.join("notes.md"), "v2").unwrap();
+        }
+        sweep_now(&d, &p, &medium);
+        let approval = request_approve_in(&d, &p, &no_user_skills(), "aa", &medium);
+        confirmed_code(&d, &code(&d, approval)).unwrap();
+        // A branch without them is checked out, and a session starts there; then they are back.
+        let away = tempdir("round-trip-away");
+        for dir in [&aa, &bb] {
+            fs::rename(dir, away.join(dir.file_name().unwrap())).unwrap();
+        }
+        sweep_now(&d, &p, &medium);
+        // Their dependency pins stay with their entries.
+        let pins = deps(&d);
+        assert!(pins.packs.contains_key(&ka) && pins.packs.contains_key(&kb));
+        for dir in [&aa, &bb] {
+            fs::rename(away.join(dir.file_name().unwrap()), dir).unwrap();
+        }
+        let r = sweep_now(&d, &p, &medium);
+        let st = stored(&d);
+        let (a, b) = (&st.packs[&ka], &st.packs[&kb]);
+        assert!(a.approved && a.state == PackStatus::Clean, "{a:?}");
+        assert_eq!(
+            (b.state, b.reason, b.tree_hash.clone()),
+            (PackStatus::Blocked, Some(Reason::Drift), pin),
+            "{}",
+            r.system_message
+        );
+    }
+
+    #[test]
+    fn a_pack_gone_for_30_days_is_forgotten_not_sooner() {
+        let d = data("gone-30", false);
+        let p = tempdir("gone-30-p");
+        let gg = pack(&p, "gg");
+        let k = key(&gg);
+        let medium = policy(Tier::Medium);
+        let t0 = 1_900_000_000;
+        clock(Some(t0));
+        sweep_now(&d, &p, &medium);
+        fs::remove_dir_all(&gg).unwrap();
+        // First found gone now.
+        sweep_now(&d, &p, &medium);
+        assert!(stored(&d).packs.contains_key(&k), "forgotten at once");
+        clock(Some(t0 + 30 * DAY - 1));
+        sweep_now(&d, &p, &medium);
+        assert!(
+            stored(&d).packs.contains_key(&k),
+            "forgotten a second early"
+        );
+        clock(Some(t0 + 30 * DAY));
+        sweep_now(&d, &p, &medium);
+        clock(None);
+        assert!(!stored(&d).packs.contains_key(&k), "kept past 30 days");
+    }
+
+    #[test]
+    fn a_clock_that_moves_back_forgets_nothing_early() {
+        let d = data("clock-back", false);
+        let p = tempdir("clock-back-p");
+        let gg = pack(&p, "gg");
+        let k = key(&gg);
+        let medium = policy(Tier::Medium);
+        let t0 = 1_900_000_000;
+        clock(Some(t0));
+        sweep_now(&d, &p, &medium);
+        fs::remove_dir_all(&gg).unwrap();
+        sweep_now(&d, &p, &medium);
+        // The clock goes back 40 days, then forward again to a second before the 30 days.
+        for at in [t0 - 40 * DAY, t0 + 30 * DAY - 1] {
+            clock(Some(at));
+            sweep_now(&d, &p, &medium);
+            assert!(stored(&d).packs.contains_key(&k), "forgotten early at {at}");
+        }
+        clock(Some(t0 + 30 * DAY));
+        sweep_now(&d, &p, &medium);
+        clock(None);
+        assert!(!stored(&d).packs.contains_key(&k), "kept past 30 days");
+    }
+
+    /// What judging a pack decided, without what names it: its state, why, whether it is
+    /// approved, whether its pin is `pin`, and whether its scan is of the content there now.
+    fn judged(
+        e: &PackEntry,
+        pin: &str,
+        now: &str,
+    ) -> (PackStatus, Option<Reason>, bool, bool, bool) {
+        (
+            e.state,
+            e.reason,
+            e.approved,
+            e.tree_hash == pin,
+            e.last_scanned_hash == now,
+        )
+    }
+
+    #[test]
+    fn a_pack_back_with_other_content_is_judged_as_a_change_in_place() {
+        for tier in [Tier::Medium, Tier::Relaxed] {
+            let d = data(&format!("back-changed-{tier:?}"), true);
+            let p = tempdir(&format!("back-changed-p-{tier:?}"));
+            let at = policy(tier);
+            let (away, here) = (pack(&p, "away"), pack(&p, "here"));
+            let keys = [key(&away), key(&here)];
+            sweep_now(&d, &p, &at);
+            // Both change and are approved at that content (branch A).
+            for dir in [&away, &here] {
+                fs::write(dir.join("notes.md"), "v2").unwrap();
+            }
+            sweep_now(&d, &p, &at);
+            for name in ["away", "here"] {
+                let asked = request_approve_in(&d, &p, &no_user_skills(), name, &at);
+                confirmed_code(&d, &code(&d, asked)).unwrap();
+            }
+            let approved: Vec<String> = [&away, &here].map(|dir| state::tree_hash(dir)).into();
+            let st = stored(&d);
+            assert!(keys.iter().all(|k| st.packs[k].approved), "{tier:?}");
+            // One is gone on branch B, a session starts there, then it is back with other
+            // content (branch C); the other changes in place the same way.
+            let elsewhere = tempdir(&format!("back-changed-away-{tier:?}"));
+            fs::rename(&away, elsewhere.join("away")).unwrap();
+            sweep_now(&d, &p, &at);
+            fs::rename(elsewhere.join("away"), &away).unwrap();
+            for dir in [&away, &here] {
+                fs::write(dir.join("notes.md"), "v3, other content").unwrap();
+            }
+            let now: Vec<String> = [&away, &here].map(|dir| state::tree_hash(dir)).into();
+            // Used before any session start: the Skill gate judges both the same way.
+            let verdicts = ["away", "here"].map(|name| gate(&d, &p, name, &at));
+            let kinds = verdicts.clone().map(|v| std::mem::discriminant(&v));
+            assert_eq!(kinds[0], kinds[1], "{tier:?}: {verdicts:?}");
+            let r = sweep_now(&d, &p, &at);
+            let st = stored(&d);
+            let decided: Vec<_> = (0..2)
+                .map(|i| judged(&st.packs[&keys[i]], &approved[i], &now[i]))
+                .collect();
+            assert_eq!(decided[0], decided[1], "{tier:?}: {}", r.system_message);
+            // The approval of the old content never carries over to the new one.
+            assert!(!decided[0].2, "{tier:?}: approved {:?}", decided[0]);
+            for name in ["away", "here"] {
+                let shown = format!(".claude/skills/{name}");
+                assert!(
+                    r.system_message.contains(&shown),
+                    "{tier:?}: {}",
+                    r.system_message
+                );
+            }
+            let reads = [&away, &here].map(|dir| {
+                let file = serde_json::json!({"file_path": dir.join("SKILL.md")});
+                let v = enforce::read_verdict_at(&d, "Read", &file, &p, tier);
+                std::mem::discriminant(&v)
+            });
+            assert_eq!(reads[0], reads[1], "{tier:?}");
+            if tier == Tier::Medium {
+                assert_eq!(
+                    (decided[0].0, decided[0].1, decided[0].3),
+                    (PackStatus::Blocked, Some(Reason::Drift), true),
+                    "{tier:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_pack_back_after_30_days_is_pinned_afresh_as_on_first_sight() {
+        let d = data("back-late", false);
+        let p = tempdir("back-late-p");
+        let medium = policy(Tier::Medium);
+        let gg = pack(&p, "gg");
+        let k = key(&gg);
+        let t0 = 1_900_000_000;
+        clock(Some(t0));
+        sweep_now(&d, &p, &medium);
+        // It drifts and is blocked, then is gone for 30 days.
+        fs::write(gg.join("notes.md"), "v2").unwrap();
+        sweep_now(&d, &p, &medium);
+        assert_eq!(stored(&d).packs[&k].state, PackStatus::Blocked);
+        let elsewhere = tempdir("back-late-away");
+        fs::rename(&gg, elsewhere.join("gg")).unwrap();
+        sweep_now(&d, &p, &medium);
+        clock(Some(t0 + 30 * DAY));
+        sweep_now(&d, &p, &medium);
+        assert!(!stored(&d).packs.contains_key(&k), "kept past 30 days");
+        // Back, beside a pack never seen before with the same files.
+        fs::rename(elsewhere.join("gg"), &gg).unwrap();
+        let fresh = pack(&p, "fresh");
+        fs::write(fresh.join("notes.md"), "v2").unwrap();
+        clock(Some(t0 + 30 * DAY + 1));
+        let r = sweep_now(&d, &p, &medium);
+        clock(None);
+        let st = stored(&d);
+        let first_sight = |dir: &Path| {
+            let e = &st.packs[&key(dir)];
+            let hash = state::tree_hash(dir);
+            (judged(e, &hash, &hash), e.first_seen, e.note.clone())
+        };
+        assert_eq!(first_sight(&gg), first_sight(&fresh));
+        assert_eq!(
+            first_sight(&gg),
+            (
+                (PackStatus::Clean, None, false, true, true),
+                t0 + 30 * DAY + 1,
+                None
+            )
+        );
+        assert!(r.hook_output().is_none(), "{r:?}");
+    }
+
+    /// The environment variable that tells a test it runs as [`run_faulty`]'s child, and where.
+    #[cfg(feature = "test-hooks")]
+    const FAULT_ROOT: &str = "SAS_L4_FAULT_ROOT";
+
+    /// The folder a faulty child of [`run_faulty`] works in, when this process is one.
+    #[cfg(feature = "test-hooks")]
+    fn faulty_root() -> Option<PathBuf> {
+        std::env::var_os(FAULT_ROOT).map(PathBuf::from)
+    }
+
+    /// Run the test `name` again in a child process, in `root`, where every store of
+    /// `state.json` writes the file and then fails to update the index (L3's fault). The
+    /// injected environment belongs to that child alone.
+    #[cfg(feature = "test-hooks")]
+    fn run_faulty(name: &str, root: &Path) {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("verify::scanner_state_tests::{name}"),
+                "--nocapture",
+            ])
+            .env(FAULT_ROOT, root)
+            .env("SAFE_AI_SKILL_TEST_FAIL_INDEX_WRITE", state::STATE_FILE)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_sweep_whose_store_fails_after_writing_counts_what_it_wrote() {
+        let relaxed = policy(Tier::Relaxed);
+        if let Some(root) = faulty_root() {
+            let d = DataDir {
+                path: root.join("data"),
+                trusted: false,
+            };
+            let r = sweep_now(&d, &root.join("p"), &relaxed);
+            fs::write(root.join("report"), r.system_message).unwrap();
+            return;
+        }
+        let root = tempdir("fault-sweep");
+        let d = DataDir {
+            path: root.join("data"),
+            trusted: false,
+        };
+        let rr = pack(&root.join("p"), "rr");
+        sweep_now(&d, &root.join("p"), &relaxed);
+        fs::write(rr.join("notes.md"), "v2").unwrap();
+        run_faulty(
+            "a_sweep_whose_store_fails_after_writing_counts_what_it_wrote",
+            &root,
+        );
+        let report = fs::read_to_string(root.join("report")).unwrap();
+        assert!(
+            report.contains("re-pinned") && report.contains(".claude/skills/rr"),
+            "{report}"
+        );
+        assert!(!report.contains("could not all be saved"), "{report}");
+        let st = stored(&d);
+        assert_eq!(st.sweeps, 2, "the sweep is counted once");
+        assert_eq!(st.packs[&key(&rr)].tree_hash, state::tree_hash(&rr));
+        // The re-pin was reported, and once.
+        let next = sweep_now(&d, &root.join("p"), &relaxed);
+        assert!(!next.system_message.contains("re-pinned"), "{next:?}");
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_move_whose_record_fails_after_writing_stays_moved() {
+        let mut moving = policy(Tier::Medium);
+        moving.supply_chain.on_block = "move".into();
+        if let Some(root) = faulty_root() {
+            let d = DataDir {
+                path: root.join("data"),
+                trusted: false,
+            };
+            sweep_now(&d, &root.join("p"), &moving);
+            return;
+        }
+        let root = tempdir("fault-move");
+        let d = DataDir {
+            path: root.join("data"),
+            trusted: false,
+        };
+        let qq = pack(&root.join("p"), "qq");
+        let k = key(&qq);
+        sweep_now(&d, &root.join("p"), &moving);
+        // Drift: blocked, then moved, while every store of state.json fails after writing.
+        fs::write(qq.join("notes.md"), "v2").unwrap();
+        run_faulty("a_move_whose_record_fails_after_writing_stays_moved", &root);
+        let to = stored(&d).packs[&k].quarantined_to.clone();
+        let to = to.expect("the move is recorded");
+        assert!(!qq.exists(), "moved back although recorded as moved");
+        assert!(Path::new(&to).join("notes.md").exists(), "{to}");
     }
 
     #[test]

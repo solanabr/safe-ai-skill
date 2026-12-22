@@ -293,7 +293,17 @@ pub struct State {
     /// Sweeps run so far (the clock of [`PackEntry::hashed_sweep`]).
     #[serde(default)]
     pub sweeps: u64,
+    /// When a sweep first found a pack's folder gone (unix seconds), by state key, until it is
+    /// back: its entry is forgotten [`GONE_GRACE`] after that ([`prune`]). Kept beside the entries,
+    /// not in them, and left out when empty: an engine that does not know it reads the state as
+    /// before (it ignores the field, and the MAC covers the body as stored).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gone_since: BTreeMap<String, u64>,
 }
+
+/// How long after a sweep first found a pack's folder gone its entry is forgotten, in seconds:
+/// 30 days, so a branch checked out without the pack and back keeps its pin, block and approval.
+pub const GONE_GRACE: u64 = 30 * 24 * 60 * 60;
 
 /// Outcome of [`load`].
 #[derive(Debug, Clone, PartialEq)]
@@ -446,6 +456,8 @@ pub(crate) fn apply(st: &mut State, change: &Change) -> Applied {
         st.v1_claims.insert(claim.clone(), change.key.clone());
     }
     st.packs.insert(change.key.clone(), change.entry.clone());
+    // The pack was just read: its folder is there.
+    st.gone_since.remove(&change.key);
     Applied::Done
 }
 
@@ -468,12 +480,6 @@ pub(crate) fn publish_now(dir: &DataDir, changes: &[Change]) -> Result<(), Engin
 /// Pack entries the state keeps: past it, a sweep forgets the oldest it may ([`prune`]).
 pub const MAX_PACK_ENTRIES: usize = 1024;
 
-/// `path` is gone for sure (not merely unreadable).
-pub(crate) fn is_gone(path: &Path) -> bool {
-    path.symlink_metadata()
-        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-}
-
 /// The gates deny something because of `e`: a block, a pack not fully scanned, or a HIGH
 /// finding nobody reviewed (which tier High denies).
 fn denies(e: &PackEntry) -> bool {
@@ -481,41 +487,59 @@ fn denies(e: &PackEntry) -> bool {
         || (e.state == PackStatus::Warned && !e.flagged_rules.is_empty())
 }
 
-/// Forget the entries of packs that are gone, then, past [`MAX_PACK_ENTRIES`], the oldest by the
-/// sweep that last hashed them (then by when first seen, then by key).
+/// Note when packs' folders are found gone, forget the entries of those gone [`GONE_GRACE`] or
+/// longer, then, past [`MAX_PACK_ENTRIES`], the oldest by the sweep that last hashed them (then
+/// by when first seen, then by key). `now` is the sweep's clock (unix seconds).
 ///
 /// Only entries in `known` (what the sweep read when it started, not added meanwhile) and not in
 /// `seen` (what it swept) are candidates, and never one recording where a pack was moved
-/// (`on_block: move` empties its origin). A pack whose path cannot be inspected is not gone. The
-/// cap never forgets an entry the gates deny for ([`denies`]), so it can be exceeded by those.
-/// A v1 claim goes with an entry forgotten as gone, and stays with one forgotten for the cap:
-/// its pack still exists, so the pin is still its own.
-pub(crate) fn prune(st: &mut State, known: &BTreeSet<String>, seen: &BTreeSet<String>) {
+/// (`on_block: move` empties its origin). A candidate whose folder is gone is noted in
+/// [`State::gone_since`] the first time and forgotten once `now` is [`GONE_GRACE`] past that; one
+/// whose folder is there loses its note, and so does every pack the sweep saw. A folder that
+/// cannot be inspected is neither: its note, if any, stays. A clock moved back forgets nothing
+/// early: the note keeps the time it was first taken, and time before it counts as none. The cap
+/// never forgets an entry the gates deny for ([`denies`]), so it can be exceeded by those. A v1
+/// claim goes with an entry forgotten as gone, and stays with one forgotten for the cap: its pack
+/// still exists, so the pin is still its own.
+pub(crate) fn prune(st: &mut State, known: &BTreeSet<String>, seen: &BTreeSet<String>, now: u64) {
     let candidate = |k: &String, e: &PackEntry| {
         known.contains(k) && !seen.contains(k) && e.quarantined_to.is_none()
     };
-    let gone: BTreeSet<String> = st
-        .packs
-        .iter()
-        .filter(|(k, e)| candidate(k, e) && is_gone(&path_of(k)))
-        .map(|(k, _)| k.clone())
-        .collect();
+    let mut gone: BTreeSet<String> = BTreeSet::new();
+    for (k, _) in st.packs.iter().filter(|(k, e)| candidate(k, e)) {
+        match path_of(k).symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let since = *st.gone_since.entry(k.clone()).or_insert(now);
+                if now.saturating_sub(since) >= GONE_GRACE {
+                    gone.insert(k.clone());
+                }
+            }
+            Ok(_) => {
+                st.gone_since.remove(k);
+            }
+            Err(_) => {}
+        }
+    }
     st.packs.retain(|k, _| !gone.contains(k));
     st.v1_claims.retain(|_, owner| !gone.contains(owner));
     let excess = st.packs.len().saturating_sub(MAX_PACK_ENTRIES);
-    if excess == 0 {
-        return;
+    if excess > 0 {
+        let mut oldest: Vec<(u64, u64, String)> = st
+            .packs
+            .iter()
+            .filter(|(k, e)| candidate(k, e) && !denies(e))
+            .map(|(k, e)| (e.hashed_sweep, e.first_seen, k.clone()))
+            .collect();
+        oldest.sort();
+        for (_, _, k) in oldest.into_iter().take(excess) {
+            st.packs.remove(&k);
+        }
     }
-    let mut oldest: Vec<(u64, u64, String)> = st
-        .packs
-        .iter()
-        .filter(|(k, e)| candidate(k, e) && !denies(e))
-        .map(|(k, e)| (e.hashed_sweep, e.first_seen, k.clone()))
-        .collect();
-    oldest.sort();
-    for (_, _, k) in oldest.into_iter().take(excess) {
-        st.packs.remove(&k);
-    }
+    // Notes go with what they are about: a pack seen now, one moved away, an entry forgotten.
+    let packs = &st.packs;
+    st.gone_since.retain(|k, _| {
+        !seen.contains(k) && packs.get(k).is_some_and(|e| e.quarantined_to.is_none())
+    });
 }
 
 /// The MAC'd marker written beside the first `state.json`: a later missing state file with
@@ -1923,5 +1947,78 @@ mod tests {
         assert_eq!(s.packs.len(), 2);
         assert_eq!(s.packs[&ka].tree_hash, "ha");
         assert_eq!(s.packs[&kb].tree_hash, "hb");
+    }
+
+    /// The `state.json` body as 1.3.12 reads it: no [`State::gone_since`], and no
+    /// `deny_unknown_fields` (1.3.12 has none).
+    #[derive(Debug, Default, Deserialize)]
+    struct StateOf1312 {
+        #[serde(default)]
+        version: u32,
+        #[serde(default)]
+        packs: BTreeMap<String, PackEntry>,
+        #[serde(default)]
+        v1_claims: BTreeMap<String, String>,
+        #[serde(default)]
+        sweeps: u64,
+    }
+
+    #[test]
+    fn a_state_noting_gone_packs_reads_in_an_engine_that_knows_no_such_note() {
+        let d = DataDir {
+            path: tmp("gone-compat").join("data"),
+            trusted: true,
+        };
+        let mut st = State {
+            version: STATE_VERSION,
+            sweeps: 3,
+            ..State::default()
+        };
+        st.packs.insert(
+            "/p/gone".into(),
+            PackEntry {
+                kind: PackKind::Skill,
+                tree_hash: "h".into(),
+                head: None,
+                first_seen: 1,
+                last_scanned_hash: "h".into(),
+                grade: Grade::Clean,
+                state: PackStatus::Blocked,
+                findings: vec![],
+                more_findings: 0,
+                flagged_rules: vec![],
+                reason: Some(Reason::Drift),
+                names: vec!["gone".into()],
+                names_incomplete: false,
+                escaping: vec![],
+                approved: false,
+                fingerprint: String::new(),
+                hashed_sweep: 2,
+                quarantined_to: None,
+                note: None,
+                pinned_head: None,
+                repinned: None,
+                cut_by_time: false,
+            },
+        );
+        st.v1_claims.insert("skill:gone".into(), "/p/gone".into());
+        st.gone_since.insert("/p/gone".into(), 1_900_000_000);
+        store(&d, &st).unwrap();
+        let raw = fs::read_to_string(d.path.join(STATE_FILE)).unwrap();
+        assert!(raw.contains("gone_since"), "{raw}");
+        // The MAC is checked over the body as stored, then the reader takes the fields it knows.
+        let Loaded::Valid(old) = statefile::load::<StateOf1312>(&d, STATE_FILE) else {
+            panic!("a reader without gone_since does not accept the state");
+        };
+        assert_eq!(
+            (old.version, old.packs, old.v1_claims, old.sweeps),
+            (STATE_VERSION, st.packs.clone(), st.v1_claims.clone(), 3)
+        );
+        // With nothing gone, the state is written as before, without the field.
+        st.gone_since.clear();
+        store(&d, &st).unwrap();
+        let raw = fs::read_to_string(d.path.join(STATE_FILE)).unwrap();
+        assert!(!raw.contains("gone_since"), "{raw}");
+        assert_eq!(load(&d).state, st);
     }
 }

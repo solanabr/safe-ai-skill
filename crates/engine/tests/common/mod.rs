@@ -216,6 +216,15 @@ fn unique() -> String {
     format!("{}-{}-{}", std::process::id(), t, n)
 }
 
+/// An empty folder the hooks take as Claude Code's temporary folder (`CLAUDE_CODE_TMPDIR`) unless a
+/// test gives one. It is the same for every hook run, as Claude Code's is through a session: the
+/// sandbox block names it, so one that changed would read as a changed block. Nothing writes there.
+fn claude_temp() -> PathBuf {
+    let dir = temp_base().join("safe-ai-skill-it-claude-temp");
+    std::fs::create_dir_all(&dir).expect("create Claude Code's temp folder");
+    dir
+}
+
 /// The temp folder, on Windows by its long name: `%TEMP%` can hold a short one
 /// (`C:\Users\RUNNER~1\AppData\Local\Temp`), as Claude Code gives none.
 fn temp_base() -> PathBuf {
@@ -558,6 +567,9 @@ impl<'a> Invocation<'a> {
         }
         cmd.env_remove("LOCALAPPDATA");
         cmd.env("SAFE_AI_SKILL_DATA", standalone_data(&home));
+        // Claude Code's temporary folder: the tests' own, so the engine never looks in the
+        // machine's (`/tmp/claude-<uid>`). A test that wants another gives it (`.env`).
+        cmd.env("CLAUDE_CODE_TMPDIR", claude_temp());
         for (k, v) in self.tier_setup().iter().chain(&self.extra_env) {
             cmd.env(k, v);
         }

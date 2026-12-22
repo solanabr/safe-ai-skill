@@ -60,9 +60,13 @@ pub use output::emitted_by;
 pub(crate) use output::holds_codes;
 use output::{settled, SILENT};
 pub(crate) use skip::{code_end, expanded};
+pub(crate) use variables::claude_temps;
+#[cfg(test)]
+pub(crate) use variables::with_claude_temp;
 pub use variables::{
-    expand_names, lists, literal_tail, names_bare, spelled_commands, with_temp_paths, LinePaths,
-    TEMP_DIR, TEMP_VARS,
+    expand_names, lists, literal_tail, names_bare, spelled_commands, temp_folders, temp_readings,
+    temp_stand_in, with_temp_paths, with_temp_paths_in, with_temp_readings, LinePaths, TEMP_DIR,
+    TEMP_VARS,
 };
 
 /// Deepest nesting of substitutions and `-c` scripts followed; deeper is unparseable.

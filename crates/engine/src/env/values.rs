@@ -141,7 +141,7 @@ fn walk(cwd: &Path, mut visit: impl FnMut(&[u8], Option<&Schema>) -> bool) {
                 break;
             }
             files += 1;
-            if let Some(bytes) = read_bounded(&path, MAX_FILE_BYTES) {
+            if let Some(bytes) = read_env_prefix(&path) {
                 more &= visit(&bytes, schema.as_ref());
             }
         }
@@ -250,19 +250,32 @@ fn is_plain_identifier(text: &str) -> bool {
     ipv4 || ipv6 || hostname || region || word
 }
 
+/// The env file at `path`, or of a larger one the complete lines in its first
+/// [`MAX_FILE_BYTES`]: a file at the limit keeps a last assignment without a line ending.
+fn read_env_prefix(path: &Path) -> Option<Vec<u8>> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let limit = MAX_FILE_BYTES as usize;
+    let mut bytes = super::read_prefix(path, limit).ok()?;
+    if bytes.len() > limit {
+        let end = bytes[..limit]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1);
+        bytes.truncate(end);
+    }
+    Some(bytes)
+}
+
+/// The regular file at `path` when it holds at most `max` bytes.
 fn read_bounded(path: &Path, max: u64) -> Option<Vec<u8>> {
-    use std::io::Read;
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > max {
         return None;
     }
-    let mut buf = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(max)
-        .read_to_end(&mut buf)
-        .ok()?;
-    Some(buf)
+    let bytes = super::read_prefix(path, max as usize).ok()?;
+    (bytes.len() as u64 <= max).then_some(bytes)
 }
 
 #[cfg(test)]
@@ -468,6 +481,30 @@ mod tests {
             got,
             vec![("TOKEN".to_string(), "tok_abcdefghij".to_string())]
         );
+    }
+
+    #[test]
+    fn redacts_complete_lines_in_the_first_mib_of_an_oversized_env() {
+        let dir = std::env::temp_dir().join(format!("env-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env");
+        let limit = MAX_FILE_BYTES as usize;
+        let mut bytes = b"DB_PASSWORD=hunter2x\n#".to_vec();
+        let tail = b"\nTAIL_TOKEN=secret_tail_012345";
+        bytes.resize(limit + 1 - tail.len(), b'.');
+        bytes.extend_from_slice(tail);
+        std::fs::write(&path, &bytes).unwrap();
+        let large = load(&dir);
+        std::fs::write(&path, &bytes[..limit]).unwrap();
+        let exact = load(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            redact::scrub_values("hunter2x", &large).as_deref(),
+            Some("«redacted:DB_PASSWORD»")
+        );
+        assert!(!large.iter().any(|entry| entry.key == "TAIL_TOKEN"));
+        assert!(exact.iter().any(|entry| entry.key == "TAIL_TOKEN"));
     }
 
     #[test]

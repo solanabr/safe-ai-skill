@@ -4492,7 +4492,8 @@ fn paths_in_code(
                     .try_for_each(|file| keep_path(file, cwd, &mut seen))?;
             } else if code_like || std::mem::take(&mut after_flag) {
                 let typed = types_commands(&program, text) || matches!(known, Code::Used);
-                scan_code(text, patterns, typed, cwd, &mut seen)?;
+                let members = member_code(&program);
+                scan_code(text, patterns, typed, members, cwd, &mut seen)?;
             }
             after_flag = gives_code(text);
         }
@@ -4515,7 +4516,12 @@ fn paths_in_code(
         }
         let typed = programs.iter().any(|p| types_commands(p, text));
         let typed = typed || matches!(known, Code::Used);
-        scan_code(text, false, typed, &listed, &mut seen)?;
+        // Code on the standard input is read by every program the line runs that takes it.
+        let members = programs
+            .iter()
+            .all(|p| member_code(p) || AWKS.contains(&p.as_str()))
+            && programs.iter().any(|p| member_code(p));
+        scan_code(text, false, typed, members, &listed, &mut seen)?;
     }
     Ok(seen.into_iter().collect())
 }
@@ -4637,7 +4643,7 @@ fn without_checked_keypairs(
     let mut held = std::collections::BTreeSet::new();
     for (python, text) in pieces {
         let mut named = std::collections::BTreeSet::new();
-        if scan_code(text, false, false, &listed, &mut named).is_err() {
+        if scan_code(text, false, false, true, &listed, &mut named).is_err() {
             return paths;
         }
         for path in named {
@@ -4660,14 +4666,17 @@ fn types_commands(program: &str, code: &str) -> bool {
         && shell::starts_program_in(program, code)
 }
 
-/// Add the path tokens of code `text` to `seen` (see [`code_paths`]).
+/// Add the path tokens of code `text` to `seen` (see [`code_paths`]). `members`: the code reaches
+/// members with a `.` ([`member_code`]), so outside its strings `name.env` is one.
 fn scan_code(
     text: &str,
     patterns: bool,
     typed: bool,
+    members: bool,
     cwd: &[CwdNames],
     seen: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), TooComplex> {
+    let members = members && !typed;
     let text = if patterns {
         blank_patterns(text)
     } else {
@@ -4692,15 +4701,169 @@ fn scan_code(
             }
         }
     }
+    // Which bytes lie in a string literal, worked out once a token needs it.
+    let mut strings: Option<Vec<bool>> = None;
     let mut at = 0;
     for token in code.split(|c: char| !is_path_char(c)) {
+        let start = at;
         let (before, after) = (&code[..at], &code[at + token.len()..]);
         at += token.len() + after.chars().next().map_or(0, char::len_utf8);
-        if !(has_text && is_in_sentence(before, after)) {
+        if has_text && is_in_sentence(before, after) {
+            continue;
+        }
+        let in_code = members
+            && mentions_env(token)
+            && !strings.get_or_insert_with(|| string_bytes(&code))[start];
+        if !names_env_in_code(token, before, after, in_code) {
             keep_path(token, cwd, seen)?;
         }
     }
     Ok(())
+}
+
+/// Whether `text` has `env` in it, in any case.
+fn mentions_env(text: &str) -> bool {
+    text.as_bytes()
+        .windows(3)
+        .any(|w| w.eq_ignore_ascii_case(b"env"))
+}
+
+/// Whether `token`, a run of path characters in code between `before` and `after`, is a name the
+/// code uses for its environment rather than a file: a method it calls (`.env(…)`, `.env_clear()`,
+/// the `/.env(` of a regex replacement), wherever it stands, or, where the token is code
+/// (`in_code`: outside the code's strings, in a language with members, [`MEMBER_CODE`]), a member
+/// (`process.env`, `{ ...process.env }`, `x.env`, a `.env` right after `)` or `]`). A path stays
+/// one: `.env`, `./.env`, `config/.env`, `.env.local`, and a name a string holds
+/// (`open('prod.env')`, `os.system('cat prod.env')`).
+fn names_env_in_code(token: &str, before: &str, after: &str, in_code: bool) -> bool {
+    let name = token.rsplit('/').next().unwrap_or(token);
+    if !mentions_env(name) {
+        return false;
+    }
+    if name.starts_with('.') && after.starts_with('(') {
+        return true;
+    }
+    if !in_code || token.contains('/') {
+        return false;
+    }
+    let ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let member = token.match_indices('.').any(|(at, _)| {
+        let named = token.as_bytes().get(at + 1..at + 4);
+        named.is_some_and(|w| w.eq_ignore_ascii_case(b"env"))
+            && token[..at].chars().next_back().is_some_and(ident)
+    });
+    member || (token.starts_with('.') && before.ends_with([')', ']']))
+}
+
+/// Interpreters whose code reaches a member with a `.` (`process.env`, `self.env`), so a bare
+/// `name.env` there is no file: Python, the JavaScript runtimes, Lua, Julia and R. In the others a
+/// bare word can be a file the code hands a command (`exec cat prod.env` in Tcl, `qx{cat
+/// prod.env}` in Perl, `%x(…)` in Ruby, `Get-Content prod.env` in PowerShell).
+const MEMBER_CODE: &[&str] = &[
+    "python", "python2", "python3", "pypy", "pypy3", "node", "nodejs", "tsx", "ts-node", "deno",
+    "bun", "zx", "lua", "luajit", "julia", "rscript",
+];
+
+/// Whether the code `program` runs is [`MEMBER_CODE`] (a versioned name too: `python3.12`).
+fn member_code(program: &str) -> bool {
+    MEMBER_CODE.iter().any(|name| {
+        program
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    })
+}
+
+/// Which bytes of `code` lie in a string literal: one quoted with `'`, `"` or a backtick (where a
+/// `${…}` is code again), with a tripled quote (`'''`, `"""`), or in Lua's long brackets (`[[…]]`,
+/// `[=[…]=]`). A `\` takes the next character into the string. A string the code does not close
+/// runs to its end.
+fn string_bytes(code: &str) -> Vec<bool> {
+    #[derive(Clone, Copy)]
+    enum Part {
+        Code,
+        Quoted(u8, bool),
+        Long(usize),
+    }
+    let b = code.as_bytes();
+    let mut mask = vec![false; b.len()];
+    // The braces open in each `${…}` a backtick string holds, innermost last.
+    let mut templates: Vec<usize> = Vec::new();
+    let mut part = Part::Code;
+    let mut i = 0;
+    while i < b.len() {
+        match part {
+            Part::Code => {
+                let c = b[i];
+                if matches!(c, b'\'' | b'"' | b'`') {
+                    let triple = c != b'`' && b[i..].starts_with(&[c, c, c]);
+                    let width = if triple { 3 } else { 1 };
+                    mask[i..i + width].fill(true);
+                    i += width;
+                    part = Part::Quoted(c, triple);
+                    continue;
+                }
+                if c == b'[' {
+                    let level = b[i + 1..].iter().take_while(|&&x| x == b'=').count();
+                    if b.get(i + 1 + level) == Some(&b'[') {
+                        mask[i..i + level + 2].fill(true);
+                        i += level + 2;
+                        part = Part::Long(level);
+                        continue;
+                    }
+                }
+                match (c, templates.last_mut()) {
+                    (b'{', Some(open)) => *open += 1,
+                    (b'}', Some(0)) => {
+                        templates.pop();
+                        mask[i] = true;
+                        part = Part::Quoted(b'`', false);
+                    }
+                    (b'}', Some(open)) => *open -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            Part::Quoted(quote, triple) => {
+                mask[i] = true;
+                if b[i] == b'\\' {
+                    if let Some(next) = mask.get_mut(i + 1) {
+                        *next = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if quote == b'`' && b[i..].starts_with(b"${") {
+                    mask[i + 1] = true;
+                    templates.push(0);
+                    i += 2;
+                    part = Part::Code;
+                    continue;
+                }
+                let width = if triple { 3 } else { 1 };
+                if b[i..].starts_with(&[quote; 3][..width]) {
+                    mask[i..i + width].fill(true);
+                    i += width;
+                    part = Part::Code;
+                    continue;
+                }
+                i += 1;
+            }
+            Part::Long(level) => {
+                mask[i] = true;
+                let closes = b[i] == b']'
+                    && b[i + 1..].iter().take_while(|&&x| x == b'=').count() == level
+                    && b.get(i + 1 + level) == Some(&b']');
+                if closes {
+                    mask[i..i + level + 2].fill(true);
+                    i += level + 2;
+                    part = Part::Code;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+    }
+    mask
 }
 
 /// Whether code, in lower case, can start a program ([`STARTS_PROGRAMS`]).
@@ -8870,6 +9033,77 @@ mod tests {
         assert!(paths(&long).is_err());
         assert_eq!(fold_slashes("./././.env"), ".env");
         assert_eq!(fold_slashes("//etc//./x"), "/etc/x");
+    }
+
+    /// In code, a member or a method named `env` is no file; a path to one is.
+    #[test]
+    fn code_names_env_only_as_a_path() {
+        let dir = std::env::temp_dir();
+        let paths = |c: &str| code_paths(&shell::parse(c), &dir).unwrap_or_default();
+        for quiet in [
+            "node -e 'const e = { ...process.env }'",
+            "node -e 'run({ env: { ...process.env, A: 1 } })'",
+            "node -e 'const e = f().env; const g = a[0].env; const h = x.env'",
+            "node -e 'const v = `${f().env}`'",
+            "python3 -c \"cmd.env('TMPDIR', t).env_clear()\"",
+            "python3 -c \"print('''\n        .env(\\\"TMPDIR\\\", &temp)''')\"",
+            "perl -0pi -e 's/\\.output\\(\\)/.env(\"T\", \\&t).output()/' x.rs",
+            "perl -0pi -e 's|\\.output\\(\\)|.env(\"T\", \\&t).output()|' x.rs",
+        ] {
+            let got = paths(quiet);
+            assert!(!got.iter().any(|g| g.contains("env")), "{quiet}: {got:?}");
+        }
+        for (line, path) in [
+            ("node -e \"f('.env')\"", ".env"),
+            ("python3 -c \"open('./.env')\"", ".env"),
+            ("python3 -c \"open('../.env')\"", "../.env"),
+            ("python3 -c \"open('config/.env')\"", "config/.env"),
+            ("python3 -c \"open('.env.local')\"", ".env.local"),
+            ("node -e \"readFileSync('/app/.env')\"", "/app/.env"),
+            ("python3 -c \"open(dir + '.env')\"", ".env"),
+            ("ruby -e 'File.read(%q(.env))'", ".env"),
+            ("perl -e 'open F, q{.env}'", ".env"),
+            (
+                "python3 -c \"os.system('cat config/app.env')\"",
+                "config/app.env",
+            ),
+        ] {
+            let got = paths(line);
+            assert!(got.iter().any(|g| g == path), "{line}: {got:?}");
+        }
+        // A method anywhere; a member only where the token is code.
+        assert!(!names_env_in_code(".env", "cat ", "\n", true));
+        assert!(!names_env_in_code("config/.env", "'", "'", true));
+        assert!(names_env_in_code(".env", "'", "(\"A\")", false));
+        assert!(names_env_in_code(".env", "f()", ";", true));
+        assert!(!names_env_in_code(".env", "f()", ";", false));
+        assert!(names_env_in_code("...process.env", "{ ", " }", true));
+        assert!(!names_env_in_code("prod.env", "('cat ", "')", false));
+        assert!(member_code("python3.12") && member_code("node") && member_code("rscript"));
+        assert!(!member_code("perl") && !member_code("ruby") && !member_code("pwsh"));
+        assert!(!member_code("tclsh") && !member_code("pythonista"));
+    }
+
+    /// The bytes of code that lie in its strings ([`string_bytes`]).
+    #[test]
+    fn string_bytes_follow_quotes_templates_and_long_brackets() {
+        let inside = |code: &str, word: &str| {
+            let at = code.find(word).unwrap();
+            string_bytes(code)[at]
+        };
+        assert!(inside("os.system('cat prod.env')", "prod.env"));
+        assert!(!inside("x = { ...process.env }", "process"));
+        assert!(inside("s = '''a\nprod.env'''", "prod.env"));
+        assert!(!inside("s = '''a''' + x.env", "x.env"));
+        assert!(inside("s = 'it\\'s prod.env'", "prod.env"));
+        assert!(!inside("v = `a ${f().env} b`", "f()"));
+        assert!(inside("v = `a ${f()} prod.env`", "prod.env"));
+        assert!(inside("os.execute([[cat prod.env]])", "prod.env"));
+        assert!(inside("os.execute([==[cat prod.env]==])", "prod.env"));
+        assert!(!inside("os.execute([[cat]]) x.env", "x.env"));
+        assert!(inside("run(`cat prod.env`)", "prod.env"));
+        // A quote left open runs to the end: what follows is no code.
+        assert!(inside("print('open x.env", "x.env"));
     }
 }
 #[cfg(all(test, unix))]

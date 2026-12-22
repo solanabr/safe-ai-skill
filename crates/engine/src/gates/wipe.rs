@@ -160,8 +160,14 @@ enum Kind {
     Keypair,
     /// Where a `..` after a name that is not there yet leads.
     Unplaced,
+    /// A relative path after a `cd` the hook cannot place, in a folder it could be in at worst.
+    AfterCd,
+    /// Where a path past what the kernel takes in one lookup leads.
+    Unlooked,
     /// A part that is not there yet, on a line that makes links.
     Made,
+    /// All of a folder a command substitution names that the hook cannot work out.
+    Unnamed,
 }
 
 impl Kind {
@@ -183,7 +189,10 @@ impl Kind {
             Kind::Git => "the history of a repository with work in it",
             Kind::Keypair => "a file that holds a Solana keypair",
             Kind::Unplaced => "a place a `..` after a name that is not there yet leads to",
+            Kind::AfterCd => "a folder a `cd` the hook cannot place may have reached",
+            Kind::Unlooked => "a place a path past what the system follows leads to",
             Kind::Made => "a folder the line makes first",
+            Kind::Unnamed => "a folder a command substitution names",
         }
     }
 
@@ -206,11 +215,39 @@ struct Hit {
 
 impl Hit {
     /// A delete of `shown`, where a `..` steps back from a name that is not there yet
-    /// ([`Text::unplaced`]): a link the line makes there may lead it anywhere.
-    fn unplaced(shown: &str) -> Hit {
+    /// ([`Text::unplaced`]): a link the line makes there may lead it anywhere. Past what the kernel
+    /// takes, where it lands is not known at all ([`Hit::unlooked`]). A delete of the relative
+    /// `shown` after a `cd` the hook cannot place, which in a folder the command could be in at
+    /// worst deletes what cannot be undone.
+    fn after_cd(shown: &str) -> Hit {
+        Hit {
+            shown: shown.to_string(),
+            kind: Kind::AfterCd,
+            all: false,
+            empty: None,
+            keeps_git: false,
+        }
+    }
+
+    fn unplaced(shown: &str, over_cap: bool) -> Hit {
+        if over_cap {
+            return Hit::unlooked(shown);
+        }
         Hit {
             shown: shown.to_string(),
             kind: Kind::Unplaced,
+            all: false,
+            empty: None,
+            keeps_git: false,
+        }
+    }
+
+    /// A delete of `shown`, a path with more `..` steps or links than the kernel takes in one
+    /// lookup ([`crate::localfs::Landed::over_cap`]): it may lead anywhere.
+    fn unlooked(shown: &str) -> Hit {
+        Hit {
+            shown: shown.to_string(),
+            kind: Kind::Unlooked,
             all: false,
             empty: None,
             keeps_git: false,
@@ -223,6 +260,18 @@ impl Hit {
             shown: part.display().to_string(),
             kind: Kind::Made,
             all: false,
+            empty: None,
+            keeps_git: false,
+        }
+    }
+
+    /// A delete of `shown`, all of a folder a command substitution names that the hook cannot work
+    /// out.
+    fn unnamed(shown: &str) -> Hit {
+        Hit {
+            shown: shown.to_string(),
+            kind: Kind::Unnamed,
+            all: true,
             empty: None,
             keeps_git: false,
         }
@@ -307,7 +356,7 @@ pub fn decide_in(command: &str, session: &Session, runtime: &TierContext) -> Opt
     let parsed = shell::parse(command);
     let start = || Scope::new(&env, home, root, &session.cwd, session.part);
     let mut places = Places::new(session);
-    places.links_made = targets::makes_links(&parsed, &start());
+    places.links = targets::line_links(&parsed, &start());
     let mut found: Vec<(Hit, How)> = Vec::new();
     let mut kept = Kept::default();
     let mut reads = Reads::default();
@@ -381,6 +430,11 @@ fn deleter(cmd: &SimpleCommand) -> Option<(How, &[Word])> {
     Some((how, args))
 }
 
+/// Whether `text`, a path a command names, is relative to the directory it runs in.
+fn is_relative(text: &str) -> bool {
+    !text.is_empty() && !Path::new(text).has_root()
+}
+
 /// Whether `command` may delete recursively at all (lowercase needles).
 fn may_concern(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
@@ -400,9 +454,9 @@ struct Places {
     /// In a linked worktree: the main checkout and its common `.git`.
     main: Option<(PathBuf, PathBuf)>,
     now: SystemTime,
-    /// The line makes links ([`targets::makes_links`]): a part a delete goes through that is not
-    /// there yet may be one.
-    links_made: bool,
+    /// What the line does to links ([`targets::line_links`]): a part a delete goes through that
+    /// the line may make or re-point may lead anywhere.
+    links: targets::LineLinks,
 }
 
 impl Places {
@@ -420,8 +474,17 @@ impl Places {
             homes: session.homes.clone(),
             temp: temp.filter(|p| deep(p) && !holds(p)),
             now: session.now,
-            links_made: false,
+            links: targets::LineLinks::default(),
         }
+    }
+
+    /// Where a command may run at worst once a `cd` took it beyond what can be placed: a home, the
+    /// project, the root.
+    fn worst_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = self.homes.clone();
+        dirs.push(self.root.clone().unwrap_or_else(|| self.start.clone()));
+        dirs.push(PathBuf::from("/"));
+        dirs
     }
 
     /// Whether `path` is in the project (the session's start directory where no root is known), as
@@ -643,14 +706,58 @@ impl Places {
 
     /// The worst hit of what `word` stands for.
     fn target(&self, word: &Word, scope: &Scope) -> Option<Hit> {
-        let texts = scope.texts(word);
+        self.target_as(word, scope, false)
+    }
+
+    /// [`Places::target`], with a link `word` names taken as what it points to when `follows`, as
+    /// with a slash after it (`find -L`).
+    fn target_as(&self, word: &Word, scope: &Scope, follows: bool) -> Option<Hit> {
+        // All of a folder a substitution the hook cannot work out names, or the folder a `cd` went
+        // into that way.
+        let whole = || {
+            if word.text.starts_with('/') {
+                return false;
+            }
+            let parts = word.text.trim_end_matches('/').split('/');
+            let mut parts = parts.filter(|p| *p != ".");
+            parts.clone().next().is_none() || parts.all(leaves_nothing_out)
+        };
+        if scope.unknown_folder(word) || (scope.in_unknown_folder() && whole()) {
+            return Some(Hit::unnamed(&word.text));
+        }
+        let mut texts = scope.texts(word);
+        if follows {
+            for text in texts.iter_mut().filter(|t| !t.text.ends_with('/')) {
+                text.text.push('/');
+            }
+        }
         let hits = texts.iter().filter_map(|t| self.hit(&word.text, t, scope));
         hits.min_by_key(Hit::rank)
     }
 
-    /// The hit of one `text`, spelled `shown`, in a command running with `scope`.
+    /// The hit of one `text`, spelled `shown`, in a command running with `scope`: the worse of
+    /// where the shell and the system have the command ([`Scope::dirs`]). A relative path where a
+    /// `cd` took it beyond what can be placed ([`Scope::unplaced_dir`]) is judged by its name, as
+    /// in each folder that could be at worst ([`Places::worst_dirs`]), and refused where one is.
     fn hit(&self, shown: &str, text: &Text, scope: &Scope) -> Option<Hit> {
-        let dir = scope.dir.as_deref();
+        if scope.unplaced_dir() && is_relative(&text.text) {
+            let worst = self.worst_dirs();
+            if worst
+                .iter()
+                .any(|dir| self.hit_in(shown, text, scope, Some(dir)).is_some())
+            {
+                return Some(Hit::after_cd(shown));
+            }
+        }
+        let dirs = scope.dirs();
+        let hits = dirs
+            .into_iter()
+            .filter_map(|dir| self.hit_in(shown, text, scope, dir));
+        hits.min_by_key(Hit::rank)
+    }
+
+    /// [`Places::hit`] with the command in `dir`.
+    fn hit_in(&self, shown: &str, text: &Text, scope: &Scope, dir: Option<&Path>) -> Option<Hit> {
         let trimmed = text.text.trim_end_matches('/');
         // With a slash behind it, a link is what it points to.
         let follows = trimmed.len() < text.text.len();
@@ -673,11 +780,11 @@ impl Places {
         };
         // A `..` after a part that is not there yet, on a line that could make a link there, leads
         // wherever the link points: never spared as a temporary path. Else it folds as text.
-        if scope.unplaced(text).is_some() {
-            return Some(Hit::unplaced(shown));
+        if let Some((_, over_cap)) = scope.unplaced_of(text) {
+            return Some(Hit::unplaced(shown, over_cap));
         }
-        // Through a part that is not there yet, on a line that makes links: one may be made there.
-        if let Some(part) = self.links_made.then(|| text.missing_part(dir)).flatten() {
+        // Through a part the line may make or re-point as a link: it may lead anywhere.
+        if let Some(part) = text.made_part(dir, &self.links) {
             return Some(Hit::made(&part));
         }
         if !(text.pattern && targets::is_pattern(trimmed)) {
@@ -711,7 +818,9 @@ impl Places {
         {
             return None;
         }
-        let found = targets::matches(trimmed, dir);
+        // As matched: each is judged through the links before its last part, and through that
+        // part too where the command follows it ([`Places::classify`]).
+        let found = targets::matched(trimmed, dir);
         let hits = found.iter().filter_map(|path| hit(path, false, false));
         hits.min_by_key(Hit::rank)
     }
@@ -921,10 +1030,13 @@ fn refusal(hit: &Hit, how: How) -> String {
     };
     let shown = &hit.shown;
     if let Some((name, path)) = &hit.empty {
+        let instead = match name.as_str() {
+            "TMPDIR" => "write `${TMPDIR:-/tmp}` so it is the temporary folder there too".into(),
+            _ => format!("write `${{{name}:?}}` so an unset variable stops the command"),
+        };
         return format!(
             "safe-ai-skill delete guard: this deletes `{shown}` recursively, and with `${name}` \
-             unset that is `{path}`, {what}; write `${{{name}:?}}` so an unset variable stops \
-             the command, or use the literal path."
+             unset that is `{path}`, {what}; {instead}, or use the literal path."
         );
     }
     match how {
@@ -938,16 +1050,34 @@ fn refusal(hit: &Hit, how: How) -> String {
              git history, so what is not committed would be lost; delete specific paths, or ask \
              the user to run it."
         ),
+        _ if hit.kind == Kind::Unnamed => format!(
+            "safe-ai-skill delete guard: this deletes `{shown}`, all of a folder a command \
+             substitution names, which the hook cannot work out without running it; spell the \
+             folder out, or ask the user to run it."
+        ),
         _ if hit.kind == Kind::Made => format!(
             "safe-ai-skill delete guard: this deletes through `{shown}`, which the line makes \
              first; run the link and the delete as separate commands, so the delete can be \
              checked where the link leads."
+        ),
+        _ if hit.kind == Kind::AfterCd => format!(
+            "safe-ai-skill delete guard: this deletes `{shown}` after a `cd` the hook cannot \
+             place (into a folder a command substitution or a variable it cannot read names, or \
+             through a `..` after a name that is not there yet), and run from the home or the \
+             project it removes what cannot be undone; spell the folder out, or ask the user to \
+             run it."
         ),
         _ if hit.kind == Kind::Unplaced => format!(
             "safe-ai-skill delete guard: this deletes `{shown}`, where a `..` steps back from a \
              name that is not there yet: a link the line makes there could lead the delete into \
              the home or the project, which cannot be undone; spell the path without `..`, or ask \
              the user to run it."
+        ),
+        _ if hit.kind == Kind::Unlooked => format!(
+            "safe-ai-skill delete guard: this deletes `{shown}`, a path with more `..` steps or \
+             links than the system follows in one lookup, so where it lands is not looked up and \
+             the delete could lead into the home or the project, which cannot be undone; spell \
+             the path without `..`, or ask the user to run it."
         ),
         _ if hit.kind == Kind::Keypair => format!(
             "safe-ai-skill delete guard: this deletes `{shown}`, {what}, and a deleted key cannot be \
@@ -1071,7 +1201,10 @@ fn keypair(args: &[Word], scope: &Scope, places: &Places, reads: &mut Reads) -> 
         return None;
     }
     let (_, operands) = rm_operands(args);
-    let dir = scope.dir.as_deref();
+    // Where the shell and the system have the command ([`Scope::dirs`]); where a `cd` took it
+    // beyond what can be placed, a relative path also as in each folder that could be at worst.
+    let placed = scope.dirs();
+    let worst = places.worst_dirs();
     for word in operands {
         for text in scope.texts(word) {
             let named = text.text.as_str();
@@ -1081,23 +1214,36 @@ fn keypair(args: &[Word], scope: &Scope, places: &Places, reads: &mut Reads) -> 
             let pattern = text.pattern && targets::is_pattern(named);
             // A `..` after a name that is not there yet may lead anywhere, to a key too, and so may
             // a part that is not there yet on a line that makes links.
-            if scope.unplaced(&text).is_some() {
-                return Some(Hit::unplaced(&word.text));
+            if let Some((_, over_cap)) = scope.unplaced_of(&text) {
+                return Some(Hit::unplaced(&word.text, over_cap));
             }
-            if let Some(part) = places.links_made.then(|| text.missing_part(dir)).flatten() {
+            let unplaced = scope.unplaced_dir() && is_relative(named);
+            let anywhere = worst.iter().filter(|_| unplaced).map(|d| Some(d.as_path()));
+            let dirs: Vec<Option<&Path>> = placed.iter().copied().chain(anywhere).collect();
+            let made = dirs
+                .iter()
+                .find_map(|dir| text.made_part(*dir, &places.links));
+            if let Some(part) = made {
                 return Some(Hit::made(&part));
             }
             // What lies in a temporary folder, outside the project, the session can make again, as
             // for a recursive delete: neither listed nor read. Both ways a `..` can be taken.
             let temp = |path: &Path| places.is_temp(path) && !places.in_project(path);
-            let readings = targets::readings(named, dir);
+            let readings: Vec<PathBuf> = dirs
+                .iter()
+                .flat_map(|dir| targets::readings(named, *dir))
+                .collect();
             if !readings.is_empty() && readings.iter().all(|path| temp(path)) {
                 continue;
             }
             let paths = match pattern {
                 true => {
-                    let (found, complete) = targets::matches_within(named, dir, glob_entries());
-                    reads.unread |= !complete;
+                    let mut found = Vec::new();
+                    for dir in &dirs {
+                        let (more, complete) = targets::matches_within(named, *dir, glob_entries());
+                        reads.unread |= !complete;
+                        found.extend(more);
+                    }
                     found
                 }
                 false => readings,
@@ -1122,8 +1268,9 @@ fn keypair(args: &[Word], scope: &Scope, places: &Places, reads: &mut Reads) -> 
                     continue;
                 }
                 let shown = match pattern {
-                    true => dir
-                        .and_then(|dir| path.strip_prefix(dir).ok())
+                    true => dirs
+                        .iter()
+                        .find_map(|dir| path.strip_prefix((*dir)?).ok())
                         .unwrap_or(&path)
                         .to_string_lossy()
                         .into_owned(),
@@ -1280,20 +1427,19 @@ pub(crate) fn named_keypair_pattern(path: &Path) -> bool {
 /// path, or one relative to the line's directory; where that is unknown a relative name is not
 /// read.
 pub(crate) fn named_keypair_word(word: &str) -> bool {
-    let spelled = temp_spelled(word);
-    let path = Path::new(spelled.as_deref().unwrap_or(word));
     let line = NAMED.with(|named| named.borrow().as_ref().and_then(|f| f.line.clone()));
-    let full = match path.is_absolute() {
-        true => path.to_path_buf(),
-        false => match line {
-            Some(dir) => dir.join(path),
-            None => return false,
-        },
-    };
-    match targets::is_pattern(word) {
-        true => named_keypair_pattern(&full),
-        false => named_keypair(&full),
-    }
+    temp_spellings(word).iter().any(|spelled| {
+        let path = Path::new(spelled);
+        let full = match (path.is_absolute(), &line) {
+            (true, _) => path.to_path_buf(),
+            (false, Some(dir)) => dir.join(path),
+            (false, None) => return false,
+        };
+        match targets::is_pattern(word) {
+            true => named_keypair_pattern(&full),
+            false => named_keypair(&full),
+        }
+    })
 }
 
 /// Whether `path` lies in a temporary folder outside the project of a session in `cwd`, and outside
@@ -1312,10 +1458,27 @@ pub(crate) fn temp_outside_project(path: &Path, cwd: &Path) -> bool {
 }
 
 /// `word` with the temporary folder's variable that leads it (`$TMPDIR`, `"${TMP}"`,
-/// `${TEMP:-/tmp}`) replaced by the folder it names here, as the delete guard reads it: its value,
-/// or for one that is unset its default, or `/tmp`. `None` when no such variable leads it, or when
-/// another expansion follows.
-pub(crate) fn temp_spelled(word: &str) -> Option<String> {
+/// `${TEMP:-/tmp}`) replaced by each value it may hold here ([`shell::temp_readings`]): its value,
+/// Claude Code's temporary folders for `TMPDIR`, and where it may be unset its default or nothing,
+/// a path from `/`. `word` itself when no such variable leads it, or when another expansion
+/// follows.
+pub(crate) fn temp_spellings(word: &str) -> Vec<String> {
+    let Some((folders, after)) = temp_spelled(word) else {
+        return vec![word.to_string()];
+    };
+    let mut spelled: Vec<String> = Vec::new();
+    for folder in folders {
+        let text = format!("{}{after}", folder.trim_end_matches('/'));
+        if !text.is_empty() && !spelled.contains(&text) {
+            spelled.push(text);
+        }
+    }
+    spelled
+}
+
+/// The folders the temporary folder's variable that leads `word` names for the hook, an empty one
+/// where it names none, and the rest of `word` ([`temp_spellings`]).
+fn temp_spelled(word: &str) -> Option<(Vec<String>, String)> {
     let bare: String = word.chars().filter(|c| !matches!(c, '"' | '\'')).collect();
     let rest = bare.strip_prefix('$')?;
     let (name, default, after) = match rest.strip_prefix('{') {
@@ -1337,14 +1500,16 @@ pub(crate) fn temp_spelled(word: &str) -> Option<String> {
     if !shell::TEMP_VARS.contains(&name) || !ends || after.contains(['$', '`']) {
         return None;
     }
-    let value = std::env::var(name).ok().filter(|value| !value.is_empty());
-    let folder = value
-        .or_else(|| default.map(str::to_string))
-        .unwrap_or_else(|| shell::TEMP_DIR.to_string());
-    if folder.contains(['$', '`']) {
+    // Each value it may hold, and its default or none where it may be unset.
+    let folders: Vec<String> = shell::temp_readings(name)
+        .into_iter()
+        .map(|value| value.or_else(|| default.map(str::to_string)))
+        .map(Option::unwrap_or_default)
+        .collect();
+    if folders.iter().any(|folder| folder.contains(['$', '`'])) {
         return None;
     }
-    Some(format!("{}{after}", folder.trim_end_matches('/')))
+    Some((folders, after.to_string()))
 }
 
 /// [`named_keypair_word`] for a local step, a copy: past the reads it is not asked about, so what it
@@ -1455,13 +1620,21 @@ fn holds_keypair(text: &str) -> bool {
 /// name.
 fn find(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
     let mut i = 0;
+    // `-H` or `-L` takes a start point that is a link as what it points to; the last of `-H`,
+    // `-L` and `-P` counts.
+    let mut follows = false;
     while let Some(w) = args.get(i) {
         match w.text.as_str() {
             "-D" => i += 2,
             "--" => i += 1,
             t if t.starts_with("-O") => i += 1,
             // BSD's are one letter each (`-E`, `-x`).
-            t if t.strip_prefix('-').is_some_and(is_find_option) => i += 1,
+            t if t.strip_prefix('-').is_some_and(is_find_option) => {
+                if let Some(last) = t.chars().rev().find(|c| matches!(c, 'H' | 'L' | 'P')) {
+                    follows = last != 'P';
+                }
+                i += 1;
+            }
             _ => break,
         }
     }
@@ -1479,6 +1652,8 @@ fn find(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
     if !deletes(&expr) {
         return None;
     }
+    // `-follow` is `-L` spelled in the expression.
+    let follows = follows || expr.contains(&"-follow");
     let dot = Word {
         text: ".".into(),
         ..Word::default()
@@ -1499,7 +1674,7 @@ fn find(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
         .any(|w| AGE_TESTS.contains(&w[0]) && w[1].starts_with('+'));
     starts
         .iter()
-        .filter_map(|word| places.target(word, scope))
+        .filter_map(|word| places.target_as(word, scope, follows))
         .filter(|hit| !(by_age && hit.kind.is_one_folder()))
         .map(|hit| Hit {
             keeps_git: leaves_git_out(&expr) && places.has_git(),
@@ -1778,6 +1953,9 @@ fn rsync(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
         splits: false,
         ..(*dest).clone()
     };
+    if scope.unknown_folder(&whole) {
+        return Some(Hit::unnamed(&dest.text));
+    }
     let texts = scope.texts(&whole).into_iter().map(|text| Text {
         text: format!("{}/", text.text.trim_end_matches('/')),
         ..text
@@ -1900,16 +2078,30 @@ mod tests {
                 .filter(|value| !value.is_empty())
                 .map(|value| value.trim_end_matches('/').to_string())
         };
-        let tmpdir = folder("TMPDIR").unwrap_or_else(|| "/tmp".to_string());
+        // Where the hook has no `TMPDIR`, `/tmp` and unset; `TMP` it has, that and unset; no
+        // `TMP`, unset.
+        let own = |name: &str, rest: &str| -> Vec<String> {
+            match (folder(name), name) {
+                (Some(folder), "TMPDIR") => vec![format!("{folder}{rest}")],
+                (Some(folder), _) => vec![format!("{folder}{rest}"), rest.to_string()],
+                (None, "TMPDIR") => vec![format!("/tmp{rest}"), rest.to_string()],
+                (None, _) => vec![rest.to_string()],
+            }
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect()
+        };
         for word in ["$TMPDIR/k", "\"$TMPDIR\"/k", "${TMPDIR}/k", "'${TMPDIR}/k'"] {
-            assert_eq!(temp_spelled(word), Some(format!("{tmpdir}/k")), "{word}");
+            assert_eq!(temp_spellings(word), own("TMPDIR", "/k"), "{word}");
         }
-        let defaulted = folder("TMPDIR").unwrap_or_else(|| "/x".to_string());
-        assert_eq!(
-            temp_spelled("${TMPDIR:-/x}/k"),
-            Some(format!("{defaulted}/k"))
-        );
-        assert_eq!(temp_spelled("$TMPDIR"), Some(tmpdir));
+        assert_eq!(temp_spellings("$TMP/k"), own("TMP", "/k"));
+        assert_eq!(temp_spellings("$TMPDIR"), own("TMPDIR", ""));
+        // A default where it may be unset.
+        let defaulted = match folder("TMPDIR") {
+            Some(folder) => vec![format!("{folder}/k")],
+            None => vec!["/tmp/k".to_string(), "/x/k".to_string()],
+        };
+        assert_eq!(temp_spellings("${TMPDIR:-/x}/k"), defaulted);
         for word in [
             "$TMPDIRX/k",
             "$HOME/k",
@@ -1918,8 +2110,19 @@ mod tests {
             "k/$TMPDIR",
             "/tmp/k",
         ] {
-            assert_eq!(temp_spelled(word), None, "{word}");
+            assert_eq!(temp_spellings(word), [word], "{word}");
         }
+        // And Claude Code's temporary folder, which a sandboxed command's `$TMPDIR` names.
+        let claude = std::env::temp_dir().join(format!("sas-wipe-claude-{}", std::process::id()));
+        std::fs::create_dir_all(&claude).unwrap();
+        let claude = claude.to_string_lossy().into_owned();
+        crate::context::shell::with_claude_temp(&claude, || {
+            let mut both = own("TMPDIR", "/k");
+            both.push(format!("{claude}/k"));
+            assert_eq!(temp_spellings("\"$TMPDIR\"/k"), both);
+            assert_eq!(temp_spellings("/tmp/k"), ["/tmp/k"]);
+        });
+        std::fs::remove_dir_all(&claude).unwrap();
     }
 
     /// A delete of a file that holds a Solana keypair is denied at every tier the hooks act at,
@@ -2436,7 +2639,7 @@ mod tests {
             main: Some((PathBuf::from("/srv/main"), PathBuf::from("/srv/main/.git"))),
             temp: Some(PathBuf::from("/home/u/scratch")),
             now: SystemTime::now(),
-            links_made: false,
+            links: targets::LineLinks::default(),
         };
         let kind = |p: &str| places.classify_one(Path::new(p), false);
         assert_eq!(kind("/"), Some(Kind::Root));
@@ -2653,6 +2856,7 @@ mod tests {
         }
         std::fs::write(temp.join("a/keep.txt"), "keep").unwrap();
         std::os::unix::fs::symlink(&home, temp.join("link")).unwrap();
+        std::os::unix::fs::symlink(temp.join("target"), temp.join("dangling")).unwrap();
         let real = |path: &Path| std::fs::canonicalize(path).unwrap();
         let session = Session {
             cwd: proj.clone(),
@@ -2675,6 +2879,21 @@ mod tests {
             format!("cp -P {t}/link {t}/c && rm -rf {t}/c/*"),
             format!("mv {t}/link {t}/m && rm -rf {t}/m/*"),
             format!("rsync -a {t}/link {t}/r && rm -rf {t}/r/*"),
+            // A link the line re-points, and other makers.
+            format!("ln -sfn {h} {t}/link && rm -rf {t}/link/*"),
+            format!("ln -sfn {h}/Documents {t}/link && rm -rf {t}/link/../*"),
+            format!("rm {t}/link && ln -s {h} {t}/link && rm -rf {t}/link/*"),
+            format!("tar -xf x.tar -C {t} && rm -rf {t}/l/*"),
+            format!("git clone https://example.com/x.git {t}/r && rm -rf {t}/r/l/*"),
+            format!("python3 -c 'import os; os.symlink(\"{h}\", \"{t}/l\")' && rm -rf {t}/l/*"),
+            format!("ln -s {h} {t}/m1 && rm -rf {t}/m*/*"),
+            // A link that is there, to a name the line makes.
+            format!("ln -s {h} {t}/target && rm -rf {t}/dangling/*"),
+            format!("ln -s {h}/Documents {t}/target && rm -rf {t}/dangling/../*"),
+            format!("ln -s {h} {t}/target && cd {t}/dangling && rm -rf *"),
+            // Past a `cd` that cannot be placed, a relative path judged as in each worst folder.
+            format!("bash x.sh && cd {t}/m/.. && rm -rf *"),
+            format!("bash x.sh && cd {t}/m/.. && rm -rf Documents"),
         ];
         let silent = [
             "mkdir -p out && rm -rf out/*".to_string(),
@@ -2685,20 +2904,254 @@ mod tests {
             "ln -s ../shared/config.yml config.yml && rm -rf build/*".to_string(),
             format!("cp {t}/a/keep.txt {t}/k && rm -rf {t}/new/*"),
             format!("mkdir -p {t}/new && rm -rf {t}/new/*"),
+            "git checkout main && rm -rf build/*".to_string(),
+            format!("ln -sfn {t}/a {t}/cur && ls {t}/cur"),
+            "tar -czf out.tgz build && rm -rf build/*".to_string(),
+            format!("ln -s {h} {t}/m1 && rm -rf {t}/m*"),
+            format!("mkdir -p {t}/target && rm -rf {t}/dangling/*"),
+            // A folder a clone makes, or a copy goes into, is no link itself; a relative path past
+            // a `cd` that cannot be placed is judged by its name.
+            format!("git clone https://h/tpl {t}/my-app && rm -rf {t}/my-app/.git && cd {t}/my-app && git init"),
+            format!("cd {p}/build && sh -c \"rm -rf ./* && cp -r $SRC/* .\""),
+            format!("cd {h} && git clone https://h/y && cd y && make && cd .. && rm -rf y"),
+            format!("mkdir -p {h}/scratch && cd {h}/scratch && npm init -y && cd .. && rm -rf scratch"),
         ];
         for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
             let mut runtime = Policy::default().runtime;
             runtime.tier = tier;
             for cmd in &refused {
                 let verdict = decide_in(cmd, &session, &runtime);
+                // Through a part the line makes, or a `..` after one that is not there yet.
+                let why = |reason: &str| {
+                    reason.contains("which the line makes first")
+                        || reason.contains("a name that is not there yet")
+                };
                 assert!(
-                    matches!(&verdict, Some(Verdict::Deny(reason)) if reason.contains("which the line makes first")),
+                    matches!(&verdict, Some(Verdict::Deny(reason)) if why(reason)),
                     "{tier:?} {cmd}: {verdict:?}"
                 );
             }
             for cmd in &silent {
                 assert_eq!(decide_in(cmd, &session, &runtime), None, "{tier:?} {cmd}");
             }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A link to what is not there yet is taken from where it points too: on a line that makes no
+    /// link, the line may still make that place a folder, so the `..` after it steps back from
+    /// there; a link into the temporary folder stays silent.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_what_is_not_there_yet_is_taken_from_where_it_points() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-points-{}-{nanos}", std::process::id()));
+        let (home, proj, temp) = (base.join("home"), base.join("work/proj"), base.join("temp"));
+        for dir in [home.join("Documents"), proj.join(".git"), temp.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(home.join("m"), temp.join("dh")).unwrap();
+        std::os::unix::fs::symlink(temp.join("m"), temp.join("dt")).unwrap();
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(real(&proj)),
+            homes: vec![home.clone(), real(&home)],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let (t, h) = (temp.display(), home.display());
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            for cmd in [
+                format!("mkdir -p {h}/m && rm -rf {t}/dh/../*"),
+                format!("mkdir {h}/m; rm -rf {t}/dh/../.[!.]*"),
+                format!("mkdir -p {h}/m && cd {t}/dh/.. && rm -rf *"),
+            ] {
+                let verdict = decide_in(&cmd, &session, &runtime);
+                assert!(
+                    matches!(verdict, Some(Verdict::Deny(_))),
+                    "{tier:?} {cmd}: {verdict:?}"
+                );
+            }
+            let cmd = format!("mkdir -p {t}/m && rm -rf {t}/dt/../*");
+            assert_eq!(decide_in(&cmd, &session, &runtime), None, "{tier:?} {cmd}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// After a `cd` the hook cannot place (a command substitution, a variable nothing in sight
+    /// sets), a relative path is judged in each folder the command could be in at worst: a home,
+    /// the project, the root. Names that are nothing protected there stay silent.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_path_after_an_unplaceable_cd_is_judged_at_its_worst() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-ucd-{}-{nanos}", std::process::id()));
+        let (home, proj) = (base.join("home"), base.join("work/proj"));
+        for dir in [home.join(".ssh"), home.join("Documents"), proj.join(".git")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::create_dir_all(proj.join("build")).unwrap();
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(real(&proj)),
+            homes: vec![home.clone(), real(&home)],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let cd = "cd \"$(cat dir.txt)\" &&";
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            for cmd in [
+                format!("{cd} rm -rf .ssh"),
+                format!("{cd} rm -rf Documents"),
+                "D=$(cat dir.txt); cd \"$D\" && rm -rf .ssh".to_string(),
+                "cd \"$SAS_UNIT_UNSET_PART\"/x && rm -rf .ssh".to_string(),
+            ] {
+                let verdict = decide_in(&cmd, &session, &runtime);
+                assert!(
+                    matches!(verdict, Some(Verdict::Deny(_))),
+                    "{tier:?} {cmd}: {verdict:?}"
+                );
+            }
+            for cmd in [
+                format!("{cd} rm -rf build"),
+                format!("{cd} rm -rf node_modules/.cache"),
+                format!("{cd} ls -la"),
+                "cd build && rm -rf .ssh".to_string(),
+            ] {
+                assert_eq!(decide_in(&cmd, &session, &runtime), None, "{tier:?} {cmd}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A `find` start that is a link is the link itself, as `find` takes it by default (`-P`): with
+    /// `-H`, `-L` or `-follow`, or a slash after it, it is what the link points to, and a delete of
+    /// all under it is judged there. The last of `-H`, `-L` and `-P` counts.
+    #[cfg(unix)]
+    #[test]
+    fn a_find_start_that_is_a_link_is_followed_only_as_find_follows_it() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-find-{}-{nanos}", std::process::id()));
+        let (home, proj, temp) = (base.join("home"), base.join("work/proj"), base.join("temp"));
+        for dir in [home.join("Documents"), proj.join(".git"), temp.join("a")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&home, temp.join("hl")).unwrap();
+        std::os::unix::fs::symlink(temp.join("a"), temp.join("tl")).unwrap();
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(real(&proj)),
+            homes: vec![home.clone(), real(&home)],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let t = temp.display();
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            for cmd in [
+                format!("find -L {t}/hl -mindepth 1 -delete"),
+                format!("find -H {t}/hl -mindepth 1 -delete"),
+                format!("find -PL {t}/hl -mindepth 1 -delete"),
+                format!("find {t}/hl -follow -mindepth 1 -delete"),
+                format!("find -L {t}/h? -mindepth 1 -delete"),
+                format!("find {t}/hl/ -mindepth 1 -delete"),
+            ] {
+                let verdict = decide_in(&cmd, &session, &runtime);
+                assert!(
+                    matches!(verdict, Some(Verdict::Deny(_))),
+                    "{tier:?} {cmd}: {verdict:?}"
+                );
+            }
+            for cmd in [
+                format!("find {t}/hl -mindepth 1 -delete"),
+                format!("find -P {t}/hl -mindepth 1 -delete"),
+                format!("find -L -P {t}/hl -mindepth 1 -delete"),
+                format!("find {t}/h? -mindepth 1 -delete"),
+                format!("find -L {t}/tl -mindepth 1 -delete"),
+                format!("rm -rf {t}/hl"),
+            ] {
+                assert_eq!(decide_in(&cmd, &session, &runtime), None, "{tier:?} {cmd}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Each path has bounds of its own, as the kernel's lookup does: no word spends another's, so
+    /// padding of folder or link steps before a link's `..`, in its own word or in two thousand
+    /// others, leaves the link leading its delete, and a long line of `..` after folders stays
+    /// silent. A path past those bounds is not folded as text: a delete through it is refused
+    /// whatever the line makes.
+    #[cfg(unix)]
+    #[test]
+    fn each_path_is_judged_within_bounds_of_its_own() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-run-{}-{nanos}", std::process::id()));
+        let (home, proj, temp) = (base.join("home"), base.join("work/proj"), base.join("temp"));
+        for dir in [home.join("Documents"), proj.join(".git"), temp.join("sub")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(temp.join("sub"), temp.join("a")).unwrap();
+        std::os::unix::fs::symlink(&home, temp.join("link")).unwrap();
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(real(&proj)),
+            homes: vec![home.clone(), real(&home)],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let t = temp.display();
+        let many = |word: String, n: usize| vec![word; n].join(" ");
+        let (links, folders) = (format!("{t}/a/../x"), format!("{t}/sub/../x"));
+        let attack = format!("{t}/link/../*");
+        let padded = format!("{t}/{}link/../*", "sub/../".repeat(1000));
+        let past = format!("{t}/{}link/../*", "sub/../".repeat(2100));
+        let unlooked = |verdict: &Option<Verdict>| matches!(verdict, Some(Verdict::Deny(reason)) if reason.contains("not looked up"));
+        let home_wipe = |verdict: &Option<Verdict>| matches!(verdict, Some(Verdict::Deny(reason)) if !reason.contains("not looked up"));
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            // Each line a run of its own, as each call of the hook is.
+            let run = |line: String| {
+                crate::localfs::spend_run_lookups(false);
+                decide_in(&line, &session, &runtime)
+            };
+            // A long line of `..` after folders, or links into the temporary folder: silent.
+            assert_eq!(run(format!("rm -rf {}", many(folders.clone(), 2000))), None);
+            assert_eq!(run(format!("rm -rf {}", many(links.clone(), 2000))), None);
+            // Padding before the link's `..`, in its own word or in two thousand others.
+            for line in [
+                format!("rm -rf {padded}"),
+                format!("rm -rf {} {attack}", many(folders.clone(), 2000)),
+                format!("rm -rf {} {attack}", many(links.clone(), 2000)),
+            ] {
+                let verdict = run(line);
+                assert!(home_wipe(&verdict), "{tier:?}: {verdict:?}");
+            }
+            // Past the bounds: not folded as text, on a line that makes no link.
+            let verdict = run(format!("rm -rf {past}"));
+            assert!(unlooked(&verdict), "{tier:?}: {verdict:?}");
+            assert_eq!(run(format!("rm -rf {t}/x")), None);
         }
         let _ = std::fs::remove_dir_all(&base);
     }

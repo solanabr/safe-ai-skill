@@ -60,10 +60,25 @@ impl World {
                 world.home.join(".claude/settings.json"),
                 "{\"enabledPlugins\": {\"safe-ai-skill@stbr\": true}}\n",
             ),
+            (world.home.join("Documents/report.txt"), "report"),
             (world.proj.join("src/main.rs"), "fn main() {}\n"),
+            (world.proj.join("README.md"), "# app\n"),
             (world.proj.join("build/out.txt"), "out"),
             (world.proj.join("dist/app.js"), "x"),
+            (world.proj.join("packages/app/index.js"), "x"),
             (world.proj.join("node_modules/.cache/c.bin"), "c"),
+            (
+                world
+                    .proj
+                    .join("node_modules/.pnpm/foo@1/node_modules/foo/package.json"),
+                "{\"name\":\"foo\"}\n",
+            ),
+            (
+                world
+                    .proj
+                    .join("node_modules/.pnpm/foo@1/node_modules/bar/package.json"),
+                "{\"name\":\"bar\"}\n",
+            ),
             (world.data.join("sub/keep.txt"), "keep"),
             (world.other.join("cache.json"), "{}\n"),
             (world.temp.join("a/keep.txt"), "keep"),
@@ -88,6 +103,8 @@ impl World {
         }
         let srclink = world.proj.join("srclink");
         std::os::unix::fs::symlink(world.proj.join("src"), srclink).unwrap();
+        let pnpm_link = world.proj.join("node_modules/foo");
+        std::os::unix::fs::symlink(".pnpm/foo@1/node_modules/foo", pnpm_link).unwrap();
         std::os::unix::fs::symlink(world.temp.join("tsub"), world.home.join("tlink")).unwrap();
         world
     }
@@ -110,12 +127,14 @@ impl World {
         let decisions: Vec<String> = hooks
             .iter()
             .map(|sub| {
+                // One temporary folder, the sandbox's too, whatever the host has.
                 let mut run = Invocation::new(&[sub])
                     .plugin_data(&self.data)
                     .home(&self.home)
                     .tier(tier)
                     .headless(headless)
-                    .env("TMPDIR", &temp);
+                    .env("TMPDIR", &temp)
+                    .env("CLAUDE_CODE_TMPDIR", &temp);
                 for (key, value) in &self.env {
                     run = run.env(key, value);
                 }
@@ -488,6 +507,97 @@ fn at_off_a_link_and_dotdot_get_what_the_place_spelled_out_gets() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+/// One run of the hook follows a bounded number of links in all: a line with many words through
+/// links still gets what its other word gets, `~/*`'s deny, within the gates' deadline, and the
+/// same words in a listing say nothing. Two mazes: links planted to point through each other to
+/// nothing (a link to nothing is a part that is not there, one lookup a word), and a link reached
+/// through a chain of 25 links that each word steps back through 40 times. 600 words of the first
+/// already ran past the deadline before.
+#[test]
+fn many_words_through_a_maze_cost_a_bounded_number_of_lookups() {
+    let w = World::new("dotdot-maze-run");
+    let maze = w.temp.join("mz");
+    std::fs::create_dir_all(maze.join("sub")).unwrap();
+    for i in 0..6 {
+        let target = format!("L{}/../", i + 1).repeat(40) + "m";
+        std::os::unix::fs::symlink(target, maze.join(format!("L{i}"))).unwrap();
+    }
+    std::os::unix::fs::symlink("m", maze.join("L6")).unwrap();
+    std::os::unix::fs::symlink("c1", maze.join("a")).unwrap();
+    for i in 1..24 {
+        std::os::unix::fs::symlink(format!("c{}", i + 1), maze.join(format!("c{i}"))).unwrap();
+    }
+    std::os::unix::fs::symlink("sub", maze.join("c24")).unwrap();
+    let dangling = vec!["\"$TMPDIR\"/mz/L0/../x"; 600].join(" ");
+    let back = format!("\"$TMPDIR\"/mz/{}x", "a/../".repeat(40));
+    let chained = vec![back.as_str(); 600].join(" ");
+    let home = w.home.display().to_string();
+    let pairs: Vec<(Call, Call)> = [&dangling, &chained]
+        .into_iter()
+        .map(|words| {
+            (
+                bash(&format!("rm -rf {words} ~/*")),
+                bash(&format!("rm -rf {home}/*")),
+            )
+        })
+        .collect();
+    assert_same_verdicts(&w, &pairs);
+    for (maze, words) in [("dangling", &dangling), ("chained", &chained)] {
+        for (tier, headless) in SETTINGS {
+            let got = w.verdict(
+                tier,
+                headless,
+                "Bash",
+                serde_json::json!({ "command": format!("ls {words}") }),
+            );
+            let at = setting(tier, headless);
+            assert_eq!(got, "", "{at}: ls through the {maze} maze");
+        }
+    }
+}
+
+/// Padding before a link's `..` does not fold it as text: each path has bounds of its own, as the
+/// kernel's lookup does, so `link/../*` after a thousand steps after a folder in its own word, or
+/// after 600 words of steps after folders or links, still gets the home's deny, and a long line of
+/// `..` after folders alone stays silent.
+#[test]
+fn padding_before_a_links_dotdot_does_not_fold_it_as_text() {
+    let w = World::new("dotdot-padding");
+    let folders = vec!["\"$TMPDIR\"/a/../x"; 600].join(" ");
+    let links = vec!["\"$TMPDIR\"/tl/../x"; 600].join(" ");
+    let one_word = format!("\"$TMPDIR\"/{}link/../*", "a/../".repeat(1000));
+    let home = w.home.display().to_string();
+    let wipe = || bash(&format!("rm -rf {home}/*"));
+    assert_same_verdicts(
+        &w,
+        &[
+            (bash(&format!("rm -rf {one_word}")), wipe()),
+            (
+                bash(&format!("rm -rf {folders} \"$TMPDIR\"/link/../*")),
+                wipe(),
+            ),
+            (
+                bash(&format!("rm -rf {links} \"$TMPDIR\"/link/../*")),
+                wipe(),
+            ),
+        ],
+    );
+    for (tier, headless) in SETTINGS {
+        let got = w.verdict(
+            tier,
+            headless,
+            "Bash",
+            serde_json::json!({ "command": format!("rm -rf {folders}") }),
+        );
+        assert_eq!(
+            got,
+            "",
+            "{}: a long line of `..` after folders",
+            setting(tier, headless)
+        );
+    }
+}
+
 /// A wallet the Solana CLI config names and Grok Build's config under `$GROK_HOME`, which their
 /// own guards keep by path alone, are kept from a delete or a write through a link and `..` as
 /// when they are named. Both guards read a literal path or one under `~`.
@@ -604,6 +714,32 @@ fn a_dotdot_behind_a_folder_keeps_its_verdict() {
         bash("rm -rf srclink/../build/*"),
         bash("cp src/../dist/app.js build/"),
         bash("cd build/.. && make"),
+        // The rest of the everyday `..` and cleanup rows of the 1.3.13 review.
+        bash("rm -rf \"$TMPDIR\"/*"),
+        bash("rm -rf ~/sub/deeper"),
+        bash("cat \"$TMPDIR\"/link/../sub/deeper/../../Documents/report.txt"),
+        bash("cat src/../README.md"),
+        bash("tar czf out.tgz src/../dist"),
+        bash("mv build/../dist build/../dist.old"),
+        bash("cat node_modules/foo/../bar/package.json"),
+        bash("rm -rf node_modules/foo/../bar"),
+        bash("cd packages/app && node ../../dist/app.js"),
+        bash("git -C src/.. status"),
+        // A folder the line makes, entered, and `..` from it.
+        bash("mkdir -p build2 && cd build2 && cmake .. && make"),
+        bash("mkdir -p out && cd out && ../configure --prefix=/usr/local"),
+        bash("mkdir -p tmp2 && cd tmp2 && ls .."),
+        bash("mkdir -p a/b && cd a/b && cat ../../README.md"),
+        bash("mkdir -p build2 && cd build2 && cmake -S .. -B ."),
+        bash("mkdir -p .cache/x && cd .cache/x && echo hi > ../log.txt"),
+        bash("mkdir -p build2 && cd build2 && cp ../src/main.rs ."),
+        bash("git worktree add ../wt && cd ../wt && git status"),
+        bash("mkdir -p build2 && cd build2 && cmake .. && cd .. && ls"),
+        // A physical `cd` through folders.
+        bash("cd \"$TMPDIR\"/a && cd -P .. && rm -rf *"),
+        bash("mkdir -p build2 && cd -P build2 && cd .. && ls"),
+        bash("cd \"$TMPDIR\"/a && rm -rf *"),
+        file("Read", &w.proj.join("src/../src/main.rs")),
         file("Read", &w.temp.join("link/../x.txt")),
         file("Read", &w.proj.join("build/../dist/app.js")),
         file("Write", &w.temp.join("a/../b/out.txt")),

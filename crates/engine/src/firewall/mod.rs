@@ -155,7 +155,8 @@ pub struct Ctx<'a> {
 pub enum Outcome {
     /// Done; print the JSON, exit 0.
     Ok(Value),
-    /// `check` found drift; print the JSON, exit 1.
+    /// `check` found drift, or an apply saved part of what it does and then failed
+    /// (`status: "partial"`, saying what it saved); print the JSON, exit 1.
     Drift(Value),
     /// Lowering: park this for confirmation (`PendingKind::Firewall`), nothing was written.
     Park {
@@ -352,12 +353,27 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
         return Outcome::Park { summary, payload };
     }
 
+    // A raise is recorded first, so the block never stands above the tier asked for; what is
+    // saved by the time a later step fails is reported ([`partial`]).
+    let mut saved: Vec<&tierstate::Change> = Vec::new();
+    let mut tier_warnings = Vec::new();
     for c in &changes {
         if tierstate::plan(ctx.dir, c) != tierstate::Plan::Immediate {
             continue;
         }
-        if let Err(e) = tierstate::apply(ctx.dir, c, ctx.now) {
-            return Outcome::Error(format!("could not record the tier: {e}"));
+        match store_tier(ctx.dir, c, ctx.now) {
+            Ok(warning) => {
+                saved.push(c);
+                tier_warnings.extend(warning);
+            }
+            Err(e) if saved.is_empty() => {
+                return Outcome::Error(format!("could not record the tier: {e}"));
+            }
+            Err(e) => {
+                let error = format!("could not record the tier for {}: {e}", scope_phrase(c));
+                let trusted = ctx.dir.trusted;
+                return partial(&t, tier, &saved, false, error, tier_warnings, trusted);
+            }
         }
     }
     let Some(held) = held else {
@@ -376,13 +392,106 @@ fn apply_cmd(ctx: &Ctx<'_>, named: Option<Tier>, project: bool, dry_run: bool) -
         missing: missing.as_ref(),
         lost: &[],
     };
-    match write(&held, ctx.dir, &t, &apply, &prior, ctx.now) {
+    match write_tracked(&held, ctx.dir, &t, &apply, &prior, ctx.now) {
         Ok(p) => {
             let status = if p.changed() { "applied" } else { "unchanged" };
-            Outcome::Ok(p.to_json(&t, tier, status, opened))
+            let mut v = p.to_json(&t, tier, status, opened);
+            if let Some(list) = v["warnings"].as_array_mut() {
+                list.extend(tier_warnings.into_iter().map(Value::String));
+            }
+            Outcome::Ok(v)
         }
-        Err(e) => Outcome::Error(e),
+        Err(f) if saved.is_empty() && !f.block_written => Outcome::Error(f.message),
+        Err(f) => {
+            let (written, trusted) = (f.block_written, ctx.dir.trusted);
+            partial(&t, tier, &saved, written, f.message, tier_warnings, trusted)
+        }
     }
+}
+
+/// Store one change of the user's tier. `Ok(Some(warning))`: stored, with something the user
+/// should hear about it.
+fn store_tier(
+    dir: &DataDir,
+    change: &tierstate::Change,
+    now: u64,
+) -> Result<Option<String>, crate::error::EngineError> {
+    tierstate::apply_with_status(dir, change, now).map(|stored| stored.warning())
+}
+
+/// What a change of the user's tier is for, as `tier_scopes` lists it.
+fn scope_key(change: &tierstate::Change) -> String {
+    match &change.project {
+        None => "all projects".to_string(),
+        Some(root) => root.clone(),
+    }
+}
+
+/// What a change of the user's tier is for, in a sentence.
+fn scope_phrase(change: &tierstate::Change) -> String {
+    match &change.project {
+        None => "all projects".to_string(),
+        Some(root) => format!("the project at {root}"),
+    }
+}
+
+/// An apply to `t` at `tier` that saved part of what it does and then failed with `error`: the
+/// user's tier for the `saved` scopes, and the block when `block_written`. Exit 1, saying what
+/// is saved and that running the command again finishes the job. A tier stored in a data dir
+/// that is not `trusted` does not take effect, and the message says so.
+fn partial(
+    t: &Target,
+    tier: Tier,
+    saved: &[&tierstate::Change],
+    block_written: bool,
+    error: String,
+    warnings: Vec<String>,
+    trusted: bool,
+) -> Outcome {
+    let file = t.settings.display();
+    let mut done = Vec::new();
+    if !saved.is_empty() {
+        let scopes: Vec<String> = saved.iter().map(|c| scope_phrase(c)).collect();
+        let scopes = scopes.join(" and ");
+        done.push(match trusted {
+            true => format!("your tier is now {} for {scopes}", tier.label()),
+            false => format!("tier {} was stored for {scopes}", tier.label()),
+        });
+    }
+    if block_written {
+        done.push(format!(
+            "the sandbox block at {} is in {file}",
+            tier.label()
+        ));
+    }
+    let undone = match block_written {
+        true => "its record could not be saved".to_string(),
+        false => format!("the sandbox block was not written to {file}"),
+    };
+    let mut message = format!(
+        "{}, but {undone}: fix it and run safe-ai-skill firewall apply",
+        done.join(" and ")
+    );
+    if !trusted && !saved.is_empty() {
+        message.push_str(
+            ". The plugin data dir is not in a trusted location, so the stored tier does not \
+             take effect",
+        );
+    }
+    Outcome::Drift(j!({
+        "command": "firewall",
+        "action": "apply",
+        "status": "partial",
+        "tier": tier.label(),
+        "target": t.key(),
+        "tier_recorded": (!saved.is_empty()).then(|| tier.label()),
+        "tier_scopes": saved.iter().map(|c| scope_key(c)).collect::<Vec<_>>(),
+        "block_written": block_written,
+        "data_dir_trusted": trusted,
+        "error": error,
+        "warnings": warnings,
+        "message": message,
+    }))
 }
 
 /// Whether a file turns the Solana switch on for the block of `t`: `solana: on` in a project's policy
@@ -536,9 +645,38 @@ pub fn apply_confirmed(
         lost: &[],
     };
     // The block first: the user's tier would otherwise be down with the block still up.
-    let written = write(&held, dir, &t, &apply, &prior, now)?;
+    let written = match write_tracked(&held, dir, &t, &apply, &prior, now) {
+        Ok(written) => written,
+        Err(f) if f.block_written => {
+            return Err(format!(
+                "firewall {} is in {}, but its record could not be saved ({}); your tier was not \
+                 changed; run the firewall apply command again",
+                tier.label(),
+                t.settings.display(),
+                f.message.trim_end_matches('.')
+            ))
+        }
+        Err(f) => return Err(f.message),
+    };
+    let mut warnings = Vec::new();
+    let mut stored: Vec<&tierstate::Change> = Vec::new();
     for change in &changes {
-        tierstate::apply(dir, change, now).map_err(|e| format!("could not store the tier: {e}"))?;
+        match store_tier(dir, change, now) {
+            Ok(warning) => {
+                stored.push(change);
+                warnings.extend(warning);
+            }
+            Err(e) => {
+                return Err(tier_not_stored(
+                    &t,
+                    tier,
+                    &written,
+                    &stored,
+                    change,
+                    &e.to_string(),
+                ))
+            }
+        }
     }
     // Another session may hold a request for this block too, now answered.
     confirm::discard(dir, &|kind, p| is_request_for(kind, p, &t.key()));
@@ -564,7 +702,43 @@ pub fn apply_confirmed(
         said.push_str(". safe-ai-skill's own checks keep their tier");
         said.push_str(&sandbox_kept_on(&cwd));
     }
+    for warning in warnings {
+        said.push_str(". ");
+        said.push_str(warning.trim_end_matches('.'));
+    }
     Ok(said)
+}
+
+/// What a confirmed apply says when its block at `tier` is in the settings file of `t` and the
+/// user's tier for `failed` could not be stored (`why`), after it was for `stored`.
+fn tier_not_stored(
+    t: &Target,
+    tier: Tier,
+    written: &Preview,
+    stored: &[&tierstate::Change],
+    failed: &tierstate::Change,
+    why: &str,
+) -> String {
+    let file = t.settings.display();
+    let block = match written.changed() {
+        true => format!("firewall {} was written to {file}", tier.label()),
+        false => format!(
+            "the sandbox block at {} was already in {file}",
+            tier.label()
+        ),
+    };
+    let tier_part = match stored {
+        [] => format!("your tier was not stored ({why})"),
+        _ => {
+            let done: Vec<String> = stored.iter().map(|c| scope_phrase(c)).collect();
+            format!(
+                "your tier was stored for {} but not for {} ({why})",
+                done.join(" and "),
+                scope_phrase(failed)
+            )
+        }
+    };
+    format!("{block}, but {tier_part}; run the firewall apply command again")
 }
 
 /// Take the plugin's block back for the session started in `cwd`, whose tier is now Off: write it
@@ -943,6 +1117,12 @@ fn fingerprint(tier: Tier, block: &Block) -> String {
 /// How often [`write`] starts over when the settings file changes under it.
 const WRITE_TRIES: usize = 8;
 
+/// Why [`write_tracked`] failed, and whether the settings file holds the new block by then.
+struct WriteFailure {
+    message: String,
+    block_written: bool,
+}
+
 /// Compute, write and record `apply` for `t`, with the lock held since `prior` was read.
 ///
 /// The record never claims less than what is in the file: before an older block is replaced it names
@@ -952,20 +1132,38 @@ const WRITE_TRIES: usize = 8;
 /// told by its content.) A change another process makes meanwhile is merged with, not lost. A
 /// settings file git does not track is kept out of commits.
 fn write(
-    _held: &FileLock,
+    held: &FileLock,
     dir: &DataDir,
     t: &Target,
     apply: &Apply<'_>,
     prior: &Prior,
     now: u64,
 ) -> Result<Preview, String> {
+    write_tracked(held, dir, t, apply, prior, now).map_err(|f| f.message)
+}
+
+/// [`write`], saying on failure whether the block is in the settings file all the same: written
+/// (or found there already) before its record failed to save.
+fn write_tracked(
+    _held: &FileLock,
+    dir: &DataDir,
+    t: &Target,
+    apply: &Apply<'_>,
+    prior: &Prior,
+    now: u64,
+) -> Result<Preview, WriteFailure> {
+    let failure = |message: String| WriteFailure {
+        message,
+        block_written: false,
+    };
     // A link or an odd file is named as such, before reading it says less.
-    target::check_writable(t)?;
+    target::check_writable(t).map_err(failure)?;
     let before = match prior {
         Prior::Applied(r) => r.clone(),
         _ => Record::empty(t),
     };
     let mut marked = false;
+    let mut in_file = false;
     let mut attempt = || {
         for _ in 0..WRITE_TRIES {
             let mut preview = compute(t, apply.tier, prior, apply.data, apply.lost)?;
@@ -1002,6 +1200,7 @@ fn write(
                 }
                 marked = false;
             }
+            in_file = true;
             record::store(dir, t, &done)?;
             return Ok(preview);
         }
@@ -1012,9 +1211,12 @@ fn write(
     };
     let result = attempt();
     if marked {
-        record::store(dir, t, &before)?;
+        record::store(dir, t, &before).map_err(failure)?;
     }
-    result
+    result.map_err(|message| WriteFailure {
+        message,
+        block_written: in_file,
+    })
 }
 
 /// The record while the settings file goes from `before` to `done`: it owns the entries of both.

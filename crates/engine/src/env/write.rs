@@ -18,8 +18,19 @@ use crate::env::parse::{EnvFile, Eol, ItemKind, Quote};
 /// Largest value `env set` accepts on stdin.
 pub const MAX_VALUE_BYTES: usize = 1 << 20;
 
-/// Bytes a value may contain and still be written unquoted.
-const BARE_SAFE: &[u8] = b"_./:@%+,=?&~-";
+/// Bytes a value may contain and still be written unquoted. Not `&`: a `source`d file would run
+/// the rest of the line as another command.
+const BARE_SAFE: &[u8] = b"_./:@%+,=?~-";
+
+/// How [`misread_by`] names Node's built-in parser (`node --env-file`, `process.loadEnvFile`,
+/// `util.parseEnv`): it decodes no backslash escape in double quotes (only `\n`), and ends a
+/// double-quoted value at the first `"`.
+pub const NODE_LOADER: &str = "Node's --env-file parser";
+
+/// How [`misread_by`] names python-dotenv: it decodes `\\` and `\'` in single quotes, keeps
+/// `\$` and `` \` `` in double quotes, and reads a quote after a backslash as escaped, so a
+/// value ending in a backslash runs on into the lines after it.
+pub const PYTHON_DOTENV: &str = "python-dotenv";
 
 /// Why a value read from stdin was rejected. Messages never include the value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +86,7 @@ pub fn normalize_value(raw: &[u8], multiline: bool) -> Result<Vec<u8>, ValueErro
     Ok(value)
 }
 
-/// Whether `value` can be written without quotes (`[A-Za-z0-9_./:@%+,=?&~-]*`). A leading `~`
+/// Whether `value` can be written without quotes (`[A-Za-z0-9_./:@%+,=?~-]*`). A leading `~`
 /// or a `:~` is quoted too: a shell that `source`s the file (direnv) would tilde-expand it.
 pub fn is_bare_safe(value: &[u8]) -> bool {
     value
@@ -85,22 +96,53 @@ pub fn is_bare_safe(value: &[u8]) -> bool {
         && !value.windows(2).any(|w| w == b":~")
 }
 
-/// The quote style for `value`: the `existing` one when it can hold the value, otherwise bare
-/// if safe, single quotes for `$`/backtick values (no expansion in any loader or in `source`),
-/// double quotes with `\ " $ `` escaped for everything else.
+/// Whether `value` written in `quote` reads back exactly in `source`, Node's parser and
+/// python-dotenv alike. Single quotes are literal everywhere but cannot hold a `'`, and
+/// python-dotenv reads a `\\` pair or a final backslash in them differently; double quotes need
+/// the shell's escapes for `\ " $ ``, which the loaders do not decode as the shell does.
+fn reads_alike(value: &[u8], quote: Quote) -> bool {
+    match quote {
+        Quote::Bare => is_bare_safe(value),
+        Quote::Single => {
+            !value.contains(&b'\'')
+                && !value.windows(2).any(|w| w == b"\\\\")
+                && !value.ends_with(b"\\")
+        }
+        Quote::Double => !value
+            .iter()
+            .any(|b| matches!(b, b'\\' | b'"' | b'$' | b'`')),
+    }
+}
+
+/// The quote style for `value`: the `existing` one when everything reads it alike there
+/// ([`reads_alike`]), otherwise bare if safe, then single quotes, then double quotes, which the
+/// shell always reads right ([`encode`] escapes `\ " $ ``) and some loaders may not
+/// ([`misread_by`]). A value with a final backslash is never single-quoted.
 pub fn choose_quote(value: &[u8], existing: Option<Quote>) -> Quote {
     match existing {
-        Some(Quote::Double) => return Quote::Double,
-        Some(Quote::Single) if !value.contains(&b'\'') => return Quote::Single,
-        Some(Quote::Bare) if is_bare_safe(value) => return Quote::Bare,
-        _ => {}
+        Some(quote) if reads_alike(value, quote) => quote,
+        _ if is_bare_safe(value) => Quote::Bare,
+        _ if reads_alike(value, Quote::Single) => Quote::Single,
+        _ => Quote::Double,
     }
-    if is_bare_safe(value) {
-        Quote::Bare
-    } else if value.iter().any(|b| matches!(b, b'$' | b'`')) && !value.contains(&b'\'') {
-        Quote::Single
-    } else {
-        Quote::Double
+}
+
+/// The loaders that read `value` written in `quote`, one [`choose_quote`] picks, differently from
+/// `source` (empty when they all read it alike): [`NODE_LOADER`], [`PYTHON_DOTENV`].
+pub fn misread_by(value: &[u8], quote: Quote) -> Vec<&'static str> {
+    if reads_alike(value, quote) {
+        return Vec::new();
+    }
+    match quote {
+        Quote::Bare => Vec::new(),
+        Quote::Single => vec![PYTHON_DOTENV],
+        Quote::Double => {
+            let mut out = vec![NODE_LOADER];
+            if value.iter().any(|b| matches!(b, b'$' | b'`')) || value.ends_with(b"\\") {
+                out.push(PYTHON_DOTENV);
+            }
+            out
+        }
     }
 }
 
@@ -150,6 +192,9 @@ pub struct SetPlan {
     pub changes: Vec<Change>,
     /// Lines of every assignment of the key, when it is assigned more than once.
     pub duplicates: Vec<usize>,
+    /// The loaders that read the value as written differently from `source` ([`misread_by`]),
+    /// over every assignment the plan wrote or kept.
+    pub misread_by: Vec<&'static str>,
 }
 
 /// The new file bytes for `env unset`, and the lines removed (empty: key not assigned).
@@ -190,6 +235,15 @@ pub fn plan_set(
     let mut body = file.body.clone();
     let mut expected = signature(file);
     let mut unchanged = Vec::new();
+    let mut misread = Vec::new();
+    let mut quoted = |quote: Quote| {
+        for loader in misread_by(value, quote) {
+            if !misread.contains(&loader) {
+                misread.push(loader);
+            }
+        }
+        encode(value, quote, eol)
+    };
 
     if found.is_empty() {
         if !body.is_empty() && !body.ends_with(b"\n") {
@@ -200,7 +254,7 @@ pub fn plan_set(
         }
         body.extend_from_slice(key.as_bytes());
         body.push(b'=');
-        body.extend_from_slice(&encode(value, choose_quote(value, None), eol));
+        body.extend_from_slice(&quoted(choose_quote(value, None)));
         body.extend_from_slice(eol.bytes());
         expected.push(Sig::Entry {
             key: key.to_string(),
@@ -210,7 +264,7 @@ pub fn plan_set(
     } else {
         // Splice from the end so earlier spans stay valid.
         for (_, entry) in found[first_target..].iter().rev() {
-            let encoded = encode(value, choose_quote(value, Some(entry.quote)), eol);
+            let encoded = quoted(choose_quote(value, Some(entry.quote)));
             unchanged.push(file.body[entry.value_span.clone()] == encoded[..]);
             body.splice(entry.value_span.clone(), encoded);
         }
@@ -273,6 +327,7 @@ pub fn plan_set(
         bytes,
         changes,
         duplicates,
+        misread_by: misread,
     })
 }
 
@@ -603,25 +658,49 @@ mod tests {
 
     #[test]
     fn quote_choice() {
-        assert_eq!(choose_quote(b"abc-1.2/x:y@z%+,=?&~_", None), Bare);
+        // Bare: `[A-Za-z0-9_./:@%+,=?~-]*`; `&` ends a `source`d command, so it is quoted.
+        assert_eq!(choose_quote(b"abc-1.2/x:y@z%+,=?~_", None), Bare);
         assert_eq!(choose_quote(b"", None), Bare);
-        assert_eq!(choose_quote(b"a b", None), Double);
-        assert_eq!(choose_quote(b"#x", None), Double);
+        assert_eq!(choose_quote(b"a&b", None), Single);
+        assert_eq!(
+            choose_quote(b"https://h/v1?key=abc&cluster=devnet", None),
+            Single
+        );
+        // Quoted: single quotes, which the shell and every loader read literally...
+        assert_eq!(choose_quote(b"a b", None), Single);
+        assert_eq!(choose_quote(b"#x", None), Single);
         assert_eq!(choose_quote(b"$x", None), Single);
         assert_eq!(choose_quote(b"`x`", None), Single);
+        assert_eq!(choose_quote(b"q\"uo\\te", None), Single);
+        assert_eq!(choose_quote(b"l1\nl2", None), Single);
+        // ...except with a `'`, a `\\` pair or a final backslash: double quotes.
+        assert_eq!(choose_quote(b"it's", None), Double);
         assert_eq!(choose_quote(b"it's $5", None), Double);
+        assert_eq!(choose_quote(b"a\\\\b", None), Double);
+        assert_eq!(choose_quote(b"abc\\", None), Double);
+        assert_eq!(choose_quote(b"\\", None), Double);
+        // An existing style every reader reads alike stays.
         assert_eq!(choose_quote(b"abc", Some(Single)), Single);
-        assert_eq!(choose_quote(b"it's", Some(Single)), Double);
+        assert_eq!(choose_quote(b"a b", Some(Single)), Single);
         assert_eq!(choose_quote(b"abc", Some(Double)), Double);
-        assert_eq!(choose_quote(b"a b", Some(Bare)), Double);
-        assert_eq!(choose_quote(b"$a", Some(Bare)), Single);
+        assert_eq!(choose_quote(b"a b", Some(Double)), Double);
+        assert_eq!(choose_quote(b"it's", Some(Double)), Double);
         assert_eq!(choose_quote(b"abc", Some(Bare)), Bare);
+        // One that a reader misreads goes, even for the same value.
+        assert_eq!(choose_quote(b"it's", Some(Single)), Double);
+        assert_eq!(choose_quote(b"$x", Some(Double)), Single);
+        assert_eq!(choose_quote(b"a\\b", Some(Double)), Single);
+        assert_eq!(choose_quote(b"a\\\\b", Some(Single)), Double);
+        assert_eq!(choose_quote(b"abc\\", Some(Single)), Double);
+        assert_eq!(choose_quote(b"a b", Some(Bare)), Single);
+        assert_eq!(choose_quote(b"$a", Some(Bare)), Single);
+        assert_eq!(choose_quote(b"a&b", Some(Bare)), Single);
         // Tilde expansion in `source`d files: a leading `~` or a `:~` must be quoted.
-        assert_eq!(choose_quote(b"~/keys/id.json", None), Double);
-        assert_eq!(choose_quote(b"~", None), Double);
-        assert_eq!(choose_quote(b"/a:~/b", None), Double);
+        assert_eq!(choose_quote(b"~/keys/id.json", None), Single);
+        assert_eq!(choose_quote(b"~", None), Single);
+        assert_eq!(choose_quote(b"/a:~/b", None), Single);
         assert_eq!(choose_quote(b"~$x", None), Single);
-        assert_eq!(choose_quote(b"~/x", Some(Bare)), Double);
+        assert_eq!(choose_quote(b"~/x", Some(Bare)), Single);
         assert_eq!(choose_quote(b"a~b=~c", None), Bare);
     }
 
@@ -636,8 +715,45 @@ mod tests {
             b"\"l1\r\nl2\"".to_vec()
         );
         assert_eq!(encode(b"$x\ny", Single, Eol::Lf), b"'$x\ny'".to_vec());
+        assert_eq!(
+            encode(b"q\"uo\\te", Single, Eol::Lf),
+            b"'q\"uo\\te'".to_vec()
+        );
         assert_eq!(encode(b"plain", Bare, Eol::Lf), b"plain".to_vec());
         assert_eq!(encode(b"", Double, Eol::Lf), b"\"\"".to_vec());
+    }
+
+    #[test]
+    fn loaders_named_for_a_spelling_they_misread() {
+        let none: Vec<&str> = Vec::new();
+        assert_eq!(misread_by(b"has space", Single), none);
+        assert_eq!(misread_by(b"q\"uo\\te", Single), none);
+        assert_eq!(misread_by(b"it's", Double), none);
+        assert_eq!(misread_by(b"devnet", Bare), none);
+        assert_eq!(misread_by(b"x'y$z", Double), [NODE_LOADER, PYTHON_DOTENV]);
+        assert_eq!(
+            misread_by(b"it's `x`", Double),
+            [NODE_LOADER, PYTHON_DOTENV]
+        );
+        assert_eq!(misread_by(b"a\"b'c", Double), [NODE_LOADER]);
+        assert_eq!(misread_by(b"a\\\\b", Double), [NODE_LOADER]);
+        assert_eq!(misread_by(b"abc\\", Double), [NODE_LOADER, PYTHON_DOTENV]);
+        assert_eq!(misread_by(b"a\\\\b", Single), [PYTHON_DOTENV]);
+        // A warning only where no spelling serves every reader.
+        let mut rng = Lcg::new(7);
+        for _ in 0..3000 {
+            let value = testgen::value(&mut rng, true);
+            let quote = choose_quote(&value, None);
+            let warned = !misread_by(&value, quote).is_empty();
+            let alike = [Bare, Single, Double]
+                .iter()
+                .any(|q| reads_alike(&value, *q));
+            assert_eq!(warned, !alike, "{:?}", String::from_utf8_lossy(&value));
+        }
+        let p = plan_set(&parse(b"A=1\n"), "K", b"x'y$z", false, false).unwrap();
+        assert_eq!(p.misread_by, [NODE_LOADER, PYTHON_DOTENV]);
+        let p = plan_set(&parse(b"A=1\n"), "K", b"x y", false, false).unwrap();
+        assert!(p.misread_by.is_empty());
     }
 
     #[test]
@@ -704,7 +820,7 @@ mod tests {
         assert_eq!(p.bytes, b"A=1\nB=2\nA=x\n".to_vec());
         assert_eq!(p.duplicates, [1, 3]);
         let p = plan_set(&f, "A", b"l1\nl2", true, false).unwrap();
-        assert_eq!(p.bytes, b"A=\"l1\nl2\"\nB=2\nA=\"l1\nl2\"\n".to_vec());
+        assert_eq!(p.bytes, b"A='l1\nl2'\nB=2\nA='l1\nl2'\n".to_vec());
         assert_eq!(
             p.changes,
             [
@@ -725,6 +841,40 @@ mod tests {
         assert_eq!(p.bytes, b"\xef\xbb\xbfA=1\n".to_vec());
         let p = plan_set(&parse(b"A=1\r\n"), "B", b"2", false, false).unwrap();
         assert_eq!(p.bytes, b"A=1\r\nB=2\r\n".to_vec());
+    }
+
+    #[test]
+    fn set_requotes_a_spelling_a_reader_misreads() {
+        let p = plan_set(
+            &parse(b"K=\"it is \\$5\" # c\n"),
+            "K",
+            b"it is $5",
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(p.bytes, b"K='it is $5' # c\n".to_vec());
+        assert_eq!(
+            p.changes,
+            [Change::Updated {
+                line: 1,
+                old: b"it is $5".to_vec()
+            }]
+        );
+        let p = plan_set(
+            &parse(b"K=\"same value\" # c\n"),
+            "K",
+            b"same value",
+            false,
+            false,
+        );
+        assert_eq!(p.unwrap().changes, [Change::Unchanged { line: 1 }]);
+        let url = b"https://h/v1?key=abc&cluster=devnet";
+        let p = plan_set(&parse(b"A=1\n"), "U", url, false, false).unwrap();
+        assert_eq!(
+            p.bytes,
+            b"A=1\nU='https://h/v1?key=abc&cluster=devnet'\n".to_vec()
+        );
     }
 
     #[test]

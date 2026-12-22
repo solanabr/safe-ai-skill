@@ -1976,18 +1976,28 @@ const CONTENT_KEYPAIR: &str = "Solana keypair, by its content";
 /// own name.
 fn landed_class(arg: &str, policy: &Policy, cwd: Option<&Path>) -> Option<ArgClass> {
     use crate::localfs::Landing;
-    match crate::gates::targets::landed(&normalize_path(arg), cwd)? {
-        Landing::Moved(path) => classify_arg(&path.to_string_lossy(), policy),
-        Landing::Unknown { tail } => {
-            let homes = crate::gates::targets::session_homes();
-            let places = homes.iter().map(|home| home.join(&tail));
-            let mut classes = places
-                .chain([tail.clone()])
-                .filter_map(|path| classify_arg(&path.to_string_lossy(), policy));
-            classes.find(|class| matches!(class, ArgClass::Secret(_)))
+    let mut found = None;
+    // Once for each folder a temporary folder's variable in it may name: a secret anywhere counts.
+    for landing in crate::gates::targets::landed(&normalize_path(arg), cwd) {
+        let class = match landing {
+            Landing::Moved(path) => classify_arg(&path.to_string_lossy(), policy),
+            Landing::Unknown { tail } => {
+                let homes = crate::gates::targets::session_homes();
+                let places = homes.iter().map(|home| home.join(&tail));
+                let mut classes = places
+                    .chain([tail.clone()])
+                    .filter_map(|path| classify_arg(&path.to_string_lossy(), policy));
+                classes.find(|class| matches!(class, ArgClass::Secret(_)))
+            }
+            Landing::Plain => None,
+        };
+        match class {
+            Some(ArgClass::Secret(_)) => return class,
+            Some(_) if found.is_none() => found = class,
+            _ => {}
         }
-        Landing::Plain => None,
     }
+    found
 }
 
 /// A Bash argument naming a secret.
@@ -5931,26 +5941,31 @@ fn archived_keypair(tokens: &[String], cwd: Option<&Path>) -> Option<Decision> {
         return None;
     }
     let (packed, dir) = (packed(&words)?, cwd?);
-    let spelled = |path: &String| crate::gates::wipe::temp_spelled(path).unwrap_or(path.clone());
+    // A temporary folder's variable names each folder it may.
+    let spelled = |path: &String| crate::gates::wipe::temp_spellings(path);
     packed.files.iter().find_map(|(from, file)| {
-        let (from, at) = (spelled(from), spelled(file));
-        if [&from, &at].iter().any(|path| path.contains(['$', '`'])) {
-            return None;
-        }
-        let path = dir.join(expand_tilde(&from)).join(expand_tilde(&at));
-        if !crate::localfs::is_dir(&path) {
-            return None;
-        }
-        match keypair_below(&path, &packed.left_out) {
-            Below::Secret(name) => Some(Decision::Ask {
-                reason: format!(
-                    "safe-ai-skill: this packs `{file}` into an archive, and `{name}` in it holds \
-                     a Solana keypair; approve only if that key should go into the archive, or \
-                     leave it out."
-                ),
-            }),
-            Below::Nothing | Below::TooMany => None,
-        }
+        let mut places = spelled(from)
+            .into_iter()
+            .flat_map(|from| spelled(file).into_iter().map(move |at| (from.clone(), at)));
+        places.find_map(|(from, at)| {
+            if [&from, &at].iter().any(|path| path.contains(['$', '`'])) {
+                return None;
+            }
+            let path = dir.join(expand_tilde(&from)).join(expand_tilde(&at));
+            if !crate::localfs::is_dir(&path) {
+                return None;
+            }
+            match keypair_below(&path, &packed.left_out) {
+                Below::Secret(name) => Some(Decision::Ask {
+                    reason: format!(
+                        "safe-ai-skill: this packs `{file}` into an archive, and `{name}` in it \
+                         holds a Solana keypair; approve only if that key should go into the \
+                         archive, or leave it out."
+                    ),
+                }),
+                Below::Nothing | Below::TooMany => None,
+            }
+        })
     })
 }
 
@@ -9848,5 +9863,56 @@ mod tests {
             matches!(&d, Decision::Ask { reason } if reason.contains("too complex")),
             "{d:?}"
         );
+    }
+
+    /// What a sandboxed command names through its `$TMPDIR` is looked at in Claude Code's
+    /// temporary folder, which that names, as in the hook's own: a keypair it reads, a folder
+    /// holding one that it packs.
+    #[test]
+    fn a_keypair_in_claude_codes_temporary_folder_counts_as_one_in_the_hooks() {
+        let base = std::env::temp_dir().join(format!("sas-secrets-claude-{}", std::process::id()));
+        let claude = base.join("claude-501");
+        std::fs::create_dir_all(claude.join("stash")).unwrap();
+        let public = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let bytes: Vec<u8> = [[7u8; 32].as_slice(), public.as_bytes()].concat();
+        let key = serde_json::to_string(&bytes).unwrap();
+        std::fs::write(claude.join("k.json"), &key).unwrap();
+        std::fs::write(claude.join("stash/k.json"), &key).unwrap();
+        let judged = |line: &str| super::decide(line, &base, &policy());
+        for line in ["cat \"$TMPDIR\"/k.json", "tar czf o.tgz \"$TMPDIR\"/stash"] {
+            assert_eq!(judged(line), Decision::Defer, "{line}");
+            let claude = claude.to_string_lossy();
+            let found = crate::context::shell::with_claude_temp(&claude, || judged(line));
+            assert!(
+                matches!(found, Decision::Deny { .. } | Decision::Ask { .. }),
+                "{line}: {found:?}"
+            );
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A `..` after a link in Claude Code's temporary folder reads where the link leads, though
+    /// the hook's own folder holds a plain folder of that name.
+    #[cfg(unix)]
+    #[test]
+    fn a_dotdot_after_a_link_in_claude_codes_temporary_folder_reads_where_it_leads() {
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("sas-landed-claude-{pid}"));
+        let claude = base.join("claude-501");
+        let name = format!("sas-landed-{pid}");
+        let own = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        let own = PathBuf::from(own).join(&name);
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(base.join("home/.config/solana/sub")).unwrap();
+        std::fs::create_dir_all(&claude).unwrap();
+        let to = base.join("home/.config/solana/sub");
+        std::os::unix::fs::symlink(to, claude.join(&name)).unwrap();
+        let line = format!("cat \"$TMPDIR\"/{name}/../cfg.json");
+        let judged = || super::decide(&line, &base, &policy());
+        assert_eq!(judged(), Decision::Defer, "{line}");
+        let found = crate::context::shell::with_claude_temp(&claude.to_string_lossy(), judged);
+        assert!(matches!(found, Decision::Deny { .. }), "{line}: {found:?}");
+        std::fs::remove_dir_all(&own).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

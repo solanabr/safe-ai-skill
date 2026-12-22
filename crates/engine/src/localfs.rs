@@ -157,17 +157,77 @@ thread_local! {
     /// Directories [`read_dir`] listed on this thread: tests count a walk's work instead of
     /// timing it.
     pub static DIRS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Parts [`landing`] looked up on this thread.
+    /// Parts [`landing`] looked up on this thread, each once a call.
     pub static PARTS_LOOKED_UP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The run's count of lookups for a unit test: each test thread has a run of its own.
+    static TEST_RUN_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Most links followed to a place that is not there ([`landing`]), as the kernel's own bound on
-/// links in one lookup (`ELOOP`).
-const MAX_LINKS: usize = 32;
+/// Most parts [`landing`] looks up for one path: more than a path the kernel takes holds (4096
+/// bytes on Linux, three for each `/..`), so past them it fails the path too.
+const MAX_PATH_LOOKUPS: usize = 2048;
 
-/// Most parts [`landing`] looks up for one path: past them where it lands is not known, so links
-/// planted to point through each other cost no more than this.
-const MAX_LOOKUPS: usize = 4 * MAX_LINKS;
+/// Most links [`landing`] follows for one path, the kernel's own bound on the links of one lookup
+/// (40 on Linux, 32 on macOS): past them it fails the path too (`ELOOP`).
+const MAX_PATH_LINKS: usize = 40;
+
+/// Most lookups all of one run's walks make together: every `..` a walk steps back from, a folder's
+/// too, counted the same however the facts behind it were found. Past them every later path lands
+/// where it is not known, at once and with no lookup, and every guard takes that at its worst
+/// ([`Landed::over_cap`]): spending them can only add refusals, and the gate finishes long before
+/// its deadline. Far above what an everyday line needs.
+const MAX_RUN_LOOKUPS: usize = 32_768;
+
+/// Test-only: in a `test-hooks` build, the lookups all of a run's walks may make together in
+/// place of [`MAX_RUN_LOOKUPS`], so an end-to-end test spends them with a short line. Never read
+/// in a release build.
+pub const TEST_RUN_LOOKUPS_ENV: &str = "SAFE_AI_SKILL_TEST_RUN_LOOKUPS";
+
+/// [`MAX_RUN_LOOKUPS`], or in a `test-hooks` build what [`TEST_RUN_LOOKUPS_ENV`] gives.
+fn run_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        #[cfg(feature = "test-hooks")]
+        if let Some(lookups) = std::env::var(TEST_RUN_LOOKUPS_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            return lookups;
+        }
+        MAX_RUN_LOOKUPS
+    })
+}
+
+/// Lookups this run's walks have made ([`MAX_RUN_LOOKUPS`]).
+#[cfg(not(test))]
+static RUN_LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// This run's count of lookups, before `add` more.
+fn run_lookups(add: usize) -> usize {
+    #[cfg(not(test))]
+    {
+        RUN_LOOKUPS.fetch_add(add, std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    TEST_RUN_LOOKUPS.with(|n| n.replace(n.get().saturating_add(add)))
+}
+
+/// Takes one lookup from this run's budget; false once it is spent.
+fn take_lookup() -> bool {
+    run_lookups(1) < run_budget()
+}
+
+/// Whether this run's walks have made all the lookups they may ([`MAX_RUN_LOOKUPS`]): every path
+/// [`landing_of`] is asked for from now on lands where it is not known, over its cap.
+pub fn lookups_spent() -> bool {
+    run_lookups(0) >= run_budget()
+}
+
+/// Gives this test thread's run a spent budget of lookups, or a full one again.
+#[cfg(test)]
+pub(crate) fn spend_run_lookups(spent: bool) {
+    TEST_RUN_LOOKUPS.with(|n| n.set(if spent { run_budget() } else { 0 }));
+}
 
 /// What an absolute path names once each `..` in it is taken as the kernel takes it: from the folder
 /// the part before it names, so after a link from where the link leads ([`landing`]).
@@ -180,8 +240,10 @@ pub enum Landing {
     /// (a glob in it kept), so a check of the rest sees the folder the path is really in.
     Moved(PathBuf),
     /// A `..` follows a part that is not there or cannot be looked up: a name the line makes first
-    /// (a link among them), a glob or an expansion left in the text, a share that is not looked
-    /// up. Where the path lands is not known. `tail` is what follows that `..`, folded as text.
+    /// (a link among them), a link to what is not there yet, a glob or an expansion left in the
+    /// text, a share that is not looked up, or a path past what the kernel takes in one lookup
+    /// ([`Landed::over_cap`]). Where the path lands is not known. `tail` is what follows that `..`,
+    /// folded as text.
     Unknown { tail: PathBuf },
 }
 
@@ -208,112 +270,363 @@ impl Landing {
     }
 }
 
+/// [`landing`] of a path, with what else its walk found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Landed {
+    /// Where the path lands.
+    pub landing: Landing,
+    /// Where it lands taking a link to what is not there yet from where it points, as once the
+    /// line makes that place, where such a link was all that stood in the way: the place as it
+    /// is known then, `None` where it is not.
+    pub pointed: Option<PathBuf>,
+    /// The walk ran past what the kernel takes in one lookup ([`MAX_PATH_LOOKUPS`],
+    /// [`MAX_PATH_LINKS`]), or past the run's budget of lookups ([`MAX_RUN_LOOKUPS`]): where the
+    /// path lands is not known whatever the line makes, so it is never folded as text.
+    pub over_cap: bool,
+}
+
+impl Landed {
+    /// Where the path lands as far as it is known: the [`Landing::Moved`] place, or
+    /// [`Landed::pointed`]; `None` where neither is.
+    pub fn place(&self) -> Option<&Path> {
+        self.landing.moved().or(self.pointed.as_deref())
+    }
+
+    /// [`Landed::place`], owned.
+    pub fn into_place(self) -> Option<PathBuf> {
+        match self.landing {
+            Landing::Moved(path) => Some(path),
+            _ => self.pointed,
+        }
+    }
+}
+
 /// Where the absolute `path` lands when each `..` in it is taken as the kernel takes it
-/// ([`Landing`]). A link before a `..` is resolved (a link to a place that is not there yet, from
-/// where it points); a folder before it gives way to `..` as text. A path with no `..`, a relative
-/// one, and any on Windows, whose own `..` is text, are [`Landing::Plain`] with no lookup. Past
-/// [`MAX_LOOKUPS`] parts looked up, where it lands is not known.
+/// ([`Landing`]). A link before a `..` is resolved; one to a place that is not there yet is a part
+/// that is not there yet; a folder before it gives way to `..` as text. A path with no `..`, a
+/// relative one, and any on Windows, whose own `..` is text, are [`Landing::Plain`] with no lookup.
+/// Each path has bounds of its own, as the kernel's lookup does: [`landing_of`].
 pub fn landing(path: &Path) -> Landing {
+    landing_of(path).landing
+}
+
+/// [`landing`], with where a link to what is not there yet points and whether the walk ran past
+/// its bounds ([`Landed`]): the path's own ([`MAX_PATH_LOOKUPS`], [`MAX_PATH_LINKS`]), or the
+/// run's ([`MAX_RUN_LOOKUPS`]), past which every path is over its cap at once. Each path is walked
+/// once a run, whichever guard asks, and each part looked up once.
+pub fn landing_of(path: &Path) -> Landed {
     use std::path::Component;
+    let plain = Landed {
+        landing: Landing::Plain,
+        pointed: None,
+        over_cap: false,
+    };
     if cfg!(windows)
         || !path.has_root()
         || !path.components().any(|part| part == Component::ParentDir)
     {
-        return Landing::Plain;
+        return plain;
     }
-    let mut lookups = MAX_LOOKUPS;
-    walk(path, MAX_LINKS, &mut lookups)
+    // Unit tests change the file system between calls; a run of the hook does not.
+    #[cfg(test)]
+    FACTS.with(|facts| *facts.borrow_mut() = Facts::default());
+    // Each path walked once a run, whichever guard asks.
+    if let Some(known) = FACTS.with(|facts| facts.borrow().landed.get(path).cloned()) {
+        return known;
+    }
+    let landed = match lookups_spent() {
+        true => past_the_budget(path),
+        false => walked(path),
+    };
+    FACTS.with(|facts| {
+        facts
+            .borrow_mut()
+            .landed
+            .insert(path.to_path_buf(), landed.clone())
+    });
+    landed
 }
 
-/// [`landing`] of `path`, following at most `links` links to places that are not there and
-/// looking up at most `lookups` more parts.
-fn walk(path: &Path, links: usize, lookups: &mut usize) -> Landing {
+/// [`landing_of`] of `path` once this run's lookups are spent: over its cap, with no lookup.
+fn past_the_budget(path: &Path) -> Landed {
     use std::path::Component;
-    let mut out = PathBuf::new();
-    let mut moved = false;
     let mut parts = path.components();
-    while let Some(part) = parts.next() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                match step(&out, links, lookups) {
-                    Step::Back => {}
-                    Step::Link(end) => {
-                        out = end;
-                        moved = true;
-                    }
-                    Step::Unknown => {
-                        return Landing::Unknown {
-                            tail: folded(parts),
-                        }
-                    }
-                }
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    match moved {
-        true => Landing::Moved(out),
-        false => Landing::Plain,
+    let _ = parts
+        .by_ref()
+        .take_while(|part| *part != Component::ParentDir)
+        .count();
+    Landed {
+        landing: Landing::Unknown {
+            tail: folded(parts),
+        },
+        pointed: None,
+        over_cap: true,
     }
 }
 
-/// How a `..` after `path` steps back.
+/// [`landing_of`] of `path`, walked.
+fn walked(path: &Path) -> Landed {
+    let plain = Landed {
+        landing: Landing::Plain,
+        pointed: None,
+        over_cap: false,
+    };
+    let mut seen = Seen::default();
+    let mut strict = Walk::new(&mut seen, false);
+    let walked = strict.go(path);
+    let (over_cap, dangling) = (strict.over_cap, strict.dangling);
+    let tail = match walked {
+        Walked::At { out, moved: true } => {
+            return Landed {
+                landing: Landing::Moved(out),
+                ..plain
+            }
+        }
+        Walked::At { .. } => return plain,
+        Walked::Unknown { tail } => tail,
+    };
+    // A link to what is not there yet: also from where it points, within bounds of its own.
+    let pointed = match dangling && !over_cap {
+        true => match Walk::new(&mut seen, true).go(path) {
+            Walked::At { out, .. } => Some(out),
+            Walked::Unknown { .. } => None,
+        },
+        false => None,
+    };
+    Landed {
+        landing: Landing::Unknown { tail },
+        pointed,
+        over_cap,
+    }
+}
+
+thread_local! {
+    /// What [`landing_of`] found the file system to hold in this run of the hook, each looked up
+    /// once for every path's walk: facts, not a budget, so no path's walk spends another's.
+    static FACTS: std::cell::RefCell<Facts> = std::cell::RefCell::new(Facts::default());
+}
+
+/// See [`FACTS`].
+#[derive(Default)]
+struct Facts {
+    /// What each part before a `..` is.
+    parts: std::collections::HashMap<PathBuf, Before>,
+    /// What each link holds ([`std::fs::read_link`]).
+    targets: std::collections::HashMap<PathBuf, Option<PathBuf>>,
+    /// Each path resolved from its deepest part that is there ([`resolved_prefix`]).
+    resolved: std::collections::HashMap<PathBuf, PathBuf>,
+    /// Where each path [`landing_of`] was asked for lands.
+    landed: std::collections::HashMap<PathBuf, Landed>,
+    /// Whether each path is a link ([`is_link_once`]).
+    links: std::collections::HashMap<PathBuf, bool>,
+}
+
+/// What a call of [`landing_of`] worked out within the path's bounds.
+#[derive(Default)]
+struct Seen {
+    /// Where each link to what is not there yet points (`None` while it is worked out).
+    points: std::collections::HashMap<PathBuf, Option<PathBuf>>,
+}
+
+/// What the part before a `..` is.
+#[derive(Clone)]
+enum Before {
+    /// A folder, or a part the kernel fails on (a file): the `..` gives way as text.
+    Folder,
+    /// A link to a folder, which the `..` steps back from.
+    Link(PathBuf),
+    /// A link to what is not there yet.
+    Dangling,
+    /// Not there, or not looked up.
+    Missing,
+}
+
+/// One walk of a path for [`landing_of`], within the path's bounds.
+struct Walk<'a> {
+    seen: &'a mut Seen,
+    /// A link to what is not there yet is taken from where it points.
+    pointed: bool,
+    lookups: usize,
+    links: usize,
+    over_cap: bool,
+    dangling: bool,
+}
+
+/// What a [`Walk`] found.
+enum Walked {
+    /// The place, and whether a link moved it.
+    At { out: PathBuf, moved: bool },
+    /// A `..` steps back from where it is not known; `tail` follows it, folded as text.
+    Unknown { tail: PathBuf },
+}
+
+/// How a `..` steps back.
 enum Step {
-    /// From `path` itself: a folder, or a part the kernel fails on.
+    /// As text: after a folder, or a part the kernel fails on.
     Back,
-    /// From where the link `path` leads.
+    /// From where a link leads.
     Link(PathBuf),
     /// From a place that is not known.
     Unknown,
 }
 
-/// How a `..` steps back from `path`, the part before it ([`Step`]), with `lookups` left.
-fn step(path: &Path, links: usize, lookups: &mut usize) -> Step {
-    let Some(left) = lookups.checked_sub(1) else {
-        return Step::Unknown;
-    };
-    *lookups = left;
+impl<'a> Walk<'a> {
+    fn new(seen: &'a mut Seen, pointed: bool) -> Self {
+        Walk {
+            seen,
+            pointed,
+            lookups: 0,
+            links: 0,
+            over_cap: false,
+            dangling: false,
+        }
+    }
+
+    fn go(&mut self, path: &Path) -> Walked {
+        use std::path::Component;
+        let mut out = PathBuf::new();
+        let mut moved = false;
+        let mut parts = path.components();
+        while let Some(part) = parts.next() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    match self.step(&out) {
+                        Step::Back => {}
+                        Step::Link(end) => {
+                            out = end;
+                            moved = true;
+                        }
+                        Step::Unknown => {
+                            return Walked::Unknown {
+                                tail: folded(parts),
+                            }
+                        }
+                    }
+                    if !out.pop() {
+                        out.push("..");
+                    }
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        Walked::At { out, moved }
+    }
+
+    /// How a `..` steps back from `path`, the part before it: each costs a lookup, and a link one
+    /// of the links too, within the path's bounds, past which the kernel fails the path as well.
+    fn step(&mut self, path: &Path) -> Step {
+        self.lookups += 1;
+        if self.lookups > MAX_PATH_LOOKUPS || !take_lookup() {
+            self.over_cap = true;
+            return Step::Unknown;
+        }
+        let known = FACTS.with(|facts| facts.borrow().parts.get(path).cloned());
+        let part = match known {
+            Some(part) => part,
+            None => {
+                let part = before_of(path);
+                FACTS.with(|facts| {
+                    facts
+                        .borrow_mut()
+                        .parts
+                        .insert(path.to_path_buf(), part.clone())
+                });
+                part
+            }
+        };
+        let real = match part {
+            Before::Folder => return Step::Back,
+            Before::Missing => return Step::Unknown,
+            Before::Link(real) => Some(real),
+            Before::Dangling => None,
+        };
+        self.links += 1;
+        if self.links > MAX_PATH_LINKS {
+            self.over_cap = true;
+            return Step::Unknown;
+        }
+        match real {
+            Some(real) => Step::Link(real),
+            None => {
+                self.dangling = true;
+                match self.pointed.then(|| self.points(path)).flatten() {
+                    Some(end) => Step::Link(end),
+                    None => Step::Unknown,
+                }
+            }
+        }
+    }
+
+    /// Where the link `path`, to what is not there yet, points: its target, taken as the kernel
+    /// would once it is there, resolved from its deepest part that is.
+    fn points(&mut self, path: &Path) -> Option<PathBuf> {
+        if let Some(end) = self.seen.points.get(path) {
+            return end.clone();
+        }
+        // A link that points through itself goes nowhere.
+        self.seen.points.insert(path.to_path_buf(), None);
+        let known = FACTS.with(|facts| facts.borrow().targets.get(path).cloned());
+        let to = match known {
+            Some(to) => to,
+            None => {
+                let to = std::fs::read_link(path).ok();
+                FACTS.with(|facts| {
+                    facts
+                        .borrow_mut()
+                        .targets
+                        .insert(path.to_path_buf(), to.clone())
+                });
+                to
+            }
+        }?;
+        let to = match to.has_root() {
+            true => to,
+            false => path.parent()?.join(to),
+        };
+        let end = match self.go(&to) {
+            Walked::At { out, .. } => Some(resolved_once(&out)),
+            Walked::Unknown { .. } => None,
+        };
+        self.seen.points.insert(path.to_path_buf(), end.clone());
+        end
+    }
+}
+
+/// [`resolved_prefix`] of `path`, once a run ([`FACTS`]).
+fn resolved_once(path: &Path) -> PathBuf {
+    let known = FACTS.with(|facts| facts.borrow().resolved.get(path).cloned());
+    known.unwrap_or_else(|| {
+        let resolved = resolved_prefix(path);
+        FACTS.with(|facts| {
+            facts
+                .borrow_mut()
+                .resolved
+                .insert(path.to_path_buf(), resolved.clone())
+        });
+        resolved
+    })
+}
+
+/// What the part `path` before a `..` is ([`Before`]).
+fn before_of(path: &Path) -> Before {
     #[cfg(test)]
     PARTS_LOOKED_UP.with(|n| n.set(n.get() + 1));
     let meta = match symlink_metadata(path) {
         Ok(meta) => meta,
         // A file before it: the kernel fails, and the text is judged as before.
-        Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Step::Back,
-        Err(_) => return Step::Unknown,
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Before::Folder,
+        Err(_) => return Before::Missing,
     };
     if !meta.file_type().is_symlink() {
-        return Step::Back;
+        return Before::Folder;
     }
     match canonicalize(path) {
-        Ok(real) if is_dir(&real) => Step::Link(real),
+        Ok(real) if is_dir(&real) => Before::Link(real),
         // A link to a file: no `..` follows it.
-        Ok(_) => Step::Back,
-        // A link to what is not there yet: from where it points, if the line makes it first.
-        Err(_) => match pointed(path, links, lookups) {
-            Some(end) => Step::Link(end),
-            None => Step::Unknown,
-        },
+        Ok(_) => Before::Folder,
+        Err(_) => Before::Dangling,
     }
-}
-
-/// Where the link `path`, whose end is not there, points: resolved from its deepest part that is.
-fn pointed(path: &Path, links: usize, lookups: &mut usize) -> Option<PathBuf> {
-    let links = links.checked_sub(1)?;
-    let to = std::fs::read_link(path).ok()?;
-    let to = match to.has_root() {
-        true => to,
-        false => path.parent()?.join(to),
-    };
-    let to = match walk(&to, links, lookups) {
-        Landing::Plain => folded(to.components()),
-        Landing::Moved(end) => end,
-        Landing::Unknown { .. } => return None,
-    };
-    Some(resolved_prefix(&to))
 }
 
 /// `parts` with `.` dropped and `..` folded as text; a `..` that would climb above the first part
@@ -408,9 +721,28 @@ pub fn glob(pattern: &str) -> Result<glob::Paths, glob::PatternError> {
 /// dot is matched only by a part of the pattern that starts with one, and `**` goes into no such
 /// folder, as the shell expands without `dotglob`. A name that is not UTF-8 matches nothing, as
 /// in the walk without the option.
+///
+/// Each match is followed by where its links lead when that is elsewhere ([`link_reading`]);
+/// [`Paths::matches_only`] leaves them out. A `..` after a wildcard is walked part by part
+/// ([`walk_pattern`]).
 pub fn glob_with(pattern: &str, options: glob::MatchOptions) -> Result<Paths, glob::PatternError> {
     if is_foreign(Path::new(pattern)) {
         return Err(refused_pattern());
+    }
+    // A `..` after a wildcard: walked part by part, each folder its matches step back to once.
+    if steps_back_after_a_wildcard(pattern) {
+        glob::Pattern::new(pattern)?;
+        let (found, _) = walk_pattern(pattern, options, usize::MAX);
+        return Ok(Paths {
+            walk: None,
+            queue: found.into(),
+            dots: None,
+            options,
+            literal: literal_prefix(pattern),
+            readings: true,
+            pending: None,
+            seen: std::collections::HashSet::new(),
+        });
     }
     let walk = glob::glob_with(
         pattern,
@@ -429,9 +761,14 @@ pub fn glob_with(pattern: &str, options: glob::MatchOptions) -> Result<Paths, gl
         false => None,
     };
     Ok(Paths {
-        walk,
+        walk: Some(walk),
+        queue: std::collections::VecDeque::new(),
         dots,
         options,
+        literal: literal_prefix(pattern),
+        readings: true,
+        pending: None,
+        seen: std::collections::HashSet::new(),
     })
 }
 
@@ -629,8 +966,9 @@ fn cached(dir: &Path) -> Option<Rc<Listed>> {
 }
 
 /// What the pattern `pattern` matches, as [`glob_with`] finds it and in its order (or [`glob`],
-/// with the default options), and whether that is all of it. An absolute pattern with a wildcard
-/// in its last part only is matched in the folder [`listed`] reads, which a folder with more than
+/// with the default options), each match followed by where its links lead when that is elsewhere
+/// ([`with_link_readings`]), and whether that is all of it. An absolute pattern with a wildcard in
+/// its last part only is matched in the folder [`listed`] reads, which a folder with more than
 /// [`MAX_LISTED`] entries leaves incomplete; any other is walked by [`glob_with`], all of it.
 pub fn expand(
     pattern: &str,
@@ -639,17 +977,47 @@ pub fn expand(
     expand_first(pattern, options, usize::MAX)
 }
 
-/// The first `limit` matches in [`expand`] order. The result is complete only if
-/// the whole folder was listed and no matches were omitted.
+/// The first `limit` matches in [`expand`] order, each followed by where its links lead. The result
+/// is complete only if the whole folder was listed and no matches were omitted.
 pub fn expand_first(
     pattern: &str,
     options: glob::MatchOptions,
     limit: usize,
 ) -> Result<(Vec<PathBuf>, bool), glob::PatternError> {
+    let (found, complete) = expand_matched(pattern, options, limit)?;
+    Ok((with_link_readings(found, pattern), complete))
+}
+
+/// [`expand_first`] as matched only, with no link readings: for a caller that resolves each match
+/// itself, or knows its command does not follow a link at the end (`rm`).
+pub fn expand_matched(
+    pattern: &str,
+    options: glob::MatchOptions,
+    limit: usize,
+) -> Result<(Vec<PathBuf>, bool), glob::PatternError> {
     let Some((dir, last)) = last_part(pattern) else {
-        let mut found = glob_with(pattern, options)?.filter_map(Result::ok);
-        let first = found.by_ref().take(limit).collect();
-        return Ok((first, found.next().is_none()));
+        // A `..` after a wildcard: walked part by part, each folder its matches step back to once.
+        if steps_back_after_a_wildcard(pattern) {
+            if is_foreign(Path::new(pattern)) {
+                return Err(refused_pattern());
+            }
+            glob::Pattern::new(pattern)?;
+            let (mut found, complete) = walk_pattern(pattern, options, usize::MAX);
+            let complete = complete && found.len() <= limit;
+            found.sort_unstable();
+            found.truncate(limit);
+            return Ok((found, complete));
+        }
+        let mut walk = glob_with(pattern, options)?;
+        let mut found = Vec::new();
+        while found.len() < limit {
+            let Some(next) = walk.next_match() else {
+                break;
+            };
+            found.extend(next.ok());
+        }
+        let complete = walk.next_match().is_none();
+        return Ok((found, complete));
     };
     if is_foreign(Path::new(pattern)) {
         return Err(refused_pattern());
@@ -685,6 +1053,161 @@ pub fn expand_first(
     Ok((found, complete))
 }
 
+/// Where a path a pattern matched leads when a part of it the pattern matched, or one after it, is
+/// a link, as a spelled path's own reading has it: where the kernel takes a `..` in it
+/// ([`landing_of`]), else resolved from its deepest part that is there. `literal` is the part of
+/// the pattern before its first wildcard, whose links are as spelled. `None` where the path leads
+/// to itself.
+pub fn link_reading(path: &Path, literal: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    if path.components().any(|part| part == Component::ParentDir) {
+        return landing_of(path).into_place().filter(|real| real != path);
+    }
+    let mut matched = path
+        .ancestors()
+        .take_while(|part| part.starts_with(literal) && *part != literal);
+    if !matched.any(is_link_once) {
+        return None;
+    }
+    let real = resolved_once(path);
+    (real != path).then_some(real)
+}
+
+/// The paths `found` that `pattern` matched, each followed by its [`link_reading`] where that is
+/// elsewhere, each once.
+pub fn with_link_readings(found: Vec<PathBuf>, pattern: &str) -> Vec<PathBuf> {
+    let literal = literal_prefix(pattern);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(found.len());
+    for path in found {
+        let real = link_reading(&path, &literal);
+        for path in std::iter::once(path).chain(real) {
+            if seen.insert(path.clone()) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// The parts of `pattern` before its first part with a wildcard.
+pub fn literal_prefix(pattern: &str) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in Path::new(pattern).components() {
+        if let Component::Normal(name) = part {
+            if name.to_string_lossy().contains(['*', '?', '[']) {
+                break;
+            }
+        }
+        out.push(part.as_os_str());
+    }
+    out
+}
+
+/// Whether `path` is a link, looked up once a run ([`FACTS`]).
+fn is_link_once(path: &Path) -> bool {
+    let known = FACTS.with(|facts| facts.borrow().links.get(path).copied());
+    known.unwrap_or_else(|| {
+        let link = symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+        FACTS.with(|facts| facts.borrow_mut().links.insert(path.to_path_buf(), link));
+        link
+    })
+}
+
+/// Whether `pattern` has a `..` after a part with a wildcard, and no `**`: [`walk_pattern`] takes
+/// it, each folder its matches step back to once, where the `glob` crate's walk would look up
+/// each match's path again for every part after it.
+fn steps_back_after_a_wildcard(pattern: &str) -> bool {
+    let mut wild = false;
+    for part in pattern.split('/') {
+        match part {
+            "**" => return false,
+            ".." if wild => return true,
+            _ => wild |= part.contains(['*', '?', '[']),
+        }
+    }
+    false
+}
+
+/// What the absolute `pattern` matches, walked part by part as the shell expands it: a wildcard
+/// part matched in each folder's listing ([`listed`]), and a `..` stepped back from each folder
+/// found both as the text folds and where the kernel takes it ([`landing_of`]), each folder once.
+/// Whether every folder was listed in full.
+fn walk_pattern(pattern: &str, options: glob::MatchOptions, limit: usize) -> (Vec<PathBuf>, bool) {
+    use std::path::Component;
+    let path = Path::new(pattern);
+    if !path.has_root() {
+        return (Vec::new(), true);
+    }
+    let matching = glob::MatchOptions {
+        require_literal_leading_dot: false,
+        ..options
+    };
+    let mut found = vec![PathBuf::new()];
+    let mut complete = true;
+    // Whether the paths are entries just listed, which are there without a look.
+    let mut listed_last = false;
+    for part in path.components() {
+        let name = match part {
+            Component::Normal(name) => name.to_string_lossy().into_owned(),
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                let moved: Vec<PathBuf> = found
+                    .iter()
+                    .filter_map(|p| landing_of(&p.join("..")).into_place())
+                    .collect();
+                for p in &mut found {
+                    p.pop();
+                }
+                found.extend(moved);
+                let mut seen = std::collections::HashSet::new();
+                found.retain(|p| seen.insert(p.clone()));
+                listed_last = false;
+                continue;
+            }
+            root => {
+                found.iter_mut().for_each(|p| p.push(root.as_os_str()));
+                continue;
+            }
+        };
+        if !name.contains(['*', '?', '[']) {
+            found.iter_mut().for_each(|p| p.push(&name));
+            listed_last = false;
+            continue;
+        }
+        let Ok(part) = glob::Pattern::new(&name) else {
+            return (Vec::new(), true);
+        };
+        let mut next = Vec::new();
+        for dir in &found {
+            let Some(listed) = listed(dir) else {
+                continue;
+            };
+            complete &= listed.complete;
+            for entry in &listed.names {
+                let entry = entry.to_string_lossy();
+                let hidden = entry.starts_with('.') && !name.starts_with('.');
+                if !(options.require_literal_leading_dot && hidden)
+                    && part.matches_with(&entry, matching)
+                {
+                    next.push(dir.join(entry.as_ref()));
+                }
+            }
+            if next.len() > limit {
+                complete = false;
+                break;
+            }
+        }
+        found = next;
+        listed_last = true;
+    }
+    if !listed_last {
+        found.retain(|p| symlink_metadata(p).is_ok());
+    }
+    (found, complete)
+}
+
 /// The folder and the last part of `pattern`, when it is absolute, only its last part has a
 /// wildcard (not `**`, and no leading dot, which the walk matches with `.` and `..`), and its folder
 /// is spelled plainly (no `.`, `..` or empty part); `None` for any other, and on Windows.
@@ -702,18 +1225,39 @@ pub(crate) fn last_part(pattern: &str) -> Option<(&str, &str)> {
 
 /// What [`glob_with`] finds.
 pub struct Paths {
-    walk: glob::Paths,
+    /// The walk of a pattern the `glob` crate takes, or `None` where [`walk_pattern`] found it all.
+    walk: Option<glob::Paths>,
+    /// What [`walk_pattern`] found.
+    queue: std::collections::VecDeque<PathBuf>,
     /// The pattern's parts, when a leading dot must be spelled.
     dots: Option<Vec<Part>>,
     options: glob::MatchOptions,
+    /// The pattern's part before its first wildcard ([`literal_prefix`]).
+    literal: PathBuf,
+    /// Whether each match is followed by its [`link_reading`].
+    readings: bool,
+    /// The last match's [`link_reading`], given next.
+    pending: Option<PathBuf>,
+    /// What has been given, so each path comes once.
+    seen: std::collections::HashSet<PathBuf>,
 }
 
-impl Iterator for Paths {
-    type Item = glob::GlobResult;
+impl Paths {
+    /// The matches only, with no link readings: for a caller that filters them first and then
+    /// adds the readings of those it keeps ([`with_link_readings`]).
+    pub fn matches_only(mut self) -> Paths {
+        self.readings = false;
+        self
+    }
 
-    fn next(&mut self) -> Option<glob::GlobResult> {
+    /// The next match of the walk, with a leading dot only where the pattern spells it.
+    fn next_match(&mut self) -> Option<glob::GlobResult> {
+        if let Some(path) = self.queue.pop_front() {
+            return Some(Ok(path));
+        }
+        let walk = self.walk.as_mut()?;
         loop {
-            let found = self.walk.next()?;
+            let found = walk.next()?;
             let kept = match (&found, &self.dots) {
                 (Ok(path), Some(parts)) => {
                     dots_spelled(parts, &path.to_string_lossy(), self.options)
@@ -723,6 +1267,31 @@ impl Iterator for Paths {
             if kept {
                 return Some(found);
             }
+        }
+    }
+}
+
+impl Iterator for Paths {
+    type Item = glob::GlobResult;
+
+    /// Each match, then where its links lead when that is elsewhere.
+    fn next(&mut self) -> Option<glob::GlobResult> {
+        if let Some(real) = self.pending.take() {
+            return Some(Ok(real));
+        }
+        loop {
+            let found = self.next_match()?;
+            let Ok(path) = found else {
+                return Some(found);
+            };
+            if !self.seen.insert(path.clone()) {
+                continue;
+            }
+            if self.readings {
+                self.pending = link_reading(&path, &self.literal)
+                    .filter(|real| self.seen.insert(real.clone()));
+            }
+            return Some(Ok(path));
         }
     }
 }
@@ -991,9 +1560,10 @@ mod tests {
         dir
     }
 
-    /// Links planted to point through each other (`L0` to `L1/../` many times over, and so on,
-    /// the last one at nothing) cost a bounded number of lookups for one path, not one per branch:
-    /// past [`MAX_LOOKUPS`] where it lands is not known.
+    /// Links planted to point through each other (`L0` to `L1/../` many times over, and so on, the
+    /// last one at nothing) cost a lookup or two each for a path (as spelled, and resolved),
+    /// however often the path goes through them: a link to what is not there is a part that is not
+    /// there, and where it points is worked out once.
     #[cfg(unix)]
     #[test]
     fn a_maze_of_links_costs_a_bounded_number_of_lookups() {
@@ -1021,9 +1591,75 @@ mod tests {
             seen.push(((depth, width), looked, landed.is_unknown()));
         }
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(seen.iter().all(|(_, n, _)| *n <= MAX_LOOKUPS), "{seen:?}");
-        // The deep ones end where the lookups do: not known.
-        assert!(seen.iter().any(|(_, _, unknown)| *unknown), "{seen:?}");
+        assert!(
+            seen.iter().all(|((depth, _), n, _)| *n <= 2 * depth + 1),
+            "{seen:?}"
+        );
+        assert!(seen.iter().all(|(_, _, unknown)| *unknown), "{seen:?}");
+    }
+
+    /// Each path has bounds of its own: a `..` after a folder costs a lookup, two thousand of them
+    /// before a link's `..` are within them, and past them where the path lands is not known, as
+    /// the kernel fails it too. No path spends another's.
+    #[cfg(unix)]
+    #[test]
+    fn each_path_has_bounds_of_its_own() {
+        let dir = folder("path-bounds");
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let path = dir.join("link/../x");
+        let within = dir.join("real/../".repeat(2000) + "link/../x");
+        assert_eq!(landing(&within).moved(), landing(&path).moved());
+        let past = landing_of(&dir.join("real/../".repeat(MAX_PATH_LOOKUPS) + "link/../x"));
+        assert!(past.landing.is_unknown() && past.over_cap, "{past:?}");
+        // Another path is walked within its own bounds.
+        assert!(landing(&path).moved().is_some());
+        assert!(!landing_of(&path).over_cap);
+        // A path with no `..` needs no lookup.
+        assert_eq!(landing(&dir.join("link/x")), Landing::Plain);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One run's walks make at most [`MAX_RUN_LOOKUPS`] lookups together: once they are spent,
+    /// every later path lands over its cap at once, a folder's `..` too, with no lookup.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_has_a_budget_of_lookups_in_all() {
+        let dir = folder("run-budget");
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        spend_run_lookups(false);
+        assert!(landing(&dir.join("link/../x")).moved().is_some());
+        assert!(!lookups_spent());
+        spend_run_lookups(true);
+        assert!(lookups_spent());
+        let before = PARTS_LOOKED_UP.with(std::cell::Cell::get);
+        let past = landing_of(&dir.join("real/../x"));
+        assert_eq!(PARTS_LOOKED_UP.with(std::cell::Cell::get), before);
+        assert!(past.over_cap && past.pointed.is_none(), "{past:?}");
+        assert_eq!(
+            past.landing,
+            Landing::Unknown {
+                tail: PathBuf::from("x")
+            }
+        );
+        spend_run_lookups(false);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One path follows at most [`MAX_PATH_LINKS`] links, as the kernel does: past them it fails
+    /// the path too, so where it lands is not known.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_follows_as_many_links_as_the_kernel() {
+        let dir = folder("path-links");
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let steps = |n: usize| dir.join("link/../".repeat(n) + "x");
+        assert!(landing(&steps(MAX_PATH_LINKS)).moved().is_some());
+        let past = landing_of(&steps(MAX_PATH_LINKS + 1));
+        assert!(past.landing.is_unknown() && past.over_cap, "{past:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A pattern with a wildcard in its last part only is matched in the shared listing as the
@@ -1083,6 +1719,76 @@ mod tests {
             assert!(last_part(walked).is_none(), "{walked}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A world for [`a_match_through_a_link_also_reads_where_the_link_leads`]: `real` with `f` and
+    /// `sub` in it, `t/lk` a link to it, and `x` beside `real` and in `t`.
+    #[cfg(unix)]
+    fn linked(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = folder(tag);
+        let real = dir.join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("t")).unwrap();
+        for file in [real.join("f"), dir.join("x"), dir.join("t/x")] {
+            std::fs::write(file, "").unwrap();
+        }
+        std::os::unix::fs::symlink(&real, dir.join("t/lk")).unwrap();
+        let real = std::fs::canonicalize(&real).unwrap();
+        (dir, real)
+    }
+
+    /// A match through a link the pattern matched, or one that is such a link, is followed by where
+    /// the link leads; a link before the first wildcard is as spelled. A `..` after a wildcard
+    /// steps back from each match as the text folds and where the kernel takes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_match_through_a_link_also_reads_where_the_link_leads() {
+        let (dir, real) = linked("readings");
+        let (d, lk) = (dir.display(), dir.join("t/lk"));
+        let options = glob::MatchOptions::new();
+        let _listings = Listings::enter();
+        let expanded = |pattern: String| expand_first(&pattern, options, usize::MAX).unwrap().0;
+        assert_eq!(
+            expanded(format!("{d}/t/l?/f")),
+            [lk.join("f"), real.join("f")]
+        );
+        assert_eq!(expanded(format!("{d}/t/l?")), [lk.clone(), real.clone()]);
+        assert_eq!(expanded(format!("{d}/t/lk/f*")), [lk.join("f")]);
+        let walked: Vec<PathBuf> = glob_with(&format!("{d}/t/l?/f"), options)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(walked, [lk.join("f"), real.join("f")]);
+        let up = expanded(format!("{d}/t/l?/../x"));
+        let beside = std::fs::canonicalize(dir.join("x")).unwrap();
+        assert!(up.contains(&dir.join("t/x")), "{up:?}");
+        assert!(
+            up.iter()
+                .any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == beside)),
+            "{up:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The matches only, with no link readings, for a caller that resolves each one itself.
+    #[cfg(unix)]
+    #[test]
+    fn the_matches_only_leave_the_link_readings_out() {
+        let (dir, _) = linked("matched");
+        let (d, lk) = (dir.display(), dir.join("t/lk"));
+        let options = glob::MatchOptions::new();
+        let _listings = Listings::enter();
+        let pattern = format!("{d}/t/l?/f");
+        let matched = expand_matched(&pattern, options, usize::MAX).unwrap().0;
+        assert_eq!(matched, [lk.join("f")]);
+        let walked: Vec<PathBuf> = glob_with(&pattern, options)
+            .unwrap()
+            .matches_only()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(walked, [lk.join("f")]);
+        assert_eq!(with_link_readings(walked, &pattern).len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1221,8 +1927,9 @@ mod tests {
         assert!(!is_foreign(Path::new("relative/x")));
     }
 
-    /// A `..` after a link starts from where the link leads, a dangling one included, with the
-    /// rest as spelled; after a folder or a file it is text. After a part that is not there, a
+    /// A `..` after a link starts from where the link leads, with the rest as spelled; after a
+    /// folder or a file it is text; after a link to what is not there yet, as after a part that is
+    /// not there, where it lands is not known. After a part that is not there, a
     /// glob or an expansion, where it lands is not known. A path with no `..` is not looked up.
     #[cfg(unix)]
     #[test]
@@ -1250,7 +1957,17 @@ mod tests {
             at("link/../x/../.zsh_history"),
             moved(real_home.join(".zsh_history"))
         );
-        assert_eq!(at("dangling/../file"), moved(real_home.join("new/file")));
+        // A link to a place that is not there yet is a part that is not there yet.
+        assert_eq!(
+            at("dangling/../file"),
+            Landing::Unknown {
+                tail: PathBuf::from("file")
+            }
+        );
+        // ... and from where it points, as once the line makes that place.
+        let dangling = landing_of(&temp.join("dangling/../file"));
+        assert_eq!(dangling.pointed, Some(real_home.join("new/file")));
+        assert_eq!(dangling.place(), Some(real_home.join("new/file").as_path()));
         // The rest after the step stays as spelled, a glob in it too.
         assert_eq!(at("link/../s*/key"), moved(real_home.join("s*/key")));
         for plain in ["real/../b", "file/../b", "real/../real/../c"] {

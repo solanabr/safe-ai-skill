@@ -1080,11 +1080,17 @@ fn first_git<T>(
         return None;
     }
     let parsed = shell::parse(command);
+    let links_may = crate::gates::targets::may_make_links(&parsed);
+    // Where git may run after a `cd` the hook cannot place.
+    let worst: Vec<PathBuf> = crate::gates::targets::session_homes()
+        .into_iter()
+        .chain([cwd.to_path_buf(), PathBuf::from("/")])
+        .collect();
     let mut dirs = vec![cwd.to_path_buf()];
     for cmd in &parsed.commands {
         match cmd.program().as_str() {
             "cd" | "pushd" => {
-                if let Some(next) = cd_dirs(cmd, &dirs) {
+                if let Some(next) = cd_dirs(cmd, &dirs, links_may, &worst) {
                     dirs = next;
                 }
             }
@@ -1107,11 +1113,19 @@ fn first_git<T>(
 const MAX_CD_DIRS: usize = 8;
 
 /// The directories the `cd` or `pushd` `cmd` may leave a shell in from each of `dirs`; `None` where
-/// the line does not say (a word that expands, `cd -`, no directory). Each is taken as its text
-/// folds, where the shell's own `cd` goes, and as the system resolves it, where `cd -P` and a shell
-/// whose folded place is not there go; git runs in it as the system resolves it. An option word is
-/// never the directory.
-fn cd_dirs(cmd: &SimpleCommand, dirs: &[PathBuf]) -> Option<Vec<PathBuf>> {
+/// it names no folder (`cd -`, no directory). Each is taken as its text folds, where the shell's
+/// own `cd` goes, and as the system resolves it, where `cd -P` and a shell whose folded place is
+/// not there go; git runs in it as the system resolves it. An option word is never the directory.
+/// Where the folder cannot be placed (a substitution the hook cannot run, a variable nothing it
+/// knows sets, or on a line `links_may` make a link, a `..` after a name that is not there yet),
+/// git may run in each of `worst`, which no cap drops.
+fn cd_dirs(
+    cmd: &SimpleCommand,
+    dirs: &[PathBuf],
+    links_may: bool,
+    worst: &[PathBuf],
+) -> Option<Vec<PathBuf>> {
+    use crate::gates::targets;
     let mut words = cmd.words.iter().skip(1);
     let to = loop {
         let word = words.next()?;
@@ -1121,15 +1135,35 @@ fn cd_dirs(cmd: &SimpleCommand, dirs: &[PathBuf]) -> Option<Vec<PathBuf>> {
             _ => break word,
         }
     };
-    if to.dynamic || to.text == "-" {
+    if to.text == "-" {
         return None;
     }
-    let mut out = Vec::new();
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = targets::session_homes();
+    let home = homes.first().map(PathBuf::as_path);
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut unplaced = false;
     for dir in dirs {
-        let path = dir.join(&to.text);
-        for place in [crate::gates::targets::lexical(&path), path] {
-            if out.len() < MAX_CD_DIRS && !out.contains(&place) {
-                out.push(place);
+        let texts = targets::Scope::new(&env, home, None, dir, false).texts(to);
+        if texts.is_empty() || texts.iter().any(|t| !t.empty.is_empty()) {
+            unplaced = true;
+            continue;
+        }
+        for text in texts {
+            let path = dir.join(&text.text);
+            let landed = crate::localfs::landing_of(&path);
+            unplaced |= (links_may && landed.landing.is_unknown()) || landed.over_cap;
+            for place in [targets::lexical(&path), path] {
+                if out.len() < MAX_CD_DIRS && !out.contains(&place) {
+                    out.push(place);
+                }
+            }
+        }
+    }
+    if unplaced {
+        for place in worst {
+            if !out.contains(place) {
+                out.push(place.clone());
             }
         }
     }

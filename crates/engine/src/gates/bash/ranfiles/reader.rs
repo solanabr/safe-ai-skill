@@ -48,8 +48,9 @@ pub(super) struct File {
 pub(super) struct Reader {
     /// The session's project, canonical.
     project: Option<PathBuf>,
-    /// The temporary folder `TMPDIR` names, canonical.
-    temp: Option<PathBuf>,
+    /// The temporary folders `TMPDIR` names, canonical: the hook's, and Claude Code's, which a
+    /// command in its sandbox reads ([`context::shell::claude_temps`]).
+    temp: Vec<PathBuf>,
     /// The system's temporary folders count too ([`targets::is_temp`]).
     system_temp: bool,
     started: Instant,
@@ -62,16 +63,17 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    /// The reader of a call in `cwd`: the session's project, and the temporary folder `TMPDIR`
+    /// The reader of a call in `cwd`: the session's project, and the temporary folders `TMPDIR`
     /// names.
     pub(super) fn new(cwd: &Path) -> Reader {
         let real = |path: &Path| crate::localfs::canonicalize(path).ok();
+        let own = std::env::var_os("TMPDIR").and_then(|dir| real(Path::new(&dir)));
+        let claude = context::shell::claude_temps();
+        let claude = claude.iter().filter_map(|dir| real(Path::new(dir)));
         Reader {
             system_temp: true,
-            ..Reader::at(
-                real(&tier::session_root(cwd)),
-                std::env::var_os("TMPDIR").and_then(|dir| real(Path::new(&dir))),
-            )
+            temp: own.into_iter().chain(claude).collect(),
+            ..Reader::at(real(&tier::session_root(cwd)), None)
         }
     }
 
@@ -79,7 +81,7 @@ impl Reader {
         let started = Instant::now();
         Reader {
             project,
-            temp,
+            temp: temp.into_iter().collect(),
             system_temp: false,
             started,
             looked_at: 0,
@@ -117,7 +119,7 @@ impl Reader {
     /// [`Reader::read`] of a file not looked at yet, canonical at `real`.
     fn load(&mut self, path: &Path, real: PathBuf) -> Option<File> {
         let inside = self.project.as_ref().is_some_and(|p| real.starts_with(p))
-            || self.temp.as_ref().is_some_and(|t| real.starts_with(t))
+            || self.temp.iter().any(|t| real.starts_with(t))
             || (self.system_temp && targets::is_temp(&real));
         let packaged = real.components().any(
             |c| matches!(c, Component::Normal(name) if PACKAGE_FOLDERS.iter().any(|f| name == *f)),
@@ -402,5 +404,23 @@ impl Head {
         self.store
             .read(&id, &mut self.budget)
             .is_ok_and(|blob| blob.kind == gitobj::Kind::Blob && *blob.data == *bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Claude Code's temporary folder, which a sandboxed command's `$TMPDIR` names, holds files
+    /// a call reads, as the hook's own does.
+    #[test]
+    fn claude_codes_temporary_folder_is_one_a_call_reads_in() {
+        let base = std::env::temp_dir().join(format!("sas-reader-claude-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let real = crate::localfs::canonicalize(&base).unwrap();
+        let reads_in = || Reader::new(Path::new("/")).temp.contains(&real);
+        assert!(!reads_in());
+        context::shell::with_claude_temp(&base.to_string_lossy(), || assert!(reads_in()));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

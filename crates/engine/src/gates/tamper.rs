@@ -5427,11 +5427,17 @@ impl Places {
     /// What `raw` says once the line's variables are filled in; nothing when it holds an expansion
     /// the line does not spell out.
     fn spellings(&self, raw: &str) -> Vec<String> {
-        let mut out = match expand_vars(&shell::with_temp_paths(raw), &self.vars) {
-            Some(text) if !self.is_listed(raw) => vec![text],
+        // Each value a temporary folder's variable may hold ([`shell::with_temp_readings`]).
+        let readings = shell::with_temp_readings(raw);
+        let expanded: Option<Vec<String>> = readings
+            .iter()
+            .map(|text| expand_vars(text, &self.vars))
+            .collect();
+        let mut out = match expanded {
+            Some(texts) if !self.is_listed(raw) => texts,
             _ => computed::listed_paths(raw, self),
         };
-        if let Some(text) = through_temp_link(raw, &self.vars) {
+        for text in through_temp_link(raw, &self.vars) {
             push_new(&mut out, text);
         }
         out
@@ -5593,22 +5599,36 @@ fn expand_vars(raw: &str, vars: &[(String, String)]) -> Option<String> {
     (!out.contains('`')).then_some(out)
 }
 
-/// `raw` with the temporary folder's variables as the hook's environment names them, where a `..`
-/// in it then follows a link ([`crate::localfs::landing`]). Elsewhere [`target_vars`] has
-/// them stand for `/tmp`, which holds nothing the line did not make; a link in the folder the
-/// environment names may lead into a guarded one.
-fn through_temp_link(raw: &str, vars: &[(String, String)]) -> Option<String> {
+/// `raw` with the temporary folder's variables as each folder they name: as the hook's environment
+/// names them, and as Claude Code's temporary folder, which a command in its sandbox reads
+/// ([`shell::temp_folders`]); each where a `..` in it then follows a link
+/// ([`crate::localfs::landing`]). Elsewhere [`target_vars`] has them stand for `/tmp`, which holds
+/// nothing the line did not make; a link in a folder they name may lead into a guarded one.
+fn through_temp_link(raw: &str, vars: &[(String, String)]) -> Vec<String> {
     if !raw.contains("..") || !shell::TEMP_VARS.iter().any(|name| raw.contains(name)) {
-        return None;
+        return Vec::new();
     }
-    let given = shell::TEMP_VARS.iter().filter_map(|name| {
-        let value = std::env::var(name).ok().filter(|v| !v.is_empty())?;
-        Some((name.to_string(), value))
+    let given: Vec<(String, String)> = shell::TEMP_VARS
+        .iter()
+        .filter_map(|name| {
+            let value = std::env::var(name).ok().filter(|v| !v.is_empty())?;
+            Some((name.to_string(), value))
+        })
+        .collect();
+    let own = given.iter().find(|(name, _)| name == "TMPDIR");
+    let own = own.map_or(shell::TEMP_DIR, |(_, value)| value.as_str());
+    let claude = shell::temp_folders(own).into_iter().skip(1).map(|folder| {
+        let named = shell::TEMP_VARS.map(|name| (name.to_string(), folder.clone()));
+        (folder, named.to_vec())
     });
-    let vars: Vec<(String, String)> = vars.iter().cloned().chain(given).collect();
-    let text = expand_vars(raw, &vars)?;
-    crate::localfs::landing(Path::new(&text)).into_moved()?;
-    Some(text)
+    let rounds = std::iter::once((own.to_string(), given.clone())).chain(claude);
+    let texts = rounds.filter_map(|(folder, given)| {
+        let vars: Vec<(String, String)> = vars.iter().cloned().chain(given).collect();
+        let text = expand_vars(&shell::with_temp_paths_in(raw, &folder), &vars)?;
+        crate::localfs::landing(Path::new(&text)).into_moved()?;
+        Some(text)
+    });
+    texts.collect()
 }
 
 /// The variables a Bash target may name, for [`expand_vars`].
@@ -5617,7 +5637,9 @@ fn target_vars(command: &str, cwd: &Path, homes: &ConfigHomes) -> Vec<(String, S
     let mut vars = vec![("PWD".to_string(), path(cwd))];
     let temp = shell::TEMP_VARS.into_iter();
     for name in temp.filter(|name| !shell::names_bare(command, name)) {
-        vars.push((name.to_string(), shell::TEMP_DIR.to_string()));
+        if let Some(value) = shell::temp_stand_in(name) {
+            vars.push((name.to_string(), value));
+        }
     }
     let fixed = [
         ("HOME", homes.home.as_deref()),
@@ -9135,6 +9157,34 @@ mod tests {
             write("/tmp/d/safe-ai-skill-stbr/grants.json"),
             Decision::Deny { .. }
         ));
+    }
+
+    /// A `..` after a link in Claude Code's temporary folder, which a sandboxed command's
+    /// `$TMPDIR` names, is read where the link leads, as one in the hook's own folder is.
+    #[cfg(unix)]
+    #[test]
+    fn a_dotdot_after_a_link_in_claude_codes_temporary_folder_follows_it() {
+        let base = std::env::temp_dir().join(format!("sas-temp-link-{}", std::process::id()));
+        let claude = base.join("claude-501");
+        std::fs::create_dir_all(base.join("home/sub")).unwrap();
+        std::fs::create_dir_all(&claude).unwrap();
+        std::os::unix::fs::symlink(base.join("home/sub"), claude.join("l")).unwrap();
+        let claude = claude.to_string_lossy().into_owned();
+        let vars = [("TMPDIR".to_string(), shell::TEMP_DIR.to_string())];
+        let raw = "$TMPDIR/l/../.claude/settings.json";
+        assert_eq!(through_temp_link(raw, &vars), Vec::<String>::new());
+        shell::with_claude_temp(&claude, || {
+            for raw in [raw, "${TMPDIR:-/tmp}/l/../.claude/settings.json"] {
+                assert_eq!(
+                    through_temp_link(raw, &vars),
+                    [format!("{claude}/l/../.claude/settings.json")],
+                    "{raw}"
+                );
+            }
+            // With no `..` the stand-in `/tmp` reads it.
+            assert!(through_temp_link("$TMPDIR/l/settings.json", &vars).is_empty());
+        });
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

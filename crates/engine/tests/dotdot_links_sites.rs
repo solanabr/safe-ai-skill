@@ -203,6 +203,18 @@ impl World {
             false => String::new(),
         }
     }
+
+    /// [`World::codex_bash`] at `tier`.
+    fn codex_bash_at(&self, tier: Tier, command: &str) -> String {
+        let input = json!({ "command": command });
+        let denied = ["gate-bash", "gate-bash-secrets"].iter().any(|hook| {
+            codex_verdict(&self.codex_at(tier, hook, "Bash", input.clone())).0 == "deny"
+        });
+        match denied {
+            true => "deny".to_string(),
+            false => String::new(),
+        }
+    }
 }
 
 /// Codex's verdict (`deny` or empty) and its reason.
@@ -294,6 +306,38 @@ fn a_codex_write_through_a_link_and_dotdot_is_judged_where_it_lands() {
     ] {
         assert_eq!(w.codex_bash(&command), "", "{command}");
     }
+    // A shell word's `..` after a name that is not there yet, on a line that makes a link it shows
+    // (`ln`, an unpacker, typed code that calls symlink), may land on what Codex runs: at its worst
+    // wherever the self-protection runs, Off included.
+    let made = [
+        format!("ln -s {h}/.codex/log q && cp x q/../config.toml"),
+        "tar -xf a.tar && cp x new/../hooks.json".to_string(),
+        format!("python3 -c \"import os; os.symlink('{h}/.codex/log', 'new')\" && cp x new/../config.toml"),
+        format!("ln -s {h}/.codex/sub {t}/new && cp a {t}/new/../hooks.json"),
+        format!("ln -s {h}/x {t}/new && echo x > {t}/new/../.zprofile"),
+    ];
+    // On a line that makes no link it shows, it folds as text. Known limit: a script or program
+    // that makes the link is not seen.
+    let folded = [
+        "mkdir -p out && cp README.md out/../config.toml".to_string(),
+        "python make_link.py && cp a new/../hooks.json".to_string(),
+    ];
+    let mut wrong = Vec::new();
+    for tier in ssh_tiers() {
+        for command in &made {
+            let got = w.codex_bash_at(tier, command);
+            if got != "deny" {
+                wrong.push(format!("{tier:?}: {command}: {got:?}, want \"deny\""));
+            }
+        }
+        for command in &folded {
+            let got = w.codex_bash_at(tier, command);
+            if !got.is_empty() {
+                wrong.push(format!("{tier:?}: {command}: {got:?}, want silence"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A container's host path through a link and `..` is the place the daemon mounts, which is judged
@@ -494,13 +538,37 @@ fn an_ssh_write_through_a_link_gets_what_its_place_gets() {
     std::fs::create_dir_all(w.home.join("sub")).unwrap();
     std::fs::create_dir_all(w.temp.join("a")).unwrap();
     std::os::unix::fs::symlink(&ssh, w.temp.join("sshl")).unwrap();
-    std::os::unix::fs::symlink(ssh.join("x"), w.temp.join("sshx")).unwrap();
+    std::fs::create_dir_all(ssh.join("y")).unwrap();
+    std::os::unix::fs::symlink(ssh.join("y"), w.temp.join("sshy")).unwrap();
+    std::os::unix::fs::symlink(ssh.join("missing"), w.temp.join("sshd")).unwrap();
     let (t, h, p) = (w.temp.display(), w.home.display(), w.proj.display());
     let append = |to: &str| format!("echo k >> {to}");
     let bash = [
         // A `..` after a link, and after a name the line makes (taken at its worst).
         (
             append("\"$TMPDIR\"/link/../.ssh/authorized_keys"),
+            append(&format!("{h}/.ssh/authorized_keys")),
+        ),
+        // Through a link the line makes or re-points, with no `..`: at its worst.
+        (
+            format!(
+                "ln -s {h} \"$TMPDIR\"/q && {}",
+                append("\"$TMPDIR\"/q/.ssh/authorized_keys")
+            ),
+            append(&format!("{h}/.ssh/authorized_keys")),
+        ),
+        (
+            format!(
+                "ln -s {h}/.ssh \"$TMPDIR\"/q && {}",
+                append("\"$TMPDIR\"/q/authorized_keys")
+            ),
+            append(&format!("{h}/.ssh/authorized_keys")),
+        ),
+        (
+            format!(
+                "ln -sfn {h}/.ssh \"$TMPDIR\"/link && {}",
+                append("\"$TMPDIR\"/link/authorized_keys")
+            ),
             append(&format!("{h}/.ssh/authorized_keys")),
         ),
         (
@@ -587,6 +655,24 @@ fn an_ssh_write_through_a_link_gets_what_its_place_gets() {
             "python3 -c \"open('$TMPDIR/sshl/authorized_keys','a').write('k')\"".to_string(),
             format!("python3 -c \"open('{h}/.ssh/authorized_keys','a').write('k')\""),
         ),
+        // Names a copy takes that the line does not show: a folder's contents, a pattern, a
+        // source the hook cannot fill in.
+        (
+            "cp -R \"$TMPDIR\"/a/. \"$TMPDIR\"/sshl".to_string(),
+            format!("cp -R \"$TMPDIR\"/a/. {h}/.ssh"),
+        ),
+        (
+            "cd \"$TMPDIR\"/a && cp -R . \"$TMPDIR\"/sshl".to_string(),
+            format!("cd \"$TMPDIR\"/a && cp -R . {h}/.ssh"),
+        ),
+        (
+            "cp \"$TMPDIR\"/a/* \"$TMPDIR\"/sshl/".to_string(),
+            format!("cp \"$TMPDIR\"/a/* {h}/.ssh/"),
+        ),
+        (
+            "k=$(cat list.txt); cp \"$k\" \"$TMPDIR\"/sshl/".to_string(),
+            format!("k=$(cat list.txt); cp \"$k\" {h}/.ssh/"),
+        ),
         // Ordinary writes through the same links.
         (
             append("\"$TMPDIR\"/link/../notes.txt"),
@@ -631,10 +717,16 @@ fn an_ssh_write_through_a_link_gets_what_its_place_gets() {
             format!("{h}/.ssh/config"),
         ),
         (
-            format!("{t}/sshx/../authorized_keys"),
+            format!("{t}/sshy/../authorized_keys"),
+            format!("{h}/.ssh/authorized_keys"),
+        ),
+        // A link to a folder that is not there yet counts from where it points.
+        (
+            format!("{t}/sshd/../authorized_keys"),
             format!("{h}/.ssh/authorized_keys"),
         ),
         (format!("{t}/link/../notes.md"), format!("{h}/notes.md")),
+        (format!("{t}/sshl/notes"), format!("{h}/.ssh/notes")),
     ];
     let mut wrong = Vec::new();
     for tier in ssh_tiers() {
@@ -658,6 +750,100 @@ fn an_ssh_write_through_a_link_gets_what_its_place_gets() {
         if tier >= Tier::Relaxed {
             assert_eq!(w.bash_at(tier, &bash[0].1), "deny", "{tier:?}");
             assert_eq!(w.write_at(tier, &tools[0].1), "deny", "{tier:?}");
+        }
+        // Any other name written into `~/.ssh` through the link gets what this guard gives it
+        // there: a new file is refused from Medium. At Relaxed the refusal of the spelled-out write
+        // is the credential reader's, which names the store.
+        for (through, spelled) in [
+            (
+                "echo x > \"$TMPDIR\"/sshl/notes".to_string(),
+                format!("echo x > {h}/.ssh/notes"),
+            ),
+            (
+                "dd if=/dev/null of=\"$TMPDIR\"/sshl/notes".to_string(),
+                format!("dd if=/dev/null of={h}/.ssh/notes"),
+            ),
+        ] {
+            if tier < Tier::Medium {
+                continue;
+            }
+            let (got, want) = (w.bash_at(tier, &through), w.bash_at(tier, &spelled));
+            if want != "deny" {
+                wrong.push(format!("{tier:?}: {spelled}: {want:?}, want \"deny\""));
+            }
+            if got != want {
+                wrong.push(format!("{tier:?}: {through}: {got:?}, want {want:?}"));
+            }
+        }
+        // A `..` after a name that is not there yet, on a line that makes no link, folds as text.
+        let folded = append("\"$TMPDIR\"/new/../.ssh/authorized_keys");
+        let got = w.bash_at(tier, &folded);
+        if !got.is_empty() {
+            wrong.push(format!("{tier:?}: {folded}: {got:?}, want silence"));
+        }
+        // A copy into `~/.ssh` however GNU gives the target folder; and ordinary copies, which stay
+        // silent.
+        let key = "\"$TMPDIR\"/b/authorized_keys";
+        for line in [
+            format!("cp -t{h}/.ssh {key}"),
+            format!("cp -vt{h}/.ssh {key}"),
+            format!("cp -xt {h}/.ssh {key}"),
+            format!("cp --target={h}/.ssh {key}"),
+            format!("cp --target-directory {h}/.ssh {key}"),
+            format!("mv -t{h}/.ssh {key}"),
+            format!("install -Dt{h}/.ssh {key}"),
+            format!("ln -st{h}/.ssh {key}"),
+            format!("cp -rT \"$TMPDIR\"/b {h}/.ssh"),
+            format!("cp -t\"$TMPDIR\"/sshl {key}"),
+            format!("cp -vt\"$TMPDIR\"/sshl {key}"),
+        ] {
+            let want = if tier >= Tier::Relaxed { "deny" } else { "" };
+            let got = w.bash_at(tier, &line);
+            if got != want {
+                wrong.push(format!("{tier:?}: {line}: {got:?}, want {want:?}"));
+            }
+        }
+        for line in [
+            "cp a b",
+            "cp -r src/ dst/",
+            "install -m 644 f /usr/local/bin/",
+        ] {
+            let got = w.bash_at(tier, line);
+            if !got.is_empty() {
+                wrong.push(format!("{tier:?}: {line}: {got:?}, want silence"));
+            }
+        }
+        // After a `cd` the hook cannot place, a relative path may be in a home.
+        for line in [
+            "cd \"$(cat dir.txt)\" && echo k >> .ssh/authorized_keys",
+            "D=$(cat dir.txt); cd \"$D\" && echo k >> .ssh/authorized_keys",
+        ] {
+            let want = if tier >= Tier::Relaxed { "deny" } else { "" };
+            let got = w.bash_at(tier, line);
+            if got != want {
+                wrong.push(format!("{tier:?}: {line}: {got:?}, want {want:?}"));
+            }
+        }
+        let line = "cd \"$(cat dir.txt)\" && echo x >> notes.txt";
+        let got = w.bash_at(tier, line);
+        if !got.is_empty() {
+            wrong.push(format!("{tier:?}: {line}: {got:?}, want silence"));
+        }
+        // Files a line writes into `~/.ssh` without showing their names count at their worst.
+        for spelled in [
+            format!("cp -R \"$TMPDIR\"/a/. {h}/.ssh"),
+            format!("cd \"$TMPDIR\"/a && cp -R . {h}/.ssh"),
+            format!("cp \"$TMPDIR\"/a/* {h}/.ssh/"),
+            format!("k=$(cat list.txt); cp \"$k\" {h}/.ssh/"),
+            format!("rsync -a \"$TMPDIR\"/a/ {h}/.ssh/"),
+            format!("tar -xf x.tar -C {h}/.ssh"),
+            format!("unzip -o x.zip -d {h}/.ssh"),
+        ] {
+            let want = if tier >= Tier::Relaxed { "deny" } else { "" };
+            let got = w.bash_at(tier, &spelled);
+            if got != want {
+                wrong.push(format!("{tier:?}: {spelled}: {got:?}, want {want:?}"));
+            }
         }
     }
     // Codex's `apply_patch` opens the path as it is.
@@ -721,9 +907,22 @@ fn a_cd_is_followed_both_ways_whatever_its_options() {
         "cd \"$TMPDIR\"/link/.. && docker run --rm --mount type=bind,src=\"$PWD\"/.ssh,dst=/m alpine true"
             .to_string(),
         "cd \"$TMPDIR\"/link && docker run --rm -v ../.ssh:/m alpine true".to_string(),
+        "cd \"$TMPDIR\"/link && cd .. && docker run --rm -v \"$(pwd)\"/.ssh:/m alpine true"
+            .to_string(),
+        "cd -P \"$TMPDIR\"/link && cd .. && docker run --rm -v \"$PWD\"/.ssh:/m alpine true"
+            .to_string(),
         "cd \"$TMPDIR\"/h && docker run --rm -v \"$PWD\"/.ssh:/m alpine true".to_string(),
         "docker run --rm -v \"$TMPDIR\"/sshl:/m alpine true".to_string(),
         "docker run --rm -v \"$TMPDIR\"/h/.ssh:/m alpine true".to_string(),
+        // Through a link the line makes, and after a `cd` the hook cannot place a relative host
+        // path counts by name.
+        format!("ln -s {h} \"$TMPDIR\"/q && docker run --rm -v \"$TMPDIR\"/q/.ssh:/m alpine true"),
+        format!("ln -s {h} \"$TMPDIR\"/q && cd \"$TMPDIR\"/q && {mount}"),
+        format!("cd \"$TMPDIR\"/new/.. && {mount}"),
+        // After a `cd` the hook cannot place, a relative host path counts in each worst folder: the
+        // homes, the project and `/`.
+        format!("cd \"$(cat dir.txt)\" && {mount}"),
+        "cd \"$(cat dir.txt)\" && docker run --rm -v \"$PWD\"/.ssh:/m alpine true".to_string(),
     ];
     let mut wrong = Vec::new();
     for command in &heard {
@@ -754,6 +953,16 @@ fn a_cd_is_followed_both_ways_whatever_its_options() {
             format!("cd {p}/klink/.. && git add x.pem"),
             "git add x.pem".to_string(),
         ),
+        // After a `cd` the hook cannot place, git may run in the project, even from a folder an
+        // earlier `cd` placed.
+        (
+            "cd \"$(cat dir.txt)\" && git add x.pem".to_string(),
+            "git add x.pem".to_string(),
+        ),
+        (
+            "cd src && cd \"$(cat dir.txt)\" && git add x.pem".to_string(),
+            "git add x.pem".to_string(),
+        ),
     ] {
         let want = w.bash(&spelled);
         assert_ne!(want, "", "{spelled}");
@@ -766,10 +975,14 @@ fn a_cd_is_followed_both_ways_whatever_its_options() {
     for command in [
         "cd klink && git add keep.txt",
         "cd -P klink/.. && git add notes.txt",
+        "cd \"$(cat dir.txt)\" && git add notes.txt",
+        "cd \"$(cat dir.txt)\" && docker run --rm -v ./src:/w alpine true",
         "cd alink/.. && docker run --rm -v ./src:/m alpine true",
         "docker run --rm -v \"$TMPDIR\"/a:/w alpine true",
         "cd \"$TMPDIR\"/a && docker run --rm -v \"$PWD\":/w alpine true",
         "cd src && cd .. && docker run --rm -v \"$PWD\":/w alpine true",
+        "cd \"$TMPDIR\"/link/.. && docker run --rm -v \"$PWD\"/a:/w alpine true",
+        "cd src/.. && docker run --rm -v \"$(pwd)\":/w alpine true",
     ] {
         assert_eq!(w.bash(command), "", "{command}");
     }

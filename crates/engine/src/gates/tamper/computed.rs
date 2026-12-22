@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::{expand_vars, normalize_path, ConfigHomes, Places};
 use crate::context::shell::{
-    expand_names, starts_any_program, starts_program_in, with_temp_paths, Parsed,
+    expand_names, starts_any_program, starts_program_in, with_temp_readings, Parsed,
 };
 use crate::gates::bash::glob_match;
 
@@ -37,8 +37,16 @@ pub(super) fn claude_files(guarded: &[PathBuf]) -> Vec<String> {
 /// Whether the target `raw`, with every expansion the line does not spell out taken for anything,
 /// may be one of `files`, or a folder that holds one.
 pub(super) fn may_name(raw: &str, places: &Places, files: &[String], homes: &ConfigHomes) -> bool {
-    let raw = with_temp_paths(raw);
-    let text = as_pattern(&raw, &places.vars);
+    // Each value a temporary folder's variable may hold ([`with_temp_readings`]).
+    let readings = with_temp_readings(raw);
+    readings
+        .iter()
+        .any(|raw| may_name_as(raw, places, files, homes))
+}
+
+/// [`may_name`] for one reading of `raw`.
+fn may_name_as(raw: &str, places: &Places, files: &[String], homes: &ConfigHomes) -> bool {
+    let text = as_pattern(raw, &places.vars);
     let absolute = text.starts_with(['~', '*']) || super::starts_at_root(&text);
     let dirs = places.known.iter().map(PathBuf::as_path);
     let mut patterns: Vec<String> = match absolute {
@@ -333,10 +341,11 @@ pub(super) fn listed_paths(raw: &str, places: &Places) -> Vec<String> {
             _ => listed.map(|(_, values)| values.clone()),
         }
     };
-    let raw = with_temp_paths(raw);
-    expand_names(&raw, &lookup)
-        .unwrap_or_default()
-        .into_iter()
+    let readings = with_temp_readings(raw);
+    let texts = readings
+        .iter()
+        .flat_map(|raw| expand_names(raw, &lookup).unwrap_or_default());
+    texts
         .filter_map(|text| expand_vars(&text, &places.vars))
         .collect()
 }
