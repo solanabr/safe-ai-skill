@@ -12,8 +12,12 @@
 //! text lists it, unless a command tested it or sourced a file first. A process the line starts
 //! (`sh -c`) sees only what is exported.
 //!
-//! Relative paths join the directory, and `.` and `..` fold lexically. On Windows, where Claude Code
-//! runs Git Bash, `/c/x` is `C:/x` and `/tmp` the temporary folder ([`native`]).
+//! Relative paths join the directory, and `.` folds. A `..` is taken as the kernel takes it, from
+//! the folder the part before it names: after a link, from where the link leads, so `$TMPDIR/l/..`
+//! is the home's folder when `l` links into the home ([`absolute`]). Before a folder, or a name
+//! that is not there yet, it folds lexically, which lands in the same folder. `cd` keeps the
+//! shell's logical directory unless it is `cd -P`. On Windows, where Claude Code runs Git Bash,
+//! `..` folds lexically, `/c/x` is `C:/x` and `/tmp` the temporary folder ([`native`]).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -23,6 +27,7 @@ use crate::context::shell::{self, Parsed, SimpleCommand, Step, Streams, Word};
 use crate::gates::bash::dynamic_script;
 use crate::gates::secretpath;
 use crate::gates::tamper::TEMP_ROOTS;
+use crate::localfs::Landing;
 
 /// Variables the shell sets itself: never empty, but their value is not the hook's to know. `_` also
 /// stands in a script for what a substitution prints when the line does not say
@@ -99,11 +104,32 @@ impl Text {
         }
     }
 
-    /// The paths it names for a command running in `dir`.
+    /// The paths it names for a command running in `dir`: as its text folds and, where a `..`
+    /// follows a link, where the kernel takes it ([`readings`]); a pattern's matches either way.
     pub(crate) fn paths(&self, dir: Option<&Path>) -> Vec<PathBuf> {
         match self.pattern {
             true => matches(&self.text, dir),
-            false => absolute(&self.text, dir).into_iter().collect(),
+            false => readings(&self.text, dir),
+        }
+    }
+
+    /// Where it lands for a command running in `dir` when a `..` in it follows a part that is not
+    /// there or cannot be looked up ([`crate::localfs::Landing::Unknown`]): the rest after that
+    /// `..`, which may be anywhere a link the line makes leads. In a pattern only the part before
+    /// its first wildcard counts; a `..` after a wildcard steps back from each match.
+    pub(crate) fn unplaced(&self, dir: Option<&Path>) -> Option<PathBuf> {
+        let text = match self.pattern {
+            true => literal_part(&self.text),
+            false => self.text.as_str(),
+        };
+        if !names_parent(text) {
+            return None;
+        }
+        let rest = self.text[text.len()..].trim_start_matches('/');
+        match crate::localfs::landing(&rooted(text, dir)?) {
+            Landing::Unknown { tail } if rest.is_empty() => Some(tail),
+            Landing::Unknown { tail } => Some(tail.join(rest)),
+            _ => None,
         }
     }
 }
@@ -221,6 +247,22 @@ impl<'a> Scope<'a> {
     pub(crate) fn paths(&self, word: &Word) -> Vec<PathBuf> {
         let dir = self.dir.as_deref();
         self.texts(word).iter().flat_map(|t| t.paths(dir)).collect()
+    }
+
+    /// Where the texts `word` stands for land when a `..` in them follows a link or a part that
+    /// is not there ([`crate::localfs::landing`]): the places their spelling hides. A text with no
+    /// `..` is not looked up, and one whose `..` follows folders gives nothing.
+    pub(crate) fn landings(&self, word: &Word) -> Vec<Landing> {
+        if !word.dynamic && !names_parent(&word.text) {
+            return Vec::new();
+        }
+        let dir = self.dir.as_deref();
+        let texts = self.texts(word);
+        let rooted = texts.iter().filter_map(|t| rooted(&t.text, dir));
+        rooted
+            .map(|path| crate::localfs::landing(&path))
+            .filter(|landing| *landing != Landing::Plain)
+            .collect()
     }
 
     fn expanded(&self, word: &Word, text: &str) -> Vec<Text> {
@@ -587,11 +629,17 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// `cd` or `pushd` with `args`.
+    /// `cd` or `pushd` with `args`: the directory as the shell spells it in `$PWD`, its `..`
+    /// stepping back over what the line names; with `-P`, over where links lead.
     fn go(&mut self, args: &[Word], push: bool) {
         let mut targets = args
             .iter()
             .filter(|w| !matches!(w.text.as_str(), "-P" | "-L" | "-e" | "-@" | "-q" | "--"));
+        let physical = args
+            .iter()
+            .rev()
+            .find(|w| matches!(w.text.as_str(), "-P" | "-L"))
+            .is_some_and(|w| w.text == "-P");
         let home = || match self.value("HOME") {
             Value::Set(texts) => texts.first().map(|t| PathBuf::from(&t.text)),
             _ => None,
@@ -604,7 +652,9 @@ impl<'a> Scope<'a> {
                 // `cd $D` with no `D` is `cd`; `cd "$D"` stays where it is.
                 [text] if text.text.is_empty() && word.splits => home(),
                 [text] if text.text.is_empty() => self.dir.clone(),
-                [text] => text.paths(self.dir.as_deref()).into_iter().next(),
+                [text] if text.pattern => text.paths(self.dir.as_deref()).into_iter().next(),
+                [text] if physical => physical_dir(&text.text, self.dir.as_deref()),
+                [text] => logical(&text.text, self.dir.as_deref()),
                 _ => None,
             },
             _ => None,
@@ -829,18 +879,105 @@ fn other_home(name: &str) -> String {
     }
 }
 
-/// `text` made absolute against `cwd` and folded; `None` for an empty text or a relative one
+/// `text` made absolute against `cwd` and folded, each `..` from where the part before it leads
+/// ([`crate::localfs::landing`]): a program the line runs is handed the path, and the kernel
+/// takes `..` after a link from where the link points. `None` for an empty text or a relative one
 /// with no known `cwd`.
 pub(crate) fn absolute(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let path = rooted(text, cwd)?;
+    Some(
+        crate::localfs::landing(&path)
+            .into_moved()
+            .unwrap_or_else(|| lexical(&path)),
+    )
+}
+
+/// Where the word `text`, run in `cwd`, lands when a `..` in it follows a link or a name that is
+/// not there ([`crate::localfs::landing`]), for a gate that reads words without the line's
+/// [`Scope`]: `~`, `$HOME`, `$PWD` and the temporary folder's variables are filled in as a line's
+/// first command sees them. `None` where the text names the place itself, and when it holds another
+/// expansion or stands for several paths, which the hook cannot place.
+pub(crate) fn landed(text: &str, cwd: Option<&Path>) -> Option<Landing> {
+    if !names_parent(text) {
+        return None;
+    }
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = session_homes();
+    let home = homes.first().map(PathBuf::as_path);
+    let mut scope = Scope::new(&env, home, None, Path::new("/"), false);
+    scope.dir = cwd.map(Path::to_path_buf);
+    match <[Landing; 1]>::try_from(scope.landings(&Word::spelled(text))) {
+        Ok([only]) => Some(only),
+        Err(_) => None,
+    }
+}
+
+/// The places the path `text` names for a command in `cwd`: its text folded as now and, where a
+/// `..` in it follows a link, where the kernel takes it ([`crate::localfs::landing`]). Judged
+/// both ways, the stricter verdict counts: a link the line points elsewhere before it runs is
+/// judged by its text too. Empty for an empty text or a relative one with no known `cwd`.
+pub(crate) fn readings(text: &str, cwd: Option<&Path>) -> Vec<PathBuf> {
+    let Some(path) = rooted(text, cwd) else {
+        return Vec::new();
+    };
+    let folded = lexical(&path);
+    match crate::localfs::landing(&path) {
+        Landing::Moved(real) if real != folded => vec![folded, real],
+        _ => vec![folded],
+    }
+}
+
+/// The parts of the pattern `text` before its first wildcard part (`/a/b` of `/a/b/*/c`), the
+/// root kept; all of it when no part has one.
+fn literal_part(text: &str) -> &str {
+    let mut start = 0;
+    for part in text.split('/') {
+        if is_pattern(part) {
+            let before = &text[..start];
+            return match before.len() > 1 {
+                true => before.trim_end_matches('/'),
+                false => before,
+            };
+        }
+        start += part.len() + 1;
+    }
+    text
+}
+
+/// Whether `text` has a `..` part.
+fn names_parent(text: &str) -> bool {
+    text.split(['/', '\\']).any(|part| part == "..")
+}
+
+/// [`absolute`] as `cd -P` takes it: each `..` from where the part before it leads; `None` where
+/// that is not known ([`Landing::Unknown`]), as for a directory the hook cannot place.
+fn physical_dir(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let path = rooted(text, cwd)?;
+    match crate::localfs::landing(&path) {
+        Landing::Moved(real) => Some(real),
+        Landing::Plain => Some(lexical(&path)),
+        Landing::Unknown { .. } => None,
+    }
+}
+
+/// [`absolute`] as the shell's own `cd` takes it, without `-P`: `..` steps back over the
+/// directory as the line spells it (`$PWD`), link or not.
+fn logical(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    rooted(text, cwd).map(|path| lexical(&path))
+}
+
+/// `text` joined to `cwd` where it is relative; `None` for an empty text or a relative one with
+/// no known `cwd`.
+fn rooted(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     if text.is_empty() {
         return None;
     }
     let text = native(text);
     let path = Path::new(text.as_ref());
     if path.has_root() {
-        return Some(lexical(path));
+        return Some(path.to_path_buf());
     }
-    cwd.map(|c| lexical(&c.join(path)))
+    cwd.map(|c| c.join(path))
 }
 
 /// The existing paths the unquoted pattern `text` matches for a command running in `cwd`. As in
@@ -869,10 +1006,21 @@ pub(crate) fn matches_within(text: &str, cwd: Option<&Path>, limit: usize) -> (V
         let name = match part {
             Component::Normal(name) => name.to_string_lossy(),
             Component::CurDir => continue,
+            // As the text folds, and as the kernel steps back: from where a link leads
+            // ([`readings`]).
             Component::ParentDir => {
-                found.iter_mut().for_each(|p| {
+                let moved: Vec<PathBuf> = found
+                    .iter()
+                    .filter_map(|p| crate::localfs::landing(&p.join("..")).into_moved())
+                    .collect();
+                for p in &mut found {
                     p.pop();
-                });
+                }
+                for real in moved {
+                    if !found.contains(&real) {
+                        found.push(real);
+                    }
+                }
                 listed = false;
                 continue;
             }
@@ -1429,6 +1577,131 @@ mod tests {
         }
         assert!(matches("*", None).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The kernel takes `..` from the folder the part before it names: after a link, from where
+    /// the link leads. A folder or a name that is not there gives way to `..` as text, as before.
+    /// `cd` keeps the shell's logical spelling unless it is `cd -P`.
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_step_after_a_link_starts_where_the_link_leads() {
+        let base = std::env::temp_dir().join(format!("sas-dotdot-{}", std::process::id()));
+        let (home, temp) = (base.join("home"), base.join("temp"));
+        for dir in [home.join("x"), home.join("Documents"), temp.join("real")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(home.join("x"), temp.join("link")).unwrap();
+        let real_home = std::fs::canonicalize(&home).unwrap();
+        let t = shown(&temp);
+        let at = |text: &str, dir: Option<&Path>| absolute(text, dir).map(|p| shown(&p));
+        let documents = Some(shown(&real_home.join("Documents")));
+        assert_eq!(at(&format!("{t}/link/../Documents"), None), documents);
+        assert_eq!(at("link/../Documents", Some(&temp)), documents);
+        assert_eq!(at("./link/./../Documents", Some(&temp)), documents);
+        // A folder, a missing name and a path with no `..` keep their spelling.
+        assert_eq!(at(&format!("{t}/real/../b"), None), Some(format!("{t}/b")));
+        assert_eq!(
+            at(&format!("{t}/missing/../b"), None),
+            Some(format!("{t}/b"))
+        );
+        assert_eq!(
+            at(&format!("{t}/./link/b"), None),
+            Some(format!("{t}/link/b"))
+        );
+        let names = |text: &str| -> Vec<String> {
+            let mut names: Vec<String> = matches(text, None).iter().map(|p| shown(p)).collect();
+            names.sort();
+            names
+        };
+        let home_entries = [
+            shown(&real_home.join("Documents")),
+            shown(&real_home.join("x")),
+        ];
+        // Stepped back both ways: from where the link leads, and as the text folds.
+        let temp_entries = [format!("{t}/link"), format!("{t}/real")];
+        assert_eq!(
+            names(&format!("{t}/link/../*")),
+            [&home_entries[..], &temp_entries[..]].concat()
+        );
+        // A pattern before `..` steps from each folder it matches.
+        let through_any = names(&format!("{t}/*/../D*"));
+        assert!(through_any.contains(&home_entries[0]), "{through_any:?}");
+        assert_eq!(names(&format!("{t}/real/../r*")), [format!("{t}/real")]);
+        // `cd` is logical in the shell, and physical with `-P`.
+        let env = |_: &str| None;
+        let mut seen = Vec::new();
+        let line = format!("cd {t}/link/.. && show; cd -P {t}/link/.. && show");
+        targets_walk(&line, scope(&env, false), &mut |cmd, scope| {
+            if cmd.program() == "show" {
+                seen.push(scope.dir.as_deref().map_or("?".to_string(), shown));
+            }
+        });
+        assert_eq!(seen, [t.clone(), shown(&real_home)]);
+        // `cd -P` through a name that is not there yet goes where the hook cannot place.
+        let mut seen = Vec::new();
+        let line = format!("cd -P {t}/missing/.. && show");
+        targets_walk(&line, scope(&env, false), &mut |cmd, scope| {
+            if cmd.program() == "show" {
+                seen.push(scope.dir.as_deref().map_or("?".to_string(), shown));
+            }
+        });
+        assert_eq!(seen, ["?"]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_path_is_read_as_its_text_folds_and_as_the_kernel_takes_it() {
+        let base = std::env::temp_dir().join(format!("sas-readings-{}", std::process::id()));
+        let (home, temp) = (base.join("home"), base.join("temp"));
+        for dir in [home.join("x"), temp.join("real")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(home.join("x"), temp.join("link")).unwrap();
+        let real_home = std::fs::canonicalize(&home).unwrap();
+        let t = shown(&temp);
+        let read =
+            |text: &str| -> Vec<String> { readings(text, None).iter().map(|p| shown(p)).collect() };
+        assert_eq!(
+            read(&format!("{t}/link/../b")),
+            [format!("{t}/b"), shown(&real_home.join("b"))]
+        );
+        for (text, folded) in [
+            (format!("{t}/real/../b"), format!("{t}/b")),
+            (format!("{t}/missing/../b"), format!("{t}/b")),
+            (format!("{t}/link/b"), format!("{t}/link/b")),
+        ] {
+            assert_eq!(read(&text), [folded], "{text}");
+        }
+        assert!(readings("b", None).is_empty());
+        // A `..` after a name that is not there: the rest after it, which may be anywhere.
+        let unplaced = |text: &str, pattern: bool| {
+            let text = Text {
+                text: text.to_string(),
+                pattern,
+                empty: Vec::new(),
+            };
+            text.unplaced(Some(&temp)).map(|p| shown(&p))
+        };
+        for (text, pattern, rest) in [
+            (format!("{t}/missing/../b"), false, "b"),
+            (format!("{t}/missing/../D*"), true, "D*"),
+            (format!("{t}/missing/../s*/key"), true, "s*/key"),
+            ("missing/../a/../c/./d".to_string(), false, "c/d"),
+            ("missing/../*".to_string(), true, "*"),
+            (format!("{t}/missing/.."), false, ""),
+        ] {
+            assert_eq!(unplaced(&text, pattern).as_deref(), Some(rest), "{text}");
+        }
+        for (text, pattern) in [
+            (format!("{t}/link/../b"), false),
+            (format!("{t}/real/../b"), false),
+            (format!("{t}/*/../b"), true),
+            (format!("{t}/missing/b"), false),
+            ("../b".to_string(), false),
+        ] {
+            assert_eq!(unplaced(&text, pattern), None, "{text}");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

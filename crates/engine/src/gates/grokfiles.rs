@@ -89,6 +89,20 @@ impl GrokHomes {
         GrokHomes { homes }
     }
 
+    /// `path`, resolved, under the Grok folder it lies in as the environment names that folder:
+    /// where a link leads is resolved, and `$GROK_HOME` or `/etc/grok` (`/private/etc/grok` on
+    /// macOS) may be named through a link. Looked up only for such a path.
+    fn named(&self, path: PathBuf) -> PathBuf {
+        let etc = PathBuf::from("/etc/grok");
+        for folder in self.homes.iter().chain([&etc]) {
+            let real = crate::localfs::canonicalize(folder);
+            if let Some(rest) = real.ok().and_then(|real| path.strip_prefix(real).ok()) {
+                return folder.join(rest);
+            }
+        }
+        path
+    }
+
     /// The Grok folders a file write in `cwd` may land in: the homes, `/etc/grok`, and each
     /// existing `.grok` folder from `cwd` up.
     fn folders(&self, cwd: &Path) -> Vec<PathBuf> {
@@ -329,6 +343,7 @@ pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
     for (at, cmd) in parsed.commands.iter().enumerate() {
         let program = cmd.program();
         let resolve = |word: &str| resolve(word, here.as_deref(), home.as_deref());
+        let land = |word: &str| resolve_word(word, here.as_deref(), home.as_deref(), &homes);
         if matches!(program.as_str(), "cd" | "pushd" | "popd") {
             here = match (program.as_str(), cmd.words.get(1)) {
                 ("popd", _) => None,
@@ -347,7 +362,7 @@ pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
             }
             continue;
         }
-        let mut judge = |word: &str, op: Op| match resolve(word) {
+        let mut judge = |word: &str, op: Op| match land(word) {
             Some(path) => {
                 if let Some(kind) = kind_of(&path, op, &places, &homes) {
                     found.push((kind, format!("`{program}` changes {}", path.display())));
@@ -405,7 +420,7 @@ pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
                     continue;
                 };
                 judge(dest_word, Op::Write);
-                let Some(dest) = resolve(dest_word) else {
+                let Some(dest) = land(dest_word) else {
                     continue;
                 };
                 for source in &sources {
@@ -416,7 +431,7 @@ pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
                 }
                 // Into a folder that holds a Grok folder: what the copy brings there.
                 let holds = |to: &Path| places.iter().any(|(p, _)| p.starts_with(to));
-                let resolve_all = |word: &str| resolve(word).into_iter().collect();
+                let resolve_all = |word: &str| land(word).into_iter().collect();
                 let copies = crate::gates::tamper::folders::copied(cmd, dots, &resolve_all, &holds);
                 let there = |file: &Path| crate::localfs::symlink_metadata(file).is_ok();
                 for copy in &copies {
@@ -518,9 +533,31 @@ fn copy_operands<'a>(
     }
 }
 
-/// The path a Bash word names, from `here`: a leading `~`, `$HOME` or `${HOME}` expanded. `None`
-/// for a word that holds another expansion, or a relative one where the folder is not known.
+/// The path a Bash word names, from `here`: a leading `~`, `$HOME` or `${HOME}` expanded, `..`
+/// folded as the shell's `cd` does. `None` for a word that holds another expansion, or a
+/// relative one where the folder is not known.
 fn resolve(word: &str, here: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    rooted(word, here, home).map(|path| lexical(&path))
+}
+
+/// [`resolve`] for a word a command hands a program: the kernel takes a `..` after a link from
+/// where the link leads ([`crate::localfs::landing`]), named as the Grok folders are
+/// ([`GrokHomes::named`]).
+fn resolve_word(
+    word: &str,
+    here: Option<&Path>,
+    home: Option<&Path>,
+    homes: &GrokHomes,
+) -> Option<PathBuf> {
+    let path = rooted(word, here, home)?;
+    match crate::localfs::landing(&path).into_moved() {
+        Some(landed) => Some(homes.named(landed)),
+        None => Some(lexical(&path)),
+    }
+}
+
+/// The word `word` joined to `here`, with a leading `~`, `$HOME` or `${HOME}` expanded.
+fn rooted(word: &str, here: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
     let word = word.trim_matches(['"', '\'']);
     let rest = ["~/", "$HOME/", "${HOME}/"]
         .iter()
@@ -534,8 +571,8 @@ fn resolve(word: &str, here: Option<&Path>, home: Option<&Path>) -> Option<PathB
         return None;
     }
     match path.is_absolute() {
-        true => Some(lexical(&path)),
-        false => Some(lexical(&here?.join(path))),
+        true => Some(path),
+        false => Some(here?.join(path)),
     }
 }
 

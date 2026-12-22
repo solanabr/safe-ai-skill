@@ -158,6 +158,8 @@ enum Kind {
     MainCheckout,
     Git,
     Keypair,
+    /// Where a `..` after a part that is not there yet leads.
+    Unplaced,
 }
 
 impl Kind {
@@ -178,6 +180,7 @@ impl Kind {
             Kind::MainCheckout => "the main checkout of this worktree's repository",
             Kind::Git => "the history of a repository with work in it",
             Kind::Keypair => "a file that holds a Solana keypair",
+            Kind::Unplaced => "a place a `..` after a name that is not there yet leads to",
         }
     }
 
@@ -199,6 +202,18 @@ struct Hit {
 }
 
 impl Hit {
+    /// A delete of `shown`, where a `..` steps back from a name that is not there yet
+    /// ([`Text::unplaced`]): a link the line makes there may lead it anywhere.
+    fn unplaced(shown: &str) -> Hit {
+        Hit {
+            shown: shown.to_string(),
+            kind: Kind::Unplaced,
+            all: false,
+            empty: None,
+            keeps_git: false,
+        }
+    }
+
     /// Whether it empties the project but for its `.git`: what is not committed is lost.
     fn is_discard(&self) -> bool {
         self.kind == Kind::Project && self.keeps_git
@@ -630,13 +645,24 @@ impl Places {
                 keeps_git: keeps_git && self.has_git(),
             })
         };
+        // Judged as the text folds and as the kernel takes a `..` after a link: the worse counts.
+        let worst = |text: &str, all: bool, keeps_git: bool| -> Option<Hit> {
+            let readings = targets::readings(text, dir);
+            let hits = readings.iter().filter_map(|path| hit(path, all, keeps_git));
+            hits.min_by_key(Hit::rank)
+        };
+        // A `..` after a part that is not there yet leads wherever a link the line makes there
+        // points: never spared as a temporary path.
+        if text.unplaced(dir).is_some() {
+            return Some(Hit::unplaced(shown));
+        }
         if !(text.pattern && targets::is_pattern(trimmed)) {
             let path = if follows && trimmed.is_empty() {
                 "/"
             } else {
                 trimmed
             };
-            return hit(&targets::absolute(path, dir)?, false, false);
+            return worst(path, false, false);
         }
         let parts: Vec<&str> = trimmed.split('/').collect();
         let first = parts.iter().position(|p| targets::is_pattern(p))?;
@@ -649,13 +675,15 @@ impl Places {
             };
             // `*` matches no dot name.
             let keeps_git = !rest.iter().any(|p| p.starts_with('.'));
-            return hit(&targets::absolute(&base, dir)?, true, keeps_git);
+            return worst(&base, true, keeps_git);
         }
         // A single final pattern removes links themselves. A slash after one, or a
         // pattern higher in the path, can take the delete outside this folder.
+        let readings = targets::readings(trimmed, dir);
         if !follows
             && rest.len() == 1
-            && targets::absolute(trimmed, dir).is_some_and(|path| self.disposable_pattern(&path))
+            && !readings.is_empty()
+            && readings.iter().all(|path| self.disposable_pattern(path))
         {
             return None;
         }
@@ -886,6 +914,12 @@ fn refusal(hit: &Hit, how: How) -> String {
              git history, so what is not committed would be lost; delete specific paths, or ask \
              the user to run it."
         ),
+        _ if hit.kind == Kind::Unplaced => format!(
+            "safe-ai-skill delete guard: this deletes `{shown}`, where a `..` steps back from a \
+             name that is not there yet: a link the line makes there could lead the delete into \
+             the home or the project, which cannot be undone; spell the path without `..`, or ask \
+             the user to run it."
+        ),
         _ if hit.kind == Kind::Keypair => format!(
             "safe-ai-skill delete guard: this deletes `{shown}`, {what}, and a deleted key cannot be \
              had again; ask the user to delete it if it should go."
@@ -1016,10 +1050,15 @@ fn keypair(args: &[Word], scope: &Scope, places: &Places, reads: &mut Reads) -> 
                 continue;
             }
             let pattern = text.pattern && targets::is_pattern(named);
+            // A `..` after a name that is not there yet may lead anywhere, to a key too.
+            if text.unplaced(dir).is_some() {
+                return Some(Hit::unplaced(&word.text));
+            }
             // What lies in a temporary folder, outside the project, the session can make again, as
-            // for a recursive delete: neither listed nor read.
+            // for a recursive delete: neither listed nor read. Both ways a `..` can be taken.
             let temp = |path: &Path| places.is_temp(path) && !places.in_project(path);
-            if targets::absolute(named, dir).is_some_and(|path| temp(&path)) {
+            let readings = targets::readings(named, dir);
+            if !readings.is_empty() && readings.iter().all(|path| temp(path)) {
                 continue;
             }
             let paths = match pattern {
@@ -1028,7 +1067,7 @@ fn keypair(args: &[Word], scope: &Scope, places: &Places, reads: &mut Reads) -> 
                     reads.unread |= !complete;
                     found
                 }
-                false => targets::absolute(named, dir).into_iter().collect(),
+                false => readings,
             };
             for path in paths {
                 if !may_hold_keypair(&path) {
@@ -2467,5 +2506,94 @@ mod tests {
         let found = main_checkout(&wt);
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(found, Some((main.clone(), main.join(".git"))));
+    }
+
+    /// A `..` after a link in a temporary folder leads where the link points: into a home or the
+    /// project, whose delete is refused as when it is spelled there. A folder, or a name that is
+    /// not there yet, keeps the spelling it had, and `cd` keeps the shell's logical directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_delete_through_a_link_and_dotdot_is_judged_where_it_lands() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-dotdot-{}-{nanos}", std::process::id()));
+        let (home, proj, temp) = (base.join("home"), base.join("work/proj"), base.join("temp"));
+        for dir in [
+            home.join("x"),
+            home.join("Documents"),
+            proj.join(".git"),
+            proj.join("src"),
+            proj.join("build"),
+            temp.join("a"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(home.join("Documents/a.txt"), "doc").unwrap();
+        std::fs::write(proj.join("src/main.rs"), "fn main() {}").unwrap();
+        for (name, to) in [
+            ("link", home.join("x")),
+            ("plink", proj.clone()),
+            ("slink", proj.join("src")),
+        ] {
+            std::os::unix::fs::symlink(to, temp.join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(temp.join("a"), home.join("tlink")).unwrap();
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        // As the hook has them: the home as given and resolved, the root resolved.
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(real(&proj)),
+            homes: vec![home.clone(), real(&home)],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let t = temp.display();
+        let refused = [
+            format!("rm -rf {t}/link/../*"),
+            format!("rm -rf {t}/link/../Documents"),
+            format!("rm -rf {t}/plink/../*"),
+            format!("rm -rf {t}/slink/../*"),
+            format!("rm -rf {t}/*/../D*"),
+            format!("cd {t} && rm -rf link/../*"),
+            format!("cd {t}/link && rm -rf ../*"),
+            // Where a `..` after a name that is not there yet leads is not known: a link the line
+            // makes there may point anywhere.
+            format!(
+                "ln -s {} {t}/new && rm -rf {t}/new/../*",
+                home.join("x").display()
+            ),
+            format!("rm -rf {t}/missing/../b"),
+            format!("mkdir {t}/made && cd {t}/made && rm -rf ../*"),
+            format!("rm {t}/missing/../id.json"),
+            format!("find {t}/missing/.. -mindepth 1 -delete"),
+            // As its text spells it, the home's entries: judged so too.
+            format!("rm -rf {}/tlink/../*", home.display()),
+        ];
+        let silent = [
+            format!("rm -rf {t}/a/../b"),
+            format!("rm -rf {t}/missing/b"),
+            format!("rm -rf {t}/link"),
+            format!("cd {t}/link/.. && rm -rf a"),
+            format!("cd {t}/a && rm -rf ../b/*"),
+            "rm -rf build/../dist".to_string(),
+            "rm -rf build/../dist/*".to_string(),
+        ];
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            for cmd in &refused {
+                let verdict = decide_in(cmd, &session, &runtime);
+                assert!(
+                    matches!(verdict, Some(Verdict::Deny(_))),
+                    "{tier:?} {cmd}: {verdict:?}"
+                );
+            }
+            for cmd in &silent {
+                assert_eq!(decide_in(cmd, &session, &runtime), None, "{tier:?} {cmd}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -872,6 +872,10 @@ pub fn separators(path: &str) -> String {
 }
 
 /// [`normalize`] without the lowercasing (for case-sensitive allow globs).
+///
+/// A `..` is folded as text: this compares spellings, of patterns and of paths that may not exist
+/// or be on another system. A caller whose path the system opens as it is also judges where a
+/// `..` after a link lands ([`crate::localfs::landing`], [`crate::gates::targets::readings`]).
 pub fn fold(path: &str, home: Option<&str>) -> String {
     // Case-insensitive filesystems fold these compatibility letters to ASCII (`.ſsh`, `.\u{212A}ey`).
     let text = separators(&crate::localfs::without_verbatim(path.trim()))

@@ -157,6 +157,189 @@ thread_local! {
     /// Directories [`read_dir`] listed on this thread: tests count a walk's work instead of
     /// timing it.
     pub static DIRS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Parts [`landing`] looked up on this thread.
+    pub static PARTS_LOOKED_UP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Most links followed to a place that is not there ([`landing`]), as the kernel's own bound on
+/// links in one lookup (`ELOOP`).
+const MAX_LINKS: usize = 32;
+
+/// What an absolute path names once each `..` in it is taken as the kernel takes it: from the folder
+/// the part before it names, so after a link from where the link leads ([`landing`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Landing {
+    /// Folding `.` and `..` as text names the place: the path has no `..`, or each `..` follows a
+    /// folder, or a part the kernel fails on (a file).
+    Plain,
+    /// A `..` follows a link: the place, resolved where a link moved it, with the rest as spelled
+    /// (a glob in it kept), so a check of the rest sees the folder the path is really in.
+    Moved(PathBuf),
+    /// A `..` follows a part that is not there or cannot be looked up: a name the line makes first
+    /// (a link among them), a glob or an expansion left in the text, a share that is not looked
+    /// up. Where the path lands is not known. `tail` is what follows that `..`, folded as text.
+    Unknown { tail: PathBuf },
+}
+
+impl Landing {
+    /// The place a [`Landing::Moved`] path is in; `None` for the others.
+    pub fn moved(&self) -> Option<&Path> {
+        match self {
+            Landing::Moved(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// [`Landing::moved`], owned.
+    pub fn into_moved(self) -> Option<PathBuf> {
+        match self {
+            Landing::Moved(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Whether where the path lands is not known ([`Landing::Unknown`]).
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Landing::Unknown { .. })
+    }
+}
+
+/// Where the absolute `path` lands when each `..` in it is taken as the kernel takes it
+/// ([`Landing`]). A link before a `..` is resolved (a link to a place that is not there yet, from
+/// where it points); a folder before it gives way to `..` as text. A path with no `..`, a relative
+/// one, and any on Windows, whose own `..` is text, are [`Landing::Plain`] with no lookup.
+pub fn landing(path: &Path) -> Landing {
+    use std::path::Component;
+    if cfg!(windows)
+        || !path.has_root()
+        || !path.components().any(|part| part == Component::ParentDir)
+    {
+        return Landing::Plain;
+    }
+    walk(path, MAX_LINKS)
+}
+
+/// [`landing`] of `path`, following at most `links` links to places that are not there.
+fn walk(path: &Path, links: usize) -> Landing {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let mut moved = false;
+    let mut parts = path.components();
+    while let Some(part) = parts.next() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                match step(&out, links) {
+                    Step::Back => {}
+                    Step::Link(end) => {
+                        out = end;
+                        moved = true;
+                    }
+                    Step::Unknown => {
+                        return Landing::Unknown {
+                            tail: folded(parts),
+                        }
+                    }
+                }
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    match moved {
+        true => Landing::Moved(out),
+        false => Landing::Plain,
+    }
+}
+
+/// How a `..` after `path` steps back.
+enum Step {
+    /// From `path` itself: a folder, or a part the kernel fails on.
+    Back,
+    /// From where the link `path` leads.
+    Link(PathBuf),
+    /// From a place that is not known.
+    Unknown,
+}
+
+/// How a `..` steps back from `path`, the part before it ([`Step`]).
+fn step(path: &Path, links: usize) -> Step {
+    #[cfg(test)]
+    PARTS_LOOKED_UP.with(|n| n.set(n.get() + 1));
+    let meta = match symlink_metadata(path) {
+        Ok(meta) => meta,
+        // A file before it: the kernel fails, and the text is judged as before.
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Step::Back,
+        Err(_) => return Step::Unknown,
+    };
+    if !meta.file_type().is_symlink() {
+        return Step::Back;
+    }
+    match canonicalize(path) {
+        Ok(real) if is_dir(&real) => Step::Link(real),
+        // A link to a file: no `..` follows it.
+        Ok(_) => Step::Back,
+        // A link to what is not there yet: from where it points, if the line makes it first.
+        Err(_) => match pointed(path, links) {
+            Some(end) => Step::Link(end),
+            None => Step::Unknown,
+        },
+    }
+}
+
+/// Where the link `path`, whose end is not there, points: resolved from its deepest part that is.
+fn pointed(path: &Path, links: usize) -> Option<PathBuf> {
+    let links = links.checked_sub(1)?;
+    let to = std::fs::read_link(path).ok()?;
+    let to = match to.has_root() {
+        true => to,
+        false => path.parent()?.join(to),
+    };
+    let to = match walk(&to, links) {
+        Landing::Plain => folded(to.components()),
+        Landing::Moved(end) => end,
+        Landing::Unknown { .. } => return None,
+    };
+    Some(deepest_real(&to))
+}
+
+/// `parts` with `.` dropped and `..` folded as text; a `..` that would climb above the first part
+/// (or the root) is dropped.
+fn folded(parts: std::path::Components<'_>) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in parts {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if out.parent().is_some() {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// `path` resolved from its deepest part that is there, the rest joined as given.
+fn deepest_real(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(real) = canonicalize(at) {
+            return rest.iter().rev().fold(real, |real, part| real.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                at = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 /// [`std::fs::read_dir`], refusing a foreign share.
@@ -989,6 +1172,60 @@ mod tests {
         assert!(is_dir(&here));
         assert!(canonicalize(&here).is_ok());
         assert!(!is_foreign(Path::new("relative/x")));
+    }
+
+    /// A `..` after a link starts from where the link leads, a dangling one included, with the
+    /// rest as spelled; after a folder or a file it is text. After a part that is not there, a
+    /// glob or an expansion, where it lands is not known. A path with no `..` is not looked up.
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_step_is_taken_from_where_a_link_leads() {
+        let dir = folder("landing");
+        let (home, temp) = (dir.join("home"), dir.join("temp"));
+        for sub in [home.join("x"), temp.join("real")] {
+            std::fs::create_dir_all(sub).unwrap();
+        }
+        let real_home = std::fs::canonicalize(&home).unwrap();
+        std::os::unix::fs::symlink(home.join("x"), temp.join("link")).unwrap();
+        std::os::unix::fs::symlink(temp.join("link"), temp.join("link2")).unwrap();
+        std::os::unix::fs::symlink("../home/x", temp.join("relative")).unwrap();
+        std::os::unix::fs::symlink(home.join("new/deeper"), temp.join("dangling")).unwrap();
+        std::fs::write(home.join("f.txt"), "f").unwrap();
+        std::os::unix::fs::symlink(home.join("f.txt"), temp.join("file")).unwrap();
+        let at = |rel: &str| landing(&temp.join(rel));
+        let moved = |path: PathBuf| Landing::Moved(path);
+        assert_eq!(at("link/../Documents"), moved(real_home.join("Documents")));
+        assert_eq!(at("./link/./.."), moved(real_home.clone()));
+        assert_eq!(at("link//../x"), moved(real_home.join("x")));
+        assert_eq!(at("link2/../x"), moved(real_home.join("x")));
+        assert_eq!(at("relative/../x"), moved(real_home.join("x")));
+        assert_eq!(
+            at("link/../x/../.zsh_history"),
+            moved(real_home.join(".zsh_history"))
+        );
+        assert_eq!(at("dangling/../file"), moved(real_home.join("new/file")));
+        // The rest after the step stays as spelled, a glob in it too.
+        assert_eq!(at("link/../s*/key"), moved(real_home.join("s*/key")));
+        for plain in ["real/../b", "file/../b", "real/../real/../c"] {
+            assert_eq!(at(plain), Landing::Plain, "{plain}");
+        }
+        let unknown = |tail: &str| Landing::Unknown {
+            tail: PathBuf::from(tail),
+        };
+        assert_eq!(at("missing/../b"), unknown("b"));
+        assert_eq!(at("link/sub/../b"), unknown("b"));
+        assert_eq!(at("*/../.zsh_history"), unknown(".zsh_history"));
+        assert_eq!(at("$X/../s*/key"), unknown("s*/key"));
+        assert_eq!(at("missing/../a/../../c/./d"), unknown("c/d"));
+        assert_eq!(at("missing/.."), unknown(""));
+        assert_eq!(landing(Path::new("link/../x")), Landing::Plain);
+        let looked = || PARTS_LOOKED_UP.with(std::cell::Cell::get);
+        let before = looked();
+        for plain in ["link/b", "./link/./b", "missing/b", "link//b"] {
+            assert_eq!(at(plain), Landing::Plain, "{plain}");
+        }
+        assert_eq!(looked(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A shell glob can spell a linked cwd while the Git walk resolves its root.

@@ -139,7 +139,9 @@ use crate::firewall::guard::{self, Managed, Session};
 use crate::gate::Verdict;
 use crate::gates::keyfiles::discard::{self, Along, RestoreFrom, Restored, Stashed};
 use crate::gates::sshdir;
+use crate::gates::targets;
 use crate::io::Decision;
+use crate::localfs::Landing;
 use crate::policy::tier::{is_worktree_of, project_root, session_dir_in, Tier};
 use crate::policy::Policy;
 use crate::verify::rules::deps::{source_redirects, Redirect};
@@ -582,7 +584,8 @@ fn push_new(list: &mut Vec<String>, item: String) {
 /// Decide a Bash command: deny a mutating `safe-ai-skill` invocation, a hook subcommand that shows
 /// or takes a confirmation code named anywhere on a line that runs it ([`codes`]), or any
 /// reference to protected state; ask when it is too complex to inspect, otherwise no opinion.
-/// Pure string work, no I/O.
+/// String work, with no I/O but the folders of a word whose `..` may follow a link
+/// ([`reached_through_links`]).
 pub fn decide_bash(command: &str, protected: &Protected) -> Decision {
     decide_bash_within(command, protected, &mut Budget::default())
 }
@@ -643,6 +646,9 @@ fn scan_bash(
             return Ok(Some(reason));
         }
     }
+    if let Some(reason) = reached_through_links(command, protected) {
+        return Ok(Some(reason));
+    }
     // A run whose arguments the text does not show after the binary, which the parser reads:
     // `echo confirm 1 | xargs safe-ai-skill`.
     if posix.contains(BINARY) {
@@ -651,6 +657,83 @@ fn scan_bash(
         }
     }
     Ok(None)
+}
+
+/// The reason for a word of `command` whose `..` follows a link into protected state: in
+/// `$TMPDIR/l/../grants.json` with `l` a link into the data dir the text spells another place, so
+/// only a lookup of the folders tells ([`targets::Scope::landings`]). A `..` after a part that is
+/// not there may lead wherever a link the line makes there points: the rest after it counts in
+/// each protected place and the folder that holds it (`o/../s*/key` beside the data dir). A
+/// line with no `..` is not looked up.
+fn reached_through_links(command: &str, protected: &Protected) -> Option<String> {
+    if !command.contains("..") {
+        return None;
+    }
+    let cwd = protected.session_cwd.as_deref()?;
+    let env = |name: &str| std::env::var(name).ok();
+    let start = targets::Scope::new(&env, protected.home.as_deref(), None, cwd, false);
+    // The locations with their resolved spellings: a landing is resolved.
+    let resolved = OnceCell::new();
+    let mut found = None;
+    targets::walk(&shell::parse(command), start, &mut |cmd, streams, scope| {
+        if found.is_some() {
+            return;
+        }
+        let redirected = streams.into_iter().flat_map(|s| &s.redirections);
+        let written = redirected.filter_map(|r| r.target.as_ref());
+        for word in cmd.words.iter().chain(written) {
+            for landing in scope.landings(word) {
+                let resolved = resolved.get_or_init(|| protected.resolved());
+                let places = match landing {
+                    Landing::Moved(path) => vec![normalize_path(&path.to_string_lossy())],
+                    Landing::Unknown { tail } => unplaced(&tail, resolved),
+                    Landing::Plain => Vec::new(),
+                };
+                let kind = places
+                    .iter()
+                    .find_map(|place| protected_kind(place, resolved, Names::Live));
+                if let Some(kind) = kind {
+                    found = Some(path_reason(&word.text, kind));
+                    return;
+                }
+            }
+        }
+    });
+    found
+}
+
+/// The places the path rest `tail` may be in when where it starts is not known, as
+/// [`normalize_path`] spells them: the folder that holds each data dir (`s*/key` there is its
+/// key), each plugin root (`hooks/hooks.json`), the config dirs and the homes; and for a rest
+/// that starts with a state name (`key`), each data dir and `.safe-ai-skill` folder itself.
+fn unplaced(tail: &Path, protected: &Protected) -> Vec<String> {
+    let tail = normalize_path(&tail.to_string_lossy());
+    let state = tail.split('/').next().is_some_and(is_state_component);
+    let mut roots: Vec<String> = Vec::new();
+    for dir in &protected.data_dirs {
+        roots.extend(dir.rsplit_once('/').map(|(parent, _)| parent.to_string()));
+        if state {
+            roots.push(dir.clone());
+        }
+    }
+    if state {
+        let homes = protected.home_prefixes.iter();
+        roots.extend(homes.map(|prefix| format!("{prefix}.safe-ai-skill")));
+        let projects = protected.project_roots.iter();
+        roots.extend(projects.map(|project| format!("{project}/.safe-ai-skill")));
+    }
+    let plugin_roots = protected
+        .hooks_files
+        .iter()
+        .filter_map(|file| file.strip_suffix("/hooks/hooks.json"));
+    roots.extend(plugin_roots.map(String::from));
+    roots.extend(protected.config_roots.iter().cloned());
+    roots.extend(protected.homes.iter().cloned());
+    roots
+        .into_iter()
+        .filter(|root| !root.is_empty())
+        .map(|root| format!("{}/{tail}", root.trim_end_matches('/')))
+        .collect()
 }
 
 /// What [`shell::parse`] shows a command running, as the tripwire needs it.
@@ -1587,8 +1670,12 @@ pub fn own_files_write(targets: &[&str], cwd: &Path) -> Decision {
     }
     let homes = ConfigHomes::from_env();
     for raw in targets {
-        let path = literal_in(raw, cwd, &homes);
-        let own = path.and_then(|p| surface_of(&p, cwd, &homes).filter(|s| s.is_own()));
+        let paths = [
+            literal_in(raw, cwd, &homes),
+            literal_landing(raw, cwd, &homes),
+        ];
+        let mut own = paths.into_iter().flatten();
+        let own = own.find_map(|p| surface_of(&p, cwd, &homes).filter(|s| s.is_own()));
         if let Some(s) = own {
             let shown: String = raw.chars().take(160).collect();
             return Decision::Deny {
@@ -1619,15 +1706,18 @@ pub fn content_guarded(raw: &str, cwd: &Path) -> bool {
     let Some(path) = literal_in(raw, cwd, &homes) else {
         return true;
     };
-    let rel = homes
-        .home
-        .as_deref()
-        .and_then(|h| path.strip_prefix(h).ok());
-    let rc = rel.is_some_and(|r| {
-        let r = normalize_path(&r.to_string_lossy());
-        RC_ADDITIONS.contains(&r.as_str()) || r.starts_with(&format!("{RC_ADDITIONS_DIR}/"))
-    });
-    rc || classify_path(&path, &homes).is_some()
+    let guarded = |path: &Path| {
+        let rel = homes
+            .home
+            .as_deref()
+            .and_then(|h| path.strip_prefix(h).ok());
+        let rc = rel.is_some_and(|r| {
+            let r = normalize_path(&r.to_string_lossy());
+            RC_ADDITIONS.contains(&r.as_str()) || r.starts_with(&format!("{RC_ADDITIONS_DIR}/"))
+        });
+        rc || classify_path(path, &homes).is_some()
+    };
+    guarded(&path) || literal_landing(raw, cwd, &homes).is_some_and(|real| guarded(&real))
 }
 
 /// [`decide_file`] over several targets (an `apply_patch` patch's files), resolving the
@@ -2802,17 +2892,24 @@ fn resolve_components(path: &str) -> String {
     }
 }
 
-/// The target as given, made absolute against `cwd`, and with symlinks resolved.
+/// The target as given, made absolute against `cwd`, and with symlinks resolved. Claude Code's
+/// file tools fold `..` as text before they open a path (Node's `path.resolve`), so a `..` after
+/// a link stays where its text is; another client (Codex's `apply_patch`) may hand the path to the
+/// system as it is, which takes such a `..` from where the link leads: both count.
 fn path_candidates(target: &str, cwd: &Path, protected: &Protected) -> Vec<String> {
     let mut candidates = vec![target.to_string()];
     let expanded = match (target.strip_prefix("~/"), &protected.home) {
         (Some(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(target),
     };
-    let absolute = lexical_path(&cwd.join(expanded));
+    let rooted = cwd.join(expanded);
+    let absolute = lexical_path(&rooted);
     candidates.push(absolute.to_string_lossy().into_owned());
     if let Some(real) = resolve_existing(&absolute) {
         candidates.push(real.to_string_lossy().into_owned());
+    }
+    if let Some(landed) = crate::localfs::landing(&rooted).into_moved() {
+        candidates.push(landed.to_string_lossy().into_owned());
     }
     candidates
 }
@@ -3167,9 +3264,9 @@ fn classify(norm: &str, homes: &ConfigHomes) -> Option<Guarded> {
     None
 }
 
-/// `raw` with a leading `~`, `$HOME` or `${HOME}` expanded, made absolute against `dir` and
-/// lexically normalised. `None` when it still holds an expansion.
-fn absolute_in(raw: &str, dir: &Path, homes: &ConfigHomes) -> Option<PathBuf> {
+/// `raw` with a leading `~`, `$HOME` or `${HOME}` expanded and made absolute against `dir`, its `.`
+/// and `..` not yet resolved. `None` when it still holds an expansion.
+fn rooted_in(raw: &str, dir: &Path, homes: &ConfigHomes) -> Option<PathBuf> {
     let home = homes.home.as_deref();
     let expanded = if raw == "~" || raw == "$HOME" || raw == "${HOME}" {
         home?.to_path_buf()
@@ -3184,18 +3281,53 @@ fn absolute_in(raw: &str, dir: &Path, homes: &ConfigHomes) -> Option<PathBuf> {
     if expanded.to_string_lossy().contains('$') {
         return None;
     }
-    Some(lexical_path(&dir.join(expanded)))
+    Some(dir.join(expanded))
 }
 
 /// The path a file tool is given, made absolute against `dir` and lexically normalised. Claude Code
-/// expands a leading `~` in it and nothing else: a `$` is a letter.
+/// expands a leading `~` in it and nothing else: a `$` is a letter. It folds `..` as text too
+/// (Node's `path.resolve`), even after a link.
 fn literal_in(raw: &str, dir: &Path, homes: &ConfigHomes) -> Option<PathBuf> {
+    literal_rooted(raw, dir, homes).map(|path| lexical_path(&path))
+}
+
+/// [`literal_in`] before `.` and `..` are folded.
+fn literal_rooted(raw: &str, dir: &Path, homes: &ConfigHomes) -> Option<PathBuf> {
     let expanded = match raw.strip_prefix('~') {
         Some("") => homes.home.clone()?,
         Some(rest) if rest.starts_with('/') => homes.home.as_ref()?.join(&rest[1..]),
         _ => PathBuf::from(raw),
     };
-    Some(lexical_path(&dir.join(expanded)))
+    Some(dir.join(expanded))
+}
+
+/// Where the system takes the file tool path `raw`, in `dir`, when a `..` in it follows a link
+/// ([`crate::localfs::landing`]): a client that hands the path on as it is (Codex's `apply_patch`)
+/// writes there, not where [`literal_in`] folds it.
+fn literal_landing(raw: &str, dir: &Path, homes: &ConfigHomes) -> Option<PathBuf> {
+    crate::localfs::landing(&literal_rooted(raw, dir, homes)?).into_moved()
+}
+
+/// `input` with each path of a file tool where the system takes it ([`literal_landing`]), when a
+/// `..` after a link moves one.
+fn landed_input(input: &Value, cwd: &Path, homes: &ConfigHomes) -> Option<Value> {
+    let mut landed = input.clone();
+    let mut moved = false;
+    for key in ["file_path", "notebook_path"] {
+        let Some(raw) = input.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        let (Some(real), Some(fields)) = (literal_landing(raw, cwd, homes), landed.as_object_mut())
+        else {
+            continue;
+        };
+        fields.insert(
+            key.to_string(),
+            Value::String(real.to_string_lossy().into_owned()),
+        );
+        moved = true;
+    }
+    moved.then_some(landed)
 }
 
 /// The guarded kind of `path`, as given or with symlinks resolved.
@@ -3873,6 +4005,23 @@ pub fn decide_file_content(
 /// [`decide_file_content_at`], and with the Solana switch off (`solana` false) from Medium up an
 /// ask when the write turns it on ([`switch_on_by_file`]).
 pub fn decide_file_content_with(
+    tool_input: Option<&Value>,
+    cwd: &Path,
+    homes: &ConfigHomes,
+    tier: Tier,
+    solana: bool,
+) -> Option<Verdict> {
+    let verdict = content_with(tool_input, cwd, homes, tier, solana);
+    // As the system takes a `..` after a link too ([`literal_landing`]): the stricter counts.
+    let landed = tool_input.and_then(|input| landed_input(input, cwd, homes));
+    match landed.and_then(|input| content_with(Some(&input), cwd, homes, tier, solana)) {
+        Some(physical) => stricter(verdict, physical),
+        None => verdict,
+    }
+}
+
+/// [`decide_file_content_with`] for the paths as the file tool folds them.
+fn content_with(
     tool_input: Option<&Value>,
     cwd: &Path,
     homes: &ConfigHomes,
@@ -5237,8 +5386,27 @@ impl Places {
     fn resolve(&self, raw: &str, homes: &ConfigHomes) -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = Vec::new();
         for raw in &self.spellings(raw) {
-            let placed = self.known.iter().filter_map(|d| absolute_in(raw, d, homes));
-            out.extend(placed);
+            for dir in &self.known {
+                let Some(rooted) = rooted_in(raw, dir, homes) else {
+                    continue;
+                };
+                // As the kernel takes a `..` after a link, and as the text folds: both count.
+                match crate::localfs::landing(&rooted) {
+                    Landing::Moved(real) => out.push(real),
+                    // A `..` after a part that is not there yet leads wherever a link the line
+                    // makes there points: the rest counts in a folder that cannot be placed (`/?`,
+                    // as below), in a `.claude` folder, and in the home and the config dir.
+                    Landing::Unknown { tail } => {
+                        let unplaced = Path::new("/?");
+                        out.push(unplaced.join(&tail));
+                        out.push(unplaced.join(".claude").join(&tail));
+                        let places = [&homes.home, &homes.config_dir].into_iter().flatten();
+                        out.extend(places.map(|place| place.join(&tail)));
+                    }
+                    Landing::Plain => {}
+                }
+                out.push(lexical_path(&rooted));
+            }
             if self.unknown && !raw.starts_with(['/', '~', '$']) {
                 out.push(PathBuf::from("/?").join(raw));
             }
@@ -5259,16 +5427,29 @@ impl Places {
     /// What `raw` says once the line's variables are filled in; nothing when it holds an expansion
     /// the line does not spell out.
     fn spellings(&self, raw: &str) -> Vec<String> {
-        match expand_vars(&shell::with_temp_paths(raw), &self.vars) {
+        let mut out = match expand_vars(&shell::with_temp_paths(raw), &self.vars) {
             Some(text) if !self.is_listed(raw) => vec![text],
             _ => computed::listed_paths(raw, self),
+        };
+        if let Some(text) = through_temp_link(raw, &self.vars) {
+            push_new(&mut out, text);
         }
+        out
     }
 
-    /// `raw` from where the line is by now; `None` when that is not known, or is several paths.
+    /// The file `raw` names from where the line is by now, where the system opens it: a `..` after
+    /// a link from where the link leads ([`crate::localfs::landing`]). `None` when that is not
+    /// known, or is several paths.
     fn where_now(&self, raw: &str, homes: &ConfigHomes) -> Option<PathBuf> {
+        let rooted = self.rooted_now(raw, homes)?;
+        let physical = crate::localfs::landing(&rooted).into_moved();
+        Some(physical.unwrap_or_else(|| lexical_path(&rooted)))
+    }
+
+    /// `raw` from where the line is by now, before `.` and `..` are resolved.
+    fn rooted_now(&self, raw: &str, homes: &ConfigHomes) -> Option<PathBuf> {
         match self.spellings(raw).as_slice() {
-            [only] => absolute_in(only, self.here.as_ref()?, homes),
+            [only] => rooted_in(only, self.here.as_ref()?, homes),
             _ => None,
         }
     }
@@ -5283,7 +5464,11 @@ impl Places {
             Some(w) => {
                 let texts = self.spellings(&w.text);
                 let one = texts.iter().all(|text| one_word(w, text));
-                self.where_now(&w.text, homes).filter(|_| one)
+                // As the shell's own `cd` takes it: `..` over the directory as spelled.
+                let dir = self
+                    .rooted_now(&w.text, homes)
+                    .map(|path| lexical_path(&path));
+                dir.filter(|_| one)
             }
             None if cmd.program() == "cd" && cmd.words.len() == 1 => homes.home.clone(),
             None => None,
@@ -5297,11 +5482,17 @@ impl Places {
         match target {
             Some(w) => {
                 let text = expand_vars(&w.text, &self.vars).filter(|text| one_word(w, text));
+                // As the shell's own `cd` takes it, and as `cd -P` does.
                 let mut next: Vec<PathBuf> = match text {
                     Some(text) => self
                         .known
                         .iter()
-                        .filter_map(|d| absolute_in(&text, d, homes))
+                        .filter_map(|d| rooted_in(&text, d, homes))
+                        .flat_map(|path| {
+                            let physical = crate::localfs::landing(&path).into_moved();
+                            [Some(lexical_path(&path)), physical]
+                        })
+                        .flatten()
                         .collect(),
                     None => Vec::new(),
                 };
@@ -5400,6 +5591,24 @@ fn expand_vars(raw: &str, vars: &[(String, String)]) -> Option<String> {
     }
     out.push_str(rest);
     (!out.contains('`')).then_some(out)
+}
+
+/// `raw` with the temporary folder's variables as the hook's environment names them, where a `..`
+/// in it then follows a link ([`crate::localfs::landing`]). Elsewhere [`target_vars`] has
+/// them stand for `/tmp`, which holds nothing the line did not make; a link in the folder the
+/// environment names may lead into a guarded one.
+fn through_temp_link(raw: &str, vars: &[(String, String)]) -> Option<String> {
+    if !raw.contains("..") || !shell::TEMP_VARS.iter().any(|name| raw.contains(name)) {
+        return None;
+    }
+    let given = shell::TEMP_VARS.iter().filter_map(|name| {
+        let value = std::env::var(name).ok().filter(|v| !v.is_empty())?;
+        Some((name.to_string(), value))
+    });
+    let vars: Vec<(String, String)> = vars.iter().cloned().chain(given).collect();
+    let text = expand_vars(raw, &vars)?;
+    crate::localfs::landing(Path::new(&text)).into_moved()?;
+    Some(text)
 }
 
 /// The variables a Bash target may name, for [`expand_vars`].
@@ -9776,7 +9985,10 @@ mod tests {
 
     #[test]
     fn a_writes_text_is_read_next_to_other_commands() {
-        let cwd = Path::new("/work/proj");
+        // The `sub` a line goes to is there: a `..` after a name that is not is not placed.
+        let world = std::env::temp_dir().join(format!("tw_unit_text_{}", std::process::id()));
+        std::fs::create_dir_all(world.join("proj/sub")).unwrap();
+        let cwd = &world.join("proj");
         let homes = ConfigHomes {
             home: Some(PathBuf::from("/homes/u")),
             ..ConfigHomes::default()
@@ -9889,6 +10101,7 @@ mod tests {
             assert!(judge_high_policy(lower, tier, &homes), "{tier:?}: {lower}");
         }
         std::fs::remove_file(stale).unwrap();
+        std::fs::remove_dir_all(world).unwrap();
     }
 
     #[test]

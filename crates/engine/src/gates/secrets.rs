@@ -1902,14 +1902,23 @@ fn decide_redirects(tokens: &[String], policy: &Policy, cwd: Option<&Path>) -> O
     held
 }
 
-/// The verdict for `program` reading `arg`, when `arg` names a secret.
+/// The verdict for `program` reading `arg`, when `arg` names a secret: by its text, or by the
+/// file a link and `..` in it lead to ([`crate::gates::targets::landed`]).
 fn secret_arg_decision(
     arg: &str,
     program: &str,
     policy: &Policy,
     cwd: Option<&Path>,
 ) -> Option<Decision> {
-    let Some(class) = classify_arg(arg, policy) else {
+    let landed = || landed_class(arg, policy, cwd);
+    let class = match classify_arg(arg, policy) {
+        secret @ Some(ArgClass::Secret(_)) => secret,
+        class => match landed() {
+            secret @ Some(ArgClass::Secret(_)) => secret,
+            other => class.or(other),
+        },
+    };
+    let Some(class) = class else {
         // A copy is a local step: what it leaves unread is not asked about.
         let what = match matches!(program, "cp" | "mv") {
             true => {
@@ -1960,6 +1969,26 @@ fn keypair_by_content(arg: &str) -> Option<&'static str> {
 
 /// What a deny of a file that holds a Solana keypair by its content says it is.
 const CONTENT_KEYPAIR: &str = "Solana keypair, by its content";
+
+/// The class of the file `arg` reaches where a `..` in it follows a link or a part that is not
+/// there ([`crate::gates::targets::landed`]). Where it lands is not known, the rest after that
+/// `..` counts wherever a link may lead: in a home, where a credential store keeps it, or by its
+/// own name.
+fn landed_class(arg: &str, policy: &Policy, cwd: Option<&Path>) -> Option<ArgClass> {
+    use crate::localfs::Landing;
+    match crate::gates::targets::landed(&normalize_path(arg), cwd)? {
+        Landing::Moved(path) => classify_arg(&path.to_string_lossy(), policy),
+        Landing::Unknown { tail } => {
+            let homes = crate::gates::targets::session_homes();
+            let places = homes.iter().map(|home| home.join(&tail));
+            let mut classes = places
+                .chain([tail.clone()])
+                .filter_map(|path| classify_arg(&path.to_string_lossy(), policy));
+            classes.find(|class| matches!(class, ArgClass::Secret(_)))
+        }
+        Landing::Plain => None,
+    }
+}
 
 /// A Bash argument naming a secret.
 enum ArgClass {

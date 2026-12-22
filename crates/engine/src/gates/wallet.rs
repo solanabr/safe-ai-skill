@@ -584,11 +584,13 @@ impl Dirs {
         texts
             .iter()
             .flat_map(|raw| match is_absolute_word(raw) {
-                true => resolve(raw, Path::new("/"), homes).into_iter().collect(),
+                true => resolve_word(raw, Path::new("/"), homes)
+                    .into_iter()
+                    .collect(),
                 false => self
                     .known
                     .iter()
-                    .filter_map(|base| resolve(raw, base, homes))
+                    .filter_map(|base| resolve_word(raw, base, homes))
                     .collect::<Vec<PathBuf>>(),
             })
             .collect()
@@ -892,6 +894,23 @@ fn config_keypair_path(home: &Path) -> Option<String> {
 /// Resolve a path word: `~`, `$HOME`, `${HOME}` expanded, relative to `cwd`, lexically
 /// normalised. `None` when it holds any other expansion.
 fn resolve(raw: &str, cwd: &Path, homes: &Homes) -> Option<PathBuf> {
+    rooted(raw, cwd, homes).map(|path| normalise(&path))
+}
+
+/// [`resolve`] for a word a Bash command hands a program: the kernel takes a `..` after a link
+/// from where the link leads ([`crate::localfs::landing`]).
+fn resolve_word(raw: &str, cwd: &Path, homes: &Homes) -> Option<PathBuf> {
+    let path = rooted(raw, cwd, homes)?;
+    Some(
+        crate::localfs::landing(&path)
+            .into_moved()
+            .unwrap_or_else(|| normalise(&path)),
+    )
+}
+
+/// `raw` with `~`, `$HOME` and `${HOME}` expanded, joined to `cwd`; `None` when it holds any
+/// other expansion.
+fn rooted(raw: &str, cwd: &Path, homes: &Homes) -> Option<PathBuf> {
     let raw = raw.trim();
     let home_rel = ["~/", "$HOME/", "${HOME}/"]
         .iter()
@@ -910,7 +929,7 @@ fn resolve(raw: &str, cwd: &Path, homes: &Homes) -> Option<PathBuf> {
     } else {
         cwd.join(raw)
     };
-    Some(normalise(&joined))
+    Some(joined)
 }
 
 /// Remove `.` and fold `..` without touching the file system.

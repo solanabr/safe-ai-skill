@@ -502,9 +502,11 @@ impl Judge<'_> {
     /// patterns to the ordinary matcher, including aliases normalized by secretpath.
     fn spares_temp_pattern(&self, text: &Text, scope: &Scope) -> bool {
         let raw = Path::new(&text.text);
+        // A `..` may step back from a link out of the temporary folder: judged where it lands.
         if raw
             .parent()
             .is_some_and(|dir| targets::is_pattern(&dir.to_string_lossy()))
+            || text.text.split('/').any(|part| part == "..")
         {
             return false;
         }
@@ -584,6 +586,11 @@ impl Judge<'_> {
 
     fn is_history(&self, text: &Text, scope: &Scope) -> bool {
         let dir = scope.dir.as_deref();
+        if let Some(tail) = text.unplaced(dir) {
+            if self.may_be_history(&tail, text.pattern) {
+                return true;
+            }
+        }
         // A name alone is a file only where there is one.
         let named = text.pattern || text.text.contains('/');
         let mut paths = text.paths(dir);
@@ -595,6 +602,30 @@ impl Judge<'_> {
             let full = secretpath::normalize(&path.to_string_lossy(), home);
             is_history_at(&full, path, &self.names) && (named || crate::localfs::exists(path))
         })
+    }
+
+    /// Whether `tail`, the rest of a path after a `..` that steps back from a name that is not
+    /// there yet ([`Text::unplaced`]), may be a history file: a link the line makes there may lead
+    /// into a home, so it counts in each home, and by the name of the hook's `HISTFILE`. A
+    /// `pattern` is matched in the homes.
+    fn may_be_history(&self, tail: &Path, pattern: bool) -> bool {
+        let home = self.names.first().map(String::as_str);
+        let named = histfile_name().is_some_and(|name| {
+            let last = tail.file_name().map(|n| n.to_string_lossy().to_lowercase());
+            last.as_deref() == Some(name.as_str())
+        });
+        let places = self.homes.iter().map(|h| h.join(tail));
+        let places: Vec<PathBuf> = match pattern {
+            true => places
+                .flat_map(|p| targets::matches(&p.to_string_lossy(), None))
+                .collect(),
+            false => places.collect(),
+        };
+        named
+            || places.iter().any(|path| {
+                let full = secretpath::normalize(&path.to_string_lossy(), home);
+                is_history_at(&full, path, &self.names)
+            })
     }
 
     /// The string in interpreter code `code` that names a history file, or a command line that does,
@@ -1255,5 +1286,68 @@ mod tests {
             let full = secretpath::normalize(entry, Some("/home/u"));
             assert!(is_history(&full, &homes()), "{entry}");
         }
+    }
+
+    /// A `..` after a link leads where the link points: a history file in the home it reaches is
+    /// one, as when the home is spelled. Behind a folder `..` stays where it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_history_file_reached_through_a_link_and_dotdot_is_one() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("history-dotdot-{}-{stamp}", std::process::id()));
+        let (home, temp) = (base.join("home"), base.join("temp"));
+        for dir in [home.join("x"), temp.join("real")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(home.join(".zsh_history"), ": 1:0;ls\n").unwrap();
+        std::os::unix::fs::symlink(home.join("x"), temp.join("link")).unwrap();
+        // As the hook has them: the home as given and resolved.
+        let homes = vec![home.clone(), std::fs::canonicalize(&home).unwrap()];
+        let judge = Judge {
+            cwd: &temp,
+            names: homes
+                .iter()
+                .map(|h| h.to_string_lossy().into_owned())
+                .collect(),
+            homes,
+            places: std::cell::OnceCell::new(),
+        };
+        let env = |_: &str| None;
+        let found = |line: &str| {
+            let start = Scope::new(&env, Some(&home), None, &temp, false);
+            judge.line(&shell::parse(line), start)
+        };
+        let t = temp.display();
+        for line in [
+            format!("cat {t}/link/../.zsh_history"),
+            "cat link/../.zsh_history".to_string(),
+            "cat link/../x/../.zsh_history".to_string(),
+            format!("tail -n 50 < {t}/link/../.zsh_history"),
+            format!("cp {t}/link/../.zsh*y /dev/null"),
+            // Where a `..` after a name that is not there yet leads is not known: a link the line
+            // makes there may point into the home.
+            format!(
+                "ln -s {} {t}/new && cat {t}/new/../.zsh_history",
+                home.join("x").display()
+            ),
+            format!("cat {t}/missing/../.zsh_history"),
+            format!("cat {t}/missing/../.zsh*y"),
+            "cd made && cat ../.zsh_history".to_string(),
+        ] {
+            assert!(found(&line).is_some(), "{line}");
+        }
+        for line in [
+            format!("cat {t}/real/../.zsh_history"),
+            format!("cd {t}/link/.. && cat .zsh_history"),
+            format!("cat {t}/missing/../notes.txt"),
+            format!("cat {t}/missing/../*.txt"),
+        ] {
+            assert_eq!(found(&line), None, "{line}");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
