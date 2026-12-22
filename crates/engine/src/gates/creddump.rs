@@ -6449,13 +6449,21 @@ fn track_cd(cmd: &SimpleCommand, cwds: &mut Vec<PathBuf>, sure: &[String]) {
     if target == "-" {
         return;
     }
+    let physical = cd_physical(cmd);
     let mut found = Vec::new();
+    // A `cd` the system cannot open (`cd missing/..` in bash) leaves the shell where it was.
+    let mut opens = true;
     for variant in expand_vars(target) {
         for dir in resolve_all(&variant, cwds) {
-            found.push(fold_lexical(&dir));
+            opens &= crate::localfs::is_dir(&dir);
+            for place in cd_places(&dir, physical) {
+                if !found.contains(&place) {
+                    found.push(place);
+                }
+            }
         }
     }
-    let there = !found.is_empty() && found.iter().all(crate::localfs::is_dir);
+    let there = opens && !found.is_empty() && found.iter().all(crate::localfs::is_dir);
     if there && sure.iter().any(|s| s == target) {
         cwds.clear();
     }
@@ -6516,11 +6524,37 @@ fn resolve_all(word: &str, cwds: &[PathBuf]) -> Vec<PathBuf> {
     cwds.iter().map(|c| c.join(&word)).collect()
 }
 
-/// Fold `.` and `..` lexically (then canonicalise when the path exists).
-fn fold_lexical(path: &Path) -> PathBuf {
-    if let Ok(real) = crate::localfs::canonicalize(path) {
-        return real;
+/// Whether the `cd` `cmd` is `cd -P`: the last of `-L` and `-P` counts.
+fn cd_physical(cmd: &SimpleCommand) -> bool {
+    let options = cmd.words.iter().skip(1);
+    let options = options.take_while(|w| w.text.starts_with('-') && w.text != "-");
+    options
+        .filter(|w| matches!(w.text.as_str(), "-P" | "-L"))
+        .last()
+        .is_some_and(|w| w.text == "-P")
+}
+
+/// Where a `cd` to `dir` leaves the shell, resolved where it is there. Its own `cd` folds `..` as
+/// text; `cd -P` (`physical`) steps back from where a link leads ([`crate::localfs::landing`]),
+/// and where a `..` steps back from a name that is not there yet, which a link the line makes
+/// could lead anywhere, the rest after it counts in each home.
+fn cd_places(dir: &Path, physical: bool) -> Vec<PathBuf> {
+    use crate::localfs::Landing;
+    if !physical {
+        return vec![fold_lexical(dir)];
     }
+    match crate::localfs::landing(dir) {
+        Landing::Moved(real) => vec![crate::localfs::canonicalize(&real).unwrap_or(real)],
+        Landing::Unknown { tail } => credpaths::home_dirs()
+            .into_iter()
+            .map(|h| h.join(&tail))
+            .collect(),
+        Landing::Plain => vec![fold_lexical(dir)],
+    }
+}
+
+/// Fold `.` and `..` as text, as the shell's own `cd` does; then canonicalise where it exists.
+fn fold_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -6531,7 +6565,7 @@ fn fold_lexical(path: &Path) -> PathBuf {
             other => out.push(other),
         }
     }
-    out
+    crate::localfs::canonicalize(&out).unwrap_or(out)
 }
 
 /// `a{b,c}d` → `abd`, `acd` (bounded; nested groups expand left to right). A quote still in the
@@ -6633,6 +6667,15 @@ fn pieces(word: &str) -> Vec<&str> {
     out
 }
 
+/// The part of `piece` before its first `:` that ends a path (`~/.aws` of `~/.aws:/root/.aws`, a
+/// container's host side): a path of its own, so it is also judged where it leads, a `..` after a
+/// link in it stepping back from where the link leads ([`literal_hit`]).
+fn head(piece: &str) -> Option<&str> {
+    let mut marks = piece.match_indices(':').map(|(i, _)| i);
+    let at = marks.find(|&i| !(i == 1 || ends_web_scheme(piece, i)))?;
+    Some(&piece[..at]).filter(|head| !head.is_empty())
+}
+
 /// A word with its brace groups expanded, when the shell can split it.
 fn alternatives(word: &str, splits: bool) -> Vec<String> {
     if splits {
@@ -6657,7 +6700,9 @@ fn word_hit(
     if text.len() > 4096 || (text.starts_with('-') && !text.contains('=')) {
         return None;
     }
-    for piece in pieces(text) {
+    let pieces = pieces(text);
+    let heads: Vec<&str> = pieces.iter().filter_map(|piece| head(piece)).collect();
+    for piece in pieces.into_iter().chain(heads) {
         if piece.starts_with('-') {
             continue;
         }

@@ -584,14 +584,12 @@ impl Dirs {
         texts
             .iter()
             .flat_map(|raw| match is_absolute_word(raw) {
-                true => resolve_word(raw, Path::new("/"), homes)
-                    .into_iter()
-                    .collect(),
+                true => resolve_word(raw, Path::new("/"), homes),
                 false => self
                     .known
                     .iter()
-                    .filter_map(|base| resolve_word(raw, base, homes))
-                    .collect::<Vec<PathBuf>>(),
+                    .flat_map(|base| resolve_word(raw, base, homes))
+                    .collect(),
             })
             .collect()
     }
@@ -897,15 +895,18 @@ fn resolve(raw: &str, cwd: &Path, homes: &Homes) -> Option<PathBuf> {
     rooted(raw, cwd, homes).map(|path| normalise(&path))
 }
 
-/// [`resolve`] for a word a Bash command hands a program: the kernel takes a `..` after a link
-/// from where the link leads ([`crate::localfs::landing`]).
-fn resolve_word(raw: &str, cwd: &Path, homes: &Homes) -> Option<PathBuf> {
-    let path = rooted(raw, cwd, homes)?;
-    Some(
-        crate::localfs::landing(&path)
-            .into_moved()
-            .unwrap_or_else(|| normalise(&path)),
-    )
+/// [`resolve`] for a word a Bash command hands a program: as its text folds, and where the kernel
+/// takes a `..` after a link, from where the link leads ([`crate::localfs::landing`]). Both
+/// count.
+fn resolve_word(raw: &str, cwd: &Path, homes: &Homes) -> Vec<PathBuf> {
+    let Some(path) = rooted(raw, cwd, homes) else {
+        return Vec::new();
+    };
+    let folded = normalise(&path);
+    match crate::localfs::landing(&path).into_moved() {
+        Some(real) if real != folded => vec![folded, real],
+        _ => vec![folded],
+    }
 }
 
 /// `raw` with `~`, `$HOME` and `${HOME}` expanded, joined to `cwd`; `None` when it holds any

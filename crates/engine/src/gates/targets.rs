@@ -12,12 +12,14 @@
 //! text lists it, unless a command tested it or sourced a file first. A process the line starts
 //! (`sh -c`) sees only what is exported.
 //!
-//! Relative paths join the directory, and `.` folds. A `..` is taken as the kernel takes it, from
-//! the folder the part before it names: after a link, from where the link leads, so `$TMPDIR/l/..`
-//! is the home's folder when `l` links into the home ([`absolute`]). Before a folder, or a name
-//! that is not there yet, it folds lexically, which lands in the same folder. `cd` keeps the
-//! shell's logical directory unless it is `cd -P`. On Windows, where Claude Code runs Git Bash,
-//! `..` folds lexically, `/c/x` is `C:/x` and `/tmp` the temporary folder ([`native`]).
+//! Relative paths join the directory, and `.` folds. A path is read as its text folds and as the
+//! kernel takes it ([`readings`]): a `..` after a link steps back from where the link leads, so
+//! `$TMPDIR/l/..` is also the home's folder when `l` links into the home, and the stricter verdict
+//! counts. Before a folder, `..` lands in the same folder either way. After a name that is not
+//! there yet, where it leads is not known ([`Text::unplaced`]): a link the line makes there may
+//! point anywhere. `cd` keeps the shell's logical directory unless it is `cd -P`. On Windows, where
+//! Claude Code runs Git Bash, `..` folds lexically, `/c/x` is `C:/x` and `/tmp` the temporary
+//! folder ([`native`]).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -654,7 +656,8 @@ impl<'a> Scope<'a> {
                 [text] if text.text.is_empty() => self.dir.clone(),
                 [text] if text.pattern => text.paths(self.dir.as_deref()).into_iter().next(),
                 [text] if physical => physical_dir(&text.text, self.dir.as_deref()),
-                [text] => logical(&text.text, self.dir.as_deref()),
+                // Without `-P`, `..` steps back over the directory as the line spells it (`$PWD`).
+                [text] => absolute(&text.text, self.dir.as_deref()),
                 _ => None,
             },
             _ => None,
@@ -879,17 +882,12 @@ fn other_home(name: &str) -> String {
     }
 }
 
-/// `text` made absolute against `cwd` and folded, each `..` from where the part before it leads
-/// ([`crate::localfs::landing`]): a program the line runs is handed the path, and the kernel
-/// takes `..` after a link from where the link points. `None` for an empty text or a relative one
-/// with no known `cwd`.
+/// `text` made absolute against `cwd` and folded as text, as the shell's own `cd` and Claude
+/// Code's file tools take it. Where the system opens a path, a `..` after a link steps back from
+/// where the link leads: a caller that judges that place takes [`readings`]. `None` for an empty
+/// text or a relative one with no known `cwd`.
 pub(crate) fn absolute(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
-    let path = rooted(text, cwd)?;
-    Some(
-        crate::localfs::landing(&path)
-            .into_moved()
-            .unwrap_or_else(|| lexical(&path)),
-    )
+    rooted(text, cwd).map(|path| lexical(&path))
 }
 
 /// Where the word `text`, run in `cwd`, lands when a `..` in it follows a link or a name that is
@@ -958,12 +956,6 @@ fn physical_dir(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
         Landing::Plain => Some(lexical(&path)),
         Landing::Unknown { .. } => None,
     }
-}
-
-/// [`absolute`] as the shell's own `cd` takes it, without `-P`: `..` steps back over the
-/// directory as the line spells it (`$PWD`), link or not.
-fn logical(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
-    rooted(text, cwd).map(|path| lexical(&path))
 }
 
 /// `text` joined to `cwd` where it is relative; `None` for an empty text or a relative one with
@@ -1593,7 +1585,8 @@ mod tests {
         std::os::unix::fs::symlink(home.join("x"), temp.join("link")).unwrap();
         let real_home = std::fs::canonicalize(&home).unwrap();
         let t = shown(&temp);
-        let at = |text: &str, dir: Option<&Path>| absolute(text, dir).map(|p| shown(&p));
+        // Where the system opens it: the last of its readings.
+        let at = |text: &str, dir: Option<&Path>| readings(text, dir).last().map(|p| shown(p));
         let documents = Some(shown(&real_home.join("Documents")));
         assert_eq!(at(&format!("{t}/link/../Documents"), None), documents);
         assert_eq!(at("link/../Documents", Some(&temp)), documents);
@@ -1607,6 +1600,11 @@ mod tests {
         assert_eq!(
             at(&format!("{t}/./link/b"), None),
             Some(format!("{t}/link/b"))
+        );
+        // As the shell's own `cd` and Claude Code's file tools take it: as text.
+        assert_eq!(
+            absolute(&format!("{t}/link/../Documents"), None).map(|p| shown(&p)),
+            Some(format!("{t}/Documents"))
         );
         let names = |text: &str| -> Vec<String> {
             let mut names: Vec<String> = matches(text, None).iter().map(|p| shown(p)).collect();

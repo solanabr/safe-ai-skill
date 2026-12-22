@@ -1507,6 +1507,13 @@ fn directories(cmd: &SimpleCommand, parsed: &Parsed, start: &Path) -> Option<Dir
         dirs.certain &= !c.indirect;
         let mut args = c.words.iter().skip(1);
         let to = args.find(|w| !w.text.starts_with('-') || w.text == "-");
+        // `cd -P` takes a `..` from where a link leads; the last of `-L` and `-P` counts.
+        let options = c.words.iter().skip(1);
+        let options = options.take_while(|w| w.text.starts_with('-') && w.text != "-");
+        let physical = options
+            .filter(|w| matches!(w.text.as_str(), "-P" | "-L"))
+            .last()
+            .is_some_and(|w| w.text == "-P");
         let back = c.program() == "popd" || to.is_some_and(|to| to.text == "-");
         if back && first {
             return None;
@@ -1523,7 +1530,10 @@ fn directories(cmd: &SimpleCommand, parsed: &Parsed, start: &Path) -> Option<Dir
                 from.iter()
                     .filter_map(|dir| context::named_file(&to.text, Some(dir)))
                     .filter(|dir| crate::localfs::is_dir(dir))
-                    .map(|dir| without_dots(&dir))
+                    .map(|dir| match physical {
+                        true => physically(&dir),
+                        false => without_dots(&dir),
+                    })
                     .collect()
             }
             None => return None,
@@ -1551,7 +1561,14 @@ fn position(parsed: &Parsed, cmd: &SimpleCommand) -> usize {
     found.unwrap_or(parsed.commands.len())
 }
 
-/// `dir` without its `.` and `..` parts, the way a shell's `cd` follows them.
+/// `dir` as `cd -P` follows it: a `..` after a link steps back from where the link leads.
+fn physically(dir: &Path) -> PathBuf {
+    crate::localfs::landing(dir)
+        .into_moved()
+        .unwrap_or_else(|| without_dots(dir))
+}
+
+/// `dir` without its `.` and `..` parts, the way a shell's own `cd` follows them (as text).
 fn without_dots(dir: &Path) -> PathBuf {
     let mut plain = PathBuf::new();
     for part in dir.components() {

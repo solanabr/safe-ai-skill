@@ -237,6 +237,14 @@ fn a_link_and_dotdot_reach_what_the_place_spelled_out_reaches() {
             bash(&format!("rm -rf {home}/*")),
         ),
         (
+            bash("cat ~/tlink/../.zsh_history"),
+            bash(&format!("cat {home}/.zsh_history")),
+        ),
+        (
+            bash("echo k >> ~/tlink/../.ssh/authorized_keys"),
+            bash(&format!("echo k >> {home}/.ssh/authorized_keys")),
+        ),
+        (
             bash("cat \"$TMPDIR\"/link/../.zsh_history"),
             bash(&format!("cat {home}/.zsh_history")),
         ),
@@ -315,6 +323,11 @@ fn a_link_and_dotdot_reach_what_the_place_spelled_out_reaches() {
         (
             file("Write", &w.temp.join("link/../.claude/settings.json")),
             file("Write", &w.home.join(".claude/settings.json")),
+        ),
+        // Claude Code writes where the text folds, whatever the link points to.
+        (
+            file("Write", &w.home.join("tlink/../.ssh/authorized_keys")),
+            file("Write", &w.home.join(".ssh/authorized_keys")),
         ),
     ];
     assert_same_verdicts(&w, &pairs);
@@ -497,11 +510,24 @@ fn a_wallet_and_grok_config_reached_through_a_link_and_dotdot_are_kept() {
         std::fs::write(path, text).unwrap();
     }
     std::os::unix::fs::symlink(grok.join("sub"), w.temp.join("glink")).unwrap();
+    // Beside the Grok home, a link into the temporary folder.
+    let beside = grok.parent().unwrap().join("gl");
+    std::os::unix::fs::symlink(w.temp.join("tsub"), &beside).unwrap();
     w.env
         .push(("GROK_HOME".to_string(), grok.display().to_string()));
     let (temp, grok) = (w.temp.display().to_string(), grok.display().to_string());
-    let wallet = wallet.display().to_string();
+    let (wallet, home) = (wallet.display().to_string(), w.home.display().to_string());
+    let beside = beside.display().to_string();
     let pairs = [
+        // As the text spells it, too.
+        (
+            bash(&format!("rm {home}/tlink/../wallets/main.json")),
+            bash(&format!("rm {wallet}")),
+        ),
+        (
+            bash(&format!("rm -f {beside}/../grokhome/config.toml")),
+            bash(&format!("rm -f {grok}/config.toml")),
+        ),
         (
             bash(&format!("rm {temp}/link/../wallets/main.json")),
             bash(&format!("rm {wallet}")),

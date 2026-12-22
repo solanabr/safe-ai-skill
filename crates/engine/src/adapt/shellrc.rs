@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{absolute, canonical_prefix, lexical, lower_components};
+use super::{canonical_prefix, lexical, lower_components};
 
 /// Startup files a login shell reads, relative to the home.
 pub const LOGIN_FILES: &[&str] = &[
@@ -128,10 +128,29 @@ impl ShellStartup {
         out
     }
 
-    fn spellings(&self, target: &str, cwd: &Path) -> [PathBuf; 2] {
-        let lexical = absolute(target, cwd, self.home.as_deref());
-        let canonical = canonical_prefix(&lexical);
-        [lexical, canonical]
+    /// The places `target` names ([`super::readings`]).
+    fn spellings(&self, target: &str, cwd: &Path) -> super::Readings {
+        super::readings(target, cwd, self.home.as_deref())
+    }
+
+    /// Whether `tail`, the rest after a `..` whose place is not known
+    /// ([`super::Readings::unplaced`]), may be a login-shell file: one ends with it, or it is a
+    /// `*.fish` file fish's `conf.d` may hold.
+    fn may_be_login(&self, tail: &Path) -> bool {
+        let parts = lower_components(tail);
+        let fish = parts.last().is_some_and(|f| f.ends_with(".fish"))
+            && (parts.len() == 1 || parts[parts.len() - 2] == "conf.d");
+        (fish && !self.fish_conf_d.is_empty())
+            || self.login.iter().any(|f| super::ends_with_parts(f, tail))
+    }
+
+    /// Whether `target` is, or may be where its place is not known, an interactive rc file.
+    fn names_interactive(&self, target: &str, cwd: &Path) -> bool {
+        let readings = self.spellings(target, cwd);
+        let may_be =
+            |tail: &Path| (self.interactive.iter()).any(|f| super::ends_with_parts(f, tail));
+        readings.places.iter().any(|full| self.is_interactive(full))
+            || readings.unplaced.as_deref().is_some_and(may_be)
     }
 
     fn is_login(&self, full: &Path) -> bool {
@@ -150,19 +169,25 @@ impl ShellStartup {
             .any(|f| lower_components(f) == comps)
     }
 
-    /// Why an agent may not write `target` at all: it is a login-shell startup file.
+    /// Why an agent may not write `target` at all: it is a login-shell startup file, or may land
+    /// on one where a `..` in it steps back from a name that is not there yet.
     pub fn login_reason(&self, target: &str, cwd: &Path) -> Option<String> {
-        self.spellings(target, cwd)
-            .iter()
-            .any(|full| self.is_login(full))
-            .then(|| {
-                format!(
-                    "safe-ai-skill: `{target}` is a login-shell startup file; Codex runs its \
-                     hooks through a login shell and opencode inherits the shell's environment, \
-                     so a change there could switch the gates off. Edit it yourself, outside \
-                     the agent."
-                )
-            })
+        let readings = self.spellings(target, cwd);
+        let why = "Codex runs its hooks through a login shell and opencode inherits the shell's \
+                   environment, so a change there could switch the gates off. Edit it yourself, \
+                   outside the agent.";
+        if readings.places.iter().any(|full| self.is_login(full)) {
+            return Some(format!(
+                "safe-ai-skill: `{target}` is a login-shell startup file; {why}"
+            ));
+        }
+        let tail = readings.unplaced?;
+        self.may_be_login(&tail).then(|| {
+            format!(
+                "safe-ai-skill: `{target}` may land on a login-shell startup file: {}. {why}",
+                super::UNPLACED
+            )
+        })
     }
 
     /// Why a write of `added` text to `target` may not happen: `target` is a login-shell file
@@ -171,10 +196,7 @@ impl ShellStartup {
         if let Some(reason) = self.login_reason(target, cwd) {
             return Some(reason);
         }
-        let rc = self
-            .spellings(target, cwd)
-            .iter()
-            .any(|full| self.is_interactive(full));
+        let rc = self.names_interactive(target, cwd);
         (rc && sensitive(added)).then(|| rc_reason(target))
     }
 
@@ -192,11 +214,7 @@ impl ShellStartup {
         let rc_word = flat
             .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '='))
             .filter(|w| w.contains('/') || w.starts_with('~'))
-            .any(|w| {
-                self.spellings(w, cwd)
-                    .iter()
-                    .any(|f| self.is_interactive(f))
-            });
+            .any(|w| self.names_interactive(w, cwd));
         if !(rc_name || rc_word) {
             return None;
         }

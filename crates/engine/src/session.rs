@@ -241,11 +241,15 @@ impl Keys {
         recorded.map_or(KeyFile::Unrecorded, KeyFile::Session)
     }
 
-    /// Whether `path`, as spelled (`.` and `..` folded, links not followed), lies in the data dir. A
-    /// command that names such a path is the tamper tripwire's to refuse (`gate-bash-secrets`).
+    /// Whether `path` lies in the data dir as its text folds (`.` and `..` folded, links not
+    /// followed) or as the solana CLI opens it, a `..` after a link stepping back from where the
+    /// link leads ([`crate::localfs::landing`]). A command that names such a path is the tamper
+    /// tripwire's to refuse (`gate-bash-secrets`). A `..` after a name that is not there yet does
+    /// not place it there: the caps of the command's other keys are still checked.
     pub fn in_data_dir(&self, path: &Path) -> bool {
-        let folded = fold(path);
-        self.data.iter().any(|dir| folded.starts_with(dir))
+        let moved = crate::localfs::landing(path).into_moved();
+        let mut places = std::iter::once(fold(path)).chain(moved);
+        places.any(|place| self.data.iter().any(|dir| place.starts_with(dir)))
     }
 
     /// Whether `moves`, added up per session and way, fit the caps with what is counted so far.

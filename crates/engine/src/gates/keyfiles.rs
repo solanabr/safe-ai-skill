@@ -1315,18 +1315,24 @@ fn repo_rel(root: &Path, dir: &Path, path: &str) -> Option<String> {
     } else {
         dir.join(path)
     };
-    let mut parts: Vec<String> = Vec::new();
     let root_parts = root.components().count();
-    let joined = crate::localfs::canonicalize(&joined).unwrap_or(joined);
+    // git folds a pathspec's `.` and `..` as text (`git add link/../x` stages the `x` beside the
+    // link, wherever the link leads); then the place, where it is there, as the root is spelled.
+    let mut folded = PathBuf::new();
     for c in joined.components() {
         match c {
             std::path::Component::ParentDir => {
-                parts.pop();
+                folded.pop();
             }
             std::path::Component::CurDir => {}
-            other => parts.push(other.as_os_str().to_string_lossy().into_owned()),
+            other => folded.push(other.as_os_str()),
         }
     }
+    let real = crate::localfs::canonicalize(&folded).unwrap_or(folded);
+    let parts: Vec<String> = real
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
     let root_list: Vec<String> = root
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -1335,6 +1341,22 @@ fn repo_rel(root: &Path, dir: &Path, path: &str) -> Option<String> {
         return None;
     }
     Some(parts[root_parts..].join("/"))
+}
+
+/// The repository-relative pathspec `spec` with its `.` and `..` folded as git folds them, as
+/// text (`klink/../*.pem` is `*.pem`); `None` above the root.
+fn folded_spec(spec: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in spec.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 /// What a pathspec covers: a file or a directory, or what matches a glob below one.
@@ -1366,7 +1388,7 @@ impl Scope {
             let full = repo_rel(root, base, ".")?;
             let spec = path.strip_prefix(":/").unwrap_or(path);
             let spec = spec.trim_start_matches("./");
-            Some(if full.is_empty() || path.starts_with(":/") {
+            folded_spec(&if full.is_empty() || path.starts_with(":/") {
                 spec.to_string()
             } else {
                 format!("{full}/{spec}")

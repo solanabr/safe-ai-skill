@@ -362,13 +362,17 @@ pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
             }
             continue;
         }
-        let mut judge = |word: &str, op: Op| match land(word) {
-            Some(path) => {
-                if let Some(kind) = kind_of(&path, op, &places, &homes) {
-                    found.push((kind, format!("`{program}` changes {}", path.display())));
-                }
+        let mut judge = |word: &str, op: Op| {
+            let paths = land(word);
+            if paths.is_empty() {
+                unsure |= beyond && is_relative(word);
             }
-            None => unsure |= beyond && is_relative(word),
+            let hit = paths
+                .iter()
+                .find_map(|path| Some((kind_of(path, op, &places, &homes)?, path)));
+            if let Some((kind, path)) = hit {
+                found.push((kind, format!("`{program}` changes {}", path.display())));
+            }
         };
         if let Some(streams) = parsed.streams_of(at) {
             for word in streams.written() {
@@ -420,18 +424,21 @@ pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
                     continue;
                 };
                 judge(dest_word, Op::Write);
-                let Some(dest) = land(dest_word) else {
+                let dests = land(dest_word);
+                if dests.is_empty() {
                     continue;
-                };
-                for source in &sources {
-                    let name = Path::new(source).file_name().map(|n| dest.join(n));
-                    if let Some(inside) = name.filter(|_| crate::localfs::is_dir(&dest)) {
-                        judge(&inside.to_string_lossy(), Op::Write);
+                }
+                for dest in &dests {
+                    for source in &sources {
+                        let name = Path::new(source).file_name().map(|n| dest.join(n));
+                        if let Some(inside) = name.filter(|_| crate::localfs::is_dir(dest)) {
+                            judge(&inside.to_string_lossy(), Op::Write);
+                        }
                     }
                 }
                 // Into a folder that holds a Grok folder: what the copy brings there.
                 let holds = |to: &Path| places.iter().any(|(p, _)| p.starts_with(to));
-                let resolve_all = |word: &str| land(word).into_iter().collect();
+                let resolve_all = |word: &str| land(word);
                 let copies = crate::gates::tamper::folders::copied(cmd, dots, &resolve_all, &holds);
                 let there = |file: &Path| crate::localfs::symlink_metadata(file).is_ok();
                 for copy in &copies {
@@ -540,19 +547,22 @@ fn resolve(word: &str, here: Option<&Path>, home: Option<&Path>) -> Option<PathB
     rooted(word, here, home).map(|path| lexical(&path))
 }
 
-/// [`resolve`] for a word a command hands a program: the kernel takes a `..` after a link from
-/// where the link leads ([`crate::localfs::landing`]), named as the Grok folders are
-/// ([`GrokHomes::named`]).
+/// [`resolve`] for a word a command hands a program: as its text folds, and where the kernel takes a
+/// `..` after a link, from where the link leads ([`crate::localfs::landing`]), named as the Grok
+/// folders are ([`GrokHomes::named`]). Both count.
 fn resolve_word(
     word: &str,
     here: Option<&Path>,
     home: Option<&Path>,
     homes: &GrokHomes,
-) -> Option<PathBuf> {
-    let path = rooted(word, here, home)?;
+) -> Vec<PathBuf> {
+    let Some(path) = rooted(word, here, home) else {
+        return Vec::new();
+    };
+    let folded = lexical(&path);
     match crate::localfs::landing(&path).into_moved() {
-        Some(landed) => Some(homes.named(landed)),
-        None => Some(lexical(&path)),
+        Some(landed) => vec![folded, homes.named(landed)],
+        None => vec![folded],
     }
 }
 

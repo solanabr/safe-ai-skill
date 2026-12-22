@@ -210,11 +210,8 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
     for cmd in &parsed.commands {
         // `cd infra && docker compose up`: compose reads the files where it runs.
         if cmd.program() == "cd" {
-            match cmd.words.get(1) {
-                Some(w) if !w.dynamic && cmd.words.len() == 2 => {
-                    dir = lexical(&dir.join(expand_home(&w.text)))
-                }
-                _ => {}
+            if let Some(to) = cd_dir(cmd, &dir) {
+                dir = to;
             }
             continue;
         }
@@ -744,6 +741,46 @@ fn expand_home(raw: &str) -> String {
     }
 }
 
+/// Where the `cd` `cmd` leaves a shell in `dir`; `None` where the line does not say (a word that
+/// expands, `cd -`, no directory or more than one). The shell's own `cd` folds `..` as text;
+/// with `-P` (the last of `-L` and `-P` counts) a `..` after a link steps back from where the link
+/// leads, and after a name that is not there yet from a place that is not known: the rest after
+/// it is taken in the home, where a host path given to a container is worst.
+fn cd_dir(cmd: &SimpleCommand, dir: &Path) -> Option<PathBuf> {
+    use crate::localfs::Landing;
+    let mut physical = false;
+    let mut options = true;
+    let mut named = Vec::new();
+    for word in cmd.words.iter().skip(1) {
+        match word.text.as_str() {
+            "-P" if options => physical = true,
+            "-L" if options => physical = false,
+            "-e" | "-@" if options => {}
+            "--" if options => options = false,
+            text if options && text.starts_with('-') && text != "-" => return None,
+            _ => {
+                options = false;
+                named.push(word);
+            }
+        }
+    }
+    let [to] = named.as_slice() else {
+        return None;
+    };
+    if to.dynamic || to.text == "-" {
+        return None;
+    }
+    let path = dir.join(expand_home(&to.text));
+    if !physical {
+        return Some(lexical(&path));
+    }
+    match crate::localfs::landing(&path) {
+        Landing::Moved(real) => Some(real),
+        Landing::Unknown { tail } => credpaths::home_dirs().first().map(|home| home.join(tail)),
+        Landing::Plain => Some(lexical(&path)),
+    }
+}
+
 /// Resolve `.` and `..` without touching the filesystem.
 fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -760,30 +797,63 @@ fn lexical(path: &Path) -> PathBuf {
 }
 
 /// What a host path given to a container is, when it is host-level: `None` for a named volume,
-/// the project tree or any ordinary directory.
+/// the project tree or any ordinary directory. The runtime mounts the path as it is given, so a
+/// `..` after a link steps back from where the link leads: the path is judged there and where its
+/// text folds, the stricter counting, and where a `..` steps back from a name that is not there
+/// yet, which a link the line makes could lead anywhere, it is host-level.
 fn host_path_risk(raw: &str, dir: &Path) -> Option<Mount> {
+    use crate::localfs::Landing;
     let raw = raw.trim().trim_matches(['"', '\'']);
     if raw.is_empty() || !is_path_like(raw) {
         return None;
     }
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("ssh_auth_sock") {
+        return Some(Mount {
+            what: "the SSH agent socket".to_string(),
+            routine: false,
+        });
+    }
+    let rooted =
+        raw.starts_with(['/', '~', '$', '%', '\\']) || raw.as_bytes().get(1) == Some(&b':');
+    let (full, opened) = match rooted {
+        true => (raw.to_string(), PathBuf::from(expand_home(raw))),
+        false => (
+            lexical(&dir.join(raw)).to_string_lossy().into_owned(),
+            dir.join(raw),
+        ),
+    };
+    let as_text = place_risk(raw, &full);
+    match crate::localfs::landing(&opened) {
+        Landing::Moved(real) => stricter(as_text, place_risk(raw, &real.to_string_lossy())),
+        Landing::Unknown { .. } => Some(Mount {
+            what: format!(
+                "{}, where a `..` steps back from a name that is not there yet",
+                short(raw)
+            ),
+            routine: false,
+        }),
+        Landing::Plain => as_text,
+    }
+}
+
+/// The stricter of two readings of a host path: one that is not routine first.
+fn stricter(a: Option<Mount>, b: Option<Mount>) -> Option<Mount> {
+    match (a, b) {
+        (Some(a), Some(b)) if a.routine && !b.routine => Some(b),
+        (a, b) => a.or(b),
+    }
+}
+
+/// [`host_path_risk`] of the host path `raw` read as the place `full`.
+fn place_risk(raw: &str, full: &str) -> Option<Mount> {
     let hard = |what: &str| {
         Some(Mount {
             what: what.to_string(),
             routine: false,
         })
     };
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("ssh_auth_sock") {
-        return hard("the SSH agent socket");
-    }
-    let rooted =
-        raw.starts_with(['/', '~', '$', '%', '\\']) || raw.as_bytes().get(1) == Some(&b':');
-    let full = if rooted {
-        raw.to_string()
-    } else {
-        lexical(&dir.join(raw)).to_string_lossy().into_owned()
-    };
-    let norm = secretpath::normalize(&full, None);
+    let norm = secretpath::normalize(full, None);
     let norm = if norm.len() > 1 {
         norm.trim_end_matches('/').to_string()
     } else {
@@ -822,7 +892,7 @@ fn host_path_risk(raw: &str, dir: &Path) -> Option<Mount> {
     if credential {
         return hard(&format!("the credential store {}", short(raw)));
     }
-    if credpaths::reaches_store(Path::new(&full)) {
+    if credpaths::reaches_store(Path::new(full)) {
         return hard(&format!("{}, which holds credential stores", short(raw)));
     }
     None

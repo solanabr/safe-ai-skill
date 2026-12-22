@@ -374,17 +374,73 @@ fn push_spellings(list: &mut Vec<PathBuf>, path: PathBuf) {
 
 /// `path` resolved against `cwd` (`~/` expanded with `home`), lexically normalised.
 pub(crate) fn absolute(path: &str, cwd: &Path, home: Option<&Path>) -> PathBuf {
+    lexical(&joined(path, cwd, home))
+}
+
+/// `path` resolved against `cwd` (`~/` expanded with `home`), its `.` and `..` as spelled.
+fn joined(path: &str, cwd: &Path, home: Option<&Path>) -> PathBuf {
     let expanded = match (path.strip_prefix("~/"), home) {
         (Some(rest), Some(home)) => home.join(rest),
         _ if path == "~" => home.map(Path::to_path_buf).unwrap_or_default(),
         _ => PathBuf::from(path),
     };
-    let full = if expanded.is_absolute() {
+    if expanded.is_absolute() {
         expanded
     } else {
         cwd.join(expanded)
+    }
+}
+
+/// The places a written path names ([`readings`]).
+pub(crate) struct Readings {
+    /// Where its text folds and, where a `..` in it follows a link, where the system takes it;
+    /// each also with the links of its existing part resolved.
+    pub places: Vec<PathBuf>,
+    /// The rest after a `..` that steps back from a name that is not there yet, folded as text:
+    /// a link the line makes there could lead it anywhere
+    /// ([`crate::localfs::Landing::Unknown`]).
+    pub unplaced: Option<PathBuf>,
+}
+
+/// Why a [`Readings::unplaced`] path is judged at its worst, as a reason says it.
+pub(crate) const UNPLACED: &str = "a `..` in it steps back from a name that is not there yet, \
+                                   which a link the line makes could lead anywhere";
+
+/// The places `path` (a patch path or a shell word, relative to `cwd`, `~/` from `home`) names.
+/// A file tool's path counts both ways: Claude Code folds `..` as text, while Codex's
+/// `apply_patch` and the commands a shell runs open the path as it is, so a `..` after a link
+/// steps back from where the link leads ([`crate::localfs::landing`]).
+pub(crate) fn readings(path: &str, cwd: &Path, home: Option<&Path>) -> Readings {
+    use crate::localfs::Landing;
+    let joined = joined(path, cwd, home);
+    let mut out = Readings {
+        places: Vec::new(),
+        unplaced: None,
     };
-    lexical(&full)
+    let landing = crate::localfs::landing(&joined);
+    let moved = match landing {
+        Landing::Moved(real) => Some(real),
+        Landing::Unknown { tail } => {
+            out.unplaced = Some(tail);
+            None
+        }
+        Landing::Plain => None,
+    };
+    for place in std::iter::once(lexical(&joined)).chain(moved) {
+        let canonical = canonical_prefix(&place);
+        for p in [place, canonical] {
+            if !out.places.contains(&p) {
+                out.places.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Whether `full` ends with the parts of `tail` (compared as [`same_path`] does).
+pub(crate) fn ends_with_parts(full: &Path, tail: &Path) -> bool {
+    let (full, tail) = (lower_components(full), lower_components(tail));
+    !tail.is_empty() && full.len() >= tail.len() && full[full.len() - tail.len()..] == tail[..]
 }
 
 /// Drop `.` and resolve `..` without touching the filesystem.
@@ -460,9 +516,8 @@ pub fn patch_target_reason(target: &str, cwd: &Path, targets: &CodexTargets) -> 
     if let Some(reason) = targets.shell.login_reason(target, cwd) {
         return Some(reason);
     }
-    let lexical = absolute(target, cwd, targets.home.as_deref());
-    let canonical = canonical_prefix(&lexical);
-    for full in [&lexical, &canonical] {
+    let readings = readings(target, cwd, targets.home.as_deref());
+    for full in &readings.places {
         let comps = lower_components(full);
         let (dir, file) = match comps.as_slice() {
             [.., dir, file] => (dir.as_str(), file.as_str()),
@@ -500,6 +555,10 @@ pub fn patch_target_reason(target: &str, cwd: &Path, targets: &CodexTargets) -> 
             ));
         }
     }
+    let tail = readings.unplaced.as_deref();
+    if let Some(reason) = tail.and_then(|tail| unplaced(target, tail, targets)) {
+        return Some(reason);
+    }
     let relative = !target.starts_with('/') && !target.starts_with('~');
     let name = target
         .rsplit('/')
@@ -511,6 +570,36 @@ pub fn patch_target_reason(target: &str, cwd: &Path, targets: &CodexTargets) -> 
         return Some(format!(
             "safe-ai-skill: `{target}` names a safe-ai-skill state file or a wallet, and a \
              Codex command's working dir is not known to the hook; write it yourself."
+        ));
+    }
+    None
+}
+
+/// [`patch_target_reason`] for `target` at its worst: `tail`, the rest after a `..` that steps
+/// back from a name that is not there yet ([`Readings::unplaced`]), may be in any folder, so it
+/// counts as Codex hook config, Claude Code settings or an engine wherever one ends with it.
+fn unplaced(target: &str, tail: &Path, targets: &CodexTargets) -> Option<String> {
+    let file = lower_components(tail).pop()?;
+    if file == "hooks.json" || file == "config.toml" {
+        return Some(format!(
+            "safe-ai-skill: `{target}` may land on Codex hook config, which runs safe-ai-skill's \
+             gates: {UNPLACED}. Edit it yourself, outside the agent."
+        ));
+    }
+    let settings = file == "settings.json" || file == "settings.local.json";
+    if settings && !targets.own_only {
+        return Some(format!(
+            "safe-ai-skill: `{target}` may land on Claude Code settings, which a Codex session \
+             may not change: {UNPLACED}. Edit it yourself, outside the agent."
+        ));
+    }
+    let engines = targets.engines.iter().chain(&targets.path_names);
+    if ENGINE_NAMES.contains(&file.as_str())
+        || engines.into_iter().any(|e| ends_with_parts(e, tail))
+    {
+        return Some(format!(
+            "safe-ai-skill: `{target}` may land on the safe-ai-skill binary the Codex hooks run: \
+             {UNPLACED}; replacing or deleting it would turn the gates off."
         ));
     }
     None

@@ -401,13 +401,17 @@ fn is_trusted(path: &Path, env: &Env, cwd: Option<&Path>) -> bool {
     if home.parent().is_none() {
         return false;
     }
-    let session_dirs: Vec<PathBuf> = env
+    // A session dir no check can place may hold the data dir: none is trusted then.
+    let session_dirs: Option<Vec<PathBuf>> = env
         .project_dir
         .iter()
         .map(PathBuf::as_path)
         .chain(cwd)
-        .filter_map(canonical_lenient)
+        .map(canonical_lenient)
         .collect();
+    let Some(session_dirs) = session_dirs else {
+        return false;
+    };
     let in_session = |p: &Path| session_dirs.iter().any(|d| p.starts_with(d));
 
     // The standalone dir (no Claude Code plugin dir in play): strictly inside the passwd home,
@@ -525,10 +529,13 @@ pub fn passwd_home() -> Option<PathBuf> {
 }
 
 /// Canonicalize `path` even when its tail does not exist yet: canonicalize the deepest
-/// existing ancestor, then apply the remaining components lexically (a missing component
-/// cannot be a symlink, so `..` there just pops). A relative path is taken from the process
-/// cwd. `None` when nothing resolves. The result is only ever compared, so on Windows it is
-/// case-folded ([`fold_case`]): the lexical tail keeps the caller's spelling.
+/// existing ancestor, then apply the remaining components lexically. The engine opens the path
+/// as it is given, so a `..` after a link steps back from where the link leads, one that points
+/// at what is not there yet included ([`crate::localfs::landing`]); a `..` after a name that is
+/// not there yet steps back from a place no check can know, and that is `None`. A relative path
+/// is taken from the process cwd. `None` when nothing resolves. The result is only ever
+/// compared, so on Windows it is case-folded ([`fold_case`]): the lexical tail keeps the
+/// caller's spelling.
 fn canonical_lenient(path: &Path) -> Option<PathBuf> {
     canonical_lenient_cased(path).map(fold_case)
 }
@@ -547,10 +554,16 @@ fn lowercase_path(path: &Path) -> PathBuf {
 }
 
 fn canonical_lenient_cased(path: &Path) -> Option<PathBuf> {
+    use crate::localfs::Landing;
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir().ok()?.join(path)
+    };
+    let abs = match crate::localfs::landing(&abs) {
+        Landing::Moved(real) => real,
+        Landing::Unknown { .. } => return None,
+        Landing::Plain => abs,
     };
     let mut existing = abs.as_path();
     let mut base = loop {
@@ -791,6 +804,32 @@ mod tests {
         assert!(!resolve(&env, None).unwrap().trusted);
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&elsewhere);
+    }
+
+    /// The engine opens the data dir as it is given: a `..` after a link steps back from where the
+    /// link leads, one that points at what is not there yet included, so a dir spelled under the
+    /// trusted root that lands outside it is not trusted; a `..` after a name that is not there
+    /// yet places it nowhere, and it is not trusted either. A `..` after a folder keeps its
+    /// spelling.
+    #[cfg(unix)]
+    #[test]
+    fn a_data_dir_through_a_link_and_dotdot_is_trusted_only_where_it_lands() {
+        let home = tmp("dotdot");
+        let outside = tmp("dotdot_out");
+        let root = data_root(&home);
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(outside.join("made/later"), root.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("away")).unwrap();
+        let trusted = |pd: PathBuf| {
+            let env = with_plugin_data(env_home(&home), pd);
+            resolve(&env, None).unwrap().trusted
+        };
+        assert!(trusted(root.join("real/../safe-ai-skill-x")));
+        assert!(!trusted(root.join("dangling/../safe-ai-skill-x")));
+        assert!(!trusted(root.join("away/../safe-ai-skill-x")));
+        assert!(!trusted(root.join("missing/../safe-ai-skill-x")));
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]
