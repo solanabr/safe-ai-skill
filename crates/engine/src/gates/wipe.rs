@@ -158,8 +158,10 @@ enum Kind {
     MainCheckout,
     Git,
     Keypair,
-    /// Where a `..` after a part that is not there yet leads.
+    /// Where a `..` after a name that is not there yet leads.
     Unplaced,
+    /// A part that is not there yet, on a line that makes links.
+    Made,
 }
 
 impl Kind {
@@ -181,6 +183,7 @@ impl Kind {
             Kind::Git => "the history of a repository with work in it",
             Kind::Keypair => "a file that holds a Solana keypair",
             Kind::Unplaced => "a place a `..` after a name that is not there yet leads to",
+            Kind::Made => "a folder the line makes first",
         }
     }
 
@@ -208,6 +211,17 @@ impl Hit {
         Hit {
             shown: shown.to_string(),
             kind: Kind::Unplaced,
+            all: false,
+            empty: None,
+            keeps_git: false,
+        }
+    }
+
+    /// A delete through `part`, which is not there yet, on a line that makes links: it may be one.
+    fn made(part: &Path) -> Hit {
+        Hit {
+            shown: part.display().to_string(),
+            kind: Kind::Made,
             all: false,
             empty: None,
             keeps_git: false,
@@ -290,12 +304,14 @@ pub fn decide_in(command: &str, session: &Session, runtime: &TierContext) -> Opt
     let env = |k: &str| std::env::var(k).ok();
     let home = session.homes.first().map(PathBuf::as_path);
     let root = session.root.as_deref();
-    let start = Scope::new(&env, home, root, &session.cwd, session.part);
-    let places = Places::new(session);
+    let parsed = shell::parse(command);
+    let start = || Scope::new(&env, home, root, &session.cwd, session.part);
+    let mut places = Places::new(session);
+    places.links_made = targets::makes_links(&parsed, &start());
     let mut found: Vec<(Hit, How)> = Vec::new();
     let mut kept = Kept::default();
     let mut reads = Reads::default();
-    targets::walk(&shell::parse(command), start, &mut |cmd, _, scope| {
+    targets::walk(&parsed, start(), &mut |cmd, _, scope| {
         kept.after(cmd);
         let Some((how, args)) = deleter(cmd) else {
             return;
@@ -384,6 +400,9 @@ struct Places {
     /// In a linked worktree: the main checkout and its common `.git`.
     main: Option<(PathBuf, PathBuf)>,
     now: SystemTime,
+    /// The line makes links ([`targets::makes_links`]): a part a delete goes through that is not
+    /// there yet may be one.
+    links_made: bool,
 }
 
 impl Places {
@@ -401,6 +420,7 @@ impl Places {
             homes: session.homes.clone(),
             temp: temp.filter(|p| deep(p) && !holds(p)),
             now: session.now,
+            links_made: false,
         }
     }
 
@@ -623,14 +643,14 @@ impl Places {
 
     /// The worst hit of what `word` stands for.
     fn target(&self, word: &Word, scope: &Scope) -> Option<Hit> {
-        let dir = scope.dir.as_deref();
         let texts = scope.texts(word);
-        let hits = texts.iter().filter_map(|t| self.hit(&word.text, t, dir));
+        let hits = texts.iter().filter_map(|t| self.hit(&word.text, t, scope));
         hits.min_by_key(Hit::rank)
     }
 
-    /// The hit of one `text`, spelled `shown`, in a command running in `dir`.
-    fn hit(&self, shown: &str, text: &Text, dir: Option<&Path>) -> Option<Hit> {
+    /// The hit of one `text`, spelled `shown`, in a command running with `scope`.
+    fn hit(&self, shown: &str, text: &Text, scope: &Scope) -> Option<Hit> {
+        let dir = scope.dir.as_deref();
         let trimmed = text.text.trim_end_matches('/');
         // With a slash behind it, a link is what it points to.
         let follows = trimmed.len() < text.text.len();
@@ -651,10 +671,14 @@ impl Places {
             let hits = readings.iter().filter_map(|path| hit(path, all, keeps_git));
             hits.min_by_key(Hit::rank)
         };
-        // A `..` after a part that is not there yet leads wherever a link the line makes there
-        // points: never spared as a temporary path.
-        if text.unplaced(dir).is_some() {
+        // A `..` after a part that is not there yet, on a line that could make a link there, leads
+        // wherever the link points: never spared as a temporary path. Else it folds as text.
+        if scope.unplaced(text).is_some() {
             return Some(Hit::unplaced(shown));
+        }
+        // Through a part that is not there yet, on a line that makes links: one may be made there.
+        if let Some(part) = self.links_made.then(|| text.missing_part(dir)).flatten() {
+            return Some(Hit::made(&part));
         }
         if !(text.pattern && targets::is_pattern(trimmed)) {
             let path = if follows && trimmed.is_empty() {
@@ -914,6 +938,11 @@ fn refusal(hit: &Hit, how: How) -> String {
              git history, so what is not committed would be lost; delete specific paths, or ask \
              the user to run it."
         ),
+        _ if hit.kind == Kind::Made => format!(
+            "safe-ai-skill delete guard: this deletes through `{shown}`, which the line makes \
+             first; run the link and the delete as separate commands, so the delete can be \
+             checked where the link leads."
+        ),
         _ if hit.kind == Kind::Unplaced => format!(
             "safe-ai-skill delete guard: this deletes `{shown}`, where a `..` steps back from a \
              name that is not there yet: a link the line makes there could lead the delete into \
@@ -1050,9 +1079,13 @@ fn keypair(args: &[Word], scope: &Scope, places: &Places, reads: &mut Reads) -> 
                 continue;
             }
             let pattern = text.pattern && targets::is_pattern(named);
-            // A `..` after a name that is not there yet may lead anywhere, to a key too.
-            if text.unplaced(dir).is_some() {
+            // A `..` after a name that is not there yet may lead anywhere, to a key too, and so may
+            // a part that is not there yet on a line that makes links.
+            if scope.unplaced(&text).is_some() {
                 return Some(Hit::unplaced(&word.text));
+            }
+            if let Some(part) = places.links_made.then(|| text.missing_part(dir)).flatten() {
+                return Some(Hit::made(&part));
             }
             // What lies in a temporary folder, outside the project, the session can make again, as
             // for a recursive delete: neither listed nor read. Both ways a `..` can be taken.
@@ -1750,7 +1783,7 @@ fn rsync(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
         ..text
     });
     texts
-        .filter_map(|text| places.hit(&dest.text, &text, scope.dir.as_deref()))
+        .filter_map(|text| places.hit(&dest.text, &text, scope))
         .filter(|hit| !hit.kind.is_one_folder())
         .map(|hit| Hit {
             keeps_git: excludes_git && places.has_git(),
@@ -2403,6 +2436,7 @@ mod tests {
             main: Some((PathBuf::from("/srv/main"), PathBuf::from("/srv/main/.git"))),
             temp: Some(PathBuf::from("/home/u/scratch")),
             now: SystemTime::now(),
+            links_made: false,
         };
         let kind = |p: &str| places.classify_one(Path::new(p), false);
         assert_eq!(kind("/"), Some(Kind::Root));
@@ -2558,15 +2592,14 @@ mod tests {
             format!("rm -rf {t}/*/../D*"),
             format!("cd {t} && rm -rf link/../*"),
             format!("cd {t}/link && rm -rf ../*"),
-            // Where a `..` after a name that is not there yet leads is not known: a link the line
-            // makes there may point anywhere.
+            // Where a `..` after a name that is not there yet leads is not known on a line that
+            // could make a link there: it may point anywhere.
             format!(
                 "ln -s {} {t}/new && rm -rf {t}/new/../*",
                 home.join("x").display()
             ),
-            format!("rm -rf {t}/missing/../b"),
-            format!("mkdir {t}/made && cd {t}/made && rm -rf ../*"),
-            format!("rm {t}/missing/../id.json"),
+            format!("bash x.sh && rm -rf {t}/missing/../b"),
+            format!("./setup && rm {t}/missing/../id.json"),
             format!("find {t}/missing/.. -mindepth 1 -delete"),
             // As its text spells it, the home's entries: judged so too.
             format!("rm -rf {}/tlink/../*", home.display()),
@@ -2574,6 +2607,11 @@ mod tests {
         let silent = [
             format!("rm -rf {t}/a/../b"),
             format!("rm -rf {t}/missing/b"),
+            // Where the line runs nothing that could make a link, the `..` folds as text.
+            format!("rm -rf {t}/missing/../b"),
+            format!("mkdir {t}/made && cd {t}/made && rm -rf ../*"),
+            format!("mkdir -p {t}/x && rm -rf {t}/x/../y"),
+            format!("rm {t}/missing/../id.json"),
             format!("rm -rf {t}/link"),
             format!("cd {t}/link/.. && rm -rf a"),
             format!("cd {t}/a && rm -rf ../b/*"),
@@ -2587,6 +2625,74 @@ mod tests {
                 let verdict = decide_in(cmd, &session, &runtime);
                 assert!(
                     matches!(verdict, Some(Verdict::Deny(_))),
+                    "{tier:?} {cmd}: {verdict:?}"
+                );
+            }
+            for cmd in &silent {
+                assert_eq!(decide_in(cmd, &session, &runtime), None, "{tier:?} {cmd}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_delete_through_a_part_the_line_makes_is_refused_on_a_line_that_makes_links() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-made-{}-{nanos}", std::process::id()));
+        let (home, proj, temp) = (base.join("home"), base.join("work/proj"), base.join("temp"));
+        for dir in [
+            home.join("Documents"),
+            proj.join(".git"),
+            proj.join("build"),
+            temp.join("a"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(temp.join("a/keep.txt"), "keep").unwrap();
+        std::os::unix::fs::symlink(&home, temp.join("link")).unwrap();
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(real(&proj)),
+            homes: vec![home.clone(), real(&home)],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let (t, h, p) = (temp.display(), home.display(), proj.display());
+        let refused = [
+            format!("ln -s {h} {t}/l && rm -rf {t}/l/*"),
+            format!("ln -s {p} {t}/l && rm -rf {t}/l/*"),
+            format!("ln -s {h} {t}/l && rm -rf {t}/l/Documents"),
+            format!("ln -s {h} {t}/l && rm -rf {t}/l/"),
+            format!("ln -s {h} {t}/l && cd {t}/l && rm -rf *"),
+            format!("ln -s {h} {t}/l && cd {t}/l && rm -rf Documents"),
+            format!("ln -sfn {h} {t}/l; rm {t}/l/id.json"),
+            format!("ln -s {h} {t}/l && find {t}/l/ -delete"),
+            format!("ln -s {h} {t}/l && rsync -a --delete {t}/a/ {t}/l/"),
+            format!("cp -P {t}/link {t}/c && rm -rf {t}/c/*"),
+            format!("mv {t}/link {t}/m && rm -rf {t}/m/*"),
+            format!("rsync -a {t}/link {t}/r && rm -rf {t}/r/*"),
+        ];
+        let silent = [
+            "mkdir -p out && rm -rf out/*".to_string(),
+            "git init y && rm -rf y/.git".to_string(),
+            "rm -rf dist/* && npm run build".to_string(),
+            format!("ln -s {h} {t}/l && rm -rf {t}/l"),
+            format!("ln -s {h} {t}/l && rm -rf {t}/a/*"),
+            "ln -s ../shared/config.yml config.yml && rm -rf build/*".to_string(),
+            format!("cp {t}/a/keep.txt {t}/k && rm -rf {t}/new/*"),
+            format!("mkdir -p {t}/new && rm -rf {t}/new/*"),
+        ];
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            for cmd in &refused {
+                let verdict = decide_in(cmd, &session, &runtime);
+                assert!(
+                    matches!(&verdict, Some(Verdict::Deny(reason)) if reason.contains("which the line makes first")),
                     "{tier:?} {cmd}: {verdict:?}"
                 );
             }

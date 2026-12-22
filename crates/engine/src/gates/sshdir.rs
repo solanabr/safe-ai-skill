@@ -16,15 +16,19 @@
 //! resolved) or, by convention, `/home/<u>`, `/Users/<u>`, `/root` or `/var/root`; a `.ssh`
 //! directory anywhere else (a project's deploy templates) is not. Names are compared without case.
 //!
-//! [`decide_file`] judges Write, Edit, MultiEdit and NotebookEdit (and so Codex `apply_patch`
-//! and opencode's write tools), on the path as given and its symlink-resolved form.
-//! [`decide_bash`] judges where a Bash command writes, by position from the shell parser: a
-//! redirect or here-document onto the file, `tee`, the destination of `cp`, `mv`, `install`,
-//! `ln`, `rsync`, `ditto` and `scp` (a directory destination takes the source's name), `mv`'s
-//! source, `dd of=`, `truncate`, `rm`, `unlink`, `shred`, an in-place `sed -i`, `perl -i` or
-//! `ruby -i`, an editor, `curl -o`, `wget -O`/`-P`, `aria2c -o`/`-d`, `ssh-keygen -f` (the key
-//! and its `.pub`), and interpreter code that gives a file there to a call that writes. Variables
-//! the line assigns and `cd` targets are followed.
+//! [`decide_file`] judges Write, Edit, MultiEdit and NotebookEdit (and so Codex `apply_patch` and
+//! opencode's write tools), on the path as its text folds and as the system opens it, a `..` after
+//! a link stepping back from where the link leads, each also symlink-resolved; a file tool makes no
+//! link, so a `..` after a name that is not there yet folds as text. In a shell command such a
+//! `..`, which a link the line makes could lead anywhere, is taken at its worst. A written word
+//! whose last part names an ssh file (a login file, `config`, a key) or that is a pattern is also
+//! read through the links of its existing part. [`decide_bash`] judges where a Bash command writes,
+//! by position from the shell parser: a redirect or here-document onto the file, `tee`, the
+//! destination of `cp`, `mv`, `install`, `ln`, `rsync`, `ditto` and `scp` (a directory destination
+//! takes the source's name), `mv`'s source, `dd of=`, `truncate`, `rm`, `unlink`, `shred`, an
+//! in-place `sed -i`, `perl -i` or `ruby -i`, an editor, `curl -o`, `wget -O`/`-P`,
+//! `aria2c -o`/`-d`, `ssh-keygen -f` (the key and its `.pub`), and interpreter code that gives a
+//! file there to a call that writes. Variables the line assigns and `cd` targets are followed.
 //!
 //! Call lines: `main::file_write_decision` and `main::strictest_verdict_of` (the file tools and
 //! `apply_patch`), `permreq::classify` (the file tools), and the `shellcmd` list (Bash).
@@ -214,15 +218,28 @@ pub fn decide_file(
         return None;
     }
     let homes = targets::session_homes();
-    let raw = file_path(path, cwd, homes.first().map(PathBuf::as_path))?;
-    std::iter::once(raw.clone())
-        .chain(resolved(&raw))
-        .find_map(|file| judge(path, &file, Change::Write, &homes, tier))
+    let expanded = expanded(path, homes.first().map(PathBuf::as_path));
+    let raw = targets::absolute(&expanded, Some(cwd))?;
+    let mut places: Vec<PathBuf> = std::iter::once(raw.clone()).chain(resolved(&raw)).collect();
+    // A file tool's path counts both ways: Claude Code folds `..` as text, while Codex's
+    // `apply_patch` opens the path as it is, a `..` after a link stepping back from where the link
+    // leads. A file tool makes no link, and `apply_patch` makes a folder that is not there yet as a
+    // folder: a `..` after one folds as text.
+    let rooted = match Path::new(&expanded).has_root() {
+        true => PathBuf::from(&expanded),
+        false => cwd.join(&expanded),
+    };
+    if let Some(real) = crate::localfs::landing(&rooted).into_moved() {
+        places.extend(resolved(&real).into_iter().chain([real]));
+    }
+    places
+        .iter()
+        .find_map(|file| judge(path, file, Change::Write, &homes, tier))
 }
 
 /// The verdict on where a Bash command writes in `~/.ssh` (see the module docs).
 pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> Option<Verdict> {
-    if command.len() > MAX_PARSE_BYTES || !command.to_ascii_lowercase().contains(".ssh") {
+    if command.len() > MAX_PARSE_BYTES || !shell::either_spelling(command, concerns) {
         return None;
     }
     let env = |k: &str| std::env::var(k).ok();
@@ -242,13 +259,25 @@ pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> O
         let mut written = written(cmd).into_iter();
         let mut redirected = streams.iter().flat_map(|s| s.written());
         found = written
-            .find_map(|(target, change)| judged(&target.shown(), target.files(scope), change))
-            .or_else(|| redirected.find_map(|w| judged(&w.text, scope.paths(w), Change::Write)));
+            .find_map(|(target, change)| {
+                judged(&target.shown(), target.all_files(scope, &homes), change)
+            })
+            .or_else(|| {
+                redirected.find_map(|w| {
+                    let files = Target::Path(w.clone()).all_files(scope, &homes);
+                    judged(&w.text, files, Change::Write)
+                })
+            });
     });
-    // What a loop or a group writes.
+    // What a loop, a group or a redirect with no command writes.
     let mut others = parsed.output_files.iter().filter(|f| !parsed.is_claimed(f));
     found
-        .or_else(|| others.find_map(|f| judged(f, end.paths(&Word::spelled(f)), Change::Write)))
+        .or_else(|| {
+            others.find_map(|f| {
+                let files = Target::Path(Word::spelled(f)).all_files(&end, &homes);
+                judged(f, files, Change::Write)
+            })
+        })
         .or_else(|| {
             code(&parsed).iter().find_map(|code| {
                 let written = code_written(code, &homes).into_iter();
@@ -406,10 +435,9 @@ pub(crate) fn loses_hosts(before: &str, after: &str) -> bool {
     !before.is_empty() && before.is_disjoint(&hosts(after))
 }
 
-/// A file tool's path made absolute: a leading `~` or `$HOME` expanded, a relative path joined
-/// to `cwd`, `.` and `..` folded.
-fn file_path(path: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let expanded = match (path.strip_prefix('~'), home) {
+/// A file tool's path with a leading `~` or `$HOME` expanded.
+fn expanded(path: &str, home: Option<&Path>) -> String {
+    match (path.strip_prefix('~'), home) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
             format!("{}{rest}", home.to_string_lossy())
         }
@@ -422,8 +450,49 @@ fn file_path(path: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
             (Some(rest), Some(home)) => format!("{}{rest}", home.to_string_lossy()),
             _ => path.to_string(),
         },
-    };
-    targets::absolute(&expanded, Some(cwd))
+    }
+}
+
+/// Whether `text`, a command as written or as the parser resolves its words
+/// ([`shell::either_spelling`]), may write into `~/.ssh`: it names `.ssh`, or has a word that may
+/// reach it through a link (one ending in an [`ssh_name`], a pattern, or one the hook cannot fill
+/// in, which counts at its worst).
+fn concerns(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let names = [
+        ".ssh",
+        "authorized_keys",
+        "config",
+        "id_",
+        "environment",
+        "/rc",
+    ];
+    names.iter().any(|needle| lower.contains(needle)) || text.contains(['*', '?', '[', '$', '`'])
+}
+
+/// Whether `name`, a path's last part, can name a file in `~/.ssh` that matters: a login file, the
+/// client's `config` or a key (`id_…`). A written word that ends in one is also read through the
+/// links of its existing part.
+fn ssh_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    LOGIN_FILES.contains(&name.as_str()) || name == "config" || name.starts_with("id_")
+}
+
+/// Where `rest`, what follows a part of a path that is not there yet (which a link the line makes
+/// could lead anywhere), may be at worst: in each home, and for an [`ssh_name`] in each home's
+/// `.ssh`.
+fn worst(rest: &Path, homes: &[PathBuf]) -> Vec<PathBuf> {
+    let named = rest
+        .file_name()
+        .is_some_and(|name| ssh_name(&name.to_string_lossy()));
+    let mut out = Vec::new();
+    for home in homes {
+        out.push(home.join(rest));
+        if named {
+            out.push(home.join(".ssh").join(rest));
+        }
+    }
+    out
 }
 
 /// `path` with symlinks resolved: the file itself when it exists, else its nearest existing
@@ -438,12 +507,18 @@ fn resolved(path: &Path) -> Option<PathBuf> {
     (real != path).then_some(real)
 }
 
+/// The name a file the command does not name may have at worst: one that grants a login.
+const WORST_NAME: &str = "authorized_keys";
+
 /// A place a command writes.
 enum Target<'a> {
     /// A file path.
     Path(Word),
     /// Files named `names` written into the directory `word` names.
     Into(&'a Word, Vec<String>),
+    /// Files the command does not name, written into the directory `word` names: an archive
+    /// unpacked, a folder's contents copied or synced. At worst one is [`WORST_NAME`].
+    Contents(Word),
 }
 
 impl Target<'_> {
@@ -456,18 +531,148 @@ impl Target<'_> {
                 let files = dirs.iter().flat_map(|d| names.iter().map(|n| d.join(n)));
                 files.collect()
             }
+            Target::Contents(word) => scope
+                .paths(word)
+                .iter()
+                .map(|d| d.join(WORST_NAME))
+                .collect(),
         }
+    }
+
+    /// [`Target::files`], and where else they may be. A file whose last part is an [`ssh_name`], or
+    /// that a pattern matches, is also read through the links of its existing part. Where a `..`
+    /// steps back from a name that is not there yet, which a link the line makes could lead
+    /// anywhere, the rest after it counts at its worst ([`worst`]); so does a word the hook cannot
+    /// fill in ([`unfilled`]).
+    fn all_files(&self, scope: &Scope, homes: &[PathBuf]) -> Vec<PathBuf> {
+        let (word, names): (&Word, Vec<String>) = match self {
+            Target::Path(word) => (word, Vec::new()),
+            Target::Into(word, names) => (word, names.clone()),
+            Target::Contents(word) => (word, vec![WORST_NAME.to_string()]),
+        };
+        let names = &names[..];
+        let texts = scope.texts(word);
+        let pattern = texts.iter().any(|t| t.pattern);
+        let mut out = self.files(scope);
+        if texts.is_empty() && !matches!(self, Target::Into(..)) {
+            out.extend(unfilled(word, names, scope));
+        }
+        let through: Vec<PathBuf> = out
+            .iter()
+            .filter(|file| {
+                pattern
+                    || file
+                        .file_name()
+                        .is_some_and(|name| ssh_name(&name.to_string_lossy()))
+            })
+            .filter_map(|file| resolved(file))
+            .collect();
+        out.extend(through);
+        for tail in texts
+            .iter()
+            .filter_map(|t| t.unplaced(scope.dir.as_deref()))
+        {
+            let rests: Vec<PathBuf> = match names {
+                [] => vec![tail],
+                names => names.iter().map(|name| tail.join(name)).collect(),
+            };
+            out.extend(rests.iter().flat_map(|rest| worst(rest, homes)));
+        }
+        out
     }
 
     fn shown(&self) -> String {
         match self {
-            Target::Path(word) => word.text.clone(),
+            Target::Path(word) | Target::Contents(word) => word.text.clone(),
             Target::Into(word, names) => match names.first() {
                 Some(n) => format!("{}/{n}", word.text.trim_end_matches('/')),
                 None => word.text.clone(),
             },
         }
     }
+}
+
+/// Where a written word whose last part the hook cannot fill in (`"$TMPDIR"/sshl/$f`, `$f` from a
+/// substitution) may write, at worst: a file named `names` (else [`WORST_NAME`]) in the folder its
+/// other parts name, also through that folder's links. A folder that cannot be filled in either
+/// (`~` after `export HOME=$(mktemp -d)`) says nothing.
+fn unfilled(word: &Word, names: &[String], scope: &Scope) -> Vec<PathBuf> {
+    let names: Vec<&str> = match names {
+        [] => vec![WORST_NAME],
+        names => names.iter().map(String::as_str).collect(),
+    };
+    let folder = match word.text.rsplit_once('/') {
+        Some(("", _)) => Some("/"),
+        Some((folder, _)) => Some(folder),
+        None => None,
+    };
+    let dirs: Vec<PathBuf> = match folder {
+        Some(folder) => {
+            let texts = scope.texts_of(word, folder);
+            let rooted = |text: &str| match Path::new(text).has_root() {
+                true => Some(PathBuf::from(text)),
+                false => scope.dir.as_ref().map(|dir| dir.join(text)),
+            };
+            texts.iter().filter_map(|t| rooted(&t.text)).collect()
+        }
+        None => scope.dir.iter().cloned().collect(),
+    };
+    let mut out = Vec::new();
+    for dir in dirs {
+        for name in &names {
+            let file = dir.join(name);
+            out.extend(resolved(&file));
+            out.push(file);
+        }
+    }
+    out
+}
+
+/// Whether the `tar` command `cmd` unpacks an archive: `-x`, `--extract`, `--get`, or an `x` among
+/// the letters of its first word (`xzf`) or of a short option (`-xf`).
+fn tar_extracts(cmd: &SimpleCommand) -> bool {
+    cmd.words.iter().skip(1).enumerate().any(|(i, w)| {
+        let text = w.text.as_str();
+        match text.strip_prefix("--") {
+            Some(long) => matches!(long, "extract" | "get"),
+            None => match text.strip_prefix('-') {
+                Some(short) => short.contains('x'),
+                None => i == 0 && text.contains('x'),
+            },
+        }
+    })
+}
+
+/// Whether the `unzip` command `cmd` unpacks: not when it only lists, tests or shows (`-l`, `-t`,
+/// `-v`, `-z`, `-Z`).
+fn unzip_extracts(cmd: &SimpleCommand) -> bool {
+    !cmd.words
+        .iter()
+        .skip(1)
+        .any(|w| matches!(w.text.as_str(), "-l" | "-t" | "-v" | "-z" | "-Z"))
+}
+
+/// The folder the unpacking command `cmd` writes into when `unpacks`: the value of one of `flags`
+/// (`-C dir`, `--directory=dir`, `-Cdir`), else the folder it runs in.
+fn unpacked_into(cmd: &SimpleCommand, flags: &[&str], unpacks: bool) -> Option<Word> {
+    if !unpacks {
+        return None;
+    }
+    for (i, w) in cmd.words.iter().enumerate() {
+        for flag in flags {
+            if w.text == *flag {
+                return cmd.words.get(i + 1).cloned();
+            }
+            if let Some(value) = w.text.strip_prefix(&format!("{flag}=")) {
+                return Some(Word::spelled(value));
+            }
+            let short = flag.len() == 2 && !w.text.starts_with("--");
+            if short && w.text.len() > 2 && w.text.starts_with(flag) {
+                return Some(Word::spelled(&w.text[2..]));
+            }
+        }
+    }
+    Some(Word::spelled("."))
 }
 
 /// Flags that take the next word as their value, by program.
@@ -687,6 +892,13 @@ fn written(cmd: &SimpleCommand) -> Vec<(Target<'_>, Change)> {
                     })
                     .collect()
             };
+            // What `ditto` copies, and a source spelled with a trailing `/` (`rsync`, BSD `cp`),
+            // is a folder's contents, whose names the line does not give.
+            let contents = |sources: &[&Word]| {
+                program == "ditto"
+                    || (matches!(program.as_str(), "rsync" | "cp")
+                        && sources.iter().any(|w| w.text.ends_with('/')))
+            };
             if let Some(dir) = cmd.words.iter().enumerate().find_map(|(i, w)| {
                 if w.text == "-t" || w.text == "--target-directory" {
                     cmd.words.get(i + 1)
@@ -695,14 +907,30 @@ fn written(cmd: &SimpleCommand) -> Vec<(Target<'_>, Change)> {
                 }
             }) {
                 out.push(Target::Into(dir, names(&local)));
+                if contents(&local) {
+                    out.push(Target::Contents(dir.clone()));
+                }
             } else if let Some((dest, sources)) = local.split_last() {
                 if !sources.is_empty() || program == "ln" {
                     out.push(path(dest));
                     out.push(Target::Into(dest, names(sources)));
                 }
+                if !sources.is_empty() && contents(sources) {
+                    out.push(Target::Contents((*dest).clone()));
+                }
                 if program == "mv" {
                     moved.extend(sources.iter().map(|w| path(w)));
                 }
+            }
+        }
+        "tar" | "gtar" | "bsdtar" => {
+            if let Some(dir) = unpacked_into(cmd, &["-C", "--directory"], tar_extracts(cmd)) {
+                out.push(Target::Contents(dir));
+            }
+        }
+        "unzip" => {
+            if let Some(dir) = unpacked_into(cmd, &["-d"], unzip_extracts(cmd)) {
+                out.push(Target::Contents(dir));
             }
         }
         "curl" => {
@@ -785,15 +1013,47 @@ fn code(parsed: &shell::Parsed) -> Vec<&str> {
                 .iter()
                 .skip(at + 1)
                 .map(|w| w.text.as_str())
-                .filter(|t| t.contains(".ssh")),
+                .filter(|t| names_ssh(t)),
         );
     }
     out
 }
 
+/// Whether `code` names `.ssh` or an [`ssh_name`] a link may lead into it.
+fn names_ssh(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    let names = [
+        ".ssh",
+        "authorized_keys",
+        "id_",
+        "environment",
+        "config",
+        "/rc",
+    ];
+    names.iter().any(|name| lower.contains(name))
+}
+
+/// `quoted`, a path in code, with a leading `~/`, `$HOME` or temporary-folder variable filled in.
+fn filled(quoted: &str, home: &Path) -> PathBuf {
+    let temp = std::env::var("TMPDIR").ok();
+    let vars = [
+        ("~/", Some(home.to_string_lossy().into_owned() + "/")),
+        ("${HOME}", Some(home.to_string_lossy().into_owned())),
+        ("$HOME", Some(home.to_string_lossy().into_owned())),
+        ("${TMPDIR}", temp.clone()),
+        ("$TMPDIR", temp),
+    ];
+    for (var, value) in vars {
+        if let (Some(rest), Some(value)) = (quoted.strip_prefix(var), value) {
+            return PathBuf::from(format!("{value}{rest}"));
+        }
+    }
+    PathBuf::from(quoted)
+}
+
 /// The files in `~/.ssh` that `code` gives a call that writes, as it spells them.
 fn code_written(code: &str, homes: &[PathBuf]) -> Vec<(String, PathBuf)> {
-    if !code.contains(".ssh") {
+    if !names_ssh(code) {
         return Vec::new();
     }
     let home = homes
@@ -802,7 +1062,16 @@ fn code_written(code: &str, homes: &[PathBuf]) -> Vec<(String, PathBuf)> {
         .unwrap_or_else(|| PathBuf::from("/home/user"));
     let joined = names_home(code);
     let file = |quoted: &str| -> Option<PathBuf> {
-        let at = quoted.find(".ssh/")?;
+        let Some(at) = quoted.find(".ssh/") else {
+            // A file with an ssh name through a link to `~/.ssh`, as the shell fills in its
+            // variables before the code runs.
+            let name = Path::new(quoted)
+                .file_name()?
+                .to_string_lossy()
+                .into_owned();
+            let real = resolved(&filled(quoted, &home)).filter(|_| ssh_name(&name))?;
+            return classify(&real, homes).map(|_| real);
+        };
         let (before, rest) = quoted.split_at(at);
         // `'~/.ssh/x'`, and what the code puts behind the home: `homedir() + '/.ssh/x'`,
         // `f'{home}/.ssh/x'`.

@@ -1487,9 +1487,11 @@ const MAX_DIRECTORIES: usize = 16;
 /// Where `cmd` may run, following the `cd`s before it on the line from `start`. `None` when one is
 /// not spelled out or leads to no directory there is, or something else changes it (`env -C`).
 ///
-/// A directory counts as the shell spells it in `$PWD` and, where a link in it leads elsewhere, as the
-/// system has the process there ([`cd_readings`]): a later `cd ..` steps back over the first, a
-/// program that looks around it (Anchor finding its `Anchor.toml`) starts from the second.
+/// A directory counts where its text folds, as the shell spells it in `$PWD`, and where it physically
+/// resolves, as `cd -P`, a shell set to follow links (which a user's startup files may set unseen)
+/// and bash's fallback take it, each also without its links ([`cd_readings`]): a later `cd ..` steps
+/// back over each, and a program that looks around it (Anchor finding its `Anchor.toml`) starts from
+/// each. The stricter verdict counts.
 fn directories(cmd: &SimpleCommand, parsed: &Parsed, start: &Path) -> Option<Directories> {
     let mut dirs = Directories {
         current: vec![start.to_path_buf()],
@@ -1503,56 +1505,39 @@ fn directories(cmd: &SimpleCommand, parsed: &Parsed, start: &Path) -> Option<Dir
     let at = position(parsed, cmd);
     let before = parsed.commands.iter().enumerate().take(at);
     let mut moved = false;
-    // The current directories as `$PWD` spells them, which a `cd` starts from.
-    let mut logical = dirs.current.clone();
-    // `cd` follows links (`set -P`, zsh's `setopt chase_links`).
-    let mut follows = false;
-    for (i, c) in before {
-        if let Some(on) = super::creddump::follows_links(c) {
-            follows = on;
-            continue;
-        }
-        if !matches!(c.program().as_str(), "cd" | "pushd" | "popd") {
-            continue;
-        }
+    for (i, c) in before.filter(|(_, c)| matches!(c.program().as_str(), "cd" | "pushd" | "popd")) {
         // Back to where the shell was before the line, which the line does not say.
         let first = !moved;
         moved = true;
         dirs.skippable |= !parsed.ran_before(i, at);
         dirs.certain &= !c.indirect;
+        // An option word is never the directory.
         let mut args = c.words.iter().skip(1);
         let to = args.find(|w| !w.text.starts_with('-') || w.text == "-");
-        let physical = follows || super::creddump::cd_physical(c);
         let back = c.program() == "popd" || to.is_some_and(|to| to.text == "-");
         if back && first {
             return None;
         }
-        (logical, dirs.current) = match to {
+        dirs.current = match to {
             // Back to where the line was.
-            _ if c.program() == "popd" => (dirs.visited.clone(), dirs.visited.clone()),
-            Some(to) if to.text == "-" => (dirs.visited.clone(), dirs.visited.clone()),
+            _ if c.program() == "popd" => dirs.visited.clone(),
+            Some(to) if to.text == "-" => dirs.visited.clone(),
             Some(to) => {
                 let from = match dirs.certain {
-                    true => &logical,
+                    true => &dirs.current,
                     false => &dirs.visited,
                 };
                 let joined = from
                     .iter()
                     .filter_map(|dir| context::named_file(&to.text, Some(dir)))
                     .filter(|dir| crate::localfs::is_dir(dir));
-                let (mut spelled, mut current) = (Vec::new(), Vec::new());
-                for dir in joined {
-                    let (pwd, readings) = cd_readings(&dir, physical);
-                    for reading in readings {
-                        if !current.contains(&reading) {
-                            current.push(reading);
-                        }
-                    }
-                    if !spelled.contains(&pwd) {
-                        spelled.push(pwd);
+                let mut current: Vec<PathBuf> = Vec::new();
+                for reading in joined.flat_map(|dir| cd_readings(&dir)) {
+                    if !current.contains(&reading) {
+                        current.push(reading);
                     }
                 }
-                (spelled, current)
+                current
             }
             None => return None,
         };
@@ -1579,31 +1564,26 @@ fn position(parsed: &Parsed, cmd: &SimpleCommand) -> usize {
     found.unwrap_or(parsed.commands.len())
 }
 
-/// Where a `cd` to the folder `dir` leaves the shell: the directory as `$PWD` spells it, and every
-/// reading of it, that one first. The shell's own `cd` folds `..` as text ([`without_dots`]), and
-/// where that names no folder it goes where the system takes the path, as bash does; the system has
-/// the process in that folder without its links. `cd -P` (`physical`) steps back from where a link
-/// leads ([`physically`]) and spells the folder without links in `$PWD`; the folded text stays a
-/// reading then, and the stricter verdict counts.
-fn cd_readings(dir: &Path, physical: bool) -> (PathBuf, Vec<PathBuf>) {
+/// Where a `cd` to the folder `dir` may leave the shell, each place once: where its text folds, as
+/// the shell's own `cd` folds `..` ([`without_dots`]), and where it physically resolves, a `..`
+/// stepping back from where a link leads ([`physically`]); and each without its links, where the
+/// system has the process.
+fn cd_readings(dir: &Path) -> Vec<PathBuf> {
     let folded = without_dots(dir);
     let real = |path: &Path| crate::localfs::canonicalize(path).ok();
-    let opened = physical || !crate::localfs::is_dir(&folded);
-    let pwd = match opened {
-        true => real(dir).unwrap_or_else(|| physically(dir)),
-        false => folded.clone(),
-    };
-    let mut readings = vec![pwd.clone()];
-    let mut more = vec![Some(folded.clone()), real(&folded)];
-    if opened {
-        more.extend([Some(physically(dir)), real(dir)]);
-    }
-    for reading in more.into_iter().flatten() {
-        if !readings.contains(&reading) {
-            readings.push(reading);
+    let readings = [
+        Some(folded.clone()),
+        real(&folded),
+        Some(physically(dir)),
+        real(dir),
+    ];
+    let mut out: Vec<PathBuf> = Vec::new();
+    for reading in readings.into_iter().flatten() {
+        if !out.contains(&reading) {
+            out.push(reading);
         }
     }
-    (pwd, readings)
+    out
 }
 
 /// `dir` as `cd -P` follows it: a `..` after a link steps back from where the link leads.
@@ -4368,10 +4348,11 @@ mod tests {
         assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
     }
 
-    /// After `cd` through a link the line is in the folder as the shell spells it and where the link
-    /// leads; a `cd ..` steps back over the first, unless `cd -P`, `set -P` or zsh's `chase_links`
-    /// take it from the second. A relative `config.yml` written there is the CLI config when either
-    /// is a `solana/cli` folder.
+    /// After `cd` through a link the line is in the folder where its text folds and where it
+    /// physically resolves, whatever the options say: a `cd ..` steps back over each, as the shell's
+    /// own `cd` and one that follows links (`cd -P`, `-LP`, zsh's `-P -L`, `set -P`, `chase_links`,
+    /// bash's fallback) do. A relative `config.yml` written there is the CLI config when one is a
+    /// `solana/cli` folder.
     #[cfg(unix)]
     #[test]
     fn a_cd_through_a_link_is_in_the_folder_as_spelled_and_where_the_link_leads() {
@@ -4398,24 +4379,27 @@ mod tests {
         let here = current("cd {W}/temp/link && anchor deploy");
         assert!(here.contains(&root.join("temp/link")), "{here:?}");
         assert!(here.contains(&real("home/sub")), "{here:?}");
-        let back = current("cd {W}/temp/link && cd .. && anchor deploy");
-        assert!(back.contains(&root.join("temp")), "{back:?}");
-        assert!(!back.contains(&real("home")), "{back:?}");
         for line in [
+            "cd {W}/temp/link && cd .. && anchor deploy",
             "cd {W}/temp/link/.. && anchor deploy",
-            "cd -PL {W}/temp/link/.. && anchor deploy",
-        ] {
-            assert!(!current(line).contains(&real("home")), "{line}");
-        }
-        for line in [
             "cd -P {W}/temp/link/.. && anchor deploy",
             "cd -LP {W}/temp/link/.. && anchor deploy",
-            "set -P; cd {W}/temp/link/.. && anchor deploy",
-            "setopt chase_links; cd {W}/temp/link/.. && anchor deploy",
+            "cd -PL {W}/temp/link/.. && anchor deploy",
+            "cd -P -L {W}/temp/link/.. && anchor deploy",
+            "cd -eP {W}/temp/link/.. && anchor deploy",
             "cd {W}/temp/link && cd -P . && cd .. && anchor deploy",
         ] {
-            assert!(current(line).contains(&real("home")), "{line}");
+            let found = current(line);
+            assert!(found.contains(&root.join("temp")), "{line}: {found:?}");
+            assert!(found.contains(&real("home")), "{line}: {found:?}");
         }
+        // bash's fallback: `link/../a` folds to `temp/a`, there; `link/../sub` to `temp/sub`, not
+        // there, and the shell lands in the home's `sub`.
+        let fallback = current("cd {W}/temp/link/../sub && anchor deploy");
+        assert!(fallback.contains(&real("home/sub")), "{fallback:?}");
+        let plain = current("cd {W}/temp/a && cd .. && anchor deploy");
+        assert!(plain.contains(&root.join("temp")), "{plain:?}");
+        assert!(!plain.contains(&real("home")), "{plain:?}");
         let written = |line: &str| {
             let line = line.replace("{W}", &w);
             let parsed = shell::parse(&line);

@@ -118,7 +118,8 @@ impl Text {
     /// Where it lands for a command running in `dir` when a `..` in it follows a part that is not
     /// there or cannot be looked up ([`crate::localfs::Landing::Unknown`]): the rest after that
     /// `..`, which may be anywhere a link the line makes leads. In a pattern only the part before
-    /// its first wildcard counts; a `..` after a wildcard steps back from each match.
+    /// its first wildcard counts; a `..` after a wildcard steps back from each match. A guard takes
+    /// it only where the line could make a link ([`Scope::unplaced`], [`may_make_links`]).
     pub(crate) fn unplaced(&self, dir: Option<&Path>) -> Option<PathBuf> {
         let text = match self.pattern {
             true => literal_part(&self.text),
@@ -134,6 +135,40 @@ impl Text {
             _ => None,
         }
     }
+
+    /// The first part of it, for a command running in `dir`, that is not there now when the path
+    /// goes on through it: a name after it, or a `/` behind it, which takes a link there to where
+    /// it points. In a pattern only the parts before its first wildcard are looked up, and the
+    /// pattern goes on past them. `None` when they are all there, or only the last one is not.
+    pub(crate) fn missing_part(&self, dir: Option<&Path>) -> Option<PathBuf> {
+        let literal = match self.pattern {
+            true => literal_part(&self.text),
+            false => self.text.as_str(),
+        };
+        let goes_on = literal.len() < self.text.len() || self.text.ends_with('/');
+        let readings = match literal {
+            "" => dir.map(|dir| vec![dir.to_path_buf()]).unwrap_or_default(),
+            _ => readings(literal, dir),
+        };
+        readings.iter().find_map(|path| {
+            let (part, last) = first_missing(path)?;
+            (!last || goes_on).then_some(part)
+        })
+    }
+}
+
+/// The first part of the absolute `path` that is not there (or cannot be looked up), and whether
+/// it is the last part.
+fn first_missing(path: &Path) -> Option<(PathBuf, bool)> {
+    let mut at = PathBuf::new();
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        at.push(part);
+        if matches!(part, Component::Normal(_)) && crate::localfs::symlink_metadata(&at).is_err() {
+            return Some((at, parts.peek().is_none()));
+        }
+    }
+    None
 }
 
 /// Every text of `first` followed by every one of `second`; none when they get too long.
@@ -186,6 +221,10 @@ pub(crate) struct Scope<'a> {
     tested: HashSet<String>,
     /// Any of them may: a file was sourced, or the line is a part of another one.
     open: bool,
+    /// A command of the line could make a link ([`may_make_links`]): only then is a `..` after a
+    /// name that is not there taken at its worst ([`Text::unplaced`]); else it folds as text.
+    /// [`walk`] sets it for the line; elsewhere it stays on.
+    links_may: bool,
 }
 
 impl<'a> Scope<'a> {
@@ -214,6 +253,7 @@ impl<'a> Scope<'a> {
             exports: false,
             tested: HashSet::new(),
             open: part,
+            links_may: true,
         }
     }
 
@@ -261,10 +301,23 @@ impl<'a> Scope<'a> {
         let dir = self.dir.as_deref();
         let texts = self.texts(word);
         let rooted = texts.iter().filter_map(|t| rooted(&t.text, dir));
+        let kept = |landing: &Landing| match landing {
+            Landing::Plain => false,
+            Landing::Moved(_) => true,
+            Landing::Unknown { .. } => self.links_may,
+        };
         rooted
             .map(|path| crate::localfs::landing(&path))
-            .filter(|landing| *landing != Landing::Plain)
+            .filter(kept)
             .collect()
+    }
+
+    /// [`Text::unplaced`] of `text` where the line could make a link there
+    /// ([`may_make_links`]); else `None`, and its `..` folds as text.
+    pub(crate) fn unplaced(&self, text: &Text) -> Option<PathBuf> {
+        self.links_may
+            .then(|| text.unplaced(self.dir.as_deref()))
+            .flatten()
     }
 
     fn expanded(&self, word: &Word, text: &str) -> Vec<Text> {
@@ -669,6 +722,49 @@ impl<'a> Scope<'a> {
     }
 }
 
+/// Whether the line `parsed`, whose start sees `start`, makes a link a path may go through: `ln`,
+/// or `cp`, `mv`, `rsync` or `ditto` with a source that is a link now, which it copies or moves as
+/// one.
+pub(crate) fn makes_links(parsed: &Parsed, start: &Scope) -> bool {
+    let mut made = false;
+    walk(parsed, start.clone(), &mut |cmd, _, scope| {
+        made = made || link_maker(cmd, scope);
+    });
+    made
+}
+
+/// Whether `cmd`, run with `scope`, makes a link ([`makes_links`]).
+fn link_maker(cmd: &SimpleCommand, scope: &Scope) -> bool {
+    let words = match cmd.program().as_str() {
+        "busybox" | "toybox" => cmd.words.get(1..).unwrap_or_default(),
+        _ => &cmd.words[..],
+    };
+    let Some((first, args)) = words.split_first() else {
+        return false;
+    };
+    match shell::base_name(&first.text).as_str() {
+        "ln" | "gln" => true,
+        "cp" | "gcp" | "mv" | "gmv" | "rsync" | "ditto" => {
+            let operands: Vec<&Word> = args.iter().filter(|w| !w.text.starts_with('-')).collect();
+            // With a target directory flag every operand is a source; else all but the last.
+            let to_dir = args
+                .iter()
+                .any(|w| w.text == "-t" || w.text.starts_with("--target-directory"));
+            let sources = match operands.split_last() {
+                Some((_, sources)) if !to_dir => sources,
+                _ => &operands[..],
+            };
+            let is_link = |path: &PathBuf| {
+                crate::localfs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+            };
+            sources
+                .iter()
+                .any(|word| scope.paths(word).iter().any(is_link))
+        }
+        _ => false,
+    }
+}
+
 /// Take the line `parsed` in the order it runs: `visit` gets each command, and what it reads and
 /// writes, with what it sees. Returns what the line's end sees.
 pub(crate) fn walk<'a>(
@@ -677,7 +773,26 @@ pub(crate) fn walk<'a>(
     visit: &mut dyn FnMut(&SimpleCommand, Option<&Streams>, &Scope<'a>),
 ) -> Scope<'a> {
     let mut scripts = MAX_SCRIPTS;
+    let mut start = start;
+    start.links_may = may_make_links(parsed);
     walk_at(parsed, start, 0, &mut scripts, visit)
+}
+
+/// Commands that never make a link, whatever they are given.
+const NEVER_LINKS: &[&str] = &[
+    "mkdir", "touch", "cd", "pushd", "popd", "echo", "printf", "cat", "ls", "rm", "rmdir", "test",
+    "[", "true", "false", ":", "pwd", "export", "set", "unset",
+];
+
+/// Whether a command of the line `parsed` could make a link: any but those that never do
+/// ([`NEVER_LINKS`]). A script, an interpreter, a package manager or a build tool may, as `ln` and
+/// the copies [`makes_links`] sees do; so may a script the parse does not see into.
+pub(crate) fn may_make_links(parsed: &Parsed) -> bool {
+    !parsed.opaque_shell_scripts.is_empty()
+        || parsed.commands.iter().any(|cmd| {
+            let program = cmd.program();
+            !program.is_empty() && !NEVER_LINKS.contains(&program.as_str())
+        })
 }
 
 fn walk_at<'a>(
@@ -942,6 +1057,17 @@ fn literal_part(text: &str) -> &str {
     text
 }
 
+/// Whether `text` is a URL (`scheme://…`): a scheme of a letter then letters, digits, `+`, `-` or
+/// `.`, as RFC 3986 spells one.
+fn is_url(text: &str) -> bool {
+    let Some((scheme, _)) = text.split_once("://") else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 /// Whether `text` has a `..` part.
 fn names_parent(text: &str) -> bool {
     text.split(['/', '\\']).any(|part| part == "..")
@@ -958,10 +1084,10 @@ fn physical_dir(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-/// `text` joined to `cwd` where it is relative; `None` for an empty text or a relative one with
-/// no known `cwd`.
+/// `text` joined to `cwd` where it is relative; `None` for an empty text, a URL, which names no
+/// file here, or a relative one with no known `cwd`.
 fn rooted(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
-    if text.is_empty() {
+    if text.is_empty() || is_url(text) {
         return None;
     }
     let text = native(text);
@@ -1645,6 +1771,71 @@ mod tests {
         });
         assert_eq!(seen, ["?"]);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A `..` after a name that is not there is taken at its worst only where the line could make a
+    /// link there: `ln`, a copy of a link, or any command but those that never make one. Elsewhere
+    /// it folds as text.
+    #[test]
+    fn only_a_line_that_could_make_a_link_leaves_a_dotdot_unplaced() {
+        let may = |line: &str| may_make_links(&shell::parse(line));
+        for line in [
+            "rm -rf missing/../b",
+            "mkdir -p x && rm -rf x/../y",
+            "cd a && ls ..",
+            "X=1 rm -rf a",
+            "echo hi > f && cat f",
+            "pushd a && popd && pwd",
+        ] {
+            assert!(!may(line), "{line}");
+        }
+        for line in [
+            "ln -s ~/sub l && rm -rf l/../*",
+            "bash x.sh && rm -rf l/../*",
+            "npm run build && rm -rf dist/../x",
+            "sh -c 'ln -s ~ l'",
+            "cp -P a b",
+            "find . -name x -delete",
+        ] {
+            assert!(may(line), "{line}");
+        }
+        // As a command of the line sees it.
+        let env = |_: &str| None;
+        let seen = |line: &str| {
+            let mut seen = Vec::new();
+            targets_walk(line, scope(&env, false), &mut |cmd, scope| {
+                if cmd.program() == "rm" {
+                    let word = Word::spelled("missing/../b");
+                    let text = scope.texts(&word).remove(0);
+                    let landings = scope.landings(&word);
+                    seen.push((scope.unplaced(&text).is_some(), landings.len()));
+                }
+            });
+            seen
+        };
+        assert_eq!(seen("rm -rf missing/../b"), [(false, 0)]);
+        assert_eq!(seen("bash x.sh && rm -rf missing/../b"), [(true, 1)]);
+    }
+
+    /// A URL names no file here, `..` in it or not: no reading, landing or missing part.
+    #[test]
+    fn a_url_is_no_path() {
+        let cwd = Path::new("/work/proj");
+        for url in [
+            "https://bun.sh/x/../install",
+            "http://example.com/a",
+            "git+ssh://host/repo/../x",
+            "s3://bucket/../key",
+        ] {
+            assert_eq!(rooted(url, Some(cwd)), None, "{url}");
+            assert!(readings(url, Some(cwd)).is_empty(), "{url}");
+            let env = |_: &str| None;
+            let start = scope(&env, false);
+            assert!(start.landings(&Word::spelled(url)).is_empty(), "{url}");
+        }
+        for path in ["src/main.rs", "a:b/../c", "C:/x/../y", "x//y", "./https:/x"] {
+            assert!(rooted(path, Some(cwd)).is_some(), "{path}");
+        }
     }
 
     #[test]

@@ -165,6 +165,10 @@ thread_local! {
 /// links in one lookup (`ELOOP`).
 const MAX_LINKS: usize = 32;
 
+/// Most parts [`landing`] looks up for one path: past them where it lands is not known, so links
+/// planted to point through each other cost no more than this.
+const MAX_LOOKUPS: usize = 4 * MAX_LINKS;
+
 /// What an absolute path names once each `..` in it is taken as the kernel takes it: from the folder
 /// the part before it names, so after a link from where the link leads ([`landing`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,7 +211,8 @@ impl Landing {
 /// Where the absolute `path` lands when each `..` in it is taken as the kernel takes it
 /// ([`Landing`]). A link before a `..` is resolved (a link to a place that is not there yet, from
 /// where it points); a folder before it gives way to `..` as text. A path with no `..`, a relative
-/// one, and any on Windows, whose own `..` is text, are [`Landing::Plain`] with no lookup.
+/// one, and any on Windows, whose own `..` is text, are [`Landing::Plain`] with no lookup. Past
+/// [`MAX_LOOKUPS`] parts looked up, where it lands is not known.
 pub fn landing(path: &Path) -> Landing {
     use std::path::Component;
     if cfg!(windows)
@@ -216,11 +221,13 @@ pub fn landing(path: &Path) -> Landing {
     {
         return Landing::Plain;
     }
-    walk(path, MAX_LINKS)
+    let mut lookups = MAX_LOOKUPS;
+    walk(path, MAX_LINKS, &mut lookups)
 }
 
-/// [`landing`] of `path`, following at most `links` links to places that are not there.
-fn walk(path: &Path, links: usize) -> Landing {
+/// [`landing`] of `path`, following at most `links` links to places that are not there and
+/// looking up at most `lookups` more parts.
+fn walk(path: &Path, links: usize, lookups: &mut usize) -> Landing {
     use std::path::Component;
     let mut out = PathBuf::new();
     let mut moved = false;
@@ -229,7 +236,7 @@ fn walk(path: &Path, links: usize) -> Landing {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
-                match step(&out, links) {
+                match step(&out, links, lookups) {
                     Step::Back => {}
                     Step::Link(end) => {
                         out = end;
@@ -264,8 +271,12 @@ enum Step {
     Unknown,
 }
 
-/// How a `..` steps back from `path`, the part before it ([`Step`]).
-fn step(path: &Path, links: usize) -> Step {
+/// How a `..` steps back from `path`, the part before it ([`Step`]), with `lookups` left.
+fn step(path: &Path, links: usize, lookups: &mut usize) -> Step {
+    let Some(left) = lookups.checked_sub(1) else {
+        return Step::Unknown;
+    };
+    *lookups = left;
     #[cfg(test)]
     PARTS_LOOKED_UP.with(|n| n.set(n.get() + 1));
     let meta = match symlink_metadata(path) {
@@ -282,7 +293,7 @@ fn step(path: &Path, links: usize) -> Step {
         // A link to a file: no `..` follows it.
         Ok(_) => Step::Back,
         // A link to what is not there yet: from where it points, if the line makes it first.
-        Err(_) => match pointed(path, links) {
+        Err(_) => match pointed(path, links, lookups) {
             Some(end) => Step::Link(end),
             None => Step::Unknown,
         },
@@ -290,19 +301,19 @@ fn step(path: &Path, links: usize) -> Step {
 }
 
 /// Where the link `path`, whose end is not there, points: resolved from its deepest part that is.
-fn pointed(path: &Path, links: usize) -> Option<PathBuf> {
+fn pointed(path: &Path, links: usize, lookups: &mut usize) -> Option<PathBuf> {
     let links = links.checked_sub(1)?;
     let to = std::fs::read_link(path).ok()?;
     let to = match to.has_root() {
         true => to,
         false => path.parent()?.join(to),
     };
-    let to = match walk(&to, links) {
+    let to = match walk(&to, links, lookups) {
         Landing::Plain => folded(to.components()),
         Landing::Moved(end) => end,
         Landing::Unknown { .. } => return None,
     };
-    Some(deepest_real(&to))
+    Some(resolved_prefix(&to))
 }
 
 /// `parts` with `.` dropped and `..` folded as text; a `..` that would climb above the first part
@@ -324,8 +335,9 @@ fn folded(parts: std::path::Components<'_>) -> PathBuf {
     out
 }
 
-/// `path` resolved from its deepest part that is there, the rest joined as given.
-fn deepest_real(path: &Path) -> PathBuf {
+/// `path` resolved from its deepest part that is there (links followed), the rest joined as given,
+/// a pattern in it kept. The system bounds the links one lookup follows.
+pub fn resolved_prefix(path: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut at = path;
     loop {
@@ -977,6 +989,41 @@ mod tests {
             std::env::temp_dir().join(format!("localfs-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Links planted to point through each other (`L0` to `L1/../` many times over, and so on,
+    /// the last one at nothing) cost a bounded number of lookups for one path, not one per branch:
+    /// past [`MAX_LOOKUPS`] where it lands is not known.
+    #[cfg(unix)]
+    #[test]
+    fn a_maze_of_links_costs_a_bounded_number_of_lookups() {
+        let dir = folder("maze");
+        let mut seen = Vec::new();
+        for (depth, width) in [
+            (3usize, 1usize),
+            (3, 2),
+            (3, 4),
+            (3, 8),
+            (2, 8),
+            (4, 8),
+            (5, 8),
+        ] {
+            let at = dir.join(format!("d{depth}w{width}"));
+            std::fs::create_dir_all(&at).unwrap();
+            for i in 0..depth {
+                let target = format!("L{}/../", i + 1).repeat(width) + "m";
+                std::os::unix::fs::symlink(target, at.join(format!("L{i}"))).unwrap();
+            }
+            std::os::unix::fs::symlink("m", at.join(format!("L{depth}"))).unwrap();
+            let before = PARTS_LOOKED_UP.with(std::cell::Cell::get);
+            let landed = landing(&at.join("L0/../x"));
+            let looked = PARTS_LOOKED_UP.with(std::cell::Cell::get) - before;
+            seen.push(((depth, width), looked, landed.is_unknown()));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(seen.iter().all(|(_, n, _)| *n <= MAX_LOOKUPS), "{seen:?}");
+        // The deep ones end where the lookups do: not known.
+        assert!(seen.iter().any(|(_, _, unknown)| *unknown), "{seen:?}");
     }
 
     /// A pattern with a wildcard in its last part only is matched in the shared listing as the

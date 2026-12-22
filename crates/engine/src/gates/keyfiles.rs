@@ -45,7 +45,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::context::shell::{self, Word};
+use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
 use crate::gates::secretpath::{self, Class, Sniffed, Suspect};
@@ -1080,25 +1080,60 @@ fn first_git<T>(
         return None;
     }
     let parsed = shell::parse(command);
-    let mut dir = cwd.to_path_buf();
+    let mut dirs = vec![cwd.to_path_buf()];
     for cmd in &parsed.commands {
         match cmd.program().as_str() {
             "cd" | "pushd" => {
-                if let Some(w) = cmd.words.get(1).filter(|w| !w.dynamic && w.text != "-") {
-                    dir = dir.join(&w.text);
+                if let Some(next) = cd_dirs(cmd, &dirs) {
+                    dirs = next;
                 }
             }
             "git" => {
-                let said =
-                    git_call(&cmd.words, &dir).and_then(|(dir, sub, rest)| judge(&dir, sub, rest));
-                if said.is_some() {
-                    return said;
+                for dir in &dirs {
+                    let said = git_call(&cmd.words, dir)
+                        .and_then(|(dir, sub, rest)| judge(&dir, sub, rest));
+                    if said.is_some() {
+                        return said;
+                    }
                 }
             }
             _ => {}
         }
     }
     None
+}
+
+/// Most directories a line's `cd`s leave git in, judged each.
+const MAX_CD_DIRS: usize = 8;
+
+/// The directories the `cd` or `pushd` `cmd` may leave a shell in from each of `dirs`; `None` where
+/// the line does not say (a word that expands, `cd -`, no directory). Each is taken as its text
+/// folds, where the shell's own `cd` goes, and as the system resolves it, where `cd -P` and a shell
+/// whose folded place is not there go; git runs in it as the system resolves it. An option word is
+/// never the directory.
+fn cd_dirs(cmd: &SimpleCommand, dirs: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    let mut words = cmd.words.iter().skip(1);
+    let to = loop {
+        let word = words.next()?;
+        match word.text.as_str() {
+            "--" => break words.next()?,
+            text if text.starts_with('-') && text != "-" => continue,
+            _ => break word,
+        }
+    };
+    if to.dynamic || to.text == "-" {
+        return None;
+    }
+    let mut out = Vec::new();
+    for dir in dirs {
+        let path = dir.join(&to.text);
+        for place in [crate::gates::targets::lexical(&path), path] {
+            if out.len() < MAX_CD_DIRS && !out.contains(&place) {
+                out.push(place);
+            }
+        }
+    }
+    Some(out)
 }
 
 /// The directory that the git command `words` runs in, its subcommand and the words after it. `None` for

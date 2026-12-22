@@ -352,7 +352,7 @@ fn a_dotdot_after_a_name_the_line_makes_counts_wherever_it_may_lead() {
             bash(&format!("rm -rf {home}/*")),
         ),
         (
-            bash("mkdir \"$TMPDIR\"/m && cd \"$TMPDIR\"/m && rm -rf ../*"),
+            bash("bash x.sh && cd \"$TMPDIR\"/m && rm -rf ../*"),
             bash(&format!("rm -rf {home}/*")),
         ),
         (
@@ -581,6 +581,11 @@ fn a_dotdot_behind_a_folder_keeps_its_verdict() {
         bash("rm -rf \"$TMPDIR\"/a/*"),
         bash("rm -rf \"$TMPDIR\"/link"),
         bash("rm -rf \"$TMPDIR\"/missing/b"),
+        // Where the line runs nothing that could make a link, a `..` after a name that is not there
+        // yet folds as text.
+        bash("rm -rf \"$TMPDIR\"/missing/../b"),
+        bash("mkdir \"$TMPDIR\"/m && cd \"$TMPDIR\"/m && rm -rf ../*"),
+        bash("mkdir -p \"$TMPDIR\"/x && rm -rf \"$TMPDIR\"/x/../y"),
         bash("cat \"$TMPDIR\"/a/../x.txt"),
         bash("cat \"$TMPDIR\"/a/../b/notes.txt"),
         bash("echo x > \"$TMPDIR\"/a/../b/out.txt"),

@@ -143,7 +143,7 @@ pub fn decide_typed(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> O
 fn judge(command: &str, cwd: &Path, policy: &Policy, tier: Tier, typed: bool) -> Option<Verdict> {
     let _listings = crate::localfs::Listings::enter();
     let parsed = shell::parse(command);
-    let _links = LineLinks::enter(&parsed, cwd);
+    let _line = LineFacts::enter(command, &parsed, cwd);
     if let Some(what) = parsed.commands.iter().find_map(reader) {
         return Some(Verdict::Deny(reason(what)));
     }
@@ -653,11 +653,25 @@ fn spared_delete(program: &str, word: &str, cwds: &[PathBuf]) -> bool {
     let Some(cwd) = cwds.first() else {
         return false;
     };
+    // As the word reads with its variables filled in (`rm "$TMPDIR"/*.txt`).
+    let variants = expand_vars(word);
     DELETERS.contains(&program)
         && word.contains(['*', '?', '['])
-        && resolve_all(word, cwds)
-            .iter()
-            .all(|path| crate::gates::wipe::temp_outside_project(path, cwd))
+        && !variants.is_empty()
+        && variants.iter().all(|variant| {
+            resolve_all(variant, cwds)
+                .iter()
+                .all(|path| disposable(path, cwd))
+        })
+}
+
+/// Whether the folder of the delete pattern `path` is a temporary one outside the project of a
+/// session in `cwd` ([`crate::gates::wipe::temp_outside_project`]) both as spelled and where its
+/// links lead, as the delete guard reads it: `"$TMPDIR"/hl/.vault-tok*`, with `hl` a link to the
+/// home, names the home's token file.
+fn disposable(path: &Path, cwd: &Path) -> bool {
+    let outside = |path: &Path| crate::gates::wipe::temp_outside_project(path, cwd);
+    outside(path) && resolved_pattern(path).as_deref().is_none_or(outside)
 }
 
 /// The paths the pattern `path` matches; `None` for none, or more than are looked at.
@@ -4188,9 +4202,11 @@ fn file_hit(
     if files.len() > MAX_WORDS {
         return Err(TooComplex);
     }
+    // A path in code the hook does not run is judged by what it spells ([`shell_word_hit`]).
+    let unknown = what != "code";
     Ok(files
         .iter()
-        .find_map(|f| word_hit(f, false, cwds, Exempt::None))
+        .find_map(|f| shell_word_hit(f, false, cwds, Exempt::None, unknown))
         .map(|(hit, matched)| (format!("{what} {hit}"), matched)))
 }
 
@@ -5387,6 +5403,8 @@ fn env_candidate(word: &str, cwds: &[PathBuf], homes: &[String], policy: &Policy
         |path: &Path| can_be_env(path) && read::is_env_file(&path.to_string_lossy(), homes, policy);
     let wild = word.contains(['*', '?', '[']);
     let bare = is_bare(word);
+    // A folder as spelled and without its links is listed once ([`lists_anew`]).
+    let mut listed = Vec::new();
     for path in resolve_all(word, cwds) {
         if !wild {
             if is_env(&path) || crate::localfs::canonicalize(&path).is_ok_and(|real| is_env(&real))
@@ -5401,9 +5419,10 @@ fn env_candidate(word: &str, cwds: &[PathBuf], homes: &[String], policy: &Policy
             require_literal_separator: true,
             require_literal_leading_dot: true,
         };
-        let expanded = crate::localfs::expand_first(&pattern, options, MAX_GLOB_MATCHES)
-            .map(|(found, _)| found.iter().any(|m| is_env(m)))
-            .unwrap_or(false);
+        let expanded = lists_anew(&path, &mut listed)
+            && crate::localfs::expand_first(&pattern, options, MAX_GLOB_MATCHES)
+                .map(|(found, _)| found.iter().any(|m| is_env(m)))
+                .unwrap_or(false);
         if expanded {
             return true;
         }
@@ -6437,19 +6456,20 @@ fn sure_cds(command: &str, parsed: &shell::Parsed) -> Vec<String> {
 }
 
 /// Where the commands of a line may run, from the hook's cwd and as the `cd`s on it lead
-/// ([`Cwds::track`]): each directory as the shell spells it in `$PWD` and, after it, where the
-/// system has the process when a link in it leads elsewhere. The shell's own `cd ..` steps back over
-/// the first; a program opens a relative path from the second (`cd "$TMPDIR"/link && cat
-/// ../.vault-token` reads beside where `link` leads). A path is judged from each, and the stricter
-/// verdict counts. It stands for its directories: a check takes them as a slice.
+/// ([`Cwds::track`]): each directory as its text folds, which the shell spells in `$PWD`, and where
+/// it physically resolves, which `cd -P`, a shell set to follow links (`set -P`, zsh's
+/// `chase_links`, which a user's own startup files may set unseen), and bash's fallback when the
+/// folded place is not there take; and, after each, where the system has the process when a link in
+/// it leads elsewhere. A program opens a relative path from that last one
+/// (`cd "$TMPDIR"/link && cat ../.vault-token` reads beside where `link` leads). A path is judged
+/// from each, and the stricter verdict counts. A directory that cannot be placed is [`UNPLACED`].
+/// It stands for its directories: a check takes them as a slice.
 #[derive(Debug, Clone)]
 struct Cwds {
-    /// As `$PWD` spells them: where a later `cd` starts from.
+    /// The places a later `cd` starts from.
     logical: Vec<PathBuf>,
     /// Each of them and, after it, where the system has the process when that is elsewhere.
     all: Vec<PathBuf>,
-    /// `cd` takes a `..` from where a link leads ([`follows_links`]).
-    physical: bool,
 }
 
 impl std::ops::Deref for Cwds {
@@ -6460,23 +6480,23 @@ impl std::ops::Deref for Cwds {
     }
 }
 
+/// Stands among a line's directories for one that cannot be placed: a `cd` through a `..` after a
+/// name that is not there, which a link the line may make could lead anywhere. A relative path from
+/// it is judged by name ([`resolve_all`]). No path on disk has a NUL in it.
+const UNPLACED: &str = "\u{0}unplaced";
+
 impl Cwds {
     fn new(cwd: &Path) -> Cwds {
         Cwds {
             logical: vec![cwd.to_path_buf()],
             all: vec![cwd.to_path_buf()],
-            physical: false,
         }
     }
 
-    /// Take what `cmd` changes: the directory a `cd` or `pushd` goes to, and whether later ones follow
-    /// links (`set -P`, zsh's `setopt chase_links`). The directories before a `cd` stay possible,
-    /// unless it is one of the `sure` ones ([`sure_cds`]) and goes to a folder that is there.
+    /// Take the directory a `cd` or `pushd` goes to (an option word is never one). The directories
+    /// before it stay possible, unless it is one of the `sure` ones ([`sure_cds`]) and goes to a
+    /// folder that is there.
     fn track(&mut self, cmd: &SimpleCommand, sure: &[String]) {
-        if let Some(physical) = follows_links(cmd) {
-            self.physical = physical;
-            return;
-        }
         if !is_cd(cmd) {
             return;
         }
@@ -6484,20 +6504,33 @@ impl Cwds {
         if target == "-" {
             return;
         }
-        let physical = self.physical || cd_physical(cmd);
         let mut found: Vec<PathBuf> = Vec::new();
         // A `cd` the system cannot open (`cd missing/..` in bash) leaves the shell where it was.
         let mut opens = true;
+        let placed: Vec<PathBuf> = self
+            .logical
+            .iter()
+            .filter(|dir| dir.as_os_str() != UNPLACED)
+            .cloned()
+            .collect();
+        let unplaced = placed.len() < self.logical.len();
         for variant in expand_vars(target) {
-            for dir in resolve_all(&variant, &self.logical) {
+            // A `cd` relative to a directory that cannot be placed cannot be placed either.
+            if unplaced && is_relative(&variant) {
+                opens = false;
+                found.push(PathBuf::from(UNPLACED));
+            }
+            for dir in resolve_all(&variant, &placed) {
                 opens &= crate::localfs::is_dir(&dir);
-                for place in cd_places(&dir, physical) {
-                    if !found.contains(&place) {
-                        found.push(place);
-                    }
-                }
+                found.extend(cd_places(&dir));
             }
         }
+        let mut seen = Vec::new();
+        found.retain(|place| {
+            let new = !seen.contains(place);
+            seen.push(place.clone());
+            new
+        });
         let there = opens && !found.is_empty() && found.iter().all(crate::localfs::is_dir);
         if there && sure.iter().any(|s| s == target) {
             self.logical.clear();
@@ -6531,66 +6564,21 @@ fn line_cwds(parsed: &shell::Parsed, hook_cwd: &Path) -> Cwds {
     cwds
 }
 
-/// Whether `cmd` has the `cd`s after it take a `..` from where a link leads, or no longer: bash's `set
-/// -P` and `set -o physical` (`+P`, `+o physical` undo them), zsh's `setopt chase_links` and `setopt
-/// chase_dots` (`unsetopt` and a `no` before the name undo them). `None` for any other command.
-pub(crate) fn follows_links(cmd: &SimpleCommand) -> Option<bool> {
-    let program = cmd.program();
-    if !matches!(program.as_str(), "set" | "setopt" | "unsetopt") {
-        return None;
-    }
-    let args: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
-    // zsh takes an option's name in any case and with any underscores; `no` before it turns it off.
-    let named = |name: &str, on: bool| {
-        let name = name.to_ascii_lowercase().replace('_', "");
-        let (name, on) = match name.strip_prefix("no") {
-            Some(rest) if rest.starts_with("chase") => (rest.to_string(), !on),
-            _ => (name, on),
-        };
-        matches!(name.as_str(), "physical" | "chaselinks" | "chasedots").then_some(on)
-    };
-    let mut found = None;
-    match program.as_str() {
-        "setopt" | "unsetopt" => {
-            for arg in args.iter().filter(|a| !a.starts_with(['-', '+'])) {
-                found = named(arg, program == "setopt").or(found);
-            }
-        }
-        "set" => {
-            let mut words = args.iter();
-            while let Some(arg) = words.next() {
-                let on = match arg.chars().next() {
-                    Some('-') => true,
-                    Some('+') => false,
-                    _ => continue,
-                };
-                let letters = &arg[1..];
-                if letters.is_empty() || letters.starts_with('-') {
-                    break;
-                }
-                if letters.contains('P') {
-                    found = Some(on);
-                }
-                // `-o NAME` (also at the end of a cluster, `-eo NAME`).
-                if letters.ends_with('o') {
-                    if let Some(name) = words.next() {
-                        found = named(name, on).or(found);
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    found
-}
-
 /// `~`, `$HOME`, `${HOME…}`, `$USERPROFILE`, `%USERPROFILE%` at the start of `word` or after
 /// `=`/`:` become the home directories, `$CLAUDE_CONFIG_DIR` / `${CLAUDE_CONFIG_DIR…}` the
-/// hook's config dir ([`crate::gates::secretpath::expand_config_dir_var`]), `$TMPDIR`, `$TMP` and
-/// `$TEMP` (also in braces) the temporary folders ([`temp_folders`]), and a leading `$PWD` the
-/// directory the command runs in (`./`: the path is relative); a word with any other variable is
-/// dropped.
+/// hook's config dir ([`crate::gates::secretpath::expand_config_dir_var`]), a variable the line
+/// gives a value its value ([`LineFacts::vars`]), `$TMPDIR`, `$TMP` and `$TEMP` (also in braces)
+/// the temporary folders ([`temp_folders`]), and a leading `$PWD` the directory the command runs in
+/// (`./`: the path is relative); a word with any other variable is dropped ([`unknown_hit`] judges
+/// it).
 fn expand_vars(word: &str) -> Vec<String> {
+    let mut texts = expand_known(word);
+    texts.retain(|t| !t.contains(['$', '`']));
+    texts
+}
+
+/// [`expand_vars`], with what it cannot fill in left as spelled.
+fn expand_known(word: &str) -> Vec<String> {
     let mut text = crate::gates::secretpath::expand_config_dir_var(word);
     for name in ["HOME", "USERPROFILE"] {
         while let Some(i) = text.find(&format!("${{{name}")) {
@@ -6621,6 +6609,20 @@ fn expand_vars(word: &str) -> Vec<String> {
         text = format!(".{rest}");
     }
     let mut texts = vec![text];
+    if texts[0].contains('$') {
+        let vars = line_facts(|line| line.vars.clone());
+        // The last value a line gives a name counts.
+        for (at, (name, value)) in vars.iter().enumerate() {
+            let later = vars[at + 1..].iter().any(|(other, _)| other == name);
+            if !later && texts.iter().any(|t| t.contains('$')) {
+                let value = [value.clone()];
+                texts = texts
+                    .iter()
+                    .flat_map(|t| with_variable(t, name, &value))
+                    .collect();
+            }
+        }
+    }
     for name in shell::TEMP_VARS {
         if !texts.iter().any(|t| t.contains('$')) {
             break;
@@ -6631,7 +6633,6 @@ fn expand_vars(word: &str) -> Vec<String> {
             .flat_map(|t| with_variable(t, name, &folders))
             .collect();
     }
-    texts.retain(|t| !t.contains(['$', '`']));
     texts
 }
 
@@ -6684,7 +6685,15 @@ fn with_variable(text: &str, name: &str, values: &[String]) -> Vec<String> {
     found
 }
 
-/// Absolute candidates for `word`: home forms expanded, relative forms joined to each cwd.
+/// Whether `word` (its variables filled in) is a relative path.
+fn is_relative(word: &str) -> bool {
+    let word = secretpath::separators(word);
+    !(word.starts_with(['/', '~']) || word.as_bytes().get(1) == Some(&b':'))
+}
+
+/// Absolute candidates for `word`: home forms expanded, relative forms joined to each cwd. From a
+/// directory that cannot be placed ([`UNPLACED`]) a relative path could be anywhere: each of its
+/// tails counts in each home (`home/.aws/credentials` as `~/.aws/credentials` too).
 fn resolve_all(word: &str, cwds: &[PathBuf]) -> Vec<PathBuf> {
     let word = secretpath::separators(word);
     if word == "~" || word.starts_with("~/") {
@@ -6698,40 +6707,43 @@ fn resolve_all(word: &str, cwds: &[PathBuf]) -> Vec<PathBuf> {
     if path.is_absolute() || word.as_bytes().get(1) == Some(&b':') {
         return vec![PathBuf::from(&word)];
     }
-    cwds.iter().map(|c| c.join(&word)).collect()
-}
-
-/// Whether the `cd` or `pushd` `cmd` is `cd -P`: of its options (`-P`, `-L`, a cluster such as
-/// `-LP` or `-eP`), the last `-L` or `-P` counts.
-pub(crate) fn cd_physical(cmd: &SimpleCommand) -> bool {
-    let options = cmd.words.iter().skip(1).map(|w| w.text.as_str());
-    let options = options.take_while(|w| w.starts_with('-') && *w != "-" && *w != "--");
-    let letters = options.flat_map(|w| w.chars().skip(1));
-    letters.filter(|c| matches!(c, 'P' | 'L')).last() == Some('P')
-}
-
-/// Where a `cd` to `dir` may leave the shell, as `$PWD` spells it. Its own `cd` folds `..` as text
-/// ([`fold_text`]), and where that names no folder, it goes where the system takes the path, as bash
-/// does. `cd -P` (`physical`) also steps back from where a link leads ([`crate::localfs::landing`])
-/// and spells the folder without links; where a `..` steps back from a name that is not there yet,
-/// which a link the line makes could lead anywhere, the rest after it counts in each home. The
-/// folded text stays one of the places then: the stricter verdict counts.
-fn cd_places(dir: &Path, physical: bool) -> Vec<PathBuf> {
-    use crate::localfs::Landing;
-    let logical = fold_text(dir);
-    let mut places = vec![logical.clone()];
-    if !physical {
-        if !crate::localfs::is_dir(&logical) {
-            let real = crate::localfs::canonicalize(dir).ok();
-            places.extend(real.filter(|real| crate::localfs::is_dir(real)));
+    let mut out = Vec::new();
+    for cwd in cwds {
+        if cwd.as_os_str() != UNPLACED {
+            out.push(cwd.join(&word));
+            continue;
         }
-        return places;
+        let folded = fold_text(path);
+        let parts: Vec<_> = folded
+            .components()
+            .filter(|part| matches!(part, std::path::Component::Normal(_)))
+            .collect();
+        // `.` is the directory itself, which could be a home.
+        if parts.is_empty() {
+            out.extend(credpaths::home_dirs());
+        }
+        for start in 0..parts.len() {
+            let tail: PathBuf = parts[start..].iter().collect();
+            out.extend(credpaths::home_dirs().into_iter().map(|h| h.join(&tail)));
+        }
     }
+    out
+}
+
+/// Where a `cd` to `dir` may leave the shell: where its text folds, as the shell's own `cd` folds
+/// `..` ([`fold_text`]), and where it physically resolves, as `cd -P`, a shell set to follow links
+/// and bash's fallback when the folded place is not there take it ([`crate::localfs::landing`]).
+/// Where a `..` steps back from a name that is not there, on a line that may make a link there, the
+/// place cannot be known ([`UNPLACED`]).
+fn cd_places(dir: &Path) -> Vec<PathBuf> {
+    use crate::localfs::Landing;
+    let mut places = vec![fold_text(dir)];
     match crate::localfs::landing(dir) {
         Landing::Moved(real) => places.push(crate::localfs::canonicalize(&real).unwrap_or(real)),
-        Landing::Unknown { tail } => {
-            places.extend(credpaths::home_dirs().into_iter().map(|h| h.join(&tail)));
+        Landing::Unknown { .. } if line_facts(|line| line.may_link) => {
+            places.push(PathBuf::from(UNPLACED));
         }
+        Landing::Unknown { .. } => {}
         Landing::Plain => places.push(fold_lexical(dir)),
     }
     places.dedup();
@@ -6867,6 +6879,16 @@ fn head(piece: &str) -> Option<&str> {
     Some(&piece[..at]).filter(|head| !head.is_empty())
 }
 
+/// The part of `piece` before its first `,`, a path of its own in a list of `key=value` fields
+/// (`src=~/.ssh,dst=/k` of a `--mount`).
+fn before_comma(piece: &str) -> Option<&str> {
+    let (field, rest) = piece.split_once(',')?;
+    let next = rest.split(',').next().unwrap_or_default();
+    let listed = next.contains('=') || matches!(next, "readonly" | "ro" | "rw");
+    let path = !field.is_empty() && !field.contains(|c: char| c.is_whitespace() || c == '{');
+    (listed && path).then_some(field)
+}
+
 /// A word with its brace groups expanded, when the shell can split it.
 fn alternatives(word: &str, splits: bool) -> Vec<String> {
     if splits {
@@ -6888,24 +6910,102 @@ fn word_hit(
     cwds: &[PathBuf],
     exempt: Exempt,
 ) -> Option<(String, Matched)> {
+    shell_word_hit(text, splits, cwds, exempt, true)
+}
+
+/// [`word_hit`]; with `unknown`, a word a part of which the hook cannot know is taken at its worst
+/// ([`unknown_hit`]), as for a shell word, not a token of code the hook does not run.
+fn shell_word_hit(
+    text: &str,
+    splits: bool,
+    cwds: &[PathBuf],
+    exempt: Exempt,
+    unknown: bool,
+) -> Option<(String, Matched)> {
     if text.len() > 4096 || (text.starts_with('-') && !text.contains('=')) {
         return None;
     }
     let pieces = pieces(text);
     let heads: Vec<&str> = pieces.iter().filter_map(|piece| head(piece)).collect();
-    for piece in pieces.into_iter().chain(heads) {
+    let fields: Vec<&str> = pieces.iter().filter_map(|p| before_comma(p)).collect();
+    for piece in pieces.into_iter().chain(heads).chain(fields) {
         if piece.starts_with('-') {
             continue;
         }
         for variant in alternatives(piece, splits) {
-            for expanded in expand_vars(&variant) {
-                if let Some(matched) = candidate_hit(&expanded, cwds, exempt) {
-                    return Some((expanded, matched));
+            let known = expand_known(&variant);
+            for expanded in &known {
+                let hit = match expanded.contains(['$', '`']) {
+                    true if unknown => unknown_hit(expanded, cwds, exempt),
+                    true => None,
+                    false => candidate_hit(expanded, cwds, exempt),
+                };
+                if let Some(matched) = hit {
+                    return Some((expanded.clone(), matched));
                 }
             }
         }
     }
     None
+}
+
+/// [`secret_class`], at its worst, of a word a part of which the hook cannot know: what a command
+/// substitution prints, or a variable no line sets. With only its last part unknown, it could be any
+/// name in its folder: a folder that holds a credential store by name, or is in one, through its links
+/// too, counts (`~/$d`, `~/.aws/$f`). With a folder unknown, what follows the last unknown part could
+/// be anywhere: a tail of it that names a store in a home counts (`$X/.ssh/authorized_keys`). A word
+/// with nothing known after a folder, or unknown everywhere, says nothing.
+fn unknown_hit(word: &str, cwds: &[PathBuf], exempt: Exempt) -> Option<Matched> {
+    // Code in a substitution, with its quotes and parentheses, is no path.
+    if word.contains(['\'', '"', '(', '\n']) {
+        return None;
+    }
+    let word = secretpath::separators(word);
+    let unknown = |part: &str| part.contains(['$', '`']);
+    let parts: Vec<&str> = word.split('/').collect();
+    let last = parts.len().checked_sub(1)?;
+    let first_unknown = parts.iter().position(|part| unknown(part))?;
+    let last_unknown = parts.iter().rposition(|part| unknown(part))?;
+    let class = |place: &Path| match exempt.allows(place) {
+        true => None,
+        false => secret_class(place),
+    };
+    if first_unknown == last && last > 0 {
+        let folder = parts[..last].join("/");
+        let folder = if folder.is_empty() {
+            "/"
+        } else {
+            folder.as_str()
+        };
+        let mut places = resolve_all(folder, cwds).into_iter().flat_map(|dir| {
+            let real = crate::localfs::canonicalize(&dir).ok();
+            std::iter::once(dir).chain(real)
+        });
+        // A name in it may be exempt (`ssh -i ~/.ssh/$KEY`): any one is.
+        let exempt_in = |dir: &Path| exempt.allows(&dir.join("x"));
+        // Any name in it, a dot name too, that a store record names.
+        let holds = |dir: &Path| {
+            ["*", ".*"]
+                .iter()
+                .any(|name| credpaths::is_credential_glob(&dir.join(name)))
+        };
+        return places
+            .any(|dir| holds(&dir) && !exempt_in(&dir))
+            .then_some(Matched::CredentialStore);
+    }
+    let tail: Vec<&str> = parts[last_unknown + 1..]
+        .iter()
+        .copied()
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if last_unknown == last || tail.is_empty() || tail.contains(&"..") {
+        return None;
+    }
+    (0..tail.len()).find_map(|start| {
+        let rest: PathBuf = tail[start..].iter().collect();
+        let mut homes = credpaths::home_dirs().into_iter();
+        homes.find_map(|home| class(&home.join(&rest)))
+    })
 }
 
 /// Most files a pattern's deny names ([`with_matches`]).
@@ -7003,20 +7103,30 @@ fn secret_class(path: &Path) -> Option<Matched> {
     }
 }
 
-/// [`secret_class`] of `path` and of its resolved form, each form unless exempt, or a hard link
-/// to a credential store. A path that is not there is resolved where a `..` in it lands
-/// ([`landed_hit`]).
+/// [`secret_class`] of `path` and of its resolved form, each form unless exempt, or a hard link to
+/// a credential store. A path that is not there is resolved as far as it goes: where a `..` in it
+/// lands ([`landed_places`]), through a link in the part of it that is there ([`resolved_prefix`]),
+/// and through a part the line makes ([`made_hit`]).
 fn literal_hit(path: &Path, exempt: Exempt) -> Option<Matched> {
     if !exempt.allows(path) {
         if let Some(matched) = secret_class(path) {
             return Some(matched);
         }
     }
+    let class = |place: &Path| match exempt.allows(place) {
+        true => None,
+        false => secret_class(place),
+    };
     let resolved = match crate::localfs::canonicalize(path) {
-        Ok(real) => (!exempt.allows(&real))
-            .then(|| secret_class(&real))
-            .flatten(),
-        Err(_) => landed_hit(path, exempt).or_else(|| made_hit(path, exempt)),
+        Ok(real) => class(&real),
+        Err(_) => {
+            let landed = landed_places(path).into_iter();
+            let places = landed.chain(resolved_prefix(path));
+            places
+                .into_iter()
+                .find_map(|place| class(&place))
+                .or_else(|| made_hit(path, exempt))
+        }
     };
     resolved.or_else(|| {
         (exempt != Exempt::Solana && credpaths::hard_link_to_store(path))
@@ -7024,94 +7134,128 @@ fn literal_hit(path: &Path, exempt: Exempt) -> Option<Matched> {
     })
 }
 
-/// [`secret_class`] of the places a path that is not there may be ([`landed_places`]), each unless
-/// exempt.
-fn landed_hit(path: &Path, exempt: Exempt) -> Option<Matched> {
-    let places = landed_places(path);
-    let mut places = places.iter().filter(|place| !exempt.allows(place));
-    places.find_map(|place| secret_class(place))
+/// `path`, which is not there, with the part of it that is there resolved through its links and the
+/// rest as spelled, `..` folded: where a file written there lands (`$TMPDIR/hl/.cargo/credentials`,
+/// `hl` a link to the home, is the home's). `None` where no link leads elsewhere.
+fn resolved_prefix(path: &Path) -> Option<PathBuf> {
+    let mut there = path;
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    while crate::localfs::symlink_metadata(there).is_err() {
+        rest.push(there.file_name()?);
+        there = there.parent()?;
+    }
+    let real = crate::localfs::canonicalize(there).ok()?;
+    let real = rest.iter().rev().fold(real, |path, part| path.join(part));
+    let real = fold_text(&real);
+    (real != fold_text(path)).then_some(real)
+}
+
+/// The pattern `path` with the part of it before its first wildcard resolved through its links
+/// ([`resolved_prefix`] where that part is not there), the rest as spelled; `None` where no link
+/// leads elsewhere.
+fn resolved_pattern(path: &Path) -> Option<PathBuf> {
+    let parts: Vec<_> = path.components().collect();
+    let literal = parts.iter().position(|part| {
+        let text = part.as_os_str().to_string_lossy();
+        text.contains(['*', '?', '['])
+    })?;
+    let prefix: PathBuf = parts[..literal].iter().collect();
+    let real = match crate::localfs::canonicalize(&prefix) {
+        Ok(real) => real,
+        Err(_) => resolved_prefix(&prefix)?,
+    };
+    let real = parts[literal..]
+        .iter()
+        .fold(real, |path, part| path.join(part));
+    (real != path).then_some(real)
+}
+
+/// Whether listing the folder of the pattern `path` is new among `seen`, which it joins: a line's
+/// directory as spelled and without its links ([`Cwds`]) is one folder, listed once.
+fn lists_anew(path: &Path, seen: &mut Vec<PathBuf>) -> bool {
+    let parts: Vec<_> = path.components().collect();
+    let wild = |part: &std::path::Component| {
+        let text = part.as_os_str().to_string_lossy();
+        text.contains(['*', '?', '['])
+    };
+    let literal = parts.iter().position(wild).unwrap_or(parts.len());
+    let prefix: PathBuf = parts[..literal].iter().collect();
+    let real = crate::localfs::canonicalize(&prefix).unwrap_or(prefix);
+    let key = parts[literal..]
+        .iter()
+        .fold(real, |path, part| path.join(part));
+    if seen.contains(&key) {
+        return false;
+    }
+    seen.push(key);
+    true
+}
+
+/// What the line being judged is ([`LineFacts::enter`]).
+#[derive(Debug, Clone)]
+struct LineFacts {
+    /// A command of it could make a link ([`crate::gates::targets::may_make_links`]): only then is a
+    /// `..` after a name that is not there taken at its worst.
+    may_link: bool,
+    /// It makes a link ([`crate::gates::targets::makes_links`]): a path through a part that is not
+    /// there yet may lead anywhere ([`made_hit`]).
+    links: bool,
+    /// The values it gives its variables as statements (`f=credentials;`), the last counting; one it
+    /// cannot know is not among them ([`shell::same_line_assignments`]).
+    vars: Vec<(String, String)>,
 }
 
 thread_local! {
-    /// Whether the line being judged makes a link ([`LineLinks`]).
-    static MAKES_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// While it lives, whether the line being judged makes a link that a path may go through
-/// ([`makes_links`]): a part of a path that is not there yet may then be one ([`made_hit`]).
-struct LineLinks {
-    before: bool,
-}
-
-impl LineLinks {
-    fn enter(parsed: &shell::Parsed, cwd: &Path) -> LineLinks {
-        let made = makes_links(parsed, cwd);
-        LineLinks {
-            before: MAKES_LINKS.with(|m| m.replace(made)),
-        }
-    }
-}
-
-impl Drop for LineLinks {
-    fn drop(&mut self) {
-        MAKES_LINKS.with(|m| m.set(self.before));
-    }
-}
-
-/// Whether the line `parsed`, run in `cwd`, makes a link: `ln`, or `cp`, `mv`, `rsync` or `ditto` with
-/// a source that is a link now, which it copies or moves as one (as the delete guard reads a line,
-/// [`crate::gates::wipe`]).
-fn makes_links(parsed: &shell::Parsed, cwd: &Path) -> bool {
-    // The program a command runs (through `busybox`), and its arguments.
-    fn program(cmd: &SimpleCommand) -> (String, &[Word]) {
-        let words = match cmd.program().as_str() {
-            "busybox" | "toybox" => cmd.words.get(1..).unwrap_or_default(),
-            _ => &cmd.words[..],
-        };
-        let name = words.first().map(|w| shell::base_name(&w.text));
-        (name.unwrap_or_default(), words.get(1..).unwrap_or_default())
-    }
-    let copies = |name: &str| matches!(name, "cp" | "gcp" | "mv" | "gmv" | "rsync" | "ditto");
-    let commands = parsed.commands.iter().map(program);
-    let (mut copied, mut linked) = (false, false);
-    for (name, _) in commands {
-        linked |= matches!(name.as_str(), "ln" | "gln");
-        copied |= copies(&name);
-    }
-    if linked || !copied {
-        return linked;
-    }
-    let cwds = line_cwds(parsed, cwd);
-    let is_link = |path: &PathBuf| {
-        crate::localfs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    /// The line being judged; outside one a `..` after a missing name is taken at its worst.
+    static LINE: std::cell::RefCell<LineFacts> = const {
+        std::cell::RefCell::new(LineFacts {
+            may_link: true,
+            links: false,
+            vars: Vec::new(),
+        })
     };
-    parsed.commands.iter().any(|cmd| {
-        let (name, args) = program(cmd);
-        if !copies(&name) {
-            return false;
-        }
-        let operands: Vec<&Word> = args.iter().filter(|w| !w.text.starts_with('-')).collect();
-        // With a target directory flag every operand is a source; else all but the last.
-        let to_dir = args
-            .iter()
-            .any(|w| w.text == "-t" || w.text.starts_with("--target-directory"));
-        let sources = match operands.split_last() {
-            Some((_, sources)) if !to_dir => sources,
-            _ => &operands[..],
+}
+
+/// What `f` reads of the line being judged.
+fn line_facts<T>(f: impl FnOnce(&LineFacts) -> T) -> T {
+    LINE.with(|line| f(&line.borrow()))
+}
+
+/// While it lives, the line `command` is the one being judged ([`line_facts`]); the one before it
+/// comes back after.
+struct LineGuard {
+    before: LineFacts,
+}
+
+impl LineFacts {
+    fn enter(command: &str, parsed: &shell::Parsed, cwd: &Path) -> LineGuard {
+        let env = |name: &str| std::env::var(name).ok();
+        let homes = crate::gates::targets::session_homes();
+        let home = homes.first().map(PathBuf::as_path);
+        let start = crate::gates::targets::Scope::new(&env, home, None, cwd, false);
+        let facts = LineFacts {
+            may_link: crate::gates::targets::may_make_links(parsed),
+            links: crate::gates::targets::makes_links(parsed, &start),
+            vars: shell::same_line_assignments(command),
         };
-        let mut paths = sources
-            .iter()
-            .flat_map(|w| expand_vars(&w.text))
-            .flat_map(|text| resolve_all(&text, &cwds));
-        paths.any(|path| is_link(&path))
-    })
+        LineGuard {
+            before: LINE.with(|line| line.replace(facts)),
+        }
+    }
+}
+
+impl Drop for LineGuard {
+    fn drop(&mut self) {
+        let before = self.before.clone();
+        LINE.with(|line| *line.borrow_mut() = before);
+    }
 }
 
 /// [`secret_class`], at its worst, of a path that goes on through a part that is not there yet, on a
-/// line that makes links ([`LineLinks`]): the part may be a link to anywhere, so the rest after it
-/// counts in each home, and by its own name.
+/// line that makes links ([`LineFacts::links`]): the part may be a link to anywhere, so the rest after
+/// it counts in each home, and by its own name.
 fn made_hit(path: &Path, exempt: Exempt) -> Option<Matched> {
-    if !MAKES_LINKS.with(std::cell::Cell::get) {
+    if !line_facts(|line| line.links) {
         return None;
     }
     let rest = after_missing_part(path)?;
@@ -7141,14 +7285,14 @@ fn after_missing_part(path: &Path) -> Option<PathBuf> {
 }
 
 /// Where the system takes `path` when a `..` in it follows a link ([`crate::localfs::landing`]), for
-/// a file that need not be there yet. After a part that is not there, such as a link the line makes,
-/// it could be anywhere: the rest after that `..` counts at its worst, in each home and by its own
-/// name. None where the text names the place.
+/// a file that need not be there yet. After a part that is not there, on a line that may make a link
+/// there ([`LineFacts::may_link`]), it could be anywhere: the rest after that `..` counts at its
+/// worst, in each home and by its own name. None where the text names the place.
 fn landed_places(path: &Path) -> Vec<PathBuf> {
     use crate::localfs::Landing;
     match crate::localfs::landing(path) {
         Landing::Moved(real) => vec![real],
-        Landing::Unknown { tail } => {
+        Landing::Unknown { tail } if line_facts(|line| line.may_link) => {
             let mut places: Vec<PathBuf> = credpaths::home_dirs()
                 .into_iter()
                 .map(|h| h.join(&tail))
@@ -7156,7 +7300,7 @@ fn landed_places(path: &Path) -> Vec<PathBuf> {
             places.push(tail);
             places
         }
-        Landing::Plain => Vec::new(),
+        Landing::Unknown { .. } | Landing::Plain => Vec::new(),
     }
 }
 
@@ -7190,24 +7334,27 @@ fn candidate_hit(word: &str, cwds: &[PathBuf], exempt: Exempt) -> Option<Matched
                 .then_some(Matched::Transcripts)
         }
     };
+    // A folder as spelled and without its links is listed once ([`lists_anew`]).
+    let mut listed = Vec::new();
     for path in resolve_all(word, cwds) {
         if wild {
             // What a delete clears in a temporary folder outside the project is not listed.
-            if exempt == Exempt::Delete
-                && cwds
-                    .first()
-                    .is_some_and(|cwd| crate::gates::wipe::temp_outside_project(&path, cwd))
-            {
+            if exempt == Exempt::Delete && cwds.first().is_some_and(|cwd| disposable(&path, cwd)) {
                 continue;
             }
             // The filesystem decides what a pattern names; a bare one needs a match.
             let pattern = path.to_string_lossy().into_owned();
-            let matches = expanded(&pattern, MAX_GLOB_MATCHES).unwrap_or_default();
+            let matches = match lists_anew(&path, &mut listed) {
+                true => expanded(&pattern, MAX_GLOB_MATCHES).unwrap_or_default(),
+                false => Vec::new(),
+            };
             if let Some(matched) = matches.iter().find_map(|m| literal_hit(m, exempt)) {
                 return Some(matched);
             }
             if !bare {
-                if let Some(matched) = judged(&path) {
+                // The part before its first wildcard through its links too.
+                let real = resolved_pattern(&path);
+                if let Some(matched) = judged(&path).or_else(|| real.and_then(|r| judged(&r))) {
                     return Some(matched);
                 }
             }
@@ -8771,9 +8918,10 @@ mod perf_tests {
 mod cd_tests {
     use super::*;
 
-    /// A folder for the cd tests: `home` holds a keypair (`wallet.json`, judged by its content, wherever it
-    /// is) and links out (`tl` into `temp/tsub`); `temp` links into the home (`link` to `home/sub`,
-    /// `hl` to `home`); `proj` is the hook's cwd.
+    /// A folder for the cd tests: `home` holds a keypair (`wallet.json`, judged by its content,
+    /// wherever it is) and links out (`tl` into `temp/tsub`); `temp` links into the home (`link` to
+    /// `home/sub`, `hl` to `home`) and to a store of the anywhere kind (`el` to a browser's
+    /// `Local Extension Settings`); `proj` is the hook's cwd, a project with a `README.md`.
     struct CdWorld {
         root: PathBuf,
     }
@@ -8782,11 +8930,20 @@ mod cd_tests {
         fn new(tag: &str) -> CdWorld {
             let root = std::env::temp_dir().join(format!("creddump-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
-            for dir in ["home/sub", "temp/tsub", "temp/a", "proj/src", "proj/out"] {
+            for dir in [
+                "home/sub",
+                "home/kdir",
+                "home/Local Extension Settings/x",
+                "temp/tsub",
+                "temp/a",
+                "proj/src",
+                "proj/out",
+            ] {
                 std::fs::create_dir_all(root.join(dir)).unwrap();
             }
             let keypair = crate::redact::test_keypair_array([5u8; 32]);
-            std::fs::write(root.join("home/wallet.json"), keypair).unwrap();
+            std::fs::write(root.join("home/wallet.json"), &keypair).unwrap();
+            std::fs::write(root.join("home/kdir/wallet.json"), &keypair).unwrap();
             for (file, text) in [
                 ("temp/a/notes.txt", "notes"),
                 ("proj/README.md", "# app\n"),
@@ -8798,23 +8955,24 @@ mod cd_tests {
             for (link, to) in [
                 ("temp/link", "home/sub"),
                 ("temp/hl", "home"),
+                ("temp/el", "home/Local Extension Settings"),
                 ("home/tl", "temp/tsub"),
+                ("proj/hlink", "home/sub"),
             ] {
                 std::os::unix::fs::symlink(root.join(to), root.join(link)).unwrap();
             }
             CdWorld { root }
         }
 
-        /// Whether the line, with `{W}` standing for the folder, is denied in `proj`.
+        /// Whether the line, with `{W}` standing for the folder, is denied in `proj` by the hook this
+        /// gate runs in: this gate, or the secret-read guard before it, whose deny it leaves alone.
         fn denies(&self, line: &str) -> bool {
             let line = line.replace("{W}", &self.root.to_string_lossy());
-            let verdict = decide(
-                &line,
-                &self.root.join("proj"),
-                &Policy::default(),
-                Tier::Relaxed,
-            );
-            matches!(verdict, Some(Verdict::Deny(_)))
+            let cwd = self.root.join("proj");
+            let policy = Policy::default();
+            let secrets = crate::gates::secrets::decide(&line, &cwd, &policy);
+            let verdict = decide(&line, &cwd, &policy, Tier::Relaxed);
+            matches!(secrets, Decision::Deny { .. }) || matches!(verdict, Some(Verdict::Deny(_)))
         }
     }
 
@@ -8824,29 +8982,37 @@ mod cd_tests {
         }
     }
 
-    /// After `cd` through a link a program opens a relative path from where the link leads, while the
-    /// shell's own `cd ..` steps back over the directory as `$PWD` spells it: both count. `cd -P`,
-    /// `set -P` and zsh's `chase_links` and `chase_dots` take a `..` in a `cd` from where a link leads.
+    /// After `cd` or `pushd` a path is judged from the directory where its text folds and where it
+    /// physically resolves, whatever the options say: a program opens a relative path from the
+    /// folder a link leads to, and `cd -P`, a shell set to follow links (`set -P`, zsh's
+    /// `chase_links`, perhaps set in the user's startup files) and bash's fallback when the folded
+    /// place is not there step back from where it leads.
     #[test]
-    fn a_cd_through_a_link_is_judged_as_spelled_and_where_the_link_leads() {
+    fn a_cd_through_a_link_is_judged_where_its_text_folds_and_where_it_resolves() {
         let w = CdWorld::new("cdlinks");
         for line in [
             "cd {W}/temp/link && cat ../wallet.json",
             "pushd {W}/temp/link && base64 ../wallet.json",
             "cd {W}/temp && cd link && cat ../wallet.json",
             "cd {W}/temp/link; cat ../wallet.json",
-            // The shell's `cd ..` and `cd tl/..` step back over `tl` as spelled: into the home.
+            // The text folds into the home.
             "cd {W}/home/tl && cd .. && cat wallet.json",
             "cd {W}/home/tl/.. && cat wallet.json",
+            // It resolves into the home.
+            "cd {W}/temp/link && cd .. && cat wallet.json",
+            "cd {W}/temp/link/.. && cat wallet.json",
             "cd -P {W}/temp/link/.. && cat wallet.json",
             "cd -LP {W}/temp/link/.. && cat wallet.json",
+            "cd -PL {W}/temp/link/.. && cat wallet.json",
+            "cd -P -L {W}/temp/link/.. && cat wallet.json",
             "cd -eP {W}/temp/link/.. && cat wallet.json",
             "set -P; cd {W}/temp/link/.. && cat wallet.json",
-            "set -eo physical; cd {W}/temp/link/.. && cat wallet.json",
             "setopt chase_links; cd {W}/temp/link/.. && cat wallet.json",
-            "setopt CHASE_DOTS; cd {W}/temp/link/.. && cat wallet.json",
             "cd {W}/temp/link && cd -P . && cd .. && cat wallet.json",
             "cd {W}/temp/link && cat \"$PWD\"/../wallet.json",
+            // bash's fallback: `hlink/../kdir` folds to `proj/kdir`, which is not there.
+            "cd hlink/../kdir && cat wallet.json",
+            "pushd hlink/../kdir && cat wallet.json",
             // What a command reads in.
             "cd {W}/temp/link && base64 < ../wallet.json",
             "cd {W}/home && while read l; do echo \"$l\"; done < wallet.json",
@@ -8855,13 +9021,6 @@ mod cd_tests {
             assert!(w.denies(line), "{line}");
         }
         for line in [
-            // `cd ..` after `cd link` is back in the temporary folder, `cd link/..` never left it.
-            "cd {W}/temp/link && cd .. && cat wallet.json",
-            "cd {W}/temp/link/.. && cat wallet.json",
-            "cd -PL {W}/temp/link/.. && cat wallet.json",
-            "set -P; set +P; cd {W}/temp/link/.. && cat wallet.json",
-            "setopt chase_links; unsetopt chase_links; cd {W}/temp/link/.. && cat wallet.json",
-            "setopt no_chase_dots; cd {W}/temp/link/.. && cat wallet.json",
             "cd {W}/temp/link && cat ../a/notes.txt",
             "cd {W}/temp/a && cd .. && cat a/notes.txt",
             "cd {W}/temp/a && cat ../tsub/x.txt < notes.txt",
@@ -8880,46 +9039,7 @@ mod cd_tests {
     }
 
     #[test]
-    fn cd_takes_the_last_of_its_link_options_and_set_and_setopt_follow_links() {
-        let cd = |line: &str| cd_physical(&shell::parse(line).commands[0]);
-        for line in [
-            "cd -P x",
-            "cd -LP x",
-            "cd -eP x",
-            "cd -L -P x",
-            "pushd -P x",
-        ] {
-            assert!(cd(line), "{line}");
-        }
-        for line in ["cd x", "cd -PL x", "cd -P -L x", "cd -- -P", "cd -e x"] {
-            assert!(!cd(line), "{line}");
-        }
-        let follows = |line: &str| follows_links(&shell::parse(line).commands[0]);
-        for (line, want) in [
-            ("set -P", Some(true)),
-            ("set -eP", Some(true)),
-            ("set +P", Some(false)),
-            ("set -o physical", Some(true)),
-            ("set -eo physical", Some(true)),
-            ("set +o physical", Some(false)),
-            ("set -o pipefail", None),
-            ("set -e", None),
-            ("set -- -P", None),
-            ("setopt chase_links", Some(true)),
-            ("setopt chasedots", Some(true)),
-            ("setopt CHASE_LINKS", Some(true)),
-            ("setopt nochaselinks", Some(false)),
-            ("setopt no_chase_dots", Some(false)),
-            ("unsetopt chase_links", Some(false)),
-            ("setopt extended_glob", None),
-            ("cd -P x", None),
-        ] {
-            assert_eq!(follows(line), want, "{line}");
-        }
-    }
-
-    #[test]
-    fn the_temporary_folders_variables_and_pwd_are_spelled_out() {
+    fn the_temporary_folders_variables_pwd_and_the_lines_own_values_are_spelled_out() {
         for name in ["TMPDIR", "TMP", "TEMP"] {
             let folder = std::env::var(name)
                 .ok()
@@ -8937,20 +9057,26 @@ mod cd_tests {
         assert_eq!(expand_vars("${PWD}"), ["."]);
         assert!(expand_vars("$PWDX/x").is_empty());
         assert!(expand_vars("$OTHER/x").is_empty());
+        let line = "f=credentials; d=$(printf x); TMPDIR=/elsewhere; cat $f $d";
+        let _line = LineFacts::enter(line, &shell::parse(line), Path::new("/"));
+        assert_eq!(expand_vars("~/.aws/$f"), ["~/.aws/credentials"]);
+        assert_eq!(expand_vars("$TMPDIR/x"), ["/elsewhere/x"]);
+        assert!(expand_vars("~/$d").is_empty());
+        assert_eq!(expand_known("~/$d"), ["~/$d"]);
     }
 
     /// A file that is not there yet lands where a `..` in its path takes it: after a link, from where
     /// the link leads; after a part that is not there, which a link the line makes may point
-    /// anywhere, in each home and by its own name.
+    /// anywhere, in each home and by its own name (only on a line that may make a link). Through a
+    /// link with no `..`, the part that is there resolves.
     #[test]
-    fn a_path_that_is_not_there_is_judged_where_its_dotdot_lands() {
+    fn a_path_that_is_not_there_is_judged_where_it_lands() {
         let w = CdWorld::new("landed");
         let root = &w.root;
+        let home = crate::localfs::canonicalize(root.join("home")).unwrap();
         assert_eq!(
             landed_places(&root.join("temp/link/../new.txt")),
-            [crate::localfs::canonicalize(root.join("home"))
-                .unwrap()
-                .join("new.txt")]
+            [home.join("new.txt")]
         );
         let unplaced = landed_places(&root.join("temp/made/../.vault-token"));
         assert_eq!(unplaced.last(), Some(&PathBuf::from(".vault-token")));
@@ -8963,6 +9089,31 @@ mod cd_tests {
         assert_eq!(
             literal_hit(&root.join("temp/a/../.vault-token"), Exempt::None),
             None
+        );
+        // A line that makes no link leaves the `..` as text.
+        let line = "cat x";
+        let _line = LineFacts::enter(line, &shell::parse(line), root);
+        assert!(landed_places(&root.join("temp/made/../.vault-token")).is_empty());
+        assert_eq!(
+            resolved_prefix(&root.join("temp/hl/new/x.txt")),
+            Some(home.join("new/x.txt"))
+        );
+        // A folder with no link of its own resolves only as far as the system's (`/var` on a Mac).
+        let real_a = crate::localfs::canonicalize(root.join("temp/a")).unwrap();
+        let plain = resolved_prefix(&root.join("temp/a/new/x.txt"));
+        assert!(
+            plain.is_none() || plain == Some(real_a.join("new/x.txt")),
+            "{plain:?}"
+        );
+        assert_eq!(
+            resolved_pattern(&root.join("temp/hl/new/*.json")),
+            Some(home.join("new/*.json"))
+        );
+        // A store reached through a link with no `..`, whether its file is there or not.
+        let store = root.join("temp/el/new.ldb");
+        assert_eq!(
+            literal_hit(&store, Exempt::None),
+            Some(Matched::CredentialStore)
         );
     }
 
@@ -8984,6 +9135,53 @@ mod cd_tests {
             "mkdir -p {W}/temp/q && cat {W}/temp/q/.vault-token",
             "cp {W}/temp/a/notes.txt {W}/temp/q && cat {W}/temp/q/.vault-token",
             "ln -s {W}/home/sub {W}/temp/q && cat {W}/temp/q2/notes.txt",
+        ] {
+            assert!(!w.denies(line), "{line}");
+        }
+    }
+
+    /// A `cd` whose `..` steps back from a name the line may make cannot be placed: a later relative
+    /// path is judged by name, any tail of it that names a store in a home counting (M4). On a line
+    /// that makes no link the `..` folds as text.
+    #[test]
+    fn a_cd_that_cannot_be_placed_is_judged_by_name() {
+        let w = CdWorld::new("unplaced");
+        for line in [
+            "ln -s ~ {W}/temp/nh && cd -P {W}/temp/nh/.. && cat home/.vault-token",
+            "ln -s ~ {W}/temp/nh && cd {W}/temp/nh/.. && cd x && cat y/.vault-token",
+        ] {
+            assert!(w.denies(line), "{line}");
+        }
+        for line in [
+            "cd -P {W}/temp/nh/.. && cat home/.vault-token",
+            "ln -s ~ {W}/temp/nh && cd -P {W}/temp/nh/.. && cat home/sas-no-such-file.txt",
+        ] {
+            assert!(!w.denies(line), "{line}");
+        }
+    }
+
+    /// A word a part of which the hook cannot know: with its last part unknown, any name in a folder
+    /// of a store counts; with a folder unknown, a tail that names a store in a home counts. Words
+    /// whose known part names nothing protected keep their verdict.
+    #[test]
+    fn a_name_the_hook_cannot_know_is_taken_at_its_worst() {
+        let w = CdWorld::new("unknown");
+        for line in [
+            "d=$(printf x); cat {W}/temp/el/$d",
+            "cat {W}/home/Local\\ Extension\\ Settings/$SAS_TEST_UNSET",
+            "cat \"$SAS_TEST_UNSET\"/.env.keys",
+            "echo k >> \"$SAS_TEST_UNSET\"/x/.env.keys",
+            "docker run --rm --mount type=bind,src={W}/temp/el,dst=/k alpine ls /k",
+        ] {
+            assert!(w.denies(line), "{line}");
+        }
+        for line in [
+            "f=$(git rev-parse --short HEAD); echo \"$f\"",
+            "cat \"$BUILD_DIR\"/output.log",
+            "d=$(printf x); cat {W}/temp/a/$d",
+            "f=notes.txt; cat {W}/temp/a/$f",
+            "cat $SAS_TEST_UNSET",
+            "git commit -m \"fix: $X\"",
         ] {
             assert!(!w.denies(line), "{line}");
         }

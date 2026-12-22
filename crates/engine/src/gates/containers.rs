@@ -35,7 +35,7 @@ use serde_yaml::Value;
 use crate::context::shell::{self, base_name, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
-use crate::gates::{credpaths, secretpath};
+use crate::gates::{credpaths, secretpath, targets};
 use crate::headless::{self, Unattended};
 use crate::policy::tier::{Tier, TierContext};
 use crate::policy::Policy;
@@ -204,14 +204,14 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         return None;
     }
     let parsed = shell::parse(command);
-    let mut dir = cwd.to_path_buf();
+    let mut dirs = vec![cwd.to_path_buf()];
     let mut found = Findings::default();
     let mut what = "container run";
     for cmd in &parsed.commands {
         // `cd infra && docker compose up`: compose reads the files where it runs.
-        if cmd.program() == "cd" {
-            if let Some(to) = cd_dir(cmd, &dir) {
-                dir = to;
+        if matches!(cmd.program().as_str(), "cd" | "pushd") {
+            if let Some(to) = cd_dirs(cmd, &dirs) {
+                dirs = to;
             }
             continue;
         }
@@ -228,7 +228,10 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
             }
         };
         let before = found.list.len();
-        let label = judge(cmd, &dir, &mut found);
+        let mut label = what;
+        for dir in &dirs {
+            label = judge(cmd, dir, &mut found);
+        }
         if found.list.len() > before {
             what = label;
         }
@@ -288,27 +291,35 @@ struct Findings {
 }
 
 impl Findings {
+    /// `finding`, once: a run judged in each directory a `cd` may leave it in finds the same
+    /// things there.
     fn push(&mut self, finding: String) {
-        self.list.push(finding);
+        if !self.list.contains(&finding) {
+            self.list.push(finding);
+        }
     }
 
     fn push_hard(&mut self, finding: String) {
         self.hard = true;
-        self.list.push(finding);
+        self.push(finding);
     }
 
     /// The host's `kind` namespace (`pid`, `network`, `network_mode`, …).
     fn push_namespace(&mut self, kind: &str) {
+        let finding = namespace(kind);
+        if self.list.contains(&finding) {
+            return;
+        }
         if matches!(kind, "network" | "net" | "network_mode") {
             self.host_network = self.host_network.saturating_add(1);
         }
-        self.list.push(namespace(kind));
+        self.list.push(finding);
     }
 
     /// `mount` after `context`.
     fn push_mount(&mut self, context: &str, mount: Mount) {
         self.hard |= !mount.routine;
-        self.list.push(format!("{context} {}", mount.what));
+        self.push(format!("{context} {}", mount.what));
     }
 }
 
@@ -741,23 +752,19 @@ fn expand_home(raw: &str) -> String {
     }
 }
 
-/// Where the `cd` `cmd` leaves a shell in `dir`; `None` where the line does not say (a word that
-/// expands, `cd -`, no directory or more than one). The shell's own `cd` folds `..` as text;
-/// with `-P` (the last of `-L` and `-P` counts) a `..` after a link steps back from where the link
-/// leads, and after a name that is not there yet from a place that is not known: the rest after
-/// it is taken in the home, where a host path given to a container is worst.
-fn cd_dir(cmd: &SimpleCommand, dir: &Path) -> Option<PathBuf> {
-    use crate::localfs::Landing;
-    let mut physical = false;
+/// The directories the `cd` or `pushd` `cmd` may leave a shell in from each of `dirs`; `None` where
+/// the line does not say (a word that expands, `cd -`, no directory or more than one). Each is
+/// judged as its text folds and as the system resolves it, whatever the options say: `-P` anywhere
+/// in an option cluster is physical in bash, zsh, dash and ksh, zsh takes it over a later `-L`, and
+/// bash and zsh fall back to the physical place where the text names none. An option word is never
+/// the directory.
+fn cd_dirs(cmd: &SimpleCommand, dirs: &[PathBuf]) -> Option<Vec<PathBuf>> {
     let mut options = true;
     let mut named = Vec::new();
     for word in cmd.words.iter().skip(1) {
         match word.text.as_str() {
-            "-P" if options => physical = true,
-            "-L" if options => physical = false,
-            "-e" | "-@" if options => {}
             "--" if options => options = false,
-            text if options && text.starts_with('-') && text != "-" => return None,
+            text if options && text.starts_with('-') && text != "-" => {}
             _ => {
                 options = false;
                 named.push(word);
@@ -767,18 +774,33 @@ fn cd_dir(cmd: &SimpleCommand, dir: &Path) -> Option<PathBuf> {
     let [to] = named.as_slice() else {
         return None;
     };
-    if to.dynamic || to.text == "-" {
+    if to.text == "-" {
         return None;
     }
-    let path = dir.join(expand_home(&to.text));
-    if !physical {
-        return Some(lexical(&path));
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = targets::session_homes();
+    let home = homes.first().map(PathBuf::as_path);
+    let mut out = Vec::new();
+    for dir in dirs {
+        // Its variables as the line has them there (`cd "$TMPDIR"/link/..`).
+        let texts = targets::Scope::new(&env, home, None, dir, false).texts(to);
+        if texts.is_empty() {
+            return None;
+        }
+        for text in texts {
+            let path = dir.join(expand_home(&text.text));
+            // As the system resolves it: through a link (`cd "$TMPDIR"/link`), and a `..` after one.
+            let physical = crate::localfs::canonicalize(&path)
+                .ok()
+                .or_else(|| crate::localfs::landing(&path).into_moved());
+            for place in std::iter::once(lexical(&path)).chain(physical) {
+                if !out.contains(&place) {
+                    out.push(place);
+                }
+            }
+        }
     }
-    match crate::localfs::landing(&path) {
-        Landing::Moved(real) => Some(real),
-        Landing::Unknown { tail } => credpaths::home_dirs().first().map(|home| home.join(tail)),
-        Landing::Plain => Some(lexical(&path)),
-    }
+    Some(out)
 }
 
 /// Resolve `.` and `..` without touching the filesystem.
@@ -816,25 +838,44 @@ fn host_path_risk(raw: &str, dir: &Path) -> Option<Mount> {
     }
     let rooted =
         raw.starts_with(['/', '~', '$', '%', '\\']) || raw.as_bytes().get(1) == Some(&b':');
-    let (full, opened) = match rooted {
-        true => (raw.to_string(), PathBuf::from(expand_home(raw))),
-        false => (
-            lexical(&dir.join(raw)).to_string_lossy().into_owned(),
-            dir.join(raw),
-        ),
+    let full = match rooted {
+        true => raw.to_string(),
+        false => lexical(&dir.join(raw)).to_string_lossy().into_owned(),
     };
-    let as_text = place_risk(raw, &full);
-    match crate::localfs::landing(&opened) {
-        Landing::Moved(real) => stricter(as_text, place_risk(raw, &real.to_string_lossy())),
-        Landing::Unknown { .. } => Some(Mount {
-            what: format!(
-                "{}, where a `..` steps back from a name that is not there yet",
-                short(raw)
-            ),
-            routine: false,
-        }),
-        Landing::Plain => as_text,
+    let mut risk = place_risk(raw, &full);
+    // As the line's commands see it: `~`, `$HOME`, `$PWD` (where the line is by then) and the
+    // temporary folder's variables filled in.
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = targets::session_homes();
+    let scope = targets::Scope::new(&env, homes.first().map(PathBuf::as_path), None, dir, false);
+    for text in scope.texts(&Word::spelled(raw)) {
+        let path = match Path::new(&text.text).has_root() {
+            true => PathBuf::from(&text.text),
+            false => dir.join(&text.text),
+        };
+        risk = stricter(risk, place_risk(raw, &lexical(&path).to_string_lossy()));
+        // Through a link with no `..` too (`-v "$TMPDIR"/sshl:/k`): the runtime mounts the place it
+        // resolves to.
+        if let Ok(real) = crate::localfs::canonicalize(&path) {
+            risk = stricter(risk, place_risk(raw, &real.to_string_lossy()));
+        }
+        match crate::localfs::landing(&path) {
+            Landing::Moved(real) => {
+                risk = stricter(risk, place_risk(raw, &real.to_string_lossy()));
+            }
+            Landing::Unknown { .. } => {
+                return Some(Mount {
+                    what: format!(
+                        "{}, where a `..` steps back from a name that is not there yet",
+                        short(raw)
+                    ),
+                    routine: false,
+                })
+            }
+            Landing::Plain => {}
+        }
     }
+    risk
 }
 
 /// The stricter of two readings of a host path: one that is not routine first.

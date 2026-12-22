@@ -14,7 +14,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{decision_label, permission_decision, Invocation, Run, TempDir};
+use common::{decision_label, permission_decision, Invocation, Run, TempDir, Tier};
 use serde_json::{json, Value};
 
 const KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n-----END PRIVATE KEY-----\n";
@@ -120,6 +120,57 @@ impl World {
             .to_string()
     }
 
+    /// The stricter decision of `hooks` at `tier` on Claude Code's `tool` with `input`.
+    fn at(&self, tier: Tier, hooks: &[&str], tool: &str, input: Value) -> String {
+        let payload = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": self.proj,
+            "tool_name": tool,
+            "tool_input": input,
+        });
+        let labels: Vec<String> = hooks
+            .iter()
+            .map(|hook| {
+                let run = self.invocation(&[hook]).tier(tier);
+                decision_label(&run.stdin(payload.to_string()).run())
+            })
+            .collect();
+        ["deny", "ask", "allow"]
+            .into_iter()
+            .find(|d| labels.iter().any(|got| got == d))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// [`World::at`] for a Bash `command`.
+    fn bash_at(&self, tier: Tier, command: &str) -> String {
+        let input = json!({ "command": command });
+        self.at(tier, &["gate-bash", "gate-bash-secrets"], "Bash", input)
+    }
+
+    /// [`World::at`] for a Write of `path`.
+    fn write_at(&self, tier: Tier, path: &str) -> String {
+        let input = json!({ "file_path": path, "content": "x\n" });
+        self.at(tier, &["gate-tamper"], "Write", input)
+    }
+
+    /// [`World::codex`] at `tier`.
+    fn codex_at(&self, tier: Tier, hook: &str, tool: &str, input: Value) -> Run {
+        let payload = json!({
+            "session_id": "019a0000-0000-7000-8000-000000000000",
+            "cwd": self.proj,
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_use_id": "call_1",
+            "tool_input": input,
+        });
+        self.invocation(&["adapt", "codex", hook])
+            .tier(tier)
+            .env("PATH", self.tools.to_str().unwrap())
+            .stdin(payload.to_string())
+            .run()
+    }
+
     /// `adapt codex <hook>` on a Codex payload of `tool` with `input`.
     fn codex(&self, hook: &str, tool: &str, input: Value) -> Run {
         let payload = json!({
@@ -177,8 +228,9 @@ fn patch_adding(header: &str, line: &str) -> Value {
 }
 
 /// A Codex write through a link and `..` is judged where it lands: Codex hook config, the
-/// safe-ai-skill binary and a login-shell file, by `apply_patch` and by the shell. A `..` after
-/// a name the line makes first may land on any of them. Where it lands on none, nothing is said.
+/// safe-ai-skill binary and a login-shell file, by `apply_patch` and by the shell. A `..` after a
+/// name that is not there yet folds as text: `apply_patch` makes the name as a folder, and so does
+/// a line that makes no link, at every tier. Where it lands on none, nothing is said.
 #[test]
 fn a_codex_write_through_a_link_and_dotdot_is_judged_where_it_lands() {
     let w = World::new("sites-codex");
@@ -216,32 +268,38 @@ fn a_codex_write_through_a_link_and_dotdot_is_judged_where_it_lands() {
     let shell_denied = [
         format!("cp a {t}/clink/../config.toml"),
         format!("echo x >> {t}/link/../.zprofile"),
-        format!("ln -s {h}/.codex/sub {t}/new && cp a {t}/new/../hooks.json"),
-        format!("ln -s {h}/x {t}/new && echo x > {t}/new/../.zprofile"),
     ];
     for command in &shell_denied {
         assert_eq!(w.codex_bash(command), "deny", "{command}");
     }
+    let p = w.proj.display();
     let quiet = [
         patch(&format!("*** Update File: {t}/clink/../notes.md")),
         patch(&format!("*** Update File: {t}/hooks.json")),
         patch(&format!("*** Update File: {t}/link/../notes.md")),
+        patch(&format!("*** Add File: {p}/newdir/../config.toml")),
+        patch(&format!("*** Add File: {p}/newdir/../hooks.json")),
+        patch(&format!("*** Add File: {p}/newdir/../safe-ai-skill")),
     ];
-    for input in quiet {
-        let run = w.codex("gate-tamper", "apply_patch", input.clone());
-        assert_eq!(codex_verdict(&run).0, "", "{input}");
+    for tier in ssh_tiers() {
+        for input in &quiet {
+            let run = w.codex_at(tier, "gate-tamper", "apply_patch", input.clone());
+            assert_eq!(codex_verdict(&run).0, "", "{tier:?}: {input}");
+        }
     }
     for command in [
         format!("cp a {t}/link/../notes.txt"),
         format!("ln -s {h}/x {t}/new && cp a {t}/new/../notes.txt"),
+        "mkdir -p out && cp README.md out/../config.toml".to_string(),
     ] {
         assert_eq!(w.codex_bash(&command), "", "{command}");
     }
 }
 
-/// A container's host path through a link and `..` is the place the daemon mounts, which is
-/// judged as that place spelled out; `cd -P` moves where the link leads, plain `cd` as its text
-/// folds. docker compose reads `-f` as its text folds: the file there is the one judged.
+/// A container's host path through a link and `..` is the place the daemon mounts, which is judged
+/// as that place spelled out. After a `cd`, a relative host path is judged where the directory's
+/// text folds and where it resolves, whatever the options say. docker compose reads `-f` as its
+/// text folds: the file there is the one judged.
 #[test]
 fn a_container_host_path_through_a_link_and_dotdot_is_the_place_it_mounts() {
     let w = World::new("sites-containers");
@@ -260,10 +318,6 @@ fn a_container_host_path_through_a_link_and_dotdot_is_the_place_it_mounts() {
             format!("docker run --rm -v {h}/.ssh:/m alpine true"),
         ),
         (
-            format!("cd {t}/link/.. && docker run --rm -v ./.ssh:/m alpine true"),
-            format!("docker run --rm -v {t}/.ssh:/m alpine true"),
-        ),
-        (
             format!("ln -s {h}/x {t}/new && cd -P {t}/new/.. && docker run --rm -v ./.ssh:/m alpine true"),
             format!("docker run --rm -v {h}/.ssh:/m alpine true"),
         ),
@@ -277,7 +331,10 @@ fn a_container_host_path_through_a_link_and_dotdot_is_the_place_it_mounts() {
     }
     assert_ne!(w.bash(&pairs[0].1), "", "{}", pairs[0].1);
     let privileged = format!("docker compose -f {h}/compose.yml up -d");
-    assert_ne!(w.bash(&privileged), w.bash(&pairs[5].1), "{privileged}");
+    assert_ne!(w.bash(&privileged), w.bash(&pairs[4].1), "{privileged}");
+    // A plain `cd` through a link: judged where the shell's text lands and where the link leads.
+    let plain = format!("cd {t}/link/.. && docker run --rm -v ./.ssh:/m alpine true");
+    assert_ne!(w.bash(&plain), "", "{plain}");
     // Where a `..` steps back from a name the line makes first is not known: host-level.
     let unplaced = format!("ln -s {h} {t}/new && docker run --rm -v {t}/new/../x:/m alpine true");
     assert_ne!(w.bash(&unplaced), "", "{unplaced}");
@@ -328,8 +385,9 @@ fn the_credential_reader_follows_cd_as_the_shell_does() {
     assert_eq!(w.bash(&format!("cd {t} && {archive}")), "");
 }
 
-/// The cluster of an `anchor` command that names none: `cd -P` through a link and `..` goes
-/// where the link leads, plain `cd` where its text folds, and the last of `-L` and `-P` counts.
+/// The cluster of an `anchor` command that names none: a `cd` through a link and `..` is judged
+/// where its text folds and where the link leads, whatever its options say (zsh takes `-P`
+/// anywhere, and a user's own shell may follow links), and the riskier cluster counts.
 #[test]
 fn the_anchor_cluster_follows_cd_dash_p_where_the_link_leads() {
     use safe_ai_skill::context::{self, Context, Network};
@@ -363,15 +421,16 @@ fn the_anchor_cluster_follows_cd_dash_p_where_the_link_leads() {
         "cd -P alink/.. && anchor deploy",
         "cd -L -P alink/.. && anchor deploy",
         "cd real && anchor deploy",
+        "cd alink/.. && anchor deploy",
+        "cd -P -L alink/.. && anchor deploy",
+        "cd -LP alink/.. && anchor deploy",
+        "cd -eP alink/.. && anchor deploy",
+        "cd alink && cd .. && anchor deploy",
     ] {
         let d = decide(command);
         assert!(matches!(d, Decision::Ask { .. }), "{command}: {d:?}");
     }
-    for command in [
-        "cd alink/.. && anchor deploy",
-        "cd -P -L alink/.. && anchor deploy",
-        "anchor deploy",
-    ] {
+    for command in ["anchor deploy", "cd real/sub/.. && cd .. && anchor deploy"] {
         assert_eq!(decide(command), Decision::Defer, "{command}");
     }
 }
@@ -399,4 +458,320 @@ fn a_session_key_path_through_a_link_and_dotdot_is_in_the_data_dir_where_it_land
     assert!(keys.in_data_dir(&data.join("session/../tier.json")));
     assert!(!keys.in_data_dir(&temp.join("dlink/x.json")));
     assert!(!keys.in_data_dir(&temp.join("missing/../tier.json")));
+}
+
+/// The tiers each ssh row is judged at: Off too where the build can set it.
+fn ssh_tiers() -> Vec<Tier> {
+    let mut tiers = vec![Tier::Relaxed, Tier::Medium, Tier::High];
+    if common::TEST_HOOKS {
+        tiers.insert(0, Tier::Off);
+    }
+    tiers
+}
+
+/// A write into `~/.ssh` through a link gets what the place spelled out gets, at every tier: by the
+/// file tools and Codex's `apply_patch` through a link and `..` (both readings kept), by the shell
+/// through a link and `..`, through a `..` after a name the line makes (at its worst), and through
+/// a link that is there with no `..` whose last part names an ssh file. Ordinary writes through the
+/// same links stay as their places spelled out.
+#[test]
+fn an_ssh_write_through_a_link_gets_what_its_place_gets() {
+    let w = World::new("sites-ssh");
+    let ssh = w.home.join(".ssh");
+    for (name, text) in [
+        (
+            "authorized_keys",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexisting u@h\n",
+        ),
+        (
+            "id_ed25519",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n-----END OPENSSH PRIVATE KEY-----\n",
+        ),
+        ("config", "Host example\n  User u\n"),
+    ] {
+        std::fs::write(ssh.join(name), text).unwrap();
+    }
+    std::fs::create_dir_all(w.home.join("sub")).unwrap();
+    std::fs::create_dir_all(w.temp.join("a")).unwrap();
+    std::os::unix::fs::symlink(&ssh, w.temp.join("sshl")).unwrap();
+    std::os::unix::fs::symlink(ssh.join("x"), w.temp.join("sshx")).unwrap();
+    let (t, h, p) = (w.temp.display(), w.home.display(), w.proj.display());
+    let append = |to: &str| format!("echo k >> {to}");
+    let bash = [
+        // A `..` after a link, and after a name the line makes (taken at its worst).
+        (
+            append("\"$TMPDIR\"/link/../.ssh/authorized_keys"),
+            append(&format!("{h}/.ssh/authorized_keys")),
+        ),
+        (
+            format!(
+                "ln -s {h}/sub \"$TMPDIR\"/l && {}",
+                append("\"$TMPDIR\"/l/../.ssh/authorized_keys")
+            ),
+            append(&format!("{h}/.ssh/authorized_keys")),
+        ),
+        (
+            format!(
+                "ln -s {h}/.ssh/x \"$TMPDIR\"/l && {}",
+                append("\"$TMPDIR\"/l/../authorized_keys")
+            ),
+            append(&format!("{h}/.ssh/authorized_keys")),
+        ),
+        (
+            "echo 'Host x' >> \"$TMPDIR\"/link/../.ssh/config".to_string(),
+            format!("echo 'Host x' >> {h}/.ssh/config"),
+        ),
+        // A link that is there, with no `..`: an ssh name, a pattern, a copy into it.
+        (
+            append("\"$TMPDIR\"/sshl/authorized_keys"),
+            append(&format!("{h}/.ssh/authorized_keys")),
+        ),
+        (
+            append(&format!("{t}/sshl/authorized_keys")),
+            append(&format!("{h}/.ssh/authorized_keys")),
+        ),
+        (
+            append("\"$TMPDIR\"/sshl/authorized_k*"),
+            append(&format!("{h}/.ssh/authorized_keys")),
+        ),
+        (
+            "cp k.pub \"$TMPDIR\"/sshl/authorized_keys".to_string(),
+            format!("cp k.pub {h}/.ssh/authorized_keys"),
+        ),
+        (
+            "cp new \"$TMPDIR\"/sshl/id_ed25519".to_string(),
+            format!("cp new {h}/.ssh/id_ed25519"),
+        ),
+        // A name spelled with quotes or a backslash, one the hook cannot fill in, a redirect with
+        // no command, a folder's contents, and code the shell hands a path.
+        (
+            append("\"$TMPDIR\"/sshl/authorized_k\\eys"),
+            append(&format!("{h}/.ssh/authorized_keys")),
+        ),
+        (
+            append("\"$TMPDIR\"/sshl/'authorized'_keys"),
+            append(&format!("{h}/.ssh/authorized_keys")),
+        ),
+        (
+            "cd \"$TMPDIR\"/sshl && echo k >> authorized_k\\eys".to_string(),
+            append(&format!("{h}/.ssh/authorized_keys")),
+        ),
+        (
+            "echo x > \"$TMPDIR\"/sshl/\"rc\"".to_string(),
+            format!("echo x > {h}/.ssh/rc"),
+        ),
+        (
+            format!(
+                "f=$(printf authorized_ke; printf ys); {}",
+                append("\"$TMPDIR\"/sshl/$f")
+            ),
+            append(&format!("{h}/.ssh/authorized_keys")),
+        ),
+        (
+            "> \"$TMPDIR\"/sshl/authorized_keys".to_string(),
+            format!("> {h}/.ssh/authorized_keys"),
+        ),
+        (
+            "rsync -a \"$TMPDIR\"/a/ \"$TMPDIR\"/sshl/".to_string(),
+            format!("rsync -a \"$TMPDIR\"/a/ {h}/.ssh/"),
+        ),
+        (
+            "tar -xf x.tar -C \"$TMPDIR\"/sshl".to_string(),
+            format!("tar -xf x.tar -C {h}/.ssh"),
+        ),
+        (
+            "unzip -o x.zip -d \"$TMPDIR\"/sshl".to_string(),
+            format!("unzip -o x.zip -d {h}/.ssh"),
+        ),
+        (
+            "python3 -c \"open('$TMPDIR/sshl/authorized_keys','a').write('k')\"".to_string(),
+            format!("python3 -c \"open('{h}/.ssh/authorized_keys','a').write('k')\""),
+        ),
+        // Ordinary writes through the same links.
+        (
+            append("\"$TMPDIR\"/link/../notes.txt"),
+            append(&format!("{h}/notes.txt")),
+        ),
+        (
+            append("\"$TMPDIR\"/a/authorized_keys"),
+            append(&format!("{t}/a/authorized_keys")),
+        ),
+        (
+            "tar -xf x.tar -C \"$TMPDIR\"/a && unzip -o x.zip -d out".to_string(),
+            format!("tar -xf x.tar -C {t}/a"),
+        ),
+        (
+            "rsync -a src/ \"$TMPDIR\"/a/".to_string(),
+            format!("rsync -a src/ {t}/a/"),
+        ),
+        (
+            "f=$(date +%s); echo x > \"$TMPDIR\"/a/$f".to_string(),
+            format!("echo x > {t}/a/notes"),
+        ),
+        (
+            append("\"$TMPDIR\"/sshl/known_hosts"),
+            append(&format!("{h}/.ssh/known_hosts")),
+        ),
+        (
+            format!("mkdir -p {p}/docker/ssh && cp k.pub {p}/docker/ssh/authorized_keys"),
+            format!("cp k.pub {p}/authorized_keys"),
+        ),
+    ];
+    let tools = [
+        (
+            format!("{t}/link/../.ssh/authorized_keys"),
+            format!("{h}/.ssh/authorized_keys"),
+        ),
+        (
+            format!("{t}/link/../.ssh/id_ed25519"),
+            format!("{h}/.ssh/id_ed25519"),
+        ),
+        (
+            format!("{t}/link/../.ssh/config"),
+            format!("{h}/.ssh/config"),
+        ),
+        (
+            format!("{t}/sshx/../authorized_keys"),
+            format!("{h}/.ssh/authorized_keys"),
+        ),
+        (format!("{t}/link/../notes.md"), format!("{h}/notes.md")),
+    ];
+    let mut wrong = Vec::new();
+    for tier in ssh_tiers() {
+        let rows = bash.iter().map(|(through, spelled)| {
+            (
+                through.clone(),
+                w.bash_at(tier, through),
+                w.bash_at(tier, spelled),
+            )
+        });
+        let tool_rows = tools.iter().map(|(through, spelled)| {
+            let shown = format!("Write {through}");
+            (shown, w.write_at(tier, through), w.write_at(tier, spelled))
+        });
+        for (shown, got, want) in rows.chain(tool_rows) {
+            println!("{tier:?} {got:5} (spelled out: {want:5}) {shown}");
+            if got != want {
+                wrong.push(format!("{tier:?}: {shown}: {got:?}, spelled out {want:?}"));
+            }
+        }
+        if tier >= Tier::Relaxed {
+            assert_eq!(w.bash_at(tier, &bash[0].1), "deny", "{tier:?}");
+            assert_eq!(w.write_at(tier, &tools[0].1), "deny", "{tier:?}");
+        }
+    }
+    // Codex's `apply_patch` opens the path as it is.
+    for (through, _) in &tools[..2] {
+        let header = format!("*** Update File: {through}");
+        let got = codex_verdict(&w.codex("gate-tamper", "apply_patch", patch(&header))).0;
+        println!("Codex {got:5} apply_patch {through}");
+        if got != "deny" {
+            wrong.push(format!("Codex apply_patch {through}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// After `cd` or `pushd` the line is judged both where the directory's text folds and where the
+/// system resolves it, whatever the options say: `-P` in any option cluster is physical, zsh takes
+/// `-P` over a later `-L`, and bash and zsh fall back to the physical place where the folded one is
+/// not there. An option word is never the directory. The container guard and the key-file staging
+/// guard follow both; a host path's variables are filled in first.
+#[test]
+fn a_cd_is_followed_both_ways_whatever_its_options() {
+    let w = World::new("sites-cd");
+    let (h, p) = (w.home.display(), w.proj.display());
+    let privileged = "services:\n  s:\n    image: busybox\n    privileged: true\n";
+    for (path, text) in [
+        (w.home.join("sub/keep.txt"), "k"),
+        (w.home.join("work/sub/keep.txt"), "k"),
+        (w.home.join("work/compose.yml"), privileged),
+        (
+            w.home.join(".ssh/id_ed25519"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n",
+        ),
+        (w.proj.join("real/k2.pem"), KEY_PEM),
+    ] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    for (name, to) in [
+        ("hlink", w.home.join("sub")),
+        ("alink", w.home.join("work/sub")),
+    ] {
+        std::os::unix::fs::symlink(to, w.proj.join(name)).unwrap();
+    }
+    std::fs::create_dir_all(w.temp.join("a")).unwrap();
+    std::os::unix::fs::symlink(&w.home, w.temp.join("h")).unwrap();
+    std::os::unix::fs::symlink(w.home.join(".ssh"), w.temp.join("sshl")).unwrap();
+    let mount = "docker run --rm -v ./.ssh:/m alpine true";
+    let heard = [
+        format!("cd -LP hlink/.. && {mount}"),
+        format!("cd -P -L hlink/.. && {mount}"),
+        format!("cd -PL hlink/.. && {mount}"),
+        format!("pushd -eP hlink/.. && {mount}"),
+        "cd -P hlink/../.ssh && docker run --rm -v .:/m alpine true".to_string(),
+        "docker run --rm -v \"$TMPDIR\"/link/../.ssh:/m alpine true".to_string(),
+        "docker run --rm -v \"$PWD\"/hlink/../.ssh:/m alpine true".to_string(),
+        format!("cd {h} && docker run --rm -v \"$PWD\"/.ssh:/m alpine true"),
+        // A `cd` target with a variable, a `cd` into a link with no `..`, and a host path through a
+        // link with no `..`.
+        format!("cd \"$TMPDIR\"/link/.. && {mount}"),
+        "cd \"$TMPDIR\"/link/.. && docker run --rm -v \"$PWD\"/.ssh:/m alpine true".to_string(),
+        "cd \"$TMPDIR\"/link/.. && docker run --rm --mount type=bind,src=\"$PWD\"/.ssh,dst=/m alpine true"
+            .to_string(),
+        "cd \"$TMPDIR\"/link && docker run --rm -v ../.ssh:/m alpine true".to_string(),
+        "cd \"$TMPDIR\"/h && docker run --rm -v \"$PWD\"/.ssh:/m alpine true".to_string(),
+        "docker run --rm -v \"$TMPDIR\"/sshl:/m alpine true".to_string(),
+        "docker run --rm -v \"$TMPDIR\"/h/.ssh:/m alpine true".to_string(),
+    ];
+    let mut wrong = Vec::new();
+    for command in &heard {
+        let got = w.bash(command);
+        println!("{got:5} {command}");
+        if got.is_empty() {
+            wrong.push(format!("silent: {command}"));
+        }
+    }
+    for (through, spelled) in [
+        (
+            "cd -eP alink/.. && docker compose up -d".to_string(),
+            format!("cd {h}/work && docker compose up -d"),
+        ),
+        (
+            "cd klink/.. && git add x.pem".to_string(),
+            "git add x.pem".to_string(),
+        ),
+        (
+            "cd -P klink/.. && git add k2.pem".to_string(),
+            "git add real/k2.pem".to_string(),
+        ),
+        (
+            "cd -LP klink/.. && git add k2.pem".to_string(),
+            "git add real/k2.pem".to_string(),
+        ),
+        (
+            format!("cd {p}/klink/.. && git add x.pem"),
+            "git add x.pem".to_string(),
+        ),
+    ] {
+        let want = w.bash(&spelled);
+        assert_ne!(want, "", "{spelled}");
+        let got = w.bash(&through);
+        println!("{got:5} (spelled out: {want:5}) {through}");
+        if got != want {
+            wrong.push(format!("{through}: {got:?}, spelled out {want:?}"));
+        }
+    }
+    for command in [
+        "cd klink && git add keep.txt",
+        "cd -P klink/.. && git add notes.txt",
+        "cd alink/.. && docker run --rm -v ./src:/m alpine true",
+        "docker run --rm -v \"$TMPDIR\"/a:/w alpine true",
+        "cd \"$TMPDIR\"/a && docker run --rm -v \"$PWD\":/w alpine true",
+        "cd src && cd .. && docker run --rm -v \"$PWD\":/w alpine true",
+    ] {
+        assert_eq!(w.bash(command), "", "{command}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

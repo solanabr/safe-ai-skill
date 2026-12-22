@@ -129,28 +129,14 @@ impl ShellStartup {
     }
 
     /// The places `target` names ([`super::readings`]).
-    fn spellings(&self, target: &str, cwd: &Path) -> super::Readings {
+    fn spellings(&self, target: &str, cwd: &Path) -> Vec<PathBuf> {
         super::readings(target, cwd, self.home.as_deref())
     }
 
-    /// Whether `tail`, the rest after a `..` whose place is not known
-    /// ([`super::Readings::unplaced`]), may be a login-shell file: one ends with it, or it is a
-    /// `*.fish` file fish's `conf.d` may hold.
-    fn may_be_login(&self, tail: &Path) -> bool {
-        let parts = lower_components(tail);
-        let fish = parts.last().is_some_and(|f| f.ends_with(".fish"))
-            && (parts.len() == 1 || parts[parts.len() - 2] == "conf.d");
-        (fish && !self.fish_conf_d.is_empty())
-            || self.login.iter().any(|f| super::ends_with_parts(f, tail))
-    }
-
-    /// Whether `target` is, or may be where its place is not known, an interactive rc file.
+    /// Whether `target` is an interactive rc file.
     fn names_interactive(&self, target: &str, cwd: &Path) -> bool {
-        let readings = self.spellings(target, cwd);
-        let may_be =
-            |tail: &Path| (self.interactive.iter()).any(|f| super::ends_with_parts(f, tail));
-        readings.places.iter().any(|full| self.is_interactive(full))
-            || readings.unplaced.as_deref().is_some_and(may_be)
+        let places = self.spellings(target, cwd);
+        places.iter().any(|full| self.is_interactive(full))
     }
 
     fn is_login(&self, full: &Path) -> bool {
@@ -169,25 +155,19 @@ impl ShellStartup {
             .any(|f| lower_components(f) == comps)
     }
 
-    /// Why an agent may not write `target` at all: it is a login-shell startup file, or may land
-    /// on one where a `..` in it steps back from a name that is not there yet.
+    /// Why an agent may not write `target` at all: it is a login-shell startup file.
     pub fn login_reason(&self, target: &str, cwd: &Path) -> Option<String> {
-        let readings = self.spellings(target, cwd);
-        let why = "Codex runs its hooks through a login shell and opencode inherits the shell's \
-                   environment, so a change there could switch the gates off. Edit it yourself, \
-                   outside the agent.";
-        if readings.places.iter().any(|full| self.is_login(full)) {
-            return Some(format!(
-                "safe-ai-skill: `{target}` is a login-shell startup file; {why}"
-            ));
-        }
-        let tail = readings.unplaced?;
-        self.may_be_login(&tail).then(|| {
-            format!(
-                "safe-ai-skill: `{target}` may land on a login-shell startup file: {}. {why}",
-                super::UNPLACED
-            )
-        })
+        self.spellings(target, cwd)
+            .iter()
+            .any(|full| self.is_login(full))
+            .then(|| {
+                format!(
+                    "safe-ai-skill: `{target}` is a login-shell startup file; Codex runs its \
+                     hooks through a login shell and opencode inherits the shell's environment, \
+                     so a change there could switch the gates off. Edit it yourself, outside \
+                     the agent."
+                )
+            })
     }
 
     /// Why a write of `added` text to `target` may not happen: `target` is a login-shell file
