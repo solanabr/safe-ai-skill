@@ -12,7 +12,8 @@
 //!   folder of one ([`kept_at_home`]). A file of that name in a project is a fixture or an example;
 //! - the ones a tool keeps in the directory it runs in ([`WHERE_RUN`]: `.Rhistory`), anywhere;
 //! - `.history` directly in a home (tcsh; a `.history` directory in a project is an editor's);
-//! - the file the hook's own `HISTFILE` names, and the word `$HISTFILE` itself.
+//! - the file the hook's own `HISTFILE` names, whatever its name and however a link spells its
+//!   folder ([`is_histfile`]), and the word `$HISTFILE` itself.
 //!
 //! [`decide_bash`] denies a Bash command that names one, whatever the program, metadata commands
 //! (`ls`, `stat`, `test`, …) and counts (`wc -l`, `grep -c`) excepted: readers, `cp`, `tar`, editors, a script given the path,
@@ -159,6 +160,11 @@ const TREE_READERS: &[&str] = &[
 /// Whether the normalised path `full` is a history file (see the module docs). `homes` are the
 /// home directories.
 pub fn is_history(full: &str, homes: &[String]) -> bool {
+    is_history_at(full, Path::new(full), homes)
+}
+
+/// [`is_history`] for `full` spelled `raw` as the command gave it, which [`is_histfile`] resolves.
+fn is_history_at(full: &str, raw: &Path, homes: &[String]) -> bool {
     let full = full.trim_end_matches('/');
     let name = full.rsplit('/').next().unwrap_or("");
     if matches!(name, "$histfile" | "${histfile}") {
@@ -175,13 +181,63 @@ pub fn is_history(full: &str, homes: &[String]) -> bool {
             return true;
         }
     }
-    std::env::var("HISTFILE")
+    is_histfile(full, raw, homes.first().map(String::as_str))
+}
+
+/// Whether `full` (normalised; `raw` as spelled) is the file the hook's `HISTFILE` names: by its
+/// text, or by both resolved through their links ([`physical`]), as `/tmp` is `/private/tmp` on
+/// macOS. Only a path that ends in `HISTFILE`'s name, both absolute, is looked up on disk.
+fn is_histfile(full: &str, raw: &Path, home: Option<&str>) -> bool {
+    let Some(file) = std::env::var("HISTFILE")
         .ok()
         .filter(|h| !h.trim().is_empty())
-        .is_some_and(|h| {
-            let home = homes.first().map(String::as_str);
-            secretpath::normalize(&h, home).trim_end_matches('/') == full
-        })
+    else {
+        return false;
+    };
+    let given = secretpath::normalize(&file, home);
+    let given = given.trim_end_matches('/');
+    if given == full {
+        return true;
+    }
+    let name = given.rsplit('/').next().unwrap_or_default();
+    if name.is_empty() || full.rsplit('/').next() != Some(name) {
+        return false;
+    }
+    let spelled = secretpath::fold(&file, home);
+    let spelled = Path::new(&spelled);
+    if !spelled.is_absolute() || !raw.is_absolute() {
+        return false;
+    }
+    physical(spelled).is_some_and(|file| physical(raw).is_some_and(|path| path == file))
+}
+
+/// The file name of the hook's `HISTFILE`, lowercase, when it names one; nothing is looked up.
+fn histfile_name() -> Option<String> {
+    let file = std::env::var("HISTFILE").ok()?;
+    let full = secretpath::normalize(&file, None);
+    let name = full.trim_end_matches('/').rsplit('/').next()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// `path` normalised with the longest part of it that exists resolved (links followed) and the
+/// rest as spelled; `None` when no part of it resolves.
+fn physical(path: &Path) -> Option<String> {
+    let mut rest = Vec::new();
+    let mut existing = path;
+    let real = loop {
+        if let Ok(real) = crate::localfs::canonicalize(existing) {
+            break real;
+        }
+        rest.push(existing.file_name()?);
+        existing = existing.parent().filter(|p| !p.as_os_str().is_empty())?;
+    };
+    let full = rest.iter().rev().fold(real, |path, part| path.join(part));
+    Some(targets::folded(&full).trim_end_matches('/').to_string())
+}
+
+/// Whether `name` (lowercase) is the name of a history file ([`NAMES`], [`WHERE_RUN`]).
+fn is_history_name(name: &str) -> bool {
+    NAMES.contains(&name) || WHERE_RUN.contains(&name)
 }
 
 /// Whether the normalised path `full` ends in the name of a history file.
@@ -247,7 +303,7 @@ pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, _tier: Tier) -> 
 }
 
 /// Whether `command` can name a history file at all, by a pattern too, or run a recursive reader
-/// (lowercase needles).
+/// (lowercase needles). The file `HISTFILE` names can have any name (`shell.log`).
 fn may_concern(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
     command.contains(['*', '?', '[', '{'])
@@ -274,6 +330,7 @@ fn may_concern(command: &str) -> bool {
         ]
         .iter()
         .any(|p| lower.contains(p))
+        || histfile_name().is_some_and(|name| lower.contains(&name))
 }
 
 fn deny(shown: &str) -> Verdict {
@@ -470,9 +527,12 @@ impl Judge<'_> {
             && name.bytes().all(|c| {
                 c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'*' | b'?')
             });
-        let extension = name
-            .strip_prefix("*.")
-            .is_some_and(|ext| !ext.is_empty() && ext.bytes().all(|c| c.is_ascii_alphanumeric()));
+        // `*.Rhistory` takes `%R%\.Rhistory`, a `.Rhistory` by its Windows spelling.
+        let extension = name.strip_prefix("*.").is_some_and(|ext| {
+            !ext.is_empty()
+                && ext.bytes().all(|c| c.is_ascii_alphanumeric())
+                && !is_history_name(&format!(".{}", ext.to_ascii_lowercase()))
+        });
         if !prefixed && !extension {
             return false;
         }
@@ -491,16 +551,31 @@ impl Judge<'_> {
         // A component starting with a Windows variable can introduce separators
         // even in a single Unix filename (see secretpath::separators).
         if let Ok(file) = std::env::var("HISTFILE") {
-            let full = secretpath::normalize(&file, self.names.first().map(String::as_str));
-            let here = |dir: &Path| {
-                Path::new(&full)
+            let home = self.names.first().map(String::as_str);
+            let full = secretpath::normalize(&file, home);
+            let here = |dir: &Path, file: &str| {
+                Path::new(file)
                     .strip_prefix(targets::folded(dir))
                     .is_ok_and(|relative| {
                         relative.components().count() <= 1
                             || relative.to_string_lossy().starts_with('%')
                     })
             };
-            if here(dir) || here(&real) {
+            if here(dir, &full) || here(&real, &full) {
+                return false;
+            }
+            // Its folder through a link, looked up only when the pattern can take its name.
+            let spelled = secretpath::fold(&file, home);
+            let takes = |file: &str| {
+                let last = file.rsplit('/').find(|part| !part.is_empty());
+                let last = last.unwrap_or_default().to_ascii_lowercase();
+                glob::Pattern::new(&name.to_ascii_lowercase())
+                    .map_or(true, |pattern| pattern.matches(&last))
+            };
+            if (takes(&full) || takes(&file))
+                && Path::new(&spelled).is_absolute()
+                && physical(Path::new(&spelled)).is_some_and(|file| here(&real, &file))
+            {
                 return false;
             }
         }
@@ -518,7 +593,7 @@ impl Judge<'_> {
         paths.iter().any(|path| {
             let home = self.names.first().map(String::as_str);
             let full = secretpath::normalize(&path.to_string_lossy(), home);
-            is_history(&full, &self.names) && (named || crate::localfs::exists(path))
+            is_history_at(&full, path, &self.names) && (named || crate::localfs::exists(path))
         })
     }
 
@@ -526,9 +601,13 @@ impl Judge<'_> {
     /// and that the code gives a call that reads or runs it.
     fn code(&self, code: &str, scope: &Scope) -> Option<String> {
         let home = self.names.first()?;
+        let histfile = histfile_name();
         let wanted = |t: &str| {
             let lower = t.to_ascii_lowercase();
-            lower.contains("hist") || lower.contains("_sessions") || lower.contains("dbshell")
+            lower.contains("hist")
+                || lower.contains("_sessions")
+                || lower.contains("dbshell")
+                || histfile.as_deref().is_some_and(|name| lower.contains(name))
         };
         if !wanted(code) {
             return None;
@@ -852,6 +931,7 @@ mod tests {
                 "${HISTFILE}:a.txt",
                 r"%F%\.gdb_history",
                 r"%F%\.rhistory",
+                r"%R%\.Rhistory",
             ] {
                 std::fs::write(temp.join(name), "test").unwrap();
             }
@@ -905,6 +985,15 @@ mod tests {
             check(r#"rm "$TMPDIR"/%F*"#),
             Some(Verdict::Deny(_))
         ));
+        // An extension that is a history file's name is no ordinary cleanup pattern:
+        // `*.rhistory` matches `%F%\.rhistory`, which names a `.rhistory`.
+        #[cfg(unix)]
+        for command in [r#"rm "$TMPDIR"/*.rhistory"#, r#"rm "$TMPDIR"/*.Rhistory"#] {
+            assert!(
+                matches!(check(command), Some(Verdict::Deny(_))),
+                "{command}"
+            );
+        }
         for command in [
             r#"rm "$TMPDIR"/.Rhist*"#,
             r#"rm -rf "$TMPDIR"/.gdb_*"#,
@@ -928,6 +1017,121 @@ mod tests {
             }
         }
         assert_eq!(listed, 0);
+    }
+
+    /// The file `HISTFILE` names counts however a command spells its folder (through a link to
+    /// it, as `/tmp` is to `/private/tmp` on macOS) and whatever its name (`shell.log` holds no
+    /// `hist`). In a child, for a private `HISTFILE`.
+    #[cfg(unix)]
+    #[test]
+    fn histfile_is_matched_as_a_file_not_as_text() {
+        const ROOT: &str = "SAFE_AI_SKILL_HISTFILE_TEST_ROOT";
+        let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            // No word of the gate's prefilter in the folder names.
+            let root = std::env::temp_dir().join(format!("hgap-{}-{stamp}", std::process::id()));
+            let (real, home, project) =
+                (root.join("real"), root.join("home"), root.join("project"));
+            for dir in [real.join("custom"), home.clone(), project.join(".git")] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            for file in [
+                real.join("myhist.txt"),
+                real.join("shell.log"),
+                real.join("other.log"),
+                real.join("custom/keep.txt"),
+                project.join("shell.log"),
+            ] {
+                std::fs::write(file, "test").unwrap();
+            }
+            let alias = root.join("alias");
+            std::os::unix::fs::symlink(&real, &alias).unwrap();
+            let mut runs = Vec::new();
+            for histfile in [
+                None,
+                Some(alias.join("myhist.txt")),
+                Some(real.join("myhist.txt")),
+                Some(real.join("shell.log")),
+                Some(alias.join("shell.log")),
+                Some(project.join("shell.log")),
+            ] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args([
+                        "--exact",
+                        "gates::history::tests::histfile_is_matched_as_a_file_not_as_text",
+                    ])
+                    .env(ROOT, &root)
+                    .env("HOME", &home)
+                    .env_remove("CLAUDE_PROJECT_DIR")
+                    .env_remove("HISTFILE");
+                if let Some(file) = &histfile {
+                    child.env("HISTFILE", file);
+                }
+                runs.push((histfile, child.output().unwrap()));
+            }
+            std::fs::remove_dir_all(&root).unwrap();
+            let failed: Vec<String> = runs
+                .iter()
+                .filter_map(|(histfile, result)| {
+                    let stdout = String::from_utf8_lossy(&result.stdout);
+                    let stderr = String::from_utf8_lossy(&result.stderr);
+                    let passed = result.status.success() && stdout.contains("1 passed");
+                    (!passed).then(|| format!("HISTFILE={histfile:?}\n{stdout}\n{stderr}"))
+                })
+                .collect();
+            assert!(failed.is_empty(), "{}", failed.join("\n---\n"));
+            return;
+        };
+        let (real, alias, project) = (root.join("real"), root.join("alias"), root.join("project"));
+        let check = |line: &str| decide_bash(line, &project, &Policy::default(), Tier::Relaxed);
+        let denied = |line: &str| assert!(matches!(check(line), Some(Verdict::Deny(_))), "{line}");
+        let silent = |line: &str| assert_eq!(check(line), None, "{line}");
+        let (r, a) = (real.display(), alias.display());
+        silent(&format!("cat {r}/other.log"));
+        silent(&format!("rm {a}/custom/*.txt"));
+        let Some(file) = std::env::var_os("HISTFILE").map(PathBuf::from) else {
+            // Without one, these are ordinary files, and the prefilter passes no such line.
+            assert!(!may_concern("cat /x/shell.log"));
+            for line in [
+                format!("cat {r}/myhist.txt"),
+                format!("cat {a}/shell.log"),
+                "cat shell.log".to_string(),
+            ] {
+                silent(&line);
+            }
+            return;
+        };
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        // Only a line that names the file passes the prefilter, which looks at no file.
+        assert!(may_concern(&format!("cat /x/{}", name.to_uppercase())));
+        assert!(!may_concern("cat /x/other.log"));
+        let in_project = file.starts_with(&project);
+        let dirs = match in_project {
+            true => vec![project.clone()],
+            false => vec![real.clone(), alias.clone()],
+        };
+        for dir in &dirs {
+            let d = dir.display();
+            denied(&format!("cat {d}/{name}"));
+            denied(&format!("rm {d}/{name}"));
+            denied(&format!("python3 -c \"print(open('{d}/{name}').read())\""));
+            silent(&format!("ls -l {d}/{name}"));
+            silent(&format!("cat {d}/{name}.bak"));
+        }
+        if in_project {
+            // A name alone, where the file is.
+            denied(&format!("cat {name}"));
+            denied(&format!("python3 -c \"print(open('{name}').read())\""));
+        } else {
+            // A cleanup pattern of its folder, in either spelling, lists the folder.
+            let ext = name.rsplit('.').next().unwrap();
+            denied(&format!("rm {r}/*.{ext}"));
+            denied(&format!("rm {a}/*.{ext}"));
+        }
     }
 
     #[test]
