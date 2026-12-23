@@ -1484,8 +1484,10 @@ struct Directories {
 /// Most directories followed.
 const MAX_DIRECTORIES: usize = 16;
 
-/// Where `cmd` may run, following the `cd`s before it on the line from `start`. `None` when one is
-/// not spelled out or leads to no directory there is, or something else changes it (`env -C`).
+/// Where `cmd` may run, following the `cd`s before it on the line from `start`. `None` when one
+/// leads to no directory there is, or something else changes it (`env -C`). A `cd` to a folder the
+/// hook cannot spell out (`cd "$(cat dir.txt)"`), or past the bounds of a walk through links, could
+/// lead anywhere: the command is taken to run in each worst folder, the homes, the project and `/`.
 ///
 /// A directory counts where its text folds, as the shell spells it in `$PWD`, and where it physically
 /// resolves, as `cd -P`, a shell set to follow links (which a user's startup files may set unseen)
@@ -1527,14 +1529,28 @@ fn directories(cmd: &SimpleCommand, parsed: &Parsed, start: &Path) -> Option<Dir
                     true => &dirs.current,
                     false => &dirs.visited,
                 };
-                let joined = from
+                let named: Vec<PathBuf> = from
                     .iter()
                     .filter_map(|dir| context::named_file(&to.text, Some(dir)))
-                    .filter(|dir| crate::localfs::is_dir(dir));
+                    .collect();
+                let unknown = named.is_empty() && to.text.contains(['$', '`']);
+                let joined = named.iter().filter(|dir| crate::localfs::is_dir(dir));
                 let mut current: Vec<PathBuf> = Vec::new();
-                for reading in joined.flat_map(|dir| cd_readings(&dir)) {
-                    if !current.contains(&reading) {
-                        current.push(reading);
+                let mut unplaced = unknown;
+                for dir in joined {
+                    unplaced |= crate::localfs::landing_of(dir).over_cap;
+                    for reading in cd_readings(dir) {
+                        if !current.contains(&reading) {
+                            current.push(reading);
+                        }
+                    }
+                }
+                if unplaced {
+                    dirs.certain = false;
+                    for worst in worst_folders(start) {
+                        if !current.contains(&worst) {
+                            current.push(worst);
+                        }
                     }
                 }
                 current
@@ -1586,11 +1602,21 @@ fn cd_readings(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// `dir` as `cd -P` follows it: a `..` after a link steps back from where the link leads.
+/// `dir` as `cd -P` follows it: a `..` after a link steps back from where the link leads, a link to
+/// what is not there yet from where it points.
 fn physically(dir: &Path) -> PathBuf {
-    crate::localfs::landing(dir)
-        .into_moved()
+    crate::localfs::landing_of(dir)
+        .into_place()
         .unwrap_or_else(|| without_dots(dir))
+}
+
+/// The folders a command may run in after a `cd` that cannot be placed: the homes, the project the
+/// line starts in, and `/`.
+fn worst_folders(start: &Path) -> Vec<PathBuf> {
+    let mut out = crate::gates::targets::session_homes();
+    out.push(start.to_path_buf());
+    out.push(PathBuf::from("/"));
+    out
 }
 
 /// `dir` without its `.` and `..` parts, the way a shell's own `cd` follows them (as text).
@@ -4421,6 +4447,19 @@ mod tests {
         assert!(written("cd {W}/temp/clilink/../cli && echo x > config.yml"));
         assert!(!written("cd {W}/temp/a && echo x > config.yml"));
         assert!(!written("cd {W}/temp/link && echo x > config.yml"));
+        // A folder the hook cannot spell out is each worst one: the homes, the project and `/`.
+        for line in [
+            "cd \"$(cat dir.txt)\" && anchor deploy",
+            "D=$(cat dir.txt); cd \"$D\"/x && anchor deploy",
+            "cd {W}/temp/a && cd `cat dir.txt` && anchor deploy",
+        ] {
+            let worst = current(line);
+            assert!(worst.contains(&start), "{line}: {worst:?}");
+            assert!(worst.contains(&PathBuf::from("/")), "{line}: {worst:?}");
+            for home in crate::gates::targets::session_homes() {
+                assert!(worst.contains(&home), "{line}: {worst:?}");
+            }
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

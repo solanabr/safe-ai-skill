@@ -439,7 +439,8 @@ mod tests {
         assert_eq!(run("cd programs && anchor build"), ["pb"]);
         assert!(run("anchor keys list").is_empty());
         assert!(run("anchor run other").is_empty());
-        assert!(run("cd \"$D\" && anchor build").is_empty());
+        // A folder the hook cannot spell out is each worst one, the project among them.
+        assert_eq!(run("cd \"$D\" && anchor build"), ["pb"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

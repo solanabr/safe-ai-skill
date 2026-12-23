@@ -28,7 +28,9 @@ fn ordinary_cleanups_and_comparisons_have_no_opinion() {
             "cd $D && jq '.[] | select(.a > .b[0])' f.json",
             "cd $D && rm -f k-*.sh",
             "cd $D && rm -f *.log",
-            "cd $D && rm -f ./*",
+            // Quoted, a variable nothing sets leaves `cd ""`, which stays put; unquoted it is a
+            // bare `cd` to the home.
+            "cd \"$D\" && rm -f ./*",
             "cd $D && rm -f *.json",
             "cd $D && rm -rf solana dist",
             "cd \"$(git rev-parse --show-toplevel)\" && rm -f *.tmp",

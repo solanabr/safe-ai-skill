@@ -638,8 +638,9 @@ fn printer_hit(parsed: &shell::Parsed, cwds: &[PathBuf]) -> Option<(String, Matc
     None
 }
 
-/// The first `limit` matches in glob order. All checks of the line share the
-/// listing, and only the prefix being inspected needs sorting and full paths.
+/// The first `limit` matches in glob order, each followed by where its links lead
+/// ([`crate::localfs::expand_first`]). All checks of the line share the listing, and only the
+/// prefix being inspected needs sorting and full paths.
 fn expanded(pattern: &str, limit: usize) -> Result<Vec<PathBuf>, glob::PatternError> {
     crate::localfs::expand_first(pattern, glob::MatchOptions::new(), limit).map(|(found, _)| found)
 }
@@ -4202,11 +4203,16 @@ fn file_hit(
     if files.len() > MAX_WORDS {
         return Err(TooComplex);
     }
-    // A path in code the hook does not run is judged by what it spells ([`shell_word_hit`]).
-    let unknown = what != "code";
+    // A path in code the hook does not run is judged by what it spells ([`shell_word_hit`]), and
+    // by the store path after a home's variable ([`code_tail_hit`]).
+    let code = what == "code";
     Ok(files
         .iter()
-        .find_map(|f| shell_word_hit(f, false, cwds, Exempt::None, unknown))
+        .find_map(|f| {
+            let hit = shell_word_hit(f, false, cwds, Exempt::None, !code);
+            let tail = || code.then(|| code_tail_hit(f)).flatten();
+            hit.or_else(|| tail().map(|matched| (f.clone(), matched)))
+        })
         .map(|(hit, matched)| (format!("{what} {hit}"), matched)))
 }
 
@@ -5825,6 +5831,7 @@ fn path_check(
                     .is_some_and(crate::localfs::exists)
             })
         });
+        let mounts = mount_words(cmd);
         let signer_writes = crate::gates::bash::solana_written(cmd)
             .into_iter()
             .chain(overwritten.map(|file| (0, file)))
@@ -5832,6 +5839,17 @@ fn path_check(
         for (_, file) in &signer_writes {
             budget = budget.checked_sub(1).ok_or(TooComplex)?;
             let hit = || word_hit(&file.text, file.splits, &cwds, Exempt::None);
+            if let Some((hit, matched)) = secretpath::with_transcripts_closed(hit) {
+                return Ok(Some((format!("{program} {hit}"), matched)));
+            }
+        }
+        // The target folder of a copy, move, install or link, however it is spelled
+        // (`-t"$HOME"/.aws`, `--target=…`): what the line writes is in it. A last operand is one of
+        // the operands below, a new file in `.ssh` among them.
+        let dest = crate::gates::copyargs::copy_args(cmd).and_then(|args| args.dest);
+        if let Some(crate::gates::copyargs::Dest::Into(word)) = &dest {
+            budget = budget.checked_sub(1).ok_or(TooComplex)?;
+            let hit = || word_hit(&word.text, word.splits, &cwds, Exempt::None);
             if let Some((hit, matched)) = secretpath::with_transcripts_closed(hit) {
                 return Ok(Some((format!("{program} {hit}"), matched)));
             }
@@ -5852,14 +5870,21 @@ fn path_check(
                 Exempt::None
             };
             for file in files.iter().filter(|file| file.used != Use::Remote) {
-                let hit = || word_hit(&file.text, file.splits, &cwds, exempt);
-                let hit = match written || file.used == Use::Write {
-                    true => secretpath::with_transcripts_closed(hit),
-                    false => hit(),
+                // A container's mount, as the shell globs it whole before the runtime splits it.
+                let texts = match mounts.contains(&i) {
+                    true => mount_texts(&file.text, file.splits, &cwds),
+                    false => vec![file.text.clone()],
                 };
-                if let Some((hit, matched)) = hit {
-                    let what = format!("{program} {hit}");
-                    return Ok(Some((with_matches(what, &hit, &cwds, exempt), matched)));
+                for text in &texts {
+                    let hit = || word_hit(text, file.splits, &cwds, exempt);
+                    let hit = match written || file.used == Use::Write {
+                        true => secretpath::with_transcripts_closed(hit),
+                        false => hit(),
+                    };
+                    if let Some((hit, matched)) = hit {
+                        let what = format!("{program} {hit}");
+                        return Ok(Some((with_matches(what, &hit, &cwds, exempt), matched)));
+                    }
                 }
             }
         }
@@ -6557,10 +6582,13 @@ fn is_cd(cmd: &SimpleCommand) -> bool {
 
 /// What a `cd` or `pushd` names, the home when it names nothing.
 fn cd_target(cmd: &SimpleCommand) -> &str {
-    let mut words = cmd.words.iter().skip(1).map(|w| w.text.as_str());
-    words
-        .find(|w| !w.starts_with('-') || *w == "-")
-        .unwrap_or("~")
+    cd_word(cmd).map_or("~", |word| word.text.as_str())
+}
+
+/// The word a `cd` or `pushd` names its folder with, if any.
+fn cd_word(cmd: &SimpleCommand) -> Option<&Word> {
+    let mut words = cmd.words.iter().skip(1);
+    words.find(|w| !w.text.starts_with('-') || w.text == "-")
 }
 
 /// Most pairs of a `cd` and a command that [`sure_cds`] looks at.
@@ -6633,6 +6661,8 @@ struct Cwds {
     logical: Vec<PathBuf>,
     /// Each of them and, after it, where the system has the process when that is elsewhere.
     all: Vec<PathBuf>,
+    /// A `cd` or `pushd` of the line came before: where `cd -` goes back to is among them.
+    moved: bool,
 }
 
 impl std::ops::Deref for Cwds {
@@ -6644,8 +6674,9 @@ impl std::ops::Deref for Cwds {
 }
 
 /// Stands among a line's directories for one that cannot be placed: a `cd` through a `..` after a
-/// name that is not there, which a link the line may make could lead anywhere. A relative path from
-/// it is judged by name ([`resolve_all`]). No path on disk has a NUL in it.
+/// name that is not there, which a link the line may make could lead anywhere, to a folder the hook
+/// cannot spell out, or past the bounds of a walk through links. A relative path from it is judged
+/// in each worst folder and by name ([`resolve_all`]). No path on disk has a NUL in it.
 const UNPLACED: &str = "\u{0}unplaced";
 
 impl Cwds {
@@ -6653,20 +6684,31 @@ impl Cwds {
         Cwds {
             logical: vec![cwd.to_path_buf()],
             all: vec![cwd.to_path_buf()],
+            moved: false,
         }
     }
 
     /// Take the directory a `cd` or `pushd` goes to (an option word is never one). The directories
     /// before it stay possible, unless it is one of the `sure` ones ([`sure_cds`]) and goes to a
-    /// folder that is there.
+    /// folder that is there. One the hook cannot spell out (`cd "$(cat dir.txt)"`, `cd "$D"/x`)
+    /// cannot be placed ([`UNPLACED`]).
     fn track(&mut self, cmd: &SimpleCommand, sure: &[String]) {
         if !is_cd(cmd) {
             return;
         }
         let target = cd_target(cmd);
-        if target == "-" {
+        // Back to where the shell was: before any `cd` of the line, the folder it was in before the
+        // line, which the line does not say; after one, a folder already among these.
+        if matches!(target, "-" | "~-" | "$OLDPWD" | "${OLDPWD}") {
+            let unplaced = PathBuf::from(UNPLACED);
+            let first = !std::mem::replace(&mut self.moved, true);
+            if first && self.logical.len() < MAX_CWDS && !self.logical.contains(&unplaced) {
+                self.logical.push(unplaced.clone());
+                self.all.push(unplaced);
+            }
             return;
         }
+        self.moved = true;
         let mut found: Vec<PathBuf> = Vec::new();
         // A `cd` the system cannot open (`cd missing/..` in bash) leaves the shell where it was.
         let mut opens = true;
@@ -6677,7 +6719,19 @@ impl Cwds {
             .cloned()
             .collect();
         let unplaced = placed.len() < self.logical.len();
-        for variant in expand_vars(target) {
+        // A folder the hook cannot spell out, from a command substitution or a variable it does not
+        // know, cannot be placed; a lone variable the line does not set keeps the reading it had
+        // (`cd "$D"`). Unquoted with nothing in it, it leaves a bare `cd`, which goes to the home
+        // (bash and zsh): the home is a reading too (`cd $D`).
+        let unknown = expand_known(target).iter().any(|t| t.contains(['$', '`']));
+        let lone = unknown && lone_unset_variable(target);
+        if unknown && !lone {
+            opens = false;
+            found.push(PathBuf::from(UNPLACED));
+        }
+        let bare = lone && cd_word(cmd).is_some_and(|word| !word.quoted);
+        let home = bare.then(|| "~".to_string());
+        for variant in expand_vars(target).into_iter().chain(home) {
             // A `cd` relative to a directory that cannot be placed cannot be placed either.
             if unplaced && is_relative(&variant) {
                 opens = false;
@@ -6731,9 +6785,9 @@ fn line_cwds(parsed: &shell::Parsed, hook_cwd: &Path) -> Cwds {
 /// `=`/`:` become the home directories, `$CLAUDE_CONFIG_DIR` / `${CLAUDE_CONFIG_DIR…}` the
 /// hook's config dir ([`crate::gates::secretpath::expand_config_dir_var`]), a variable the line
 /// gives a value its value ([`LineFacts::vars`]), `$TMPDIR`, `$TMP` and `$TEMP` (also in braces)
-/// the temporary folders ([`temp_folders`]), and a leading `$PWD` the directory the command runs in
-/// (`./`: the path is relative); a word with any other variable is dropped ([`unknown_hit`] judges
-/// it).
+/// the temporary folders ([`temp_folders`]), and a leading `$PWD` or `$(pwd)` the directory the
+/// command runs in (`./`: the path is relative); a word with any other variable is dropped
+/// ([`unknown_hit`] judges it).
 fn expand_vars(word: &str) -> Vec<String> {
     let mut texts = expand_known(word);
     texts.retain(|t| !t.contains(['$', '`']));
@@ -6764,10 +6818,17 @@ fn expand_known(word: &str) -> Vec<String> {
     let mut text = text
         .replace("%USERPROFILE%", "~")
         .replace("%userprofile%", "~");
-    if let Some(rest) = ["$PWD", "${PWD}"]
-        .iter()
-        .find_map(|pwd| text.strip_prefix(pwd))
-        .filter(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
+    if let Some(rest) = [
+        "$PWD",
+        "${PWD}",
+        "$(pwd)",
+        "`pwd`",
+        "$(pwd -L)",
+        "$(pwd -P)",
+    ]
+    .iter()
+    .find_map(|pwd| text.strip_prefix(pwd))
+    .filter(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
     {
         text = format!(".{rest}");
     }
@@ -6786,6 +6847,13 @@ fn expand_known(word: &str) -> Vec<String> {
             }
         }
     }
+    // `${TMPDIR:-…}` and what `mktemp` prints, as the guards read them.
+    if texts.iter().any(|t| t.contains('$')) {
+        texts = texts
+            .iter()
+            .flat_map(|t| shell::with_temp_readings(t))
+            .collect();
+    }
     for name in shell::TEMP_VARS {
         if !texts.iter().any(|t| t.contains('$')) {
             break;
@@ -6799,11 +6867,14 @@ fn expand_known(word: &str) -> Vec<String> {
     texts
 }
 
-/// The folders the temporary folder's variable `name` names for a command the agent runs: the hook's
-/// own value, `/tmp` where it has none ([`shell::TEMP_DIR`]).
+/// What the temporary folder's variable `name` may hold in a command the agent runs
+/// ([`shell::temp_readings`]): the hook's value and Claude Code's temporary folders; where the hook
+/// has no `TMPDIR`, `/tmp` and unset too; an unset `TMP` or `TEMP` is unset, so `$TMP/x` is `/x`.
 fn temp_folders(name: &str) -> Vec<String> {
-    let given = std::env::var(name).ok().filter(|v| !v.is_empty());
-    vec![given.unwrap_or_else(|| shell::TEMP_DIR.to_string())]
+    shell::temp_readings(name)
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect()
 }
 
 /// `text` with each `$name` and `${name}` in it replaced by each of `values`; as it is without one.
@@ -6855,8 +6926,9 @@ fn is_relative(word: &str) -> bool {
 }
 
 /// Absolute candidates for `word`: home forms expanded, relative forms joined to each cwd. From a
-/// directory that cannot be placed ([`UNPLACED`]) a relative path could be anywhere: each of its
-/// tails counts in each home (`home/.aws/credentials` as `~/.aws/credentials` too).
+/// directory that cannot be placed ([`UNPLACED`]) a relative path could be anywhere: it counts in
+/// each worst folder, the homes, the project and `/`, and each of its tails in each home
+/// (`home/.aws/credentials` as `~/.aws/credentials` too).
 fn resolve_all(word: &str, cwds: &[PathBuf]) -> Vec<PathBuf> {
     let word = secretpath::separators(word);
     if word == "~" || word.starts_with("~/") {
@@ -6877,6 +6949,10 @@ fn resolve_all(word: &str, cwds: &[PathBuf]) -> Vec<PathBuf> {
             continue;
         }
         let folded = fold_text(path);
+        if let Some(project) = line_facts(|line| line.project.clone()) {
+            out.push(project.join(&folded));
+        }
+        out.push(Path::new("/").join(&folded));
         let parts: Vec<_> = folded
             .components()
             .filter(|part| matches!(part, std::path::Component::Normal(_)))
@@ -6895,18 +6971,20 @@ fn resolve_all(word: &str, cwds: &[PathBuf]) -> Vec<PathBuf> {
 
 /// Where a `cd` to `dir` may leave the shell: where its text folds, as the shell's own `cd` folds
 /// `..` ([`fold_text`]), and where it physically resolves, as `cd -P`, a shell set to follow links
-/// and bash's fallback when the folded place is not there take it ([`crate::localfs::landing`]).
-/// Where a `..` steps back from a name that is not there, on a line that may make a link there, the
-/// place cannot be known ([`UNPLACED`]).
+/// and bash's fallback when the folded place is not there take it ([`crate::localfs::landing_of`]), a
+/// link to what is not there yet from where it points. Where a `..` steps back from a name that is
+/// not there, on a line that may make a link there, or past the bounds of the walk, the place cannot
+/// be known ([`UNPLACED`]).
 fn cd_places(dir: &Path) -> Vec<PathBuf> {
     use crate::localfs::Landing;
     let mut places = vec![fold_text(dir)];
-    match crate::localfs::landing(dir) {
+    let landed = crate::localfs::landing_of(dir);
+    match landed.landing {
         Landing::Moved(real) => places.push(crate::localfs::canonicalize(&real).unwrap_or(real)),
-        Landing::Unknown { .. } if line_facts(|line| line.may_link) => {
+        Landing::Unknown { .. } if landed.over_cap || line_facts(|line| line.may_link) => {
             places.push(PathBuf::from(UNPLACED));
         }
-        Landing::Unknown { .. } => {}
+        Landing::Unknown { .. } => places.extend(landed.pointed),
         Landing::Plain => places.push(fold_lexical(dir)),
     }
     places.dedup();
@@ -7077,7 +7155,8 @@ fn word_hit(
 }
 
 /// [`word_hit`]; with `unknown`, a word a part of which the hook cannot know is taken at its worst
-/// ([`unknown_hit`]), as for a shell word, not a token of code the hook does not run.
+/// ([`unknown_hit`]), as for a shell word. Without it, a token of code the hook does not run, such a
+/// word counts only by the store path after its unknown part ([`unknown_tail_hit`]).
 fn shell_word_hit(
     text: &str,
     splits: bool,
@@ -7100,7 +7179,7 @@ fn shell_word_hit(
             for expanded in &known {
                 let hit = match expanded.contains(['$', '`']) {
                     true if unknown => unknown_hit(expanded, cwds, exempt),
-                    true => None,
+                    true => unknown_word(expanded).and_then(|w| unknown_tail_hit(&w, exempt)),
                     false => candidate_hit(expanded, cwds, exempt),
                 };
                 if let Some(matched) = hit {
@@ -7112,63 +7191,334 @@ fn shell_word_hit(
     None
 }
 
-/// [`secret_class`], at its worst, of a word a part of which the hook cannot know: what a command
-/// substitution prints, or a variable no line sets. With only its last part unknown, it could be any
-/// name in its folder: a folder that holds a credential store by name, or is in one, through its links
-/// too, counts (`~/$d`, `~/.aws/$f`). With a folder unknown, what follows the last unknown part could
-/// be anywhere: a tail of it that names a store in a home counts (`$X/.ssh/authorized_keys`). A word
-/// with nothing known after a folder, or unknown everywhere, says nothing.
-fn unknown_hit(word: &str, cwds: &[PathBuf], exempt: Exempt) -> Option<Matched> {
-    // Code in a substitution, with its quotes and parentheses, is no path.
-    if word.contains(['\'', '"', '(', '\n']) {
-        return None;
-    }
-    let word = secretpath::separators(word);
-    let unknown = |part: &str| part.contains(['$', '`']);
-    let parts: Vec<&str> = word.split('/').collect();
-    let last = parts.len().checked_sub(1)?;
-    let first_unknown = parts.iter().position(|part| unknown(part))?;
-    let last_unknown = parts.iter().rposition(|part| unknown(part))?;
-    let class = |place: &Path| match exempt.allows(place) {
-        true => None,
-        false => secret_class(place),
-    };
-    if first_unknown == last && last > 0 {
-        let folder = parts[..last].join("/");
-        let folder = if folder.is_empty() {
-            "/"
-        } else {
-            folder.as_str()
-        };
-        let mut places = resolve_all(folder, cwds).into_iter().flat_map(|dir| {
-            let real = crate::localfs::canonicalize(&dir).ok();
-            std::iter::once(dir).chain(real)
-        });
-        // A name in it may be exempt (`ssh -i ~/.ssh/$KEY`): any one is.
-        let exempt_in = |dir: &Path| exempt.allows(&dir.join("x"));
-        // Any name in it, a dot name too, that a store record names.
-        let holds = |dir: &Path| {
-            ["*", ".*"]
-                .iter()
-                .any(|name| credpaths::is_credential_glob(&dir.join(name)))
-        };
-        return places
-            .any(|dir| holds(&dir) && !exempt_in(&dir))
-            .then_some(Matched::CredentialStore);
-    }
-    let tail: Vec<&str> = parts[last_unknown + 1..]
+/// The container runtimes whose `-v`, `--volume` and `--mount` values are mounts, as the container
+/// guard's.
+const CONTAINER_RUNTIMES: &[&str] = &["docker", "podman", "nerdctl", "finch"];
+
+/// The words of `cmd` that are a container runtime's mount: the value of `-v` (also last in a
+/// cluster, `-itv`), `--volume` or `--mount`, a word of its own or attached (`--volume=…`, `-v…`).
+fn mount_words(cmd: &SimpleCommand) -> Vec<usize> {
+    let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+    let runtime = words
         .iter()
-        .copied()
+        .position(|w| CONTAINER_RUNTIMES.contains(&shell::base_name(w).as_str()));
+    let Some(runtime) = runtime else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (at, word) in words.iter().enumerate().skip(runtime + 1) {
+        if *word == "--" {
+            break;
+        }
+        let cluster = word.strip_prefix('-').filter(|w| !w.starts_with('-'));
+        let next = matches!(*word, "--volume" | "--mount")
+            || cluster
+                .is_some_and(|c| c.ends_with('v') && c.chars().all(|c| c.is_ascii_alphabetic()));
+        let attached = ["--volume=", "--mount="]
+            .iter()
+            .any(|o| word.starts_with(o))
+            || cluster.is_some_and(|c| {
+                c.starts_with('v') && c.len() > 1 && !c.chars().all(|c| c.is_ascii_alphabetic())
+            });
+        if next {
+            out.push(at + 1);
+        } else if attached {
+            out.push(at);
+        }
+    }
+    out
+}
+
+/// What the shell hands a container runtime for its mount word `text`, which it globs whole, the
+/// part after the colon included, before the runtime splits it there: each path the pattern matches;
+/// with no match the word as typed, whose wildcards are then plain characters (`ssh?:/k` with
+/// nothing named `ssh?:` mounts a new `ssh?`). Each as a plain path ([`literally`]).
+fn mount_texts(text: &str, splits: bool, cwds: &[PathBuf]) -> Vec<String> {
+    if !splits || !text.contains(['*', '?', '[']) {
+        return vec![text.to_string()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    for variant in expand_vars(text) {
+        for pattern in resolve_all(&variant, cwds) {
+            let pattern = pattern.to_string_lossy().into_owned();
+            for found in crate::gates::targets::matched(&pattern, None) {
+                let found = literally(&found.to_string_lossy());
+                if !out.contains(&found) {
+                    out.push(found);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(literally(text));
+    }
+    out
+}
+
+/// `text` with its wildcard characters as plain ones (`?` as `[?]`), so a pattern check matches
+/// only the name as written.
+fn literally(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '*' | '?' | '[' => out.extend(['[', c, ']']),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// [`secret_class`], at its worst, of a word a part of which the hook cannot know: what a command
+/// substitution prints, or a variable no line sets. Each unknown piece stands for any text within
+/// its own part, and the literal text beside it still constrains that part ([`unknown_word`]). A
+/// word that starts known is a pattern whose matches, and the names it could be, decide
+/// ([`candidate_hit`]): `~/$d` could be `~/.aws`, `~/.config/$(cat d.txt)` a store in `.config`,
+/// while `~/backup-$(date +%F)` is only a `backup-…` name. A word that starts unknown could be
+/// anywhere: what follows its last unknown part counts in each home ([`unknown_tail_hit`]).
+fn unknown_hit(word: &str, cwds: &[PathBuf], exempt: Exempt) -> Option<Matched> {
+    let word = unknown_word(word)?;
+    if word.starts_unknown() {
+        return unknown_tail_hit(&word, exempt);
+    }
+    word.globs()
+        .iter()
+        .find_map(|glob| candidate_hit(glob, cwds, exempt))
+}
+
+/// What follows the last unknown part of `word`, which could be anywhere: a tail of it that names a
+/// store in a home counts (`"$X"/.ssh/authorized_keys`, and in code `$ENV{HOME}/.netrc`). Nothing
+/// known after an unknown folder says nothing.
+fn unknown_tail_hit(word: &UnknownWord, exempt: Exempt) -> Option<Matched> {
+    let last = word.parts.iter().rposition(|part| part.unknown)?;
+    let tail: Vec<&str> = word.parts[last + 1..]
+        .iter()
+        .map(|part| part.glob.as_str())
         .filter(|part| !part.is_empty() && *part != ".")
         .collect();
-    if last_unknown == last || tail.is_empty() || tail.contains(&"..") {
+    if tail.is_empty() || tail.contains(&"..") {
         return None;
     }
-    (0..tail.len()).find_map(|start| {
-        let rest: PathBuf = tail[start..].iter().collect();
-        let mut homes = credpaths::home_dirs().into_iter();
-        homes.find_map(|home| class(&home.join(&rest)))
+    home_tail_hit(&tail, exempt)
+}
+
+/// [`secret_class`] of each tail of the path `parts` in each home, unless exempt; by its record for
+/// a tail with a wildcard in it.
+fn home_tail_hit(parts: &[&str], exempt: Exempt) -> Option<Matched> {
+    (0..parts.len()).find_map(|start| {
+        let rest: PathBuf = parts[start..].iter().collect();
+        let wild = rest.to_string_lossy().contains(['*', '?', '[']);
+        credpaths::home_dirs().into_iter().find_map(|home| {
+            let place = home.join(&rest);
+            match (exempt.allows(&place), wild) {
+                (true, _) => None,
+                (false, true) => {
+                    credpaths::is_credential_glob(&place).then_some(Matched::CredentialStore)
+                }
+                (false, false) => secret_class(&place),
+            }
+        })
     })
+}
+
+/// A token of code the hook does not run that starts at `/` with a dot name (`/.aws/credentials`): what
+/// the code reader keeps after a home's variable it cuts off (`$ENV{HOME}`, `os.environ['HOME']`), so
+/// it counts in each home.
+fn code_tail_hit(token: &str) -> Option<Matched> {
+    let parts: Vec<&str> = token
+        .strip_prefix('/')?
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let dot_name = parts.first()?.starts_with('.');
+    (dot_name && !parts.contains(&"..")).then(|| home_tail_hit(&parts, Exempt::None))?
+}
+
+/// A word's path parts, with what the hook cannot know in them ([`unknown_word`]).
+struct UnknownWord {
+    parts: Vec<UnknownPart>,
+}
+
+/// A part of an [`UnknownWord`].
+#[derive(Default)]
+struct UnknownPart {
+    /// The part as a glob: its literal text, a quoted wildcard character in brackets, and each
+    /// unknown piece `*`.
+    glob: String,
+    /// An unknown piece starts it, so it may be a dot name.
+    leads: bool,
+    /// It holds an unknown piece.
+    unknown: bool,
+    /// It ends in an unknown piece's `*`: the next one adds nothing.
+    star: bool,
+}
+
+impl UnknownPart {
+    /// `c` as literal text of the part.
+    fn push(&mut self, c: char) {
+        match c {
+            '*' | '?' | '[' | ']' => self.glob.extend(['[', c, ']']),
+            _ => self.glob.push(c),
+        }
+        self.star = false;
+    }
+}
+
+/// Most globs an [`UnknownWord`] is read as.
+const MAX_UNKNOWN_GLOBS: usize = 6;
+
+impl UnknownWord {
+    /// Whether an unknown piece starts the word: it could be anywhere, an absolute path too.
+    fn starts_unknown(&self) -> bool {
+        self.parts.first().is_some_and(|part| part.leads)
+    }
+
+    /// The word as globs: as it reads; with a part an unknown piece starts as a dot name too, which a
+    /// shell's `*` does not match; and without a part that is all unknown, which may be empty
+    /// (`~/$X` with no `X` is `~`).
+    fn globs(&self) -> Vec<String> {
+        let plain: Vec<&str> = self.parts.iter().map(|part| part.glob.as_str()).collect();
+        let mut out = vec![plain.join("/")];
+        for (at, part) in self.parts.iter().enumerate().skip(1) {
+            if out.len() >= MAX_UNKNOWN_GLOBS {
+                break;
+            }
+            if part.leads {
+                let mut dotted: Vec<String> = plain.iter().map(|p| p.to_string()).collect();
+                dotted[at] = format!(".{}", part.glob);
+                out.push(dotted.join("/"));
+            }
+            if part.glob == "*" {
+                let mut without = plain.clone();
+                without.remove(at);
+                out.push(without.join("/"));
+            }
+        }
+        out.dedup();
+        out
+    }
+}
+
+/// `word`, its known variables filled in ([`expand_known`]), as path parts: each command
+/// substitution, backquoted command, arithmetic and variable left in it stands for any text within
+/// its own part; quotes are taken away as the shell takes them. `None` for a word with nothing
+/// unknown in it, and for one that is no path: a web address, code marks outside quotes and
+/// substitutions, or a quote or substitution that does not close.
+fn unknown_word(word: &str) -> Option<UnknownWord> {
+    if word.contains("://") {
+        return None;
+    }
+    let chars: Vec<char> = word.chars().collect();
+    let mut parts = Vec::new();
+    let mut part = UnknownPart::default();
+    let (mut quoted, mut any) = (false, false);
+    let mut at = 0;
+    while at < chars.len() {
+        let c = chars[at];
+        let end = match c {
+            '$' => expansion_end(&chars, at)?,
+            '`' => quote_end(&chars, at, '`')?,
+            _ => at + 1,
+        };
+        if end > at + 1 || c == '`' {
+            part.leads |= part.glob.is_empty();
+            if !part.star {
+                part.glob.push('*');
+                part.star = true;
+            }
+            part.unknown = true;
+            any = true;
+            at = end;
+            continue;
+        }
+        match c {
+            '/' => parts.push(std::mem::take(&mut part)),
+            '"' => quoted = !quoted,
+            '\\' => {
+                at += 1;
+                part.push(*chars.get(at)?);
+            }
+            '\'' if !quoted => {
+                let close = quote_end(&chars, at, '\'')? - 1;
+                for &c in &chars[at + 1..close] {
+                    match c {
+                        '/' => parts.push(std::mem::take(&mut part)),
+                        c => part.push(c),
+                    }
+                }
+                at = close;
+            }
+            c if quoted => part.push(c),
+            // A blank in a word was quoted or escaped: it is part of a name.
+            c if TEXT_MARKS.contains(&c) => return None,
+            '*' | '?' | '[' => {
+                part.glob.push(c);
+                part.star = false;
+            }
+            c => part.push(c),
+        }
+        at += 1;
+    }
+    if quoted || !any {
+        return None;
+    }
+    parts.push(part);
+    Some(UnknownWord { parts })
+}
+
+/// Past the expansion the `$` at `at` in `chars` starts: a `$(…)`, `$((…))`, `${…}`, a name or a
+/// special parameter; `at + 1` for a `$` that starts none. `None` when it does not close.
+fn expansion_end(chars: &[char], at: usize) -> Option<usize> {
+    match chars.get(at + 1) {
+        Some('(') => closing(chars, at + 1, '(', ')'),
+        Some('{') => closing(chars, at + 1, '{', '}'),
+        Some(c) if c.is_ascii_alphabetic() || *c == '_' => {
+            let name = chars[at + 1..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+                .count();
+            Some(at + 1 + name)
+        }
+        Some(c) if c.is_ascii_digit() || "?$!#@*-".contains(*c) => Some(at + 2),
+        _ => Some(at + 1),
+    }
+}
+
+/// Past the `close` that matches the `open` at `at` in `chars`, what is quoted or escaped inside
+/// skipped; `None` when none does.
+fn closing(chars: &[char], at: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = at;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            q @ ('\'' | '"' | '`') => i = quote_end(chars, i, q)? - 1,
+            c if c == open => depth += 1,
+            c if c == close => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Past the quote `q` that closes the one at `at` in `chars` (a backslash escapes in all but single
+/// quotes); `None` when none does.
+fn quote_end(chars: &[char], at: usize, q: char) -> Option<usize> {
+    let mut i = at + 1;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if q != '\'' => i += 1,
+            c if c == q => return Some(i + 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Most files a pattern's deny names ([`with_matches`]).
@@ -7366,6 +7716,11 @@ struct LineFacts {
     /// The values it gives its variables as statements (`f=credentials;`), the last counting; one it
     /// cannot know is not among them ([`shell::same_line_assignments`]).
     vars: Vec<(String, String)>,
+    /// The folder the hook runs in, the session's project: one of the worst folders a `cd` that
+    /// cannot be placed may lead to ([`resolve_all`]).
+    project: Option<PathBuf>,
+    /// The names it gives a value, whatever the value ([`assigned_names`]).
+    assigned: Vec<String>,
 }
 
 thread_local! {
@@ -7375,6 +7730,8 @@ thread_local! {
             may_link: true,
             links: false,
             vars: Vec::new(),
+            project: None,
+            assigned: Vec::new(),
         })
     };
 }
@@ -7400,11 +7757,50 @@ impl LineFacts {
             may_link: crate::gates::targets::may_make_links(parsed),
             links: crate::gates::targets::makes_links(parsed, &start),
             vars: shell::same_line_assignments(command),
+            project: Some(cwd.to_path_buf()),
+            assigned: assigned_names(command),
         };
         LineGuard {
             before: LINE.with(|line| line.replace(facts)),
         }
     }
+}
+
+/// Whether `word` is one variable (`$D`, `${D}`) that the line being judged gives no value.
+fn lone_unset_variable(word: &str) -> bool {
+    let name = word.strip_prefix('$').map(|rest| {
+        rest.strip_prefix('{')
+            .and_then(|inner| inner.strip_suffix('}'))
+            .unwrap_or(rest)
+    });
+    name.is_some_and(|name| {
+        let mut chars = name.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !line_facts(|line| line.assigned.iter().any(|known| known == name))
+    })
+}
+
+/// The names `command` gives a value as a word of its own (`D=$(cat d.txt)`, `export D=x`), whatever
+/// the value.
+fn assigned_names(command: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let bytes = command.as_bytes();
+    for (at, _) in command.match_indices('=') {
+        let start = command[..at]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(0, |i| i + 1);
+        let name = &command[start..at];
+        let first = name.chars().next();
+        let at_word = start == 0 || b" \t\n;&|({".contains(&bytes[start - 1]);
+        let named = first.is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+        if at_word && named && !names.iter().any(|known| known == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
 }
 
 impl Drop for LineGuard {
@@ -7447,24 +7843,24 @@ fn after_missing_part(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Where the system takes `path` when a `..` in it follows a link ([`crate::localfs::landing`]), for
-/// a file that need not be there yet. After a part that is not there, on a line that may make a link
-/// there ([`LineFacts::may_link`]), it could be anywhere: the rest after that `..` counts at its
-/// worst, in each home and by its own name. None where the text names the place.
+/// Where the system takes `path` when a `..` in it follows a link ([`crate::localfs::landing_of`]),
+/// for a file that need not be there yet; a link to what is not there yet from where it points. After
+/// a part that is not there, on a line that may make a link there ([`LineFacts::may_link`]), or past
+/// the bounds of the walk, it could be anywhere: the rest after that `..` counts at its worst, in
+/// each home and by its own name. None where the text names the place.
 fn landed_places(path: &Path) -> Vec<PathBuf> {
     use crate::localfs::Landing;
-    match crate::localfs::landing(path) {
-        Landing::Moved(real) => vec![real],
-        Landing::Unknown { tail } if line_facts(|line| line.may_link) => {
-            let mut places: Vec<PathBuf> = credpaths::home_dirs()
-                .into_iter()
-                .map(|h| h.join(&tail))
-                .collect();
+    let landed = crate::localfs::landing_of(path);
+    let mut places: Vec<PathBuf> = landed.pointed.into_iter().collect();
+    match landed.landing {
+        Landing::Moved(real) => places.push(real),
+        Landing::Unknown { tail } if landed.over_cap || line_facts(|line| line.may_link) => {
+            places.extend(credpaths::home_dirs().into_iter().map(|h| h.join(&tail)));
             places.push(tail);
-            places
         }
-        Landing::Unknown { .. } | Landing::Plain => Vec::new(),
+        Landing::Unknown { .. } | Landing::Plain => {}
     }
+    places
 }
 
 fn candidate_hit(word: &str, cwds: &[PathBuf], exempt: Exempt) -> Option<Matched> {
@@ -7508,6 +7904,12 @@ fn candidate_hit(word: &str, cwds: &[PathBuf], exempt: Exempt) -> Option<Matched
             // The filesystem decides what a pattern names; a bare one needs a match.
             let pattern = path.to_string_lossy().into_owned();
             let matches = match lists_anew(&path, &mut listed) {
+                // A delete removes a link it matches, not what the link leads to.
+                true if exempt == Exempt::Delete => {
+                    let options = glob::MatchOptions::new();
+                    let found = crate::localfs::expand_matched(&pattern, options, MAX_GLOB_MATCHES);
+                    found.map(|(found, _)| found).unwrap_or_default()
+                }
                 true => expanded(&pattern, MAX_GLOB_MATCHES).unwrap_or_default(),
                 false => Vec::new(),
             };
@@ -7842,7 +8244,12 @@ fn tree_hit(
                 let clean = if clean.is_empty() { "/" } else { clean };
                 for dir in resolve_all(clean, cwds) {
                     let dir = dir.to_string_lossy().replace("/./", "/");
-                    if let Some(reach) = credpaths::reach(Path::new(&dir)) {
+                    // A pattern's matches, each also where its links lead.
+                    let found = match dir.contains(['*', '?', '[']) {
+                        true => pattern_folders(&dir),
+                        false => vec![PathBuf::from(&dir)],
+                    };
+                    if let Some(reach) = found.iter().find_map(|found| credpaths::reach(found)) {
                         let emptied =
                             empties && target_word.is_some_and(|w| std::ptr::eq(w, *operand));
                         let matched = match emptied {
@@ -7851,6 +8258,45 @@ fn tree_hit(
                         };
                         return Some((expanded.clone(), matched));
                     }
+                }
+            }
+            if let Some((known, reach)) = unknown_reach(&variant, cwds) {
+                return Some((known, reach.into()));
+            }
+        }
+    }
+    None
+}
+
+/// The matches of the pattern `pattern`, each also where its links lead ([`expanded`]); not the `..`
+/// a dot name's pattern matches too, which is the folder above it.
+fn pattern_folders(pattern: &str) -> Vec<PathBuf> {
+    let mut found = expanded(pattern, MAX_GLOB_MATCHES).unwrap_or_default();
+    found.retain(|found| !found.ends_with(".."));
+    found
+}
+
+/// What a recursive reader or archiver of `word` could reach through a part the hook cannot know
+/// ([`unknown_word`]): a folder its pattern matches, or the word without a part that is all unknown,
+/// at or above a store ([`credpaths::reach`]), as `/Users/$(id -un)` matches a home. The word as
+/// written, and the reach.
+fn unknown_reach(word: &str, cwds: &[PathBuf]) -> Option<(String, credpaths::Reach)> {
+    for known in expand_known(word).iter().filter(|t| t.contains(['$', '`'])) {
+        let Some(unknown) = unknown_word(known).filter(|w| !w.starts_unknown()) else {
+            continue;
+        };
+        for glob in unknown.globs() {
+            let clean = glob.trim_end_matches('/');
+            let clean = if clean.is_empty() { "/" } else { clean };
+            for pattern in resolve_all(clean, cwds) {
+                let pattern = fold_text(&pattern);
+                let text = pattern.to_string_lossy().into_owned();
+                let found = match text.contains(['*', '?', '[']) {
+                    true => pattern_folders(&text),
+                    false => vec![pattern],
+                };
+                if let Some(reach) = found.iter().find_map(|dir| credpaths::reach(dir)) {
+                    return Some((known.clone(), reach));
                 }
             }
         }
@@ -9275,20 +9721,20 @@ mod cd_tests {
     #[test]
     fn the_temporary_folders_variables_pwd_and_the_lines_own_values_are_spelled_out() {
         for name in ["TMPDIR", "TMP", "TEMP"] {
-            let folder = std::env::var(name)
-                .ok()
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| shell::TEMP_DIR.to_string());
-            assert_eq!(expand_vars(&format!("${name}/x")), [format!("{folder}/x")]);
-            assert_eq!(
-                expand_vars(&format!("${{{name}}}/x")),
-                [format!("{folder}/x")]
-            );
+            // Each reading the guards give it: an unset `TMP` or `TEMP` is unset.
+            let readings: Vec<String> = shell::temp_readings(name)
+                .into_iter()
+                .map(|reading| format!("{}/x", reading.unwrap_or_default()))
+                .collect();
+            assert_eq!(expand_vars(&format!("${name}/x")), readings);
+            assert_eq!(expand_vars(&format!("${{{name}}}/x")), readings);
             // Another variable.
             assert!(expand_vars(&format!("${name}S/x")).is_empty(), "{name}");
         }
         assert_eq!(expand_vars("$PWD/../x"), ["./../x"]);
         assert_eq!(expand_vars("${PWD}"), ["."]);
+        assert_eq!(expand_vars("$(pwd)/.ssh"), ["./.ssh"]);
+        assert_eq!(expand_vars("`pwd`/x"), ["./x"]);
         assert!(expand_vars("$PWDX/x").is_empty());
         assert!(expand_vars("$OTHER/x").is_empty());
         let line = "f=credentials; d=$(printf x); TMPDIR=/elsewhere; cat $f $d";
@@ -9416,6 +9862,205 @@ mod cd_tests {
             "f=notes.txt; cat {W}/temp/a/$f",
             "cat $SAS_TEST_UNSET",
             "git commit -m \"fix: $X\"",
+        ] {
+            assert!(!w.denies(line), "{line}");
+        }
+    }
+
+    /// Past the bounds of a walk through links (the run's lookups spent), where a path lands is not
+    /// known: it counts at its worst, in each home and by its own name, on a line that makes no link
+    /// too, and a `cd` there cannot be placed.
+    #[test]
+    fn a_landing_past_its_bounds_is_taken_at_its_worst() {
+        let w = CdWorld::new("over-cap");
+        let root = &w.root;
+        let line = "cat x";
+        let _line = LineFacts::enter(line, &shell::parse(line), root);
+        let path = root.join("temp/link/../.vault-token");
+        let home = crate::localfs::canonicalize(root.join("home")).unwrap();
+        assert_eq!(landed_places(&path), [home.join(".vault-token")]);
+        crate::localfs::spend_run_lookups(true);
+        let worst = landed_places(&path);
+        let unplaced = cd_places(&root.join("temp/link/.."));
+        crate::localfs::spend_run_lookups(false);
+        assert_eq!(worst.last(), Some(&PathBuf::from(".vault-token")));
+        for home in credpaths::home_dirs() {
+            assert!(worst.contains(&home.join(".vault-token")), "{worst:?}");
+        }
+        assert!(unplaced.contains(&PathBuf::from(UNPLACED)), "{unplaced:?}");
+    }
+
+    /// What the hook cannot know in a word stands for any text within its own part, and the literal
+    /// text beside it constrains that part: `~/$(printf .aws)` could be any name in the home, a dot
+    /// name or none at all; `~/backup-$(date +%F)` only a `backup-…` one. Code inside a
+    /// substitution is never path text.
+    #[test]
+    fn an_unknown_piece_is_any_text_within_its_part() {
+        let globs = |word: &str| unknown_word(word).map(|w| w.globs());
+        assert_eq!(globs("~/$(printf .aws)").unwrap(), ["~/*", "~/.*", "~"]);
+        assert_eq!(globs("~/backup-$(date +%F)").unwrap(), ["~/backup-*"]);
+        assert_eq!(
+            globs("~/.config/`cat d.txt`").unwrap(),
+            ["~/.config/*", "~/.config/.*", "~/.config"]
+        );
+        assert_eq!(
+            globs("/b/$(id -un)/x$U").unwrap(),
+            ["/b/*/x*", "/b/.*/x*", "/b/x*"]
+        );
+        assert_eq!(globs("~/\"$(printf '%s' '/a b')\"").unwrap()[0], "~/*");
+        assert_eq!(
+            globs("/w/Local Extension Settings/$X").unwrap()[0],
+            "/w/Local Extension Settings/*"
+        );
+        assert_eq!(globs("~/a'*'$X").unwrap()[0], "~/a[*]*");
+        assert!(unknown_word("$(git rev-parse --show-toplevel)")
+            .unwrap()
+            .starts_unknown());
+        assert!(unknown_word("\"$X\"/.ssh/authorized_keys")
+            .unwrap()
+            .starts_unknown());
+        for word in [
+            "~/.aws/credentials",
+            "$(cat a",
+            "https://h/$Y",
+            "a;b/$X",
+            "~/$(printf x",
+            "{a,b}/$X",
+        ] {
+            assert!(unknown_word(word).is_none(), "{word}");
+        }
+    }
+
+    /// In code the hook does not run, an unknown piece followed by a store's own path names the
+    /// store: the reader keeps `/.netrc` of `$ENV{HOME}/.netrc`. A name with a known piece beside
+    /// the unknown one, or after an unknown last part, does not.
+    #[test]
+    fn code_names_a_store_after_an_unknown_piece() {
+        let line = |code: &str| decide(code, Path::new("/"), &Policy::default(), Tier::Relaxed);
+        for code in [
+            "perl -e 'open(F, \"$ENV{HOME}/.aws/credentials\"); print <F>'",
+            "perl -e 'print `cat $ENV{HOME}/.netrc`'",
+            "python3 -c 'import os; print(open(os.environ[\"H\"] + \"/.netrc\").read())'",
+            "node -e 'console.log(require(\"fs\").readFileSync(h + \"/.aws/credentials\", \"utf8\"))'",
+        ] {
+            assert!(matches!(line(code), Some(Verdict::Deny(_))), "{code}");
+        }
+        assert!(code_tail_hit("/.aws/credentials").is_some());
+        for token in [
+            "/opt/app/.aws/credentials",
+            "/.dockerenv",
+            "/./x",
+            "/../.netrc",
+            ".netrc",
+        ] {
+            assert!(code_tail_hit(token).is_none(), "{token}");
+        }
+        for code in [
+            "perl -e 'open(F, \"$ENV{HOME}/backup-$d.tgz\")'",
+            "node -e 'fs.writeFileSync(home + \"/.claude/\" + n + \".json\", s)'",
+        ] {
+            assert!(line(code).is_none(), "{code}");
+        }
+    }
+
+    /// After a `cd` the hook cannot spell out, a relative path is judged in each worst folder, the
+    /// homes, the project and `/`, and by the tails of its name in each home. Names that are
+    /// nothing protected stay silent.
+    #[test]
+    fn a_cd_the_hook_cannot_spell_out_is_judged_in_each_worst_folder() {
+        let w = CdWorld::new("unknown-cd");
+        for line in [
+            "cd \"$(cat {W}/proj/dir.txt)\" && cat .aws/credentials",
+            "D=$(cat {W}/proj/dir.txt); cd \"$D\" && base64 < .netrc",
+            "cd \"$SAS_TEST_UNSET\"/x && cp .aws/credentials {W}/temp/a/",
+            "cd \"$(cat {W}/proj/dir.txt)\" && cd sub && cat ../.aws/credentials",
+            "cd `cat {W}/proj/dir.txt` && tar -czf {W}/temp/x.tgz .aws",
+            // A container's mount source, relative or from `$PWD`.
+            "cd \"$(cat {W}/proj/dir.txt)\" && docker run --rm -v ./.ssh:/k alpine ls /k",
+            "cd \"$(cat {W}/proj/dir.txt)\" && docker run --rm -v \"$PWD\"/.ssh:/k alpine ls /k",
+            "cd \"$(cat {W}/proj/dir.txt)\" && docker run --rm -v \"$(pwd)\"/.ssh:/k alpine ls /k",
+            // Back to where the shell was before the line, which the line does not say.
+            "cd - && cat .aws/credentials",
+            "cd ~- && base64 < .netrc",
+            "cd \"$OLDPWD\" && cat .aws/credentials",
+            // Unquoted with nothing in it, a lone variable leaves a bare `cd`: the home.
+            "cd $SAS_TEST_UNSET && cat .aws/credentials",
+            "cd ${SAS_TEST_UNSET}; base64 < .netrc",
+            "pushd $SAS_TEST_UNSET && tar -czf {W}/temp/x.tgz .aws",
+            // The home's `wallet.json` is a keypair.
+            "cd $SAS_TEST_UNSET && rm -f ./*",
+        ] {
+            assert!(w.denies(line), "{line}");
+        }
+        for line in [
+            "cd \"$(cat {W}/proj/dir.txt)\" && rm -rf sas-no-such-build",
+            "cd \"$(cat {W}/proj/dir.txt)\" && ls -la",
+            // Quoted, a lone variable the line does not set keeps the reading it had (`cd ""`).
+            "cd \"$SAS_TEST_UNSET\" && rm -f ./*",
+            "cd \"$SAS_TEST_UNSET\" && cat .aws/sas-no-such-file",
+            "cd \"$SAS_TEST_UNSET\" && cat .aws/credentials",
+            // Back to a folder the line named.
+            "cd {W}/temp && cd - && cat .aws/credentials",
+            "cd \"$(mktemp -d)\" && cat sas-no-such-notes.txt",
+            "cd \"$(pwd)\" && cat README.md",
+        ] {
+            assert!(!w.denies(line), "{line}");
+        }
+    }
+
+    /// A container's mount word is globbed whole, the part after the colon included, before the
+    /// runtime splits it: with a folder named `sshl:` beside the link `sshl`, `sshl?:/k`-style
+    /// words mount the link; with none, the word is a new folder named as typed.
+    #[test]
+    fn a_mount_word_is_globbed_whole_before_its_colon() {
+        let w = CdWorld::new("mount-word");
+        let temp = w.root.join("temp");
+        let words = |line: &str| -> Vec<usize> {
+            let parsed = shell::parse(line);
+            mount_words(&parsed.commands[0])
+        };
+        assert_eq!(words("docker run --rm -v a:/k -it img"), [4]);
+        // The parser gives `sudo`'s command as a command of its own.
+        assert_eq!(
+            words("sudo docker run --volume a:/k --mount type=bind,src=b,dst=/k img"),
+            [3, 5]
+        );
+        assert_eq!(words("podman run -itv a:/k img"), [3]);
+        assert_eq!(words("docker run --volume=a:/k -va:/b img"), [2, 3]);
+        assert!(words("grep -v x file").is_empty());
+        assert!(words("docker run --rm img -- -v a:/k").is_empty());
+        let pattern = format!("{}/l?nk:/k", temp.display());
+        let cwds = [w.root.join("proj")];
+        assert_eq!(mount_texts(&pattern, true, &cwds), [literally(&pattern)]);
+        std::fs::create_dir_all(temp.join("link:").join("k")).unwrap();
+        let found = format!("{}/link:/k", temp.display());
+        assert_eq!(mount_texts(&pattern, true, &cwds), [found]);
+        assert_eq!(
+            mount_texts(&pattern, false, &cwds),
+            std::slice::from_ref(&pattern)
+        );
+        assert_eq!(literally("a/s?h*[x]:/k"), "a/s[?]h[*][[]x]:/k");
+    }
+
+    /// The folder a copy, move, install or link writes into is judged however GNU options spell it
+    /// (`-t"$HOME"/.aws`, `-vt…`, `--target=…`), as the plain copy into it is.
+    #[test]
+    fn a_target_folder_however_spelled_is_judged_as_a_plain_copy() {
+        let w = CdWorld::new("target-dir");
+        for line in [
+            "cp {W}/temp/a/notes.txt \"$HOME\"/.aws/",
+            "cp -t\"$HOME\"/.aws {W}/temp/a/notes.txt",
+            "cp -vt\"$HOME\"/.aws {W}/temp/a/notes.txt",
+            "mv -t\"$HOME\"/.aws {W}/temp/a/notes.txt",
+            "install -Dt\"$HOME\"/.aws {W}/temp/a/notes.txt",
+            "ln -sft\"$HOME\"/.aws {W}/temp/a/notes.txt",
+            "cp --target=\"$HOME\"/.aws {W}/temp/a/notes.txt",
+        ] {
+            assert!(w.denies(line), "{line}");
+        }
+        for line in [
+            "cp -t{W}/temp/tsub {W}/temp/a/notes.txt",
+            "install -m 0644 -t{W}/temp/tsub {W}/temp/a/notes.txt",
         ] {
             assert!(!w.denies(line), "{line}");
         }
