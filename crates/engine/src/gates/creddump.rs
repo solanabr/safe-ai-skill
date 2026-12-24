@@ -6654,7 +6654,8 @@ fn sure_cds(command: &str, parsed: &shell::Parsed) -> Vec<String> {
 /// it leads elsewhere. A program opens a relative path from that last one
 /// (`cd "$TMPDIR"/link && cat ../.vault-token` reads beside where `link` leads). A path is judged
 /// from each, and the stricter verdict counts. A directory that cannot be placed is [`UNPLACED`].
-/// It stands for its directories: a check takes them as a slice.
+/// It stands for its directories: a check takes them as a slice. Where Scope's walk of the line has
+/// a command run is among them from that command on ([`walked_dirs`]).
 #[derive(Debug, Clone)]
 struct Cwds {
     /// The places a later `cd` starts from.
@@ -6688,11 +6689,25 @@ impl Cwds {
         }
     }
 
+    /// Take where `cmd` runs: where Scope's walk of the line has it run ([`walked_dirs`]), and the
+    /// directory it goes to when it is a `cd` ([`Cwds::follow`]).
+    fn track(&mut self, cmd: &SimpleCommand, sure: &[String]) {
+        self.follow(cmd, sure);
+        for dir in walked_dirs(cmd) {
+            if self.all.len() >= 2 * MAX_CWDS {
+                break;
+            }
+            if !self.all.contains(&dir) {
+                self.all.push(dir);
+            }
+        }
+    }
+
     /// Take the directory a `cd` or `pushd` goes to (an option word is never one). The directories
     /// before it stay possible, unless it is one of the `sure` ones ([`sure_cds`]) and goes to a
     /// folder that is there. One the hook cannot spell out (`cd "$(cat dir.txt)"`, `cd "$D"/x`)
     /// cannot be placed ([`UNPLACED`]).
-    fn track(&mut self, cmd: &SimpleCommand, sure: &[String]) {
+    fn follow(&mut self, cmd: &SimpleCommand, sure: &[String]) {
         if !is_cd(cmd) {
             return;
         }
@@ -7133,7 +7148,8 @@ fn before_comma(piece: &str) -> Option<&str> {
 /// A word with its brace groups expanded, when the shell can split it.
 fn alternatives(word: &str, splits: bool) -> Vec<String> {
     if splits {
-        expand_braces(word)
+        let forms = expand_braces(word).into_iter();
+        forms.flat_map(|w| crate::localfs::glob_forms(&w)).collect()
     } else {
         vec![word.to_string()]
     }
@@ -7721,6 +7737,8 @@ struct LineFacts {
     project: Option<PathBuf>,
     /// The names it gives a value, whatever the value ([`assigned_names`]).
     assigned: Vec<String>,
+    /// Where Scope's walk of it has each of its commands run ([`walked`]).
+    walked: Vec<Walked>,
 }
 
 thread_local! {
@@ -7732,8 +7750,87 @@ thread_local! {
             vars: Vec::new(),
             project: None,
             assigned: Vec::new(),
+            walked: Vec::new(),
         })
     };
+}
+
+/// Where Scope's walk of a line has a command of it run ([`walked`]): the command's words, and the
+/// folders ([`scope_dirs`]).
+#[derive(Debug, Clone)]
+struct Walked {
+    words: Vec<String>,
+    dirs: Vec<PathBuf>,
+}
+
+/// Where each command of the line `parsed` runs as Scope's walk of it from `start` has it: `env -C`
+/// and `--chdir`, a sourced script's `cd` and every other form the walk reads move a command for
+/// this guard as for the others that walk the line. A command the walk reaches more than once, or
+/// spelled as another one is, has the folders of each.
+fn walked(parsed: &shell::Parsed, start: crate::gates::targets::Scope<'_>) -> Vec<Walked> {
+    let mut out: Vec<Walked> = Vec::new();
+    crate::gates::targets::walk(parsed, start, &mut |cmd, _, scope| {
+        let words: Vec<String> = cmd.words.iter().map(|w| w.text.clone()).collect();
+        let dirs = scope_dirs(scope);
+        match out.iter().position(|walked| walked.words == words) {
+            Some(at) => {
+                let walked = &mut out[at];
+                for dir in dirs {
+                    if walked.dirs.len() < MAX_CWDS && !walked.dirs.contains(&dir) {
+                        walked.dirs.push(dir);
+                    }
+                }
+            }
+            None if out.len() < MAX_COMMANDS => out.push(Walked { words, dirs }),
+            None => {}
+        }
+    });
+    out
+}
+
+/// The folders a command that sees `scope` runs in: as the shell spells the folder and where the
+/// system has it, and [`UNPLACED`] where the walk cannot place it. A path judged from one is read
+/// through its links where it is judged.
+fn scope_dirs(scope: &crate::gates::targets::Scope<'_>) -> Vec<PathBuf> {
+    let unplaced = scope.unplaced_dir() || scope.in_unknown_folder();
+    let mut dirs: Vec<PathBuf> = scope
+        .dirs()
+        .into_iter()
+        .map(|dir| dir.map_or_else(|| PathBuf::from(UNPLACED), Path::to_path_buf))
+        .collect();
+    dirs.extend(unplaced.then(|| PathBuf::from(UNPLACED)));
+    let mut seen = Vec::new();
+    dirs.retain(|dir| {
+        let new = !seen.contains(dir);
+        seen.push(dir.clone());
+        new
+    });
+    dirs.truncate(MAX_CWDS);
+    dirs
+}
+
+/// Where Scope's walk of the line being judged has `cmd` run ([`LineFacts::walked`]): the folders of
+/// each command of the line spelled as `cmd` is. A word of `cmd` that a check cleared
+/// ([`without_patterns`]) matches any.
+fn walked_dirs(cmd: &SimpleCommand) -> Vec<PathBuf> {
+    let same = |words: &[String]| {
+        words.len() == cmd.words.len()
+            && words
+                .iter()
+                .zip(&cmd.words)
+                .all(|(text, word)| *text == word.text || word.text.is_empty())
+    };
+    line_facts(|line| {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for walked in line.walked.iter().filter(|walked| same(&walked.words)) {
+            for dir in &walked.dirs {
+                if !dirs.contains(dir) {
+                    dirs.push(dir.clone());
+                }
+            }
+        }
+        dirs
+    })
 }
 
 /// What `f` reads of the line being judged.
@@ -7759,6 +7856,7 @@ impl LineFacts {
             vars: shell::same_line_assignments(command),
             project: Some(cwd.to_path_buf()),
             assigned: assigned_names(command),
+            walked: walked(parsed, start),
         };
         LineGuard {
             before: LINE.with(|line| line.replace(facts)),

@@ -23,6 +23,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::SystemTime;
 
+mod forms;
+
+pub use forms::glob_forms;
+
 /// Trust the share `path` lies on (the hook payload's `cwd`, a configured wallet). No effect
 /// off Windows or for a local path.
 pub fn trust_share_of(path: &Path) {
@@ -724,8 +728,24 @@ pub fn glob(pattern: &str) -> Result<glob::Paths, glob::PatternError> {
 ///
 /// Each match is followed by where its links lead when that is elsewhere ([`link_reading`]);
 /// [`Paths::matches_only`] leaves them out. A `..` after a wildcard is walked part by part
-/// ([`walk_pattern`]).
+/// ([`walk_pattern`]). A form the `glob` crate reads otherwise is walked as each pattern it stands
+/// for ([`glob_forms`]).
 pub fn glob_with(pattern: &str, options: glob::MatchOptions) -> Result<Paths, glob::PatternError> {
+    let mut walks = glob_forms(pattern)
+        .into_iter()
+        .map(|form| glob_with_one(&form, options));
+    let mut paths = match walks.next() {
+        Some(first) => first?,
+        None => glob_with_one(pattern, options)?,
+    };
+    for walk in walks {
+        paths.then.push_back(walk?);
+    }
+    Ok(paths)
+}
+
+/// [`glob_with`] of one pattern in the `glob` crate's own reading.
+fn glob_with_one(pattern: &str, options: glob::MatchOptions) -> Result<Paths, glob::PatternError> {
     if is_foreign(Path::new(pattern)) {
         return Err(refused_pattern());
     }
@@ -742,6 +762,7 @@ pub fn glob_with(pattern: &str, options: glob::MatchOptions) -> Result<Paths, gl
             readings: true,
             pending: None,
             seen: std::collections::HashSet::new(),
+            then: std::collections::VecDeque::new(),
         });
     }
     let walk = glob::glob_with(
@@ -769,6 +790,7 @@ pub fn glob_with(pattern: &str, options: glob::MatchOptions) -> Result<Paths, gl
         readings: true,
         pending: None,
         seen: std::collections::HashSet::new(),
+        then: std::collections::VecDeque::new(),
     })
 }
 
@@ -984,13 +1006,52 @@ pub fn expand_first(
     options: glob::MatchOptions,
     limit: usize,
 ) -> Result<(Vec<PathBuf>, bool), glob::PatternError> {
-    let (found, complete) = expand_matched(pattern, options, limit)?;
-    Ok((with_link_readings(found, pattern), complete))
+    each_form(pattern, limit, |form, left| {
+        let (found, complete) = expand_matched_one(form, options, left)?;
+        Ok((with_link_readings(found, form), complete))
+    })
 }
 
 /// [`expand_first`] as matched only, with no link readings: for a caller that resolves each match
 /// itself, or knows its command does not follow a link at the end (`rm`).
 pub fn expand_matched(
+    pattern: &str,
+    options: glob::MatchOptions,
+    limit: usize,
+) -> Result<(Vec<PathBuf>, bool), glob::PatternError> {
+    each_form(pattern, limit, |form, left| {
+        expand_matched_one(form, options, left)
+    })
+}
+
+/// What `expand` finds for each pattern `pattern` stands for ([`glob_forms`]), at most `limit`
+/// matches of them all, each once; whether that is all of it.
+fn each_form(
+    pattern: &str,
+    limit: usize,
+    expand: impl Fn(&str, usize) -> Result<(Vec<PathBuf>, bool), glob::PatternError>,
+) -> Result<(Vec<PathBuf>, bool), glob::PatternError> {
+    let forms = glob_forms(pattern);
+    if let [form] = forms.as_slice() {
+        return expand(form, limit);
+    }
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut complete = true;
+    for form in &forms {
+        let Some(left) = limit.checked_sub(found.len()).filter(|&left| left > 0) else {
+            complete = false;
+            break;
+        };
+        let (more, all) = expand(form, left)?;
+        complete &= all;
+        found.extend(more.into_iter().filter(|path| seen.insert(path.clone())));
+    }
+    Ok((found, complete))
+}
+
+/// [`expand_matched`] of one pattern in the `glob` crate's own reading.
+fn expand_matched_one(
     pattern: &str,
     options: glob::MatchOptions,
     limit: usize,
@@ -1240,6 +1301,9 @@ pub struct Paths {
     pending: Option<PathBuf>,
     /// What has been given, so each path comes once.
     seen: std::collections::HashSet<PathBuf>,
+    /// The walks of the pattern's other forms ([`glob_forms`]), each taken up when the one before
+    /// ends.
+    then: std::collections::VecDeque<Paths>,
 }
 
 impl Paths {
@@ -1250,8 +1314,23 @@ impl Paths {
         self
     }
 
-    /// The next match of the walk, with a leading dot only where the pattern spells it.
+    /// The next match of the walk, with a leading dot only where the pattern spells it; past its
+    /// end, of the next form's walk.
     fn next_match(&mut self) -> Option<glob::GlobResult> {
+        loop {
+            if let Some(found) = self.walk_match() {
+                return Some(found);
+            }
+            let next = self.then.pop_front()?;
+            self.walk = next.walk;
+            self.queue = next.queue;
+            self.dots = next.dots;
+            self.literal = next.literal;
+        }
+    }
+
+    /// [`Paths::next_match`] of this form's walk.
+    fn walk_match(&mut self) -> Option<glob::GlobResult> {
         if let Some(path) = self.queue.pop_front() {
             return Some(Ok(path));
         }

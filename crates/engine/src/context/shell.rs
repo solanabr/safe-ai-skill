@@ -551,13 +551,20 @@ pub fn resolved_text(command: &str) -> String {
     for word in words.chain(around) {
         out.push_str(&word.text.to_lowercase());
         out.push(' ');
+        // And the patterns a form the `glob` crate reads otherwise stands for (`.(ssh|aws)`).
+        if word.splits && word.text.contains(['(', '[']) {
+            for form in crate::localfs::glob_forms(&word.text) {
+                out.push_str(&form.to_lowercase());
+                out.push(' ');
+            }
+        }
     }
     LAST_RESOLVED.with(|last| *last.borrow_mut() = Some((command.to_string(), out.clone())));
     out
 }
 
 /// Whether the parser may spell `command` otherwise than its text does: it holds an expansion, a
-/// quote, a backslash or a brace, or an `env -S` (also inside a cluster, `-iSgh`, or as
+/// quote, a backslash, a brace or a paren (a group that globs), or an `env -S` (also inside a cluster, `-iSgh`, or as
 /// `--split-string` and its abbreviations). Not one over the parse cap.
 fn resolvable(command: &str) -> bool {
     let splits = command
@@ -566,7 +573,7 @@ fn resolvable(command: &str) -> bool {
     let resolvable = splits
         || command
             .bytes()
-            .any(|b| matches!(b, b'$' | b'`' | b'{' | b'\'' | b'"' | b'\\'));
+            .any(|b| matches!(b, b'$' | b'`' | b'{' | b'(' | b'\'' | b'"' | b'\\'));
     resolvable && command.len() <= crate::gates::bash::MAX_PARSE_BYTES
 }
 

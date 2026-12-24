@@ -1828,7 +1828,10 @@ fn check_text(
             too_long = true;
             continue;
         }
-        let alternatives = expand_braces(raw);
+        let alternatives: Vec<String> = expand_braces(raw)
+            .iter()
+            .flat_map(|a| crate::localfs::glob_forms(a))
+            .collect();
         budget.spend(alternatives.len().saturating_mul(raw.len()))?;
         let home_len = protected.homes.first().map_or(0, String::len);
         for alternative in alternatives {
@@ -2206,8 +2209,9 @@ enum Tok<'a> {
 
 /// Split on whitespace and shell/call punctuation. `(`, `[`, `,`, `=` separate words without
 /// ending the command, so `subprocess.run(['safe-ai-skill','allow'])` and `FOO=1 bin` keep the
-/// binary next to its arguments. A glob bracket (`data/[s]afe-ai-skill-stbr`) or a brace group
-/// (`plugins/{data,}/x`) inside a word stays part of it.
+/// binary next to its arguments. A glob bracket (`data/[s]afe-ai-skill-stbr`, `data/[[:alpha:]]*`)
+/// or a brace group (`plugins/{data,}/x`) inside a word stays part of it; a word with a glob group
+/// (`data/(safe-ai-skill-stbr|x)`) also comes as one word, before its parts.
 fn tokenize(text: &str) -> Vec<Tok<'_>> {
     let mut toks = Vec::new();
     let mut start: Option<usize> = None;
@@ -2245,6 +2249,13 @@ fn tokenize(text: &str) -> Vec<Tok<'_>> {
                 // `$(` (or `x$(`) opens a command substitution.
                 let before_dollar = word.and_then(|w| w.strip_suffix('$'));
                 let subst = before_dollar.is_some();
+                // A word with a glob group (`.(ssh|aws)`) also comes as one word, as a word with
+                // braces does; its parts still come as before.
+                let grouped = word.filter(|_| !subst).and_then(|w| {
+                    let end = glob_group_end(text, i)?;
+                    Some(&text[i - w.len()..end])
+                });
+                push_word(&mut toks, grouped);
                 push_word(&mut toks, if subst { before_dollar } else { word });
                 if subst {
                     toks.push(Tok::SubstOpen);
@@ -2282,6 +2293,40 @@ fn tokenize(text: &str) -> Vec<Tok<'_>> {
     toks
 }
 
+/// Where the word ends whose glob group opens at `open`: past the group's `)` and the word's
+/// characters after it (`.(ssh|aws)` in zsh, `.@(ssh|aws)` in bash's extglob). `None` when the `(`
+/// opens no such group: one with no `|` and no mark before it (`f(x)`), or one that a blank, a
+/// separator or an expansion comes in first.
+fn glob_group_end(text: &str, open: usize) -> Option<usize> {
+    let marked = text[..open].ends_with(['@', '?', '+', '*', '!']);
+    let mut depth = 0usize;
+    let mut alternation = false;
+    let mut close = None;
+    for (j, c) in text[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + j);
+                    break;
+                }
+            }
+            '|' => alternation = true,
+            c if c.is_whitespace() || matches!(c, ';' | '&' | '<' | '>' | '`' | '$') => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let close = close.filter(|_| alternation || marked)?;
+    let rest = &text[close + 1..];
+    let ends = |c: char| {
+        c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`' | ',' | '=')
+    };
+    Some(close + 1 + rest.find(ends).unwrap_or(rest.len()))
+}
+
 fn push_word<'a>(toks: &mut Vec<Tok<'a>>, word: Option<&'a str>) {
     if let Some(w) = word.filter(|w| !w.is_empty()) {
         toks.push(Tok::Word(w));
@@ -2293,13 +2338,28 @@ fn push_word<'a>(toks: &mut Vec<Tok<'a>>, word: Option<&'a str>) {
 /// (`run(['safe-ai-skill','allow'])`, `argv[1]`, `d['/a/b']`).
 fn bracket_end(text: &str, open: usize, in_word: bool) -> Option<usize> {
     let body = text.get(open + 1..)?;
-    let close = body.find(|c: char| {
+    let stops = |c: char| {
         c.is_whitespace()
             || matches!(
                 c,
                 ']' | '[' | '/' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | ',' | '=' | '`'
             )
-    })?;
+    };
+    // A class, an equivalence class or a collating symbol in it (`[[:alpha:]]`) is part of it.
+    let mut close = 0;
+    while let Some(rest) = body.get(close..) {
+        let kind = rest.strip_prefix('[').and_then(|r| r.chars().next());
+        let item = kind.filter(|k| matches!(k, ':' | '=' | '.')).and_then(|k| {
+            let name_end = rest[2..].find(&format!("{k}]"))?;
+            let name = &rest[2..2 + name_end];
+            (!name.is_empty() && !name.contains(stops)).then_some(2 + name_end + 2)
+        });
+        match item {
+            Some(len) => close += len,
+            None if rest.starts_with(stops) => break,
+            None => close += rest.chars().next()?.len_utf8(),
+        }
+    }
     if close == 0 || !body[close..].starts_with(']') {
         return None;
     }
@@ -5528,7 +5588,8 @@ const MAX_LINE_EXPANSIONS: usize = 512;
 /// `cmd` with the brace groups of its unquoted words expanded, as the shell does before it runs
 /// (`mv f{,.bak}` is `mv f f.bak`). `budget` is how many more words the line may have.
 fn with_braces_expanded<'a>(cmd: &'a SimpleCommand, budget: &mut usize) -> Cow<'a, SimpleCommand> {
-    let braces = |w: &Word| w.splits && w.text.contains('{');
+    // A pattern form the `glob` crate reads otherwise is each pattern it stands for, too.
+    let braces = |w: &Word| w.splits && w.text.contains(['{', '(', '[']);
     if !cmd.words.iter().any(braces) {
         return Cow::Borrowed(cmd);
     }
@@ -5542,6 +5603,10 @@ fn with_braces_expanded<'a>(cmd: &'a SimpleCommand, budget: &mut usize) -> Cow<'
         if texts.len() > *budget {
             texts = vec![braces_as_glob(&word.text, &brace_groups(&word.text))];
         }
+        let texts: Vec<String> = texts
+            .iter()
+            .flat_map(|t| crate::localfs::glob_forms(t))
+            .collect();
         *budget = budget.saturating_sub(texts.len());
         let texts = texts.into_iter().filter(|t| !t.is_empty());
         words.extend(texts.map(|text| Word {

@@ -1141,6 +1141,8 @@ impl Lexer<'_> {
                             unread(self.out);
                         }
                         let ends = array || body.trim().is_empty();
+                        // Any other is a group, which globs (zsh's `(a|b)`, bash's `@(a|b)`).
+                        word.splits |= !ends;
                         word.text.push('(');
                         word.text.push_str(&body);
                         word.text.push(')');
@@ -1580,7 +1582,7 @@ pub(super) fn brace_words(out: &mut Parsed, words: &[Word]) -> Option<Vec<Word>>
                     // The program a list makes is spelled out; an argument keeps its quoting, so a `~` it
                     // begins with is the home, and a pattern in it still globs.
                     quoted: program || word.quoted,
-                    splits: !program && text.contains(['*', '?', '[']),
+                    splits: !program && text.contains(['*', '?', '[', '(']),
                     dynamic: false,
                     text,
                 }),

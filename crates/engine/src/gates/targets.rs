@@ -510,7 +510,11 @@ impl<'a> Scope<'a> {
             return Vec::new();
         }
         let spelled = match word.splits {
-            true => unqualified(part).iter().flat_map(|p| braces(p)).collect(),
+            true => unqualified(part)
+                .iter()
+                .flat_map(|p| braces(p))
+                .flat_map(|p| crate::localfs::glob_forms(&p))
+                .collect(),
             false => vec![part.to_string()],
         };
         let texts = spelled.iter().flat_map(|text| self.expanded(word, text));
@@ -2053,6 +2057,28 @@ pub(crate) fn matched(text: &str, cwd: Option<&Path>) -> Vec<PathBuf> {
 /// `false` when it stopped with entries left unseen. A listing gives names; only the paths that
 /// match are looked up.
 pub(crate) fn matches_within(text: &str, cwd: Option<&Path>, limit: usize) -> (Vec<PathBuf>, bool) {
+    // Each pattern a form the `glob` crate reads otherwise stands for, the entries shared.
+    let mut entries_left = limit;
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut complete = true;
+    for form in crate::localfs::glob_forms(text) {
+        let (more, all) = form_matches_within(&form, cwd, &mut entries_left);
+        complete &= all;
+        for path in more {
+            if !found.contains(&path) {
+                found.push(path);
+            }
+        }
+    }
+    (found, complete)
+}
+
+/// [`matches_within`] of one pattern in the `glob` crate's own reading.
+fn form_matches_within(
+    text: &str,
+    cwd: Option<&Path>,
+    entries_left: &mut usize,
+) -> (Vec<PathBuf>, bool) {
     let text = native(text);
     let path = Path::new(text.as_ref());
     let mut found = match (path.has_root(), cwd) {
@@ -2060,7 +2086,6 @@ pub(crate) fn matches_within(text: &str, cwd: Option<&Path>, limit: usize) -> (V
         (false, Some(cwd)) => vec![cwd.to_path_buf()],
         (false, None) => return (Vec::new(), true),
     };
-    let mut entries_left = limit;
     let mut complete = true;
     // Whether the paths are entries just listed, which are there without a look.
     let mut listed = false;
@@ -2114,7 +2139,7 @@ pub(crate) fn matches_within(text: &str, cwd: Option<&Path>, limit: usize) -> (V
                     complete = false;
                     break;
                 };
-                entries_left = left;
+                *entries_left = left;
                 let entry_name = entry.to_string_lossy();
                 if name.starts_with('.') == entry_name.starts_with('.')
                     && pattern.matches(&entry_name)

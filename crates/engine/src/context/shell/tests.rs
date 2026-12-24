@@ -1592,4 +1592,12 @@ fn a_brace_list_expands_as_bash_expands_it() {
     assert!(!words("cat {~/a,b}")[1].quoted);
     assert!(words("ls src/*.{js,ts}")[2].splits);
     assert!(!words("ls src/{a,b}")[1].splits);
+    // A group in a word globs (zsh's `(a|b)`, bash's extglob), from a brace list too; a
+    // function's `()` and an array do not.
+    assert_eq!(texts("grep x a/.(ssh|aws)"), ["grep", "x", "a/.(ssh|aws)"]);
+    assert!(words("grep x a/.(ssh|aws)")[2].splits);
+    assert!(words("grep x a/.@(ssh|aws)")[2].splits);
+    assert!(words("grep x {a,b}/.(ssh|aws)")[2].splits);
+    assert!(!words("grep x '.(ssh|aws)'")[2].splits);
+    assert!(!words("f() { :; }")[0].splits);
 }
