@@ -91,8 +91,8 @@ use tools::Tool;
 /// Commands that read metadata only (see the module docs).
 const METADATA: &[&str] = &[
     "ls", "dir", "stat", "test", "[", "[[", "du", "file", "mkdir", "rmdir", "chmod", "chown",
-    "chgrp", "touch", "readlink", "realpath", "basename", "dirname", "echo", "printf", "cd",
-    "pushd", "popd", "which", "type", "tree", "pwd", "true", "false",
+    "chgrp", "touch", "mkfifo", "mknod", "readlink", "realpath", "basename", "dirname", "echo",
+    "printf", "cd", "pushd", "popd", "which", "type", "tree", "pwd", "true", "false",
 ];
 
 /// Solana signers: a keypair path in argv is their input, not a read for the model.
@@ -144,6 +144,8 @@ fn judge(command: &str, cwd: &Path, policy: &Policy, tier: Tier, typed: bool) ->
     let _listings = crate::localfs::Listings::enter();
     let parsed = shell::parse(command);
     let _line = LineFacts::enter(command, &parsed, cwd);
+    let quiet = tier == Tier::Relaxed && !policy.runtime.headless;
+    LINE.with(|line| line.borrow_mut().quiet_past_lookups = quiet);
     if let Some(what) = parsed.commands.iter().find_map(reader) {
         return Some(Verdict::Deny(reason(what)));
     }
@@ -4738,9 +4740,10 @@ fn mentions_env(text: &str) -> bool {
 /// code uses for its environment rather than a file: a method it calls (`.env(…)`, `.env_clear()`,
 /// the `/.env(` of a regex replacement), wherever it stands, or, where the token is code
 /// (`in_code`: outside the code's strings, in a language with members, [`MEMBER_CODE`]), a member
-/// (`process.env`, `{ ...process.env }`, `x.env`, a `.env` right after `)` or `]`). A path stays
-/// one: `.env`, `./.env`, `config/.env`, `.env.local`, and a name a string holds
-/// (`open('prod.env')`, `os.system('cat prod.env')`).
+/// (`process.env`, `{ ...process.env }`, `x.env`, a `.env` right after `)` or `]`, through optional
+/// chaining or TypeScript's non-null mark too: `c?.env`, `c!.env`), or a variable named `env` that
+/// it spreads (`{ ...env }`). A path stays one: `.env`, `./.env`, `config/.env`, `.env.local`, and
+/// a name a string holds (`open('prod.env')`, `os.system('cat prod.env')`).
 fn names_env_in_code(token: &str, before: &str, after: &str, in_code: bool) -> bool {
     let name = token.rsplit('/').next().unwrap_or(token);
     if !mentions_env(name) {
@@ -4753,12 +4756,23 @@ fn names_env_in_code(token: &str, before: &str, after: &str, in_code: bool) -> b
         return false;
     }
     let ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    // What a member is read from, ending `text`: a name, or past `?.` or `!.` a call or an index.
+    let owner = |text: &str, names: bool| {
+        let (text, marked) = match text.strip_suffix(['?', '!']) {
+            Some(rest) => (rest, true),
+            None => (text, false),
+        };
+        let last = text.chars().next_back();
+        last.is_some_and(|c| ((names || marked) && ident(c)) || matches!(c, ')' | ']'))
+    };
     let member = token.match_indices('.').any(|(at, _)| {
         let named = token.as_bytes().get(at + 1..at + 4);
-        named.is_some_and(|w| w.eq_ignore_ascii_case(b"env"))
-            && token[..at].chars().next_back().is_some_and(ident)
+        named.is_some_and(|w| w.eq_ignore_ascii_case(b"env")) && owner(&token[..at], true)
     });
-    member || (token.starts_with('.') && before.ends_with([')', ']']))
+    let spread = token
+        .strip_prefix("...")
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_alphabetic() || c == '_'));
+    member || spread || (token.starts_with('.') && owner(before, false))
 }
 
 /// Interpreters whose code reaches a member with a `.` (`process.env`, `self.env`), so a bare
@@ -5823,6 +5837,12 @@ fn path_check(
             "ditto" | "scp" => relocation_destinations(&words),
             _ => Vec::new(),
         };
+        let archives = match program.as_str() {
+            "tar" | "gtar" | "bsdtar" => tar_does(&words[1..]) == Tar::Packs,
+            "zip" => true,
+            _ => false,
+        };
+        let keeps_links = archives && keeps_given_links(&program, &words[1..]);
         // A file a signer writes is no input of its: it is judged like `cp`'s destination, and a
         // keypair `solana-keygen --force` writes over like its deletion (a new file is none).
         let overwritten = crate::gates::wallet::forced_outfile(cmd).filter(|file| {
@@ -5866,6 +5886,12 @@ fn path_check(
                 Exempt::Release
             } else if DELETERS.contains(&program.as_str()) {
                 Exempt::Delete
+            } else if keeps_links
+                && !written
+                && !words[i].ends_with('/')
+                && !words[i].ends_with("/.")
+            {
+                Exempt::LinkKept
             } else {
                 Exempt::None
             };
@@ -7591,6 +7617,10 @@ enum Exempt {
     /// it holds a keypair is the delete guard's to read ([`crate::gates::wipe`]), which leaves a
     /// temporary folder outside the project alone.
     Delete,
+    /// An archiver's operand that it keeps as a link when it is one (tar unless it follows links,
+    /// zip with -y; [`keeps_given_links`]): a link at its end is judged where it is, not where it
+    /// leads.
+    LinkKept,
 }
 
 impl Exempt {
@@ -7601,7 +7631,7 @@ impl Exempt {
         let text = crate::gates::secretpath::normalize(&path.to_string_lossy(), None);
         let segs: Vec<&str> = text.split('/').filter(|s| !s.is_empty()).collect();
         match self {
-            Exempt::None | Exempt::Delete => false,
+            Exempt::None | Exempt::Delete | Exempt::LinkKept => false,
             Exempt::Solana => {
                 segs.windows(2).any(|w| w == [".config", "solana"])
                     || segs.last().is_some_and(|n| n.ends_with("-keypair.json"))
@@ -7646,6 +7676,16 @@ fn literal_hit(path: &Path, exempt: Exempt) -> Option<Matched> {
         true => None,
         false => secret_class(place),
     };
+    // A link the archiver keeps as the link: where it is, its folders resolved.
+    let link = || crate::localfs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    if exempt == Exempt::LinkKept && link() {
+        let folder = path
+            .parent()
+            .and_then(|p| crate::localfs::canonicalize(p).ok());
+        return folder
+            .zip(path.file_name())
+            .and_then(|(folder, name)| class(&folder.join(name)));
+    }
     let resolved = match crate::localfs::canonicalize(path) {
         Ok(real) => class(&real),
         Err(_) => {
@@ -7739,6 +7779,9 @@ struct LineFacts {
     assigned: Vec<String>,
     /// Where Scope's walk of it has each of its commands run ([`walked`]).
     walked: Vec<Walked>,
+    /// Relaxed and not headless: a walk that runs past the run's lookups counts nothing there; at
+    /// every other setting, and outside a line, it counts at its worst.
+    quiet_past_lookups: bool,
 }
 
 thread_local! {
@@ -7751,6 +7794,7 @@ thread_local! {
             project: None,
             assigned: Vec::new(),
             walked: Vec::new(),
+            quiet_past_lookups: false,
         })
     };
 }
@@ -7857,6 +7901,7 @@ impl LineFacts {
             project: Some(cwd.to_path_buf()),
             assigned: assigned_names(command),
             walked: walked(parsed, start),
+            quiet_past_lookups: false,
         };
         LineGuard {
             before: LINE.with(|line| line.replace(facts)),
@@ -8329,6 +8374,8 @@ fn tree_hit(
     } else {
         &operands
     };
+    let keeps_links = archive && keeps_given_links(program, &words);
+    let inner = archive && follows_inner_links(program, &words);
     let roots_cwd = (recursive || grep_family) && paths.is_empty();
     if roots_cwd || exec_find && paths.is_empty() {
         if let Some(reach) = cwds.iter().find_map(|c| credpaths::reach(c)) {
@@ -8338,6 +8385,9 @@ fn tree_hit(
     for operand in paths {
         for variant in alternatives(&operand.text, operand.splits) {
             for expanded in expand_vars(&variant) {
+                // A link the archiver keeps as the link is judged where it is, unless the word goes
+                // into it (`link/`, `link/.`).
+                let kept = keeps_links && !expanded.ends_with('/') && !expanded.ends_with("/.");
                 let clean = expanded.trim_end_matches('/');
                 let clean = if clean.is_empty() { "/" } else { clean };
                 for dir in resolve_all(clean, cwds) {
@@ -8347,7 +8397,11 @@ fn tree_hit(
                         true => pattern_folders(&dir),
                         false => vec![PathBuf::from(&dir)],
                     };
-                    if let Some(reach) = found.iter().find_map(|found| credpaths::reach(found)) {
+                    let reached = |found: &PathBuf| match kept {
+                        true => credpaths::reach_link_kept(found),
+                        false => credpaths::reach(found),
+                    };
+                    if let Some(reach) = found.iter().find_map(reached) {
                         let emptied =
                             empties && target_word.is_some_and(|w| std::ptr::eq(w, *operand));
                         let matched = match emptied {
@@ -8355,6 +8409,24 @@ fn tree_hit(
                             false => reach.into(),
                         };
                         return Some((expanded.clone(), matched));
+                    }
+                    // What the links inside a folder lead to, where the archiver follows them. Past
+                    // the run's lookups only Relaxed, not headless, stays silent: a known limit
+                    // there.
+                    for folder in found.iter().filter(|_| inner) {
+                        match links_inside(folder) {
+                            Inside::Reaches(link, matched) => {
+                                return Some((
+                                    format!("{expanded}, through {}", link.display()),
+                                    matched,
+                                ));
+                            }
+                            Inside::PastLookups if !line_facts(|line| line.quiet_past_lookups) => {
+                                let what = format!("{expanded}, its links past the hook's lookups");
+                                return Some((what, Matched::CredentialStore));
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -8364,6 +8436,111 @@ fn tree_hit(
         }
     }
     None
+}
+
+/// Whether the archiver `program`, with `words` after it, keeps a link it is given as the link: tar
+/// unless -h, --dereference, -L or -H (bsdtar's; GNU's -L and -H take a value, counted here as
+/// following at worst), also in the old style's first word (`tar czhf`); zip with -y or --symlinks.
+/// Every other archiver goes through it, at worst.
+fn keeps_given_links(program: &str, words: &[&str]) -> bool {
+    let cluster = |w: &str, letters: &[char]| {
+        let short = w.strip_prefix('-').filter(|rest| !rest.starts_with('-'));
+        short.is_some_and(|rest| rest.contains(letters))
+    };
+    match program {
+        "tar" | "gtar" | "bsdtar" => {
+            let follow = ['h', 'L', 'H'];
+            let old_style = words
+                .first()
+                .filter(|w| !w.starts_with('-') && w.chars().all(|c| c.is_ascii_alphabetic()))
+                .is_some_and(|w| w.contains(follow));
+            let long = |w: &&str| w.starts_with("--dereference") || *w == "--hard-dereference";
+            !(old_style || words.iter().any(|w| cluster(w, &follow) || long(w)))
+        }
+        "zip" => words
+            .iter()
+            .any(|w| cluster(w, &['y']) || *w == "--symlinks"),
+        _ => false,
+    }
+}
+
+/// Whether the archiver `program`, with `words` after it, takes what the links inside a folder it
+/// archives lead to: tar with -h, --dereference or -L (not -H, which follows only the links it is
+/// given), also in the old style's first word; zip with -r unless -y or --symlinks.
+fn follows_inner_links(program: &str, words: &[&str]) -> bool {
+    let cluster = |w: &str, letters: &[char]| {
+        let short = w.strip_prefix('-').filter(|rest| !rest.starts_with('-'));
+        short.is_some_and(|rest| rest.contains(letters))
+    };
+    match program {
+        "tar" | "gtar" | "bsdtar" => {
+            let follow = ['h', 'L'];
+            let old_style = words
+                .first()
+                .filter(|w| !w.starts_with('-') && w.chars().all(|c| c.is_ascii_alphabetic()))
+                .is_some_and(|w| w.contains(follow));
+            let long = |w: &&str| w.starts_with("--dereference");
+            old_style || words.iter().any(|w| cluster(w, &follow) || long(w))
+        }
+        "zip" => {
+            let recursive = |w: &&str| {
+                cluster(w, &['r', 'R']) || matches!(*w, "--recurse-paths" | "--recurse-patterns")
+            };
+            words.iter().any(recursive) && !keeps_given_links(program, words)
+        }
+        _ => false,
+    }
+}
+
+/// What a walk of the links inside a folder finds ([`links_inside`]).
+enum Inside {
+    /// A link that leads to what the archive must not take, and what it reaches.
+    Reaches(PathBuf, Matched),
+    Nothing,
+    /// The run's lookups ran out, or a folder was too large to list, before the walk was done.
+    PastLookups,
+}
+
+/// The links inside the folder `dir`, for an archiver that follows them: the first that leads to a
+/// credential store, the data dir, Claude Code's transcripts or a credential file. Each folder is
+/// listed once a line ([`crate::localfs::listed`]), with the kinds the listing read, and costs one
+/// lookup of the run's budget, as each link judged does ([`crate::localfs::take_lookup`]); a link
+/// is never gone into.
+fn links_inside(dir: &Path) -> Inside {
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        if !crate::localfs::take_lookup() {
+            return Inside::PastLookups;
+        }
+        let Some(listed) = crate::localfs::listed(&folder) else {
+            continue;
+        };
+        if !listed.complete {
+            return Inside::PastLookups;
+        }
+        for (at, name) in listed.names.iter().enumerate() {
+            let path = folder.join(name);
+            let kind = match listed.kind(at) {
+                Some(kind) => kind,
+                None => match crate::localfs::symlink_metadata(&path) {
+                    Ok(meta) => meta.file_type(),
+                    Err(_) => continue,
+                },
+            };
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_symlink() {
+                if !crate::localfs::take_lookup() {
+                    return Inside::PastLookups;
+                }
+                let reached = credpaths::reach(&path).map(Matched::from);
+                if let Some(matched) = reached.or_else(|| literal_hit(&path, Exempt::None)) {
+                    return Inside::Reaches(path, matched);
+                }
+            }
+        }
+    }
+    Inside::Nothing
 }
 
 /// The matches of the pattern `pattern`, each also where its links lead ([`expanded`]); not the `..`
@@ -9492,6 +9669,31 @@ mod tests {
         // Braces are alternatives only where the shell expands them.
         assert_eq!(alternatives("{a,b}", true), ["a", "b"]);
         assert_eq!(alternatives("{a,b}", false), ["{a,b}"]);
+    }
+
+    #[test]
+    fn an_archiver_keeps_a_link_unless_it_follows_links() {
+        for (program, line, keeps) in [
+            ("tar", "-czf x.tgz l", true),
+            ("tar", "czf x.tgz l", true),
+            ("tar", "-czhf x.tgz l", false),
+            ("tar", "czhf x.tgz l", false),
+            ("bsdtar", "-czLf x.tgz l", false),
+            ("bsdtar", "-czHf x.tgz l", false),
+            ("gtar", "-czf x.tgz --dereference l", false),
+            ("tar", "-czf x.tgz --hard-dereference l", false),
+            ("zip", "-qr x.zip l", false),
+            ("zip", "-qry x.zip l", true),
+            ("zip", "-qr --symlinks x.zip l", true),
+            ("cp", "-a l d", false),
+        ] {
+            let words: Vec<&str> = line.split(' ').collect();
+            assert_eq!(
+                keeps_given_links(program, &words),
+                keeps,
+                "{program} {line}"
+            );
+        }
     }
 
     #[test]

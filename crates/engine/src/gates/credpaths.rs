@@ -843,12 +843,32 @@ fn stays_inside(dir: &Path, place: Projects) -> bool {
 /// file in a part the agent may read and a folder there that leads nowhere else
 /// ([`stays_inside`]).
 pub fn reach(dir: &Path) -> Option<Reach> {
+    reach_through(dir, true)
+}
+
+/// [`reach`] for a reader that keeps a link it is given as the link (tar, `zip -y`): `dir` as
+/// spelled, and with the folders before its last part resolved, not where a link that is its last
+/// part leads. Any other `dir` is [`reach`]'s.
+pub fn reach_link_kept(dir: &Path) -> Option<Reach> {
+    let link = crate::localfs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink());
+    if !link {
+        return reach(dir);
+    }
+    let folder = dir.parent().and_then(|p| canonical(&p.to_string_lossy()));
+    let placed = folder
+        .zip(dir.file_name())
+        .map(|(f, name)| Path::new(&f).join(name));
+    reach_through(dir, false).or_else(|| placed.and_then(|p| reach_through(&p, false)))
+}
+
+/// [`reach`]; with `follow`, of where `dir` leads through its links too.
+fn reach_through(dir: &Path, follow: bool) -> Option<Reach> {
     let Some(entries) = entries() else {
         return Some(Reach::Store);
     };
     let homes = secretpath::homes_resolved();
     let text = dir.to_string_lossy();
-    let real = canonical(&text);
+    let real = follow.then(|| canonical(&text)).flatten();
     let claude_state = |d: &str| {
         if secretpath::data_dir_reach(d, &homes).is_some() {
             return Some(Reach::DataDir);
@@ -886,8 +906,8 @@ pub fn reach(dir: &Path) -> Option<Reach> {
         if reaches_abs(&entries, &segs) {
             return true;
         }
-        canonical(&dir.to_string_lossy()).is_some_and(|real| {
-            reaches_abs(&entries, &segments(&secretpath::normalize(&real, None)))
+        real.as_deref().is_some_and(|real| {
+            reaches_abs(&entries, &segments(&secretpath::normalize(real, None)))
         })
     };
     store().then_some(Reach::Store)

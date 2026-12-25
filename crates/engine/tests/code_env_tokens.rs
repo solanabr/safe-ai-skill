@@ -68,6 +68,10 @@ fn names_in_code() -> Vec<(String, String)> {
         format!("cat <<'EOF' | node\n{SPREAD}\nEOF"),
         "node -e 'const e = f().env; const g = a[0].env; console.log(typeof e, typeof g)'".into(),
         "node -e 'const v = `${f().env}`; const w = x.env'".into(),
+        // A spread of a variable named `env`, optional chaining and TypeScript's non-null `!`.
+        "node -e 'const env = {}; const e = { ...env, B: \"2\" }; console.log(e)'".into(),
+        "node -e 'const c = { env: 1 }; console.log(c?.env)'".into(),
+        "bun -e 'const c = { env: 1 }; console.log(c!.env)'".into(),
         "perl -0pi -e 's/\\.output\\(\\)/.env(\"TMPDIR\", \\&temp).output()/' src/x.rs".into(),
         "perl -0pi -e 's|\\.output\\(\\)|.env(\"TMPDIR\", \\&temp).output()|' src/x.rs".into(),
         format!("python3 - <<'EOF'\n{RUST}\nEOF"),

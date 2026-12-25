@@ -216,8 +216,9 @@ fn run_lookups(add: usize) -> usize {
     TEST_RUN_LOOKUPS.with(|n| n.replace(n.get().saturating_add(add)))
 }
 
-/// Takes one lookup from this run's budget; false once it is spent.
-fn take_lookup() -> bool {
+/// Takes one lookup from this run's budget; false once it is spent. Another walk of the run that
+/// looks up paths (`find -L` reading a tree) spends from it too: a run has one budget.
+pub(crate) fn take_lookup() -> bool {
     run_lookups(1) < run_budget()
 }
 
@@ -808,11 +809,19 @@ const GIT_TYPE_ENTRIES: usize = crate::gates::keyfiles::SESSION_CAPS.entries;
 pub struct Listed {
     pub names: Vec<std::ffi::OsString>,
     pub complete: bool,
-    /// Non-following file types for the prefix that a Git walk can visit.
+    /// Non-following file types of the entries, as the listing read them ([`Listed::kind`]).
     /// A failed type lookup keeps its slot so it still counts against the walk's cap.
     kinds: Vec<Option<std::fs::FileType>>,
     /// The interpreter falls back to individual lookups after a read error.
     pub(crate) entry_error: bool,
+}
+
+impl Listed {
+    /// The kind of the entry `names[at]`, not following a link (a link is a link); `None` where
+    /// the listing could not tell.
+    pub(crate) fn kind(&self, at: usize) -> Option<std::fs::FileType> {
+        self.kinds.get(at).copied().flatten()
+    }
 }
 
 /// A bounded reader can stop early. A later reader starts with the same prefix
@@ -841,9 +850,7 @@ impl Reading {
                 seen.entry_error = true;
                 continue;
             };
-            if seen.names.len() < GIT_TYPE_ENTRIES {
-                seen.kinds.push(entry.file_type().ok());
-            }
+            seen.kinds.push(entry.file_type().ok());
             seen.names.push(entry.file_name());
         }
         if count == MAX_LISTED {
