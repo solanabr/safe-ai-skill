@@ -318,7 +318,8 @@ struct Repo {
     base_rules: Vec<Rule>,
 }
 
-fn find_root(start: &Path) -> Option<PathBuf> {
+/// The work tree holding `start`: the nearest folder at or above it with a `.git`.
+pub(crate) fn find_root(start: &Path) -> Option<PathBuf> {
     start
         .ancestors()
         .find(|d| std::fs::symlink_metadata(d.join(".git")).is_ok())

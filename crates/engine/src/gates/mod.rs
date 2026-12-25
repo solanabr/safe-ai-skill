@@ -19,6 +19,7 @@ pub mod fetchexec;
 pub mod gitguard;
 pub mod grokfiles;
 pub mod history;
+pub(crate) mod innerlinks;
 pub mod keyfiles;
 pub mod kill;
 pub mod mcp;
