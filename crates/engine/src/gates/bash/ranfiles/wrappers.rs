@@ -455,7 +455,7 @@ fn block_after(code: &str, from: usize) -> Option<Range<usize>> {
 }
 
 /// Where the expression that starts at `from` ends: a `;` or a line end outside brackets.
-fn expression_end(code: &str, from: usize) -> usize {
+pub(super) fn expression_end(code: &str, from: usize) -> usize {
     let mut depth = 0usize;
     let mut chars = code[from..].char_indices();
     let mut quote: Option<char> = None;
@@ -478,7 +478,7 @@ fn expression_end(code: &str, from: usize) -> usize {
 }
 
 /// Where the bracket that opens at `open` closes, past strings and inner brackets.
-fn matching(code: &str, open: usize) -> Option<usize> {
+pub(super) fn matching(code: &str, open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut quote: Option<char> = None;
     let mut chars = code[open..].char_indices();

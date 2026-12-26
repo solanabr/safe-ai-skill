@@ -53,6 +53,7 @@ mod discovery;
 mod key_use;
 mod made_homes;
 mod modules;
+mod overwrites;
 mod perl_ruby;
 mod program_imports;
 mod programs;
@@ -936,7 +937,10 @@ pub(crate) fn typed_keypair_kept(
             || follows_key(&read, kind, Key::File(path), &modules, true, &cli)
                 != calls::Followed::Nowhere
     };
-    is_keypair(path) && (only_checked(&read, path, kind) || !sent())
+    let tongue = Tongue::of_python(python);
+    is_keypair(path)
+        && written_over(&started(code, tongue), &cli, true).is_none()
+        && (only_checked(&read, path, kind) || !sent())
 }
 
 thread_local! {
@@ -1123,9 +1127,52 @@ fn starts_judged(started: &Started, cli: &CliLines) -> Option<Verdict> {
     crate::gates::shellcmd::strictest(verdicts)
 }
 
+/// The keypair that is there which what code `started` writes over in its own process, by a call that
+/// is known to write or, with `loosely`, whose name says so ([`overwrites`]), and the line it stands on.
+fn written_over(started: &Started, cli: &CliLines, loosely: bool) -> Option<(usize, String)> {
+    let writes = started.numbered.iter().filter(|(_, rebuilt)| {
+        let wrote = rebuilt.wrote.as_ref();
+        wrote.is_some_and(|wrote| loosely || !wrote.loosely)
+    });
+    writes.into_iter().find_map(|(at, rebuilt)| {
+        let (line, folders) = cli.placed(rebuilt)?;
+        let parsed = shell::parse(&line);
+        let path = &parsed.commands.first()?.words.last()?.text;
+        let over = overwrites::is_a_key_there(path, &folders);
+        over.then(|| (*at, path.clone()))
+    })
+}
+
+/// The keypair that the code a shell `line` types for an interpreter writes over ([`written_over`]):
+/// `node -e "fs.writeFileSync(…)"`.
+fn code_over_a_key(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
+    if !may_hold_code(line) {
+        return None;
+    }
+    let parsed = shell::parse(line);
+    typed_code_pieces(&parsed).into_iter().find_map(|piece| {
+        let cli = CliLines::new(dir, typed).reading(typed_file(piece.tongue != Tongue::Node, dir));
+        let (_, key) = written_over(&started(&piece.read, piece.tongue), &cli, false)?;
+        Some(key)
+    })
+}
+
+/// What a write over the keypair `key` does, for a reason.
+fn writes_over(key: &str) -> String {
+    format!("writes over `{key}`, a Solana keypair, and the key it holds cannot be had back")
+}
+
 /// [`starts_judged`] for code `code` in `tongue` typed on a line in the folder `dir`.
 fn typed_starts_judged(code: &str, tongue: Tongue, dir: &Path, policy: &Policy) -> Option<Verdict> {
     let cli = CliLines::new(dir, policy).reading(typed_file(tongue != Tongue::Node, dir));
+    if let Some((_, key)) = written_over(&started(code, tongue), &cli, true) {
+        if policy.tier() > Tier::Off {
+            return Some(Verdict::Deny(format!(
+                "The code typed on the line {}. Write to another file, or run it yourself in a terminal.",
+                writes_over(&key)
+            )));
+        }
+    }
     starts_judged(&started(code, tongue), &cli).map(|verdict| {
         reworded(verdict, |reason| {
             format!("The code typed on the line: {reason}")
@@ -2190,6 +2237,9 @@ fn refused_typed(line: &str, dir: &Path, typed: &Policy) -> Option<(String, Stri
     if !INTERPRETERS.iter().any(|name| lower.contains(name)) {
         return None;
     }
+    if let Some(key) = code_over_a_key(line, dir, typed) {
+        return Some((line.to_string(), format!("it {}", writes_over(&key))));
+    }
     launched_lines(&shell::parse(line))
         .into_iter()
         .filter(|launched| !launched.contains(CODE_PART))
@@ -2221,8 +2271,21 @@ fn code_findings(
     for (index, (part, before)) in parts.enumerate() {
         let started = started(&part.text, tongue);
         let cli = CliLines::new(dir, policy).reading(vec![(0..usize::MAX, part.real.clone())]);
+        let whose = match index {
+            0 => String::new(),
+            _ => format!(" of `{}`, which it imports,", part.shown),
+        };
+        if let Some((at, key)) = written_over(&started, &cli, false) {
+            let at = at.saturating_sub(before);
+            return Some(format!("line {at}{whose} {}", writes_over(&key)));
+        }
         let moves = tongue.kind().is_none() && part.text.contains("chdir");
         for (at, rebuilt) in &started.numbered {
+            // A write over a keypair is found above; over anything else, one that is known to write.
+            let wrote = rebuilt.wrote.as_ref();
+            if wrote.is_some_and(|wrote| wrote.loosely || is_keypair(&wrote.path)) {
+                continue;
+            }
             let Some((line, folders)) = cli.placed(rebuilt) else {
                 continue;
             };
@@ -2241,10 +2304,6 @@ fn code_findings(
             if rebuilt.read && reads_a_kept_keypair(&line, &part.text, tongue, dir, policy) {
                 continue;
             }
-            let whose = match index {
-                0 => String::new(),
-                _ => format!(" of `{}`, which it imports,", part.shown),
-            };
             return Some(format!(
                 "line {}{whose} runs `{}`, which is refused typed in Bash ({reason})",
                 at.saturating_sub(before),
@@ -2256,10 +2315,6 @@ fn code_findings(
         for (at, line) in &started.partly {
             let Some(reason) = known_refusal(line, dir, true) else {
                 continue;
-            };
-            let whose = match index {
-                0 => String::new(),
-                _ => format!(" of `{}`, which it imports,", part.shown),
             };
             return Some(format!(
                 "line {}{whose} runs `{}`, which is refused typed in Bash ({reason})",
@@ -2376,6 +2431,8 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
     let mut lines: VecDeque<(usize, String)> = lines.collect();
     // The folder the last `cd` went to, where it is spelled out from the root or the home.
     let mut here: Option<String> = None;
+    // The lines read so far, for the checks around one.
+    let mut seen: Vec<String> = Vec::new();
     while let Some((at, line)) = lines.pop_front() {
         let line = paths
             .iter()
@@ -2446,6 +2503,23 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
                 key.reason
             ));
         }
+        if let Some(what) = overwrites::hands_on_the_folder(&line) {
+            return Some(format!("line {at} runs `{}`: {what}", shown(&line)));
+        }
+        let over = overwrites::redirected_over(&line, dir).filter(|_| !moved);
+        let over = over.filter(|key| {
+            let before = seen.iter().map(String::as_str);
+            !overwrites::shell_where_missing(&line, before, key)
+        });
+        // Also where the code has variables of its own (`perl -e 'open(my $f, …)'`).
+        let over = over.or_else(|| match moved {
+            true => None,
+            false => code_over_a_key(&line, dir, typed),
+        });
+        if let Some(key) = over {
+            return Some(format!("line {at} {}", writes_over(&key)));
+        }
+        seen.push(line.clone());
         let judged = spelled_out(&line) && !(moved && has_relative(&line));
         let held = |value: &String| {
             let inner = value.trim_matches('"');

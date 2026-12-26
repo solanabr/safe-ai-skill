@@ -39,10 +39,12 @@ pub(crate) fn without_prose(code: &str) -> Option<String> {
     let started = started(code, Tongue::Node);
     let read = started.read.as_str();
     let known = |start: &super::programs::Start| start.file && start.known.is_some();
-    if !started.starts.iter().all(known) || runs_strings(read, Kind::Node) {
+    // What a write is given is the text it writes, no path beside its first.
+    let starts: Vec<_> = started.starts.iter().filter(|start| !start.write).collect();
+    if !starts.iter().all(|start| known(start)) || runs_strings(read, Kind::Node) {
         return None;
     }
-    let calls: Vec<Range<usize>> = started.starts.iter().map(|s| s.span.clone()).collect();
+    let calls: Vec<Range<usize>> = starts.iter().map(|start| start.span.clone()).collect();
     let (comments, texts) = text_spans(read, Kind::Node);
     let prose = |span: &&Range<usize>| {
         comments.contains(span)

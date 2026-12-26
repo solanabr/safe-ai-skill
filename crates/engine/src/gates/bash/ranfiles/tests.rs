@@ -2191,8 +2191,9 @@ fn node_reads_bracketed_paths_and_globs_are_file_reads() {
 }
 
 /// A method of the path a `Path(…)` call makes is a file call on that path, and Python's reads are
-/// `cat` for a script's findings only, launching nothing. A mode that writes, one the code does not
-/// spell, another library's `open`, a string's `replace` and a path a variable holds are none.
+/// `cat` for a script's findings only, launching nothing, and its writes are `tee`. A mode the code
+/// does not spell, one that only makes a file, another library's `open`, a string's `replace` and a
+/// path a variable holds are none.
 #[test]
 fn path_methods_and_reads_are_file_calls() {
     let started = |code: &str| super::programs::started(code, super::Tongue::Python);
@@ -2226,12 +2227,29 @@ fn path_methods_and_reads_are_file_calls() {
             "from pathlib import Path\np = Path('/h/id.json')\nprint(p.read_text())\n",
             "cat /h/id.json",
         ),
+        ("open('/h/id.json', 'w').write('x')\n", "tee /h/id.json"),
+        (
+            "open('/h/id.json', 'ab').write(b'x')\n",
+            "tee -a /h/id.json",
+        ),
+        (
+            "import os\nos.truncate('/h/id.json', 0)\n",
+            "truncate -s 0 /h/id.json",
+        ),
+        (
+            "from pathlib import Path\nPath('/h/id.json').write_text('x')\n",
+            "tee /h/id.json",
+        ),
+        // Only the name of the call says that it writes.
+        ("kp.save('/h/id.json')\n", "tee /h/id.json"),
     ] {
         assert_eq!(numbered(code), [line], "{code}");
         assert!(started(code).launched.is_empty(), "{code}");
     }
     for code in [
-        "open('/h/id.json', 'w').write('x')\n",
+        "open('/h/id.json', 'x').write('x')\n",
+        "log.write('/h/id.json')\n",
+        "import os\nif not os.path.exists('/h/id.json'):\n    open('/h/id.json', 'w').write('x')\n",
         "open('/h/id.json', mode).read()\n",
         "import webbrowser\nwebbrowser.open('/h/id.json')\n",
         "print(name.strip().replace('a', 'b'))\n",
@@ -2239,6 +2257,21 @@ fn path_methods_and_reads_are_file_calls() {
         assert!(numbered(code).is_empty(), "{code}");
         assert!(started(code).launched.is_empty(), "{code}");
     }
+}
+
+/// Many writes before it hide no delete.
+#[test]
+fn a_delete_after_many_writes_is_read() {
+    let writes = "open('/h/a.txt', 'w').write('x')\n".repeat(300);
+    let code = format!("import os\n{writes}os.remove('/h/x')\n");
+    let started = super::programs::started(&code, super::Tongue::Python);
+    let lines: Vec<&str> = started
+        .numbered
+        .iter()
+        .map(|(_, known)| known.line.as_str())
+        .collect();
+    assert!(lines.contains(&"rm /h/x"), "{}", lines.len());
+    assert_eq!(started.launched, ["rm /h/x"]);
 }
 
 /// The files a line feeds a shell that reads its script on its input, and the shells that do. What

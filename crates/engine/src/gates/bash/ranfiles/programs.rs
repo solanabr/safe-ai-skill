@@ -868,22 +868,30 @@ fn lines_of(
     if !after.is_empty() {
         let texts: Vec<&str> = after.iter().map(|(_, text)| text.as_str()).collect();
         let all = format!("{code}\n{}", texts.join("\n"));
-        // Where each piece begins in `all`, and the line of the code it stands for.
+        // Where each piece begins in `all`, and the place in the code it stands for.
         let mut next = code.len() + 1;
         let begins: Vec<(usize, usize)> = after
             .iter()
             .map(|(at, text)| {
-                let begin = (next, line_of(&ends, *at));
+                let begin = (next, *at);
                 next += text.len() + 1;
                 begin
             })
             .collect();
         for start in program_starts_from(&all, kind, code.len() + 1) {
-            let line = begins
+            let place = begins
                 .iter()
                 .rev()
                 .find(|(begin, _)| *begin <= start.span.start)
-                .map_or(1, |(_, line)| *line);
+                .map_or(0, |(_, at)| *at);
+            let line = line_of(&ends, place);
+            // `if (!fs.existsSync(p)) save(p, key)`
+            let wrote = start.known.as_ref().and_then(|known| known.wrote.as_ref());
+            if wrote.is_some_and(|wrote| {
+                super::overwrites::only_where_missing(code, kind, &wrote.arg, place)
+            }) {
+                continue;
+            }
             partly.extend(start.partly().map(|launched| (line, launched)));
             numbered.extend(start.known.clone().map(|known| (line, known)));
             if !start.file {
@@ -907,6 +915,8 @@ pub(super) struct Start {
     pub(super) launched: Option<String>,
     /// A file call the code makes in its own process, not a program it starts.
     pub(super) file: bool,
+    /// One that writes a file ([`Start::file_write`]).
+    pub(super) write: bool,
 }
 
 impl Start {
@@ -922,6 +932,7 @@ impl Start {
             known: parts.as_ref().and_then(LineParts::known),
             launched: parts.as_ref().map(LineParts::launched),
             file: false,
+            write: false,
         }
     }
 
@@ -943,6 +954,32 @@ impl Start {
         };
         if let Some(known) = start.known.as_mut() {
             known.read = true;
+        }
+        start
+    }
+
+    /// The write over a file at `span`, as the `tee` or `truncate` that `parts` make, its path spelled `arg`
+    /// in the code; `loosely` where only the name of the call says that it writes. It is judged for what
+    /// it writes over ([`super::overwrites`]), and launches nothing.
+    pub(super) fn file_write(
+        span: Range<usize>,
+        parts: LineParts,
+        arg: &str,
+        loosely: bool,
+    ) -> Start {
+        let mut start = Start {
+            launched: None,
+            write: true,
+            ..Start::file_call(span, parts)
+        };
+        if let Some(known) = start.known.as_mut() {
+            let words = crate::context::shell::parse(&known.line);
+            let path = words.commands.first().and_then(|cmd| cmd.words.last());
+            known.wrote = Some(Wrote {
+                path: path.map_or(String::new(), |word| word.text.clone()),
+                arg: arg.trim().to_string(),
+                loosely,
+            });
         }
         start
     }
@@ -1005,12 +1042,15 @@ pub(super) fn program_starts_from(code: &str, kind: Kind, from: usize) -> Vec<St
     found
 }
 
-/// Most file calls read from one text of code; the rest are left to the guards' caps.
+/// Most file calls read from one text of code, and most writes beside them; the rest are left to the
+/// guards' caps.
 const MAX_FILE_STARTS: usize = 64;
 
 /// The names of the file calls Python and Node code makes in its own process ([`file_op`]).
 const FILE_NAMES: &[&str] = &[
     "add",
+    "appendFile",
+    "appendFileSync",
     "chmod",
     "chmodSync",
     "chown",
@@ -1021,6 +1061,7 @@ const FILE_NAMES: &[&str] = &[
     "copyFileSync",
     "copyfile",
     "createReadStream",
+    "createWriteStream",
     "copytree",
     "cp",
     "cpSync",
@@ -1033,6 +1074,11 @@ const FILE_NAMES: &[&str] = &[
     "linkSync",
     "move",
     "open",
+    "openSync",
+    "outputFile",
+    "outputFileSync",
+    "outputJson",
+    "outputJsonSync",
     "readFile",
     "readFileSync",
     "read_bytes",
@@ -1051,10 +1097,33 @@ const FILE_NAMES: &[&str] = &[
     "rmtree",
     "symlink",
     "symlinkSync",
+    "truncate",
+    "truncateSync",
     "unlink",
     "unlinkSync",
     "write",
+    "writeFile",
+    "writeFileSync",
+    "writeJson",
+    "writeJsonSync",
+    "writeTextFile",
+    "writeTextFileSync",
+    "write_bytes",
+    "write_text",
 ];
+
+/// Whether the name of a call says that it writes the file it is given, one that is none of
+/// [`FILE_NAMES`]: `save(p)`, `np.savez(p)`, `writeKeypair(p, k)`. A bare `write` tells what it is given.
+fn says_it_writes(name: &str) -> bool {
+    let words = calls::name_words(name);
+    let verb = |word: &String| {
+        ["save", "truncate", "overwrite"]
+            .iter()
+            .any(|verb| word.starts_with(verb))
+            || (words.len() > 1 && matches!(word.as_str(), "write" | "append" | "store" | "dump"))
+    };
+    words.iter().any(verb)
+}
 
 /// What a file call does, as a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1070,6 +1139,11 @@ enum FileOp {
     Mode,
     /// A read of a file, for a script's findings only ([`Start::file_read`]).
     Read,
+    /// A write over a file or at its end ([`Start::file_write`]).
+    Write,
+    Append,
+    /// A file cut to a length.
+    Truncate,
 }
 
 /// The file call `name` of `module` (`.` for a method of a path) in Python or Node (`kind`), with
@@ -1083,7 +1157,8 @@ fn file_op(
 ) -> Option<(FileOp, Option<usize>)> {
     use FileOp::*;
     let python = kind == Kind::Python;
-    let node = kind == Kind::Node && matches!(module, "fs" | "promises" | "fsp" | "fsPromises");
+    let node =
+        kind == Kind::Node && matches!(module, "fs" | "promises" | "fsp" | "fsPromises" | "fse");
     let tree = |op: FileOp| if recursive { RemoveTree } else { op };
     Some(match (module, name) {
         ("shutil", "rmtree") if python => (RemoveTree, None),
@@ -1103,6 +1178,8 @@ fn file_op(
         ("" | "io" | "builtins" | "codecs" | "os", "open") if python => (Read, Some(1)),
         (".", "open") if python => (Read, Some(1)),
         (".", "read_text" | "read_bytes") if python => (Read, None),
+        (".", "write_text" | "write_bytes") if python => (Write, None),
+        ("os", "truncate") if python => (Truncate, None),
         ("archive", "write" | "add") => (Read, None),
         (_, "rmSync" | "rm") if node => (tree(Remove), None),
         (_, "unlinkSync" | "unlink") if node => (Remove, None),
@@ -1113,6 +1190,18 @@ fn file_op(
         (_, "chownSync" | "chown" | "lchownSync" | "lchown") if node => (Owner, Some(1)),
         (_, "chmodSync" | "chmod" | "lchmodSync" | "lchmod") if node => (Mode, Some(1)),
         (_, "readFileSync" | "readFile" | "createReadStream") if node => (Read, None),
+        (_, "open" | "openSync") if node => (Write, Some(1)),
+        (_, "writeFileSync" | "writeFile" | "createWriteStream") if node => (Write, None),
+        (_, "outputFile" | "outputFileSync" | "outputJson" | "outputJsonSync") if node => {
+            (Write, None)
+        }
+        (_, "writeJson" | "writeJsonSync") if node => (Write, None),
+        (_, "appendFileSync" | "appendFile") if node => (Append, None),
+        (_, "truncateSync" | "truncate") if node => (Truncate, None),
+        ("Deno", "writeFile" | "writeFileSync" | "writeTextFile" | "writeTextFileSync") => {
+            (Write, None)
+        }
+        ("Bun", "write") if kind == Kind::Node => (Write, None),
         ("require", "require" | "import") => (Read, None),
         ("os", "link") if python => (Link(false), None),
         ("os", "symlink") if python => (Link(true), None),
@@ -1128,7 +1217,9 @@ fn file_op(
 /// `Path(…).unlink()` `rm`, and node's `fs` calls the same. Each path is the value the code makes
 /// ([`value_parts`]), through a variable it gives one too. Python's reads (`open` with a mode that
 /// only reads, a path's `read_text` and `read_bytes`) and node's (`readFileSync`, `readFile`,
-/// `createReadStream`) are `cat`, for a script's findings only ([`Start::file_read`]).
+/// `createReadStream`) are `cat`, for a script's findings only ([`Start::file_read`]). Their writes
+/// (`open(p, 'w')`, `write_text`, `writeFileSync`, `truncate`) are `tee` and `truncate`, judged for
+/// what they write over ([`Start::file_write`]).
 fn file_starts(code: &str, kind: Kind, from: usize) -> Vec<Start> {
     let (comments, texts) = text_spans(code, kind);
     let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
@@ -1141,14 +1232,15 @@ fn file_starts(code: &str, kind: Kind, from: usize) -> Vec<Start> {
         if open < from {
             continue;
         }
-        if out.len() >= MAX_FILE_STARTS {
+        let writes = out.iter().filter(|start: &&Start| start.write).count();
+        if out.len() - writes >= MAX_FILE_STARTS {
             break;
         }
         let before = &code[..open];
         let name = &before[before.trim_end_matches(part).len()..];
         let reader = aliases.iter().find(|(alias, _)| *alias == name);
         let reader = reader.map(|(_, reader)| *reader);
-        if !(FILE_NAMES.contains(&name) || reader.is_some())
+        if !(FILE_NAMES.contains(&name) || reader.is_some() || says_it_writes(name))
             || secrets::in_spans(&texts, open)
             || secrets::in_spans(&comments, open)
         {
@@ -1161,10 +1253,9 @@ fn file_starts(code: &str, kind: Kind, from: usize) -> Vec<Start> {
         else {
             continue;
         };
-        match reader.filter(|_| call.function == name) {
-            Some(reader) => out.extend(file_start(code, kind, call, name, Some(reader))),
-            None => out.extend(file_start(code, kind, call, name, None)),
-        }
+        let reader = reader.filter(|_| call.function == name);
+        let start = file_start(code, kind, call, name, reader);
+        out.extend(start.filter(|start| !start.write || writes < MAX_FILE_STARTS));
     }
     out
 }
@@ -1292,6 +1383,7 @@ fn file_start(
                 "" => {
                     made.text.contains("Path")
                         || (name.starts_with("read_") && quoted_inner(made.text))
+                        || (name.starts_with("write_") && quoted_inner(made.text))
                 }
                 function => function
                     .rsplit('.')
@@ -1314,12 +1406,17 @@ fn file_start(
     let moves = matches!(name, "open" | "rename" | "replace");
     let of_a_path = kind == Kind::Python
         && receiver.is_some_and(is_name)
-        && (matches!(name, "read_text" | "read_bytes")
-            || (moves && receiver.is_some_and(made_a_path)));
+        && (matches!(
+            name,
+            "read_text" | "read_bytes" | "write_text" | "write_bytes"
+        ) || (moves && receiver.is_some_and(made_a_path)));
     let chained = match &made_path {
         None if kind == Kind::Python && call.function.starts_with('.') => {
-            let reads = matches!(name, "read_text" | "read_bytes" | "open");
-            path_before(code, call.start).filter(|_| reads)
+            let texts = matches!(
+                name,
+                "read_text" | "read_bytes" | "write_text" | "write_bytes" | "open"
+            );
+            path_before(code, call.start).filter(|_| texts)
         }
         _ => None,
     };
@@ -1331,6 +1428,7 @@ fn file_start(
         None if required => "require",
         None if reader.is_some() => "fs",
         // `zipfile.ZipFile('k.zip', 'w').write(p)`, `t.add(p)` of a `tarfile.open('k.tar', 'w')`.
+        None if name == "write" && call.function == "Bun.write" => "Bun",
         None if matches!(name, "add" | "write") => {
             let made = |name| value_of(code, name, call.start).map(str::trim_start);
             let opened = |name| super::key_use::opened_as(code, name, call.start);
@@ -1373,10 +1471,27 @@ fn file_start(
     if module == "." && name == "replace" && args.len() != 1 {
         return None;
     }
-    let (op, setting) = file_op(kind, module, reader.unwrap_or(name), recursive)?;
     let none = (usize::MAX, usize::MAX);
     let value = |at: usize, text: &str| {
         value_parts(code, at, text, none, "", 0).unwrap_or_else(|| vec![Piece::Unknown])
+    };
+    let Some((op, setting)) = file_op(kind, module, reader.unwrap_or(name), recursive) else {
+        // Another call whose name says that it writes, given a keypair's path. A function of the code's
+        // own is read by its body.
+        let own = calls::Modules::default().runs(&calls::definitions(code), call);
+        if !says_it_writes(name) || own.is_some() {
+            return None;
+        }
+        let (arg, path) = args.iter().find_map(|&(at, arg)| {
+            let path = value(from + at, arg);
+            let known = known_text(&path)?;
+            (super::is_keypair(&known) && !known.contains(char::is_whitespace))
+                .then_some((arg, path))
+        })?;
+        let words = vec![vec![Piece::Text("tee".to_string())], path];
+        let parts = LineParts::new(words, false, env_changed(code), call.start);
+        let span = call.start..call.start + call.text.len();
+        return Some(Start::file_write(span, parts, arg, true));
     };
     // The arguments: a method of a path has the path first. Python's keyword arguments
     // (`ignore_errors=True`), node's options and callbacks are none.
@@ -1424,7 +1539,11 @@ fn file_start(
         FileOp::Owner => vec![text("chown")],
         FileOp::Mode => vec![text("chmod")],
         FileOp::Read => vec![text("cat")],
+        FileOp::Write => vec![text("tee")],
+        FileOp::Append => vec![text("tee"), text("-a")],
+        FileOp::Truncate => vec![text("truncate"), text("-s"), text("0")],
     };
+    let mut op = op;
     match (op, setting) {
         (FileOp::Owner, Some(at)) => {
             let part = |i: usize| -> Option<Vec<Piece>> {
@@ -1461,20 +1580,33 @@ fn file_start(
                 None => path(at).unwrap_or_else(|| vec![Piece::Unknown]),
             });
         }
-        // A read only: a mode the code spells that writes, appends or makes the file is no read,
-        // nor is one it does not spell.
-        (FileOp::Read, Some(at)) => {
+        // A read only: a mode the code spells that writes or appends is a write, one that only makes
+        // the file is neither, nor is one it does not spell.
+        (FileOp::Read | FileOp::Write, Some(at)) => {
             let mode = given.get(at).map(|(_, arg)| arg.trim()).or_else(|| {
                 args.iter()
                     .find_map(|(_, arg)| keyword_value(arg, "mode"))
                     .map(|(_, mode)| mode.trim())
             });
-            let reads = mode.is_none_or(|mode| {
-                let quoted = mode.len() >= 2 && mode.starts_with(['\'', '"']);
-                quoted && !mode.contains(['w', 'a', 'x'])
-            });
-            if !reads {
+            let quoted =
+                mode.is_none_or(|mode| mode.len() >= 2 && mode.starts_with(['\'', '"', '`']));
+            let mode = mode.unwrap_or_default();
+            if !quoted || mode.contains('x') {
                 return None;
+            }
+            let writes = match (mode.contains('w'), mode.contains('a')) {
+                (true, _) => Some((FileOp::Write, vec![text("tee")])),
+                (_, true) => Some((FileOp::Append, vec![text("tee"), text("-a")])),
+                _ => None,
+            };
+            match writes {
+                Some((written, line)) => {
+                    op = written;
+                    words = line;
+                }
+                // Node's reads by `open` are left to the uses of the file.
+                None if op == FileOp::Write => return None,
+                None => {}
             }
         }
         _ => {}
@@ -1500,6 +1632,16 @@ fn file_start(
     let span = call.start..call.start + call.text.len();
     Some(match op {
         FileOp::Read => Start::file_read(span, parts),
+        FileOp::Write | FileOp::Append | FileOp::Truncate => {
+            let arg = given.first().map_or("", |(_, arg)| *arg);
+            // `{ flag: 'wx' }` writes no file that is there.
+            let anew = ["'wx'", "\"wx\"", "'ax'", "\"ax\""];
+            let anew = anew.iter().any(|flag| inner.contains(flag));
+            if anew || super::overwrites::only_where_missing(code, kind, arg, call.start) {
+                return None;
+            }
+            Start::file_write(span, parts, arg, false)
+        }
         _ => Start::file_call(span, parts),
     })
 }
@@ -2128,6 +2270,19 @@ pub(super) struct Rebuilt {
     pub(super) known_env: bool,
     /// The read of a file the code makes in its own process ([`Start::file_read`]).
     pub(super) read: bool,
+    /// The write of a file the code makes in its own process ([`Start::file_write`]).
+    pub(super) wrote: Option<Wrote>,
+}
+
+/// A write of a file that code makes ([`Start::file_write`]).
+#[derive(Clone)]
+pub(super) struct Wrote {
+    /// The path, as the line has it.
+    pub(super) path: String,
+    /// The path as the code spells it.
+    pub(super) arg: String,
+    /// Only the name of the call says that it writes.
+    pub(super) loosely: bool,
 }
 
 /// How the arguments of a program start give the line it runs, by the function it calls.
@@ -2244,6 +2399,7 @@ impl LineParts {
             at: self.at,
             known_env: self.env.is_some() && !self.env_changed,
             read: false,
+            wrote: None,
         })
     }
 

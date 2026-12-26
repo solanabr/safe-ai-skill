@@ -981,6 +981,52 @@ fn file_op(kind: Tongue, module: &str, name: &str) -> Option<(FileOp, usize, Opt
     })
 }
 
+/// What the call `name` of `module` with `arguments` does to a file it writes over, as the words of a
+/// command, and the file: perl's `open(my $f, '>', $p)` and `truncate($p, 0)`, ruby's `File.write(p, …)`,
+/// `File.open(p, 'w')`. None for any other call.
+fn file_write(
+    code: &Code,
+    module: &str,
+    name: &str,
+    arguments: &[Range<usize>],
+) -> Option<(Vec<Vec<Piece>>, Vec<Piece>)> {
+    let words = |line: &str| -> Vec<Vec<Piece>> {
+        let words = line.split(' ');
+        words
+            .map(|word| vec![Piece::Text(word.to_string())])
+            .collect()
+    };
+    let spelled = |at: usize| spelled_in_full(code, arguments.get(at)?.clone());
+    let path = |at: usize| Some(value_parts(code, arguments.get(at)?.clone(), 0));
+    match (code.kind, module, name) {
+        (Tongue::Perl, "", "open") => {
+            let mode = spelled(1)?;
+            let written = mode.trim().trim_start_matches('+').strip_prefix('>')?;
+            let (line, written) = match written.strip_prefix('>') {
+                Some(written) => ("tee -a", written),
+                None => ("tee", written),
+            };
+            // `open(F, ">$p")` has the file in the mode.
+            let file = written.trim().to_string();
+            let path = match file.is_empty() || file.starts_with(':') {
+                true => path(2)?,
+                false => vec![Piece::Text(file)],
+            };
+            Some((words(line), path))
+        }
+        (Tongue::Perl, "", "truncate") | (Tongue::Ruby, "File", "truncate") => {
+            Some((words("truncate -s 0"), path(0)?))
+        }
+        (Tongue::Ruby, "File" | "IO", "write" | "binwrite") => Some((words("tee"), path(0)?)),
+        (Tongue::Ruby, "File", "open" | "new") => match spelled(1)?.chars().next()? {
+            'w' => Some((words("tee"), path(0)?)),
+            'a' => Some((words("tee -a"), path(0)?)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The start of the in-process file call `full` (module and name) with `arguments`, at `span`.
 fn file_call(
     code: &Code,
@@ -990,6 +1036,15 @@ fn file_call(
 ) -> Option<Start> {
     let name = full.rsplit(['.', ':']).next().unwrap_or(full);
     let module = full[..full.len() - name.len()].trim_end_matches(['.', ':']);
+    if let Some((words, path)) = file_write(code, module, name, arguments) {
+        let parts = LineParts::new(
+            [words, vec![path]].concat(),
+            false,
+            code.env_changed,
+            span.start,
+        );
+        return Some(Start::file_write(span, parts, "", false));
+    }
     let (op, from, setting) = file_op(code.kind, module, name)?;
     let paths: Vec<Vec<Piece>> = arguments
         .iter()
