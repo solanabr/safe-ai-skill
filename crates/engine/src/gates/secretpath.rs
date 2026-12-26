@@ -1131,7 +1131,7 @@ pub(crate) fn cd_lost(
             .iter()
             .any(|text| !text.empty.is_empty() || text.pattern);
     let relative = !target.text.starts_with(['/', '~']) && !target.text.starts_with("$HOME");
-    let landings = scope.cd_landings(target);
+    let landings = scope.landings(target);
     unknown || (lost && relative) || landings.iter().any(|landing| landing.is_unknown())
 }
 
@@ -1182,7 +1182,7 @@ pub(crate) fn cd_through_unplaced_dotdot(
 ) -> Option<std::path::PathBuf> {
     let args = cmd.words.get(1..).unwrap_or_default();
     let target = args.iter().find(|w| !w.text.starts_with('-'))?;
-    let landings = scope.cd_landings(target).into_iter();
+    let landings = scope.landings(target).into_iter();
     landings
         .filter_map(|landing| match landing {
             crate::localfs::Landing::Unknown { tail } => Some(tail),

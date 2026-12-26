@@ -1431,8 +1431,9 @@ fn ended_words(cmd: &SimpleCommand, feeds: bool) -> Vec<String> {
 }
 
 /// The words `cmd` removes or moves away with all below them (finding A): a recursive deleter's
-/// operands (`rm -rf`, `trash`), what `mv` moves, and where a finder starts when it deletes all it
-/// finds there, with no name or path test, or hands it to an `xargs` deleter (`feeds`).
+/// operands (`rm -rf`, `trash`), what `mv` moves, the folder `rsync --delete` makes like its source,
+/// and where a finder starts when it deletes all it finds there, with no name or path test, or hands
+/// it to an `xargs` deleter (`feeds`).
 fn removed_words(cmd: &SimpleCommand, feeds: bool) -> Vec<String> {
     if crate::gates::finddelete::Finder::read(cmd).is_some() {
         return ended_words(cmd, feeds);
@@ -1445,8 +1446,42 @@ fn removed_words(cmd: &SimpleCommand, feeds: bool) -> Vec<String> {
         },
         "trash" => deleter_operands(args).0,
         "mv" | "gmv" => ended_words(cmd, feeds),
+        "rsync" => rsync_emptied(args).into_iter().collect(),
         _ => Vec::new(),
     }
+}
+
+/// The folder here that `rsync` with `args` empties of all its source does not have (`--delete`). None
+/// where it leaves something out by a filter, which may be ours, or only shows what it would do.
+fn rsync_emptied(args: &[Word]) -> Option<String> {
+    let has = |test: &dyn Fn(&str) -> bool| args.iter().any(|word| test(&word.text));
+    let short = |text: &str, letters: &[char]| {
+        let cluster = text.strip_prefix('-').filter(|rest| !rest.starts_with('-'));
+        cluster.is_some_and(|cluster| cluster.contains(letters))
+    };
+    let deletes = has(&|text| text == "--del" || text.starts_with("--delete"));
+    let filters = [
+        "--exclude",
+        "--filter",
+        "--include",
+        "--files-from",
+        "--cvs-exclude",
+        "--dry-run",
+    ];
+    let leaves = has(&|text| {
+        filters.iter().any(|name| text.starts_with(name)) || short(text, &['f', 'C', 'n', 'F'])
+    });
+    if !deletes || leaves {
+        return None;
+    }
+    let operands = crate::gates::wipe::rsync_operands(args);
+    let dest = operands.last().filter(|_| operands.len() > 1)?;
+    let remote = dest
+        .text
+        .split('/')
+        .next()
+        .is_some_and(|host| host.contains(':'));
+    (!remote).then(|| dest.text.clone())
 }
 
 /// The paths quoted in the code `cmd` hands an interpreter, where that code calls something that takes
@@ -5396,19 +5431,24 @@ fn names_state(part: &str, below: Below) -> bool {
 }
 
 /// Whether `part` spells a name of ours in a folder the hook does not know: a state file
-/// ([`names_state`]), a data dir, the legacy `.safe-ai-skill` folder, but for [`Below::Unset`] the
-/// plugin's folder, and where any folder may be meant ([`Below::Link`], [`Below::Printed`]) its
-/// `hooks.json`.
+/// ([`names_state`]), a data dir, the legacy `.safe-ai-skill` folder, and where any folder may be meant
+/// ([`Below::Link`], [`Below::Printed`]) the plugin's folder and its `hooks.json`. A checkout or a clone
+/// brings no installed plugin: there a data dir counts by its own name alone, not one that any
+/// marketplace's could have (`docs/safe-ai-skill-notes`).
 fn names_ours(part: &str, below: Below, protected: &Protected) -> bool {
     let starts = |prefix: &str| match part.contains(GLOB) {
         true => spells_stem(part) && could_be(part, prefix),
         false => part.starts_with(prefix),
     };
+    // Its folder has this name, not one that starts with it (`safe-ai-skill-features.md`).
+    let plugin = || match part.contains(GLOB) {
+        true => starts(BINARY),
+        false => part == BINARY,
+    };
     names_state(part, below)
-        || is_data_dir_name(part, protected, true)
+        || is_data_dir_name(part, protected, below != Below::Brought)
         || starts(".safe-ai-skill")
-        || below != Below::Unset && starts(BINARY)
-        || matches!(below, Below::Link | Below::Printed) && starts("hooks.json")
+        || matches!(below, Below::Link | Below::Printed) && (plugin() || starts("hooks.json"))
 }
 
 /// Whether `path` reaches a project's state (`.safe-ai-skill/<state>`, [`protected_kind`]) through
@@ -5479,11 +5519,17 @@ fn in_config_folders(rest: &str, alone: bool, protected: &Protected) -> Vec<Stri
 }
 
 /// Whether the path `rest`, in a folder the hook does not know, spells a name of ours
-/// ([`names_ours`]).
+/// ([`names_ours`]). `plugins/safe-ai-skill` is the plugin's source in a checkout, with what is below
+/// it: where Claude Code installs one, its marketplace's folder comes between the two.
 fn spells_ours(rest: &str, below: Below, protected: &Protected) -> bool {
     let rest = rest.to_lowercase();
-    rest.split('/')
-        .any(|part| names_ours(part, below, protected))
+    let parts: Vec<&str> = rest.split('/').collect();
+    let source = parts
+        .windows(2)
+        .position(|pair| pair == ["plugins", BINARY]);
+    let source = source.filter(|at| !parts[*at..].contains(&".."));
+    let parts = &parts[..source.unwrap_or(parts.len())];
+    parts.iter().any(|part| names_ours(part, below, protected))
 }
 
 /// `text`, a word read with [`UNSET`] for each part that names nothing by itself, as a pattern:
@@ -11558,6 +11604,9 @@ fn judge_bash(
         Op::Write(Content::Remote | Content::Unknown) | Op::Mode(_) | Op::Find(_) | Op::Link => {}
     }
     unshown |= texts.is_empty();
+    // With the file go the rules it holds. An edit the line does not show asks at every setting, and so
+    // does this.
+    let goes = matches!(op, Op::Delete) && kind == Guarded::Settings && holds_rules(before);
     let mut verdict = None;
     for after in &texts {
         if let Some(v) = judge_text(kind, path, &shown, before, after, exact, sandbox) {
@@ -11573,10 +11622,41 @@ fn judge_bash(
     }
     match verdict {
         Some(Verdict::Deny(_)) => verdict,
+        _ if goes => {
+            unread.set(true);
+            Some(Verdict::Ask(rules_go_reason(&shown)))
+        }
         _ if exact && !unshown => verdict,
         // An emulated `sed`: only a deny is certain; anything else is still unread.
         _ => Some(unknown_write()),
     }
+}
+
+/// Whether the settings `text` holds rules that keep something from Claude Code: hooks, or what its
+/// `permissions` deny or ask about. What they allow keeps nothing.
+fn holds_rules(text: &str) -> bool {
+    let Some(settings) = settings_json(text) else {
+        return false;
+    };
+    let some = |value: Option<&Value>| match value {
+        Some(Value::Array(rules)) => !rules.is_empty(),
+        Some(Value::Object(events)) => events.values().any(|event| match event {
+            Value::Array(groups) => !groups.is_empty(),
+            _ => false,
+        }),
+        _ => false,
+    };
+    let rules = settings.get("permissions");
+    let kept = ["deny", "ask"].map(|name| rules.and_then(|rules| rules.get(name)));
+    some(settings.get("hooks")) || kept.into_iter().any(some)
+}
+
+/// The ask reason for a delete or a move of a settings file that [`holds_rules`].
+fn rules_go_reason(shown: &str) -> String {
+    format!(
+        "safe-ai-skill tamper tripwire: this removes `{shown}`, and with it the hooks or the permission \
+         rules it holds. Say yes only if you want them gone."
+    )
 }
 
 /// The texts of the file `source` a Bash write copies or appends, and whether one of them is not
@@ -12503,11 +12583,13 @@ mod tests {
         assert!(shared.into_iter().all(|name| STATE_NAMES.contains(name)));
     }
 
-    /// At tier Off a `..` after a folder that is not there is taken at its worst only where
-    /// something earlier on the line could make that folder (narrowing 171): a `cd` into one
-    /// nothing before it could make fails, and the line stays where it was. Lines that may run
-    /// their commands out of order (a function, a loop, a job in the background, a maker in a pipe)
-    /// keep that reading, and so does every tier above Off.
+    /// At tier Off a `..` after a folder that is not there is taken at its worst only where something
+    /// earlier on the line could make that folder (narrowing 171): a `cd` into one nothing before it
+    /// could make fails, and the line stays where it was. Lines that may run their commands out of
+    /// order (a function, a loop, a job in the background, a maker in a pipe) keep that reading, and so
+    /// does every tier above Off. A path that starts with its `..` steps back from the folder the line
+    /// went into, which a script or a build tool makes an ordinary one: silent, as after `make`
+    /// (`cd out/work && make && grep -rn TODO ..`).
     #[cfg(unix)]
     #[test]
     fn at_off_a_dotdot_after_a_missing_folder_counts_only_after_what_could_make_it() {
@@ -12528,19 +12610,25 @@ mod tests {
             }
         }
         let relaxed = decide_bash("cd gone && x; grep -rn foo ..", &protected);
-        if !matches!(relaxed, Decision::Deny { .. }) {
+        if relaxed != Decision::Defer {
             wrong.push(format!(
-                "Relaxed, want Deny: cd gone && x; grep -rn foo ..: {relaxed:?}"
+                "Relaxed, want Defer: cd gone && x; grep -rn foo ..: {relaxed:?}"
+            ));
+        }
+        let after = decide_own_bash("./mk.sh; cd gone && grep -rn foo ..", &protected);
+        if after != Decision::Defer {
+            wrong.push(format!(
+                "Off, want Defer: ./mk.sh; cd gone && grep -rn foo ..: {after:?}"
             ));
         }
         for line in [
-            "./mk.sh; cd gone && grep -rn foo ..".to_string(),
+            "./mk.sh; grep -rn foo gone/..".to_string(),
             "x; grep -rn foo gone/..".to_string(),
             format!("ln -sfn {home}/sub {t}/tl && rm -rf {t}/tl/../*"),
-            "cd gone && grep -rn foo ..; f() { ./mk.sh; }".to_string(),
-            "cd gone && grep -rn foo ..; while false; do ./mk.sh; done".to_string(),
-            "cd gone && grep -rn foo .. & ./mk.sh".to_string(),
-            "cd gone && grep -rn foo .. | ./mk.sh".to_string(),
+            "grep -rn foo gone/..; f() { ./mk.sh; }".to_string(),
+            "grep -rn foo gone/..; while false; do ./mk.sh; done".to_string(),
+            "grep -rn foo gone/.. & ./mk.sh".to_string(),
+            "grep -rn foo gone/.. | ./mk.sh".to_string(),
         ] {
             let verdict = decide_own_bash(&line, &protected);
             if !matches!(verdict, Decision::Deny { .. }) {

@@ -7704,11 +7704,11 @@ fn spelled_places(word: &str, cwds: &[PathBuf]) -> Vec<PathBuf> {
 /// to what is not there yet from where it points. Where a `..` steps back from a name that is not
 /// there, on a line that may make a link there, or past the bounds of the walk, the place cannot be
 /// known ([`UNPLACED`]); but a `cd` `spelled` to step back first (`cd ..`) goes back as the shell
-/// spells it, unless the line's go by its links ([`crate::gates::targets::cds_by_links`]).
+/// spells it, unless the line's go by its links ([`crate::gates::targets::goes_by_links`]).
 fn cd_places(dir: &Path, spelled: &str) -> Vec<PathBuf> {
     use crate::localfs::Landing;
     let by_links = |line: &LineFacts| {
-        line.may_link && (line.cds_by_links || !crate::gates::targets::only_steps_back(spelled))
+        line.may_link && (line.by_links || !crate::gates::targets::only_steps_back(spelled))
     };
     let mut places = vec![fold_text(dir)];
     let landed = crate::localfs::landing_of(dir);
@@ -8519,8 +8519,8 @@ struct LineFacts {
     /// `..` after a name that is not there taken at its worst.
     may_link: bool,
     /// A `cd` of it may step back by a `..` to another folder than the shell spells
-    /// ([`crate::gates::targets::cds_by_links`]).
-    cds_by_links: bool,
+    /// ([`crate::gates::targets::goes_by_links`]).
+    by_links: bool,
     /// It makes a link ([`crate::gates::targets::makes_links`]): a path through a part that is not
     /// there yet may lead anywhere ([`made_hit`]).
     links: bool,
@@ -8572,7 +8572,7 @@ thread_local! {
     static LINE: std::cell::RefCell<LineFacts> = const {
         std::cell::RefCell::new(LineFacts {
             may_link: true,
-            cds_by_links: true,
+            by_links: true,
             links: false,
             vars: Vec::new(),
             project: None,
@@ -8705,7 +8705,7 @@ impl LineFacts {
         let names = unknowns::names_of(command, parsed, &start);
         let facts = LineFacts {
             may_link: crate::gates::targets::may_make_links(parsed),
-            cds_by_links: crate::gates::targets::cds_by_links(parsed),
+            by_links: crate::gates::targets::goes_by_links(parsed),
             links: crate::gates::targets::makes_links(parsed, &start),
             vars: shell::same_line_assignments(command),
             project: Some(cwd.to_path_buf()),

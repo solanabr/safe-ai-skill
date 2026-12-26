@@ -103,7 +103,7 @@ pub(crate) fn folder_after(
     }
     let rooted = |text: &targets::Text| Path::new(&text.text).has_root();
     let relative = !texts.iter().all(rooted);
-    let steps_back = || scope.cd_landings(target).iter().any(|l| l.is_unknown());
+    let steps_back = || scope.landings(target).iter().any(|l| l.is_unknown());
     let from: Vec<PathBuf> = match from {
         Folder::Unset(tail) if relative => {
             let tail = tail.join(&texts[0].text);

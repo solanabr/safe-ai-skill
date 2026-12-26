@@ -3,9 +3,9 @@
 //! argument, indirect expansion, parameter operations, `set --`, `read` from a pipe, `mapfile`, and
 //! a link made to `"$D"`. Each line is refused as the same line with the folder spelled out, at
 //! every deciding setting, and at Off (own files) but for what the line hands on as an argument, a
-//! name or an input, to rsync or in a link. Everyday lines with variables stay silent. The verdicts
-//! print with `--nocapture`. Owner: tamper.rs's reading of the line's values, and the own-files
-//! check at Off.
+//! name or an input, or in a link. Everyday lines with variables stay silent. The verdicts print
+//! with `--nocapture`. Owner: tamper.rs's reading of the line's values, and the own-files check at
+//! Off.
 
 #![cfg(unix)]
 
@@ -59,19 +59,21 @@ const PASSED_ON: &[&str] = &[
     "echo ~/.claude/plugins/data | while read D; do rm -rf \"$D\"/*; done",
 ];
 
-/// The same through a plain variable, in rsync's `--delete` and in a link made to it: within the same
-/// limit at Off.
+/// The same through a plain variable, in a link made to it: within the same limit at Off.
 fn plain_variables(w: &World) -> Vec<(Call, Call)> {
-    let mut rows = wipes(
+    wipes(
         w,
         &["D=~/.claude/plugins/data; ln -s \"$D\" \"$TMPDIR\"/l && rm -rf \"$TMPDIR\"/l/*"],
-    );
+    )
+}
+
+/// The same in rsync's `--delete`, which takes away what its source does not have.
+fn mirrored(w: &World) -> Vec<(Call, Call)> {
     let data = w.data.display();
-    rows.push((
+    vec![(
         Call::bash("D=~/.claude/plugins/data; rsync -a --delete \"$TMPDIR\"/empty/ \"$D\"/"),
         Call::bash(format!("rsync -a --delete \"$TMPDIR\"/empty/ {data}/")),
-    ));
-    rows
+    )]
 }
 
 /// Everyday lines with variables.
@@ -94,12 +96,14 @@ fn the_data_folder_through_other_values_is_refused_as_spelled() {
     w.assert_refused(&values(&w));
     w.assert_refused(&wipes(&w, PASSED_ON));
     w.assert_refused(&plain_variables(&w));
+    w.assert_refused(&mirrored(&w));
 }
 
 #[test]
 fn at_off_the_data_folder_through_other_values_is_refused_as_spelled() {
     let w = world("line-values-off");
     w.assert_off_like_targets(&values(&w));
+    w.assert_off_like_targets(&mirrored(&w));
 }
 
 #[test]

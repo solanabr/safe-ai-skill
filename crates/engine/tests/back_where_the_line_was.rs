@@ -1,9 +1,10 @@
 //! For a `cd` back: a plain `cd ..` takes a shell to the folder it spells, the one the line left, also
 //! out of a link. So `cd build && cmake .. && make && cd ..` is back in the project, and a search or an
 //! archive of it there is an everyday line, whatever `build` is by then: a build tool, an unpacker or a
-//! clone makes ordinary folders. Where the system steps back instead (`cd -P`, `set -P`), or the line
-//! names a way to make a link, the place is taken at its worst as before. The verdicts print with
-//! `--nocapture`. Owner: targets.rs.
+//! clone makes ordinary folders. So does a path that steps back from inside such a folder
+//! (`grep -rn TODO ..`). Where the system steps back instead (`cd -P`, `set -P`), or the line names a
+//! way to make a link, the place is taken at its worst as before. The verdicts print with `--nocapture`.
+//! Owner: targets.rs.
 
 #![cfg(unix)]
 
@@ -50,6 +51,27 @@ fn a_line_that_comes_back_to_its_folder_works_there() {
     });
     let loops = LOOPS.iter().map(|line| line.to_string());
     let quiet: Vec<Call> = lines.chain(loops).map(Call::bash).collect();
+    w.assert_silent(&quiet);
+    w.assert_off_silent(&quiet);
+}
+
+/// Paths that step back from a folder the line made and went into.
+const FROM_INSIDE: &[&str] = &[
+    "mkdir -p out/work && cd out/work && make && grep -rn TODO ..",
+    "mkdir -p out/work && cd out/work && make && cp -r ../../app \"$TMPDIR\"/app-copy",
+    "mkdir -p out/work && cd out/work && make && tar -czf \"$TMPDIR\"/w.tgz ..",
+    "mkdir -p out/work && cd out/work && make && rm -rf ../dist",
+    "git clone https://example.org/x.git r && cd r && npm ci && cat ../package.json",
+    // A link the line makes elsewhere is no folder it goes into.
+    "mkdir -p out/work && cd out/work && ln -sfn app current && grep -rn TODO ..",
+    "mkdir -p out/work && cd out/work && ln -sfn \"$PWD\"/app current && grep -rn TODO ..",
+    "mkdir build && cd build && ln -s ../compile_commands.json . && make && cd .. && grep -rn TODO .",
+];
+
+#[test]
+fn a_path_that_steps_back_from_a_folder_the_line_made_is_an_everyday_one() {
+    let w = World::new("back-from-inside");
+    let quiet: Vec<Call> = FROM_INSIDE.iter().map(|line| Call::bash(*line)).collect();
     w.assert_silent(&quiet);
     w.assert_off_silent(&quiet);
 }
