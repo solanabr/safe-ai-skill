@@ -43,6 +43,7 @@ fn a_delete_git_runs_is_refused_as_typed() {
             "git submodule foreach 'git submodule foreach \"rm -rf ~/Documents\"'",
             "git bisect run rm -rf ~/Documents",
             "git filter-branch -f --index-filter 'rm -rf ~/Documents' -- --all",
+            "git filter-branch --tree-filter 'rm -f x.txt; rm -rf \"$HOME\"/Documents' HEAD",
             "git difftool -x 'rm -rf ~/Documents' HEAD",
             "git difftool --extcmd='rm -rf ~/Documents' HEAD",
         ],
@@ -97,6 +98,10 @@ fn a_filter_runs_in_a_folder_of_its_own() {
         "cd ~ && git filter-branch --tree-filter 'rm -rf Documents' HEAD",
         "git filter-branch --tree-filter 'rm -rf *' HEAD",
         "git filter-branch --index-filter 'git rm -r --cached --ignore-unmatch id.json' HEAD",
+        // The usual way to take a file with secrets out of the history.
+        "git filter-branch --force --index-filter 'git rm --cached --ignore-unmatch .env' --prune-empty --tag-name-filter cat -- --all",
+        "git filter-branch --index-filter 'git rm --cached --ignore-unmatch config/app.env' HEAD",
+        "git filter-branch --tree-filter 'rm -f .env' HEAD",
         "git filter-branch --tree-filter 'find . -name \"*.log\" -delete' HEAD",
         "git filter-branch --msg-filter 'sed \"s/foo/bar/g\"' HEAD",
         "git filter-branch --commit-filter 'if [ \"$GIT_AUTHOR_NAME\" = \"bot\" ]; then skip_commit \"$@\"; else git commit-tree \"$@\"; fi' HEAD",

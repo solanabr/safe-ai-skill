@@ -1503,7 +1503,43 @@ pub(crate) fn shell_lines(words: &[Word]) -> Vec<Word> {
         text: format!("{before}{}", code.text),
         ..code
     };
-    code.into_iter().map(line).collect()
+    let own = |code: &Word| sub == "filter-branch" && edits_its_tree(code);
+    code.into_iter()
+        .filter(|code| !own(code))
+        .map(line)
+        .collect()
+}
+
+/// Whether the filter `code` only removes, moves or makes files that it names from where it runs: the
+/// tree that git checks out for it, a copy of what the history holds (`git rm --cached --ignore-unmatch
+/// secrets.txt`).
+fn edits_its_tree(code: &Word) -> bool {
+    const EDITS: &[&str] = &[
+        "rm", "mv", "cp", "mkdir", "touch", "true", ":", "test", "[", "find",
+    ];
+    let away = |word: &Word| {
+        let text = word.text.as_str();
+        word.dynamic
+            || text.contains(['$', '`', '~'])
+            || text.starts_with('/')
+            || text.split('/').any(|part| part == "..")
+            || ["-exec", "-ok"].iter().any(|runs| text.starts_with(runs))
+    };
+    let parsed = shell::parse(&code.text);
+    let edits = |cmd: &SimpleCommand| match cmd.program().as_str() {
+        "git" => git_walk(&cmd.words).is_some_and(|walk| walk.sub == Some("rm")),
+        program => EDITS.contains(&program),
+    };
+    let writes = parsed.output_files.iter().chain(&parsed.input_files);
+    !code.dynamic
+        && !parsed.unparseable
+        && parsed.opaque_shell_scripts.is_empty()
+        && writes.count() == 0
+        && !parsed.commands.is_empty()
+        && parsed
+            .commands
+            .iter()
+            .all(|cmd| edits(cmd) && !cmd.words.iter().any(away))
 }
 
 // ---- git config keys (E7) ------------------------------------------------------------------
