@@ -4,7 +4,7 @@ use crate::gates::encoded::{self, Decoder};
 
 use super::command::{feed_group, runs_input, runs_output};
 use super::functions::{self, Body};
-use super::order::{self, Place};
+use super::order::Place;
 #[cfg(doc)]
 use super::output::resolve;
 use super::output::{command_output, pipe_output};
@@ -251,11 +251,11 @@ impl Lexer<'_> {
                 '&' => match self.peek_at(1) {
                     Some('&') => {
                         self.i += 2;
-                        let sure = order::succeeds(&cmd.words);
+                        let words = cmd.words.clone();
                         line_reads =
                             line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
                         self.chained = true;
-                        self.place.and(&mut self.out.order, sure);
+                        self.place.and(&mut self.out.order, &words);
                     }
                     Some('>') => {
                         self.i += 1;

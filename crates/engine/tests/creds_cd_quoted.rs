@@ -118,3 +118,39 @@ fn a_loops_folder_without_quotes_is_each_of_its_words() {
     ];
     assert_denied(&w, &stores.map(Call::bash));
 }
+
+/// A `cd` that an `&&` leads to, or into a folder the line has made, starts where the one before it led:
+/// back from there is the project, not a folder above it. The home is two folders above the project.
+#[test]
+fn a_cd_back_from_a_folder_the_line_went_into_is_the_project_again() {
+    let w = World::new("cred-cd-back");
+    let lines = [
+        "mkdir -p out/cmake && cd out/cmake && make && cd ../.. && grep -rn TODO .",
+        "mkdir -p out/cmake; cd out/cmake; make; cd ../..; grep -rn TODO .",
+        "mkdir -p a/b && pushd a/b && make && cd ../.. && tar -czf \"$TMPDIR\"/x.tgz .",
+        "cd \"$(git rev-parse --show-toplevel | head -1)\" && cd out/new && make && cd ../.. && rg -n TODO",
+        "git clone https://example.com/r.git r && cd r/app/src && npm i && cd ../.. && rg -n TODO",
+        "cd new/app && make && cd ../.. && cd src && grep -rn TODO .",
+        "cd new/app && (cd web && npm ci) && cd ../.. && grep -rn TODO .",
+    ];
+    w.assert_silent(&lines.map(Call::bash));
+}
+
+/// Where the earlier `cd` may have failed, or another one took the line on, the folder before it counts.
+#[test]
+fn a_cd_back_from_a_folder_the_line_may_not_be_in_counts_from_the_one_before() {
+    let w = World::new("cred-cd-stays");
+    let lines = [
+        "cd nothere; cd ../..; grep -rn TODO .",
+        "! cd nothere && cd ../.. && grep -rn TODO .",
+        "cd nothere || cd ../.. && grep -rn TODO .",
+        "cd nothere | cat && cd ../.. && grep -rn TODO .",
+        "(cd src) && cd ../.. && grep -rn TODO .",
+        "cd src && cd - && cd ../.. && grep -rn TODO .",
+        "pushd src && popd && cd ../.. && grep -rn TODO .",
+        "cd src && cd .. && cd ../.. && grep -rn TODO .",
+        "up() { cd ../../..; }; cd src && up && grep -rn TODO .",
+        "cd nothere; mkdir nothere; cd ../..; grep -rn TODO .",
+    ];
+    assert_denied(&w, &lines.map(Call::bash));
+}

@@ -27,6 +27,9 @@ pub struct Order {
     here: usize,
     /// The conditions taken to hold: `&&` after a command that surely succeeds ([`succeeds`]).
     assumed: Vec<usize>,
+    /// The conditions that hold only when one command has succeeded, each with that command: `&&` after
+    /// it alone, not after a pipe, a compound command, `!` or an `||`.
+    succeeded: Vec<(usize, usize)>,
     /// The branches of each `if` that has an `else`, as the conditions they stand under: one of them runs
     /// whenever the `if` does.
     branches: Vec<Vec<usize>>,
@@ -43,6 +46,15 @@ impl Parsed {
     /// `printf '%d' y && cd b; c` the `cd` may not have run when `c` does.
     pub fn ran_before_strictly(&self, earlier: usize, later: usize) -> bool {
         self.ran_before_if(earlier, later, false)
+    }
+
+    /// Whether `commands[later]` runs only when `commands[earlier]` has succeeded: in `cd b && x && c`
+    /// the `cd` has when `c` does, in `cd b; c` it may not have.
+    pub fn succeeded_before(&self, earlier: usize, later: usize) -> bool {
+        let around = |&at: &usize| self.order.around.get(at.checked_sub(1)?).copied();
+        let at = self.order.commands.get(later).copied();
+        let needed = |condition: usize| self.order.succeeded.contains(&(earlier, condition));
+        earlier < later && std::iter::successors(at, around).any(needed)
     }
 
     /// For each of the line's commands, the number of the first command that starts only once it has
@@ -271,8 +283,16 @@ impl Place {
         order.pipes.push([self.block.pipeline.0, here, usize::MAX]);
     }
 
-    /// `&&`: what follows runs when the command before it succeeds, which it does if `sure`.
-    pub(super) fn and(&mut self, order: &mut Order, sure: bool) {
+    /// `&&`: what follows runs when the command of `words` before it succeeds, or what stands there.
+    pub(super) fn and(&mut self, order: &mut Order, words: &[Word]) {
+        let sure = succeeds(words);
+        let plain = words.first().is_some_and(|w| w.quoted || w.text != "!");
+        let (from, pipes, compounds) = self.block.pipeline;
+        // Those of a substitution in it have ended by now.
+        let mut open = order.pipes.iter().skip(pipes).map(|pipe| pipe[2]);
+        let mut around = order.compounds.iter().skip(compounds).map(|c| c[1]);
+        let alone = open.all(|to| to != usize::MAX) && around.all(|to| to != usize::MAX);
+        let alone = plain && alone && !self.block.otherwise && order.commands.len() > from;
         self.block.pipeline_ends(order);
         if std::mem::take(&mut self.block.otherwise) {
             order.here = self.block.condition;
@@ -280,6 +300,9 @@ impl Place {
         order.under(order.here);
         if sure {
             order.assumed.push(order.here);
+        }
+        if alone {
+            order.succeeded.push((order.commands.len() - 1, order.here));
         }
     }
 
@@ -418,6 +441,52 @@ mod tests {
             found.unwrap_or_else(|| panic!("no `{name}` in {line}"))
         };
         parsed.ran_before(at("a"), at("b"))
+    }
+
+    #[test]
+    fn a_command_that_surely_succeeded() {
+        let succeeded = |line: &str| {
+            let parsed = parse(line);
+            let at = |name: &str| {
+                let mut commands = parsed.commands.iter();
+                let found = commands.position(|c| c.words.iter().any(|w| w.text == name));
+                found.unwrap_or_else(|| panic!("no `{name}` in {line}"))
+            };
+            parsed.succeeded_before(at("a"), at("b"))
+        };
+        for line in [
+            "a && b",
+            "a && x && y && b",
+            "x; a && y && b",
+            "a > /dev/null && b",
+            "a \"$(x | y)\" && b",
+            "a && (x; b)",
+            "a && { x; b; }",
+            "a && x | b",
+            "a && if x; then b; fi",
+            "if x; then a && b; fi",
+        ] {
+            assert!(succeeded(line), "{line}");
+        }
+        for line in [
+            "a; b",
+            "a || b",
+            "! a && b",
+            "a && x; b",
+            "a | x && b",
+            "x | a && b",
+            "x || a && b",
+            "a || x && b",
+            "(a) && b",
+            "(a && x) && b",
+            "{ a; } && b",
+            "if a; then b; fi",
+            "a & b",
+            "a && x || b",
+            "b && a",
+        ] {
+            assert!(!succeeded(line), "{line}");
+        }
     }
 
     #[test]
