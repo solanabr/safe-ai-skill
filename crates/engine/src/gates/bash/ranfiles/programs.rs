@@ -233,6 +233,9 @@ fn value_parts(
             ));
         }
     }
+    if let Some(parts) = replaced_parts(expr, &part, from) {
+        return Some(parts);
+    }
     let quoted = expr.find(['\'', '"', '`']);
     let prefix = quoted.map_or(expr, |at| &expr[..at]);
     if let Some(at) = quoted.filter(|_| prefix.chars().all(|c| "fFrRuUbB".contains(c))) {
@@ -254,7 +257,11 @@ fn value_parts(
             // A loop over a glob gives each file it matches: the pattern.
             return match globbed(code, expr, from) {
                 Some((at, pattern)) => Some(part(at, pattern)),
-                None => unknown(),
+                None => looped(code, expr, from)
+                    .into_iter()
+                    .map(|(at, item)| part(at, item))
+                    .find(|made| names_json(made))
+                    .or_else(unknown),
             };
         };
         let Some(given_at) = offset_of(code, given) else {
@@ -378,6 +385,140 @@ fn globbed<'c>(code: &'c str, name: &str, at: usize) -> Option<(usize, &'c str)>
     let inner = inside(code, open)?;
     let (offset, first) = split_top(inner, ',').into_iter().next()?;
     Some((open + offset, first))
+}
+
+/// The value of `text.replace(old, new)` where the three are known, `part` telling each at its place from
+/// `from` on: `'~/x'.replace('~', os.homedir())`, `"X".replace("X", p)`.
+fn replaced_parts(
+    expr: &str,
+    part: &impl Fn(usize, &str) -> Vec<Piece>,
+    from: usize,
+) -> Option<Vec<Piece>> {
+    let method = [".replace(", ".replaceAll("].iter().find_map(|method| {
+        let at = expr.rfind(method)?;
+        Some((at, at + method.len()))
+    });
+    let (dot, open) = method?;
+    let inner = expr.get(open..)?.strip_suffix(')')?;
+    let given = split_top(inner, ',');
+    let [(old_at, old), (new_at, new)] = given.as_slice() else {
+        return None;
+    };
+    let old = merged(&part(from + open + old_at, old));
+    let new = part(from + open + new_at, new);
+    let mut out = Vec::new();
+    for piece in merged(&part(from, &expr[..dot])) {
+        match (piece, old.as_slice()) {
+            (Piece::Home, [Piece::Home]) => out.extend(new.iter().cloned()),
+            (Piece::Text(text), [Piece::Text(old)]) if !old.is_empty() => {
+                for (i, piece) in text.split(old.as_str()).enumerate() {
+                    if i > 0 {
+                        out.extend(new.iter().cloned());
+                    }
+                    out.push(Piece::Text(piece.to_string()));
+                }
+            }
+            (piece @ (Piece::Text(_) | Piece::Home), [Piece::Text(_) | Piece::Home]) => {
+                out.push(piece)
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Whether `parts` are known and name a JSON file, as a keypair's is.
+fn names_json(parts: &[Piece]) -> bool {
+    let known = parts
+        .iter()
+        .all(|part| matches!(part, Piece::Text(_) | Piece::Home));
+    known && matches!(parts.last(), Some(Piece::Text(text)) if text.ends_with(".json"))
+}
+
+/// The items of the list a loop of the code gives `name` its values from, each with where it stands:
+/// `for f in [p]:`, `for (const f of files)`, `[p].map((f) => …)`, `files.forEach(function (f) {`.
+fn looped<'c>(code: &'c str, name: &str, at: usize) -> Vec<(usize, &'c str)> {
+    let head = |heads: &[String]| {
+        let line = code
+            .get(at..)
+            .and_then(|rest| rest.split('\n').next())
+            .unwrap_or_default();
+        heads.iter().find_map(|head| {
+            let before = code.get(..at)?.rfind(head.as_str());
+            // After it in a comprehension: `[open(f).read() for f in [p]]`.
+            let after = || line.find(head.as_str()).map(|found| at + found);
+            before
+                .or_else(after)
+                .map(|start| (start, start + head.len()))
+        })
+    };
+    let goes = [
+        format!("for {name} in "),
+        format!("const {name} of "),
+        format!("let {name} of "),
+    ];
+    let list = match head(&goes) {
+        Some((_, from)) => {
+            let rest = &code[from..];
+            let ends = |c: char| matches!(c, ':' | '\n' | ';');
+            match rest.starts_with('[') {
+                true => rest,
+                false => {
+                    rest[..rest.find(ends).unwrap_or(rest.len())].trim_end_matches([')', ' ', ']'])
+                }
+            }
+        }
+        None => {
+            let each = [".map(", ".forEach(", ".flatMap("]
+                .iter()
+                .flat_map(|method| {
+                    [
+                        format!("(({name}) =>"),
+                        format!("({name} =>"),
+                        format!("(function ({name})"),
+                    ]
+                    .map(|given| format!("{}{given}", method.trim_end_matches('(')))
+                });
+            let Some((start, _)) = head(&each.collect::<Vec<_>>()) else {
+                return Vec::new();
+            };
+            let before = &code[..start];
+            match before.ends_with(']') {
+                true => {
+                    let made = calls::around(code, start - 1);
+                    let list = made.iter().find(|b| b.start + b.text.len() == start);
+                    list.map_or("", |list| list.text)
+                }
+                false => {
+                    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+                    &before[before.trim_end_matches(part).len()..]
+                }
+            }
+        }
+    };
+    let list = match is_name(list) {
+        true => value_of(code, list, at).map_or("", |given| statement_of(given.trim_start())),
+        false => statement_of(list),
+    };
+    let Some(open) = list
+        .strip_prefix('[')
+        .and_then(|inner| offset_of(code, inner))
+    else {
+        return Vec::new();
+    };
+    let mut depth = 0usize;
+    let end = list[1..].char_indices().find(|(_, c)| {
+        match c {
+            '[' | '(' | '{' => depth += 1,
+            ']' if depth == 0 => return true,
+            ']' | ')' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        false
+    });
+    let inner = end.map_or("", |(end, _)| &list[1..end + 1]);
+    let items = split_top(inner, ',').into_iter();
+    items.map(|(offset, item)| (open + offset, item)).collect()
 }
 
 /// The file code typed on a line counts as read from: Node's `[eval]` in the folder the line runs
@@ -682,7 +823,7 @@ pub(super) fn program_starts(code: &str, kind: Kind) -> Vec<Start> {
 }
 
 /// [`program_starts`] of the starts at `from` or after: what [`lines_of`] reads after a text.
-fn program_starts_from(code: &str, kind: Kind, from: usize) -> Vec<Start> {
+pub(super) fn program_starts_from(code: &str, kind: Kind, from: usize) -> Vec<Start> {
     // What each start asks of all of the text is read once ([`Facts`]).
     let _held = Facts::hold(code);
     let (comments, texts) = text_spans(code, kind);
@@ -736,6 +877,7 @@ const MAX_FILE_STARTS: usize = 64;
 
 /// The names of the file calls Python and Node code makes in its own process ([`file_op`]).
 const FILE_NAMES: &[&str] = &[
+    "add",
     "chmod",
     "chmodSync",
     "chown",
@@ -778,6 +920,7 @@ const FILE_NAMES: &[&str] = &[
     "symlinkSync",
     "unlink",
     "unlinkSync",
+    "write",
 ];
 
 /// What a file call does, as a command.
@@ -827,6 +970,7 @@ fn file_op(
         ("" | "io" | "builtins" | "codecs" | "os", "open") if python => (Read, Some(1)),
         (".", "open") if python => (Read, Some(1)),
         (".", "read_text" | "read_bytes") if python => (Read, None),
+        ("archive", "write" | "add") => (Read, None),
         (_, "rmSync" | "rm") if node => (tree(Remove), None),
         (_, "unlinkSync" | "unlink") if node => (Remove, None),
         (_, "rmdirSync" | "rmdir") if node => (tree(RemoveDir), None),
@@ -1053,6 +1197,30 @@ fn file_start(
         None if of_a_path || chained.is_some() => ".",
         None if required => "require",
         None if reader.is_some() => "fs",
+        // `zipfile.ZipFile('k.zip', 'w').write(p)`, `t.add(p)` of a `tarfile.open('k.tar', 'w')`.
+        None if matches!(name, "add" | "write") => {
+            let made = |name| value_of(code, name, call.start).map(str::trim_start);
+            let opened = |name| super::key_use::opened_as(code, name, call.start);
+            let line = code[..call.start].rfind(['\n', ';']).map_or(0, |i| i + 1);
+            let maker = match receiver {
+                Some("") => Some(&code[line..call.start]),
+                Some(name) => made(name).or_else(|| opened(name)),
+                None => None,
+            };
+            let packs = [
+                "zipfile.ZipFile(",
+                "ZipFile(",
+                "tarfile.open(",
+                "tarfile.TarFile(",
+            ];
+            let packs = kind == Kind::Python
+                && maker
+                    .is_some_and(|maker| packs.iter().any(|p| maker.trim_start().starts_with(p)));
+            match packs {
+                true => "archive",
+                false => return None,
+            }
+        }
         None => module_of(code, kind, call.function, name),
     };
     let open = call.start + call.function.len();
@@ -1821,7 +1989,7 @@ pub(super) struct Rebuilt {
     pub(super) line: String,
     folder: Option<PathBuf>,
     /// Where the start is in the code, for the file it is in ([`CliLines`]).
-    at: usize,
+    pub(super) at: usize,
     /// The environment the program gets is known: the code changes none ([`env_changed`]), and what
     /// the start gives it is known ([`environment_of`]), on the line as its assignments.
     pub(super) known_env: bool,

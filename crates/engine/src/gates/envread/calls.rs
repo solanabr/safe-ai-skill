@@ -66,20 +66,28 @@ pub(crate) const KEEPS_A_PATH: &[&str] = &[
     "PurePath",
     "String",
     "abspath",
+    "asdict",
+    "assign",
     "basename",
     "concat",
     "dirname",
     "dumps",
+    "entries",
     "enumerate",
     "expanduser",
+    "expandvars",
     "fileURLToPath",
     "filter",
     "format",
+    "freeze",
+    "from",
+    "fromEntries",
     "fspath",
     "glob",
     "iglob",
     "iter",
     "join",
+    "joinpath",
     "list",
     "next",
     "normalize",
@@ -88,15 +96,22 @@ pub(crate) const KEEPS_A_PATH: &[&str] = &[
     "quote",
     "realpath",
     "relative",
+    "replace",
+    "replaceAll",
     "repr",
     "resolve",
     "reversed",
+    "safe_substitute",
     "sorted",
     "split",
     "splitext",
+    "sprintf",
     "str",
     "stringify",
+    "sub",
+    "substitute",
     "tuple",
+    "values",
 ];
 
 /// Words in the name of any other call that does the same (`untildify(p)`, `expandHome(p)`,
@@ -143,20 +158,22 @@ const READING_WORDS: &[&str] = &[
     "credentials",
     "curl",
     "fetch",
-    "from",
+    "fromfile",
+    "genfromtxt",
     "getline",
     "getlines",
     "gzip",
     "import",
     "key",
     "keypair",
+    "memmap",
+    "mmap",
     "mv",
     "open",
     "partial",
     "patch",
     "pipe",
     "post",
-    "process",
     "put",
     "remove",
     "rename",
@@ -189,19 +206,30 @@ const READING_STARTS: &[&str] = &[
 ];
 const READING_ENDS: &[&str] = &["link", "load", "open", "output", "request"];
 
+/// Words that say so of a `file` in the same name: `Wallet.fromFile(p)`, `addLocalFile(p)`,
+/// `process_file(p)`; a `logFile(p)` tells.
+const READING_A_FILE: &[&str] = &["add", "dump", "from", "get", "parse", "process", "show"];
+
 /// Whether a call of `function`, given the path of a file, may read the file, by the words its last
 /// name has ([`READING_WORDS`]). Any other only tells the path: prints it, logs it, puts it in a
 /// record, colours it, sets it as a default. No list of the names that do that would ever be
 /// complete.
 pub(crate) fn may_read(function: &str) -> bool {
-    let name = function.rsplit(['.', ' ', ':']).next().unwrap_or_default();
+    // What a module gives is no `require` of the path: `require('debug')('app')(p)`.
+    let given = function.strip_prefix("require(").and_then(closed);
+    let name = given.unwrap_or(function);
+    let name = name.rsplit(['.', ' ', ':']).next().unwrap_or_default();
+    let words = name_words(name);
     let reads = |word: &String| {
         READING_WORDS.contains(&word.as_str())
             || READING_STARTS.iter().any(|start| word.starts_with(start))
             || READING_ENDS.iter().any(|end| word.ends_with(end))
     };
-    // Bun's `Bun.file(p)`; a `logFile(p)` may do anything, and most tell.
-    name == "file" || (!makes_an_error(function) && name_words(name).iter().any(reads))
+    let has = |list: &[&str]| words.iter().any(|word| list.contains(&word.as_str()));
+    // Bun's `Bun.file(p)`, `discord.File(p)`.
+    matches!(name, "file" | "File")
+        || (has(&["file"]) && has(READING_A_FILE))
+        || (!makes_an_error(function) && words.iter().any(reads))
 }
 
 /// Whether a call of `function` makes an error, which only tells what it is given: `SystemExit(f'no
@@ -1079,6 +1107,34 @@ pub(crate) fn definitions(code: &str) -> BTreeMap<&str, &str> {
     found
 }
 
+/// The text of the class `name` of the code's own, from its name on: up to the brace that closes it, or
+/// Python's lines indented below it.
+pub(crate) fn class_named<'a>(code: &'a str, name: &str) -> Option<&'a str> {
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    let head = format!("class {name}");
+    let (at, _) = code.match_indices(&head).find(|(at, _)| {
+        !name.is_empty()
+            && !code[..*at].ends_with(part)
+            && !code[at + head.len()..].starts_with(part)
+    })?;
+    let class = &code[at + head.len()..];
+    let line = class.find('\n').unwrap_or(class.len());
+    if let Some(open) = class[..line].find('{') {
+        let inner = &class[open + 1..];
+        return Some(closed(inner).map_or(inner, |rest| &inner[..inner.len() - rest.len()]));
+    }
+    let indent = code[..at].rfind('\n').map_or(at, |i| at - i - 1);
+    let mut end = line;
+    for line in class[line..].split_inclusive('\n').skip(1) {
+        let lead = line.len() - line.trim_start_matches([' ', '\t']).len();
+        if !line.trim().is_empty() && lead <= indent {
+            break;
+        }
+        end += line.len();
+    }
+    class.get(..end)
+}
+
 /// The body of one of the [`definitions`]: what the braces after its parameters hold, Python's lines
 /// indented below its `:`, or an expression, up to the end of its line.
 fn body_of(definition: &str) -> &str {
@@ -1117,7 +1173,15 @@ fn parameter<'a>(definition: &'a str, index: usize, key: &str) -> Option<&'a str
     let names = names.filter(|name| !name.is_empty() && *name != "self");
     let names: Vec<&str> = names.collect();
     let named = names.iter().find(|name| **name == key);
-    named.or_else(|| names.get(index)).copied()
+    // `*args` and `...args` take every argument from their place on.
+    let last = list
+        .rsplit(',')
+        .map(str::trim)
+        .find(|name| !name.is_empty());
+    let takes_more =
+        |name: &str| name.starts_with("...") || (name.starts_with('*') && !name.starts_with("**"));
+    let rest = last.filter(|name| takes_more(name)).and(names.last());
+    named.or_else(|| names.get(index)).or(rest).copied()
 }
 
 /// Whether the name between `before` and `after` is a parameter of a function defined there.
@@ -1154,6 +1218,7 @@ fn place<'a>(
     given: &mut Vec<(&'a str, Holds)>,
 ) -> Place<'a> {
     let after = code.get(value.end..).unwrap_or_default();
+    let all = code;
     let (code, at) = near(code, value.at);
     if is_tested(&code[..at], after) && value.holds != Holds::All {
         return Place::Kept;
@@ -1241,7 +1306,12 @@ fn place<'a>(
         let parameter = own.and_then(|own| parameter(own, level.argument, level.key));
         given.extend(parameter.map(|name| (name, holds)));
         // Past a call that may read the file, the value is what it read.
-        let reads = || own.map_or(may_read(function), |own| calls_a_reader(body_of(own)));
+        // A class of the code's own reads it where any of its methods does.
+        let reads = || match (own, class_named(all, function)) {
+            (_, Some(class)) => calls_a_reader(class),
+            (Some(own), None) => calls_a_reader(body_of(own)),
+            (None, None) => may_read(function),
+        };
         if holds == Holds::Path && reads() {
             holds = Holds::Text;
             // What it read goes to the callbacks after it: `readFile(p).then((t) => …)`.

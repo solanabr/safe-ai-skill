@@ -13,7 +13,7 @@ use super::key_use::{
 #[cfg(doc)]
 use super::keys_sent;
 use super::program_imports::{imported_system, imports, statements, Starts};
-use super::programs::{may_send, rebuilt_line, rebuilt_template, Rebuilt};
+use super::programs::{may_send, program_starts_from, rebuilt_line, rebuilt_template, Rebuilt};
 #[cfg(doc)]
 use super::signers::SIGNS;
 use super::signers::{names_made_at_run_time, Signers, Trust};
@@ -343,6 +343,44 @@ pub(super) fn follows_key<'a>(
             }
             Some(parts)
         };
+        // The bodies that calls of a function of the code's own run, with the calls' arguments in place:
+        // what the programs they start with the path do with it, the strictest. `const sh = (cmd) =>
+        // execSync(cmd)` given `solana address -k ${p}` starts that line. None where none is started
+        // with it.
+        let helped = |bodies: Vec<(usize, String)>| {
+            if bodies.is_empty() {
+                return None;
+            }
+            let mut all = format!("{code}\n");
+            let mut begins = Vec::new();
+            for (call, body) in bodies {
+                begins.push((all.len(), call));
+                all.push_str(&body);
+                all.push('\n');
+            }
+            let found = program_starts_from(&all, kind, code.len() + 1).into_iter();
+            let found = found.filter(|start| !start.file).filter_map(|start| {
+                let line = start.launched.unwrap_or_default();
+                let given = line.contains(path) || line.contains(&path.replacen('~', "$HOME", 1));
+                let begin = begins
+                    .iter()
+                    .rev()
+                    .find(|(begin, _)| *begin <= start.span.start);
+                let known = start.known.zip(begin).map(|(mut known, (_, call))| {
+                    known.at = *call;
+                    known
+                });
+                let solana = solana_cli(first_word(&line), &line.replace(path, ""));
+                let sends = names_a_network_program(&line) || away;
+                given.then(|| started(known, solana, sends, &|| KeyUse::Any))
+            });
+            found.max_by_key(|used| match used {
+                KeyUse::Kept => 0,
+                KeyUse::Sent => 2,
+                _ => 1,
+            })
+        };
+        let of_a_path = value.holds == Holds::Path && !path.is_empty();
         // Given to a function of the code's own all of whose result a variable gets, it goes where
         // that function takes it, and what the function returns goes to the variable: a value a
         // function of the code's own returns ([`returned_from`]) goes to the variables its calls
@@ -355,6 +393,11 @@ pub(super) fn follows_key<'a>(
                 let assigned = assigned_whole(code, call.start, end)
                     && assigned_to(&code[start..call.start]).is_some();
                 if given && assigned {
+                    return KeyUse::Kept;
+                }
+                // A program that keeps it gives nothing of it back: `console.log(sh(`solana …`))`.
+                let bodies = || wrappers::body_given(code, kind, &texts, call.start, call.function);
+                if given && of_a_path && matches!(helped(bodies()), Some(KeyUse::Kept)) {
                     return KeyUse::Kept;
                 }
                 if let Some((made, _)) = given.then(|| made_of(call.start)).flatten() {
@@ -400,6 +443,10 @@ pub(super) fn follows_key<'a>(
         }
         match starts.runs(code, call, kind) {
             true => {
+                let bodies = || wrappers::bodies_given(code, kind, &texts, at, &code[at..end]);
+                if let Some(used) = of_a_path.then(|| helped(bodies())).flatten() {
+                    return used;
+                }
                 let rebuilt = gives_the_path(code, at, end, call.start)
                     .then(|| rebuilt_line(code, call, at, end, path))
                     .flatten();

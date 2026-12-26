@@ -1140,7 +1140,7 @@ impl<'a> Scope<'a> {
                 &mut judged,
             );
             // The subshell's folder, which `.` out here does not name where the hook cannot place it.
-            there.dir.as_ref()?;
+            there.dir.as_ref().filter(|_| !there.unplaced_dir())?;
             let options: Vec<&str> = pwd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
             return there.printed_pwd(&options);
         }
@@ -1241,16 +1241,6 @@ impl<'a> Scope<'a> {
     pub(crate) fn unknown_folder(&self, word: &Word) -> bool {
         self.after_unknown_folder(word)
             .is_some_and(|after| matches!(after.as_str(), "" | "/" | "/*" | "/." | "/.*" | "/*/"))
-    }
-
-    /// Whether `word` names all in a folder that the code typed on the line computes
-    /// ([`crate::gates::codeuse::CODE_PART`]): `"$__CODE_PART"/*`, but not the folder itself, which code
-    /// makes for itself and deletes (`shutil.rmtree(tmp)`), nor a part named in it.
-    pub(crate) fn computed_folder_all_of(&self, word: &Word) -> bool {
-        leading_expansion(word).is_some_and(|(spelled, after)| {
-            spelled == crate::gates::codeuse::CODE_PART.trim_matches('"')
-                && matches!(after.as_str(), "/" | "/*" | "/." | "/.*" | "/*/")
-        })
     }
 
     /// The part `word` names inside a folder [`Scope::unknown_folder`] reads it to start with,
@@ -4369,7 +4359,7 @@ impl<'p> Walk<'p> {
         }
         let blind = !apart && moves_unseen(cmd, parsed, scope);
         let program = cmd.program();
-        if WRITES_TEXT.contains(&program.as_str()) {
+        if WRITES_TEXT.contains(&program.as_str()) && !writes_no_move(cmd, index, parsed, scope) {
             let tee = cmd.words.iter().skip(1).filter(|_| program == "tee");
             for file in streams.iter().flat_map(|s| s.written()).chain(tee) {
                 scope.writes(file);
@@ -4846,6 +4836,63 @@ fn from_a_text(text: &str, scope: &Scope) -> bool {
         }
     }
     false
+}
+
+/// Whether what `cmd`, the `index`th command of `parsed`, writes is spelled out on the line and moves no
+/// shell that sources it (`echo 'A=1' > env.sh`, `cat > env.sh <<'E'`): none of it is a file's text, and
+/// no word of it is one of [`MOVERS`].
+fn writes_no_move(cmd: &SimpleCommand, index: usize, parsed: &Parsed, scope: &Scope) -> bool {
+    let args = cmd.words.get(1..).unwrap_or_default();
+    let within = |c: char| c.is_ascii_alphanumeric() || "_./-%".contains(c);
+    let moves = |text: &str| {
+        let mut words = text.split(|c: char| !within(c));
+        words.any(|word| MOVERS.contains(&word))
+    };
+    // As `printf` and `echo -e` write it; another escape, or a `%s` in a word, may spell any.
+    let printed = |text: &str| {
+        let text = text.replace("\\n", "\n").replace("\\t", "\t");
+        let joins = |word: &str| word.contains('%') && !matches!(word, "%s" | "%d");
+        text.contains('\\') || moves(&text) || text.split(|c: char| !within(c)).any(joins)
+    };
+    if matches!(cmd.program().as_str(), "echo" | "printf" | "print") {
+        return !args
+            .iter()
+            .any(|w| printed(&w.text) || from_a_text(&w.text, scope));
+    }
+    // `cat` or `tee` of a here-document, whose text the parse keeps only in the line's own.
+    let operands = args.iter().any(|w| !w.text.starts_with('-'));
+    if operands && cmd.program() == "cat" {
+        return false;
+    }
+    let Some(streams) = parsed
+        .streams_of(index)
+        .filter(|s| !s.pipes_in && s.read().next().is_none())
+    else {
+        return false;
+    };
+    let mut ends = streams
+        .redirections
+        .iter()
+        .filter(|r| r.op.starts_with("<<"));
+    let (Some(end), None) = (ends.next().and_then(|r| r.target.as_ref()), ends.next()) else {
+        return false;
+    };
+    let mut lines = parsed.source.lines();
+    let begins = |line: &str| line.contains("<<") && line.contains(end.text.as_str());
+    let mut found = false;
+    while let Some(line) = lines.next() {
+        if !begins(line) {
+            continue;
+        }
+        found = true;
+        // Another of the same end counts too: the line does not say which is this one's.
+        let body = lines.by_ref().take_while(|line| line.trim() != end.text);
+        let body = body.collect::<Vec<_>>().join("\n");
+        if moves(&body) || from_a_text(&body, scope) {
+            return false;
+        }
+    }
+    found
 }
 
 /// Programs that write text of the line's, or of a file, where a redirect sends it.

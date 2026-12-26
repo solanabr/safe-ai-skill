@@ -36,6 +36,7 @@ use crate::context::shell::{self, base_name, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
 use crate::gates::cds::{folder_read, scope_in, ByCd, Folder};
+use crate::gates::finddelete::Finder;
 use crate::gates::sshdir::{self, WordFor};
 use crate::gates::targets::LineLinks;
 use crate::gates::unknowns::{self, LineNames};
@@ -259,6 +260,7 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         names: &names,
         placed: Placed::Here,
         below: None,
+        if_emptied: false,
     };
     // Where the last `cd` left the line as [`cd_dirs`] reads it; `None` where only the shared reader
     // of the line's directory changes has it ([`heres`]).
@@ -549,6 +551,9 @@ fn judge(cmd: &SimpleCommand, here: &Here, found: &mut Findings) -> &'static str
     let words = &cmd.words;
     let program = cmd.program();
     if COMPOSE_PROGRAMS.contains(&program.as_str()) {
+        if here.if_emptied {
+            return "compose run";
+        }
         compose(words, 1, here, found);
         return "compose run";
     }
@@ -564,6 +569,9 @@ fn judge(cmd: &SimpleCommand, here: &Here, found: &mut Findings) -> &'static str
         sub = words[i].text.as_str();
     }
     match sub {
+        // From the home only a `cd` to an empty name leads to: what empties it counts there.
+        "run" | "create" if here.if_emptied && !empties_a_mount(&words[i + 1..]) => "container run",
+        "exec" | "compose" if here.if_emptied => "container run",
         "run" | "create" | "exec" => {
             run_options(&words[i + 1..], here, found, sub == "exec");
             "container run"
@@ -646,32 +654,7 @@ fn run_options(words: &[Word], here: &Here, found: &mut Findings, exec: bool) {
             }
             return;
         }
-        let next = words.get(i + 1).map(|w| w.text.as_str());
-        let (name, value, used_next): (String, Option<&str>, bool) =
-            if let Some(long) = t.strip_prefix("--") {
-                match long.split_once('=') {
-                    Some((n, v)) => (format!("--{n}"), Some(v), false),
-                    None if LONG_BOOL.contains(&t) => (t.to_string(), None, false),
-                    None => (t.to_string(), next, true),
-                }
-            } else {
-                // A short cluster: booleans until a value-taking letter, which takes the rest of the
-                // word (or the next one).
-                let body = &t.as_bytes()[1..];
-                match body.iter().position(|c| SHORT_VALUE.contains(c)) {
-                    Some(p) => {
-                        let name = format!("-{}", body[p] as char);
-                        let rest = &t[2 + p..];
-                        let rest = rest.strip_prefix('=').unwrap_or(rest);
-                        if rest.is_empty() {
-                            (name, next, true)
-                        } else {
-                            (name, Some(rest), false)
-                        }
-                    }
-                    None => (t.to_string(), None, false),
-                }
-            };
+        let (name, value, used_next) = option_at(words, i);
         if name == "--rootfs" {
             rootfs = true;
         }
@@ -688,6 +671,103 @@ fn run_options(words: &[Word], here: &Here, found: &mut Findings, exec: bool) {
         }
         i += if used_next { 2 } else { 1 };
     }
+}
+
+/// The option at `words[i]` of `run`, `create` or `exec`: its name, its value, and whether that is the
+/// next word.
+fn option_at(words: &[Word], i: usize) -> (String, Option<&str>, bool) {
+    let t = words[i].text.as_str();
+    let next = words.get(i + 1).map(|w| w.text.as_str());
+    if let Some(long) = t.strip_prefix("--") {
+        return match long.split_once('=') {
+            Some((n, v)) => (format!("--{n}"), Some(v), false),
+            None if LONG_BOOL.contains(&t) => (t.to_string(), None, false),
+            None => (t.to_string(), next, true),
+        };
+    }
+    // A short cluster: booleans until a value-taking letter, which takes the rest of the word (or
+    // the next one).
+    let body = &t.as_bytes()[1..];
+    match body.iter().position(|c| SHORT_VALUE.contains(c)) {
+        Some(p) => {
+            let name = format!("-{}", body[p] as char);
+            let rest = &t[2 + p..];
+            let rest = rest.strip_prefix('=').unwrap_or(rest);
+            match rest.is_empty() {
+                true => (name, next, true),
+                false => (name, Some(rest), false),
+            }
+        }
+        None => (t.to_string(), None, false),
+    }
+}
+
+/// Where in the container `spec`, the value of the mount option `name`, puts a folder of this machine
+/// that the container may write; `None` for one it only reads, and for any other option.
+fn writable_place(name: &str, spec: &str) -> Option<PathBuf> {
+    let place = match name {
+        "-v" | "--volume" => {
+            let rest = spec.get(host_side(spec)?.len() + 1..)?;
+            let (place, options) = rest.split_once(':').unwrap_or((rest, ""));
+            (!options.split(',').any(|o| o == "ro")).then_some(place)?
+        }
+        "--mount" => {
+            let fields: Vec<&str> = spec.split(',').map(str::trim).collect();
+            let reads = |f: &&str| matches!(*f, "readonly" | "ro" | "readonly=true" | "ro=true");
+            let place = fields.iter().find_map(|f| {
+                let (key, value) = f.split_once('=')?;
+                matches!(key, "target" | "dst" | "destination").then_some(value)
+            });
+            place.filter(|_| !fields.iter().any(reads))?
+        }
+        _ => return None,
+    };
+    Some(lexical(Path::new(place)))
+}
+
+/// Whether the command that `run` with `words` starts in the container deletes all of a folder it
+/// mounts: `rm -rf /w/*`, `find /w -delete`, by a shell too. A part it names in it (`rm -rf dist`) is no
+/// such delete.
+fn empties_a_mount(words: &[Word]) -> bool {
+    let mut places: Vec<PathBuf> = Vec::new();
+    let mut i = 0;
+    while words
+        .get(i)
+        .is_some_and(|w| w.text.starts_with('-') && w.text != "-" && w.text != "--")
+    {
+        let (name, value, used_next) = option_at(words, i);
+        places.extend(value.and_then(|v| writable_place(&name, v)));
+        i += if used_next { 2 } else { 1 };
+    }
+    // Past the image.
+    let Some(command) = words.get(i + 1..).filter(|_| !places.is_empty()) else {
+        return false;
+    };
+    let quoted = |w: &Word| format!("'{}'", w.text.replace('\'', "'\\''"));
+    let line: Vec<String> = command.iter().map(quoted).collect();
+    // A relative one is taken from where the container starts, or from a `cd` before: at worst there.
+    let all = |text: &str| {
+        let folder = text.trim_end_matches(['*', '.']);
+        let whole = folder.is_empty() || folder.ends_with('/');
+        let folder = lexical(Path::new(folder));
+        whole && !folder.has_root() && folder.as_os_str().is_empty()
+            || (whole || text == folder.to_string_lossy())
+                && places
+                    .iter()
+                    .any(|place| place.starts_with(&folder) && folder.has_root())
+    };
+    let commands = shell::parse(&line.join(" ")).commands;
+    commands.iter().any(|cmd| {
+        if let Some(finder) = Finder::read(cmd) {
+            let starts = finder.start_words();
+            return finder.deletes() && finder.untested() && starts.iter().any(|w| all(&w.text));
+        }
+        let mut operands = cmd.words.iter().skip(1).map(|w| w.text.as_str());
+        matches!(
+            cmd.program().as_str(),
+            "rm" | "srm" | "shred" | "unlink" | "rmdir"
+        ) && operands.any(|text| !text.starts_with('-') && all(text))
+    })
 }
 
 /// What the shell hands the runtime for `word`, a word it globs whole: each path its pattern
@@ -972,13 +1052,23 @@ fn cd_dirs<'a>(
             match here.names.unset_parts(&to.text, &known) {
                 // A variable nothing sets, a script's own folder: what is spelled out below it
                 // counts.
-                Some(read) if here.placed != Placed::Lost => {
-                    for text in read {
-                        enter(&mut out, here, dir, Placed::Here, Some(past_unset(&text)));
+                Some(unset) if here.placed != Placed::Lost => {
+                    for text in &unset {
+                        enter(&mut out, here, dir, Placed::Here, Some(past_unset(text)));
                     }
                     // With nothing in the name the line stays where it is, and so it does where the
                     // `cd` fails. In the project that says nothing: a script steps out of its own
-                    // folder (`cd "$(dirname "$0")" && cd ..`).
+                    // folder (`cd "$(dirname "$0")" && cd ..`). Without quotes an empty name takes
+                    // it to the home.
+                    let spells = to.text.contains("$(") || to.text.contains('`');
+                    let empty = |text: &String| text.chars().all(|c| c == unknowns::UNSET);
+                    if to.splits && !spells && unset.iter().any(empty) {
+                        let home = targets::session_homes().into_iter().next();
+                        out.extend(home.map(|home| Here {
+                            if_emptied: true,
+                            ..here.at(&home)
+                        }));
+                    }
                     let real = |path: &Path| crate::localfs::canonicalize(path).ok();
                     let project = here.root.is_some_and(|root| {
                         let real = real(dir).zip(real(root));
@@ -987,10 +1077,12 @@ fn cd_dirs<'a>(
                     if project {
                         continue;
                     }
-                    if !out
-                        .iter()
-                        .any(|h| h.dir == here.dir && h.below == here.below)
-                    {
+                    let same = |h: &Here| {
+                        h.dir == here.dir
+                            && h.below == here.below
+                            && h.if_emptied == here.if_emptied
+                    };
+                    if !out.iter().any(same) {
                         out.push(here.clone());
                     }
                 }
@@ -1161,7 +1253,8 @@ fn enter<'a>(
     placed: Placed,
     below: Option<PathBuf>,
 ) {
-    match out.iter_mut().find(|h| h.dir == *dir && h.below == below) {
+    let same = |h: &&mut Here| h.dir == *dir && h.below == below && h.if_emptied == here.if_emptied;
+    match out.iter_mut().find(same) {
         Some(known) => known.placed = known.placed.max(placed),
         None => out.push(Here {
             placed,
@@ -1216,6 +1309,9 @@ struct Here<'a> {
     dir: PathBuf,
     /// The folder it was in before the last `cd` (`$OLDPWD`), where the hook knows it.
     left: Option<PathBuf>,
+    /// The line is here only if a name nobody knows is empty (`cd $X` with no quotes goes to the home):
+    /// a mount counts only where the container deletes all of it.
+    if_emptied: bool,
     /// What the command sees, the values the line gives its variables among it.
     seen: Option<targets::Scope<'a>>,
     /// The links that the archives the line unpacks hold ([`sshdir::archive_links`]).
@@ -1261,6 +1357,7 @@ impl<'a> Here<'a> {
             names: self.names,
             placed: Placed::Here,
             below: None,
+            if_emptied: self.if_emptied,
         }
     }
 }

@@ -496,12 +496,32 @@ fn module_held(code: &str, texts: &[Range<usize>], kind: Kind) -> bool {
                 });
             let class = code_words(code, "Path", texts).any(|(at, end)| match on_import_line(at) {
                 true => !imports(at, pathlib) || statement_at(code, at).starts_with("import "),
-                false => !code[end..].starts_with(['.', '(']),
+                false => !code[end..].starts_with(['.', '(']) && !names_a_type(code, at),
             });
             os || module || class
         }
         Kind::Shell => true,
     }
+}
+
+/// Whether the class named at `at` of Python code says only what type a value has: `path: Path`, `-> Path:`,
+/// `wallet: Optional[Path] = None`, `isinstance(p, Path)`.
+fn names_a_type(code: &str, at: usize) -> bool {
+    let line = &code[code[..at].rfind('\n').map_or(0, |i| i + 1)..at];
+    let of = |c: char| c.is_alphanumeric() || matches!(c, '_' | '[' | '|' | '.' | ' ' | ',');
+    let before = line.trim_end_matches(of);
+    if before.ends_with("->") || line.contains("isinstance(") {
+        return true;
+    }
+    let Some(named) = before.strip_suffix(':') else {
+        return false;
+    };
+    // A parameter, a variable or a field; not a dict's value.
+    let start = named.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
+    let declares = ["def ", "async def "]
+        .iter()
+        .any(|def| line.trim_start().starts_with(def));
+    start.len() < named.len() && (declares || start.trim().is_empty())
 }
 
 /// The checks code replaces with code of its own ([`CHECK_NAMES`]), which a call of them then runs.

@@ -543,16 +543,33 @@ fn line_reach(
         .collect();
     let mut found = None;
     let names = LineNames::of(&parsed);
+    let outside = |dir: Option<&Path>| {
+        let inside = |dir: &Path| {
+            [Some(from), project.as_deref()]
+                .iter()
+                .flatten()
+                .any(|p| dir.starts_with(p))
+        };
+        dir.is_some_and(|dir| !inside(dir))
+    };
     // Where each `cd` of the line takes it.
-    let mut cds: ByCd<Folder> = ByCd::default();
+    let mut cds: ByCd<(Folder, bool)> = ByCd::default();
     targets::walk(&parsed, start, &mut |cmd, _, scope| {
-        let folder = cds.at(scope);
+        // And whether an unset name in quotes may have left it where it was.
+        let (folder, stays) = cds.at(scope);
         if matches!(cmd.program().as_str(), "cd" | "pushd") {
-            cds.then(folder_after(cmd, scope, &names, &folder, reading.holds));
+            let stays = !cmd.words.iter().any(|w| w.splits);
+            let folder = folder_after(cmd, scope, &names, &folder, reading.holds);
+            cds.then((folder, stays));
         }
         let scopes = match &folder {
             Folder::Among(dirs) => dirs.iter().map(|dir| scope_in(scope, dir)).collect(),
             Folder::Placed if !scope.unplaced_dir() => vec![scope.clone()],
+            // `cd "$X"` with nothing in X leaves the shell where it is: that counts too where the line
+            // went there from the project (`cd ~ && cd "$X" && find . -exec cat {} +`).
+            Folder::Unset(_) if stays && !scope.unplaced_dir() && outside(scope.dir.as_deref()) => {
+                vec![scope.clone(), secretpath::unplaced_scope(scope)]
+            }
             _ => vec![secretpath::unplaced_scope(scope)],
         };
         if found.is_none() {

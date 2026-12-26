@@ -120,6 +120,55 @@ pub(super) fn calls_of(
     out
 }
 
+/// The bodies that the calls of the function of `code`'s own around `at`, one that has a parameter
+/// `name`, run: each with the call's arguments in place of its parameters, and where the call stands.
+pub(super) fn bodies_given<'a>(
+    code: &'a str,
+    kind: Kind,
+    spans: &[Range<usize>],
+    at: usize,
+    name: &str,
+) -> Vec<(usize, String)> {
+    let locals = locals(code, kind, spans);
+    let has = |local: &&Local<'a>| {
+        let mut params = local.params.iter().flatten();
+        local.body.contains(&at) && params.any(|param| param.name == name)
+    };
+    let Some(local) = locals.iter().find(has) else {
+        return Vec::new();
+    };
+    bodies_of(code, kind, spans, local)
+}
+
+/// The body that the call at `at` of the function `name` of `code`'s own runs ([`bodies_given`]).
+pub(super) fn body_given(
+    code: &str,
+    kind: Kind,
+    spans: &[Range<usize>],
+    at: usize,
+    name: &str,
+) -> Vec<(usize, String)> {
+    let locals = locals(code, kind, spans);
+    let Some(local) = locals.iter().find(|local| local.name == name) else {
+        return Vec::new();
+    };
+    let mut bodies = bodies_of(code, kind, spans, local);
+    bodies.retain(|(call, _)| *call == at);
+    bodies
+}
+
+fn bodies_of<'a>(
+    code: &'a str,
+    kind: Kind,
+    spans: &[Range<usize>],
+    local: &Local<'a>,
+) -> Vec<(usize, String)> {
+    let calls = calls_in(code, &HashSet::from([local.name]), spans).into_iter();
+    let calls = calls.filter(|(at, ..)| !local.body.contains(at));
+    let given = calls.map(|(at, _, args)| (at, substituted(code, kind, local, &args)));
+    given.take(MOST_CALLS).collect()
+}
+
 /// Whether the function `function` of `code`'s own has a parameter `name`.
 pub(super) fn takes(
     code: &str,
@@ -149,7 +198,9 @@ pub(super) fn keeps_its_argument(
 ) -> bool {
     let locals = locals(code, kind, spans);
     let Some(local) = locals.iter().find(|local| local.name == call.function) else {
-        return false;
+        // A class that calls nothing which may read keeps it: a record of settings.
+        let class = calls::class_named(code, call.function);
+        return class.is_some_and(|class| !calls::calls_a_reader(class));
     };
     let rest = || local.params.iter().flatten().find(|param| param.rest);
     let param = match local.params.get(call.argument) {
@@ -240,6 +291,11 @@ fn locals<'a>(code: &'a str, kind: Kind, spans: &[Range<usize>]) -> Vec<Local<'a
                 }
                 out.extend(python_def(code, at));
             }
+            for (at, _) in code.match_indices("= lambda ") {
+                if out.len() < MOST_LOCALS && !in_spans(spans, at) {
+                    out.extend(python_lambda(code, at));
+                }
+            }
         }
         _ => {
             for keyword in ["function", "const ", "let ", "var "] {
@@ -301,6 +357,26 @@ fn python_def(code: &str, at: usize) -> Option<Local<'_>> {
         line_end..end
     };
     Some(Local { name, params, body })
+}
+
+/// The Python function that a statement gives a name at the `= lambda ` at `at`: `show = lambda f:
+/// open(f).read()`.
+fn python_lambda(code: &str, at: usize) -> Option<Local<'_>> {
+    let line = code[..at].rfind('\n').map_or(0, |i| i + 1);
+    let name = code[line..at].trim();
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    if name.is_empty() || !name.chars().all(word) {
+        return None;
+    }
+    let from = at + "= lambda ".len();
+    let end = code[from..].find('\n').map_or(code.len(), |i| from + i);
+    let (_, params) = split_top(&code[from..end], ':').into_iter().next()?;
+    let body = from + params.len() + 1;
+    (body < end).then(|| Local {
+        name,
+        params: params_of(params),
+        body: body..end,
+    })
 }
 
 /// The Node function `keyword` at `at` opens: `function name(…) {…}`, or `const name =` followed

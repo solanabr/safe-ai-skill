@@ -184,8 +184,6 @@ enum Kind {
     Made,
     /// All of a folder a command substitution names that the hook cannot work out.
     Unnamed,
-    /// All of a folder that the code typed on the line computes.
-    Computed,
     /// A personal folder's name spelled out below a folder a variable nothing in sight sets names.
     Unseen,
     /// All that `git ls-files` lists: what `git clean` deletes, or the files under git.
@@ -215,7 +213,6 @@ impl Kind {
             Kind::Unlooked => "a place a path past what the system follows leads to",
             Kind::Made => "a folder the line makes first",
             Kind::Unnamed => "a folder a command substitution names",
-            Kind::Computed => "a folder the code computes",
             Kind::Unseen => "a personal folder of the home, if that is what the variable names",
             Kind::GitFiles => "the files git lists in the project",
         }
@@ -909,18 +906,6 @@ impl Places {
         // into that way; not what a list hands an `xargs`, below Medium.
         if unknown_folder_all_of(word, scope) {
             return (!self.is_a_list(word, scope)).then(|| Hit::unnamed(&word.text));
-        }
-        // `os.system('rm -rf ' + sys.argv[1] + '/*')`: with nothing in it that is the root.
-        if scope.computed_folder_all_of(word) {
-            return Some(Hit {
-                kind: Kind::Computed,
-                ..Hit::unnamed(
-                    &word
-                        .text
-                        .replace(['"', '\''], "")
-                        .replace("$__CODE_PART", "…"),
-                )
-            });
         }
         // A part named inside such a folder, as after a `cd` into it: `"$(cat d.txt)"/.ssh` as
         // `cd "$(cat d.txt)" && rm -rf .ssh`.
@@ -1939,7 +1924,6 @@ fn refusal(hit: &Hit, how: How) -> String {
     let explained = matches!(
         hit.kind,
         Kind::Unnamed
-            | Kind::Computed
             | Kind::Made
             | Kind::AfterCd
             | Kind::Unplaced
@@ -1974,11 +1958,6 @@ fn refusal(hit: &Hit, how: How) -> String {
             "safe-ai-skill delete guard: this deletes `{shown}`, all of a folder a command \
              substitution names, which the hook cannot work out without running it; spell the \
              folder out, or ask the user to run it."
-        ),
-        _ if hit.kind == Kind::Computed => format!(
-            "safe-ai-skill delete guard: the code typed on the line deletes `{shown}`, all of a folder it \
-             computes, which the hook cannot know without running it; with nothing there it is \
-             everything in the filesystem root; spell the folder out, or ask the user to run it."
         ),
         _ if hit.kind == Kind::Unnamed => format!(
             "safe-ai-skill delete guard: this deletes `{shown}`, a part named inside a folder a \

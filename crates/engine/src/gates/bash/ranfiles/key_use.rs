@@ -893,7 +893,23 @@ pub(super) fn path_goes(
         end = (bracket.start + bracket.text.len()).max(end);
         // A group, an object, a list, and what a template or an f-string is filled with.
         let opens = &code[bracket.start + bracket.function.len()..];
-        if bracket.function.is_empty() || opens.starts_with('{') {
+        const WORDS: &[&str] = &[
+            "await",
+            "for",
+            "for await",
+            "if",
+            "return",
+            "switch",
+            "while",
+        ];
+        // What a call gives back is called: `require('debug')('app')(p)`, `promisify(fs.readFile)(p)`.
+        let before = &code[..bracket.start];
+        if bracket.function.is_empty() && opens.starts_with('(') && before.ends_with(')') {
+            let line = &before[before.rfind(['\n', ';']).map_or(0, |i| i + 1)..];
+            return (!names_a_reader(line)).then_some(PathGoes::Told);
+        }
+        let group = bracket.function.is_empty() || WORDS.contains(&bracket.function.trim());
+        if group || opens.starts_with('{') {
             continue;
         }
         match own(bracket) {
@@ -974,15 +990,50 @@ fn tells(code: &str, texts: &[Range<usize>], call: &calls::Bracket) -> bool {
             };
             let made = value_of(code, object, call.start).unwrap_or_default();
             let made = statement_of(made.trim_start());
+            let opened = opened_as(code, object, call.start).unwrap_or_default();
             // `zipfile.ZipFile('k.zip', 'w').write(p)`: the call it is a method of what makes.
             let line = code[..call.start].rfind(['\n', ';']).map_or(0, |i| i + 1);
             let maker = match function.starts_with('.') {
                 true => &code[line..call.start],
                 false => object,
             };
-            !(calls::may_read(name) || packs(maker) || packs(made))
+            !(calls::may_read(name) || packs(maker) || packs(made) || packs(opened))
         }
     }
+}
+
+/// Whether a `line` of code names, outside its strings, what may read a file ([`calls::may_read`]), or ends
+/// a function given on other lines, which may too.
+fn names_a_reader(line: &str) -> bool {
+    let mut quote = None::<char>;
+    let plain: String = line
+        .chars()
+        .map(|c| match quote {
+            Some(q) => {
+                quote = (c != q).then_some(q);
+                ' '
+            }
+            None => {
+                quote = matches!(c, '\'' | '"' | '`').then_some(c);
+                c
+            }
+        })
+        .collect();
+    let mut names = plain.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$')));
+    names.any(|name| name != "require" && calls::may_read(name)) || plain.ends_with("})")
+}
+
+/// What a Python `with` before `at` opens as `name`: `zipfile.ZipFile('k.zip', 'w')` of `with
+/// zipfile.ZipFile('k.zip', 'w') as z:`.
+pub(super) fn opened_as<'a>(code: &'a str, name: &str, at: usize) -> Option<&'a str> {
+    let named = format!(" as {name}");
+    let before = code.get(..at)?;
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    let (found, _) = before
+        .rmatch_indices(&named)
+        .find(|(found, _)| !name.is_empty() && !before[found + named.len()..].starts_with(part))?;
+    let line = before[..found].rfind('\n').map_or(0, |i| i + 1);
+    before[line..found].trim_start().strip_prefix("with ")
 }
 
 /// Words in the name of an archive that code adds files to, and of Python's `fileinput`.

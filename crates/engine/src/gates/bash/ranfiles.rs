@@ -2273,20 +2273,26 @@ fn tongue_verdict(
 /// ([`spelled_out`]) and would be refused typed for what cannot be had back ([`refused_typed`]),
 /// named by its line. After a line that changes folder, one with a relative path is not judged.
 ///
-/// A variable set to a keypair's path is filled in where a later line uses it, and setting it alone
-/// reads nothing (`WALLET=~/.config/solana/id.json`, then `solana balance --keypair "$WALLET"`). One
-/// that is given what a keypair file holds is a finding where a later line shows, writes or sends it
+/// A variable set to a keypair's path is filled in where a later line uses it, and setting it alone reads
+/// nothing (`WALLET=~/.config/solana/id.json`, then `solana balance --keypair "$WALLET"`). One that is
+/// given what a keypair file holds is a finding where a later line shows, writes or sends it
 /// ([`KeyText`]). A folder in a variable is filled in where that makes a keypair's path of a word
-/// (`cat "$D/id.json"`), and so is the default of one (`${W:-$HOME/.config/solana/id.json}`). A line
-/// that reads a keypair spelled out counts whatever else on it the script makes at run time
-/// ([`reads_a_keypair`]).
+/// (`cat "$D/id.json"`), and so is the default of one (`${W:-$HOME/.config/solana/id.json}`). A line that
+/// reads a keypair spelled out counts whatever else on it the script makes at run time
+/// ([`reads_a_keypair`]). A call of a function of the script's own is judged as the lines of the function
+/// with the call's words in place ([`with_functions`]): `run solana address -k "$W"`.
 fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
     let mut moved = false;
     let mut paths: Vec<(String, String)> = Vec::new();
     let mut folders: Vec<(String, String)> = Vec::new();
     let mut keys: Vec<KeyText> = Vec::new();
+    let lines = numbered_lines(text);
+    let functions = own_functions(&lines);
+    let lines = lines
+        .into_iter()
+        .flat_map(|(at, line)| with_functions(&line, &functions).map(move |line| (at, line)));
     // A loop over keypair files gives its variable each: what it runs is judged by the pattern.
-    let lines = numbered_lines(text).into_iter().flat_map(|(at, line)| {
+    let lines = lines.flat_map(|(at, line)| {
         let (set, rest) = loop_over(&line).unwrap_or((None, line));
         let set = set.into_iter().map(move |line| (at, line));
         set.chain((!rest.is_empty()).then_some((at, rest)))
@@ -2451,6 +2457,177 @@ fn without_values(line: &str) -> String {
             _ => out.push('x'),
         }
         rest = after.get(len..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Most functions of a shell script's own that are read, and most lines of one.
+const MOST_SHELL_FUNCTIONS: usize = 64;
+
+/// The functions the logical `lines` of a shell script define (`run() { …; }`, `function run {`), each
+/// with the lines of its body.
+fn own_functions(lines: &[(usize, String)]) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut lines = lines.iter().map(|(_, line)| line.as_str()).peekable();
+    while let Some(line) = lines.next() {
+        if out.len() >= MOST_SHELL_FUNCTIONS {
+            break;
+        }
+        let named = line.strip_prefix("function ").map(str::trim_start);
+        let head = named.unwrap_or(line);
+        let end = head.find(|c: char| !(c.is_ascii_alphanumeric() || "_-".contains(c)));
+        let (name, rest) = head.split_at(end.unwrap_or(head.len()));
+        let rest = rest.trim_start();
+        let after = rest
+            .strip_prefix('(')
+            .and_then(|r| r.trim_start().strip_prefix(')'));
+        let Some(rest) = after.or(named.map(|_| rest)).map(str::trim_start) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let open = match rest.is_empty() {
+            true => lines.next_if(|next| next.starts_with('{')),
+            false => Some(rest),
+        };
+        let Some(first) = open.and_then(|open| open.strip_prefix('{')).map(str::trim) else {
+            continue;
+        };
+        let mut body = Vec::new();
+        match first.strip_suffix('}') {
+            Some(all) => body.push(all.trim().trim_end_matches(';').to_string()),
+            None => {
+                body.extend((!first.is_empty()).then(|| first.to_string()));
+                while let Some(line) = lines.next_if(|line| !line.starts_with('}')) {
+                    if body.len() < MOST_SHELL_FUNCTIONS {
+                        body.push(line.to_string());
+                    }
+                }
+            }
+        }
+        out.push((name.to_string(), body));
+    }
+    out
+}
+
+/// Shell `line` with each call of one of the `functions` as `true`, after the lines the call runs: those of
+/// the function, one level deep, with the call's words for `$1`, `$@` and the like. The line alone where
+/// it calls none, or gives it nothing.
+fn with_functions(line: &str, functions: &[(String, Vec<String>)]) -> std::vec::IntoIter<String> {
+    let mut out = Vec::new();
+    let mut line = line.to_string();
+    for (name, body) in functions {
+        let mut from = 0;
+        while let Some(found) = line[from..].find(name.as_str()) {
+            let at = from + found;
+            from = at + name.len();
+            let before = line[..at].trim_end();
+            let word = before
+                .rsplit(char::is_whitespace)
+                .next()
+                .unwrap_or_default();
+            let starts = before.is_empty()
+                || before.ends_with([';', '&', '|', '(', '{', '!', '`'])
+                || ["then", "do", "else", "if", "while", "until", "time"].contains(&word);
+            let apart = before.len() < at || before.is_empty() || !before.ends_with('{');
+            let given = &line[from..];
+            if !starts || !apart || !given.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let words = words_of(given);
+            let Some(end) = words.last().map(|word| word.end) else {
+                continue;
+            };
+            let words: Vec<&str> = words.into_iter().map(|word| &given[word]).collect();
+            if out.len() + body.len() > 512 {
+                break;
+            }
+            out.extend(body.iter().map(|line| with_words(line, &words)));
+            line.replace_range(at..from + end, "true");
+            from = at + "true".len();
+        }
+    }
+    out.push(line);
+    out.into_iter()
+}
+
+/// Where the words of a command stand in shell `text`, as they are written, up to its end: a `;`, `&`, `|`,
+/// `)`, `<` or `>` outside quotes and substitutions.
+fn words_of(text: &str) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let (mut start, mut quote, mut depth) = (None::<usize>, None::<char>, 0usize);
+    let mut chars = text.char_indices();
+    let mut end = text.len();
+    while let Some((at, c)) = chars.next() {
+        if quote.is_none() && depth == 0 {
+            let ends = matches!(c, ';' | '&' | '|' | ')' | '<' | '>');
+            if ends || c.is_whitespace() {
+                out.extend(start.take().map(|start| start..at));
+            }
+            if ends {
+                end = at;
+                break;
+            }
+            if c.is_whitespace() {
+                continue;
+            }
+        }
+        start.get_or_insert(at);
+        match (quote, c) {
+            (Some('\''), '\'') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => _ = chars.next(),
+            (Some(q), c) if c == q && depth == 0 => quote = None,
+            (None, '\'' | '"') if depth == 0 => quote = Some(c),
+            (_, '(') => depth += usize::from(depth > 0 || text[..at].ends_with('$')),
+            (_, ')') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    out.extend(start.map(|start| start..end));
+    out
+}
+
+/// Shell `line` of a function with the `words` of a call for its parameters: `$1`, `${1}`, `${1:-x}`, `$@` and
+/// `$*`, each as the call writes it.
+fn with_words(line: &str, words: &[&str]) -> String {
+    let all = words.join(" ");
+    let line = line.replace("\"$@\"", &all).replace("\"${@}\"", &all);
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line.as_str();
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let braced = after
+            .strip_prefix('{')
+            .and_then(|inner| inner.split_once('}'));
+        let (name, used) = match braced {
+            Some((name, _)) => (name, name.len() + 2),
+            None => (after.get(..1).unwrap_or_default(), 1),
+        };
+        let digits = name.len() - name.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let default = name[digits..]
+            .strip_prefix(":-")
+            .or(name[digits..].strip_prefix('-'));
+        let given = match name.get(..digits).and_then(|n| n.parse::<usize>().ok()) {
+            Some(0) => None,
+            Some(n) if digits == name.len() || default.is_some() => {
+                Some(words.get(n - 1).copied().or(default).unwrap_or_default())
+            }
+            _ => matches!(name, "@" | "*").then_some(all.as_str()),
+        };
+        match given {
+            Some(given) => {
+                out.push_str(given);
+                rest = after.get(used..).unwrap_or_default();
+            }
+            None => {
+                out.push('$');
+                rest = after;
+            }
+        }
     }
     out.push_str(rest);
     out

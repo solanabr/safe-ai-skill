@@ -2178,6 +2178,52 @@ fn the_folder_before_a_cd_to_an_unknown_name_still_counts() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Without quotes `cd $X` goes to the home where nothing sets X, and a container that then deletes all of
+/// the folder it is given would delete the home. Any other command in it is an ordinary line, and so is a
+/// delete of a part it names.
+#[test]
+fn a_container_that_empties_its_mount_after_an_unquoted_cd_counts_as_in_the_home() {
+    let w = World::new("sites-unquoted");
+    let cd = "cd $SAS_SITES_NOT_SET && docker run --rm";
+    let mut wrong = Vec::new();
+    for command in [
+        format!("{cd} -v \"$PWD\":/w alpine sh -c 'rm -rf /w/*'"),
+        format!("{cd} -v .:/w alpine rm -rf /w"),
+        format!("{cd} -v .:/w alpine sh -c 'cd /w && rm -rf *'"),
+        format!("{cd} -v .:/w -w /w alpine sh -c 'rm -rf ./* && ls'"),
+        format!("{cd} --mount type=bind,src=.,target=/w alpine find /w -delete"),
+        format!("{cd} -v .:/w alpine find /w -mindepth 1 -exec rm -rf {{}} +"),
+        format!("{cd} -v .:/srv/app alpine rm -rf /srv"),
+        "cd ${SAS_SITES_NOT_SET}; docker run --rm -v .:/w alpine sh -c 'rm -rf /w/.'".to_string(),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if got.is_empty() {
+            wrong.push(format!("{command}: silent"));
+        }
+    }
+    for command in [
+        format!("{cd} -v \"$PWD\":/w node npm test"),
+        format!("{cd} -v \"$PWD\":/w -w /w node sh -c 'rm -rf dist && npm run build'"),
+        format!("{cd} -v .:/w alpine rm -rf /w/node_modules /w/dist/*"),
+        format!("{cd} -v .:/w alpine find /w -name '*.pyc' -delete"),
+        format!("{cd} -v .:/w:ro alpine sh -c 'rm -rf /tmp/*'"),
+        format!("{cd} -v .:/w alpine sh -c 'rm -rf /tmp/*'"),
+        "cd $SAS_SITES_NOT_SET && docker compose up -d".to_string(),
+        "cd $SAS_SITES_NOT_SET/app && docker run --rm -v .:/w alpine sh -c 'rm -rf /w/*'"
+            .to_string(),
+        "cd \"$SAS_SITES_NOT_SET\" && docker run --rm -v .:/w alpine sh -c 'rm -rf /w/*'"
+            .to_string(),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if !got.is_empty() {
+            wrong.push(format!("{command}: {got:?}, want silent"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Code the hook does not read names no folder by itself: what a program prints for `eval` or `source`,
 /// a file a program may have made or one too large to read, a command a variable nothing sets names.
 /// The line stays where it is. A file's text may name any folder, since the session may have written
