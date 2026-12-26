@@ -1150,19 +1150,37 @@ impl<'a> Scope<'a> {
     /// folder from where the command is.
     fn lists_in_the_open(&self, code: &str) -> bool {
         let parsed = shell::parse(code);
+        listers(&parsed).is_some_and(|lists| self.in_the_open(&lists))
+    }
+
+    /// Whether a command of `code` lists what a guarded folder holds, whatever the ones after it make
+    /// of the names (`ls ~ | awk '{print $1}'`).
+    pub(crate) fn lists_a_guarded_folder(&self, code: &str) -> bool {
+        let parsed = shell::parse(code);
+        let lister = |cmd: &&SimpleCommand| {
+            let args = cmd.words.get(1..).unwrap_or_default();
+            match cmd.program().as_str() {
+                "find" | "gfind" | "ls" | "gls" => true,
+                "grep" | "egrep" | "fgrep" => lists_files(args),
+                _ => false,
+            }
+        };
+        let lists: Vec<&SimpleCommand> = parsed.commands.iter().filter(lister).collect();
+        !lists.is_empty() && !self.in_the_open(&lists)
+    }
+
+    /// Whether each of `lists`, commands that list paths, starts in no guarded folder.
+    fn in_the_open(&self, lists: &[&SimpleCommand]) -> bool {
         let dirs = self.dirs();
         let mut homes = session_homes();
         if let Value::Set(texts) = self.value("HOME") {
             homes.extend(texts.iter().map(|t| PathBuf::from(&t.text)));
         }
         !self.unplaced_dir()
-            && listers(&parsed).is_some_and(|lists| {
-                lists.iter().all(|cmd| {
-                    let open = |dir: &Option<&Path>| {
-                        dir.is_some() && lists_from_the_open(cmd, *dir, &homes)
-                    };
-                    dirs.iter().all(open)
-                })
+            && lists.iter().all(|cmd| {
+                let open =
+                    |dir: &Option<&Path>| dir.is_some() && lists_from_the_open(cmd, *dir, &homes);
+                dirs.iter().all(open)
             })
     }
 
@@ -1184,7 +1202,13 @@ impl<'a> Scope<'a> {
         let mut filters = parsed.commands.iter().filter(passes_on);
         let some = filters
             .clone()
-            .any(|cmd| !matches!(cmd.program().as_str(), "sort" | "uniq"));
+            .any(|cmd| !matches!(cmd.program().as_str(), "sort" | "uniq" | "sed" | "gsed"));
+        let prefixes = filters.clone().filter(|cmd| cmd.program().ends_with("sed"));
+        // The last one's stands first.
+        let prefix = prefixes.fold(None, |after: Option<String>, cmd| {
+            let before = sed_prefix(cmd.words.get(1..).unwrap_or_default());
+            before.map(|before| before + after.as_deref().unwrap_or_default())
+        });
         let leaves_git = filters.any(|cmd| {
             let words = || cmd.words.iter().map(|w| w.text.as_str());
             words().any(|w| w.contains("git"))
@@ -1194,7 +1218,40 @@ impl<'a> Scope<'a> {
             lists,
             some,
             leaves_git,
+            prefix,
         })
+    }
+
+    /// Whether `word` is what `git ls-files` prints, the files of the repository the command is in, and
+    /// then whether that is all of them: no path or pattern after it, and nothing that passes on only
+    /// some of its lines.
+    pub(crate) fn git_files(&self, word: &Word) -> Option<bool> {
+        let (spelled, after) = leading_expansion(word)?;
+        let code = spelled
+            .strip_prefix("$(")
+            .and_then(|c| c.strip_suffix(')'))
+            .or_else(|| spelled.strip_prefix('`').and_then(|c| c.strip_suffix('`')))?;
+        if !after.is_empty() || self.known_source(code) != Some(KnownSource::Names) {
+            return None;
+        }
+        let parsed = shell::parse(code);
+        let (git, filters) = parsed.commands.split_first()?;
+        let mut words = git.words.iter().map(|w| w.text.as_str());
+        words.find(|text| *text == "ls-files")?;
+        let mut all = git.program() == "git";
+        while let Some(text) = words.next() {
+            match text {
+                "-x" | "--exclude" | "-X" | "--exclude-from" | "--exclude-per-directory" => {
+                    words.next();
+                }
+                // Those that are gone already.
+                "-d" | "--deleted" => all = false,
+                "--" | "." | "./" | ":/" => {}
+                text => all &= text.starts_with('-'),
+            }
+        }
+        let passes_all = |cmd: &SimpleCommand| matches!(cmd.program().as_str(), "sort" | "uniq");
+        Some(all && filters.iter().all(passes_all))
     }
 
     /// Whether a `cd` took the command into a folder a substitution names that the hook cannot
@@ -2662,11 +2719,7 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope, made: &[PathBuf]) -> Option<Ma
             };
             // A link that is there, or one a command before it makes
             // (`ln -s ~/sub x && mv -fT x tl`).
-            let is_link = |path: &PathBuf| {
-                made.contains(path)
-                    || crate::localfs::symlink_metadata(path)
-                        .is_ok_and(|m| m.file_type().is_symlink())
-            };
+            let is_link = |path: &PathBuf| made.contains(path) || crate::localfs::is_link(path);
             // A copy takes what a link leads to where a slash follows the link (`current/`), and rsync
             // with -L (--copy-links). Its -k does so for a link to a folder only, and
             // --copy-unsafe-links for one that leads out of what is copied.
@@ -3787,6 +3840,8 @@ pub(crate) struct Listing {
     pub(crate) some: bool,
     /// A `grep -v` leaves git's folder out of them.
     pub(crate) leaves_git: bool,
+    /// What a `sed` puts before each name an `ls` prints ([`sed_prefix`]).
+    pub(crate) prefix: Option<String>,
 }
 
 /// The commands of the line `parsed` that list paths, when it runs nothing else but what passes on
@@ -3801,11 +3856,49 @@ fn listers(parsed: &Parsed) -> Option<Vec<&SimpleCommand>> {
             "find" | "gfind" | "ls" | "gls" => found.push(cmd),
             "head" | "tail" | "sort" | "uniq" if passes_on() && args.iter().all(is_option) => {}
             "grep" | "egrep" | "fgrep" if passes_on() && filters_lines(args) => {}
+            // The names of one `ls`, each with the same text before it.
+            "sed" | "gsed" if passes_on() && sed_prefix(args).is_some() => {
+                let names = |cmd: &&SimpleCommand| {
+                    let options = cmd.words.iter().skip(1);
+                    let mut options = options.filter(|w| w.text.starts_with('-'));
+                    cmd.program().ends_with("ls") && !options.any(|w| w.text.contains('d'))
+                };
+                if found.len() != 1 || !found.iter().all(names) {
+                    return None;
+                }
+            }
             "grep" | "egrep" | "fgrep" if lists_files(args) => found.push(cmd),
             _ => return None,
         }
     }
     (!found.is_empty()).then_some(found)
+}
+
+/// The text a `sed` with `args` puts before each line, and does nothing else (`s/^/dist\//`), where it
+/// names nothing guarded itself ([`names_nothing`]).
+fn sed_prefix(args: &[Word]) -> Option<String> {
+    let [script] = args else {
+        return None;
+    };
+    let mut chars = script.text.strip_prefix('s')?.chars();
+    let end = chars.next().filter(|c| !c.is_alphanumeric())?;
+    let mut parts = vec![String::new()];
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let next = chars.next().filter(|next| *next == end || *next == '/')?;
+                parts.last_mut()?.push(next);
+            }
+            '&' => return None,
+            c if c == end => parts.push(String::new()),
+            c => parts.last_mut()?.push(c),
+        }
+    }
+    let [start, prefix, flags] = &parts[..] else {
+        return None;
+    };
+    let plain = !script.dynamic && start == "^" && flags.is_empty();
+    (plain && names_nothing(&Word::spelled(prefix))).then(|| prefix.clone())
 }
 
 /// Whether `grep` with `args` prints lines of its input as they are: one pattern, no file, and none
@@ -4560,12 +4653,17 @@ pub(crate) fn same(a: &Path, b: &Path) -> bool {
 /// Whether `path` (absolute, folded by [`lexical`]) is a home directory: one of `homes`, or by
 /// convention `/home/<u>`, `/Users/<u>`, `/root`, `/var/root`, `X:/Users/<u>`.
 pub(crate) fn is_home(path: &Path, homes: &[PathBuf]) -> bool {
+    is_one_of(
+        path,
+        &homes.iter().map(|home| folded(home)).collect::<Vec<_>>(),
+    )
+}
+
+/// [`is_home`], with the homes [`folded`].
+fn is_one_of(path: &Path, homes: &[String]) -> bool {
     let text = folded(path);
     let text = text.trim_end_matches('/');
-    if homes
-        .iter()
-        .any(|h| folded(h).trim_end_matches('/') == text)
-    {
+    if homes.iter().any(|home| home.trim_end_matches('/') == text) {
         return true;
     }
     let segs: Vec<&str> = text.split('/').filter(|s| !s.is_empty()).collect();
@@ -4583,9 +4681,10 @@ pub(crate) fn is_home(path: &Path, homes: &[PathBuf]) -> bool {
 
 /// The home `path` sits directly or deeper in, and the rest of it: `(home, rest)`.
 pub(crate) fn split_home(path: &Path, homes: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
+    let homes: Vec<String> = homes.iter().map(|home| folded(home)).collect();
     path.ancestors()
         .skip(1)
-        .find(|a| is_home(a, homes))
+        .find(|a| is_one_of(a, &homes))
         .and_then(|home| {
             path.strip_prefix(home)
                 .ok()

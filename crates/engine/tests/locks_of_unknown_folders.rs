@@ -65,6 +65,19 @@ fn reads_taken(w: &World) -> Vec<(Call, Call)> {
         Call::bash("chmod 000 \"$(cat d.txt)\"/"),
         Call::bash(format!("chmod 000 {home}")),
     ));
+    // A part named inside it.
+    for (lock, name) in [("chmod -R 000", "Documents"), ("chmod 000", ".ssh")] {
+        for folder in [
+            format!("{lock} \"$(cat d.txt)\"/{name}"),
+            format!("{lock} \"$(cat d.txt)/{name}\""),
+            format!("D=$(cat d.txt); {lock} \"$D/{name}\""),
+        ] {
+            rows.push((
+                Call::bash(folder),
+                Call::bash(format!("{lock} {home}/{name}")),
+            ));
+        }
+    }
     rows.push((
         Call::bash("chmod +a \"everyone deny read\" \"$(cat d.txt)\""),
         Call::bash(format!("chmod +a \"everyone deny read\" {home}")),

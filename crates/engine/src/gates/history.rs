@@ -365,6 +365,21 @@ const TOO_MANY_LINKS: &str = "safe-ai-skill history guard: this command names mo
      links than safe-ai-skill can look up, and one of them may be shell or REPL history; split it \
      into smaller commands.";
 
+/// Whether `piece` holds a `/` outside the command substitutions in it.
+fn has_a_slash(piece: &str) -> bool {
+    let mut rest = piece;
+    while let Some(at) = rest.find(['/', '$', '`']) {
+        rest = &rest[at..];
+        if rest.starts_with('/') {
+            return true;
+        }
+        let substitutes = rest.starts_with("$(") || rest.starts_with('`');
+        let code = secretpath::expansion_at(rest).filter(|_| substitutes);
+        rest = &rest[code.map_or(1, str::len)..];
+    }
+    false
+}
+
 /// Whether `command` can name a history file at all, by a pattern too, or run a recursive reader
 /// (lowercase needles). The file `HISTFILE` names can have any name (`shell.log`).
 fn may_concern(command: &str) -> bool {
@@ -675,8 +690,8 @@ impl Judge<'_> {
                 && self.is_history(text, scope)
         });
         let unknown = texts.is_empty() || texts.iter().any(|text| !text.empty.is_empty());
-        // A word that is one unknown part names no folder.
-        let folder = piece.contains('/');
+        // A word that is one unknown part names no folder: `$(cat /tmp/list)` too.
+        let folder = has_a_slash(piece);
         found || (word.dynamic && unknown && folder && self.any_name_history(piece, scope))
     }
 

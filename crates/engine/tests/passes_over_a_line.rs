@@ -78,6 +78,9 @@ fn each_pass_over_a_line_starts_where_the_line_does() {
         "for d in app site; do rm -rf Documents; cd \"$(cat d.txt)\"; done",
         "while read -r d; do rm -rf Documents; cd \"$d\"; done < d.txt",
         "for d in app site; do rm -rf Documents; cd ~; done",
+        // The first round's folder counts as the second's does.
+        "for d in ~ x; do cd \"$d\" && rm -rf Documents; done",
+        "for d in x ~; do cd \"$d\" && rm -rf Documents; done",
         "until test -f x; do cat .aws/credentials; cd ~; done",
         "(for d in app site; do rm -rf Documents; cd ~; done); ls",
     ] {

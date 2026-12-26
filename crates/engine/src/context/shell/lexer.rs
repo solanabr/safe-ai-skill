@@ -685,10 +685,19 @@ impl Lexer<'_> {
                 }
                 None => line.filter(|_| !pending.has_input()),
             };
+            let mut prints = upstream.map_or_else(Vec::new, |stdin| stdin.prints.clone());
+            match group.as_ref().and_then(|group| group.since) {
+                Some(since) => {
+                    let commands = self.out.commands.get(since..).unwrap_or_default();
+                    prints.extend(commands.iter().flat_map(|cmd| xargs::emitted(&cmd.words)));
+                }
+                None => prints.extend(xargs::emitted(&pending.words)),
+            }
             cmd.stdin = Some(Rc::new(Stdin {
                 from: format!("{before} {}", words.join(" ")),
                 copied,
                 line,
+                prints,
                 text: match group {
                     Some(group) => group.output,
                     None => pipe_output(&pending, self.out),

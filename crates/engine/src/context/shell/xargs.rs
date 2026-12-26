@@ -248,6 +248,31 @@ pub(super) fn printed_by(source: &str) -> Word {
     handed(&format!("$({source})"))
 }
 
+/// [`printed_by`] for a list the line does not show, which is noted in `lists`
+/// ([`super::Parsed::lists`]).
+pub(super) fn listed_by(source: &str, lists: &mut Vec<String>) -> Word {
+    let list = printed_by(source);
+    lists.push(list.text.clone());
+    list
+}
+
+/// The words the command `words` prints that the line spells, for one that prints its words (`echo
+/// ~/a`, `printf '%s\n' a`): not its options or format, nor one with a variable but the home's.
+pub(super) fn emitted(words: &[Word]) -> Vec<Word> {
+    let program = words.first().map(|w| base_name(&w.text));
+    if !program.is_some_and(|p| super::output::EMITTERS.contains(&p.as_str())) {
+        return Vec::new();
+    }
+    let home = |text: &str| {
+        let rest = text.strip_prefix("$HOME").or(text.strip_prefix("${HOME}"));
+        rest.is_some_and(|rest| !rest.contains(['$', '`']))
+    };
+    let spelled = words.iter().skip(1).filter(|w| {
+        !w.text.starts_with('-') && !w.text.contains('%') && (!w.dynamic || home(&w.text))
+    });
+    spelled.take(MAX_RUNS).cloned().collect()
+}
+
 /// `-d`'s value as the character it is.
 fn delimiter(value: &str) -> Option<char> {
     match value {

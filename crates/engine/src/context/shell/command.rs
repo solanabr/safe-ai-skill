@@ -520,8 +520,11 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                         .chain(input_files(&redirections)),
                     subs: &subs,
                 };
-                let mut items = given.map_or_else(Vec::new, |stdin| piped_items(stdin, &handing));
-                items.extend(own_items(fed, &handing, out));
+                let mut lists = Vec::new();
+                let mut items =
+                    given.map_or_else(Vec::new, |stdin| piped_items(stdin, &handing, &mut lists));
+                items.extend(own_items(fed, &handing, out, &mut lists));
+                out.lists.append(&mut lists);
                 let mut runs = handing.runs(&words, &items);
                 if given.is_none() && items.is_empty() {
                     unfed = Some(handing);
@@ -1351,11 +1354,13 @@ struct Fed<'a, F> {
 }
 
 /// What `xargs` takes from its own standard input, `fed`: the words of each here-string and
-/// here-document (bash reads the last, zsh all of them), and a substitution of each file.
+/// here-document (bash reads the last, zsh all of them), and a substitution of each file, which goes
+/// into `lists` too ([`Parsed::lists`]).
 fn own_items<'a>(
     fed: Fed<'a, impl Iterator<Item = &'a str>>,
     handing: &xargs::Handing,
     out: &Parsed,
+    lists: &mut Vec<String>,
 ) -> Vec<Word> {
     let texts = fed.herestrings.iter().chain(fed.ahead);
     let shown = |here: &Word| match resolve(&here.text, fed.subs) {
@@ -1367,15 +1372,16 @@ fn own_items<'a>(
     let mut items: Vec<Word> = texts.flat_map(|here| handing.items(&shown(here))).collect();
     items.extend(
         fed.files
-            .map(|file| xargs::printed_by(&format!("cat {file}"))),
+            .map(|file| xargs::listed_by(&format!("cat {file}"), lists)),
     );
     if let Some(input) = fed.input {
         let printed = fed.procsubs.iter().find(|(text, _)| *text == input.text);
         let script = input.text.trim_start_matches("<(");
         match printed.and_then(|(_, output)| output.text()) {
             Some(text) => items.extend(handing.items(text)),
-            None => items.push(xargs::printed_by(
+            None => items.push(xargs::listed_by(
                 script.strip_suffix(')').unwrap_or(script),
+                lists,
             )),
         }
     }
@@ -1386,8 +1392,9 @@ fn own_items<'a>(
 }
 
 /// What `xargs` takes from the pipe `stdin`: the words it is known to hold, else a substitution of
-/// what writes it. A finder's names are its own reader's.
-fn piped_items(stdin: &Stdin, handing: &xargs::Handing) -> Vec<Word> {
+/// what writes it, which goes into `lists` too, after the words the line does spell for it. A finder's
+/// names are its own reader's.
+fn piped_items(stdin: &Stdin, handing: &xargs::Handing, lists: &mut Vec<String>) -> Vec<Word> {
     if let Some(text) = stdin.text.text() {
         let items = handing.items(text).into_iter();
         return items.map(xargs::as_printed).collect();
@@ -1398,9 +1405,12 @@ fn piped_items(stdin: &Stdin, handing: &xargs::Handing) -> Vec<Word> {
     }
     match xargs::found(&stdin.from) {
         true => Vec::new(),
-        false => vec![xargs::printed_by(
-            stdin.line.as_deref().unwrap_or("cat /dev/stdin"),
-        )],
+        false => {
+            let mut items = stdin.prints.clone();
+            let source = stdin.line.as_deref().unwrap_or("cat /dev/stdin");
+            items.push(xargs::listed_by(source, lists));
+            items
+        }
     }
 }
 
@@ -1421,7 +1431,9 @@ pub(super) fn feed_group(out: &mut Parsed, since: usize, pending: &Pending) {
             files: input_files(&pending.redirections),
             subs: &pending.subs,
         };
-        let items = own_items(fed, &handing, out);
+        let mut lists = Vec::new();
+        let items = own_items(fed, &handing, out, &mut lists);
+        out.lists.append(&mut lists);
         if let Some(command) = out.commands.get_mut(command) {
             let unshown = command.words.pop();
             command.words = handing.merged(&command.words, &items);

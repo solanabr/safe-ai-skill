@@ -62,7 +62,8 @@ fn is_absent(path: &Path) -> bool {
 
 /// [`std::fs::canonicalize`], refusing a foreign share. A local spelling that resolves onto a
 /// share (a mapped drive, a symlink) has already reached it, so that share is trusted from then
-/// on and the resolved path can be read like the spelling.
+/// on and the resolved path can be read like the spelling. An entry of a folder the line has listed,
+/// and no link, is that folder's place with its name ([`entry_listed`]).
 pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     let path = path.as_ref();
     if is_foreign(path) {
@@ -70,6 +71,9 @@ pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     }
     if is_absent(path) {
         return Err(io::ErrorKind::NotFound.into());
+    }
+    if let Some((false, Some(real))) = entry_listed(path) {
+        return Ok(real);
     }
     let real = std::fs::canonicalize(path)?;
     imp::trust(&real);
@@ -98,6 +102,15 @@ pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
         return Err(io::ErrorKind::NotFound.into());
     }
     std::fs::symlink_metadata(path)
+}
+
+/// Whether a link is at `path`, as the line's listing of its folder has it ([`entry_listed`]), else by a
+/// lookup.
+pub(crate) fn is_link(path: &Path) -> bool {
+    match entry_listed(path) {
+        Some((link, _)) => link,
+        None => symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()),
+    }
 }
 
 /// When the file at `path` was made, a link itself; `None` when the file system does not keep it.
@@ -702,6 +715,48 @@ pub fn is_file(path: impl AsRef<Path>) -> bool {
     metadata(path).is_ok_and(|m| m.is_file())
 }
 
+/// Fewest items [`together`] starts threads for, the threads it uses, and the items one takes at a time.
+const TOGETHER_FROM: usize = 64;
+const TOGETHER_THREADS: usize = 3;
+const TOGETHER_ITEMS: usize = 32;
+
+/// What `look` gives for each of `items`, in their order. Many are looked at by several threads at once:
+/// three read 32,768 small files about three times faster than one, and eight no faster than three for
+/// twice their work. `look` runs on any thread, so it may not use what a thread keeps of its own
+/// ([`listed`]). A thread the system does not start is one fewer, and this one always takes part.
+pub(crate) fn together<T: Sync, R: Send>(items: &[T], look: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if items.len() < TOGETHER_FROM {
+        return items.iter().map(look).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut looked: Vec<(usize, Vec<R>)> = Vec::new();
+        loop {
+            let part = next.fetch_add(1, Ordering::Relaxed);
+            let Some(taken) = items.chunks(TOGETHER_ITEMS).nth(part) else {
+                return looked;
+            };
+            looked.push((part, taken.iter().map(&look).collect()));
+        }
+    };
+    let mut looked = std::thread::scope(|scope| {
+        let others: Vec<_> = (1..TOGETHER_THREADS)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        let mut looked = work();
+        for other in others {
+            match other.join() {
+                Ok(more) => looked.extend(more),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        looked
+    });
+    looked.sort_unstable_by_key(|(part, _)| *part);
+    looked.into_iter().flat_map(|(_, taken)| taken).collect()
+}
+
 fn refused_pattern() -> glob::PatternError {
     glob::PatternError {
         pos: 0,
@@ -868,9 +923,18 @@ impl Reading {
 
 type Folder = Rc<RefCell<Reading>>;
 
+/// What the listing of a folder tells about each of its entries ([`entry_listed`]).
+struct Entries {
+    /// The folder's own path, its links resolved.
+    real: Option<PathBuf>,
+    /// Whether an entry is a link; one whose type the listing could not tell is not here.
+    links: std::collections::HashMap<std::ffi::OsString, bool>,
+}
+
 #[derive(Default)]
 struct LineListings {
     folders: std::collections::HashMap<PathBuf, Folder>,
+    entries: std::collections::HashMap<PathBuf, Rc<Entries>>,
     unread: std::collections::HashSet<PathBuf>,
 }
 
@@ -952,6 +1016,51 @@ fn folder_for(dir: &Path, resolve: bool) -> io::Result<Folder> {
         }
     });
     Ok(folder)
+}
+
+/// Whether the entry `path` names is a link, and its place with the links on the way resolved, from the
+/// listing the line has made of its folder: a check of each of the thousands of files a pattern matches
+/// then needs no lookup of its own. `None` where the line has not listed that folder to its end, or
+/// `path` is not spelled as the entry is: another case, a slash or `/.` after it, which asks for a
+/// folder.
+fn entry_listed(path: &Path) -> Option<(bool, Option<PathBuf>)> {
+    let (dir, name) = (path.parent()?, path.file_name()?);
+    let spelled = path.as_os_str().as_encoded_bytes();
+    if !spelled.ends_with(name.as_encoded_bytes()) {
+        return None;
+    }
+    let entries = LISTINGS.with(|cache| {
+        let cache = cache.borrow();
+        let line = cache.as_ref()?;
+        let known = line.entries.get(dir).cloned();
+        known
+            .map(Ok)
+            .or_else(|| line.folders.get(dir).cloned().map(Err))
+    })?;
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(folder) => {
+            let read = folder.borrow();
+            if read.rest.is_some() {
+                return None;
+            }
+            let kinds = read.seen.names.iter().zip(&read.seen.kinds);
+            let entries = Rc::new(Entries {
+                real: canonicalize(dir).ok(),
+                links: kinds
+                    .filter_map(|(name, kind)| Some((name.clone(), (*kind)?.is_symlink())))
+                    .collect(),
+            });
+            LISTINGS.with(|cache| {
+                if let Some(line) = cache.borrow_mut().as_mut() {
+                    line.entries.insert(dir.to_path_buf(), entries.clone());
+                }
+            });
+            entries
+        }
+    };
+    let link = *entries.links.get(name)?;
+    Some((link, entries.real.as_ref().map(|real| real.join(name))))
 }
 
 /// The entries of the folder `dir` ([`Listed`]), read once while a [`Listings`] lives.
@@ -1665,6 +1774,74 @@ mod tests {
             std::env::temp_dir().join(format!("localfs-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// What the line's listing tells of an entry is what a lookup of it does, with and without one: a
+    /// file, a folder, links to both, a name in another case, one that is not there, a slash or `/.`
+    /// after a name, and a folder named through a link.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_of_a_listed_folder_is_told_as_a_lookup_tells_it() {
+        let dir = folder("entry");
+        std::fs::create_dir_all(dir.join("real/sub")).unwrap();
+        std::fs::write(dir.join("real/file.txt"), "x").unwrap();
+        for (to, link) in [
+            ("file.txt", "to-file"),
+            ("sub", "to-sub"),
+            ("gone", "to-gone"),
+        ] {
+            std::os::unix::fs::symlink(to, dir.join("real").join(link)).unwrap();
+        }
+        std::os::unix::fs::symlink("real", dir.join("through")).unwrap();
+        let names = [
+            "file.txt",
+            "FILE.txt",
+            "sub",
+            "to-file",
+            "to-sub",
+            "to-gone",
+            "none",
+            "file.txt/",
+            "file.txt/.",
+            "sub/",
+            "sub/.",
+            "to-sub/",
+            "to-sub/.",
+            "to-file/",
+            ".",
+            "..",
+            "sub/..",
+        ];
+        let _listings = Listings::enter();
+        for at in ["real", "through"] {
+            let at = dir.join(at);
+            assert_eq!(listed(&at).unwrap().names.len(), 5);
+            assert!(!entry_listed(&at.join("file.txt")).unwrap().0);
+            assert!(entry_listed(&at.join("to-file")).unwrap().0);
+            for name in names {
+                let path = PathBuf::from(format!("{}/{name}", at.display()));
+                assert_eq!(
+                    canonicalize(&path).ok(),
+                    std::fs::canonicalize(&path).ok(),
+                    "{}",
+                    path.display()
+                );
+                let link = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink());
+                assert_eq!(is_link(&path), link, "{}", path.display());
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Many items are looked at by several threads and few by none; both give a result for each, in
+    /// their order.
+    #[test]
+    fn what_is_looked_at_together_comes_in_order() {
+        for count in [0, 1, TOGETHER_FROM - 1, TOGETHER_FROM, 1000, 1025] {
+            let items: Vec<usize> = (0..count).collect();
+            let doubled: Vec<usize> = items.iter().map(|n| n * 2).collect();
+            assert_eq!(together(&items, |n| n * 2), doubled, "{count}");
+        }
     }
 
     /// Links planted to point through each other (`L0` to `L1/../` many times over, and so on, the

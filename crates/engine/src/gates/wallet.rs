@@ -960,13 +960,21 @@ impl Wallets {
     /// [`Wallets::hit`]; with `follows_last` false, a link at the end of `path` is the link itself
     /// ([`real_path`]).
     fn hit_as(&self, path: &Path, follows_last: bool) -> Option<String> {
-        let k = key(path);
-        if let Some((_, shown)) = self.paths.iter().find(|(p, _)| *p == k) {
-            return Some(shown.clone());
-        }
-        let real = real_path(path, follows_last)?;
-        self.canonical
-            .contains(&real)
+        self.named(&key(path))
+            .or_else(|| self.at(&real_path(path, follows_last)?))
+    }
+
+    /// The display form of the wallet whose key ([`key`]) is `k`.
+    fn named(&self, k: &str) -> Option<String> {
+        let mut paths = self.paths.iter();
+        paths.find(|(p, _)| p == k).map(|(_, shown)| shown.clone())
+    }
+
+    /// The display form of the wallet at `real`, a path with its links resolved.
+    fn at(&self, real: &Path) -> Option<String> {
+        let mut canonical = self.canonical.iter();
+        canonical
+            .any(|wallet| wallet == real)
             .then(|| real.display().to_string())
     }
 
@@ -978,18 +986,22 @@ impl Wallets {
     /// [`Wallets::hit_or_holds`]; with `follows_last` false, a link at the end of `path` is the link
     /// itself, as `rm` and `mv` take one with no slash after it ([`real_path`]).
     fn hit_or_holds_as(&self, path: &Path, ancestors: bool, follows_last: bool) -> Option<String> {
-        if let Some(t) = self.hit_as(path, follows_last) {
+        let k = key(path);
+        if let Some(t) = self.named(&k) {
+            return Some(t);
+        }
+        let real = real_path(path, follows_last);
+        if let Some(t) = real.as_deref().and_then(|real| self.at(real)) {
             return Some(t);
         }
         if !ancestors {
             return None;
         }
-        let k = key(path);
         let prefix = format!("{k}/");
         if let Some((_, shown)) = self.paths.iter().find(|(p, _)| p.starts_with(&prefix)) {
             return Some(format!("{shown} (inside {})", path.display()));
         }
-        let real = real_path(path, follows_last)?;
+        let real = real?;
         self.canonical
             .iter()
             .find(|c| c.starts_with(&real) && **c != real)
@@ -1098,8 +1110,7 @@ fn unknown_parts_as_patterns(text: &str) -> String {
 /// Where `path` is on disk, its links resolved; with `follows_last` false, a link at its end is the
 /// link itself, in its parent resolved.
 fn real_path(path: &Path, follows_last: bool) -> Option<PathBuf> {
-    let link = |p: &Path| crate::localfs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
-    if !follows_last && link(path) {
+    if !follows_last && crate::localfs::is_link(path) {
         let (parent, name) = (path.parent()?, path.file_name()?);
         return Some(crate::localfs::canonicalize(parent).ok()?.join(name));
     }

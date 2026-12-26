@@ -947,6 +947,12 @@ impl Places {
 
     /// Where `path` (resolved) stands; `None` for a place of no concern here.
     fn place(&self, path: &Path) -> Option<Place> {
+        self.ours(path)
+            .or_else(|| self.personal(path).then_some(Place::Personal))
+    }
+
+    /// Where `path` (resolved) stands among safe-ai-skill's own places and the folders above them.
+    fn ours(&self, path: &Path) -> Option<Place> {
         if self.folders.iter().any(|f| f == path) {
             return Some(Place::Own(Kind::Folder));
         }
@@ -958,10 +964,8 @@ impl Places {
                 _ => Kind::Data,
             }));
         }
-        if self.above.iter().any(|f| f == path) {
-            return Some(Place::Above);
-        }
-        self.personal(path).then_some(Place::Personal)
+        let above = self.above.iter().any(|f| f == path);
+        above.then_some(Place::Above)
     }
 
     /// Whether `path` (resolved) is a folder or file of the user's that the delete guard keeps
@@ -1040,9 +1044,12 @@ impl Places {
         if let Some(home) = home.filter(|home| !out.iter().any(|(p, _)| p == home)) {
             out.push((home, true));
         }
+        // Each place once, of the thousands a pattern may match.
+        let mut seen: std::collections::HashSet<PathBuf> =
+            out.iter().map(|(path, _)| path.clone()).collect();
         let mut add = |path: PathBuf, unplaced: bool| {
             let path = crate::localfs::canonicalize(&path).unwrap_or(path);
-            if !out.iter().any(|(p, _)| *p == path) {
+            if seen.insert(path.clone()) {
                 out.push((path, unplaced));
             }
         };
@@ -1060,6 +1067,22 @@ impl Places {
                     for path in text.paths(Some(dir)) {
                         add(path, true);
                     }
+                }
+            }
+        }
+        // A part named inside a folder a substitution names (`"$(cat d.txt)"/Documents`), as after a
+        // `cd` into it.
+        let session = self.session.as_ref().filter(|_| worst && !off);
+        if let Some((session, rest)) = session.zip(scope.unknown_folder_rest(word)) {
+            let dirs = wipe::worst_dirs_of(&session.homes, session.root.as_deref(), &session.cwd);
+            for text in targets::braces(&rest) {
+                let text = targets::Text {
+                    pattern: targets::is_pattern(&text),
+                    text,
+                    ..targets::Text::default()
+                };
+                for path in dirs.iter().flat_map(|dir| text.paths(Some(dir))) {
+                    add(path, true);
                 }
             }
         }
@@ -1653,8 +1676,12 @@ fn judged(
 ) -> Option<Found> {
     let file = crate::localfs::metadata(&target).is_ok_and(|meta| meta.is_file());
     // A folder that holds a keypair further down is looked up only for a lock of it.
-    let place = match places.place(&target) {
+    let place = match places.ours(&target) {
         Some(place) => place,
+        // A file of the user's counts only as a keypair whose owner loses read: no other change opens
+        // it to look for one.
+        None if file && change.lost(Kind::Key) == 0 => return None,
+        None if places.personal(&target) => Place::Personal,
         None if change.lost(Kind::Folder) != 0 && places.keyed_folder(&target) => Place::Personal,
         None => return None,
     };

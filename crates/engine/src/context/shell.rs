@@ -412,6 +412,9 @@ pub struct Parsed {
     /// The commands `xargs` runs on the standard input of the group, the compound command or the
     /// script they are in, by index into [`Parsed::commands`], until what that is has been read.
     pub(crate) unfed: Vec<(usize, xargs::Handing)>,
+    /// The substitutions that stand among an `xargs` command's words for a list the line does not
+    /// show (`$(cat list)` of `cat list | xargs rm`), as they are spelled there.
+    pub(crate) lists: Vec<String>,
 }
 
 /// An alias the line defines.
@@ -756,6 +759,9 @@ struct Stdin {
     copied: Vec<Word>,
     /// Those commands as a line spells them, where that is known ([`xargs::spelled`]).
     line: Option<String>,
+    /// The words the line spells that they print, among others or changed on the way
+    /// ([`xargs::emitted`]): `~/a` of `(echo ~/a; cat list)`.
+    prints: Vec<Word>,
 }
 
 /// Parse `script` into `out` at nesting `depth`; `indirect` marks every command found. Returns

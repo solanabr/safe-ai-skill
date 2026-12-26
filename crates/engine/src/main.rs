@@ -1501,6 +1501,8 @@ fn cmd_gate_bash() -> ExitCode {
     // context's read of the Solana CLI config and the later checks may be slow.
     let nested_verdict = shellcmd::nested_claude_verdict(nested, effective.tier());
     reached::note(&nested_verdict);
+    // The checks below share their folder listings ([`safe_ai_skill::localfs::listed`]).
+    let _listings = safe_ai_skill::localfs::Listings::enter();
     let ctx = Context::build_gated(command, &cwd, None, effective.solana());
     let (decision, meta) = safe_ai_skill::gates::bash::decide(command, &ctx, &effective);
     reached::note_decision(&decision);

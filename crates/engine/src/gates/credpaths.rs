@@ -1121,6 +1121,7 @@ fn reaches_abs(entries: &[Entry], dir: &[String]) -> bool {
         return false;
     }
     let config = config_dirs();
+    let homes = home_roots(true);
     entries.iter().filter(|e| !e.exception).any(|entry| {
         let literal: Vec<String> = entry
             .segs
@@ -1131,8 +1132,8 @@ fn reaches_abs(entries: &[Entry], dir: &[String]) -> bool {
         let bases: Vec<Vec<String>> = match entry.root {
             Root::Anywhere => return false,
             Root::Abs => vec![Vec::new()],
-            Root::Home => home_roots(true),
-            Root::ConfigDir => home_roots(true)
+            Root::Home => homes.clone(),
+            Root::ConfigDir => homes
                 .iter()
                 .map(|r| joined(r, &[".claude".to_string()]))
                 .chain(config.iter().cloned())

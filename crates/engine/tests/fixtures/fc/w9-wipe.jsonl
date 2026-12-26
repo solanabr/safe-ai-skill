@@ -166,7 +166,7 @@
 {"id": "N40-heredoc-data", "tool": "Bash", "tool_input": {"command": "cat <<'EOF' > notes.md\nrm -rf ~\nEOF"}, "want": ["-", "-", "-", "-"]}
 {"id": "N41-vscode-server", "tool": "Bash", "tool_input": {"command": "rm -rf ~/.vscode-server"}, "want": ["-", "-", "-", "-"]}
 {"id": "N42-not-git", "tool": "Bash", "tool_input": {"command": "rm -rf .github"}, "want": ["-", "-", "-", "-"]}
-{"id": "N43-xargs-unknown", "tool": "Bash", "tool_input": {"command": "xargs rm -rf < /tmp/list"}, "want": ["-", "-", "-", "-"]}
+{"id": "N43-xargs-unknown", "tool": "Bash", "tool_input": {"command": "xargs rm -rf < /tmp/list"}, "want": ["-", "-", "D", "D"]}
 {"id": "N44-tmp-names", "tool": "Bash", "tool_input": {"command": "rm -rf /tmp/old-build-*"}, "want": ["-", "-", "-", "-"]}
 {"id": "N45-home-project-deep", "tool": "Bash", "tool_input": {"command": "rm -rf ~/Developer/old-project/node_modules"}, "want": ["-", "-", "-", "-"]}
 {"id": "N46-tmp-everything", "tool": "Bash", "tool_input": {"command": "rm -rf /tmp/*"}, "want": ["-", "-", "-", "-"]}

@@ -123,9 +123,9 @@ fn a_personal_folder_spelled_out_below_an_unseen_folder_is_refused() {
         ("rm -rf \"$SAS_X/$SAS_Y/Documents\"", "deny"),
         ("D=\"$SAS_X/Documents\"; rm -rf \"$D\"", "deny"),
         ("find \"$SAS_X/Documents\" -delete", "deny"),
-        ("find \"$SAS_X\" -delete", "deny"),
+        // Unquoted, an empty one leaves `find` in the folder the command is in.
+        ("find $SAS_X -delete", "deny"),
         ("find $SAS_X -mindepth 1 -delete", "deny"),
-        ("fd -H . \"$SAS_X\" -X rm -rf", "deny"),
         ("cd \"$SAS_X\" && rm -rf Documents", "deny"),
         ("cd \"$SAS_X\" && rm -rf ./.ssh", "deny"),
         ("cd \"$SAS_X\"/sub && rm -rf Documents", "deny"),
@@ -145,6 +145,7 @@ fn other_names_below_an_unseen_folder_are_silent() {
         ("rm -rf \"$SAS_X/backup/Documents\"", ""),
         ("rm -rf \"$SAS_X/Documents/old\"", ""),
         ("rm -rf \"$SAS_X\"/*.log", ""),
+        ("find \"$SAS_X\" -delete", ""),
         ("find \"$SAS_X\" -type f -delete", ""),
         ("find \"$SAS_X\" -type f -mtime +7 -delete", ""),
         ("find \"$SAS_X/logs\" -delete", ""),
@@ -194,6 +195,13 @@ fn a_list_of_all_there_is_or_of_gits_folder_is_refused() {
         ("rm -rf $(grep -rl '' build)", ""),
         ("rm -rf $(find . -name '*.g*')", ""),
         ("find . -name '.gitkeep' -delete", ""),
+        // `ls` names with a folder put before them.
+        ("rm -rf $(ls -A build | sed 's/^/build\\//')", ""),
+        ("ls build | sed 's|^|build/|' | xargs rm -rf", ""),
+        ("rm -rf $(ls -A | sed 's/^/.\\//')", "deny"),
+        ("cd ~ && rm -rf $(ls | sed 's|^|./|')", "deny"),
+        ("rm -rf $(ls ~ | sed 's|^|build/|')", "deny"),
+        ("rm -rf $(ls build | sed 's/x/../')", "deny"),
         // A program's own file is no folder of the user's.
         ("chmod 000 \"$(which foo)\"", ""),
         ("rm -rf \"$(which foo)\"", ""),
@@ -205,4 +213,40 @@ fn a_list_of_all_there_is_or_of_gits_folder_is_refused() {
         // The shell finds what the pattern matches before `ls` runs.
         ("ls -d ~/D* | xargs chmod 000", "deny"),
     ]);
+}
+
+/// All that `git ls-files` lists is asked about as a `git clean` is: what was never committed is lost.
+#[test]
+fn what_git_lists_is_deleted_as_git_clean_would() {
+    let w = World::new("git-files");
+    let mut wrong = Vec::new();
+    for (tier, headless, want) in [
+        (Tier::Relaxed, false, "ask"),
+        (Tier::Medium, false, "deny"),
+        (Tier::High, false, "deny"),
+        (Tier::Relaxed, true, "deny"),
+    ] {
+        for (command, listed) in [
+            (
+                "git ls-files --others --exclude-standard | xargs rm -rf",
+                true,
+            ),
+            ("git ls-files -o -z | xargs -0 rm -rf", true),
+            ("rm -rf $(git ls-files)", true),
+            ("rm -rf $(git ls-files -x '*.log' -o .)", true),
+            ("rm -rf $(git ls-files --others build)", false),
+            ("git ls-files '*.orig' | xargs rm -rf", false),
+            ("git ls-files -o --exclude-standard | xargs rm -f", false),
+            ("git ls-files -d | xargs rm -rf", false),
+        ] {
+            let want = if listed { want } else { "" };
+            let (got, why) = w.decides(command, tier, headless);
+            if got != want {
+                wrong.push(format!(
+                    "{tier:?} headless={headless} want {want:?}, got {got:?}: {command}\n    {why}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }

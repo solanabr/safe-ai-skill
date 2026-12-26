@@ -2145,3 +2145,36 @@ fn a_brace_list_expands_as_bash_expands_it() {
     assert!(!words("grep x '.(ssh|aws)'")[2].splits);
     assert!(!words("f() { :; }")[0].splits);
 }
+
+/// The substitutions that stand for a list the line does not show, and the words it spells beside
+/// one.
+#[test]
+fn a_list_xargs_reads_is_noted() {
+    for (line, lists, last) in [
+        (
+            "cat list | xargs rm",
+            &["$(cat list)"][..],
+            "rm $(cat list) $XARGS",
+        ),
+        ("xargs rm < list", &["$(cat list)"], "rm $(cat list) $XARGS"),
+        (
+            "(echo ~/a; cat list) | xargs rm",
+            &["$(cat /dev/stdin)"],
+            "rm ~/a $(cat /dev/stdin) $XARGS",
+        ),
+        (
+            "printf '%s\\n' a \"$HOME/b\" \"$c\" | sort | tee log | xargs rm",
+            &["$(printf '%s\\n' a \"$HOME/b\" \"$c\" | sort | tee log)"],
+            "rm a $HOME/b $(printf '%s\\n' a \"$HOME/b\" \"$c\" | sort | tee log) $XARGS",
+        ),
+        ("echo a b | xargs rm", &[], "rm a b $XARGS"),
+        ("rm $(cat list)", &[], "rm $(cat list)"),
+        ("find . -name x | xargs rm", &[], "rm $XARGS"),
+    ] {
+        let parsed = parse(line);
+        assert_eq!(parsed.lists, lists, "{line}");
+        let words = parsed.commands.last().unwrap().words.iter();
+        let words: Vec<&str> = words.map(|w| w.text.as_str()).collect();
+        assert_eq!(words.join(" "), last, "{line}");
+    }
+}

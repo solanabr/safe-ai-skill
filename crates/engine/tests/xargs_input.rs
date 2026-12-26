@@ -11,6 +11,7 @@
 mod common;
 mod linkworld;
 
+use common::Tier;
 use linkworld::{shown, Call, World, DECIDING, OFF};
 
 /// The world, with `pp` in the project a link to the plugins' data folder, `d.txt` that holds the
@@ -139,7 +140,12 @@ fn an_xargs_line_gets_what_its_twin_gets() {
     for setting in settings {
         for (line, twin) in TWINS {
             let (got, why) = w.decide(setting, &Call::bash(*line));
-            let want = w.verdict(setting, &Call::bash(*twin));
+            // Below Medium a delete of what a list names is silent (`xargs_lists`).
+            let listed = twin.contains("rm -rf $(cat d.txt") && !line.contains("$(cat");
+            let want = match listed && matches!(setting.tier, Tier::Off | Tier::Relaxed) {
+                true => String::new(),
+                false => w.verdict(setting, &Call::bash(*twin)),
+            };
             println!("{:<18} {got:<5} (twin: {want:<5}) {line}", shown(setting));
             if got != want || why.contains(linkworld::DEADLINE) {
                 let shown = shown(setting);

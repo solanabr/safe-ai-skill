@@ -186,6 +186,8 @@ enum Kind {
     Unnamed,
     /// A personal folder's name spelled out below a folder a variable nothing in sight sets names.
     Unseen,
+    /// All that `git ls-files` lists: what `git clean` deletes, or the files under git.
+    GitFiles,
 }
 
 impl Kind {
@@ -212,6 +214,7 @@ impl Kind {
             Kind::Made => "a folder the line makes first",
             Kind::Unnamed => "a folder a command substitution names",
             Kind::Unseen => "a personal folder of the home, if that is what the variable names",
+            Kind::GitFiles => "the files git lists in the project",
         }
     }
 
@@ -355,12 +358,13 @@ impl Hit {
     /// Whether a CI run may do it below Medium: it empties the project but for its `.git`, and a
     /// runner's checkout holds nobody's work. Never with a variable that read as empty.
     fn is_routine_in_ci(&self) -> bool {
-        self.empty.is_none() && self.is_discard()
+        self.empty.is_none() && (self.is_discard() || self.kind == Kind::GitFiles)
     }
 
     /// Its place among several, the worst first.
-    fn rank(&self) -> (bool, bool) {
-        (self.is_routine_in_ci(), self.kind.is_one_folder())
+    fn rank(&self) -> (bool, bool, bool) {
+        let listed = self.kind == Kind::GitFiles;
+        (listed, self.is_routine_in_ci(), self.kind.is_one_folder())
     }
 }
 
@@ -433,6 +437,10 @@ pub fn decide_in(command: &str, session: &Session, runtime: &TierContext) -> Opt
     {
         return None;
     }
+    // As the git guard has a `git clean`: what was never committed is lost, and nothing else.
+    if hit.kind == Kind::GitFiles && tier < Tier::Medium {
+        return Some(Verdict::Ask(reason));
+    }
     Some(Verdict::Deny(reason))
 }
 
@@ -492,6 +500,9 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool)
     // Sure are the links an archive on disk holds too, where the line unpacks it.
     let unpacked = crate::gates::secrets::copied_links(&parsed, &session.cwd);
     places.links.add_read(unpacked.links);
+    if tier < Tier::Medium {
+        places.lists = parsed.lists.clone();
+    }
     let mut found: Vec<(Hit, How)> = Vec::new();
     let mut kept = Kept::default();
     let mut reads = Reads::default();
@@ -525,7 +536,9 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool)
             How::Rsync => rsync(args, scope, &places).map(|hit| (hit, how)),
             How::Move | How::Remove => None,
         };
-        let lost = hit.filter(|(hit, _)| !(hit.is_discard() && kept.all && tier < Tier::Medium));
+        let kept = kept.all && tier < Tier::Medium;
+        let discards = |hit: &Hit| hit.is_discard() || hit.kind == Kind::GitFiles;
+        let lost = hit.filter(|(hit, _)| !(discards(hit) && kept));
         found.extend(lost);
     });
     (found, reads.unread)
@@ -607,6 +620,9 @@ struct Places {
     /// How many parts that may be links the line's deletes were followed through
     /// ([`Places::follows_one_more`]).
     followed: std::cell::Cell<usize>,
+    /// Below Medium, the substitutions that stand for what a list the line does not show hands an
+    /// `xargs` ([`shell::Parsed::lists`]).
+    lists: Vec<String>,
 }
 
 impl Places {
@@ -627,6 +643,7 @@ impl Places {
             links: targets::LinksByThen::default(),
             dots: std::cell::Cell::new(false),
             followed: std::cell::Cell::new(0),
+            lists: Vec::new(),
         }
     }
 
@@ -871,10 +888,16 @@ impl Places {
                 return Some(hit);
             }
         }
+        if let Some(all) = scope.git_files(word) {
+            return (all && act == Act::Delete).then(|| Hit {
+                kind: Kind::GitFiles,
+                ..Hit::unnamed(&word.text)
+            });
+        }
         // All of a folder a substitution the hook cannot work out names, or the folder a `cd` went
-        // into that way.
+        // into that way; not what a list hands an `xargs`, below Medium.
         if unknown_folder_all_of(word, scope) {
-            return Some(Hit::unnamed(&word.text));
+            return (!self.is_a_list(word, scope)).then(|| Hit::unnamed(&word.text));
         }
         // A part named inside such a folder, as after a `cd` into it: `"$(cat d.txt)"/.ssh` as
         // `cd "$(cat d.txt)" && rm -rf .ssh`.
@@ -902,6 +925,16 @@ impl Places {
             Some(Hit { any_name, ..hit })
         });
         hits.min_by_key(Hit::rank)
+    }
+
+    /// Whether `word` is what a list the line does not show hands an `xargs` ([`Places::lists`]); not
+    /// where it lists what a guarded folder holds (`ls ~ | xargs rm -rf`).
+    fn is_a_list(&self, word: &Word, scope: &Scope) -> bool {
+        self.lists.iter().any(|list| {
+            let code = list.strip_prefix("$(").and_then(|c| c.strip_suffix(')'));
+            word.text.starts_with(list.as_str())
+                && !code.is_some_and(|code| scope.lists_a_guarded_folder(code))
+        })
     }
 
     /// The hit of a delete of `word` that is a personal folder's name spelled out below a folder that a
@@ -989,6 +1022,18 @@ impl Places {
                 let has = |w: &Word| w.text.starts_with('-') && w.text.contains(letter);
                 args.iter().any(has)
             };
+            // All that begins with what is put before each name (`dist/*`).
+            if let Some(prefix) = &listing.prefix {
+                let begins = |end: &str| Word {
+                    text: format!("{prefix}{end}"),
+                    splits: true,
+                    ..Word::default()
+                };
+                let hidden = given('a') || given('A');
+                let words = [Some("*"), hidden.then_some(".*")].into_iter().flatten();
+                let hits = words.filter_map(|end| self.target(&begins(end), scope, act));
+                return hits.min_by_key(Hit::rank);
+            }
             let itself = given('d');
             let operands = args.iter().filter(|w| !w.text.starts_with('-'));
             let named = |w: &&Word| itself || targets::is_pattern(&w.text);
@@ -1880,9 +1925,14 @@ fn refusal(hit: &Hit, how: How) -> String {
              in the home or the project it removes what cannot be undone; spell the folder out, \
              or ask the user to run it."
         ),
+        _ if hit.kind == Kind::GitFiles => format!(
+            "safe-ai-skill delete guard: this deletes all the files `{shown}` lists, and of those what \
+             is not committed would be lost, as with `git clean`; name the paths to delete, or confirm \
+             that nothing uncommitted is lost."
+        ),
         _ if hit.kind == Kind::Unseen && hit.all => format!(
             "safe-ai-skill delete guard: this deletes everything `find` reaches under `{shown}`, a \
-             folder only a variable names that nothing in sight sets, and with no value it may be the \
+             folder only a variable names that nothing in sight sets, and with no value it is the \
              folder the command runs in; write `${{NAME:?}}` so an unset variable stops the command, \
              spell the folder out, or ask the user to run it."
         ),
@@ -2406,6 +2456,9 @@ const KEYPAIR_GLOB_ENTRIES: usize = 65_536;
 const MAX_KEYPAIR_READS: usize = 32_768;
 const MAX_KEYPAIR_PARSES: usize = 4096;
 
+/// Files read ahead at a time ([`texts_to_parse`]): those after a keypair are read for nothing.
+const READ_TOGETHER: usize = 1024;
+
 /// What a line's delete guard says when files it deletes were left unread ([`KEYPAIR_GLOB_ENTRIES`],
 /// [`MAX_KEYPAIR_READS`], [`MAX_KEYPAIR_PARSES`]).
 const UNREAD: &str = "safe-ai-skill delete guard: this deletes more files than the guard reads to \
@@ -2500,23 +2553,24 @@ fn keypair_read(
                 }
                 false => readings,
             };
-            let paths: Vec<PathBuf> = paths.into_iter().filter(|p| may_hold_keypair(p)).collect();
+            let sized = crate::localfs::together(&paths, |path| may_hold_keypair(path));
+            let sized = paths.into_iter().zip(sized).filter(|(_, sized)| *sized);
+            let paths: Vec<PathBuf> = sized.map(|(path, _)| path).collect();
             if quiet && (!complete || reads.done + paths.len() > MAX_KEYPAIR_READS) {
                 continue;
             }
             reads.unread |= !complete;
-            for path in paths {
+            let batches = paths.chunks(READ_TOGETHER);
+            let read = batches.flat_map(|batch| batch.iter().zip(texts_to_parse(batch)));
+            for (path, text) in read {
                 if reads.done >= MAX_KEYPAIR_READS || reads.parsed >= MAX_KEYPAIR_PARSES {
                     reads.unread |= !quiet;
                     return None;
                 }
                 reads.done += 1;
-                let Some(text) = keypair_sized_text(&path) else {
+                let Some(text) = text else {
                     continue;
                 };
-                if !parsed_as_keypair(&text) {
-                    continue;
-                }
                 reads.parsed += 1;
                 if !holds_keypair(&text) {
                     continue;
@@ -2525,7 +2579,7 @@ fn keypair_read(
                     true => dirs
                         .iter()
                         .find_map(|dir| path.strip_prefix((*dir)?).ok())
-                        .unwrap_or(&path)
+                        .unwrap_or(path)
                         .to_string_lossy()
                         .into_owned(),
                     false => word.text.clone(),
@@ -2571,14 +2625,16 @@ impl KeypairFiles {
     /// Whether the file at `path`, or where a link there leads, holds a Solana keypair; `None` once
     /// the budgets are spent. A stat tells most files apart without opening them ([`candidate`]).
     fn holds(&mut self, path: &Path) -> Option<bool> {
-        candidate(path).map_or(Some(false), |path| self.read_once(&path))
+        candidate(path).map_or(Some(false), |path| {
+            self.read_once(&path, || text_to_parse(&path))
+        })
     }
 
-    fn read_once(&mut self, path: &Path) -> Option<bool> {
+    fn read_once(&mut self, path: &Path, text: impl FnOnce() -> Option<String>) -> Option<bool> {
         if let Some(known) = self.read.get(path) {
             return *known;
         }
-        let found = self.read_text(path);
+        let found = self.read_text(text);
         self.read.insert(path.to_path_buf(), found);
         found
     }
@@ -2598,22 +2654,30 @@ impl KeypairFiles {
             self.reads.unread = true;
             return false;
         }
-        found.iter().any(|path| self.holds(path) == Some(true))
+        found.chunks(READ_TOGETHER).any(|batch| {
+            let there =
+                crate::localfs::together(batch, |path| crate::localfs::symlink_metadata(path));
+            let files = batch.iter().zip(there);
+            let files: Vec<PathBuf> = files
+                .filter_map(|(path, at)| candidate_at(path, at))
+                .collect();
+            let texts = texts_to_parse(&files);
+            let mut read = files.iter().zip(texts);
+            read.any(|(path, text)| self.read_once(path, || text) == Some(true))
+        })
     }
 
-    fn read_text(&mut self, path: &Path) -> Option<bool> {
+    /// Whether the `text` of one more file ([`text_to_parse`]) is a Solana keypair.
+    fn read_text(&mut self, text: impl FnOnce() -> Option<String>) -> Option<bool> {
         let reads = &mut self.reads;
         if reads.unread || reads.done >= MAX_KEYPAIR_READS || reads.parsed >= MAX_KEYPAIR_PARSES {
             reads.unread = true;
             return None;
         }
         reads.done += 1;
-        let Some(text) = keypair_sized_text(path) else {
+        let Some(text) = text() else {
             return Some(false);
         };
-        if !parsed_as_keypair(&text) {
-            return Some(false);
-        }
         reads.parsed += 1;
         Some(holds_keypair(&text))
     }
@@ -2828,7 +2892,12 @@ const KEYPAIR_SIZES: std::ops::RangeInclusive<u64> = MIN_KEYPAIR_BYTES..=MAX_KEY
 /// The file to read for a keypair at `path`: it, a regular file of a keypair's size, or where a link
 /// there leads, if that is one ([`may_hold_keypair`]). Told from a stat without opening it.
 fn candidate(path: &Path) -> Option<PathBuf> {
-    match crate::localfs::symlink_metadata(path) {
+    candidate_at(path, crate::localfs::symlink_metadata(path))
+}
+
+/// [`candidate`], with what is `there` looked up.
+fn candidate_at(path: &Path, there: std::io::Result<std::fs::Metadata>) -> Option<PathBuf> {
+    match there {
         Ok(meta) if meta.file_type().is_symlink() => crate::localfs::canonicalize(path)
             .ok()
             .filter(|real| may_hold_keypair(real)),
@@ -2856,6 +2925,16 @@ fn keypair_sized_text(path: &Path) -> Option<String> {
         .read_to_string(&mut text)
         .ok()?;
     Some(text)
+}
+
+/// The text of the file at `path` when it is one to parse for a keypair ([`parsed_as_keypair`]).
+fn text_to_parse(path: &Path) -> Option<String> {
+    keypair_sized_text(path).filter(|text| parsed_as_keypair(text))
+}
+
+/// [`text_to_parse`] of each of `paths`, in their order.
+fn texts_to_parse(paths: &[PathBuf]) -> Vec<Option<String>> {
+    crate::localfs::together(paths, |path| text_to_parse(path))
 }
 
 /// Whether `text` is parsed to tell whether it is a keypair ([`holds_keypair`]): its first byte is `[`,
@@ -2910,8 +2989,9 @@ fn find(cmd: &SimpleCommand, scope: &Scope, places: &Places) -> Option<(Hit, How
             let hits = starts.iter().filter_map(|word| {
                 let hit = places.target_as(word, scope, finder.follows_starts(), act);
                 let unseen = || {
-                    // All of a folder only a variable names stays refused.
-                    let all = finder.untested() && scope.only_unseen(word);
+                    // `find $X -delete` with no X deletes in the folder the command is in; the
+                    // quoted form deletes nothing, as `rm -rf "$X"`.
+                    let all = finder.untested() && word.splits && scope.only_unseen(word);
                     let all = all.then(|| Hit::all_unseen(&word.text));
                     all.or_else(|| places.below_unseen(word, scope))
                 };
@@ -3822,6 +3902,7 @@ mod tests {
             links: targets::LinksByThen::default(),
             dots: std::cell::Cell::new(false),
             followed: std::cell::Cell::new(0),
+            lists: Vec::new(),
         };
         let kind = |p: &str| places.classify_one(Path::new(p), false);
         assert_eq!(kind("/"), Some(Kind::Root));
