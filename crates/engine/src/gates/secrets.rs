@@ -1147,6 +1147,7 @@ fn decide_words(
                     true => &tokens[1..],
                     false => &[],
                 },
+                moves: program == "mv" && dest != Some(index) && !arg.ends_with(['/', '.']),
             };
             if let Some(decision) = secret_tree_decision(arg, &program, policy, cwd, how) {
                 if hold(&mut held, decision) {
@@ -1967,6 +1968,9 @@ struct Reach<'a> {
     /// For the place it copies or moves to, the words it is given: a link among them goes there and
     /// is not gone through (`mv "$TMPDIR"/sshl d/s`).
     given: &'a [String],
+    /// It moves the path itself: a link that the line put there, or a folder that holds one, goes along
+    /// and is not gone through (`mv "$TMPDIR"/sshl d/s && mv d/s e/`).
+    moves: bool,
 }
 
 /// [`secret_arg_decision`], where `program` reaches `arg` as `how` says.
@@ -2123,15 +2127,9 @@ fn linked_class(
         if paths.iter().any(|path| copied.under_unread(path, how.tree)) {
             secretpath::leave_unread();
         }
-        let links = || {
-            copied
-                .links
-                .iter()
-                .filter(|(_, from)| !given.contains(from))
-        };
         let through = paths
             .iter()
-            .flat_map(|path| through_copied(path, links(), how.tree));
+            .flat_map(|path| copied.through(path, how, &given));
         let through: Vec<PathBuf> = through.collect();
         let mut reads = paths.iter().chain(&through);
         let unseen = match line.unpacked && !how.writes {
@@ -2214,16 +2212,9 @@ fn any_name_class(word: &str, policy: &Policy, cwd: Option<&Path>) -> Option<Arg
         // The parts after the last one that names nothing, by their own name: `~/$D/id_ed25519`.
         let after = |word: &String| {
             let rest = word.rsplit(unknowns::UNSET).next().unwrap_or_default();
-            let Some(mut rest) = rest.strip_prefix('/') else {
+            let Some(rest) = rest.strip_prefix('/').map(past_steps_up) else {
                 return false;
             };
-            // A step up from a folder that names nothing names nothing either.
-            while let Some(below) = ["../", "./", "/"]
-                .iter()
-                .find_map(|up| rest.strip_prefix(up))
-            {
-                rest = below;
-            }
             if rest.is_empty() {
                 return false;
             }
@@ -2240,7 +2231,10 @@ fn any_name_class(word: &str, policy: &Policy, cwd: Option<&Path>) -> Option<Arg
     if store && unset.is_none_or(spelled) {
         return Some(ArgClass::Secret("credential store".to_string()));
     }
-    let rests = any.rests.iter().map(PathBuf::from);
+    let rests = any
+        .rests
+        .iter()
+        .map(|rest| PathBuf::from(past_steps_up(rest)));
     let mut places = rests.flat_map(|rest| {
         let places = home.iter().map(|home| home.join(&rest)).collect::<Vec<_>>();
         places.into_iter().chain([rest])
@@ -2249,6 +2243,19 @@ fn any_name_class(word: &str, policy: &Policy, cwd: Option<&Path>) -> Option<Arg
         let class = classify_arg(&path.to_string_lossy(), policy);
         class.filter(|class| matches!(class, ArgClass::Secret(_)))
     })
+}
+
+/// `path`, relative to a folder the hook does not know, after the steps up (`..`) it begins with, which
+/// lead to one it does not know either: `../.aws/credentials` is `.aws/credentials` in some folder.
+fn past_steps_up(path: &str) -> &str {
+    let mut path = path;
+    while let Some(rest) = ["../", "./", "/"]
+        .iter()
+        .find_map(|up| path.strip_prefix(up))
+    {
+        path = rest;
+    }
+    path
 }
 
 /// Whether `name`, the last part of a word (lowercase), could name a secret by its name: one
@@ -2369,6 +2376,13 @@ fn read_unseen(policy: &Policy) -> Option<Decision> {
 pub(crate) struct CopiedLinks {
     /// Each copy or link, as where it goes and what a path through it reaches.
     pub(crate) links: Vec<(PathBuf, PathBuf)>,
+    /// Each folder the line copies or moves, as where it goes and which it is: a path into the copy
+    /// goes through the links that the folder holds.
+    folders: Vec<(PathBuf, PathBuf)>,
+    /// All of those as the commands place them, each with the command's index.
+    placed: Vec<(usize, PathBuf, PathBuf)>,
+    /// A command may run again after a later one ([`crate::gates::targets::runs_as_spelled`]).
+    repeats: bool,
     /// Where the line unpacks an archive the hook could not read for its links, past its caps or
     /// malformed ([`unpack::link_entries`]), or with renames it does not read
     /// ([`unpack::Unpack::of_tar`]): what it puts there may be a link to anywhere.
@@ -2380,9 +2394,63 @@ pub(crate) struct CopiedLinks {
 }
 
 impl CopiedLinks {
+    /// That of no line.
+    pub(crate) const NEW: CopiedLinks = CopiedLinks {
+        links: Vec::new(),
+        folders: Vec::new(),
+        placed: Vec::new(),
+        repeats: false,
+        unread: Vec::new(),
+        unseen: Vec::new(),
+    };
+
     /// Whether the line copies no link and unpacks nothing left unread or unseen.
     pub(crate) fn is_empty(&self) -> bool {
-        self.links.is_empty() && self.unread.is_empty() && self.unseen.is_empty()
+        self.links.is_empty()
+            && self.folders.is_empty()
+            && self.unread.is_empty()
+            && self.unseen.is_empty()
+    }
+
+    /// `path` read, as `how` says, through what the line places ([`through_copied`]), one copy after
+    /// another where what is copied lies below an earlier copy (`mv l d/a; ln -s a d/c`); none that goes
+    /// to where a path of `given` is from.
+    fn through(&self, path: &Path, how: Reach<'_>, given: &[PathBuf]) -> Vec<PathBuf> {
+        let placed = self.links.iter().chain(&self.folders);
+        let placed = placed
+            .filter(|(to, from)| !given.contains(from) && !(how.moves && path == to.as_path()));
+        let tree = how.tree && !how.moves;
+        let through = through_all(path, placed.map(|(to, from)| (to, from)), tree);
+        let real = |path: PathBuf| secretpath::resolved_prefix(&path).unwrap_or(path);
+        through.into_iter().map(real).collect()
+    }
+
+    /// [`CopiedLinks::through`] for the command at `at`, which reads through what the commands before
+    /// it place, or any other one where a command may run again; with none, through all.
+    pub(crate) fn before(&self, path: &Path, at: Option<usize>) -> Vec<PathBuf> {
+        through_all(path, self.placed_before(at), false)
+    }
+
+    /// What the line places below the folder `folder` before the command at `at`: what each copy and
+    /// link in it reaches, for a reader that follows them.
+    pub(crate) fn placed_below(&self, folder: &Path, at: Option<usize>) -> Vec<PathBuf> {
+        let below = self
+            .placed_before(at)
+            .filter(|(to, _)| to.starts_with(folder) && to.as_path() != folder);
+        below.map(|(_, from)| from.clone()).collect()
+    }
+
+    fn placed_before(
+        &self,
+        at: Option<usize>,
+    ) -> impl Iterator<Item = (&PathBuf, &PathBuf)> + Clone {
+        let before = move |by: usize| match (at, self.repeats) {
+            (None, _) => true,
+            (Some(at), true) => by != at,
+            (Some(at), false) => by < at,
+        };
+        let placed = self.placed.iter().filter(move |(by, _, _)| before(*by));
+        placed.map(|(_, to, from)| (to, from))
     }
 
     /// Whether `path` is below where the line unpacks a tar left unread ([`CopiedLinks::unread`]),
@@ -2406,14 +2474,15 @@ fn below(path: &Path, place: &Path, tree: bool) -> bool {
 }
 
 /// The links there now that the line `parsed`, which starts in `cwd`, copies, moves or installs
-/// (`cp`, `mv`, `install`, `rsync`, `ditto`, in the folder each runs in), and the links it makes
-/// with `ln`, each as where the copy or link goes and what a path through it reaches: the link
-/// copied, or what the link made points to (from its own folder when symbolic). A read through
-/// the copy reads what one through the link reads, whether the copy is a link again (`cp -a`,
-/// `cp -P`, `mv`, `rsync -a`) or what the link leads to (`cp -L`, `install`). The copy goes into a
-/// folder the line names under the link's own name (`cp -a l d/`), else becomes the name the line
-/// gives; with a trailing slash (`rsync -a l/ d`, BSD `cp -R l/ d`), or by `ditto`, what the link
-/// leads to may go into the folder itself.
+/// (`cp`, `mv`, `install`, `rsync`, `ditto`, in the folder each runs in), and the links it makes with
+/// `ln`, each as where the copy or link goes and what a path through it reaches: the link copied, or
+/// what the link made points to (from its own folder when symbolic). A read through the copy reads
+/// what one through the link reads, whether the copy is a link again (`cp -a`, `cp -P`, `mv`,
+/// `rsync -a`) or what the link leads to (`cp -L`, `install`). The copy goes into a folder the line
+/// names under the link's own name (`cp -a l d/`), else becomes the name the line gives; with a
+/// trailing slash (`rsync -a l/ d`, BSD `cp -R l/ d`), or by `ditto`, what the link leads to may go
+/// into the folder itself. A folder it copies or moves takes the links it holds along
+/// ([`CopiedLinks::folders`]): a path into the copy is the same path into the folder.
 ///
 /// A tar that packs to a pipe into a tar that unpacks from it
 /// (`tar -cf - -C "$TMPDIR" sshl | tar -xf - -C d`) copies what the first is given, under the name
@@ -2434,6 +2503,9 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
     let start = targets::Scope::new(&env, home, None, cwd, false);
     let link = |path: &Path| crate::localfs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
     let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut folders: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // Where in those lists what each command places starts, with the command's index.
+    let mut starts: Vec<(usize, usize, usize)> = Vec::new();
     let mut unread: Vec<PathBuf> = Vec::new();
     let mut unseen: Vec<(PathBuf, Unseen)> = Vec::new();
     // The files the line downloads or writes before it unpacks them: what is on disk now under such
@@ -2455,6 +2527,8 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
     // A command may run again after the last one spelled.
     let repeats = !targets::runs_as_spelled(parsed);
     targets::walk(parsed, start, &mut |cmd, streams, scope| {
+        // A command the walk gives no index for counts as the first.
+        starts.push((streams.map_or(0, |s| s.command), out.len(), folders.len()));
         let dir = scope.dir.as_deref();
         let named = |word: &Word| -> Vec<PathBuf> {
             let texts = scope.texts(word);
@@ -2670,6 +2744,11 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
                         copies.extend(made.iter().map(|at| (at.clone(), from.clone())));
                     }
                     if !ln && !link(&from) {
+                        // A folder takes the links it holds along; one not there yet may be made by
+                        // the line.
+                        if !crate::localfs::is_file(&from) {
+                            folders.extend(made.into_iter().map(|at| (at, from.clone())));
+                        }
                         continue;
                     }
                     for at in made {
@@ -2685,14 +2764,32 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
             }
         }
     });
+    let ends = starts
+        .iter()
+        .skip(1)
+        .map(|(_, links, copies)| (*links, *copies));
+    let ends = ends.chain([(out.len(), folders.len())]);
+    let mut placed: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
+    for ((by, links, copies), (links_end, copies_end)) in starts.iter().zip(ends) {
+        let new = out[*links..links_end].iter();
+        let new = new.chain(&folders[*copies..copies_end]);
+        placed.extend(new.map(|(to, from)| (*by, to.clone(), from.clone())));
+    }
+    placed.sort();
+    placed.dedup();
     out.sort();
     out.dedup();
+    folders.sort();
+    folders.dedup();
     unread.sort();
     unread.dedup();
     unseen.sort();
     unseen.dedup();
     CopiedLinks {
         links: out,
+        folders,
+        placed,
+        repeats,
         unread,
         unseen,
     }
@@ -2878,15 +2975,45 @@ fn restored_entries(
     restored
 }
 
+/// Most copies one path is read through, one after another ([`through_all`]).
+const MAX_THROUGH: usize = 4;
+
+/// `path` read through each copy of `placed` ([`through_copied`]), and what that gives through the
+/// others again, up to [`MAX_THROUGH`] times.
+fn through_all<'a>(
+    path: &Path,
+    placed: impl Iterator<Item = (&'a PathBuf, &'a PathBuf)> + Clone,
+    tree: bool,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut last = vec![path.to_path_buf()];
+    for _ in 0..MAX_THROUGH {
+        let mut next: Vec<PathBuf> = Vec::new();
+        for path in &last {
+            for through in through_copied(path, placed.clone(), tree) {
+                if !out.contains(&through) && !next.contains(&through) {
+                    next.push(through);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        out.extend(next.iter().cloned());
+        last = next;
+    }
+    out
+}
+
 /// `path` read through each link the line copies or moves ([`copied_links`]): where a copy is a
 /// part of it (`d/sshl/id_ed25519`, a pattern part matching the copy's name too), the same rest
-/// after the link it copies, where its links lead. Where `path` is a folder that holds a copy and
+/// after the link it copies. Where `path` is a folder that holds a copy and
 /// is read with all below it (`tree`), what the link leads to, with all in it: such a reader may
 /// follow the link, as GNU `grep -R` does, taken at its worst
 /// (`cp -a "$TMPDIR"/sshl d/; grep -R . d/`). The copy's own destination is no such read.
 fn through_copied<'a>(
     path: &Path,
-    copied: impl IntoIterator<Item = &'a (PathBuf, PathBuf)>,
+    copied: impl IntoIterator<Item = (&'a PathBuf, &'a PathBuf)>,
     tree: bool,
 ) -> Vec<PathBuf> {
     let parts: Vec<std::path::Component> = path.components().collect();
@@ -2895,7 +3022,7 @@ fn through_copied<'a>(
         let copy: Vec<std::path::Component> = to.components().collect();
         if parts.len() < copy.len() {
             if tree && copy.starts_with(&parts) {
-                out.extend(secretpath::resolved_prefix(from).or(Some(from.clone())));
+                out.push(from.clone());
             }
             continue;
         }
@@ -2910,9 +3037,10 @@ fn through_copied<'a>(
         if !same {
             continue;
         }
-        let rest: PathBuf = parts[copy.len()..].iter().collect();
-        let through = from.join(rest);
-        out.extend(secretpath::resolved_prefix(&through).or(Some(through)));
+        out.push(match parts.len() == copy.len() {
+            true => from.clone(),
+            false => from.join(parts[copy.len()..].iter().collect::<PathBuf>()),
+        });
     }
     out
 }
@@ -2999,9 +3127,9 @@ fn line_dirs(parsed: &Parsed, cwd: &Path, names: &LineNames) -> (Vec<PathBuf>, b
     let start = targets::Scope::new(&env, homes.first().map(PathBuf::as_path), None, cwd, false);
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut unknown = false;
-    // After a `cd` the hook cannot place, where the line runs is not known.
-    let mut lost = false;
-    let mut unset = false;
+    // After a `cd` the hook cannot place, where the line runs is not known; and whether what it went
+    // to names nothing by itself.
+    let mut after: secretpath::AfterCd<(bool, bool)> = secretpath::AfterCd::of(parsed);
     let mut visit = |scope: &targets::Scope, lost: bool, unset: bool| {
         if lost || scope.unplaced_dir() {
             unknown |= !unset;
@@ -3018,13 +3146,15 @@ fn line_dirs(parsed: &Parsed, cwd: &Path, names: &LineNames) -> (Vec<PathBuf>, b
             }
         }
     };
-    let end = targets::walk(parsed, start, &mut |cmd, _, scope| {
+    let end = targets::walk(parsed, start, &mut |cmd, streams, scope| {
+        let (lost, unset) = after.before(streams);
         visit(scope, lost, unset);
         if matches!(cmd.program().as_str(), "cd" | "pushd") {
-            lost = secretpath::cd_lost(cmd, scope, lost);
-            unset = names.unset_folder(cmd, scope, unset);
+            let lost = secretpath::cd_lost(cmd, scope, lost);
+            after.leaves(streams, (lost, names.unset_folder(cmd, scope, unset)));
         }
     });
+    let (lost, unset) = after.at_end();
     // Where a redirect with no command runs: after the last `cd` (`cd ~ && < .aws/credentials`).
     visit(&end, lost, unset);
     let real: Vec<PathBuf> = dirs
@@ -8589,8 +8719,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_path_through_a_copied_link_reaches_what_the_link_does() {
-        let copied = vec![(PathBuf::from("/w/d/sshl"), PathBuf::from("/t/sshl"))];
-        let through = |path: &str| through_copied(Path::new(path), &copied, true);
+        let copied = [(PathBuf::from("/w/d/sshl"), PathBuf::from("/t/sshl"))];
+        let copied = || copied.iter().map(|(to, from)| (to, from));
+        let through = |path: &str| through_copied(Path::new(path), copied(), true);
         assert_eq!(through("/w/d/sshl/id"), vec![PathBuf::from("/t/sshl/id")]);
         assert_eq!(through("/w/d/*/id"), vec![PathBuf::from("/t/sshl/id")]);
         assert_eq!(through("/w/d/sshl"), vec![PathBuf::from("/t/sshl")]);
@@ -8599,7 +8730,7 @@ mod tests {
         assert!(through("/w/d/a.txt").is_empty());
         assert!(through("/w/e/sshl/id").is_empty());
         assert!(through("/w/e").is_empty());
-        let folder = |path: &str| through_copied(Path::new(path), &copied, false);
+        let folder = |path: &str| through_copied(Path::new(path), copied(), false);
         assert!(folder("/w/d").is_empty());
         assert_eq!(folder("/w/d/sshl/id"), vec![PathBuf::from("/t/sshl/id")]);
     }

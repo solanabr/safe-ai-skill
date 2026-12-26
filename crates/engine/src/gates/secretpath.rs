@@ -1077,6 +1077,75 @@ pub(crate) fn cd_lost(
     unknown || (lost && relative) || landings.iter().any(|landing| landing.is_unknown())
 }
 
+/// What a guard keeps of the last `cd` before each command of a line, such as whether the hook can place
+/// the folder it went to ([`cd_lost`]): a `cd` in a subshell, a substitution or a script of its own
+/// changes nothing once that has ended (`X=$(cd "$D" && ls); cat a.txt`).
+pub(crate) struct AfterCd<T> {
+    /// The subshells and scripts that each command runs in, by the step each starts at, outermost
+    /// first.
+    inside: std::collections::HashMap<usize, Vec<usize>>,
+    /// What each `cd` so far left, with what it runs in.
+    left: Vec<(Vec<usize>, T)>,
+    /// The command asked about last: an earlier one after it begins another pass over the line.
+    last: usize,
+}
+
+impl<T: Copy + Default> AfterCd<T> {
+    pub(crate) fn of(parsed: &crate::context::shell::Parsed) -> AfterCd<T> {
+        use crate::context::shell::Step;
+        let mut open: Vec<usize> = Vec::new();
+        let mut inside = std::collections::HashMap::new();
+        // The first step enters the line itself, and the last one leaves it.
+        for (at, step) in parsed.steps.iter().enumerate().skip(1) {
+            match step {
+                Step::Enter { .. } => open.push(at),
+                Step::Leave => {
+                    open.pop();
+                }
+                Step::Run(command) => {
+                    inside.insert(*command, open.clone());
+                }
+                _ => {}
+            }
+        }
+        AfterCd {
+            inside,
+            left: Vec::new(),
+            last: 0,
+        }
+    }
+
+    /// What the `cd`s before the command that `streams` belongs to left it.
+    pub(crate) fn before(&mut self, streams: Option<&crate::context::shell::Streams>) -> T {
+        let Some(at) = streams.map(|s| s.command) else {
+            return self.left.last().map(|(_, left)| *left).unwrap_or_default();
+        };
+        if at < std::mem::replace(&mut self.last, at) {
+            self.left.clear();
+        }
+        let inside = self.inside.get(&at).cloned().unwrap_or_default();
+        self.standing(&inside)
+    }
+
+    /// What they left where the line ends.
+    pub(crate) fn at_end(&self) -> T {
+        self.standing(&[])
+    }
+
+    fn standing(&self, inside: &[usize]) -> T {
+        let mut left = self.left.iter().rev();
+        left.find(|(open, _)| inside.starts_with(open))
+            .map(|(_, left)| *left)
+            .unwrap_or_default()
+    }
+
+    /// The `cd` that `streams` belongs to leaves `left` to the commands after it.
+    pub(crate) fn leaves(&mut self, streams: Option<&crate::context::shell::Streams>, left: T) {
+        let inside = streams.and_then(|s| self.inside.get(&s.command));
+        self.left.push((inside.cloned().unwrap_or_default(), left));
+    }
+}
+
 /// Where the matches of the pattern `text`, for a command in `dir`, lead through their links when
 /// that is elsewhere ([`crate::gates::targets::matches`]): those readings alone, not the matches,
 /// which a guard judges as spelled. Empty when no match goes through a link.

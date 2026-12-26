@@ -82,6 +82,7 @@ use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::copyargs::Dest;
 use crate::gates::innerlinks::{self, Inside};
+use crate::gates::unknowns::{self, LineNames};
 use crate::gates::{credpaths, envread, exfil, fetchexec, finddelete, read, secretpath, secrets};
 use crate::headless::{self, Escape, Unattended};
 use crate::io::Decision;
@@ -5902,7 +5903,9 @@ fn path_check(
     let substitutes =
         |w: &Word| w.dynamic && (w.text.contains("$(") || w.text.contains(['`', '<', '>']));
     let shown = !names_read(commands) && !commands.iter().flat_map(|c| &c.words).any(substitutes);
+    let _at = Judged::enter();
     for (c, cmd) in commands.iter().enumerate() {
+        Judged::command(c);
         let program = cmd.program();
         cwds.track(cmd, sure);
         if is_metadata(cmd) || lists && (shows_no_content(cmd) || lists_in_loop(commands, cmd)) {
@@ -5929,7 +5932,8 @@ fn path_check(
             "zip" => true,
             _ => false,
         };
-        let keeps_links = archives && keeps_given_links(&program, &words[1..]);
+        let copies = matches!(program.as_str(), "cp" | "rsync");
+        let keeps_links = (archives || copies) && keeps_given_links(&program, &words[1..]);
         // A file a signer writes is no input of its: it is judged like `cp`'s destination, and a
         // keypair `solana-keygen --force` writes over like its deletion (a new file is none).
         let overwritten = crate::gates::wallet::forced_outfile(cmd).filter(|file| {
@@ -6812,6 +6816,15 @@ impl std::ops::Deref for Cwds {
 /// in each worst folder and by name ([`resolve_all`]). No path on disk has a NUL in it.
 const UNPLACED: &str = "\u{0}unplaced";
 
+/// Stands for a folder that names nothing by itself (`cd "$WORK/$NAME"`): a relative path from it counts
+/// only as far as it spells out a store of a home, a pattern and the folder itself not at all.
+const UNSET_FOLDER: &str = "\u{0}unset";
+
+/// Whether `dir` stands for a folder the hook does not know.
+fn unknown_folder(dir: &Path) -> bool {
+    matches!(dir.to_str(), Some(UNPLACED | UNSET_FOLDER))
+}
+
 impl Cwds {
     fn new(cwd: &Path) -> Cwds {
         Cwds {
@@ -6862,27 +6875,42 @@ impl Cwds {
         let placed: Vec<PathBuf> = self
             .logical
             .iter()
-            .filter(|dir| dir.as_os_str() != UNPLACED)
+            .filter(|dir| !unknown_folder(dir))
             .cloned()
             .collect();
-        let unplaced = placed.len() < self.logical.len();
+        let unknown_dirs: Vec<PathBuf> = self
+            .logical
+            .iter()
+            .filter(|dir| unknown_folder(dir))
+            .cloned()
+            .collect();
         // A folder the hook cannot spell out, from a command substitution or a variable it does not
         // know, cannot be placed; a lone variable the line does not set keeps the reading it had
-        // (`cd "$D"`). Unquoted with nothing in it, it leaves a bare `cd`, which goes to the home
-        // (bash and zsh): the home is a reading too (`cd $D`).
-        let unknown = expand_known(target).iter().any(|t| t.contains(['$', '`']));
+        // (`cd "$D"`). Unquoted with nothing in it, it leaves a bare `cd`, which goes to the home (bash
+        // and zsh): the home is a reading too (`cd $D`). One whose unknown parts name nothing by
+        // themselves is no place either ([`UNSET_FOLDER`]).
+        let texts = expand_known(target);
+        let unknown = texts.iter().any(|t| t.contains(['$', '`']));
         let lone = unknown && lone_unset_variable(target);
+        let unset = || {
+            texts
+                .iter()
+                .all(|t| !t.contains(['$', '`']) || names_nothing(t))
+        };
         if unknown && !lone {
             opens = false;
-            found.push(PathBuf::from(UNPLACED));
+            found.push(PathBuf::from(match unset() {
+                true => UNSET_FOLDER,
+                false => UNPLACED,
+            }));
         }
         let bare = lone && cd_word(cmd).is_some_and(|word| !word.quoted);
         let home = bare.then(|| "~".to_string());
         for variant in expand_vars(target).into_iter().chain(home) {
             // A `cd` relative to a directory that cannot be placed cannot be placed either.
-            if unplaced && is_relative(&variant) {
+            if !unknown_dirs.is_empty() && is_relative(&variant) {
                 opens = false;
-                found.push(PathBuf::from(UNPLACED));
+                found.extend(unknown_dirs.iter().cloned());
             }
             for dir in resolve_all(&variant, &placed) {
                 opens &= crate::localfs::is_dir(&dir);
@@ -7072,11 +7100,26 @@ fn is_relative(word: &str) -> bool {
     !(word.starts_with(['/', '~']) || word.as_bytes().get(1) == Some(&b':'))
 }
 
+/// Absolute candidates for `word` ([`spelled_places`]), and what each reaches through the links and
+/// folders that the line places before the command being judged ([`LineFacts::copied`]).
+fn resolve_all(word: &str, cwds: &[PathBuf]) -> Vec<PathBuf> {
+    let mut places = spelled_places(word, cwds);
+    let through: Vec<PathBuf> = line_facts(|line| match line.copied.is_empty() {
+        true => Vec::new(),
+        false => places
+            .iter()
+            .flat_map(|place| line.copied.before(place, line.at))
+            .collect(),
+    });
+    places.extend(through);
+    places
+}
+
 /// Absolute candidates for `word`: home forms expanded, relative forms joined to each cwd. From a
 /// directory that cannot be placed ([`UNPLACED`]) a relative path could be anywhere: it counts in
 /// each worst folder, the homes, the project and `/`, and each of its tails in each home
 /// (`home/.aws/credentials` as `~/.aws/credentials` too).
-fn resolve_all(word: &str, cwds: &[PathBuf]) -> Vec<PathBuf> {
+fn spelled_places(word: &str, cwds: &[PathBuf]) -> Vec<PathBuf> {
     let word = secretpath::separators(word);
     if word == "~" || word.starts_with("~/") {
         let rest = word.trim_start_matches('~').trim_start_matches('/');
@@ -7091,11 +7134,20 @@ fn resolve_all(word: &str, cwds: &[PathBuf]) -> Vec<PathBuf> {
     }
     let mut out = Vec::new();
     for cwd in cwds {
-        if cwd.as_os_str() != UNPLACED {
+        if !unknown_folder(cwd) {
             out.push(cwd.join(&word));
             continue;
         }
         let folded = fold_text(path);
+        if cwd.as_os_str() == UNSET_FOLDER {
+            let parts: Vec<_> = folded.components().collect();
+            let spelled = !crate::gates::targets::is_pattern(&word);
+            for start in (0..parts.len()).filter(|_| spelled) {
+                let tail: PathBuf = parts[start..].iter().collect();
+                out.extend(credpaths::home_dirs().into_iter().map(|h| h.join(&tail)));
+            }
+            continue;
+        }
         if let Some(project) = line_facts(|line| line.project.clone()) {
             out.push(project.join(&folded));
         }
@@ -7420,17 +7472,30 @@ fn literally(text: &str) -> String {
 /// substitution prints, or a variable no line sets. Each unknown piece stands for any text within
 /// its own part, and the literal text beside it still constrains that part ([`unknown_word`]). A
 /// word that starts known is a pattern whose matches, and the names it could be, decide
-/// ([`candidate_hit`]): `~/$d` could be `~/.aws`, `~/.config/$(cat d.txt)` a store in `.config`,
-/// while `~/backup-$(date +%F)` is only a `backup-…` name. A word that starts unknown could be
-/// anywhere: what follows its last unknown part counts in each home ([`unknown_tail_hit`]).
+/// ([`candidate_hit`]): `~/.config/$(cat d.txt)` could be a store in `.config`, while
+/// `~/backup-$(date +%F)` is only a `backup-…` name. Where each such piece names nothing by itself
+/// ([`names_nothing`]), it counts only for a place spelled out beside it: `~/.aws/$F`, not `~/$d`. A
+/// word that starts unknown could be anywhere: what follows its last unknown part counts in each
+/// home ([`unknown_tail_hit`]).
 fn unknown_hit(word: &str, cwds: &[PathBuf], exempt: Exempt) -> Option<Matched> {
+    let unset = names_nothing(word);
     let word = unknown_word(word)?;
     if word.starts_unknown() {
         return unknown_tail_hit(&word, exempt);
     }
+    if unset && !word.spells_place(cwds) {
+        return None;
+    }
     word.globs()
         .iter()
         .find_map(|glob| candidate_hit(glob, cwds, exempt))
+}
+
+/// Whether each part of `word` that the hook cannot know names nothing by itself
+/// ([`LineNames::unset_parts`]): only what is spelled out beside it counts.
+fn names_nothing(word: &str) -> bool {
+    let names = line_facts(|line| line.names.clone());
+    names.unset_parts(word, &|_| None).is_some()
 }
 
 /// What follows the last unknown part of `word`, which could be anywhere: a tail of it that names a
@@ -7498,6 +7563,8 @@ struct UnknownPart {
     unknown: bool,
     /// It ends in an unknown piece's `*`: the next one adds nothing.
     star: bool,
+    /// Its text with [`unknowns::UNSET`] for each unknown piece.
+    marked: String,
 }
 
 impl UnknownPart {
@@ -7507,6 +7574,7 @@ impl UnknownPart {
             '*' | '?' | '[' | ']' => self.glob.extend(['[', c, ']']),
             _ => self.glob.push(c),
         }
+        self.marked.push(c);
         self.star = false;
     }
 }
@@ -7518,6 +7586,26 @@ impl UnknownWord {
     /// Whether an unknown piece starts the word: it could be anywhere, an absolute path too.
     fn starts_unknown(&self) -> bool {
         self.parts.first().is_some_and(|part| part.leads)
+    }
+
+    /// Whether what is spelled out beside its unknown pieces names a guarded place, for a word whose
+    /// pieces name nothing by themselves: a credential store ([`credpaths::is_credential_beside`]),
+    /// Claude Code's transcripts, or after the last of them a store in a home or an ssh key's name.
+    fn spells_place(&self, cwds: &[PathBuf]) -> bool {
+        let marked: Vec<&str> = self.parts.iter().map(|part| part.marked.as_str()).collect();
+        let beside = || {
+            resolve_all(&marked.join("/"), cwds).iter().any(|path| {
+                let plain = path.to_string_lossy().replace(unknowns::UNSET, "_");
+                credpaths::is_credential_beside(path) || secret_class(Path::new(&plain)).is_some()
+            })
+        };
+        let named = || {
+            let last = self.parts.last().is_some_and(|part| !part.unknown);
+            last && unknowns::names_ssh_key(marked.last().copied().unwrap_or_default())
+        };
+        (!self.starts_unknown() && beside())
+            || named()
+            || unknown_tail_hit(self, Exempt::None).is_some()
     }
 
     /// The word as globs: as it reads; with a part an unknown piece starts as a dot name too, which a
@@ -7571,6 +7659,7 @@ fn unknown_word(word: &str) -> Option<UnknownWord> {
             part.leads |= part.glob.is_empty();
             if !part.star {
                 part.glob.push('*');
+                part.marked.push(unknowns::UNSET);
                 part.star = true;
             }
             part.unknown = true;
@@ -7600,6 +7689,7 @@ fn unknown_word(word: &str) -> Option<UnknownWord> {
             c if TEXT_MARKS.contains(&c) => return None,
             '*' | '?' | '[' => {
                 part.glob.push(c);
+                part.marked.push(c);
                 part.star = false;
             }
             c => part.push(c),
@@ -7900,6 +7990,8 @@ struct LineFacts {
     project: Option<PathBuf>,
     /// The names it gives a value, whatever the value ([`assigned_names`]).
     assigned: Vec<String>,
+    /// The variables it sets, for what a part the hook cannot know stands for.
+    names: LineNames,
     /// Where Scope's walk of it has each of its commands run ([`walked`]).
     walked: Vec<Walked>,
     /// Relaxed and not headless: an archive whose links the walk could not finish counts nothing
@@ -7907,6 +7999,12 @@ struct LineFacts {
     quiet_past_caps: bool,
     /// Its walk of the links inside the folders it archives ([`links_inside`]).
     inner: InnerWalk,
+    /// The links and folders it copies, moves, makes or unpacks ([`secrets::copied_links`]): a path
+    /// through one is what it reaches too ([`resolve_all`]).
+    copied: secrets::CopiedLinks,
+    /// The index of the command being judged, for which only what the commands before it place counts;
+    /// with none, all of it.
+    at: Option<usize>,
 }
 
 /// A line's walk of the links inside the folders it archives or copies ([`links_inside`]).
@@ -7934,9 +8032,12 @@ thread_local! {
             vars: Vec::new(),
             project: None,
             assigned: Vec::new(),
+            names: LineNames::NEW,
             walked: Vec::new(),
             quiet_past_caps: false,
             inner: InnerWalk::NEW,
+            copied: secrets::CopiedLinks::NEW,
+            at: None,
         })
     };
 }
@@ -7953,11 +8054,32 @@ struct Walked {
 /// and `--chdir`, a sourced script's `cd` and every other form the walk reads move a command for
 /// this guard as for the others that walk the line. A command the walk reaches more than once, or
 /// spelled as another one is, has the folders of each.
-fn walked(parsed: &shell::Parsed, start: crate::gates::targets::Scope<'_>) -> Vec<Walked> {
+fn walked(
+    parsed: &shell::Parsed,
+    start: crate::gates::targets::Scope<'_>,
+    names: &LineNames,
+    assigned: &[String],
+) -> Vec<Walked> {
     let mut out: Vec<Walked> = Vec::new();
+    // The last `cd` to a folder the hook cannot spell out names nothing by itself: from there on a
+    // command runs in [`UNSET_FOLDER`], or after a lone variable (`cd "$D"`) in no folder this walk adds,
+    // as [`Cwds::follow`] has it.
+    let mut unset = false;
+    let mut lone = false;
     crate::gates::targets::walk(parsed, start, &mut |cmd, _, scope| {
         let words: Vec<String> = cmd.words.iter().map(|w| w.text.clone()).collect();
-        let dirs = scope_dirs(scope);
+        let mut dirs = scope_dirs(scope);
+        if unset {
+            dirs = match lone {
+                true => Vec::new(),
+                false => vec![PathBuf::from(UNSET_FOLDER)],
+            };
+        }
+        if is_cd(cmd) {
+            let target = cd_target(cmd);
+            unset = names.unset_folder(cmd, scope, unset);
+            lone = lone_variable(target, assigned) || (lone && is_relative(target));
+        }
         match out.iter().position(|walked| walked.words == words) {
             Some(at) => {
                 let walked = &mut out[at];
@@ -8036,15 +8158,23 @@ impl LineFacts {
         let homes = crate::gates::targets::session_homes();
         let home = homes.first().map(PathBuf::as_path);
         let start = crate::gates::targets::Scope::new(&env, home, None, cwd, false);
+        let names = LineNames::of(parsed);
+        let assigned = assigned_names(command);
         let facts = LineFacts {
             may_link: crate::gates::targets::may_make_links(parsed),
             links: crate::gates::targets::makes_links(parsed, &start),
             vars: shell::same_line_assignments(command),
             project: Some(cwd.to_path_buf()),
-            assigned: assigned_names(command),
-            walked: walked(parsed, start),
+            walked: walked(parsed, start, &names, &assigned),
+            assigned,
+            names,
             quiet_past_caps: false,
             inner: InnerWalk::NEW,
+            copied: match crate::gates::targets::may_make_links(parsed) {
+                true => secrets::copied_links(parsed, cwd),
+                false => secrets::CopiedLinks::default(),
+            },
+            at: None,
         };
         LineGuard {
             before: LINE.with(|line| line.replace(facts)),
@@ -8052,8 +8182,37 @@ impl LineFacts {
     }
 }
 
+/// While it lives, a check names the command of the line it judges ([`LineFacts::at`]); the one before
+/// it comes back after.
+struct Judged {
+    before: Option<usize>,
+}
+
+impl Judged {
+    fn enter() -> Judged {
+        Judged {
+            before: line_facts(|line| line.at),
+        }
+    }
+
+    fn command(at: usize) {
+        LINE.with(|line| line.borrow_mut().at = Some(at));
+    }
+}
+
+impl Drop for Judged {
+    fn drop(&mut self) {
+        LINE.with(|line| line.borrow_mut().at = self.before);
+    }
+}
+
 /// Whether `word` is one variable (`$D`, `${D}`) that the line being judged gives no value.
 fn lone_unset_variable(word: &str) -> bool {
+    line_facts(|line| lone_variable(word, &line.assigned))
+}
+
+/// Whether `word` is one variable that is not among `assigned`.
+fn lone_variable(word: &str, assigned: &[String]) -> bool {
     let name = word.strip_prefix('$').map(|rest| {
         rest.strip_prefix('{')
             .and_then(|inner| inner.strip_suffix('}'))
@@ -8065,7 +8224,7 @@ fn lone_unset_variable(word: &str) -> bool {
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && !line_facts(|line| line.assigned.iter().any(|known| known == name))
+            && !assigned.iter().any(|known| known == name)
     })
 }
 
@@ -8551,8 +8710,9 @@ fn tree_hit(
 
 /// Whether the archiver `program`, with `words` after it, keeps a link it is given as the link: tar
 /// unless -h, --dereference, -L or -H (bsdtar's; GNU's -L and -H take a value, counted here as
-/// following at worst), also in the old style's first word (`tar czhf`); zip with -y or --symlinks.
-/// Every other archiver goes through it, at worst.
+/// following at worst), also in the old style's first word (`tar czhf`); zip with -y or --symlinks; cp
+/// ([`cp_keeps_given`]) and rsync without -L, -k or a --copy-…links, which leaves a link out where it
+/// does not copy it. Every other one goes through it, at worst.
 fn keeps_given_links(program: &str, words: &[&str]) -> bool {
     let cluster = |w: &str, letters: &[char]| {
         let short = w.strip_prefix('-').filter(|rest| !rest.starts_with('-'));
@@ -8571,8 +8731,43 @@ fn keeps_given_links(program: &str, words: &[&str]) -> bool {
         "zip" => words
             .iter()
             .any(|w| cluster(w, &['y']) || *w == "--symlinks"),
+        "cp" => cp_keeps_given(words),
+        "rsync" => {
+            const FOLLOW: &[&str] = &["--copy-links", "--copy-dirlinks", "--copy-unsafe-links"];
+            let follows =
+                |w: &&str| FOLLOW.contains(w) || option_letters(w, "BefMT").contains(['L', 'k']);
+            !words.iter().any(follows)
+        }
         _ => false,
     }
+}
+
+/// Whether `cp`, with `words` after it, copies a link it is given as the link: the last of -P, -d, -a
+/// (--no-dereference, --archive) and -L, -H (--dereference) says; with none of them only -R keeps it,
+/// and GNU's -r, not macOS's (tried with this Mac's cp).
+fn cp_keeps_given(words: &[&str]) -> bool {
+    let (mut upper_r, mut lower_r, mut keeps) = (false, false, None);
+    for word in words.iter().take_while(|w| **w != "--") {
+        match *word {
+            "--recursive" => upper_r = true,
+            "--archive" | "--no-dereference" => keeps = Some(true),
+            "--dereference" => keeps = Some(false),
+            _ => {}
+        }
+        for letter in option_letters(word, "St").chars() {
+            match letter {
+                'R' => upper_r = true,
+                'r' => lower_r = true,
+                'a' | 'P' | 'd' => keeps = Some(true),
+                'L' | 'H' => keeps = Some(false),
+                _ => {}
+            }
+        }
+    }
+    keeps.unwrap_or(match lower_r {
+        true => !cfg!(target_os = "macos"),
+        false => upper_r,
+    })
 }
 
 /// Whether the archiver or copier `program`, with `words` after it, takes what the links inside a
@@ -8674,7 +8869,20 @@ fn links_inside(dir: &Path) -> Inside<Matched> {
     // Outside a line the cap is the thread's own.
     let cap = LINE.with(|line| line.borrow_mut().inner.cap.take());
     let mut cap = cap.unwrap_or_default();
-    let found = innerlinks::walk(dir, &mut cap, link_hit);
+    let mut found = innerlinks::walk(dir, &mut cap, link_hit);
+    // What the line has put in it by now: a link, or a folder with the links it holds.
+    for placed in line_facts(|line| line.copied.placed_below(dir, line.at)) {
+        if matches!(found, Inside::Reaches(..)) {
+            break;
+        }
+        let inside = match link_hit(&placed) {
+            Some(matched) => Inside::Reaches(placed, matched),
+            None => innerlinks::walk(&placed, &mut cap, link_hit),
+        };
+        if inside != Inside::Nothing {
+            found = inside;
+        }
+    }
     LINE.with(|line| line.borrow_mut().inner.cap = Some(cap));
     found
 }
@@ -8713,6 +8921,10 @@ fn unknown_reach(word: &str, cwds: &[PathBuf]) -> Option<(String, credpaths::Rea
         let Some(unknown) = unknown_word(known).filter(|w| !w.starts_unknown()) else {
             continue;
         };
+        // One that names nothing by itself reaches only what is spelled out beside it.
+        if names_nothing(known) && !unknown.spells_place(cwds) {
+            continue;
+        }
         for glob in unknown.globs() {
             let clean = glob.trim_end_matches('/');
             let clean = if clean.is_empty() { "/" } else { clean };
@@ -9838,7 +10050,22 @@ mod tests {
             ("zip", "-qr x.zip l", false),
             ("zip", "-qry x.zip l", true),
             ("zip", "-qr --symlinks x.zip l", true),
-            ("cp", "-a l d", false),
+            // As this Mac's cp and rsync do.
+            ("cp", "-a l d", true),
+            ("cp", "-P l d", true),
+            ("cp", "-pR l d", true),
+            ("cp", "-RP l d", true),
+            ("cp", "-RL l d", false),
+            ("cp", "-RH l d", false),
+            ("cp", "l d", false),
+            ("cp", "-r l d", !cfg!(target_os = "macos")),
+            ("rsync", "-a l d", true),
+            ("rsync", "-r l d", true),
+            ("rsync", "-aL l d", false),
+            ("rsync", "-ak l d", false),
+            ("rsync", "-a --copy-unsafe-links l d", false),
+            ("ditto", "l d", false),
+            ("scp", "-r l d", false),
         ] {
             let words: Vec<&str> = line.split(' ').collect();
             assert_eq!(

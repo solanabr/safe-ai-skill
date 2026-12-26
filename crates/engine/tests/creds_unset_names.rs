@@ -35,6 +35,13 @@ fn everyday() -> Vec<Call> {
         r#"cd "$WORK/$NAME" && cat package.json"#,
         r#"cd "$WORK" && grep -rn foo ."#,
         r#"cd "$(git rev-parse --show-toplevel)" && cat ./config.json"#,
+        r#"cd "$(git rev-parse --show-toplevel)" && cat config.json"#,
+        r#"mv "$TMP/$NAME" "$OUT/$NAME""#,
+        // A `cd` in a substitution or a subshell ends with it.
+        r#"X=$(cd "$DIR" && ls); cat config.json"#,
+        r#"X=$(cd "$(cat README.md)" && ls); cat config.json"#,
+        r#"(cd "$DIR" && npm test); find . -name '*.log' -delete"#,
+        r#"cd "$WORK/$NAME" && cat ./src/*.json"#,
     ]
     .map(Call::bash)
     .to_vec()
@@ -59,6 +66,11 @@ fn spelled(w: &World) -> Vec<(Call, Call)> {
         ("read d < d.txt; cat \"H/$d/credentials\"", &aws),
         ("read < d.txt; cat \"H/$REPLY/credentials\"", &aws),
         ("cat \"$(cat d.txt)\"/.ssh/id_rsa", &id),
+        ("cat \"$D\"/../.aws/credentials", &aws),
+        ("cat \"$(cat d.txt)\"/../.aws/credentials", &aws),
+        ("(cd \"$(cat d.txt)\" && cat .aws/credentials); ls", &aws),
+        ("cd \"$WORK/$NAME\" && cat .aws/credentials", &aws),
+        ("cd \"$WORK/$NAME\" && cd app && cat .ssh/id_ed25519", &id),
         ("cat \"H/$(cat d.txt)\"", &id),
         ("cd \"$(cat d.txt)\" && cat .ssh/id_ed25519", &id),
         ("cd \"$(cat d.txt)\" && cat .aws/credentials", &aws),
