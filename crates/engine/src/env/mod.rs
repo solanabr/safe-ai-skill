@@ -1008,8 +1008,13 @@ fn set(
         &first,
         |target, current| {
             let export = write::export_for_new(current, envrc);
-            let plan = write::plan_set(current, key, &value, all, export)
-                .map_err(|_| reparse_refusal(&target.label))?;
+            let plan = write::plan_set(current, key, &value, all, export).map_err(|e| match e {
+                write::SetRefusal::Reparse => reparse_refusal(&target.label),
+                write::SetRefusal::Readers(why) => Failure::error(format!(
+                    "refusing to set {key} in {}: {why}; file unchanged",
+                    target.label
+                )),
+            })?;
             let due = target.mode.is_none() || plan.bytes != current.to_bytes();
             Ok((due.then(|| plan.bytes.clone()), plan))
         },
@@ -1028,14 +1033,8 @@ fn set(
             ),
         );
     }
-    if !plan.misread_by.is_empty() {
-        warn(
-            err,
-            &format!(
-                "{key}: written so that `source` and direnv read it exactly; {} can read it differently (no quoting reads the same in all of them)",
-                plan.misread_by.join(" and ")
-            ),
-        );
+    if let Some(warning) = plan.misread_warning(key) {
+        warn(err, &warning);
     }
     if let Some(len) = edited.written {
         redaction_note(err, label, len);
@@ -1086,8 +1085,13 @@ fn unset(
             if target.mode.is_none() {
                 return Err(Failure::error(format!("{}: no such file", target.label)));
             }
-            let plan =
-                write::plan_unset(current, key).map_err(|_| reparse_refusal(&target.label))?;
+            let plan = write::plan_unset(current, key).map_err(|e| match e {
+                write::SetRefusal::Reparse => reparse_refusal(&target.label),
+                write::SetRefusal::Readers(why) => Failure::error(format!(
+                    "refusing to unset {key} in {}: {why}; file unchanged",
+                    target.label
+                )),
+            })?;
             Ok(((!plan.removed.is_empty()).then(|| plan.bytes.clone()), plan))
         },
         race,

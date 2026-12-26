@@ -383,10 +383,14 @@ fn set_keeps_bom_and_missing_trailing_newline() {
     let dir = TempDir::new("env-set-bom");
     let f = dir.join(".env.local");
     fs::write(&f, "\u{feff}A=1\nB=2").unwrap();
-    ok(&set(dir.path(), ".env.local", "A", "9", &[]));
-    assert_eq!(read(&f), "\u{feff}A=9\nB=2");
+    // Every reader takes the byte-order mark as part of the first key, and the shells run that
+    // line as a command: `env set` refuses it and says why.
+    let r = set(dir.path(), ".env.local", "A", "9", &[]);
+    code(&r, 1);
+    assert!(r.stderr.contains("byte-order mark"), "{}", r.stderr);
+    assert_eq!(read(&f), "\u{feff}A=1\nB=2");
     ok(&set(dir.path(), ".env.local", "B", "3", &[]));
-    assert_eq!(read(&f), "\u{feff}A=9\nB=3");
+    assert_eq!(read(&f), "\u{feff}A=1\nB=3");
 }
 
 #[test]
@@ -399,10 +403,13 @@ fn set_appends_with_final_newline() {
     assert_eq!(read(&f), "A=1\nB=2\n");
     assert!(r.stdout.contains("added B L2"), "{}", r.stdout);
 
+    // After a byte-order mark alone, the new key would be the first: refused, as above.
     let g = dir.join("bom.env");
     fs::write(&g, "\u{feff}").unwrap();
-    ok(&set(dir.path(), "bom.env", "A", "1", &[]));
-    assert_eq!(read(&g), "\u{feff}A=1\n");
+    let r = set(dir.path(), "bom.env", "A", "1", &[]);
+    code(&r, 1);
+    assert!(r.stderr.contains("byte-order mark"), "{}", r.stderr);
+    assert_eq!(read(&g), "\u{feff}");
 
     let h = dir.join("empty.env");
     fs::write(&h, "").unwrap();
@@ -952,9 +959,14 @@ fn unset_keeps_missing_trailing_newline() {
     fs::write(&f, "A=1\nB=2").unwrap();
     ok(&unset(dir.path(), ".env.local", "A"));
     assert_eq!(read(&f), "B=2");
+    // A byte-order mark goes with line 1: removing A would put it on B's key.
     fs::write(&f, "\u{feff}A=1\r\nB=2\r\n").unwrap();
-    ok(&unset(dir.path(), ".env.local", "A"));
-    assert_eq!(read(&f), "\u{feff}B=2\r\n");
+    let run = unset(dir.path(), ".env.local", "A");
+    code(&run, 1);
+    assert!(run.stderr.contains("byte-order mark"), "{}", run.stderr);
+    assert_eq!(read(&f), "\u{feff}A=1\r\nB=2\r\n");
+    ok(&unset(dir.path(), ".env.local", "B"));
+    assert_eq!(read(&f), "\u{feff}A=1\r\n");
 }
 
 #[test]
