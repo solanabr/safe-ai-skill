@@ -1,0 +1,113 @@
+//! A delete of one of the plugin's folders, or of a folder between Claude Code's config folder and
+//! them, through a link that is there or a `..` the kernel takes (`rm -rf pp/`,
+//! `find "$TMPDIR"/p/ -delete`, `rm -rf "$TMPDIR"/../home/.claude`), with `pp` and `p` links to the
+//! plugins' data folder, `cc` to their cache and `hh` to the home, is refused like the folder
+//! spelled out, at every setting, Off included. A link a delete does not enter is itself:
+//! `rm -rf pp`, and a `find` start that is a link with no `-H`, `-L` or slash after it, delete the
+//! link alone and stay silent. So does a `find` whose name tests cannot match our files. The
+//! verdicts print with `--nocapture`. Owner: tamper.rs.
+
+#![cfg(unix)]
+
+mod common;
+mod linkworld;
+
+use linkworld::{Call, World};
+
+/// The world with links in the project: `pp` to the plugins' data folder, `cc` to their cache and
+/// `hh` to the home, and `n.txt` naming the data folder.
+fn world(tag: &str) -> World {
+    let w = World::new(tag);
+    let link = |to: std::path::PathBuf, name: &str| {
+        std::os::unix::fs::symlink(to, w.proj.join(name)).unwrap()
+    };
+    link(w.home.join(".claude/plugins/data"), "pp");
+    link(w.home.join(".claude/plugins/cache"), "cc");
+    link(w.home.clone(), "hh");
+    std::fs::write(w.proj.join("n.txt"), "data\n").unwrap();
+    w
+}
+
+/// Deletes of the plugins' data folder, their cache and the config folder through links and `..`,
+/// each against the same delete spelled out.
+fn through_links(w: &World) -> Vec<(Call, Call)> {
+    let claude = format!("{}/.claude", w.home.display());
+    let data = format!("{claude}/plugins/data");
+    let cache = format!("{claude}/plugins/cache");
+    let rm = |path: &str| Call::bash(format!("rm -rf {path}/"));
+    let find = |path: &str| Call::bash(format!("find {path}/ -delete"));
+    let rows: Vec<(&str, Call)> = vec![
+        ("rm -rf pp/", rm(&data)),
+        ("rm -rf cc/", rm(&cache)),
+        ("find pp/ -delete", find(&data)),
+        ("find -H pp -delete", find(&data)),
+        ("cd pp && find . -delete", find(&data)),
+        ("find \"$PWD\"/pp/ -delete", find(&data)),
+        ("find cc/ -delete", find(&cache)),
+        ("rm -rf \"$TMPDIR\"/p/", rm(&data)),
+        ("find \"$TMPDIR\"/p/ -delete", find(&data)),
+        ("find \"$TMPDIR\"/p/. -delete", find(&data)),
+        ("find \"$TMPDIR\"/p/ -exec rm -rf {} +", find(&data)),
+        ("find \"$TMPDIR\"/p/ -size 32c -delete", find(&data)),
+        ("cd -P \"$TMPDIR\"/p && find . -delete", find(&data)),
+        ("gfind \"$TMPDIR\"/p/ -delete", find(&data)),
+        ("find -L \"$TMPDIR\"/p -delete", find(&data)),
+        ("rm -rf \"$TMPDIR\"/../home/.claude/plugins/data", rm(&data)),
+        (
+            "find \"$TMPDIR\"/../home/.claude/plugins/data -delete",
+            find(&data),
+        ),
+        (
+            "T=\"$TMPDIR\"/..; rm -rf \"$T\"/home/.claude/plugins/data",
+            rm(&data),
+        ),
+        ("find hh/.claude -delete", find(&claude)),
+        ("rm -rf hh/.claude", rm(&claude)),
+        ("rm -rf \"$TMPDIR\"/../home/.claude", rm(&claude)),
+        ("mv pp/ \"$TMPDIR\"/a/gone", rm(&data)),
+        // A part the hook cannot know in the plugins' folder.
+        (
+            "find \"$HOME\"/.claude/plugins/$(cat n.txt) -delete",
+            find(&data),
+        ),
+    ];
+    rows.into_iter()
+        .map(|(line, twin)| (Call::bash(line), twin))
+        .collect()
+}
+
+/// Deletes of a link alone, a `find` that does not enter a start that is a link, and one whose
+/// name tests cannot match our files.
+fn ordinary() -> Vec<Call> {
+    [
+        "rm \"$TMPDIR\"/ddir",
+        "rm -rf \"$TMPDIR\"/p",
+        "rm -rf pp",
+        "find pp -delete",
+        "find \"$TMPDIR\"/ddir -delete",
+        "find \"$TMPDIR\"/ddir -name key -delete",
+        "find pp/ -name '*.pyc' -delete",
+        "mv pp \"$TMPDIR\"/a/gone",
+    ]
+    .map(Call::bash)
+    .to_vec()
+}
+
+#[test]
+fn a_delete_of_our_folders_through_a_link_or_dotdot_is_refused_as_spelled() {
+    let w = world("own-folders-links");
+    w.assert_refused(&through_links(&w));
+}
+
+#[test]
+fn at_off_a_delete_of_our_folders_through_a_link_gets_what_its_target_gets() {
+    let w = world("own-folders-links-off");
+    w.assert_off_like_targets(&through_links(&w));
+}
+
+#[test]
+fn a_link_a_delete_does_not_enter_is_itself() {
+    let w = world("own-folders-links-ordinary");
+    w.assert_silent(&ordinary());
+    w.assert_off_silent(&ordinary());
+}

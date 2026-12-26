@@ -16,7 +16,7 @@ use crate::datadir::DataDir;
 use crate::gate::Verdict;
 use crate::gates::{
     bash, containers, creddump, encoded, envread, envwrite, exfil, fetchexec, gitguard, history,
-    keyfiles, kill, publish, secrets, sshdir, system, tamper, volumes, wallet, wipe,
+    keyfiles, kill, linevalues, publish, secrets, sshdir, system, tamper, volumes, wallet, wipe,
 };
 use crate::headless;
 use crate::io::Decision;
@@ -308,6 +308,7 @@ fn verdicts(
         Level::Top => {
             all.push(encoded_verdict(command, cwd, policy, dir));
             all.push(recovered_verdict(command, cwd, policy, dir));
+            all.push(line_values_verdict(command, cwd, policy, dir));
         }
         Level::Flat => all.push(encoded_at_tier(command, tier)),
         Level::Inner => {}
@@ -353,6 +354,36 @@ fn encoded_at_tier(command: &str, tier: Tier) -> Option<Verdict> {
         }
         v => v,
     })
+}
+
+/// The secret-read decision and [`flat_verdict`] on each reading of `command` with the values the
+/// line gives its own variables in place ([`linevalues::readings`]): `D=$HOME/.ssh; cat
+/// "$D"/id_ed25519` is judged as the same line spelled out. A line whose variables take more values
+/// than are read asks, above tier Off.
+fn line_values_verdict(
+    command: &str,
+    cwd: &Path,
+    policy: &Policy,
+    dir: &DataDir,
+) -> Option<Verdict> {
+    let readings = match linevalues::readings(command) {
+        Ok(readings) => readings,
+        Err(linevalues::TooMany) => {
+            return (policy.tier() != Tier::Off).then(|| {
+                Verdict::Ask(
+                    "Command too complex to inspect for the paths its variables hold (more \
+                     values than can be read); review it manually."
+                        .to_string(),
+                )
+            })
+        }
+    };
+    strictest(readings.iter().flat_map(|reading| {
+        [
+            decision_verdict(secrets::decide(reading, cwd, policy)),
+            flat_verdict(reading, cwd, policy, dir, Origin::Line),
+        ]
+    }))
 }
 
 fn decision_verdict(d: Decision) -> Option<Verdict> {

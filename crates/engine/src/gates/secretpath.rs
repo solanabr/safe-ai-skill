@@ -926,6 +926,456 @@ pub fn fold(path: &str, home: Option<&str>) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Paths [`resolved_prefix`] looked up on this thread: tests show which words cost a lookup.
+    pub static RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Most paths one guard's look at a line reads through their links ([`resolved_prefix`], a few
+/// lookups each): past them the line is too complex to read ([`lookups_spent`]).
+const MAX_RESOLVED: usize = 1024;
+
+thread_local! {
+    /// What [`resolved_prefix`] may still look up while a [`Lookups`] lives; `None` outside one.
+    static LOOKUPS_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// [`resolved_prefix`] was asked for more than [`MAX_RESOLVED`] paths.
+    static LOOKUPS_SPENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, [`resolved_prefix`] reads at most [`MAX_RESOLVED`] paths; past them it reads
+/// each as spelled and [`lookups_spent`] says so, for the guard to find the line too complex.
+/// Entered while another lives, it shares that one's count.
+pub(crate) struct Lookups(Option<(Option<usize>, bool)>);
+
+impl Lookups {
+    pub(crate) fn enter() -> Lookups {
+        if LOOKUPS_LEFT.with(std::cell::Cell::get).is_some() {
+            return Lookups(None);
+        }
+        let before = (None, LOOKUPS_SPENT.with(|spent| spent.replace(false)));
+        LOOKUPS_LEFT.with(|left| left.set(Some(MAX_RESOLVED)));
+        Lookups(Some(before))
+    }
+}
+
+impl Drop for Lookups {
+    fn drop(&mut self) {
+        if let Some((left, spent)) = self.0 {
+            LOOKUPS_LEFT.with(|cell| cell.set(left));
+            LOOKUPS_SPENT.with(|cell| cell.set(spent));
+        }
+    }
+}
+
+/// Whether [`resolved_prefix`] left a path unread for want of lookups ([`Lookups`]).
+pub(crate) fn lookups_spent() -> bool {
+    LOOKUPS_SPENT.with(std::cell::Cell::get)
+}
+
+/// A path left unread as [`resolved_prefix`] leaves one past its lookups ([`lookups_spent`]): below
+/// where the line unpacks a tar the hook could not read.
+pub(crate) fn leave_unread() {
+    LOOKUPS_SPENT.with(|spent| spent.set(true));
+}
+
+/// The absolute `path` with the longest part of it that is there resolved where its links lead, and
+/// the rest as spelled, a glob in it kept: where the system opens a path whose folders go through a
+/// link, with no `..` to show it. The tamper, history and secret-read guards read a word this way
+/// too when its last part could name what they protect, or it holds a glob; the stricter verdict
+/// counts. The longest part is found by halving, so a long path costs a few lookups. `None` for a
+/// relative path, and when it reads the same as `path`.
+pub(crate) fn resolved_prefix(path: &Path) -> Option<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+    #[cfg(test)]
+    RESOLVED.with(|n| n.set(n.get() + 1));
+    if !path.has_root() {
+        return None;
+    }
+    match LOOKUPS_LEFT.with(std::cell::Cell::get) {
+        Some(0) => {
+            LOOKUPS_SPENT.with(|spent| spent.set(true));
+            return None;
+        }
+        Some(left) => LOOKUPS_LEFT.with(|cell| cell.set(Some(left - 1))),
+        None => {}
+    }
+    let parts: Vec<Component> = path.components().collect();
+    let root = parts
+        .iter()
+        .take_while(|part| matches!(part, Component::Prefix(_) | Component::RootDir))
+        .count();
+    let prefix = |n: usize| parts[..n].iter().collect::<PathBuf>();
+    let resolved = |n: usize| crate::localfs::canonicalize(prefix(n)).ok();
+    // `there` parts resolve and `missing` do not: a part after one that is not there is not either.
+    let (mut there, mut missing, mut real) = match resolved(parts.len()) {
+        Some(real) => (parts.len(), parts.len(), real),
+        None => (root, parts.len(), resolved(root)?),
+    };
+    while missing - there > 1 {
+        let mid = there + (missing - there) / 2;
+        match resolved(mid) {
+            Some(found) => (there, real) = (mid, found),
+            None => missing = mid,
+        }
+    }
+    let real = parts[there..].iter().fold(real, |at, part| at.join(part));
+    (!same_spelled(&real, path)).then_some(real)
+}
+
+/// Whether `a` and `b` name one place: the same text, or on macOS the same but for the system's
+/// own links `/var`, `/tmp` and `/etc` into `/private` (`/private/var/folders/x` is
+/// `/var/folders/x`), which only the system makes. Reading a path through them learns nothing, and
+/// costs a second listing of each folder a pattern lists.
+pub(crate) fn same_spelled(a: &Path, b: &Path) -> bool {
+    let unaliased = |path: &Path| -> Option<std::path::PathBuf> {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let rest = path.strip_prefix("/private").ok()?;
+        let first = rest.components().next()?.as_os_str();
+        (first == "var" || first == "tmp" || first == "etc").then(|| Path::new("/").join(rest))
+    };
+    a == b || unaliased(a).as_deref() == Some(b) || unaliased(b).as_deref() == Some(a)
+}
+
+/// `scope` with its directory not known: after a `cd` the hook cannot place.
+pub(crate) fn unplaced_scope<'a>(
+    scope: &crate::gates::targets::Scope<'a>,
+) -> crate::gates::targets::Scope<'a> {
+    let mut unplaced = scope.clone();
+    unplaced.dir = None;
+    unplaced
+}
+
+/// Whether the line's directory is not known after the `cd` or `pushd` `cmd`, which sees `scope`
+/// and runs where that was not known when `lost`: its folder names a variable the hook cannot know,
+/// a substitution or a pattern, or holds a `..` after a part that is not there; a relative one from
+/// a folder that is not known either.
+pub(crate) fn cd_lost(
+    cmd: &crate::context::shell::SimpleCommand,
+    scope: &crate::gates::targets::Scope,
+    lost: bool,
+) -> bool {
+    let args = cmd.words.get(1..).unwrap_or_default();
+    let Some(target) = args
+        .iter()
+        .find(|w| !w.text.starts_with('-') || w.text == "-")
+    else {
+        return false;
+    };
+    if target.text == "-" {
+        return lost;
+    }
+    let texts = scope.texts(target);
+    let unknown = texts.is_empty()
+        || texts
+            .iter()
+            .any(|text| !text.empty.is_empty() || text.pattern);
+    let relative = !target.text.starts_with(['/', '~']) && !target.text.starts_with("$HOME");
+    let landings = scope.landings(target);
+    unknown || (lost && relative) || landings.iter().any(|landing| landing.is_unknown())
+}
+
+/// Where the matches of the pattern `text`, for a command in `dir`, lead through their links when
+/// that is elsewhere ([`crate::gates::targets::matches`]): those readings alone, not the matches,
+/// which a guard judges as spelled. Empty when no match goes through a link.
+pub(crate) fn pattern_readings(text: &str, dir: Option<&Path>) -> Vec<std::path::PathBuf> {
+    use crate::gates::targets;
+    let all = targets::matches(text, dir);
+    let matched = targets::matched(text, dir);
+    if all.len() == matched.len() {
+        return Vec::new();
+    }
+    let matched: std::collections::HashSet<std::path::PathBuf> = matched.into_iter().collect();
+    all.into_iter()
+        .filter(|path| !matched.contains(path))
+        .collect()
+}
+
+/// [`pattern_readings`] for a command that takes a link at the end as itself (`rm`): each match
+/// with its folder where that folder's links lead, only for a folder that goes through one. The
+/// folder of each match is looked up once.
+pub(crate) fn pattern_folder_readings(text: &str, dir: Option<&Path>) -> Vec<std::path::PathBuf> {
+    use crate::gates::targets;
+    let mut real_of: std::collections::HashMap<std::path::PathBuf, Option<std::path::PathBuf>> =
+        std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for found in targets::matched(text, dir) {
+        let (Some(parent), Some(name)) = (found.parent(), found.file_name()) else {
+            continue;
+        };
+        let real = real_of
+            .entry(parent.to_path_buf())
+            .or_insert_with(|| resolved_prefix(parent));
+        if let Some(real) = real {
+            out.push(real.join(name));
+        }
+    }
+    out
+}
+
+/// Where the `cd` or `pushd` `cmd`, which sees `scope`, goes when that is through a `..` after a
+/// part that is not there: the rest after that `..`, from wherever a link the line makes there
+/// leads. `None` when it goes elsewhere.
+pub(crate) fn cd_through_unplaced_dotdot(
+    cmd: &crate::context::shell::SimpleCommand,
+    scope: &crate::gates::targets::Scope,
+) -> Option<std::path::PathBuf> {
+    let args = cmd.words.get(1..).unwrap_or_default();
+    let target = args.iter().find(|w| !w.text.starts_with('-'))?;
+    let landings = scope.landings(target).into_iter();
+    landings
+        .filter_map(|landing| match landing {
+            crate::localfs::Landing::Unknown { tail } => Some(tail),
+            _ => None,
+        })
+        .next()
+}
+
+/// A word with parts the hook cannot know, read at its worst.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AnyName {
+    /// The word with each part it cannot know as any one name: `*`, and `.*` for a name with a
+    /// leading dot, the known parts filled in. A protected folder with such a name in it, or a
+    /// protected file such a name leads to, is taken as named.
+    pub(crate) spellings: Vec<String>,
+    /// When the word starts with such a part, which may stand for any folder: what follows the
+    /// last one, judged as a protected file by itself wherever it is.
+    pub(crate) rests: Vec<String>,
+}
+
+/// Most parts of one word read as any name; past them each reads as `*` alone.
+const MAX_ANY_NAMES: usize = 3;
+
+/// Most spellings [`any_name`] makes of one word.
+const MAX_SPELLINGS: usize = 16;
+
+/// `text`, a word as the parser keeps it (quotes taken out, its expansions spelled), with each part
+/// the hook cannot know standing for any name: a command substitution, an arithmetic one, a
+/// positional or special parameter, and a variable `known` gives nothing for (one the line does not
+/// set and the hook's environment does not hold, or sets from a substitution). `known` gives what a
+/// known expansion stands for. `None` when every part of it is known.
+pub(crate) fn any_name(text: &str, known: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<AnyName> {
+    enum Piece {
+        Text(String),
+        Known(Vec<String>),
+        Unknown,
+    }
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(['$', '`']) {
+        let (before, from) = rest.split_at(at);
+        pieces.push(Piece::Text(before.to_string()));
+        let Some(spelled) = expansion_at(from) else {
+            pieces.push(Piece::Text(from[..1].to_string()));
+            rest = &from[1..];
+            continue;
+        };
+        pieces.push(match spelled {
+            "$" => Piece::Text("$".to_string()),
+            _ => match known(spelled) {
+                Some(values) if !values.is_empty() => Piece::Known(values),
+                _ => Piece::Unknown,
+            },
+        });
+        rest = &from[spelled.len()..];
+    }
+    pieces.push(Piece::Text(rest.to_string()));
+    let unknown = pieces
+        .iter()
+        .filter(|p| matches!(p, Piece::Unknown))
+        .count();
+    if unknown == 0 {
+        return None;
+    }
+    let leading = pieces
+        .iter()
+        .find(|p| !matches!(p, Piece::Text(t) if t.is_empty()))
+        .is_some_and(|p| matches!(p, Piece::Unknown));
+    let mut spellings = vec![String::new()];
+    let mut seen = 0;
+    for piece in &pieces {
+        let options: Vec<String> = match piece {
+            Piece::Text(text) => vec![text.clone()],
+            Piece::Known(values) => values.clone(),
+            Piece::Unknown => {
+                seen += 1;
+                match seen <= MAX_ANY_NAMES {
+                    true => vec!["*".to_string(), ".*".to_string()],
+                    false => vec!["*".to_string()],
+                }
+            }
+        };
+        let next = spellings
+            .iter()
+            .flat_map(|done| options.iter().map(move |o| format!("{done}{o}")));
+        spellings = next.take(MAX_SPELLINGS).collect();
+    }
+    let last = pieces.iter().rposition(|p| matches!(p, Piece::Unknown));
+    let mut rests = Vec::new();
+    if let Some(last) = last.filter(|_| leading) {
+        rests.push(String::new());
+        for piece in &pieces[last + 1..] {
+            let options: Vec<String> = match piece {
+                Piece::Text(text) => vec![text.clone()],
+                Piece::Known(values) => values.clone(),
+                Piece::Unknown => Vec::new(),
+            };
+            let next = rests
+                .iter()
+                .flat_map(|done| options.iter().map(move |o| format!("{done}{o}")));
+            rests = next.take(MAX_SPELLINGS).collect();
+        }
+    }
+    let rests = rests.iter().map(|rest| rest.trim_start_matches('/'));
+    let rests = rests
+        .filter(|rest| !rest.is_empty())
+        .map(String::from)
+        .collect();
+    Some(AnyName { spellings, rests })
+}
+
+/// What the expansion `spelled` stands for in `scope`, for [`any_name`]: none when the hook cannot
+/// know it, and none for a variable that reads as empty because nothing sets it in sight, which the
+/// agent's shell may hold. A temporary folder's variable is known either way: what it may hold,
+/// unset included, is each folder it may name.
+pub(crate) fn known_in(scope: &crate::gates::targets::Scope, spelled: &str) -> Option<Vec<String>> {
+    use crate::context::shell;
+    let word = shell::Word {
+        text: spelled.to_string(),
+        dynamic: true,
+        ..Default::default()
+    };
+    let texts = scope.texts(&word);
+    let name = spelled.trim_start_matches('$').trim_start_matches('{');
+    let name = name.trim_end_matches('}');
+    let temp = shell::TEMP_VARS.contains(&name);
+    if texts.is_empty() || (!temp && texts.iter().any(|t| !t.empty.is_empty())) {
+        return None;
+    }
+    Some(texts.into_iter().map(|t| t.text).collect())
+}
+
+/// The expansion `text` starts with (`$NAME`, `${…}`, `$(…)`, `$((…))`, `` `…` ``, a positional or
+/// special parameter), as spelled; `"$"` for a lone `$`; `None` when it does not close.
+pub(crate) fn expansion_at(text: &str) -> Option<&str> {
+    let closing = |open: char, close: char| {
+        let mut depth = 0usize;
+        for (i, c) in text.char_indices() {
+            if c == open {
+                depth += 1;
+            } else if c == close {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    };
+    if let Some(code) = text.strip_prefix('`') {
+        return Some(&text[..code.find('`')? + 2]);
+    }
+    let after = &text[1..];
+    if after.starts_with('(') {
+        return Some(&text[..closing('(', ')')? + 1]);
+    }
+    if after.starts_with('{') {
+        return Some(&text[..closing('{', '}')? + 1]);
+    }
+    let name = after
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(after.len());
+    match after.chars().next() {
+        Some(c) if c.is_ascii_digit() || "@*#?-$!".contains(c) => Some(&text[..2]),
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => Some(&text[..1 + name]),
+        _ => Some("$"),
+    }
+}
+
+/// The parts a line makes or points elsewhere before its later commands run, as far as the hook can
+/// tell: a link `ln` makes (also `-f`, `-sfn` on one that is there), one `cp`, `mv`, `rsync` or
+/// `ditto` copies or moves, what an unpacker or `git clone`/`checkout` writes, a link typed code
+/// makes, behind a wrapper too. Where a path through one leads is not known, and a guard takes the
+/// rest after it at its worst ([`Made::rest`]). The line's link makers are the delete guard's
+/// ([`crate::gates::targets::line_links`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Made {
+    links: crate::gates::targets::LineLinks,
+}
+
+impl Made {
+    /// What the line `parsed`, which starts in `cwd`, makes ([`Made`]).
+    pub(crate) fn of(parsed: &crate::context::shell::Parsed, cwd: &Path) -> Made {
+        use crate::gates::targets;
+        let env = |name: &str| std::env::var(name).ok();
+        let homes = targets::session_homes();
+        let home = homes.first().map(std::path::PathBuf::as_path);
+        let start = targets::Scope::new(&env, home, None, cwd, false);
+        Made {
+            links: targets::line_links(parsed, &start),
+        }
+    }
+
+    /// The rest of the absolute `path` after the first part of it the line may make or point
+    /// elsewhere ([`crate::gates::targets::Text::made_part`]): one that is not there now where the
+    /// line may make a link, a link the line makes or re-points, or in a pattern a part that may
+    /// match one. `None` when there is none, or nothing follows it.
+    pub(crate) fn rest(&self, path: &Path) -> Option<std::path::PathBuf> {
+        use crate::gates::targets;
+        if !self.links.makes {
+            return None;
+        }
+        let spelled = path.to_string_lossy().into_owned();
+        let text = targets::Text {
+            pattern: targets::is_pattern(&spelled),
+            text: spelled,
+            empty: Vec::new(),
+        };
+        let part = text.made_part(None, &self.links)?;
+        let rest = path.strip_prefix(&part).ok()?;
+        (!rest.as_os_str().is_empty()).then(|| rest.to_path_buf())
+    }
+}
+
+/// Whether `name`, the last part of a word (lowercase), could name a file the secret-read guard
+/// knows by its name, so the guard also reads the word through its links
+/// ([`resolved_prefix`]): a name [`classify_in_command`] marks by itself (an env file, a key
+/// file, a keypair), an SSH key (`id_*`), or the last part of a credential store record
+/// (`credentials`, `hosts.yml`, `.aws`, a browser's folder). A file in a store's folder whose
+/// own name says nothing (`~/.gnupg/pubring.kbx`) is not one. Every name is one when the
+/// embedded lists cannot be read.
+pub(crate) fn may_name_secret(name: &str) -> bool {
+    if matches!(name, "" | "." | "..") {
+        return false;
+    }
+    let Some(records) = record_names() else {
+        return true;
+    };
+    name.starts_with("id_")
+        || !matches!(classify_in_command(name, &[]), Class::Plain)
+        || records.iter().any(|record| record.matches(name))
+}
+
+/// The last parts of the credential store records, lowercase, as patterns; `None` when the
+/// embedded lists cannot be read.
+fn record_names() -> Option<&'static [glob::Pattern]> {
+    static NAMES: std::sync::OnceLock<Option<Vec<glob::Pattern>>> = std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        let records = crate::lists::credentials().ok()?;
+        let names = records.iter().filter(|record| !record.exception);
+        let last = names.filter_map(|record| {
+            let last = record.glob.trim_end_matches('/').rsplit('/').next()?;
+            let last = last.to_ascii_lowercase();
+            let wide = last.is_empty() || last.chars().all(|c| matches!(c, '*' | '?'));
+            (!wide).then(|| glob::Pattern::new(&last).ok()).flatten()
+        });
+        Some(last.collect())
+    });
+    names.as_deref()
+}
+
 /// What a bounded look at a file's bytes found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sniffed {
@@ -1046,6 +1496,109 @@ pub fn is_keypair_content(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A part the hook cannot know (a substitution, a parameter, a variable it cannot fill) stands
+    /// for any name, with and without a leading dot; one at the start may be any folder, and what
+    /// follows it is judged by itself. Known parts are filled in.
+    #[test]
+    fn a_part_the_hook_cannot_know_stands_for_any_name() {
+        let known = |spelled: &str| match spelled {
+            "$HOME" => Some(vec!["/home/u".to_string()]),
+            "${F}" => Some(vec!["a".to_string(), "b".to_string()]),
+            _ => None,
+        };
+        for known_only in ["/home/u/x", "$HOME/x", "a$/b", "${F}/c"] {
+            assert_eq!(any_name(known_only, &known), None, "{known_only}");
+        }
+        let any = |text: &str| any_name(text, &known).unwrap();
+        assert_eq!(any("~/$h").spellings, ["~/*", "~/.*"]);
+        assert!(any("~/$h").rests.is_empty());
+        assert_eq!(
+            any("$HOME/$(printf .ss; printf h)/id_ed25519").spellings,
+            ["/home/u/*/id_ed25519", "/home/u/.*/id_ed25519"]
+        );
+        assert_eq!(any("$D/.zsh_history").rests, [".zsh_history"]);
+        assert_eq!(any("$D/${F}").rests, ["a", "b"]);
+        assert_eq!(any("`pwd`/key").rests, ["key"]);
+        assert!(!any("~/$1").spellings.is_empty());
+        assert_eq!(any("$A/$B/$C/$E/x").spellings.len(), 8);
+    }
+
+    /// A path through a link reads where the link leads as far as it is there, the rest as
+    /// spelled, a glob kept; a path spelled plainly reads as `None`. Past [`MAX_RESOLVED`] paths
+    /// in one [`Lookups`] each reads as spelled, and the guard is told; a nested one shares the
+    /// count.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_reads_through_its_links_within_a_count() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("resolved-{}-{stamp}", std::process::id()));
+        let base = {
+            std::fs::create_dir_all(base.join("real/inner")).unwrap();
+            std::fs::canonicalize(&base).unwrap()
+        };
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        let real = base.join("real");
+        let cases = [
+            (
+                base.join("link/inner/x.txt"),
+                Some(real.join("inner/x.txt")),
+            ),
+            (base.join("link/s*/key"), Some(real.join("s*/key"))),
+            (base.join("link"), Some(real.clone())),
+            (base.join("real/inner/missing/deeper"), None),
+            (base.join("plain"), None),
+        ];
+        for (path, want) in cases {
+            assert_eq!(resolved_prefix(&path), want, "{}", path.display());
+        }
+        assert_eq!(resolved_prefix(Path::new("link/x")), None);
+        let lookups = Lookups::enter();
+        let path = base.join("link/key");
+        for _ in 0..MAX_RESOLVED {
+            assert!(resolved_prefix(&path).is_some());
+        }
+        assert!(!lookups_spent());
+        {
+            let _nested = Lookups::enter();
+            assert_eq!(resolved_prefix(&path), None);
+        }
+        assert!(lookups_spent());
+        drop(lookups);
+        assert!(!lookups_spent());
+        assert!(resolved_prefix(&path).is_some());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_system_links_into_private_name_no_other_place() {
+        let mac = cfg!(target_os = "macos");
+        let same = |a: &str, b: &str| same_spelled(Path::new(a), Path::new(b));
+        assert_eq!(
+            same("/private/var/folders/x/T/a", "/var/folders/x/T/a"),
+            mac
+        );
+        assert_eq!(same("/tmp/a/p*", "/private/tmp/a/p*"), mac);
+        assert_eq!(same("/private/etc/hosts", "/etc/hosts"), mac);
+        assert!(same("/home/u/a", "/home/u/a"));
+        for (a, b) in [
+            ("/private/tmp/b", "/tmp/a"),
+            ("/private/home/u", "/home/u"),
+            ("/private/vars/x", "/vars/x"),
+            ("/private", "/"),
+            ("/home/u/private/tmp", "/home/u/tmp"),
+        ] {
+            assert!(!same(a, b), "{a} {b}");
+        }
+        // A temporary folder without a link in it reads as spelled: no second reading.
+        let temp = std::env::temp_dir().join(format!("spelled-{}", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        assert_eq!(resolved_prefix(&temp.join("p*")), None);
+        std::fs::remove_dir_all(&temp).unwrap();
+    }
 
     const HOME: &str = "/home/u";
 

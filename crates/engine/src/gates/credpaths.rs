@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::gate::Verdict;
 use crate::gates::secretpath::{self, Projects};
+use crate::gates::unknowns;
 use crate::lists::{self, Credential, Os, SbTier};
 
 /// Appended to a directory Grep's `glob`: env-class names, key files and the hard-deny trees
@@ -693,6 +694,114 @@ pub fn is_credential_pattern(path: &Path) -> bool {
     })
 }
 
+/// Whether `path`, in which [`unknowns::UNSET`] stands for a part that names nothing by itself, names
+/// a credential store by what is spelled out beside it: one of the store's records matches it,
+/// whatever that part is, and a folder or a dot name of the record that says which store it is stands
+/// spelled in the path (`~/.aws/$F`, `~/.config/gh/$F`, `~/.s$D/x`), not a name other files share
+/// (`~/$D/config.json`, `~/.config/$APP/config.json`).
+pub(crate) fn is_credential_beside(path: &Path) -> bool {
+    let Some(entries) = entries() else {
+        return true;
+    };
+    let text = secretpath::normalize(&path.to_string_lossy(), None);
+    let segs = segments(&text);
+    let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    let roots = home_roots(false);
+    let configs = || {
+        let homes = roots
+            .iter()
+            .map(|root| joined(root, &[".claude".to_string()]));
+        homes.chain(config_dirs())
+    };
+    entries
+        .iter()
+        .filter(|entry| !entry.exception)
+        .any(|entry| {
+            let names = |base: &[String]| {
+                let below = match base.len() <= segs.len() {
+                    true => segs.split_at(base.len()),
+                    false => return false,
+                };
+                let at_base = base
+                    .iter()
+                    .zip(below.0)
+                    .all(|(rec, seg)| beside_overlap(rec, seg));
+                at_base && beside(&entry.segs, below.1, entry.dir, false)
+            };
+            match entry.root {
+                Root::Anywhere => beside(&entry.segs, &segs, entry.dir, false),
+                Root::Abs => names(&[]),
+                Root::Home => roots.iter().any(|root| names(root)),
+                Root::ConfigDir => configs().any(|dir| names(&dir)),
+            }
+        })
+}
+
+/// Whether the parts `path` match the record parts `rec`, all of them or with `dir` the first ones,
+/// and one of them spells which store it is (`spelled`: one before them did).
+fn beside(rec: &[String], path: &[&str], dir: bool, spelled: bool) -> bool {
+    match rec.split_first() {
+        None => spelled && (dir || path.is_empty()),
+        Some((first, rest)) if first == "**" => {
+            (0..=path.len()).any(|at| beside(rest, &path[at..], dir, spelled))
+        }
+        Some((first, rest)) => path.split_first().is_some_and(|(seg, below)| {
+            let spelled = spelled || spells_store(first, seg, rest.is_empty() && !dir);
+            beside_overlap(first, seg) && beside(rest, below, dir, spelled)
+        }),
+    }
+}
+
+/// [`seg_overlap`] with a pattern, where [`unknowns::UNSET`] is any text, a leading dot too.
+fn beside_overlap(rec: &str, seg: &str) -> bool {
+    let any = seg.replace(unknowns::UNSET, "*");
+    seg_overlap(rec, &any, true)
+        || (seg.starts_with(unknowns::UNSET) && seg_overlap(rec, &format!(".{any}"), true))
+}
+
+/// Folders many programs keep their files in: their name says nothing of a store.
+const SHARED_FOLDERS: &[&str] = &[
+    ".config",
+    ".local",
+    ".cache",
+    ".claude",
+    "share",
+    "library",
+    "application support",
+    "containers",
+    "group containers",
+    "preferences",
+    "appdata",
+    "local",
+    "roaming",
+    "data",
+    "default",
+    "user data",
+    "profiles",
+    "home",
+    "users",
+    "root",
+];
+
+/// Whether the path part `seg`, which matches the record part `rec`, spells which store that is: with
+/// `file`, the last part of a record of one file, a dot name or an ssh key's; else any name that is
+/// not one of [`SHARED_FOLDERS`]. Of a part with [`unknowns::UNSET`] in it, the text before that
+/// counts, or after it when it is more than an extension.
+fn spells_store(rec: &str, seg: &str, file: bool) -> bool {
+    let letters = |text: &str| text.contains(|c: char| c.is_alphanumeric());
+    let text = seg.replace(['*', '?', '[', ']'], "");
+    let known = match text.split_once(unknowns::UNSET) {
+        None => letters(&text),
+        Some((before, after)) => {
+            let after = after.rsplit(unknowns::UNSET).next().unwrap_or(after);
+            letters(before) || (!after.starts_with('.') && letters(after))
+        }
+    };
+    known
+        && !SHARED_FOLDERS.contains(&rec)
+        && (!file || rec.starts_with(['.', '*']) || rec.starts_with("id_"))
+}
+
 /// The trees [`secretpath`] hard-denies by name anywhere (its `tree_class` and projects trees),
 /// as patterns an unexpanded word is matched against. A pattern in a session's saved tool
 /// output counts too: it could name the hook output there.
@@ -792,6 +901,100 @@ pub enum Reach {
     Transcripts,
     /// A safe-ai-skill data dir, which holds its state key.
     DataDir,
+}
+
+/// The credential stores at fixed places, for a reader that looks at what is in them (the find
+/// reader): a folder store (`~/.ssh/`) as `(folder, None)`, a file store (`~/.npmrc`) as its folder
+/// and its name, for each home and config dir, spelled as the record is. Stores a record names by a
+/// pattern, or anywhere (`**/…`), are not among them, as [`reach`] has none.
+pub(crate) fn store_places() -> Vec<(PathBuf, Option<String>)> {
+    let Some(entries) = entries() else {
+        return Vec::new();
+    };
+    let homes = home_dirs();
+    let mut configs: Vec<PathBuf> = homes.iter().map(|home| home.join(".claude")).collect();
+    configs.extend(std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from));
+    let mut out: Vec<(PathBuf, Option<String>)> = Vec::new();
+    for entry in entries.iter().filter(|e| !e.exception) {
+        if entry.segs.iter().any(|s| has_wild(s)) {
+            continue;
+        }
+        let source = entry.source;
+        let (bases, rest): (Vec<PathBuf>, &str) = match entry.root {
+            Root::Anywhere => continue,
+            Root::Abs => (vec![PathBuf::from("/")], source.trim_start_matches('/')),
+            Root::Home => (homes.clone(), source.trim_start_matches("~/")),
+            Root::ConfigDir => (
+                configs.clone(),
+                source.strip_prefix(CONFIG_DIR_PREFIX).unwrap_or(source),
+            ),
+        };
+        let rest = rest.trim_end_matches('/');
+        if rest.is_empty() {
+            continue;
+        }
+        for base in bases {
+            let path = base.join(rest);
+            let place = match entry.dir {
+                true => (path, None),
+                false => match (path.parent(), path.file_name()) {
+                    (Some(folder), Some(name)) => (
+                        folder.to_path_buf(),
+                        Some(name.to_string_lossy().into_owned()),
+                    ),
+                    _ => continue,
+                },
+            };
+            if !out.contains(&place) {
+                out.push(place);
+            }
+        }
+    }
+    out
+}
+
+/// The names that are guarded wherever they are (`**/*-keypair.json`, `**/Local Extension Settings/`)
+/// and that `part`, one part of a finder's name or path pattern, spells: it holds the text such a
+/// name is known by, or half of it, and could match the name; `last` says it is the file's own name,
+/// not a folder's. Each with the folders the record gives, as written there. Env files are not among
+/// them: a pattern is one by its own text.
+pub(crate) fn spelled_anywhere(part: &str, last: bool) -> Vec<String> {
+    let part = part.to_lowercase();
+    let texts: Vec<&str> = part
+        .split(['*', '?', '[', ']'])
+        .map(|text| text.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|text| !text.is_empty())
+        .collect();
+    let Some(entries) = entries() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.iter() {
+        let anywhere = matches!(entry.root, Root::Anywhere) && !entry.exception;
+        let Some(name) = entry
+            .segs
+            .last()
+            .filter(|_| anywhere && (last || entry.dir))
+        else {
+            continue;
+        };
+        if name.starts_with(".env") {
+            continue;
+        }
+        // The longest text of the name, without its extension.
+        let known = name.split(['*', '?']).max_by_key(|text| text.len());
+        let known = known.unwrap_or_default();
+        let known = known.rsplit_once('.').map_or(known, |(stem, _)| stem);
+        let known = known.trim_matches(|c: char| !c.is_alphanumeric());
+        let spells = |text: &&str| {
+            text.contains(known) || (known.contains(*text) && text.len() * 2 >= known.len())
+        };
+        if !known.is_empty() && texts.iter().any(spells) && seg_overlap(name, &part, true) {
+            let place = entry.source.trim_start_matches("**/");
+            out.push(place.trim_end_matches('/').to_string());
+        }
+    }
+    out
 }
 
 /// Whether the directory `dir` (absolute, or home-relative with `~`) is at or above a
@@ -1544,6 +1747,42 @@ mod tests {
         } else {
             text
         }
+    }
+
+    /// A name guarded wherever it is counts where a finder's pattern spells it, not wherever the
+    /// pattern could match one.
+    #[test]
+    fn a_pattern_that_spells_a_name_guarded_anywhere_gives_it() {
+        let keypair = vec!["*-keypair.json".to_string()];
+        for part in [
+            "*-keypair.json",
+            "*keypair*",
+            "pay-keypair.json",
+            "*KEYPAIR.json",
+        ] {
+            assert_eq!(spelled_anywhere(part, true), keypair, "{part}");
+        }
+        assert_eq!(
+            spelled_anywhere("chrome-extension_*", false),
+            ["IndexedDB/chrome-extension_*"]
+        );
+        assert_eq!(
+            spelled_anywhere("*Local Extension Settings*", false),
+            ["Local Extension Settings"]
+        );
+        for part in [
+            "*.json",
+            "*key*",
+            "keypair.ts",
+            "*",
+            "*.md",
+            "settings.json",
+            "*settings*",
+            ".env*",
+        ] {
+            assert!(spelled_anywhere(part, true).is_empty(), "{part}");
+        }
+        assert!(spelled_anywhere("*-keypair.json", false).is_empty());
     }
 
     #[test]

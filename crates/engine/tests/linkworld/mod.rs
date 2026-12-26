@@ -277,6 +277,26 @@ impl World {
         assert!(wrong.is_empty(), "not refused:\n{}", wrong.join("\n"));
     }
 
+    /// Each `(call, target)`: the call decided as its target is, no stricter and no looser, at
+    /// every deciding setting.
+    pub fn assert_like(&self, rows: &[(Call, Call)]) {
+        let mut wrong = Vec::new();
+        for (call, target) in rows {
+            for setting in DECIDING {
+                let (got, why) = self.decide(setting, call);
+                let want = self.verdict(setting, target);
+                println!("{:<18} {got:<5} (as: {want:<5}) {call}", shown(setting));
+                if got != want || why.contains(DEADLINE) {
+                    wrong.push(format!(
+                        "{}: {call} is `{got}` ({why}); {target} is `{want}`",
+                        shown(setting)
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "not decided alike:\n{}", wrong.join("\n"));
+    }
+
     /// Each call silent at every deciding setting.
     pub fn assert_silent(&self, calls: &[Call]) {
         let mut wrong = Vec::new();

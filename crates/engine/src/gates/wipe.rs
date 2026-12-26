@@ -808,6 +808,23 @@ impl Places {
             let keeps_git = !rest.iter().any(|p| p.starts_with('.'));
             return worst(&base, true, keeps_git);
         }
+        // Everything in each folder an earlier pattern matches (`"$TMPDIR"/s[s]/*`): all of that
+        // folder, where its links lead, however many ([`Places::classify`]).
+        if let Some(last) = parts.iter().rposition(|p| !leaves_nothing_out(p)) {
+            if last + 1 < parts.len() {
+                let folders = targets::matched(&parts[..=last].join("/"), dir);
+                let is_folder =
+                    |p: &&PathBuf| crate::localfs::metadata(p).is_ok_and(|m| m.is_dir());
+                let keeps_git = !parts[last + 1..].iter().any(|p| p.starts_with('.'));
+                let all_of = folders.iter().filter(is_folder);
+                if let Some(found) = all_of
+                    .filter_map(|f| hit(f, true, keeps_git))
+                    .min_by_key(Hit::rank)
+                {
+                    return Some(found);
+                }
+            }
+        }
         // A single final pattern removes links themselves. A slash after one, or a
         // pattern higher in the path, can take the delete outside this folder.
         let readings = targets::readings(trimmed, dir);
@@ -2980,6 +2997,58 @@ mod tests {
             }
             let cmd = format!("mkdir -p {t}/m && rm -rf {t}/dt/../*");
             assert_eq!(decide_in(&cmd, &session, &runtime), None, "{tier:?} {cmd}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Everything in a folder a pattern matches is judged as all of that folder where its links
+    /// lead, through a chain of links too: `s[s]/*` with `ss` a link to a link to the home's
+    /// `.ssh`, and `h[h]/*` to the home with no documents in it. A pattern over a plain folder stays
+    /// silent.
+    #[cfg(unix)]
+    #[test]
+    fn all_of_a_folder_a_pattern_matches_is_judged_through_a_chain_of_links() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-chain-{}-{nanos}", std::process::id()));
+        let (home, proj, temp) = (base.join("home"), base.join("work/proj"), base.join("temp"));
+        for dir in [home.join(".ssh"), proj.join(".git"), temp.join("a")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(home.join(".ssh/id_ed25519"), "x").unwrap();
+        std::fs::write(temp.join("a/keep.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(home.join(".ssh"), temp.join("sshl")).unwrap();
+        std::os::unix::fs::symlink(temp.join("sshl"), temp.join("ss")).unwrap();
+        std::os::unix::fs::symlink(&home, temp.join("hl")).unwrap();
+        std::os::unix::fs::symlink(temp.join("hl"), temp.join("hh")).unwrap();
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(real(&proj)),
+            homes: vec![home.clone(), real(&home)],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let t = temp.display();
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            for cmd in [
+                format!("rm -rf {t}/s[s]/*"),
+                format!("rm -rf {t}/h[h]/*"),
+                format!("rm -rf {t}/?s/*"),
+            ] {
+                let verdict = decide_in(&cmd, &session, &runtime);
+                assert!(
+                    matches!(verdict, Some(Verdict::Deny(_))),
+                    "{tier:?} {cmd}: {verdict:?}"
+                );
+            }
+            for cmd in [format!("rm -rf {t}/[a]/*"), format!("rm -rf {t}/a*/*")] {
+                assert_eq!(decide_in(&cmd, &session, &runtime), None, "{tier:?} {cmd}");
+            }
         }
         let _ = std::fs::remove_dir_all(&base);
     }

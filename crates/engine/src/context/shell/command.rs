@@ -597,11 +597,16 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
     match program.as_str() {
         "cd" | "pushd" | "popd" => out.cwd_changed = true,
         "export" | "declare" | "typeset" | "local" | "readonly" => {
+            // `declare -n R=HOME`: what R holds is not its text.
+            let nameref = args.iter().any(|w| super::makes_nameref(&program, &w.text));
             for word in args {
                 if let Some(name) = assignment_name(word) {
                     note_config_var(out, name, word);
                 }
-                variables::assigned(out, word, &subs, always);
+                match nameref {
+                    true => variables::unknown(out, word, always),
+                    false => variables::assigned(out, word, &subs, always),
+                }
                 assigned_command(out, word, &subs, depth);
             }
             out.assigns_family |= args

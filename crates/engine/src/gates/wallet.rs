@@ -102,6 +102,7 @@ fn scan(text: &str, cwd: &Path, depth: usize, target: &Target) -> Option<String>
             || p == "solana"
             || is_file_clobber(&p)
             || (target.extended && EXTENDED.contains(&p.as_str()))
+            || (!target.extended && matches!(p.as_str(), "find" | "gfind"))
     };
     let scripts: Vec<String> = parsed
         .commands
@@ -162,6 +163,11 @@ fn scan(text: &str, cwd: &Path, depth: usize, target: &Target) -> Option<String>
         }
         if let Some(reason) = xargs_clobber(cmd, text, &dirs, &homes, &wallets) {
             return Some(reason);
+        }
+        if !target.extended {
+            if let Some(reason) = find_deletes_wallet(cmd, &dirs, &homes, &wallets) {
+                return Some(reason);
+            }
         }
     }
     if redirects {
@@ -379,9 +385,9 @@ fn extended_clobber(
             None
         }
         _ => {
-            // What `rm`, `srm` and `mv` take away: a link with no slash after it goes, not what it
-            // points to, as [`clobber`] reads them.
-            let follows = !matches!(program.as_str(), "rm" | "srm" | "mv");
+            // What `rm`, `srm`, `unlink` and `mv` take away or replace: a link with no slash after
+            // it goes, not what it points to, as [`clobber`] reads them.
+            let follows = !matches!(program.as_str(), "rm" | "srm" | "unlink" | "mv");
             let changed = |w: &Word| match path_hit_as(
                 &w.text, w.splits, dirs, homes, wallets, true, follows,
             ) {
@@ -1302,14 +1308,37 @@ fn path_hit_as(
     ancestors: bool,
     follows_last: bool,
 ) -> Option<Hit> {
-    let follows_last = follows_last || raw.ends_with('/');
+    // A slash after it, spelled, as what the line sets (`S=/; rm -rf "$D"/sl$S`), or as what a
+    // substitution or a default in its last part may give (`sl$(printf /)`, `sl${S:-/}`), takes a
+    // link at its end as what it points to.
+    let texts = dirs.expand(raw);
+    let computed =
+        (raw.ends_with(')') && raw.contains("$(")) || raw.ends_with('`') || raw.ends_with("/}");
+    let follows_last =
+        follows_last || raw.ends_with('/') || computed || texts.iter().any(|t| t.ends_with('/'));
     let resolved = dirs.resolve_all(raw, homes);
     if resolved.is_empty() {
         // An expansion: a delete or move under a directory holding the wallet may reach it
-        // (`rm -rf ~/.config/$X`).
+        // (`rm -rf ~/.config/$X`), and one right after a name may be a slash after it, which takes
+        // a link there as what it points to (`rm -rf "$D"/sl$(printf /)`).
         if ancestors {
-            if let Some((prefix, _)) = raw.split_once('$').and_then(|(p, _)| p.rsplit_once('/')) {
-                let base = if prefix.is_empty() { "/" } else { prefix };
+            // The longest part of the word before an expansion the gate cannot fill in, as each
+            // text it stands for (`"$TMPDIR"/sl` of `"$TMPDIR"/sl${S:-/}`).
+            let head_texts = raw.match_indices(['$', '`']).rev().find_map(|(at, _)| {
+                let head = &raw[..at];
+                let texts = match (head.is_empty(), dirs.expand(head)) {
+                    (true, _) => return None,
+                    (false, texts) if texts.is_empty() => vec![head.to_string()],
+                    (false, texts) => texts,
+                };
+                (!texts.iter().any(|t| t.contains(['$', '`']))).then_some(texts)
+            });
+            for head in head_texts.unwrap_or_default() {
+                let base = match head.strip_suffix('/') {
+                    Some("") => "/",
+                    Some(dir) => dir,
+                    None => head.as_str(),
+                };
                 for dir in dirs.resolve_all(base, homes) {
                     if let Some(t) = wallets.hit_or_holds(&dir, true) {
                         return Some(Hit::Wallet(format!("{t} (`{raw}` may name it)")));
@@ -1446,8 +1475,24 @@ fn clobber(cmd: &SimpleCommand, dirs: &Dirs, homes: &Homes, wallets: &Wallets) -
                         .find_map(|w| gone(w))
                         .or_else(|| into_dir(&dir, &sources))
                 }
+                // A link it moves onto is replaced, not what it points to; a folder it leads to
+                // receives the sources ([`clobber`]'s `into_dir`).
                 None => paths.split_last().and_then(|(dest, sources)| {
-                    hit(dest, false).or_else(|| sources.iter().find_map(|w| gone(w)))
+                    let replaced = match path_hit_as(
+                        &dest.text,
+                        dest.splits,
+                        dirs,
+                        homes,
+                        wallets,
+                        false,
+                        false,
+                    ) {
+                        Some(Hit::Wallet(t)) => Some(t),
+                        _ => None,
+                    };
+                    replaced
+                        .or_else(|| into_dir(dest, sources))
+                        .or_else(|| sources.iter().find_map(|w| gone(w)))
                 }),
             }
         } else {
@@ -1456,10 +1501,16 @@ fn clobber(cmd: &SimpleCommand, dirs: &Dirs, homes: &Homes, wallets: &Wallets) -
         return found.map(|t| format!("`{program}` removes or overwrites {t}"));
     }
     if OVERWRITE.contains(&program.as_str()) {
-        return paths
-            .iter()
-            .find_map(|w| hit(w, false))
-            .map(|t| format!("`{program}` removes or overwrites {t}"));
+        // `unlink` removes a link it is given, not what it points to; `truncate` and `tee` write
+        // through it.
+        let follows = program != "unlink";
+        let found = paths.iter().find_map(|w| {
+            match path_hit_as(&w.text, w.splits, dirs, homes, wallets, false, follows) {
+                Some(Hit::Wallet(t)) => Some(t),
+                _ => None,
+            }
+        });
+        return found.map(|t| format!("`{program}` removes or overwrites {t}"));
     }
     if CLOBBER_DEST.contains(&program.as_str()) {
         let target = target_dir(&words);
@@ -1476,6 +1527,218 @@ fn clobber(cmd: &SimpleCommand, dirs: &Dirs, homes: &Homes, wallets: &Wallets) -
         return hit(dest, false)
             .or_else(|| into_dir(dest, &sources))
             .map(|t| format!("`{program}` overwrites {t}"));
+    }
+    None
+}
+
+const FIND_DELETERS: &[&str] = &["rm", "grm", "unlink", "rmdir", "shred", "srm", "trash"];
+
+/// What a `find`'s arguments ask for.
+#[derive(Default)]
+struct FindArgs<'a> {
+    /// The folders it starts from.
+    starts: Vec<&'a Word>,
+    /// It takes a start that is a link as what it points to: `-H`, `-L` or `-follow`, the last of
+    /// `-H`, `-L` and `-P` counting.
+    follows: bool,
+    /// Each name or path test, with its pattern.
+    filters: Vec<(&'a str, &'a Word)>,
+    /// A test is negated (`!`, `-not`): it may match what its pattern does not.
+    negated: bool,
+    /// Its tests are joined by `-o` or `,`: one of them matching is enough.
+    either: bool,
+    /// A test no wallet file passes: `-type` with no `f`, or `-empty`.
+    no_file: bool,
+    /// It deletes what it finds: `-delete`, or a deleter it runs ([`runs_deleter`]).
+    deletes: bool,
+}
+
+/// [`FindArgs`] of the arguments `args` of a `find`.
+fn find_args(args: &[Word]) -> FindArgs<'_> {
+    let mut found = FindArgs::default();
+    let mut at = 0;
+    // Options before the starts: `-H`, `-L`, `-P`, BSD's `-E`, `-X`, `-d`, `-s`, `-x` and `-f
+    // start`, GNU's `-O3` and `-D what`.
+    while let Some(word) = args.get(at) {
+        let text = word.text.as_str();
+        match text {
+            "-D" => at += 2,
+            "-f" => {
+                found.starts.extend(args.get(at + 1));
+                at += 2;
+            }
+            _ if text.starts_with("-O") => at += 1,
+            _ if text.len() > 1
+                && text.starts_with('-')
+                && text[1..].chars().all(|c| "EHLPXdsx".contains(c)) =>
+            {
+                if let Some(last) = text.chars().rev().find(|c| matches!(c, 'H' | 'L' | 'P')) {
+                    found.follows = last != 'P';
+                }
+                at += 1;
+            }
+            _ => break,
+        }
+    }
+    while let Some(word) = args.get(at) {
+        if word.text.starts_with('-') || matches!(word.text.as_str(), "(" | ")" | "!" | ",") {
+            break;
+        }
+        found.starts.push(word);
+        at += 1;
+    }
+    while let Some(word) = args.get(at) {
+        at += 1;
+        match word.text.as_str() {
+            "-delete" => found.deletes = true,
+            "-follow" => found.follows = true,
+            "!" | "-not" => found.negated = true,
+            "-o" | "-or" | "," => found.either = true,
+            "-empty" => found.no_file = true,
+            "-type" | "-xtype" => {
+                found.no_file |= args.get(at).is_some_and(|t| !t.text.contains('f'));
+                at += 1;
+            }
+            "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename" | "-regex"
+            | "-iregex" => {
+                if let Some(pattern) = args.get(at) {
+                    found.filters.push((word.text.as_str(), pattern));
+                    at += 1;
+                }
+            }
+            "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                let rest = args.get(at..).unwrap_or_default();
+                let end = rest
+                    .iter()
+                    .position(|w| matches!(w.text.as_str(), ";" | "\\;" | "+"));
+                found.deletes |= runs_deleter(&rest[..end.unwrap_or(rest.len())]);
+                at += end.map_or(rest.len(), |end| end + 1);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Whether the words a `find` runs on what it finds delete it: a deleter ([`FIND_DELETERS`])
+/// after any wrapper or assignment (`sudo rm -f {}`), or a shell whose code names one.
+fn runs_deleter(run: &[Word]) -> bool {
+    const WRAPPERS: &[&str] = &["sudo", "doas", "command", "env", "nice", "nohup", "xargs"];
+    let mut words = run.iter().skip_while(|w| {
+        let assignment = w.text.contains('=') && !w.text.starts_with('-');
+        assignment || WRAPPERS.contains(&shell::base_name(&w.text).as_str())
+    });
+    let Some(program) = words.next().map(|w| shell::base_name(&w.text)) else {
+        return false;
+    };
+    if FIND_DELETERS.contains(&program.as_str()) {
+        return true;
+    }
+    let shells = ["sh", "bash", "zsh", "dash", "ksh"];
+    shells.contains(&program.as_str())
+        && words.any(|w| {
+            let mut tokens = w
+                .text
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            tokens.any(|token| FIND_DELETERS.contains(&token))
+        })
+}
+
+fn find_test_matches(flag: &str, word: &Word, printed: Option<&str>, name: &str) -> bool {
+    let options = glob::MatchOptions {
+        case_sensitive: !flag.starts_with("-i"),
+        require_literal_separator: false,
+        require_literal_leading_dot: false,
+    };
+    if word.dynamic || word.text.contains(['$', '`']) {
+        return true;
+    }
+    let Ok(glob) = glob::Pattern::new(&word.text) else {
+        return true;
+    };
+    match flag.trim_start_matches("-i").trim_start_matches('-') {
+        "name" => glob.matches_with(name, options),
+        "path" | "wholename" => printed.is_none_or(|printed| glob.matches_with(printed, options)),
+        _ => true,
+    }
+}
+
+/// Why a `find` deletes a wallet: it deletes what it finds (`-delete`, or a deleter through
+/// `-exec`, `-execdir`, `-ok` or `-okdir`), a start holds the wallet or is it (through a link only
+/// where `find` follows one: `-H`, `-L`, `-follow` or a slash after it), and its name and path
+/// tests could match the wallet, at their worst ([`find_test_matches`]). With no such test it
+/// deletes all it finds. A start the hook cannot place may be anywhere.
+fn find_deletes_wallet(
+    cmd: &SimpleCommand,
+    dirs: &Dirs,
+    homes: &Homes,
+    wallets: &Wallets,
+) -> Option<String> {
+    if !matches!(cmd.program().as_str(), "find" | "gfind") {
+        return None;
+    }
+    let args = find_args(cmd.words.get(1..).unwrap_or_default());
+    if !args.deletes || (args.no_file && !args.either && !args.negated) {
+        return None;
+    }
+    let dot = Word {
+        text: ".".into(),
+        ..Word::default()
+    };
+    let starts = match args.starts.is_empty() {
+        true => vec![&dot],
+        false => args.starts.clone(),
+    };
+    for word in starts {
+        let follows = args.follows || word.text.ends_with('/');
+        let mut places: Vec<PathBuf> = dirs.resolve_all(&word.text, homes);
+        places.extend(dirs.in_homes(&word.text, homes));
+        let globbed = word.splits && word.text.contains(['*', '?', '[']);
+        if globbed {
+            let matched = places
+                .iter()
+                .flat_map(|p| crate::gates::targets::matched(&p.to_string_lossy(), None));
+            places = matched.collect();
+        }
+        let unknown = places.is_empty() && !globbed;
+        if unknown {
+            places.push(PathBuf::from("/"));
+        }
+        for start in &places {
+            let Some(real) = real_path(start, follows) else {
+                continue;
+            };
+            for wallet in &wallets.canonical {
+                let Ok(rel) = wallet.strip_prefix(&real) else {
+                    continue;
+                };
+                let name = wallet.file_name().map(|n| n.to_string_lossy().into_owned());
+                let shown = word.text.trim_end_matches('/');
+                let printed = match rel.as_os_str().is_empty() {
+                    true => shown.to_string(),
+                    false => format!("{shown}/{}", rel.display()),
+                };
+                let printed = (!unknown && !globbed).then_some(printed.as_str());
+                let name = name.unwrap_or_default();
+                let mut tests = args.filters.iter();
+                let matches = |(flag, pattern): &&(&str, &Word)| {
+                    find_test_matches(flag, pattern, printed, &name)
+                };
+                let could = args.negated
+                    || args.filters.is_empty()
+                    || match args.either {
+                        true => tests.any(|t| matches(&t)),
+                        false => tests.all(|t| matches(&t)),
+                    };
+                if could {
+                    return Some(format!(
+                        "`find` from `{}` deletes what its tests match, and they could match {}",
+                        word.text,
+                        wallet.display()
+                    ));
+                }
+            }
+        }
     }
     None
 }
@@ -1633,6 +1896,75 @@ mod tests {
         );
     }
 
+    /// For the default wallet, a `find` that deletes what it finds is judged by its start and its
+    /// tests. One whose start holds the wallet (through a link only where `find` follows it) and
+    /// whose name or path tests could match it, at their worst, deletes it; one whose tests cannot,
+    /// that only prints, or whose start does not hold it, does not.
+    #[cfg(unix)]
+    #[test]
+    fn a_find_whose_tests_could_match_the_wallet_deletes_it() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wallet-find-{}-{nanos}", std::process::id()));
+        let (home, temp, work) = (base.join("home"), base.join("temp"), base.join("work"));
+        let solana = home.join(".config/solana");
+        for dir in [&solana, &temp, &work] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let wallet = solana.join("id.json");
+        std::fs::write(&wallet, "[1]").unwrap();
+        std::os::unix::fs::symlink(&home, temp.join("hl")).unwrap();
+        let files = [wallet.clone()];
+        let load = |_: &Homes| Wallets::from_files(&files);
+        let target = Target {
+            load: &load,
+            keygen: false,
+            extended: false,
+        };
+        let (t, h) = (temp.display(), home.display());
+        let found = |line: &str| scan(line, &work, 0, &target);
+        for line in [
+            format!("find {h} -name id.json -delete"),
+            format!("find {h} -iname ID.JSON -delete"),
+            format!("find {h}/.config -name '*.json' -delete"),
+            format!("find {h} -path '*solana*' -delete"),
+            format!("find {h} -type f -name 'id.*' -delete"),
+            format!("find {h}/.config -mtime +0 -delete"),
+            format!("find {h} ! -name '*.bak' -delete"),
+            format!("find {h} -name \"$(cat n.txt)\" -delete"),
+            format!("find {h} -regex '.*/id[.]json' -delete"),
+            format!("find {h} -name '*.bak' -o -name id.json -delete"),
+            format!("find {h} -name id.json -exec rm {{}} +"),
+            format!("find {h} -name id.json -execdir rm {{}} \\;"),
+            format!("find {h} -name id.json -ok rm {{}} \\;"),
+            format!("find {h} -name id.json -exec shred -u {{}} \\;"),
+            format!("find {h} -name id.json -exec sh -c 'rm \"$1\"' _ {{}} \\;"),
+            format!("find -L {t}/hl -name id.json -delete"),
+            format!("find -H {t}/hl -name id.json -delete"),
+            format!("find {t}/hl/ -name id.json -delete"),
+            format!("find {t}/hl -follow -name id.json -delete"),
+            format!("find -E {h}/.config -name '*.json' -delete"),
+        ] {
+            assert!(found(&line).is_some(), "{line}");
+        }
+        for line in [
+            format!("find {h}/.config -name '*.bak' -delete"),
+            format!("find {h} -name '*.pyc' -delete"),
+            format!("find {h} -name id.json -print"),
+            format!("find {h} -type d -empty -delete"),
+            format!("find {h} -name '*.json' -path '*/node_modules/*' -delete"),
+            format!("find {t} -name id.json -delete"),
+            format!("find {t}/hl -name id.json -delete"),
+            format!("find -L -P {t}/hl -name id.json -delete"),
+            "find . -name '*.json' -delete".to_string(),
+        ] {
+            assert_eq!(found(&line), None, "{line}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// After a directory change the gate cannot place, a relative path is also taken from each
     /// home: a delete of the wallet's folder by its relative name counts, a pattern by what it
     /// matches there. A known `cd` keeps its own folder.
@@ -1705,8 +2037,15 @@ mod tests {
         std::os::unix::fs::symlink(&wallet, temp.join("wl")).unwrap();
         let files = [wallet.clone()];
         let (t, h) = (temp.display(), home.display());
+        std::fs::create_dir_all(temp.join("a")).unwrap();
+        std::fs::write(temp.join("a/keep.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(&solana, temp.join("sl")).unwrap();
         for cmd in [
             format!("rm -rf {t}/hl/"),
+            format!("S=/; rm -rf {t}/sl$S"),
+            format!("rm -rf {t}/sl$(printf /)"),
+            format!("rm -rf {t}/sl${{S:-/}}"),
+            format!("truncate -s 0 {t}/wl"),
             format!("rm -rf {t}/hl/.config"),
             format!("rm -rf {t}/h?/.config"),
             format!("rm {t}/h?/.config/solana/id.json"),
@@ -1722,6 +2061,9 @@ mod tests {
             format!("rm -rf {t}/hl"),
             format!("rm -rf {t}/h?"),
             format!("rm {t}/wl"),
+            format!("unlink {t}/wl"),
+            format!("mv {t}/a/keep.txt {t}/wl"),
+            format!("rm -rf {t}/sl"),
             format!("mv {t}/hl {t}/hl2"),
             format!("find {t}/hl -name id.json -delete"),
             format!("find -L -P {t}/hl -name id.json -delete"),

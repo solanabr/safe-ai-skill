@@ -1,0 +1,571 @@
+//! Finders whose files another program reads. Two questions decide one:
+//!
+//! 1. Could it hand on a file that is where a guard keeps one: the credential stores at fixed places,
+//!    Claude Code's transcripts, and, for names it prints, safe-ai-skill's data dir? The find reader
+//!    answers from what is on disk there ([`finddelete::line_could_read_as`], [`could_print`]).
+//! 2. What would the program get from it by name? A guarded file may be anywhere, known by what it
+//!    is called (`*.pem`, `.env`, `*-keypair.json`, a wallet extension's folder), so the program is
+//!    judged on the start with each name or path test after it, as spelled out: `find ~ -name
+//!    '*.pem' -exec cat {} +` as `cat ~/*.pem` ([`handed_lines`]). The names may reach the program
+//!    through `-exec`, `xargs`, a `read` or `for` loop, a variable or a substitution.
+//!
+//! A test counts for the second question where it spells such a name, not wherever it could match
+//! one: `find ~ -name '*.json' -exec grep -l x {} +` is silent.
+
+use std::path::{Path, PathBuf};
+
+use super::{resolve_all, Matched, METADATA};
+use crate::context::shell::{self, SimpleCommand, Step, Word};
+use crate::gates::finddelete::{self, Finder, Handed, Pick, Reading, Target};
+use crate::gates::{credpaths, secretpath, targets};
+
+/// Most entries looked at in one store or transcripts tree.
+const MAX_LISTED: usize = 16_384;
+
+/// Where browsers keep their profiles, wallet extensions' storage among them, below a home.
+const PROFILES: &[&str] = &["Library/Application Support", ".config", "AppData/Local"];
+
+/// How an extension's storage (`**/Local Extension Settings/`) names its tables.
+const TABLE: &str = "000003.ldb";
+
+/// Where Claude Code keeps its transcripts (`~/.claude/projects`, `$CLAUDE_CONFIG_DIR/projects`),
+/// each as a find reader's target, all of it: the folders from `HOME`, as the reader's own home is.
+pub(super) fn transcript_targets(homes: &crate::gates::tamper::ConfigHomes) -> Vec<Target> {
+    let trees = homes.home.iter().map(|home| home.join(".claude"));
+    let trees = trees.chain(homes.config_dir.clone());
+    let mut targets: Vec<Target> = Vec::new();
+    for tree in trees {
+        let Ok(root) = crate::localfs::canonicalize(tree.join("projects")) else {
+            continue;
+        };
+        if targets.iter().all(|t| t.root != root) {
+            targets.push(Target {
+                root,
+                whole: true,
+                files: Vec::new(),
+            });
+        }
+    }
+    targets
+}
+
+/// The places guards keep, each with what is there: Claude Code's transcripts and the credential
+/// stores at fixed places ([`credpaths::store_places`]); with `own`, safe-ai-skill's data dirs too.
+struct Places {
+    targets: Vec<Target>,
+    holds: Vec<Matched>,
+    home: Option<PathBuf>,
+}
+
+impl Places {
+    fn read(own: bool) -> Places {
+        let homes = crate::gates::tamper::ConfigHomes::from_env();
+        let mut all: Vec<(Target, Matched)> = transcript_targets(&homes)
+            .into_iter()
+            .map(|target| (target, Matched::Transcripts))
+            .collect();
+        let mut stores: Vec<Target> = Vec::new();
+        for (folder, file) in credpaths::store_places() {
+            // A store not there yet counts by its name, where it would be.
+            let root = crate::localfs::resolved_prefix(&folder);
+            let at = match stores.iter().position(|t| t.root == root) {
+                Some(at) => at,
+                None => {
+                    stores.push(Target {
+                        root,
+                        whole: false,
+                        files: Vec::new(),
+                    });
+                    stores.len() - 1
+                }
+            };
+            match file {
+                Some(file) => stores[at].files.push(file),
+                None => stores[at].whole = true,
+            }
+        }
+        all.extend(stores.into_iter().map(|t| (t, Matched::CredentialStore)));
+        if own {
+            all.extend(data_dirs().into_iter().map(|root| {
+                let target = Target {
+                    root,
+                    whole: true,
+                    files: vec!["key".to_string()],
+                };
+                (target, Matched::StateKey)
+            }));
+        }
+        let (targets, holds) = all.into_iter().unzip();
+        Places {
+            targets,
+            holds,
+            home: homes.home,
+        }
+    }
+
+    /// Whether the entry `path` of the target `at` is one the guard keeps: not a store's public
+    /// file, nor a part of a projects tree the agent may read (its memory, saved output).
+    fn counts(&self, at: usize, path: &Path) -> bool {
+        match self.holds.get(at) {
+            Some(Matched::CredentialStore) => credpaths::is_credential(path),
+            Some(Matched::Transcripts) => {
+                let homes = secretpath::homes_resolved();
+                let place = secretpath::projects_place(&path.to_string_lossy(), &homes);
+                let link = || crate::localfs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+                !place.is_readable_part() || link()
+            }
+            _ => true,
+        }
+    }
+
+    /// `ask` with how these places are read: a program that shows only names and modes
+    /// ([`only_shows`]) reads nothing, and a start that a variable nothing in sight sets names is
+    /// nowhere.
+    fn ask<T>(&self, ask: impl FnOnce(&[Target], &Reading) -> T) -> T {
+        let counts = |at: usize, path: &Path| self.counts(at, path);
+        let reading = Reading {
+            counts: &counts,
+            most: MAX_LISTED,
+            shows: &only_shows,
+            unset_anywhere: false,
+        };
+        ask(&self.targets, &reading)
+    }
+
+    fn what(&self, reach: &finddelete::Reach) -> Option<(String, Matched)> {
+        let what = format!("find {}", reach.start);
+        Some((what, *self.holds.get(reach.target)?))
+    }
+}
+
+/// Whether the command `words` shows only a file's name or how it is ([`METADATA`]), or sets a mode
+/// that leaves its owner able to read it: `chmod 600`, not `chmod 000` or `chown`.
+fn only_shows(words: &[Word]) -> bool {
+    let Some((program, args)) = words.split_first() else {
+        return false;
+    };
+    match shell::base_name(&program.text).as_str() {
+        "chown" | "chgrp" => false,
+        "chmod" => {
+            let mode = args
+                .iter()
+                .find(|w| !w.text.starts_with("-R") && w.text != "-v");
+            mode.is_some_and(|mode| !mode.dynamic && keeps_owner(&mode.text))
+        }
+        // `file -f LIST` reads the list.
+        "file" => !args
+            .iter()
+            .any(|w| w.text.starts_with("-f") || w.text.starts_with("--files")),
+        "du" => !args.iter().any(|w| w.text.starts_with("--files0-from")),
+        "tree" => !args.iter().any(|w| w.text.starts_with("--from")),
+        name => METADATA.contains(&name),
+    }
+}
+
+/// Whether the mode `mode` (`600`, `u+rw,go-rwx`) leaves the owner's read as it is or gives it.
+fn keeps_owner(mode: &str) -> bool {
+    if let Ok(bits) = u32::from_str_radix(mode, 8) {
+        return bits & 0o400 != 0;
+    }
+    mode.split(',').all(|part| {
+        let at = part.find(['+', '-', '=']).unwrap_or(0);
+        let (who, what) = part.split_at(at);
+        let owner = who.is_empty() || who.contains(['u', 'a']);
+        !owner || what.starts_with('+') || (what.starts_with('=') && what.contains('r'))
+    })
+}
+
+/// safe-ai-skill's data dirs that are there: the hook's own, and each home's under Claude Code's
+/// plugin data.
+fn data_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    dirs.extend(std::env::var_os("CLAUDE_PLUGIN_DATA").map(PathBuf::from));
+    for home in credpaths::home_dirs() {
+        let Ok(entries) = crate::localfs::read_dir(home.join(".claude/plugins/data")) else {
+            continue;
+        };
+        let ours = |entry: &std::fs::DirEntry| {
+            let name = entry.file_name();
+            name.to_string_lossy().starts_with("safe-ai-skill-")
+        };
+        dirs.extend(entries.flatten().filter(ours).map(|entry| entry.path()));
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        if let Ok(real) = crate::localfs::canonicalize(&dir) {
+            if !out.contains(&real) {
+                out.push(real);
+            }
+        }
+    }
+    out
+}
+
+/// A finder of the line `command`, run in `cwd`, that runs a program on what it finds (`-exec`,
+/// `-ok`, an `xargs` it pipes the names to) where a credential store at a fixed place or Claude
+/// Code's transcripts are, with name and path tests that could match a file there: the find reader
+/// decides, as for `cat` of that file. A test that matches none of them leaves the line to the
+/// other checks, however high it starts. safe-ai-skill's data dir and its key are the tripwire's,
+/// through the same reader.
+pub(super) fn reads_stores(command: &str, cwd: &Path) -> Option<(String, Matched)> {
+    if !finddelete::may_act(command) {
+        return None;
+    }
+    let places = Places::read(false);
+    let home = places.home.as_deref();
+    let reach = places.ask(|targets, reading| {
+        finddelete::line_could_read_as(command, Some(cwd), home, targets, reading)
+    })?;
+    places.what(&reach)
+}
+
+/// What the finder `cmd` prints of a guarded place, for a reader of the names to open, run in each
+/// of `cwds`. Only where it starts at or above one: `None` says it prints none there, whatever its
+/// start.
+pub(super) fn prints_stores(cmd: &SimpleCommand, cwds: &[PathBuf]) -> Option<(String, Matched)> {
+    if !starts_above(cmd, cwds) {
+        return None;
+    }
+    let places = Places::read(true);
+    let home = places.home.as_deref();
+    let reach = cwds.iter().find_map(|cwd| {
+        places.ask(|targets, reading| finddelete::could_print(cmd, cwd, home, targets, reading))
+    })?;
+    places.what(&reach)
+}
+
+/// Whether the finder `cmd` starts at or above a guarded place, from one of `cwds`.
+pub(super) fn starts_above(cmd: &SimpleCommand, cwds: &[PathBuf]) -> bool {
+    let Some(finder) = Finder::read(cmd) else {
+        return false;
+    };
+    let starts = finder.start_words().into_iter();
+    let texts = starts.flat_map(|word| super::expand_vars(&word.text));
+    let mut dirs = texts.flat_map(|text| resolve_all(&text, cwds));
+    dirs.any(|dir| credpaths::reach(&dir).is_some())
+}
+
+/// The places among the words of `cmd` of a finder's starts, when all it does with what it finds is
+/// run programs on it: the find reader and the program on each name ([`handed_lines`]) say what it
+/// reads there, not the start itself.
+pub(super) fn judged_starts(cmd: &SimpleCommand) -> Vec<usize> {
+    let Some(finder) = Finder::read(cmd).filter(Finder::only_runs) else {
+        return Vec::new();
+    };
+    let starts = finder.start_words();
+    let expression = |w: &&Word| {
+        w.text.starts_with('-') && w.text.len() > 2 || matches!(w.text.as_str(), "(" | "!" | "\\(")
+    };
+    let words = cmd.words.iter().enumerate().skip(1);
+    words
+        .take_while(|(_, w)| !expression(w))
+        .filter(|(_, w)| starts.contains(w))
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// The words of `cmd` that are values of a finder's name and path tests which pick nothing it hands on
+/// (`-name .env -prune -o …`), run in `cwd`.
+pub(super) fn unpicked(cmd: &SimpleCommand, cwd: &Path) -> Vec<usize> {
+    if Finder::read(cmd).is_none() {
+        return Vec::new();
+    }
+    let env = |name: &str| std::env::var(name).ok();
+    let scope = targets::Scope::new(&env, None, None, cwd, false);
+    let handed = finddelete::handed(cmd, &scope);
+    if handed.is_empty() {
+        return Vec::new();
+    }
+    let picked = |text: &str| {
+        let mut picks = handed.iter().flat_map(|handed| &handed.picks);
+        picks.any(|pick| matches!(pick, Pick::Name(name) | Pick::Path(name) if name == text))
+    };
+    let tests = [
+        "-name",
+        "-iname",
+        "-path",
+        "-ipath",
+        "-wholename",
+        "-iwholename",
+    ];
+    let words = cmd.words.windows(2).enumerate();
+    words
+        .filter(|(_, pair)| tests.contains(&pair[0].text.as_str()) && !pair[1].dynamic)
+        .filter(|(_, pair)| !picked(&pair[1].text))
+        .map(|(at, _)| at + 1)
+        .collect()
+}
+
+/// The commands that take what a finder of the line `parsed`, which starts in `cwd`, hands on, each
+/// with the files its name and path tests pick in place of them, as if spelled out ([`files_of`]).
+/// A command that takes names is known by `xargs`' `$XARGS`, a variable a `read`, a `for` over the
+/// finder's output or an assignment of it sets, or a substitution of it.
+pub(super) fn handed_lines(parsed: &shell::Parsed, cwd: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let printed = each_handed(parsed, cwd, &mut |run, files| {
+        let puts = ["{}", "{/}", "{//}", "{.}", "{/.}"];
+        let takes = |word: &Word| -> Option<Vec<String>> {
+            let put = puts.iter().find(|put| word.text.contains(**put))?;
+            let (before, after) = word.text.split_once(put)?;
+            let around = |text: &str| quoted(text, word.dynamic);
+            Some(
+                files
+                    .iter()
+                    .map(|file| format!("{}{file}{}", around(before), around(after)))
+                    .collect(),
+            )
+        };
+        out.extend(line_with(run, &takes));
+    });
+    if printed.is_empty() {
+        return out;
+    }
+    let set = names_set(parsed);
+    let takes = |word: &Word| -> Option<Vec<String>> {
+        let taken = word.dynamic
+            && (word.text.contains("$XARGS")
+                || set.iter().any(|name| expands(&word.text, name))
+                || holds_finder(&word.text));
+        taken.then(|| printed.clone())
+    };
+    for (at, cmd) in parsed.commands.iter().enumerate() {
+        let program = cmd.program();
+        if Finder::read(cmd).is_some() || matches!(program.as_str(), "for" | "select" | "read") {
+            continue;
+        }
+        out.extend(line_with(&cmd.words, &takes));
+        // `cat < "$f"`
+        let read = parsed.streams_of(at).into_iter().flat_map(|s| s.read());
+        if read.into_iter().any(|word| takes(word).is_some()) {
+            out.push(format!("cat {}", printed.join(" ")));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `cat` of the files each finder of `parsed` prints, by name, for a reader the hook does not see
+/// take them.
+pub(super) fn printed_line(parsed: &shell::Parsed, cwd: &Path) -> Option<String> {
+    let printed = each_handed(parsed, cwd, &mut |_, _| {});
+    (!printed.is_empty()).then(|| format!("cat {}", printed.join(" ")))
+}
+
+/// Calls `runs` with each program a finder of `parsed` runs and the files it hands it, and gives the
+/// files the finders print ([`files_of`]).
+fn each_handed(
+    parsed: &shell::Parsed,
+    cwd: &Path,
+    runs: &mut dyn FnMut(&[Word], &[String]),
+) -> Vec<String> {
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = targets::session_homes();
+    let home = homes.first().map(PathBuf::as_path);
+    let start = targets::Scope::new(&env, home, None, cwd, false);
+    let mut printed: Vec<String> = Vec::new();
+    targets::walk(parsed, start, &mut |cmd, _, scope| {
+        for handed in finddelete::handed(cmd, scope) {
+            let files = files_of(cmd, scope, cwd, &handed);
+            match &handed.run {
+                Some(run) => runs(run, &files),
+                None => printed.extend(files),
+            }
+        }
+    });
+    printed.sort();
+    printed.dedup();
+    printed
+}
+
+/// The files the finder `cmd` that sees `scope` picks by its name and path tests (`handed`), each as
+/// a shell word: its start with the test's pattern after it, or with no such test any name in it. A
+/// start the hook cannot place stays as written. A test that spells a name guarded wherever it is
+/// ([`credpaths::spelled_anywhere`]) adds that one, with the folders it is known by.
+fn files_of(
+    cmd: &SimpleCommand,
+    scope: &targets::Scope,
+    cwd: &Path,
+    handed: &Handed,
+) -> Vec<String> {
+    let Some(finder) = Finder::read(cmd) else {
+        return Vec::new();
+    };
+    let below = if handed.below { "_/" } else { "" };
+    let real = |path: &Path| crate::localfs::canonicalize(path).ok();
+    let project = crate::gates::envread::session_root(cwd).and_then(|root| real(&root));
+    let mut out = Vec::new();
+    for word in finder.start_words() {
+        let texts = scope.texts(&word);
+        // Each as a shell word, as the finder prints it, and where it is.
+        let mut starts: Vec<(String, String, Option<PathBuf>)> = Vec::new();
+        for text in texts.iter().filter(|text| text.empty.is_empty()) {
+            let at = targets::absolute(&text.text, scope.dir.as_deref());
+            let shown = match &at {
+                Some(at) if at == cwd => ".".to_string(),
+                Some(at) => glob_word(&at.to_string_lossy()),
+                None => glob_word(&text.text),
+            };
+            starts.push((shown, text.text.clone(), at));
+        }
+        if starts.is_empty() {
+            starts.push((quoted(&word.text, true), word.text.clone(), None));
+        }
+        for (start, printed, at) in &starts {
+            let start = start.trim_end_matches('/');
+            if handed.picks.is_empty() {
+                out.push(format!("{start}/{below}_"));
+            }
+            // The project's own env files are the env checks', which read the test's word.
+            let own = at.as_deref().and_then(real).zip(project.as_ref());
+            let own = own.is_some_and(|(at, root)| at.starts_with(root));
+            let env = |pick: &&Pick| matches!(pick, Pick::Name(name) if name.starts_with(".env"));
+            for pick in handed.picks.iter().filter(|pick| !(own && env(pick))) {
+                let (rest, parts): (String, Vec<&str>) = match pick {
+                    Pick::Name(name) => (name.clone(), vec![name]),
+                    Pick::Path(path) => {
+                        let inside = path.strip_prefix(printed.as_str());
+                        let inside = inside.and_then(|rest| rest.strip_prefix('/'));
+                        let rest = inside.unwrap_or(path).trim_start_matches(['*', '/']);
+                        (rest.to_string(), path.split('/').collect())
+                    }
+                };
+                let rest = if rest.is_empty() { "_" } else { &rest };
+                match rest.starts_with('/') || matches!(pick, Pick::Path(p) if p.starts_with('/')) {
+                    true => {
+                        if let Pick::Path(path) = pick {
+                            out.push(glob_word(path));
+                        }
+                    }
+                    false => out.push(format!("{start}/{below}{}", glob_word(rest))),
+                }
+                let last = parts.len().saturating_sub(1);
+                for (i, part) in parts.iter().enumerate() {
+                    let named = credpaths::spelled_anywhere(part, i == last);
+                    out.extend(named.iter().map(|n| format!("{start}/{}", glob_word(n))));
+                    if i == last && picks_tables(part) && holds_profiles(at.as_deref()) {
+                        let table = format!("Local Extension Settings/_/{TABLE}");
+                        out.push(format!("{start}/{}", glob_word(&table)));
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether the name pattern `part` spells the tables an extension's storage is made of (`*.ldb`).
+fn picks_tables(part: &str) -> bool {
+    let part = part.to_lowercase();
+    part.contains(".ldb") && glob::Pattern::new(&part).is_ok_and(|p| p.matches(TABLE))
+}
+
+/// Whether a finder that starts at `at` looks where browsers keep their profiles.
+fn holds_profiles(at: Option<&Path>) -> bool {
+    let Some(at) = at else {
+        return false;
+    };
+    credpaths::home_dirs().iter().any(|home| {
+        let mut places = PROFILES.iter().map(|place| home.join(place));
+        places.any(|place| place.starts_with(at) || at.starts_with(&place))
+    })
+}
+
+/// The variables a command of `parsed` sets to the names a finder prints: a `read`'s, a `mapfile`'s,
+/// a `for`'s over a substitution of one, and those assigned one.
+fn names_set(parsed: &shell::Parsed) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for cmd in &parsed.commands {
+        let words = cmd.words.get(1..).unwrap_or_default();
+        match cmd.program().as_str() {
+            "read" | "mapfile" | "readarray" => {
+                let names = words.iter().filter(|w| !w.dynamic && is_name(&w.text));
+                out.extend(names.map(|w| w.text.clone()));
+            }
+            "for" | "select" if words.iter().skip(1).any(|w| holds_finder(&w.text)) => {
+                out.extend(words.first().map(|w| w.text.clone()));
+            }
+            _ => {}
+        }
+    }
+    let assigned = parsed.steps.iter().flat_map(|step| match step {
+        Step::Assign(word) => std::slice::from_ref(word),
+        Step::Prefix(words) => words.as_slice(),
+        _ => &[],
+    });
+    for word in assigned {
+        if let Some((name, value)) = word.text.split_once('=') {
+            if holds_finder(value) {
+                out.push(name.trim_end_matches('+').to_string());
+            }
+        }
+    }
+    out
+}
+
+fn is_name(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether `text` expands the variable `name`.
+fn expands(text: &str, name: &str) -> bool {
+    [format!("${name}"), format!("${{{name}")]
+        .iter()
+        .any(|use_of| {
+            text.match_indices(use_of.as_str()).any(|(at, _)| {
+                let after = text[at + use_of.len()..].chars().next();
+                !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        })
+}
+
+/// Whether a substitution in `text` runs a finder.
+fn holds_finder(text: &str) -> bool {
+    (text.contains("$(") || text.contains(['`', '<']))
+        && super::substitutions(text).iter().any(|script| {
+            let commands = shell::parse(script).commands;
+            commands.iter().any(|cmd| Finder::read(cmd).is_some())
+        })
+}
+
+/// The command `words` as a line, each word `takes` gives files for as those; `None` when it gives
+/// none for any.
+fn line_with(words: &[Word], takes: &dyn Fn(&Word) -> Option<Vec<String>>) -> Option<String> {
+    let mut taken = false;
+    let mut out = Vec::new();
+    for word in words {
+        match takes(word) {
+            Some(files) => {
+                taken = true;
+                out.extend(files);
+            }
+            None => out.push(quoted(&word.text, word.dynamic)),
+        }
+    }
+    taken.then(|| out.join(" "))
+}
+
+/// `text` as a shell word that stands for itself, or with `dynamic` for what its expansions give.
+fn quoted(text: &str, dynamic: bool) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c);
+    match () {
+        _ if text.chars().all(plain) => text.to_string(),
+        _ if dynamic => format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")),
+        _ => format!("'{}'", text.replace('\'', r"'\''")),
+    }
+}
+
+/// `text` as a shell word in which its wildcards stand and all else is itself.
+fn glob_word(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if !(c.is_alphanumeric() || "_./:=@%+,-*?[]".contains(c)) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}

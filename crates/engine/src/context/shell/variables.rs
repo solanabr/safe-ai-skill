@@ -125,6 +125,18 @@ pub(super) fn assigned(out: &mut Parsed, word: &Word, subs: &[(String, Output)],
     out.variables.push(variable);
 }
 
+/// Record the name `word` gives (`R=HOME`, `R`) as one whose value the line does not show: a
+/// nameref's.
+pub(super) fn unknown(out: &mut Parsed, word: &Word, always: bool) {
+    let name = assignment_name(word).or_else(|| is_name(&word.text).then_some(word.text.as_str()));
+    if let Some(name) = name {
+        out.variables.push(Variable {
+            always,
+            ..Variable::new(name, None)
+        });
+    }
+}
+
 /// The name of the list whose elements `text` stands for, each as a word (`${NAME[@]}`).
 fn list_name(text: &str) -> Option<&str> {
     let name = text.strip_prefix("${")?.strip_suffix("]}")?;

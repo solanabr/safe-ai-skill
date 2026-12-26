@@ -795,11 +795,7 @@ fn download_then_run(parsed: &shell::Parsed) -> Option<String> {
             continue;
         }
         let urls = download_dests(&cmd.words);
-        let mut files = if program == "curl" {
-            curl_outputs(&cmd.words, &urls)
-        } else {
-            wget_outputs(&cmd.words, &urls)
-        };
+        let mut files = downloaded_files(cmd);
         if cmd.writes_file {
             files.extend(parsed.output_files.iter().cloned());
         }
@@ -809,6 +805,16 @@ fn download_then_run(parsed: &shell::Parsed) -> Option<String> {
         }));
     }
     None
+}
+
+/// The files the command `cmd` writes what it downloads to, by its options; none for a program
+/// that is no downloader, or where a redirect takes the download.
+pub(crate) fn downloaded_files(cmd: &SimpleCommand) -> Vec<String> {
+    match cmd.program().as_str() {
+        "curl" => curl_outputs(&cmd.words, &download_dests(&cmd.words)),
+        "wget" => wget_outputs(&cmd.words, &download_dests(&cmd.words)),
+        _ => Vec::new(),
+    }
 }
 
 /// Whether `program` is a downloader.

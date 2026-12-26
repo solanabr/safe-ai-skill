@@ -31,6 +31,7 @@ use crate::context::shell::{self, Parsed, SimpleCommand, Step, Streams, Word};
 use crate::gates::bash::dynamic_script;
 use crate::gates::secretpath;
 use crate::gates::tamper::TEMP_ROOTS;
+use crate::gates::trusted::{may_rebind, trusted_name};
 use crate::localfs::Landing;
 
 /// Variables the shell sets itself: never empty, but their value is not the hook's to know. `_` also
@@ -396,8 +397,16 @@ pub(crate) struct Scope<'a> {
     open: bool,
     /// A command of the line could make a link ([`may_make_links`]): only then is a `..` after a
     /// name that is not there taken at its worst ([`Text::unplaced`]); else it folds as text.
-    /// [`walk`] sets it for the line; elsewhere it stays on.
+    /// [`walk`] sets it for the line; elsewhere it stays on. With [`Scope::in_order`], for each
+    /// command from what runs before it and itself.
     links_may: bool,
+    /// At tier Off: what could make a link or a folder counts only from where it runs on
+    /// ([`Scope::in_order`]). [`walk`] turns it off for a line that may run its commands out of the
+    /// order it spells them ([`runs_in_order`]).
+    in_order: bool,
+    /// A command before this one could make a folder (a link among them, or `mkdir`). Only with
+    /// [`Scope::in_order`]; else it stays on.
+    folders_may: bool,
     /// What the temporary folder's variables name on this pass over the line ([`walk`]).
     temp: TempPass,
     /// What they were read as on the hook's own pass, which other passes follow
@@ -461,9 +470,27 @@ impl<'a> Scope<'a> {
             tested: HashSet::new(),
             open: part,
             links_may: true,
+            in_order: false,
+            folders_may: true,
             temp: TempPass::Own,
             temp_read: Rc::default(),
         }
+    }
+
+    /// At tier Off (narrowing 171): a `..` after a part that is not there is taken at its worst
+    /// only where a command before the one that takes it, or that one, could make a link there, and
+    /// a `cd` into a folder that is not there, which nothing before it could make, fails: the line
+    /// stays where it was. [`walk`] keeps the line-wide reading for a line that may run its
+    /// commands out of the order it spells them ([`runs_in_order`]).
+    pub(crate) fn in_order(mut self) -> Self {
+        self.in_order = true;
+        self
+    }
+
+    /// Whether a command of the line could make a link ([`may_make_links`]); with
+    /// [`Scope::in_order`], one that runs before this one, or this one.
+    pub(crate) fn links_may(&self) -> bool {
+        self.links_may
     }
 
     /// The passes over the line after the hook's own, from what that one read the temporary
@@ -495,6 +522,18 @@ impl<'a> Scope<'a> {
         inner.variables.extend(std::mem::take(&mut inner.prefix));
         if process {
             inner.variables.retain(|_, v| v.exported);
+        }
+        inner
+    }
+
+    /// A script a command of the line runs (`sh -c '…'`, `eval`): the order of the line does not
+    /// reach into it, so what it could make counts throughout it.
+    fn script_inner(&self, process: bool) -> Self {
+        let mut inner = self.inner(process);
+        if inner.in_order {
+            inner.in_order = false;
+            inner.links_may = true;
+            inner.folders_may = true;
         }
         inner
     }
@@ -837,6 +876,21 @@ impl<'a> Scope<'a> {
                 }
                 resolved(&single()?, self.dir.as_deref())?
             }
+            // `basename X`, with the ending it cuts off after it.
+            "basename" | "gbasename" => {
+                let words: Option<Vec<String>> = operands.iter().map(one).collect();
+                let (path, ending) = match words?.as_slice() {
+                    [path] if options.is_empty() => (path.clone(), String::new()),
+                    [path, ending] if options.is_empty() => (path.clone(), ending.clone()),
+                    _ => return None,
+                };
+                let name = path.trim_end_matches('/').rsplit('/').next()?;
+                let name = match name.strip_suffix(ending.as_str()) {
+                    Some(cut) if !cut.is_empty() => cut,
+                    _ => name,
+                };
+                return (!name.is_empty()).then(|| vec![Text::of(name)]);
+            }
             "dirname" | "gdirname" => {
                 let path = PathBuf::from(single()?);
                 match path.parent() {
@@ -884,7 +938,8 @@ impl<'a> Scope<'a> {
             return false;
         };
         let whole = matches!(after, "" | "/" | "/*" | "/." | "/.*" | "/*/");
-        whole && !code.trim_start().starts_with("mktemp") && self.texts(word).is_empty()
+        let fresh = known_source(code) == Some(KnownSource::Fresh);
+        whole && !fresh && self.texts(word).is_empty()
     }
 
     /// Whether a `cd` took the command into a folder a substitution names that the hook cannot
@@ -1021,7 +1076,17 @@ impl<'a> Scope<'a> {
             "export" | "declare" | "typeset" | "local" | "readonly" => {
                 let flagged = |w: &Word| w.text.starts_with('-') && w.text.contains('x');
                 let export = program == "export" || args.iter().any(flagged);
+                // `declare -n R=HOME`: R's value is one the hook cannot know.
+                let nameref = args.iter().any(|w| shell::makes_nameref(&program, &w.text));
                 for word in args {
+                    let name = word
+                        .text
+                        .split_once('=')
+                        .map_or(word.text.as_str(), |(n, _)| n);
+                    if nameref && is_name(name) {
+                        self.set(name, Value::Unknown, export);
+                        continue;
+                    }
                     self.assign(word, export);
                     if export && is_name(&word.text) {
                         let value = self.value(&word.text);
@@ -1132,6 +1197,9 @@ impl<'a> Scope<'a> {
             Value::Set(texts) => texts.first().map(|t| PathBuf::from(&t.text)),
             _ => None,
         };
+        if matches!(targets.as_slice(), [word] if self.fails_to_enter(word)) {
+            return;
+        }
         let unknown_cd = matches!(targets.as_slice(), [word] if self.unknown_folder(word));
         let (to, physical) = match targets.as_slice() {
             [] if push => self.pushed.pop().unwrap_or((None, Physical::Same)),
@@ -1146,6 +1214,31 @@ impl<'a> Scope<'a> {
         self.unknown_cd = unknown_cd;
         self.left = std::mem::replace(&mut self.dir, to);
         self.left_physical = std::mem::replace(&mut self.physical, physical);
+    }
+
+    /// Whether `cd word` fails ([`Scope::in_order`]): it names a folder that is not there, which
+    /// nothing before it on the line could make. A word the hook cannot work out, a pattern, and a
+    /// place the system has elsewhere than it can tell are not judged.
+    fn fails_to_enter(&self, word: &Word) -> bool {
+        if !self.in_order || self.folders_may || word.text == "-" {
+            return false;
+        }
+        let texts = self.texts(word);
+        let [text] = &texts[..] else {
+            return false;
+        };
+        if text.text.is_empty() || text.pattern || !text.empty.is_empty() {
+            return false;
+        }
+        let base = match &self.physical {
+            Physical::At(real) => Some(real.as_path()),
+            Physical::Same => self.dir.as_deref(),
+            Physical::Unknown => None,
+        };
+        rooted(&text.text, base).is_some_and(|path| {
+            crate::localfs::metadata(&path)
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        })
     }
 
     /// Where `cd word` takes the command: the directory as the shell spells it, and where it is
@@ -1333,27 +1426,134 @@ const INTERPRETERS: &[&str] = &[
     "powershell",
 ];
 
-/// The command `parallel` runs (its `words`): from its first word that is no option up to the
-/// arguments it is given (`:::`, `::::`), with `{}` standing for each of them.
-fn parallel_command(words: &[Word]) -> &[Word] {
-    let start = words
-        .iter()
-        .skip(1)
-        .position(|w| !w.text.starts_with('-'))
-        .map_or(words.len(), |at| at + 1);
-    let rest = words.get(start..).unwrap_or_default();
+/// Options of GNU `parallel` that take the next word as their value.
+const PARALLEL_VALUES: &[&str] = &[
+    "-a",
+    "-C",
+    "-d",
+    "-E",
+    "-I",
+    "-j",
+    "-L",
+    "-N",
+    "-n",
+    "-P",
+    "-S",
+    "-s",
+    "--arg-file",
+    "--arg-file-sep",
+    "--arg-sep",
+    "--basefile",
+    "--bf",
+    "--colsep",
+    "--delay",
+    "--delimiter",
+    "--env",
+    "--eof",
+    "--header",
+    "--jobs",
+    "--joblog",
+    "--load",
+    "--max-args",
+    "--max-chars",
+    "--max-procs",
+    "--max-replace-args",
+    "--memfree",
+    "--nice",
+    "--res",
+    "--results",
+    "--retries",
+    "--return",
+    "--slf",
+    "--sshdelay",
+    "--sshlogin",
+    "--sshloginfile",
+    "--tag-string",
+    "--tagstring",
+    "--tf",
+    "--timeout",
+    "--tmpdir",
+    "--transferfile",
+    "--wd",
+    "--workdir",
+];
+
+/// The command `parallel` runs (its `words`): from its first word that is no option or an option's
+/// value up to the arguments it is given (`:::`, `::::`), and what in it stands for each argument:
+/// `-I`'s string, else `{}` and the like.
+fn parallel_command(words: &[Word]) -> (&[Word], Option<String>) {
+    let mut fill = None;
+    let mut at = 1;
+    while let Some(word) = words.get(at) {
+        let text = word.text.as_str();
+        if !text.starts_with('-') || text == "-" {
+            break;
+        }
+        if text == "-I" {
+            fill = words.get(at + 1).map(|w| w.text.clone());
+        } else if let Some(attached) = text.strip_prefix("-I") {
+            fill = Some(attached.to_string());
+        }
+        at += match PARALLEL_VALUES.contains(&text) {
+            true => 2,
+            false => 1,
+        };
+    }
+    let rest = words.get(at..).unwrap_or_default();
     let end = rest
         .iter()
         .position(|w| matches!(w.text.as_str(), ":::" | "::::" | ":::+" | "::::+"))
         .unwrap_or(rest.len());
-    &rest[..end]
+    (&rest[..end], fill)
+}
+
+/// The command `fd` runs on what it finds (its `words`): what follows `-x`/`--exec` (once for each
+/// path) or `-X`/`--exec-batch` (once for all of them), up to a `;`.
+fn fd_command(words: &[Word]) -> Option<&[Word]> {
+    let at = words
+        .iter()
+        .position(|w| matches!(w.text.as_str(), "-x" | "--exec" | "-X" | "--exec-batch"))?;
+    let rest = words.get(at + 1..)?;
+    let end = rest
+        .iter()
+        .position(|w| matches!(w.text.as_str(), ";" | "\\;"))
+        .unwrap_or(rest.len());
+    Some(&rest[..end]).filter(|run| !run.is_empty())
 }
 
 /// Where `cmd`, run with `scope`, makes or re-points links ([`Made`]); `None` where it makes none.
 fn link_maker(cmd: &SimpleCommand, scope: &Scope) -> Option<Made> {
+    // `fd … -x ln -s {} dir/`: the command it runs on each path it finds, with what it adds (its
+    // `$LAUNCHER`). With nothing of fd's filled in (`{}`, `{/}` and the like), fd adds the path at
+    // the end, where a destination goes: the link may be anywhere.
+    if matches!(cmd.program().as_str(), "fd" | "fdfind") {
+        let run = fd_command(&cmd.words)?;
+        let mut words = run.to_vec();
+        words.push(Word {
+            text: "$LAUNCHER".into(),
+            dynamic: true,
+            splits: true,
+            quoted: false,
+        });
+        let inner = SimpleCommand {
+            words,
+            ..cmd.clone()
+        };
+        let made = link_maker(&inner, scope)?;
+        return match run.iter().any(|w| w.text.contains('{')) {
+            true => Some(made),
+            false => Some(Made::Anywhere),
+        };
+    }
+    // What a wrapper fills in for each of its arguments (`parallel ln -s {} l ::: ~`).
+    let mut fills: Option<String> = None;
     let words = match cmd.program().as_str() {
         "busybox" | "toybox" => cmd.words.get(1..).unwrap_or_default(),
-        "parallel" => parallel_command(&cmd.words),
+        "parallel" => {
+            let (words, fill) = parallel_command(&cmd.words);
+            fills = Some(fill.unwrap_or_else(|| "{".to_string()));
+            words
+        }
         _ => &cmd.words[..],
     };
     let (first, args) = words.split_first()?;
@@ -1423,18 +1623,49 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope) -> Option<Made> {
     // operand the line gives after the first, or, where none is, at one only the input names.
     let appended = |w: &&Word| w.dynamic && matches!(w.text.as_str(), "$XARGS" | "$LAUNCHER");
     match program.as_str() {
+        // `parallel` with what it fills in for its arguments in a destination (`{2}`, `l/{}`):
+        // the link may be anywhere they name.
+        "ln" | "gln"
+            if fills.as_deref().is_some_and(|fill| {
+                operands
+                    .iter()
+                    .skip(1)
+                    .any(|w| w.text.contains(fill) || w.text.contains('{'))
+            }) =>
+        {
+            Some(Made::Anywhere)
+        }
         "ln" | "gln" if to_dir.is_none() && operands.last().is_some_and(appended) => {
             let given = &operands[..operands.len() - 1];
             let dests = given.get(1..).unwrap_or_default();
             // A word the input gives as it was printed (`echo ~ "$D"/l | xargs ln -s`) is not
-            // expanded here: where it leads is not known.
+            // expanded here, and one that starts with what the input fills in (`{}/x`) may be
+            // anywhere: where it leads is not known.
             let printed = |w: &&Word| !w.dynamic && w.text.contains(['$', '`', '"', '\'']);
-            if dests.is_empty() || dests.iter().any(printed) {
+            let filled = |w: &&Word| w.text.starts_with('{');
+            if dests.is_empty() || dests.iter().any(printed) || dests.iter().any(filled) {
                 return Some(Made::Anywhere);
             }
+            // What `xargs -I` fills in may be any part of a destination's last name (`l/{}`, `l/@`),
+            // as `{}` may be for `find -exec`: a link of any name in its folder.
+            let xargs = operands.last().is_some_and(|w| w.text == "$XARGS");
             let made = dests.iter().map(|dest| {
                 let sources = given.iter().filter(|w| !std::ptr::eq(**w, *dest));
-                all(sources.map(|from| into(&named(dest), from)).collect())
+                let at = all(sources.map(|from| into(&named(dest), from)).collect());
+                let within = match xargs || dest.text.contains("{}") {
+                    true => named(dest)
+                        .iter()
+                        .filter_map(|p| p.parent().map(Path::to_path_buf))
+                        .collect(),
+                    false => Vec::new(),
+                };
+                all(vec![
+                    at,
+                    Made::At {
+                        links: Vec::new(),
+                        within,
+                    },
+                ])
             });
             Some(all(made.collect()))
         }
@@ -1693,6 +1924,7 @@ pub(crate) fn walk<'a>(
 ) -> Scope<'a> {
     let mut start = start;
     start.links_may = may_make_links(parsed);
+    start.in_order = start.in_order && runs_in_order(parsed);
     let again = start.clone();
     let mut scripts = MAX_SCRIPTS;
     let end = walk_at(parsed, start, 0, &mut scripts, visit);
@@ -1707,21 +1939,194 @@ pub(crate) fn walk<'a>(
     end
 }
 
-/// Commands that never make a link, whatever they are given.
+/// Commands that never make a link, whatever they are given, with those that change a file's mode,
+/// owner, flags or access list and plain readers, which run no other program.
 const NEVER_LINKS: &[&str] = &[
-    "mkdir", "touch", "cd", "pushd", "popd", "echo", "printf", "cat", "ls", "rm", "rmdir", "test",
-    "[", "true", "false", ":", "pwd", "export", "set", "unset",
+    "mkdir",
+    "touch",
+    "cd",
+    "pushd",
+    "popd",
+    "echo",
+    "printf",
+    "cat",
+    "ls",
+    "rm",
+    "rmdir",
+    "test",
+    "[",
+    "true",
+    "false",
+    ":",
+    "pwd",
+    "export",
+    "set",
+    "unset",
+    "chmod",
+    "chown",
+    "chgrp",
+    "chflags",
+    "chattr",
+    "setfacl",
+    "head",
+    "tail",
+    "wc",
+    "stat",
+    "file",
+    "du",
+    "df",
+    "grep",
+    "egrep",
+    "fgrep",
+    "diff",
+    "cmp",
+    "md5",
+    "md5sum",
+    "shasum",
+    "sha1sum",
+    "sha256sum",
+    "sha512sum",
+    "cksum",
+    "readlink",
+    "realpath",
+    "basename",
+    "dirname",
+    "od",
+    "hexdump",
+    "strings",
+    "nl",
+    "cut",
+    "uniq",
+    "comm",
 ];
 
 /// Whether a command of the line `parsed` could make a link: any but those that never do
-/// ([`NEVER_LINKS`]). A script, an interpreter, a package manager or a build tool may, as `ln` and
+/// ([`NEVER_LINKS`]) and an archiver that makes none ([`archiver_makes_no_link`]), and those only
+/// where the name runs that program: the line leaves names bound as they were ([`may_rebind`], read
+/// once for the line), and the name is bare and the hook's PATH leads to it safely
+/// ([`trusted_name`]). A script, an interpreter, a package manager or a build tool may, as `ln` and
 /// the copies [`makes_links`] sees do; so may a script the parse does not see into.
 pub(crate) fn may_make_links(parsed: &Parsed) -> bool {
-    !parsed.opaque_shell_scripts.is_empty()
-        || parsed.commands.iter().any(|cmd| {
-            let program = cmd.program();
-            !program.is_empty() && !NEVER_LINKS.contains(&program.as_str())
+    if !parsed.opaque_shell_scripts.is_empty() {
+        return true;
+    }
+    let rebinds = std::cell::OnceCell::new();
+    parsed
+        .commands
+        .iter()
+        .any(|cmd| may_make_link(parsed, cmd, &rebinds))
+}
+
+/// Whether `cmd`, a command of the line `parsed`, could make a link ([`may_make_links`]);
+/// `rebinds` keeps [`may_rebind`] of the line once it is read.
+fn may_make_link(
+    parsed: &Parsed,
+    cmd: &SimpleCommand,
+    rebinds: &std::cell::OnceCell<bool>,
+) -> bool {
+    let program = cmd.program();
+    let never = (NEVER_LINKS.contains(&program.as_str()) || archiver_makes_no_link(cmd))
+        && !*rebinds.get_or_init(|| may_rebind(parsed))
+        && cmd.words.first().is_some_and(trusted_name);
+    !program.is_empty() && !never
+}
+
+/// Whether no command of the line `parsed` runs after one spelled later: it defines no function, has
+/// no loop, no script the parse does not see into and no job in the background.
+pub(crate) fn runs_as_spelled(parsed: &Parsed) -> bool {
+    if !parsed.functions.is_empty()
+        || !parsed.opaque_shell_scripts.is_empty()
+        || parsed.background
+        || parsed.source.is_empty()
+    {
+        return false;
+    }
+    // A loop runs its body again after what follows in it. Any such word counts, quoted or not.
+    let mut words = parsed
+        .source
+        .split(|c: char| c.is_whitespace() || ";&|(){}".contains(c));
+    !words.any(|w| {
+        matches!(
+            w,
+            "for" | "while" | "until" | "select" | "foreach" | "repeat"
+        )
+    })
+}
+
+/// Whether the line `parsed` runs its commands in the order it spells them, as far as what could
+/// make a link goes ([`Scope::in_order`]): it defines no function, has no loop, no script the parse
+/// does not see into and no job in the background, and no command that could make a link runs in
+/// a pipe or is run by another command, beside or after one spelled later.
+fn runs_in_order(parsed: &Parsed) -> bool {
+    if !runs_as_spelled(parsed) {
+        return false;
+    }
+    let rebinds = std::cell::OnceCell::new();
+    parsed.commands.iter().enumerate().all(|(at, cmd)| {
+        let beside = parsed
+            .streams_of(at)
+            .is_some_and(|s| s.pipes_in || s.pipes_out || s.carried);
+        !beside || !may_make_link(parsed, cmd, &rebinds)
+    })
+}
+
+/// Whether the archiver `cmd` makes no link: an archiver makes links only where it unpacks
+/// (`tar -x`, `cpio -i` or `-p`, `pax -r`, `unzip` but to list or print, `7z x`), and `zip` never
+/// does, unless it is told to run a program of the line's choosing
+/// (`tar --checkpoint-action=exec=…`, `tar -I`, `zip -TT`).
+fn archiver_makes_no_link(cmd: &SimpleCommand) -> bool {
+    let args = cmd.words.get(1..).unwrap_or_default();
+    // A short option cluster (`-czf`), or the first word of `tar`'s old style (`czf`).
+    let short = |at: usize, word: &Word| {
+        let text = word.text.as_str();
+        match text.strip_prefix('-') {
+            Some(flags) => !flags.starts_with('-'),
+            None => at == 0 && text.chars().all(|c| c.is_ascii_alphabetic()),
+        }
+    };
+    let flags = || {
+        let clusters = args.iter().enumerate().filter(|(at, w)| short(*at, w));
+        clusters.map(|(_, w)| w.text.trim_start_matches('-'))
+    };
+    let long = |names: &[&str]| {
+        args.iter().any(|w| {
+            let name = w.text.strip_prefix("--").unwrap_or_default();
+            names.contains(&name.split('=').next().unwrap_or(name))
         })
+    };
+    match cmd.program().as_str() {
+        "tar" | "gtar" | "bsdtar" => {
+            let runs = [
+                "to-command",
+                "use-compress-program",
+                "checkpoint-action",
+                "info-script",
+                "new-volume-script",
+                "rsh-command",
+                "rmt-command",
+            ];
+            let unpacks = long(&["extract", "get"]) || flags().any(|f| f.contains('x'));
+            !unpacks && !long(&runs) && !flags().any(|f| f.contains(['I', 'F']))
+        }
+        "cpio" => {
+            let creates = long(&["create"]) || flags().any(|f| f.contains('o'));
+            let other = long(&["extract", "pass-through", "rsh-command"])
+                || flags().any(|f| f.contains(['i', 'p']));
+            creates && !other
+        }
+        "pax" => !flags().any(|f| f.contains('r')),
+        "zip" => !long(&["unzip-command"]) && !args.iter().any(|w| w.text == "-TT"),
+        "unzip" => args
+            .iter()
+            .any(|w| matches!(w.text.as_str(), "-l" | "-t" | "-v" | "-Z" | "-p" | "-c")),
+        "7z" | "7za" | "7zz" => {
+            let mut operands = args.iter().filter(|w| !w.text.starts_with('-'));
+            !operands
+                .next()
+                .is_some_and(|w| matches!(w.text.as_str(), "x" | "e"))
+        }
+        _ => false,
+    }
 }
 
 fn walk_at<'a>(
@@ -1733,6 +2138,9 @@ fn walk_at<'a>(
 ) -> Scope<'a> {
     let mut outer: Vec<Scope<'a>> = Vec::new();
     let mut scope = start;
+    // With `in_order`, what the commands run so far could make.
+    let (mut made_links, mut made_folders) = (false, false);
+    let rebinds = std::cell::OnceCell::new();
     // The first step enters the line itself, and the last one leaves it.
     for step in parsed.steps.iter().skip(1) {
         match step {
@@ -1754,6 +2162,11 @@ fn walk_at<'a>(
                 let Some(cmd) = parsed.commands.get(*at) else {
                     continue;
                 };
+                let makes = scope.in_order && may_make_link(parsed, cmd, &rebinds);
+                if scope.in_order {
+                    scope.links_may = made_links || makes;
+                    scope.folders_may = made_folders;
+                }
                 visit(cmd, parsed.streams_of(*at), &scope);
                 // `sh -c "rm -rf $D"`: this shell makes the text that one runs.
                 if let Some(text) = dynamic_script(cmd) {
@@ -1761,6 +2174,8 @@ fn walk_at<'a>(
                     walk_script(&text, &scope, process, depth, scripts, visit);
                 }
                 scope.after(cmd);
+                made_links |= makes;
+                made_folders |= makes || cmd.program() == "mkdir";
             }
             // `sh <<< "rm -rf $D"`, `watch "…"`, `echo '…' | sh`.
             Step::Script(at) => {
@@ -1769,6 +2184,11 @@ fn walk_at<'a>(
                 }
             }
         }
+    }
+    // The line's end comes after all it runs.
+    if scope.in_order {
+        scope.links_may = made_links;
+        scope.folders_may = made_folders;
     }
     scope
 }
@@ -1790,9 +2210,159 @@ fn walk_script<'a>(
             return;
         };
         *scripts = left;
-        let inner = scope.inner(process);
+        let inner = scope.script_inner(process);
         walk_at(&shell::parse(&code), inner, depth + 1, scripts, visit);
     }
+}
+
+/// What the commands of a known source print ([`known_source`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KnownSource {
+    /// A new path of its own (`mktemp`), nothing in it.
+    Fresh,
+    /// A name or a path of a known kind: a date, the last or the folder part of a path, where the
+    /// command is, a repository's folder, files or commit, a program's place, npm's folders.
+    Names,
+}
+
+/// Whether the command substitution `code` prints a known kind of thing, which names nothing guarded
+/// by itself: the one list of such sources, for every guard. `None` for any other, which stays at
+/// worst: the session may have written what it prints a step earlier (`$(cat d.txt)`).
+///
+/// - `mktemp`; `date` with no letters of its own in its format; `basename`, `dirname`, `pwd`;
+///   `git rev-parse` of its options and `HEAD`, `git ls-files`; `which`, `command -v`; `npm root`,
+///   `npm bin`, `npm prefix`.
+/// - One after another, or one where another fails (`||`); after a `cd` (`cd "$(dirname "$0")" &&
+///   pwd`); and through `head`, `tail`, `sort`, `uniq` or `cut`.
+/// - Each with words that name nothing either ([`names_nothing`]): `dirname "$(cat f)"` is none.
+///
+/// Ask it for a substitution [`Scope::texts`] cannot work out: `$(basename ~/.ssh)` is `.ssh`.
+pub(crate) fn known_source(code: &str) -> Option<KnownSource> {
+    let parsed = shell::parse(code);
+    if parsed.unparseable || !parsed.opaque_shell_scripts.is_empty() {
+        return None;
+    }
+    // The parser keeps no lookup (`command -v node`).
+    let looks_up = code.contains("command -v") || code.contains("command -V");
+    let mut found = looks_up.then_some(KnownSource::Names);
+    // Those of a substitution in a word or of a subshell among them.
+    for (at, cmd) in parsed.commands.iter().enumerate() {
+        let args = cmd.words.get(1..).unwrap_or_default();
+        let quiet = || args.iter().all(names_nothing);
+        let source = match cmd.program().as_str() {
+            "mktemp" | "gmktemp" => KnownSource::Fresh,
+            "date" | "gdate" if args.iter().all(prints_only_digits) => KnownSource::Names,
+            // `basename PATH ENDING`: the ending it cuts off is none of what it prints.
+            "basename" | "gbasename" if cuts_an_ending(args) => KnownSource::Names,
+            "basename" | "gbasename" | "dirname" | "gdirname" | "which" if quiet() => {
+                KnownSource::Names
+            }
+            "pwd" => KnownSource::Names,
+            "git" if git_names_nothing(args) => KnownSource::Names,
+            "npm" if quiet() && npm_folder(args) => KnownSource::Names,
+            // It prints nothing.
+            "cd" if quiet() => continue,
+            // A part of what the source before it prints.
+            "head" | "tail" | "sort" | "uniq" | "cut"
+                if parsed.streams_of(at).is_some_and(|s| s.pipes_in)
+                    && args.iter().all(is_option) =>
+            {
+                continue
+            }
+            _ => return None,
+        };
+        // One that is not fresh makes all of it so.
+        if found != Some(KnownSource::Names) {
+            found = Some(source);
+        }
+    }
+    found
+}
+
+/// Whether what `word` spells out names nothing guarded: beside its expansions it holds no `~`, no
+/// path from the root and no dot name other than `.` and `..`. The parser records the commands of
+/// a substitution in it on their own.
+fn names_nothing(word: &Word) -> bool {
+    let quoted = |c: &char| matches!(c, '"' | '\'');
+    let text: String = word.text.chars().filter(|c| !quoted(c)).collect();
+    let mut spelled = String::new();
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(['$', '`']) {
+        spelled.push_str(&rest[..at]);
+        let Some((_, after)) = spelled_expansion(&rest[at..]) else {
+            return false;
+        };
+        // An expansion stands for a part of a name.
+        spelled.push('_');
+        rest = after;
+    }
+    spelled.push_str(rest);
+    let dot_name = |part: &str| part.starts_with('.') && !matches!(part, "." | "..");
+    !spelled.starts_with('/') && !spelled.contains('~') && !spelled.split('/').any(dot_name)
+}
+
+/// Whether `args` of `basename` are a path that names nothing and an ending to cut off.
+fn cuts_an_ending(args: &[Word]) -> bool {
+    matches!(args, [path, _] if !path.text.starts_with('-') && names_nothing(path))
+}
+
+/// Whether `word` is an option or a number.
+fn is_option(word: &Word) -> bool {
+    word.text.starts_with('-') || word.text.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Whether `word`, an operand or option of `date`, puts no letters of its own in what it prints: a
+/// format of its fields and of `T`, `Z` and marks (`+%Y%m%dT%H%M%S`), or an option.
+fn prints_only_digits(word: &Word) -> bool {
+    let Some(format) = word.text.strip_prefix('+') else {
+        return !word.text.contains('+');
+    };
+    let mut chars = format.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' => {
+                while chars.next_if(|c| "-_0^#:".contains(*c)).is_some() {}
+                chars.next();
+            }
+            'T' | 'Z' | '_' | '-' | ':' | '.' | ' ' | '"' | '\'' => {}
+            c if c.is_ascii_digit() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether `git` with `args` prints a known kind of thing: `ls-files`, or `rev-parse` of its options
+/// and of `HEAD` or `@` (another name that is no commit prints as it is).
+fn git_names_nothing(args: &[Word]) -> bool {
+    let mut words = args.iter();
+    let sub = loop {
+        match words.next().map(|w| w.text.as_str()) {
+            // The folder it runs in, a setting.
+            Some("-C" | "-c") => {
+                words.next();
+            }
+            Some(text) if text.starts_with('-') => {}
+            Some(text) => break text,
+            None => return false,
+        }
+    };
+    let commit = |text: &str| text.starts_with("HEAD") || text.starts_with('@');
+    match sub {
+        "ls-files" => words.all(names_nothing),
+        "rev-parse" => words.all(|w| {
+            let text = w.text.as_str();
+            (text.starts_with("--") && text != "--sq-quote") || text == "-q" || commit(text)
+        }),
+        _ => false,
+    }
+}
+
+/// Whether `npm` with `args` prints one of its folders (`npm root -g`).
+fn npm_folder(args: &[Word]) -> bool {
+    let mut words = args.iter().filter(|w| !w.text.starts_with('-'));
+    let sub = words.next().map(|w| w.text.as_str());
+    matches!(sub, Some("root" | "bin" | "prefix")) && words.next().is_none()
 }
 
 /// The expansion that `text` starts with, as spelled (`$NAME`, `${…}`, `$(…)`, `` `…` ``, a lone
@@ -2938,6 +3508,12 @@ mod tests {
             "X=1 rm -rf a",
             "echo hi > f && cat f",
             "pushd a && popd && pwd",
+            // A mode change, a plain reader, and `tar` packing or listing.
+            "chmod -R 000 new/..",
+            "head -n 1 new/../x && grep -r k new/.. && wc -l new/../x",
+            "mkdir -p out && tar -czf x.tgz out/..",
+            "tar czf x.tgz new/..",
+            "tar --create --file x.tar new/.. && tar -tf x.tar",
         ] {
             assert!(!may(line), "{line}");
         }
@@ -2948,6 +3524,11 @@ mod tests {
             "sh -c 'ln -s ~ l'",
             "cp -P a b",
             "find . -name x -delete",
+            // `tar` unpacking or running a program of the line's choosing, and one run by a path.
+            "tar -xf a.tar && cat new/../key",
+            "tar xzf a.tgz",
+            "tar -cf x.tar --checkpoint=1 --checkpoint-action=exec='ln -s ~ l' .",
+            "./tar -czf x.tgz new/..",
         ] {
             assert!(may(line), "{line}");
         }
@@ -2960,13 +3541,57 @@ mod tests {
                     let word = Word::spelled("missing/../b");
                     let text = scope.texts(&word).remove(0);
                     let landings = scope.landings(&word);
-                    seen.push((scope.unplaced(&text).is_some(), landings.len()));
+                    seen.push((scope.unplaced_of(&text).is_some(), landings.len()));
                 }
             });
             seen
         };
         assert_eq!(seen("rm -rf missing/../b"), [(false, 0)]);
         assert_eq!(seen("bash x.sh && rm -rf missing/../b"), [(true, 1)]);
+    }
+
+    /// An archiver makes links only where it unpacks, or runs a program of the line's choosing;
+    /// `zip` never unpacks.
+    #[test]
+    fn an_archiver_makes_links_only_where_it_unpacks() {
+        let none = |line: &str| archiver_makes_no_link(&shell::parse(line).commands[0]);
+        for line in [
+            "tar -czf x.tgz new/..",
+            "tar czf x.tgz new/..",
+            "bsdtar --create --file x.tar .",
+            "tar -tvf x.tar",
+            "zip -qr x.zip new/..",
+            "cpio -ov",
+            "cpio --create",
+            "pax -w -f x.pax .",
+            "pax -f x.pax",
+            "unzip -l a.zip",
+            "unzip -p a.zip x.txt",
+            "7z a x.7z new/..",
+            "7z l a.7z",
+        ] {
+            assert!(none(line), "{line}");
+        }
+        for line in [
+            "tar -xf a.tar",
+            "tar xzf a.tgz",
+            "gtar --extract --file a.tar",
+            "tar -cf x.tar --checkpoint=1 --checkpoint-action=exec='ln -s ~ l' .",
+            "tar --use-compress-program=./z -cf x.tar .",
+            "tar -I ./z -cf x.tar .",
+            "cpio -idm",
+            "cpio -pdm dst",
+            "cpio -o --rsh-command=./r",
+            "pax -rw src dst",
+            "pax -r -f x.pax",
+            "zip -T -TT ./t x.zip f",
+            "unzip -q a.zip",
+            "7z x a.7z",
+            "7z e a.7z",
+            "ln -s a b",
+        ] {
+            assert!(!none(line), "{line}");
+        }
     }
 
     /// What a line does to links: where `ln` and a copy of a link make one, and whether an
@@ -3001,6 +3626,47 @@ mod tests {
         );
         assert!(links("cat pairs.txt | xargs ln -s").anywhere);
         assert!(links("echo ~ \"$D\"/l | xargs ln -s").anywhere);
+        // `parallel`'s options and their values, and what it or `-I` fills in.
+        for line in [
+            format!("parallel -j 4 ln -s {{}} {t}/l ::: ~"),
+            format!("parallel --jobs 4 -I @ ln -s @ {t}/l ::: ~"),
+        ] {
+            let l = links(&line);
+            assert!(l.made.contains(&temp.join("l")), "{line}: {l:?}");
+        }
+        let l = links(&format!(
+            "parallel --link ln -s {{1}} {{2}} ::: ~ ::: {t}/l"
+        ));
+        assert!(l.anywhere, "{l:?}");
+        // A destination what the input fills in is part of: a link of any name in its folder, or
+        // anywhere where it starts the destination.
+        for line in [
+            format!("echo l | xargs -I{{}} ln -s ~ {t}/{{}}"),
+            format!("echo l | xargs -I@ ln -s ~ {t}/@"),
+        ] {
+            let l = links(&line);
+            assert!(l.anywhere || l.within.contains(&temp), "{line}: {l:?}");
+        }
+        let l = links(&format!("find {t} -name a -exec ln -s ~ {{}}/x \\;"));
+        assert!(l.anywhere, "{l:?}");
+        // fd's `-x` and `-X`: what it fills in as `find -exec` does, and with nothing filled in,
+        // the path it adds at the end, where the destination goes.
+        let l = links(&format!("fd x {t} -x ln -s {{}} {t}/l"));
+        assert!(l.made.contains(&temp.join("l")), "{l:?}");
+        let l = links(&format!("fd x {t} -X ln -s {{}} {t}/l"));
+        assert!(l.made.contains(&temp.join("l")), "{l:?}");
+        for line in [
+            format!("fd -t d a {t} -x ln -s ~ {{}}/x"),
+            format!("fd x {t} --exec ln -s ~ {t}/l"),
+        ] {
+            assert!(links(&line).anywhere, "{line}");
+        }
+        let l = links(&format!("fd -e rs . src -x ln -s {{}} {t}/a/"));
+        let a = temp.join("a");
+        assert!(
+            !l.anywhere && l.made.iter().all(|p| p.starts_with(&a) && *p != a),
+            "{l:?}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3265,6 +3931,87 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    /// Rule 4.
+    #[test]
+    fn a_source_that_prints_a_known_kind_of_thing_is_told_from_any_other() {
+        for code in [
+            "mktemp",
+            "mktemp -d",
+            "mktemp -d 2>/dev/null || mktemp -d -t app",
+        ] {
+            assert_eq!(known_source(code), Some(KnownSource::Fresh), "{code}");
+        }
+        for code in [
+            "date +%Y-%m-%d",
+            "date -u +%Y%m%dT%H%M%SZ",
+            "date",
+            "basename \"$f\" .ts",
+            "basename \"$(pwd)\"",
+            "dirname \"$0\"",
+            "dirname \"$(which node)\"",
+            "pwd",
+            "pwd -P",
+            "cd \"$(dirname \"$0\")/..\" && pwd",
+            "cd \"$(dirname \"${BASH_SOURCE[0]}\")\" >/dev/null 2>&1 && pwd -P",
+            "git rev-parse --short HEAD",
+            "git rev-parse --abbrev-ref HEAD 2>/dev/null",
+            "git -C ~/code/app rev-parse --git-dir",
+            "git rev-parse HEAD | cut -c1-8",
+            "git ls-files '*.ts' | head -1",
+            "which node",
+            "command -v gsed || command -v sed",
+            "npm root -g",
+            "npm prefix",
+            "mktemp -d; pwd",
+        ] {
+            assert_eq!(known_source(code), Some(KnownSource::Names), "{code}");
+        }
+        for code in [
+            "",
+            "cat d.txt",
+            "mktemp -d; cat d.txt",
+            "mktemp -d && ./where.sh",
+            "echo .ssh",
+            "basename -a x .ssh",
+            "date +.ssh",
+            "basename \"$(cat d.txt)\"",
+            "basename \"$(cat d.txt)\" | head -1",
+            "dirname \"$(dirname \"$(cat d.txt)\")\"",
+            "dirname ~/.ssh/config",
+            "cd \"$(cat d.txt)\" && pwd",
+            "cd ~/.ssh && pwd",
+            "git rev-parse Documents",
+            "git config user.name",
+            "git -C \"$(cat d.txt)\" rev-parse --show-toplevel",
+            "npm view x name",
+            "npm run root",
+            "pwd | sed s/app/.ssh/",
+            "head -1 d.txt",
+            "pwd; head -1 < d.txt",
+            "(cat d.txt); pwd",
+            "pwd; eval \"cat d.txt\"",
+            "sh -c 'cat d.txt'",
+            "command -v node; cat d.txt",
+        ] {
+            assert_eq!(known_source(code), None, "{code}");
+        }
+        // What the hook can work out is read as it is.
+        let env = |_: &str| None;
+        let start = scope(&env, false);
+        let text = |word: &str| {
+            let word = Word {
+                text: word.to_string(),
+                dynamic: true,
+                ..Word::default()
+            };
+            let texts = start.texts(&word).into_iter();
+            texts.map(|t| t.text).collect::<Vec<_>>()
+        };
+        assert_eq!(text("$(basename /x/.ssh)"), [".ssh"]);
+        assert_eq!(text("$(basename /x/app.ts .ts)"), ["app"]);
+        assert_eq!(text("$(basename \"$(cat d.txt)\")"), Vec::<String>::new());
+    }
+
     /// A URL names no file here, `..` in it or not: no reading, landing or missing part.
     #[test]
     fn a_url_is_no_path() {
@@ -3317,7 +4064,7 @@ mod tests {
                 pattern,
                 empty: Vec::new(),
             };
-            text.unplaced(Some(&temp)).map(|p| shown(&p))
+            text.unplaced_of(Some(&temp)).map(|(p, _)| shown(&p))
         };
         for (text, pattern, rest) in [
             (format!("{t}/missing/../b"), false, "b"),

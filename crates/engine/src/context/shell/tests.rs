@@ -294,6 +294,79 @@ fn every_command_find_runs_is_recorded() {
 }
 
 #[test]
+fn every_command_a_find_look_alike_runs_is_recorded() {
+    for (command, runs) in [
+        (
+            "gfind . -name a.pyc -exec rm -rf x {} +",
+            vec![v(&["rm", "-rf", "x", "{}", "$LAUNCHER"])],
+        ),
+        (
+            "bfs . -name a.pyc -execdir mv a b \\;",
+            vec![v(&["mv", "a", "b", "$LAUNCHER"])],
+        ),
+        (
+            "bfs . -ok cat y \\; -okdir rm z \\;",
+            vec![v(&["cat", "y", "$LAUNCHER"]), v(&["rm", "z", "$LAUNCHER"])],
+        ),
+        (
+            "fd -e pyc . -x rm -rf x",
+            vec![v(&["rm", "-rf", "x", "$LAUNCHER"])],
+        ),
+        (
+            "fdfind -e pyc . -X rm -rf x",
+            vec![v(&["rm", "-rf", "x", "$LAUNCHER"])],
+        ),
+        (
+            "fd -e pyc . --exec rm -rf x",
+            vec![v(&["rm", "-rf", "x", "$LAUNCHER"])],
+        ),
+        (
+            "fd -e pyc . --exec-batch rm -rf x",
+            vec![v(&["rm", "-rf", "x", "$LAUNCHER"])],
+        ),
+        ("fd -Hxrm x", vec![v(&["rm", "x", "$LAUNCHER"])]),
+        ("fd --exec=rm x", vec![v(&["rm", "x", "$LAUNCHER"])]),
+        (
+            "fd -e pyc -x rm x \\; -X cat y",
+            vec![v(&["rm", "x", "$LAUNCHER"]), v(&["cat", "y", "$LAUNCHER"])],
+        ),
+    ] {
+        let found = cmds(command);
+        for run in runs {
+            assert!(found.contains(&run), "{command}: {found:?}");
+        }
+    }
+    // A shell an fd runs is read as one.
+    let found = cmds("fd -e pyc . -x sh -c 'rm -rf x'");
+    assert!(found.contains(&v(&["rm", "-rf", "x"])), "{found:?}");
+    // fd's own words are no program: its pattern, folders and option values.
+    for command in [
+        "fd anchor programs",
+        "fd -e rs solana",
+        "fd -t f . programs/anchor",
+        "fd -H ./scripts",
+        "bfs programs/anchor -name '*.rs'",
+        "gfind . -type d -name anchor",
+        "fd -x",
+    ] {
+        assert_eq!(cmds(command).len(), 1, "{command}: {:?}", cmds(command));
+        assert!(family(command).is_empty(), "{command}");
+    }
+    assert!(!family("fd -e so . target -x solana program deploy").is_empty());
+    assert!(!family("bfs . -name '*.so' -exec solana program deploy {} \\;").is_empty());
+}
+
+#[test]
+fn every_finder_the_find_reader_knows_is_a_launcher() {
+    let finders = crate::gates::finddelete::FINDS
+        .iter()
+        .chain(crate::gates::finddelete::FDS);
+    for finder in finders {
+        assert!(launchers::LAUNCHERS.contains(finder), "{finder}");
+    }
+}
+
+#[test]
 fn launchers_run_their_solana_argument_with_unknown_args() {
     let found = family("find . -name '*.so' -exec solana program deploy {} \\;");
     assert_eq!(found.len(), 1, "{found:?}");
@@ -1517,6 +1590,50 @@ fn same_line_assignments_follow_statements_and_expand_earlier_ones() {
         same_line_assignments("v='$HOME/x'"),
         [("v".to_string(), "$HOME/x".to_string())]
     );
+}
+
+/// A nameref (`declare -n R=HOME`) holds no text of its own: in bash 4.3 on it is the variable it
+/// names, in bash 3.2 and zsh it stays unset. The line's readers drop it, as a value they cannot
+/// know; `${!R}` is one too.
+#[test]
+fn a_nameref_or_an_indirect_expansion_has_no_value_the_line_shows() {
+    for line in [
+        "declare -n R=HOME",
+        "typeset -n R=HOME",
+        "local -n R=HOME",
+        "declare -gn R=HOME",
+        "declare -r -n R=HOME",
+        "R=x; declare -n R=HOME",
+        "R=x; declare -n R",
+        "Q=HOME; R=${!Q}",
+    ] {
+        let got = same_line_assignments(line);
+        assert!(!got.iter().any(|(name, _)| name == "R"), "{line}: {got:?}");
+    }
+    // Not a nameref: `export -n` takes the export away; a readonly or plain name keeps its text.
+    for line in [
+        "export -n R=HOME",
+        "declare -r R=HOME",
+        "R=HOME",
+        "declare R=HOME",
+    ] {
+        let got = same_line_assignments(line);
+        assert_eq!(got, [("R".to_string(), "HOME".to_string())], "{line}");
+    }
+    for (program, option, yes) in [
+        ("declare", "-n", true),
+        ("typeset", "-gn", true),
+        ("local", "-nr", true),
+        ("export", "-n", false),
+        ("readonly", "-n", false),
+        ("declare", "--names", false),
+        ("declare", "-r", false),
+    ] {
+        assert_eq!(makes_nameref(program, option), yes, "{program} {option}");
+    }
+    // The parser's own reading of a program through it: one it cannot know.
+    let parsed = parse("declare -n S=X; X=solana; $S balance");
+    assert!(variables::definite(&parsed, "$S").is_none());
 }
 
 #[test]

@@ -2,12 +2,13 @@
 //!
 //! This gate runs on EVERY Bash invocation (no `if` filter in the hook wiring), so it
 //! must be microsecond-fast: pure string tokenization and glob matching, never any
-//! filesystem, process, or network I/O. (Two exceptions: below Medium a line with a remote POST
+//! filesystem, process, or network I/O. (Three exceptions: below Medium a line with a remote POST
 //! also reads the project's env files, expands the wildcards it may send and lists the
-//! directories it packs into an archive, [`carried_secret`]; and a file a reader or an upload
+//! directories it packs into an archive, [`carried_secret`]; a file a reader or an upload
 //! names, or a pattern's match, that its name does not mark is read for a Solana keypair, as the
-//! delete guard reads one, and one left unread asks ([`keypair_by_content`]).) It looks for two
-//! danger shapes:
+//! delete guard reads one, and one left unread asks ([`keypair_by_content`]); and the folders of
+//! a path are looked up to tell where its links lead, for a word that could name a secret by its
+//! name and after a `cd` ([`linked_class`], [`moved_class`]).) It looks for two danger shapes:
 //!
 //! 1. A reader/copier command (`cat`, `base64`, `cp`, `scp`, ...) whose arguments target
 //!    a secret path matched by [`SecretsPolicy::deny_read_globs`] (and not exempted by
@@ -31,6 +32,17 @@
 //! installer decision. A download that fetches only from a known installer host
 //! (`fetchexec`'s list: the Anza and Solana release hosts, rustup) is not an installer here.
 //!
+//! A reader's argument whose last part could name a secret by its name, or a pattern, is also read
+//! with its folders resolved where their links lead, as far as they are there:
+//! `"$TMPDIR"/h/.aws/credentials`, with `h` a link to the home, is the home's. After the line
+//! changes directory, a relative path is also judged from each folder its commands run in, as
+//! spelled and where its links lead, a `<` redirect's too, one with no command included; after a
+//! `cd` the hook cannot place, by its name in each home and as in each home, the project and `/`. A
+//! `..` after a part that is not there counts at its worst only on a line that could make a link
+//! there. A line with more such words than can be looked up asks. On a line that makes links, the
+//! rest of a path after a part that is not there yet counts in each home. A part the hook cannot
+//! know stands for any name: `~/$f/id_ed25519` may be an SSH key, `~/$t` a token file in the home.
+//!
 //! Before any of that it runs the self-grant / state-tamper tripwire
 //! ([`crate::gates::tamper`]): a command that runs `safe-ai-skill allow|mode|…` or touches
 //! safe-ai-skill's own state is denied outright.
@@ -44,8 +56,10 @@ use crate::gates::creddump::{self, Cases, Head, Pipe, Stage};
 use crate::gates::envread::calls;
 use crate::gates::secretpath::{self, Class, Suspect};
 use crate::gates::tamper;
+use crate::gates::unknowns::{self, LineNames};
 use crate::gates::{envread, read};
 use crate::gates::{exfil, fetchexec};
+use crate::gates::{innerlinks, unpack};
 use crate::io::Decision;
 use crate::policy::tier::Tier;
 use crate::policy::Policy;
@@ -175,8 +189,18 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy) -> Decision {
         // which tracks the `cd` targets, decides env reads then (`secret_arg_decision` with no
         // cwd).
         let scan_cwd = (!parsed.cwd_changed).then_some(cwd);
+        // There a secret's relative path is judged from each directory the line's commands run
+        // in ([`moved_class`]).
+        let _dirs = LineDirs::enter(line_placed(&parsed, command, cwd));
         let _keypairs = crate::gates::wipe::NamedKeypairs::enter(scan_cwd);
+        let _lookups = secretpath::Lookups::enter();
         let scanned = scan_parsed(command, parsed, policy, scan_cwd, &http, &mut budget, 0);
+        // More words through links than can be looked up: one left unread may be a secret.
+        let scanned = match scanned {
+            Decision::Defer if secretpath::lookups_spent() => tamper::too_complex(),
+            Decision::Defer => read_unseen(policy).unwrap_or(Decision::Defer),
+            scanned => scanned,
+        };
         // Files it reads or sends were left unread: one may hold a keypair.
         match crate::gates::wipe::named_keypairs_unread() {
             true => {
@@ -374,6 +398,7 @@ fn scan_parsed(
         strip_heredoc_bodies(command)
     };
     for segment in split_segments(&stripped) {
+        reach_unpack(segment);
         let Ok(decision) = decide_segment(segment, policy, cwd, http, budget, depth) else {
             return tamper::too_complex();
         };
@@ -1052,6 +1077,14 @@ fn decide_words(
         .then(|| tokens.iter().rposition(|t| !is_flag(t)).filter(|i| *i > 1))
         .flatten();
         let unopened = creddump::unopened(&words);
+        // The words it reads with all below them ([`crate::gates::history::tree_roots`]).
+        let args: Vec<Word> = tokens[1..].iter().map(|t| Word::spelled(t)).collect();
+        let roots = crate::gates::history::tree_roots(&program, &args).unwrap_or_default();
+        let tree = |index: usize| {
+            roots
+                .iter()
+                .any(|root| std::ptr::eq(*root, &args[index - 1]))
+        };
         // What an output redirect names is written: the write rules of `creddump`.
         let mut written = false;
         for (index, arg) in tokens.iter().enumerate().skip(1) {
@@ -1107,7 +1140,15 @@ fn decide_words(
             {
                 continue;
             }
-            if let Some(decision) = secret_arg_decision(arg, &program, policy, cwd) {
+            let how = Reach {
+                tree: tree(index),
+                writes: write_side || program == "mv",
+                given: match dest == Some(index) {
+                    true => &tokens[1..],
+                    false => &[],
+                },
+            };
+            if let Some(decision) = secret_tree_decision(arg, &program, policy, cwd, how) {
                 if hold(&mut held, decision) {
                     break;
                 }
@@ -1902,20 +1943,48 @@ fn decide_redirects(tokens: &[String], policy: &Policy, cwd: Option<&Path>) -> O
     held
 }
 
-/// The verdict for `program` reading `arg`, when `arg` names a secret: by its text, or by the
-/// file a link and `..` in it lead to ([`crate::gates::targets::landed`]).
+/// The verdict for `program` reading `arg`, when `arg` names a secret: by its text, by the file a
+/// link and `..` in it lead to ([`landed_class`]), by the file its folders lead
+/// to through their links ([`linked_class`]), and after the line changes directory, from each
+/// directory its commands run in ([`moved_class`]).
 fn secret_arg_decision(
     arg: &str,
     program: &str,
     policy: &Policy,
     cwd: Option<&Path>,
 ) -> Option<Decision> {
+    secret_tree_decision(arg, program, policy, cwd, Reach::default())
+}
+
+/// How a program reaches a path it is given.
+#[derive(Debug, Clone, Copy, Default)]
+struct Reach<'a> {
+    /// With all below it ([`history::tree_roots`](crate::gates::history::tree_roots)): a folder that
+    /// holds a copy of a link the line copies is then read through that link ([`through_copied`]).
+    tree: bool,
+    /// It writes or moves the path and reads nothing of it.
+    writes: bool,
+    /// For the place it copies or moves to, the words it is given: a link among them goes there and
+    /// is not gone through (`mv "$TMPDIR"/sshl d/s`).
+    given: &'a [String],
+}
+
+/// [`secret_arg_decision`], where `program` reaches `arg` as `how` says.
+fn secret_tree_decision(
+    arg: &str,
+    program: &str,
+    policy: &Policy,
+    cwd: Option<&Path>,
+    how: Reach<'_>,
+) -> Option<Decision> {
     let landed = || landed_class(arg, policy, cwd);
+    let secret =
+        || linked_class(arg, policy, cwd, how).or_else(|| moved_class(arg, policy, cwd, how));
     let class = match classify_arg(arg, policy) {
         secret @ Some(ArgClass::Secret(_)) => secret,
         class => match landed() {
             secret @ Some(ArgClass::Secret(_)) => secret,
-            other => class.or(other),
+            other => secret().or(class).or(other),
         },
     };
     let Some(class) = class else {
@@ -1971,33 +2040,1076 @@ fn keypair_by_content(arg: &str) -> Option<&'static str> {
 const CONTENT_KEYPAIR: &str = "Solana keypair, by its content";
 
 /// The class of the file `arg` reaches where a `..` in it follows a link or a part that is not
-/// there ([`crate::gates::targets::landed`]). Where it lands is not known, the rest after that
-/// `..` counts wherever a link may lead: in a home, where a credential store keeps it, or by its
-/// own name.
+/// there ([`crate::gates::targets::Scope::landings`]), the strictest of each place it may land: a
+/// link to what is not there yet also counts from where it points. Where it lands is not known, the
+/// rest after that `..` counts wherever a link may lead: in a home, where a credential store keeps
+/// it, or by its own name; only where a command of the line could make a link there, or past the
+/// run's lookups.
 fn landed_class(arg: &str, policy: &Policy, cwd: Option<&Path>) -> Option<ArgClass> {
+    use crate::gates::targets;
     use crate::localfs::Landing;
-    let mut found = None;
-    // Once for each folder a temporary folder's variable in it may name: a secret anywhere counts.
-    for landing in crate::gates::targets::landed(&normalize_path(arg), cwd) {
-        let class = match landing {
-            Landing::Moved(path) => classify_arg(&path.to_string_lossy(), policy),
-            Landing::Unknown { tail } => {
-                let homes = crate::gates::targets::session_homes();
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = targets::session_homes();
+    let home = homes.first().map(PathBuf::as_path);
+    let mut scope = targets::Scope::new(&env, home, None, Path::new("/"), false);
+    scope.dir = cwd.map(Path::to_path_buf);
+    let unknown_counts =
+        PLACED.with(|line| line.borrow().may_link) || crate::localfs::lookups_spent();
+    let secret = |class: &ArgClass| matches!(class, ArgClass::Secret(_));
+    let word = normalize_path(arg);
+    // Where it may land as the hook's environment names the temporary folder, and once for each
+    // other folder a temporary folder's variable in it may name ([`targets::landed`]).
+    let landings = scope.landings(&Word::spelled(&word));
+    let landings = landings.into_iter().chain(targets::landed(&word, cwd));
+    let mut classes = Vec::new();
+    for landing in landings {
+        match landing {
+            Landing::Moved(path) => classes.extend(classify_arg(&path.to_string_lossy(), policy)),
+            Landing::Unknown { tail } if unknown_counts => {
                 let places = homes.iter().map(|home| home.join(&tail));
-                let mut classes = places
-                    .chain([tail.clone()])
-                    .filter_map(|path| classify_arg(&path.to_string_lossy(), policy));
-                classes.find(|class| matches!(class, ArgClass::Secret(_)))
+                let places = places.chain([tail.clone()]);
+                let found = places.filter_map(|path| classify_arg(&path.to_string_lossy(), policy));
+                classes.extend(found.filter(secret));
             }
-            Landing::Plain => None,
-        };
-        match class {
-            Some(ArgClass::Secret(_)) => return class,
-            Some(_) if found.is_none() => found = class,
-            _ => {}
+            Landing::Unknown { .. } | Landing::Plain => {}
         }
     }
-    found
+    match classes.iter().position(secret) {
+        Some(at) => Some(classes.swap_remove(at)),
+        None => classes.into_iter().next(),
+    }
+}
+
+/// The secret `arg`, run in `cwd`, reaches once the longest part of it that is there is resolved
+/// where its links lead ([`secretpath::resolved_prefix`], a pattern kept as spelled):
+/// `$TMPDIR/h/.aws/credentials`, with `h` a link to the home, is the home's AWS credentials, though
+/// its text names no home. Only a word whose last part could name a secret by its name
+/// ([`may_name_secret`]), or a pattern, is looked up, or one through a link the line copies, moves
+/// or makes, whatever the copy is called ([`copied_links`]); read with all below it
+/// ([`Reach::tree`]), a folder that holds such a copy too ([`through_copied`]).
+fn linked_class(
+    arg: &str,
+    policy: &Policy,
+    cwd: Option<&Path>,
+    how: Reach<'_>,
+) -> Option<ArgClass> {
+    let word = unescaped(&normalize_path(arg));
+    let last = word.trim_end_matches('/').rsplit('/').next()?;
+    // A last part the hook cannot spell may be any name in its folder.
+    let unknown = last.contains(['$', '`']);
+    let pattern = crate::gates::targets::is_pattern(&word);
+    let named = pattern || unknown || may_name_secret(&last.to_ascii_lowercase(), policy);
+    let copies = PLACED.with(|line| !line.borrow().copied.is_empty());
+    if !(named || copies) {
+        return None;
+    }
+    let paths = word_paths(&word, cwd);
+    let secret = |path: &Path| {
+        let class = classify_arg(&path.to_string_lossy(), policy);
+        class.filter(|class| matches!(class, ArgClass::Secret(_)))
+    };
+    // Through a link the line copies, moves or makes, where that link leads
+    // (`cp -a "$TMPDIR"/sshl d/; cat d/sshl/id_ed25519`).
+    let given: Vec<PathBuf> = how
+        .given
+        .iter()
+        .flat_map(|given| word_paths(&unescaped(&normalize_path(given)), cwd))
+        .collect();
+    let (copied, unseen) = PLACED.with(|line| {
+        let line = line.borrow();
+        let copied = &line.copied;
+        // Below where the line unpacks a tar the hook could not read, a read is left unread: asked,
+        // as past the lookups.
+        if paths.iter().any(|path| copied.under_unread(path, how.tree)) {
+            secretpath::leave_unread();
+        }
+        let links = || {
+            copied
+                .links
+                .iter()
+                .filter(|(_, from)| !given.contains(from))
+        };
+        let through = paths
+            .iter()
+            .flat_map(|path| through_copied(path, links(), how.tree));
+        let through: Vec<PathBuf> = through.collect();
+        let mut reads = paths.iter().chain(&through);
+        let unseen = match line.unpacked && !how.writes {
+            true => reads.find_map(|path| copied.under_unseen(path, how.tree)),
+            false => None,
+        };
+        (through, unseen)
+    });
+    if let Some(why) = unseen {
+        PLACED.with(|line| {
+            let read = &mut line.borrow_mut().unseen_read;
+            read.get_or_insert_with(|| (arg.to_string(), why));
+        });
+    }
+    if let Some(found) = copied.iter().find_map(|path| secret(path)) {
+        return Some(found);
+    }
+    if !named {
+        return None;
+    }
+    // Where a copy or a move goes is written, not read: the guards of writes judge an unknown name
+    // there.
+    let read = how.given.is_empty();
+    if let Some(found) = read.then(|| any_name_class(&word, policy, cwd)).flatten() {
+        return Some(found);
+    }
+    // Through a part the line makes, the rest may be anywhere: in a home, or where its own
+    // name puts it, as after a `..` from a name that is not there ([`landed_class`]).
+    let homes = crate::gates::targets::session_homes();
+    let rests: Vec<PathBuf> = PLACED.with(|line| {
+        let made = &line.borrow().made;
+        paths.iter().filter_map(|path| made.rest(path)).collect()
+    });
+    let unplaced = rests.iter().flat_map(|rest| {
+        let places = homes.iter().map(move |home| home.join(rest));
+        places.chain([rest.clone()])
+    });
+    let real = paths.iter().filter_map(|p| secretpath::resolved_prefix(p));
+    // A pattern's matches, each also where its links lead (`h?/.netrc`).
+    let patterns = paths.iter().map(|path| path.to_string_lossy().into_owned());
+    let patterns = patterns.filter(|path| crate::gates::targets::is_pattern(path));
+    let matched = patterns.flat_map(|path| secretpath::pattern_readings(&path, None));
+    unplaced
+        .chain(real)
+        .chain(matched)
+        .find_map(|path| secret(&path))
+}
+
+/// The secret `word`, run in `cwd`, may name where a part of it the hook cannot know stands for any
+/// name ([`secretpath::any_name`]): a credential store such a name leads to (`~/$f/id_ed25519`), or,
+/// when the word starts with one, what follows it as a secret in a home or by its own name
+/// (`"$D"/.aws/credentials`). Where no such part may name anything by itself
+/// ([`LineNames::unset_parts`]), a store counts only by what is spelled out beside it: `~/.aws/$F`,
+/// not `~/$F` or `~/$D/$F`.
+fn any_name_class(word: &str, policy: &Policy, cwd: Option<&Path>) -> Option<ArgClass> {
+    // A word that is one unknown part names no folder: what it holds is the line's business.
+    if !word.contains(['$', '`']) || !word.contains('/') {
+        return None;
+    }
+    let known = |spelled: &str| {
+        let values = PLACED.with(|line| line.borrow().values.get(spelled).cloned());
+        values.flatten()
+    };
+    let any = secretpath::any_name(word, &known)?;
+    let home = crate::gates::targets::session_homes();
+    let mut store = any
+        .spellings
+        .iter()
+        .flat_map(|spelling| word_paths(spelling, cwd));
+    let store = store.any(|path| {
+        let path = secretpath::normalize(&path.to_string_lossy(), None);
+        crate::gates::credpaths::is_credential_glob(Path::new(&path))
+    });
+    let unset = PLACED.with(|line| line.borrow().names.unset_parts(word, &known));
+    let spelled = |words: Vec<String>| {
+        let beside = |word: &String| {
+            let mut paths = word_paths(word, cwd).into_iter();
+            paths.any(|path| crate::gates::credpaths::is_credential_beside(&path))
+        };
+        // The parts after the last one that names nothing, by their own name: `~/$D/id_ed25519`.
+        let after = |word: &String| {
+            let rest = word.rsplit(unknowns::UNSET).next().unwrap_or_default();
+            let Some(mut rest) = rest.strip_prefix('/') else {
+                return false;
+            };
+            // A step up from a folder that names nothing names nothing either.
+            while let Some(below) = ["../", "./", "/"]
+                .iter()
+                .find_map(|up| rest.strip_prefix(up))
+            {
+                rest = below;
+            }
+            if rest.is_empty() {
+                return false;
+            }
+            let secret = |path: &Path| {
+                let class = classify_arg(&path.to_string_lossy(), policy);
+                matches!(class, Some(ArgClass::Secret(_)))
+            };
+            unknowns::names_ssh_key(rest)
+                || secret(Path::new(rest))
+                || home.iter().any(|home| secret(&home.join(rest)))
+        };
+        words.iter().any(|word| beside(word) || after(word))
+    };
+    if store && unset.is_none_or(spelled) {
+        return Some(ArgClass::Secret("credential store".to_string()));
+    }
+    let rests = any.rests.iter().map(PathBuf::from);
+    let mut places = rests.flat_map(|rest| {
+        let places = home.iter().map(|home| home.join(&rest)).collect::<Vec<_>>();
+        places.into_iter().chain([rest])
+    });
+    places.find_map(|path| {
+        let class = classify_arg(&path.to_string_lossy(), policy);
+        class.filter(|class| matches!(class, ArgClass::Secret(_)))
+    })
+}
+
+/// Whether `name`, the last part of a word (lowercase), could name a secret by its name: one
+/// [`secretpath::may_name_secret`] knows, or the last part of a `secrets.deny_read_globs` entry.
+fn may_name_secret(name: &str, policy: &Policy) -> bool {
+    secretpath::may_name_secret(name)
+        || policy.secrets.deny_read_globs.iter().any(|glob| {
+            let last = glob
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or(glob);
+            let pattern = glob::Pattern::new(&last.to_ascii_lowercase());
+            pattern.is_ok_and(|pattern| pattern.matches(name))
+        })
+}
+
+/// The absolute paths the word `text`, run in `cwd`, names: `~`, `$HOME`, `$PWD` and the temporary
+/// folder's variables filled in as a line's first command sees them, as for
+/// [`landed_class`]. None when it holds another expansion, or is relative and
+/// `cwd` is not known.
+fn word_paths(text: &str, cwd: Option<&Path>) -> Vec<PathBuf> {
+    use crate::gates::targets;
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = targets::session_homes();
+    let home = homes.first().map(PathBuf::as_path);
+    let mut scope = targets::Scope::new(&env, home, None, Path::new("/"), false);
+    scope.dir = cwd.map(Path::to_path_buf);
+    let texts = scope.texts(&Word::spelled(text));
+    texts
+        .iter()
+        .filter_map(|t| targets::absolute(&t.text, cwd))
+        .collect()
+}
+
+/// Where a line's paths are, beyond its text ([`LineDirs`]).
+#[derive(Debug, Default)]
+struct Placed {
+    /// When the line changes directory: the directories its commands run in, each also where its
+    /// links lead ([`line_dirs`]).
+    dirs: Vec<PathBuf>,
+    /// A command of the line runs in a directory the hook cannot place.
+    unknown: bool,
+    /// The parts the line makes ([`secretpath::Made`]).
+    made: secretpath::Made,
+    /// A command of the line could make a link: only then is a `..` after a part that is not there
+    /// taken at its worst ([`landed_class`]).
+    may_link: bool,
+    /// Where the line starts: the project, one of the worst folders after a `cd` the hook cannot
+    /// place.
+    project: Option<PathBuf>,
+    /// What each expansion the line spells stands for at its end, as far as the hook knows it; a
+    /// missing or empty one stands for any name ([`secretpath::any_name`]).
+    values: std::collections::HashMap<String, Option<Vec<String>>>,
+    /// The variables it sets, for what an unknown part of a word stands for ([`any_name_class`]).
+    names: LineNames,
+    /// Each link that is there now and that the line copies or moves (`cp -a`, `cp -P`, `mv`,
+    /// `rsync -a`, a tar pipe), or unpacks from a local tar, with where its copy goes
+    /// ([`copied_links`]): a path through the copy reads what a path through the link reads.
+    copied: CopiedLinks,
+    /// The scan has reached a command that unpacks ([`reach_unpack`]): what the line reads from
+    /// there on may be what it unpacked. On from the start where a command may run again after a
+    /// later one ([`crate::gates::targets::runs_as_spelled`]).
+    unpacked: bool,
+    /// The first word it reads or sends from where it unpacks what the hook cannot see all of,
+    /// and why it cannot ([`CopiedLinks::unseen`]).
+    unseen_read: Option<(String, Unseen)>,
+}
+
+/// Why the hook cannot see all the links an unpack restores ([`CopiedLinks::unseen`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Unseen {
+    /// The line downloads the archive, or gets it from another program's output, or it is not on
+    /// disk.
+    Fetched,
+    /// The walk of a packed folder's links stopped at its cap ([`innerlinks::walk`]).
+    TooLarge,
+}
+
+/// The programs that unpack an archive whose links the hook reads ([`copied_links`]).
+const UNPACKERS: &[&str] = &["tar", "gtar", "bsdtar", "unzip", "ditto"];
+
+/// Notes that the scan of the line has reached `segment` when it may unpack ([`UNPACKERS`]).
+fn reach_unpack(segment: &str) {
+    let mut words = segment.split(|c: char| c.is_whitespace() || "()<>;&|{}'\"`".contains(c));
+    if words.any(|word| UNPACKERS.contains(&base_program(word).as_str())) {
+        PLACED.with(|line| line.borrow_mut().unpacked = true);
+    }
+}
+
+fn read_unseen(policy: &Policy) -> Option<Decision> {
+    let quiet = match policy.tier() {
+        Tier::Off => true,
+        Tier::Relaxed => !policy.runtime.headless,
+        Tier::Medium | Tier::High => false,
+    };
+    if quiet {
+        return None;
+    }
+    let (word, why) = PLACED.with(|line| line.borrow().unseen_read.clone())?;
+    let what = match why {
+        Unseen::Fetched => {
+            "an archive the hook cannot look into (downloaded, piped in or not on disk yet)"
+        }
+        Unseen::TooLarge => "a folder too large to look through for links",
+    };
+    Some(Decision::Ask {
+        reason: format!(
+            "safe-ai-skill: this line reads `{word}` from where it unpacks {what}, and a link in it \
+             may lead to keys or credentials. Unpack it first and read it in a later command, or \
+             approve."
+        ),
+    })
+}
+
+/// What the line copies of links ([`copied_links`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CopiedLinks {
+    /// Each copy or link, as where it goes and what a path through it reaches.
+    pub(crate) links: Vec<(PathBuf, PathBuf)>,
+    /// Where the line unpacks an archive the hook could not read for its links, past its caps or
+    /// malformed ([`unpack::link_entries`]), or with renames it does not read
+    /// ([`unpack::Unpack::of_tar`]): what it puts there may be a link to anywhere.
+    pub(crate) unread: Vec<PathBuf>,
+    /// Where the line unpacks what the hook cannot see all of, or moves what it unpacked there,
+    /// and why. A later read below it is silent at Relaxed outside a headless run and asked
+    /// elsewhere ([`read_unseen`]).
+    pub(crate) unseen: Vec<(PathBuf, Unseen)>,
+}
+
+impl CopiedLinks {
+    /// Whether the line copies no link and unpacks nothing left unread or unseen.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.links.is_empty() && self.unread.is_empty() && self.unseen.is_empty()
+    }
+
+    /// Whether `path` is below where the line unpacks a tar left unread ([`CopiedLinks::unread`]),
+    /// or, read with all below it (`tree`), holds such a place.
+    pub(crate) fn under_unread(&self, path: &Path, tree: bool) -> bool {
+        self.unread.iter().any(|place| below(path, place, tree))
+    }
+
+    /// [`CopiedLinks::under_unread`] for the places left unseen ([`CopiedLinks::unseen`]): why.
+    pub(crate) fn under_unseen(&self, path: &Path, tree: bool) -> Option<Unseen> {
+        let mut places = self.unseen.iter();
+        places
+            .find(|(place, _)| below(path, place, tree))
+            .map(|(_, why)| *why)
+    }
+}
+
+/// Whether `path` is below `place`, or, read with all below it (`tree`), holds it.
+fn below(path: &Path, place: &Path, tree: bool) -> bool {
+    (path.starts_with(place) && path != place) || (tree && place.starts_with(path))
+}
+
+/// The links there now that the line `parsed`, which starts in `cwd`, copies, moves or installs
+/// (`cp`, `mv`, `install`, `rsync`, `ditto`, in the folder each runs in), and the links it makes
+/// with `ln`, each as where the copy or link goes and what a path through it reaches: the link
+/// copied, or what the link made points to (from its own folder when symbolic). A read through
+/// the copy reads what one through the link reads, whether the copy is a link again (`cp -a`,
+/// `cp -P`, `mv`, `rsync -a`) or what the link leads to (`cp -L`, `install`). The copy goes into a
+/// folder the line names under the link's own name (`cp -a l d/`), else becomes the name the line
+/// gives; with a trailing slash (`rsync -a l/ d`, BSD `cp -R l/ d`), or by `ditto`, what the link
+/// leads to may go into the folder itself.
+///
+/// A tar that packs to a pipe into a tar that unpacks from it
+/// (`tar -cf - -C "$TMPDIR" sshl | tar -xf - -C d`) copies what the first is given, under the name
+/// it gives, into where the second unpacks, as `cp -a` does ([`tar_pipe_copies`]). A local archive
+/// the line unpacks, where a later command of the line may read what it took out, puts its link
+/// entries there ([`unpack::link_entries`]); one the hook cannot read is [`CopiedLinks::unread`].
+///
+/// The pipe may reach the unpack in a subshell or group, or through filters that pass the bytes on
+/// ([`unpack::pipe_feeds`]); the archive may be a zip (unzip, or a tar that reads one), or what a
+/// redirect or a pipe hands the unpack (`< a.tar`, `cat a.tar |`, `gunzip -c a.tgz |`); and the
+/// unpack places the entries as its renames and stripped folders do ([`unpack::Unpack`]).
+pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
+    use crate::gates::copyargs::{copy_args, Dest};
+    use crate::gates::targets;
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = targets::session_homes();
+    let home = homes.first().map(PathBuf::as_path);
+    let start = targets::Scope::new(&env, home, None, cwd, false);
+    let link = |path: &Path| crate::localfs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+    let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut unread: Vec<PathBuf> = Vec::new();
+    let mut unseen: Vec<(PathBuf, Unseen)> = Vec::new();
+    // The files the line downloads or writes before it unpacks them: what is on disk now under such
+    // a name is not what it unpacks.
+    let mut written: Vec<PathBuf> = Vec::new();
+    // What the line copies or moves, as where it goes and what it is: an archive it unpacks there
+    // is the one copied.
+    let mut copies: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // One cap for all the line's walks of packed folders.
+    let mut cap = innerlinks::Cap::default();
+    // Which command's output reaches each command's input through a pipe; what each tar that packs
+    // to a pipe is given, and the files each command that writes them to a pipe hands on.
+    let feeds = unpack::pipe_feeds(parsed);
+    let mut sent: std::collections::HashMap<usize, Vec<(PathBuf, PathBuf)>> =
+        std::collections::HashMap::new();
+    let mut emitted: std::collections::HashMap<usize, Vec<PathBuf>> =
+        std::collections::HashMap::new();
+    let commands = parsed.commands.len();
+    // A command may run again after the last one spelled.
+    let repeats = !targets::runs_as_spelled(parsed);
+    targets::walk(parsed, start, &mut |cmd, streams, scope| {
+        let dir = scope.dir.as_deref();
+        let named = |word: &Word| -> Vec<PathBuf> {
+            let texts = scope.texts(word);
+            texts
+                .iter()
+                .filter_map(|t| targets::absolute(&t.text, dir))
+                .collect()
+        };
+        let program = cmd.program();
+        let at = streams.map(|s| s.command);
+        let pipes_out = streams.is_some_and(|s| s.pipes_out);
+        if let Some(at) = at.filter(|_| pipes_out) {
+            let files: Vec<PathBuf> = unpack::emitted_files(cmd)
+                .into_iter()
+                .flat_map(&named)
+                .collect();
+            if !files.is_empty() {
+                emitted.insert(at, files);
+            }
+        }
+        written.extend(streams.iter().flat_map(|s| s.written()).flat_map(&named));
+        for file in crate::gates::fetchexec::downloaded_files(cmd) {
+            written.extend(named(&Word::spelled(&file)));
+        }
+        // Read only where a later command may read what it takes out.
+        let later = at.is_some_and(|at| repeats || at + 1 < commands);
+        let into = || -> Vec<PathBuf> {
+            let words = crate::gates::tamper::unpack_targets(cmd);
+            words.iter().flat_map(&named).collect()
+        };
+        if matches!(program.as_str(), "tar" | "gtar" | "bsdtar") {
+            let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+            let Some(packed) = tar_packs(&words) else {
+                return;
+            };
+            let piped = packed
+                .archive
+                .as_deref()
+                .is_none_or(|archive| archive == "-");
+            match crate::gates::creddump::tar_does(&words[1..]) {
+                crate::gates::creddump::Tar::Packs if piped => {
+                    if let Some(at) = at.filter(|_| pipes_out) {
+                        sent.insert(at, tar_pipe_copies(&packed, scope));
+                    }
+                }
+                crate::gates::creddump::Tar::Unpacks => {
+                    let source = at.and_then(|at| feeds.get(at).copied().flatten());
+                    let placing = unpack::Unpack::of_tar(&words[1..]);
+                    let given = source
+                        .and_then(|source| sent.get(&source))
+                        .filter(|_| piped);
+                    if let Some(given) = given {
+                        let places = into();
+                        for (from, stored) in given {
+                            // A folder carries the links inside it.
+                            let carried = match link(from) {
+                                true => vec![(from.clone(), stored.clone())],
+                                false if !later => Vec::new(),
+                                false => {
+                                    let inside = carried_links(from, stored, &mut cap);
+                                    if !inside.finished {
+                                        let places = places.iter().cloned();
+                                        unseen.extend(places.map(|p| (p, Unseen::TooLarge)));
+                                    }
+                                    inside.links
+                                }
+                            };
+                            for (from, stored) in carried {
+                                match &placing {
+                                    Some(placing) => {
+                                        out.extend(restored_copy(&from, &stored, &places, placing));
+                                    }
+                                    None => unread.extend(places.iter().cloned()),
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    if !later {
+                        return;
+                    }
+                    let archives: Vec<PathBuf> = match piped {
+                        false => named(&Word::spelled(
+                            packed.archive.as_deref().unwrap_or_default(),
+                        )),
+                        true => {
+                            let redirected: Vec<PathBuf> = streams
+                                .map(|s| s.read().flat_map(&named).collect())
+                                .unwrap_or_default();
+                            let piped_in = source.and_then(|source| emitted.get(&source));
+                            match redirected.is_empty() {
+                                true => piped_in.cloned().unwrap_or_default(),
+                                false => redirected,
+                            }
+                        }
+                    };
+                    let places = into();
+                    // Another program's output, which the hook does not see (`curl … | tar -x`).
+                    if piped && archives.is_empty() && source.is_some() {
+                        let places = places.iter().cloned();
+                        unseen.extend(places.map(|p| (p, Unseen::Fetched)));
+                    }
+                    for archive in as_unpacked(archives, &copies) {
+                        let restored =
+                            restored_entries(&archive, &places, placing.as_ref(), &written);
+                        out.extend(restored.links);
+                        unread.extend(restored.unread);
+                        unseen.extend(restored.unseen);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if program == "unzip" {
+            let args = cmd.words.get(1..).unwrap_or_default();
+            let words: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
+            if !later || !unpack::unzip_extracts(&words) {
+                return;
+            }
+            let Some(archive) = unpack::unzip_archive(args) else {
+                return;
+            };
+            let places = into();
+            let placing = unpack::Unpack::of_unzip(&words);
+            for archive in as_unpacked(named(archive), &copies) {
+                let archive = unpack::unzip_file(&archive);
+                let restored = restored_entries(&archive, &places, Some(&placing), &written);
+                out.extend(restored.links);
+                unread.extend(restored.unread);
+                unseen.extend(restored.unseen);
+            }
+            return;
+        }
+        // macOS `ditto -x -k a.zip d` unpacks a zip.
+        let args = cmd.words.get(1..).unwrap_or_default();
+        let zips = unpack::ditto_zips(args).filter(|_| program == "ditto");
+        if let Some((archives, into)) = zips {
+            let places = named(into);
+            let placing = unpack::Unpack::default();
+            let archives = archives.into_iter().filter(|_| later).flat_map(&named);
+            for archive in as_unpacked(archives.collect(), &copies) {
+                let restored = restored_entries(&archive, &places, Some(&placing), &written);
+                out.extend(restored.links);
+                unread.extend(restored.unread);
+                unseen.extend(restored.unseen);
+            }
+            return;
+        }
+        let copy = copy_args(cmd);
+        let ln = copy.as_ref().is_some_and(|copy| copy.program == "ln");
+        let options = cmd.words.iter().skip(1).take_while(|w| w.text != "--");
+        let symbolic = ln
+            && options.clone().any(|w| {
+                w.text == "--symbolic"
+                    || (w.text.starts_with('-')
+                        && !w.text.starts_with("--")
+                        && w.text.contains('s'))
+            });
+        let (sources, dest) = match copy {
+            Some(copy) => (copy.sources, copy.dest),
+            None if matches!(program.as_str(), "rsync" | "ditto") => {
+                let operands = cmd.words.iter().skip(1);
+                let operands: Vec<Word> = operands
+                    .filter(|w| !w.text.starts_with('-'))
+                    .cloned()
+                    .collect();
+                match operands.split_last() {
+                    Some((dest, sources)) => (sources.to_vec(), Some(Dest::Last(dest.clone()))),
+                    None => return,
+                }
+            }
+            None => return,
+        };
+        let (d, into) = match &dest {
+            Some(Dest::File(d)) => (d, false),
+            Some(Dest::Into(d)) => (d, true),
+            Some(Dest::Last(d)) => (d, d.text.ends_with('/')),
+            None => return,
+        };
+        for source in &sources {
+            let contents = !ln
+                && (program == "ditto"
+                    || source.text.ends_with('/')
+                    || source.text.ends_with("/."));
+            for text in scope.texts(source) {
+                let Some(from) = targets::absolute(&text.text, dir) else {
+                    continue;
+                };
+                // What is copied or moved from where the line unpacks what the hook cannot see all
+                // of is not seen either.
+                let from_unseen = unseen
+                    .iter()
+                    .find(|(place, _)| from.starts_with(place) || place.starts_with(&from))
+                    .filter(|_| !ln)
+                    .map(|(_, why)| *why);
+                let Some(name) = from.file_name().map(PathBuf::from) else {
+                    continue;
+                };
+                for place in named(d) {
+                    let into = into || place.is_dir();
+                    let mut made = Vec::new();
+                    if into {
+                        made.push(place.join(&name));
+                    }
+                    if !into || contents {
+                        made.push(place);
+                    }
+                    if let Some(why) = from_unseen {
+                        unseen.extend(made.iter().map(|at| (at.clone(), why)));
+                    }
+                    if !ln {
+                        copies.extend(made.iter().map(|at| (at.clone(), from.clone())));
+                    }
+                    if !ln && !link(&from) {
+                        continue;
+                    }
+                    for at in made {
+                        let from = match symbolic && Path::new(&text.text).is_relative() {
+                            true => at
+                                .parent()
+                                .and_then(|folder| targets::absolute(&text.text, Some(folder))),
+                            false => Some(from.clone()),
+                        };
+                        out.extend(from.map(|from| (at, from)));
+                    }
+                }
+            }
+        }
+    });
+    out.sort();
+    out.dedup();
+    unread.sort();
+    unread.dedup();
+    unseen.sort();
+    unseen.dedup();
+    CopiedLinks {
+        links: out,
+        unread,
+        unseen,
+    }
+}
+
+/// The archives `archives` as the line has them when it unpacks them: a pattern is what it matches
+/// now; one the line copied or moved there (`copies`, as where it goes and what it is) is the one
+/// copied, and the file there now counts too, since a copy may fail.
+fn as_unpacked(archives: Vec<PathBuf>, copies: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
+    use crate::gates::targets;
+    let archives = archives.into_iter().flat_map(|archive| {
+        let text = archive.to_string_lossy();
+        let found = match targets::is_pattern(&text) {
+            true => targets::matched(&text, None),
+            false => Vec::new(),
+        };
+        match found.is_empty() {
+            true => vec![archive],
+            false => found,
+        }
+    });
+    let mut out = Vec::new();
+    for archive in archives {
+        let mut at = &archive;
+        // From the last copy back, each step to an earlier one.
+        for (to, from) in copies.iter().rev() {
+            if to == at {
+                at = from;
+            }
+        }
+        if at != &archive {
+            out.push(at.clone());
+        }
+        if at == &archive || crate::localfs::is_file(&archive) {
+            out.push(archive);
+        }
+    }
+    out
+}
+
+/// The links inside the folder `from`, which a tar packs to a pipe under the name `stored`, each
+/// with the name the tar stores it under ([`innerlinks::walk`]); whether the walk was done, within
+/// `cap`.
+struct Carried {
+    links: Vec<(PathBuf, PathBuf)>,
+    finished: bool,
+}
+
+fn carried_links(from: &Path, stored: &Path, cap: &mut innerlinks::Cap) -> Carried {
+    let mut links = Vec::new();
+    let walked = innerlinks::walk(from, cap, |link| {
+        let rest = link.strip_prefix(from).ok()?;
+        links.push((link.to_path_buf(), stored.join(rest)));
+        None::<()>
+    });
+    Carried {
+        links,
+        finished: walked == innerlinks::Inside::Nothing,
+    }
+}
+
+/// What a tar that packs to a pipe is given (`packed`), for a command that sees `scope`: each
+/// path, and the name the tar stores it under, which an unpack puts below where it unpacks
+/// (`-C "$TMPDIR" sshl` stores `sshl`; a leading `/` is dropped, and `sshl/.` is `sshl`).
+fn tar_pipe_copies(
+    packed: &Packed,
+    scope: &crate::gates::targets::Scope,
+) -> Vec<(PathBuf, PathBuf)> {
+    use crate::gates::targets;
+    let dir = scope.dir.as_deref();
+    let mut out = Vec::new();
+    for (folder, name) in &packed.files {
+        let bases: Vec<Option<PathBuf>> = match folder.is_empty() {
+            true => vec![dir.map(Path::to_path_buf)],
+            false => {
+                let texts = scope.texts(&Word::spelled(folder));
+                texts
+                    .iter()
+                    .map(|t| targets::absolute(&t.text, dir))
+                    .collect()
+            }
+        };
+        for text in scope.texts(&Word::spelled(name)) {
+            let stored = text.text.trim_start_matches('/');
+            let stored = stored
+                .strip_suffix("/.")
+                .unwrap_or(stored)
+                .trim_end_matches('/');
+            for base in &bases {
+                let from = targets::absolute(&text.text, base.as_deref());
+                out.extend(from.map(|from| (from, PathBuf::from(stored))));
+            }
+        }
+    }
+    out
+}
+
+/// Where the link `from`, which a tar packs to a pipe under the name `stored`, is restored below
+/// each of `places`, as `placing` places it, with what a path through it reaches: what `from`
+/// reaches, or what the target a rename rewrites does.
+fn restored_copy(
+    from: &Path,
+    stored: &Path,
+    places: &[PathBuf],
+    placing: &unpack::Unpack,
+) -> Vec<(PathBuf, PathBuf)> {
+    use crate::gates::targets;
+    let target = std::fs::read_link(from)
+        .map(|to| to.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Some((name, to)) = placing.place(&stored.to_string_lossy(), &target) else {
+        return Vec::new();
+    };
+    places
+        .iter()
+        .filter_map(|place| {
+            let at = place.join(&name);
+            let reach = match to == target {
+                true => Some(from.to_path_buf()),
+                false => at
+                    .parent()
+                    .and_then(|folder| targets::absolute(&to, Some(folder))),
+            }?;
+            Some((at, reach))
+        })
+        .collect()
+}
+
+/// What an unpack restores of the local archive `archive` ([`restored_entries`]).
+#[derive(Default)]
+struct Restored {
+    /// Each link entry, as where it lands and what it points to.
+    links: Vec<(PathBuf, PathBuf)>,
+    /// Where it unpacks what the hook could not read.
+    unread: Vec<PathBuf>,
+    /// Where it unpacks an archive the hook cannot see ([`CopiedLinks::unseen`]).
+    unseen: Vec<(PathBuf, Unseen)>,
+}
+
+/// The link entries of the local archive `archive` an unpack restores below each of `places`
+/// ([`unpack::link_entries`]), as `placing` places them. `places` are left unread when the hook
+/// cannot read the archive, or the renames (`placing` is `None`) of one that holds links; and
+/// unseen when it is not on disk, or the line writes it first (it is one of `written`), where what
+/// is there now counts too, since a download may fail.
+fn restored_entries(
+    archive: &Path,
+    places: &[PathBuf],
+    placing: Option<&unpack::Unpack>,
+    written: &[PathBuf],
+) -> Restored {
+    use crate::gates::targets;
+    use unpack::Entries;
+    let mut restored = Restored::default();
+    let read = unpack::link_entries(archive);
+    if read == Entries::Absent || written.iter().any(|file| file == archive) {
+        let places = places.iter().cloned();
+        restored.unseen = places.map(|p| (p, Unseen::Fetched)).collect();
+    }
+    let entries = match (read, placing) {
+        (Entries::Absent, _) => return restored,
+        (Entries::Links(entries), _) if entries.is_empty() => return restored,
+        (Entries::Links(entries), Some(_)) => entries,
+        _ => {
+            restored.unread = places.to_vec();
+            return restored;
+        }
+    };
+    let Some(placing) = placing else {
+        return restored;
+    };
+    for (name, to) in &entries {
+        let Some((name, to)) = placing.place(name, to) else {
+            continue;
+        };
+        for place in places {
+            let at = place.join(&name);
+            let to = at
+                .parent()
+                .and_then(|folder| targets::absolute(&to, Some(folder)));
+            restored.links.extend(to.map(|to| (at, to)));
+        }
+    }
+    restored
+}
+
+/// `path` read through each link the line copies or moves ([`copied_links`]): where a copy is a
+/// part of it (`d/sshl/id_ed25519`, a pattern part matching the copy's name too), the same rest
+/// after the link it copies, where its links lead. Where `path` is a folder that holds a copy and
+/// is read with all below it (`tree`), what the link leads to, with all in it: such a reader may
+/// follow the link, as GNU `grep -R` does, taken at its worst
+/// (`cp -a "$TMPDIR"/sshl d/; grep -R . d/`). The copy's own destination is no such read.
+fn through_copied<'a>(
+    path: &Path,
+    copied: impl IntoIterator<Item = &'a (PathBuf, PathBuf)>,
+    tree: bool,
+) -> Vec<PathBuf> {
+    let parts: Vec<std::path::Component> = path.components().collect();
+    let mut out = Vec::new();
+    for (to, from) in copied {
+        let copy: Vec<std::path::Component> = to.components().collect();
+        if parts.len() < copy.len() {
+            if tree && copy.starts_with(&parts) {
+                out.extend(secretpath::resolved_prefix(from).or(Some(from.clone())));
+            }
+            continue;
+        }
+        let same = parts.iter().zip(&copy).all(|(part, part_of_copy)| {
+            let part = part.as_os_str().to_string_lossy();
+            let part_of_copy = part_of_copy.as_os_str().to_string_lossy();
+            if part == part_of_copy || !crate::gates::targets::is_pattern(&part) {
+                return part == part_of_copy;
+            }
+            glob::Pattern::new(&part).is_ok_and(|pattern| pattern.matches(&part_of_copy))
+        });
+        if !same {
+            continue;
+        }
+        let rest: PathBuf = parts[copy.len()..].iter().collect();
+        let through = from.join(rest);
+        out.extend(secretpath::resolved_prefix(&through).or(Some(through)));
+    }
+    out
+}
+
+/// What the line `parsed` (`command`), which starts in `cwd`, places ([`Placed`]).
+fn line_placed(parsed: &Parsed, command: &str, cwd: &Path) -> Placed {
+    use crate::gates::targets;
+    let names = LineNames::of(parsed);
+    let (dirs, unknown) = match parsed.cwd_changed {
+        true => line_dirs(parsed, cwd, &names),
+        false => (Vec::new(), false),
+    };
+    let mut values = std::collections::HashMap::new();
+    if command.contains(['$', '`']) {
+        let env = |name: &str| std::env::var(name).ok();
+        let homes = targets::session_homes();
+        let home = homes.first().map(PathBuf::as_path);
+        let start = targets::Scope::new(&env, home, None, cwd, false);
+        let end = targets::walk(parsed, start, &mut |_, _, _| {});
+        let mut rest = command;
+        while let Some(at) = rest.find(['$', '`']) {
+            let from = &rest[at..];
+            let spelled = secretpath::expansion_at(from).unwrap_or("$");
+            if spelled != "$" {
+                let known = secretpath::known_in(&end, spelled);
+                values.entry(spelled.to_string()).or_insert(known);
+            }
+            rest = &from[spelled.len().max(1)..];
+        }
+    }
+    let may_link = targets::may_make_links(parsed);
+    Placed {
+        dirs,
+        unknown,
+        made: secretpath::Made::of(parsed, cwd),
+        may_link,
+        project: Some(cwd.to_path_buf()),
+        values,
+        names,
+        copied: match may_link {
+            true => copied_links(parsed, cwd),
+            false => CopiedLinks::default(),
+        },
+        unpacked: !targets::runs_as_spelled(parsed),
+        unseen_read: None,
+    }
+}
+
+thread_local! {
+    /// What the line being judged places ([`LineDirs`]).
+    static PLACED: std::cell::RefCell<Placed> = std::cell::RefCell::new(Placed::default());
+}
+
+/// Most directories [`line_dirs`] keeps for a line.
+const MAX_LINE_DIRS: usize = 32;
+
+/// While it lives, [`moved_class`] judges a relative path from the directories of a line that
+/// changes directory ([`line_dirs`]), and [`linked_class`] a path through a part the line makes;
+/// what was there before comes back when it ends.
+struct LineDirs(Placed);
+
+impl LineDirs {
+    fn enter(placed: Placed) -> LineDirs {
+        LineDirs(PLACED.with(|line| line.replace(placed)))
+    }
+}
+
+impl Drop for LineDirs {
+    fn drop(&mut self) {
+        let before = std::mem::take(&mut self.0);
+        PLACED.with(|line| line.replace(before));
+    }
+}
+
+/// The directories the commands of the line `parsed`, which starts in `cwd`, run in as its `cd`,
+/// `pushd` and `popd` lead ([`crate::gates::targets::walk`]), and where each leads through its
+/// links: the shell opens a relative path from that one, while `cd` and `$PWD` keep the spelling.
+/// At most [`MAX_LINE_DIRS`]; and whether a command runs where the hook cannot place it, unless
+/// what its `cd` went to names nothing by itself (`names`).
+fn line_dirs(parsed: &Parsed, cwd: &Path, names: &LineNames) -> (Vec<PathBuf>, bool) {
+    use crate::gates::targets;
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = targets::session_homes();
+    let start = targets::Scope::new(&env, homes.first().map(PathBuf::as_path), None, cwd, false);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut unknown = false;
+    // After a `cd` the hook cannot place, where the line runs is not known.
+    let mut lost = false;
+    let mut unset = false;
+    let mut visit = |scope: &targets::Scope, lost: bool, unset: bool| {
+        if lost || scope.unplaced_dir() {
+            unknown |= !unset;
+            return;
+        }
+        // As the shell spells the directory, and where the system has it.
+        for dir in scope.dirs() {
+            let Some(dir) = dir else {
+                unknown |= !unset;
+                continue;
+            };
+            if dirs.len() < MAX_LINE_DIRS && !dirs.iter().any(|d| d == dir) {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+    };
+    let end = targets::walk(parsed, start, &mut |cmd, _, scope| {
+        visit(scope, lost, unset);
+        if matches!(cmd.program().as_str(), "cd" | "pushd") {
+            lost = secretpath::cd_lost(cmd, scope, lost);
+            unset = names.unset_folder(cmd, scope, unset);
+        }
+    });
+    // Where a redirect with no command runs: after the last `cd` (`cd ~ && < .aws/credentials`).
+    visit(&end, lost, unset);
+    let real: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|dir| crate::localfs::canonicalize(dir).ok())
+        .collect();
+    for dir in real {
+        let known = dirs.iter().any(|d| secretpath::same_spelled(d, &dir));
+        if dirs.len() < MAX_LINE_DIRS * 2 && !known {
+            dirs.push(dir);
+        }
+    }
+    (dirs, unknown)
+}
+
+/// The secret the relative path `arg` names from a directory the line's commands run in, when the
+/// line changes directory and `cwd` is not given ([`LineDirs`]): as its text folds there, where a
+/// `..` in it lands ([`landed_class`]), and through its links ([`linked_class`]). `cd ~ && base64
+/// < .aws/credentials` reads the home's credentials.
+fn moved_class(arg: &str, policy: &Policy, cwd: Option<&Path>, how: Reach<'_>) -> Option<ArgClass> {
+    let word = normalize_path(arg);
+    // Only a path the directory places: relative, or spelled from `$PWD`.
+    let placed =
+        !word.starts_with(['/', '~', '\\']) && (!word.starts_with('$') || word.contains("PWD"));
+    if cwd.is_some() || word.is_empty() || !placed {
+        return None;
+    }
+    let secret = |class: &ArgClass| matches!(class, ArgClass::Secret(_));
+    let (dirs, unknown) = PLACED.with(|line| {
+        let line = line.borrow();
+        (line.dirs.clone(), line.unknown)
+    });
+    let placed = dirs.iter().find_map(|dir| {
+        let paths = word_paths(&word, Some(dir));
+        let mut text = paths
+            .iter()
+            .filter_map(|p| classify_arg(&p.to_string_lossy(), policy));
+        text.find(secret)
+            .or_else(|| landed_class(&word, policy, Some(dir)).filter(secret))
+            .or_else(|| linked_class(&word, policy, Some(dir), how))
+    });
+    if placed.is_some() || !unknown || word.starts_with('$') {
+        return placed;
+    }
+    // From a directory the hook cannot place, each rest of the path may be anywhere: in a home, or
+    // where its own name puts it; and the path as in each worst folder, the homes, the project and
+    // `/`.
+    let word = unescaped(&word);
+    let homes = crate::gates::targets::session_homes();
+    let project = PLACED.with(|line| line.borrow().project.clone());
+    let worst = homes
+        .iter()
+        .cloned()
+        .chain(project)
+        .chain([PathBuf::from("/")]);
+    let mut whole = worst.map(|dir| dir.join(&word));
+    let parts: Vec<&str> = word.split('/').filter(|part| !part.is_empty()).collect();
+    let rests = (0..parts.len()).map(|at| parts[at..].join("/"));
+    let mut places = rests.flat_map(|rest| {
+        let homes = homes
+            .iter()
+            .map(|home| home.join(&rest))
+            .collect::<Vec<_>>();
+        homes.into_iter().chain([PathBuf::from(&rest)])
+    });
+    let secret_at = |path: PathBuf| classify_arg(&path.to_string_lossy(), policy).filter(secret);
+    whole
+        .find_map(secret_at)
+        .or_else(|| places.find_map(secret_at))
+}
+
+/// `word` with each backslash that quotes the character after it taken out, as the shell reads
+/// an unquoted word (`cred\entials` is `credentials`). One before `$` stays: the tokenizer keeps
+/// it to tell a literal `$` from a variable.
+fn unescaped(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut chars = word.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some('$')) | ('\\', None) => out.push(c),
+            ('\\', Some(_)) => out.extend(chars.next()),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// A Bash argument naming a secret.
@@ -2759,7 +3871,11 @@ fn curl_sends(tokens: &[String], sent: &dyn Fn(&str) -> Option<String>) -> Resul
 /// in the hook's own environment (`-T "$SOLANA_KEYPAIR_PATH"`), shown as `$NAME` (`path`). A
 /// secret by its name, or a Solana keypair by its content ([`keypair_by_content`]).
 fn sent_secret(file: &str, policy: &Policy) -> Option<String> {
-    let secret = |file: &str| matches_secret(file, policy) || keypair_by_content(file).is_some();
+    let secret = |file: &str| {
+        matches_secret(file, policy)
+            || keypair_by_content(file).is_some()
+            || restored_secret(file, policy)
+    };
     if secret(file) {
         return Some(file.to_string());
     }
@@ -2767,6 +3883,23 @@ fn sent_secret(file: &str, policy: &Policy) -> Option<String> {
     let value = std::env::var(name).ok().filter(|v| !v.is_empty())?;
     let resolved = format!("{value}{rest}");
     secret(&resolved).then(|| format!("{file}` (`{resolved}"))
+}
+
+/// Whether the file `file` a request sends is a secret through a link the line copies or an unpack
+/// restores ([`copied_links`]), as a read of it is
+/// (`unzip -oq links.zip -d d; curl -F f=@d/k/id_ed25519 …`): from the session's folder, or from
+/// each folder the line's commands run in. Only on a line that copies or restores a link.
+fn restored_secret(file: &str, policy: &Policy) -> bool {
+    let (copies, project) = PLACED.with(|line| {
+        let line = line.borrow();
+        (!line.copied.is_empty(), line.project.clone())
+    });
+    if !copies {
+        return false;
+    }
+    let class = linked_class(file, policy, project.as_deref(), Reach::default())
+        .or_else(|| moved_class(file, policy, None, Reach::default()));
+    matches!(class, Some(ArgClass::Secret(_)))
 }
 
 /// The variable a word starts with (`$NAME…` or `${NAME}…`) and the text after it.
@@ -5741,6 +6874,8 @@ pub(crate) struct Packed {
     pub(crate) files: Vec<(String, String)>,
     /// The patterns of what it leaves out.
     pub(crate) left_out: Vec<String>,
+    /// The archive tar's `-f` names (`-` for a pipe); none where it gives none.
+    pub(crate) archive: Option<String>,
 }
 
 /// What `tar`, `zip` or `7z` pack. `None` when the words do not say (names in a file or on
@@ -5824,6 +6959,7 @@ fn tar_packs(words: &[&str]) -> Option<Packed> {
             match name {
                 "files-from" => return None,
                 "directory" => dir = value(attached)?,
+                "file" => packed.archive = Some(value(attached)?),
                 "exclude" => packed.left_out.push(value(attached)?),
                 name if VALUES.contains(&name) => {
                     value(attached)?;
@@ -5845,7 +6981,8 @@ fn tar_packs(words: &[&str]) -> Option<Packed> {
             match letter {
                 'T' => return None,
                 'C' => dir = value(rest)?,
-                'f' | 'b' | 'H' | 'I' | 'N' | 'V' | 'X' | 'g' => {
+                'f' => packed.archive = Some(value(rest)?),
+                'b' | 'H' | 'I' | 'N' | 'V' | 'X' | 'g' => {
                     value(rest)?;
                 }
                 _ => continue,
@@ -6540,11 +7677,15 @@ fn matching_files(pattern: &str, limit: usize) -> Vec<PathBuf> {
     let Ok(found) = crate::localfs::glob_with(pattern, options) else {
         return Vec::new();
     };
-    found
+    // The shell's dot rule on what the pattern matched, then where each kept match's links lead: a
+    // wildcard lines up with the match, not with where its link points.
+    let kept: Vec<PathBuf> = found
+        .matches_only()
         .filter_map(Result::ok)
         .filter(as_shell)
         .take(limit)
-        .collect()
+        .collect();
+    crate::localfs::with_link_readings(kept, pattern)
 }
 
 /// The env or secret file `word` names, or, with a wildcard, one it can expand to: a file it
@@ -6558,6 +7699,9 @@ fn names_or_matches_secret(word: &str, around: &Around<'_>) -> Option<String> {
     }
     let here = around.cwd.map(|cwd| cwd.join(expand_tilde(word)));
     if here.is_some_and(|path| configures_keys(&path)) {
+        return Some(word.to_string());
+    }
+    if restored_secret(word, around.policy) {
         return Some(word.to_string());
     }
     // `find dir`: every file below it.
@@ -7437,6 +8581,179 @@ fn tokenize(segment: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A path through a link the line copies ([`copied_links`]) reaches what the link it copies
+    /// does, a pattern part matching the copy's name too, and a folder that holds the copy, read
+    /// with all below it, reaches it with all in it, at its worst; a path beside the copy reaches
+    /// nothing, nor does the folder read without what is below it.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_through_a_copied_link_reaches_what_the_link_does() {
+        let copied = vec![(PathBuf::from("/w/d/sshl"), PathBuf::from("/t/sshl"))];
+        let through = |path: &str| through_copied(Path::new(path), &copied, true);
+        assert_eq!(through("/w/d/sshl/id"), vec![PathBuf::from("/t/sshl/id")]);
+        assert_eq!(through("/w/d/*/id"), vec![PathBuf::from("/t/sshl/id")]);
+        assert_eq!(through("/w/d/sshl"), vec![PathBuf::from("/t/sshl")]);
+        assert_eq!(through("/w/d"), vec![PathBuf::from("/t/sshl")]);
+        assert_eq!(through("/w"), vec![PathBuf::from("/t/sshl")]);
+        assert!(through("/w/d/a.txt").is_empty());
+        assert!(through("/w/e/sshl/id").is_empty());
+        assert!(through("/w/e").is_empty());
+        let folder = |path: &str| through_copied(Path::new(path), &copied, false);
+        assert!(folder("/w/d").is_empty());
+        assert_eq!(folder("/w/d/sshl/id"), vec![PathBuf::from("/t/sshl/id")]);
+    }
+
+    /// A secret reached through a link with no `..` after it is one, and so is one a relative path
+    /// names after the line changes directory, through a link or not, from where the shell opens
+    /// it, a redirect's too. Another word costs no lookup. In a child, for a private home,
+    /// temporary folder and data dir.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_through_a_link_or_after_a_cd_is_denied() {
+        const ROOT: &str = "SAFE_AI_SKILL_SECRETS_LINK_TEST_ROOT";
+        let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root =
+                std::env::temp_dir().join(format!("secrets-links-{}-{stamp}", std::process::id()));
+            let (home, temp, proj) = (root.join("home"), root.join("temp"), root.join("proj"));
+            for dir in [
+                home.join(".aws"),
+                home.join(".ssh"),
+                home.join("sub"),
+                temp.join("plain"),
+                proj.join("src"),
+                root.join("data"),
+                root.join("xdg"),
+            ] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            for (file, text) in [
+                (home.join(".aws/credentials"), "[default]\n"),
+                (home.join(".vault-token"), "s.test\n"),
+                (
+                    home.join(".ssh/id_ed25519"),
+                    "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+                ),
+                (home.join("notes.txt"), "n\n"),
+                (temp.join("plain/credentials"), "x\n"),
+                (proj.join("src/main.rs"), "fn main() {}\n"),
+            ] {
+                std::fs::write(file, text).unwrap();
+            }
+            for (target, link) in [
+                (home.clone(), "h"),
+                (home.join(".aws"), "a"),
+                (home.join(".ssh"), "sshl"),
+                (home.join("sub"), "link"),
+            ] {
+                std::os::unix::fs::symlink(target, temp.join(link)).unwrap();
+            }
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "gates::secrets::tests::a_secret_through_a_link_or_after_a_cd_is_denied",
+                ])
+                .env(ROOT, &root)
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .env("TMPDIR", &temp)
+                .env("CLAUDE_PLUGIN_DATA", root.join("data"))
+                .env("XDG_DATA_HOME", root.join("xdg"))
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("CLAUDE_PROJECT_DIR")
+                .env_remove("XDG_CONFIG_HOME")
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+            return;
+        };
+        let proj = root.join("proj");
+        let t = root.join("temp").display().to_string();
+        let check = |line: &str| super::decide(line, &proj, &Policy::default());
+        let mut wrong = Vec::new();
+        for line in [
+            format!("cat {t}/h/.aws/credentials"),
+            format!("cat {t}/h/.vault-token"),
+            "cat \"$TMPDIR\"/h/.vault-token".to_string(),
+            format!("cat {t}/sshl/id_ed25519"),
+            format!("cat {t}/a/credentials"),
+            format!("cp {t}/h/.vault-token {t}/plain/copy"),
+            format!("base64 < {t}/a/credentials"),
+            // From where the shell opens a relative path after a `cd` through a link.
+            format!("cd {t}/link && cat ../.vault-token"),
+            format!("cd {t}/link && cat ../.aws/credentials"),
+            format!("pushd {t}/link && cat ../.vault-token"),
+            format!("cd {t}/link && cat \"$PWD\"/../.vault-token"),
+            format!("cd {t}/h && cat .aws/credentials"),
+            format!("cd {t} && cat a/credentials"),
+            // A redirect's read after a `cd`.
+            "cd ~ && base64 < .aws/credentials".to_string(),
+            "cd ~/sub && base64 < ../.aws/credentials".to_string(),
+            format!("cd {t}/h && base64 < .vault-token"),
+            // The last part quoted, escaped, or held in a variable.
+            format!("cat {t}/h/\".aws/credentials\""),
+            format!("cat {t}/h/.aws/cred\\entials"),
+            format!("f=credentials; cat {t}/h/.aws/$f"),
+            // From a folder the hook cannot place, by name.
+            "cd \"$(cat dir.txt)\" && cat .aws/credentials".to_string(),
+            // A name the hook cannot know stands for any name.
+            "f=$(printf .ss; printf h); cat ~/$f/id_ed25519".to_string(),
+            "t=$(printf .vault-to; printf ken); base64 < ~/$t".to_string(),
+            "cat ~/$SAS_LANE_G_UNSET/id_ed25519".to_string(),
+            // Through a link the line makes.
+            format!("ln -s ~ {t}/q && cat {t}/q/.aws/credentials"),
+        ] {
+            let verdict = check(&line);
+            if !matches!(&verdict, Decision::Deny { reason } if reason.contains("secret")) {
+                wrong.push(format!("{line}: {verdict:?}"));
+            }
+        }
+        for line in [
+            "cat src/main.rs".to_string(),
+            format!("cat {t}/plain/credentials"),
+            format!("cat {t}/h/notes.txt"),
+            format!("cd {t}/h && cat notes.txt"),
+            "cd src && cat main.rs".to_string(),
+            format!("cd {t}/plain && cat credentials"),
+            "cd \"$(mktemp -d)\" && cat notes.txt".to_string(),
+            // A fresh temporary folder holds nothing yet.
+            "cd \"$(mktemp -d)\" && cat .aws/credentials".to_string(),
+            "cat \"$SAS_LANE_G_UNSET\"/output.log".to_string(),
+            format!("ln -s {t}/plain {t}/q && cat {t}/q/notes.txt"),
+            "f=$(git rev-parse --short HEAD); echo \"$f\"".to_string(),
+            "ls ~/\"Documents\"".to_string(),
+            format!("cat {t}/h/not\\es.txt"),
+        ] {
+            let verdict = check(&line);
+            if verdict != Decision::Defer {
+                wrong.push(format!("{line}: {verdict:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "wrong:\n{}", wrong.join("\n"));
+        let lookups = || secretpath::RESOLVED.with(std::cell::Cell::get);
+        let before = lookups();
+        for line in [
+            "cat src/main.rs".to_string(),
+            format!("cat {t}/h/notes.txt"),
+        ] {
+            assert_eq!(check(&line), Decision::Defer, "{line}");
+        }
+        assert_eq!(
+            lookups(),
+            before,
+            "a word that names no secret was looked up"
+        );
+    }
 
     #[test]
     fn an_archive_command_says_what_it_packs() {

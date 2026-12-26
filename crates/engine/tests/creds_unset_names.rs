@@ -1,0 +1,105 @@
+//! For the guards of credential reads, a variable that neither the line nor the hook's environment
+//! sets names nothing by itself, and neither does a command that prints a known kind of thing
+//! (`date`, `dirname`, `git rev-parse`). What is spelled out beside it counts: `~/.aws/$F` and
+//! `~/$D/id_ed25519` are refused as the store they name, `~/$D/$F` is silent. A source that may print
+//! anything (`$(cat d.txt)`) stays at its worst. A copy's destination is no read. The verdicts print
+//! with `--nocapture`. Owner: secrets.rs, creddump.rs.
+
+#![cfg(unix)]
+
+mod common;
+mod linkworld;
+
+use linkworld::{Call, World};
+
+/// Everyday lines whose unknown names say nothing of a store.
+fn everyday() -> Vec<Call> {
+    [
+        r#"cat "$HOME/$F""#,
+        r#"cat "$HOME/$DIR/$F""#,
+        r#"cat ~/$DIR/config.json"#,
+        r#"cat ~/.config/$APP/config.json"#,
+        r#"head -5 "$HOME/$DIR/notes.txt""#,
+        r#"grep -rn foo "$HOME/$DIR""#,
+        r#"grep -n foo ~/"$DIR"/README.md"#,
+        r#"cat "$A/$B""#,
+        r#"cat "$HOME/$(date +%F).log""#,
+        r#"cat ~/"$(basename "$PWD")"/package.json"#,
+        r#"for d in app site; do cat ~/$d/package.json; done"#,
+        r#"D=$(basename "$X"); cat ~/$D/README.md"#,
+        r#"cp dist/* ~/"$APP_NAME"/"#,
+        r#"cp README.md ~/"$APP_NAME"/"#,
+        r#"cp README.md "$HOME/$DIR/$F""#,
+        r#"mkdir -p ~/"$APP_NAME" && cp -R dist/. ~/"$APP_NAME""#,
+        r#"cp dist/* /home/"$U"/"$APP_NAME"/"#,
+        r#"cd "$WORK/$NAME" && cat package.json"#,
+        r#"cd "$WORK" && grep -rn foo ."#,
+        r#"cd "$(git rev-parse --show-toplevel)" && cat ./config.json"#,
+    ]
+    .map(Call::bash)
+    .to_vec()
+}
+
+/// Words that spell a store beside an unknown part, or whose unknown part may be anything, each
+/// against the read of the file they name.
+fn spelled(w: &World) -> Vec<(Call, Call)> {
+    std::fs::write(w.proj.join("d.txt"), format!("{}\n", w.home.display())).unwrap();
+    let h = w.home.display();
+    let id = format!("cat {h}/.ssh/id_ed25519");
+    let aws = format!("cat {h}/.aws/credentials");
+    [
+        ("cat H/$f/id_ed25519", &id),
+        ("cat \"H/$A/$B/id_ed25519\"", &id),
+        ("cat \"H/.ssh/$A\"", &id),
+        ("cat \"H/.ssh/id_$A\"", &id),
+        ("cat \"H/.aws/$F\"", &aws),
+        ("cat \"H/$D/.aws/credentials\"", &aws),
+        ("cat \"$D\"/.aws/credentials", &aws),
+        ("cat \"H/$D/../.ssh/$F\"", &id),
+        ("read d < d.txt; cat \"H/$d/credentials\"", &aws),
+        ("read < d.txt; cat \"H/$REPLY/credentials\"", &aws),
+        ("cat \"$(cat d.txt)\"/.ssh/id_rsa", &id),
+        ("cat \"H/$(cat d.txt)\"", &id),
+        ("cd \"$(cat d.txt)\" && cat .ssh/id_ed25519", &id),
+        ("cd \"$(cat d.txt)\" && cat .aws/credentials", &aws),
+        ("D=$(cat d.txt); cat \"H/$D\"", &id),
+        ("read -r f < d.txt; cat \"H/$f\"", &id),
+        ("for d in .ssh app; do cat \"H/$d/id_ed25519\"; done", &id),
+    ]
+    .into_iter()
+    .map(|(line, twin)| {
+        let line = line.replace("H/", &format!("{h}/"));
+        (Call::bash(line), Call::bash(twin.clone()))
+    })
+    .collect()
+}
+
+/// The verdicts of the guards of credential reads; the ssh, history and container guards have tests of
+/// their own.
+#[test]
+fn a_name_no_line_sets_names_no_store() {
+    let w = World::new("unset-names");
+    let mut wrong = Vec::new();
+    for call in everyday() {
+        let settings = linkworld::DECIDING.into_iter();
+        for setting in settings.chain(common::TEST_HOOKS.then_some(linkworld::OFF)) {
+            let (got, why) = w.decide(setting, &call);
+            println!("{:<18} {got:<5} {call}", linkworld::shown(setting));
+            let others = ["ssh guard", "history guard", "container guard"];
+            if !got.is_empty() && !others.iter().any(|guard| why.contains(guard)) {
+                wrong.push(format!(
+                    "{}: {call} is `{got}`: {why}",
+                    linkworld::shown(setting)
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "not silent:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_store_spelled_beside_an_unknown_part_is_refused() {
+    let w = World::new("unset-names-spelled");
+    w.assert_refused(&spelled(&w));
+    w.assert_off_like_targets(&spelled(&w));
+}

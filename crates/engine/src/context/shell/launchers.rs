@@ -5,10 +5,16 @@ use super::{
     assignment_name, base_name, carriers, finish_command, is_value_verb, Parsed, Pending, Reads,
     SimpleCommand, Step, Word, FAMILY, MAX_DEPTH, SHELLS,
 };
+use crate::gates::finddelete::{self, FDS, FINDS};
 
-/// Programs that run one of their later arguments as a command (`find … -exec solana …`).
+/// Programs that run one of their later arguments as a command (`find … -exec solana …`): first
+/// every finder the find reader knows ([`FINDS`], [`FDS`]).
 pub(super) const LAUNCHERS: &[&str] = &[
     "find",
+    "gfind",
+    "bfs",
+    "fd",
+    "fdfind",
     "watch",
     "parallel",
     "flock",
@@ -681,8 +687,9 @@ pub(super) fn finish_carried(command: Pending, depth: usize, out: &mut Parsed) -
     finish_command(command, true, depth + 1, out)
 }
 
-/// A launcher's command: from the first solana-family word on (to `;` or `+` for `find`), with
-/// the standard input `carried` gives it. Returns what that command reads from it.
+/// A launcher's command: from the first solana-family word on (to `;` or `+` for `find`; fd's
+/// as the find reader reads them), with the standard input `carried` gives it. Returns what that
+/// command reads from it.
 pub(super) fn launch(
     args: &[Word],
     program: &str,
@@ -715,12 +722,27 @@ pub(super) fn launch(
             run_line(out, &line, &subs, depth);
         }
     }
+    if FDS.contains(&program) {
+        // Each program of `-x`/`--exec` and `-X`/`--exec-batch`, whatever it is.
+        let mut reads = None;
+        for words in finddelete::fd_programs(args) {
+            if let Some(file) = words.first().filter(|w| runs_file(w)) {
+                executed(out, By::Itself, Some(&file.text));
+                written::read_back(out, &file.text, false, depth);
+            }
+            if !words.is_empty() {
+                let read = run_program(words, carried, depth, out);
+                reads.get_or_insert(read);
+            }
+        }
+        return reads.unwrap_or(Reads::Data);
+    }
     if let Some(file) = launched_file(args, program) {
         executed(out, By::Itself, Some(&file.text));
         written::read_back(out, &file.text, false, depth);
     }
     let start = launched(args, program);
-    if program == "find" {
+    if FINDS.contains(&program) {
         // Each `-exec`, `-execdir`, `-ok` and `-okdir` runs the command its words spell, whatever
         // it is.
         let clauses = args
@@ -750,12 +772,24 @@ fn launched_command(
     depth: usize,
     out: &mut Parsed,
 ) -> Reads {
-    let mut words: Vec<Word> = args
+    let finder = FINDS.contains(&program);
+    let words: Vec<Word> = args
         .iter()
         .skip(start)
-        .take_while(|w| !(program == "find" && matches!(w.text.as_str(), ";" | "+")))
+        .take_while(|w| !(finder && matches!(w.text.as_str(), ";" | "+")))
         .cloned()
         .collect();
+    run_program(words, carried, depth, out)
+}
+
+/// Record `words`, a command a launcher runs. Returns what it reads from the standard input
+/// `carried` gives it.
+fn run_program(
+    mut words: Vec<Word>,
+    carried: &dyn Fn(Vec<Word>) -> Pending,
+    depth: usize,
+    out: &mut Parsed,
+) -> Reads {
     if words.first().is_some_and(shell_word) {
         return finish_carried(carried(words), depth, out);
     }
@@ -797,10 +831,13 @@ fn launched_file<'w>(args: &'w [Word], program: &str) -> Option<&'w Word> {
         before.is_some_and(line) || !before.is_some_and(names) && command_starts(words, at, grammar)
     };
     let mut files = words.iter().enumerate();
-    let file = files.find(|(at, w)| {
-        w.text.contains('/') && !w.text.starts_with('-') && !w.text.contains(' ') && is_command(*at)
-    });
+    let file = files.find(|(at, w)| runs_file(w) && is_command(*at));
     file.map(|(_, word)| word)
+}
+
+/// Whether `word`, where a launcher's command starts, is the path of a file it runs.
+fn runs_file(word: &Word) -> bool {
+    word.text.contains('/') && !word.text.starts_with('-') && !word.text.contains(' ')
 }
 
 /// The long options of util-linux `su` and `runuser` ([`long_option`]).
@@ -872,9 +909,10 @@ fn su_scripts(args: &[Word]) -> Vec<Word> {
     scripts
 }
 
-/// Where the command that a launcher runs may start: behind `-exec` and the like for `find`.
+/// Where the command that a launcher runs may start: behind `-exec` and the like for `find` and
+/// its look-alikes.
 fn launched_from(args: &[Word], program: &str) -> Option<usize> {
-    if program != "find" {
+    if !FINDS.contains(&program) {
         return Some(0);
     }
     let runs = |w: &Word| matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir");
@@ -885,7 +923,7 @@ fn launched_from(args: &[Word], program: &str) -> Option<usize> {
 /// like a program is often a path, a session or a package instead (`npx tiged org/anchor`, `find
 /// programs/anchor`, `asdf install solana`, `tmux new -s anchor`), so its place decides:
 ///
-/// - `find` runs what follows `-exec`, `-execdir`, `-ok` or `-okdir`;
+/// - `find` and its look-alikes run what follows `-exec`, `-execdir`, `-ok` or `-okdir`;
 /// - elsewhere a word named like a CLI is the program when one of the CLI's subcommands or an
 ///   expansion follows it ([`runs_subcommand`]), or when the launcher's command starts there
 ///   ([`starts_command`]).

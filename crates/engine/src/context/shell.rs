@@ -262,6 +262,9 @@ impl Streams {
 /// The parse of a whole command.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Parsed {
+    /// The command [`parse`] read, as given; empty for one a gate builds. What the parse keeps no
+    /// trace of (an arithmetic command, `((…))`) is still in it.
+    pub source: String,
     /// Every simple command, in source order, recursion included.
     pub commands: Vec<SimpleCommand>,
     /// Which of them have surely run when a later one does ([`Parsed::ran_before`]).
@@ -615,7 +618,10 @@ pub fn either_spelling(command: &str, test: impl Fn(&str) -> bool) -> bool {
 }
 
 fn parse_uncached(command: &str) -> Parsed {
-    let mut out = Parsed::default();
+    let mut out = Parsed {
+        source: command.to_string(),
+        ..Parsed::default()
+    };
     parse_into(command, 0, false, &mut out);
     out
 }
@@ -893,6 +899,17 @@ fn assignment_name(word: &Word) -> Option<&str> {
     valid.then_some(name)
 }
 
+/// Whether `option`, given to `declare`, `typeset` or `local`, makes the names after it namerefs
+/// (`-n`, `-gn`). Each then stands for the variable it names where the shell has namerefs (bash 4.3
+/// on), and stays unset where it has none (bash 3.2 and zsh refuse `-n`): its value is one the hook
+/// cannot know.
+pub(crate) fn makes_nameref(program: &str, option: &str) -> bool {
+    matches!(program, "declare" | "typeset" | "local")
+        && option
+            .strip_prefix('-')
+            .is_some_and(|letters| !letters.starts_with('-') && letters.contains('n'))
+}
+
 /// Most text that [`same_line_assignments`] puts in place of long values: `A=$A$A` doubles one each
 /// time.
 const MAX_PUT_IN_PLACE: usize = 1024 * 1024;
@@ -916,17 +933,28 @@ pub fn same_line_assignments(command: &str) -> Vec<(String, String)> {
         let (words, next) = statement_words(rest, &known, &mut left);
         rest = next;
         let mut iter = words.iter().peekable();
+        let leader = iter.peek().map(|w| w.0.clone()).unwrap_or_default();
         let leads = matches!(
-            iter.peek().map(|w| w.0.as_str()),
-            Some("export" | "declare" | "typeset" | "local" | "readonly")
+            leader.as_str(),
+            "export" | "declare" | "typeset" | "local" | "readonly"
         );
+        let mut nameref = false;
         if leads {
             iter.next();
-            while iter.peek().is_some_and(|w| w.0.starts_with('-')) {
-                iter.next();
+            while let Some(option) = iter.next_if(|w| w.0.starts_with('-')) {
+                nameref |= makes_nameref(&leader, &option.0);
             }
         }
         let words: Vec<&(String, bool)> = iter.collect();
+        // A nameref's value is not its text: it drops the name.
+        if nameref {
+            for (text, _) in &words {
+                let name = text.split_once('=').map_or(text.as_str(), |(name, _)| name);
+                known.retain(|(n, _)| n != name);
+                out.retain(|(n, _)| n != name);
+            }
+            continue;
+        }
         let pairs: Vec<Option<(&str, &str)>> = words
             .iter()
             .map(|(text, _)| {

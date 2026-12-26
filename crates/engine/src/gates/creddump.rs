@@ -67,6 +67,7 @@
 
 mod beside;
 mod edits;
+mod finds;
 mod held;
 mod output;
 mod project;
@@ -81,7 +82,7 @@ use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::copyargs::Dest;
 use crate::gates::innerlinks::{self, Inside};
-use crate::gates::{credpaths, envread, exfil, fetchexec, read, secretpath, secrets};
+use crate::gates::{credpaths, envread, exfil, fetchexec, finddelete, read, secretpath, secrets};
 use crate::headless::{self, Escape, Unattended};
 use crate::io::Decision;
 use crate::policy::tier::{Tier, TierContext};
@@ -232,6 +233,22 @@ fn signs_on_mainnet(
     Ok(None)
 }
 
+/// A `find` of the line `command`, run in `cwd`, that deletes what it finds where Claude Code keeps
+/// its transcripts (`~/.claude/projects`, `$CLAUDE_CONFIG_DIR/projects`), with a name or path test
+/// that could match one there: what `rm` of a transcript is (the find reader's
+/// [`crate::gates::finddelete::line_could_delete`]). The folders come from `HOME`, as the reader's
+/// own home does; the finder as spelled, for the reason.
+fn find_deletes_transcripts(command: &str, cwd: &Path) -> Option<String> {
+    use crate::gates::finddelete::{line_could_delete, may_act};
+    if !may_act(command) {
+        return None;
+    }
+    let homes = crate::gates::tamper::ConfigHomes::from_env();
+    let targets = finds::transcript_targets(&homes);
+    let reach = line_could_delete(command, Some(cwd), homes.home.as_deref(), &targets)?;
+    Some(format!("find {}", reach.start))
+}
+
 /// More words, files or code paths than the checks examine: a hard guard asks rather than
 /// answer "no opinion" to a command it did not inspect.
 #[derive(Debug)]
@@ -279,7 +296,9 @@ fn inspect(
         Some(hit) => Some(hit),
         None => held::climbs_in_code(parsed, &code)
             .or_else(|| held::links_into(parsed))
-            .map(|what| (what, Matched::Transcripts)),
+            .or_else(|| find_deletes_transcripts(command, cwd))
+            .map(|what| (what, Matched::Transcripts))
+            .or_else(|| finds::reads_stores(command, cwd)),
     };
     if let Some((what, matched)) = hit {
         return Ok(Some(Verdict::Deny(path_reason(&what, matched))));
@@ -293,7 +312,9 @@ fn inspect(
     }
     match held::spelled_out(command) {
         Ok(lines) => {
-            for line in lines.iter().chain(&remote_shells(parsed)) {
+            // What a finder hands a program, by the names its tests give.
+            let handed = finds::handed_lines(parsed, cwd);
+            for line in lines.iter().chain(&remote_shells(parsed)).chain(&handed) {
                 if let Decision::Deny { reason } = secrets::decide(line, cwd, policy) {
                     return Ok(Some(Verdict::Deny(reason)));
                 }
@@ -308,8 +329,15 @@ fn inspect(
             return Ok(Some(Verdict::Deny(reason)));
         }
     }
-    if let Some((what, matched)) = printed_paths_read(command, cwd)? {
-        return Ok(Some(Verdict::Deny(path_reason(&what, matched))));
+    let refused = |line: &str| match (
+        secrets::decide(line, cwd, policy),
+        decide(line, cwd, policy, tier),
+    ) {
+        (Decision::Deny { reason }, _) | (_, Some(Verdict::Deny(reason))) => Some(reason),
+        _ => None,
+    };
+    if let Some(reason) = printed_paths_read(command, cwd, &refused)? {
+        return Ok(Some(Verdict::Deny(reason)));
     }
     if let Some(reason) = redirect_onto_key_material(parsed, cwd)? {
         return Ok(Some(Verdict::Deny(reason)));
@@ -508,17 +536,20 @@ const SHELL_READERS: &[&str] = &[
     "source", ".",
 ];
 
-/// A credential path a printer on the command line names ([`PATH_PRINTERS`]) when a reader
-/// opens what it prints: a later stage of its pipeline that reads names (`| xargs cat`,
+/// A credential path a printer on the command line names ([`PATH_PRINTERS`]) when a reader opens
+/// what it prints: a later stage of its pipeline that reads names (`| xargs cat`,
 /// `| while read f; …`, `| sh`, `| python3 -c …`, [`reads_names`]), or a command that takes a
-/// substitution of it as arguments or reads it (`cat $(ls …)`, `for f in $(ls …); do cat "$f";
-/// done`, `… done < <(ls …)`). That reads those paths, as `cat <path>` does; printing them alone
-/// stays metadata. The pipe is followed through compound commands, groups, functions and scripts
-/// ([`Walk`]).
+/// substitution of it as arguments or reads it (`cat $(ls …)`,
+/// `for f in $(ls …); do cat "$f"; done`, `… done < <(ls …)`). That reads those paths, as
+/// `cat <path>` does; printing them alone stays metadata. The pipe is followed through compound
+/// commands, groups, functions and scripts ([`Walk`]). What a finder prints is judged by its tests
+/// ([`finds::prints_stores`]), and by the names they give where the line does not show what takes
+/// them (`refused`). The reason of the refusal, if there is one.
 fn printed_paths_read(
     command: &str,
     hook_cwd: &Path,
-) -> Result<Option<(String, Matched)>, TooComplex> {
+    refused: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<String>, TooComplex> {
     let line = shell::parse(command);
     // Something on the line can take printed names: a reader, or a command beyond metadata,
     // printers and name filters (`cat`, a loop body).
@@ -536,20 +567,39 @@ fn printed_paths_read(
         consumed,
         cwds: Cwds::new(hook_cwd),
         sure: sure_cds(command, &line),
+        refused,
     };
     Walk::new(check).find(command)
 }
 
-/// [`printed_paths_read`], stage by stage: the pipe holds the credential path that is printed.
-struct PrintedPaths {
+/// [`printed_paths_read`], stage by stage: the pipe holds the reason a read of the paths printed is
+/// refused for.
+struct PrintedPaths<'a> {
     consumed: bool,
     cwds: Cwds,
     sure: Vec<String>,
+    refused: &'a dyn Fn(&str) -> Option<String>,
 }
 
-impl Check for PrintedPaths {
-    type Pipe = Option<(String, Matched)>;
-    type Found = (String, Matched);
+impl PrintedPaths<'_> {
+    /// Why a read of what `parsed` prints is refused, if it is.
+    fn printed(&self, parsed: &shell::Parsed) -> Option<String> {
+        let named = || {
+            let cwd = self.cwds.last()?;
+            let above = |cmd: &SimpleCommand| finds::starts_above(cmd, &self.cwds);
+            let line = parsed.commands.iter().any(above);
+            let line = line.then(|| finds::printed_line(parsed, cwd)).flatten()?;
+            (self.refused)(&line)
+        };
+        let hit = printer_hit(parsed, &self.cwds);
+        hit.map(|(what, matched)| path_reason(&what, matched))
+            .or_else(named)
+    }
+}
+
+impl Check for PrintedPaths<'_> {
+    type Pipe = Option<String>;
+    type Found = String;
 
     fn stage(
         &mut self,
@@ -567,16 +617,14 @@ impl Check for PrintedPaths {
             if !self.consumed || !ends_in_names(&inner) {
                 continue;
             }
-            if let Some(hit) = printer_hit(&shell::parse(&inner), &self.cwds) {
+            if let Some(hit) = self.printed(&shell::parse(&inner)) {
                 return Err(Stop::Found(hit));
             }
         }
         // What no command takes need not be looked at: a printer alone reads nothing.
-        Ok(given.clone().or_else(|| {
-            self.consumed
-                .then(|| printer_hit(parsed, &self.cwds))
-                .flatten()
-        }))
+        Ok(given
+            .clone()
+            .or_else(|| self.consumed.then(|| self.printed(parsed)).flatten()))
     }
 }
 
@@ -606,6 +654,13 @@ fn printer_hit(parsed: &shell::Parsed, cwds: &[PathBuf]) -> Option<(String, Matc
     for cmd in &parsed.commands {
         let program = cmd.program();
         if !PATH_PRINTERS.contains(&program.as_str()) {
+            continue;
+        }
+        // What a finder prints is what its tests pick.
+        if finddelete::Finder::read(cmd).is_some() {
+            if let Some((hit, matched)) = finds::prints_stores(cmd, cwds) {
+                return Some((hit, matched));
+            }
             continue;
         }
         let lists = DIR_LISTERS.contains(&program.as_str());
@@ -4090,6 +4145,7 @@ fn env_check(
         let program_path = words.first().is_some_and(|w| w.contains(['/', '\\']));
         let loads = env_file_loads(&cmd.words, stdin_free);
         let writes = Writes::of(&program, &words);
+        let unpicked = finds::unpicked(cmd, hook_cwd);
         for (i, word) in words.iter().enumerate().skip(usize::from(!program_path)) {
             budget = budget.checked_sub(1).ok_or(TooComplex)?;
             if std::mem::take(&mut skip_value) {
@@ -4102,7 +4158,7 @@ fn env_check(
             if std::mem::take(&mut skip_pattern) {
                 continue;
             }
-            if loads.contains(&i) {
+            if loads.contains(&i) || unpicked.contains(&i) {
                 continue;
             }
             for operand in operands.get(i).into_iter().flatten() {
@@ -5919,8 +5975,12 @@ fn path_check(
                     .is_some_and(|copy| copy.sources.iter().any(is))
         };
         let find_deletes = program == "find" && find_deletes_links(&words[1..]);
+        let judged = finds::judged_starts(cmd);
         for (i, files) in operands(cmd).iter().enumerate().skip(skip) {
             budget = budget.checked_sub(1).ok_or(TooComplex)?;
+            if judged.contains(&i) {
+                continue;
+            }
             // A link named without going into it (`link/`, `link/.`).
             let itself = !words[i].ends_with('/') && !words[i].ends_with("/.");
             let written =
@@ -8222,32 +8282,6 @@ pub(crate) const VALUE_FLAGS: &[&str] = &[
 /// Folders of the home with keys in them, which the copy of another folder can write to.
 const KEY_FOLDERS: &[&str] = &[".aws", ".config/solana", ".gnupg", ".ssh"];
 
-/// Programs that print names, sizes and dates at most, whatever files they get.
-const LISTERS: &[&str] = &[
-    "[", "basename", "dir", "dirname", "du", "echo", "file", "ls", "printf", "readlink",
-    "realpath", "stat", "test", "true",
-];
-
-/// Whether every program that `find` starts for what it finds is one of [`LISTERS`].
-fn runs_listers(find: &[&str]) -> bool {
-    let starts = |w: &str| matches!(w, "-exec" | "-execdir" | "-ok" | "-okdir");
-    let mut runs = (0..find.len()).filter(|i| starts(find[*i]));
-    runs.all(|at| {
-        let ends = |w: &&&str| !matches!(**w, ";" | "+");
-        let run: Vec<&str> = find[at + 1..].iter().take_while(ends).copied().collect();
-        let Some((program, args)) = run.split_first() else {
-            return false;
-        };
-        let program = shell::base_name(program);
-        let list = |w: &&str| {
-            w.contains(['$', '`'])
-                || w.starts_with("--files")
-                || (program == "file" && w.starts_with("-f"))
-        };
-        LISTERS.contains(&program.as_str()) && !args.iter().any(list)
-    })
-}
-
 /// What a run of `tar` does: put files into an archive, take them out, or print what is in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tar {
@@ -8359,7 +8393,6 @@ fn tree_hit(
     dots: bool,
 ) -> Option<(String, Matched)> {
     let grep_family = matches!(program, "grep" | "egrep" | "fgrep" | "zgrep");
-    let finder = program == "find";
     let words: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
     let recursive = RECURSIVE_SEARCHERS.contains(&program)
         || (grep_family
@@ -8395,12 +8428,8 @@ fn tree_hit(
     let tar = matches!(program, "tar" | "gtar" | "bsdtar");
     let archive =
         TREE_READERS.contains(&program) && (!tar || empties || tar_does(&words) == Tar::Packs);
-    let exec_find = finder
-        && words
-            .iter()
-            .any(|w| matches!(*w, "-exec" | "-execdir" | "-ok" | "-okdir"))
-        && !runs_listers(&words);
-    if !(recursive || archive || exec_find) {
+    // A `find` that runs programs is the find reader's ([`find_reads_stores`]).
+    if !(recursive || archive) {
         return None;
     }
     let mut operands: Vec<&Word> = Vec::new();
@@ -8420,9 +8449,6 @@ fn tree_hit(
             skip_next = (recursive || grep_family) && VALUE_FLAGS.contains(&w)
                 || names_target
                 || program == "rsync" && RSYNC_VALUES.contains(&w);
-            continue;
-        }
-        if exec_find && matches!(w, "(" | ")" | "!" | "{}" | "+" | ";") {
             continue;
         }
         operands.push(word);
@@ -8446,14 +8472,7 @@ fn tree_hit(
             drop_target(program, &mut operands, target);
         }
     }
-    // `find` roots are the words before the first expression; searches take the pattern first.
-    if exec_find {
-        let roots = words
-            .iter()
-            .take_while(|w| !w.starts_with(['-', '(', '!']))
-            .count();
-        operands.truncate(roots);
-    }
+    // Searches take the pattern first.
     let patterned = (recursive || grep_family)
         && !words
             .iter()
@@ -8466,7 +8485,7 @@ fn tree_hit(
     let keeps_links = archive && keeps_given_links(program, &words);
     let inner = archive && follows_inner_links(program, &words);
     let roots_cwd = (recursive || grep_family) && paths.is_empty();
-    if roots_cwd || exec_find && paths.is_empty() {
+    if roots_cwd {
         if let Some(reach) = cwds.iter().find_map(|c| credpaths::reach(c)) {
             return Some(("(current directory)".to_string(), reach.into()));
         }
