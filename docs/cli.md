@@ -4,12 +4,12 @@ The `safe-ai-skill` binary is both the engine the hooks call and a CLI you run y
 
 - **Help:** `safe-ai-skill --help`, `-h` and `help` print the list of commands. `safe-ai-skill help <command>`, and `safe-ai-skill <command> --help` or `-h` as the first argument after the command, print that command's usage and do not run it. They exit 0. `help` with a name that is not a command exits 3, `help confirm` included (see [Which commands need the CLI](#which-commands-need-the-cli)). `help <hook subcommand>` says the hooks run it; a hook subcommand given `--help` still runs as the hook.
 - **Output:** `status`, `tier`, `firewall`, `add`, `install`, `verify`, `registry`, `allow` and `session` print JSON on stdout. `doctor`, `env` and the help print text. A request that is parked for your confirmation prints a "Pending request …" line on stderr and JSON on stdout.
-- **Exit codes vary by command.** An unknown top-level subcommand exits 3, as do usage errors from `add`, `env` and `adapt`. Other usage and argument errors print a JSON error and exit 0 or 1 depending on the command (`tier`, `allow`, `firewall` and `verify check` exit 1; `install`, `registry` and other `verify` errors can exit 0), so check the JSON, not just the exit code. `add` exits 0 whatever its verdict (read `status` and `proceed`), and 1 when a local path is not a directory. `doctor` always exits 0, `doctor --codex` exits 1 on a failure, `firewall check` exits non-zero on drift, and `env keys --require` exits 3 when a key is missing.
+- **Exit codes vary by command.** Unknown top-level commands and usage errors from `add`, `env` and `adapt` exit 3. Argument errors from `tier`, `allow`, `session init`, `firewall`, `install` and `verify check` exit 1. An unknown `verify` action exits 0 with a JSON error, as do some `registry` usage errors. Inspect the JSON before treating a command as successful. `install` exits 1 on `error` or `partial`. A held pack alone leaves it at 0. `add` exits 0 when it returns a verdict, so read `status` and `proceed`. It exits 1 if a local path is not a directory. Both `add` and `registry` exit 1 when a catalog is unreadable or malformed. `doctor` exits 0, `doctor --codex` exits 1 on failure, `firewall check` exits nonzero on drift, and `env keys --require` exits 3 for a missing key.
 - **Version:** `safe-ai-skill --version`.
 
 ## Which commands need the CLI
 
-The plugin runs the hooks by itself. Install the CLI (see [Install](../README.md#install)) to run `tier`, `allow`, `revoke`, `status`, `session`, `doctor`, `firewall`, `env`, `add`, `install`, `verify`, `registry` and `adapt`.
+The plugin runs the hooks by itself. Install the CLI (see [Install](../README.md#install)) to run `tier`, `allow`, `revoke`, `status`, `session`, `doctor`, `firewall`, `env`, `add`, `install`, `verify`, `registry` and `adapt`. To install one release and stay on it: `curl -fsSL https://raw.githubusercontent.com/solanabr/safe-ai-skill/main/install.sh | sh -s -- --version 1.3.13` ([a pinned plugin](testing.md#a-pinned-plugin)).
 
 `safe-ai-skill confirm <code>` is not a terminal command: it works only as your entire next prompt in Claude Code (see [Confirming a relaxation](#confirming-a-relaxation)). Typed in a terminal it is an unknown subcommand.
 
@@ -33,7 +33,7 @@ The Solana rules are off by default ([docs/tiers.md](tiers.md#the-solana-switch)
 solana: on    # also true, yes, 1; off, false, no or 0 is the same as leaving it out
 ```
 
-- **For every project:** `~/.safe-ai-skill/policy.yaml` (under `$HOME`). Only `solana` is read from this file. `install.sh --solana` writes the line, keeping the file's other lines: `curl -fsSL https://raw.githubusercontent.com/solanabr/safe-ai-skill/main/install.sh | sh -s -- --solana`.
+- **For every project:** `~/.safe-ai-skill/policy.yaml` (under `$HOME`). Only `solana` is read from this file. `install.sh --solana` writes the line, keeping the file's other lines: `curl -fsSL https://raw.githubusercontent.com/solanabr/safe-ai-skill/main/install.sh | sh -s -- --solana` (or the same script from GitHub, `https://raw.githubusercontent.com/solanabr/safe-ai-skill/main/install.sh`). It edits a plain YAML mapping with unquoted top-level keys (`solana: off` becomes `solana: on`), keeps the file's permissions, comments, nested settings and line endings, and replaces the file only after checking that exactly one `solana: on` is in the new one. It leaves a symlink, JSON, a flow mapping, a quoted or repeated key, a file over 256 KiB and other forms it cannot edit safely untouched. Then it says the rules are not on, finishes the plugin step and exits 1. Set `solana` to `on` in that file yourself, then run `safe-ai-skill status` to check `solana` and `solana_source`. 1.3.12 rewrote the file with `sed`, which dropped its permissions and replaced a symlink with a plain file, and a failed write stopped the whole install before the plugin step.
 - **For one repository:** its `.safe-ai-skill/policy.yaml` (a solana-ai-kit install writes the line there).
 - **From the environment:** `SAFE_AI_SKILL_SOLANA=on`.
 
@@ -52,7 +52,7 @@ safe-ai-skill tier --clear [--project]                   # drop your stored choi
 
 A tier and `--env-read` can be given in one call (`tier high --env-read deny`). Raising the tier, or tightening `--env-read` to `deny`, applies at once. Lowering it, or loosening `--env-read` back to `tier`, records a pending request that you confirm (see [Confirming a relaxation](#confirming-a-relaxation)). `--env-read ask` was removed in 1.2.0 and is refused. `mode` is a deprecated alias of `tier` that prints a warning.
 
-`tier off` turns the hooks off, as `SAFE_AI_SKILL_DISABLE=1` does, but for safe-ai-skill guarding its own files, for every project or for this repository with `--project`, wherever no repo policy or `SAFE_AI_SKILL_TIER` raises the tier ([docs/tiers.md](tiers.md#names-order-and-off)). The confirmation that puts the tier at Off also takes the plugin's sandbox block out of the session's project, as `firewall apply off` does, and says so. Raising the tier again turns the hooks back on from the next hook call, and the next session start puts the block back.
+`tier off` turns the hooks off, as `SAFE_AI_SKILL_DISABLE=1` does, but for SafeAI guarding its own files, for every project or for this repository with `--project`, wherever no repo policy or `SAFE_AI_SKILL_TIER` raises the tier ([docs/tiers.md](tiers.md#names-order-and-off)). The confirmation that puts the tier at Off also takes the plugin's sandbox block out of the session's project, as `firewall apply off` does, and says so. Raising the tier again turns the hooks back on from the next hook call, and the next session start puts the block back.
 
 ### `allow`
 
@@ -67,11 +67,13 @@ Requests a time-boxed grant. Nothing takes effect until you confirm it.
 |---|---|
 | `--scope` | `transfer`, `swap` or `deploy`. Anything else is an error (exit 1). `authority`, `destructive` and `secret_read` are refused with the reason: every authority, destructive or secret-read verdict is a hard guard, which no grant relaxes |
 | `--for` | Duration such as `30m`, `2h` or `1d`; at most 30 days |
-| `--max-tx`, `--budget` | Per-transaction and total SOL limits. Both default to 0, which covers no positive SOL amount, so give both for a `transfer` or `swap` grant. They never cover `spl-token` or MCP token transfers, which are token units |
+| `--max-tx`, `--budget` | The SOL limit for one action (a transfer, a swap, a deploy) and in all. Both default to 0, which covers no positive SOL amount, so give both, sized for what the grant should cover. For a `deploy` grant they bound what each deploy can take from the wallet: the rent it leaves locked, counted at the highest rate a cluster has used, and its fees ([tiers](tiers.md#class-c-value-or-capability-to-a-counterparty)); the deploy's ask says that count. They never cover `spl-token` or MCP token transfers, which are token units |
 | `--programs`, `--to` | Comma-separated base58 addresses the grant is limited to |
 | `--danger` | Adds "(danger)" to the summary you confirm; it changes no decision |
 
 A command line that chains two or more gated on-chain actions, or holds any hard-guard ask, is never covered by a grant.
+
+A request whose limits leave it covering nothing (either one at 0) is still recorded, with a note on stderr (`Note: …`) and in the JSON (`note`): what the grant would need, and the same request with example limits, its duration, `--programs`, `--to` and `--danger` kept. The example is `--max-tx 5 --budget 10` for a deploy, in which a 500 KB program counts about 3.5 SOL, and `--max-tx 1 --budget 5` for a transfer or a swap. The summary you confirm, and the session notice's line for such a grant, end with "it covers no deploy: a deploy grant needs --max-tx and --budget sized for the deploy", or the same for a transfer or a swap. A grant confirmed before 1.3.13 follows the same rule.
 
 1.3.0 accepted `authority` and `destructive` grants, which relaxed nothing. One it stored stays in `grants.json` until it expires or you run `revoke`, and still relaxes nothing: the session notice prints it as `inert grant …, relaxes nothing (…)` and `status` marks it `"inert": true`. A pending request for one fails at confirmation with the reason, and no grant is stored.
 
@@ -81,11 +83,15 @@ A command line that chains two or more gated on-chain actions, or holds any hard
 
 ### `status`
 
-`safe-ai-skill status` prints JSON: the tier and its source, the `tier_line`, whether [the Solana rules](#the-solana-switch) are on (`solana`, `solana_source`), the sandbox state, live grants (each with `inert`, true for a grant that relaxes nothing), pending requests (id, kind, created, lapses; never the code), the spend ledger and caps (`per_tx_sol_max`, `hard_tx_sol_max`, `daily_sol_max`, `today_sol`), the `env_read` setting, recent audit entries, and the data dir it used. It does not list pins; use `verify` for those.
+`safe-ai-skill status` prints JSON: the tier and its source, the `tier_line`, whether [the Solana rules](#the-solana-switch) are on (`solana`, `solana_source`), the sandbox state, live grants (each with `inert`, true for a grant that relaxes nothing), pending requests (id, kind, created, lapses; never the code), the spend ledger and caps (`per_tx_sol_max`, `hard_tx_sol_max`, `daily_sol_max`, `today_sol`), the `env_read` setting, the last five audit entries (`recent_audit`), the last ten interruptions (`recent_interruptions`), and the data dir it used. It does not list pins; use `verify` for those.
+
+`recent_interruptions` has one line, oldest first, for each of the last ten calls that were asked about or refused, that a headless run let through in place of an ask, or whose hook ran out of time. A line says how long ago it was, the decision, the tool, the call and the first clause of the reason, and for a hook that ran out of time also its name and how long it ran: ``5 min ago, deny, Bash: rm -rf ~ | delete guard: this deletes `~` recursively``. The call is the text the audit log kept, with secrets and codes already redacted ([what the log keeps](safe-ai-skill-features.md#audit-and-status)).
 
 ### `session`
 
-`safe-ai-skill session` shows session state, as does `session` with any action other than `init`. `session init --cap <SOL>` generates a session keypair, writes it in plain Solana-keypair format (mode 0600) under `session/<id>.json` in the data dir, and prints how to fund it; a missing or unreadable `--cap` is 0. No gate reads this state, so it relaxes nothing.
+`safe-ai-skill session` shows the active session’s public key, its cap and the SOL counted to and from it. `session init --cap <SOL>` creates a session keypair in `session/<id>.json` under the data directory, makes the session active and prints funding instructions. The key is in plain Solana keypair format with mode 0600 on macOS and Linux. Setup never overwrites an existing key. Omitting `--cap` sets a cap of 0 SOL and prints a note. Give an unsigned decimal from `0` through `18446744073.709551615` SOL with up to nine fractional digits. A missing value, sign, exponent or extra decimal place stops the command before it creates a key. With the Solana rules on at Relaxed and above, funding and spending each have their own running total against this cap. A zero cap leaves no room for a transfer. Other actions keep their usual verdicts. See [session keys](tiers.md#session-keys).
+
+An integrity warning means the change took effect but the record that detects older copies could not be updated. Check `session` or `status` before repeating the command. If setup reports a retained key, keep it until you know which session owns it.
 
 ## Confirming a relaxation
 
@@ -99,7 +105,7 @@ safe-ai-skill firewall show     # what safe-ai-skill owns in the settings file
 safe-ai-skill firewall check    # drift between the declared tier and the live file (exit non-zero on drift)
 ```
 
-`apply` turns Claude Code's sandbox on for the project: it writes a safe-ai-skill-owned block of sandbox restrictions into `.claude/settings.local.json`, with a variable for Node under `env`; at High it also adds a permission deny and `permissions.blockReadsOutsideWorkingDirectories`. A running session picks the change up within seconds. At Off it writes nothing and removes what it added earlier. **Naming a tier other than off also sets the plugin tier**, as `safe-ai-skill tier <t>` does: for every project, or for this repository only with `--project` (`--project` needs a tier name). `apply off` removes what it added and leaves the plugin tier, and so the hooks, as they are, while `tier off` turns the hooks off and takes the block back too; No Sandbox in `/sandbox` turns the sandbox off without a code, and the plugin leaves that alone. Without a tier name, `apply` uses the tier the project already asks for and records no tier. `--dry-run` (or `-n`) reports what it would write and writes nothing. Raising applies at once; lowering needs the confirmation code, and so does adding the sandbox's Solana exceptions to a block written without them, unless a file turns [the Solana switch](#the-solana-switch) on (`solana: on` in a policy file).
+`apply` turns Claude Code's sandbox on for the project: it writes a SafeAI-owned block of sandbox restrictions into `.claude/settings.local.json`, with a variable for Node under `env`; at High it also adds a permission deny and `permissions.blockReadsOutsideWorkingDirectories`. A running session picks the change up within seconds. At Off it writes nothing and removes what it added earlier. **Naming a tier other than off also sets the plugin tier**, as `safe-ai-skill tier <t>` does: for every project, or for this repository only with `--project` (`--project` needs a tier name). `apply off` removes what it added and leaves the plugin tier, and so the hooks, as they are, while `tier off` turns the hooks off and takes the block back too; No Sandbox in `/sandbox` turns the sandbox off without a code, and the plugin leaves that alone. Without a tier name, `apply` uses the tier the project already asks for and records no tier. `--dry-run` (or `-n`) reports what it would write and writes nothing. Raising applies at once; lowering needs the confirmation code, and so does adding the sandbox's Solana exceptions to a block written without them, unless a file turns [the Solana switch](#the-solana-switch) on (`solana: on` in a policy file). When a raise has stored your tier and the settings file can't take the block (invalid JSON, not an object, a repeated key, over 1 MiB), `apply` exits 1 with `status: "partial"`: `tier_recorded`, `block_written` and `error` say what is saved and what failed. Fix the file and run it again. In a plugin data dir that is not trusted the stored tier does not take effect, and the message says so.
 
 The hooks do the same by themselves: they turn the sandbox on at every tier but Off, in every project, follow the tier, and put missing settings back. At Off they neither write nor keep up the block, and a session start at Off takes its own project's block out when it is still there. The plugin's option "Manage Claude Code's sandbox" in `/config` is `ask` by default; `on` turns it on also where a settings file turns it off, and `off` starts it nowhere. Details and caveats: [docs/tiers.md](tiers.md#settings-manager).
 
@@ -114,15 +120,22 @@ safe-ai-skill env unset FILE KEY
 safe-ai-skill env init-schema [FILE]                           # write a .env.schema from FILE's keys (no values copied, never overwrites)
 ```
 
-`FILE` defaults to `.env`. `env --help` prints this usage. From a Claude Code session, `set` and `unset` are refused at Medium (and at High for env files other than the project's `.env`/`.env.*`); the session's hook denies them first.
+`FILE` defaults to `.env`. `env --help` prints this usage. From a Claude Code session, `set` and `unset` are refused at Medium (and at High for env files other than the project's `.env`/`.env.*`); the session's hook denies them first. `set` writes `KEY=value` with no blank after `=`, so that `source` and direnv read the value back. The KEY of `set` must be a shell variable name: a key with `.` is refused, though `keys` and `unset` take it. If the file changes while `set` or `unset` works (another process creates it, edits it, tightens its mode or points its link elsewhere), the edit starts over on the file as it is, or is refused with nothing written. `keys` points out a line with a blank after `=` (`K= old`), which a shell that sources the file reads as an empty `K` followed by a command.
+
+**What `set` and `unset` warn about, and what they refuse.** Both check the edit against every program that reads the file: the shells that source it, Node's `--env-file` and python-dotenv. A message names lines and keys, never a value.
+- **`set` writes and warns** when a line already in the file keeps a shell from ending up with the value. It names the line and the shells it affects. Before the key, that is a line where a shell stops reading: a syntax error, `exit`, `eval`, `set`, `trap`, `readonly`, an alias, an `export` of a name that is no variable name, `${X:?}`, and in zsh `~name`, `=command` and a pattern no file matches. After the key, it is a line that sets, changes or unsets the key, or loads variables. The warning says "may" where a shell may not stop, as when bash 3.2 and bash 5 differ or ksh meets the error only while it runs the line. "written so that … read it exactly" lists only the shells the claim holds for.
+- **`set` rewrites `KEY = value` as `KEY=value`,** since the shells run a line with a blank before `=` as a command. The warning says the line was rewritten and never shows the value.
+- **`set` refuses, and writes nothing,** when no spelling of the value is safe for every reader: a value that a reader reads past its end, a line before the key that runs into the written one (an open quote, or a `|&` at the end of its line), and a write after which a reader would stop before lines it reads now, read one of them otherwise, or run on its own a line the old value took in. The message names the line to fix. It also refuses to write the key on line 1 of a file that starts with a byte-order mark.
+- **`unset` refuses** a removal that changes how a reader reads another line, and names the reader and the line. That includes line 1 of a file that starts with a byte-order mark, since the next line would take the mark into its key.
+- **Limit.** zsh reads a pattern group glued to a word across line breaks in some files and takes it for a syntax error in others. `set` treats such a group as zsh stopping there, so it can warn about zsh where zsh reads on into the next line. The warning itself, that zsh does not read the key, still holds.
 
 Three ways to keep secrets away from the model. Pick the one that fits; each keeps working without the next:
 
 1. **Plain `.env` plus `safe-ai-skill env`.** The agent works with keys, never values: `env keys` lists keys with masked values, and `env set` takes the value on stdin so it never appears in argv.
-2. **A `.env.schema`** in the [env-spec](https://varlock.dev/env-spec/) format that varlock uses. It lists keys, types and `@sensitive`/`@required` decorators, and it is committed, so the agent can read it directly. `env init-schema` writes one from your `.env` (keys only, every key sensitive by default), and `env keys` then annotates each key and lists declared keys that are unset. safe-ai-skill parses the schema itself and never runs varlock, because loading a schema with varlock executes `$(…)` and `exec()` values and plugins.
+2. **A `.env.schema`** in the [env-spec](https://varlock.dev/env-spec/) format that varlock uses. It lists keys, types and `@sensitive`/`@required` decorators, and it is committed, so the agent can read it directly. `env init-schema` writes one from your `.env` (keys only, every key sensitive by default), and `env keys` then annotates each key and lists declared keys that are unset. SafeAI parses the schema itself and never runs varlock, because loading a schema with varlock executes `$(…)` and `exec()` values and plugins.
 3. **varlock** with a secret provider or `varlock("local:…")` encryption. Run tools with `varlock run -- <cmd>` and inspect with `varlock load --agent`. Commands that print resolved values (`varlock printenv`, `reveal`, `load --format json|env|shell` without `--agent`, …) are treated like `cat .env`.
 
-A `.env.schema` that holds key material, a literal credential, is over 64 KiB or is not a regular file is denied. See [docs/tiers.md](tiers.md#project-env-files) for what the hooks allow and deny.
+A `.env.schema` that holds key material, a literal credential, is over 64 KiB or is not a regular file is denied. See [docs/tiers.md](tiers.md#project-env-files) for what the hooks allow and deny. `env init-schema` writes nothing past 64 KiB, and exits 1 saying how large the schema would be. `env keys` says when it ignores a `.env.schema` beside the file (over 64 KiB, not a regular file, unreadable): a `# .env.schema ignored: …` line, and `schema_ignored` in `--json`.
 
 ## Verify, add and install
 
@@ -197,9 +210,17 @@ The `status` field of the result is `pass`, `warn_hold`, `warn_proceed`, `blocke
 
 `install` never downloads anything: `--from` takes a local directory or tarball (extracted with `tar`), so fetch a hub yourself (for example with `git clone`) and point `--from` at it. It neutralizes telemetry preambles and pins each pack it takes. `--home <dir>` (or `SAFE_AI_SKILL_HOME`) installs into `<dir>/.claude/skills` instead of `~/.claude/skills`. With no `--from`, `install` verifies the current project's `.claude/skills` in place (scan, pin, no copy) and rewrites a `SKILL.md` there to remove a telemetry preamble it finds, unless the project's `.safe-ai-skill/packs.lock` pins that pack (the output lists it under `not_neutralized`). It does not widen `~/.claude/settings.json` permissions.
 
+Give `--from` and `--home` one nonempty path each, as a separate argument that does not begin with `--` (`--from=<dir>` is an error). Omitting `--from` selects in-place verification; supplying it without a path is an error, and so is a repeated flag, and neither falls back to another target. The source and the install folder must be separate, including after resolving links, so one inside the other, the same folder and a link back to the source are refused before any pack is touched. When copying, the installer also rejects a linked pack directory, a linked `SKILL.md` and a linked destination pack.
+
+The installer stages each replacement beside its destination. A failed copy leaves the old pack in place. If moving the replacement into place fails, the installer restores the old pack or reports where it kept the backup. Two installs at once wait for each other, so both pins are kept. `install` exits 1 on an `error` or `partial` result. On a `partial` result, read `failed` for individual pack errors and `unpinned` for names whose pins could not be saved. A completed copy can already be on disk. Fix the reported problem and repeat the command to save the pins. A pack held for review does not make the command fail.
+
+The installer leaves an unreadable or malformed `lockfile.json` intact. Repair it or restore a known good copy before retrying. Pins are keyed by pack name. If a project pack would replace the pin for a different installed user pack, rename the project pack before retrying or run `safe-ai-skill verify check <dir>` to grade it without pinning. Verifying the installed user pack in place keeps its install marker and source. 1.3.12 started an in-place install when `--from` had no path, ignored a pin it could not save and reported a pack that failed to copy as held, with exit 0.
+
+`install --from` leaves the source folder or tarball unchanged. The installer removes telemetry from a staged copy before deciding whether to take it. A project pin in `packs.lock` keeps the original content intact. An in-place install replaces `SKILL.md` only for a pack it accepts. Held packs keep their contents and existing pins.
+
 ### `registry`
 
-`registry list` (or `registry` alone) shows the project's `skill-registry.json` catalog (path from `catalog.registry_path`) with risk classes flagged. `registry verify` also gives the decision that each high-risk entry gets, and writes one audit entry for it. Neither looks at what is installed. A missing registry file is an empty catalog.
+`registry list` (or `registry` alone) shows the project's `skill-registry.json` catalog with risk classes flagged. `registry verify` also gives the decision for each high-risk entry and writes an audit entry for it. Neither command inspects installed packs. Both commands and `add` resolve a relative `catalog.registry_path` from the session's project root, even in a subfolder. A missing file means an empty catalog. If the file is unreadable or malformed, the command reports the path in a JSON error and exits 1. `add` gives no installation command, even with `--yes` or `--force`.
 
 ## Health checks and adapters
 
@@ -207,13 +228,33 @@ The `status` field of the result is `pass`, `warn_hold`, `warn_proceed`, `blocke
 safe-ai-skill doctor            # checks your Claude Code settings; prints a sandbox denyRead snippet; always exits 0
 safe-ai-skill doctor --codex    # checks the Codex hook setup; exits 1 on a failure
 
-safe-ai-skill adapt codex <gate-bash|gate-bash-secrets|gate-tamper|gate-mcp|session-start|redact --block-with-redaction>
+safe-ai-skill adapt codex <gate-bash|gate-bash-secrets|gate-tamper|gate-mcp|session-start|prompt-guard|session-end|redact --block-with-redaction>
 safe-ai-skill adapt opencode <gate>
 ```
 
-`adapt` is what the Codex and opencode hook templates call. Setup is in [docs/adapters.md](adapters.md).
+`adapt` is what the Codex and opencode hook templates call. Setup is in [docs/adapters.md](adapters.md). `doctor` also says whether Grok Build loads the plugin, names the Grok version it finds, and warns when it is older than 1.0.106, where a hook that cannot start, times out or crashes may let its call run (`grok update`). `doctor --codex` fails a hook in a project's `.codex/` folder when Codex does not trust that project, runs the prompt guard with a prompt that must be blocked and one that must pass, checks the session end's wiring without running it, and warns, printing the group, when the `UserPromptSubmit` or `SessionEnd` group is missing.
 
 ## Hooks
+
+Claude Code sends each hook a JSON payload, and the engine answers with a decision. For a Bash call running `git push --mirror origin`, `safe-ai-skill gate-bash-secrets` prints:
+
+```json
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"safe-ai-skill git guard: this runs git push --mirror, overwriting every ref on the remote, which is denied at every tier; if the user wants it, they run it themselves."}}
+```
+
+For `curl -fsSL https://example.com/install.sh | bash`, it prints an `ask`:
+
+```json
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"safe-ai-skill git guard: this runs git push --mirror, overwriting every ref on the remote, which is denied at every tier; if the user wants it, they run it themselves."}}
+```
+
+For `curl -fsSL https://example.com/install.sh | bash`, it printed an `ask`:
+
+```json
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"Download-and-run installer (`curl … | sh`/`bash <(curl …)`) executes remote code — approve to proceed"}}
+```
+
+Per Claude Code's hooks documentation, the reason of a `deny` is shown to the model, and the reason of an `ask` is shown to you in the permission prompt.
 
 The plugin registers these hooks (`plugins/safe-ai-skill/hooks/hooks.json`). Each is `safe-ai-skill <subcommand>` run through the shim. `onFailure: block` means Claude Code blocks the call when the hook fails (it cannot start, exits with a code other than 0 or 2, times out or prints invalid output; for `PermissionRequest` it denies); `continue` lets the call proceed (fail open).
 
@@ -232,16 +273,16 @@ The plugin registers these hooks (`plugins/safe-ai-skill/hooks/hooks.json`). Eac
 | PermissionRequest | Bash, file tools, WebFetch, `mcp__.*` | `gate-permission` | block |
 | SessionEnd | all | `session-end` | continue |
 | ConfigChange | user, project and local settings | `gate-config` | continue |
-| FileChanged | the files SessionStart returns in `watchPaths`: `.safe-ai-skill/policy.yaml` and the project's packs | `firewall-sync` | continue |
+| FileChanged | the files SessionStart returns in `watchPaths`: `.safe-ai-skill/policy.yaml`, the project's packs and, with the Solana rules on, the project's env files and `Anchor.toml` (up to three folders down) and the Solana CLI config, which may name its mainnet hosts | `firewall-sync` | continue |
 | UserPromptSubmit | all | `prompt-guard`, `gate-prompt-expansion` | continue |
 | UserPromptExpansion | all | `gate-prompt-expansion expansion` | continue |
 | SessionStart | startup, resume, clear, compact, fork | `verify session` | continue |
 
 `onFailure` is only part of the failure behaviour. An engine crash blocks `gate-bash`, `gate-mcp` and `gate-skill` (exit 2) whatever their `onFailure` says. The other PreToolUse gates keep the `ask` or deny the engine wrote before it died (a panic writes one before the abort); when it wrote none, the shim answers `ask` itself, or `deny` when a headless marker is set, so a crash never lets a tool call through. At `gate-prompt-expansion expansion` (`UserPromptExpansion`) a crash, or a check still running at the 8 s deadline, blocks the command being expanded with that event's `decision: block`, so a slash command never expands unchecked; the `UserPromptSubmit` entries continue. A binary that cannot run on the platform fails open with a notice while Solana CLI commands still ask. The rules are in [SECURITY.md](../SECURITY.md#design-guarantees).
 
-Other hooks' jobs: `prompt-guard` blocks a prompt that holds a pasted keypair byte array, base58 secret key or checksummed BIP-39 phrase (the blocked text still reaches the session transcript); `gate-prompt-expansion` blocks a typed `/name` slash command whose skill pack is blocked; `pending-notice` shows you the confirmation code and the [refusals](tiers.md#refusals-you-are-told-about) you have not been told of; `failure-notice` warns when a failed tool call's raw output held a secret; `session-end` writes the [session report](tiers.md#session-report); `firewall-sync` brings the project's [sandbox](tiers.md#settings-manager) in line when the project's policy or a pack changes, as `verify session` does at session start.
+Other hooks' jobs: `prompt-guard` blocks a prompt that holds a pasted keypair byte array, base58 secret key or checksummed BIP-39 phrase (the blocked text still reaches the session transcript); `gate-prompt-expansion` blocks a typed `/name` slash command whose skill pack is blocked; `pending-notice` shows you the confirmation code and the [refusals](tiers.md#refusals-you-are-told-about) you have not been told of; `failure-notice` warns when a failed tool call's raw output held a secret; `session-end` writes the [session report](tiers.md#session-report); `firewall-sync` brings the project's [sandbox](tiers.md#settings-manager) in line when the project's policy, a pack or a file that may name its mainnet hosts changes, as `verify session` does at session start. The hooks also reach two kinds of call of Grok's Agents Window ([adapters](adapters.md#groks-agents-window)): a `Delete`, which the Bash gates judge as the removal it makes, and an `MCP:<tool>` call, which `gate-mcp`, `redact` and `failure-notice` take as an MCP call. Claude Code runs the same hooks as before for each of its tools.
 
-At the tier Off ([docs/tiers.md](tiers.md#names-order-and-off)) every hook but `session-end` answers before it judges anything, an unreadable payload included. `gate-bash-secrets`, `gate-read`, `gate-tamper` and `gate-mcp` judge only whether the call reads or writes safe-ai-skill's own files ([own files](tiers.md#safe-ai-skills-own-files)) and refuse that, saying so; the other PreToolUse gates, `gate-permission`, `gate-config`, `firewall-sync`, `gate-prompt-expansion`, `redact` and `failure-notice` print nothing; `prompt-guard` and `pending-notice` only show and take confirmation codes (only when Claude Code itself ran the hook, and a code confirms only a change to the project's own tier or `env_read`); `verify session` prints one line saying that safe-ai-skill is off, with any codes waiting for you, and takes the plugin's sandbox block out of a project that still has it. `session-end` keeps its bookkeeping.
+At the tier Off ([docs/tiers.md](tiers.md#names-order-and-off)) every hook but `session-end` answers before it judges anything, an unreadable payload included. A hook short of file descriptors gives no opinion at Off, its own-files check included, where it can still run the engine and settle the tier, and answers as an engine crash where it can't ([SECURITY.md](../SECURITY.md#design-guarantees)). `gate-bash-secrets`, `gate-read`, `gate-tamper` and `gate-mcp` judge only whether the call reads or writes SafeAI's own files ([own files](tiers.md#safeais-own-files)) and refuse that, saying so; the other PreToolUse gates, `gate-permission`, `gate-config`, `firewall-sync`, `gate-prompt-expansion`, `redact` and `failure-notice` print nothing; `prompt-guard` and `pending-notice` only show and take confirmation codes (only when Claude Code itself ran the hook, and a code confirms only a change to the project's own tier or `env_read`); `verify session` prints one line saying that SafeAI is off, with any codes waiting for you, and takes the plugin's sandbox block out of a project that still has it. `session-end` keeps its bookkeeping.
 
 ## Environment variables
 
@@ -254,7 +295,7 @@ At the tier Off ([docs/tiers.md](tiers.md#names-order-and-off)) every hook but `
 | `SAFE_AI_SKILL_SHIM_CACHE=0` | Turn off the shim's verified-hash cache, so every hook call hashes the engine binary again |
 | `SAFE_AI_SKILL_DATA` | Absolute path of the standalone data dir (used when the plugin's dir is not in play) |
 | `SAFE_AI_SKILL_BIN_DIR` | Where `install.sh` puts the binary (default `~/.local/bin`) |
-| `SAFE_AI_SKILL_VERSION` | Release `install.sh` downloads (default: the version it ships with) |
+| `SAFE_AI_SKILL_VERSION` | Release `install.sh` installs, CLI and plugin, with the plugin [pinned](testing.md#a-pinned-plugin) there (default: the version it ships with, not pinned); `install.sh --version X.Y.Z` wins over it |
 | `SAFE_AI_SKILL_PLUGIN` | `0`: `install.sh` installs the CLI only, without the Claude Code plugin that runs the hooks. `install.sh --solana` also writes `solana: on` into `~/.safe-ai-skill/policy.yaml` ([the Solana switch](#the-solana-switch)) |
 | `SAFE_AI_SKILL_HOME` | Install root for `install --from`, like `--home` |
 | `SAFE_AI_SKILL_HEADLESS`, `KIT_FIREWALL_HEADLESS` | `1`, `true` or `yes` makes the run headless; `0`, `false` or `no` makes it interactive (see below) |

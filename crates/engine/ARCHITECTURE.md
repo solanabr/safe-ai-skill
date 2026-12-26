@@ -59,8 +59,9 @@ stdin → io::read_payload                           # bytes (≤ 1 MiB + 1) + p
       → policy::tier::resolve(root, dir, env)      # (tier, env_read, notes): max(user tier.json, raise-only hints)
       → Context::build(command, cwd)               # network resolution
       → gate::decide(...) -> (Decision, GateMeta)  # PURE
-      → relax::apply(decision, meta, effective, plugin_data)  # may upgrade Ask→Allow (never at High)
+      → relax::plan(decision, meta, effective, plugin_data)   # may upgrade Ask→Allow, provisionally (never at High); a match is held, not charged
       → headless post-processor                      # Ask→Deny when headless (grants confirmed earlier still allow)
+      → session::count, then GrantMatch::debit()     # the grant is charged last; a failed debit restores the ask
       → audit::append(...)                          # when policy.audit.enabled
       → refusals::record / take                     # a deny: what the person is told
       → io::emit_pretooluse_told(final_decision, …) # authoritative JSON; exit 0
@@ -80,8 +81,27 @@ run under the hard-guard `GateMeta::unreadable()`, so no grant relaxes them, and
 classification `unreadable` and the sha256 of the bytes received (the first 1 MiB + 1 when
 oversized). `redact` and `prompt-guard` have no opinion on any unreadable payload.
 Unknown/missing subcommand → empty stdout, error on stderr, exit 3. `--version` prints
-`safe-ai-skill <version>` (no hook JSON).
-Hard guards (`GateMeta::hard_guard == true`) are passed through `relax::apply` unchanged.
+`safe-ai-skill <version>` (no hook JSON). On unix, a hook subcommand that cannot open three more files at
+once (EMFILE or ENFILE: `descriptors_spare`) only settles the tier, one file at a time, as `off_here`
+does (`short_of_descriptors`, from `hook()` and `cmd_session_end`): at Off it exits 0 with no output,
+its own-files guard included; elsewhere, where a state file could not be read, or where a project
+policy or git file could not be opened for want of a descriptor (`tier::wanted_a_descriptor`), it
+prints one stderr line and exits 71, rather than read a project's policy as missing; the shim
+answers 71 as a crash. The shim answers as for a crash itself, without running the engine, where
+its shell cannot make the pipes to it (`engine_fds_ok`).
+`relax::plan` preserves hard guards and treats a matching grant as provisional. After headless handling, `session::count` rechecks the limits and counts eligible transfers before the engine debits a grant or a mainnet escape. A failed count leaves both budgets intact. A later failure may leave an attempted transfer counted. The engine records the resulting decision in the audit log.
+
+`io::HookInput::from_value` reads Grok Build's hook input in Claude Code's shape (`grok::translate`):
+its terminal UI's camelCase payloads, and its Agents Window's Cursor-shaped ones (snake_case keys with
+`conversation_id` and `generation_id` or `cursor_version`; `Shell` as Bash, `MCP:<tool>` as
+`mcp__<server>__<tool>`, the server from `mcp_server_name`, else (`grok::server_unnamed`, whose refusal
+by name is `gates::mcp::decide_name_unnamed`'s and names no server) `gates::mcp::strictest_server` for
+that tool, else `mcp`). A `Delete` on either surface becomes the Bash removal it makes
+(`rm -rf -- '<path>'`), its path the string under one of the path keys (`REMOVAL_KEYS`); a path that
+cannot be read (no key holds a string, or one holds an object, a list or a number) has each string
+of the call checked as a file, `rm -f -- 'a' 'b' …`, so no folder counts as its target; `gates::wipe` denies an `rm` of a
+file that holds a Solana keypair, whatever its name, there as for Claude Code's `rm`. The Agents Window does not enforce an ask, so there an ask is emitted as a
+deny that says where to run the command, and an allow as nothing, as under Codex.
 
 **Tier Off.** Every hook subcommand but `session-end` runs through `hook(handler, at_off)`
 (`SUBCOMMANDS`, which Grok Build's hooks run too, and the Codex and opencode routes), which answers
@@ -217,12 +237,14 @@ passwd home and not inside the project or hook cwd (see `datadir` docs). Hooks r
 | `spend.json` | `spend` | daily spend ledger (authenticated; missing after the key exists, or tampered → today exhausted) |
 | `grants.json` | `grants` | scoped grants (authenticated; created only by a confirmed prompt nonce) |
 | `tier.json` | `tierstate` | user-scope tier `{global?, projects[root]}` with optional `env_read` (authenticated; a lowering or an `env_read` loosening needs a confirmed nonce). Replaces the pre-tier `mode.json`, which `migrate` converts once |
-| `sessions.json` | `session` | session-key metadata and the active-session pointer (authenticated) |
+| `sessions.json` | `session` | session-key metadata, the SOL the gates counted to and from each key (`funded_lamports`, `spent_lamports`; 0 in a record from before 1.3.13), and the active-session pointer (authenticated) |
 | `lockfile.json` | `verify::lockfile` | v1 name-keyed pins; read for the state-v2 carry-over, still written by `install` (`add` writes no pin) |
 | `state.json` | `verify::state` | state v2: per-pack pin, grade, findings, names, fingerprint (authenticated) |
 | `trust.json` | `verify::trust` | user trust by content hash (authenticated) |
+| `state-exists.json` | `verify::state` (`STATE_MARKER`) | authenticated marker written beside the first `state.json`: a later missing `state.json` with the marker present is tampering, not a fresh install |
+| `deps.json` | `verify::deppin` | authenticated dependency pins: per pack pin a fingerprint of its dependency files (manifests, lockfiles, build scripts, package-manager and MCP configs, each by path and content hash), and the launch lines of the project's `.mcp.json` servers from the last session. Explanatory only: a missing or tampered file is started afresh, and drift still blocks through `state.json` |
 | `quarantine/<name>` | 1.0.0 `verify` (legacy) | skill dirs 1.0.0 moved; 1.0.1+ never writes here. `verify approve <name>` restores one, `verify session` lists leftovers |
-| `session/<id>.json` | `session` | ephemeral session keypairs (0600, Solana CLI format, plain) |
+| `session/<id>.json` | `session` | ephemeral session keypairs (0600 from creation on unix, never written over an existing file, Solana CLI format, plain); the id carries a random tag, so two sessions made in one second keep their own files |
 | `key` | `statefile` | 32-byte HMAC key for authenticated state (0600) |
 | `generations.json` | `statefile` | authenticated `{file: generation}` index; an envelope below its generation is tampered |
 | `pending.json` | `confirm` | pending requests: id, payload, code **hash** once announced, failure count (authenticated) |
@@ -232,7 +254,7 @@ passwd home and not inside the project or hook cwd (see `datadir` docs). Hooks r
 | `configchange.json` | `gates::configchange` | per session the disabling switches that are on in it, and the ones it refused (authenticated). `unanswered/<hash>`: a change of the session got no noted answer; `next/<hash>`: which session goes on as the next one in a directory |
 | `told.json` | `told` | what became of a settings change, for the sessions that have not been shown it yet; 16 messages, a day (authenticated) |
 | `refusals.json` | `refusals` | refusals waiting to be told: session, project folder, the call (100 characters) and the reason (160), both scrubbed; told ones dropped after 10 minutes, the rest after 7 days, at most 200 (authenticated; trusted data dir only) |
-| `*.lock` | `statefile::FileLock` | `state.lock` (stores), `pending.lock`, `grants.lock`, `audit.lock` (rotation), `spend.lock` (the ledger's check and debit), `told.lock`, `refusals.lock`, `firewall-<hash>.lock` |
+| `*.lock` | `statefile::FileLock` | `state.lock` (stores), `pending.lock`, `grants.lock`, `audit.lock` (rotation), `spend.lock` (the ledger's check and debit), `spend.fallback.lock` (taken only when `spend.lock` can't be, so debits saved without it still take turns), `sessions.lock` (the session record's check and count), `scanner.lock` (`verify::state` `SCANNER_LOCK`: the pack state's per-entry writes; taken before any statefile lock and never nested), `trust.lock`, `migration.lock`, `install.lock` (`verify::lockfile`), `configchange.lock`, `told.lock`, `refusals.lock`, `firewall-<hash>.lock` |
 
 ---
 
@@ -252,23 +274,24 @@ The firewall takes a tier as an **input**; solana-ai-kit owns permission rules a
 | `gates/credpaths.rs`, `gates/creddump.rs` | Credential path classification and directory-Grep exclusion globs from `credentials.list`; the command-form readers (`gh auth token`, `git credential fill`, `security … -w`, `op read`, …) and any Bash word or `NAME=` prefix value naming a store (metadata-only programs excepted; an `ssh`/`scp`/`sftp` identity, `ssh-add`, `ssh-keygen -y`, `-l` and a key it makes exempt; what a command only writes to or lists is no read of a tree, `tree_hit`; a Solana CLI's keypair exempt, and at Relaxed a test or script runner's wallet, `signer_uses`). Deny at every tier. `creddump/held.rs`: what a line does with a readable part of a projects tree that a variable or code holds: up from it, or a change to a transcript. |
 | `gates/envread.rs`, `gates/envwrite.rs` | Project env files (`.env`/`.env.*` inside the project root, by name and resolved path, and not in a nested repository; a linked worktree of the project's repository is not one) by tier, on the model of solana-ai-kit's rules before its rule set 17: raw reads `(tier, env_read, project)` open at Relaxed and denied from Medium (`env_read: deny` denies at every tier; other env files always deny, but for the Solana CLI's config in a Bash command, a Read or a Grep at Relaxed); writes (Write/Edit/MultiEdit, agent `env set\|unset`, the Bash writes `creddump` recognises) denied at Medium (other env files Medium and High). A redaction marker written into an env file, or in place of a value in any other existing file but docs (`envwrite::decide_marker_write`, which compares the file before and after the write), denies at every tier. The text of an env file that can reach the network denies at every tier (`creddump::env_to_network`); variables loaded from it are judged by the request gates below Medium. |
 | `gates/wallet.rs`, `gates/bash.rs` | Default-wallet destruction (deny at every tier); irreversible actions (Class U in docs/tiers.md; `irreversible` rows: deny on mainnet or Unknown, hard-guard ask on identified localnet/devnet/testnet, never grantable; `class_u` in `bash.rs`) and `spl-token transfer` amounts (token units, no opinion on identified devnet/testnet/localnet, ask elsewhere) and value-moving actions (Class C; caps, grants, mainnet/Unknown ask, High deny). A line joining two or more gated actions, or any hard-guard ask, is never grantable; a command over 256 KiB or with more than 2048 expansions asks unparsed. A help or version invocation (`--help`, `-h`, `--version`, `-V` before `--`, read unambiguously; `help`) has no opinion. At Relaxed a subcommand the gate does not recognise (`ask_unknown`) has no opinion on an identified test cluster, its flags read past unknown long ones (`context::lenient_explicit_network`); a forced overwrite or an expansion keeps the ask. |
-| `gates/exfil.rs` | The exfil tripwire (#19): `decide_bash` (called from `gate-bash-secrets`), `decide_mcp` (`gate-mcp`) and `decide_webfetch` (`gate-webfetch`). Host list per tier from `exfil-hosts.list`, secret-shaped data and blobs to non-developer hosts, `git push` to a same-line remote, browser scripts. Secret uploads by path are denied by `gates/secrets.rs`; an env read beside a network command by `gates/creddump.rs` (`envread::to_network`). |
+| `gates/exfil.rs` | The exfil tripwire (#19): `decide_bash` (called from `gate-bash-secrets`), `decide_mcp` (`gate-mcp`) and `decide_webfetch` (`gate-webfetch`). Host list per tier from `exfil-hosts.list`, secret-shaped data and blobs to non-developer hosts, `git push` to a same-line remote, browser scripts. Secret uploads by path are denied by `gates/secrets.rs`, and an env read beside a network command by `gates/creddump.rs` (`envread::to_network`). Folder uploads call `secrets::secret_below`. Local archives call `archived_keypair` and `keypair_below`. Both search with `secret_below_within` (4,096 entries, 12 levels, 1.5 s), honor exclusions and skip `.git`, `.venv`, `node_modules` and `target` except `target/deploy`. Finding a keypair by name or content asks, denied headless. Reaching those limits adds an ask to a send alone. |
 | `gates/tamper.rs` | The self-grant tripwire (protected paths: `decide_bash`, `decide_file`, `decide_nested_claude`) and the content-aware checks (`decide_file_content`, `decide_bash_writes`): settings, hooks, git config, `.mcp.json`, lifecycle scripts, the project's `.safe-ai-skill/policy.yaml`. `gate-tamper` covers Write/Edit/MultiEdit/NotebookEdit; `gate-bash-secrets` the Bash forms. A word naming the plugin's installed binary or dir counts as the binary being run only when it is the program of a simple command (after the assignments and wrappers the shell parser strips) with one of its subcommands first (`parse_runs`, `SUBCOMMANDS`; the user-only and hook subcommands are denied before that); each such run excuses one reference to the same word, and every other reference gets the plugin directory's protection. A mutating subcommand after a name of the binary is not a run when the command runs only inert programs (`runs_only_inert`, `INERT_PROGRAMS`) and writes no file but a note (`is_note`). `tamper/mentions.rs` takes the text out of a line before the tripwire reads it: patterns, messages, documents, code that starts no program. `tamper/computed.rs` finds paths under `.claude` that a line puts together. `tamper/folders.rs` tells which guarded files a copied folder or pattern brings, and which ones a line takes out of an archive by name, also for `creddump`. |
 | `gates/ownfiles.rs` | What tier Off keeps: the guard of safe-ai-skill's own files (data dir and state key, installed plugin, `installed_plugins.json` while it names it) for Bash, the file tools, `apply_patch` and MCP calls (path arguments and executor code), and under Codex and opencode their hook config, plugin file and engines (under Grok Build the same paths as under Claude Code, on the input `grok::translate` reads; Grok's own files are guarded by `gates::grokfiles` from Relaxed up, not at Off), composed from `tamper::own_files_bash`, `tamper::own_files_write`, `read::decide_own`, `read::own_path`, `read::mcp_paths`, `mcpexec::code_parts`, `CodexTargets::own` and `adapt_opencode::Targets::own`; every refusal starts `PREFIX` ("safe-ai-skill protects its own files, at tier off too:"). |
 | `gates/fetchexec.rs` | Download-and-run (`decide`): a download then run, a downloaded script piped to an interpreter, from Medium undeclared one-shot runners (a package an MCP config starts a server from is declared at Medium), `cargo install` of what is not a release (`--path`, `--git` outside the allowlist, `--rev`, `--branch`), `avm install` of a folder or a commit (`avm_install`), mainnet scripts (Node, Python, `uv run`, `cargo run`). `fetchexec/program.rs`: where an interpreter or a shell takes its program from, by its own options. Called from `gate-bash-secrets`. |
 | `gates/publish.rs` | Package publishes (`decide`): `npm`, `pnpm`, `yarn`, `bun` and `cargo publish`, `twine upload` and the other registry uploads in `PUBLISHERS`, found behind wrappers and package runners and in `package.json` scripts; a dry run and a registry on this machine pass. Asks at Relaxed, denies from Medium. An entry of the `shellcmd` list. |
 | `gates/sshdir.rs` | Writes to `~/.ssh` (`decide_file` for the file tools and `apply_patch`, `decide_bash` for Bash), `known_hosts` excepted: login files (`authorized_keys`, `rc`, `environment`), an existing key or other file, and a `config` removed or moved are denied at every tier; a new file and any text in `config` from Medium. Below it the text of `config` is `tamper`'s, which denies a program it sets, text the line does not show and a rewrite that keeps none of its hosts (`is_config`, `programs`, `mentions_program`, `loses_hosts`). A home's `.ssh` only. Bash write positions come from the shell parser. |
 | `gates/history.rs` | Shell and REPL history files: `is_history` (called from `secretpath::classify_with_homes`, so Read, Grep, MCP paths and key-file staging see a `HardDeny`), `grep_globs` (a directory Grep reaching a home) and `decide_bash`, the only gate that judges history in Bash: any command naming one, recursive readers above one, and what loads one into a shell. Every tier. |
-| `gates/wipe.rs` | Catastrophic recursive deletes (`decide`; `decide_in` with a `Session`: directory, project root, homes, time): `rm -r`, `find -delete` with no name test, `rsync --delete`. `Places::classify` names the place (`Kind`) from the path and the disk: what does not exist, is temporary or was made by the session (`is_own`) is none. Deny at every tier; emptying the project but its `.git` is routine in CI below Medium (`Hit::is_routine_in_ci`, `TierContext::ci`). |
-| `gates/volumes.rs` | Container volume removal (`decide`): the named volumes of every project are denied (routine in CI below Medium); one project's, named or anonymous volumes, and containers and images (`rm`, `rmi`, `container`/`image` `rm`/`prune`, `system prune`, `compose rm`, `compose down --rmi`, `podman pod rm`/`prune`), are denied from Medium. The CI waiver is `headless::ci_waives`. |
+| `gates/wipe.rs` | Catastrophic recursive deletes (`decide`; `decide_in` with a `Session`: directory, project root, homes, time): `rm -r`, `find -delete` with no name test, `rsync --delete`. Also an `rm`, recursive or not, or an `unlink`, of a file that holds a Solana keypair (`keypair`: a named file or a pattern's matches by `targets::matches_within`, which lists up to `KEYPAIR_GLOB_ENTRIES` (65,536) entries and says when it stopped short, which asks; each read only when a stat shows a regular file, no link, of `MIN_KEYPAIR_BYTES` to `MAX_KEYPAIR_BYTES` (80 bytes to 4 KiB); its first byte picks the parse, `[` a JSON array, a base58 character a base58 string of 80 to 100 characters, and it holds a keypair when that gives 64 bytes with the public key of the first half as its second; up to `MAX_KEYPAIR_READS` (32,768) such files opened and `MAX_KEYPAIR_PARSES` (4,096) parsed a line, past which the delete asks; no folder is walked). `Places::classify` names the place (`Kind`) from the path and the disk: what does not exist, is temporary or was made by the session (`is_own`) is none. Deny at every tier; emptying the project but its `.git` is routine in CI below Medium (`Hit::is_routine_in_ci`, `TierContext::ci`). Reads, copies and sends share the keypair reader (`wipe::KeypairFiles`, `NamedKeypairs`, `named_keypair`). They follow linked files and check temporary files outside the project too. `temp_spelled` resolves a leading `TMPDIR`, `TMP` or `TEMP`, including a literal fallback. A pattern with a wildcard in its last component can reuse the folder's capped listing (`localfs::Listings`, 65,536 entries). `KeypairFiles::holds_any` opens none of its matches if the listing stops early or their count exceeds the remaining file budget. Past the bounds a read or send asks, denied headless. The limit adds no ask to `cp`, `mv`, `git add`, `tar`, `zip`, `md5` or `shasum`. Name-only commands skip the keypair content check (`creddump::printed_paths_read`). `git add` checks individual paths and patterns, without searching the directories it stages. Ordinary temporary delete patterns outside the project, main checkout and home folders skip the listing. The history guard still checks patterns that could name protected history. |
+| `gates/volumes.rs` | Container volume removal (`decide`): the named volumes of every project are denied (routine in CI below Medium); one project's, named or anonymous volumes, and containers and images (`rm`, `rmi`, `container`/`image` `rm`/`prune`, `system prune`, `compose rm`, `compose down --rmi`, `podman pod rm`/`prune`), are denied from Medium. The CI waiver is `headless::ci_waives`, which needs a readable process table (`in_nested_session`), so it never applies on native Windows. |
 | `gates/system.rs` | Commands that act on the machine (`decide`, in the `shellcmd` list before `kill::decide`): privilege tools (`sudo`, `sudoedit`, `doas`, `pkexec`, `run0`, `su`, also as `launchctl asuser`'s command; the parser strips `sudo` as a wrapper, so `shell::Parsed::wrappers` keeps it), crontab installs, launchd starts, `dd` onto a device (`of=` or a redirect, read with the line's variables and `cd`s), `mkfs`/`newfs`/`diskutil` erase verbs and power verbs are denied from Relaxed; SIGKILL, `killall` and `pkill` from Medium. Every line is parsed (no text prefilter), so a program spelled in parts gets the verdict of the one it makes. `sudo` in CI at Relaxed is waived through `headless::ci_waives` (a CI variable in the hook's environment, outside a nested session) and looked through. |
-| `gates/kill.rs` | Broad process kills (`decide`): `kill` of PID -1, `killall5`, and `pkill`/`killall` of a coding agent (`AGENTS`) or of every process (a match-anything pattern, `pkill -v`, a whole user, group, session or terminal). Deny at every tier. An entry of the `shellcmd` list. |
+| `gates/kill.rs` | Broad process kills (`decide`): `kill` of PID -1, `killall5`, and `pkill`/`killall` of a coding agent (`AGENTS`, Orca's helper programs and `orca-agent-view` among them) or a path into its own folders (`own_folder`: `versions`, claude's `local`, and Orca's `daemon-host` and `daemon` inside its macOS data folder) or of every process (a match-anything pattern, `pkill -v`, a whole user, group, session or terminal). Deny at every tier. An entry of the `shellcmd` list. |
 | `gates/targets.rs` | What a command of a line sees, for `sshdir`, `history` and `wipe`: `walk` takes the parser's `Step`s in the order they run and gives each command with its `Scope` (directory, variables, home), also in the scripts the line makes for a shell. `Scope::texts` and `paths` expand a word: brace groups, `~`, variables, patterns matched on disk as the shell does. Also homes, temporary folders and Git Bash's spellings on Windows. |
 | `gates/codeuse.rs` | Which call takes a path in interpreter code, itself or through a variable (`taken`), for `sshdir` and `history`: a path that only stands in a text the code handles is taken by none. |
 | `gates/shellcmd.rs` | The one list of gates a shell command text goes through, shared by `gate-bash-secrets` (`tier_verdict`), `gate-bash` (`encoded_verdict`), `PermissionRequest` (`flat_verdict`, its caller walks nested commands and says where each stands: `Origin`) and the MCP command runners (`mcpexec`, `tier_verdict`). `inner_verdict` judges a text found inside another (a decoded payload, a `git submodule foreach` or `rebase --exec` string) through `bash::decide`, `secrets::decide` and the whole list; `strictest` picks the verdict (deny over ask, the later on a tie). A gate added to the list reaches every entry. `peel` finds the command behind a prefix program the parser does not strip (`flock`, `taskset`, …), for the git, publish and kill gates. |
 | `gates/encoded.rs` | Encoded payloads. The shell parser asks `decoder` what a decoder prints on a script's way to a shell, and lists the scripts in `Parsed::decoded`. `expand` returns their texts (depth 3, 64 KiB) and what an interpreter one-liner decodes and runs, and `decide` asks on an undecodable one. `shellcmd::encoded_verdict` runs each decoded text through `shellcmd::inner_verdict` and takes the strictest verdict. |
 | `gates/envread.rs` (env dumps) | `decide_bash`: `/proc/*/environ`, `ps e`, printing a secret variable (deny; `printed::is_secret_variable`: by its name, else a value with a credential in it, `redact::holds_credential`, from the hook's environment or the project's env files, which `envread::Project` reads once per call for every Bash gate; an `echo`/`printf` whose output goes only into a project env file, read from `shell::Parsed::streams`, is left to the env-write rule) and a dump whose names can get lost on the way, or written to a file (ask). `envread/printed.rs` decides whether a printed variable is a secret and whether it is shown: what the line sets itself, what a program takes in, what only makes a header, code that only asks. `envread/calls.rs` reads where inline code puts a variable: in what it calls a service with, or in what it sends. The names come from `redact::is_secret_env_name`; the matching value blanking is `redact::scrub_env_lines`. |
-| `gates/mcp.rs`, `gates/mcpexec.rs` | MCP name/action classification (`mcp.sensitive_name_pattern`, routed actions, staking and token transfers as hard guards) and the Bash checks for shell code run through an MCP executor: a blocked pack, a nested `claude`, and `shellcmd::tier_verdict`, with gate state in the caller's data dir. |
+| `gates/mcp.rs`, `gates/mcpexec.rs` | MCP name/action classification (`mcp.sensitive_name_pattern`, routed actions, staking and token transfers as hard guards) and the Bash checks for shell code run through an MCP executor: a blocked pack, a nested `claude`, and `shellcmd::tier_verdict`, with gate state in the caller's data dir. PayBox's `request_swap` and `request_transfer` give `amount` in base units (`BASE_UNIT_TOOLS`): lamports when the call spends SOL or wSOL on Solana. A SOL transfer to or from a session key goes into `GateMeta::session` (see `session`). |
+| `gates/bash/cost.rs`, `gates/bash/session_key.rs` | What a deploy, buffer, extension or IDL write can take from the wallet, for a deploy grant's caps (`deploy_cost`, #89; see `spend`); and the session keys a `solana transfer`/`pay` funds or signs with (`moves`: the recipient by public key or a link to its file; the source by `--from`, `--keypair` or the CLI config's `keypair_path`), for `session::Keys::check`. |
 | `verify/` (`tier_action`, `gittracked.rs`) | Per-tier supply-chain action (report at Off, which only the CLI's `verify check`, `add` and `install` grading meets since no hook sweeps or gates there; deny in place from Relaxed, HIGH heuristic denies at High); `on_block: move` never moves a git-tracked pack or submodule path (reads `.gitmodules` and `.git/index`, never runs git). |
 | `verify/gitobj.rs`, `verify/history.rs` | Read-only git object reader (loose objects, `.idx` v1/v2 + `.pack` v2/v3, OFS/REF deltas; no git process, `gitdir:`/`commondir` confined to the pack or its submodule dir, FIFO-safe opens) under a time/byte/object `Budget` that every tree walk charges, and the history scan `verify::check::check_dir` (`verify add\|check`, `install`, once per directory via `check_dir_with`; never the sweep) runs over it: every blob through `rules::scan_blob` under each distinct name, docs-described commits that touch code (`docs_commit_code` report-only, combo `docs_commit_sink` on added lines), and `history_unscanned` for anything left unread. |
 
@@ -328,7 +351,7 @@ pub const DEFAULT_POLICY_YAML: &str;     // embedded default (literal; crate is 
 pub struct Policy {
     pub version: u32,
     pub network: NetworkPolicy, pub spend: SpendPolicy,
-    pub mcp: McpPolicy, pub swap: SwapPolicy, pub secrets: SecretsPolicy,
+    pub mcp: McpPolicy, pub secrets: SecretsPolicy,
     pub redact: TogglePolicy, pub audit: TogglePolicy,
     pub catalog: CatalogPolicy,
     pub supply_chain: SupplyChainPolicy,
@@ -343,7 +366,8 @@ pub struct Policy {
 pub struct NetworkPolicy { pub default: String, pub mainnet: String }
 pub struct SpendPolicy { pub per_tx_sol_max: f64, pub hard_tx_sol_max: f64, pub daily_sol_max: f64 }
 pub struct McpPolicy { pub sensitive_name_pattern: String }   // verbs expanded (see below)
-pub struct SwapPolicy { pub rugcheck: bool, pub rugcheck_max_score: u32, pub rugcheck_timeout_ms: u64, pub trusted_mints: Vec<String> }
+// No `swap` section since 1.3.13: `swap.rugcheck*` and `swap.trusted_mints` in a file are ignored
+// without a note (serde drops unknown keys; `Policy` has no deny_unknown_fields).
 pub struct SecretsPolicy {
     pub env_read: String,                   // `tier` (default) or `deny`; a project can only tighten; the user's choice is tier.json
     pub deny_read_globs: Vec<String>, pub allow_read_globs: Vec<String>,
@@ -401,10 +425,10 @@ tighten the base, field by field: caps take the lower value (and still bind at a
 tier); `network.mainnet` / `exec_install_scripts` move only toward `deny`;
 `network.default` only to mainnet; deny-lists (`secrets.deny_read_globs`,
 `mcp.sensitive_name_pattern` alternatives) add entries; allow-lists
-(`secrets.allow_read_globs`, `swap.trusted_mints`) drop them; toggles can only turn on;
+(`secrets.allow_read_globs`) drop them; toggles can only turn on;
 `verify_skills_dirs` keeps every base dir and may add dirs strictly inside the project
 (lexically in `from_sources`, then canonicalized on disk in `load`). Fields with no
-safe direction stay fixed: `catalog`, `swap.rugcheck_timeout_ms`, `supply_chain.ext_dir`,
+safe direction stay fixed: `catalog`, `supply_chain.ext_dir`,
 `supply_chain.verify_ext_submodules`. A repo `tier` (or the legacy `active_profile`) is a raise-only tier hint, and `profiles:` is ignored. Every refused
 change lands in `ignored_overrides`, which `verify session` appends to the SessionStart
 `additionalContext`; the notes never echo repo text.
@@ -509,7 +533,15 @@ It does not follow:
   unquoted `${…}` is read: `Lexer::scan_braced`);
 - a brace sequence (`{1..3}`), and a brace list larger than `brace_words` expands (it sets
   `Parsed::unread_code`). Smaller lists are expanded as bash expands them, in the program's place
-  (`{solana,balance}` is `solana balance`) and among the arguments (`gh {repo,delete} o/r`).
+  (`{solana,balance}` is `solana balance`) and among the arguments (`gh {repo,delete} o/r`);
+- lists whose words, each value counted (`L+=(…)` gives `L` its words again), pass `MAX_LIST_WORDS`
+  (64 Ki, `Parsed::list_words`): the parse is `too_deep`, which the Bash gate asks about. A list
+  appended to under conditions holds each word once (`variables::merged`), so the words grow with the
+  appends, not twice per append.
+
+`busybox APPLET …` and `toybox APPLET …` are read as a wrapper around the applet (`runs_applet`), so
+every gate judges the applet as typed; their own options (`busybox --list`) and a bare `busybox` stay
+theirs.
 
 A script the line writes and runs counts for value-moving solana-family commands and for what it
 decodes into a shell. Where the line spells out the text written to a file it names and a shell runs
@@ -536,8 +568,81 @@ extension says Python or Node (`ranfiles::ran_script`); and the test files a tes
 `Anchor.toml` command runs (`bash::anchor_commands`). Python and Node code is judged by the exfil gate as
 the same code given with `-c` or `-e`, for code that signs or sends on mainnet, and for a credential path
 it names (`creddump::code_path_deny`; a Solana keypair only when the code can send it: a line naming it
-sends, or no signer is made of it and `envread::calls::sends_text_of` says its text can reach a request;
-and not when every use of it is an existence or metadata check, in a script or typed: `ranfiles::only_checked`).
+sends, or its text, followed use by use (`ranfiles::key_sent`, `envread::calls::sends_key_text`), reaches
+a request or a program that sends it, where a keypair loaded from it signs and keeps it unless its secret
+is taken, a message signed with the secret keeps it, every program started with the path is judged by
+its command line rebuilt with it (`ranfiles::rebuilt_line` by the call's `Form`, its later arguments
+read by `given_as`; `rebuilt_template` for zx's and Bun's `$`; given the path, not the key's text:
+`gives_the_path`), typed through both hooks' pipelines (`ranfiles::typed_line_verdict`, `both_hooks`)
+in the session's folder and the one the code names (`ranfiles::folder_of`, `changed_folder`,
+`CliLines::placed` and `CliLines::refuses`, the stricter). A deny or ask counts as sending the key,
+except that a fully known Solana CLI signing with it keeps an ask for an action on a known test cluster
+in every possible working folder. A fully known Solana CLI that gets no opinion also keeps the key (a list or options the
+code changes before the start are not known: `ranfiles::changed_after`, `reads_only`), a file the key's
+text is written to sends it (`calls::Place::Written`), and a loader or signing
+call counts only when bound to its library and not defined by the code (`ranfiles::Signers`: a loader's
+name comes from any Node package or a Python SDK in `PYTHON_SDKS`, a signing call's from
+`SIGNING_LIBRARIES`; `trust_of`); and not when every use of it is an existence or metadata check, in a
+script or typed: `ranfiles::only_checked`). The wallet is also followed across the new or changed
+modules of the script's own that it imports (`ranfiles::local_modules`; `envread::calls::Modules`, whose
+`files` keep each module's names its own), through every spelling of its path
+(`ranfiles::other_spellings`), from a keypair a library loads from the default wallet without naming it
+(`ranfiles::default_loaded`, `Key::Default`), held through `provider.wallet.payer`
+(`ranfiles::keypair_end`), its public key public (`calls::past_holders`), and into a keypair that a
+function or a class's method of the code returns, to the callers that call it on its class or object
+(`ranfiles::returned_by`, `method_around`, `given_by`, `owner_of`), and in what holds a keypair: a
+wallet, a provider, a Umi signer, identity or payer (`HOLDS_THE_KEY`), or the Umi context a plugin
+holding it is installed in (`umi.use(…)`), followed in the variables that get it, with `umi.identity`
+and `umi.payer` holding it (`KEYPAIR_MEMBERS`; `ranfiles::held_keypair`). A command of zx's or Bun's `$`
+and Deno's `Deno.Command` and `Deno.run` are programs the code starts (`Starts::with_templates`, zx's
+`$` where the code imports it or `zx/globals`, and as the global in a script a zx runner runs or with a
+zx shebang, `ranfiles::zx_shebang`, unless the script makes its own; `may_send`), and a script zx runs is
+read as Node (`ranfiles::zx_script`). A list made of a literal is read as its words
+(`ranfiles::split_words`, `shlex_words`). A destructuring of a keypair or of what holds one binds each
+member as member access does (`ranfiles::destructured_keypair`, `calls::KeyUse::Parts`). In gate-bash,
+typed code whose program starts are all known gets their lines' verdict in place of the ask about
+code it cannot read (`bash::typed_code_verdict`, `ranfiles::typed_starts_verdict`, `program_starts`):
+each line and all of them joined, only for the interpreter itself first on the line with no
+variables, env file or preloaded module, only where the rest of the code changes no file
+(`ranfiles::changes_files`) and starts no program another way (`starts_elsewhere`), and only for
+starts whose environment is known (`Rebuilt::known_env`: `ranfiles::environment_of` puts the
+variables a start is given on its line, `env_changed` scans the code for changes; a start with the
+key whose environment is not known sends it). A name is known only where no later statement gives it
+a value (`ranfiles::reassigned`). A test-hooks build reads the key follow's looked bound from
+`SAFE_AI_SKILL_TEST_MOST_LOOKED` (`envread::TEST_LOOKED_ENV`). A folder made from the
+code's own file is put in place by `CliLines` from the files the code is read from (`ranfiles::SCRIPT`,
+`with_script`, `script_folder`; typed Node code is read from `[eval]` in the line's folder, typed
+Python code has no file). Every program the code starts, whatever it is given, gets the default
+wallet's guard alone where its line is known (`ranfiles::started_lines`, `starts_guarded`; typed code
+through `creddump::typed_pieces` and `ranfiles::typed_started_lines` in `gates::wallet::scan`), and
+`gates::wallet::launched` reads a binary that `yarn` or `pnpm` runs as the command itself, its folder
+option as a `cd`. Every program start whose line is known and runs a Solana-family program
+(`ranfiles::family_words`: `ON_CHAIN` and `creddump::solana_tool`) or a script file gets its line's
+verdict through both hooks (`ranfiles::starts_judged`): an ask stays an ask on a known test cluster in
+every folder the line may run in (`ranfiles::on_test_cluster`, with the Bash gate's own cluster
+resolution, and never for a signer switch or a signer for any cluster), and is a deny elsewhere. In the
+scripts a line runs (`inline_rules`) and in the code it types (`ranfiles::typed_starts_judged`). `ranfiles::line_verdict` follows lines judged inside one another to
+`MOST_NESTED_LINES` (3) and `MOST_LINES_JUDGED` (128) for one start and the lines beneath it.
+Past either bound (`ranfiles::Bound`), the outermost start asks and names the limit, denied headless.
+A denial in the lines already read still stands. `fork` is a
+start (`Form::NodeModule`: `node <module>`), and `.split(/ +/)` and `.split(/\s+/)` on a literal are a split on spaces, `.split(/s+/)` is not. A string literal stays on one line
+of text while the code is read for starts, so a command a string only holds is no start; the strings of
+`exec`, `eval`, `compile`, `Function` and `vm`, and a call on a literal import (`__import__('os')`,
+`importlib.import_module('os')`), are read as code, and a Python method or declaration named like a
+builtin is not.
+`both_hooks` takes the files and payloads a line runs from `shellcmd::tier_verdict` alone. A key's follow spends its bound only on uses that go on (`calls::Budget::Uses`: 256 of them,
+4,096 looked at in all) and answers `Followed::Unfinished` past it, which asks for the default wallet
+(`ranfiles::default_wallet_verdict`) and counts as sent for a named one (`ranfiles::key_sent`). Code
+that may make names at run time gets no loader or signing exemption
+(`ranfiles::names_made_at_run_time`). `/* … */` comments, regular expressions (`calls::regexes`) and
+postfix `++`/`--` are read before strings, and a place's statement starts after a line that doesn't go
+on (`calls::statement_before`). Typed code is judged by `ranfiles::typed_keypair_kept` with its output
+counted (`follows_key`'s `shows`: shown, written or in an unknown place, the key is sent;
+`ranfiles::held_keypair` keeps a keypair only for its public key, a signature, or a call that shows
+nothing and gives back something else), and the default-wallet loader's key it sends or shows by
+`ranfiles::typed_default_sent` (`creddump::default_wallet_sent`).
+Playwright's code runner's code is read as JavaScript as well (`mcpexec::page_verdict`: `other_verdict`,
+its literals within a bound of their own, and the same code given to `node -e`).
 Shell script files are read from Medium, headless or not (`ranfiles::reads`), for findings only
 (`ranfiles::shell_finding`, #94): a send of a key file or secret by the send rules of typed commands
 (`creddump::decide` denies, `secrets::decide`'s upload and POST rules, `exfil::decide_bash`), and an on-chain
@@ -545,7 +650,9 @@ action the on-chain gate refuses or asks about as typed at Relaxed (`bash::decid
 Solana command and those that set its folder or variables); a finding asks at Medium and is denied at High
 and headless. A long script is split into logical lines, here-document bodies left out, before any is parsed. Full parity, every gate as
 typed through `ranfiles::ShellRun` and `shellcmd::recovered_verdict`, stays behind
-`ranfiles::FULL_SHELL_PARITY`. A file is read once a line and judged
+`ranfiles::FULL_SHELL_PARITY`, which is off: a script holds every branch it may take, so its text
+judged as one typed line asks about or refuses ordinary tool scripts at Relaxed (with it on, 10 of 12
+solana-ai-kit commands; SECURITY.md states the limit). A file is read once a line and judged
 once for each way it runs. Reading stops at 1024 files, 256 KiB a file and 1.5 seconds a line.
 
 ### `gate`
@@ -618,6 +725,11 @@ pub fn gates::history::decide_bash(command: &str, cwd: &Path, policy: &Policy, t
 pub fn gates::wipe::decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier, part: bool) -> Option<Verdict>; // catastrophic deletes, via shellcmd
 pub fn gates::volumes::decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict>;      // container volume cleanup, via shellcmd
 pub fn gates::keyfiles::clean::loses_keys(command: &str, cwd: &Path) -> Option<String>;                 // env files and keys that a `git clean -X` removes, for gitguard
+// gates::keyfiles::discard: whether a discard loses nothing. Off unix, a tracked file is compared with
+// its index blob (at most 4 MiB) after git's line-ending conversion (discard/eol.rs: core.autocrlf and
+// the text/eol/crlf attributes, read without running git; a filter, ident, working-tree-encoding or
+// LFS pointer, and anything eol.rs does not read, compare byte for byte); on every system each folder
+// above a tracked file must still be a folder (real_folders).
 pub fn gates::keyfiles::session_notice(cwd: &Path, plugin_data: &Path) -> Option<SessionNotice>;       // SessionStart notice (bounded sweep), once per project and finding set
 pub fn gates::permreq::decide(tool: &str, tool_input: Option<&Value>, permission_mode: Option<&str>, cwd: &Path, policy: &Policy, dir: &DataDir) -> Option<Value>; // PermissionRequest answer
 pub fn report::session_start(dir: &DataDir, session_id: &str, cwd: &Path, now: u64) -> Option<String>; // start marker + recap line
@@ -627,7 +739,8 @@ pub fn report::session_end(dir: &DataDir, raw: &[u8], now: u64) -> Option<Sessio
 > `scope = SecretRead, hard_guard = true`.
 > `gitguard` is in the `shellcmd` list, so `gate-bash-secrets`' tier verdict runs it, and its
 > `inner_commands` strings go back through `shellcmd::inner_verdict`, the same path decoded
-> payloads take. `mcp::decide_name` runs first in `gate-mcp`, as a hard
+> payloads take. The parser reads what git hands a shell too (`gitguard::shell_lines`), as it reads
+> `sh -c`'s, so each gate sees it where the line runs it. `mcp::decide_name` runs first in `gate-mcp`, as a hard
 > guard. `tamper` also owns the `Surface` table (code-on-next-build files, managed settings,
 > a project's `.safe-ai-skill/`, and at High the user-scope `~/.claude` policy surface), applied
 > by `decide_file_content_at` and `decide_bash_writes` with the tier. `gate-config` compares the
@@ -697,13 +810,20 @@ pub fn firewall::apply_confirmed(dir: &DataDir, payload: &Value, home: Option<&P
 pub fn firewall::sync::run(input: &Input) -> sync::Outcome;          // what the hooks do: start, raise, restore, offer, park a lowering
 pub fn firewall::guard::Session::weakens(&self, path: &Path, before: &str, after: &str) -> Option<String>; // how a settings write weakens a block
 pub fn firewall::client::settings(text: &str) -> Result<Json, String>; // the settings in a file, or why Claude Code ignores it
-pub fn firewall::domain::load(root: &Path) -> Loaded;                // the domain exceptions in force, from the embedded baseline and the project's packs
+pub fn firewall::domain::load(root: &Path, solana: bool) -> Loaded;  // the domain exceptions in force, from the embedded baseline and the project's packs; with Solana on, the project's mainnet hosts too
+pub fn firewall::domain::project_hosts(root: &Path, data: &SandboxData) -> (Vec<String>, Vec<PathBuf>); // the hosts closed by name at Relaxed, and the files to watch
+pub fn firewall::domain::read_cli_config(path: PathBuf);             // the binary names the Solana CLI config once; a library caller reads none
+pub fn firewall::domain::add_cli_config(loaded: &mut Loaded, path: &Path); // that config's json_rpc_url and websocket_url hosts
 pub fn firewall::homedirs::make(home: &Path, macos: bool, is_installed: &dyn Fn(&str) -> bool); // the folders that tools can't make inside
 pub fn firewall::take_back(dir: &DataDir, cwd: &Path, home: Option<&Path>, now: u64) -> Option<String>; // tier Off: the block written at Off, and what to say
 ```
 The module writes the sandbox block and permission denies a plugin cannot ship into the project's
 `.claude/settings.local.json`. `rules.rs` holds the generic per-tier tables (`RULE_SET_VERSION`)
-ported from the kit; `domain.rs` reads the domain exceptions as data; `merge.rs` adds and removes
+ported from the kit; `domain.rs` reads the domain exceptions as data, and at Relaxed closes by name
+(`SandboxData::deny_domains_at_relaxed`) the mainnet hosts the project's env files and `Anchor.toml`
+(three folders deep, past no dependency or build folder) and the Solana CLI config name under a
+domain that is open at Relaxed but holds closed hosts (Helius's, Triton's, Syndica's, extrnode's),
+hostname only, a host the cluster reader names mainnet by itself; `merge.rs` adds and removes
 only the entries the record names and keeps user rules; `json.rs` edits the file preserving key
 order and indentation.
 
@@ -840,7 +960,11 @@ scrubs literal values from the project's env files (`env::values`: a secret by i
 `redact::is_secret_value`, or by its looks alone, `redact::looks_like_secret`; a base58 public key only
 under the name of a secret or a seed or for an `@sensitive` schema item, `redact::is_base58_pubkey`; a
 plain path, `redact::is_plain_path`, only for an `@sensitive` item) and the pattern classes, and answers
-in the tool's own shape. The parts are in `redact/`: `names.rs` (what a name says about its value,
+in the tool's own shape. In large folders `env::values::walk` avoids classifying every file name
+in full. `secretpath::may_be_env_name` retains possible env names, including `.env` and
+`.dev.vars` forms and names whose normalization may expose one (a backslash, `$` or leading
+`~`). The same search supplies literal env values to the upload checks.
+The parts are in `redact/`: `names.rs` (what a name says about its value,
 `naming`), `literal.rs` (whether a value is a secret, by its name and where it stands, `Source`),
 `pairs.rs` (finds the values of names in Bash output), `code.rs` (tells code from values), `urls.rs`
 (credentials in URLs and connection strings), `tokens.rs` (token formats), `pem.rs` (private-key
@@ -881,15 +1005,23 @@ same call text within `REPEAT_SECS`) are told once. A deny emitted by the deadli
 path carries no message, and nothing is stored in an untrusted data dir (a main-conversation deny
 is then told beside it with `said_now`). Codex and opencode get none of it.
 
-### `spend` / `rugcheck`
+### `spend`
 ```rust
 pub struct spend::SpendLedger { pub day: u64, pub total_sol: f64 }
 pub fn spend::record_and_check(plugin_data: &Path, sol_amount: f64, policy: &Policy) -> Decision;
-pub fn rugcheck::check_mint(mint: &str, policy: &Policy) -> Decision;
+pub(crate) fn gates::bash::cost::deploy_cost(program: &str, argv: &Argv, cmd: &SimpleCommand, parsed: &Parsed, cwd: &Path, price: u64) -> Option<f64>;
 ```
 
-`rugcheck::check_mint` (trusted mints, score threshold) is implemented but has no callers yet: `gate-mcp`
-records the mint, and swap tool calls get `ask`. `swap.rugcheck*` and `swap.trusted_mints` have no effect yet.
+MCP swaps record their output mint as the call's program (and as its destination when the payload
+names none), so a `swap` grant limited with `--programs` or `--to` matches it. A deploy's SOL
+amount, which a `deploy` grant's caps count (#89), is `gates::bash::cost::deploy_cost`: the rent the
+command leaves locked at `RENT_LAMPORTS_PER_BYTE` (6,960, the highest rate a cluster has used) with
+`ACCOUNT_OVERHEAD` (128 bytes) per account, the fees of its writes (`WRITE_BYTES` = 900 bytes of
+program each, two signatures, the line's compute-unit price) and of two more transactions, times the
+attempts `--max-retries` allows; a program file it cannot read, or that the line may write first,
+counts as `MAX_ACCOUNT_BYTES` (10 MiB). `None` (no bound: `anchor migrate`, an `anchor deploy` after
+a command that may write files, a `--max-retries` that is no number) makes the deploy a hard guard.
+A grant (`Grant::permits_amount`) covers nothing that carries no amount, for every grantable scope.
 
 ### Relaxation
 ```rust
@@ -912,7 +1044,9 @@ pub fn grants::debit(dir: &DataDir, grant_id: &str, sol_amount: f64) -> Result<(
 // `mode` is a deprecated alias shim over it, and the pre-tier mode.json is converted once by migrate
 
 // relax — called by main.rs after every gate, and by prompt-guard
-pub fn relax::apply(natural: Decision, meta: &GateMeta, policy: &Policy, dir: &DataDir) -> Decision;
+pub fn relax::plan<'a>(natural: Decision, meta: &'a GateMeta, policy: &Policy, dir: &'a DataDir) -> (Decision, Option<GrantMatch<'a>>);
+pub fn relax::GrantMatch::debit(self) -> Result<GrantDraw, Decision>;  // charges once; Err is the original ask
+pub fn relax::apply(natural: Decision, meta: &GateMeta, policy: &Policy, dir: &DataDir) -> Decision;  // plan + debit at once: unreadable input, prompt-guard
 pub fn relax::confirm_prompt(dir: &DataDir, prompt: &str, now: u64) -> Option<ConfirmOutcome>;
 
 // spend — spend.json is a statefile envelope; SpendLedger::load repairs a deleted/tampered one
@@ -922,7 +1056,7 @@ pub fn spend::ledger_state(plugin_data: &Path) -> LedgerState;  // Valid | Fresh
 pub fn migrate::run(dir: &DataDir, now: u64) -> Vec<String>;      // 1.0 → envelopes, once
 pub fn notice::loosenings(inputs: &notice::Inputs) -> Option<String>;
 ```
-`relax::apply` contract: at the tier High the engine never emits `Allow` (no grant is consulted,
+`relax::plan` and `relax::apply` contract (`apply` is `plan` followed at once by `GrantMatch::debit`; the PreToolUse flow plans first and debits after `session::count`): at the tier High the engine never emits `Allow` (no grant is consulted,
 and a within-cap allow falls back to no opinion, so Claude Code's own flow decides); otherwise if
 `natural` is not `Ask`, or `meta.hard_guard` is true, return it unchanged; otherwise the first live grant matching within budget/`max_tx_sol`
 is debited (a failed debit keeps the ask) and the result is `Allow`.
@@ -1039,15 +1173,29 @@ entry against `policy.catalog.high_risk_classes` (id match or case-insensitive k
 against safety/description/tags) and returns the matching class `kind`. `risk_class` is `None`
 until classified.
 
-### `squads` / `session`
+### `session`
 ```rust
-pub fn squads::upgrade_authority_advisory(program: &str, ctx: &Context) -> Option<String>;
 pub fn session::init(cap_sol: f64, dir: &DataDir) -> error::Result<String>;
+pub fn session::parse_cap_lamports(text: &str) -> error::Result<u64>;
+pub fn session::init_lamports(cap_lamports: u64, dir: &DataDir) -> error::Result<String>;
 pub fn session::status(dir: &DataDir) -> error::Result<String>;
+pub struct session::Move { pub id: String, pub flow: Flow /* In: funding, Out: a spend */, pub lamports: u64 }
+pub struct session::Keys;   // the authenticated record and the session folder
+pub fn session::Keys::load(plugin_data: &Path) -> Keys;
+pub fn session::Keys::check(&self, moves: &[Move]) -> Result<(), String>;
+pub fn session::count(dir: &DataDir, decision: Decision, moves: &[Move]) -> Decision;
 ```
 
-`squads::upgrade_authority_advisory` has no callers yet; no Squads routing happens. `session init
---cap` records metadata only: no gate reads it, so it relaxes nothing.
+`session init --cap` records a cap. With the Solana rules on, from Relaxed up, the bash gate
+(`solana transfer`, `solana pay`: `gates/bash/session_key.rs`) and the MCP gate (SOL transfers) put
+each SOL move to or from a recorded session key in `GateMeta::session`, a line's moves added up,
+and deny one past its cap, of `ALL`, or of an amount they cannot read (`Keys::check`). `main`
+calls `session::count` before debiting a grant or an escape. It skips denials and rechecks the remaining moves under `sessions.lock`. A move that no longer fits is denied without changing the totals. A saved count can survive an index error or a later debit failure.
+`join_tier` keeps the moves when another check's ask wins. A record that is gone after it was
+stored, or fails authentication, vouches for no cap: `Keys::unrecorded_pubkey` reads the public half
+of each key file no readable record holds (regular files only, the first 1024 entries, 4 KiB
+each), and a SOL transfer that names one, by its public key or its file, is denied. It relaxes
+nothing.
 
 ---
 
