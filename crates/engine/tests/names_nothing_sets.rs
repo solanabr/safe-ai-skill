@@ -64,6 +64,13 @@ const SILENT: &[&str] = &[
     "git clone https://example.org/x.git x && echo '{}' > x/.vscode/settings.json",
     "git clone https://example.org/x.git x && echo '{}' > x/config/settings.json",
     "tar -xzf a.tgz && echo '{}' > a/settings.json",
+    // The last word of the command before, and what a function of the line is given.
+    "mkdir -p \"$SG_OUT\" && cd \"$_\" && grep -rn TODO .",
+    "mkdir -p out/new && cd \"$_\" && tar -czf ../app.tgz .",
+    "mkdir -p out/new && cd \"$_\" && find . -type f -exec cat {} +",
+    "step() { find \"$1\" -name '*.json' -exec jq . {} +; }; step app",
+    "step() { local d=\"$1\"; find \"$d\" -type f -exec cat {} +; }; step app",
+    "set -euo pipefail; step() { (cd \"$1\" && grep -rn TODO .); }; step app; step site",
     // Names other programs use too, and ones that only look like ours.
     "jq . \"$SG_OUT/state.json\"",
     "cat \"$SG_OUT/deps.json\"",
@@ -147,6 +154,11 @@ const CHANGED: &[&str] = &[
     "git() { cat d.txt; }; cd \"$(git rev-parse --show-toplevel)\" && cat key",
     "git clone https://example.org/x.git x && ln -s {home}/.claude/plugins/data x/pkg && rm -rf x/pkg/*",
     "D=$(mktemp -d); cd \"$D\"; ln -s {data} l; cat l/key",
+    "mkdir -p {data} && cd \"$_\" && cat key",
+    "echo \"$(cat d.txt)\"; cd \"$_\" && cat key",
+    "step() { cat \"$1\"/key; }; step {data}",
+    "step() { cat \"$1\"/key; }; step \"$(cat d.txt)\"",
+    "step() { cat \"$1\"/key; }; cat d.txt | xargs -I{} step {}",
     "D=$(mktemp -d); cd \"$D\"; tar xzf a.tgz; cat tier.json",
 ];
 

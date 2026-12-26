@@ -2042,6 +2042,78 @@ fn a_file_the_line_may_write_before_sourcing_it_is_not_trusted() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A folder that a loop's `read` takes from a file the line names, or from what `find` or `ls` lists, is
+/// one below the folder the line is in, unless the hook can read the file and its lines say otherwise. A
+/// file whose text the line writes itself is not read.
+#[test]
+fn a_folder_a_loop_reads_from_a_file_is_one_below_the_lines() {
+    let w = World::new("sites-readloop");
+    for dir in ["app", "site", "data"] {
+        std::fs::create_dir_all(w.proj.join(dir)).unwrap();
+    }
+    let h = w.home.display();
+    for (name, text) in [
+        ("names.txt", "app\nsite\n".to_string()),
+        ("home.txt", format!("app\n{h}\n")),
+        ("tilde.txt", "~\n".to_string()),
+        ("up.txt", "app/../../../..\n".to_string()),
+        ("two.txt", format!("app {h}\n")),
+        ("pairs.txt", "app web\nsite www\n".to_string()),
+        ("many.txt", (0..100).map(|n| format!("p{n}\n")).collect()),
+        (
+            "manyhome.txt",
+            (0..100).map(|n| format!("p{n}\n")).collect::<String>() + &format!("{h}\n"),
+        ),
+    ] {
+        std::fs::write(w.proj.join("data").join(name), text).unwrap();
+    }
+    let there = "(cd \"$d\" && docker run --rm -v .:/w alpine true)";
+    let mut wrong = Vec::new();
+    for command in [
+        format!("while read -r d; do {there}; done < data/names.txt"),
+        format!("while IFS= read -r d; do {there}; done < data/names.txt"),
+        format!("while read -r d; do {there}; done < data/missing.txt"),
+        format!("while read -r d; do {there}; done < data/many.txt"),
+        format!("while read -r d name; do {there}; done < data/pairs.txt"),
+        format!("cat data/names.txt | while read -r d; do {there}; done"),
+        format!("cat data/names.txt | grep -v '^#' | while read -r d; do {there}; done"),
+        format!("find . -maxdepth 1 -type d | while read -r d; do {there}; done"),
+        format!("ls | while read d; do {there}; done"),
+        format!("cd \"$SAS_SITES_NOT_SET\" && while read -r d; do {there}; done < data/names.txt"),
+        "while read -r d; do (cd \"$d/web\" && docker run --rm -v \"$PWD\":/w alpine true); done < data/names.txt".to_string(),
+        "while read -r d; do cd \"$d\" && docker compose up -d; cd ..; done < data/names.txt".to_string(),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if !got.is_empty() {
+            wrong.push(format!("{command}: {got:?}, want silent"));
+        }
+    }
+    for command in [
+        format!("while read -r d; do {there}; done < data/home.txt"),
+        format!("while read -r d; do {there}; done < data/tilde.txt"),
+        format!("while read -r d; do {there}; done < data/up.txt"),
+        format!("while read -r d name; do {there}; done < data/two.txt"),
+        format!("while read -r d; do {there}; done < data/manyhome.txt"),
+        format!("cat data/home.txt | while read -r d; do {there}; done"),
+        format!("cd data && while read -r d; do {there}; done < home.txt"),
+        format!("P=$PWD; cd \"$SAS_SITES_NOT_SET\" && while read -r d; do {there}; done < \"$P/data/home.txt\""),
+        format!("cd \"$(cat x)\" && while read -r d; do {there}; done < data/names.txt"),
+        format!("echo {h} > data/names.txt; while read -r d; do {there}; done < data/names.txt"),
+        format!("sed 's/a/b/' data/names.txt | while read -r d; do {there}; done"),
+        format!("while read -r d; do d=$(cat x); {there}; done < data/names.txt"),
+        "while read -r d; do (cd ~ && docker run --rm -v .:/w alpine true); done < data/names.txt"
+            .to_string(),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if got.is_empty() {
+            wrong.push(format!("{command}: silent"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Code the hook does not read names no folder by itself: what a program prints for `eval` or `source`,
 /// a file a program may have made or one too large to read, a command a variable nothing sets names.
 /// The line stays where it is. A file's text may name any folder, since the session may have written

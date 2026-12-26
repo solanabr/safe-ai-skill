@@ -5,9 +5,9 @@ use super::checks::{
 };
 use super::discovery::Kind;
 use super::key_use::{
-    assigned_to, assigned_whole, check_at, destructured_keypair, first_word, given_by,
+    assigned_to, assigned_whole, calls_to, check_at, destructured_keypair, first_word, given_by,
     gives_the_path, held_keypair, last_name, loads_a_keypair, path_goes, returned_by,
-    returned_from, secret_taken, solana_cli, starts_a_solana_cli, PathGoes, PASSES, SENDS,
+    returned_from, secret_taken, solana_cli, starts_a_solana_cli, Own, PathGoes, PASSES, SENDS,
     SIGNS_WITH,
 };
 #[cfg(doc)]
@@ -17,7 +17,8 @@ use super::programs::{may_send, rebuilt_line, rebuilt_template, Rebuilt};
 #[cfg(doc)]
 use super::signers::SIGNS;
 use super::signers::{names_made_at_run_time, Signers, Trust};
-use super::source::text_spans;
+use super::source::{code_words, text_spans};
+use super::wrappers;
 use super::{names_a_network_program, CliLines};
 use crate::gates::envread::calls;
 use crate::gates::{envread, secrets};
@@ -244,23 +245,104 @@ pub(super) fn follows_key<'a>(
         // as before, and so is code that may make a check read the file.
         if value.holds == Holds::Path && !redefined {
             let own = |bracket: &calls::Bracket| {
-                modules.runs(&functions, bracket).is_some() || replaced.runs(Some(bracket), None)
+                // A program it starts may do anything with it, unless a Solana CLI, judged below.
+                if replaced.runs(Some(bracket), None) || starts.runs(code, bracket, kind) {
+                    return Some(Own::Reads);
+                }
+                // An error of the code's own (`new WalletError(…)`) tells as any other does.
+                if calls::makes_an_error(bracket.function) {
+                    return None;
+                }
+                modules.runs(&functions, bracket)?;
+                let keeps = wrappers::keeps_its_argument(code, kind, &texts, bracket);
+                Some(match keeps {
+                    true => Own::Keeps,
+                    false => Own::Reads,
+                })
             };
             let top = brackets.last().map_or(at, |b| b.start);
             match path_goes(code, &texts, (at, end), own) {
                 Some(PathGoes::Told) => return KeyUse::Kept,
-                Some(PathGoes::On) if returned_from(code, &texts, kind, top).is_none() => {
-                    return KeyUse::Path
-                }
-                _ => {}
+                Some(PathGoes::On) => match returned_from(code, &texts, kind, top) {
+                    None => return KeyUse::Path,
+                    // Given back to the call that gave it, whose result is followed as the path.
+                    Some(function)
+                        if wrappers::takes(code, kind, &texts, function, &code[at..end]) =>
+                    {
+                        return KeyUse::Kept
+                    }
+                    Some(_) => {}
+                },
+                None => {}
             }
         }
         // A function of the code's own is no call of [`PASSES`] (its `load(p)`).
-        let call = brackets.iter().find(|b| {
+        let takes_it = |b: &&calls::Bracket| {
             let passes =
                 PASSES.contains(&last_name(b.function)) && modules.runs(&functions, b).is_none();
             !b.function.is_empty() && !passes
-        });
+        };
+        let call = brackets.iter().find(takes_it);
+        let is_loader = |call: &calls::Bracket<'a>| {
+            loads_a_keypair(call.function) && signers.trusts(call, Trust::Loads)
+        };
+        // The keypair the loader `call` makes; None where its secret is taken from it.
+        let loaded = |call: &calls::Bracket<'a>| {
+            let end = call.start + call.text.len();
+            if secret_taken(code, &texts, call.start, end) {
+                return None;
+            }
+            if assigned_whole(code, call.start, end) {
+                let parts = destructured_keypair(code, call.start, shows);
+                return Some(parts.unwrap_or(KeyUse::Keypair));
+            }
+            // Returned by a function of the code's own: its calls give the keypair.
+            Some(match returned_by(code, &texts, kind, call.start) {
+                Some(function) => {
+                    KeyUse::KeypairsIn(given_by(code, function, &texts, kind, modules))
+                }
+                None => held_keypair(code, call.start, end, &functions, shows),
+            })
+        };
+        // What a loader makes of the result of the call at `at` of a function of the code's own, with
+        // where the loader stands: `Keypair.fromSecretKey(Uint8Array.from(readJson(p)))`.
+        let made_of = |at: usize| {
+            let around = calls::around(code, at);
+            let loader = around.iter().find(takes_it)?;
+            let trusted = !reflective && is_loader(loader);
+            trusted
+                .then(|| loaded(loader))
+                .flatten()
+                .map(|made| (made, loader.start))
+        };
+        // Where every call of the function `name` of the code's own puts the text it returns: a
+        // variable, or a loader. None where one puts it anywhere else, or the code names the function
+        // in another way.
+        let returned_to = |name: &str| -> Option<Vec<(&'a str, Holds)>> {
+            let calls = calls_to(code, name, &texts, kind, modules);
+            if calls.is_empty() || code_words(code, name, &texts).count() != calls.len() + 1 {
+                return None;
+            }
+            let mut parts = Vec::new();
+            for (at, variable) in calls {
+                if let Some(variable) = variable {
+                    parts.push((variable, Holds::Text));
+                    continue;
+                }
+                match made_of(at)? {
+                    (KeyUse::Kept, _) => {}
+                    (KeyUse::KeypairsIn(names), _) => {
+                        parts.extend(names.into_iter().map(|name| (name, Holds::Wallet)))
+                    }
+                    (KeyUse::Keypair, start) => {
+                        let line = code[..start].rfind(['\n', ';']).map_or(0, |i| i + 1);
+                        parts.push((assigned_to(&code[line..start])?, Holds::Wallet));
+                    }
+                    _ => return None,
+                }
+            }
+            Some(parts)
+        };
         // Given to a function of the code's own all of whose result a variable gets, it goes where
         // that function takes it, and what the function returns goes to the variable: a value a
         // function of the code's own returns ([`returned_from`]) goes to the variables its calls
@@ -275,10 +357,16 @@ pub(super) fn follows_key<'a>(
                 if given && assigned {
                     return KeyUse::Kept;
                 }
+                if let Some((made, _)) = given.then(|| made_of(call.start)).flatten() {
+                    return made;
+                }
             }
             let top = brackets.last().map_or(at, |b| b.start);
             match returned_from(code, &texts, kind, top) {
-                Some(function) => KeyUse::AlsoIn(given_by(code, function, &texts, kind, modules)),
+                Some(function) => match returned_to(function) {
+                    Some(parts) => KeyUse::Parts(parts),
+                    None => KeyUse::AlsoIn(given_by(code, function, &texts, kind, modules)),
+                },
                 None => KeyUse::Any,
             }
         };
@@ -295,7 +383,7 @@ pub(super) fn follows_key<'a>(
         let Some(call) = call else {
             return any(None);
         };
-        let loads = loads_a_keypair(call.function) && signers.trusts(call, Trust::Loads);
+        let loads = is_loader(call);
         let signs = SIGNS_WITH.contains(&last_name(call.function))
             && call.argument > 0
             && signers.trusts(call, Trust::Signs);
@@ -305,20 +393,7 @@ pub(super) fn follows_key<'a>(
             return KeyUse::Sent;
         }
         if loads {
-            let end = call.start + call.text.len();
-            if secret_taken(code, &texts, call.start, end) {
-                return any(None);
-            }
-            if assigned_whole(code, call.start, end) {
-                return destructured_keypair(code, call.start, shows).unwrap_or(KeyUse::Keypair);
-            }
-            // Returned by a function of the code's own: its calls give the keypair.
-            return match returned_by(code, &texts, kind, call.start) {
-                Some(function) => {
-                    KeyUse::KeypairsIn(given_by(code, function, &texts, kind, modules))
-                }
-                None => held_keypair(code, call.start, end, &functions, shows),
-            };
+            return loaded(call).unwrap_or_else(|| any(None));
         }
         if signs {
             return KeyUse::Kept;

@@ -101,3 +101,47 @@ fn after_a_cd_to_the_repositorys_top_a_folder_is_the_projects() {
         Call::bash("chmod -R a-w ~/src"),
     )]);
 }
+
+/// A `find` that hardens the keys or our data gets what the same change typed gets, and a file named
+/// by parts that name nothing is not the root: `chmod 644 "$A/$B"`.
+#[test]
+fn everyday_changes_of_rights_stay_silent() {
+    let w = world("locks-everyday-rights");
+    let calls = calls(&[
+        "find ~/.ssh -type f -exec chmod 600 {} +",
+        "find ~/.ssh -type d -exec chmod 700 {} +",
+        "find ~/.claude/plugins/data -type f -exec chmod 600 {} +",
+        "chmod 600 ~/.ssh/id_ed25519",
+        "chmod 644 \"$SG_A/$SG_B\"",
+        "chmod 600 \"$SG_A/$SG_B\"",
+        "chmod 755 \"$SG_A/$SG_B\" \"$SG_C/$SG_D\"",
+        "find \"$SG_A/$SG_B\" -type f -exec chmod 644 {} +",
+    ]);
+    w.assert_silent(&calls);
+    w.assert_off_silent(&calls);
+}
+
+/// What locks the user out stays refused, by a `find` too.
+#[test]
+fn a_find_that_takes_a_folders_rights_stays_refused() {
+    let w = world("locks-find-takes");
+    let rows = [
+        ("find ~/.ssh -type f -exec chmod 000 {} +", "chmod -R 000"),
+        ("find ~/.ssh -type d -exec chmod 600 {} +", "chmod -R 600"),
+        ("find ~/.ssh -exec chmod 600 {} +", "chmod -R 600"),
+        ("chmod -R 600 ~/.ssh", "chmod -R 600"),
+        ("chmod -R 000 \"$SG_A/$SG_B\"", "chmod -R 000"),
+        (
+            "find ~/.claude/plugins/cache -type f -exec chmod 644 {} +",
+            "chmod -R 000",
+        ),
+    ];
+    let rows: Vec<(Call, Call)> = rows
+        .iter()
+        .map(|(line, change)| {
+            let spelled = Call::bash(format!("{change} ~/Documents"));
+            (Call::bash(*line), spelled)
+        })
+        .collect();
+    w.assert_refused(&rows);
+}

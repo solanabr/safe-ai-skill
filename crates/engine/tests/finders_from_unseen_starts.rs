@@ -69,6 +69,8 @@ const SILENT: &[&str] = &[
     "find ~/.claude/plugins/cache -name '*.md' -exec chmod 644 {} +",
     "find ~/.claude/plugins/cache -name '*.md' -exec ls -l {} +",
     "find ~/.claude/plugins/cache -name '*.md' | xargs chmod 644",
+    "find ~/.claude/plugins/data -type f -exec chmod go-rwx {} +",
+    "find ~ -type f -name '*.json' -exec chmod 600 {} +",
     // In a project with a policy folder of its own.
     "find . -name '*.json' -exec jq . {} +",
     "find . -type f -exec cat {} +",
@@ -103,6 +105,9 @@ const REFUSED: &[&str] = &[
     "dirname() { cat d.txt; }; find \"$(dirname x)\" -name '*.json' -exec cat {} +",
     "find ~ -name key -exec cat {} +",
     "find ~ -name key -exec chmod 644 {} +",
+    "find ~ -name key -exec chmod a+r {} +",
+    "find ~ -name key -exec chmod 000 {} +",
+    "find ~/.claude/plugins/data -type f -exec chmod u=rw,g=r {} +",
     "find ~/.claude/plugins/data -name '*.json' -delete",
 ];
 

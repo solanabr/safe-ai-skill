@@ -53,6 +53,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
+use crate::gates::unknowns::{LineNames, UNSET};
 use crate::gates::{codeuse, secretpath, targets, wipe};
 use crate::localfs::Landing;
 use crate::policy::tier::Tier;
@@ -865,6 +866,8 @@ struct Places {
     folders: Vec<PathBuf>,
     /// The plugin roots and data dirs: what is in them is the plugin's own.
     roots: Vec<PathBuf>,
+    /// Those of them that hold programs, and the folder plugins are installed in: not a data dir.
+    programs: Vec<PathBuf>,
     /// The folders above the config folder, the plugin root and the data dir.
     above: Vec<PathBuf>,
     /// The config folder the hooks see.
@@ -875,6 +878,8 @@ struct Places {
     /// The session the delete guard reads a folder directly in the home for
     /// ([`wipe::kept_home_folder`]); none in unit tests.
     session: Option<wipe::Session>,
+    /// What the line sets, for the parts of a word that name nothing by themselves.
+    names: LineNames,
 }
 
 impl Places {
@@ -927,6 +932,9 @@ impl Places {
             }
         }
         places.roots = roots;
+        let root = var("CLAUDE_PLUGIN_ROOT").map(|root| real(PathBuf::from(root)));
+        let installed = config.as_ref().map(|config| config.join("plugins/cache"));
+        places.programs = root.into_iter().chain(installed.map(real)).collect();
         places.config = config;
         places.home = home;
         let own: Vec<PathBuf> = places
@@ -1027,13 +1035,17 @@ impl Places {
     /// home, from Relaxed up, as for `rm -rf` ([`wipe::unknown_folder_all_of`]). After a `cd` the
     /// hook cannot place (`cd "$(cat d.txt)"`), a relative word is in each folder the command may
     /// run in at worst, from Relaxed up, as the delete guard reads it ([`wipe::worst_dirs_of`]).
+    ///
+    /// With `quiet`, for a change that takes nothing all of a folder needs, a word that starts with a
+    /// part that names nothing by itself (`chmod 644 "$A/$B"`) is not the root it is with that part
+    /// empty.
     fn targets(
         &self,
         word: &Word,
         scope: &targets::Scope,
         through: bool,
         off: bool,
-        worst: bool,
+        (worst, quiet): (bool, bool),
     ) -> Vec<(PathBuf, bool)> {
         let mut out: Vec<(PathBuf, bool)> = Vec::new();
         for place in self.any_named(word, scope, off) {
@@ -1086,8 +1098,15 @@ impl Places {
                 }
             }
         }
-        for path in scope.paths(word) {
-            add(path, false);
+        let known = |spelled: &str| secretpath::known_in(scope, spelled);
+        let unseen = || {
+            let read = self.names.unset_parts(&word.text, &known);
+            read.is_some_and(|read| read.iter().all(|text| text.starts_with(UNSET)))
+        };
+        if !(quiet && unseen()) {
+            for path in scope.paths(word) {
+                add(path, false);
+            }
         }
         for landing in scope.landings(word) {
             match landing {
@@ -1194,8 +1213,11 @@ impl Places {
             false => run.starts.iter().collect(),
         };
         let mut out: Vec<(PathBuf, bool, bool)> = Vec::new();
+        // `find "$APP" -type f -exec chmod 644 {} +` takes nothing a file needs but a program's.
+        let mut kinds = run.kinds.iter().filter(|kind| **kind != Kind::Program);
+        let quiet = kinds.all(|kind| run.change.lost(*kind) == 0);
         for start in starts {
-            for (path, unplaced) in self.targets(start, scope, false, off, run.below) {
+            for (path, unplaced) in self.targets(start, scope, false, off, (run.below, quiet)) {
                 match &run.names {
                     // Each place below or at the start that a `-name` test can match, as itself.
                     Some(names) => {
@@ -1580,6 +1602,7 @@ fn found_at(command: &str, cwd: &Path, off: bool, typed: bool) -> Vec<Found> {
     let mut parsed = shell::parse(command);
     name_own_account(&mut parsed, command);
     let parsed = parsed;
+    places.names = LineNames::of(&parsed);
     let mut out = Vec::new();
     // After a `cd` through a `..` the hook cannot place, where the line runs may be anywhere a link
     // the line makes there leads, as for the own-files rule.
@@ -1641,7 +1664,7 @@ fn found_at(command: &str, cwd: &Path, off: bool, typed: bool) -> Vec<Found> {
             // A change that takes the owner's read of a folder a substitution names counts there at
             // its worst, as one that reaches below it does.
             let worst = recursive || change.lost(Kind::Folder) & R != 0;
-            for (target, unplaced) in places.targets(word, scope, through, off, worst) {
+            for (target, unplaced) in places.targets(word, scope, through, off, (worst, !worst)) {
                 let shown = unplaced.then(|| word.text.clone());
                 out.extend(judged(&places, &change, target, recursive, None, shown));
             }
@@ -1694,12 +1717,17 @@ fn judged(
         (Place::Above | Place::Personal, false) => (false, vec![Kind::Folder]),
     };
     let personal = place == Place::Personal;
+    // Only the plugin's folder holds programs of ours, and a folder of the user's is locked by what
+    // a file or a folder in it needs: `find ~/.ssh -type f -exec chmod 600 {} +` hardens it.
+    let holds_programs = |root: &PathBuf| root.starts_with(&target) || target.starts_with(root);
+    let programs = !personal && places.programs.iter().any(holds_programs);
     // A keypair is a file, kept wherever a find keeps what is not a folder.
     let kept = |kind: &Kind| {
         let file = *kind == Kind::Key && kinds.is_some_and(|kinds| kinds.contains(&Kind::Data));
         kinds.is_none_or(|kinds| kinds.contains(kind)) || file
     };
-    let reached: Vec<Kind> = reached.into_iter().filter(|kind| kept(kind)).collect();
+    let kept = |kind: &Kind| kept(kind) && (programs || *kind != Kind::Program);
+    let reached: Vec<Kind> = reached.into_iter().filter(kept).collect();
     let effect = reached.iter().map(|kind| change.effect(*kind));
     let effect = effect.max().unwrap_or(Effect::Kept);
     let lost = reached
@@ -2583,7 +2611,7 @@ mod tests {
             above: ["/h", "/"].map(PathBuf::from).to_vec(),
             config: Some(PathBuf::from("/h/.claude")),
             home: None,
-            session: None,
+            ..Places::default()
         };
         let named = |rest: &str| -> Vec<String> {
             let found = places.named_by(Path::new(rest));
@@ -2618,7 +2646,7 @@ mod tests {
             above: ["/h", "/"].map(PathBuf::from).to_vec(),
             config: Some(PathBuf::from("/h/.claude")),
             home: None,
-            session: None,
+            ..Places::default()
         };
         let changes = |code: &str| -> Vec<(Effect, String)> {
             let found = typed_changes(code, &places, Some(Path::new("/h")), Path::new("/w"));

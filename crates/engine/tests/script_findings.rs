@@ -402,8 +402,9 @@ fn at_off_a_keypair_script_is_decided_as_typed() {
 
 /// A check that answers only whether the keypair is there (`fs.existsSync`, `os.path.exists`) shows
 /// none of it, so printing its answer beside signing with the wallet is silent typed and as a
-/// script, however else the code spells the file. Printing its metadata (`fs.statSync`) where the
-/// code spells the file another way keeps the typed deny, and the script's read of it is a finding.
+/// script, however else the code spells the file. So is printing its size and times
+/// (`fs.statSync`), which 377 kept refused: a call that only tells about the file shows none of its
+/// key either.
 #[test]
 fn an_existence_check_beside_signing_is_silent_typed_and_as_a_script() {
     let w = keyed_world("exists-check");
@@ -428,7 +429,8 @@ fn an_existence_check_beside_signing_is_silent_typed_and_as_a_script() {
     let rows = [
         ("e1.js", js("fs.existsSync(wallet)"), "", ""),
         ("e2.py", py, "", ""),
-        ("e3.js", js("fs.statSync(wallet)"), "ask", "deny"),
+        // Its size and times show none of the key.
+        ("e3.js", js("fs.statSync(wallet)"), "", ""),
     ];
     let mut wrong = Vec::new();
     for (name, text, script_want, typed_want) in rows {

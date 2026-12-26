@@ -35,7 +35,7 @@ use serde_yaml::Value;
 use crate::context::shell::{self, base_name, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
-use crate::gates::cds::{scope_in, ByCd};
+use crate::gates::cds::{folder_read, scope_in, ByCd, Folder};
 use crate::gates::sshdir::{self, WordFor};
 use crate::gates::targets::LineLinks;
 use crate::gates::unknowns::{self, LineNames};
@@ -265,7 +265,7 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
     let mut found = Findings::default();
     let mut what = "container run";
     // `cd infra && docker compose up`: compose reads the files where it runs.
-    targets::walk(&parsed, start, &mut |cmd, _, scope| {
+    targets::walk(&parsed, start, &mut |cmd, streams, scope| {
         if scope.pass() != pass {
             (pass, ran, cds) = (scope.pass(), false, ByCd::default());
         }
@@ -274,8 +274,11 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         cds.then(None);
         if matches!(cmd.program().as_str(), "cd" | "chdir" | "pushd") {
             // A function or an alias of that name goes where the shared reader has it go.
-            let own = scope.redefines(&cmd.program());
-            cds.then((!own).then(|| cd_dirs(cmd, scope, &dirs)).flatten());
+            if scope.redefines(&cmd.program()) {
+                return;
+            }
+            let read = streams.and_then(|s| read_dirs(&parsed, s.command, cmd, scope, &dirs));
+            cds.then(read.or_else(|| cd_dirs(cmd, scope, &dirs)));
             return;
         }
         let peeled;
@@ -877,9 +880,13 @@ fn store_at(raw: &str, here: &Here, word: bool) -> Option<PathBuf> {
             let path = here.dir.join(&text.text);
             let landed = crate::localfs::landing_of(&path).into_place();
             let real = crate::localfs::canonicalize(&path).ok();
+            // Through a link the line makes and spells out.
+            let led = led(&lexical(&path), here.own).unwrap_or_default();
             [Some(lexical(&path)), landed, real]
-        })
-        .flatten();
+                .into_iter()
+                .flatten()
+                .chain(led)
+        });
     places.find(|place| credpaths::is_credential(place))
 }
 
@@ -1030,6 +1037,46 @@ fn cd_dirs<'a>(
             for place in std::iter::once(lexical(&path)).chain(physical) {
                 enter(&mut out, here, &place, placed, under.clone());
             }
+        }
+    }
+    Some(out)
+}
+
+/// Where the `cd` `cmd`, the line's command `at`, leaves the line from each of `dirs` when it goes into a
+/// folder that a loop's `read` gives ([`folder_read`]); `None` for any other, and from a folder the hook
+/// cannot place.
+fn read_dirs<'a>(
+    parsed: &shell::Parsed,
+    at: usize,
+    cmd: &SimpleCommand,
+    scope: &targets::Scope,
+    dirs: &[Here<'a>],
+) -> Option<Vec<Here<'a>>> {
+    let mut out: Vec<Here<'a>> = Vec::new();
+    for here in dirs {
+        if here.placed != Placed::Here {
+            return None;
+        }
+        let under = here.below.clone().unwrap_or_default();
+        match folder_read(parsed, at, cmd, &scope_in(scope, &here.dir))? {
+            Folder::Among(folders) => {
+                for dir in &folders {
+                    // A relative one is in the folder that names nothing, as the file is.
+                    if here.below.is_some() && dir.starts_with(&here.dir) {
+                        enter(&mut out, here, &here.dir, Placed::Here, Some(under.clone()));
+                        continue;
+                    }
+                    let real = crate::localfs::canonicalize(dir).ok();
+                    for place in std::iter::once(dir.clone()).chain(real) {
+                        enter(&mut out, here, &place, Placed::Here, None);
+                    }
+                }
+            }
+            Folder::Unset(rest) => {
+                let below = below(&under.join(rest));
+                enter(&mut out, here, &here.dir, Placed::Here, Some(below));
+            }
+            Folder::Placed | Folder::Anywhere => return None,
         }
     }
     Some(out)
@@ -1304,8 +1351,16 @@ fn host_path_risk(raw: &str, here: &Here) -> Option<Mount> {
             }
             Landing::Unknown { .. } | Landing::Plain => {}
         }
+        // Through a link the line makes and spells out (`ln -s ~ out/m && docker run -v ./out/m:/w`),
+        // or to that link itself: the place it leads to.
+        for place in led(&lexical(&path), here.own).iter().flatten() {
+            risk = stricter(risk, place_risk(raw, &place.to_string_lossy()));
+            if let Ok(real) = crate::localfs::canonicalize(place) {
+                risk = stricter(risk, place_risk(raw, &real.to_string_lossy()));
+            }
+        }
         // Through a part the line makes or re-points a link at, which may lead anywhere: the rest
-        // after it counts in each home, and the home itself when nothing follows.
+        // after it counts in each home.
         if let Some(rest) = after_made(&text, dir, here.links) {
             for home in &homes {
                 let place = lexical(&home.join(&rest));
@@ -1748,6 +1803,37 @@ mod tests {
 
     fn d(cmd: &str, tier: Tier) -> Option<Verdict> {
         decide(cmd, Path::new("/tmp/proj"), &Policy::default(), tier)
+    }
+
+    /// A mount of a link the line itself makes, or through one, mounts the place the link leads to, with
+    /// or without an archive unpacked beside it.
+    #[test]
+    fn a_link_the_line_makes_is_mounted_as_what_it_leads_to() {
+        let dir = std::env::temp_dir().join(format!("sas-made-links-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let asks = |line: &str| decide(line, &dir, &Policy::default(), tier).is_some();
+            for line in [
+                "ln -s ~ out/m; docker run -v ./out/m:/w img",
+                "unzip a.zip -d out; ln -s ~ out/m; docker run -v ./out/m:/w img",
+                "ln -s ~ out/m && docker run -v \"$PWD/out/m\":/w img",
+                "ln -s ~ m && docker run --mount type=bind,source=./m,target=/w img",
+                "cd out && ln -s ~ m && docker run -v ./m:/w img",
+                "ln -s / m && docker run -v ./m:/w img",
+                "ln -s ~ m && docker run -v ./m/.aws:/w img",
+            ] {
+                assert!(asks(line), "{tier:?}: {line}");
+            }
+            for line in [
+                "ln -sfn releases/3 current && docker run -v ./current:/w img",
+                "ln -s ../shared out/m && docker run -v ./out/m:/w img",
+                "ln -s ~ out/m; docker run -v ./out/n:/w img",
+                "ln -s ~/code/app m && docker run -v ./m:/w img",
+            ] {
+                assert!(!asks(line), "{tier:?}: {line}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A file the line sources may set any name, which names nothing by itself; one that the file, as

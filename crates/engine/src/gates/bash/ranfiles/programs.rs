@@ -203,7 +203,16 @@ fn value_parts(
         }
         return Some(out);
     }
-    let same = [".resolve()", ".absolute()", ".expanduser()"].map(|suffix| (suffix, ""));
+    let same = [
+        ".resolve()",
+        ".absolute()",
+        ".expanduser()",
+        ".as_posix()",
+        ".toString()",
+        ".trim()",
+        ".strip()",
+    ];
+    let same = same.map(|suffix| (suffix, ""));
     for (suffix, up) in [(".parent", "/..")].into_iter().chain(same) {
         if let Some(of) = expr.strip_suffix(suffix) {
             let mut made = part(from, of);
@@ -259,6 +268,9 @@ fn value_parts(
         };
         return Some(part(given_at, given));
     }
+    if let Some((at, given)) = member_value(code, expr, from) {
+        return Some(part(at, given));
+    }
     let Some(open) = expr.find('(') else {
         return unknown();
     };
@@ -291,6 +303,46 @@ fn value_parts(
         name if MAKES_A_PATH.contains(&name) => Some(arg(args.first()?)),
         _ => unknown(),
     }
+}
+
+/// The value of the member `expr` names (`cfg.wallet`, `cfg['wallet']`) of an object the code spells
+/// out before `at` and sets no member of, with where it stands in `code`.
+fn member_value<'c>(code: &'c str, expr: &str, at: usize) -> Option<(usize, &'c str)> {
+    let end = expr.find(['.', '['])?;
+    let (object, member) = expr.split_at(end);
+    let member = match member.strip_prefix('.') {
+        Some(name) => name,
+        None => {
+            let quoted = member.strip_prefix('[')?.strip_suffix(']')?.trim();
+            let quote = quoted.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+            quoted.strip_prefix(quote)?.strip_suffix(quote)?
+        }
+    };
+    if !is_name(object) || !is_name(member) {
+        return None;
+    }
+    let given = value_of(code, object, at)?;
+    let spelled = statement_of(given.trim_start());
+    let start = offset_of(code, spelled)?;
+    if reassigned(code, object, at) || changed_after(code, object, start, at) {
+        return None;
+    }
+    let set = [
+        format!("{object}.{member}"),
+        format!("{object}['{member}']"),
+        format!("{object}[\"{member}\"]"),
+    ];
+    let sets = |name: &String| {
+        code.match_indices(name.as_str()).any(|(found, _)| {
+            let after = code[found + name.len()..].trim_start();
+            after.starts_with('=') && !after.starts_with("==")
+        })
+    };
+    if set.iter().any(sets) {
+        return None;
+    }
+    let (offset, value) = member_of(spelled, member)?;
+    Some((start + offset, value))
 }
 
 /// Whether the text in brackets `text` (`("~/x")`) is a string literal alone.
@@ -541,13 +593,9 @@ fn lines_of(
         after.extend(strings.map(|span| (span.start, restored(&code[span.clone()]))));
     }
     let spans: Vec<Range<usize>> = comments.iter().chain(&texts).cloned().collect();
-    // A function that only reads a file is no wrapper ([`Start::file_read`]).
-    let starting: Vec<Start> = starts
-        .iter()
-        .filter(|start| start.launched.is_some())
-        .cloned()
-        .collect();
-    after.extend(super::wrappers::calls_of(code, kind, &starting, &spans));
+    // One that only reads a file is judged for a script's findings alone ([`Start::file_read`]):
+    // `function log(f) { console.log(fs.readFileSync(f)); }`, then `log(wallet)`.
+    after.extend(super::wrappers::calls_of(code, kind, starts, &spans));
     if !after.is_empty() {
         let texts: Vec<&str> = after.iter().map(|(_, text)| text.as_str()).collect();
         let all = format!("{code}\n{}", texts.join("\n"));
@@ -700,10 +748,13 @@ const FILE_NAMES: &[&str] = &[
     "copytree",
     "cp",
     "cpSync",
+    "import",
     "lchmod",
     "lchmodSync",
     "lchown",
     "lchownSync",
+    "link",
+    "linkSync",
     "move",
     "open",
     "readFile",
@@ -722,6 +773,8 @@ const FILE_NAMES: &[&str] = &[
     "rmdir",
     "rmdirSync",
     "rmtree",
+    "symlink",
+    "symlinkSync",
     "unlink",
     "unlinkSync",
 ];
@@ -734,6 +787,8 @@ enum FileOp {
     RemoveDir,
     Move,
     Copy(bool),
+    /// A link to a file, a symbolic one or not.
+    Link(bool),
     Owner,
     Mode,
     /// A read of a file, for a script's findings only ([`Start::file_read`]).
@@ -780,7 +835,11 @@ fn file_op(
         (_, "chownSync" | "chown" | "lchownSync" | "lchown") if node => (Owner, Some(1)),
         (_, "chmodSync" | "chmod" | "lchmodSync" | "lchmod") if node => (Mode, Some(1)),
         (_, "readFileSync" | "readFile" | "createReadStream") if node => (Read, None),
-        ("require", "require") => (Read, None),
+        ("require", "require" | "import") => (Read, None),
+        ("os", "link") if python => (Link(false), None),
+        ("os", "symlink") if python => (Link(true), None),
+        (_, "linkSync" | "link") if node => (Link(false), None),
+        (_, "symlinkSync" | "symlink") if node => (Link(true), None),
         _ => return None,
     })
 }
@@ -796,6 +855,10 @@ fn file_starts(code: &str, kind: Kind, from: usize) -> Vec<Start> {
     let (comments, texts) = text_spans(code, kind);
     let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
     let mut out = Vec::new();
+    let aliases = match kind {
+        Kind::Node => reader_aliases(code),
+        _ => Vec::new(),
+    };
     for (open, _) in code.match_indices('(') {
         if open < from {
             continue;
@@ -805,7 +868,9 @@ fn file_starts(code: &str, kind: Kind, from: usize) -> Vec<Start> {
         }
         let before = &code[..open];
         let name = &before[before.trim_end_matches(part).len()..];
-        if !FILE_NAMES.contains(&name)
+        let reader = aliases.iter().find(|(alias, _)| *alias == name);
+        let reader = reader.map(|(_, reader)| *reader);
+        if !(FILE_NAMES.contains(&name) || reader.is_some())
             || secrets::in_spans(&texts, open)
             || secrets::in_spans(&comments, open)
         {
@@ -818,7 +883,45 @@ fn file_starts(code: &str, kind: Kind, from: usize) -> Vec<Start> {
         else {
             continue;
         };
-        out.extend(file_start(code, kind, call, name));
+        match reader.filter(|_| call.function == name) {
+            Some(reader) => out.extend(file_start(code, kind, call, name, Some(reader))),
+            None => out.extend(file_start(code, kind, call, name, None)),
+        }
+    }
+    out
+}
+
+/// The names Node code gives a reader of files, each with the reader: `const read = fs.readFileSync`,
+/// `const { readFileSync: read } = fs`, `import { readFileSync as read } from 'fs'`.
+fn reader_aliases(code: &str) -> Vec<(&str, &'static str)> {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let mut out = Vec::new();
+    for reader in ["readFileSync", "readFile", "createReadStream"] {
+        for (at, _) in code.match_indices(reader) {
+            let after = &code[at + reader.len()..];
+            let renamed = after
+                .trim_start()
+                .strip_prefix(':')
+                .or(after.strip_prefix(" as "));
+            let alias = match renamed {
+                Some(name) => {
+                    let name = name.trim_start();
+                    &name[..name.find(|c: char| !part(c)).unwrap_or(name.len())]
+                }
+                None if after.is_empty() || after.starts_with([';', '\n', ',', ' ']) => {
+                    let object = code[..at]
+                        .strip_suffix('.')
+                        .map(|b| b.trim_end_matches(part));
+                    let given = object.map(str::trim_end).and_then(|b| b.strip_suffix('='));
+                    let named = given.map_or("", str::trim_end);
+                    &named[named.trim_end_matches(part).len()..]
+                }
+                None => "",
+            };
+            if !alias.is_empty() && !out.iter().any(|(name, _)| *name == alias) {
+                out.push((alias, reader));
+            }
+        }
     }
     out
 }
@@ -896,8 +999,15 @@ fn path_before(code: &str, dot: usize) -> Option<(usize, &str)> {
     }
 }
 
-/// The start of the file call `call`, named `name`, of `code`; None for no file call.
-fn file_start(code: &str, kind: Kind, call: &calls::Bracket, name: &str) -> Option<Start> {
+/// The start of the file call `call`, named `name`, of `code`, which may be a name the code gives the
+/// `reader` ([`reader_aliases`]); None for no file call.
+fn file_start(
+    code: &str,
+    kind: Kind,
+    call: &calls::Bracket,
+    name: &str,
+    reader: Option<&str>,
+) -> Option<Start> {
     // A method of the path a `Path(…)` call just before it makes (`Path('x').unlink()`), or a
     // path in brackets (`(Path.home() / 'x').read_text()`): the brackets around it start at its
     // `.`, so its receiver is that call or those brackets.
@@ -920,9 +1030,20 @@ fn file_start(code: &str, kind: Kind, call: &calls::Bracket, name: &str) -> Opti
     };
     // `p.read_text()`: only a path has these, so `p` is one.
     let receiver = call.function[..call.function.len() - name.len()].strip_suffix('.');
+    // One the code makes with `Path(…)` or `Path.home() / …` has the others too; the code as read has
+    // a path it joins from the home as a string, which has none of them.
+    let made_a_path = |name: &str| {
+        let made = value_of(code, name, call.start).unwrap_or_default();
+        let made = made.trim_start_matches([' ', '('].as_slice());
+        ["Path(", "Path.", "pathlib.Path", "\"", "'"]
+            .iter()
+            .any(|path| made.starts_with(path))
+    };
+    let moves = matches!(name, "open" | "rename" | "replace");
     let of_a_path = kind == Kind::Python
-        && matches!(name, "read_text" | "read_bytes")
-        && receiver.is_some_and(is_name);
+        && receiver.is_some_and(is_name)
+        && (matches!(name, "read_text" | "read_bytes")
+            || (moves && receiver.is_some_and(made_a_path)));
     let chained = match &made_path {
         None if kind == Kind::Python && call.function.starts_with('.') => {
             let reads = matches!(name, "read_text" | "read_bytes" | "open");
@@ -931,11 +1052,12 @@ fn file_start(code: &str, kind: Kind, call: &calls::Bracket, name: &str) -> Opti
         _ => None,
     };
     // `require('./wallet.json')` reads the file: a path of its own, not a module.
-    let required = kind == Kind::Node && call.function == "require";
+    let required = kind == Kind::Node && matches!(call.function, "require" | "import");
     let module = match made_path {
         Some(_) => ".",
         None if of_a_path || chained.is_some() => ".",
         None if required => "require",
+        None if reader.is_some() => "fs",
         None => module_of(code, kind, call.function, name),
     };
     let open = call.start + call.function.len();
@@ -951,7 +1073,11 @@ fn file_start(code: &str, kind: Kind, call: &calls::Bracket, name: &str) -> Opti
         .flat_map(|(_, arg)| arg.chars().filter(|c| !c.is_whitespace()))
         .collect();
     let recursive = options.contains("recursive") && !options.contains("recursive:false");
-    let (op, setting) = file_op(kind, module, name, recursive)?;
+    // Python's `text.replace(old, new)` is no move.
+    if module == "." && name == "replace" && args.len() != 1 {
+        return None;
+    }
+    let (op, setting) = file_op(kind, module, reader.unwrap_or(name), recursive)?;
     let none = (usize::MAX, usize::MAX);
     let value = |at: usize, text: &str| {
         value_parts(code, at, text, none, "", 0).unwrap_or_else(|| vec![Piece::Unknown])
@@ -997,6 +1123,8 @@ fn file_start(code: &str, kind: Kind, call: &calls::Bracket, name: &str) -> Opti
         FileOp::Move => vec![text("mv")],
         FileOp::Copy(false) => vec![text("cp")],
         FileOp::Copy(true) => vec![text("cp"), text("-r")],
+        FileOp::Link(false) => vec![text("ln")],
+        FileOp::Link(true) => vec![text("ln"), text("-s")],
         FileOp::Owner => vec![text("chown")],
         FileOp::Mode => vec![text("chmod")],
         FileOp::Read => vec![text("cat")],
@@ -1047,7 +1175,7 @@ fn file_start(code: &str, kind: Kind, call: &calls::Bracket, name: &str) -> Opti
             });
             let reads = mode.is_none_or(|mode| {
                 let quoted = mode.len() >= 2 && mode.starts_with(['\'', '"']);
-                quoted && !mode.contains(['w', 'a', 'x', '+'])
+                quoted && !mode.contains(['w', 'a', 'x'])
             });
             if !reads {
                 return None;
@@ -1056,7 +1184,7 @@ fn file_start(code: &str, kind: Kind, call: &calls::Bracket, name: &str) -> Opti
         _ => {}
     }
     let paths = match op {
-        FileOp::Move | FileOp::Copy(_) => 2,
+        FileOp::Move | FileOp::Copy(_) | FileOp::Link(_) => 2,
         _ => 1,
     };
     let first = words.len();
@@ -1386,7 +1514,7 @@ fn filled_parts(
     Some(out)
 }
 
-/// The value of the member `key` of the object literal `object` (`{ key: [...] }`, or `{ key }`,
+/// The value of the member `key` of the object literal `object` (`{ key: [...] }`, `{'key': …}`, or `{ key }`,
 /// which a variable of that name gives), with where it starts in `object`.
 fn member_of<'t>(object: &'t str, key: &str) -> Option<(usize, &'t str)> {
     let lead = object.len() - object.trim_start().len();
@@ -1397,7 +1525,12 @@ fn member_of<'t>(object: &'t str, key: &str) -> Option<(usize, &'t str)> {
         if member == key {
             return Some((start, member));
         }
-        let given = member.strip_prefix(key)?.trim_start().strip_prefix(':')?;
+        let quoted = ['\'', '"'].iter().find_map(|quote| {
+            let named = member.strip_prefix(*quote)?.strip_prefix(key)?;
+            named.strip_prefix(*quote)
+        });
+        let given = quoted.or_else(|| member.strip_prefix(key))?;
+        let given = given.trim_start().strip_prefix(':')?;
         Some((start + member.len() - given.len(), given))
     })
 }

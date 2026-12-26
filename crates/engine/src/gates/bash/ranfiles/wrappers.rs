@@ -14,6 +14,7 @@ use std::ops::Range;
 use super::discovery::Kind;
 use super::programs::Start;
 use super::source::split_top;
+use crate::gates::envread::calls;
 use crate::gates::secrets::in_spans;
 
 /// Most functions of a text's own considered.
@@ -117,6 +118,62 @@ pub(super) fn calls_of(
         }
     }
     out
+}
+
+/// Whether the function `function` of `code`'s own has a parameter `name`.
+pub(super) fn takes(
+    code: &str,
+    kind: Kind,
+    spans: &[Range<usize>],
+    function: &str,
+    name: &str,
+) -> bool {
+    let locals = locals(code, kind, spans);
+    let local = locals.iter().find(|local| local.name == function);
+    local.is_some_and(|local| {
+        let mut params = local.params.iter().flatten();
+        params.any(|param| param.name == name)
+    })
+}
+
+/// Whether the function of `code`'s own that `call` runs reads no file by the argument the call is
+/// around ([`calls::Bracket::argument`]): nothing in its body that is given that parameter may read it
+/// ([`calls::may_read`]), nor may a method of it, and a body that puts it in another variable reads
+/// nothing at all. False where the function, or the parameter, is not found. Comments and strings
+/// (`spans`) hold none.
+pub(super) fn keeps_its_argument(
+    code: &str,
+    kind: Kind,
+    spans: &[Range<usize>],
+    call: &calls::Bracket,
+) -> bool {
+    let locals = locals(code, kind, spans);
+    let Some(local) = locals.iter().find(|local| local.name == call.function) else {
+        return false;
+    };
+    let rest = || local.params.iter().flatten().find(|param| param.rest);
+    let param = match local.params.get(call.argument) {
+        Some(Some(param)) => Some(param),
+        Some(None) => None,
+        None => rest(),
+    };
+    let Some(param) = param else {
+        return false;
+    };
+    let body = &code[local.body.clone()];
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let mut uses = body.match_indices(param.name).filter(|(at, _)| {
+        !body[..*at].ends_with(word) && !body[at + param.name.len()..].starts_with(word)
+    });
+    !uses.any(|(at, _)| {
+        let after = &body[at + param.name.len()..];
+        let around = calls::around(body, at);
+        let given = around.iter().any(|b| calls::may_read(b.function));
+        let line = &body[body[..at].rfind(['\n', ';']).map_or(0, |i| i + 1)..at];
+        let kept = line.contains('=') && around.iter().all(|b| b.function.is_empty());
+        let looped = line.trim_start().starts_with("for ");
+        given || calls::reads_the_path(after) || ((kept || looped) && calls::calls_a_reader(body))
+    })
 }
 
 /// The body of `local` given `args`, for the call at `at`, and the bodies of the calls of the

@@ -83,6 +83,98 @@ const SHOWING: &[(&str, &str)] = &[
     ("r13.sh", "#!/bin/bash\nfor f in ~/.config/solana/*.json; do\n  base64 < \"$f\"\ndone\n"),
 ];
 
+/// The start of the Python scripts of [`TELLING`] and [`READING`], and how they load the wallet.
+const PY_HEAD: &str = "import json, os, sys, logging
+from pathlib import Path
+from solders.keypair import Keypair
+p = Path.home() / '.config' / 'solana' / 'id.json'
+";
+const PY_LOAD: &str = "kp = Keypair.from_bytes(bytes(json.loads(p.read_text())))
+print(kp.pubkey())
+";
+
+/// Ways an everyday script tells the wallet's path before it signs, each a script of its own (`js`
+/// or `py`): most are calls no list of names would have.
+const TELLING: &[(&str, &str)] = &[
+    ("js", "const chalk = require('chalk');\nconsole.log(chalk.green('Wallet:'), chalk.bold(p));"),
+    ("js", "const chalk = require('chalk');\nconsole.log(chalk.green(`Using ${p}`));"),
+    ("js", "const ora = require('ora');\nconst spinner = ora(`Loading ${p}`).start();\nspinner.succeed(`Loaded ${p}`);"),
+    ("js", "const logger = require('pino')();\nlogger.info({ wallet: p }, 'using wallet');"),
+    ("js", "const log = (m) => console.log(`[deploy] ${m}`);\nlog(`wallet ${p}`);"),
+    ("js", "function log(...a) { console.log(new Date().toISOString(), ...a); }\nlog('wallet', p);"),
+    ("js", "console.log(path.relative(process.cwd(), p));\nconsole.log(p.replace(os.homedir(), '~'));"),
+    ("js", "console.log('wallet', p.split('/').pop());"),
+    ("js", "console.table({ wallet: p, cluster: 'devnet' });"),
+    ("js", "const assert = require('assert');\nassert(fs.existsSync(p), `missing ${p}`);"),
+    ("js", "process.env.ANCHOR_WALLET = p;\nconst anchor = require('@coral-xyz/anchor');\nconst provider = anchor.AnchorProvider.env();"),
+    ("js", "const { program } = require('commander');\nprogram.option('-k, --keypair <path>', 'wallet', p).parse();"),
+    ("js", "const argv = require('yargs').default('keypair', p).argv;"),
+    ("js", "console.log(JSON.stringify({ wallet: p }, null, 2));\nconsole.log(require('util').format('wallet %s', p));"),
+    ("js", "const cfg = { wallet: p, cluster: 'devnet' };\nconsole.log(cfg);\nfs.writeFileSync('out/cfg.json', JSON.stringify(cfg));"),
+    ("js", "const args = ['program', 'deploy', '--keypair', p, '--url', 'devnet', 'x.so'];\nconsole.log('solana', args.join(' '));"),
+    ("js", "console.log(`Size ${fs.statSync(p).size} bytes: ${p}`);"),
+    ("js", "const file = path.basename(p); const dir = path.dirname(p);\nconsole.log(dir, file);"),
+    ("js", "const expandHome = (f) => f.replace('~', os.homedir());\nconst w = expandHome(p);\nconsole.log('using', w);"),
+    ("js", "class WalletError extends Error {}\nif (!fs.existsSync(p)) throw new WalletError(`no wallet at ${p}`);"),
+    ("py", "import click\nclick.echo(f'Using {p}')"),
+    ("py", "import typer\ntyper.echo(f'Using {p}')"),
+    ("py", "from rich import print as rprint\nrprint(f'[green]Using {p}')"),
+    ("py", "from rich.console import Console\nconsole = Console()\nconsole.print(f'Using {p}')"),
+    ("py", "log = logging.getLogger(__name__)\nlog.info('Using %s', p)"),
+    ("py", "print(str(p).replace(str(Path.home()), '~'))"),
+    ("py", "import warnings\nwarnings.warn(f'using {p}')"),
+    ("py", "os.environ['ANCHOR_WALLET'] = str(p)"),
+    ("py", "import argparse\nap = argparse.ArgumentParser()\nap.add_argument('--keypair', default=str(p))\nargs = ap.parse_args()"),
+    ("py", "def log(msg):\n    print(f'[deploy] {msg}')\nlog(f'wallet {p}')"),
+    ("py", "print(p.name, p.parent, p.stat().st_size)"),
+    ("py", "import subprocess\nsubprocess.run(['anchor', 'test'], env={**os.environ, 'ANCHOR_WALLET': str(p)})"),
+];
+
+/// Ways a script loads the wallet to sign and shows none of it, each a script of its own.
+const LOADING: &[(&str, &str)] = &[
+    ("js", "function readJson(f) { return JSON.parse(fs.readFileSync(f, 'utf8')); }\nconst payer = Keypair.fromSecretKey(Uint8Array.from(readJson(p)));\nconsole.log(payer.publicKey.toBase58());"),
+    ("js", "const loadKeypair = (file) => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(file, 'utf8'))));\nconst payer = loadKeypair(p);\nconsole.log(p, payer.publicKey.toBase58());"),
+    ("js", "const cfg = { wallet: p };\nconst payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(cfg.wallet, 'utf8'))));\nconsole.log(payer.publicKey.toBase58());"),
+    ("js", "const read = fs.readFileSync;\nconst payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(read(p, 'utf8'))));\nconsole.log(payer.publicKey.toBase58());"),
+    ("js", "function readJson(f) { return JSON.parse(fs.readFileSync(f, 'utf8')); }\nconst key = readJson(p);\nconst payer = Keypair.fromSecretKey(Uint8Array.from(key));\nconsole.log(payer.publicKey.toBase58());"),
+    ("py", "def read_json(path):\n    with open(path) as f:\n        return json.load(f)\nkp = Keypair.from_bytes(bytes(read_json(p)))\nprint(kp.pubkey())"),
+    ("py", "with p.open() as f:\n    kp = Keypair.from_bytes(bytes(json.load(f)))\nprint(kp.pubkey())"),
+    ("py", "kp = Keypair.from_bytes(bytes(json.load(p.open())))\nprint(kp.pubkey())"),
+    ("py", "def load(path):\n    with open(path) as f:\n        return Keypair.from_bytes(bytes(json.load(f)))\nkp = load(p)\nprint(p, kp.pubkey())"),
+    ("py", "def read_json(path):\n    return json.loads(Path(path).read_text())\nkp = Keypair.from_bytes(bytes(read_json(p)))\nprint(kp.pubkey())"),
+];
+
+/// Ways a script reads, copies, moves or links the wallet's file that look like telling its path, or
+/// that spell the read another way, each a script of its own.
+const READING: &[(&str, &str)] = &[
+    ("js", "function log(f) { console.log(fs.readFileSync(f, 'utf8')); }\nlog(p);"),
+    ("js", "const show = (f) => { console.log(fs.readFileSync(f, 'utf8')); };\nshow(p);"),
+    ("js", "function get(f) { return fs.readFileSync(f, 'utf8'); }\nconst t = get(p);\nconsole.log(t);"),
+    ("js", "function get(f) { return fs.readFileSync(f, 'utf8'); }\nconsole.log(get(p));"),
+    ("js", "function readJson(f) { return JSON.parse(fs.readFileSync(f, 'utf8')); }\nconst payer = Keypair.fromSecretKey(Uint8Array.from(readJson(p)));\nconsole.log(readJson(p));"),
+    ("js", "console.log(String(fs.readFileSync(path.resolve(p))));"),
+    ("js", "console.log(fs.readFileSync(p.toString(), 'utf8'));"),
+    ("js", "const cfg = { wallet: p };\nconsole.log(fs.readFileSync(cfg.wallet, 'utf8'));"),
+    ("js", "const cfg = { wallet: p };\nconsole.log(fs.readFileSync(cfg['wallet'], 'utf8'));"),
+    ("js", "const read = fs.readFileSync;\nconsole.log(read(p, 'utf8'));"),
+    ("js", "const { readFileSync: read } = fs;\nconsole.log(read(p, 'utf8'));"),
+    ("js", "fs.createReadStream(p).on('data', (d) => console.log(d.toString()));"),
+    ("js", "fs.promises.readFile(p, 'utf8').then((d) => console.log(d));"),
+    ("js", "const { readFile } = require('fs/promises');\nreadFile(p, 'utf8').then(console.log);"),
+    ("js", "fs.cpSync(p, 'out/k.json');"),
+    ("js", "console.log(require('child_process').execFileSync('cat', [p]).toString());"),
+    ("py", "def log(f):\n    print(open(f).read())\nlog(p)"),
+    ("py", "cfg = {'wallet': p}\nprint(open(cfg['wallet']).read())"),
+    ("py", "def read_json(path):\n    with open(path) as f:\n        return json.load(f)\nprint(read_json(p))"),
+    ("py", "for line in p.open():\n    print(line)"),
+    ("py", "with p.open() as f:\n    print(f.read())"),
+    ("py", "print(json.load(p.open()))"),
+    ("py", "print(open(p, 'r+').read())"),
+    ("py", "p.rename('out/k.json')"),
+    ("py", "for f in sorted(Path.home().glob('.config/solana/*.json')):\n    print(open(f).read())\nprint(p.read_bytes())"),
+    ("py", "import shutil\nshutil.copyfile(p, 'out/k.json')"),
+];
+
 /// Shell scripts that hold the key's text and let none of it out.
 const HELD: &[(&str, &str)] = &[
     ("h1.sh", "#!/bin/bash\nK=$(cat ~/.config/solana/id.json)\n[ -z \"$K\" ] && exit 1\necho \"${#K} characters\"\n"),
@@ -114,6 +206,23 @@ fn world(tag: &str) -> World {
     w
 }
 
+/// Each of `scripts`, spelled as a file of its own named after `tag`, with the wallet loaded after it
+/// when it `signs`: the runs of them, with their text.
+fn runs_of(w: &World, tag: &str, scripts: &[(&str, &str)], signs: bool) -> Vec<(Call, String)> {
+    let mut out = Vec::new();
+    for (i, (kind, body)) in scripts.iter().enumerate() {
+        let (head, load) = match *kind {
+            "py" => (PY_HEAD, PY_LOAD),
+            _ => (HEAD, LOAD),
+        };
+        let load = if signs { load } else { "" };
+        let name = format!("{tag}{i:02}.{kind}");
+        std::fs::write(w.proj.join(&name), format!("{head}{body}\n{load}")).unwrap();
+        out.push((run(&name), format!("{name}: {body}")));
+    }
+    out
+}
+
 fn run(name: &str) -> Call {
     Call::bash(match name.rsplit('.').next() {
         Some("py") => format!("python3 {name}"),
@@ -131,6 +240,40 @@ fn a_script_that_signs_with_the_wallet_stays_silent() {
         .map(|(name, _)| run(name))
         .collect();
     w.assert_silent(&calls);
+}
+
+/// The verdicts of `runs` that are not as `silent` says, at every deciding setting.
+fn not_as(w: &World, runs: &[(Call, String)], silent: bool) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for setting in DECIDING {
+        for (call, text) in runs {
+            let (got, reason) = w.decide(setting, call);
+            println!("{setting:?} {got:<5} {}", text.replace('\n', " / "));
+            if got.is_empty() != silent {
+                wrong.push(format!("{setting:?}: `{got}` {text}\n    ({reason})"));
+            }
+        }
+    }
+    wrong
+}
+
+#[test]
+fn a_script_may_tell_the_wallets_path_in_any_way_it_likes() {
+    let w = world("telling");
+    // `anchor test` asks where no project says it runs on a test cluster.
+    let anchor = "[provider]\ncluster = \"localnet\"\nwallet = \"w.json\"\n";
+    std::fs::write(w.proj.join("Anchor.toml"), anchor).unwrap();
+    let wrong = not_as(&w, &runs_of(&w, "t", TELLING, true), true);
+    assert!(wrong.is_empty(), "not silent:\n{}", wrong.join("\n"));
+    let wrong = not_as(&w, &runs_of(&w, "k", LOADING, false), true);
+    assert!(wrong.is_empty(), "not silent:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_script_that_reads_the_key_in_its_own_way_is_a_finding() {
+    let w = world("reading");
+    let wrong = not_as(&w, &runs_of(&w, "f", READING, false), false);
+    assert!(wrong.is_empty(), "no finding:\n{}", wrong.join("\n"));
 }
 
 #[test]

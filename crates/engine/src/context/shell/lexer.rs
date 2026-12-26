@@ -672,6 +672,12 @@ impl Lexer<'_> {
             let writes = files.map(|w| (first, w.text.clone()));
             self.out.group_writes.extend(writes);
         }
+        if let Some(group) = &group {
+            let reads = pending.redirections.iter().filter(|r| r.op == "<");
+            let files = reads.filter_map(|r| r.target.clone());
+            let reads = files.map(|w| (group.first, w));
+            self.out.group_reads.extend(reads);
+        }
         let shares = !pending.piped_in && !pending.has_input();
         if shares {
             pending.stdin = self.given();

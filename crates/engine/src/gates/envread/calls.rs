@@ -60,7 +60,7 @@ impl Holds {
 }
 
 /// Calls that make a path, or a text with it in, of the path they are given and read nothing of the
-/// file, by their last name.
+/// file, by their last name: what they give back is followed as the path.
 pub(crate) const KEEPS_A_PATH: &[&str] = &[
     "Path",
     "PurePath",
@@ -70,39 +70,179 @@ pub(crate) const KEEPS_A_PATH: &[&str] = &[
     "concat",
     "dirname",
     "dumps",
+    "enumerate",
     "expanduser",
+    "fileURLToPath",
+    "filter",
     "format",
     "fspath",
+    "glob",
+    "iglob",
+    "iter",
     "join",
+    "list",
+    "next",
     "normalize",
     "normpath",
+    "pathToFileURL",
+    "quote",
     "realpath",
     "relative",
     "repr",
     "resolve",
+    "reversed",
+    "sorted",
+    "split",
+    "splitext",
     "str",
     "stringify",
+    "tuple",
 ];
 
-/// Methods of a path or a text that read nothing of the file it names.
-const METHODS_OF_A_PATH: &[&str] = &[
-    "absolute",
-    "as_posix",
-    "exists",
-    "expanduser",
-    "is_file",
-    "length",
-    "name",
-    "parent",
-    "replace",
+/// Words in the name of any other call that does the same (`untildify(p)`, `expandHome(p)`,
+/// `normalizePath(p)`).
+const PATH_WORDS: &[&str] = &[
+    "expand",
+    "normalize",
+    "path",
     "resolve",
-    "strip",
-    "toString",
-    "trim",
+    "tilde",
+    "untildify",
 ];
 
-/// Whether what follows a path (`rest`) reads the file it names: a method of it, or of what its
-/// methods give, that is none of [`METHODS_OF_A_PATH`] (`.read_text()`, `.expanduser().open()`).
+/// Whether a call of `function` gives back the path it is given, or a text with it in
+/// ([`KEEPS_A_PATH`]).
+pub(crate) fn passes_a_path(function: &str) -> bool {
+    let name = function.rsplit(['.', ' ', ':']).next().unwrap_or_default();
+    let named = || {
+        name_words(name)
+            .iter()
+            .any(|word| PATH_WORDS.contains(&word.as_str()))
+    };
+    KEEPS_A_PATH.contains(&name) || named()
+}
+
+/// Words in the name of a call that may read the file whose path it is given: it reads, copies,
+/// links, moves or sends it, starts a program with it, hands it to another function, or makes a
+/// key of it ([`may_read`]).
+const READING_WORDS: &[&str] = &[
+    "account",
+    "apply",
+    "archive",
+    "backup",
+    "bind",
+    "call",
+    "cat",
+    "child",
+    "chmod",
+    "chown",
+    "command",
+    "compress",
+    "cp",
+    "credential",
+    "credentials",
+    "curl",
+    "fetch",
+    "from",
+    "getline",
+    "getlines",
+    "gzip",
+    "import",
+    "key",
+    "keypair",
+    "mv",
+    "open",
+    "partial",
+    "patch",
+    "pipe",
+    "post",
+    "process",
+    "put",
+    "remove",
+    "rename",
+    "require",
+    "rm",
+    "rmtree",
+    "rsync",
+    "run",
+    "scp",
+    "secret",
+    "serve",
+    "shell",
+    "signer",
+    "slurp",
+    "static",
+    "stream",
+    "submit",
+    "system",
+    "tar",
+    "thread",
+    "wallet",
+    "worker",
+    "zip",
+];
+
+/// How such a word may begin (`copyfile`, `reader`, `sendall`, `execfile`), and how it may end
+/// (`upload`, `symlink`, `urlopen`).
+const READING_STARTS: &[&str] = &[
+    "attach", "copy", "exec", "load", "move", "read", "send", "spawn",
+];
+const READING_ENDS: &[&str] = &["link", "load", "open", "output", "request"];
+
+/// Whether a call of `function`, given the path of a file, may read the file, by the words its last
+/// name has ([`READING_WORDS`]). Any other only tells the path: prints it, logs it, puts it in a
+/// record, colours it, sets it as a default. No list of the names that do that would ever be
+/// complete.
+pub(crate) fn may_read(function: &str) -> bool {
+    let name = function.rsplit(['.', ' ', ':']).next().unwrap_or_default();
+    let reads = |word: &String| {
+        READING_WORDS.contains(&word.as_str())
+            || READING_STARTS.iter().any(|start| word.starts_with(start))
+            || READING_ENDS.iter().any(|end| word.ends_with(end))
+    };
+    // Bun's `Bun.file(p)`; a `logFile(p)` may do anything, and most tell.
+    name == "file" || (!makes_an_error(function) && name_words(name).iter().any(reads))
+}
+
+/// Whether a call of `function` makes an error, which only tells what it is given: `SystemExit(f'no
+/// wallet at {p}')`, `new LoadError(p)`.
+pub(crate) fn makes_an_error(function: &str) -> bool {
+    let words = name_words(function);
+    let last = words.last().map_or("", String::as_str);
+    matches!(last, "error" | "exception" | "exit")
+}
+
+/// The words of a name or of code, in small letters: `readFileSync` is `read`, `file`, `sync`.
+pub(crate) fn name_words(name: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut small = false;
+    for c in name.chars() {
+        if !c.is_alphabetic() || (c.is_uppercase() && small) {
+            words.push(String::new());
+        }
+        small = c.is_lowercase();
+        if let Some(word) = words.last_mut().filter(|_| c.is_alphabetic()) {
+            word.extend(c.to_lowercase());
+        }
+    }
+    words.retain(|word| !word.is_empty());
+    words
+}
+
+/// Whether `code` calls something that may read a file ([`may_read`]).
+pub(crate) fn calls_a_reader(code: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    code.match_indices('(').any(|(open, _)| {
+        let before = &code[..open];
+        may_read(&before[before.trim_end_matches(word).len()..])
+    })
+}
+
+/// Whether what follows a path (`rest`) reads the file it names, or moves it: a method of it, or of
+/// what its methods give, that may ([`may_read`]: `.read_text()`, `.expanduser().open()`), Python's
+/// `.replace(to)` with one argument, or one given a function that may (`.map((f) =>
+/// fs.readFileSync(f))`). A member that is not called is none, but for a reader handed on
+/// (`r = p.read_text`).
 pub(crate) fn reads_the_path(rest: &str) -> bool {
     // The path may be a string literal, which its quote ends (`"~/x".read_text()`).
     let mut rest = rest.trim_start_matches(['"', '\'', '`']);
@@ -111,14 +251,20 @@ pub(crate) fn reads_the_path(rest: &str) -> bool {
         if name.is_empty() {
             return false;
         }
-        if !METHODS_OF_A_PATH.contains(&name) {
+        let after = &member[name.len()..];
+        let Some(inside) = after.trim_start().strip_prefix('(') else {
+            if name.starts_with("read") || name == "open" {
+                return true;
+            }
+            rest = after;
+            continue;
+        };
+        rest = closed(inside).unwrap_or_default();
+        let given = &inside[..inside.len() - rest.len()];
+        let moves = name == "replace" && !given.contains(',');
+        if moves || may_read(name) || calls_a_reader(given) {
             return true;
         }
-        let after = &member[name.len()..];
-        rest = match after.trim_start().strip_prefix('(') {
-            Some(inside) => closed(inside).unwrap_or_default(),
-            None => after,
-        };
     }
     false
 }
@@ -933,6 +1079,29 @@ pub(crate) fn definitions(code: &str) -> BTreeMap<&str, &str> {
     found
 }
 
+/// The body of one of the [`definitions`]: what the braces after its parameters hold, Python's lines
+/// indented below its `:`, or an expression, up to the end of its line.
+fn body_of(definition: &str) -> &str {
+    let text = definition.trim_start();
+    let after = match text.strip_prefix('(') {
+        Some(list) => closed(list).map_or("", |rest| rest.trim_start_matches(')')),
+        None => text,
+    };
+    let after = after.trim_start();
+    let after = after.strip_prefix("=>").map_or(after, str::trim_start);
+    if let Some(block) = after.strip_prefix('{') {
+        return closed(block).map_or(block, |rest| &block[..block.len() - rest.len()]);
+    }
+    let mut end = after.find('\n').unwrap_or(after.len());
+    for line in after[end..].split_inclusive('\n').skip(1) {
+        if !(line.trim().is_empty() || line.starts_with([' ', '\t'])) {
+            break;
+        }
+        end += line.len();
+    }
+    after.get(..end).unwrap_or(after)
+}
+
 /// The parameter in one of the [`definitions`] that gets the argument at `index`, or the one named
 /// `key`.
 fn parameter<'a>(definition: &'a str, index: usize, key: &str) -> Option<&'a str> {
@@ -989,9 +1158,11 @@ fn place<'a>(
     if is_tested(&code[..at], after) && value.holds != Holds::All {
         return Place::Kept;
     }
-    let text = value.holds >= Holds::Text;
-    let mut holds = value.holds;
     let mut rest = within_reach(after);
+    // `p.open()`, `p.read_text()`: what a method of the path read.
+    let read = value.holds == Holds::Path && reads_the_path(rest);
+    let mut holds = if read { Holds::Text } else { value.holds };
+    let text = holds >= Holds::Text;
     if text {
         // A callback gets what the call it is given to read.
         given.extend(callbacks(rest).into_iter().map(|name| (name, holds.read())));
@@ -1070,8 +1241,12 @@ fn place<'a>(
         let parameter = own.and_then(|own| parameter(own, level.argument, level.key));
         given.extend(parameter.map(|name| (name, holds)));
         // Past a call that may read the file, the value is what it read.
-        if holds == Holds::Path && !function.is_empty() && !KEEPS_A_PATH.contains(&function) {
+        let reads = || own.map_or(may_read(function), |own| calls_a_reader(body_of(own)));
+        if holds == Holds::Path && reads() {
             holds = Holds::Text;
+            // What it read goes to the callbacks after it: `readFile(p).then((t) => …)`.
+            let after = callbacks(rest).into_iter();
+            given.extend(after.map(|name| (name, holds)));
         }
         // The text of an object has no headers.
         header = (header || is_header(key)) && !TEXTS.contains(&function);
@@ -1095,7 +1270,8 @@ fn place<'a>(
     if text {
         let line = assignment(before);
         // `with open(file) as f:`
-        let named = rest.trim_start().strip_prefix("as ").map(name_at);
+        let after = if read { past_methods(rest) } else { rest };
+        let named = after.trim_start().strip_prefix("as ").map(name_at);
         let names = match named.filter(|_| line.trim_start().starts_with("with")) {
             Some(name) => vec![name],
             None => loop_variables(line),
@@ -1177,6 +1353,19 @@ fn goes_through(before: &str, after: &str) -> bool {
     names.is_some_and(|(first, rest)| {
         first.chars().chain(rest.chars()).all(list) && !first.contains(" in ")
     })
+}
+
+/// What follows the methods called on a value before `rest`: ` as f:` of `.open() as f:`.
+fn past_methods(rest: &str) -> &str {
+    let mut rest = rest;
+    while let Some(method) = rest.trim_start().strip_prefix('.') {
+        let after = &method[name_at(method).len()..];
+        rest = match after.strip_prefix('(') {
+            Some(arguments) => closed(arguments).unwrap_or_default(),
+            None => after,
+        };
+    }
+    rest
 }
 
 /// The parameters of the functions that are given to the methods of a value before `rest`:
@@ -1356,6 +1545,11 @@ fn uses<'a>(
     };
     let mut before = code[..set].rmatch_indices(name).map(|(at, _)| at);
     let given_at = before.find(whole);
+    // The member of the object in `name` that has the path: `cfg.wallet` of `{ wallet: p }`.
+    let holder = match holds {
+        Holds::Path => key_before(code, set),
+        _ => None,
+    };
     code.match_indices(name).filter_map(move |(at, _)| {
         let end = at + name.len();
         let (before, after) = (&code[..at], &code[end..]);
@@ -1382,8 +1576,13 @@ fn uses<'a>(
         let member = member.map(|name| (name, after.find(name).unwrap_or_default() + name.len()));
         let member = member.filter(|(_, to)| !after[*to..].starts_with('('));
         match member {
+            Some((name, _)) if holds == Holds::Path && holder != Some(name) => None,
             Some((name, _)) if holds == Holds::All && !is_secret_env_name(name) => None,
-            Some((name, _)) if holds >= Holds::Text && !is_text_or_secret(name) => None,
+            Some((name, _))
+                if holds >= Holds::Text && holds != Holds::Path && !is_text_or_secret(name) =>
+            {
+                None
+            }
             Some((_, to)) if holds >= Holds::Text => Some(Value {
                 at,
                 end: end + to,
@@ -1397,6 +1596,19 @@ fn uses<'a>(
             None => Some(Value { at, end, holds }),
         }
     })
+}
+
+/// The key of an object literal that the value at `at` is given: `wallet` of `{ wallet: p }`, `{'wallet':
+/// str(p)}` and `{ wallet }`.
+fn key_before(code: &str, at: usize) -> Option<&str> {
+    let before = code.get(..at)?;
+    let open = before.rfind(['{', ',', ';', '\n'])?;
+    let segment = &before[open + 1..];
+    match segment.split_once(':') {
+        Some((key, _)) => Some(key.trim().trim_matches(['\'', '"'])),
+        None => (segment.trim().is_empty() && !before[open..].starts_with(';'))
+            .then(|| name_at(&code[at..])),
+    }
 }
 
 /// Where code is no code but text, in order: comments, and strings that end on their line without

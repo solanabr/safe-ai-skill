@@ -371,6 +371,9 @@ pub struct Parsed {
     /// command, a subshell or a function's body (`{ …; } > f`, `f() { …; } > f`), or of no command
     /// at all (`> f`, `exec 3>f`), whose index is the next command's.
     pub group_writes: Vec<(usize, String)>,
+    /// The files that loops, groups and subshells read (`while read d; do …; done < f`), each with the
+    /// index in [`Parsed::commands`] of the first command in it.
+    pub group_reads: Vec<(usize, Word)>,
     /// Bodies of dynamic shell scripts the parser leaves opaque and does NOT list as commands,
     /// because they are not a word of any [`SimpleCommand`]: a dynamic here-string fed to a shell
     /// (`sh <<< "…$VAR…"`), a launcher's quoted command line (`watch "…$VAR…"`, `tmux new "…"`),

@@ -1423,6 +1423,12 @@ fn the_path_of_the_wallet_told_shows_none_of_its_key() {
         "const note = `wallet ${p}`;\nconsole.error(note);",
         "fs.writeFileSync('d.json', JSON.stringify({ wallet: p }));",
         "process.stderr.write('reading ' + p + '\\n');",
+        // By a call no list of names has, and beside a member that has another file.
+        "console.log(chalk.bold(p), path.relative('.', p), p.split('/').pop());",
+        "const spinner = ora(`Loading ${p}`).start();\nspinner.succeed(`Loaded ${p}`);",
+        "function log(...a) { console.log('[x]', ...a); }\nlog('wallet', p);",
+        "const expand = (f) => f.replace('~', '/h');\nconst w = expand(p);\nconsole.log(w);",
+        "const cfg = { wallet: p, idl: 'a.json' };\nconsole.log(fs.readFileSync(cfg.idl, 'utf8'), cfg.wallet);",
     ] {
         assert!(kept(false, then), "{then}");
         let signs = format!("let payer;\ntry {{ payer = {load}; }} catch (e) {{ console.error('cannot read ' + p); }}\n{then}");
@@ -1436,6 +1442,10 @@ fn the_path_of_the_wallet_told_shows_none_of_its_key() {
         "logging.info('wallet %s', p)",
         "json.dump({'wallet': p}, open('d.json', 'w'))",
         "print((Path.home() / '.config/solana/id.json').is_file())",
+        "click.echo(f'using {p}')",
+        "os.environ['ANCHOR_WALLET'] = str(p)",
+        "ap.add_argument('--keypair', default=str(p))",
+        "raise SystemExit(f'no wallet at {p}')",
     ] {
         assert!(kept(true, then), "{then}");
     }
@@ -1450,6 +1460,17 @@ fn the_path_of_the_wallet_told_shows_none_of_its_key() {
         "upload(p);",
         "const note = fs.readFileSync(p, 'utf8') + p;\nconsole.log(note);",
         "fs.existsSync = fs.readFileSync;\nconsole.log(fs.existsSync(p).toString());",
+        "function log(f) { console.log(fs.readFileSync(f, 'utf8')); }\nlog(p);",
+        "function get(f) { return fs.readFileSync(f, 'utf8'); }\nconsole.log(get(p));",
+        "const cfg = { wallet: p };\nconsole.log(fs.readFileSync(cfg.wallet, 'utf8'));",
+        "const cfg = { p };\nconsole.log(fs.readFileSync(cfg.p, 'utf8'));",
+        "fs.promises.readFile(p, 'utf8').then((d) => console.log(d));",
+        "[p].forEach((f) => console.log(fs.readFileSync(f, 'utf8')));",
+        "console.log(fs.readFileSync(untildify(p), 'utf8'));",
+        "fs.renameSync(p, 'k.json');",
+        "console.log(await Bun.file(p).text());",
+        "await new Deno.Command('scp', { args: [p, 'host:/tmp/'] }).output();",
+        "import { $ } from 'bun';\nconsole.log(await $`cat ${p}`.text());",
     ] {
         assert!(!kept(false, then), "{then}");
     }
@@ -1462,6 +1483,16 @@ fn the_path_of_the_wallet_told_shows_none_of_its_key() {
         "print(Path.home().joinpath('.config', 'solana', 'id.json').read_text())",
         "with open(p) as f:\n    print(f.read())",
         "for line in open(p):\n    print(line)",
+        "for line in p.open():\n    print(line)",
+        "with p.open() as f:\n    print(f.read())",
+        "def log(f):\n    print(open(f).read())\nlog(p)",
+        "get = lambda f: open(f).read()\nprint(get(p))",
+        "cfg = {'wallet': p}\nprint(open(cfg['wallet']).read())",
+        "zipfile.ZipFile('k.zip', 'w').write(p)",
+        "print(subprocess.getoutput(f'cat {p}'))",
+        "s3.upload_file(p, 'bucket', 'k')",
+        "print(list(fileinput.input(p)))",
+        "p.rename('k.json')",
         "print = lambda f: sys.stdout.write(open(f).read())\nprint(p)",
         "Path.is_file = Path.read_text\nprint((Path.home() / '.config/solana/id.json').is_file())",
     ] {

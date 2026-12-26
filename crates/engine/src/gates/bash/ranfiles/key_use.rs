@@ -9,7 +9,7 @@ use super::program_imports::Starts;
 use super::signers::SIGNING_LIBRARIES;
 use super::signers::SIGNS;
 use super::source::{
-    assignment_in, code_words, inside, is_name, split_top, statement_start, value_of,
+    assignment_in, code_words, inside, is_name, split_top, statement_of, statement_start, value_of,
 };
 #[cfg(doc)]
 use super::wallet::follows_key;
@@ -641,6 +641,19 @@ pub(super) fn given_by<'a>(
     kind: Kind,
     modules: &calls::Modules,
 ) -> Vec<&'a str> {
+    let calls = calls_to(code, name, texts, kind, modules).into_iter();
+    calls.filter_map(|(_, variable)| variable).collect()
+}
+
+/// The calls of the code's own function `name` ([`given_by`]): where the name stands in each, and the
+/// variable that gets all of what it returns, if one does.
+pub(super) fn calls_to<'a>(
+    code: &'a str,
+    name: &str,
+    texts: &[Range<usize>],
+    kind: Kind,
+    modules: &calls::Modules,
+) -> Vec<(usize, Option<&'a str>)> {
     let owner = owner_of(code, texts, kind, name);
     let call = format!("{name}(");
     let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.');
@@ -666,11 +679,15 @@ pub(super) fn given_by<'a>(
             return None;
         }
         let before = before.trim_end();
+        // Where it is defined it is not called.
+        if before.ends_with("def") || before.ends_with("function") {
+            return None;
+        }
         let before = match before.strip_suffix("new") {
             Some(rest) if !rest.ends_with(part) => rest.trim_end(),
             _ => before,
         };
-        assigned_to(before)
+        Some((at, assigned_to(before)))
     });
     given.collect()
 }
@@ -842,88 +859,216 @@ pub(super) enum PathGoes {
     On,
 }
 
-/// Where the key file's path at `at..end` of `code` goes. None where something on its way may read
-/// the file: any call but those that make a path or a text of it ([`calls::KEEPS_A_PATH`]) and those
-/// that tell it ([`tells`]); a function of the code's `own`; a method of it that reads
-/// (`.read_text()`).
+/// What a call of a function of the code's own does with the argument it is given ([`path_goes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Own {
+    /// Its body may read the file the argument names, or what it does is not known.
+    Reads,
+    /// Its body reads nothing by it: it prints it, or gives something back.
+    Keeps,
+}
+
+/// Where the key file's path at `at..end` of `code` goes. None where something on its way may read the
+/// file: a call whose name says so ([`calls::may_read`]), or one the code gives such a reader
+/// ([`stands_for_a_reader`]); a function of the code's `own` that does; a method of it that reads
+/// (`.read_text()`). A call that makes a path or a text of it ([`calls::KEEPS_A_PATH`]) passes it on,
+/// and any other tells it.
 pub(super) fn path_goes(
     code: &str,
     texts: &[Range<usize>],
     (at, end): (usize, usize),
-    own: impl Fn(&calls::Bracket) -> bool,
+    own: impl Fn(&calls::Bracket) -> Option<Own>,
 ) -> Option<PathGoes> {
-    let mut end = end;
-    for bracket in &calls::around(code, at) {
+    let (mut start, mut end) = (at, end);
+    let brackets = calls::around(code, at);
+    for (level, bracket) in brackets.iter().enumerate() {
         if calls::reads_the_path(&code[end..]) {
             return None;
         }
+        // The environment a program is started with tells it the path.
+        if given_as_env(code, bracket.start, start) {
+            return Some(PathGoes::Told);
+        }
+        start = bracket.start;
         end = (bracket.start + bracket.text.len()).max(end);
         // A group, an object, a list, and what a template or an f-string is filled with.
         let opens = &code[bracket.start + bracket.function.len()..];
         if bracket.function.is_empty() || opens.starts_with('{') {
             continue;
         }
-        if own(bracket) {
-            return None;
+        match own(bracket) {
+            Some(Own::Reads) => return None,
+            Some(Own::Keeps) => continue,
+            None => {}
         }
         if tells(code, texts, bracket) {
-            return Some(PathGoes::Told);
+            // What it gives back may be the path, read right there: `readFileSync(fix(p))`.
+            let around = brackets.get(level + 1).map(|b| last_name(b.function));
+            let read = around.is_some_and(|name| READS_A_FILE.contains(&name));
+            return (!read).then_some(PathGoes::Told);
         }
-        if !calls::KEEPS_A_PATH.contains(&last_name(bracket.function)) {
+        if !calls::passes_a_path(last_name(bracket.function)) {
             return None;
         }
     }
     if calls::reads_the_path(&code[end..]) {
         return None;
     }
-    // `assert os.path.exists(p), f'no wallet at {p}'`
+    // `assert os.path.exists(p), f'no wallet at {p}'`, `os.environ['ANCHOR_WALLET'] = str(p)`
     let line = code[..at].rfind('\n').map_or(0, |start| start + 1);
-    match code[line..at].trim_start().starts_with("assert ") {
+    let line = code[line..at].trim_start();
+    match line.starts_with("assert ") || sets_the_environment(code, line) {
         true => Some(PathGoes::Told),
         false => Some(PathGoes::On),
     }
 }
 
-/// Whether the `call` tells what it is given, a path: it prints it, logs it, raises an error with it,
-/// or writes it, or a text with it in, to a file, or writes the file the path names (`open(p, 'w')`).
-/// By the names Python and Node have for these, where the code gives them nothing of its own.
+/// Whether the value at `at` stands in what the bracket at `open` is given as `env`: `env={**os.environ,
+/// 'ANCHOR_WALLET': p}`, `{ env: { ...process.env, ANCHOR_WALLET: p } }`, `env=env`.
+fn given_as_env(code: &str, open: usize, at: usize) -> bool {
+    let before = code[open.min(at)..at].trim_end();
+    let named = before.strip_suffix(['=', ':']).map(str::trim_end);
+    named
+        .and_then(|named| named.strip_suffix("env"))
+        .is_some_and(|rest| {
+            !rest.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+        })
+}
+
+/// Whether `line`, what a statement of Python code has before a value, sets a variable of the
+/// environment to it (`os.environ['ANCHOR_WALLET'] = `) that the code does not name again.
+fn sets_the_environment(code: &str, line: &str) -> bool {
+    let Some(named) = line.strip_prefix("os.environ[") else {
+        return false;
+    };
+    let name = named
+        .split(']')
+        .next()
+        .unwrap_or_default()
+        .trim_matches(['\'', '"']);
+    let set = named
+        .split_once(']')
+        .is_some_and(|(_, rest)| rest.trim_start().starts_with('='));
+    set && !name.is_empty() && code.matches(name).count() == 1
+}
+
+/// Whether the `call` tells what it is given, a path: nothing in its name says that it reads the file
+/// ([`calls::may_read`]), the code gives it no reader of its own, and what it is called on holds no
+/// archive (`zipfile.ZipFile(…).write(p)`). So does one that writes the file the path names (`open(p,
+/// 'w')`, `fs.createWriteStream(p)`).
 fn tells(code: &str, texts: &[Range<usize>], call: &calls::Bracket) -> bool {
     let function = call.function.rsplit(' ').next().unwrap_or_default();
     let (object, name) = function.rsplit_once('.').unwrap_or(("", function));
-    let bound = |word: &str| gets_a_value(code, texts, word);
-    let logs = [
-        "log", "info", "debug", "warn", "warning", "error", "critical",
-    ];
-    let error = ["Error", "Exception"].iter().any(|end| name.ends_with(end));
-    let said = match object {
-        "" => (matches!(name, "print" | "SystemExit" | "assert") || error) && !bound(name),
-        "console" => logs.contains(&name) && !bound("console"),
-        "process.stdout" | "process.stderr" | "sys.stdout" | "sys.stderr" => name == "write",
-        "sys" => name == "exit",
-        "logging" | "logger" | "log" | "self.logger" | "this.logger" => {
+    if stands_for_a_reader(code, texts, call.start, object, name) {
+        return false;
+    }
+    match name {
+        "open" if matches!(object, "" | "io") => opens_to_write(call.text),
+        "createWriteStream" => true,
+        // It passes the path on ([`path_goes`]).
+        name if calls::passes_a_path(name) => false,
+        name => {
+            let packs = |text: &str| {
+                let words = calls::name_words(text);
+                words.iter().any(|word| PACKERS.contains(&word.as_str()))
+            };
             let made = value_of(code, object, call.start).unwrap_or_default();
-            logs.contains(&name) && !READS_A_FILE.iter().any(|read| made.contains(read))
+            let made = statement_of(made.trim_start());
+            // `zipfile.ZipFile('k.zip', 'w').write(p)`: the call it is a method of what makes.
+            let line = code[..call.start].rfind(['\n', ';']).map_or(0, |i| i + 1);
+            let maker = match function.starts_with('.') {
+                true => &code[line..call.start],
+                false => object,
+            };
+            !(calls::may_read(name) || packs(maker) || packs(made))
         }
-        _ => false,
+    }
+}
+
+/// Words in the name of an archive that code adds files to, and of Python's `fileinput`.
+const PACKERS: &[&str] = &[
+    "archive",
+    "archiver",
+    "fileinput",
+    "jszip",
+    "tar",
+    "tarfile",
+    "zip",
+    "zipfile",
+];
+
+/// Whether the code gives `name`, or what it is called on (`object`), a reader of files: `print =
+/// open`, `import { readFileSync as show }`, `const { readFileSync: show } = fs`, `console.log = (f)
+/// => fs.readFileSync(f)`, `const logger = { info: fs.readFileSync }`, a class of its own that reads.
+fn stands_for_a_reader(
+    code: &str,
+    texts: &[Range<usize>],
+    before: usize,
+    object: &str,
+    name: &str,
+) -> bool {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    /// What `given`, the code after a name, sets it to, on its line.
+    fn set(given: &str) -> Option<&str> {
+        let value = given.trim_start().strip_prefix('=')?;
+        let sets = !value.starts_with(['=', '>']);
+        sets.then(|| value.split(['\n', ';']).next().unwrap_or_default())
+    }
+    // The names a value has outside its strings, past a call that only fetches a module.
+    let reads = |value: &str| {
+        READS_A_FILE.iter().any(|reader| {
+            value.match_indices(reader).any(|(at, _)| {
+                let after = &value[at + reader.len()..];
+                let fetches = *reader == "require" && after.starts_with('(');
+                !(fetches || value[..at].ends_with(part) || after.starts_with(part))
+            })
+        })
     };
-    let writes = match name {
-        "writeFileSync" | "writeFile" | "appendFileSync" | "appendFile" | "createWriteStream" => {
-            matches!(object, "" | "fs" | "fsp" | "fs.promises" | "promises") && !bound(name)
+    if !object.is_empty() {
+        let called = format!("{object}.{name}");
+        let mut found = code.match_indices(&called);
+        if found.any(|(at, _)| set(&code[at + called.len()..]).is_some()) {
+            return true;
         }
-        "write_text" | "writelines" => !object.is_empty(),
-        "dump" => matches!(object, "json" | "yaml"),
-        "open" => matches!(object, "" | "io") && !bound(name) && opens_to_write(call.text),
-        _ => false,
-    };
-    let replaced = !object.is_empty() && {
-        let set = |given: &str| {
-            let given = given.trim_start();
-            given.starts_with('=') && !given.starts_with("==")
+        let root = object.split('.').next().unwrap_or_default();
+        let made = match root.is_empty() {
+            true => "",
+            false => value_of(code, root, before).unwrap_or_default(),
         };
-        let mut found = code.match_indices(function);
-        found.any(|(at, _)| set(&code[at + function.len()..]))
-    };
-    (said || writes) && !replaced
+        let made = statement_of(made.trim_start());
+        let own_class = made.split(|c: char| !part(c)).any(|word| {
+            let class = format!("class {word}");
+            let found = code.find(&class).filter(|_| !word.is_empty());
+            found.is_some_and(|at| reads(block_from(&code[at..])))
+        });
+        return reads(made) || own_class;
+    }
+    code_words(code, name, texts).any(|(at, end)| {
+        let before = code[..at].trim_end();
+        let last = before.rsplit(|c: char| !part(c)).next().unwrap_or_default();
+        let given = !before.ends_with('.') && set(&code[end..]).is_some_and(reads);
+        // `{ readFileSync: show }`, `readFileSync as show`
+        let named = before
+            .strip_suffix(':')
+            .or(before.strip_suffix("as").filter(|_| last == "as"));
+        let named = named
+            .map(str::trim_end)
+            .and_then(|from| from.rsplit(|c: char| !part(c)).next());
+        given || named.is_some_and(|from| READS_A_FILE.contains(&from))
+    })
+}
+
+/// The first line of `code` and the lines after it that belong to it: indented, empty, or closing a
+/// bracket.
+fn block_from(code: &str) -> &str {
+    let mut end = code.find('\n').unwrap_or(code.len());
+    for line in code[end..].split_inclusive('\n').skip(1) {
+        if !(line.trim().is_empty() || line.starts_with([' ', '\t', '}', ')'])) {
+            break;
+        }
+        end += line.len();
+    }
+    code.get(..end).unwrap_or(code)
 }
 
 /// Whether the `call` of `open` has a mode that only writes: `open(p, 'w')`, `open(p, mode="ab")`.
@@ -943,25 +1088,6 @@ fn opens_to_write(call: &str) -> bool {
     })
 }
 
-/// Whether `code` gives the name `word` a value of its own outside its strings and comments (`texts`):
-/// `print = …`, `def print(…)`, `{ readFileSync: print }`, `import { readFileSync as print }`.
-fn gets_a_value(code: &str, texts: &[Range<usize>], word: &str) -> bool {
-    code_words(code, word, texts).any(|(at, end)| {
-        let before = code[..at].trim_end();
-        let after = code[end..].trim_start();
-        let set = after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>");
-        let last = before.rsplit(|c: char| !c.is_alphanumeric()).next();
-        let named = matches!(last, Some("def" | "function" | "class" | "as"));
-        // `{ readFileSync: print }`, not a value (`{ show: print }`) of an object that is made.
-        let taken = before.ends_with(':')
-            && after.starts_with(['}', ','])
-            && code[end..]
-                .find('}')
-                .is_some_and(|close| code[end + close + 1..].trim_start().starts_with('='));
-        !before.ends_with('.') && (set || named || taken)
-    })
-}
-
 /// Calls that read the text of a file, by their last name.
 const READS_A_FILE: &[&str] = &[
     "load",
@@ -971,8 +1097,10 @@ const READS_A_FILE: &[&str] = &[
     "read",
     "readFile",
     "readFileSync",
+    "readSync",
     "read_bytes",
     "read_text",
+    "require",
 ];
 
 /// Whether the value at `at..end` reaches what starts a program at `from` (a call, or a template

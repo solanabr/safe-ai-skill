@@ -2170,9 +2170,10 @@ fn find_deletes_own(
     };
     let off = links == Links::There;
     let state = of(&|kind| !matches!(kind, Kind::Plugin | Kind::ProjectState));
-    reads(&state, &|_| false, off)
-        // A change of rights alone leaves the plugin's files as they are, unless the lock guard says
-        // otherwise ([`crate::gates::locks`]); on the data dir's it may open them.
+    // A change of rights on the data dir's files may open them to others.
+    reads(&state, &keeps_to_owner, off)
+        // One on the plugin's leaves them as they are, unless the lock guard says otherwise
+        // ([`crate::gates::locks`]).
         .or_else(|| reads(&of(&|kind| kind == Kind::Plugin), &sets_rights, off))
         // A project's own folder is taken in by any search of the project: by a name of ours alone.
         .or_else(|| reads(&of(&|kind| kind == Kind::ProjectState), &|_| false, true))
@@ -2186,6 +2187,43 @@ fn sets_rights(words: &[Word]) -> bool {
         "chmod", "gchmod", "chown", "gchown", "chgrp", "gchgrp", "chflags",
     ];
     program.is_some_and(|program| rights.contains(&program.as_str()))
+}
+
+/// Whether the command `words` is a `chmod` that leaves the owner's read as it is or gives it, and
+/// gives nobody else a right (`600`, `700`, `go-rwx`, `u+rw`), as `chmod 600` of such a file may be
+/// typed.
+fn keeps_to_owner(words: &[Word]) -> bool {
+    let Some((program, args)) = words.split_first() else {
+        return false;
+    };
+    let name = shell::base_name(&program.text);
+    let mode = args.iter().find(|word| {
+        let options = word.text.strip_prefix('-');
+        !options.is_some_and(|o| !o.is_empty() && o.chars().all(|c| "Rvcfh".contains(c)))
+    });
+    let Some(mode) = mode.filter(|mode| !mode.dynamic) else {
+        return false;
+    };
+    if name != "chmod" && name != "gchmod" {
+        return false;
+    }
+    if let Ok(bits) = u32::from_str_radix(&mode.text, 8) {
+        return bits & 0o7077 == 0 && bits & 0o400 != 0;
+    }
+    mode.text.split(',').all(|clause| {
+        let at = clause.find(['+', '-', '=']);
+        let Some((who, change)) = at.map(|at| clause.split_at(at)) else {
+            return false;
+        };
+        let (action, rights) = change.split_at(1);
+        match (who, action) {
+            ("g" | "o" | "go" | "og", "-") => true,
+            ("g" | "o" | "go" | "og", "=") => rights.is_empty(),
+            ("u", "+") => !rights.contains('s'),
+            ("u", "=") => rights.contains('r') && !rights.contains('s'),
+            _ => false,
+        }
+    })
 }
 
 /// safe-ai-skill's own folders, each with its kind: the data dir, the installed plugin's root,

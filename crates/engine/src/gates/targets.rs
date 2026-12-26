@@ -29,6 +29,7 @@ use std::rc::Rc;
 
 use crate::context::shell::{self, Parsed, SimpleCommand, Step, Streams, Word};
 use crate::gates::bash::dynamic_script;
+use crate::gates::codeuse::CODE_PART;
 use crate::gates::creddump::option_letters;
 use crate::gates::fetchexec;
 use crate::gates::secretpath;
@@ -896,7 +897,7 @@ impl<'a> Scope<'a> {
             None => name,
         };
         let unset = matches!(self.value(name), Value::Unset);
-        (is_name(name) && unset && !self.open && !self.tested.contains(name)).then_some(name)
+        (is_name(name) && unset && !self.may_be_set(name)).then_some(name)
     }
 
     /// Whether `word` is a path made only of variables that nothing in sight sets, with a temporary
@@ -976,6 +977,14 @@ impl<'a> Scope<'a> {
         }
     }
 
+    /// Whether something the hook does not see may have set `name`, or the line tests it. What typed
+    /// code computes into a command it starts ([`CODE_PART`]) is no such variable: it reads as one that
+    /// nothing sets, as the command typed would.
+    fn may_be_set(&self, name: &str) -> bool {
+        let computed = CODE_PART.trim_matches(['"', '$']) == name;
+        (self.open && !computed) || self.tested.contains(name)
+    }
+
     /// What `$name` stands for.
     fn named(&self, name: &str) -> Option<Vec<Text>> {
         self.reads_as(name, self.value(name))
@@ -989,7 +998,7 @@ impl<'a> Scope<'a> {
         };
         match value {
             Value::Set(texts) if texts.iter().any(|t| !t.text.is_empty()) => Some(texts),
-            Value::Unset if self.open || self.tested.contains(name) => None,
+            Value::Unset if self.may_be_set(name) => None,
             Value::Set(_) | Value::Unset => Some(vec![empty()]),
             Value::Unknown => None,
         }
@@ -1644,6 +1653,16 @@ impl<'a> Scope<'a> {
         self.variables.insert(name.to_string(), variable);
     }
 
+    /// What `$_` holds once `cmd` has run: its last word, as it read there.
+    fn last_word(&self, cmd: &SimpleCommand) -> Option<Value> {
+        let last = cmd.words.last()?;
+        let given = Word {
+            text: format!("_={}", last.text),
+            ..last.clone()
+        };
+        self.given(&given).map(|(_, value)| value)
+    }
+
     /// What `CDPATH` holds for the command this is the scope of: `CDPATH=… cd x` sees its own.
     fn cdpath_now(&self) -> Cdpath {
         let given = self.prefix.iter().rev().find(|(name, _)| name == "CDPATH");
@@ -1981,6 +2000,13 @@ impl<'a> Scope<'a> {
         self.unknown_cd = true;
         self.unseen_cd = false;
         self.moves_on();
+    }
+
+    /// Whether the line has written text into a file of `path`'s name so far: what is on disk may not be
+    /// what a command reads now.
+    pub(crate) fn wrote_text(&self, path: &Path) -> bool {
+        let name = path.file_name().map(|n| n.to_string_lossy());
+        name.is_some_and(|name| self.wrote.iter().any(|w| *w == name))
     }
 
     /// The line writes text into `file` ([`Scope::wrote`]).
@@ -4035,6 +4061,8 @@ struct Walk<'p> {
     depth: usize,
     loops: Vec<Loop>,
     rebinds: std::cell::OnceCell<bool>,
+    /// The line reads `$_`, the last word of the command before.
+    takes_last: bool,
     /// With [`Scope::in_order`], what the commands run so far could make.
     made_links: bool,
     made_folders: bool,
@@ -4055,6 +4083,7 @@ impl<'p> Walk<'p> {
             depth,
             loops: loops_that_move(parsed),
             rebinds: std::cell::OnceCell::new(),
+            takes_last: parsed.source.contains("$_") || parsed.source.contains("${_}"),
             made_links: false,
             made_folders: false,
             running: None,
@@ -4203,7 +4232,11 @@ impl<'p> Walk<'p> {
                     scope.links_may = self.made_links || makes;
                     scope.folders_may = self.made_folders;
                 }
+                let last = self.takes_last.then(|| scope.last_word(cmd)).flatten();
                 self.run(at, *index, cmd, scope, scripts, visit);
+                if let Some(last) = last {
+                    scope.set("_", last, false);
+                }
                 self.made_links |= makes;
                 self.made_folders |= makes || cmd.program() == "mkdir";
                 if scope.containers_later

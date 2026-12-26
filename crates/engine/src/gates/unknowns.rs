@@ -49,12 +49,42 @@ impl LineNames {
     };
 
     pub(crate) fn of(parsed: &Parsed) -> LineNames {
+        let line = LineNames::read(parsed, !parsed.functions.is_empty());
+        // `step() { cat "$1"/x; }; step app`: its arguments are what the line gives it.
+        match !parsed.functions.is_empty() && line.calls_name_nothing(parsed) {
+            true => LineNames::read(parsed, false),
+            false => line,
+        }
+    }
+
+    /// Whether each call of a function of the line gives it only words that name nothing guarded, and
+    /// nothing else on the line takes a function by its name or runs one the hook cannot name.
+    fn calls_name_nothing(&self, parsed: &Parsed) -> bool {
+        let is_function = |name: &str| parsed.functions.iter().any(|f| f.name() == name);
+        !self.unseen
+            && parsed
+                .commands
+                .iter()
+                .all(|cmd| match cmd.words.split_first() {
+                    Some((program, _)) if program.dynamic => false,
+                    Some((program, args)) if is_function(&program.text) => {
+                        args.iter().all(|word| self.quiet(&word.text))
+                    }
+                    _ => !cmd.words.iter().any(|word| is_function(&word.text)),
+                })
+    }
+
+    /// The line's variables, `arguments` saying whether a positional parameter may hold anything.
+    fn read(parsed: &Parsed, arguments: bool) -> LineNames {
         let mut line = LineNames {
             unseen: parsed.sets_unseen,
-            arguments: !parsed.functions.is_empty(),
+            arguments,
             retooled: Some(Rc::new(targets::Retooled::of(parsed))),
             ..LineNames::NEW
         };
+        // `$_` is the last word of the command before; a loop's first command follows its last.
+        let loops = !parsed.loops().is_empty();
+        let mut before: Option<&str> = None;
         for step in &parsed.steps {
             match step {
                 Step::Assign(word) => line.assign(&word.text),
@@ -62,6 +92,11 @@ impl LineNames {
                 Step::Run(at) => {
                     if let Some(cmd) = parsed.commands.get(*at) {
                         let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+                        if words.iter().any(|word| takes_last_word(word)) {
+                            let quiet = before.is_some_and(|word| line.quiet(word)) && !loops;
+                            line.set("_", quiet);
+                        }
+                        before = words.last().copied();
                         line.command(&words);
                         words.iter().for_each(|word| line.defaults(word));
                     }
@@ -106,7 +141,7 @@ impl LineNames {
                 };
                 args.iter().for_each(|word| self.set(&name(word), false));
             }
-            "set" => self.arguments = true,
+            "set" => self.arguments |= gives_arguments(args),
             _ => {}
         }
     }
@@ -288,6 +323,24 @@ pub(crate) fn names_ssh_key(path: &str) -> bool {
         .is_some_and(|kind| KINDS.contains(&kind))
 }
 
+/// Whether `word` expands `$_`, the last word of the command before.
+fn takes_last_word(word: &str) -> bool {
+    word.match_indices("$_").any(|(at, _)| {
+        let next = word[at + 2..].chars().next();
+        !next.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    }) || word.contains("${_}")
+}
+
+/// Whether `set`, given `args`, sets positional parameters: a word past its options, or a `--`.
+fn gives_arguments(args: &[&str]) -> bool {
+    let mut named = false;
+    args.iter().any(|arg| {
+        let option = arg.starts_with(['-', '+']) && *arg != "--";
+        let value = std::mem::replace(&mut named, option && arg.ends_with('o'));
+        !option && !value
+    })
+}
+
 fn is_name(text: &str) -> bool {
     text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -327,7 +380,27 @@ mod tests {
             ("for d in $(cat l); do cat ~/$d; done", "~/$d", None),
             ("for d in .ssh app; do cat ~/$d; done", "~/$d", None),
             ("source v.sh; cat ~/$D", "~/$D", None),
-            ("f() { cat ~/$1; }; f x", "~/$1", None),
+            ("f() { cat ~/$1; }; f x", "~/$1", Some("~/_")),
+            (
+                "f() { local d=\"$1\"; cat ~/$d; }; f x y",
+                "~/$d",
+                Some("~/_"),
+            ),
+            (
+                "set -euo pipefail; f() { cat ~/$1; }; f x",
+                "~/$1",
+                Some("~/_"),
+            ),
+            ("f() { cat ~/$1; }; f .ssh", "~/$1", None),
+            ("f() { cat ~/$1; }; f x; f \"$(cat d.txt)\"", "~/$1", None),
+            ("f() { cat ~/$1; }; echo .ssh | xargs f", "~/$1", None),
+            ("f() { cat ~/$1; }; \"$g\" .ssh", "~/$1", None),
+            ("set -- .ssh; cat ~/$1", "~/$1", None),
+            ("set .ssh; cat ~/$1", "~/$1", None),
+            ("mkdir -p \"$D\" && cat \"$_\"/x", "$_/x", Some("_/x")),
+            ("echo \"$(cat d.txt)\"; cat \"$_\"/x", "$_/x", None),
+            ("echo .ssh; cat ~/$_", "~/$_", None),
+            ("cat \"$_\"/x", "$_/x", None),
             ("declare -n D=X; X=.aws; cat ~/$D", "~/$D", None),
             ("read < f; cat ~/$REPLY", "~/$REPLY", None),
             ("read \"d?Which? \" < f; cat ~/$d", "~/$d", None),
