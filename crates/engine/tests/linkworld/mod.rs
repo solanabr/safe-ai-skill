@@ -322,6 +322,22 @@ impl World {
         assert!(wrong.is_empty(), "not silent:\n{}", wrong.join("\n"));
     }
 
+    /// Each call asked about at least at every deciding setting, and refused in a headless run.
+    pub fn assert_asked(&self, calls: &[Call]) {
+        let mut wrong = Vec::new();
+        for setting in DECIDING {
+            let least = if setting.headless { "deny" } else { "ask" };
+            for call in calls {
+                let (got, why) = self.decide(setting, call);
+                println!("{:<18} {got:<5} {call}", shown(setting));
+                if rank(&got) < rank(least) || why.contains(DEADLINE) {
+                    wrong.push(format!("{}: {call} is `{got}`: {why}", shown(setting)));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "not asked about:\n{}", wrong.join("\n"));
+    }
+
     /// At Off, each `(call, target)`: the call decided as its target spelled out is. Only with the
     /// test hooks, which can set Off.
     pub fn assert_off_like_targets(&self, rows: &[(Call, Call)]) {

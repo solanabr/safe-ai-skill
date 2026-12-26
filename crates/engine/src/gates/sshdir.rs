@@ -59,7 +59,7 @@ use crate::gate::Verdict;
 use crate::gates::bash::{glob_match, MAX_PARSE_BYTES};
 use crate::gates::codeuse::{self, names_home, Call};
 use crate::gates::copyargs::{self, Dest};
-use crate::gates::fetchexec::read_capped;
+use crate::gates::fetchexec::{output_options, read_capped};
 use crate::gates::secretpath;
 use crate::gates::secrets;
 use crate::gates::targets::{self, LineLinks, Scope};
@@ -1497,6 +1497,29 @@ fn flag_value(cmd: &SimpleCommand, names: &[&str]) -> Option<String> {
     None
 }
 
+/// The value `cmd` gives its short option `letter` in a cluster (`wget -qP DIR`), where the letters in
+/// `valued` take one: the rest of the word, or the next one.
+fn cluster_value(cmd: &SimpleCommand, letter: char, valued: &str) -> Option<String> {
+    for (i, word) in cmd.words.iter().enumerate().skip(1) {
+        let cluster = word.text.strip_prefix('-').filter(|c| !c.starts_with('-'));
+        let cluster = cluster.unwrap_or_default();
+        let Some(at) = cluster.find(|c| valued.contains(c)) else {
+            continue;
+        };
+        let rest = &cluster[at..];
+        if let Some(value) = rest.strip_prefix(letter) {
+            return match value.is_empty() {
+                true => cmd.words.get(i + 1).map(|w| w.text.clone()),
+                false => Some(value.to_string()),
+            };
+        }
+    }
+    None
+}
+
+/// wget's short options that take a value.
+const WGET_VALUES: &str = "aABDeiIloOPQRtTUwX";
+
 /// Where `cmd` writes (see the module docs), and what it does there.
 pub(crate) fn written(cmd: &SimpleCommand) -> Vec<(Target, Change)> {
     let program = program_of(cmd);
@@ -1605,7 +1628,7 @@ pub(crate) fn written(cmd: &SimpleCommand) -> Vec<(Target, Change)> {
             }
         }
         "curl" => {
-            let given = flag_value(cmd, &["-o", "--output"]);
+            let given = output_options(cmd).into_iter().next();
             let dir = flag_value(cmd, &["--output-dir"]).map(|d| Word::spelled(&d));
             let (remote, served) = curl_names(cmd);
             // `{a,b}` and `[1-9]` in a URL stand for many unless `-g`: `-O` names each download
@@ -1654,8 +1677,10 @@ pub(crate) fn written(cmd: &SimpleCommand) -> Vec<(Target, Change)> {
             }
         }
         "wget" => {
-            let dir = flag_value(cmd, &["-P", "--directory-prefix"]).map(|d| Word::spelled(&d));
-            if let Some(v) = flag_value(cmd, &["-O", "--output-document"]) {
+            let dir = flag_value(cmd, &["-P", "--directory-prefix"]);
+            let dir = dir.or_else(|| cluster_value(cmd, 'P', WGET_VALUES));
+            let dir = dir.map(|d| Word::spelled(&d));
+            if let Some(v) = output_options(cmd).into_iter().next() {
                 out.push(Target::Path(Word::spelled(&v)));
             } else {
                 // Each URL's last part, `index.html` for a folder's; the name the server gives with
@@ -1673,11 +1698,13 @@ pub(crate) fn written(cmd: &SimpleCommand) -> Vec<(Target, Change)> {
             }
         }
         "aria2c" => {
-            if let Some(v) = flag_value(cmd, &["-o", "--out"]) {
-                out.push(Target::Path(Word::spelled(&v)));
-            }
-            if let Some(dir) = dir_flag(cmd, &["-d", "--dir"]) {
-                out.push(Target::Into(dir.clone(), vec![Word::spelled("download")]));
+            let name = flag_value(cmd, &["-o", "--out"]).map(|v| Word::spelled(&v));
+            match dir_flag(cmd, &["-d", "--dir"]) {
+                Some(dir) => {
+                    let name = name.unwrap_or_else(|| Word::spelled("download"));
+                    out.push(Target::Into(dir.clone(), vec![name]));
+                }
+                None => out.extend(name.map(Target::Path)),
             }
         }
         // An account's data, which `solana` dumps into a file it names.

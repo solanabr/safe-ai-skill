@@ -2093,6 +2093,15 @@ impl<'a> Scope<'a> {
         self.defined.iter().rev().find(|d| d.name == name)
     }
 
+    /// The `PATH` that the command which sees this scope is given on its own (`PATH=… git push`).
+    pub(crate) fn own_path(&self) -> Vec<Text> {
+        let given = self.prefix.iter().rev().find(|(name, _)| name == "PATH");
+        match given.map(|(_, variable)| &variable.value) {
+            Some(Value::Set(texts)) => texts.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether a folder of `PATH`, other than the one the shell is in, holds `name` or zsh's
     /// compiled `name.zwc`, where bash's `source` and zsh's `.` look first; `None` where the hook
     /// cannot read `PATH`.

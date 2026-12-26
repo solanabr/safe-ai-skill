@@ -786,11 +786,17 @@ const SHARED_FOLDERS: &[&str] = &[
 /// Whether the path part `seg`, which matches the record part `rec`, spells which store that is: with
 /// `file`, the last part of a record of one file, a dot name or an ssh key's; else any name that is
 /// not one of [`SHARED_FOLDERS`]. Of a part with [`unknowns::UNSET`] in it, the text before that
-/// counts, or after it when it is more than an extension.
+/// counts, or after it when it is more than an extension. So it is with a pattern: `*.json` spells no
+/// `*-keypair.json`, while the record `*.pem` is an extension itself.
 fn spells_store(rec: &str, seg: &str, file: bool) -> bool {
     let letters = |text: &str| text.contains(|c: char| c.is_alphanumeric());
     let text = seg.replace(['*', '?', '[', ']'], "");
+    let extension = seg.strip_prefix('*').filter(|rest| {
+        let plain = |c: char| c.is_alphanumeric() || c == '.';
+        rest.starts_with('.') && rest.chars().all(plain) && rec != seg
+    });
     let known = match text.split_once(unknowns::UNSET) {
+        None if extension.is_some() => false,
         None => letters(&text),
         Some((before, after)) => {
             let after = after.rsplit(unknowns::UNSET).next().unwrap_or(after);

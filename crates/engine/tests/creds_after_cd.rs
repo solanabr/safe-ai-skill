@@ -144,20 +144,9 @@ fn spelled_and_whole_through_a_home_link() -> Vec<(Call, Call)> {
 }
 
 /// A credential store folder named by a substitution, or behind a variable no line sets, given
-/// whole to a container mount, an extraction or an archive: taken at its worst.
+/// whole to an extraction or an archive: taken at its worst.
 fn built_or_unknown_store_folders() -> Vec<(Call, Call)> {
-    let mount = || Call::bash("docker run --rm -v ~/.ssh:/k alpine ls /k");
     vec![
-        (
-            Call::bash("d=$(printf .ss; printf h); docker run --rm -v ~/$d:/k alpine ls /k"),
-            mount(),
-        ),
-        (
-            Call::bash(format!(
-                "docker run --rm -v \"{UNSET}\"/.ssh:/k alpine ls /k"
-            )),
-            mount(),
-        ),
         (
             Call::bash("d=$(printf .ss; printf h); tar -xf \"$TMPDIR\"/a/x.tar -C ~/$d"),
             Call::bash("tar -xf \"$TMPDIR\"/a/x.tar -C ~/.ssh"),
@@ -273,6 +262,18 @@ fn a_store_read_through_a_link_the_line_makes_is_refused() {
 fn a_store_folder_built_or_unknown_is_taken_at_its_worst() {
     let w = World::new("cred-built");
     w.assert_refused(&built_or_unknown_store_folders());
+}
+
+/// A container's mount with such a part is the container guard's, which asks.
+#[test]
+fn a_mount_of_a_store_folder_built_or_unknown_is_asked_about() {
+    let w = World::new("cred-built-mount");
+    w.assert_asked(&[
+        Call::bash("d=$(printf .ss; printf h); docker run --rm -v ~/$d:/k alpine ls /k"),
+        Call::bash(format!(
+            "docker run --rm -v \"{UNSET}\"/.ssh:/k alpine ls /k"
+        )),
+    ]);
 }
 
 #[test]

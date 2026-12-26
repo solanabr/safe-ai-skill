@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use crate::context::shell::{Parsed, SimpleCommand, Step};
+use crate::context::shell::{Parsed, SimpleCommand, Step, Word};
 use crate::gates::readfrom::{self, Taken};
 use crate::gates::{secretpath, targets};
 
@@ -48,6 +48,20 @@ pub(crate) struct LineNames {
     given: Vec<String>,
 }
 
+/// Whether `text` is one expansion of the arguments: `$1`, `$@`, `${@:2}`.
+fn is_arguments(text: &str) -> bool {
+    let inner = text.strip_prefix('$').unwrap_or_default();
+    let inner = inner
+        .strip_prefix('{')
+        .and_then(|inner| inner.strip_suffix('}'))
+        .unwrap_or(inner);
+    let slice = |c: char| c.is_ascii_digit() || c == ':';
+    match inner.strip_prefix(['@', '*']) {
+        Some(rest) => rest.chars().all(slice),
+        None => !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()),
+    }
+}
+
 impl LineNames {
     /// Those of no line.
     pub(crate) const NEW: LineNames = LineNames {
@@ -79,16 +93,24 @@ impl LineNames {
     /// nothing else on the line takes a function by its name or runs one the hook cannot name.
     fn calls_name_nothing(&self, parsed: &Parsed) -> bool {
         let is_function = |name: &str| parsed.functions.iter().any(|f| f.name() == name);
+        let no_function = |words: &[Word]| !words.iter().any(|word| is_function(&word.text));
+        // `"$@"` in a function runs what a call gives it, another function too.
+        let runs = |cmd: &SimpleCommand| {
+            let program = cmd.words.first();
+            program.is_some_and(|w| w.dynamic && is_arguments(&w.text))
+        };
+        let runs_arguments = parsed.commands.iter().any(runs);
         !self.unseen
             && parsed
                 .commands
                 .iter()
                 .all(|cmd| match cmd.words.split_first() {
-                    Some((program, _)) if program.dynamic => false,
+                    Some((program, _)) if program.dynamic && !is_arguments(&program.text) => false,
                     Some((program, args)) if is_function(&program.text) => {
-                        args.iter().all(|word| self.quiet(&word.text))
+                        (!runs_arguments || no_function(args))
+                            && args.iter().all(|word| self.quiet(&word.text))
                     }
-                    _ => !cmd.words.iter().any(|word| is_function(&word.text)),
+                    _ => no_function(&cmd.words),
                 })
     }
 
@@ -447,6 +469,11 @@ mod tests {
             ("f() { cat ~/$1; }; f x; f \"$(cat d.txt)\"", "~/$1", None),
             ("f() { cat ~/$1; }; echo .ssh | xargs f", "~/$1", None),
             ("f() { cat ~/$1; }; \"$g\" .ssh", "~/$1", None),
+            // `"$@"` runs what a call gives, another function of the line too.
+            ("f() { cat ~/$1; \"$@\"; }; f x ls", "~/$1", Some("~/_")),
+            ("f() { \"${@:2}\"; cat ~/$1; }; f x ls", "~/$1", Some("~/_")),
+            ("f() { cat ~/$1; }; g() { \"$1\" .ssh; }; g f", "~/$1", None),
+            ("f() { cat ~/$1; \"$@\"; }; f .ssh ls", "~/$1", None),
             ("set -- .ssh; cat ~/$1", "~/$1", None),
             ("set .ssh; cat ~/$1", "~/$1", None),
             ("mkdir -p \"$D\" && cat \"$_\"/x", "$_/x", Some("_/x")),

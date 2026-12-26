@@ -28,7 +28,8 @@
 //!   system tool's.
 //!
 //! What the hook does not see: a file that a program the line runs writes under a name the line
-//! does not give (a package manager, a build tool, a script, an archive unpacked there), `chmod`
+//! does not give (a package manager, a build tool, a script, an archive unpacked there) or gives
+//! as an output of its own (`openssl … -out`, `go build -o`, `cc -o`, typed code), `chmod`
 //! that `find -exec` or `xargs` runs, and a PATH the shell's startup files set differently from
 //! the hook's or that it cannot read (one a sourced file sets, `path[$i]=…`).
 
@@ -120,6 +121,7 @@ const RUN_ALL_THE_TIME: &[&str] = &[
     "sort",
     "ssh",
     "ssh-add",
+    "ssh-agent",
     "ssh-keygen",
     "stat",
     "su",
@@ -141,10 +143,15 @@ const RUN_ALL_THE_TIME: &[&str] = &[
 ];
 
 /// The folders an installed program is in, by name.
-const PROGRAM_FOLDERS: &[&str] = &["bin", "sbin", "libexec", "shims"];
+const PROGRAM_FOLDERS: &[&str] = &["bin", "sbin", "libexec", "shims", "gnubin"];
+
+/// The folders in a home that tools install programs below, beside those whose name starts with a dot
+/// (`~/.cargo`, `~/.pyenv`): Go's, macOS's and conda's.
+const HOME_TOOL_FOLDERS: &[&str] = &["go", "Library", "miniconda3", "anaconda3", "miniforge3"];
 
 /// A file named like a system tool that a command puts, or makes runnable, ahead of the system's
 /// folders in PATH.
+#[derive(Debug, Clone)]
 struct Planted {
     /// The file as the command spells it.
     shown: String,
@@ -199,7 +206,15 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
     // What the line has put anywhere so far.
     let mut made: Vec<PathBuf> = Vec::new();
     let mut found: Option<Planted> = None;
+    // The files named like a tool that it has put in folders that were not ahead in PATH then: the line
+    // may put the folder there after (`cp x t/git && PATH="$PWD/t:$PATH" git push`).
+    let mut waiting: Vec<Planted> = Vec::new();
     let end = targets::walk(&parsed, start, &mut |cmd, streams, scope| {
+        if found.is_none() && !waiting.is_empty() {
+            let mut folders = ahead(scope);
+            folders.extend(folders_of(&scope.own_path(), scope));
+            found = now_ahead(&waiting, &folders);
+        }
         if found.is_some() {
             return;
         }
@@ -220,9 +235,6 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         let (named, any) = made_runnable(cmd, scope);
         places.extend(named);
         unnamed.extend(any);
-        // The PATH folders once for the command, not for each of the many files it may name.
-        let folders = OnceCell::new();
-        let ahead = || folders.get_or_init(|| ahead(scope)).as_slice();
         // At Relaxed, what counts of them; looked at once a file lands on a tool's name.
         let relaxed = tier < Tier::Medium;
         let project = root.as_deref();
@@ -235,35 +247,41 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
                     && !own_tools(&place.path, project)
                     && *content.get_or_init(ours))
         };
+        // The name first: of the many files a pattern or a listing gives, few are named like a tool.
         let named = places.iter().filter(|place| place.spelled || !relaxed);
-        found = named
-            .filter_map(|place| {
-                let hit = planted(&place.shown, &place.path, place.verb, ahead)?;
-                counts(place, &hit).then_some(hit)
-            })
-            .chain(unnamed.iter().filter(|_| !relaxed).filter_map(|place| {
-                let entry = ahead().iter().find(|e| same_folder(&place.path, e))?;
-                Some(Planted {
-                    shown: place.shown.clone(),
-                    verb: place.verb,
-                    tool: None,
-                    folder: entry.clone(),
-                })
-            }))
-            .next();
+        let named = named.filter_map(|place| {
+            let hit = tool_file(&place.shown, &place.path, place.verb)?;
+            counts(place, &hit).then_some(hit)
+        });
+        let any = unnamed.iter().filter(|_| !relaxed).map(|place| Planted {
+            shown: place.shown.clone(),
+            verb: place.verb,
+            tool: None,
+            folder: place.path.clone(),
+        });
+        let put: Vec<Planted> = named.chain(any).collect();
+        if !put.is_empty() {
+            found = now_ahead(&put, &ahead(scope));
+            waiting.extend(put);
+        }
         made.extend(places.into_iter().chain(unnamed).map(|place| place.path));
     });
-    // What a redirect with no command writes (`{ …; } > f`).
+    // What a redirect with no command writes (`{ …; } > f`), and what the last command puts in PATH.
     if found.is_none() {
         let others = parsed.output_files.iter().filter(|f| !parsed.is_claimed(f));
-        let folders = OnceCell::new();
-        let ahead = || folders.get_or_init(|| ahead(&end)).as_slice();
-        found = others.into_iter().find_map(|f| {
-            let paths = end.paths(&Word::spelled(f));
-            paths
-                .iter()
-                .find_map(|path| planted(f, path, "puts", ahead))
-        });
+        let project = root.as_deref();
+        for f in others {
+            let paths = end.paths(&Word::spelled(f)).into_iter();
+            let paths = paths.filter(|path| tier >= Tier::Medium || !own_tools(path, project));
+            let hits = paths.filter_map(|path| tool_file(f, &path, "puts"));
+            waiting.extend(hits.filter(|hit| {
+                let tool = hit.tool.as_deref().unwrap_or_default();
+                tier >= Tier::Medium || RUN_ALL_THE_TIME.contains(&tool)
+            }));
+        }
+        if !waiting.is_empty() {
+            found = now_ahead(&waiting, &ahead(&end));
+        }
     }
     let found = found?;
     let folder = shown_folder(&found.folder, &homes);
@@ -410,10 +428,10 @@ fn into(
 
 /// Whether what `cmd`, which sees `scope`, puts in a place counts at Relaxed: it is not a copy, a move
 /// or a link of a program that is installed already. Such a one lies in a folder of programs
-/// ([`PROGRAM_FOLDERS`]) or in an app, outside the project `project`, the temporary folders and the
-/// downloads, and the line, which has put files at `made` so far, did not put it there; or `which` or
-/// `command -v` finds it. A source that a variable nothing sets names, by the line's `names`, says
-/// nothing.
+/// ([`PROGRAM_FOLDERS`]) or in an app, in a home only below a folder tools install into
+/// ([`HOME_TOOL_FOLDERS`]), outside the project `project`, the temporary folders and the downloads, and
+/// the line, which has put files at `made` so far, did not put it there; or `which` or `command -v`
+/// finds it. A source that a variable nothing sets names, by the line's `names`, says nothing.
 fn counts_at_relaxed(
     cmd: &SimpleCommand,
     scope: &targets::Scope,
@@ -463,7 +481,20 @@ fn counts_at_relaxed(
             let name = part.as_os_str().to_string_lossy().into_owned();
             name.len() > 4 && name.ends_with(".app")
         };
-        programs || path.components().any(app)
+        // `~/projects/x/bin/git` is somebody's file, `~/.cargo/bin/git` a program's.
+        let real = crate::localfs::canonicalize(path).ok();
+        let below = homes.iter().find_map(|home| {
+            let real_home = crate::localfs::canonicalize(home).ok();
+            let real = real.as_deref().zip(real_home.as_deref());
+            let spelled = path.strip_prefix(home).ok();
+            spelled.or_else(|| real.and_then(|(path, home)| path.strip_prefix(home).ok()))
+        });
+        let tools = |below: &Path| {
+            let first = below.components().next();
+            let first = first.map(|c| c.as_os_str().to_string_lossy().into_owned());
+            first.is_some_and(|f| f.starts_with('.') || HOME_TOOL_FOLDERS.contains(&f.as_str()))
+        };
+        (programs && below.is_none_or(tools)) || path.components().any(app)
     };
     let ours = |path: &Path| {
         let within = |folder: &Path| within(path, folder);
@@ -647,24 +678,27 @@ fn adds_execute(mode: &str) -> bool {
     })
 }
 
-/// A file named like a system tool at `path`, in a folder ahead of the system's in the PATH the
-/// command that `scope` sees.
-fn planted<'a>(
-    shown: &str,
-    path: &Path,
-    verb: &'static str,
-    ahead: impl Fn() -> &'a [PathBuf],
-) -> Option<Planted> {
+/// The file at `path`, when it is named like a system tool, in the folder it is in.
+fn tool_file(shown: &str, path: &Path, verb: &'static str) -> Option<Planted> {
     let name = path.file_name()?.to_str()?;
     let folder = path.parent()?;
-    // The name first: of the many files a pattern or a listing gives, few are named like a tool.
     let tool = tool_named(name, folder)?;
-    let entry = ahead().iter().find(|entry| same_folder(folder, entry))?;
     Some(Planted {
         shown: shown.to_string(),
         verb,
         tool: Some(tool),
-        folder: entry.clone(),
+        folder: folder.to_path_buf(),
+    })
+}
+
+/// The first of `files` whose folder is one of `folders`, those ahead of the system's in PATH.
+fn now_ahead(files: &[Planted], folders: &[PathBuf]) -> Option<Planted> {
+    files.iter().find_map(|file| {
+        let entry = folders.iter().find(|f| same_folder(&file.folder, f))?;
+        Some(Planted {
+            folder: entry.clone(),
+            ..file.clone()
+        })
     })
 }
 
@@ -712,8 +746,13 @@ fn ignores_case(_folder: &Path) -> bool {
 /// in which the user may put a file ([`trusted::user_folders_ahead`]); a relative or empty entry
 /// from the folder the command runs in.
 fn ahead(scope: &targets::Scope) -> Vec<PathBuf> {
+    folders_of(&scope.texts(&Word::spelled("$PATH")), scope)
+}
+
+/// [`ahead`] in each of the values `paths` of PATH.
+fn folders_of(paths: &[targets::Text], scope: &targets::Scope) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    for text in scope.texts(&Word::spelled("$PATH")) {
+    for text in paths {
         for entry in trusted::user_folders_ahead(OsStr::new(&text.text)) {
             let dirs: Vec<PathBuf> = match entry.is_absolute() {
                 true => vec![entry],

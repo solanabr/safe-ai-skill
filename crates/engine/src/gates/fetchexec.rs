@@ -817,6 +817,16 @@ pub(crate) fn downloaded_files(cmd: &SimpleCommand) -> Vec<String> {
     }
 }
 
+/// The files `cmd`, `curl` or `wget`, is told to write a download to: curl's `-o`, wget's `-O`, also in a
+/// cluster (`-fsSLo F`, `-qO F`).
+pub(crate) fn output_options(cmd: &SimpleCommand) -> Vec<String> {
+    match cmd.program().as_str() {
+        "curl" => curl_outputs(&cmd.words, &[]),
+        "wget" => wget_outputs(&cmd.words, &[]),
+        _ => Vec::new(),
+    }
+}
+
 /// Whether `program` is a downloader.
 fn is_downloader(program: &str) -> bool {
     matches!(program, "curl" | "wget")

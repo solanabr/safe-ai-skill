@@ -3234,7 +3234,7 @@ fn rsync_dry(args: &[Word]) -> bool {
 }
 
 /// The operands of `rsync` with `args`: its sources and, last, its destination.
-fn rsync_operands(args: &[Word]) -> Vec<&Word> {
+pub(crate) fn rsync_operands(args: &[Word]) -> Vec<&Word> {
     let mut operands: Vec<&Word> = Vec::new();
     let mut i = 0;
     while let Some(w) = args.get(i) {

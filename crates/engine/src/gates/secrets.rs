@@ -2721,11 +2721,18 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
         let (sources, dest) = match copy {
             Some(copy) => (copy.sources, copy.dest),
             None if matches!(program.as_str(), "rsync" | "ditto") || pax_copies(cmd) => {
-                let operands = cmd.words.iter().skip(1);
-                let operands: Vec<Word> = operands
-                    .filter(|w| !w.text.starts_with('-'))
-                    .cloned()
-                    .collect();
+                let args = cmd.words.get(1..).unwrap_or_default();
+                // The value of an option (`--exclude '*.pem'`) is no file it copies.
+                let operands: Vec<Word> = match program == "rsync" {
+                    true => crate::gates::wipe::rsync_operands(args)
+                        .into_iter()
+                        .cloned()
+                        .collect(),
+                    false => {
+                        let named = args.iter().filter(|w| !w.text.starts_with('-'));
+                        named.cloned().collect()
+                    }
+                };
                 match operands.split_last() {
                     Some((dest, sources)) => (sources.to_vec(), Some(Dest::Last(dest.clone()))),
                     None => return,

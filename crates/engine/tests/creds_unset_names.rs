@@ -49,6 +49,15 @@ fn everyday() -> Vec<Call> {
         r#"cd "$WORK/$NAME" && cat .npmrc"#,
         r#"cat "$WORK/$NAME/.npmrc""#,
         r#"cd "$WORK" && cat credentials"#,
+        // A pattern that spells an extension alone, and a name a copy leaves out.
+        r#"find "$HOME/$DIR" -name '*.json' -exec jq . {} +"#,
+        r#"find "$HOME/$DIR" -name '*.json' | xargs cat"#,
+        r#"rsync -a --exclude id.json "$SRC/" "$DST/""#,
+        r#"rsync -a --exclude '*.pem' "$SRC/" "$DST/""#,
+        // A function's folder is what its calls give it, and `"$@"` runs that.
+        r#"run() { (cd "$1" && npm test); }; run app; grep -rn TODO ."#,
+        r#"run() { (cd "$1" && grep -rn TODO .); }; run app"#,
+        r#"in_dir() { pushd "$1"; "$@"; popd; }; in_dir src ls; grep -rn TODO ."#,
     ]
     .map(Call::bash)
     .to_vec()

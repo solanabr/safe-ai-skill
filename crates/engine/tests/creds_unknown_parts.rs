@@ -47,10 +47,6 @@ fn substituted_parts(w: &World) -> Vec<(Call, Call)> {
             Call::bash("cp ~/\"$(printf .netrc)\" \"$TMPDIR\"/a/"),
             Call::bash(format!("cp {home}/.netrc \"$TMPDIR\"/a/")),
         ),
-        (
-            Call::bash("docker run --rm -v ~/$(cat d.txt):/k alpine ls /k"),
-            Call::bash(format!("docker run --rm -v {aws}:/k alpine ls /k")),
-        ),
     ]
 }
 
@@ -125,6 +121,15 @@ fn partly_known(w: &World) -> Vec<Call> {
 fn a_part_from_a_substitution_is_taken_at_its_worst() {
     let w = world("unknown-subst");
     w.assert_refused(&substituted_parts(&w));
+}
+
+/// A container's mount with such a part is the container guard's, which asks.
+#[test]
+fn a_mount_with_a_part_from_a_substitution_is_asked_about() {
+    let w = world("unknown-mount");
+    w.assert_asked(&[Call::bash(
+        "docker run --rm -v ~/$(cat d.txt):/k alpine ls /k",
+    )]);
 }
 
 #[test]
