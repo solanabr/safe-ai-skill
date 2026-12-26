@@ -1681,9 +1681,9 @@ fn clobber(cmd: &SimpleCommand, dirs: &Dirs, homes: &Homes, wallets: &Wallets) -
     None
 }
 
-/// Why a finder of the line `text` (`find`, `bfs`, `fd`) deletes a wallet: some branch of its expression
-/// deletes a file its tests could match there, from a start that holds it
-/// ([`finddelete::line_could_delete_by_name`]). One with no test that picks a file out deletes all it finds: it
+/// Why a finder of the line `text` (`find`, `bfs`, `fd`) deletes a wallet: some branch of its
+/// expression deletes a file its tests could match there, from a start that holds it
+/// ([`finddelete::line_could_delete`]). One with no test that picks a file out deletes all it finds: it
 /// counts from the wallet's folder and from each above it but the root, which is the delete guard's.
 fn finder_deletes(text: &str, cwd: &Path, homes: &Homes, wallets: &Wallets) -> Option<String> {
     let mut targets = Vec::new();
@@ -1702,8 +1702,20 @@ fn finder_deletes(text: &str, cwd: &Path, homes: &Homes, wallets: &Wallets) -> O
             named.push(wallet);
         }
     }
+    // From a start that names nothing by itself, where a test spells the name of a wallet or of the
+    // folder it is in (`-name id.json`, not `-name '*.json'`).
+    let is_wallet = |name: &str| {
+        let mut names = wallets.canonical.iter().filter_map(|path| path.file_name());
+        name == "solana" || names.any(|wallet| wallet.to_string_lossy().to_lowercase() == name)
+    };
+    let twin = |path: &Path| finddelete::renamed(path, is_wallet);
+    let reading = finddelete::Reading {
+        unset_anywhere: false,
+        twin: Some(&twin),
+        ..finddelete::Reading::worst()
+    };
     let home = homes.expand_base();
-    let found = finddelete::line_could_delete_by_name(text, Some(cwd), home, &targets)?;
+    let found = finddelete::line_could_delete(text, Some(cwd), home, &targets, &reading)?;
     Some(format!(
         "`find` from `{}` deletes what its tests match, and they could match {}",
         found.start,

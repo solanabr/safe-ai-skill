@@ -19,12 +19,14 @@
 //! **fd.** Its pattern and options select what it finds, and a program it runs
 //! (`-x`/`--exec`, `-X`/`--exec-batch`) acts on every match ([`fd`]).
 //!
-//! **Links.** A start that is a link is entered only with `-H`, `-L`, `-follow` or a slash after
-//! it; fd enters it. Under `-L`/`-follow` (fd's `-L`) find follows the links inside a start too.
-//! The reader walks the start for them within the run's lookups and judges each where it leads;
-//! when the lookups run out first, at its worst. It walks only when the finder could act on a
-//! protected file wherever a link leads, so `find -L . -name '*.pyc' -delete` costs nothing. After
-//! a `cd` the hook cannot place, and from a start it cannot, the finder may be anywhere (`/`).
+//! **Links.** A start that is a link is entered only with `-H`, `-L`, `-follow` or a slash after it;
+//! fd enters it. Under `-L`/`-follow` (fd's `-L`) find follows the links inside a start too. The
+//! reader walks the start for them within the run's lookups and judges each where it leads; when the
+//! lookups run out first, at its worst. It walks only when the finder could act on a protected file
+//! wherever a link leads, so `find -L . -name '*.pyc' -delete` costs nothing. After a `cd` the hook
+//! cannot place, and from a start it cannot, the finder may be anywhere (`/`); one that names nothing
+//! by itself (`"$OUT_DIR"`, `"$(dirname "$0")"`) leads to a guarded file only for a guard that says
+//! so, or by a name a test spells ([`Reading::twin`]).
 //!
 //! A finder with no test that can pick out one file (a name or path, or its size, mode, inode or
 //! link count) deletes all of a folder. Below the protected folders that is the delete guard's
@@ -45,9 +47,10 @@ mod fd;
 mod pattern;
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::context::shell::{self, SimpleCommand, Word};
+use crate::gates::cds::{folder_after, scope_in, ByCd, Folder};
 use crate::gates::unknowns::LineNames;
 use crate::gates::{secretpath, targets, wipe};
 
@@ -120,47 +123,9 @@ pub(crate) fn feeds_deleter(parsed: &shell::Parsed, at: usize) -> bool {
         })
 }
 
-/// Whether a finder of the line `command`, whose commands start in `cwd` (`None` when that is not
-/// known), with `home` the session's home, could delete a file of one of `targets` (module docs):
-/// which one, and from which start.
-pub(crate) fn line_could_delete(
-    command: &str,
-    cwd: Option<&Path>,
-    home: Option<&Path>,
-    targets: &[Target],
-) -> Option<Reach> {
-    line_reach(command, cwd, home, targets, false, &Reading::worst())
-}
-
-/// [`line_could_delete`] for a guard whose files count from a folder that names nothing by itself only
-/// by a name the finder's tests spell out: `find "$X" -name id.json -delete` for the default wallet,
-/// not `find "$OUT" -name '*.json' -delete`.
-pub(crate) fn line_could_delete_by_name(
-    command: &str,
-    cwd: Option<&Path>,
-    home: Option<&Path>,
-    targets: &[Target],
-) -> Option<Reach> {
-    let reading = Reading {
-        unset_anywhere: false,
-        ..Reading::worst()
-    };
-    line_reach(command, cwd, home, targets, false, &reading)
-}
-
 /// [`could_read`] for each finder of the line `command`, as [`line_could_delete`]: one that runs
 /// a program on what it finds, or pipes the names to `xargs` that runs one.
 pub(crate) fn line_could_read(
-    command: &str,
-    cwd: Option<&Path>,
-    home: Option<&Path>,
-    targets: &[Target],
-) -> Option<Reach> {
-    line_reach(command, cwd, home, targets, true, &Reading::worst())
-}
-
-/// [`line_could_read`] for a guard that reads what is there as `reading` says.
-pub(crate) fn line_could_read_as(
     command: &str,
     cwd: Option<&Path>,
     home: Option<&Path>,
@@ -184,14 +149,38 @@ pub(crate) fn could_print(
     reach(
         cmd,
         &scope,
+        &Line::alone(&LineNames::NEW),
         targets,
         Question::Read { piped: true },
         reading,
-        &|_| false,
     )
 }
 
-/// How a guard reads what a finder hands a program ([`line_could_read_as`]).
+/// What a path is called when nothing in it has a guarded name ([`Reading::twin`]).
+pub(crate) type Twin<'a> = &'a dyn Fn(&Path) -> PathBuf;
+
+/// `path` with each name in it that is `guarded` (asked in lowercase) changed to one as long, with the
+/// same extension, that no test spells: a [`Twin`].
+pub(crate) fn renamed(path: &Path, guarded: impl Fn(&str) -> bool) -> PathBuf {
+    let other = |name: &str| {
+        let (stem, ext) = match name.rfind('.').filter(|at| *at > 0) {
+            Some(at) => name.split_at(at),
+            None => (name, ""),
+        };
+        let stem = stem.replace(|c: char| c.is_alphanumeric(), "q");
+        format!("{stem}{ext}")
+    };
+    let parts = path.components().map(|part| {
+        let name = part.as_os_str().to_string_lossy();
+        match part {
+            Component::Normal(_) if guarded(&name.to_lowercase()) => PathBuf::from(other(&name)),
+            _ => PathBuf::from(part.as_os_str()),
+        }
+    });
+    parts.collect()
+}
+
+/// How a guard reads what a finder hands a program ([`line_could_read`]).
 pub(crate) struct Reading<'a> {
     /// Whether the entry at this path of a target that counts all of its entries does count, by the
     /// target's index: a store's public key does not.
@@ -202,24 +191,37 @@ pub(crate) struct Reading<'a> {
     /// Whether a command, the finder's `{}` among its words, reads nothing of what it is handed,
     /// besides the programs of [`expr::LISTERS`].
     pub(crate) shows: &'a dyn Fn(&[Word]) -> bool,
-    /// A start, or a folder a `cd` went to, that a variable nothing in sight sets names may be
-    /// anywhere; else it names nothing, and a delete there counts only by a name its tests spell
-    /// out. One from a substitution always may.
+    /// A start, or a folder a `cd` went to, that only a variable nothing in sight sets, or a source of a
+    /// known kind (`$(dirname "$0")`), leads to may be anywhere; else it names nothing by itself
+    /// ([`crate::gates::cds::folder_after`]). One any other substitution names always may.
     pub(crate) unset_anywhere: bool,
+    /// Whether a name the hook does not know in the folder at this path may be a guarded one: such a
+    /// start there may be too (`find ~/.claude/plugins/data/"$D"`).
+    pub(crate) holds: &'a dyn Fn(&Path) -> bool,
+    /// The path of a guarded file with each name that no other program uses changed: its twin. From a
+    /// start that names nothing, a finder counts where it acts on the file and not on its twin, so
+    /// where one of its tests spells such a name (`-name tier.json`, not `-name '*.json'`). With
+    /// `None` it never does.
+    pub(crate) twin: Option<Twin<'a>>,
+    /// The same from a start above the guarded folder, with every name of a guarded file changed: at
+    /// tier Off a finder that only takes the files in with others is silent.
+    pub(crate) above: Option<Twin<'a>>,
     /// Set when the walk for the links a finder follows runs out of the run's lookups: what they lead
     /// to is then not known, and counts as nothing here. With `None` it is taken at its worst.
     pub(crate) unfinished: Option<&'a std::cell::Cell<bool>>,
 }
 
 impl Reading<'_> {
-    /// Every entry counts, and an unknown start may be anywhere: the guard of safe-ai-skill's own
-    /// files.
-    fn worst() -> Reading<'static> {
+    /// Every entry counts, and an unknown start may be anywhere.
+    pub(crate) fn worst() -> Reading<'static> {
         Reading {
             counts: &|_, _| true,
             most: usize::MAX,
             shows: &|_| false,
             unset_anywhere: true,
+            holds: &|_| false,
+            twin: None,
+            above: None,
             unfinished: None,
         }
     }
@@ -379,8 +381,20 @@ pub(crate) fn may_act(command: &str) -> bool {
     finds && acts
 }
 
-/// [`line_could_delete`], or with `reads` [`line_could_read_as`], reading what is there as `reading`
-/// says.
+/// Whether a finder of the line `command`, whose commands start in `cwd` (`None` when that is not
+/// known), with `home` the session's home, could delete a file of one of `targets` (module docs), for
+/// a guard that reads what is there as `reading` says: which one, and from which start.
+pub(crate) fn line_could_delete(
+    command: &str,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    targets: &[Target],
+    reading: &Reading,
+) -> Option<Reach> {
+    line_reach(command, cwd, home, targets, false, reading)
+}
+
+/// [`line_could_delete`], or with `reads` [`line_could_read`].
 fn line_reach(
     command: &str,
     cwd: Option<&Path>,
@@ -394,7 +408,9 @@ fn line_reach(
     }
     let lower = command.to_lowercase();
     let env = |name: &str| std::env::var(name).ok();
-    let mut start = targets::Scope::new(&env, home, None, cwd.unwrap_or(Path::new("/")), false);
+    let project = cwd.and_then(crate::gates::envread::session_root);
+    let from = cwd.unwrap_or(Path::new("/"));
+    let mut start = targets::Scope::new(&env, home, project.as_deref(), from, false);
     if cwd.is_none() {
         start.dir = None;
     }
@@ -409,7 +425,7 @@ fn line_reach(
             let out = parsed.streams_of(at).is_some_and(|s| s.pipes_out);
             let next = parsed.commands.get(at + 1);
             let takes = parsed.streams_of(at + 1).is_some_and(|s| s.pipes_in);
-            let shows = |next: &SimpleCommand| (reading.shows)(&next.words);
+            let shows = |next: &SimpleCommand| reads && (reading.shows)(&next.words);
             xargs && out && takes && next.is_some_and(|next| reads_files(next) && !shows(next))
         })
         .filter_map(|at| parsed.commands.get(at))
@@ -424,27 +440,19 @@ fn line_reach(
         })
         .collect();
     let mut found = None;
-    // What names nothing by itself, for a delete that counts from there by a spelled-out name alone.
-    let names = (!reads && !reading.unset_anywhere).then(|| LineNames::of(&parsed));
-    // After a `cd` the hook cannot place, where the line runs is not known: anywhere, or for a guard
-    // that takes an unset name for nothing, nowhere it knows. And whether that folder names nothing
-    // by itself.
-    let mut cds: crate::gates::cds::ByCd<(bool, bool)> = Default::default();
+    let names = LineNames::of(&parsed);
+    // Where each `cd` of the line takes it.
+    let mut cds: ByCd<Folder> = ByCd::default();
     targets::walk(&parsed, start, &mut |cmd, _, scope| {
-        let (lost, unset) = cds.at(scope);
-        let elsewhere = (lost || scope.unplaced_dir()).then(|| secretpath::unplaced_scope(scope));
+        let folder = cds.at(scope);
         if matches!(cmd.program().as_str(), "cd" | "pushd") {
-            let counts =
-                reading.unset_anywhere || names.is_some() || cmd.words.iter().any(substitutes);
-            let quiet = names
-                .as_ref()
-                .is_some_and(|names| names.unset_folder(cmd, scope, unset));
-            let lost = counts && secretpath::cd_lost(cmd, scope, lost);
-            cds.then((lost, quiet));
-        } else if cmd.program() == "popd" {
-            cds.then((false, false));
+            cds.then(folder_after(cmd, scope, &names, &folder, reading.holds));
         }
-        let scope = elsewhere.as_ref().unwrap_or(scope);
+        let scopes = match &folder {
+            Folder::Among(dirs) => dirs.iter().map(|dir| scope_in(scope, dir)).collect(),
+            Folder::Placed if !scope.unplaced_dir() => vec![scope.clone()],
+            _ => vec![secretpath::unplaced_scope(scope)],
+        };
         if found.is_none() {
             let question = match reads {
                 true => Question::Read {
@@ -458,21 +466,60 @@ fn line_reach(
                     }
                 }
             };
-            let quiet = |start: &Word| {
-                names
-                    .as_ref()
-                    .is_some_and(|names| match start.text.contains(['$', '`']) {
-                        true => {
-                            let known = |spelled: &str| secretpath::known_in(scope, spelled);
-                            names.unset_parts(&start.text, &known).is_some()
-                        }
-                        false => unset && !start.text.starts_with(['/', '~']),
-                    })
+            let line = Line {
+                names: &names,
+                folder,
             };
-            found = reach(cmd, scope, targets, question, reading, &quiet);
+            found = scopes
+                .iter()
+                .find_map(|scope| reach(cmd, scope, &line, targets, question, reading));
         }
     });
     found
+}
+
+/// What the line says of the names its finder starts from, beside its scope.
+struct Line<'a> {
+    names: &'a LineNames,
+    /// Where the finder runs.
+    folder: Folder,
+}
+
+impl<'a> Line<'a> {
+    /// For a finder alone, in the folder its scope has.
+    fn alone(names: &'a LineNames) -> Line<'a> {
+        Line {
+            names,
+            folder: Folder::Placed,
+        }
+    }
+
+    /// Where `finder` starts from `word`, a start the hook cannot place: as a `cd` there goes.
+    fn start(
+        &self,
+        finder: &Finder,
+        word: &Word,
+        scope: &targets::Scope,
+        reading: &Reading,
+    ) -> Folder {
+        // What an `xargs` puts there, which the parse does not have, may be any folder.
+        if word.text.contains("$XARGS") {
+            return Folder::Anywhere;
+        }
+        let go = |to: &Word, from: &Folder| {
+            let cd = SimpleCommand {
+                words: vec![Word::spelled("cd"), to.clone()],
+                indirect: false,
+                writes_file: false,
+                canonical: false,
+            };
+            folder_after(&cd, scope, self.names, from, reading.holds)
+        };
+        match finder.base() {
+            Some(base) => go(word, &go(base, &self.folder)),
+            None => go(word, &self.folder),
+        }
+    }
 }
 
 /// Whether the finder `cmd`, which sees `scope`, could hand the folder `folder`, resolved on disk, or
@@ -487,8 +534,10 @@ pub(crate) fn takes_folder(cmd: &SimpleCommand, scope: &targets::Scope, folder: 
         piped: false,
         takes: Takes::Whole,
     };
-    let reading = Reading::worst();
-    reach(cmd, scope, &[target], question, &reading, &|_| false).is_some()
+    let worst = Reading::worst();
+    let names = LineNames::NEW;
+    let line = Line::alone(&names);
+    reach(cmd, scope, &line, &[target], question, &worst).is_some()
 }
 
 /// Whether `cmd`, the program an `xargs` runs on the names it is handed (the parse keeps that
@@ -499,20 +548,15 @@ fn reads_files(cmd: &SimpleCommand) -> bool {
     !program.is_empty() && !expr::LISTERS.contains(&program.as_str())
 }
 
-/// Whether `word` holds a command substitution.
-fn substitutes(word: &Word) -> bool {
-    word.dynamic && (word.text.contains("$(") || word.text.contains('`'))
-}
-
-/// Which target `cmd`, a finder that sees `scope`, could act on as `question` asks, and from which
-/// start; `None` for any other command. `quiet` says whether a start names nothing by itself.
+/// Which target `cmd`, a finder that sees `scope` on the line `line`, could act on as `question`
+/// asks, and from which start; `None` for any other command.
 fn reach(
     cmd: &SimpleCommand,
     scope: &targets::Scope,
+    line: &Line,
     targets: &[Target],
     question: Question,
     reading: &Reading,
-    quiet: &dyn Fn(&Word) -> bool,
 ) -> Option<Reach> {
     let finder = Finder::read(cmd)?;
     let wants = |act: &Act| match (question, act) {
@@ -535,18 +579,28 @@ fn reach(
         dir: scope.dir.clone(),
     };
     for word in finder.start_words() {
-        let deletes = matches!(question, Question::Delete { .. });
-        let quiet = deletes && !reading.unset_anywhere && quiet(&word);
-        let anywhere = reading.unset_anywhere || deletes || substitutes(&word);
-        let places = finder.places(&word, scope).into_iter();
-        for mut place in places.filter(|place| anywhere || !place.loose) {
-            place.quiet = quiet && place.loose;
-            if let Some(target) = ask.reaches(&place) {
-                return Some(Reach {
-                    start: word.text.clone(),
-                    target,
-                });
+        let reached = |target: usize| Reach {
+            start: word.text.clone(),
+            target,
+        };
+        let places = finder.places(&word, scope);
+        // What is spelled of a start that names nothing by itself, after the part that does not.
+        let unseen = !reading.unset_anywhere && places.iter().any(|place| place.loose);
+        let tail = match unseen.then(|| line.start(&finder, &word, scope, reading)) {
+            Some(Folder::Unset(tail)) => Some(tail),
+            _ => None,
+        };
+        let target = match (tail, reading.twin) {
+            (None, _) => places.iter().find_map(|place| ask.reaches(place)),
+            (Some(_), None) => None,
+            // The start itself has a guarded name (`"$D"/.safe-ai-skill`).
+            (Some(tail), Some(twin)) if twin(&tail) != tail => {
+                places.iter().find_map(|place| ask.reaches(place))
             }
+            (Some(_), Some(twin)) => ask.spells(&word, twin),
+        };
+        if let Some(target) = target {
+            return Some(reached(target));
         }
     }
     None
@@ -748,26 +802,6 @@ impl Finder {
         self.base.as_ref()
     }
 
-    /// Whether a test of its spells the name `name` out, case aside, with at most any text around it
-    /// (`-name id.json`, `-path '*/solana/id.json'`, `fd id.json`): not a pattern that only may match
-    /// it (`*.json`).
-    fn spells(&self, name: &str, values: &[Option<Vec<String>>]) -> bool {
-        let mut tests = Vec::new();
-        self.expr.tests(&mut tests);
-        tests
-            .iter()
-            .flat_map(|test| picks_of(test, values))
-            .any(|pick| {
-                let (Pick::Name(glob) | Pick::Path(glob)) = &pick;
-                let last = glob.trim_end_matches(['*', '/']).rsplit('/').next();
-                let last = last.unwrap_or_default().trim_matches('*');
-                // One character may be any: a regular expression's `.`.
-                let spelled = last.chars().filter(|c| !matches!(c, '*' | '?')).count();
-                spelled + 1 >= name.chars().count()
-                    && pattern::fnmatch(last, name, true) == Some(true)
-            })
-    }
-
     /// Whether it prints what it finds with no action that says so: find, when its expression
     /// holds none but `-prune`.
     fn prints(&self) -> bool {
@@ -840,7 +874,6 @@ impl Finder {
                     kind,
                     trail: PathBuf::new(),
                     loose: false,
-                    quiet: false,
                 });
             }
         }
@@ -914,8 +947,6 @@ struct Place {
     /// How deep it is and which names lead to it are not known: depth and hidden names count
     /// for nothing.
     loose: bool,
-    /// It names nothing by itself: only what a name test spells out counts below it.
-    quiet: bool,
 }
 
 impl Place {
@@ -931,7 +962,6 @@ impl Place {
             kind: FileKind::Dir,
             trail: PathBuf::new(),
             loose: true,
-            quiet: false,
         }
     }
 
@@ -946,7 +976,6 @@ impl Place {
             kind: FileKind::Dir,
             trail: PathBuf::from("link"),
             loose: false,
-            quiet: false,
         }
     }
 }
@@ -963,6 +992,17 @@ struct Candidate {
     folder: bool,
     /// An entry found by listing a target that counts all of its entries.
     listed: bool,
+    /// For the twin of a file ([`Reading::twin`]), the file.
+    twin_of: Option<Original>,
+}
+
+/// The file a [`Candidate`] is the twin of.
+#[derive(Debug, Clone)]
+struct Original {
+    /// Where it is on disk: what its size and mode are read of.
+    real: PathBuf,
+    /// Its path from the place, whose names a test may spell.
+    rel: PathBuf,
 }
 
 /// What a finder from `place` could act on of `target`, each by its path from the place. The
@@ -981,6 +1021,7 @@ fn candidates(place: &Place, target: &Target, most: usize) -> Vec<Candidate> {
             kind: place.kind,
             folder: true,
             listed: false,
+            twin_of: None,
         });
         let mut at = PathBuf::new();
         for part in way.components() {
@@ -991,6 +1032,7 @@ fn candidates(place: &Place, target: &Target, most: usize) -> Vec<Candidate> {
                 kind: FileKind::Dir,
                 folder: true,
                 listed: false,
+                twin_of: None,
             });
         }
         for file in &target.files {
@@ -1001,6 +1043,7 @@ fn candidates(place: &Place, target: &Target, most: usize) -> Vec<Candidate> {
                 kind: FileKind::File,
                 folder: false,
                 listed: false,
+                twin_of: None,
             });
         }
         if target.whole {
@@ -1014,6 +1057,7 @@ fn candidates(place: &Place, target: &Target, most: usize) -> Vec<Candidate> {
                 kind: place.kind,
                 folder: place.kind == FileKind::Dir,
                 listed: false,
+                twin_of: None,
             });
             entries(start, start, most, &mut out);
         } else {
@@ -1031,6 +1075,7 @@ fn candidates(place: &Place, target: &Target, most: usize) -> Vec<Candidate> {
                     kind: FileKind::File,
                     folder: false,
                     listed: false,
+                    twin_of: None,
                 });
             }
         }
@@ -1068,6 +1113,7 @@ fn entries(folder: &Path, start: &Path, most: usize, out: &mut Vec<Candidate>) {
                 kind,
                 folder: false,
                 listed: true,
+                twin_of: None,
             });
         }
     }
@@ -1124,7 +1170,6 @@ fn inner_links(place: &Place) -> Option<Vec<Place>> {
                 kind,
                 trail: place.trail.join(&trail),
                 loose: place.loose,
-                quiet: place.quiet,
             });
         }
     }
@@ -1150,7 +1195,7 @@ impl Ask<'_> {
             return Some(target);
         }
         let f = self.finder;
-        if !f.follow_inner || place.quiet || place.kind != FileKind::Dir || f.max_depth == Some(0) {
+        if !f.follow_inner || place.kind != FileKind::Dir || f.max_depth == Some(0) {
             return None;
         }
         // Only when what it does could reach a target wherever a link inside leads.
@@ -1173,17 +1218,47 @@ impl Ask<'_> {
 
     /// Which target the finder could act on from `place` itself.
     fn reaches_from(&self, place: &Place) -> Option<usize> {
-        (0..self.targets.len()).find(|&at| self.reaches_target(place, at))
+        (0..self.targets.len()).find(|&at| {
+            let above = !place.real.starts_with(&self.targets[at].root);
+            self.reaches_target(place, at, self.reading.above.filter(|_| above))
+        })
+    }
+
+    /// Which target the finder could act on by a name its tests spell ([`Reading::twin`]), from `word`,
+    /// a start that names nothing: from each folder above a file of the target, printed as `word` or
+    /// by its path.
+    fn spells(&self, word: &Word, twin: Twin) -> Option<usize> {
+        let here = word.text == "." || word.text.starts_with("./");
+        (0..self.targets.len()).find(|&at| {
+            self.targets[at].root.ancestors().any(|start| {
+                let path = start.to_string_lossy().trim_end_matches('/').to_string();
+                let shown = match here {
+                    true => word.text.trim_end_matches('/').to_string(),
+                    false => path,
+                };
+                let place = Place {
+                    shown: Some(shown),
+                    spelled: Some(start.to_path_buf()),
+                    real: start.to_path_buf(),
+                    name: Some(start_name(&start.to_string_lossy())),
+                    ..Place::anywhere()
+                };
+                self.reaches_target(&place, at, Some(twin))
+            })
+        })
     }
 
     /// Whether the finder could act on `target` through a link inside a start that leads to it or
     /// above it, by a name and at a depth the hook does not know.
     fn through_a_link(&self, at: usize) -> bool {
-        self.reaches_target(&Place::linked_to(&self.targets[at].root), at)
-            || self.reaches_target(&Place::anywhere(), at)
+        let above = self.reading.above;
+        self.reaches_target(&Place::linked_to(&self.targets[at].root), at, above)
+            || self.reaches_target(&Place::anywhere(), at, above)
     }
 
-    fn reaches_target(&self, place: &Place, at: usize) -> bool {
+    /// Whether the finder could act on a file of the target `at` from `place`; with `twin`, on one by
+    /// a name its tests spell ([`Reading::twin`]).
+    fn reaches_target(&self, place: &Place, at: usize, twin: Option<Twin>) -> bool {
         let target = &self.targets[at];
         // With no name or path test, it deletes all of a folder: the delete guard's, unless the
         // folder is in the target. A program it runs reads or changes all of it, the target's files
@@ -1197,16 +1272,35 @@ impl Ask<'_> {
         };
         candidates(place, target, self.reading.most)
             .iter()
-            .any(|candidate| self.acts_on(place, candidate) && counts(candidate))
+            .any(|candidate| {
+                self.acts_on(place, candidate)
+                    && counts(candidate)
+                    && twin.is_none_or(|twin| self.spells_name_of(place, candidate, twin))
+            })
+    }
+
+    /// Whether the finder, which acts on `candidate` below `place`, does not act on its twin: by the
+    /// names below the start, which has none that counts.
+    fn spells_name_of(&self, place: &Place, candidate: &Candidate, twin: Twin) -> bool {
+        let rel = twin(&candidate.rel);
+        if rel == candidate.rel {
+            return false;
+        }
+        let other = Candidate {
+            name: rel.file_name().map(|n| n.to_string_lossy().into_owned()),
+            twin_of: Some(Original {
+                real: place.real.join(&candidate.rel),
+                rel: candidate.rel.clone(),
+            }),
+            rel,
+            ..candidate.clone()
+        };
+        !self.acts_on(place, &other)
     }
 
     /// Whether the finder could act on `candidate`, below `place`, as the question asks.
     fn acts_on(&self, place: &Place, candidate: &Candidate) -> bool {
         let f = self.finder;
-        let spelled = |name: &String| f.spells(name, &self.values);
-        if place.quiet && !candidate.name.as_ref().is_some_and(spelled) {
-            return false;
-        }
         let way = place.trail.join(&candidate.rel);
         let depth = way.components().count();
         if !place.loose {
@@ -1226,9 +1320,10 @@ impl Ask<'_> {
         let entry = Entry {
             ask: self,
             candidate,
-            real: match candidate.rel.as_os_str().is_empty() {
-                true => place.real.clone(),
-                false => place.real.join(&candidate.rel),
+            real: match (&candidate.twin_of, candidate.rel.as_os_str().is_empty()) {
+                (Some(file), _) => file.real.clone(),
+                (None, true) => place.real.clone(),
+                (None, false) => place.real.join(&candidate.rel),
             },
             disk: std::cell::OnceCell::new(),
             printed: place
@@ -1276,6 +1371,26 @@ struct Entry<'a> {
 }
 
 impl Entry<'_> {
+    /// For the twin of a file, whether one of `values`, regular expressions, spells a name the file has
+    /// and its twin does not, but for its extension.
+    fn spelled_in(&self, values: Option<Vec<String>>) -> bool {
+        let Some(file) = &self.candidate.twin_of else {
+            return false;
+        };
+        let twin: Vec<_> = self.candidate.rel.components().collect();
+        let names = file.rel.components().filter(|part| !twin.contains(part));
+        let stems = names.map(|part| {
+            let name = part.as_os_str().to_string_lossy().to_lowercase();
+            let name = name.trim_start_matches('.');
+            name.split('.').next().unwrap_or_default().to_string()
+        });
+        let stems: Vec<String> = stems.filter(|stem| !stem.is_empty()).collect();
+        let values = values.unwrap_or_default().into_iter();
+        let values: Vec<String> = values.map(|v| v.replace('\\', "").to_lowercase()).collect();
+        let spelled = |stem: &String| values.iter().any(|value| value.contains(stem));
+        stems.iter().any(spelled)
+    }
+
     /// Whether a program that deletes it, taking what `takes` says of a folder, takes it: `rm`
     /// without `-r` fails on a folder, `rmdir` takes one only when it is empty.
     fn takes(&self, takes: Takes) -> bool {
@@ -1411,6 +1526,8 @@ impl Oracle for Entry<'_> {
             Kind::Links => self.on_disk(value(), |v, disk| expr::count_is(v, disk.links)),
             Kind::SameFile => self.on_disk(value(), |v, disk| self.same_file(v, disk)),
             Kind::Empty => self.is_empty(),
+            // The twin of a file whose name the pattern spells is none it matches.
+            Kind::Regex if self.spelled_in(value()) => Tri::No,
             Kind::Regex | Kind::Other => Tri::Maybe,
         }
     }
@@ -1592,14 +1709,16 @@ mod tests {
         fn deletes(&self, command: &str) -> Option<usize> {
             let command = self.spell(command);
             let targets = [self.wallet.clone(), self.data.clone()];
-            line_could_delete(&command, Some(&self.project), Some(&self.home), &targets)
+            let (project, home) = (Some(self.project.as_path()), Some(self.home.as_path()));
+            line_could_delete(&command, project, home, &targets, &Reading::worst())
                 .map(|reach| reach.target)
         }
 
         fn reads(&self, command: &str) -> Option<usize> {
             let command = self.spell(command);
             let targets = [self.wallet.clone(), self.data.clone()];
-            line_could_read(&command, Some(&self.project), Some(&self.home), &targets)
+            let (project, home) = (Some(self.project.as_path()), Some(self.home.as_path()));
+            line_could_read(&command, project, home, &targets, &Reading::worst())
                 .map(|reach| reach.target)
         }
 
@@ -1810,11 +1929,14 @@ mod tests {
         let reads = |line: &str| {
             let unfinished = std::cell::Cell::new(false);
             let reading = Reading {
+                holds: &|_| false,
+                twin: None,
+                above: None,
                 unfinished: Some(&unfinished),
                 ..Reading::worst()
             };
             let (line, home) = (h.spell(line), Some(h.home.as_path()));
-            let reach = line_could_read_as(&line, Some(&h.project), home, &targets, &reading);
+            let reach = line_could_read(&line, Some(&h.project), home, &targets, &reading);
             (reach.map(|reach| reach.target), unfinished.get())
         };
         let (follows, links) = ("find -L {T} -type f -exec cat {} +", h.temp.join("hl"));

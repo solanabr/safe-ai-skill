@@ -56,6 +56,7 @@ fn is_alias_name(name: &str) -> bool {
 /// doesn't show its text to a gate that looks there.
 fn run_script(out: &mut Parsed, script: &Word, subs: &[(String, Output)], depth: usize) -> Code {
     let subshell = std::mem::take(&mut out.subshell);
+    let same_shell = std::mem::take(&mut out.same_shell);
     let mut codes = variables::scripts(out, script, subs);
     let open = codes.iter().any(|code| code.open);
     let decoded = holds_decoded(script, subs);
@@ -78,6 +79,8 @@ fn run_script(out: &mut Parsed, script: &Word, subs: &[(String, Output)], depth:
             .any(|(spelling, _)| script.text.contains(spelling));
         for code in &codes {
             out.subshell = subshell;
+            // One text runs in this shell; of several the shell may get, none is known to.
+            out.same_shell = same_shell && codes.len() == 1;
             if codes.len() == 1 {
                 parse_into(&code.text, depth + 1, true, out);
             } else {
@@ -254,6 +257,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
         always,
         entered: _,
         openers: _,
+        background,
     } = pending;
     if !words.iter().all(is_reserved) {
         // To a shell its input is code, like a file it is given. A loop's end (`done < <(…)`)
@@ -285,6 +289,9 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
     };
     // The last wrapper was `env`.
     let mut behind_env = false;
+    // It runs apart from this shell, and where `env -C` runs it ([`Streams`]).
+    let mut apart = background;
+    let mut chdir: Option<Word> = None;
     // `xargs` makes its input a script.
     let mut from_input = Reads::Data;
     // `xargs` runs it on the input of the group or the script it is in, not read yet.
@@ -447,6 +454,12 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             out.wrappers.push(program.clone());
         }
         behind_env = program == "env";
+        // A program the wrapper starts, unlike the shell's own `command`, `builtin` and `time`,
+        // cannot change this shell's folder.
+        apart |= !matches!(
+            program.as_str(),
+            "command" | "builtin" | "time" | "noglob" | "nocorrect" | "repeat"
+        );
         let skip = wrapper_len(&words, shorts, longs, positionals);
         if program == "env" {
             let options = words.iter().take(skip).skip(1);
@@ -459,10 +472,15 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                 words.extend(rest);
                 continue;
             }
+            chdir = chdir_option(&words[..skip.min(words.len())], 'C', longs).or(chdir);
             out.cwd_changed |= words.iter().take(skip).any(|w| {
                 let long = long_option(&w.text, longs).is_some_and(|(name, _)| name == "--chdir");
                 w.text.starts_with("-C") || (w.text.starts_with("--") && long)
             });
+        }
+        if program == "sudo" {
+            // `sudo -D DIR` runs its command in DIR, where the sudoers policy lets it.
+            chdir = chdir_option(&words[..skip.min(words.len())], 'D', longs).or(chdir);
         }
         let runs_shell = program == "sudo"
             && words.len() <= skip
@@ -741,6 +759,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                 unread(out);
             }
             out.subshell = true;
+            out.same_shell = true;
             let code = run_script(out, &script, &subs, depth);
             if code.open {
                 opaque_shell(out, &code.text, depth);
@@ -1067,6 +1086,8 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
         pipes_in: piped_in,
         assignments,
         carried: carried_here,
+        apart,
+        chdir,
     });
     out.steps.push(Step::Run(out.commands.len()));
     let command = SimpleCommand {
@@ -1191,7 +1212,7 @@ fn with_positional(words: &[Word], params: &[Word]) -> Vec<Word> {
 
 /// The program a lookup in a program word finds: `$(which X)`, `` `command -v X` ``, `$(type -p
 /// X)`, zsh's `$(whence -p X)`. `None` for anything else, a pipe or more than one name included.
-fn looked_up(text: &str) -> Option<String> {
+pub(crate) fn looked_up(text: &str) -> Option<String> {
     let inner = text
         .strip_prefix("$(")
         .and_then(|t| t.strip_suffix(')'))
@@ -1292,6 +1313,36 @@ fn runs_file(out: &mut Parsed, word: &Word, procsubs: &[(String, Output)], depth
         Some(code) => runs_output(out, Some(code), depth),
         None => out.opaque_mention |= word.text.contains('(') && mentions_family(&word.text),
     }
+}
+
+/// The folder a wrapper's options in `words` run its command in: `env -C DIR` or sudo's `-D DIR`
+/// (`letter`), `-CDIR`, `--chdir=DIR`, `--chdir DIR`.
+fn chdir_option(words: &[Word], letter: char, longs: &[&str]) -> Option<Word> {
+    let short = format!("-{letter}");
+    let mut found = None;
+    let mut i = 1;
+    while let Some(word) = words.get(i) {
+        let text = word.text.as_str();
+        if text == short {
+            i += 1;
+            found = words.get(i).cloned();
+        } else if let Some(dir) = text
+            .strip_prefix(&short)
+            .filter(|_| !text.starts_with("--"))
+        {
+            found = Some(Word::spelled(dir));
+        } else if long_option(text, longs).is_some_and(|(name, _)| name == "--chdir") {
+            found = match text.split_once('=') {
+                Some((_, dir)) => Some(Word::spelled(dir)),
+                None => {
+                    i += 1;
+                    words.get(i).cloned()
+                }
+            };
+        }
+        i += 1;
+    }
+    found
 }
 
 /// Whether `command …` only looks a program up: `-v`/`-V` before the first non-option word.

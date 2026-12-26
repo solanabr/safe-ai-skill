@@ -169,10 +169,14 @@ fn unknown_names_and_an_extension_name_no_state_file() {
     w.assert_off_silent(&unknown_names_with_an_extension());
 }
 
+/// At Relaxed: from Medium up the credentials guard asks for an archive the hook cannot read.
 #[test]
 fn an_extension_below_an_unpacked_folder_names_no_state_file() {
     let w = world("unpacked-with-extension");
-    w.assert_silent(&unpacked_with_an_extension());
+    for call in &unpacked_with_an_extension() {
+        let (got, why) = w.decide(linkworld::DECIDING[0], call);
+        assert_eq!(got, "", "Relaxed: {call}: {why}");
+    }
     w.assert_off_silent(&unpacked_with_an_extension());
 }
 

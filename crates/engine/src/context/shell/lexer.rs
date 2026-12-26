@@ -266,6 +266,7 @@ impl Lexer<'_> {
                         self.i += 1;
                         self.out.forks = true;
                         self.out.background = true;
+                        cmd.background = true;
                         line_reads =
                             line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
                         self.chained = false;
@@ -299,7 +300,17 @@ impl Lexer<'_> {
                     line_reads =
                         line_reads.max(self.flush(&mut cmd, indirect || after_break, pipe));
                     if let Some(at) = opened {
-                        self.out.steps.insert(at, Step::Enter { process: false });
+                        self.out.steps.insert(
+                            at,
+                            Step::Enter {
+                                process: false,
+                                kept: false,
+                            },
+                        );
+                        // The functions defined in it keep the steps of their bodies.
+                        for function in &mut self.out.functions {
+                            function.moved_on(at);
+                        }
                         self.out.steps.push(Step::Leave);
                     }
                     self.chained |= !pipe;
@@ -590,11 +601,15 @@ impl Lexer<'_> {
             output: std::mem::replace(&mut self.output, group.before),
             reads: group.reads,
             since: Some(group.since),
+            first: group.since,
         };
         match self.bodies.pop() {
             Some((at, body)) if at == open => {
                 body.ends(script, self.out);
-                Some(Script::default())
+                Some(Script {
+                    first: group.since,
+                    ..Script::default()
+                })
             }
             other => {
                 self.bodies.extend(other);
@@ -637,6 +652,26 @@ impl Lexer<'_> {
         // after the reserved words that begin a command (`{ <file; }`, `then <file`, `! <file`).
         let prints_input =
             after_reserved(&pending.words).is_empty() && group.is_none() && pending.has_input();
+        // What a redirect of the group, or of no command (`> f`, `exec 3>f`), writes: open from the
+        // group's first command on, or from the next command's.
+        let bare_exec = matches!(&pending.words[..], [w] if !w.quoted && w.text == "exec");
+        let opened = match &group {
+            Some(group) => Some(group.first),
+            None if pending.words.is_empty() || bare_exec => Some(self.out.commands.len()),
+            None => None,
+        };
+        if let Some(first) = opened {
+            let ops = [">", ">>", ">|", ">&", "&>", "&>>", "<>"];
+            let opens = pending
+                .redirections
+                .iter()
+                .filter(|r| ops.contains(&r.op.as_str()));
+            let files = opens
+                .filter_map(|r| r.target.as_ref())
+                .filter(|w| w.text != "-" && !w.text.chars().all(|c| c.is_ascii_digit()));
+            let writes = files.map(|w| (first, w.text.clone()));
+            self.out.group_writes.extend(writes);
+        }
         let shares = !pending.piped_in && !pending.has_input();
         if shares {
             pending.stdin = self.given();
@@ -768,7 +803,7 @@ impl Lexer<'_> {
         }
         reads = reads.max(group_reads);
         if let Some(head) = head {
-            let mut body = Body::after(&head, &self.out.commands);
+            let mut body = Body::after(&head, self.out);
             body.set_aside(self.out.positional.take());
             self.head = Some(body);
         } else if let Some((_, body)) = self.bodies.last_mut() {

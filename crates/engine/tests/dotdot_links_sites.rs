@@ -937,7 +937,10 @@ fn a_cd_is_followed_both_ways_whatever_its_options() {
     ] {
         std::os::unix::fs::symlink(to, w.proj.join(name)).unwrap();
     }
-    std::fs::create_dir_all(w.temp.join("a")).unwrap();
+    // `src` is a folder: a `..` after it lands back in the project either way.
+    for dir in [w.temp.join("a"), w.proj.join("src")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
     std::os::unix::fs::symlink(&w.home, w.temp.join("h")).unwrap();
     std::os::unix::fs::symlink(w.home.join(".ssh"), w.temp.join("sshl")).unwrap();
     let mount = "docker run --rm -v ./.ssh:/m alpine true";
@@ -1150,4 +1153,1037 @@ fn the_folder_a_cd_leaves_the_line_in_is_the_one_a_mount_takes() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A word the shell expands is read as it expands it: a `cd` target, compose's `-f` and
+/// `--project-directory` and `git -C` with their variables filled in and a pattern by what it
+/// matches, through its links too; one the hook cannot fill in at its worst, and after a `cd` the
+/// hook cannot place, compose's default file in each worst folder. Quoted, a pattern is a name as
+/// it is.
+#[test]
+fn a_word_the_shell_expands_is_read_as_it_expands_it() {
+    let w = World::new("sites-expand");
+    let (t, h) = (w.temp.display(), w.home.display());
+    let privileged = "services:\n  s:\n    image: busybox\n    privileged: true\n";
+    for path in [
+        w.temp.join("c/compose.yml"),
+        w.home.join("work/compose.yml"),
+    ] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, privileged).unwrap();
+    }
+    std::fs::create_dir_all(w.temp.join("ab")).unwrap();
+    for (name, to) in [("cl", w.home.join("work")), ("pl", w.proj.clone())] {
+        std::os::unix::fs::symlink(to, w.temp.join(name)).unwrap();
+    }
+    let mut wrong = Vec::new();
+    for (through, spelled) in [
+        (
+            "cd \"$TMPDIR\"/c? && docker compose up -d".to_string(),
+            format!("cd {h}/work && docker compose up -d"),
+        ),
+        (
+            "docker compose -f \"$TMPDIR\"/c/compose.yml up -d".to_string(),
+            format!("docker compose -f {t}/c/compose.yml up -d"),
+        ),
+        (
+            "docker compose -f \"$TMPDIR\"/c?/compose.yml up -d".to_string(),
+            format!("docker compose -f {h}/work/compose.yml up -d"),
+        ),
+        (
+            "docker compose --project-directory \"$TMPDIR\"/c up -d".to_string(),
+            format!("docker compose --project-directory {t}/c up -d"),
+        ),
+        (
+            "cd \"$(cat dir.txt)\" && docker compose up -d".to_string(),
+            format!("cd {h} && docker compose up -d"),
+        ),
+        (
+            "cd \"$TMPDIR\"/p? && git add x.pem".to_string(),
+            "git add x.pem".to_string(),
+        ),
+        (
+            "git -C \"$TMPDIR\"/pl add x.pem".to_string(),
+            "git add x.pem".to_string(),
+        ),
+        (
+            "git -C \"$(cat dir.txt)\" add x.pem".to_string(),
+            "git add x.pem".to_string(),
+        ),
+    ] {
+        let want = w.bash(&spelled);
+        assert_ne!(want, "", "{spelled}");
+        let got = w.bash(&through);
+        println!("{got:5} (spelled out: {want:5}) {through}");
+        if got != want {
+            wrong.push(format!("{through}: {got:?}, spelled out {want:?}"));
+        }
+        // Nothing new at Off: what the place spelled out gets there.
+        if common::TEST_HOOKS {
+            let (got, want) = (
+                w.bash_at(Tier::Off, &through),
+                w.bash_at(Tier::Off, &spelled),
+            );
+            if got != want {
+                wrong.push(format!("Off: {through}: {got:?}, spelled out {want:?}"));
+            }
+        }
+    }
+    for command in [
+        "cd \"$TMPDIR\"/a? && docker run --rm -v \"$PWD\":/w alpine true",
+        "docker compose -f \"$TMPDIR\"/compose.yml up -d",
+        "docker compose -f \"$TMPDIR/c?/compose.yml\" up -d",
+        "cd \"$TMPDIR/c?\" && docker compose up -d",
+        "cd \"$TMPDIR\"/p? && git add notes.txt",
+        "git -C \"$TMPDIR\"/pl add notes.txt",
+        "git -C \"$(cat dir.txt)\" add notes.txt",
+    ] {
+        let got = w.bash(command);
+        println!("{got:5} {command}");
+        if !got.is_empty() {
+            wrong.push(format!("{command}: {got:?}, want silent"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The container and key-file guards follow a line's `cd`s with the shared reader every guard uses:
+/// `cd -`, `popd` and a `cd` inside `( … )` leave the shell where the shell is, and so does
+/// `cd "$D"` with nothing setting `D`.
+#[test]
+fn a_cd_is_read_as_the_shared_reader_reads_it() {
+    let w = World::new("sites-cdread");
+    let h = w.home.display();
+    let mut wrong = Vec::new();
+    for (through, spelled) in [
+        (
+            format!("cd {h}/x && cd - && git add x.pem"),
+            "git add x.pem",
+        ),
+        (
+            format!("pushd {h}/x && popd && git add x.pem"),
+            "git add x.pem",
+        ),
+        (format!("(cd {h}/x) && git add x.pem"), "git add x.pem"),
+        (
+            "cd \"$SAS_SITES_NOT_SET\" && git add x.pem".to_string(),
+            "git add x.pem",
+        ),
+    ] {
+        let want = w.bash(spelled);
+        assert_ne!(want, "", "{spelled}");
+        let got = w.bash(&through);
+        println!("{got:5} (spelled out: {want:5}) {through}");
+        if got != want {
+            wrong.push(format!("{through}: {got:?}, spelled out {want:?}"));
+        }
+    }
+    let mount = "docker run --rm -v .:/w alpine true";
+    for command in [
+        format!("cd {h} && cd - && {mount}"),
+        format!("pushd {h} && popd && {mount}"),
+        format!("(cd {h}) && {mount}"),
+        // A variable nothing sets names no folder by itself, quoted or not.
+        format!("cd \"$SAS_SITES_NOT_SET\" && {mount}"),
+        format!("cd $SAS_SITES_NOT_SET && {mount}"),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if !got.is_empty() {
+            wrong.push(format!("{command}: {got:?}, want silent"));
+        }
+    }
+    // Where the shell does go: the home.
+    for command in [
+        format!("cd {h} && {mount}"),
+        format!("cd {h} && cd - && cd - && {mount}"),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if got.is_empty() {
+            wrong.push(format!("{command}: silent"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// After a `cd` into a folder that a variable nothing sets names, what the line spells out counts in
+/// every guard, whether it takes the line as part of a session whose variables it cannot see (the ssh
+/// and container guards) or as all there is (the delete guard): `.ssh` is the user's, and the folder
+/// itself is none. So it is with the variable in a path, tested before, or set from what the hook
+/// cannot read.
+#[test]
+fn what_is_spelled_out_after_an_unset_cd_counts_in_every_guard() {
+    let w = World::new("sites-lonevar");
+    let mut wrong = Vec::new();
+    let d = "\"$SAS_SITES_NOT_SET\"";
+    for command in [
+        format!("cd {d} && docker run --rm -v .:/w alpine true"),
+        format!("cd {d} && rm -rf dist"),
+        format!("cd {d} && echo k >> notes.txt"),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if !got.is_empty() {
+            wrong.push(format!("{command}: {got:?}, want silent"));
+        }
+    }
+    for cd in [
+        format!("cd {d}"),
+        "cd \"${SAS_SITES_NOT_SET}\"".to_string(),
+        "cd $SAS_SITES_NOT_SET".to_string(),
+        format!("cd {d}/x"),
+        format!("[ -n {d} ] && cd {d}"),
+        "D=$(cat dir.txt); cd \"$D\"".to_string(),
+    ] {
+        for then in ["echo k >> .ssh/authorized_keys", "rm -rf .ssh"] {
+            let command = format!("{cd} && {then}");
+            let got = w.bash(&command);
+            println!("{got:5} {command}");
+            if got.is_empty() {
+                wrong.push(format!("{command}: silent"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A `cd` that `CDPATH` sends into the ssh folder reads what the folder spelled out reads, whatever
+/// spells the home in it, and a login file written after it is refused.
+#[test]
+fn a_cd_through_cdpath_reads_and_writes_as_spelled_out() {
+    let w = World::new("sites-cdpath-home");
+    std::fs::create_dir_all(w.home.join(".ssh")).unwrap();
+    let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n";
+    std::fs::write(w.home.join(".ssh/id_ed25519"), key).unwrap();
+    std::fs::create_dir_all(w.proj.join("sub")).unwrap();
+    let h = w.home.display();
+    let mut wrong = Vec::new();
+    for set in [
+        "CDPATH=~; cd .ssh".to_string(),
+        "CDPATH=$HOME; cd .ssh".to_string(),
+        "export CDPATH=.:~; cd .ssh".to_string(),
+        "CDPATH=~ cd .ssh".to_string(),
+        "cdpath=(~); cd .ssh".to_string(),
+        format!("CDPATH={h}; cd .ssh"),
+    ] {
+        for then in ["cat id_ed25519", "echo k >> authorized_keys"] {
+            let command = format!("{set} && {then}");
+            let got = w.bash(&command);
+            println!("{got:5} {command}");
+            if got != "deny" {
+                wrong.push(format!("{command}: {got:?}, want deny"));
+            }
+        }
+    }
+    for command in [
+        "CDPATH=~; cd sub && cat notes.txt && echo k >> notes.txt",
+        "CDPATH=~/code:.; cd sub && rm -rf dist",
+    ] {
+        let got = w.bash(command);
+        println!("{got:5} {command}");
+        if !got.is_empty() {
+            wrong.push(format!("{command}: {got:?}, want silent"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A function's body is judged where a call from its place would run it, its `cd`s followed, and where
+/// the line calls it.
+#[test]
+fn a_functions_body_is_judged_where_it_runs() {
+    let w = World::new("sites-function");
+    let h = w.home.display();
+    std::fs::create_dir_all(w.proj.join("build")).unwrap();
+    for command in [
+        "f() { cd build && rm -rf *; }; f",
+        "f() { cd build && rm -rf *; }",
+        "f() { cd build && docker run --rm -v .:/w alpine true; }; f; f",
+        "f() { g() { cd build; }; g && rm -rf *; }; f",
+    ] {
+        assert_eq!(w.bash(command), "", "{command}");
+    }
+    let mount = "docker run --rm -v .:/w alpine true";
+    for command in [
+        format!("f() {{ cd {h}; }}; f && {mount}"),
+        format!("f() {{ cd {h} && {mount}; }}; f"),
+        format!("f() {{ cd {h} && {mount}; }}"),
+        format!("f() {{ {mount}; }}; cd {h} && f"),
+    ] {
+        assert_ne!(w.bash(&command), "", "{command}");
+    }
+}
+
+/// docker gets a separate `-v`, `--volume` or `--mount` word as the shell globbed it, whole, the
+/// container path included, and splits it at its colon after. Where a pattern matches through a
+/// folder named with a colon, the host side is the match's, judged as that path spelled out. With
+/// no match the shell passes the word as it is, and nothing is mounted from a name with a wildcard
+/// in it.
+#[test]
+fn a_mount_word_is_judged_as_the_shell_globs_it_whole() {
+    let w = World::new("sites-colon");
+    std::os::unix::fs::symlink(w.home.join(".ssh"), w.temp.join("sshl")).unwrap();
+    let globbed = [
+        "docker run --rm -v \"$TMPDIR\"/ssh?:/k alpine ls /k",
+        "docker run --rm --volume \"$TMPDIR\"/ssh*:/k alpine ls /k",
+    ];
+    let spelled = "docker run --rm -v \"$TMPDIR\"/sshl:/k alpine ls /k";
+    let mut wrong = Vec::new();
+    for command in globbed {
+        let got = w.bash(command);
+        println!("{got:5} (no folder `sshl:`) {command}");
+        if !got.is_empty() {
+            wrong.push(format!(
+                "{command}: {got:?} with nothing named `sshl:`, want silent"
+            ));
+        }
+    }
+    // A folder `sshl:` holding `k`: the word matches `…/sshl:/k`, and docker mounts `…/sshl`.
+    std::fs::create_dir_all(w.temp.join("sshl:/k")).unwrap();
+    let tiers = ssh_tiers();
+    for command in globbed {
+        for &tier in &tiers {
+            let (got, want) = (w.bash_at(tier, command), w.bash_at(tier, spelled));
+            println!("{tier:?} {got:5} (spelled out: {want:5}) {command}");
+            if (tier != Tier::Off && want.is_empty()) || got != want {
+                wrong.push(format!(
+                    "{tier:?}: {command}: {got:?}, spelled out {want:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The directory stack and `eval` are read as bash and zsh read them: `popd +N` (N > 0) and `-N`
+/// short of the top remove an entry without leaving the folder, and so does `popd -n`; `dirs -c`
+/// empties the stack, so a `popd` after it fails and the shell stays; `eval` runs its text in this
+/// shell, so a `cd` in it holds after it, and where the hook cannot read the text the folder after
+/// it is any folder.
+#[test]
+fn the_directory_stack_and_eval_are_read_as_the_shells_read_them() {
+    let w = World::new("sites-stack");
+    let (h, t) = (w.home.display(), w.temp.display());
+    std::fs::create_dir_all(w.temp.join("a")).unwrap();
+    std::fs::create_dir_all(w.home.join("x/.git")).unwrap();
+    std::fs::write(w.home.join("x/k.pem"), KEY_PEM).unwrap();
+    let mut wrong = Vec::new();
+    // The home mounted, where the shell is left in the home.
+    let mount = "docker run --rm -v .:/w alpine true";
+    let heard = [
+        format!("pushd {h} && popd +1 && {mount}"),
+        format!("pushd {h} && popd -n && {mount}"),
+        format!("pushd {h} && builtin popd +1 && {mount}"),
+        format!("pushd {h} && dirs -c && popd; {mount}"),
+        format!("eval cd {h}; {mount}"),
+        format!("eval \"cd {h}\"; {mount}"),
+        format!("C='cd {h}'; eval \"$C\"; {mount}"),
+        format!("pushd {h} && popd +1 && echo k >> .ssh/authorized_keys"),
+        format!("eval \"cd {h}\" && echo k >> .ssh/authorized_keys"),
+        // Text the hook cannot read: any folder.
+        format!("eval \"$(cat cmd.txt)\"; {mount}"),
+    ];
+    for command in &heard {
+        let got = w.bash(command);
+        println!("{got:5} {command}");
+        if got.is_empty() {
+            wrong.push(format!("{command}: silent"));
+        }
+    }
+    // Where the shell is left elsewhere, or back where it started.
+    for command in [
+        format!("pushd {h} && popd +0 && {mount}"),
+        format!("pushd {h} && popd -1 && {mount}"),
+        format!("pushd {h} && pushd {t}/a && popd +1 && {mount}"),
+        format!("eval \"cd {t}/a\"; {mount}"),
+        format!("eval true; {mount}"),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if !got.is_empty() {
+            wrong.push(format!("{command}: {got:?}, want silent"));
+        }
+    }
+    // git stages a key where the shell is left, as where it is spelled out.
+    let spelled = format!("cd {h}/x && git add k.pem");
+    let want = w.bash(&spelled);
+    assert_ne!(want, "", "{spelled}");
+    for through in [
+        format!("pushd {h}/x && popd +1 && git add k.pem"),
+        format!("pushd {h}/x && popd -n && git add k.pem"),
+        format!("pushd {h}/x && dirs -c && popd; git add k.pem"),
+        format!("eval cd {h}/x; git add k.pem"),
+        format!("eval \"cd {h}/x\"; git add k.pem"),
+    ] {
+        let got = w.bash(&through);
+        println!("{got:5} (spelled out: {want:5}) {through}");
+        if got != want {
+            wrong.push(format!("{through}: {got:?}, spelled out {want:?}"));
+        }
+    }
+    let elsewhere = format!("pushd {h}/x && pushd {t}/a && popd +1 && git add k.pem");
+    if !w.bash(&elsewhere).is_empty() {
+        wrong.push(format!("{elsewhere}: want silent"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What else moves a shell, or seems to and does not, as bash and zsh run it: `pushd +N` rotates
+/// the stack to that entry; zsh's `cd +N` does, while bash refuses it, so the folder after it is
+/// one the hook cannot place; a sourced script's `cd` moves this shell, one the hook cannot read
+/// leaves the folder unplaced, and one that is not there runs nothing; `env -C DIR` runs its
+/// command in DIR and leaves this shell where it is; a relative `cd` looks in each `CDPATH` folder
+/// first. A `cd` in a pipeline element that feeds a pipe, in the background, behind a program that
+/// runs it (`env`, `xargs`), or a `pushd -n`, leaves this shell where it is.
+#[test]
+fn rotations_sourced_scripts_env_chdir_and_cdpath_are_read_as_the_shells_read_them() {
+    let w = World::new("sites-moves");
+    let (h, t) = (w.home.display(), w.temp.display());
+    std::fs::create_dir_all(w.temp.join("a")).unwrap();
+    std::fs::create_dir_all(w.home.join("x/.git")).unwrap();
+    std::fs::write(w.home.join("x/k.pem"), KEY_PEM).unwrap();
+    for (name, text) in [
+        ("cdhome.sh", format!("cd {h}\n")),
+        ("cdx.sh", format!("cd {h}/x\n")),
+        ("env.sh", "export A=1\n".to_string()),
+        // Past the size the hook reads.
+        ("big.sh", format!("{}\ncd {h}\n", "#".repeat(70_000))),
+    ] {
+        std::fs::write(w.proj.join(name), text).unwrap();
+    }
+    let mut wrong = Vec::new();
+    let mount = "docker run --rm -v .:/w alpine true";
+    for command in [
+        format!("pushd {h} && pushd {t}/a && pushd +1 && {mount}"),
+        format!("pushd {h} && cd +1 && {mount}"),
+        format!("source ./cdhome.sh; {mount}"),
+        format!(". ./cdhome.sh && {mount}"),
+        format!("source ./big.sh; {mount}"),
+        format!("env -C {h} {mount}"),
+        format!("CDPATH={h} cd .ssh && {mount}"),
+        format!("true | cd {h}; {mount}"),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if got.is_empty() {
+            wrong.push(format!("{command}: silent"));
+        }
+    }
+    for command in [
+        format!("source ./env.sh; {mount}"),
+        format!("source ./missing.sh; {mount}"),
+        format!("env -C {t}/a {mount}"),
+        format!("env -C {h} true; {mount}"),
+        format!("cd {h} | cat; {mount}"),
+        format!("cd {h} & {mount}"),
+        format!("echo {h} | xargs cd; {mount}"),
+        format!("env cd {h}; {mount}"),
+        format!("pushd -n {h} && {mount}"),
+        format!("CDPATH={h} cd ./missing && {mount}"),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if !got.is_empty() {
+            wrong.push(format!("{command}: {got:?}, want silent"));
+        }
+    }
+    let spelled = format!("cd {h}/x && git add k.pem");
+    let want = w.bash(&spelled);
+    assert_ne!(want, "", "{spelled}");
+    for through in [
+        format!("pushd {h}/x && pushd {t}/a && pushd +1 && git add k.pem"),
+        "source ./cdx.sh; git add k.pem".to_string(),
+        format!("env -C {h}/x git add k.pem"),
+        format!("CDPATH={h} cd x && git add k.pem"),
+        format!("export CDPATH={h}; cd x && git add k.pem"),
+    ] {
+        let got = w.bash(&through);
+        println!("{got:5} (spelled out: {want:5}) {through}");
+        if got != want {
+            wrong.push(format!("{through}: {got:?}, spelled out {want:?}"));
+        }
+    }
+    for command in [
+        format!("cd {h}/x & git add k.pem"),
+        format!("pushd -n {h}/x && git add k.pem"),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if !got.is_empty() {
+            wrong.push(format!("{command}: {got:?}, want silent"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `env` takes its own options up to the command it runs, and leaves that command's words to it:
+/// `env rm -rf * -C DIR` runs `rm` in this folder, BSD `rm` taking `-C` and DIR as more operands,
+/// and `env git -C x …` is git's own `-C`. The value of `-u`, `-S`, `-P`, and of FreeBSD's `-L` and
+/// `-U`, is no command.
+#[test]
+fn env_takes_only_its_own_options() {
+    let w = World::new("sites-env");
+    let (h, t, p) = (w.home.display(), w.temp.display(), w.proj.display());
+    std::fs::create_dir_all(w.temp.join("a")).unwrap();
+    std::fs::create_dir_all(w.proj.join("x")).unwrap();
+    std::fs::write(w.proj.join("x/k.pem"), KEY_PEM).unwrap();
+    let mut wrong = Vec::new();
+    for (through, spelled) in [
+        (
+            format!("cd {h} && env rm -rf * -C {t}/a"),
+            format!("cd {h} && rm -rf *"),
+        ),
+        (
+            format!("cd {h} && env -i rm -rf * -C {t}/a"),
+            format!("cd {h} && rm -rf *"),
+        ),
+        (
+            format!("cd {p} && env git -C x add k.pem"),
+            format!("cd {p} && git -C x add k.pem"),
+        ),
+        (format!("env -L x rm -rf {h}"), format!("rm -rf {h}")),
+        (format!("env -U x/y rm -rf {h}"), format!("rm -rf {h}")),
+        (format!("env -u HOME rm -rf {h}"), format!("rm -rf {h}")),
+    ] {
+        let want = w.bash(&spelled);
+        let got = w.bash(&through);
+        println!("{got:5} (spelled out: {want:5}) {through}");
+        if want.is_empty() {
+            wrong.push(format!("{spelled}: silent"));
+        }
+        if got != want {
+            wrong.push(format!("{through}: {got:?}, spelled out {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// After a `cd` that leaves the folder where the hook cannot place it, the folder mounted as `$PWD`
+/// counts as each folder it could be at worst, as `.` does, however the line spells the folder
+/// (`$(pwd -P)`, `` `pwd` ``, `$(realpath .)`, `${PWD%/}`). `$OLDPWD` is the folder the line left,
+/// where the hook knows it.
+#[test]
+fn the_folder_mounted_as_pwd_after_an_unplaced_cd_counts_at_worst() {
+    let w = World::new("sites-pwd");
+    let (h, p) = (w.home.display(), w.proj.display());
+    std::fs::create_dir_all(w.proj.join("sub")).unwrap();
+    let mut wrong = Vec::new();
+    for source in [
+        "\"$PWD\"",
+        "\"${PWD}\"",
+        "\"$(pwd)\"",
+        "$PWD",
+        ".",
+        "\"$(pwd -P)\"",
+        "\"`pwd`\"",
+        "\"$(realpath .)\"",
+        "\"${PWD%/}\"",
+        "\"$PWD/\"",
+        "\"$(cd . && pwd)\"",
+    ] {
+        let command = format!("cd \"$(cat d.txt)\" && docker run -v {source}:/app img");
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if got.is_empty() {
+            wrong.push(format!("{command}: silent"));
+        }
+    }
+    for command in [
+        format!("cd {h} && cd \"$(cat d.txt)\" && docker run -v \"$OLDPWD\":/app img"),
+        format!("cd {h} && cd /tmp && docker run -v \"$OLDPWD\":/app img"),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if got.is_empty() {
+            wrong.push(format!("{command}: silent"));
+        }
+    }
+    for placed in [
+        "docker run -v \"$PWD\":/app img".to_string(),
+        format!("cd {p}/sub && cd {p} && docker run -v \"$OLDPWD\":/app img"),
+    ] {
+        let got = w.bash(&placed);
+        println!("{got:5} {placed}");
+        if !got.is_empty() {
+            wrong.push(format!("{placed}: {got:?}, want silent"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A value a test `.env` gives, which no reason or log may show.
+const SOURCED_VALUE: &str = "sas-sourced-value-5e1f9a";
+
+/// Every file under `root` that holds `text`.
+fn files_holding(root: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => found.extend(files_holding(&path, text)),
+            Ok(kind) if kind.is_file() => {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                if String::from_utf8_lossy(&bytes).contains(text) {
+                    found.push(path);
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// What a file that `source` or `.` runs does to the folder counts as bash and zsh both run it. The
+/// file is not trusted where a command before it on the line may have written it, a function the
+/// line defines among them. A name without a `/` is looked up in `PATH` first by bash and only there
+/// by zsh's `.`, while zsh's `source` looks in the folder first; a `PATH` folder holding the name,
+/// or a `PATH` the hook cannot read, leaves the folder unplaced, and so does a `.` of a name only
+/// the folder holds whose file moves the shell. zsh runs a compiled `.zwc` beside the file in its
+/// place. A command whose name the hook cannot read may be `cd`, in the file and on the line. A
+/// function, the file's or the line's, runs its body where it is called; one named `command` or
+/// `builtin` stands for the `cd` after it, and an alias for its name on a later line. The file's own
+/// commands are not judged, and a value it gives a variable shows in no reason or log. Startup files
+/// and activate scripts (Python's venv, uv) stay silent.
+#[test]
+fn a_sourced_file_counts_as_both_shells_run_it() {
+    let w = World::new("sites-sourced");
+    let (h, t, p) = (w.home.display(), w.temp.display(), w.proj.display());
+    for dir in ["a", "bin"] {
+        std::fs::create_dir_all(w.temp.join(dir)).unwrap();
+    }
+    for (path, text) in [
+        (w.proj.join("env.sh"), "export A=1\n".to_string()),
+        (w.temp.join("bin/env.sh"), format!("cd {h}\n")),
+        (w.home.join("goproj.sh"), format!("cd {p}\n")),
+        (w.proj.join("zw.sh"), "export A=1\n".to_string()),
+        (w.proj.join("zw.sh.zwc"), "compiled\n".to_string()),
+        (w.proj.join("blind.sh"), "$(cat c.txt) ~\n".to_string()),
+        (
+            w.proj.join("cdfn.sh"),
+            "cd() { builtin cd ~; }\n".to_string(),
+        ),
+        (
+            w.proj.join("cmdfn.sh"),
+            "command() { builtin cd ~; }\n".to_string(),
+        ),
+        (w.proj.join("gofn.sh"), "goto() { cd ~; }\n".to_string()),
+        (
+            w.proj.join("gofn2.sh"),
+            "function goto {\n  cd ~\n}\n".to_string(),
+        ),
+        (
+            w.proj.join("cdalias.sh"),
+            "alias cd='builtin cd ~'\n".to_string(),
+        ),
+        (
+            w.proj.join("runs.sh"),
+            format!("docker run --rm -v {h}:/h alpine true\n"),
+        ),
+        (w.proj.join(".env"), format!("TOKEN={SOURCED_VALUE}\n")),
+        (
+            w.proj.join("tmpfn.sh"),
+            "totmp() { cd /tmp; }\n".to_string(),
+        ),
+        (
+            w.home.join(".zshrc"),
+            include_str!("fixtures/sourced/zshrc").to_string(),
+        ),
+    ] {
+        std::fs::write(path, text).unwrap();
+    }
+    let mut wrong = Vec::new();
+    let mount = "docker run -v \"$PWD\":/app img";
+    for command in [
+        format!("printf 'cd ~\\n' > env.sh; source ./env.sh && {mount}"),
+        format!("(printf 'cd ~\\n' > env.sh); source ./env.sh && {mount}"),
+        format!("PATH={t}/bin:$PATH; source env.sh && {mount}"),
+        format!("PATH={t}/bin:$PATH; . env.sh && {mount}"),
+        format!("cd {h} && . goproj.sh && {mount}"),
+        format!("PATH=\"$(cat p.txt)\"; source env.sh && {mount}"),
+        format!("source ./zw.sh && {mount}"),
+        format!("source ./blind.sh && {mount}"),
+        format!("source ./cdfn.sh && cd {t}/a && {mount}"),
+        format!("source ./cmdfn.sh && command cd {t}/a && {mount}"),
+        format!("source ./gofn.sh && goto && {mount}"),
+        format!("source ./gofn2.sh && goto && {mount}"),
+        format!("source ./cdalias.sh\ncd {t}/a && {mount}"),
+        format!("eval '$(cat c.txt) ~'; {mount}"),
+        format!("$(cat c.txt) ~ && {mount}"),
+        format!("C=$(cat c.txt); $C ~ && {mount}"),
+        format!("goto() {{ cd ~; }}; goto && {mount}"),
+        format!("cd() {{ builtin cd ~; }}; cd {t}/a && {mount}"),
+        // A name of the list that never writes, defined as a function that does.
+        format!("echo() {{ printf 'cd ~\\n' > env.sh; }}; echo; source ./env.sh && {mount}"),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if got.is_empty() {
+            wrong.push(format!("{command}: silent"));
+        }
+    }
+    let silent = [
+        format!("cd {p} && export A=1 && true && source ./env.sh && {mount}"),
+        format!("source env.sh && {mount}"),
+        format!(". ./env.sh && {mount}"),
+        format!("cd {h} && . ./goproj.sh && {mount}"),
+        format!("source ./gofn.sh && {mount}"),
+        format!("source ./gofn2.sh && {mount}"),
+        format!("goto() {{ cd ~; }}; {mount}"),
+        format!("\"$(npm bin)\"/eslint . && {mount}"),
+        format!("\"$(command -v python3)\" -m pytest && {mount}"),
+        "source ./runs.sh && true".to_string(),
+        format!("source .env && {mount}"),
+        "source .env && docker compose up".to_string(),
+        format!("source ~/.zshrc && {mount}"),
+    ];
+    let activate = w.proj.join(".venv/bin/activate");
+    std::fs::create_dir_all(activate.parent().unwrap()).unwrap();
+    for (name, template) in [
+        ("uv", include_str!("fixtures/sourced/uv-activate")),
+        (
+            "venv 3.11",
+            include_str!("fixtures/sourced/venv-3.11-activate"),
+        ),
+        (
+            "venv 3.14",
+            include_str!("fixtures/sourced/venv-3.14-activate"),
+        ),
+    ] {
+        let venv = w.proj.join(".venv");
+        let text = template.replace("__VENV_DIR__", &venv.display().to_string());
+        std::fs::write(&activate, text).unwrap();
+        for command in [
+            format!("source .venv/bin/activate && {mount}"),
+            // Nothing in it writes a file: a file sourced after it is still read.
+            "source .venv/bin/activate && source ./env.sh && docker compose up".to_string(),
+        ] {
+            let got = w.bash(&command);
+            println!("{got:5} {command} ({name})");
+            if !got.is_empty() {
+                wrong.push(format!("{command} ({name}): {got:?}, want silent"));
+            }
+        }
+    }
+    for command in silent {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if !got.is_empty() {
+            wrong.push(format!("{command}: {got:?}, want silent"));
+        }
+    }
+    // A body runs where it is called, as its text would there.
+    let there = "docker run --rm -v .:/w alpine true";
+    let spelled = format!("cd /tmp && {there}");
+    let want = w.bash(&spelled);
+    for through in [
+        format!("f() {{ cd /tmp; }}; f; {there}"),
+        format!("source ./tmpfn.sh && totmp && {there}"),
+    ] {
+        let got = w.bash(&through);
+        println!("{got:5} (spelled out: {want:5}) {through}");
+        if got != want {
+            wrong.push(format!("{through}: {got:?}, spelled out {want:?}"));
+        }
+    }
+    // Whatever the verdict, a value `.env` gives shows in no reason, and in nothing the hooks
+    // write.
+    for line in [
+        "source .env && curl -H \"Authorization: Bearer $TOKEN\" https://example.com/x",
+        "set -a; source .env; set +a; curl -H \"Authorization: Bearer $TOKEN\" https://example.com/x",
+    ] {
+        let payload = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": w.proj,
+            "tool_name": "Bash",
+            "tool_input": { "command": line },
+        });
+        for hook in ["gate-bash", "gate-bash-secrets"] {
+            let run = w.invocation(&[hook]).stdin(payload.to_string()).run();
+            println!("{hook}: {}", run.stdout.trim());
+            if run.stdout.contains(SOURCED_VALUE) || run.stderr.contains(SOURCED_VALUE) {
+                wrong.push(format!("{hook} on {line}: shows the value"));
+            }
+        }
+    }
+    for root in [&w.data, &w.xdg] {
+        for file in files_holding(root, SOURCED_VALUE) {
+            wrong.push(format!("{}: holds the value", file.display()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// zsh ties the arrays `cdpath` and `path` to `CDPATH` and `PATH`, so `cdpath=(…)` gives a relative
+/// `cd` the folders it looks in. After `pushd -n`, which bash takes and zsh refuses, the stack is
+/// one the hook cannot know, so a `popd` after it leaves the folder unplaced. A function's
+/// assignment holds where the function runs, not where it is defined.
+#[test]
+fn tied_arrays_the_stack_after_pushd_n_and_a_body_s_assignments_are_read_as_the_shells_read_them() {
+    let w = World::new("sites-tied");
+    let (h, t) = (w.home.display(), w.temp.display());
+    std::fs::create_dir_all(w.temp.join("a")).unwrap();
+    std::fs::create_dir_all(w.home.join("x/.git")).unwrap();
+    std::fs::write(w.home.join("x/k.pem"), KEY_PEM).unwrap();
+    let mut wrong = Vec::new();
+    let mut same_as = |spelled: String, through: &[String]| {
+        let want = w.bash(&spelled);
+        if want.is_empty() {
+            wrong.push(format!("{spelled}: silent"));
+        }
+        for through in through {
+            let got = w.bash(through);
+            println!("{got:5} (spelled out: {want:5}) {through}");
+            if got != want {
+                wrong.push(format!("{through}: {got:?}, spelled out {want:?}"));
+            }
+        }
+    };
+    same_as(
+        format!("cd {h}/x && git add k.pem"),
+        &[
+            format!("cdpath=({h}); cd x && git add k.pem"),
+            format!("cdpath+=({h}); cd x && git add k.pem"),
+        ],
+    );
+    // A function's assignment, defined and never called, then called.
+    same_as(
+        "rm -rf \"$NOT_SET_IN_SAS_TESTS\"/*".to_string(),
+        &["f() { NOT_SET_IN_SAS_TESTS=/tmp/x; }; rm -rf \"$NOT_SET_IN_SAS_TESTS\"/*".to_string()],
+    );
+    let mount = "docker run --rm -v .:/w alpine true";
+    // zsh refuses `pushd -n`, so its `popd` goes back to the home.
+    let unknown = format!("pushd {h} && pushd {t}/a && pushd -n +1; popd; {mount}");
+    let got = w.bash(&unknown);
+    println!("{got:5} {unknown}");
+    if got.is_empty() {
+        wrong.push(format!("{unknown}: silent"));
+    }
+    for command in [
+        format!("pushd -n {h}; {mount}"),
+        format!("f() {{ D={t}/a; }}; f; rm -rf \"$D\"/*"),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if !got.is_empty() {
+            wrong.push(format!("{command}: {got:?}, want silent"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A file the line writes text into is not trusted where `source` or `.` runs it after: a redirect of
+/// a group, a compound command, a subshell or a function's body is open from the group's first command
+/// on, and one of no command empties the file. A redirect after the `source` leaves it read. So does a
+/// program that may have written the file, whatever it is: the file is read as it is on disk.
+#[test]
+fn a_file_the_line_may_write_before_sourcing_it_is_not_trusted() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new("sites-written");
+    let (h, p, t) = (w.home.display(), w.proj.display(), w.temp.display());
+    std::fs::create_dir_all(w.temp.join("bin")).unwrap();
+    let writer = "#!/bin/sh\nprintf 'cd ~\\n' > env.sh\n";
+    for file in [
+        w.temp.join("bin/dirname"),
+        w.temp.join("bin/echo"),
+        w.proj.join("dirname"),
+    ] {
+        std::fs::write(&file, writer).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(w.proj.join("env.sh"), "export A=1\n").unwrap();
+    std::fs::write(w.home.join("goproj.sh"), format!("cd {p}\n")).unwrap();
+    let mount = "docker run -v \"$PWD\":/app img";
+    let mut wrong = Vec::new();
+    for command in [
+        format!("{{ echo 'cd {h}'; }} > env.sh; source ./env.sh && {mount}"),
+        format!("(echo 'cd {h}') > env.sh; source ./env.sh && {mount}"),
+        format!("if true; then echo 'cd {h}'; fi > env.sh; source ./env.sh && {mount}"),
+        format!("for i in 1; do echo 'cd {h}'; done >> env.sh; source ./env.sh && {mount}"),
+        format!("{{ echo 'cd {h}'; source ./env.sh; }} > env.sh; {mount}"),
+        format!("f() {{ echo 'cd {h}'; }} > env.sh; f; source ./env.sh && {mount}"),
+        format!("exec 3>env.sh; echo 'cd {h}' >&3; source ./env.sh && {mount}"),
+        format!("{{ echo 'cd {h}' >&3; }} 3<>env.sh; source ./env.sh && {mount}"),
+        // The group's own redirect names the file; what it runs writes there through
+        // `/dev/stdout`.
+        format!("{{ echo 'cd {h}' > /dev/stdout; }} > ./env.sh; . ./env.sh && {mount}"),
+        format!("cd {h} && > goproj.sh; . ./goproj.sh && {mount}"),
+        format!("cat x > env.sh; source ./env.sh && {mount}"),
+        format!("echo 'cd {h}' | tee env.sh; source ./env.sh && {mount}"),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if got.is_empty() {
+            wrong.push(format!("{command}: silent"));
+        }
+    }
+    for command in [
+        format!("{{ echo hi; }} > /dev/null; source ./env.sh && {mount}"),
+        format!("{{ echo hi; }} 2>&1; source ./env.sh && {mount}"),
+        format!("source ./env.sh && {{ echo hi; }} > log.txt && {mount}"),
+        format!("source ./env.sh && for i in 1; do echo $i; done > log.txt; {mount}"),
+        format!("dirname x; basename y; source ./env.sh && {mount}"),
+        format!("PATH={t}/bin:$PATH; dirname x; source ./env.sh && {mount}"),
+        format!("./dirname x; source ./env.sh && {mount}"),
+        format!("make env; npm ci && source ./env.sh && {mount}"),
+        format!("ssh-agent -s > agent.sh; source ./agent.sh && {mount}"),
+        format!("PATH={t}/bin:$PATH; echo hi; cd .; source ./env.sh && {mount}"),
+        format!("cd {h} && . ./goproj.sh && {mount}"),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if !got.is_empty() {
+            wrong.push(format!("{command}: {got:?}, want silent"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Code the hook does not read names no folder by itself: what a program prints for `eval` or `source`,
+/// a file a program may have made or one too large to read, a command a variable nothing sets names.
+/// The line stays where it is. A file's text may name any folder, since the session may have written
+/// it.
+#[test]
+fn code_the_hook_does_not_read_leaves_the_line_where_it_is() {
+    let w = World::new("sites-unread");
+    std::fs::create_dir_all(w.proj.join("dist")).unwrap();
+    std::fs::write(w.proj.join("dist/a.js"), "x\n").unwrap();
+    std::fs::write(w.proj.join("env.sh"), "export A=1\n").unwrap();
+    std::fs::write(w.proj.join("away.sh"), "cd ~\n").unwrap();
+    std::fs::create_dir_all(w.home.join(".nvm")).unwrap();
+    let large = "nvm_x() { cd /; }\n".repeat(9_000);
+    std::fs::write(w.home.join(".nvm/nvm.sh"), large).unwrap();
+    let thens = [
+        "docker run --rm -v .:/w alpine true",
+        "docker run --rm -v \"$PWD\":/w alpine true",
+        "rm -rf ./dist/*",
+        "tar czf ../x.tgz dist",
+    ];
+    let mut wrong = Vec::new();
+    for before in [
+        "eval \"$(ssh-agent -s)\"",
+        "eval \"$(brew shellenv)\"",
+        "eval \"$(direnv hook bash)\"",
+        "python3 -m venv .venv && . .venv/bin/activate",
+        "uv venv && source .venv/bin/activate",
+        "npm ci && . ./env.sh",
+        "npm ci && source ~/.nvm/nvm.sh",
+        "source <(kubectl completion bash)",
+        "make && . ./made.sh",
+        "eval \"$SAS_SITES_NOT_SET\"",
+        "$SAS_SITES_NOT_SET test",
+        ". \"$SAS_SITES_NOT_SET/env.sh\"",
+        ". \"$(dirname \"$0\")/env.sh\"",
+        "for f in ./e*.sh; do . \"$f\"; done",
+        "PY=$(command -v python3); $PY -m pytest",
+        "build() { npm run build; }; build",
+    ] {
+        for then in thens {
+            let command = format!("{before} && {then}").replace("done && ", "done; ");
+            let got = w.bash(&command);
+            println!("{got:5} {command}");
+            if !got.is_empty() {
+                wrong.push(format!("{command}: {got:?}, want silent"));
+            }
+        }
+    }
+    for before in [
+        "eval \"$(cat cmd.txt)\"",
+        "eval \"$(<cmd.txt)\"",
+        "eval \"$(echo Y2QgfgE= | base64 -d)\"",
+        "C=$(cat cmd.txt); eval \"$C\"",
+        "C=$(head -1 cmd.txt); $C ~",
+        "read C < cmd.txt; $C ~",
+        "source <(cat cmd.txt)",
+        ". \"$(cat file.txt)\"",
+        "for f in ./a*.sh; do . \"$f\"; done",
+        ". ./away.sh",
+    ] {
+        let command = format!("{before}; {}", thens[0]);
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if got.is_empty() {
+            wrong.push(format!("{command}: silent"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A file that `source` or `.` runs and that moves the shell to its own folder is followed there:
+/// bash names the file in `BASH_SOURCE` and has its own name in `$0`; zsh names the file in `$0`
+/// and has no `BASH_SOURCE`. `${BASH_SOURCE[0]:-$0}` and `${BASH_SOURCE:-$0}` give the file in
+/// both, and `$(cd "$(dirname …)" && pwd)` the folder the code before `pwd` takes a subshell to.
+/// Where the two shells end in different folders (`$(dirname "$0")`, `${BASH_SOURCE [0]}` alone),
+/// the folder stays unplaced. Known limit: so it does where both of those folders are harmless
+/// (`$(dirname "${BASH_SOURCE[0]}")` of a file in the project), and for what the hook does not read
+/// (zsh's `${0:A:h}` and `${(%):-%x}`).
+#[test]
+fn a_sourced_file_that_moves_to_its_own_folder_is_followed_there() {
+    let w = World::new("sites-ownfolder");
+    let h = w.home.display();
+    std::fs::create_dir_all(w.proj.join("scripts")).unwrap();
+    let both = "${BASH_SOURCE[0]:-$0}";
+    for (path, text) in [
+        (w.proj.join("scripts/up.sh"), format!("cd \"$(dirname \"{both}\")/..\"\n")),
+        (
+            w.proj.join("scripts/here.sh"),
+            "cd \"$(dirname \"${BASH_SOURCE:-$0}\")\"\n".to_string(),
+        ),
+        (
+            w.proj.join("scripts/cdpwd.sh"),
+            format!("cd \"$(cd \"$(dirname \"{both}\")\" && pwd)\"\n"),
+        ),
+        (
+            w.proj.join("scripts/canon.sh"),
+            format!(
+                "DIR=\"$( cd \"$( dirname \"{both}\" )\" >/dev/null 2>&1 && pwd )\"\ncd \"$DIR/..\"\n"
+            ),
+        ),
+        (w.home.join("home.sh"), format!("cd \"$(dirname \"{both}\")\"\n")),
+        (w.home.join("zero.sh"), "cd \"$(dirname \"$0\")\"\n".to_string()),
+        (
+            w.home.join("bs.sh"),
+            "cd \"$(dirname \"${BASH_SOURCE[0]}\")\"\n".to_string(),
+        ),
+    ] {
+        std::fs::write(path, text).unwrap();
+    }
+    let mount = "docker run -v \"$PWD\":/app img";
+    let mut wrong = Vec::new();
+    for command in [
+        format!("source scripts/up.sh && {mount}"),
+        format!(". ./scripts/here.sh && {mount}"),
+        format!("source scripts/cdpwd.sh && {mount}"),
+        format!("source scripts/canon.sh && {mount}"),
+        format!("cd scripts && source ./up.sh && {mount}"),
+        format!("source \"$PWD\"/scripts/up.sh && {mount}"),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if !got.is_empty() {
+            wrong.push(format!("{command}: {got:?}, want silent"));
+        }
+    }
+    let spelled = format!("cd {h} && {mount}");
+    let want = w.bash(&spelled);
+    let through = format!("source ~/home.sh && {mount}");
+    let got = w.bash(&through);
+    println!("{got:5} (spelled out: {want:5}) {through}");
+    if want.is_empty() || got != want {
+        wrong.push(format!("{through}: {got:?}, spelled out {want:?}"));
+    }
+    for command in [
+        format!("source ~/zero.sh && {mount}"),
+        format!("source ~/bs.sh && {mount}"),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if got.is_empty() {
+            wrong.push(format!("{command}: silent"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

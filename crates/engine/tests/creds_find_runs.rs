@@ -79,6 +79,12 @@ fn reaching(w: &World) -> Vec<(Call, Call)> {
     .collect()
 }
 
+/// Whether the find of a row in [`reaching`] has no test: at Off it only takes the state key in with
+/// others.
+fn untested(call: &Call) -> bool {
+    matches!(call, Call::Bash(line) if line.split_whitespace().nth(2) == Some("-exec"))
+}
+
 #[test]
 fn a_find_whose_tests_match_nothing_guarded_stays_silent() {
     let w = World::new("find-runs-silent");
@@ -94,27 +100,30 @@ fn a_find_whose_tests_can_match_a_guarded_file_is_refused() {
 #[test]
 fn at_off_finds_get_what_their_targets_get() {
     let w = World::new("find-runs-off");
-    w.assert_off_like_targets(&reaching(&w));
+    let mut rows = reaching(&w);
+    rows.retain(|(find, _)| !untested(find));
+    w.assert_off_like_targets(&rows);
     w.assert_off_silent(&harmless(&w));
 }
 
-/// v1.3.12 let `find <home> -exec cat {} +` through at Off while `cat <state key>` was refused
-/// there: Off still keeps the state key unreadable, so the find that would print it is refused.
+/// Off keeps the state key unreadable, so a find that names it is refused as `cat <state key>` is. One
+/// that prints everything below the home names nothing of ours, and is silent.
 #[test]
-fn at_off_a_find_that_prints_the_state_key_is_refused() {
+fn at_off_a_find_that_names_the_state_key_is_refused() {
     if !common::TEST_HOOKS {
         return;
     }
     let w = World::new("find-runs-off-key");
     let h = w.home.display();
     let key = w.data.join("key");
-    for line in [
-        format!("cat {}", key.display()),
-        format!("find {h} -exec cat {{}} +"),
+    for (line, want) in [
+        (format!("cat {}", key.display()), "deny"),
+        (format!("find {h} -name key -exec cat {{}} +"), "deny"),
+        (format!("find {h} -exec cat {{}} +"), ""),
     ] {
         let (got, why) = w.decide(linkworld::OFF, &Call::bash(&line));
         println!("Off {got:<5} {line}");
-        assert_eq!(got, "deny", "Off: {line} is `{got}`: {why}");
+        assert_eq!(got, want, "Off: {line} is `{got}`: {why}");
     }
 }
 

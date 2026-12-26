@@ -30,7 +30,9 @@ use std::rc::Rc;
 use crate::context::shell::{self, Parsed, SimpleCommand, Step, Streams, Word};
 use crate::gates::bash::dynamic_script;
 use crate::gates::creddump::option_letters;
+use crate::gates::fetchexec;
 use crate::gates::secretpath;
+use crate::gates::secrets::READER_COMMANDS;
 use crate::gates::tamper::TEMP_ROOTS;
 use crate::gates::trusted::{may_rebind, trusted_name};
 use crate::localfs::Landing;
@@ -63,11 +65,18 @@ const SHELL_SET: &[&str] = &[
     "BASH_REMATCH",
     "COLUMNS",
     "LINES",
+    // The shell's name; a file zsh sources has its own ([`sourced`]).
+    "0",
     UNKNOWN,
+    PRINTED,
 ];
 
 /// Stands in a script for what the hook cannot know.
 const UNKNOWN: &str = "SAS_UNKNOWN";
+
+/// Stands in a script for what a program prints that the hook cannot know, which is no file's text
+/// ([`prints_a_text`]).
+const PRINTED: &str = "SAS_PRINTED";
 
 /// Most nested `${…:-…}` defaults and scripts inside scripts followed.
 const MAX_DEPTH: usize = 8;
@@ -422,6 +431,20 @@ struct Variable {
     exported: bool,
 }
 
+/// A function or an alias that the line or a file it sources defines.
+#[derive(Debug, Clone)]
+struct Defined {
+    name: String,
+    /// Calling it may move the shell, where its body is not walked: the body changes folder, runs
+    /// code the hook does not read, or calls a function. An alias may run anything.
+    moves: bool,
+    /// The text that defines it and its place among the text's functions, once that text has
+    /// run: a call from elsewhere walks its body.
+    body: Option<(Rc<Parsed>, usize)>,
+    /// A call judges the body's commands: not for a sourced file's function.
+    judged: bool,
+}
+
 /// What a command of a line sees.
 #[derive(Clone)]
 pub(crate) struct Scope<'a> {
@@ -448,7 +471,7 @@ pub(crate) struct Scope<'a> {
     /// many the line has run.
     moved: usize,
     moves: Rc<std::cell::Cell<usize>>,
-    /// What `CDPATH` holds for the command [`walk`] is at, a `cd` ([`cdpath_at`]).
+    /// What `CDPATH` holds for the command [`walk`] is at, a `cd`.
     cdpath: Cdpath,
     variables: HashMap<String, Variable>,
     /// What only the next command and the scripts it starts see.
@@ -485,21 +508,46 @@ pub(crate) struct Scope<'a> {
     round: Rc<Round>,
     /// What the line changes about the programs its substitutions run ([`Scope::known_source`]).
     retooled: Rc<Retooled>,
+    /// The last parts of the files the line has written text into so far: one of them that `source`
+    /// reads now is not what runs.
+    wrote: Vec<String>,
+    /// The variables the line gives the text of a file ([`prints_a_text`]).
+    from_texts: Vec<String>,
+    /// The functions and aliases defined so far, the latest last.
+    defined: Vec<Defined>,
+    /// One of them stands for `builtin` or `command`, which the parse takes off the commands they
+    /// run: any command may be a call of it.
+    wrappers_defined: bool,
 }
 
 /// What the temporary folder's variables name on one pass over a line.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum TempPass {
-    /// As the hook's environment has them.
-    Own,
-    /// `TMPDIR` unset, where the hook's environment has none: a command outside Claude Code's
-    /// sandbox may have none either.
-    NoTmpdir,
+struct TempPass {
+    /// What `TMPDIR` names.
+    tmpdir: Tmpdir,
     /// `TMP` and `TEMP` unset, where the hook's environment has them: Claude Code gives them to no
     /// command, and its sandbox may take them away.
-    NoTmp,
-    /// One of Claude Code's temporary folders, which a command in its sandbox reads `TMPDIR` as.
+    no_tmp: bool,
+}
+
+/// What `TMPDIR` names on one pass over a line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tmpdir {
+    /// As the hook's environment has it.
+    Own,
+    /// Unset, where the hook's environment has none: a command outside Claude Code's sandbox may
+    /// have none either.
+    Unset,
+    /// One of Claude Code's temporary folders, which a command in its sandbox reads it as.
     Claude(String),
+}
+
+impl TempPass {
+    /// The hook's own pass: the variables as its environment has them.
+    const OWN: TempPass = TempPass {
+        tmpdir: Tmpdir::Own,
+        no_tmp: false,
+    };
 }
 
 /// What the temporary folder's variables were read as on the hook's own pass.
@@ -550,10 +598,14 @@ impl<'a> Scope<'a> {
             in_order: false,
             folders_may: true,
             containers_later: false,
-            temp: TempPass::Own,
+            temp: TempPass::OWN,
             temp_read: Rc::default(),
             round: Rc::default(),
             retooled: Rc::default(),
+            wrote: Vec::new(),
+            from_texts: Vec::new(),
+            defined: Vec::new(),
+            wrappers_defined: false,
         }
     }
 
@@ -600,11 +652,12 @@ impl<'a> Scope<'a> {
     }
 
     /// The passes over the line after the hook's own, from what that one read the temporary
-    /// folder's variables as ([`walk`]): with `TMPDIR` unset where the hook has none, and with them
-    /// naming each of Claude Code's temporary folders that is another folder than one read.
+    /// folder's variables as ([`walk`]): `TMPDIR` as the hook has it, unset where the hook has
+    /// none, and naming each of Claude Code's temporary folders that is another folder than one
+    /// read; each with `TMP` and `TEMP` as the hook has them and, where it has them, unset.
     fn other_passes(&self) -> Vec<TempPass> {
         let read = self.temp_read.borrow();
-        if self.temp != TempPass::Own {
+        if self.temp != TempPass::OWN {
             return Vec::new();
         }
         let other = |folder: &String| {
@@ -614,12 +667,21 @@ impl<'a> Scope<'a> {
                 .any(|own| own.trim_end_matches('/') != folder)
         };
         let claude = shell::claude_temps().into_iter().filter(other);
-        let unset = [
-            read.no_tmpdir.then_some(TempPass::NoTmpdir),
-            read.tmp_set.then_some(TempPass::NoTmp),
-        ];
-        let unset = unset.into_iter().flatten();
-        unset.chain(claude.map(TempPass::Claude)).collect()
+        let tmpdirs = std::iter::once(Tmpdir::Own)
+            .chain(read.no_tmpdir.then_some(Tmpdir::Unset))
+            .chain(claude.map(Tmpdir::Claude));
+        let no_tmps: &[bool] = if read.tmp_set {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        let passes = tmpdirs.flat_map(|tmpdir| {
+            no_tmps.iter().map(move |&no_tmp| TempPass {
+                tmpdir: tmpdir.clone(),
+                no_tmp,
+            })
+        });
+        passes.filter(|pass| *pass != TempPass::OWN).collect()
     }
 
     /// What a script sees that starts here, in a `process` of its own or not.
@@ -878,7 +940,13 @@ impl<'a> Scope<'a> {
                 Some(values) if values.iter().all(|v| v.empty.is_empty()) => values,
                 Some(_) => vec![Text::of(spelled)],
                 None if spelled.starts_with(['`', '$']) && !is_parameter(spelled) => {
-                    vec![Text::of(&format!("${{{UNKNOWN}}}"))]
+                    let code = spelled.trim_start_matches("$(").trim_start_matches('`');
+                    let code = code.strip_suffix([')', '`']).unwrap_or(code);
+                    let name = match prints_a_text(code) {
+                        true => UNKNOWN,
+                        false => PRINTED,
+                    };
+                    vec![Text::of(&format!("${{{name}}}"))]
                 }
                 None => vec![Text::of(spelled)],
             };
@@ -903,17 +971,23 @@ impl<'a> Scope<'a> {
         }
         match spelled {
             "$" => Some(vec![Text::of("$")]),
+            "$0" => self.named("0"),
             _ => self.named(spelled.strip_prefix('$').filter(|n| is_name(n))?),
         }
     }
 
     /// What `$name` stands for.
     fn named(&self, name: &str) -> Option<Vec<Text>> {
+        self.reads_as(name, self.value(name))
+    }
+
+    /// What `$name` stands for where it holds `value`.
+    fn reads_as(&self, name: &str, value: Value) -> Option<Vec<Text>> {
         let empty = || Text {
             empty: vec![name.to_string()],
             ..Text::default()
         };
-        match self.value(name) {
+        match value {
             Value::Set(texts) if texts.iter().any(|t| !t.text.is_empty()) => Some(texts),
             Value::Unset if self.open || self.tested.contains(name) => None,
             Value::Set(_) | Value::Unset => Some(vec![empty()]),
@@ -923,27 +997,60 @@ impl<'a> Scope<'a> {
 
     /// What `${parameter}` stands for (`NAME`, `NAME:-word`, `NAME:?`, `NAME%/`, …).
     fn braced(&self, parameter: &str, depth: usize) -> Option<Vec<Text>> {
-        let name = leading_name(parameter);
-        let (colon, op) = match parameter[name.len()..].strip_prefix(':') {
-            Some(op) => (true, op),
-            None => (false, &parameter[name.len()..]),
+        // `${0}`: the shell's name, or the file zsh sources ([`sourced`]).
+        let word_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let name = match parameter.strip_prefix('0') {
+            Some(rest) if !rest.starts_with(word_char) => "0",
+            _ => leading_name(parameter),
         };
         if name.is_empty() {
             return None;
         }
-        let value = self.value(name);
+        let mut rest = &parameter[name.len()..];
+        let mut value = self.value(name);
+        // `${BASH_SOURCE[0]}`: the file bash sources; the list is bash's alone.
+        if name == "BASH_SOURCE" {
+            if let Some(after) = rest.strip_prefix("[0]") {
+                rest = after;
+                value = match value {
+                    Value::Set(texts) => texts
+                        .into_iter()
+                        .next()
+                        .map_or(Value::Unset, |first| Value::Set(vec![first])),
+                    other => other,
+                };
+            }
+        }
+        let (colon, op) = match rest.strip_prefix(':') {
+            Some(op) => (true, op),
+            None => (false, rest),
+        };
         let holds = match &value {
             Value::Set(texts) => !colon || texts.iter().all(|t| !t.text.is_empty()),
             _ => false,
         };
-        match (op.chars().next(), value) {
-            (None, _) if !colon => self.named(name),
+        let named = || self.reads_as(name, value.clone());
+        // A suffix or prefix the shell takes off each text: `%/`, `%/*` and `%%/*` up to the last
+        // or first `/`, `#*/` and `##*/` after it.
+        let cut = |op: &str, text: &str| -> Option<String> {
+            let cut = match op {
+                "%/" | "%%/" => text.strip_suffix('/').unwrap_or(text),
+                "%/*" => text.rsplit_once('/').map_or(text, |(head, _)| head),
+                "%%/*" => text.split_once('/').map_or(text, |(head, _)| head),
+                "#*/" => text.split_once('/').map_or(text, |(_, tail)| tail),
+                "##*/" => text.rsplit_once('/').map_or(text, |(_, tail)| tail),
+                _ => return None,
+            };
+            Some(cut.to_string())
+        };
+        match (op.chars().next(), value.clone()) {
+            (None, _) if !colon => named(),
             // Every element of a list.
-            (Some('['), _) if matches!(op, "[@]" | "[*]") => self.named(name),
-            (Some('%'), _) if matches!(op, "%/" | "%%/") => {
-                let mut texts = self.named(name)?;
+            (Some('['), _) if matches!(op, "[@]" | "[*]") => named(),
+            (Some('%' | '#'), _) if !colon && cut(op, "").is_some() => {
+                let mut texts = named()?;
                 for text in &mut texts {
-                    text.text = text.text.strip_suffix('/').unwrap_or(&text.text).into();
+                    text.text = cut(op, &text.text)?;
                 }
                 Some(texts)
             }
@@ -987,12 +1094,45 @@ impl<'a> Scope<'a> {
         inside.then(|| root.clone())
     }
 
+    /// What `pwd` given `options` prints here: the folder as `$PWD` has it, with `-P` where the
+    /// system has it.
+    fn printed_pwd(&self, options: &[&str]) -> Option<Vec<Text>> {
+        let last = options.iter().rev().find(|o| matches!(**o, "-P" | "-L"));
+        match (last, &self.physical) {
+            (Some(&"-P"), Physical::At(real)) => Some(vec![Text::of(&spelled(real))]),
+            (Some(&"-P"), _) => Some(vec![Text::of(&spelled(self.dir.as_ref()?))]),
+            // `$PWD`, as the shell has it.
+            _ => match self.pwd() {
+                Value::Set(texts) => Some(texts),
+                Value::Unset | Value::Unknown => None,
+            },
+        }
+    }
+
     /// What the hook can know of a command substitution without running anything: `pwd` (`-P`:
     /// where the system has the folder), `git rev-parse --show-toplevel`, `echo` of words it
     /// expands, `realpath`, `readlink -f` and `dirname` of such a path, and the fresh path `mktemp`
     /// makes.
     fn substitution(&self, code: &str) -> Option<Vec<Text>> {
         let parsed = shell::parse(code);
+        // `$(cd "$(dirname "$0")" && pwd)`: the folder the code before a last `pwd` takes the
+        // subshell to, files it would source unread.
+        if let Some(pwd) = last_pwd(&parsed).filter(|_| !self.retooled.renames("pwd")) {
+            let mut none = 0;
+            let start = self.clone();
+            let mut judged = |_: &SimpleCommand, _: Option<&Streams>, _: &Scope<'a>| {};
+            let there = walk_at(
+                &parsed,
+                None,
+                false,
+                start,
+                MAX_DEPTH,
+                &mut none,
+                &mut judged,
+            );
+            let options: Vec<&str> = pwd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
+            return there.printed_pwd(&options);
+        }
         let [cmd] = parsed.commands.as_slice() else {
             return None;
         };
@@ -1016,18 +1156,7 @@ impl<'a> Scope<'a> {
             _ => None,
         };
         let path: PathBuf = match cmd.program().as_str() {
-            "pwd" => {
-                let last = options.iter().rev().find(|o| matches!(**o, "-P" | "-L"));
-                return match (last, &self.physical) {
-                    (Some(&"-P"), Physical::At(real)) => Some(vec![Text::of(&spelled(real))]),
-                    (Some(&"-P"), _) => Some(vec![Text::of(&spelled(self.dir.as_ref()?))]),
-                    // `$PWD`, as the shell has it.
-                    _ => match self.pwd() {
-                        Value::Set(texts) => Some(texts),
-                        Value::Unset | Value::Unknown => None,
-                    },
-                };
-            }
+            "pwd" => return self.printed_pwd(&options),
             "git" => {
                 let texts: Vec<String> = args.iter().map(|w| w.text.clone()).collect();
                 match texts
@@ -1260,6 +1389,18 @@ impl<'a> Scope<'a> {
         self.unknown_cd
     }
 
+    /// The folder the shell was in before its last `cd` (`$OLDPWD`), where the hook knows it.
+    pub(crate) fn oldpwd(&self) -> Option<&Path> {
+        self.left.as_deref()
+    }
+
+    /// The same, with `left` as the folder the shell was in before (`$OLDPWD`): a scope of its
+    /// own reads that variable as the walk of the line has it.
+    pub(crate) fn with_oldpwd(mut self, left: Option<PathBuf>) -> Self {
+        self.left = left;
+        self
+    }
+
     /// `$PWD` after the line's `cd`s: the folder as the shell spells it, and where the system has
     /// it when that differs. bash and zsh set `$PWD` to the latter when the spelled folder is not
     /// there, as a physical shell always does. After a `cd` the hook cannot place, `.`, where the
@@ -1282,6 +1423,16 @@ impl<'a> Scope<'a> {
         if let Some(variable) = self.variables.get(name) {
             return variable.value.clone();
         }
+        // zsh's `$path` and `$cdpath`: `PATH` and `CDPATH` split at `:`.
+        if let Some((scalar, true)) = tied(name) {
+            return match self.value(scalar) {
+                Value::Set(texts) => {
+                    let parts = texts.iter().flat_map(|t| t.text.split(':'));
+                    Value::Set(parts.map(Text::of).collect())
+                }
+                other => other,
+            };
+        }
         let path = |path: &Option<PathBuf>| match path {
             Some(path) => Value::Set(vec![Text::of(&spelled(path))]),
             None => Value::Unknown,
@@ -1294,10 +1445,10 @@ impl<'a> Scope<'a> {
         }
         let temp = shell::TEMP_VARS.contains(&name);
         let tmpdir = name == "TMPDIR";
-        match &self.temp {
-            TempPass::Claude(folder) if tmpdir => return Value::Set(vec![Text::of(folder)]),
-            TempPass::NoTmpdir if tmpdir => return Value::Unset,
-            TempPass::NoTmp if temp && !tmpdir => return Value::Unset,
+        match &self.temp.tmpdir {
+            Tmpdir::Claude(folder) if tmpdir => return Value::Set(vec![Text::of(folder)]),
+            Tmpdir::Unset if tmpdir => return Value::Unset,
+            _ if self.temp.no_tmp && temp && !tmpdir => return Value::Unset,
             _ => {}
         }
         let value = (self.env)(name).filter(|v| !v.is_empty());
@@ -1306,7 +1457,7 @@ impl<'a> Scope<'a> {
             (Some(value), true) => spelled(Path::new(&value)),
             (Some(value), false) => return Value::Set(vec![Text::of(&value)]),
             // Claude Code sets `TMPDIR` for the commands it runs, not for its hooks; outside its
-            // sandbox a command may have none ([`TempPass::NoTmpdir`]).
+            // sandbox a command may have none ([`Tmpdir::Unset`]).
             (None, true) if tmpdir => {
                 read.no_tmpdir = true;
                 shell::TEMP_DIR.to_string()
@@ -1318,7 +1469,7 @@ impl<'a> Scope<'a> {
             // A command in Claude Code's sandbox reads it as Claude Code's folder ([`walk`]).
             true if !read.folders.contains(&folder) => read.folders.push(folder.clone()),
             true => {}
-            // A command may have it unset ([`TempPass::NoTmp`]).
+            // A command may have it unset ([`TempPass::no_tmp`]).
             false => read.tmp_set = true,
         }
         Value::Set(vec![Text::of(&folder)])
@@ -1329,6 +1480,17 @@ impl<'a> Scope<'a> {
         let (name, value) = word.text.split_once('=')?;
         let added = name.strip_suffix('+');
         let name = added.unwrap_or(name);
+        // `path[1]=~/bin`, `path[1,0]=(~/bin)`: an element or a slice.
+        if let Some((array, subscript)) = name.strip_suffix(']').and_then(|n| n.split_once('[')) {
+            if !is_name(array) {
+                return None;
+            }
+            let value = match added {
+                None => self.spliced(array, subscript, value, word),
+                Some(_) => Value::Unknown,
+            };
+            return Some((array.to_string(), value));
+        }
         if !is_name(name) {
             return None;
         }
@@ -1341,7 +1503,23 @@ impl<'a> Scope<'a> {
             Some(list) => {
                 let words = shell::parse(&format!(": {list}")).commands;
                 let words = words.iter().flat_map(|c| c.words.iter().skip(1));
-                words.flat_map(|w| self.texts(w)).take(MAX_TEXTS).collect()
+                let mut elements: Vec<Text> = Vec::new();
+                for word in words {
+                    let texts = self.texts(word);
+                    // An element the hook cannot read: so is the list.
+                    if texts.is_empty() {
+                        return Some((name.to_string(), Value::Unknown));
+                    }
+                    elements.extend(texts);
+                }
+                // A list's elements follow those it had (`L+=(…)`); `L=()` empties it.
+                let before = match (added, self.value(name)) {
+                    (None, _) | (_, Value::Unset) => Vec::new(),
+                    (_, Value::Set(texts)) => texts,
+                    (_, Value::Unknown) => return Some((name.to_string(), Value::Unknown)),
+                };
+                let all = before.into_iter().chain(elements);
+                return Some((name.to_string(), Value::Set(all.take(MAX_TEXTS).collect())));
             }
             None => self.texts_of(&whole, value),
         };
@@ -1358,8 +1536,82 @@ impl<'a> Scope<'a> {
         Some((name.to_string(), value))
     }
 
+    /// zsh's `path` or `cdpath` after `NAME[N]=value` or `NAME[N,M]=(list)`: the elements from
+    /// the `N`th to the `M`th, counted from 1 and from the end where negative, give way to the
+    /// value's; a slice that ends before it starts puts them before the `N`th. Any other array,
+    /// subscript or value is one the hook cannot read.
+    fn spliced(&self, array: &str, subscript: &str, value: &str, word: &Word) -> Value {
+        if !matches!(tied(array), Some((_, true))) {
+            return Value::Unknown;
+        }
+        let mut elements = match self.value(array) {
+            Value::Set(texts) => texts,
+            Value::Unset => Vec::new(),
+            Value::Unknown => return Value::Unknown,
+        };
+        let number = |text: &str| text.trim().parse::<i64>().ok();
+        let (from, to) = match subscript.split_once(',') {
+            Some((from, to)) => (number(from), number(to)),
+            None => (number(subscript), number(subscript)),
+        };
+        let (Some(from), Some(to)) = (from, to) else {
+            return Value::Unknown;
+        };
+        let len = i64::try_from(elements.len()).unwrap_or(i64::MAX);
+        // 1-based, and from the end where negative; 0 is no element.
+        let at = |n: i64| match n {
+            n if n < 0 => len.saturating_add(n).saturating_add(1),
+            n => n,
+        };
+        let (from, to) = (at(from), at(to));
+        if from < 1 {
+            return Value::Unknown;
+        }
+        let new: Vec<Text> = match value.strip_prefix('(').and_then(|v| v.strip_suffix(')')) {
+            Some(list) => {
+                let words = shell::parse(&format!(": {list}")).commands;
+                let words = words.iter().flat_map(|c| c.words.iter().skip(1));
+                let mut out = Vec::new();
+                for word in words {
+                    let texts = self.texts(word);
+                    if texts.is_empty() {
+                        return Value::Unknown;
+                    }
+                    out.extend(texts);
+                }
+                out
+            }
+            None => {
+                let whole = Word {
+                    splits: false,
+                    ..word.clone()
+                };
+                match self.texts_of(&whole, value).as_slice() {
+                    [one] => vec![one.clone()],
+                    _ => return Value::Unknown,
+                }
+            }
+        };
+        let start = usize::try_from(from - 1).unwrap_or(usize::MAX);
+        let end = usize::try_from(to.max(from - 1)).unwrap_or(usize::MAX);
+        if start > MAX_TEXTS || end > MAX_TEXTS {
+            return Value::Unknown;
+        }
+        if elements.len() < end {
+            elements.resize(end, Text::default());
+        }
+        elements.splice(start..end, new);
+        Value::Set(elements.into_iter().take(MAX_TEXTS).collect())
+    }
+
     fn assign(&mut self, word: &Word, export: bool) {
         if let Some((name, value)) = self.given(word) {
+            let text = word.text.split_once('=').map_or("", |(_, value)| value);
+            let holds = value == Value::Unknown && from_a_text(text, self);
+            self.from_texts.retain(|n| *n != name || holds);
+            if holds && !self.from_texts.contains(&name) {
+                self.from_texts.push(name.clone());
+            }
             self.set(&name, value, export);
         }
     }
@@ -1370,13 +1622,61 @@ impl<'a> Scope<'a> {
             None => (self.env)(name).is_some(),
         };
         let exported = export || before || self.exports;
+        // zsh ties the arrays `path` and `cdpath` to `PATH` and `CDPATH`: giving the array gives
+        // the variable its elements joined at `:`, and a new `PATH` is read back as the array.
+        match tied(name) {
+            Some((scalar, true)) => {
+                let joined = match &value {
+                    Value::Set(texts) => {
+                        let parts: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+                        Value::Set(vec![Text::of(&parts.join(":"))])
+                    }
+                    other => other.clone(),
+                };
+                self.set(scalar, joined, false);
+            }
+            Some((array, false)) => {
+                self.variables.remove(array);
+            }
+            None => {}
+        }
         let variable = Variable { value, exported };
         self.variables.insert(name.to_string(), variable);
     }
 
-    /// Take what running `cmd` changes.
-    fn after(&mut self, cmd: &SimpleCommand) {
+    /// What `CDPATH` holds for the command this is the scope of: `CDPATH=… cd x` sees its own.
+    fn cdpath_now(&self) -> Cdpath {
+        let given = self.prefix.iter().rev().find(|(name, _)| name == "CDPATH");
+        let value = match given {
+            Some((_, variable)) => variable.value.clone(),
+            None => self.value("CDPATH"),
+        };
+        let home = match self.value("HOME") {
+            Value::Set(texts) if texts.len() == 1 => texts.first().map(|t| t.text.clone()),
+            _ => None,
+        };
+        Cdpath::of(&value, home.as_deref())
+    }
+
+    /// Take what running `cmd` changes; nothing where it runs `apart` from this shell, in the
+    /// background or as a program another one starts.
+    fn after(&mut self, cmd: &SimpleCommand, apart: bool) {
+        self.cdpath = self.cdpath_now();
         self.prefix.clear();
+        if apart {
+            return;
+        }
+        // zsh's `path[1]=~/bin`, which the parse takes for a command's name.
+        if let [word] = cmd.words.as_slice() {
+            let subscripted = word.text.split_once('=').is_some_and(|(name, _)| {
+                let name = name.strip_suffix('+').unwrap_or(name);
+                name.ends_with(']') && name.contains('[')
+            });
+            if subscripted {
+                self.assign(word, false);
+                return;
+            }
+        }
         for word in cmd.words.iter().filter(|w| w.dynamic) {
             self.after_defaults(&word.text);
         }
@@ -1384,13 +1684,9 @@ impl<'a> Scope<'a> {
         let program = cmd.program();
         match program.as_str() {
             "cd" | "chdir" | "pushd" => self.go(args, program == "pushd"),
-            "popd" => {
-                let (back, physical) = self.pushed.pop().unwrap_or((None, Physical::Same));
-                self.left = std::mem::replace(&mut self.dir, back);
-                self.left_physical = std::mem::replace(&mut self.physical, physical);
-                self.unseen_cd = false;
-                self.moves_on();
-            }
+            "popd" => self.popd(args),
+            // `dirs -c` empties the stack: a `popd` after it fails and leaves the shell where it is.
+            "dirs" if args.iter().any(|w| is_option_with(&w.text, 'c')) => self.pushed.clear(),
             "export" | "declare" | "typeset" | "local" | "readonly" => {
                 let flagged = |w: &Word| w.text.starts_with('-') && w.text.contains('x');
                 let export = program == "export" || args.iter().any(flagged);
@@ -1444,6 +1740,9 @@ impl<'a> Scope<'a> {
             "read" | "mapfile" | "readarray" | "getopts" | "vared" => {
                 for word in args.iter().filter(|w| is_name(&w.text)) {
                     self.set(&word.text, Value::Unknown, false);
+                    if program != "getopts" {
+                        self.from_texts.push(word.text.clone());
+                    }
                 }
             }
             "printf" if args.first().is_some_and(|w| w.text == "-v") => {
@@ -1514,11 +1813,35 @@ impl<'a> Scope<'a> {
     fn go(&mut self, args: &[Word], push: bool) {
         let mut targets = Vec::new();
         let mut options = true;
+        // `pushd -n`: only the stack changes, and the shell stays where it is.
+        let mut stay = false;
         for word in args {
             match word.text.as_str() {
                 "--" if options => options = false,
+                "-n" if options && push => stay = true,
+                text if options && is_stack_word(text) => targets.push(word),
                 text if options && text.len() > 1 && text.starts_with('-') => {}
                 _ => targets.push(word),
+            }
+        }
+        // `pushd -n`: bash changes only the stack, turning it or adding below the top; zsh has no
+        // `-n`, takes the words as its two-word form, and fails. The folder stays, and a stack
+        // entry the hook cannot know may be any of them.
+        if push && stay {
+            let added = !matches!(targets.as_slice(), [word] if is_stack_word(&word.text));
+            let entries = self.pushed.len() + usize::from(added);
+            self.pushed = vec![(None, Physical::Unknown); entries];
+            return;
+        }
+        // `+N` or `-N`: pushd turns the stack to that entry; zsh's cd goes there too while bash's
+        // refuses it, so the folder after it is one the hook cannot place.
+        if let [word] = targets.as_slice() {
+            if !word.dynamic && is_stack_word(&word.text) {
+                match push {
+                    true => self.rotate(&word.text),
+                    false => self.lose_dir(),
+                }
+                return;
             }
         }
         let home = || match self.value("HOME") {
@@ -1542,7 +1865,19 @@ impl<'a> Scope<'a> {
         if push {
             self.pushed.push((self.dir.clone(), self.physical.clone()));
         }
-        self.unknown_cd = unknown_cd;
+        // A `HOME`, `OLDPWD` or stack entry the hook cannot read, or a `cd` the shells take apart
+        // (zsh's `cd old new`): a folder it cannot place, in every guard. One a variable that nothing
+        // sets names is no such folder.
+        let named_by_nothing = |word: &&Word| {
+            let texts = self.texts(word);
+            !texts.is_empty() && texts.iter().any(|t| !t.empty.is_empty())
+        };
+        let lost = to.is_none() && !targets.iter().any(named_by_nothing);
+        let physical = match to {
+            Some(_) => physical,
+            None => Physical::Unknown,
+        };
+        self.unknown_cd = unknown_cd || lost;
         self.unseen_cd = unseen_cd;
         self.left = std::mem::replace(&mut self.dir, to);
         self.left_physical = std::mem::replace(&mut self.physical, physical);
@@ -1597,6 +1932,19 @@ impl<'a> Scope<'a> {
         }
     }
 
+    /// Whether `name` runs a function or an alias here, not the builtin or the program of that name.
+    pub(crate) fn redefines(&self, name: &str) -> bool {
+        self.wrappers_defined || self.called(name).is_some()
+    }
+
+    /// Whether `cd word`, which sees this scope, goes through `CDPATH` or to an entry of the directory
+    /// stack, not to the folder `word` names from here.
+    pub(crate) fn goes_elsewhere(&self, word: &Word) -> bool {
+        let mut there = self.clone();
+        there.cdpath = self.cdpath_now();
+        (!word.dynamic && is_stack_word(&word.text)) || there.searched(word).is_some()
+    }
+
     /// Whether `cd word` fails ([`Scope::in_order`]): it names a folder that is not there, which
     /// nothing before it on the line could make. A word the hook cannot work out, a pattern, and a
     /// place the system has elsewhere than it can tell are not judged.
@@ -1624,6 +1972,183 @@ impl<'a> Scope<'a> {
             crate::localfs::metadata(&path)
                 .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
         })
+    }
+
+    /// After a change of folder the hook cannot read: the folder is one it cannot place.
+    fn lose_dir(&mut self) {
+        self.left = self.dir.take();
+        self.left_physical = std::mem::replace(&mut self.physical, Physical::Unknown);
+        self.unknown_cd = true;
+        self.unseen_cd = false;
+        self.moves_on();
+    }
+
+    /// The line writes text into `file` ([`Scope::wrote`]).
+    fn writes(&mut self, file: &Word) {
+        for text in self.texts(file) {
+            let path = Path::new(&text.text);
+            if path.starts_with("/dev") {
+                continue;
+            }
+            if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                if !self.wrote.contains(&name) {
+                    self.wrote.push(name);
+                }
+            }
+        }
+    }
+
+    /// Take the functions and aliases `parsed` defines, for code that runs elsewhere (`eval "$X"`, a
+    /// file the line sources) and for a call before the definition: a function moves the shell where
+    /// its body changes folder, runs code the hook does not read (`source`, `eval`, a name it cannot
+    /// read) or calls a function, an alias where its text does. A call judges their commands where
+    /// `judged`. Returns where they are in [`Scope::defined`].
+    fn define(&mut self, parsed: &Parsed, judged: bool) -> std::ops::Range<usize> {
+        let from = self.defined.len();
+        let names: Vec<&str> = parsed.functions.iter().map(|f| f.name()).collect();
+        for function in &parsed.functions {
+            let mut moves = false;
+            for (at, cmd) in parsed.commands.iter().enumerate() {
+                if function.shifted_before(at).is_none() {
+                    continue;
+                }
+                let Some(first) = cmd.words.first() else {
+                    continue;
+                };
+                // One of these functions, perhaps itself, or one defined before.
+                let own = names.contains(&first.text.as_str());
+                let calls_moving = own || self.called(&first.text).is_some_and(|d| d.moves);
+                moves |= calls_moving || first.dynamic || MOVERS.contains(&cmd.program().as_str());
+            }
+            let name = function.name().to_string();
+            self.defined.push(Defined {
+                name,
+                moves,
+                body: None,
+                judged,
+            });
+        }
+        for alias in &parsed.aliases {
+            let name = alias.name().to_string();
+            self.defined.push(Defined {
+                moves: may_move(alias.text()) || matches!(name.as_str(), "builtin" | "command"),
+                name,
+                body: None,
+                judged,
+            });
+        }
+        from..self.defined.len()
+    }
+
+    /// The function or alias `name` calls, if one is defined.
+    fn called(&self, name: &str) -> Option<&Defined> {
+        self.defined.iter().rev().find(|d| d.name == name)
+    }
+
+    /// Whether a folder of `PATH`, other than the one the shell is in, holds `name` or zsh's
+    /// compiled `name.zwc`, where bash's `source` and zsh's `.` look first; `None` where the hook
+    /// cannot read `PATH`.
+    fn on_path(&self, name: &str) -> Option<bool> {
+        let given = self.prefix.iter().rev().find(|(n, _)| n == "PATH");
+        let path = match given {
+            Some((_, variable)) => variable.value.clone(),
+            None => self.value("PATH"),
+        };
+        let texts = match path {
+            Value::Unknown => return None,
+            Value::Unset => return Some(false),
+            Value::Set(texts) => texts,
+        };
+        let here: Vec<&Path> = self.dirs().into_iter().flatten().collect();
+        for entry in texts.iter().flat_map(|t| t.text.split(':')) {
+            let folder = match entry.is_empty() {
+                true => self.dir.clone()?,
+                false => absolute(entry, self.dir.as_deref())?,
+            };
+            if here.iter().any(|dir| same(dir, &folder)) {
+                continue;
+            }
+            let names = [folder.join(name), folder.join(format!("{name}.zwc"))];
+            if names.iter().any(|n| crate::localfs::metadata(n).is_ok()) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// `pushd +N` or `-N`: the stack turns so that its entry N, from the left or the right of what
+    /// `dirs` lists, is the folder the shell is in. An index past it changes nothing.
+    fn rotate(&mut self, index: &str) {
+        let Some(at) = stack_index(index, self.pushed.len()).filter(|at| *at > 0) else {
+            return;
+        };
+        let before = (self.dir.clone(), self.physical.clone());
+        let mut listed: Vec<(Option<PathBuf>, Physical)> = std::iter::once(before.clone())
+            .chain(self.pushed.iter().rev().cloned())
+            .collect();
+        listed.rotate_left(at);
+        let (dir, physical) = listed.remove(0);
+        listed.reverse();
+        self.pushed = listed;
+        (self.left, self.left_physical) = before;
+        self.dir = dir;
+        self.physical = physical;
+        self.unseen_cd = false;
+        self.moves_on();
+    }
+
+    /// The same, in the folder `cd dir` takes it to: where `env -C dir` runs its command.
+    fn taken_to(&self, dir: &Word) -> Self {
+        let mut there = self.clone();
+        there.cdpath = Cdpath::Unset;
+        there.go(std::slice::from_ref(dir), false);
+        there
+    }
+
+    /// `popd` with `args`, as bash and zsh run it. [`Scope::pushed`] holds the stack below the
+    /// folder the shell is in, the latest last. With no index, `+0`, or the `-N` that names the
+    /// folder the shell is in, it removes the latest entry and goes there; another `+N` or `-N`
+    /// removes that entry and stays; `-n` stays in any case. An index past the stack, or an empty
+    /// stack, fails and changes nothing. An argument the hook cannot read leaves the folder
+    /// unplaced.
+    fn popd(&mut self, args: &[Word]) {
+        let mut stay = false;
+        let mut index = None;
+        for word in args {
+            match word.text.as_str() {
+                "--" | "-q" => {}
+                "-n" => stay = true,
+                _ if word.dynamic => return self.lose_dir(),
+                text => match (text.chars().next(), text.get(1..).map(str::parse::<usize>)) {
+                    (Some(sign @ ('+' | '-')), Some(Ok(n))) => index = Some((sign, n)),
+                    _ => return,
+                },
+            }
+        }
+        let len = self.pushed.len();
+        let at = match index {
+            None | Some(('+', 0)) => None,
+            Some(('-', n)) if n == len => None,
+            Some(('+', n)) if n <= len => Some(len - n),
+            Some(('-', n)) if n < len => Some(n),
+            _ => return,
+        };
+        match at {
+            Some(at) => {
+                self.pushed.remove(at);
+            }
+            None => {
+                let Some((back, physical)) = self.pushed.pop() else {
+                    return;
+                };
+                if !stay {
+                    self.left = std::mem::replace(&mut self.dir, back);
+                    self.left_physical = std::mem::replace(&mut self.physical, physical);
+                    self.unseen_cd = false;
+                    self.moves_on();
+                }
+            }
+        }
     }
 
     /// Where `cd word` takes the command: the directory as the shell spells it, and where it is
@@ -2190,15 +2715,54 @@ pub(crate) enum Cdpath {
     Unknown,
 }
 
+impl Cdpath {
+    /// The value a [`Scope`] with the home `home` has for it, its variables filled in, and a `~` that
+    /// starts one of its folders.
+    fn of(value: &Value, home: Option<&str>) -> Cdpath {
+        let filled = |folder: &str| match folder.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                home.map(|home| format!("{home}{rest}"))
+            }
+            Some(_) => None,
+            None => Some(folder.to_string()),
+        };
+        match value {
+            Value::Unset => Cdpath::Unset,
+            Value::Set(texts) => match texts.as_slice() {
+                [text] if text.pattern || !text.empty.is_empty() => Cdpath::Unknown,
+                [text] if text.text.is_empty() => Cdpath::Unset,
+                [text] => {
+                    let folders: Option<Vec<String>> = text.text.split(':').map(filled).collect();
+                    folders.map_or(Cdpath::Unknown, |folders| Cdpath::Set(folders.join(":")))
+                }
+                _ => Cdpath::Unknown,
+            },
+            Value::Unknown => Cdpath::Unknown,
+        }
+    }
+}
+
 /// What `CDPATH` holds for command `at` of `parsed`, a `cd` or `pushd`: its own prefix
 /// (`CDPATH=x cd y`), else the last value a statement of the line gives it before it (`CDPATH=x;`,
-/// `export CDPATH=x`), else what `env`, the hook's environment, holds. A value with an expansion or
-/// a `~` in it is one the hook cannot read. Every guard that follows a `cd` reads it here.
+/// `export CDPATH=x`), else what `env`, the hook's environment, holds. A `~` or a `$HOME` that
+/// starts one of its folders is the home, where the line gives `HOME` no value; a value with another
+/// expansion in it is one the hook cannot read. The guards that follow a `cd` without a [`Scope`]
+/// read it here; one with a scope has the value it holds ([`Cdpath::of`]).
 pub(crate) fn cdpath_at(
     parsed: &Parsed,
     at: usize,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Cdpath {
+    let sets_home = |step: &Step| match step {
+        Step::Assign(word) => word.text.starts_with("HOME="),
+        Step::Prefix(words) => words.iter().any(|w| w.text.starts_with("HOME=")),
+        Step::Run(i) => parsed.commands.get(*i).is_some_and(|cmd| {
+            let mut given = cmd.words.iter().skip(1);
+            given.any(|w| w.text.starts_with("HOME="))
+        }),
+        _ => false,
+    };
+    let home = env("HOME").filter(|h| !h.is_empty() && !parsed.steps.iter().any(sets_home));
     let read = |word: &Word| -> Option<Cdpath> {
         // zsh ties the list `cdpath` to it: `cdpath=(~ /srv)`.
         let list = word.text.strip_prefix("cdpath=");
@@ -2208,10 +2772,20 @@ pub(crate) fn cdpath_at(
             None => word.text.strip_prefix("CDPATH=")?.to_string(),
         };
         let value = value.trim_matches(['"', '\'']);
-        Some(match value.contains(['$', '`', '~']) {
-            true => Cdpath::Unknown,
-            false => Cdpath::Set(value.to_string()),
-        })
+        let folders: Option<Vec<String>> = value
+            .split(':')
+            .map(|folder| {
+                let below = ["~", "$HOME", "${HOME}"].iter().find_map(|h| {
+                    let rest = folder.strip_prefix(h)?;
+                    (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+                });
+                match below {
+                    Some(rest) => Some(format!("{}{rest}", home.as_deref()?)),
+                    None => (!folder.contains(['$', '`', '~'])).then(|| folder.to_string()),
+                }
+            })
+            .collect();
+        Some(folders.map_or(Cdpath::Unknown, |folders| Cdpath::Set(folders.join(":"))))
     };
     let statement = |cmd: &SimpleCommand| {
         let declares = ["export", "declare", "typeset", "local", "readonly"];
@@ -2986,13 +3560,13 @@ pub(crate) fn walk<'a>(
         start.temp = temp;
         passes += 1;
         let mut scripts = MAX_SCRIPTS;
-        walk_at(parsed, start, 0, &mut scripts, visit)
+        walk_at(parsed, None, true, start, 0, &mut scripts, visit)
     };
     let mut end = None;
     for round in rounds(parsed, &start) {
         let mut start = start.clone();
         start.temp_read = Rc::default();
-        end = Some(pass(&round, TempPass::Own, &start));
+        end = Some(pass(&round, TempPass::OWN, &start));
         for temp in start.other_passes() {
             pass(&round, temp, &start);
         }
@@ -3041,7 +3615,7 @@ fn rounds(parsed: &Parsed, start: &Scope) -> Vec<Round> {
             visit(cmd, streams.map_or(usize::MAX, |s| s.command), scope);
         };
         let mut scripts = MAX_SCRIPTS;
-        let end = walk_at(parsed, start, 0, &mut scripts, &mut visit);
+        let end = walk_at(parsed, None, true, start, 0, &mut scripts, &mut visit);
         (end.dir, end.physical)
     };
     let mut loops: Vec<(String, usize)> = Vec::new();
@@ -3336,28 +3910,57 @@ fn archiver_makes_no_link(cmd: &SimpleCommand) -> bool {
     }
 }
 
+/// The `pwd` that `parsed`'s code ends with, after other commands of its own (`cd "$D" && pwd`),
+/// not counting those of its substitutions.
+fn last_pwd(parsed: &Parsed) -> Option<&SimpleCommand> {
+    let mut level = 0usize;
+    let mut own: Vec<usize> = Vec::new();
+    for step in &parsed.steps {
+        match step {
+            Step::Enter { .. } => level += 1,
+            Step::Leave => level = level.saturating_sub(1),
+            Step::Run(at) if level == 1 => own.push(*at),
+            _ => {}
+        }
+    }
+    let [_, .., last] = own.as_slice() else {
+        return None;
+    };
+    let pwd = parsed.commands.get(*last)?;
+    (pwd.program() == "pwd").then_some(pwd)
+}
+
+/// [`walk`] the text `parsed`. `shared` holds it where code that runs after it may call the
+/// functions it defines, and a call judges their commands where `judged`.
 fn walk_at<'a>(
     parsed: &Parsed,
+    shared: Option<&Rc<Parsed>>,
+    judged: bool,
     start: Scope<'a>,
     depth: usize,
     scripts: &mut usize,
     visit: &mut dyn FnMut(&SimpleCommand, Option<&Streams>, &Scope<'a>),
 ) -> Scope<'a> {
-    let mut walk = Walk {
-        parsed,
-        depth,
-        loops: loops_that_move(parsed),
-        rebinds: std::cell::OnceCell::new(),
-        made_links: false,
-        made_folders: false,
-    };
+    let mut scope = start;
+    let defined = scope.define(parsed, judged);
+    let mut walk = Walk::over(parsed, depth);
     // The first step enters the line itself, and the last one leaves it.
-    let mut scope = walk.steps(1..parsed.steps.len(), start, true, scripts, visit);
+    let steps = 1..parsed.steps.len();
+    let mut scope = walk.steps(steps, scope, true, scripts, visit);
     // The line's end comes after all it runs.
     if scope.in_order {
         scope.links_may = walk.made_links;
         scope.folders_may = walk.made_folders;
     }
+    // Once it has run, a call from elsewhere walks a body it defines.
+    if let Some(entries) = scope.defined.get_mut(defined) {
+        let functions = entries.iter_mut().take(parsed.functions.len());
+        for (at, entry) in functions.enumerate() {
+            entry.body = shared.map(|text| (Rc::clone(text), at));
+        }
+    }
+    let wraps = |d: &Defined| matches!(d.name.as_str(), "builtin" | "command");
+    scope.wrappers_defined |= scope.defined.iter().any(wraps);
     scope
 }
 
@@ -3435,9 +4038,30 @@ struct Walk<'p> {
     /// With [`Scope::in_order`], what the commands run so far could make.
     made_links: bool,
     made_folders: bool,
+    /// The function of `parsed` whose body its steps are, where a call runs it.
+    running: Option<usize>,
+    /// An `eval` whose text the parse read has just ended.
+    read_eval: bool,
 }
 
-impl Walk<'_> {
+/// The scopes around the one a walk is in, each with whether what changed in it stays
+/// ([`Step::Enter`]).
+type Outer<'a> = Vec<(Scope<'a>, bool)>;
+
+impl<'p> Walk<'p> {
+    fn over(parsed: &'p Parsed, depth: usize) -> Walk<'p> {
+        Walk {
+            parsed,
+            depth,
+            loops: loops_that_move(parsed),
+            rebinds: std::cell::OnceCell::new(),
+            made_links: false,
+            made_folders: false,
+            running: None,
+            read_eval: false,
+        }
+    }
+
     /// The steps `range`, from a scope as `start`. A loop that ends in another folder than it began in
     /// runs its commands there from its second round on: with `again`, its steps are walked once more
     /// from where they ended, and the line goes on from the first round's end.
@@ -3457,7 +4081,7 @@ impl Walk<'_> {
                 scope.unseen_cd,
             )
         };
-        let mut outer: Vec<Scope<'a>> = Vec::new();
+        let mut outer: Outer<'a> = Vec::new();
         let mut scope = start;
         let mut begun = vec![None; self.loops.len()];
         for at in range.start..=range.end {
@@ -3477,30 +4101,90 @@ impl Walk<'_> {
             let Some(step) = step else {
                 break;
             };
-            self.step(step, &mut scope, &mut outer, scripts, visit);
+            // Where a function is defined, its head and its body are judged and change nothing: a
+            // call runs them.
+            if defining(self.parsed, at, self.running) {
+                self.define(at, step, &scope, scripts, visit);
+                continue;
+            }
+            self.step(at, step, &mut scope, &mut outer, scripts, visit);
         }
         scope
     }
 
+    /// Judge the step `at`, one of a function's definition ([`defining`]): its body, at its first step,
+    /// as a call from there would run it, its `cd`s followed. What it changes goes, and so does what it
+    /// takes of the scripts read, which the line's calls need. Too deep in the line, each command by
+    /// itself.
+    fn define<'a>(
+        &self,
+        at: usize,
+        step: &Step,
+        scope: &Scope<'a>,
+        scripts: &mut usize,
+        visit: &mut dyn FnMut(&SimpleCommand, Option<&Streams>, &Scope<'a>),
+    ) {
+        let functions = &self.parsed.functions;
+        let of_running = self
+            .running
+            .and_then(|k| functions.get(k))
+            .map(|f| f.steps());
+        let here = |body: &std::ops::Range<usize>| {
+            let within = |w: &std::ops::Range<usize>| {
+                w.start <= body.start && body.end <= w.end && w != body
+            };
+            of_running.as_ref().is_none_or(within)
+        };
+        let bodies = functions.iter().map(|f| f.steps()).enumerate();
+        let bodies = bodies.filter(|(_, body)| body.contains(&at) && here(body));
+        // The outermost: a function defined in it is judged as it runs.
+        let outer = bodies.max_by_key(|(_, body)| body.len());
+        if let Some((k, body)) = outer.filter(|_| self.depth < MAX_DEPTH) {
+            if body.start == at {
+                let mut walk = Walk::over(self.parsed, self.depth + 1);
+                walk.running = Some(k);
+                let mut scripts = *scripts;
+                walk.steps(body, scope.clone(), true, &mut scripts, visit);
+            }
+            return;
+        }
+        let Step::Run(index) = step else {
+            return;
+        };
+        let Some(cmd) = self.parsed.commands.get(*index) else {
+            return;
+        };
+        visit(cmd, self.parsed.streams_of(*index), scope);
+        if let Some(text) = dynamic_script(cmd) {
+            walk_script(&text, scope, true, self.depth, scripts, visit);
+        }
+    }
+
     fn step<'a>(
         &mut self,
+        at: usize,
         step: &Step,
         scope: &mut Scope<'a>,
-        outer: &mut Vec<Scope<'a>>,
+        outer: &mut Outer<'a>,
         scripts: &mut usize,
         visit: &mut dyn FnMut(&SimpleCommand, Option<&Streams>, &Scope<'a>),
     ) {
         let (parsed, depth) = (self.parsed, self.depth);
         match step {
-            Step::Enter { process } => {
+            Step::Enter { process, kept } => {
                 let inner = scope.inner(*process);
-                outer.push(std::mem::replace(scope, inner));
+                outer.push((std::mem::replace(scope, inner), *kept));
             }
-            Step::Leave => {
-                if let Some(around) = outer.pop() {
-                    *scope = around;
+            // What a script that runs in this shell changed stays (`eval`); a file one wrote stays
+            // written.
+            Step::Leave => match outer.pop() {
+                Some((_, true)) => self.read_eval = true,
+                Some((mut before, false)) => {
+                    before.wrote = std::mem::take(&mut scope.wrote);
+                    *scope = before;
                 }
-            }
+                None => {}
+            },
             Step::Assign(word) => scope.assign(word, false),
             Step::Prefix(words) => {
                 let given = words.iter().filter_map(|w| scope.given(w));
@@ -3510,8 +4194,8 @@ impl Walk<'_> {
                 });
                 scope.prefix = given.collect();
             }
-            Step::Run(at) => {
-                let Some(cmd) = parsed.commands.get(*at) else {
+            Step::Run(index) => {
+                let Some(cmd) = parsed.commands.get(*index) else {
                     return;
                 };
                 let makes = scope.in_order && may_make_link(parsed, cmd, &self.rebinds);
@@ -3519,16 +4203,7 @@ impl Walk<'_> {
                     scope.links_may = self.made_links || makes;
                     scope.folders_may = self.made_folders;
                 }
-                visit(cmd, parsed.streams_of(*at), scope);
-                if matches!(cmd.program().as_str(), "cd" | "chdir" | "pushd") {
-                    scope.cdpath = cdpath_at(parsed, *at, scope.env);
-                }
-                // `sh -c "rm -rf $D"`: this shell makes the text that one runs.
-                if let Some(text) = dynamic_script(cmd) {
-                    let process = cmd.program() != "eval";
-                    walk_script(&text, scope, process, depth, scripts, visit);
-                }
-                scope.after(cmd);
+                self.run(at, *index, cmd, scope, scripts, visit);
                 self.made_links |= makes;
                 self.made_folders |= makes || cmd.program() == "mkdir";
                 if scope.containers_later
@@ -3546,7 +4221,546 @@ impl Walk<'_> {
             }
         }
     }
+
+    /// Judge the command `cmd`, the line's `index`th, at its step `at`, and take what running it
+    /// changes.
+    fn run<'a>(
+        &mut self,
+        at: usize,
+        index: usize,
+        cmd: &SimpleCommand,
+        scope: &mut Scope<'a>,
+        scripts: &mut usize,
+        visit: &mut dyn FnMut(&SimpleCommand, Option<&Streams>, &Scope<'a>),
+    ) {
+        let (parsed, depth) = (self.parsed, self.depth);
+        // A redirect of a group, a compound command, a subshell or a function's body, or of no
+        // command, is open from its first command on.
+        let opened = parsed.group_writes.iter();
+        for (_, file) in opened.filter(|(first, _)| *first <= index) {
+            scope.writes(&Word::spelled(file));
+        }
+        let streams = parsed.streams_of(index);
+        // `env -C DIR cmd` runs cmd in DIR.
+        let there = streams
+            .and_then(|s| s.chdir.as_ref())
+            .map(|dir| scope.taken_to(dir));
+        visit(cmd, streams, there.as_ref().unwrap_or(scope));
+        // What runs apart from this shell changes nothing of it: a command that feeds a pipe, runs in
+        // the background, or that a launcher, a wrapper or another command runs.
+        let apart = streams.is_some_and(|s| s.pipes_out || s.apart || s.carried);
+        let read = std::mem::take(&mut self.read_eval);
+        let name = cmd.words.first().map_or("", |w| w.text.as_str());
+        let running = self.running.and_then(|k| parsed.functions.get(k));
+        // A function runs its body where it is called, as eval's text runs; in the body of one, its
+        // own name reaches the builtin or the program (`cd() { builtin cd "$@"; }`).
+        if running.map(|f| f.name()) != Some(name) {
+            if let Some(k) = defined_before(parsed, name, at) {
+                return here(scope, |scope| {
+                    call(parsed, k, apart, scope, depth, scripts, visit)
+                });
+            }
+            if let Some(defined) = scope.called(name).cloned() {
+                return here(scope, |scope| {
+                    call_defined(&defined, apart, scope, depth, scripts, visit)
+                });
+            }
+        }
+        // One that stands for `builtin` or `command`, which the parse takes off the commands they
+        // run, may run in place of any.
+        if scope.wrappers_defined || wraps_before(parsed, at) {
+            scope.prefix.clear();
+            if !apart {
+                scope.lose_dir();
+            }
+            return;
+        }
+        let blind = !apart && moves_unseen(cmd, parsed, scope);
+        let program = cmd.program();
+        if WRITES_TEXT.contains(&program.as_str()) {
+            let tee = cmd.words.iter().skip(1).filter(|_| program == "tee");
+            for file in streams.iter().flat_map(|s| s.written()).chain(tee) {
+                scope.writes(file);
+            }
+        }
+        if program == "eval" {
+            if !read {
+                here(scope, |scope| {
+                    eval_unread(cmd, scope, depth, scripts, visit)
+                });
+            }
+        } else if matches!(program.as_str(), "source" | ".") && !apart {
+            here(scope, |scope| sourced(cmd, streams, scope, depth, scripts));
+        } else if let Some(text) = dynamic_script(cmd) {
+            // `sh -c "rm -rf $D"`: this shell makes the text that one runs.
+            walk_script(&text, scope, true, depth, scripts, visit);
+        }
+        scope.after(cmd, apart);
+        if blind {
+            scope.lose_dir();
+        }
+    }
 }
+
+/// Take what `run`, a text that runs in the shell `scope` is of, changes there. The order of the line
+/// does not reach into it, so what it could make counts throughout it ([`Scope::script_inner`]).
+fn here<'a>(scope: &mut Scope<'a>, run: impl FnOnce(Scope<'a>) -> Scope<'a>) {
+    let order = (scope.in_order, scope.links_may, scope.folders_may);
+    let mut inner = scope.clone();
+    if inner.in_order {
+        inner.in_order = false;
+        inner.links_may = true;
+        inner.folders_may = true;
+    }
+    *scope = run(inner);
+    (scope.in_order, scope.links_may, scope.folders_may) = order;
+}
+
+/// The command the step `at` of `parsed` runs, if it runs one.
+fn run_at(parsed: &Parsed, at: usize) -> Option<&SimpleCommand> {
+    match parsed.steps.get(at)? {
+        Step::Run(index) => parsed.commands.get(*index),
+        _ => None,
+    }
+}
+
+/// Whether the step `at` of `parsed` defines a function: its head (`f()`, `f ()`, `function f`), or
+/// a step of its body. Where the body of the function `running` runs, only one it defines counts.
+fn defining(parsed: &Parsed, at: usize, running: Option<usize>) -> bool {
+    let within = running
+        .and_then(|k| parsed.functions.get(k))
+        .map(|f| f.steps());
+    let head = |name: &str| match run_at(parsed, at).map(|c| c.words.as_slice()) {
+        Some([.., last]) if !last.quoted && last.text.ends_with("()") => true,
+        Some([only]) => only.text == name,
+        _ => false,
+    };
+    parsed.functions.iter().any(|f| {
+        let body = f.steps();
+        let inside = within
+            .as_ref()
+            .is_none_or(|w| w.start <= body.start && body.end <= w.end && *w != body);
+        inside && (body.contains(&at) || (at + 1 == body.start && head(f.name())))
+    })
+}
+
+/// The function `name` of `parsed` that the step `at` calls: the last one defined before it.
+fn defined_before(parsed: &Parsed, name: &str, at: usize) -> Option<usize> {
+    let mut latest = parsed.functions.iter().enumerate().rev();
+    let found = latest.find(|(_, f)| f.name() == name && f.steps().end <= at);
+    found.map(|(k, _)| k)
+}
+
+/// Whether a function of `parsed` named `builtin` or `command` is defined before its step `at`.
+fn wraps_before(parsed: &Parsed, at: usize) -> bool {
+    let mut functions = parsed.functions.iter();
+    functions.any(|f| matches!(f.name(), "builtin" | "command") && f.steps().end <= at)
+}
+
+/// Run the body of the function `k` of `parsed` where a command calls it, as `eval`'s text runs: in
+/// this shell, or `apart` from it, in a pipe or the background, where only the files it writes
+/// stay. The call's own assignments hold while it runs. Past what the walk takes, the folder after
+/// it is one the hook cannot place.
+fn call<'a>(
+    parsed: &Parsed,
+    k: usize,
+    apart: bool,
+    mut scope: Scope<'a>,
+    depth: usize,
+    scripts: &mut usize,
+    visit: &mut dyn FnMut(&SimpleCommand, Option<&Streams>, &Scope<'a>),
+) -> Scope<'a> {
+    let given = std::mem::take(&mut scope.prefix);
+    let left = scripts.checked_sub(1).filter(|_| depth < MAX_DEPTH);
+    let (Some(function), Some(left)) = (parsed.functions.get(k), left) else {
+        if !apart {
+            scope.lose_dir();
+        }
+        return scope;
+    };
+    *scripts = left;
+    let kept: Vec<(String, Option<Variable>)> = given
+        .iter()
+        .map(|(name, _)| (name.clone(), scope.variables.get(name).cloned()))
+        .collect();
+    let mut inside = scope.clone();
+    inside.variables.extend(given);
+    let body = function.steps();
+    let mut walk = Walk::over(parsed, depth + 1);
+    walk.running = Some(k);
+    let mut after = walk.steps(body, inside, true, scripts, visit);
+    for (name, variable) in kept {
+        match variable {
+            Some(variable) => after.variables.insert(name, variable),
+            None => after.variables.remove(&name),
+        };
+    }
+    if apart {
+        scope.wrote = after.wrote;
+        return scope;
+    }
+    after
+}
+
+/// A call of `defined`, a function or an alias that another text defined: a function's body is
+/// walked where its text is kept, and a sourced file's judges nothing and leaves its values
+/// unknown, as the file does ([`sourced`]); otherwise the folder after it is one the hook cannot
+/// place where it may move the shell.
+fn call_defined<'a>(
+    defined: &Defined,
+    apart: bool,
+    mut scope: Scope<'a>,
+    depth: usize,
+    scripts: &mut usize,
+    visit: &mut dyn FnMut(&SimpleCommand, Option<&Streams>, &Scope<'a>),
+) -> Scope<'a> {
+    let Some((text, k)) = &defined.body else {
+        scope.prefix.clear();
+        if defined.moves && !apart {
+            scope.lose_dir();
+        }
+        return scope;
+    };
+    if defined.judged {
+        return call(text, *k, apart, scope, depth, scripts, visit);
+    }
+    let variables = scope.variables.clone();
+    let mut judged_later = |_: &SimpleCommand, _: Option<&Streams>, _: &Scope<'a>| {};
+    let mut scope = call(text, *k, apart, scope, depth, scripts, &mut judged_later);
+    unknown_since(&mut scope, &variables);
+    scope
+}
+
+/// Read every variable of `scope` that changed since `before` as unknown: a value a sourced file
+/// gives shows in no reason.
+fn unknown_since(scope: &mut Scope, before: &HashMap<String, Variable>) {
+    for (name, variable) in scope.variables.iter_mut() {
+        if before.get(name).map(|v| &v.value) != Some(&variable.value) {
+            variable.value = Value::Unknown;
+        }
+    }
+}
+
+/// What follows an `eval` whose text the parse did not read: the text as this shell makes it. One
+/// text runs in this shell, its `cd` too. Of several texts it may get, each is walked as a script
+/// of its own, and the folder after them cannot be placed where one of them moves the shell, or
+/// where a file's text is in them ([`from_a_text`]).
+fn eval_unread<'a>(
+    cmd: &SimpleCommand,
+    mut scope: Scope<'a>,
+    depth: usize,
+    scripts: &mut usize,
+    visit: &mut dyn FnMut(&SimpleCommand, Option<&Streams>, &Scope<'a>),
+) -> Scope<'a> {
+    let args = cmd.words.get(1..).unwrap_or_default();
+    let args = match args {
+        [dashes, rest @ ..] if dashes.text == "--" => rest,
+        all => all,
+    };
+    if args.is_empty() {
+        return scope;
+    }
+    let text = args
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let codes = scope.script(&text);
+    let left = scripts.checked_sub(1).filter(|_| depth < MAX_DEPTH);
+    match (codes.as_slice(), left) {
+        ([code], Some(left)) => {
+            *scripts = left;
+            let parsed = Rc::new(shell::parse(code));
+            walk_at(
+                &parsed,
+                Some(&parsed),
+                true,
+                scope,
+                depth + 1,
+                scripts,
+                visit,
+            )
+        }
+        _ => {
+            walk_script(&text, &scope, false, depth, scripts, visit);
+            let moves = codes.iter().any(|code| may_move(code));
+            if moves || left.is_none() || from_a_text(&text, &scope) {
+                scope.lose_dir();
+            }
+            scope
+        }
+    }
+}
+
+/// What follows `source FILE` or `. FILE`. The file runs in this shell, so where bash and zsh both
+/// run the file the hook reads, it is walked here: its `cd`, its assignments and its functions
+/// count. Its own commands are not judged, and the values it gives variables read as unknown after
+/// it, so that none shows in a reason. A file that is not there runs nothing.
+///
+/// The folder after it is one the hook cannot place where the line wrote text into the file before
+/// (`printf 'cd ~\n' > env.sh; . ./env.sh`), where a file's text names it, and where the shells may
+/// run different files (a name without a `/`: bash looks in `PATH` first, zsh's `source` in the folder
+/// first and its `.` only in `PATH`; zsh runs a compiled `.zwc` beside the file in its place). Any
+/// other file the hook does not read, and what a program prints (`. <(kubectl completion bash)`),
+/// names no folder by itself, and neither does one a program may have made
+/// (`python3 -m venv .venv && . .venv/bin/activate`): it is taken to leave the shell where it is.
+fn sourced<'a>(
+    cmd: &SimpleCommand,
+    streams: Option<&Streams>,
+    mut scope: Scope<'a>,
+    depth: usize,
+    scripts: &mut usize,
+) -> Scope<'a> {
+    let lost = |mut scope: Scope<'a>| {
+        scope.lose_dir();
+        scope
+    };
+    let Some(file) = cmd.words.iter().skip(1).find(|w| w.text != "--") else {
+        return scope;
+    };
+    // `. <(cat env.sh)`: what the command in it prints.
+    if let Some(code) = file.text.strip_prefix(['<', '=']) {
+        let code = code.strip_prefix('(').and_then(|c| c.strip_suffix(')'));
+        return match code.is_some_and(prints_a_text) {
+            true => lost(scope),
+            false => scope,
+        };
+    }
+    for written in streams.iter().flat_map(|s| s.written()) {
+        scope.writes(written);
+    }
+    let texts = scope.texts(file);
+    let paths = scope.paths(file);
+    if texts.is_empty() || paths.is_empty() {
+        return match from_a_text(&file.text, &scope) {
+            true => lost(scope),
+            false => scope,
+        };
+    }
+    let name = |path: &PathBuf| path.file_name().map(|n| n.to_string_lossy().into_owned());
+    if paths
+        .iter()
+        .filter_map(name)
+        .any(|n| scope.wrote.contains(&n))
+    {
+        return lost(scope);
+    }
+    let [text] = texts.as_slice() else {
+        // Several files, or any that a pattern matches, each once a round of a loop.
+        let read = paths.iter().take(MAX_READ).filter_map(|p| small_script(p));
+        return match read.into_iter().any(|text| may_move(&text)) {
+            true => lost(scope),
+            false => scope,
+        };
+    };
+    // The file as the shell is given it: bash's BASH_SOURCE and zsh's $0 in it.
+    let given = text.text.clone();
+    let bare = !text.text.contains('/');
+    if bare && !text.pattern && scope.on_path(&text.text) != Some(false) {
+        return lost(scope);
+    }
+    let compiled = |path: &PathBuf| {
+        let mut zwc = path.clone().into_os_string();
+        zwc.push(".zwc");
+        crate::localfs::metadata(Path::new(&zwc)).is_ok()
+    };
+    if paths.iter().any(compiled) {
+        return lost(scope);
+    }
+    let mut read: Vec<String> = Vec::new();
+    for text in paths.iter().take(MAX_READ).filter_map(|p| small_script(p)) {
+        if !read.contains(&text) {
+            read.push(text);
+        }
+    }
+    let text = match read.as_slice() {
+        [] => {
+            return match paths
+                .iter()
+                .take(MAX_READ)
+                .any(|p| moves_as_a_large_file(p))
+            {
+                true => lost(scope),
+                false => scope,
+            }
+        }
+        [text] => text,
+        several => {
+            return match several.iter().any(|text| may_move(text)) {
+                true => lost(scope),
+                false => scope,
+            }
+        }
+    };
+    let Some(left) = scripts.checked_sub(1).filter(|_| depth < MAX_DEPTH) else {
+        return lost(scope);
+    };
+    *scripts = left;
+    let parsed = Rc::new(shell::parse(text));
+    if parsed.unparseable {
+        return scope;
+    }
+    let before = (
+        scope.dir.clone(),
+        scope.physical.clone(),
+        scope.left.clone(),
+        scope.pushed.clone(),
+    );
+    let variables = scope.variables.clone();
+    let walk = |scope: Scope<'a>, scripts: &mut usize, names: &[(&str, Value)]| {
+        let mut scope = scope;
+        for (name, value) in names {
+            let value = value.clone();
+            let variable = Variable {
+                value,
+                exported: false,
+            };
+            scope.variables.insert(name.to_string(), variable);
+        }
+        let mut judged_later = |_: &SimpleCommand, _: Option<&Streams>, _: &Scope<'a>| {};
+        let shared = Some(&parsed);
+        let mut after = walk_at(
+            &parsed,
+            shared,
+            false,
+            scope,
+            depth + 1,
+            scripts,
+            &mut judged_later,
+        );
+        for (name, _) in names {
+            match variables.get(*name) {
+                Some(before) => after.variables.insert(name.to_string(), before.clone()),
+                None => after.variables.remove(*name),
+            };
+        }
+        after
+    };
+    // A file that names itself (`cd "$(dirname "${BASH_SOURCE[0]:-$0}")"`) is walked as each shell
+    // has it: bash's BASH_SOURCE is the file and $0 its own name; zsh's $0 is the file and it has
+    // no BASH_SOURCE. The folder after it counts where the two agree.
+    let itself = ["BASH_SOURCE", "$0", "${0"]
+        .iter()
+        .any(|n| text.contains(n));
+    let mut scope = match itself {
+        false => walk(scope, scripts, &[]),
+        true => {
+            let file = || Value::Set(vec![Text::of(&given)]);
+            let none = Value::Set(vec![Text::default()]);
+            let bash_names = [("BASH_SOURCE", file()), ("0", Value::Unknown)];
+            let bash = walk(scope.clone(), scripts, &bash_names);
+            let zsh = walk(scope, scripts, &[("0", file()), ("BASH_SOURCE", none)]);
+            let folder = |s: &Scope| (s.dir.clone(), s.physical.clone(), s.pushed.clone());
+            let mut scope = bash;
+            scope.wrote.extend(zsh.wrote.iter().cloned());
+            if folder(&scope) != folder(&zsh) {
+                scope.lose_dir();
+            }
+            scope
+        }
+    };
+    unknown_since(&mut scope, &variables);
+    // zsh's `.` runs a name without a `/` only from `PATH`, where no folder holds it: there it
+    // runs nothing. zsh takes an alias the file defines on its later lines, bash does not. Where
+    // the file moves the shell, the shells then end up apart.
+    let after = (
+        scope.dir.clone(),
+        scope.physical.clone(),
+        scope.left.clone(),
+        scope.pushed.clone(),
+    );
+    let apart = (bare && cmd.program() == ".") || !parsed.aliases.is_empty();
+    if apart && after != before {
+        scope.lose_dir();
+    }
+    scope
+}
+
+/// The text of the script file at `path`, where the hook reads it: a file of at most
+/// [`MAX_SOURCED`] bytes.
+fn small_script(path: &Path) -> Option<String> {
+    fetchexec::read_capped(path, MAX_SOURCED)
+}
+
+/// Whether the script at `path`, too large to walk, moves the shell by a line of its own: one that
+/// starts with a `cd`, not one set in, which is most often a function's.
+fn moves_as_a_large_file(path: &Path) -> bool {
+    let text = fetchexec::read_capped(path, MAX_LARGE);
+    text.is_some_and(|text| {
+        let mut words = text
+            .lines()
+            .filter_map(|line| line.split([' ', ';']).next());
+        words.any(|word| matches!(word, "cd" | "chdir" | "pushd" | "popd"))
+    })
+}
+
+/// Whether the shell text `text` has a command in it that moves the shell by name. A `cd` of a
+/// subshell counts too.
+fn may_move(text: &str) -> bool {
+    let commands = shell::parse(text).commands;
+    commands
+        .iter()
+        .any(|cmd| matches!(cmd.program().as_str(), "cd" | "chdir" | "pushd" | "popd"))
+}
+
+/// Whether the command substitution `code` prints the text of a file, or text that code on the line
+/// makes: the session may have written there what moves the shell. What any other program prints
+/// (`ssh-agent -s`, `brew shellenv`) is its own.
+fn prints_a_text(code: &str) -> bool {
+    // `command -v NAME` prints where a program is.
+    if looked_up_name(&format!("$({code})")).is_some() {
+        return false;
+    }
+    let parsed = shell::parse(code);
+    let read = |cmd: &SimpleCommand| {
+        let program = cmd.program();
+        READER_COMMANDS.contains(&program.as_str())
+            || WRITES_TEXT.contains(&program.as_str())
+            || matches!(program.as_str(), "tr" | "uniq" | "read" | "xargs")
+            || (is_interpreter(&program) && runs_typed_code(&program, &cmd.words[1..]))
+    };
+    let redirected = (0..=parsed.commands.len())
+        .filter_map(|at| parsed.streams_of(at))
+        .any(|s| s.read().next().is_some());
+    parsed.unparseable
+        || parsed.commands.is_empty()
+        || redirected
+        || parsed.commands.iter().any(read)
+}
+
+/// Whether an expansion in `text`, for a command that sees `scope`, holds what [`prints_a_text`]: a
+/// substitution of such code, or a variable the line gives one.
+fn from_a_text(text: &str, scope: &Scope) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find(['$', '`']) {
+        let Some((spelled, after)) = spelled_expansion(&rest[at..]) else {
+            return true;
+        };
+        rest = after;
+        let code = spelled
+            .strip_prefix("$(")
+            .and_then(|c| c.strip_suffix(')'))
+            .or_else(|| spelled.strip_prefix('`').and_then(|c| c.strip_suffix('`')));
+        let texts = match code {
+            Some(code) => prints_a_text(code),
+            None => {
+                let name = spelled.trim_start_matches(['$', '{']);
+                let name = leading_name(name);
+                name == UNKNOWN || scope.from_texts.iter().any(|n| n == name)
+            }
+        };
+        if texts {
+            return true;
+        }
+    }
+    false
+}
+
+/// Programs that write text of the line's, or of a file, where a redirect sends it.
+const WRITES_TEXT: &[&str] = &["echo", "printf", "print", "cat", "tee"];
+
+/// Most files read of those a `source` may run.
+const MAX_READ: usize = 16;
 
 /// Walk the script `text`, which a shell that sees `scope` makes and hands another one.
 fn walk_script<'a>(
@@ -3566,7 +4780,15 @@ fn walk_script<'a>(
         };
         *scripts = left;
         let inner = scope.script_inner(process);
-        walk_at(&shell::parse(&code), inner, depth + 1, scripts, visit);
+        walk_at(
+            &shell::parse(&code),
+            None,
+            true,
+            inner,
+            depth + 1,
+            scripts,
+            visit,
+        );
     }
 }
 
@@ -4224,6 +5446,109 @@ fn leading_name(text: &str) -> &str {
 
 fn is_name(text: &str) -> bool {
     !text.is_empty() && leading_name(text) == text
+}
+
+/// The variable zsh ties `name` to, and whether `name` is the array of the two: `path` and
+/// `PATH`, `cdpath` and `CDPATH`.
+fn tied(name: &str) -> Option<(&'static str, bool)> {
+    match name {
+        "path" => Some(("PATH", true)),
+        "cdpath" => Some(("CDPATH", true)),
+        "PATH" => Some(("path", false)),
+        "CDPATH" => Some(("cdpath", false)),
+        _ => None,
+    }
+}
+
+/// Whether `text` names an entry of the directory stack: `+N` or `-N`.
+fn is_stack_word(text: &str) -> bool {
+    text.len() > 1 && text.starts_with(['+', '-']) && text[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+/// The entry of a directory stack of `len` entries below the top that `+N` or `-N` names, from
+/// the left of what `dirs` lists, where 0 is the folder the shell is in. `None` past the stack.
+fn stack_index(text: &str, len: usize) -> Option<usize> {
+    let n: usize = text.get(1..)?.parse().ok()?;
+    match text.chars().next()? {
+        '+' if n <= len => Some(n),
+        '-' if n <= len => Some(len - n),
+        _ => None,
+    }
+}
+
+/// Largest sourced script walked, and largest looked at line by line (`nvm.sh` has 150 KB).
+const MAX_SOURCED: u64 = 64 * 1024;
+const MAX_LARGE: u64 = 1 << 20;
+
+/// Whether `text` is a cluster of short options that holds `letter` (`-c`, `-lc`).
+fn is_option_with(text: &str, letter: char) -> bool {
+    text.strip_prefix('-')
+        .is_some_and(|rest| !rest.starts_with('-') && rest.contains(letter))
+}
+
+/// Commands that move this shell, or run code that may: what a function whose body holds one does
+/// when called. `builtin cd` and `command cd` reach here as `cd`.
+const MOVERS: &[&str] = &[
+    "cd", "chdir", "pushd", "popd", "source", ".", "eval", "builtin", "command",
+];
+
+/// Whether `cmd` may move the shell where the hook cannot follow: its program word reads as `cd`,
+/// another of [`MOVERS`] or a function that may move it, or is a file's text ([`from_a_text`]). A
+/// program file (a `/` outside the expansions) cannot move it, a lookup (`$(command -v NAME)`) runs
+/// that program or nothing, and one that nothing sets names none.
+fn moves_unseen(cmd: &SimpleCommand, parsed: &Parsed, scope: &Scope) -> bool {
+    let Some(first) = cmd.words.first().filter(|w| w.dynamic) else {
+        return false;
+    };
+    let moves = |name: &str| {
+        let own = parsed.functions.iter().any(|f| f.name() == name);
+        let calls = own || scope.called(name).is_some_and(|d| d.moves);
+        !name.contains('/') && (calls || MOVERS.contains(&name))
+    };
+    if let Some(name) = looked_up_name(&first.text) {
+        return moves(&name);
+    }
+    let texts = scope.texts(first);
+    match texts.is_empty() {
+        true => !spells_a_path(&first.text) && from_a_text(&first.text, scope),
+        false => texts.iter().any(|t| moves(&t.text)),
+    }
+}
+
+/// Whether `text` has a `/` outside its expansions: it names a program file.
+fn spells_a_path(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find(['$', '`']) {
+        if rest[..at].contains('/') {
+            return true;
+        }
+        let Some((_, after)) = spelled_expansion(&rest[at..]) else {
+            return false;
+        };
+        rest = after;
+    }
+    rest.contains('/')
+}
+
+/// The program a lookup substitution names, its redirections aside (`$(command -v cygpath &>
+/// /dev/null)`), as the parse reads one ([`shell::looked_up`]).
+fn looked_up_name(text: &str) -> Option<String> {
+    let code = text
+        .strip_prefix("$(")
+        .and_then(|t| t.strip_suffix(')'))
+        .or_else(|| text.strip_prefix('`').and_then(|t| t.strip_suffix('`')))?;
+    let mut kept = Vec::new();
+    let mut words = code.split_whitespace();
+    while let Some(word) = words.next() {
+        let op = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+        if !op.starts_with(['>', '<']) {
+            kept.push(word);
+        } else if op.trim_start_matches(['>', '<', '&', '|']).is_empty() {
+            // `&> /dev/null`: the file is the next word.
+            words.next();
+        }
+    }
+    shell::looked_up(&format!("$({})", kept.join(" ")))
 }
 
 /// Whether the shell expands `text`, unquoted, to the files it matches.
@@ -4888,6 +6213,26 @@ mod tests {
             assert!(given.iter().all(|path| path == "/w/x"), "{given:?}");
             let same = |name: &str| (name == "TMPDIR").then(|| format!("{claude}/"));
             assert_eq!(shows("show $TMPDIR/x", &same), [format!("{claude}/x")]);
+            // With `TMP` the hook has, each folder `TMPDIR` names is paired with `TMP` unset too:
+            // Claude Code's sandbox may take it away.
+            let both = |name: &str| match name {
+                "TMPDIR" => Some("/var/t".to_string()),
+                "TMP" => Some("/var/x".to_string()),
+                _ => None,
+            };
+            assert_eq!(
+                shows("show $TMPDIR/x $TMP/y", &both),
+                [
+                    "/var/t/x".to_string(),
+                    "/var/x/y".to_string(),
+                    "/var/t/x".to_string(),
+                    "/y".to_string(),
+                    format!("{claude}/x"),
+                    "/var/x/y".to_string(),
+                    format!("{claude}/x"),
+                    "/y".to_string(),
+                ]
+            );
         });
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -5977,8 +7322,9 @@ mod tests {
                 vec!["?".to_string()],
             ),
             (
+                // Where it is defined, and where it is called.
                 "f() { for d in a b; do (cd $d; show); done; }; f",
-                vec!["?".to_string()],
+                vec!["?".to_string(), "?".to_string()],
             ),
         ] {
             assert_eq!(dirs(line), want, "{line}");

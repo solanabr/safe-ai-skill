@@ -2,7 +2,7 @@
 //!
 //! 1. Could it hand on a file that is where a guard keeps one: the credential stores at fixed places,
 //!    Claude Code's transcripts, and, for names it prints, safe-ai-skill's data dir? The find reader
-//!    answers from what is on disk there ([`finddelete::line_could_read_as`], [`could_print`]).
+//!    answers from what is on disk there ([`finddelete::line_could_read`], [`could_print`]).
 //! 2. What would the program get from it by name? A guarded file may be anywhere, known by what it
 //!    is called (`*.pem`, `.env`, `*-keypair.json`, a wallet extension's folder), so the program is
 //!    judged on the start with each name or path test after it, as spelled out: `find ~ -name
@@ -129,6 +129,9 @@ impl Places {
             most: MAX_LISTED,
             shows: &only_shows,
             unset_anywhere: false,
+            holds: &|_| false,
+            twin: None,
+            above: None,
             unfinished: Some(&unfinished),
         };
         let answer = ask(&self.targets, &reading);
@@ -220,7 +223,7 @@ pub(super) fn reads_stores(command: &str, cwd: &Path) -> Option<(String, Matched
     let places = Places::read(false);
     let home = places.home.as_deref();
     let reach = places.ask(|targets, reading| {
-        finddelete::line_could_read_as(command, Some(cwd), home, targets, reading)
+        finddelete::line_could_read(command, Some(cwd), home, targets, reading)
     })?;
     places.what(&reach)
 }
@@ -310,6 +313,10 @@ pub(super) fn unpicked(cmd: &SimpleCommand, cwd: &Path) -> Vec<usize> {
 pub(super) fn handed_lines(parsed: &shell::Parsed, cwd: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let printed = each_handed(parsed, cwd, &mut |run, files| {
+        // What only shows a file, or leaves its owner's rights, is no read of it.
+        if only_shows(run) {
+            return;
+        }
         let puts = ["{}", "{/}", "{//}", "{.}", "{/.}"];
         let takes = |word: &Word| -> Option<Vec<String>> {
             let put = puts.iter().find(|put| word.text.contains(**put))?;
@@ -337,7 +344,8 @@ pub(super) fn handed_lines(parsed: &shell::Parsed, cwd: &Path) -> Vec<String> {
     };
     for (at, cmd) in parsed.commands.iter().enumerate() {
         let program = cmd.program();
-        if Finder::read(cmd).is_some() || matches!(program.as_str(), "for" | "select" | "read") {
+        let sets = matches!(program.as_str(), "for" | "select" | "read");
+        if Finder::read(cmd).is_some() || sets || only_shows(&cmd.words) {
             continue;
         }
         out.extend(line_with(&cmd.words, &takes));

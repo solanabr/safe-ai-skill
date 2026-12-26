@@ -231,16 +231,13 @@ mod tests {
     #[test]
     fn a_move_a_guard_gives_no_state_for_is_where_its_scope_says() {
         let t = std::env::temp_dir();
-        for line in [
-            "pushd \"$SG_U\"; popd; x",
-            "cd \"$SG_U\"; popd; ls; x",
-            "cd \"$SG_U\"; ls; popd; x",
+        // With nothing on the stack `popd` fails, and the line stays where the `cd` took it.
+        for (line, want) in [
+            ("pushd \"$SG_U\"; popd; x", Folder::Placed),
+            ("cd \"$SG_U\"; popd; ls; x", Folder::Unset(PathBuf::new())),
+            ("cd \"$SG_U\"; ls; popd; x", Folder::Unset(PathBuf::new())),
         ] {
-            assert_eq!(
-                last_with(&t, line, &["cd", "pushd"]),
-                Folder::Placed,
-                "{line}"
-            );
+            assert_eq!(last_with(&t, line, &["cd", "pushd"]), want, "{line}");
         }
         let after = last_with(&t, "popd; cd \"$SG_U\"; x", &["cd", "pushd"]);
         assert_eq!(after, Folder::Unset(PathBuf::new()));

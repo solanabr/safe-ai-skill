@@ -85,7 +85,7 @@ enum Kind {
 
 /// What a command does to a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Change {
+pub(crate) enum Change {
     Write,
     /// Deleted, emptied or moved away.
     Remove,
@@ -741,7 +741,7 @@ fn resolved_folder(path: &Path) -> Option<PathBuf> {
 const WORST_NAME: &str = "authorized_keys";
 
 /// A place a command writes.
-enum Target {
+pub(crate) enum Target {
     /// A file path.
     Path(Word),
     /// The path of a key `ssh-keygen` makes, which asks before it replaces a file.
@@ -754,6 +754,10 @@ enum Target {
     /// Files the command does not name, written into the directory `word` names: an archive
     /// unpacked, a folder's contents copied or synced. At worst one is [`WORST_NAME`].
     Contents(Word),
+    /// The folder `word` names where it is not there yet and the one source is a folder: `cp -R`,
+    /// `mv` or `ln -s` makes the folder of it, and its files are then in it, named as `sources`
+    /// are. The PATH guard's alone: the ssh guard judges the folder itself ([`Target::Path`]).
+    Made(Word, Vec<Word>),
 }
 
 impl Target {
@@ -769,6 +773,7 @@ impl Target {
             Target::Path(word) | Target::Key(word) | Target::Itself(word) => (word, None),
             Target::Into(word, sources) => (word, Some(names_of(sources, scope))),
             Target::Contents(word) => (word, Some(vec![WORST_NAME.to_string()])),
+            Target::Made(..) => return Vec::new(),
         };
         let texts = scope.texts(word);
         // A link named with a slash after it (`l/`, `l/.`) is the folder it leads to.
@@ -853,7 +858,8 @@ impl Target {
             Target::Path(word)
             | Target::Key(word)
             | Target::Itself(word)
-            | Target::Contents(word) => word.text.clone(),
+            | Target::Contents(word)
+            | Target::Made(word, _) => word.text.clone(),
             Target::Into(word, sources) => {
                 let name = sources
                     .first()
@@ -871,34 +877,70 @@ impl Target {
     }
 }
 
-/// The names `sources` take in the folder they are copied, moved or linked into, filled in as a
-/// command that sees `scope` has them. A source the hook cannot fill in, a pattern, and a folder
-/// whose contents are copied (`a/` to `rsync` and BSD `cp`, `a/.`, `.`) also give
-/// [`WORST_NAME`]: their names are those of files the line does not show.
-fn names_of(sources: &[Word], scope: &Scope) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+/// A name the line does not give: what `find -exec` or `xargs -I{}` fills in, or what a server
+/// names a download (`curl -OJ`).
+pub(crate) const ANY_NAME: &str = "{}";
+
+/// What a source copied, moved, linked or downloaded into a folder is named there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Named {
+    /// This name.
+    Name(String),
+    /// What this pattern matches.
+    Matches(String),
+    /// The files of this folder, which the copy takes in its place: `a/` to `rsync`, `ditto` and
+    /// BSD `cp`, `a/.`, `.`.
+    Files(String),
+    /// Any name: a part the hook cannot fill in, [`ANY_NAME`].
+    Any,
+}
+
+/// What each of `sources` is named in the folder it goes into ([`Named`]), filled in as a command
+/// that sees `scope` has them.
+pub(crate) fn source_names(sources: &[Word], scope: &Scope) -> Vec<Named> {
+    let mut out: Vec<Named> = Vec::new();
+    let mut add = |named: Named| {
+        if !out.contains(&named) {
+            out.push(named);
+        }
+    };
     for source in sources {
         let texts = scope.texts(source);
-        let mut names: Vec<String> = Vec::new();
         // One the hook cannot fill in, or with a variable nothing it knows sets.
         if texts.is_empty() || texts.iter().any(|t| !t.empty.is_empty()) {
-            names.push(WORST_NAME.to_string());
+            add(Named::Any);
         }
         for text in &texts {
             let spelled = text.text.as_str();
-            // `{}`: what `find -exec` or `xargs -I{}` fills in, any name it finds.
-            let unnamed = spelled == "." || spelled.ends_with("/.") || spelled.contains("{}");
-            if text.pattern || unnamed || spelled.ends_with('/') {
-                names.push(WORST_NAME.to_string());
+            if spelled.contains(ANY_NAME) {
+                add(Named::Any);
+            }
+            if spelled == "." || spelled.ends_with("/.") || spelled.ends_with('/') {
+                add(Named::Files(spelled.to_string()));
+            }
+            if text.pattern {
+                add(Named::Matches(spelled.to_string()));
             }
             if let Some(name) = Path::new(spelled.trim_end_matches('/')).file_name() {
-                names.push(name.to_string_lossy().into_owned());
+                add(Named::Name(name.to_string_lossy().into_owned()));
             }
         }
-        for name in names {
-            if !out.contains(&name) {
-                out.push(name);
-            }
+    }
+    out
+}
+
+/// The names `sources` take in the folder they are copied, moved or linked into ([`source_names`]):
+/// a source the hook cannot fill in, a pattern, and a folder whose files are copied give
+/// [`WORST_NAME`], the names of files the line does not show.
+fn names_of(sources: &[Word], scope: &Scope) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for named in source_names(sources, scope) {
+        let name = match named {
+            Named::Name(name) => name,
+            Named::Matches(_) | Named::Files(_) | Named::Any => WORST_NAME.to_string(),
+        };
+        if !out.contains(&name) {
+            out.push(name);
         }
     }
     out
@@ -1430,7 +1472,7 @@ fn flag_value(cmd: &SimpleCommand, names: &[&str]) -> Option<String> {
 }
 
 /// Where `cmd` writes (see the module docs), and what it does there.
-fn written(cmd: &SimpleCommand) -> Vec<(Target, Change)> {
+pub(crate) fn written(cmd: &SimpleCommand) -> Vec<(Target, Change)> {
     let program = program_of(cmd);
     let (ops, flags) = operands(cmd, &program);
     let has_flag = |pred: &dyn Fn(&str) -> bool| flags.iter().any(|w| pred(&w.text));
@@ -1487,12 +1529,17 @@ fn written(cmd: &SimpleCommand) -> Vec<(Target, Change)> {
                 Some(Dest::Into(dir)) => out.push(Target::Into(dir, args.sources.clone())),
                 Some(Dest::Last(last)) => {
                     out.push(Target::Path(last.clone()));
+                    // `cp -R tools ~/bin`, `mv tools ~/bin`: where `~/bin` is not there yet, the
+                    // folder becomes it.
+                    if let [_] = args.sources.as_slice() {
+                        out.push(Target::Made(last.clone(), folders_of(&args.sources)));
+                    }
                     out.push(Target::Into(last, args.sources.clone()));
                 }
                 // `cp -rT b ~/.ssh`: the folder becomes the source, whose files it then holds.
                 Some(Dest::File(file)) => {
                     out.push(Target::Path(file.clone()));
-                    out.push(Target::Contents(file));
+                    out.push(Target::Into(file, folders_of(&args.sources)));
                 }
                 None => {}
             }
@@ -1508,14 +1555,13 @@ fn written(cmd: &SimpleCommand) -> Vec<(Target, Change)> {
                 .collect();
             if let Some((dest, sources)) = local.split_last() {
                 if !sources.is_empty() {
-                    let sources = sources.iter().map(|w| (*w).clone()).collect();
+                    let mut sources: Vec<Word> = sources.iter().map(|w| (*w).clone()).collect();
+                    // What `ditto` copies is a folder's files.
+                    if program == "ditto" {
+                        sources = folders_of(&sources);
+                    }
                     out.push(path(dest));
                     out.push(Target::Into((*dest).clone(), sources));
-                    // What `ditto` copies is a folder's contents, whose names the line does not
-                    // give.
-                    if program == "ditto" {
-                        out.push(Target::Contents((*dest).clone()));
-                    }
                 }
             }
         }
@@ -1530,19 +1576,71 @@ fn written(cmd: &SimpleCommand) -> Vec<(Target, Change)> {
             }
         }
         "curl" => {
-            if let Some(v) = flag_value(cmd, &["-o", "--output"]) {
-                out.push(Target::Path(Word::spelled(&v)));
+            let given = flag_value(cmd, &["-o", "--output"]);
+            let dir = flag_value(cmd, &["--output-dir"]).map(|d| Word::spelled(&d));
+            let (remote, served) = curl_names(cmd);
+            // `{a,b}` and `[1-9]` in a URL stand for many unless `-g`: `-O` names each download
+            // from its own, and `-o` from the parts `#1` and on say.
+            let globs =
+                !curl_globoff(cmd) && fetched(cmd).iter().any(|u| u.text.contains(['{', '[']));
+            let numbered = |v: &String| {
+                let bytes = v.as_bytes();
+                bytes
+                    .windows(2)
+                    .any(|w| w[0] == b'#' && w[1].is_ascii_digit())
+            };
+            let mut names: Vec<Word> = Vec::new();
+            match given.as_ref() {
+                Some(value) if globs && numbered(value) => {
+                    let parent = Path::new(value).parent();
+                    let parent = parent.map(|f| f.to_string_lossy().into_owned());
+                    let parent = parent.filter(|f| !f.is_empty());
+                    let folder = match (&dir, parent) {
+                        (Some(d), Some(p)) if !p.starts_with('/') => {
+                            format!("{}/{p}", d.text.trim_end_matches('/'))
+                        }
+                        (Some(d), None) => d.text.clone(),
+                        (_, Some(p)) => p,
+                        (None, None) => ".".to_string(),
+                    };
+                    let any = vec![Word::spelled(ANY_NAME)];
+                    out.push(Target::Into(Word::spelled(&folder), any));
+                }
+                Some(value) => names.push(Word::spelled(value)),
+                None => {}
             }
-            if let Some(dir) = dir_flag(cmd, &["--output-dir"]) {
-                out.push(Target::Into(dir.clone(), vec![Word::spelled("download")]));
+            // `-O`: each URL's last part, or with `-J` the name the server gives.
+            if remote {
+                names.extend(download_names(cmd, served, globs, None));
+            }
+            match dir {
+                Some(dir) if names.is_empty() => {
+                    out.push(Target::Into(dir, vec![Word::spelled("download")]));
+                }
+                Some(dir) => out.push(Target::Into(dir, names)),
+                None => out.extend(downloaded(names)),
+            }
+            if let Some(v) = given {
+                out.push(Target::Path(Word::spelled(&v)));
             }
         }
         "wget" => {
+            let dir = flag_value(cmd, &["-P", "--directory-prefix"]).map(|d| Word::spelled(&d));
             if let Some(v) = flag_value(cmd, &["-O", "--output-document"]) {
                 out.push(Target::Path(Word::spelled(&v)));
-            }
-            if let Some(dir) = dir_flag(cmd, &["-P", "--directory-prefix"]) {
-                out.push(Target::Into(dir.clone(), vec![Word::spelled("download")]));
+            } else {
+                // Each URL's last part, `index.html` for a folder's; the name the server gives with
+                // `--content-disposition`; any with a list of URLs or a recursive fetch.
+                let any = has_flag(&|t| {
+                    matches!(t, "-r" | "-m" | "-i" | "--recursive" | "--mirror")
+                        || t.starts_with("--content-disposition")
+                        || t.starts_with("--input-file")
+                });
+                let names = download_names(cmd, any, false, Some("index.html"));
+                match dir {
+                    Some(dir) => out.push(Target::Into(dir, names)),
+                    None => out.extend(downloaded(names)),
+                }
             }
         }
         "aria2c" => {
@@ -1582,6 +1680,158 @@ fn written(cmd: &SimpleCommand) -> Vec<(Target, Change)> {
     written
         .chain(moved.into_iter().map(|t| (t, Change::Remove)))
         .collect()
+}
+
+/// `folders`, each as the folder whose files a copy takes (`a/`).
+fn folders_of(folders: &[Word]) -> Vec<Word> {
+    let slashed = |w: &Word| Word {
+        text: format!("{}/", w.text.trim_end_matches('/')),
+        ..w.clone()
+    };
+    folders.iter().map(slashed).collect()
+}
+
+/// curl's short options that take a value.
+const CURL_VALUES: &str = "AbcCdDeEFHKmoPQrtTuUwxXyYz";
+
+/// curl's long options that take the next word as their value, where it may hold a URL or a path.
+const CURL_LONG_VALUES: &[&str] = &[
+    "--output",
+    "--output-dir",
+    "--proxy",
+    "--referer",
+    "--header",
+    "--data",
+    "--data-raw",
+    "--data-binary",
+    "--data-urlencode",
+    "--form",
+    "--user",
+    "--user-agent",
+    "--cookie",
+    "--cookie-jar",
+    "--config",
+    "--cert",
+    "--key",
+    "--cacert",
+    "--upload-file",
+    "--write-out",
+    "--resolve",
+    "--connect-to",
+    "--request",
+    "--range",
+    "--max-time",
+    "--retry",
+];
+
+/// Whether curl's `cmd` names its downloads from their URLs (`-O`, `--remote-name`,
+/// `--remote-name-all`, `-fsSLO`), and whether from what the server says (`-J`,
+/// `--remote-header-name`).
+fn curl_names(cmd: &SimpleCommand) -> (bool, bool) {
+    let (mut remote, mut served) = (false, false);
+    for word in cmd.words.iter().skip(1) {
+        let text = word.text.as_str();
+        match text {
+            "--" => break,
+            "--remote-name" | "--remote-name-all" => remote = true,
+            "--remote-header-name" => served = true,
+            _ if text.starts_with('-') && !text.starts_with("--") => {
+                for letter in text.chars().skip(1) {
+                    match letter {
+                        'O' => remote = true,
+                        'J' => served = true,
+                        _ if CURL_VALUES.contains(letter) => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (remote, served)
+}
+
+/// Whether curl's `cmd` reads `{}` and `[]` in its URLs as they are: `-g`, `--globoff`.
+fn curl_globoff(cmd: &SimpleCommand) -> bool {
+    for word in cmd.words.iter().skip(1) {
+        let text = word.text.as_str();
+        match text {
+            "--" => break,
+            "--globoff" => return true,
+            _ if text.starts_with('-') && !text.starts_with("--") => {
+                for letter in text.chars().skip(1) {
+                    match letter {
+                        'g' => return true,
+                        _ if CURL_VALUES.contains(letter) => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The URLs among the words of curl's or wget's `cmd`: the words that hold `://`, or an
+/// expansion, other than an option's value.
+fn fetched(cmd: &SimpleCommand) -> Vec<&Word> {
+    let mut out = Vec::new();
+    let mut value_next = false;
+    for word in cmd.words.iter().skip(1) {
+        let text = word.text.as_str();
+        if std::mem::take(&mut value_next) {
+            continue;
+        }
+        if text.starts_with("--") {
+            value_next = !text.contains('=') && CURL_LONG_VALUES.contains(&text);
+            continue;
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            let letters: Vec<char> = text.chars().skip(1).collect();
+            let at = letters.iter().position(|c| CURL_VALUES.contains(*c));
+            value_next = at.is_some_and(|at| at + 1 == letters.len());
+            continue;
+        }
+        if word.dynamic || text.contains("://") {
+            out.push(word);
+        }
+    }
+    out
+}
+
+/// The names a download of each URL `cmd` fetches takes ([`url_name`]): any where `any`, or where
+/// the URL is one the hook cannot read or, where `globs`, a pattern that stands for many; `folder`
+/// for a URL that ends with `/`, else none.
+fn download_names(cmd: &SimpleCommand, any: bool, globs: bool, folder: Option<&str>) -> Vec<Word> {
+    let many = |url: &Word| globs && url.text.contains(['{', '[']);
+    let name = |url: &Word| match any || url.dynamic || many(url) {
+        true => Some(ANY_NAME.to_string()),
+        false => url_name(&url.text).or_else(|| folder.map(str::to_string)),
+    };
+    let names = fetched(cmd).into_iter().filter_map(name);
+    names.map(|n| Word::spelled(&n)).collect()
+}
+
+/// The name curl's `-O` and wget give a download of `url`: the last part of its path, without
+/// its query or fragment. `None` where it ends with `/` or has no path.
+fn url_name(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let (_, path) = rest.split_once('/')?;
+    let name = path.rsplit('/').next().unwrap_or_default();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Where downloads named `names` land with no folder given: in the folder the command runs in,
+/// a name the line does not give among them.
+fn downloaded(names: Vec<Word>) -> Vec<Target> {
+    let (any, named): (Vec<Word>, Vec<Word>) = names.into_iter().partition(|w| w.text == ANY_NAME);
+    let mut out: Vec<Target> = named.into_iter().map(Target::Path).collect();
+    if !any.is_empty() {
+        out.push(Target::Into(Word::spelled("."), any));
+    }
+    out
 }
 
 /// The word after a directory flag (`-P DIR`).

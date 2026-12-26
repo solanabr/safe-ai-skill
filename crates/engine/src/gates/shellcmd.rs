@@ -16,8 +16,8 @@ use crate::datadir::DataDir;
 use crate::gate::Verdict;
 use crate::gates::{
     bash, containers, creddump, encoded, envread, envwrite, exfil, fetchexec, gitguard, history,
-    keyfiles, kill, linevalues, locks, publish, secrets, sshdir, system, tamper, volumes, wallet,
-    wipe,
+    keyfiles, kill, linevalues, locks, pathplant, publish, secrets, sshdir, system, tamper,
+    volumes, wallet, wipe,
 };
 use crate::headless;
 use crate::io::Decision;
@@ -418,6 +418,7 @@ fn verdicts(
     // Before the kill guard: on a tie the later, more specific reason is the one shown.
     add(system::decide(command, cwd, policy, tier));
     add(kill::decide(command, cwd, policy, tier));
+    add(pathplant::decide(command, cwd, policy, tier));
     if origin != Origin::Script {
         add(sshdir::decide_bash(command, cwd, policy, tier));
         add(history::decide_bash(command, cwd, policy, tier));

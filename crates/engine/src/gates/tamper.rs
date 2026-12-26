@@ -735,7 +735,7 @@ fn scan_bash(
     if let Some(reason) = line_values {
         return Ok(Some(reason));
     }
-    if let Some(reason) = find_deletes_own(command, protected) {
+    if let Some(reason) = find_deletes_own(command, protected, links) {
         return Ok(Some(reason));
     }
     let lookups = secretpath::Lookups::enter();
@@ -2078,7 +2078,11 @@ pub(crate) fn unpack_targets(cmd: &SimpleCommand) -> Vec<Word> {
 /// path filters could match one of them there, as `rm` of that file is refused
 /// ([`crate::gates::finddelete`]); or runs a program that reads or changes what it finds, through
 /// `-exec` or an `xargs` it pipes the names to, as `cat` of that file is.
-fn find_deletes_own(command: &str, protected: &Protected) -> Option<String> {
+///
+/// A start that names nothing by itself (`"$OUT_DIR"`, `"$(dirname "$0")"`, `.` after a `cd` there)
+/// counts where a test spells a name only ours have ([`finddelete::Reading::twin`]). At tier Off
+/// (`links`) a read from above our folders counts where a test names a file of ours.
+fn find_deletes_own(command: &str, protected: &Protected, links: Links) -> Option<String> {
     let roots = own_roots(protected);
     let targets: Vec<finddelete::Target> = roots
         .iter()
@@ -2100,17 +2104,64 @@ fn find_deletes_own(command: &str, protected: &Protected) -> Option<String> {
         .collect();
     let cwd = protected.session_cwd.as_deref();
     let home = protected.home.as_deref();
-    if let Some(reach) = finddelete::line_could_delete(command, cwd, home, &targets) {
-        return Some(find_reason(
-            &reach.start,
-            roots.get(reach.target)?.1,
-            "deletes",
-        ));
+    let holds = |path: &Path| near_own(path, protected);
+    // `fd config` spells the start of `configchange.json`, but a name any project's files have.
+    let any_projects = |name: &str| name.starts_with("configchange.");
+    let only_ours = |path: &Path| {
+        finddelete::renamed(path, |name| {
+            names_ours(name, Below::Unset, protected) && !any_projects(name)
+        })
+    };
+    let ours =
+        |path: &Path| finddelete::renamed(path, |name| names_ours(name, Below::Link, protected));
+    let reading = finddelete::Reading {
+        unset_anywhere: false,
+        holds: &holds,
+        twin: Some(&only_ours),
+        ..finddelete::Reading::worst()
+    };
+    let deletes = finddelete::line_could_delete(command, cwd, home, &targets, &reading);
+    if let Some(reach) = deletes {
+        let kind = roots.get(reach.target)?.1;
+        return Some(find_reason(&reach.start, kind, "deletes"));
     }
     // One that reads them, at tier Off too: `find ~ -name key -exec cat {} \;`, `| xargs cat`.
-    let reach = finddelete::line_could_read(command, cwd, home, &targets)?;
-    let runs = "runs a program on";
-    Some(find_reason(&reach.start, roots.get(reach.target)?.1, runs))
+    let reads = |at: &[usize], shows: &dyn Fn(&[Word]) -> bool, named: bool| {
+        let targets: Vec<finddelete::Target> = at.iter().map(|i| targets[*i].clone()).collect();
+        let reading = finddelete::Reading {
+            shows,
+            above: named.then_some(&ours),
+            ..reading
+        };
+        let reach = finddelete::line_could_read(command, cwd, home, &targets, &reading)?;
+        let kind = roots.get(*at.get(reach.target)?)?.1;
+        Some(find_reason(&reach.start, kind, "runs a program on"))
+    };
+    let of = |keep: &dyn Fn(Kind) -> bool| -> Vec<usize> {
+        let found = roots
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, kind))| keep(*kind));
+        found.map(|(at, _)| at).collect()
+    };
+    let off = links == Links::There;
+    let state = of(&|kind| !matches!(kind, Kind::Plugin | Kind::ProjectState));
+    reads(&state, &|_| false, off)
+        // A change of rights alone leaves the plugin's files as they are, unless the lock guard says
+        // otherwise ([`crate::gates::locks`]); on the data dir's it may open them.
+        .or_else(|| reads(&of(&|kind| kind == Kind::Plugin), &sets_rights, off))
+        // A project's own folder is taken in by any search of the project: by a name of ours alone.
+        .or_else(|| reads(&of(&|kind| kind == Kind::ProjectState), &|_| false, true))
+}
+
+/// Whether the command `words` changes the rights, the owner or the flags of what it is handed, not
+/// what is in it.
+fn sets_rights(words: &[Word]) -> bool {
+    let program = words.first().map(|word| shell::base_name(&word.text));
+    let rights = [
+        "chmod", "gchmod", "chown", "gchown", "chgrp", "gchgrp", "chflags",
+    ];
+    program.is_some_and(|program| rights.contains(&program.as_str()))
 }
 
 /// safe-ai-skill's own folders, each with its kind: the data dir, the installed plugin's root,
@@ -5186,6 +5237,10 @@ enum Below {
 /// [`SHARED_NAMES`].
 fn names_state(part: &str, below: Below) -> bool {
     let fits = STATE_NAMES.iter().filter(|name| could_be(part, name));
+    // `*config*` is any project's before it is `configchange.json`.
+    let any_folder = matches!(below, Below::Unset | Below::Brought);
+    let vague = |name: &str| name.starts_with("configchange.") && !part.contains("configchange");
+    let fits = fits.filter(|name| !(any_folder && vague(name)));
     let mut fits = fits.peekable();
     if fits.peek().is_none() {
         return false;
@@ -6415,6 +6470,14 @@ fn surface_targets(
 ) -> Vec<Surface> {
     let mut out = Vec::new();
     let delete = matches!(touch.op, Op::Delete | Op::Find(_));
+    // `find -name GLOB`: only what the globs name is deleted, with all in it.
+    let named = |below: &str| match &touch.op {
+        Op::Find(names) if !names.is_empty() => below.split('/').any(|part| {
+            let mut names = names.iter();
+            names.any(|name| crate::gates::bash::glob_match(name, part))
+        }),
+        _ => true,
+    };
     for path in &touch.paths {
         let key = normalize_path(&path.to_string_lossy());
         if touch.glob {
@@ -6438,7 +6501,8 @@ fn surface_targets(
             let prefix = format!("{}/", key.trim_end_matches('/'));
             for k in known {
                 let kk = normalize_path(&k.to_string_lossy());
-                if kk.starts_with(&prefix) && crate::localfs::exists(k) {
+                let below = kk.strip_prefix(&prefix).filter(|below| named(below));
+                if below.is_some() && crate::localfs::exists(k) {
                     out.extend(surface(&kk, cwd, homes));
                 }
             }

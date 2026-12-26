@@ -128,7 +128,7 @@ pub(crate) fn in_effect(command: &str, held: bool) -> Vec<(String, String)> {
         // in a script of its own.
         let line = matches!(
             parsed.steps.first(),
-            Some(shell::Step::Enter { process: true })
+            Some(shell::Step::Enter { process: true, .. })
         );
         let mut depth = 0usize;
         let mut program = None;

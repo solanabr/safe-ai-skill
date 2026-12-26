@@ -38,6 +38,7 @@ mod zsh;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+pub(crate) use command::looked_up;
 use command::{finish_command, input_files, is_stdin_path};
 pub(crate) use elsewhere::{machine_runs_input, machine_runs_shell, machine_words};
 pub use family::{
@@ -232,6 +233,11 @@ pub struct Streams {
     pub assignments: Vec<Word>,
     /// Another command runs it and is recorded after it ([`carried_at`]).
     pub carried: bool,
+    /// It runs apart from this shell, which keeps its folder and variables: in the background
+    /// (`cd x &`), or as a program another one runs (`env cd x`, `xargs cd`, `nohup …`).
+    pub apart: bool,
+    /// The folder `env -C DIR` runs it in.
+    pub chdir: Option<Word>,
 }
 
 /// One step of a command line, in the order the shell takes them: what a command sees of the
@@ -239,8 +245,9 @@ pub struct Streams {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// A script inside the line begins. One in a `process` of its own (`sh -c`) sees only the
-    /// exported variables; a subshell, a substitution or an `eval` sees them all.
-    Enter { process: bool },
+    /// exported variables; a subshell, a substitution or an `eval` sees them all. One `kept` runs
+    /// in this shell, as `eval`'s text does: what it changes stays after it.
+    Enter { process: bool, kept: bool },
     /// It ends, and what it changed is gone.
     Leave,
     /// A statement `NAME=value` (`NAME+=value`).
@@ -359,6 +366,11 @@ pub struct Parsed {
     /// Output redirect targets (`> F`, `>> F`, `>| F`, `<> F`), other than a descriptor: the
     /// files the command line writes through a redirect.
     pub output_files: Vec<String>,
+    /// The output redirect targets of no simple command, each with the index in
+    /// [`Parsed::commands`] of the first command that runs with it open: of a group, a compound
+    /// command, a subshell or a function's body (`{ …; } > f`, `f() { …; } > f`), or of no command
+    /// at all (`> f`, `exec 3>f`), whose index is the next command's.
+    pub group_writes: Vec<(usize, String)>,
     /// Bodies of dynamic shell scripts the parser leaves opaque and does NOT list as commands,
     /// because they are not a word of any [`SimpleCommand`]: a dynamic here-string fed to a shell
     /// (`sh <<< "…$VAR…"`), a launcher's quoted command line (`watch "…$VAR…"`, `tmux new "…"`),
@@ -415,6 +427,8 @@ pub struct Parsed {
     /// The substitutions that stand among an `xargs` command's words for a list the line does not
     /// show (`$(cat list)` of `cat list | xargs rm`), as they are spelled there.
     pub(crate) lists: Vec<String>,
+    /// The next script read runs in this shell, as `eval`'s text does ([`Step::Enter`]).
+    pub(crate) same_shell: bool,
 }
 
 /// An alias the line defines.
@@ -424,6 +438,18 @@ pub(crate) struct Alias {
     text: String,
     /// zsh's global alias (`alias -g`), which stands for its text wherever it is a word.
     global: bool,
+}
+
+impl Alias {
+    /// The name it is called by.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// What it stands for.
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
 }
 
 impl Parsed {
@@ -747,6 +773,8 @@ struct Script {
     reads: Reads,
     /// How many commands had been read before it; `None` for a function's body, which runs later.
     since: Option<usize>,
+    /// The index in [`Parsed::commands`] of its first command.
+    first: usize,
 }
 
 /// What a command finds on its standard input.
@@ -779,6 +807,8 @@ fn parse_given(
     out: &mut Parsed,
 ) -> Script {
     let process = !std::mem::take(&mut out.subshell);
+    let kept = std::mem::take(&mut out.same_shell);
+    let first = out.commands.len();
     if depth > MAX_DEPTH {
         // Past the depth limit the deepest commands go unread: mark the parse unreadable and
         // record that the cause is excessive nesting, so the gate can ask even when nothing
@@ -789,6 +819,7 @@ fn parse_given(
             output: Output::Unknown,
             reads: Reads::Data,
             since: None,
+            first,
         };
     }
     #[cfg(test)]
@@ -796,7 +827,7 @@ fn parse_given(
     let before = out.variables.len();
     let since = Some(out.commands.len());
     let here = out.order.here();
-    out.steps.push(Step::Enter { process });
+    out.steps.push(Step::Enter { process, kept });
     let mut lx = Lexer::new(script, depth, out);
     lx.given = given;
     lx.run(indirect);
@@ -804,6 +835,7 @@ fn parse_given(
         output: lx.output,
         reads: lx.reads,
         since,
+        first,
     };
     out.steps.push(Step::Leave);
     out.order.back(here);
@@ -887,6 +919,8 @@ struct Pending {
     /// Where in [`Parsed::steps`] the line stood as [`Lexer::enter`] saw each of its words that
     /// opens a compound command: where its steps begin.
     openers: Vec<usize>,
+    /// It ends with `&`: it runs in the background.
+    background: bool,
 }
 
 impl Pending {

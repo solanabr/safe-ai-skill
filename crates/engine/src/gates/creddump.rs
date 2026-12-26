@@ -247,13 +247,21 @@ fn signs_on_mainnet(
 /// [`crate::gates::finddelete::line_could_delete`]). The folders come from `HOME`, as the reader's
 /// own home does; the finder as spelled, for the reason.
 fn find_deletes_transcripts(command: &str, cwd: &Path) -> Option<String> {
-    use crate::gates::finddelete::{line_could_delete, may_act};
+    use crate::gates::finddelete::{line_could_delete, may_act, renamed, Reading};
     if !may_act(command) {
         return None;
     }
     let homes = crate::gates::tamper::ConfigHomes::from_env();
     let targets = finds::transcript_targets(&homes);
-    let reach = line_could_delete(command, Some(cwd), homes.home.as_deref(), &targets)?;
+    // From a start that names nothing by itself, where a test spells the config folder.
+    let twin = |path: &Path| renamed(path, |name| name == ".claude");
+    let reading = Reading {
+        unset_anywhere: false,
+        twin: Some(&twin),
+        ..Reading::worst()
+    };
+    let home = homes.home.as_deref();
+    let reach = line_could_delete(command, Some(cwd), home, &targets, &reading)?;
     Some(format!("find {}", reach.start))
 }
 

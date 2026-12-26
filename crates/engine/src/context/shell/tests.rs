@@ -898,6 +898,33 @@ fn output_redirect_targets_are_collected() {
     assert_eq!(parse("sh -c 'echo x > .env'").output_files, v(&[".env"]));
 }
 
+/// A redirect of a group, a compound command, a subshell or a function's body is open from the
+/// group's first command on, and one of no command from the next command on; a command's own
+/// redirect is none of them.
+#[test]
+fn a_group_s_redirect_is_open_from_its_first_command() {
+    let opened = |line: &str| -> Vec<(String, String)> {
+        let parsed = parse(line);
+        let first = |at: usize| parsed.commands.get(at).map(|c| c.program());
+        let writes = parsed.group_writes.iter();
+        writes
+            .map(|(at, f)| (first(*at).unwrap_or_default(), f.clone()))
+            .collect()
+    };
+    let one = |name: &str, file: &str| vec![(name.to_string(), file.to_string())];
+    assert_eq!(opened("a; { b; c; } > f; d"), one("b", "f"));
+    assert_eq!(opened("a; (b; c) >> f; d"), one("b", "f"));
+    assert_eq!(opened("a; if b; then c; fi > f"), one("b", "f"));
+    // The loop's own words are read with it open.
+    assert_eq!(opened("for i in 1; do b; done > f; c"), one("for", "f"));
+    assert_eq!(opened("{ b >&3; } 3<>f"), one("b", "f"));
+    assert_eq!(opened("g() { b; } > f; g"), one("b", "f"));
+    assert_eq!(opened("> f; a"), one("a", "f"));
+    assert_eq!(opened("exec 3>f; a >&3"), one("a", "f"));
+    assert_eq!(opened("{ b; } 2>&1 > /dev/null"), one("b", "/dev/null"));
+    assert!(opened("a > f; { b; } < g").is_empty());
+}
+
 /// Each command's redirections as `(fd, op, target)`.
 fn redirections(command: &str) -> Vec<Vec<(String, String, String)>> {
     let p = parse(command);
@@ -2176,5 +2203,25 @@ fn a_list_xargs_reads_is_noted() {
         let words = parsed.commands.last().unwrap().words.iter();
         let words: Vec<&str> = words.map(|w| w.text.as_str()).collect();
         assert_eq!(words.join(" "), last, "{line}");
+    }
+}
+
+#[test]
+fn a_wrapper_runs_its_command_in_the_folder_its_own_options_give() {
+    for (line, want) in [
+        ("env -C /x ls", Some("/x")),
+        ("env -C/x ls", Some("/x")),
+        ("env --chdir=/x ls", Some("/x")),
+        ("sudo -D /x ls", Some("/x")),
+        ("sudo -D/x ls", Some("/x")),
+        ("sudo --chdir=/x ls", Some("/x")),
+        ("sudo -u root -D /x ls", Some("/x")),
+        ("env rm -rf * -C /x", None),
+        ("sudo ls -D /x", None),
+        ("sudo -C 3 ls", None),
+    ] {
+        let parsed = parse(line);
+        let chdir = parsed.streams.iter().find_map(|s| s.chdir.as_ref());
+        assert_eq!(chdir.map(|w| w.text.as_str()), want, "{line}");
     }
 }

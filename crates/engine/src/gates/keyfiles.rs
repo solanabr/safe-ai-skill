@@ -45,7 +45,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::context::shell::{self, SimpleCommand, Word};
+use crate::context::shell::{self, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
 use crate::gates::secretpath::{self, Class, Sniffed, Suspect};
@@ -1071,110 +1071,88 @@ pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
 }
 
 /// The first thing that `judge` says about a git command in `command`. It gets the directory git runs in,
-/// the subcommand and the words after it.
+/// the subcommand and the words after it. Where git runs follows the line's directory changes with the
+/// shared reader every guard uses: as the shell spells the folder and where it is for the system, and in
+/// each worst folder where the hook cannot place it.
 fn first_git<T>(
     command: &str,
     cwd: &Path,
     judge: impl Fn(&Path, &str, &[Word]) -> Option<T>,
 ) -> Option<T> {
+    use crate::gates::targets;
     if command.len() > MAX_PARSE_BYTES || !shell::either_spelling(command, may_concern) {
         return None;
     }
     let parsed = shell::parse(command);
-    let links_may = crate::gates::targets::may_make_links(&parsed);
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = targets::session_homes();
+    let start = targets::Scope::new(&env, homes.first().map(PathBuf::as_path), None, cwd, true);
     // Where git may run after a `cd` the hook cannot place.
-    let worst: Vec<PathBuf> = crate::gates::targets::session_homes()
-        .into_iter()
+    let worst: Vec<PathBuf> = homes
+        .iter()
+        .cloned()
         .chain([cwd.to_path_buf(), PathBuf::from("/")])
         .collect();
-    let mut dirs = vec![cwd.to_path_buf()];
-    for cmd in &parsed.commands {
-        match cmd.program().as_str() {
-            "cd" | "pushd" => {
-                if let Some(next) = cd_dirs(cmd, &dirs, links_may, &worst) {
-                    dirs = next;
-                }
-            }
-            "git" => {
-                for dir in &dirs {
-                    let said = git_call(&cmd.words, dir)
-                        .and_then(|(dir, sub, rest)| judge(&dir, sub, rest));
-                    if said.is_some() {
-                        return said;
-                    }
-                }
-            }
-            _ => {}
+    let mut said = None;
+    targets::walk(&parsed, start, &mut |cmd, _, scope| {
+        if said.is_some() || cmd.program() != "git" {
+            return;
         }
-    }
-    None
+        let dirs: Vec<PathBuf> = match scope.unplaced_dir() || scope.dir.is_none() {
+            true => worst.clone(),
+            false => {
+                let dirs = scope.dirs().into_iter().flatten();
+                dirs.map(Path::to_path_buf).collect()
+            }
+        };
+        said = dirs.iter().find_map(|dir| {
+            let (places, sub, rest) = git_call(&cmd.words, dir, &worst)?;
+            places.iter().find_map(|place| judge(place, sub, rest))
+        });
+    });
+    said
 }
 
-/// Most directories a line's `cd`s leave git in, judged each.
+/// Most directories a `git -C` leaves git in, judged each.
 const MAX_CD_DIRS: usize = 8;
 
-/// The directories the `cd` or `pushd` `cmd` may leave a shell in from each of `dirs`; `None` where
-/// it names no folder (`cd -`, no directory). Each is taken as its text folds, where the shell's
-/// own `cd` goes, and as the system resolves it, where `cd -P` and a shell whose folded place is
-/// not there go; git runs in it as the system resolves it. An option word is never the directory.
-/// Where the folder cannot be placed (a substitution the hook cannot run, a variable nothing it
-/// knows sets, or on a line `links_may` make a link, a `..` after a name that is not there yet),
-/// git may run in each of `worst`, which no cap drops.
-fn cd_dirs(
-    cmd: &SimpleCommand,
-    dirs: &[PathBuf],
-    links_may: bool,
-    worst: &[PathBuf],
-) -> Option<Vec<PathBuf>> {
+/// The folders `word` names for a command running in `dir`, as the shell hands it over: its
+/// variables filled in, and a pattern each folder it matches, through its links too, or with no
+/// match, as it is. `None` where the hook cannot fill it in: a substitution it cannot run, or a
+/// variable nothing it knows sets.
+fn named_dirs(word: &Word, dir: &Path) -> Option<Vec<PathBuf>> {
     use crate::gates::targets;
-    let mut words = cmd.words.iter().skip(1);
-    let to = loop {
-        let word = words.next()?;
-        match word.text.as_str() {
-            "--" => break words.next()?,
-            text if text.starts_with('-') && text != "-" => continue,
-            _ => break word,
-        }
-    };
-    if to.text == "-" {
-        return None;
-    }
     let env = |name: &str| std::env::var(name).ok();
     let homes = targets::session_homes();
     let home = homes.first().map(PathBuf::as_path);
-    let mut out: Vec<PathBuf> = Vec::new();
-    let mut unplaced = false;
-    for dir in dirs {
-        let texts = targets::Scope::new(&env, home, None, dir, false).texts(to);
-        if texts.is_empty() || texts.iter().any(|t| !t.empty.is_empty()) {
-            unplaced = true;
-            continue;
-        }
-        for text in texts {
-            let path = dir.join(&text.text);
-            let landed = crate::localfs::landing_of(&path);
-            unplaced |= (links_may && landed.landing.is_unknown()) || landed.over_cap;
-            for place in [targets::lexical(&path), path] {
-                if out.len() < MAX_CD_DIRS && !out.contains(&place) {
-                    out.push(place);
-                }
-            }
-        }
+    let texts = targets::Scope::new(&env, home, None, dir, false).texts(word);
+    if texts.is_empty() || texts.iter().any(|t| !t.empty.is_empty()) {
+        return None;
     }
-    if unplaced {
-        for place in worst {
-            if !out.contains(place) {
-                out.push(place.clone());
-            }
+    let mut out = Vec::new();
+    for text in texts {
+        let matched = match text.pattern {
+            true => targets::matches(&text.text, Some(dir)),
+            false => Vec::new(),
+        };
+        match matched.is_empty() {
+            true => out.push(dir.join(&text.text)),
+            false => out.extend(matched),
         }
     }
     Some(out)
 }
 
-/// The directory that the git command `words` runs in, its subcommand and the words after it. `None` for
-/// another work tree or git dir and for a network share ([`crate::localfs`]), which are not read here.
-fn git_call<'a>(words: &'a [Word], cwd: &Path) -> Option<(PathBuf, &'a str, &'a [Word])> {
-    let mut dir = cwd.to_path_buf();
+/// The directories that the git command `words` may run in from `cwd`, its subcommand and the words
+/// after it. `-C` names its folder as the shell hands it over ([`named_dirs`]); where the hook
+/// cannot fill it in, git may run in each of `worst`. `None` for another work tree or git dir,
+/// which are not read here; a network share ([`crate::localfs`]) is left out.
+fn git_call<'a>(
+    words: &'a [Word],
+    cwd: &Path,
+    worst: &[PathBuf],
+) -> Option<(Vec<PathBuf>, &'a str, &'a [Word])> {
+    let mut dirs = vec![cwd.to_path_buf()];
     let mut i = 1;
     while let Some(w) = words.get(i) {
         let t = w.text.as_str();
@@ -1193,10 +1171,23 @@ fn git_call<'a>(words: &'a [Word], cwd: &Path) -> Option<(PathBuf, &'a str, &'a 
         );
         if t == "-C" {
             let v = words.get(i + 1)?;
-            if v.dynamic {
-                return None;
+            let mut next: Vec<PathBuf> = Vec::new();
+            for dir in &dirs {
+                let Some(named) = named_dirs(v, dir) else {
+                    for place in worst {
+                        if !next.contains(place) {
+                            next.push(place.clone());
+                        }
+                    }
+                    continue;
+                };
+                for place in named {
+                    if next.len() < MAX_CD_DIRS && !next.contains(&place) {
+                        next.push(place);
+                    }
+                }
             }
-            dir = dir.join(&v.text);
+            dirs = next;
         }
         if t.starts_with("--git-dir") || t.starts_with("--work-tree") {
             return None;
@@ -1204,7 +1195,8 @@ fn git_call<'a>(words: &'a [Word], cwd: &Path) -> Option<(PathBuf, &'a str, &'a 
         i += if takes { 2 } else { 1 };
     }
     let sub = words.get(i)?.text.as_str();
-    (!crate::localfs::is_foreign(&dir)).then_some((dir, sub, &words[i + 1..]))
+    dirs.retain(|dir| !crate::localfs::is_foreign(dir));
+    (!dirs.is_empty()).then_some((dirs, sub, &words[i + 1..]))
 }
 
 fn judge_git(dir: &Path, sub: &str, rest: &[Word], tier: Tier) -> Option<Verdict> {

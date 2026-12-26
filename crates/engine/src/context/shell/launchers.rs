@@ -168,7 +168,7 @@ pub(super) const XARGS_VALUES: &str = "ILnPsdEaJRS";
 pub(super) const WRAPPERS: &[(&str, &str, &[&str], usize)] = &[
     (
         "env",
-        "uCSP",
+        "uCSPLU",
         &[
             "--unset=",
             "--chdir=",

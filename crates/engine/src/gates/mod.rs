@@ -29,6 +29,7 @@ pub mod locks;
 pub mod mcp;
 pub mod mcpexec;
 pub mod ownfiles;
+pub mod pathplant;
 pub mod permreq;
 pub mod publish;
 pub mod read;

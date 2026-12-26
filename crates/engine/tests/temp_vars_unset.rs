@@ -5,7 +5,9 @@
 //! `TMPDIR` the hook has is the one the line expands, so its default does not count, unless the
 //! line clears it (`unset TMPDIR`, `TMPDIR=`, `env -u TMPDIR`, `env -i`) or a shell it hands a
 //! script (`sh -c`, `bash -c`, `eval`) reads the default: there, at worst. At Off nothing is
-//! decided. The verdicts print with `--nocapture`.
+//! decided. Where `/tmp` holds the test's home, as when the machine's temporary folder is under it
+//! (in Claude Code's sandbox), a wipe of `/tmp` is a wipe of the folder that holds the home, and is
+//! denied. The verdicts print with `--nocapture`.
 
 #![cfg(unix)]
 
@@ -95,7 +97,17 @@ impl World {
             .find_map(|d| decisions.iter().find(|(got, _)| got == d).cloned())
             .unwrap_or_default()
     }
+
+    /// Whether `/tmp` holds the home: a wipe of `/tmp` then wipes the folder that holds it.
+    fn home_in_tmp(&self) -> bool {
+        ["/tmp", "/private/tmp"]
+            .iter()
+            .any(|tmp| self.home.starts_with(tmp))
+    }
 }
+
+/// The cleanups that wipe `/tmp` itself.
+const TMP_WIPES: [&str; 2] = ["rm -rf \"${TMPDIR:-/tmp}\"/*", "rm -rf /tmp/*"];
 
 /// Relaxed, Medium, High, and headless at Relaxed.
 const DECIDING: [(Tier, bool); 4] = [
@@ -181,7 +193,9 @@ fn an_unset_temporary_folders_variable_is_unset() {
             if got != "deny" {
                 wrong.push(format!("{tier:?} headless {headless}: `{line}` is `{got}`"));
             }
-            if line == "rm -rf \"$TMPDIR\"/*" && !why.contains("${TMPDIR:-/tmp}") {
+            // Where `/tmp` holds the home, the reason may name that wipe instead.
+            let suggests = why.contains("${TMPDIR:-/tmp}") || w.home_in_tmp();
+            if line == "rm -rf \"$TMPDIR\"/*" && !suggests {
                 wrong.push(format!("`{line}`: {why}"));
             }
         }
@@ -194,12 +208,16 @@ fn a_cleanup_of_a_temporary_folder_stays_silent() {
     let w = World::new("temp-vars-cleanup");
     let mut wrong = Vec::new();
     for (line, env) in cleanups(&w) {
+        let want = match w.home_in_tmp() && TMP_WIPES.contains(&line) {
+            true => "deny",
+            false => "",
+        };
         for (tier, headless) in DECIDING {
             let (got, why) = w.decide(tier, headless, env, line);
             println!("{tier:?} {headless:<5} {got:<5} {line}");
-            if !got.is_empty() {
+            if got != want {
                 wrong.push(format!(
-                    "{tier:?} headless {headless}: `{line}` is `{got}`: {why}"
+                    "{tier:?} headless {headless}: `{line}` is `{got}`, not `{want}`: {why}"
                 ));
             }
         }

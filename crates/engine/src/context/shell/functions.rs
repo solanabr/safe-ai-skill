@@ -18,6 +18,8 @@ pub struct Function {
     /// The line's commands in its body, each with the arguments taken off before it (`shift`):
     /// `None` after a `shift` by a count the line does not spell out.
     shifts: Vec<(usize, Option<usize>)>,
+    /// The line's steps its body takes ([`Parsed::steps`]).
+    steps: std::ops::Range<usize>,
 }
 
 impl Function {
@@ -31,6 +33,19 @@ impl Function {
     /// line does not spell out.
     pub fn shifted_before(&self, at: usize) -> Option<Option<usize>> {
         self.shifts.iter().find(|(c, _)| *c == at).map(|(_, n)| *n)
+    }
+
+    /// The line's steps its body takes ([`Parsed::steps`]): from the one after its head to its
+    /// last. A call runs them.
+    pub fn steps(&self) -> std::ops::Range<usize> {
+        self.steps.clone()
+    }
+
+    /// A step was put in at `at`, before the ones after it.
+    pub(super) fn moved_on(&mut self, at: usize) {
+        if self.steps.start >= at {
+            self.steps = self.steps.start + 1..self.steps.end + 1;
+        }
     }
 }
 
@@ -61,16 +76,18 @@ pub(super) struct Body {
 }
 
 impl Body {
-    /// The body that follows `head` (`f()`, `f ()`, `function f`) and the line's `commands` so far.
-    pub(super) fn after(head: &[Word], commands: &[SimpleCommand]) -> Body {
+    /// The body that follows `head` (`f()`, `f ()`, `function f`) and what `out` holds so far.
+    pub(super) fn after(head: &[Word], out: &Parsed) -> Body {
         let mut names = head.iter().rev().map(|w| w.text.trim_end_matches("()"));
         let name = names.find(|name| !name.is_empty()).unwrap_or_default();
+        let from = out.steps.len();
         Body {
             function: Function {
                 name: name.to_string(),
+                steps: from..from,
                 ..Function::default()
             },
-            noted: commands.len(),
+            noted: out.commands.len(),
             shifted: 0,
             shifted_unknown: false,
             outer: None,
@@ -120,6 +137,7 @@ impl Body {
         out.positional = self.outer.take();
         self.function.output = script.output;
         self.function.reads = script.reads;
+        self.function.steps.end = out.steps.len();
         out.functions.push(self.function);
     }
 }

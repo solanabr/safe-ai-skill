@@ -1146,7 +1146,7 @@ fn first_reader(parsed: &Parsed, start: usize) -> Option<usize> {
         .iter()
         .filter(|s| !matches!(s, Step::Assign(_) | Step::Prefix(_)))
         .peekable();
-    let subshell = matches!(rest.peek(), Some(Step::Enter { process: false }));
+    let subshell = matches!(rest.peek(), Some(Step::Enter { process: false, .. }));
     if subshell {
         rest.next();
     }
@@ -1192,7 +1192,7 @@ fn group_readers(parsed: &Parsed, after: usize) -> Vec<usize> {
     let mut left = false;
     for (at, step) in parsed.steps.iter().enumerate().skip(after) {
         match step {
-            Step::Enter { process } => {
+            Step::Enter { process, .. } => {
                 if depth == 0 && !process {
                     out.push(at);
                 }

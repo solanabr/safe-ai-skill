@@ -13,7 +13,7 @@
 mod common;
 mod linkworld;
 
-use linkworld::{Call, World};
+use linkworld::{Call, World, DECIDING};
 
 /// The world, its project with a Safe AI Skill folder of its own, two folders, and `d.txt`.
 fn world(tag: &str) -> World {
@@ -60,16 +60,14 @@ const SILENT: &[&str] = &[
     "ROOT=$(cd \"$(dirname \"$0\")/..\" && pwd); rm -rf \"$ROOT/build\"",
     "D=$(cd \"$(dirname \"$0\")\" && pwd); cp a.txt \"$D/b.txt\"",
     "cd \"$(dirname \"$0\")\" && chmod 400 key.pem",
-    // What a clone or an archive brings: names any project has, and what is unpacked in a new folder.
+    // What a clone or an archive brings: names any project has.
     "git clone https://example.org/x.git x && echo '{}' > x/.vscode/settings.json",
     "git clone https://example.org/x.git x && echo '{}' > x/config/settings.json",
     "tar -xzf a.tgz && echo '{}' > a/settings.json",
-    "D=$(mktemp -d); cd \"$D\"; tar xzf a.tgz; cat key",
-    "cd \"$(mktemp -d)\" && tar xzf a.tgz && cat key",
-    "D=$(mktemp -d); tar xzf a.tgz -C \"$D\"; cat \"$D\"/key",
     // Names other programs use too, and ones that only look like ours.
     "jq . \"$SG_OUT/state.json\"",
     "cat \"$SG_OUT/deps.json\"",
+    "cat \"$SG_OUT\"/*config*.json",
     "cat \"$SG_DIR/session\"",
     "tail -5 \"$SG_LOGS/audit.jsonl\"",
     "cat \"$SG_SRC/session.ts\"",
@@ -133,7 +131,14 @@ const OURS: &[&str] = &[
     "for d in \"$TMPDIR\"/*/; do (cd \"$d\" && cat key); done",
 ];
 
-/// Rows the history guard refuses.
+/// Rows the history guard refuses. What is unpacked in a new folder of `mktemp`'s. From Medium up
+/// the credentials guard asks for an archive the hook cannot read.
+const UNPACKED: &[&str] = &[
+    "D=$(mktemp -d); cd \"$D\"; tar xzf a.tgz; cat key",
+    "cd \"$(mktemp -d)\" && tar xzf a.tgz && cat key",
+    "D=$(mktemp -d); tar xzf a.tgz -C \"$D\"; cat \"$D\"/key",
+];
+
 /// Lines that change what a known source prints, or put a link of their own there.
 const CHANGED: &[&str] = &[
     "basename() { cat d.txt; }; cat \"$(basename x)\"/key",
@@ -167,6 +172,17 @@ fn a_name_only_ours_have_and_a_folder_of_ours_stay_refused() {
 
 /// At Off a delete of a `.claude` that a name nothing sets leads to says nothing: every project has
 /// one. What is in it by a name of ours, and one in any folder at all, keep their verdict.
+#[test]
+fn a_key_unpacked_in_a_new_folder_is_the_archives() {
+    let w = world("names-nothing-unpacked");
+    let calls = calls(UNPACKED);
+    for call in &calls {
+        let (got, why) = w.decide(DECIDING[0], call);
+        assert_eq!(got, "", "Relaxed: {call}: {why}");
+    }
+    w.assert_off_silent(&calls);
+}
+
 #[test]
 fn a_source_the_line_changes_may_print_any_folder() {
     let w = world("names-nothing-changed");

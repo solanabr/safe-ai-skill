@@ -35,6 +35,7 @@ use serde_yaml::Value;
 use crate::context::shell::{self, base_name, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
+use crate::gates::cds::{scope_in, ByCd};
 use crate::gates::sshdir::{self, WordFor};
 use crate::gates::targets::LineLinks;
 use crate::gates::unknowns::{self, LineNames};
@@ -49,8 +50,8 @@ const MAX_COMPOSE_BYTES: u64 = 512 * 1024;
 /// Most findings named in one reason.
 const MAX_NAMED: usize = 3;
 
-/// Programs that run containers.
-const RUNTIMES: &[&str] = &["docker", "podman", "nerdctl", "finch"];
+/// Programs that run containers; the credential reader reads their mounts too.
+pub(crate) const RUNTIMES: &[&str] = &["docker", "podman", "nerdctl", "finch"];
 
 /// Stand-alone compose programs.
 const COMPOSE_PROGRAMS: &[&str] = &["docker-compose", "podman-compose"];
@@ -243,8 +244,9 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         .cloned()
         .chain([cwd.to_path_buf(), PathBuf::from("/")])
         .collect();
-    let mut dirs = vec![Here {
+    let line = Here {
         dir: cwd.to_path_buf(),
+        left: None,
         links,
         links_may,
         own: &own,
@@ -254,16 +256,27 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         names: &names,
         placed: Placed::Here,
         below: None,
-    }];
+    };
+    // Where the last `cd` left the line as [`cd_dirs`] reads it; `None` where only the shared reader
+    // of the line's directory changes has it ([`heres`]).
+    let mut cds: ByCd<Option<Vec<Here>>> = ByCd::default();
+    // The pass of the walk, and whether a container has run on it.
+    let (mut pass, mut ran) = (0, false);
     let mut found = Findings::default();
     let mut what = "container run";
-    for cmd in &parsed.commands {
-        // `cd infra && docker compose up`: compose reads the files where it runs.
-        if matches!(cmd.program().as_str(), "cd" | "pushd") {
-            if let Some(to) = cd_dirs(cmd, &dirs) {
-                dirs = to;
-            }
-            continue;
+    // `cd infra && docker compose up`: compose reads the files where it runs.
+    targets::walk(&parsed, start, &mut |cmd, _, scope| {
+        if scope.pass() != pass {
+            (pass, ran, cds) = (scope.pass(), false, ByCd::default());
+        }
+        let mut dirs = cds.at(scope).unwrap_or_else(|| heres(scope, &line));
+        // Any other command that moves the line leaves it where the shared reader has it.
+        cds.then(None);
+        if matches!(cmd.program().as_str(), "cd" | "chdir" | "pushd") {
+            // A function or an alias of that name goes where the shared reader has it go.
+            let own = scope.redefines(&cmd.program());
+            cds.then((!own).then(|| cd_dirs(cmd, scope, &dirs)).flatten());
+            return;
         }
         let peeled;
         let cmd = if is_container_program(&cmd.program()) {
@@ -274,19 +287,23 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
                     peeled = p;
                     &peeled
                 }
-                None => continue,
+                None => return,
             }
         };
         let before = found.list.len();
         let mut label = what;
         for here in &mut dirs {
+            here.left = scope.oldpwd().map(Path::to_path_buf);
+            if ran {
+                here.steps_may = steps_may_after;
+            }
             label = judge(cmd, here, &mut found);
-            here.steps_may = steps_may_after;
         }
+        ran = true;
         if found.list.len() > before {
             what = label;
         }
-    }
+    });
     if found.list.is_empty() {
         return None;
     }
@@ -614,8 +631,10 @@ fn run_options(words: &[Word], here: &Here, found: &mut Findings, exec: bool) {
         let t = w.text.as_str();
         if t == "--" || !t.starts_with('-') || t == "-" {
             if rootfs && !exec {
-                if let Some(mount) = host_path_risk(t, here) {
-                    found.push_mount("the root filesystem", mount);
+                for path in as_globbed(w, here) {
+                    if let Some(mount) = host_path_risk(&path, here) {
+                        found.push_mount("the root filesystem", mount);
+                    }
                 }
             }
             return;
@@ -649,9 +668,38 @@ fn run_options(words: &[Word], here: &Here, found: &mut Findings, exec: bool) {
         if name == "--rootfs" {
             rootfs = true;
         }
-        check_option(&name, value, here, found);
+        // A mount given as a word of its own: the shell globs it whole before docker splits it at
+        // its colon.
+        let own_word = words.get(i + 1).filter(|_| used_next);
+        match own_word.filter(|_| matches!(name.as_str(), "-v" | "--volume" | "--mount")) {
+            Some(word) => {
+                for spec in as_globbed(word, here) {
+                    check_option(&name, Some(&spec), here, found);
+                }
+            }
+            None => check_option(&name, value, here, found),
+        }
         i += if used_next { 2 } else { 1 };
     }
+}
+
+/// What the shell hands the runtime for `word`, a word it globs whole: each path its pattern
+/// matches, the part after a colon included, through the shared matcher; with no match, or no
+/// pattern, the word as it is, whose variables [`host_path_risk`] fills in.
+fn as_globbed(word: &Word, here: &Here) -> Vec<String> {
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = targets::session_homes();
+    let home = homes.first().map(PathBuf::as_path);
+    let scope = targets::Scope::new(&env, home, None, &here.dir, false);
+    let mut out: Vec<String> = Vec::new();
+    for text in scope.texts(word).iter().filter(|t| t.pattern) {
+        let matched = targets::matched(&expand_home(&text.text), Some(&here.dir));
+        out.extend(matched.iter().map(|p| p.to_string_lossy().into_owned()));
+    }
+    if out.is_empty() {
+        out.push(word.text.clone());
+    }
+    out
 }
 
 /// One `run` option and its value.
@@ -854,7 +902,7 @@ fn denied_spelled_out(store: &Path, cwd: &Path, policy: &Policy, tier: Tier) -> 
 
 /// Whether a mount source names a path rather than a named volume.
 fn is_path_like(raw: &str) -> bool {
-    raw.starts_with(['/', '.', '~', '$', '%', '\\'])
+    raw.starts_with(['/', '.', '~', '$', '`', '%', '\\'])
         || raw.contains(['/', '\\'])
         || (raw.len() >= 2 && raw.as_bytes()[1] == b':')
 }
@@ -869,13 +917,18 @@ fn expand_home(raw: &str) -> String {
 }
 
 /// The directories the `cd` or `pushd` `cmd` may leave a shell in from each of `dirs`; `None` where
-/// it names no one folder (`cd -`, no directory or more than one). Each is judged as its text folds
-/// and as the system resolves it, whatever the options say: `-P` anywhere in an option cluster is
-/// physical in bash, zsh, dash and ksh, zsh takes it over a later `-L`, and bash and zsh fall back
-/// to the physical place where the text names none. An option word is never the directory. A folder
-/// the hook cannot place is marked so, unless its unknown parts name nothing by themselves
-/// ([`Here::below`]).
-fn cd_dirs<'a>(cmd: &SimpleCommand, dirs: &[Here<'a>]) -> Option<Vec<Here<'a>>> {
+/// it names no one folder (`cd -`, no directory or more than one, an entry of the directory stack)
+/// or goes through `CDPATH`: the shared reader has those ([`heres`]). Each is judged as its text
+/// folds and as the system resolves it, whatever the options say: `-P` anywhere in an option
+/// cluster is physical in bash, zsh, dash and ksh, zsh takes it over a later `-L`, and bash and zsh
+/// fall back to the physical place where the text names none. An option word is never the
+/// directory. A folder the hook cannot place is marked so, unless its unknown parts name nothing by
+/// themselves ([`Here::below`]).
+fn cd_dirs<'a>(
+    cmd: &SimpleCommand,
+    scope: &targets::Scope,
+    dirs: &[Here<'a>],
+) -> Option<Vec<Here<'a>>> {
     let mut options = true;
     let mut named = Vec::new();
     for word in cmd.words.iter().skip(1) {
@@ -891,17 +944,14 @@ fn cd_dirs<'a>(cmd: &SimpleCommand, dirs: &[Here<'a>]) -> Option<Vec<Here<'a>>> 
     let [to] = named.as_slice() else {
         return None;
     };
-    if to.text == "-" {
+    if to.text == "-" || scope.goes_elsewhere(to) {
         return None;
     }
-    let env = |name: &str| std::env::var(name).ok();
-    let homes = targets::session_homes();
-    let home = homes.first().map(PathBuf::as_path);
     let mut out: Vec<Here<'a>> = Vec::new();
     for here in dirs {
         let dir = &here.dir;
         // Its variables as the line has them there (`cd "$TMPDIR"/link/..`).
-        let scope = targets::Scope::new(&env, home, here.root, dir, false);
+        let scope = scope_in(scope, dir);
         let texts = scope.texts(to);
         if texts.is_empty() || texts.iter().any(|t| !t.empty.is_empty()) {
             let known = |spelled: &str| secretpath::known_in(&scope, spelled);
@@ -919,6 +969,24 @@ fn cd_dirs<'a>(cmd: &SimpleCommand, dirs: &[Here<'a>]) -> Option<Vec<Here<'a>>> 
             }
             continue;
         }
+        let matched = |text: &targets::Text| match text.pattern {
+            // Each folder a pattern matches; as it is where it matches none.
+            true => targets::matches(&text.text, Some(dir)),
+            false => Vec::new(),
+        };
+        let texts = texts.into_iter().flat_map(|text| {
+            let found = matched(&text);
+            let folders = found.iter().map(|path| targets::Text {
+                text: path.to_string_lossy().into_owned(),
+                pattern: false,
+                ..text.clone()
+            });
+            let folders: Vec<targets::Text> = folders.collect();
+            match folders.is_empty() {
+                true => vec![text],
+                false => folders,
+            }
+        });
         for text in texts {
             let spelled = expand_home(&text.text);
             let path = dir.join(&spelled);
@@ -965,6 +1033,49 @@ fn cd_dirs<'a>(cmd: &SimpleCommand, dirs: &[Here<'a>]) -> Option<Vec<Here<'a>>> 
         }
     }
     Some(out)
+}
+
+/// Where a command of the line runs after what [`cd_dirs`] does not read (`popd`, `cd -`, a `cd`
+/// through `CDPATH`, `env -C`, a function or a sourced file that moves the line), from the shared
+/// reader of the line's directory changes: as the shell spells the folder and where it is for the
+/// system ([`targets::Scope::dirs`]). `line` is the line where it starts.
+fn heres<'a>(scope: &targets::Scope, line: &Here<'a>) -> Vec<Here<'a>> {
+    let here = |dir: &Path, placed: Placed| Here {
+        left: scope.oldpwd().map(Path::to_path_buf),
+        placed,
+        ..line.at(dir)
+    };
+    if scope.unplaced_dir() || scope.dir.is_none() {
+        let dir = scope.dir.as_deref().unwrap_or(&line.dir);
+        return vec![here(dir, Placed::Lost)];
+    }
+    // Through a part the line makes or re-points a link at, it may be anywhere.
+    let placed = |dir: &Path| {
+        let texts = scope.texts(&Word::spelled(&dir.to_string_lossy()));
+        match texts
+            .iter()
+            .any(|t| t.made_part(None, line.links).is_some())
+        {
+            true if line.steps_may || line.own.makes => Placed::Lost,
+            true => Placed::Unsure,
+            false => Placed::Here,
+        }
+    };
+    let dirs = scope.dirs().into_iter().flatten();
+    dirs.map(|dir| here(dir, placed(dir))).collect()
+}
+
+/// The paths `text` names for a command running in `dir`: a pattern each path it matches, through
+/// its links too, and with no match, as the shell then passes it, as it is.
+fn expanded(text: &str, pattern: bool, dir: &Path) -> Vec<PathBuf> {
+    let matched = match pattern {
+        true => targets::matches(text, Some(dir)),
+        false => Vec::new(),
+    };
+    match matched.is_empty() {
+        true => vec![dir.join(text)],
+        false => matched,
+    }
 }
 
 /// Where `path` leads through the first link in it that the line makes, when the line says where
@@ -1046,9 +1157,12 @@ enum Placed {
 
 /// Where a command of the line runs, and what the line does to the links its host paths may go
 /// through.
+#[derive(Clone)]
 struct Here<'a> {
     /// The folder it runs in.
     dir: PathBuf,
+    /// The folder it was in before the last `cd` (`$OLDPWD`), where the hook knows it.
+    left: Option<PathBuf>,
     /// The links the line makes or re-points ([`targets::line_links`]).
     links: &'a LineLinks,
     /// A command of the line may make a link ([`targets::may_make_links`]).
@@ -1078,6 +1192,7 @@ impl<'a> Here<'a> {
     fn at(&self, dir: &Path) -> Here<'a> {
         Here {
             dir: dir.to_path_buf(),
+            left: self.left.clone(),
             links: self.links,
             links_may: self.links_may,
             own: self.own,
@@ -1126,7 +1241,7 @@ fn host_path_risk(raw: &str, here: &Here) -> Option<Mount> {
         });
     }
     let rooted =
-        raw.starts_with(['/', '~', '$', '%', '\\']) || raw.as_bytes().get(1) == Some(&b':');
+        raw.starts_with(['/', '~', '$', '`', '%', '\\']) || raw.as_bytes().get(1) == Some(&b':');
     let full = match rooted {
         true => raw.to_string(),
         false => lexical(&dir.join(raw)).to_string_lossy().into_owned(),
@@ -1136,7 +1251,8 @@ fn host_path_risk(raw: &str, here: &Here) -> Option<Mount> {
     let env = |name: &str| std::env::var(name).ok();
     let homes = targets::session_homes();
     let home = homes.first().map(PathBuf::as_path);
-    let scope = targets::Scope::new(&env, home, here.root, dir, false);
+    let scope =
+        targets::Scope::new(&env, home, here.root, dir, false).with_oldpwd(here.left.clone());
     let word = Word::spelled(raw);
     if let Some(under) = &here.below {
         let rests = in_folder(raw, rooted, &scope, dir);
@@ -1386,10 +1502,16 @@ fn compose_optarg(o: &str) -> bool {
     )
 }
 
-/// `compose [opts] up|run|create …` with words from `start` (after `compose`).
+/// `compose [opts] up|run|create …` with words from `start` (after `compose`). `-f` and
+/// `--project-directory` are read as the shell hands them over ([`compose_paths`]); after a `cd`
+/// the hook cannot place, a relative one, and the default files, in each worst folder.
 fn compose(words: &[Word], start: usize, here: &Here, found: &mut Findings) {
+    let bases = match here.placed {
+        Placed::Here => vec![here.dir.clone()],
+        Placed::Unsure | Placed::Lost => here.worst.to_vec(),
+    };
     let mut files: Vec<PathBuf> = Vec::new();
-    let mut project_dir = here.dir.clone();
+    let mut project_dirs = bases.clone();
     let mut i = start;
     let mut sub = None;
     while let Some(w) = words.get(i) {
@@ -1408,16 +1530,19 @@ fn compose(words: &[Word], start: usize, here: &Here, found: &mut Findings) {
             }
             _ => (t, None),
         };
-        let value = inline.or_else(|| words.get(i + 1).map(|w| w.text.as_str()));
+        let value = match inline {
+            Some(v) => Some(Word::spelled(v)),
+            None => words.get(i + 1).cloned(),
+        };
         match o {
             "-f" | "--file" => {
-                if let Some(v) = value {
-                    files.push(lexical(&here.dir.join(expand_home(v))));
+                if let Some(v) = &value {
+                    files.extend(compose_paths(v, &bases));
                 }
             }
             "--project-directory" => {
-                if let Some(v) = value {
-                    project_dir = lexical(&here.dir.join(expand_home(v)));
+                if let Some(v) = &value {
+                    project_dirs = compose_paths(v, &bases);
                 }
             }
             _ => {}
@@ -1436,23 +1561,51 @@ fn compose(words: &[Word], start: usize, here: &Here, found: &mut Findings) {
         run_options(&words[s + 1..], here, found, false);
     }
     if files.is_empty() {
-        if let Some(f) = COMPOSE_DEFAULTS
-            .iter()
-            .map(|n| project_dir.join(n))
-            .find(|p| p.is_file())
-        {
-            files.push(f);
-            files.extend(
-                COMPOSE_OVERRIDES
-                    .iter()
-                    .map(|n| project_dir.join(n))
-                    .find(|p| p.is_file()),
-            );
+        for project_dir in &project_dirs {
+            if let Some(f) = COMPOSE_DEFAULTS
+                .iter()
+                .map(|n| project_dir.join(n))
+                .find(|p| p.is_file())
+            {
+                files.push(f);
+                files.extend(
+                    COMPOSE_OVERRIDES
+                        .iter()
+                        .map(|n| project_dir.join(n))
+                        .find(|p| p.is_file()),
+                );
+            }
         }
     }
     for file in &files {
         compose_file(file, here, found);
     }
+}
+
+/// The paths a compose option's `value` names from each folder of `bases`, as the shell hands
+/// the value over: its variables filled in and a pattern by what it matches ([`expanded`]); as it
+/// is where the hook cannot fill it in.
+fn compose_paths(value: &Word, bases: &[PathBuf]) -> Vec<PathBuf> {
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = targets::session_homes();
+    let home = homes.first().map(PathBuf::as_path);
+    let mut out: Vec<PathBuf> = Vec::new();
+    for base in bases {
+        let texts = targets::Scope::new(&env, home, None, base, false).texts(value);
+        let mut found: Vec<PathBuf> = texts
+            .iter()
+            .flat_map(|text| expanded(&expand_home(&text.text), text.pattern, base))
+            .collect();
+        if texts.is_empty() {
+            found.push(base.join(expand_home(&value.text)));
+        }
+        for path in found.iter().map(|path| lexical(path)) {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
 }
 
 /// Judge every service (and top-level bind volume) of one compose file.
