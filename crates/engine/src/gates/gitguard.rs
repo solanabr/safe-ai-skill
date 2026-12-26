@@ -108,7 +108,7 @@ fn decide_in(
             discard(Reach::Paths, CHECKOUT_DISCARDS, tier, &mut out);
         }
     }
-    scan(command, effective(tier), 0, Mode::All, &mut out);
+    scan(command, effective(tier), Mode::All, &mut out);
     if line && tier < Tier::Medium && !policy.runtime.ci {
         spare_lossless(command, cwd, &mut out);
     }
@@ -140,7 +140,7 @@ pub fn decide_git_config_risk(command: &str, tier: Tier) -> Option<Verdict> {
         return None;
     }
     let mut out = Vec::new();
-    scan(command, effective(tier), 0, Mode::ConfigOnly, &mut out);
+    scan(command, effective(tier), Mode::ConfigOnly, &mut out);
     verdict(
         out,
         &TierContext {
@@ -151,26 +151,42 @@ pub fn decide_git_config_risk(command: &str, tier: Tier) -> Option<Verdict> {
 }
 
 /// H6: the code strings git runs as shell commands — `git submodule foreach CMD ARG…` (CMD and
-/// its arguments) and each `git rebase --exec CODE` / `-x CODE` — in source order, nested ones
-/// included. Feed each back through the Bash gates as a command of its own.
+/// its arguments) and each `git rebase --exec CODE` / `-x CODE` — in source order. Feed each back
+/// through the Bash gates as a command of its own, in a folder the hook does not know. The parser reads
+/// them too ([`shell_lines`]), with what is nested in them, so that is not listed.
 pub fn inner_commands(command: &str) -> Vec<String> {
     let mut out = Vec::new();
     if command.len() <= MAX_PARSE_BYTES && shell::either_spelling(command, may_concern) {
-        collect_inner(command, 0, &mut out);
+        // What a code string runs stands before its `git` in the parse.
+        let commands = shell::parse(command).commands;
+        let mut nested: Vec<String> = Vec::new();
+        for code in commands.iter().rev().flat_map(code_strings) {
+            match nested.iter().position(|inner| *inner == code) {
+                Some(at) => {
+                    nested.swap_remove(at);
+                }
+                None => {
+                    let inside = shell::parse(&code).commands;
+                    nested.extend(inside.iter().flat_map(code_strings));
+                    if !out.contains(&code) {
+                        out.push(code);
+                    }
+                }
+            }
+        }
+        out.reverse();
     }
     out
 }
 
-fn collect_inner(text: &str, depth: usize, out: &mut Vec<String>) {
-    if depth >= MAX_DEPTH {
-        return;
-    }
-    for cmd in &shell::parse(text).commands {
-        for code in git_code_strings(cmd) {
-            out.push(code.clone());
-            collect_inner(&code, depth + 1, out);
-        }
-    }
+/// The code strings of `submodule foreach` and `rebase --exec` that `cmd` gives git, the last first.
+fn code_strings(cmd: &SimpleCommand) -> Vec<String> {
+    let code = code_git_runs(&cmd.words);
+    let code = code.filter(|(sub, _)| matches!(*sub, "submodule" | "rebase"));
+    let code = code
+        .into_iter()
+        .flat_map(|(_, code)| code.into_iter().rev());
+    code.map(|code| code.text).collect()
 }
 
 /// `Off` keeps every ask and deny of `Relaxed`.
@@ -236,10 +252,7 @@ pub fn may_concern(command: &str) -> bool {
 }
 
 /// Scan `text` (the command, or a code string inside it) into `out`.
-fn scan(text: &str, tier: Tier, depth: usize, mode: Mode, out: &mut Vec<Finding>) {
-    if depth > MAX_DEPTH {
-        return;
-    }
+fn scan(text: &str, tier: Tier, mode: Mode, out: &mut Vec<Finding>) {
     if mode == Mode::All {
         env_scan(text, tier, 0, out);
     }
@@ -318,10 +331,10 @@ fn scan(text: &str, tier: Tier, depth: usize, mode: Mode, out: &mut Vec<Finding>
                 }
             }
         }
-        judge(cmd, &given, in_functions, tier, depth, mode, out);
+        judge(cmd, &given, in_functions, tier, mode, out);
     }
     for cmd in &expanded {
-        judge(cmd, &given, false, tier, depth, mode, out);
+        judge(cmd, &given, false, tier, mode, out);
     }
 }
 
@@ -386,7 +399,6 @@ fn judge(
     given: &[(String, Vec<String>)],
     called: bool,
     tier: Tier,
-    depth: usize,
     mode: Mode,
     out: &mut Vec<Finding>,
 ) {
@@ -400,7 +412,7 @@ fn judge(
                         words,
                         ..cmd.clone()
                     };
-                    judge(&spelled, given, called, tier, depth, mode, out);
+                    judge(&spelled, given, called, tier, mode, out);
                 }
                 return;
             }
@@ -433,9 +445,6 @@ fn judge(
         }
         "gh" if mode == Mode::All => gh_findings(cmd, tier, out),
         _ => {}
-    }
-    for code in git_code_strings(cmd) {
-        scan(&code, tier, depth + 1, mode, out);
     }
 }
 
@@ -1371,46 +1380,73 @@ fn push_findings(rest: &[Word], tier: Tier, out: &mut Vec<Finding>) {
     }
 }
 
-/// H6: the shell code strings a git command runs (see [`inner_commands`]).
-fn git_code_strings(cmd: &SimpleCommand) -> Vec<String> {
-    if cmd.program() != "git" {
-        return Vec::new();
+/// What git hands a shell for the command `words`, by its subcommand: `submodule foreach CMD ARG…`,
+/// `rebase --exec CODE` (`-x`), `bisect run CMD ARG…`, the filters of `filter-branch`, `difftool -x CODE`.
+fn code_git_runs(words: &[Word]) -> Option<(&str, Vec<Word>)> {
+    /// `filter-branch`'s options whose next word is shell code.
+    const FILTERS: [&str; 8] = [
+        "--setup",
+        "--env-filter",
+        "--tree-filter",
+        "--index-filter",
+        "--parent-filter",
+        "--msg-filter",
+        "--commit-filter",
+        "--tag-name-filter",
+    ];
+    if words
+        .first()
+        .is_none_or(|w| shell::base_name(&w.text) != "git")
+    {
+        return None;
     }
-    let Some(walk) = git_walk(&cmd.words) else {
-        return Vec::new();
+    let walk = git_walk(words)?;
+    let (sub, rest) = (walk.sub?, walk.rest);
+    let after = |options: &[&str]| -> Vec<Word> {
+        let pairs = rest.windows(2);
+        let pairs = pairs.filter(|pair| options.contains(&pair[0].text.as_str()));
+        pairs.map(|pair| pair[1].clone()).collect()
     };
-    let rest = walk.rest;
-    match walk.sub {
-        Some("submodule") => {
-            let mut i = 0;
-            while rest.get(i).is_some_and(|w| w.text.starts_with('-')) {
-                i += 1;
+    let part = |word: &Word, text: &str| Word {
+        text: text.to_string(),
+        ..word.clone()
+    };
+    let code = match sub {
+        "submodule" => {
+            let option = |w: &&Word| w.text.starts_with('-');
+            let at = rest.iter().take_while(option).count();
+            if rest.get(at)?.text != "foreach" {
+                return None;
             }
-            if rest.get(i).map(|w| w.text.as_str()) != Some("foreach") {
-                return Vec::new();
-            }
-            i += 1;
-            while let Some(w) = rest.get(i) {
-                if !w.text.starts_with('-') {
-                    break;
-                }
-                i += 1;
-                if w.text == "--" {
-                    break;
-                }
-            }
-            let Some((code, args)) = rest.get(i..).and_then(<[Word]>::split_first) else {
-                return Vec::new();
-            };
+            let own = rest.get(at + 1..)?;
+            let options = own.iter().take_while(option).count();
+            let options = own[..options]
+                .iter()
+                .position(|w| w.text == "--")
+                .map_or(options, |dashes| dashes + 1);
             // git runs `sh -c 'CMD "$@"' CMD ARG…`: CMD is code, each ARG one word.
-            let mut s = code.text.clone();
-            for a in args {
-                s.push(' ');
-                s.push_str(&shell_quote(&a.text));
-            }
-            vec![s]
+            let (code, args) = own.get(options..)?.split_first()?;
+            let args = shell::requoted(args);
+            let text = format!("{} {}", code.text, args.text);
+            vec![Word {
+                dynamic: code.dynamic || args.dynamic,
+                ..part(code, text.trim_end())
+            }]
         }
-        Some("rebase") => {
+        "bisect" => match rest.split_first()? {
+            (run, command) if run.text == "run" && !command.is_empty() => {
+                vec![shell::requoted(command)]
+            }
+            _ => return None,
+        },
+        "filter-branch" => after(&FILTERS),
+        "difftool" => {
+            let joined = rest
+                .iter()
+                .filter_map(|w| Some(part(w, w.text.strip_prefix("--extcmd=")?)));
+            joined.chain(after(&["-x", "--extcmd"])).collect()
+        }
+        "rebase" => {
             let mut out = Vec::new();
             let mut i = 0;
             while let Some(w) = rest.get(i) {
@@ -1418,9 +1454,9 @@ fn git_code_strings(cmd: &SimpleCommand) -> Vec<String> {
                 if t == "--" {
                     break;
                 }
-                let next = rest.get(i + 1).map(|w| w.text.clone());
+                let next = rest.get(i + 1).cloned();
                 let value = if let Some((o, v)) = t.split_once('=') {
-                    matches!(o, "--exec" | "--exe" | "--ex").then(|| v.to_string())
+                    matches!(o, "--exec" | "--exe" | "--ex").then(|| part(w, v))
                 } else if matches!(t, "--exec" | "--exe" | "--ex") {
                     i += 1;
                     next
@@ -1431,7 +1467,7 @@ fn git_code_strings(cmd: &SimpleCommand) -> Vec<String> {
                                 i += 1;
                                 next
                             } else {
-                                Some(cluster[x + 1..].to_string())
+                                Some(part(w, &cluster[x + 1..]))
                             }
                         }
                         _ => None,
@@ -1444,12 +1480,30 @@ fn git_code_strings(cmd: &SimpleCommand) -> Vec<String> {
             }
             out
         }
-        _ => Vec::new(),
-    }
+        _ => return None,
+    };
+    Some((sub, code))
 }
 
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
+/// The lines git hands a shell for the command `words` ([`code_git_runs`]), for the parser to read as it
+/// reads `sh -c`'s. `submodule foreach` sets names for its line: the folder of the project, and what the
+/// submodule is called in it. The filters of `filter-branch` run in a folder of their own.
+pub(crate) fn shell_lines(words: &[Word]) -> Vec<Word> {
+    const IN_A_SUBMODULE: &str = "toplevel=\"$(git rev-parse --show-toplevel)\"; name=submodule; \
+                                  sm_path=submodule; displaypath=submodule; sha1=HEAD; ";
+    let Some((sub, code)) = code_git_runs(words) else {
+        return Vec::new();
+    };
+    let before = match sub {
+        "submodule" => IN_A_SUBMODULE,
+        "filter-branch" => "cd \"$(mktemp -d)\"; ",
+        _ => "",
+    };
+    let line = |code: Word| Word {
+        text: format!("{before}{}", code.text),
+        ..code
+    };
+    code.into_iter().map(line).collect()
 }
 
 // ---- git config keys (E7) ------------------------------------------------------------------
@@ -2516,6 +2570,15 @@ fn env_scan(text: &str, tier: Tier, depth: usize, out: &mut Vec<Finding>) {
                 let code: Vec<&str> = st[i..].iter().map(|w| w.text.as_str()).collect();
                 codes.push(code.join(" "));
             }
+            "git" => {
+                let words = st[i - 1..].iter().map(|w| Word {
+                    text: w.text.clone(),
+                    quoted: w.quoted_at.is_some(),
+                    ..Word::default()
+                });
+                let code = code_git_runs(&words.collect::<Vec<_>>()).map(|(_, code)| code);
+                codes.extend(code.into_iter().flatten().map(|code| code.text));
+            }
             p if SHELLS.contains(&p) => {
                 let mut c_flag = false;
                 while let Some(w) = st.get(i) {
@@ -3365,9 +3428,42 @@ mod tests {
         );
         assert_eq!(
             inner_commands("git submodule foreach echo a b"),
-            vec!["echo 'a' 'b'".to_string()]
+            vec!["echo a b".to_string()]
         );
         assert!(inner_commands("git rebase -i main").is_empty());
+        // What is nested in one is read with it.
+        assert_eq!(
+            inner_commands("git submodule foreach 'git rebase --exec \"npm test\" main'; ls"),
+            vec!["git rebase --exec \"npm test\" main".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_parser_reads_what_git_hands_a_shell() {
+        for line in [
+            "git submodule foreach 'rm -rf x y'",
+            "git -C app submodule --quiet foreach --recursive rm -rf x y",
+            "git rebase -i -x 'rm -rf x y' main",
+            "git bisect run rm -rf x y",
+            "git bisect run sh -c 'rm -rf x y'",
+            "git filter-branch --tree-filter 'rm -rf x y' HEAD",
+            "git difftool -y --extcmd='rm -rf x y' HEAD",
+        ] {
+            let commands = shell::parse(line).commands;
+            let texts = |c: &SimpleCommand| -> Vec<String> {
+                c.words.iter().map(|w| w.text.clone()).collect()
+            };
+            let found = commands.iter().any(|c| texts(c) == ["rm", "-rf", "x", "y"]);
+            assert!(found, "{line}");
+        }
+        for line in [
+            "git bisect good rm",
+            "git submodule add foreach rm",
+            "git commit -m 'rebase --exec rm'",
+            "git filter-branch --subdirectory-filter rm HEAD",
+        ] {
+            assert_eq!(shell::parse(line).commands.len(), 1, "{line}");
+        }
     }
 
     #[test]

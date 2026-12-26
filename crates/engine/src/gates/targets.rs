@@ -1690,6 +1690,18 @@ impl<'a> Scope<'a> {
         self.variables.insert(name.to_string(), variable);
     }
 
+    /// The last name the pattern `text` matches on disk.
+    fn last_match(&self, text: &str) -> Option<Text> {
+        let pattern = self.dir.as_deref().unwrap_or(Path::new("")).join(text);
+        let options = glob::MatchOptions {
+            require_literal_leading_dot: true,
+            ..glob::MatchOptions::new()
+        };
+        let pattern = pattern.to_string_lossy();
+        let (found, _) = crate::localfs::expand_matched(&pattern, options, usize::MAX).ok()?;
+        Some(Text::of(&found.last()?.to_string_lossy()))
+    }
+
     /// What `$_` holds once `cmd` has run: its last word, as it read there, and after a pipe in bash
     /// nothing. `None` where it stays what it was: a test, the head of a loop, a command that feeds a
     /// pipe, and an `eval`, whose text sets it.
@@ -1706,6 +1718,10 @@ impl<'a> Scope<'a> {
         };
         let (_, mut value) = self.given(&given)?;
         if let Value::Set(texts) = &mut value {
+            // zsh keeps a pattern there, bash the last name it matched.
+            let patterns = texts.iter().filter(|t| last.splits && is_pattern(&t.text));
+            let matched: Vec<Text> = patterns.filter_map(|t| self.last_match(&t.text)).collect();
+            texts.extend(matched);
             texts.extend(streams.filter(|s| s.pipes_in).map(|_| Text {
                 empty: vec!["_".to_string()],
                 ..Text::default()

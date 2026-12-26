@@ -287,7 +287,7 @@ fn machine_reads(words: &[Word]) -> Option<Reads> {
 
 /// `words` as a line that a shell reads back into the same words: a word that had quotes quoted where
 /// it needs it, one that had none and an expansion as written (a `~` that began it is the home again).
-pub(super) fn requoted(words: &[Word]) -> Word {
+pub(crate) fn requoted(words: &[Word]) -> Word {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c);
     let quoted = |word: &Word| match word.dynamic
         || !word.quoted

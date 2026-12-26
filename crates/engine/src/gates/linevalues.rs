@@ -835,7 +835,7 @@ pub(crate) fn line_lists(text: &str) -> Vec<List> {
         let mut words: Vec<String> = words
             .into_iter()
             .map(|word| home_spelled(word, !quoted, before.as_deref()))
-            .filter(|word| known_text(word) || one_substitution(word))
+            .filter(|word| known_text(word) || one_substitution(word) || is_mixed(word))
             .collect();
         let numbered = numbered && words.len() == count && words.iter().all(|w| known_text(w));
         match lists.iter_mut().find(|list| list.name == name) {
@@ -863,15 +863,24 @@ pub(crate) fn line_lists(text: &str) -> Vec<List> {
     };
     for name in list_names(text) {
         let Some((words, one)) = shell::list_words(&parsed, name) else {
-            // `A=($(cat f))`: its words are what the command prints.
+            // `A=($(cat f))`: its words are what the command prints; and `A=("$HOME/x/$(cat f)" b)`.
             let given = parsed.steps.iter().filter_map(|step| match step {
                 shell::Step::Assign(word) => assignment(&word.text),
                 _ => None,
             });
             for (_, value) in given.filter(|(given, _)| *given == name) {
                 let inner = value.strip_prefix('(').and_then(|v| v.strip_suffix(')'));
-                let inner = inner.map(str::trim).filter(|inner| one_substitution(inner));
-                give(name, inner.map(String::from).into_iter().collect(), false);
+                let inner = inner.map(str::trim).unwrap_or_default();
+                let words = match one_substitution(inner) {
+                    true => vec![inner.to_string()],
+                    false => {
+                        let parsed = shell::parse(&format!("A {inner}"));
+                        let words = parsed.commands.iter().find(|cmd| cmd.program() == "a");
+                        let words = words.iter().flat_map(|cmd| cmd.words.iter().skip(1));
+                        words.map(|word| word.text.clone()).collect()
+                    }
+                };
+                give(name, words, false);
             }
             continue;
         };
@@ -1307,7 +1316,7 @@ fn list_names(text: &str) -> Vec<&str> {
 /// itself in place too ([`uncased`]), with every reading of that text.
 pub(crate) fn readings(command: &str, cwd: &Path) -> Result<Vec<String>, TooMany> {
     let mut texts = line_readings(command, cwd)?;
-    if let Some(plain) = uncased(command) {
+    for plain in uncased(command).into_iter().chain(through_names(command)) {
         let read = line_readings(&plain, cwd)?;
         for text in std::iter::once(plain).chain(read) {
             if text != command && !texts.contains(&text) {
@@ -1316,6 +1325,44 @@ pub(crate) fn readings(command: &str, cwd: &Path) -> Result<Vec<String>, TooMany
         }
     }
     Ok(texts)
+}
+
+/// `command` with what another variable names in place, one text for each name the line gives it: `${D}`
+/// for `${!N}` and zsh's `${(P)N}` with `N=D`. None past [`MAX_READINGS`] names, but the first ones.
+fn through_names(command: &str) -> Vec<String> {
+    const FORMS: [&str; 2] = ["${!", "${(P)"];
+    if !FORMS.iter().any(|form| command.contains(form)) {
+        return Vec::new();
+    }
+    let is_name = |text: &str| {
+        text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let mut texts: Vec<String> = Vec::new();
+    for (name, other) in assigned(command, false) {
+        if !is_name(&other) || texts.len() == MAX_READINGS {
+            continue;
+        }
+        let mut text = command.to_string();
+        for spelled in FORMS.map(|form| format!("{form}{name}")) {
+            // `${!N*}` and `${!A[@]}` list names and keys.
+            let ends = |c: char| matches!(c, '}' | ':' | '%' | '#' | '/' | '-' | '+' | '^' | ',');
+            let parts: Vec<&str> = text.split(spelled.as_str()).collect();
+            let mut put = parts[0].to_string();
+            for part in &parts[1..] {
+                match part.starts_with(ends) {
+                    true => put.push_str(&format!("${{{other}")),
+                    false => put.push_str(&spelled),
+                }
+                put.push_str(part);
+            }
+            text = put;
+        }
+        if text != command && !texts.contains(&text) {
+            texts.push(text);
+        }
+    }
+    texts
 }
 
 /// [`readings`] of `command` as it is written.
@@ -3154,28 +3201,29 @@ fn pattern_values(effect: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The values of `effect` that hold a command substitution among other text the line spells out
-/// (`$HOME/x/$(cat f)`): [`cuts_to_text`] reads them, and nothing else does.
+/// The values of `effect` that [`cuts_to_text`] reads ([`is_mixed`]).
 fn mixed_values(effect: &[(String, String)]) -> Vec<(String, String)> {
-    let mixed = |value: &str| {
-        let (mut spelled, mut rest, mut holds) = (String::new(), value, false);
-        while let Some(at) = rest.find(['$', '`']) {
-            let (before, from) = rest.split_at(at);
-            let Some(expansion) = secretpath::expansion_at(from) else {
-                return false;
-            };
-            let code = expansion.starts_with('`')
-                || (expansion.starts_with("$(") && !expansion.starts_with("$(("));
-            holds |= code;
-            spelled.push_str(before);
-            spelled.push_str(if code { "" } else { expansion });
-            rest = &from[expansion.len()..];
-        }
-        spelled.push_str(rest);
-        holds && !spelled.is_empty() && known_text(&spelled)
-    };
-    let values = effect.iter().filter(|(_, value)| mixed(value));
+    let values = effect.iter().filter(|(_, value)| is_mixed(value));
     values.cloned().collect()
+}
+
+/// Whether `value` holds a command substitution among other text the line spells out (`$HOME/x/$(cat f)`).
+fn is_mixed(value: &str) -> bool {
+    let (mut spelled, mut rest, mut holds) = (String::new(), value, false);
+    while let Some(at) = rest.find(['$', '`']) {
+        let (before, from) = rest.split_at(at);
+        let Some(expansion) = secretpath::expansion_at(from) else {
+            return false;
+        };
+        let code = expansion.starts_with('`')
+            || (expansion.starts_with("$(") && !expansion.starts_with("$(("));
+        holds |= code;
+        spelled.push_str(before);
+        spelled.push_str(if code { "" } else { expansion });
+        rest = &from[expansion.len()..];
+    }
+    spelled.push_str(rest);
+    holds && !spelled.is_empty() && known_text(&spelled)
 }
 
 #[cfg(test)]

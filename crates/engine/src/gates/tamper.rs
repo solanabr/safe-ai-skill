@@ -2451,7 +2451,8 @@ struct Place {
 /// may be any name, nor at tier Off one whose last part is a pattern. Where only a part that names
 /// nothing leads to that folder, it counts by a name of ours alone. At every tier a part the hook
 /// cannot know in a folder that holds safe-ai-skill's own files by name is each own name it could be
-/// ([`own_readings`]); the command `ends` the word when it removes, moves away or locks it
+/// ([`own_readings`]), and so is, above Off, a pattern that a value of the line spells, where the
+/// command `ends` it; the command `ends` the word when it removes, moves away or locks it
 /// ([`ended_words`]).
 #[allow(clippy::type_complexity)] // Three lists, as LinkedLine::kind takes them.
 fn linked_places(
@@ -2579,27 +2580,35 @@ fn linked_places(
     let forms = forms
         .iter()
         .filter(|form| word.dynamic && form.contains('/'));
-    for any in forms.filter_map(|form| secretpath::any_name(form, &known)) {
-        let spelled = any.spellings.iter().map(|text| Word::spelled(text));
-        for text in spelled.flat_map(|word| scope.texts(&word)) {
-            for dir in &dirs {
-                for (own, above) in own_readings(&text.text, *dir, protected) {
-                    if above && ends {
-                        let below = own_folders(protected).into_iter();
-                        let below = below.filter(|path| path.starts_with(&format!("{own}/")));
-                        places.extend(below.map(|path| Place {
-                            path,
-                            names: Names::Live,
-                            guess: Some(Below::Printed),
-                        }));
-                    }
-                    let reading = targets::Text {
-                        pattern: targets::is_pattern(&own),
-                        text: own,
-                        ..targets::Text::default()
-                    };
-                    texts.push((reading, whole, Some(Below::Printed)));
+    let any = forms.filter_map(|form| secretpath::any_name(form, &known));
+    let any = any.flat_map(|any| any.spellings);
+    let mut read: Vec<targets::Text> = any
+        .flat_map(|text| scope.texts(&Word::spelled(&text)))
+        .collect();
+    // A pattern the line spells in another place than the word (`set -- ~/.claude/plugins/data; rm -rf
+    // "$1"/*`), for what removes its matches.
+    let patterns = texts.iter().filter(|(text, _, guess)| {
+        ends && any_names && unset.is_none() && guess.is_none() && text.pattern
+    });
+    read.extend(patterns.map(|(text, _, _)| text.clone()));
+    for text in read {
+        for dir in &dirs {
+            for (own, above) in own_readings(&text.text, *dir, protected) {
+                if above && ends {
+                    let below = own_folders(protected).into_iter();
+                    let below = below.filter(|path| path.starts_with(&format!("{own}/")));
+                    places.extend(below.map(|path| Place {
+                        path,
+                        names: Names::Live,
+                        guess: Some(Below::Printed),
+                    }));
                 }
+                let reading = targets::Text {
+                    pattern: targets::is_pattern(&own),
+                    text: own,
+                    ..targets::Text::default()
+                };
+                texts.push((reading, whole, Some(Below::Printed)));
             }
         }
     }

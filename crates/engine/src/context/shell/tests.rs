@@ -1353,6 +1353,60 @@ fn a_command_behind_positional_parameters_or_a_lookup_is_read() {
         .any(|w| w == &v(&["git", "$@"])));
 }
 
+/// The words of the line's last command, with its positional parameters in place.
+#[test]
+fn a_positional_parameter_stands_for_what_the_line_gives_it() {
+    for (line, want) in [
+        ("set -- a b c; x \"$1\" $3", &["x", "a", "c"][..]),
+        ("set -- a b c; x \"${@:2}\"", &["x", "b", "c"]),
+        ("set -- a b c; x \"${@:2:1}\"", &["x", "b"]),
+        ("set -- a b c; x \"${@: -1}\"", &["x", "c"]),
+        ("set -- a b c; x \"${!#}\"", &["x", "c"]),
+        ("set -- a b c; x \"${@:$N}\"", &["x", "a", "b", "c"]),
+        (
+            "set -- a b; x \"$1/s\" \"${2}.t\" $3/u",
+            &["x", "a/s", "b.t", "/u"],
+        ),
+        (
+            "set -- ~ '~'; x \"$1/s\" \"$2/s\"",
+            &["x", "$HOME/s", "~/s"],
+        ),
+        (
+            "set -- ~/a/b; x \"${1%/b}\" \"${1##*/}\"",
+            &["x", "$HOME/a", "b"],
+        ),
+        ("set -- a b c; shift; x \"$1\"", &["x", "b"]),
+        ("set -- a b c; shift 2; x \"$@\"", &["x", "c"]),
+        ("set -- a b; (shift); x \"$1\"", &["x", "a"]),
+        ("set -- a b; y=$(shift); x \"$1\"", &["x", "a"]),
+        // One that may have run, or that a later round has.
+        ("set -- a b; t && shift; x \"$1\"", &["x", "a", "b"]),
+        ("set -- a b; t && shift; x \"$1/s\"", &["x", "a/s", "b/s"]),
+        (
+            "set -- a b; while t; do x \"$1\" -v; shift; done",
+            &["x", "a", "b", "-v"],
+        ),
+        // A `set` that may not have run leaves the script's own.
+        ("t && set -- a; x \"$1/s\"", &["x", "a/s", "$1/s"]),
+        ("set -- \"$1/s\"; x \"$1/t\"", &["x", "$1/s/t"]),
+        // None the line gives: as written.
+        ("x \"$1\" \"$1/s\"", &["x", "$1", "$1/s"]),
+        ("shift; x \"$1/s\"", &["x", "$1/s"]),
+        ("set -- a; f() { x \"$1/s\"; }", &["x", "$1/s"]),
+        ("sh -c 'shift; x \"$1\"' _ a b", &["x", "b"]),
+    ] {
+        let parsed = parse(line);
+        let last = parsed.commands.iter().rfind(|cmd| cmd.program() == "x");
+        let words = last.map(|cmd| {
+            cmd.words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(words.as_deref(), Some(want), "{line}");
+    }
+}
+
 #[test]
 fn the_command_a_trap_sets_is_read() {
     for c in [

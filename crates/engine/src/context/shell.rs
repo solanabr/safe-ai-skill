@@ -40,7 +40,7 @@ use std::rc::Rc;
 
 pub(crate) use command::looked_up;
 use command::{finish_command, input_files, is_stdin_path};
-pub(crate) use elsewhere::{machine_runs_input, machine_runs_shell, machine_words};
+pub(crate) use elsewhere::{machine_runs_input, machine_runs_shell, machine_words, requoted};
 pub use family::{
     could_spell_family, dynamic_family_program, is_gated_word, mentions_family, FAMILY,
     FAMILY_VERBS, GATED_SEGMENTS,
@@ -406,6 +406,10 @@ pub struct Parsed {
     /// The positional parameters a `set --` or a `sh -c SCRIPT ARG0 ARG…` gives the commands being
     /// read, `$0` first: a command that names them is also read with them in place.
     pub(crate) positional: Option<Vec<Word>>,
+    /// Some of them may have been shifted off by then: a `shift` in a branch or a loop.
+    pub(crate) shifted: bool,
+    /// The `set --` that gives them may not run: they may also be the script's own.
+    pub(crate) perhaps_set: bool,
     /// The aliases the line defines (`alias k='…'`, zsh's `alias -g X='…'`), in source order: a later
     /// command that starts with the name, or holds a global one as a word, runs the text.
     pub(crate) aliases: Vec<Alias>,
@@ -848,6 +852,9 @@ fn parse_given(
     let since = Some(out.commands.len());
     let here = out.order.here();
     out.steps.push(Step::Enter { process, kept });
+    // What a subshell or a substitution does to the positional parameters ends with it.
+    let own = !process && !kept;
+    let outer = own.then(|| (out.positional.clone(), out.shifted, out.perhaps_set));
     let mut lx = Lexer::new(script, depth, out);
     lx.given = given;
     lx.run(indirect);
@@ -859,6 +866,9 @@ fn parse_given(
     };
     out.steps.push(Step::Leave);
     out.order.back(here);
+    if let Some(outer) = outer {
+        (out.positional, out.shifted, out.perhaps_set) = outer;
+    }
     if depth > 0 {
         variables::leave(out, before);
     }

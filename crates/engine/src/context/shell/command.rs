@@ -1,4 +1,5 @@
 use crate::context::{sets_unseen, Argv};
+use crate::gates::{linevalues, secretpath};
 
 use super::carriers::{self, Carried, Runs as CarriedRuns};
 use super::family::{note_config_var, runs_project_script};
@@ -20,6 +21,7 @@ use super::{
     xargs, Alias, Lexer, Output, Parsed, Pending, Reads, Redirection, ShellInput, SimpleCommand,
     Stdin, Step, Streams, Text, Word, FAMILY, LAUNCHERS, RESERVED, SHELLS,
 };
+use crate::gates::gitguard;
 
 /// Most scripts made of the line's variables ([`run_script`]); a line with more counts as nested too
 /// deep.
@@ -298,6 +300,8 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
     let mut unfed: Option<xargs::Handing> = None;
     // The aliases expanded in this command so far: one is not expanded again inside itself.
     let mut aliased: Vec<String> = Vec::new();
+    // The positional parameters in it are in place.
+    let mut placed = false;
 
     loop {
         // Reserved words and `NAME=value` prefixes. Before a command those last for it alone.
@@ -372,11 +376,11 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             }
         }
         // `"$@"`, `$1` where the line gives them (`set --`, `sh -c '"$@"' _ CMD`), outside a function
-        // (whose own they are not): the command they make.
-        if let Some(params) = &out.positional {
-            let expanded = with_positional(&words, params);
+        // (whose own they are not): the command they make. Once: one may hold a parameter of its own.
+        if let Some(params) = out.positional.as_ref().filter(|_| !placed) {
+            let expanded = with_positional(&words, params, out.shifted, out.perhaps_set);
             if expanded != words && !expanded.iter().any(|w| positional(w).is_some()) {
-                indirect = true;
+                (indirect, placed) = (true, true);
                 words = expanded;
                 continue;
             }
@@ -782,6 +786,23 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                 let mut params = vec![shell_itself()];
                 params.extend(given.iter().cloned());
                 out.positional = Some(params);
+                out.shifted = shifts_in_a_loop(&out.source);
+                out.perhaps_set = !always;
+            }
+        }
+        "shift" => {
+            let count = args
+                .first()
+                .map_or(Some(1), |w| w.text.parse::<usize>().ok());
+            match (&mut out.positional, count) {
+                // A function's own, or a script's.
+                (None, _) => {}
+                // Off the front, `$0` stays.
+                (Some(params), Some(count)) if always && count < params.len() => {
+                    params.drain(1..=count);
+                }
+                // One that may not run, in a subshell or in a loop: each may be a later one.
+                _ => out.shifted = true,
             }
         }
         "printf" if args.first().is_some_and(|w| w.text == "-v") => {
@@ -825,12 +846,18 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                     // The words after the script are its `$0`, `$1`, …
                     let after = args.iter().position(|w| std::ptr::eq(w, script));
                     let params = after.and_then(|at| args.get(at + 1..)).unwrap_or_default();
+                    let before = (out.shifted, out.perhaps_set);
                     let outer = match params.is_empty() {
                         true => out.positional.clone(),
-                        false => out.positional.replace(params.to_vec()),
+                        false => {
+                            out.shifted = shifts_in_a_loop(&script.text);
+                            out.perhaps_set = false;
+                            out.positional.replace(params.to_vec())
+                        }
                     };
                     let code = run_script(out, script, &subs, depth);
                     out.positional = outer;
+                    (out.shifted, out.perhaps_set) = before;
                     if code.open {
                         opaque_shell(out, &code.text, depth);
                     }
@@ -960,6 +987,12 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             }
             if stdin {
                 reads = Reads::Elsewhere(elsewhere::Place::Host);
+            }
+        }
+        // `git submodule foreach CODE`, `git rebase --exec CODE`, `git bisect run CMD`.
+        "git" => {
+            for line in gitguard::shell_lines(&words) {
+                run_line(out, &line, &subs, depth);
             }
         }
         // A command for a virtual machine of this one runs there, as on another host.
@@ -1180,35 +1213,183 @@ fn shell_itself() -> Word {
     }
 }
 
-/// The positional parameter a word is (`$@`, `${*}`, `$1`), as what [`with_positional`] does with
-/// it: `None` for every one, `Some(n)` for `$n`.
-fn positional(word: &Word) -> Option<Option<usize>> {
+/// Which positional parameters a word is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Positional {
+    /// `$@`, `${*}`, and a slice of them by a number the line does not show.
+    All,
+    /// `$1`.
+    One(usize),
+    /// `${@:2}`, `${@:2:1}`: from one on, a count of them; from the end where it is negative.
+    From(isize, Option<usize>),
+}
+
+/// The positional parameters that `word` is, all of it (`$@`, `$1`, `${@:2}`, `${@: -1}`, `${!#}`).
+fn positional(word: &Word) -> Option<Positional> {
     let name = word.text.strip_prefix('$').filter(|_| word.dynamic)?;
-    let name = name
-        .strip_prefix('{')
-        .and_then(|n| n.strip_suffix('}'))
-        .unwrap_or(name);
+    let braced = name.strip_prefix('{').and_then(|n| n.strip_suffix('}'));
+    let name = braced.filter(|inner| !inner.contains('}')).unwrap_or(name);
+    if name == "!#" {
+        return Some(Positional::From(-1, None));
+    }
+    if let Some(slice) = name.strip_prefix(['@', '*']).filter(|_| braced.is_some()) {
+        let Some(slice) = slice.strip_prefix(':') else {
+            return slice.is_empty().then_some(Positional::All);
+        };
+        let (from, count) = match slice.split_once(':') {
+            Some((from, count)) => (from, Some(count)),
+            None => (slice, None),
+        };
+        let plain = |text: &str| text.trim().trim_matches(['(', ')']).trim().to_string();
+        let from = match plain(from).as_str() {
+            "$#" | "#" => Some(-1),
+            number => number.parse::<isize>().ok(),
+        };
+        let count = count.map(|count| plain(count).parse::<usize>().ok());
+        return Some(match (from, count) {
+            (Some(from), None) => Positional::From(from, None),
+            (Some(from), Some(Some(count))) => Positional::From(from, Some(count)),
+            _ => Positional::All,
+        });
+    }
     match name {
-        "@" | "*" => Some(None),
+        "@" | "*" => Some(Positional::All),
         n if (1..=2).contains(&n.len()) && n.chars().all(|c| c.is_ascii_digit()) => {
-            n.parse().ok().map(Some)
+            n.parse().ok().map(Positional::One)
         }
         _ => None,
     }
 }
 
 /// `words` with each positional parameter replaced by what `params` (`$0` first) gives it: every
-/// one after `$0` for `$@` and `$*`, the one it numbers for `$n` (nothing past the last).
-fn with_positional(words: &[Word], params: &[Word]) -> Vec<Word> {
+/// one after `$0` for `$@` and `$*`, the one it numbers for `$n` (nothing past the last), those a slice
+/// takes, and `$n` inside a longer word (`"$1/src"`). Where some may have been `shifted` off by then,
+/// `$n` is each from it on. Where they are `perhaps` not given at all, a longer word is also as written.
+fn with_positional(words: &[Word], params: &[Word], shifted: bool, perhaps: bool) -> Vec<Word> {
     let mut out = Vec::with_capacity(words.len());
-    for word in words {
-        match positional(word) {
-            None => out.push(word.clone()),
-            Some(None) => out.extend(params.iter().skip(1).cloned()),
-            Some(Some(n)) => out.extend(params.get(n).cloned()),
-        }
+    // `for d; do` goes over `"$@"`; what `find` puts there (`{}`) no loop reads by that name.
+    let given = params
+        .iter()
+        .skip(1)
+        .all(|param| !param.text.contains("{}"));
+    let over_all = matches!(words, [first, _] if given && first.text == "for" && !first.quoted);
+    let all = ["in", "$@"].map(|text| Word {
+        text: text.to_string(),
+        dynamic: text == "$@",
+        ..Word::default()
+    });
+    let all = all.iter().filter(|_| over_all);
+    for word in words.iter().chain(all) {
+        let (from, count) = match positional(word) {
+            None => {
+                let moves = if shifted { params.len() } else { 1 };
+                let mut read: Vec<Word> = Vec::new();
+                for word in (0..moves).filter_map(|moved| within(word, params, moved)) {
+                    if !read.contains(&word) {
+                        read.push(word);
+                    }
+                }
+                if perhaps || read.is_empty() {
+                    read.retain(|read| read != word);
+                    read.push(word.clone());
+                }
+                out.extend(read);
+                continue;
+            }
+            Some(Positional::All) => (1, None),
+            Some(Positional::One(n)) => (n, (!shifted || n == 0).then_some(1)),
+            Some(Positional::From(from, count)) => {
+                let from = match from < 0 {
+                    true => params.len().saturating_add_signed(from).max(1),
+                    false => from.unsigned_abs(),
+                };
+                (from, count.filter(|_| !shifted))
+            }
+        };
+        let taken = params.iter().skip(from);
+        out.extend(taken.take(count.unwrap_or(usize::MAX)).cloned());
     }
     out
+}
+
+/// `word` with each `$n` and `${n}` it holds among other text as what `params` gives it once `moved` of
+/// them are shifted off. `None` where that is past the last one.
+fn within(word: &Word, params: &[Word], moved: usize) -> Option<Word> {
+    let mut found = word.clone();
+    if !word.dynamic {
+        return (moved == 0).then_some(found);
+    }
+    let (mut text, mut rest) = (String::new(), word.text.as_str());
+    while let Some(at) = rest.find('$') {
+        let (before, from) = rest.split_at(at);
+        text.push_str(before);
+        let inner = &from[1..];
+        let braced = inner
+            .strip_prefix('{')
+            .and_then(|inner| inner.split_once('}'));
+        let (name, after) = match braced {
+            Some((name, after)) => (name, after),
+            None => inner.split_at(inner.chars().next().map_or(0, char::len_utf8)),
+        };
+        let number = name.parse::<usize>().ok();
+        let number = number.filter(|n| *n > 0 && name.len() <= 2 && !name.starts_with('+'));
+        match number {
+            Some(n) => {
+                let param = params.get(n + moved);
+                if param.is_none() && moved > 0 {
+                    return None;
+                }
+                text.push_str(&param.map(as_value).unwrap_or_default());
+                rest = after;
+            }
+            // A cut of one (`${1%/x}`), where it reads as one text.
+            None => match cut_parameter(from, params, moved) {
+                Some((cut, len)) => {
+                    text.push_str(&cut);
+                    rest = &from[len..];
+                }
+                None => {
+                    text.push('$');
+                    rest = inner;
+                }
+            },
+        }
+    }
+    text.push_str(rest);
+    found.dynamic = text.contains(['$', '`']);
+    found.text = text;
+    // A word with none is itself, once.
+    (moved == 0 || found != *word).then_some(found)
+}
+
+/// The text of `param` inside another word: a `~` it was given with is the home in quotes too, by now.
+fn as_value(param: &Word) -> String {
+    let below = param.text.strip_prefix('~').filter(|_| !param.quoted);
+    match below.filter(|below| below.is_empty() || below.starts_with('/')) {
+        Some(below) => format!("$HOME{below}"),
+        None => param.text.clone(),
+    }
+}
+
+/// The value of the cut of a positional parameter that `text` starts with (`${1%/x}`), and the length of
+/// the expansion, where the hook reads the cut as one text ([`linevalues::put_variable`]).
+fn cut_parameter(text: &str, params: &[Word], moved: usize) -> Option<(String, usize)> {
+    let inner = text.strip_prefix("${")?;
+    let digits = inner.len() - inner.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let number: usize = inner[..digits].parse().ok().filter(|n| *n > 0)?;
+    let param = params.get(number.checked_add(moved)?)?;
+    let spelled = secretpath::expansion_at(text)?;
+    let cut = linevalues::put_variable(spelled, &inner[..digits], &as_value(param));
+    (cut != spelled).then_some((cut, spelled.len()))
+}
+
+/// Whether the line `source` may shift its positional parameters in a loop, which reads them before the
+/// `shift` that a later round has run (`while [ $# -gt 0 ]; do rm "$1"; shift; done`).
+fn shifts_in_a_loop(source: &str) -> bool {
+    let mut words = source.split(|c: char| c.is_whitespace() || ";&|(){}'\"".contains(c));
+    let has = |word: &str| words.clone().any(|w| w == word);
+    let shifts = has("shift");
+    shifts && words.any(|w| w == "do")
 }
 
 /// The program a lookup in a program word finds: `$(which X)`, `` `command -v X` ``, `$(type -p

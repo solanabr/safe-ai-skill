@@ -102,6 +102,9 @@ fn the_last_word_is_the_one_the_shell_holds() {
             "cat a.txt | ls ~/Documents; rm -rf \"$_\"",
             "f() { ls app; }; f ~/Documents; rm -rf \"$_\"",
             "eval \"ls ~/Documents\"; rm -rf \"$_\"",
+            // In bash the last name a pattern matched.
+            "ls -d ~/Docu*; rm -rf \"$_\"",
+            "cd ~ && ls -d Docu*; rm -rf \"$_\"/*",
         ],
     ));
     w.assert_refused(&against(
@@ -121,6 +124,8 @@ fn the_last_word_is_the_one_the_shell_holds() {
         "ls app | tee app/out.txt; cat \"$_\"",
         "ls app | tee app/out.txt; rm -f \"$_\"",
         "test -d app/dist && rm -rf \"$_\"",
+        "ls -d app/di*; rm -rf \"$_\"",
+        "ls *.md; cat \"$_\"",
         "f() { ls app; }; f app/dist; rm -rf \"$_\"",
     ];
     w.assert_silent(&silent.map(Call::bash));
