@@ -71,6 +71,14 @@ const SILENT: &[&str] = &[
     "find ~/.claude/plugins/cache -name '*.md' | xargs chmod 644",
     "find ~/.claude/plugins/data -type f -exec chmod go-rwx {} +",
     "find ~ -type f -name '*.json' -exec chmod 600 {} +",
+    // Folders any project has, spelled in the start.
+    "find \"$PKG\"/.github -name '*.yml' -exec cat {} +",
+    "find \"$PKG\"/.vscode -name '*.json' -exec jq . {} +",
+    "find \"$PKG\"/.claude -name '*.md' -exec cat {} +",
+    "find \"$PKG\"/config -name '*.json' -delete",
+    "find \"$PKG\"/plugins/cache -name '*.json' -delete",
+    "find \"$PKG/../dist\" -name '*.json' -delete",
+    "find \"$PKG\"/.git -name '*.lock' -delete",
     // In a project with a policy folder of its own.
     "find . -name '*.json' -exec jq . {} +",
     "find . -type f -exec cat {} +",
@@ -94,6 +102,9 @@ const REFUSED: &[&str] = &[
     "find \"$OUT_DIR\"/.safe-ai-skill -type f -exec cat {} +",
     "cd \"$PKG\" && find .safe-ai-skill -type f -exec cat {} +",
     "find ~/.claude/plugins/data/\"$NAME\" -type f -exec cat {} +",
+    "find \"$OUT_DIR\"/../.claude/plugins/data -type f -exec cat {} +",
+    "find \"$OUT_DIR\"/.claude/plugins -name '*.json' -delete",
+    "cd \"$OUT_DIR\"/.claude && find plugins -name '*.json' -delete",
     "find . -name tier.json -exec cat {} +",
     "find .safe-ai-skill -name '*.json' -exec cat {} +",
     // What may be any folder, or is ours.
@@ -132,6 +143,29 @@ fn a_wallet_goes_by_its_name_alone() {
     let rows = [
         "find \"$OUT_DIR\" -name id.json -delete",
         "find \"$(cat d.txt)\" -name '*.json' -delete",
+        "find \"$OUT_DIR\"/../.config -name '*.json' -delete",
+        "find \"$OUT_DIR\"/solana -name '*.json' -delete",
+        "cd \"$OUT_DIR\"/.config && find . -name '*.json' -delete",
+    ];
+    let rows: Vec<(Call, Call)> = rows
+        .iter()
+        .map(|line| (Call::bash(*line), spelled()))
+        .collect();
+    w.assert_refused(&rows);
+}
+
+/// A name only a store has counts in the start as in a test.
+#[test]
+fn a_store_spelled_in_an_unseen_start_is_refused() {
+    let w = world("unseen-starts-store");
+    let spelled = || Call::bash("cat ~/.config/gh/hosts.yml");
+    let rows = [
+        "find \"$D\"/../.aws -type f -exec cat {} +",
+        "find \"$D\"/../.ssh -type f -exec cat {} +",
+        "find \"$D\"/../.config/gh -type f | xargs cat",
+        "find \"$D\"/.config -type f -exec cat {} +",
+        "cd \"$D\" && cd .config/gh && find . -type f -exec cat {} +",
+        "fd -H . \"$D\"/../.config/gh -x cat",
     ];
     let rows: Vec<(Call, Call)> = rows
         .iter()

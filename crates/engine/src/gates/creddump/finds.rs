@@ -162,6 +162,7 @@ impl Places {
                 shows: &only_shows,
                 unset_anywhere: false,
                 holds: &|_| false,
+                spelled: &|tail| finddelete::names_home_folder(tail, false),
                 twin: None,
                 above: None,
                 unfinished: Some(&unfinished),

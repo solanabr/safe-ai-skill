@@ -268,6 +268,18 @@ pub(crate) fn renamed(path: &Path, guarded: impl Fn(&str) -> bool) -> PathBuf {
     parts.collect()
 }
 
+/// Whether `tail`, what is spelled of a folder the hook cannot place, names a folder that a program keeps
+/// in the home: a name with a leading dot (`.config/gh`), or macOS's `Library`. A lone `.claude`, which
+/// a project has too, only with `claude`.
+pub(crate) fn names_home_folder(tail: &Path, claude: bool) -> bool {
+    let mut parts = tail.components().filter_map(|part| match part {
+        Component::Normal(name) => Some(name.to_string_lossy().to_lowercase()),
+        _ => None,
+    });
+    let found = parts.find(|name| name.starts_with('.') || name == "library");
+    found.is_some_and(|name| claude || name != ".claude" || parts.next().is_some())
+}
+
 /// How a guard reads what a finder hands a program ([`line_could_read`]).
 pub(crate) struct Reading<'a> {
     /// Whether the entry at this path of a target that counts all of its entries does count, by the
@@ -286,6 +298,9 @@ pub(crate) struct Reading<'a> {
     /// Whether a name the hook does not know in the folder at this path may be a guarded one: such a
     /// start there may be too (`find ~/.claude/plugins/data/"$D"`).
     pub(crate) holds: &'a dyn Fn(&Path) -> bool,
+    /// Whether what is spelled of such a start names a guarded folder: there the finder counts as from
+    /// each guarded folder, or one above it, that its path ends in (`"$D"/../.config`).
+    pub(crate) spelled: &'a dyn Fn(&Path) -> bool,
     /// The path of a guarded file with each name that no other program uses changed: its twin. From a
     /// start that names nothing, a finder counts where it acts on the file and not on its twin, so
     /// where one of its tests spells such a name (`-name tier.json`, not `-name '*.json'`). With
@@ -308,6 +323,7 @@ impl Reading<'_> {
             shows: &|_| false,
             unset_anywhere: true,
             holds: &|_| false,
+            spelled: &|_| false,
             twin: None,
             above: None,
             unfinished: None,
@@ -691,6 +707,10 @@ fn reach(
             Some(Folder::Unset(tail)) => Some(tail),
             _ => None,
         };
+        let named = tail.as_ref().filter(|tail| (reading.spelled)(tail));
+        if let Some(target) = named.and_then(|tail| ask.reaches_in(&word, tail)) {
+            return Some(reached(target));
+        }
         let target = match (tail, reading.twin) {
             (None, _) => places.iter().find_map(|place| ask.reaches(place)),
             (Some(_), None) => None,
@@ -1322,6 +1342,36 @@ impl Ask<'_> {
         (0..self.targets.len()).find(|&at| {
             let above = !place.real.starts_with(&self.targets[at].root);
             self.reaches_target(place, at, self.reading.above.filter(|_| above))
+        })
+    }
+
+    /// Which target the finder could act on from `word`, a start whose path ends in `tail`: each target's
+    /// folder, one above it or one in it that does.
+    fn reaches_in(&self, word: &Word, tail: &Path) -> Option<usize> {
+        let parts: Vec<Component> = tail.components().collect();
+        let ends = |folder: &Path, parts: &[Component]| {
+            let mut own = folder.components().rev();
+            parts.iter().rev().all(|part| {
+                let same = |own: Component| own.as_os_str().eq_ignore_ascii_case(part.as_os_str());
+                own.next().is_some_and(same)
+            })
+        };
+        self.targets.iter().find_map(|target| {
+            let root = target.root.as_path();
+            let above = root.ancestors().filter(|folder| ends(folder, &parts));
+            let inside = (1..parts.len()).filter(|at| ends(root, &parts[..*at]));
+            let inside = inside.map(|at| root.join(parts[at..].iter().collect::<PathBuf>()));
+            let mut starts = above.map(Path::to_path_buf).chain(inside);
+            starts.find_map(|start| {
+                self.reaches(&Place {
+                    shown: Some(word.text.trim_end_matches('/').to_string()),
+                    spelled: Some(start.clone()),
+                    name: Some(start_name(&word.text)),
+                    real: start,
+                    loose: false,
+                    ..Place::anywhere()
+                })
+            })
         })
     }
 

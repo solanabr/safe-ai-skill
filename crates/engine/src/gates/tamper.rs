@@ -2140,6 +2140,7 @@ fn find_deletes_own(
     let reading = finddelete::Reading {
         unset_anywhere: false,
         holds: &holds,
+        spelled: &|tail| finddelete::names_home_folder(tail, true),
         twin: Some(&only_ours),
         unfinished: Some(unfinished),
         ..finddelete::Reading::worst()
@@ -2154,6 +2155,7 @@ fn find_deletes_own(
         let targets: Vec<finddelete::Target> = at.iter().map(|i| targets[*i].clone()).collect();
         let reading = finddelete::Reading {
             shows,
+            spelled: &|tail| finddelete::names_home_folder(tail, false),
             above: named.then_some(&ours),
             ..reading
         };
@@ -6522,6 +6524,16 @@ const PLUGIN_PLACES: &[&str] = &[
 /// The most marketplace dirs looked at for a glob or a delete above them.
 const MAX_MARKETPLACES: usize = 64;
 
+/// Whether the shell gives the path `path` for the pattern `pattern`: a part that starts with a wildcard
+/// stands for no name with a leading dot (`rm -f * .b*` names no `.safe-ai-skill`), unless the line
+/// sets `dots` ([`folders::dotglob`]).
+fn expands_to(pattern: &str, path: &str, dots: bool) -> bool {
+    let hides =
+        |(part, name): (&str, &str)| part.starts_with(['*', '?', '[']) && name.starts_with('.');
+    let hidden = || pattern.split('/').zip(path.split('/')).any(hides);
+    crate::gates::bash::glob_match(pattern, path) && (dots || pattern.contains("**") || !hidden())
+}
+
 /// The surfaces `touch` reaches: its own paths, glob matches against `known`, and for a delete
 /// the existing surfaces below it.
 fn surface_targets(
@@ -6529,6 +6541,7 @@ fn surface_targets(
     known: &[PathBuf],
     cwd: &Path,
     homes: &ConfigHomes,
+    dots: bool,
 ) -> Vec<Surface> {
     let mut out = Vec::new();
     let delete = matches!(touch.op, Op::Delete | Op::Find(_));
@@ -6546,11 +6559,11 @@ fn surface_targets(
             for k in known {
                 let kk = normalize_path(&k.to_string_lossy());
                 // Below a folder the glob deletes, as below a folder named: surfaces that exist.
-                let hit = crate::gates::bash::glob_match(&key, &kk)
+                let hit = expands_to(&key, &kk, dots)
                     || (delete
                         && kk
                             .match_indices('/')
-                            .any(|(i, _)| crate::gates::bash::glob_match(&key, &kk[..i]))
+                            .any(|(i, _)| expands_to(&key, &kk[..i], dots))
                         && crate::localfs::exists(k));
                 if hit {
                     out.extend(surface(&kk, cwd, homes));
@@ -9788,7 +9801,7 @@ fn decide_line_writes(
             strictest = stricter(strictest, v);
             continue;
         }
-        let targets = surface_targets(touch, &surfaces, cwd, homes);
+        let targets = surface_targets(touch, &surfaces, cwd, homes, dots);
         for s in targets.into_iter().filter(|s| !own || s.is_own()) {
             if let Some(v) = surface_verdict(s, touch, tier) {
                 if matches!(v, Verdict::Deny(_)) {
@@ -9825,7 +9838,7 @@ fn decide_line_writes(
             places: &places,
             written: &written,
         };
-        for (path, kind) in touch_targets(touch, &guarded, homes) {
+        for (path, kind) in touch_targets(touch, &guarded, homes, dots) {
             if switching && turns_switch_on(kind, &path, touch, &line) {
                 let reason = switch_on_reason(&shown_path(&path, homes), tier);
                 strictest = stricter(strictest, Verdict::Ask(reason));
@@ -11146,6 +11159,7 @@ fn touch_targets(
     touch: &Touch,
     guarded: &[PathBuf],
     homes: &ConfigHomes,
+    dots: bool,
 ) -> Vec<(PathBuf, Guarded)> {
     let mut out = Vec::new();
     let delete = matches!(touch.op, Op::Delete | Op::Find(_));
@@ -11165,11 +11179,11 @@ fn touch_targets(
             for g in guarded {
                 let gk = normalize_path(&g.to_string_lossy());
                 // Below a folder the glob deletes, as below a folder named: guarded files that exist.
-                let hit = crate::gates::bash::glob_match(&key, &gk)
+                let hit = expands_to(&key, &gk, dots)
                     || (delete
                         && gk
                             .match_indices('/')
-                            .any(|(i, _)| crate::gates::bash::glob_match(&key, &gk[..i]))
+                            .any(|(i, _)| expands_to(&key, &gk[..i], dots))
                         && crate::localfs::exists(g));
                 if hit {
                     if let Some(kind) = classify(&gk, homes) {

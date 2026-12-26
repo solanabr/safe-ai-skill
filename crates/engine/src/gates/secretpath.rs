@@ -96,7 +96,7 @@ pub fn classify_in_command(path: &str, homes: &[String]) -> Class {
     }
     // Claude Code transcripts record hook `systemMessage`s, which carry safe-ai-skill's
     // confirmation codes: the agent must not read them back.
-    if place_in(&full, &expanded) == Projects::Transcripts {
+    if place_in(&full, &expanded) == Projects::Transcripts && !readable_in_code(&expanded, homes) {
         return Class::HardDeny("Claude Code transcripts");
     }
     if let Some(class) = tree_class(&full) {
@@ -252,6 +252,21 @@ fn place_in(full: &str, typed: &str) -> Projects {
         place if place.is_readable_part() && steps_up(typed) => Projects::Transcripts,
         place => place,
     }
+}
+
+/// Whether `text` is one substitution, with nothing beside it, whose code names only parts of a projects
+/// tree the agent may read (`"$(ls -t ~/.claude/projects/-p/*.jsonl | head -1)"`): each word of the code
+/// is a path, not all of it. A `..` in it may lead out of such a part.
+fn readable_in_code(text: &str, homes: &[String]) -> bool {
+    let code = text.starts_with("$(") || text.starts_with('`');
+    if !code || expansion_at(text) != Some(text) || steps_up(text) {
+        return false;
+    }
+    let ends = |c: char| c.is_whitespace() || "|&;<>()`\"'".contains(c);
+    let home = homes.first().map(String::as_str);
+    text.split(ends).all(|word| {
+        word.is_empty() || place_in(&normalize(word, home), word) != Projects::Transcripts
+    })
 }
 
 /// Whether `typed` has a `..` component (or a longer run of dots only).

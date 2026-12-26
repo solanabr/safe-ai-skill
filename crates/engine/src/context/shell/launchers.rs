@@ -707,7 +707,13 @@ pub(super) fn launch(
     }
     // A literal argument holding a command line (`watch 'solana …'`, `tmux new 'solana …'`,
     // `nix-shell --run '…'`, `parallel ::: '…'`) is run by a shell: parse it as a script.
-    for word in args {
+    // What `find` has before its first program are its starts and tests, which nothing runs.
+    let runs = |w: &Word| matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir");
+    let tests = match FINDS.contains(&program) {
+        true => args.iter().position(runs).unwrap_or(args.len()),
+        false => 0,
+    };
+    for word in &args[tests..] {
         // `--exec='docker run …'`
         let attached = word.text.split_once('=').filter(|(option, _)| {
             option.starts_with("--") && !option.contains(char::is_whitespace)
@@ -745,10 +751,7 @@ pub(super) fn launch(
     if FINDS.contains(&program) {
         // Each `-exec`, `-execdir`, `-ok` and `-okdir` runs the command its words spell, whatever
         // it is.
-        let clauses = args
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"));
+        let clauses = args.iter().enumerate().filter(|(_, w)| runs(w));
         let starts: Vec<usize> = clauses.map(|(at, _)| at + 1).collect();
         for clause in starts {
             if Some(clause) != start && args.get(clause).is_some() {

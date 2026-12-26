@@ -1725,6 +1725,7 @@ fn finder_deletes(
     let twin = |path: &Path| finddelete::renamed(path, is_wallet);
     let reading = finddelete::Reading {
         unset_anywhere: false,
+        spelled: &|tail| finddelete::names_home_folder(tail, true) || twin(tail) != tail,
         twin: Some(&twin),
         unfinished: Some(links_unread),
         ..finddelete::Reading::worst()

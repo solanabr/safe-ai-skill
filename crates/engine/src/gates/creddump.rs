@@ -259,6 +259,7 @@ fn find_deletes_transcripts(command: &str, cwd: &Path) -> Option<String> {
     let unfinished = std::cell::Cell::new(false);
     let reading = Reading {
         unset_anywhere: false,
+        spelled: &|tail| crate::gates::finddelete::names_home_folder(tail, true),
         twin: Some(&twin),
         unfinished: Some(&unfinished),
         ..Reading::worst()
@@ -6378,7 +6379,9 @@ fn identity_values(program: &str, cmd: &SimpleCommand) -> Vec<usize> {
                     _ => continue,
                 };
                 let path = words.get(at).map(|w| w.trim_start_matches("-f"));
-                if shows || makes && path.is_some_and(is_not_there) {
+                // Under a name nothing sets it is a new one too; `ssh-keygen` asks before it replaces a key.
+                let new = |path: &str| is_not_there(path) || names_nothing(path);
+                if shows || makes && path.is_some_and(new) {
                     out.push(at);
                 }
             }
@@ -7133,7 +7136,7 @@ impl Cwds {
     /// [`Cwds::track`], where a `cd` may also go to each folder `cdpath` lists that holds its target
     /// ([`cdpath_search`]).
     fn track_through(&mut self, cmd: &SimpleCommand, sure: &[String], cdpath: &Cdpath) {
-        self.follow(cmd, sure, cdpath);
+        // A `cd` leaves the folder it runs in.
         for dir in walked_dirs(cmd) {
             if self.all.len() >= 2 * MAX_CWDS {
                 break;
@@ -7142,6 +7145,7 @@ impl Cwds {
                 self.all.push(dir);
             }
         }
+        self.follow(cmd, sure, cdpath);
     }
 
     /// Take the directory a `cd` or `pushd` goes to (an option word is never one). The directories

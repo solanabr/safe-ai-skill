@@ -37,6 +37,7 @@ fn link_alone(w: &World) -> Vec<Call> {
         format!("rm {t}/awsl"),
         "rm keys".to_string(),
         format!("find {t}/sshl -delete"),
+        "find \"$TMPDIR\"/sshl -delete".to_string(),
         format!("find {t} -name sshl -delete"),
         format!("find {t} -maxdepth 1 -type l -name 'ssh*' -exec rm {{}} +"),
         format!("mv {t}/sshl {t}/old"),
